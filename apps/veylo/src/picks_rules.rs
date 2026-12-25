@@ -212,8 +212,9 @@ fn fill_missing(existing: &mut Media, later: &Media) {
         }
     }
 }
-/// Rating fields the sources fill in (read by the brain's features).
-const RATINGS: [&str; 3] = ["imdbRating", "tmdbRating", "tvmazeRating"];
+/// Rating fields the sources fill in (read by the brain's features). TMDB's, which the charts
+/// give, is not among them: its terms keep its data out of anything that learns.
+pub(crate) const RATINGS: [&str; 2] = ["imdbRating", "tvmazeRating"];
 
 /// Add titles to the pool once each: same entry, same IMDb id or same title+kind from another source.
 /// Lookups go through indexes built once, so a big pool is not rescanned (and its titles not
@@ -877,7 +878,8 @@ mod tests {
         detailed.description = "A full synopsis.".into();
         detailed.poster = "poster.jpg".into();
         detailed.raw["imdbRating"] = json!("1.0");
-        detailed.raw["tmdbRating"] = json!(8.1);
+        detailed.raw["tvmazeRating"] = json!(8.1);
+        detailed.raw["tmdbRating"] = json!(7.9);
         let mut pool = vec![sparse];
         merge(&mut pool, vec![detailed.clone()]);
         assert_eq!(pool.len(), 1);
@@ -888,7 +890,8 @@ mod tests {
             json!("7.4"),
             "a rating already there stays"
         );
-        assert_eq!(pool[0].raw["tmdbRating"], json!(8.1));
+        assert_eq!(pool[0].raw["tvmazeRating"], json!(8.1));
+        assert!(pool[0].raw["tmdbRating"].is_null(), "TMDB's stays out");
         // Once present, a different later synopsis does not replace it.
         let mut other = detailed;
         other.description = "Another synopsis.".into();

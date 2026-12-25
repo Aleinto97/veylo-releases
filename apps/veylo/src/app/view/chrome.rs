@@ -97,9 +97,15 @@ pub(super) fn brand_mark(p: &Painter, rect: Rect, ink: C) {
         ));
     }
 }
-/// A circular progress ring with a centred Play glyph (Flutter's `_RingPainter`),
-/// drawn inside the left end of the top-bar last-played pill.
-fn paint_play_ring(p: &Painter, center: Pos2, frac: f32, lamp: C) {
+/// What was being watched in the ring of how far it has come: a small round picture of it, inside
+/// the left end of the top-bar last-played pill.
+fn paint_play_ring(
+    p: &Painter,
+    center: Pos2,
+    frac: f32,
+    lamp: C,
+    picture: Option<&egui::TextureHandle>,
+) {
     let radius = 16.5;
     p.circle_stroke(center, radius, Stroke::new(2.0_f32, white(0.12)));
     let frac = frac.clamp(0., 1.);
@@ -132,13 +138,21 @@ fn paint_play_ring(p: &Painter, center: Pos2, frac: f32, lamp: C) {
             p.circle_filled(last, 1.0, arc_color);
         }
     }
-    icons::paint(
-        p,
-        Rect::from_center_size(center + vec2(1., 0.), Vec2::splat(15.)),
-        &icons::PLAY,
-        WHITE,
-        true,
-    );
+    round_picture(p, center, radius - 3.5, picture);
+}
+/// A picture cut round, its upper part kept (faces and titles' marks are there); a plain seat
+/// while there is none.
+pub(super) fn round_picture(
+    p: &Painter,
+    center: Pos2,
+    radius: f32,
+    picture: Option<&egui::TextureHandle>,
+) {
+    let r = Rect::from_center_size(center, Vec2::splat(radius * 2.));
+    p.circle_filled(center, radius, SEAT);
+    if let Some(tex) = picture {
+        art::face(p, r, tex, radius.min(255.) as u8);
+    }
 }
 
 /// The secondary line under the title in the top-bar last-played pill (matching Flutter).
@@ -168,12 +182,13 @@ pub(super) fn last_played_line(m: &Media) -> String {
 }
 
 /// Flutter's `_LastPlayedPill`: glass capsule right beside the Search orb showing the
-/// circular progress ring, Play icon, title and resume line; collapses cleanly to a
+/// circular progress ring, the title and the resume line; collapses cleanly to a
 /// 48 px ring orb when horizontal room is tight.
 fn last_played_pill(
     ui: &Ui,
     lamp: C,
     m: &Media,
+    picture: Option<&egui::TextureHandle>,
     right_edge: f32,
     left_limit: f32,
     y: f32,
@@ -222,7 +237,7 @@ fn last_played_pill(
         Stroke::new(1.0_f32, edge().lerp_to_gamma(sheen(), hot)),
         StrokeKind::Inside,
     );
-    paint_play_ring(p, pos2(r.left() + 24., y), frac, lamp);
+    paint_play_ring(p, pos2(r.left() + 24., y), frac, lamp, picture);
     if show_text {
         let tx = r.left() + 48. + 4.;
         let max_tw = (r.right() - 16. - tx).max(16.);
@@ -278,6 +293,28 @@ fn bar_orb(
         ink,
         on,
     );
+    if resp.has_focus() {
+        ring(p, r, 24.);
+    }
+    resp
+}
+/// A word of the bar in a glass pill of its own, from `left` on.
+fn bar_word(ui: &Ui, lamp: C, left: Pos2, name: &str) -> Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(say(name).to_owned(), strong(15.5), WHITE);
+    let r = Rect::from_min_size(left - vec2(0., 24.), vec2(g.size().x + 42., 48.));
+    let resp = hit(ui, r, name, false);
+    let hot = ui.ctx().animate_bool_with_time(
+        resp.id.with("hot"),
+        resp.hovered() || resp.has_focus(),
+        ui.style().animation_time,
+    );
+    let p = ui.painter();
+    p.rect_filled(r, 24., glass(lamp, hot));
+    let line = Stroke::new(1.0_f32, edge().lerp_to_gamma(sheen(), hot));
+    p.rect_stroke(r, 24., line, StrokeKind::Inside);
+    p.galley(r.center() - g.size() / 2., g, WHITE);
     if resp.has_focus() {
         ring(p, r, 24.);
     }
@@ -350,6 +387,32 @@ fn room(room: &Room) -> egui::Mesh {
             let a = j * n + i;
             mesh.add_triangle(a, a + 1, a + n + 1);
             mesh.add_triangle(a, a + n + 1, a + n);
+        }
+    }
+    mesh
+}
+/// The room once the lights are down: the film's own colours, barely there, and the lamp's glow
+/// where its title stands. Light alone: it is added to the dark under it.
+pub(super) fn dusk(screen: Rect, lamp: C, wash: Option<[[u8; 3]; 24]>) -> egui::Mesh {
+    const GRID: (usize, usize) = (16, 9);
+    let mut mesh = egui::Mesh::default();
+    let row = GRID.0 as u32 + 1;
+    for j in 0..=GRID.1 {
+        for i in 0..=GRID.0 {
+            let (x, y) = (i as f32 / GRID.0 as f32, j as f32 / GRID.1 as f32);
+            // How far from the title: nothing is left of it at the screen's edges.
+            let away = vec2((x - 0.5) * 1.7, (y - 0.46) * 2.).length();
+            let near = motion::smooth(1. - away);
+            let cells = wash.map_or([0.; 3], |w| wash_at(&w, x, y));
+            let glow = [lamp.r(), lamp.g(), lamp.b()].map(f32::from);
+            let ch = |k: usize| (near * (0.2 * cells[k] + 0.07 * glow[k])).round() as u8;
+            let p = screen.min + vec2(screen.width() * x, screen.height() * y);
+            mesh.colored_vertex(p, C::from_rgba_premultiplied(ch(0), ch(1), ch(2), 0));
+            if i < GRID.0 && j < GRID.1 {
+                let a = j as u32 * row + i as u32;
+                mesh.add_triangle(a, a + 1, a + row + 1);
+                mesh.add_triangle(a, a + row + 1, a + row);
+            }
         }
     }
     mesh
@@ -445,17 +508,13 @@ impl App {
         let mut x = nav.left() + g;
         let mut left_end;
         if detail {
-            let at = pos2(x + 24., y);
-            if press(
-                bar_orb(ui, lamp, at, &icons::ARROW_LEFT, word!("Back"), false).tip(tr!("Back")),
-            ) {
+            let back = bar_word(ui, lamp, pos2(x, y), word!("Back"));
+            left_end = back.rect.right();
+            if press(back) {
                 self.cancel_open();
                 self.sources = None;
-                if !self.step_back() && self.detail.take().is_none() {
-                    self.place = None;
-                }
+                self.motion.then = Some(motion::Then::Back);
             }
-            left_end = x + 48.;
         } else {
             let size = if small { 42. } else { 46. };
             let mark = Rect::from_min_size(pos2(x, y - size * 0.5), Vec2::splat(size));
@@ -506,7 +565,7 @@ impl App {
                     focus(p, r.shrink(5.), lamp);
                 }
                 if press(resp) {
-                    self.nav(page);
+                    self.go(page);
                 }
             }
         }
@@ -606,7 +665,7 @@ impl App {
                 }
                 let resp = if selected { resp } else { resp.tip(say(name)) };
                 if press(resp) {
-                    self.nav(page);
+                    self.go(page);
                 }
             }
         }
@@ -619,15 +678,16 @@ impl App {
             if press(
                 bar_orb(ui, lamp, at, &icons::SEARCH, word!("Search"), on).tip(tr!("Search   /")),
             ) {
-                self.nav(Page::Search);
+                self.go(Page::Search);
             }
             at.x -= 60.;
         }
         if let Some(last) = self.last_played.clone() {
             let current = self.known(&last);
             let right_edge = at.x + 24.;
-            if let Some(resp) = last_played_pill(ui, lamp, &current, right_edge, left_end + 16., y)
-            {
+            let small = self.art.poster(ui.ctx(), &last, 300).map(|(t, _)| t);
+            let (pic, end) = (small.as_ref(), left_end + 16.);
+            if let Some(resp) = last_played_pill(ui, lamp, &current, pic, right_edge, end, y) {
                 if press(resp) {
                     self.play(&current, None, false);
                 }
@@ -669,27 +729,23 @@ impl App {
                 // Back from the system keyboard puts it away and goes no further (egui has
                 // already taken the words' focus for this Escape).
                 ctx.memory_mut(|m| m.surrender_focus(tv_search::field_id()));
-            } else if self.sources.is_none() && self.step_back() {
-                // A title (or a person) reached from a title's page goes back to that page.
-            } else if self.sources.take().is_none() && self.detail.take().is_none() {
-                if self.place.take().is_some() {
-                    // A genre or a person goes back to where it was opened.
-                } else if self.tv.rate.take().is_some() {
-                    // Rate closes on Picks, with Rate still under the remote.
-                } else if crate::is_tv()
-                    && self.page == Page::Search
-                    && self.tv.search.back_to_keys()
-                {
-                    // Back from the answer: the keys have the remote, the words are still there.
-                } else if self.page == Page::Search && !self.query.is_empty() {
-                    self.clear_search();
-                } else if self.page == Page::Library && !self.library_query.is_empty() {
-                    self.library_query.clear();
-                } else if crate::is_tv() {
-                    self.tv_back();
-                } else {
-                    self.nav(Page::Home)
-                }
+            } else if self.sources.take().is_some() {
+                // The sources close and their page stays.
+            } else if self.detail.is_some() || self.place.is_some() {
+                // A page goes back to where it was opened, once it has been drawn a last time.
+                self.motion.then = Some(motion::Then::Back);
+            } else if self.tv.rate.take().is_some() {
+                // Rate closes on Picks, with Rate still under the remote.
+            } else if crate::is_tv() && self.page == Page::Search && self.tv.search.back_to_keys() {
+                // Back from the answer: the keys have the remote, the words are still there.
+            } else if self.page == Page::Search && !self.query.is_empty() {
+                self.clear_search();
+            } else if self.page == Page::Library && !self.library_query.is_empty() {
+                self.library_query.clear();
+            } else if crate::is_tv() {
+                self.tv_back();
+            } else {
+                self.go(Page::Home)
             }
         }
         let typing = ctx.egui_wants_keyboard_input()
@@ -735,7 +791,7 @@ impl App {
                 }
             });
             if let Some(page) = tab_jump {
-                self.nav(page);
+                self.go(page);
             }
         }
         if !menu
@@ -1066,6 +1122,21 @@ impl App {
             .filter(|p| tv && self.detail.is_none() && p.shelves.is_empty());
         self.tv.channels.active = shelves.is_some();
         let title = self.detail.clone().filter(|_| tv);
+        let on_show = if title.is_some() {
+            "title"
+        } else if rating {
+            "rate"
+        } else if shelves.is_some() {
+            "shelves"
+        } else if bare.is_some() {
+            "bare"
+        } else if tv && matches!(self.page, Page::Home | Page::Picks | Page::Library) {
+            "empty"
+        } else {
+            "page"
+        };
+        let seat = self.seat(on_show);
+        self.motion.begin(ui, seat.clone());
         if let Some(m) = title {
             // The title page moves its own focus (see `tv_title`).
             let keys = !overlay && !self.tv.spine.open;
@@ -1108,7 +1179,9 @@ impl App {
             );
         }
         tvnav::close_frame(&ctx);
+        self.motion.finish(ui, unit);
         if tv {
+            tv_light::show(&ui.painter_at(screen), unit, self.motion.settled());
             // Pointer mode was put away over a control: the remote goes on from there.
             if let Some(at) = self.tv.pointer.dropped_at.take() {
                 if let Some(id) = tvnav::at(&tvnav::stops(&ctx), at) {
@@ -1129,6 +1202,47 @@ impl App {
             d.remove_temp::<bool>(Id::unique(SEED));
         });
         self.overlays(ui, &ctx, screen, body, foot);
+        // Where the viewer goes from here: the page is kept as it was just painted.
+        let then = self.motion.then.take();
+        match then {
+            Some(motion::Then::Back) => self.go_back(),
+            Some(motion::Then::Go(page)) => {
+                self.nav(page);
+                // Search's field waits for the spine to close.
+                self.focus &= !self.tv.spine.open;
+            }
+            None => {}
+        }
+        if self.seat(on_show) != seat {
+            self.motion.leave(ui, then == Some(motion::Then::Back));
+            tv_light::forget(ui.painter());
+            ctx.request_repaint();
+        }
+        if let Some(lights) = self.lights.as_mut().filter(|l| l.fresh()) {
+            // Play was pressed: this page goes dark, and its title goes on to the middle.
+            let film = lights.film().map(|m| m.key());
+            let (page, from) = self.motion.page(ui, film.as_deref());
+            lights.leave(page, from);
+        }
+    }
+    /// Where the viewer is, `screen` being what the page shows of it.
+    fn seat(&self, screen: &'static str) -> motion::Seat {
+        motion::Seat {
+            screen,
+            page: self.page,
+            place: self.place.as_ref().map(|p| (p.id, p.name().to_owned())),
+            title: self.detail.as_ref().map(|m| m.key()),
+        }
+    }
+    /// To a section, once the page on show has been drawn a last time.
+    pub(super) fn go(&mut self, page: Page) {
+        self.motion.then = Some(motion::Then::Go(page));
+    }
+    /// From a title's page, or a genre's or a person's, to where it was opened.
+    fn go_back(&mut self) {
+        if !self.step_back() && self.detail.take().is_none() {
+            self.place = None;
+        }
     }
     /// The bar (not on a television) and the page in its scroll area.
     #[allow(clippy::too_many_arguments)]
@@ -1236,7 +1350,8 @@ impl App {
         self.shortcuts_modal(&ctx, screen);
         self.addon_link_modal(&ctx, screen);
         let tv = crate::is_tv();
-        let toast = if theatre {
+        let toast = if theatre || self.lights.is_some() {
+            // The dark room says what a film on its way is doing.
             None
         } else if self.opening {
             Some(match (self.opening_next, tv) {

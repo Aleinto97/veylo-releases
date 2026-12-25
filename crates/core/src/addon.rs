@@ -369,7 +369,8 @@ async fn fetch_hops(
             "Remote addon cannot redirect to loopback"
         );
         // reqwest errors name their URL (with the add-on's key in it): keep only the kind.
-        let mut response = client.get(url.clone()).send().await.map_err(|e| {
+        let request = veylo_http::packed::ask(client.get(url.clone()));
+        let mut response = request.send().await.map_err(|e| {
             if e.is_timeout() {
                 transient("Addon request timed out", None)
             } else if e.is_connect() {
@@ -462,6 +463,9 @@ async fn fetch_hops(
             );
             bytes.extend_from_slice(&chunk);
         }
+        let bytes = veylo_http::packed::Packed::from_kept(bytes)
+            .open(8 * 1024 * 1024)
+            .context("Could not read addon response")?;
         let body: Value =
             serde_json::from_slice(&bytes).map_err(|_| anyhow!("Addon returned invalid JSON"))?;
         ensure!(body.is_object(), "Addon response must be an object");

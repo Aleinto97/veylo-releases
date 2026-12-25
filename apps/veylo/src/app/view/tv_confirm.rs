@@ -193,12 +193,13 @@ impl App {
                         ink,
                     );
                     if on {
-                        tv_home::tv_ring(&p, r, button_h / 2., u, 1.);
+                        tv_light::rest(&p, r, button_h / 2., WHITE);
                     }
                     if resp.clicked_by(PointerButton::Primary) {
                         out = Some(i == 1);
                     }
                 }
+                tv_light::show(&p, u, 1.);
             });
         if let Some(yes) = out {
             self.tv.confirm = None;

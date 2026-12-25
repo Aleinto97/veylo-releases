@@ -449,18 +449,6 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         let g = clipped(ui, v.meta, strong(24. * k), soft, 1400. * k, 0.);
         p.galley(at(96., 54.) + egui::vec2(0., th + 6. * k), g, soft);
     }
-    // ---- Paused: a still play sign in the middle.
-    if v.paused {
-        let c = rect.center();
-        p.circle_filled(c, 64. * k, tone(C::from_black_alpha(150), t));
-        icons::paint(
-            p,
-            egui::Rect::from_center_size(c + egui::vec2(4. * k, 0.), egui::Vec2::splat(56. * k)),
-            &icons::PLAY,
-            ink,
-            true,
-        );
-    }
     // ---- The seek bar and the times.
     let on_bar = v.keys && r.orb.is_none() && r.lit.is_none();
     let x0 = at(96., 0.).x;
@@ -521,7 +509,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         let size = g.size() + egui::vec2(36. * k, 18. * k);
         let cx = knob.x.clamp(x0 + size.x / 2., x1 - size.x / 2.);
         let b = egui::Rect::from_center_size(egui::pos2(cx, bar_y - 34. * k - size.y / 2.), size);
-        (g, b)
+        (text, b)
     });
     // A time the bubble would cover steps aside for it.
     let covered = |from: f32, to: f32| {
@@ -544,20 +532,28 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
     // A panel stands over the right end of the bar.
     if v.duration > 0. && v.keys {
         let rest = format!("−{}", clock((v.duration - shown).max(0.), long));
-        let line = match ends_at(shown, v.duration, v.speed) {
-            Some(e) => format!("{rest}  ·  {e}"),
-            None => rest,
-        };
+        // Paused is said in a word: the still picture says the rest.
+        let paused = v.paused.then(|| tr!("Paused").to_owned());
+        let line = [paused, Some(rest), ends_at(shown, v.duration, v.speed)];
+        let line = line.into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
         let g = clipped(ui, &line, strong(28. * k), soft, 900. * k, 0.);
         let from = x1 - g.size().x;
         if !covered(from, x1) {
             p.galley(egui::pos2(from, times_y - g.size().y / 2.), g, soft);
         }
     }
-    if let Some((g, b)) = bubble {
-        // The bubble over the knob: where it lands, and how far that is.
+    if let Some((text, b)) = bubble {
+        // The bubble over the knob: where it lands, and how far that is. The numbers roll there.
         p.rect_filled(b, b.height() / 2., tone(PEARL, t));
-        p.galley(b.center() - g.size() / 2., g, C::BLACK);
+        crate::roll::paint(
+            p,
+            ui.scope_id().with("tv-scrub-time"),
+            b.center(),
+            Align2::CENTER_CENTER,
+            &text,
+            &strong(28. * k),
+            C::BLACK,
+        );
     }
     let bar_hit = egui::Rect::from_min_max(
         egui::pos2(x0, bar_y - 24. * k),

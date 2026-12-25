@@ -246,9 +246,11 @@ impl App {
         // The room: the card's picture, quieter than on the shelves.
         let shown = films.get(at).or(films.last()).cloned();
         if let Some(m) = &shown {
-            self.tv_room(&ctx, &p, screen, m, now, still, &HEADLINE);
+            self.tv_room(&ctx, &p, screen, m, now, still, &HEADLINE, true);
         }
         p.rect_filled(screen, 0, C::from_black_alpha(110));
+        tv_light::ground(&p);
+        self.motion.mark(&p, Part::Words(0));
         // The heading.
         p.text(
             at_px(LEFT, 112.),
@@ -337,7 +339,10 @@ impl App {
             let r = card(0.);
             let mut q = p.clone();
             q.multiply_opacity(e);
-            self.tv_card(&ctx, &q, r, m, false, 1., lamp, u);
+            let from = motion::painted(&ctx, p.layer_id());
+            let card_on = self.tv_card(&ctx, &q, r, m, false, 1., lamp, u);
+            tv_light::rest(&p, card_on.pane.rect, card_on.pane.radius, card_on.glow);
+            self.motion.card(&p, &m.key(), card_on.pane, from);
             let open = ui.interact(r, Id::unique("tv-rate-card"), Sense::click());
             if open.clicked_by(PointerButton::Primary) {
                 self.rate_apply(RateOut::Open, now);
@@ -350,7 +355,8 @@ impl App {
                 name,
                 WHITE,
             );
-            let (rating, rest) = fact_line(m, None);
+            let known = self.extra_shared(m).and_then(|a| a.rating.clone());
+            let (rating, rest) = fact_line(m, None, known.as_deref());
             let mut facts: Vec<String> = rating
                 .map(|r| format!("\u{2605} {r}"))
                 .into_iter()
@@ -380,7 +386,13 @@ impl App {
                 let hit = Rect::from_center_size(c, Vec2::splat(VOTE * u));
                 let resp = ui.interact(hit, Id::unique(("tv-rate-vote", dir)), Sense::click());
                 let lit = flash(dir).max(if resp.hovered() { 0.25 } else { 0. });
-                vote_orb(&p, c, icon, label, dir, lit, ready, u);
+                vote_orb(&p, c, icon, label, lit, ready, u);
+                if let Some((_, _, t0)) = leaving.filter(|(_, d, _)| *d == 1 && dir == 1) {
+                    if !still && now - t0 < 0.8 {
+                        reward::sparks(&p, c, VOTE / 2. * u, (now - t0) as f32, lamp);
+                        ctx.request_repaint();
+                    }
+                }
                 if steady && resp.clicked_by(PointerButton::Primary) {
                     self.rate_apply(RateOut::Vote(dir), now);
                 }
@@ -388,27 +400,26 @@ impl App {
         }
         // What the keys do, along the foot.
         let hints: &[(&str, &str)] = if end {
-            &[(UP, tr!("Undo")), (tr!("Back"), tr!("Done"))]
+            &[(tr!("Up"), tr!("Undo")), (tr!("Back"), tr!("Done"))]
         } else {
             &[
                 ("OK", tr!("Details")),
-                (DOWN, tr!("Skip")),
-                (UP, tr!("Undo")),
+                (tr!("Down"), tr!("Skip")),
+                (tr!("Up"), tr!("Undo")),
                 (tr!("Back"), tr!("Done")),
             ]
         };
         key_hints(&p, at_px(centre, 1000.), hints, u);
     }
 }
-/// A vote's orb: glass, the arrow that casts it on the outside, its name under it. `lit`
-/// lights it (pearl) as it casts; `ready` dims it before the card is steady.
+/// A vote's orb: glass, on the side of the key that casts it, its name under it. `lit` lights it
+/// (pearl) as it casts; `ready` dims it before the card is steady.
 #[allow(clippy::too_many_arguments)]
 fn vote_orb(
     p: &Painter,
     c: Pos2,
     icon: &'static icons::Icon,
     label: &str,
-    dir: i8,
     lit: f32,
     ready: f32,
     u: f32,
@@ -428,10 +439,6 @@ fn vote_orb(
         ink,
         lit > 0.5,
     );
-    // The arrow that casts it, on the outside.
-    let a = c + vec2(dir as f32 * (d / 2. + 34. * u), 0.);
-    let turn = if dir < 0 { std::f32::consts::PI } else { 0. };
-    tv_kit::chevron(&p, a, turn, white(0.8), u * 1.4);
     p.text(
         c + vec2(0., d / 2. + 30. * u),
         Align2::CENTER_CENTER,
@@ -440,47 +447,30 @@ fn vote_orb(
         white(0.9),
     );
 }
-/// The arrow keys' caps in [`key_hints`] (the fonts have no arrow glyphs).
-const UP: &str = "\u{1}up";
-const DOWN: &str = "\u{1}down";
 /// Key caps and what they do, in a row centred on `c`.
 fn key_hints(p: &Painter, c: Pos2, hints: &[(&str, &str)], u: f32) {
     let font = strong(22. * u);
     let parts: Vec<_> = hints
         .iter()
         .map(|(k, what)| {
-            let arrow = *k == UP || *k == DOWN;
-            let kg = p.layout_no_wrap(
-                if arrow {
-                    String::new()
-                } else {
-                    (*k).to_owned()
-                },
-                font.clone(),
-                C::BLACK,
-            );
+            let kg = p.layout_no_wrap((*k).to_owned(), font.clone(), C::BLACK);
             let wg = p.layout_no_wrap((*what).to_owned(), font.clone(), white(0.8));
-            (kg, wg, *k)
+            (kg, wg)
         })
         .collect();
     let cap = |kg: &std::sync::Arc<egui::Galley>| (kg.size().x + 20. * u).max(40. * u);
     let gap = 40. * u;
     let total: f32 = parts
         .iter()
-        .map(|(kg, wg, _)| cap(kg) + 10. * u + wg.size().x)
+        .map(|(kg, wg)| cap(kg) + 10. * u + wg.size().x)
         .sum::<f32>()
         + gap * (parts.len().saturating_sub(1)) as f32;
     let mut x = c.x - total / 2.;
-    for (kg, wg, k) in parts {
+    for (kg, wg) in parts {
         let w = cap(&kg);
         let r = Rect::from_min_size(pos2(x, c.y - 18. * u), vec2(w, 36. * u));
         p.rect_filled(r, 8. * u, white(0.88));
-        if k == UP || k == DOWN {
-            let turn = if k == UP { -1. } else { 1. } * std::f32::consts::FRAC_PI_2;
-            tv_kit::chevron(p, r.center(), turn, C::BLACK, u * 0.9);
-        } else {
-            p.galley(r.center() - kg.size() / 2., kg, C::BLACK);
-        }
+        p.galley(r.center() - kg.size() / 2., kg, C::BLACK);
         x = r.right() + 10. * u;
         p.galley(pos2(x, c.y - wg.size().y / 2.), wg.clone(), white(0.8));
         x += wg.size().x + gap;

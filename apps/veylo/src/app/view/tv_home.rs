@@ -72,11 +72,18 @@ pub(in crate::app) struct Channels {
     switch: Option<(usize, f32, f64)>,
     /// The title the remote rests on and since when: the room follows it once it settles.
     resting: Option<(String, f64)>,
-    /// The title the room shows.
+    /// The title the room shows, and on which page.
     stage: Option<Film>,
-    /// The picture behind the room, and the one it is fading in over.
-    picture: Option<(egui::TextureHandle, f32)>,
-    under: Option<(egui::TextureHandle, f32, f64)>,
+    stage_on: Option<Where>,
+    /// The picture behind the room and what its crop keeps, and the one it is fading in over.
+    picture: Option<(egui::TextureHandle, Vec2)>,
+    under: Option<(egui::TextureHandle, Vec2, f64)>,
+    /// When the picture came with nothing behind it: it rises out of the dark.
+    risen: f64,
+    /// Which way the remote went to the title the room now shows.
+    went: Vec2,
+    /// The pass the room was painted in last: a page without one leaves no picture to go on from.
+    painted: u64,
     /// The picture the room asked for last, and when it was first asked for.
     wanted: (String, f64),
     /// Shelves of the last frame, kept until the catalogs or the library change.
@@ -88,6 +95,10 @@ pub(in crate::app) struct Channels {
     /// The order "Picks for you" was shown in (see `steady`).
     picks_order: Vec<String>,
 }
+/// A room's picture that has not come after this is seen in small first.
+const GLIMPSE: f64 = 0.06;
+/// How long the remote rests on a card before the titles around it are looked up.
+const AHEAD: f64 = 0.45;
 /// How long the remote rests on a card before the room changes to it: quick presses
 /// across a shelf do not load every picture on the way.
 const SETTLE: f64 = 0.18;
@@ -100,7 +111,7 @@ const SWITCH: f64 = 0.2;
 /// How long the row takes to slide one card.
 const SLIDE: f32 = 0.15;
 /// The focused card's size over the others.
-const FOCUS_SCALE: f32 = 1.08;
+pub(super) const FOCUS_SCALE: f32 = 1.08;
 /// Where the content starts, right of the spine's icons.
 pub(in crate::app) const LEFT: f32 = 144.;
 /// The 5% the television may hide behind its frame (Google's 48 x 27 dp).
@@ -279,13 +290,17 @@ fn remembered_shelf(shelves: &[Shelf], left: Option<&(String, usize)>) -> usize 
 /// The facts of a film on one line: the rating (drawn after an amber star), year, genre,
 /// runtime, and what is left when it is under way.
 /// `meta` fills in what the catalog's entry lacks (a search result knows little more than a year).
-pub(super) fn fact_line(m: &Media, meta: Option<&TitleMeta>) -> (Option<String>, Vec<String>) {
-    let rating = m
-        .raw
-        .get("imdbRating")
-        .and_then(|v| v.as_str())
-        .or(meta.map(|t| t.rating.as_str()))
-        .filter(|s| !s.is_empty())
+/// `known` is IMDb's rating where the title's details have come.
+pub(super) fn fact_line(
+    m: &Media,
+    meta: Option<&TitleMeta>,
+    known: Option<&str>,
+) -> (Option<String>, Vec<String>) {
+    let listed = m.raw.get("imdbRating").and_then(|v| v.as_str());
+    let rating = [known, listed, meta.map(|t| t.rating.as_str())]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
         .map(str::to_owned);
     let mut rest = Vec::new();
     if let Some(y) = m.first_year() {
@@ -335,7 +350,7 @@ impl App {
     /// returns to its first card, then leaves the app.
     pub(super) fn tv_back(&mut self) {
         if self.page != Page::Home {
-            self.nav(Page::Home);
+            self.go(Page::Home);
             return;
         }
         let first = match &self.tv.channels.shelves {
@@ -555,6 +570,7 @@ impl App {
         }
         let mut play_now = false;
         let mut menu_now = false;
+        let was_at = (shelf, card);
         if keys {
             let lens: Vec<usize> = shelves.iter().map(|s| s.films.len()).collect();
             for press in presses {
@@ -600,6 +616,23 @@ impl App {
         let films = &shelves[shelf].films;
         card = card.min(films.len().saturating_sub(1));
         let focused = films[card].clone();
+        // The last way the remote went, also when the room follows it a moment later.
+        let went = {
+            let id = Id::unique("tv-went");
+            let sign = |to: usize, from: usize| (to as f32 - from as f32).signum();
+            let now = match (shelf, card) {
+                at if at == was_at => None,
+                (s, _) if s != was_at.0 => Some(vec2(0., sign(s, was_at.0))),
+                (_, c) => Some(vec2(sign(c, was_at.1), 0.)),
+            };
+            ctx.data_mut(|d| {
+                let kept = d.get_temp_mut_or_default::<Vec2>(id);
+                if let Some(way) = now {
+                    *kept = way;
+                }
+                *kept
+            })
+        };
         if menu_now {
             self.tv_menu_open(focused.clone(), &shelves[shelf].name);
         }
@@ -612,7 +645,9 @@ impl App {
                 now
             }
         };
-        let settled = self.tv.channels.stage.is_none() || now - resting >= SETTLE;
+        // A page just opened shows its own title at once, never the last page's.
+        let fresh = self.tv.channels.stage_on.replace(page) != Some(page);
+        let settled = fresh || self.tv.channels.stage.is_none() || now - resting >= SETTLE;
         if zone == Zone::Cards {
             self.dwell(&ctx, &focused);
         }
@@ -625,18 +660,34 @@ impl App {
                 .is_none_or(|s| s.key() != key)
             {
                 self.tv.channels.stage = Some(focused.clone());
+                self.tv.channels.went = went;
             }
         } else {
             ctx.request_repaint_after(Duration::from_secs_f64(SETTLE - (now - resting)));
         }
         let stage = self.tv.channels.stage.clone().unwrap_or(focused.clone());
+        if now - resting >= AHEAD {
+            self.look_ahead(&ctx, shelves, shelf, card);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(AHEAD - (now - resting)));
+        }
         let p = ui.painter_at(screen);
         let shade = if person.is_some() {
             &BESIDE_PORTRAIT
         } else {
             &HEADLINE
         };
-        self.tv_room(&ctx, &p, screen, &stage, now, still, shade);
+        self.tv_room(
+            &ctx,
+            &p,
+            screen,
+            &stage,
+            now,
+            still,
+            shade,
+            person.is_none(),
+        );
+        tv_light::ground(&p);
         let lamp = self.accent;
         let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
 
@@ -647,6 +698,7 @@ impl App {
         match (&person, &self.place) {
             (Some(who), _) => self.tv_person(&ctx, &p, screen, who),
             (None, place) => {
+                self.motion.mark(&p, Part::Words(0));
                 if let Some(name) = place.as_ref().map(|p| p.name().to_owned()) {
                     self.tv_kicker(&p, screen, &name);
                 }
@@ -657,10 +709,11 @@ impl App {
         y += 28. * u;
         if person.is_none() {
             let (label, episode) = stage::series_primary_cta(&stage, &f, None);
-            let play_rect = Rect::from_min_size(
-                pos2(at(left, 0.).x, y),
-                vec2(tv_pill_width(&p, &label, u), 72. * u),
-            );
+            let name = format!("{label} {}", stage.key());
+            self.motion.stay(&p, name, pos2(at(left, 0.).x, y));
+            let wide = tv_pill_width(&p, &label, u);
+            let wide = glide(&ctx, Id::unique("tv-play-width"), wide, 0.2);
+            let play_rect = Rect::from_min_size(pos2(at(left, 0.).x, y), vec2(wide, 72. * u));
             let play = ui.interact(play_rect, play_id, Sense::click());
             play.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
             tv_pill(
@@ -676,6 +729,7 @@ impl App {
                 zone = Zone::Play;
                 self.play(&f, episode.clone(), false);
             }
+            self.motion.mark(&p, Part::Words(1));
             let mut row_end = play_rect.right();
             // Picks: Rate, which opens the one-title-at-a-time rating (see `tv_picks`).
             if rate_here {
@@ -686,15 +740,7 @@ impl App {
                 );
                 let rate = ui.interact(r, rate_id, Sense::click());
                 rate.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-                tv_glass_pill(
-                    &p,
-                    r,
-                    label,
-                    &icons::SPARKLES,
-                    rate.has_focus(),
-                    rate.hovered(),
-                    u,
-                );
+                tv_glass_pill(&p, r, label, rate.has_focus(), rate.hovered(), u);
                 if rate.clicked() {
                     zone = Zone::Rate;
                     self.tv_rate_open(&ctx);
@@ -706,8 +752,12 @@ impl App {
             let hit = Rect::from_center_size(c, Vec2::splat(ORB * u));
             let more = ui.interact(hit, more_id, Sense::click());
             more.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("More")));
-            let lit = f32::from(u8::from(more.has_focus() || more.hovered()));
-            orb_beside(&p, c, &icons::MORE, tr!("More"), lit, lamp, u);
+            let on = more.has_focus() || more.hovered();
+            let lit = f32::from(u8::from(on));
+            let r = orb_beside(&p, c, &icons::MORE, tr!("More"), lit, lamp, u);
+            if on {
+                tv_light::rest(&p, r, r.height() / 2., lamp);
+            }
             if more.clicked() {
                 zone = Zone::More;
                 self.tv_menu_open(focused.clone(), &shelves[shelf].name);
@@ -715,6 +765,7 @@ impl App {
         }
 
         // ---- The shelf: its name, its neighbours' names, the row.
+        self.motion.mark(&p, Part::Words(2));
         let ease = |t: f64| ease_out((t / SWITCH) as f32);
         let switching = self
             .tv
@@ -824,7 +875,22 @@ impl App {
                 };
                 let mut p = p.clone();
                 p.multiply_opacity(fade);
-                self.tv_card(&ctx, &p, r, m, row.wide, lift, lamp, u);
+                let from = motion::painted(&ctx, p.layer_id());
+                let card_on = self.tv_card(&ctx, &p, r, m, row.wide, lift, lamp, u);
+                if s != shelf {
+                    continue;
+                }
+                if hot {
+                    // The light keeps the row's first place while the cards run under it.
+                    let x = left + card_x(i, card as f32, row.wide);
+                    let seat = Rect::from_min_size(at(x, ROW_TOP), size * u);
+                    let seat = grown(seat, FOCUS_SCALE);
+                    tv_light::rest(&p, seat, card_on.pane.radius, card_on.glow);
+                }
+                let here = i == card && !pointer;
+                if hot || here || self.motion.awaits(|| m.key()) {
+                    self.motion.card(&p, &m.key(), card_on.pane, from);
+                }
             }
             if s == shelf {
                 // The next shelf, named under the row where the eye goes down to it.
@@ -833,20 +899,9 @@ impl App {
                     let x = at(left, 0.).x;
                     let g =
                         p.layout_no_wrap(say(&next.name).to_owned(), strong(24. * u), white(0.7));
-                    let r = Rect::from_min_max(
-                        pos2(x, y - 20. * u),
-                        pos2(x + 32. * u + g.size().x, y + 20. * u),
-                    );
-                    let c = pos2(x + 9. * u, y);
-                    p.line(
-                        vec![
-                            c + vec2(-9., -4.) * u,
-                            c + vec2(0., 5.) * u,
-                            c + vec2(9., -4.) * u,
-                        ],
-                        Stroke::new(3. * u, white(0.7)),
-                    );
-                    p.galley(pos2(x + 32. * u, y - g.size().y / 2.), g, white(0.7));
+                    let r =
+                        Rect::from_min_max(pos2(x, y - 20. * u), pos2(x + g.size().x, y + 20. * u));
+                    p.galley(pos2(x, y - g.size().y / 2.), g, white(0.7));
                     if ui
                         .interact(r, Id::unique(("tv-shelf-down", page)), Sense::click())
                         .clicked()
@@ -859,6 +914,7 @@ impl App {
                 }
             }
         }
+        self.motion.mark(&p, Part::Words(3));
         let names: Vec<&str> = shelves.iter().map(|s| say(&s.name)).collect();
         if let Some(to) = self.tv_dial(
             ui,
@@ -949,19 +1005,21 @@ impl App {
         let left = LEFT;
         let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
         let (mark, hold) = self.title_mark(ctx, stage, meta);
+        let from = motion::painted(ctx, p.layer_id());
+        let logo = mark.as_ref().map(egui::TextureHandle::id);
         let slot = vec2(640., 170.) * u;
         let mut y = at(0., top).y;
+        // On its way to its page and back the title stays: only its place changes.
+        let name = format!("title {}", stage.key());
+        self.motion.stay(p, name, pos2(at(left, 0.).x, y));
         if hold {
             y += slot.y;
         } else if let Some(tex) = mark {
             let size = tex.resolution_vec2() * (slot / tex.resolution_vec2()).min_elem();
             // Held to the bottom of the slot, so the facts never move.
-            p.image(
-                tex.id(),
-                Rect::from_min_size(at(left, top) + vec2(0., slot.y - size.y), size),
-                art::full(),
-                C::WHITE,
-            );
+            let r = Rect::from_min_size(at(left, top) + vec2(0., slot.y - size.y), size);
+            p.image(tex.id(), r, art::full(), C::WHITE);
+            self.motion.name(p, stage.key(), r, from);
             y += slot.y;
         } else {
             let mut size = 72.;
@@ -984,8 +1042,14 @@ impl App {
             y += slot.y;
         }
         y += 24. * u;
+        let way = std::mem::take(&mut self.tv.channels.went);
+        let what = Id::unique((stage.key(), logo, hold));
+        self.motion.tell(p, 0, from, what, way, u);
+        let from = motion::painted(ctx, p.layer_id());
         let f = self.known(stage);
-        let (rating, mut rest) = fact_line(stage, meta);
+        let extra = self.extra_shared(stage);
+        let known = extra.as_deref().and_then(|a| a.rating.as_deref());
+        let (rating, mut rest) = fact_line(stage, meta, known);
         if left_in_facts && backend::in_progress(&f) {
             if let Some(left) = backend::remaining_label(&f) {
                 rest.push(left);
@@ -1019,6 +1083,10 @@ impl App {
             x += w;
         }
         y += 36. * u + 14. * u;
+        let what = Id::unique((stage.key(), rating.is_some(), rest.len()));
+        self.motion.tell(p, 1, from, what, way, u);
+        self.motion.mark(p, Part::Words(0));
+        let from = motion::painted(ctx, p.layer_id());
         let synopsis = self.synopsis(ctx, stage, meta);
         if !synopsis.is_empty() {
             let body = copy(
@@ -1032,11 +1100,14 @@ impl App {
             );
             p.galley(pos2(at(left, 0.).x, y), body, SYNOPSIS);
         }
+        let what = Id::unique((stage.key(), synopsis.is_empty()));
+        self.motion.tell(p, 2, from, what, way, u);
         y + lines as f32 * 36.4 * u
     }
     /// The room: the title's picture over the whole screen, cross-faded from the last one,
     /// shaded from the left (`across`, as far as there are words) and from below so the type and
-    /// the shelf read on any frame.
+    /// the shelf read on any frame. `opens`: it is the picture the page opens with, which grows
+    /// out of the card that was pressed (see `motion`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tv_room(
         &mut self,
@@ -1047,24 +1118,52 @@ impl App {
         now: f64,
         still: bool,
         across: &[(f32, f32); 4],
+        opens: bool,
     ) {
-        // Decoded no wider than the screen: a 1080p set never holds a 4K picture.
+        self.motion.mark(p, Part::Room);
+        let flight = self.motion.flight(screen, 0.).filter(|_| opens);
+        // Decoded no wider than the screen: a 1080p set never holds a 4K picture. Along the
+        // shelves it passes in a moment and a lighter one does; its own page has the full one.
+        let most = if self.detail.is_some() { 1920. } else { 1280. };
         let wide = (screen.width() * ctx.pixels_per_point())
             .round()
-            .clamp(960., 1920.) as u32;
-        let url = if self.art.unavailable(m.backdrop(), wide) && !m.poster.is_empty() {
+            .clamp(960., most) as u32;
+        let url = self.room_picture(ctx, m);
+        let url = if self.art.unavailable(&url, wide) && !m.poster.is_empty() {
             m.poster.as_str()
         } else {
-            m.backdrop()
+            &url
         };
         let c = &mut self.tv.channels;
+        let pass = ctx.cumulative_pass_nr();
+        if pass > c.painted + 1 {
+            c.picture = None;
+            c.under = None;
+        }
+        c.painted = pass;
         if c.wanted.0 != url {
             c.wanted = (url.to_owned(), now);
         }
-        if let Some((tex, _)) = self.art.get(ctx, url, wide) {
+        if let Some(card) = flight.as_ref().and_then(|f| f.card.clone()) {
+            // The card's own picture grows, until the page's is there to come up over it.
+            c.picture = card.picture.map(|t| (t, card.keep));
+            c.under = None;
+            c.risen = 0.;
+        }
+        let mut ready = self.art.get(ctx, url, wide);
+        if ready.is_none() && now - c.wanted.1 > GLIMPSE {
+            // Not here yet: the smallest copy (15 KB) comes at once, and sharpens when it does.
+            ready = self.art.get(ctx, url, 300);
+        }
+        if flight.as_ref().is_some_and(|f| f.alone) {
+            // The card's picture first.
+        } else if let Some((tex, _)) = ready {
             if c.picture.as_ref().is_none_or(|(t, _)| t.id() != tex.id()) {
-                let focus = self.art.scene(&tex).focus.x;
-                let old = c.picture.replace((tex, focus));
+                let keep = vec2(self.art.scene(&tex).focus.x, 0.3);
+                let old = c.picture.replace((tex, keep));
+                if old.is_none() {
+                    c.risen = now;
+                }
                 c.under = old.filter(|_| !still).map(|(t, f)| (t, f, now));
             }
         } else if c.picture.is_some() {
@@ -1090,10 +1189,16 @@ impl App {
         self.accent = stage::ease(ctx, scene.lamp.unwrap_or(MIST));
         // The room's wash is the picture itself here.
         self.wash = None;
-        let draw = |p: &Painter, tex: &egui::TextureHandle, focus: f32, alpha: f32| {
-            let uv = art::cover_uv(tex.aspect_ratio(), screen.aspect_ratio(), focus, 0.3);
+        let (frame, corner) = flight.as_ref().map_or((screen, 0.), |f| (f.rect, f.radius));
+        if let Some(f) = &flight {
+            f.ground(p);
+        }
+        let up = flight.as_ref().map_or(1., |f| f.up);
+        let draw = |p: &Painter, tex: &egui::TextureHandle, keep: Vec2, alpha: f32| {
+            let uv = art::cover_uv(tex.aspect_ratio(), frame.aspect_ratio(), keep.x, keep.y);
+            let alpha = alpha * up;
             p.add(
-                egui::epaint::RectShape::filled(screen, 0, white_alpha(alpha))
+                egui::epaint::RectShape::filled(frame, corner, white_alpha(alpha))
                     .with_texture(tex.id(), uv),
             );
         };
@@ -1104,7 +1209,13 @@ impl App {
                 draw(p, tex, *focus, ease_out(((now - t0) / FADE) as f32));
                 ctx.request_repaint();
             }
-            (Some((tex, focus)), None) => draw(p, tex, *focus, 1.),
+            (Some((tex, focus)), None) => {
+                let up = if still { 1. } else { (now - c.risen) / FADE };
+                draw(p, tex, *focus, ease_out(up as f32));
+                if up < 1. {
+                    ctx.request_repaint();
+                }
+            }
             (None, Some((old, old_focus, t0))) => {
                 let gone = ease_out(((now - t0) / FADE) as f32);
                 draw(p, old, *old_focus, 1. - gone);
@@ -1112,6 +1223,17 @@ impl App {
             }
             _ => {}
         }
+        if opens {
+            let (picture, keep) = c.picture.clone().unzip();
+            self.motion.hero(Pane {
+                rect: screen,
+                radius: 0.,
+                picture,
+                keep: keep.unwrap_or_default(),
+                soft: false,
+            });
+        }
+        self.motion.mark(p, Part::Shade);
         let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
         let stops = across.map(|(x, _)| x);
         art::sheet(p, screen, &stops, &[0., 1.], None, |x, _| {
@@ -1127,8 +1249,74 @@ impl App {
             |_, y| shade(art::ramp(&down, y)),
         );
     }
+    /// The picture behind a title: TMDB's where it is known, for it comes at any size, else
+    /// Cinemeta's, which weighs two or three times as much. Empty for the moment the title's
+    /// details may still name it.
+    fn room_picture(&mut self, ctx: &Context, m: &Film) -> String {
+        let own = m.backdrop();
+        if own.is_empty() || own.starts_with("https://image.tmdb.org/") {
+            return own.to_owned();
+        }
+        if let Some(b) = self.extra_shared(m).and_then(|a| a.backdrop.clone()) {
+            return b;
+        }
+        let since = self
+            .titled
+            .as_ref()
+            .filter(|(k, _)| k == film_key(&mut self.key_buf, m))
+            .map_or(Duration::ZERO, |(_, at)| at.elapsed());
+        if !self.extra_settled(m) && since < Duration::from_millis(600) {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            return String::new();
+        }
+        own.to_owned()
+    }
+    /// The titles the remote may go to next, looked up before it does: their details, then their
+    /// logos and the smallest of their pictures, 30 to 90 KB each, a few at a time.
+    fn look_ahead(&mut self, ctx: &Context, shelves: &[Shelf], shelf: usize, card: usize) {
+        const AT_ONCE: usize = 3;
+        let row = &shelves[shelf].films;
+        let there = |s: usize| {
+            let films = &shelves.get(s)?.films;
+            films.get(
+                self.card_kept(&shelves[s].name)
+                    .min(films.len().saturating_sub(1)),
+            )
+        };
+        let near = [
+            row.get(card + 1),
+            there(shelf + 1),
+            row.get(card + 2),
+            card.checked_sub(1).and_then(|i| row.get(i)),
+            shelf.checked_sub(1).and_then(there),
+            row.get(card + 3),
+            row.get(card + 4),
+        ];
+        let near: Vec<Film> = near.into_iter().flatten().cloned().collect();
+        for m in near {
+            if self.extras.values().filter(|e| e.art.is_none()).count() >= AT_ONCE {
+                break;
+            }
+            let Some(art) = self.extra_shared(&m) else {
+                continue;
+            };
+            if let Some(logo) = &art.logo {
+                self.art.get(ctx, logo, art::LOGO_SIZE);
+            }
+            let own = Some(m.backdrop()).filter(|b| b.starts_with("https://image.tmdb.org/"));
+            if let Some(b) = own.or(art.backdrop.as_deref()) {
+                self.art.get(ctx, b, 300);
+            }
+        }
+    }
+    /// The card a shelf of this page was left on.
+    fn card_kept(&self, name: &str) -> usize {
+        let page: Where = (self.page, self.place.as_ref().map_or(0, |p| p.id));
+        let kept = self.tv.channels.card_of.get(&(page, name.to_owned()));
+        kept.copied().unwrap_or(0)
+    }
     /// A card: the artwork with rounded corners and a thin edge. Focused (`lift` 1), it
-    /// stands 8% larger in a white ring with a glow of its own colour; the rest are dimmed.
+    /// stands 8% larger in the light (see `tv_light`); the rest are dimmed.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tv_card(
         &mut self,
@@ -1140,12 +1328,13 @@ impl App {
         lift: f32,
         lamp: C,
         u: f32,
-    ) {
-        let scale = 1. + (FOCUS_SCALE - 1.) * ease_out(lift);
-        let r = Rect::from_center_size(r.center(), r.size() * scale);
+    ) -> Drawn {
+        let r = grown(r, 1. + (FOCUS_SCALE - 1.) * ease_out(lift));
         let radius = 14. * u;
         let art = if wide && !m.backdrop().is_empty() {
-            self.art.get(ctx, m.backdrop(), 640)
+            let shown = r.width() * ctx.pixels_per_point();
+            let size = if shown <= 520. { 500 } else { 780 };
+            self.art.get(ctx, m.backdrop(), size)
         } else {
             let size = art::poster_size(ctx.pixels_per_point());
             self.art.poster(ctx, m, size)
@@ -1154,16 +1343,6 @@ impl App {
             .as_ref()
             .and_then(|(t, _)| self.art.scene(t).lamp)
             .unwrap_or(lamp);
-        if lift > 0.01 {
-            shadow(
-                p,
-                r,
-                radius,
-                glow.gamma_multiply(0.55 * lift),
-                (36. * u).round().clamp(8., 255.) as u8,
-                0,
-            );
-        }
         shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
         p.rect_filled(r, radius, SEAT);
         if let Some((tex, _)) = &art {
@@ -1230,10 +1409,26 @@ impl App {
         if dim > 0.005 {
             p.rect_filled(r, radius, C::from_black_alpha((dim * 255.).round() as u8));
         }
-        if lift > 0.01 {
-            tv_ring(p, r, radius, u, lift);
+        Drawn {
+            pane: Pane {
+                rect: r,
+                radius,
+                picture: art.map(|(t, _)| t),
+                keep: Vec2::splat(0.5),
+                soft: false,
+            },
+            glow,
         }
     }
+}
+/// A card as it was drawn: its picture where it stands, and the colour it lights the room with.
+pub(super) struct Drawn {
+    pub pane: Pane,
+    pub glow: C,
+}
+/// `r` grown about its middle.
+pub(super) fn grown(r: Rect, scale: f32) -> Rect {
+    Rect::from_center_size(r.center(), r.size() * scale)
 }
 /// White at `alpha`, unmultiplied, for tinting a texture.
 fn white_alpha(alpha: f32) -> C {
@@ -1257,10 +1452,10 @@ pub(in crate::app) fn tv_ring(p: &Painter, r: Rect, radius: f32, u: f32, alpha: 
         StrokeKind::Outside,
     );
 }
-/// The width of the ten-foot lamp pill for `label`.
+/// The width of a ten-foot pill for `label`: words and nothing else.
 pub(in crate::app) fn tv_pill_width(p: &Painter, label: &str, u: f32) -> f32 {
     let g = p.layout_no_wrap(label.to_owned(), strong(28. * u), C::BLACK);
-    (34. + 28. + 12. + 40.) * u + g.size().x
+    (44. + 44.) * u + g.size().x
 }
 /// The ten-foot Play: the shared lamp pill (`glass::pill`, `Look::Accent`) drawn at 72 px.
 pub(in crate::app) fn tv_pill(
@@ -1282,30 +1477,21 @@ pub(in crate::app) fn tv_pill(
         p,
         r,
         radius,
-        lamp.gamma_multiply(if focused { 0.5 } else { 0.3 }),
+        lamp.gamma_multiply(if focused { 0.16 } else { 0.28 }),
         30,
         10,
     );
     p.rect_filled(r, radius, lamp);
     rim(p, r, radius, C::TRANSPARENT, white(0.45), 1.);
-    let ink = on_lamp(lamp);
-    let x = r.left() + 34. * u;
-    icons::paint(
-        p,
-        Rect::from_center_size(pos2(x + 14. * u, r.center().y), Vec2::splat(28. * u)),
-        &icons::PLAY,
-        ink,
-        true,
-    );
     p.text(
-        pos2(x + 40. * u, r.center().y),
-        Align2::LEFT_CENTER,
+        r.center(),
+        Align2::CENTER_CENTER,
         label,
         strong(28. * u),
-        ink,
+        on_lamp(lamp),
     );
-    if focused {
-        tv_ring(p, r, radius, u, 1.);
+    if focused || hovered {
+        tv_light::rest(p, r, radius, lamp);
     }
 }
 /// A ten-foot pill beside Play for a lesser action: glass at rest, pearl when focused.
@@ -1313,7 +1499,6 @@ pub(in crate::app) fn tv_glass_pill(
     p: &Painter,
     r: Rect,
     label: &str,
-    icon: &'static icons::Icon,
     focused: bool,
     hovered: bool,
     u: f32,
@@ -1334,24 +1519,15 @@ pub(in crate::app) fn tv_glass_pill(
     if !focused {
         rim(p, r, radius, edge(), sheen(), 1.);
     }
-    let ink = if focused { C::BLACK } else { white(0.92) };
-    let x = r.left() + 34. * u;
-    icons::paint(
-        p,
-        Rect::from_center_size(pos2(x + 14. * u, r.center().y), Vec2::splat(28. * u)),
-        icon,
-        ink,
-        focused,
-    );
     p.text(
-        pos2(x + 40. * u, r.center().y),
-        Align2::LEFT_CENTER,
+        r.center(),
+        Align2::CENTER_CENTER,
         label,
         strong(28. * u),
-        ink,
+        if focused { C::BLACK } else { white(0.92) },
     );
-    if focused {
-        tv_ring(p, r, radius, u, 1.);
+    if focused || hovered {
+        tv_light::rest(p, r, radius, WHITE);
     }
 }
 #[cfg(test)]

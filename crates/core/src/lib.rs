@@ -630,6 +630,30 @@ impl Core {
                 }
             }
         }
+        // A film's details hardly change: the ones kept are told at once and asked for again
+        // behind. A series' wait, for an episode may have come out since.
+        if let Some((v, _)) = cached
+            .as_ref()
+            .filter(|_| kind == "movie" && field == "meta" && !force)
+        {
+            let mut v = v.clone();
+            v["cached"] = json!(true);
+            let (core, a, url) = (self.clone(), a.clone(), url.to_owned());
+            let (kind, field) = (kind.to_owned(), field.to_owned());
+            tokio::spawn(async move {
+                let ask = core.fetch_resource(
+                    &a,
+                    &url,
+                    &kind,
+                    &field,
+                    default_ttl,
+                    Lane::Background,
+                    cached,
+                );
+                let _ = core.single_flight(format!("resource:{url}"), ask).await;
+            });
+            return Ok(v);
+        }
         // Concurrent callers for the same URL (a Home row and its prefetch, two screens asking
         // for one title) share one network request and its stored result.
         self.single_flight(

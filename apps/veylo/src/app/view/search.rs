@@ -473,14 +473,7 @@ impl App {
             }
         }
         let sent = go.is_some_and(|go| {
-            let send = orb_at(
-                ui,
-                go,
-                fid.with("go"),
-                &icons::ARROW_RIGHT,
-                tr!("Search"),
-                true,
-            );
+            let send = orb_at(ui, go, fid.with("go"), &icons::SEARCH, tr!("Search"), true);
             activate(send.tip(tr!("Search")))
         });
         if sent && typed {
@@ -849,9 +842,7 @@ impl App {
             self.strip(ui, &icons::FILM, &asked.name, films);
             // Words with a page of their own but no tile ("thriller coreani anni 2000").
             if own.is_none() {
-                let all = Pill::new(tr!("Show all"))
-                    .icon(&icons::ARROW_RIGHT)
-                    .size(Size::Small);
+                let all = Pill::new(tr!("Show all")).size(Size::Small);
                 if activate(pill(ui, MIST, all)) {
                     self.open_genre(asked.clone());
                 }
@@ -1007,10 +998,7 @@ impl App {
         } else {
             tr!("Play")
         };
-        let play = Pill::new(label)
-            .look(Look::Accent)
-            .icon(&icons::PLAY)
-            .size(size);
+        let play = Pill::new(label).look(Look::Accent).size(size);
         let play = activate(pill(&mut row, MIST, play));
         let details = activate(pill(
             &mut row,

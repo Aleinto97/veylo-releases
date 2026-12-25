@@ -2116,12 +2116,18 @@ impl HttpStatsHandle {
         self.shared.len
     }
 
-    /// Says that the reader was just sent somewhere to read on from there (the demuxer's seek is
-    /// done, its probes are behind it): the stream moves there with the next read, instead of a
-    /// bounded request first and the stream only once the reads prove sequential. Saves a round
-    /// trip and a block per jump.
+    /// Says that the reader reads on from where it is now (the demuxer's seek is done or the
+    /// source is open, its probes are behind it): the stream moves there with the next read,
+    /// instead of a bounded request first and the stream only once the reads prove sequential.
+    /// Saves a round trip and a block per jump, and starts it where all that is read at first
+    /// came with the opening.
     pub fn reads_on(&self) {
         self.shared.reads_on.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether anything is being loaded ahead of the reader.
+    pub fn loading(&self) -> bool {
+        self.shared.lock().target.is_some()
     }
 
     /// The most bytes the background stream keeps ahead of the reader (RAM
@@ -2585,14 +2591,17 @@ impl HttpRangeReader {
     /// cache, the background stream, or a bounded request (fetching up to
     /// block `last`).
     fn block(&mut self, idx: u64, last: u64) -> io::Result<Block> {
-        if let Some(b) = self.current.get(idx) {
-            self.cache_hits += 1;
-            return Ok(b);
+        let landing = self.shared.reads_on.load(Ordering::Relaxed)
+            && self.shared.reads_on.swap(false, Ordering::Relaxed);
+        if !landing {
+            if let Some(b) = self.current.get(idx) {
+                self.cache_hits += 1;
+                return Ok(b);
+            }
         }
         if self.silent_too_long() {
             self.replace_silent_stream();
         }
-        let landing = self.shared.reads_on.swap(false, Ordering::Relaxed);
         let sequential = landing
             || idx > 0 && self.last_block == Some(idx - 1)
             || self.next_sequential == Some(idx);
@@ -2600,6 +2609,11 @@ impl HttpRangeReader {
         let (cached, in_window, stream_next, streaming) = {
             let mut st = self.shared.lock();
             st.set_reader(idx);
+            if landing && idx < st.window_start && st.first_missing() >= st.next {
+                // Before where the stream began, with all in between here: it
+                // already brings what follows.
+                st.window_start = idx;
+            }
             let in_window = st.in_window(idx, ahead) && !(landing && self.long_wait(&st, idx));
             // Still to come from the stream or a helper connection.
             let upcoming = idx >= st.next || st.claimed(idx);
@@ -2640,12 +2654,16 @@ impl HttpRangeReader {
             // at the next missing block now, so its round trip overlaps the
             // decoding of what is cached instead of stalling there.
             // After a stream that failed (a short outage), that is wherever
-            // the buffer ends: starting only there would drain it first.
+            // the buffer ends: starting only there would drain it first. The
+            // same where playback begins or goes on in what is cached: the
+            // engine waits for what follows it, which nobody else asks for.
             let stream_next = if cached.is_none() || in_window || !streaming {
                 None
             } else if st.stream_failed() {
                 let due = self.restarted.is_none_or(|t| t.elapsed() >= RESTART_EVERY);
                 due.then(|| st.first_missing())
+            } else if landing {
+                Some(st.first_missing())
             } else {
                 (!self.shared.present(&st, idx + 1)).then_some(idx + 1)
             }
@@ -4341,6 +4359,37 @@ mod tests {
         r.seek(SeekFrom::Start(20 * 4096)).unwrap();
         r.read_exact(&mut [0u8; 16]).unwrap();
         assert!(!server.state.ranges()[before].ends_with('-'));
+    }
+
+    #[test]
+    fn a_light_beginning_is_followed_by_the_stream_at_once() {
+        // A film whose first seconds all lie in what came with the opening: its index is read at
+        // the end of the file, then it plays from the start.
+        let data = pattern(200 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 64)).unwrap();
+        let handle = r.stats_handle();
+        let mut b = [0u8; 64];
+        for at in [0, 190 * 4096, 40, 4096 + 9] {
+            r.seek(SeekFrom::Start(at)).unwrap();
+            r.read_exact(&mut b).unwrap();
+        }
+        assert!(!handle.loading(), "nothing says that it goes on here");
+        let before = server.state.ranges().len();
+        handle.reads_on();
+        r.read_exact(&mut b).unwrap();
+        assert_eq!(b[..], data[4096 + 73..4096 + 137]);
+        assert!(handle.loading());
+        // Without another read: what follows the two blocks of the opening comes in.
+        assert!(eventually(
+            || handle.stats().prefetch_ahead_bytes >= 8 * 4096
+        ));
+        assert_eq!(server.state.ranges()[before..], ["bytes=8192-".to_owned()]);
+        // Back in what the stream has brought, it goes on from where it is.
+        handle.reads_on();
+        r.seek(SeekFrom::Start(0)).unwrap();
+        assert!(read_all(&mut r, 3000) == data);
+        assert_eq!(server.state.ranges()[before..], ["bytes=8192-".to_owned()]);
     }
 
     #[test]

@@ -1,11 +1,10 @@
-use crate::backend;
+use crate::{backend, kept::Kept};
 use egui::{
     pos2, vec2, Color32 as C, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId,
 };
 use image::{DynamicImage, GenericImageView, RgbaImage};
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -143,16 +142,16 @@ pub struct Cache {
     http: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
     decodes: Arc<tokio::sync::Semaphore>,
-    /// The disk cache's folder (none before the backend starts, as in unit tests).
-    disk: Option<Arc<PathBuf>>,
+    /// The pictures kept on disk (none before the backend starts, as in unit tests).
+    disk: Option<Kept>,
 }
 impl Default for Cache {
     fn default() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let disk = backend::try_data_dir().map(|store| Arc::new(crate::art_disk::dir_in(&store)));
+        let disk = backend::try_data_dir().map(|store| crate::kept::pictures(&store));
         // Expired and surplus files go once per launch, off the startup path.
-        if let (Some(dir), Ok(runtime)) = (disk.clone(), backend::runtime()) {
-            runtime.spawn_blocking(move || crate::art_disk::prune(&dir, crate::art_disk::BUDGET));
+        if let (Some(kept), Ok(runtime)) = (disk.clone(), backend::runtime()) {
+            runtime.spawn_blocking(move || kept.prune());
         }
         Self {
             items: HashMap::new(),
@@ -164,18 +163,9 @@ impl Default for Cache {
             scenes: HashMap::new(),
             tx,
             rx,
-            http: veylo_http::client()
-                // Wikimedia Commons (studio marks, Wikidata portraits) answers 403 to a
-                // client with no User-Agent, so those pictures never loaded.
-                .user_agent(concat!(
-                    "Veylo/",
-                    env!("CARGO_PKG_VERSION"),
-                    " (+https://github.com/Aleinto97/veylo-releases)"
-                ))
-                .connect_timeout(Duration::from_secs(6))
-                .timeout(Duration::from_secs(12))
-                .build()
-                .unwrap(),
+            // The metadata's own client: their services and the pictures' are the same few, and
+            // a connection already open is used again instead of opened anew.
+            http: backend::http().unwrap_or_else(|| veylo_http::client().build().unwrap()),
             slots: Arc::new(tokio::sync::Semaphore::new(FETCHES)),
             decodes: Arc::new(tokio::sync::Semaphore::new(DECODES)),
             disk,
@@ -372,13 +362,26 @@ impl Cache {
             } else {
                 sized_url(&key.0, side)
             };
-            let art = fetch(source, &from, size, max_side)
-                .await
-                .map(|(img, c, scene)| {
+            let mut art = fetch(&source, &from, size, max_side).await;
+            if art.is_none() && *from != *key.0 {
+                // The size asked for is not there (some are not promised by the service).
+                art = fetch(&source, &key.0, size, max_side).await;
+            }
+            let (art, due) = art.map_or((None, None), |(art, due)| (Some(art), due));
+            let show = |art: Option<Decoded>| {
+                let art = art.map(|(img, c, scene)| {
                     ((ctx.load_texture("art", img, Default::default()), c), scene)
                 });
-            let _ = tx.send((key, art));
-            ctx.request_repaint();
+                let _ = tx.send((key.clone(), art));
+                ctx.request_repaint();
+            };
+            show(art);
+            // It is on screen; whether its service has a newer one can be asked now.
+            if let Some(due) = due {
+                if let Some(newer) = renew(&source, due, size, max_side).await {
+                    show(Some(newer));
+                }
+            }
         });
         None
     }
@@ -391,6 +394,12 @@ impl Cache {
             }
         }
         self.get(ctx, &m.poster, size)
+    }
+    /// A picture that is here already, the largest of its sizes: nothing is asked for.
+    pub fn peek(&self, url: &str) -> Option<Art> {
+        let sizes = self.items.get(url)?.iter();
+        let here = sizes.filter_map(|(size, e)| Some((size, e.art.as_ref()?)));
+        here.max_by_key(|(size, _)| **size).map(|(_, a)| a.clone())
     }
     pub fn unavailable(&self, url: &str, size: u32) -> bool {
         url.is_empty()
@@ -410,10 +419,18 @@ const TMDB_WIDTHS: [u32; 8] = [92, 154, 185, 300, 342, 500, 780, 1280];
 /// still covers `side` is asked for, never a larger one than the address names: a w780 poster
 /// drawn 440 px high was 156 KB to fetch and 0.9 megapixels to decode, its w500 copy 94 KB.
 /// The width covers `side` whatever the picture's shape. Other addresses are used as they are.
+///
+/// JPEG throughout: TMDB sends WebP to who asks for it, a fifth lighter and six times slower to
+/// decode (49 ms against 7 for a full screen on a desktop, half a second on a television).
 fn sized_url(url: &str, side: u32) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     const TMDB: &str = "https://image.tmdb.org/t/p/";
     if let Some((size, path)) = url.strip_prefix(TMDB).and_then(|r| r.split_once('/')) {
+        // Only backdrops are named w1280. Wider than that TMDB has them at a full HD screen's
+        // size, a third of the original's weight.
+        if size == "w1280" && side > 1280 {
+            return Cow::Owned(format!("{TMDB}w1920_and_h1080_multi_faces/{path}"));
+        }
         // `w780`, `original`; not the cropped sizes such as `w276_and_h350_face`.
         let named = match size {
             "original" => Some(u32::MAX),
@@ -424,6 +441,13 @@ fn sized_url(url: &str, side: u32) -> std::borrow::Cow<'_, str> {
                 return Cow::Owned(format!("{TMDB}w{w}/{path}"));
             }
         }
+    }
+    // Its backgrounds are 480 x 270 (33 KB) or full HD (700 KB and more), nothing in between.
+    const BACKGROUND: &str = "https://images.metahub.space/background/medium/";
+    if let Some(rest) = url.strip_prefix(BACKGROUND).filter(|_| side <= 520) {
+        return Cow::Owned(format!(
+            "https://images.metahub.space/background/small/{rest}"
+        ));
     }
     // Cinemeta's `large` poster is 780 x 1170, `medium` 500 x 750.
     const LARGE: &str = "https://images.metahub.space/poster/large/";
@@ -444,21 +468,52 @@ struct Source {
     host: Arc<tokio::sync::Semaphore>,
     slots: Arc<tokio::sync::Semaphore>,
     decodes: Arc<tokio::sync::Semaphore>,
-    disk: Option<Arc<PathBuf>>,
+    disk: Option<Kept>,
 }
+/// Cards' pictures are kept at the size they are shown rather than as they came: a poster comes
+/// as a WebP of 500 x 750 that takes eight times as long to open as its own JPEG at 440.
+const CARD: u32 = 640;
+/// What a picture is kept under: a card's by its size too.
+fn kept_as(url: &str, size: u32) -> String {
+    if size <= CARD {
+        format!("{url}#{size}")
+    } else {
+        url.to_owned()
+    }
+}
+/// A picture shown from the disk whose service is to be asked whether it is still the same.
+struct Due {
+    url: String,
+    name: String,
+    mark: String,
+}
+/// How old a marked picture is when its service is asked again: BetterPosters writes the day's
+/// charts on its posters ("#20 Today").
+const RENEW: Duration = Duration::from_secs(12 * 3600);
+/// The asking waits this long, so that what is missing on screen comes first.
+const LATER: Duration = Duration::from_secs(2);
 /// The picture at `url`: from the disk cache when it has it, else downloaded (and saved there
 /// once it decodes). A saved picture never waits for a download's turn.
-async fn fetch(from: Source, url: &str, size: u32, max_side: u32) -> Option<Decoded> {
-    if let Some(dir) = from.disk.clone() {
+async fn fetch(
+    from: &Source,
+    url: &str,
+    size: u32,
+    max_side: u32,
+) -> Option<(Decoded, Option<Due>)> {
+    let name = kept_as(url, size);
+    if let Some(kept) = from.disk.clone() {
         let _turn = from.decodes.acquire().await.ok()?;
-        let url = url.to_owned();
+        let (url, name) = (url.to_owned(), name.clone());
         let saved = tokio::task::spawn_blocking(move || {
-            let bytes = crate::art_disk::read(&dir, &url)?;
+            let (bytes, due) = match kept.read_marked(&name) {
+                Some((age, bytes, mark)) => (bytes, (age > RENEW).then_some(mark)),
+                None => (kept.read(&name)?, None),
+            };
             let picture = decode(&bytes, size, max_side);
             if picture.is_none() {
-                crate::art_disk::forget(&dir, &url);
+                kept.forget(&name);
             }
-            picture
+            Some((picture?, due.map(|mark| Due { url, name, mark })))
         })
         .await
         .ok()
@@ -467,16 +522,44 @@ async fn fetch(from: Source, url: &str, size: u32, max_side: u32) -> Option<Deco
             return saved;
         }
     }
+    Some((load(from, url, name, None, size, max_side).await?, None))
+}
+/// The newer picture its service has in the place of `due`, if there is one.
+async fn renew(from: &Source, due: Due, size: u32, max_side: u32) -> Option<Decoded> {
+    tokio::time::sleep(LATER).await;
+    load(from, &due.url, due.name, Some(due.mark), size, max_side).await
+}
+/// The picture at `url` as it is now, saved as `name`. With the `mark` of the one that is here:
+/// only if it is another one.
+async fn load(
+    from: &Source,
+    url: &str,
+    name: String,
+    mark: Option<String>,
+    size: u32,
+    max_side: u32,
+) -> Option<Decoded> {
     // The server's turn first: waiting for a slow one holds none of the shared places.
     let _host = from.host.acquire().await.ok()?;
     let _slot = from.slots.acquire().await.ok()?;
-    let bytes = download(&from.http, url).await?;
+    let sent = download(&from.http, url, mark.as_deref()).await?;
     let _turn = from.decodes.acquire().await.ok()?;
-    let (url, disk) = (url.to_owned(), from.disk);
+    let disk = from.disk.clone();
     tokio::task::spawn_blocking(move || {
+        let Sent::Picture(bytes, mark) = sent else {
+            if let Some(kept) = disk {
+                kept.still(&name);
+            }
+            return None;
+        };
         let picture = decode(&bytes, size, max_side)?;
-        if let Some(dir) = disk {
-            crate::art_disk::write(&dir, &url, &bytes);
+        if let Some(kept) = disk {
+            let card = card_file(&picture.0, size, &bytes);
+            let file = card.as_deref().unwrap_or(&bytes);
+            match mark {
+                Some(mark) => kept.write_marked(&name, file, &mark),
+                None => kept.write(&name, file),
+            }
         }
         Some(picture)
     })
@@ -484,8 +567,51 @@ async fn fetch(from: Source, url: &str, size: u32, max_side: u32) -> Option<Deco
     .ok()
     .flatten()
 }
-async fn download(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let mut res = http.get(url).send().await.ok()?.error_for_status().ok()?;
+/// A card's picture as the JPEG it is kept as, when that is worth it: what came (`sent`) is in a
+/// slower format or a larger size, and there is nothing in it to see through.
+fn card_file(picture: &ColorImage, size: u32, sent: &[u8]) -> Option<Vec<u8>> {
+    if size > CARD || picture.pixels().iter().any(|p| !p.is_opaque()) {
+        return None;
+    }
+    let rgb: Vec<u8> = picture
+        .pixels()
+        .iter()
+        .flat_map(|p| [p.r(), p.g(), p.b()])
+        .collect();
+    let [w, h] = picture.resolution().map(|n| n as u32);
+    let mut out = Vec::with_capacity(sent.len());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92)
+        .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    let jpeg = sent.starts_with(&[0xff, 0xd8]);
+    let worth = if jpeg {
+        out.len() * 4 < sent.len() * 3
+    } else {
+        out.len() < sent.len() * 2
+    };
+    worth.then_some(out)
+}
+/// What a picture's service answered.
+enum Sent {
+    /// The picture, with the mark it goes by (none where its address names it for good).
+    Picture(Vec<u8>, Option<String>),
+    /// It is the one that is here.
+    Same,
+}
+async fn download(http: &reqwest::Client, url: &str, mark: Option<&str>) -> Option<Sent> {
+    use reqwest::header::{ETAG, IF_NONE_MATCH};
+    let mut request = http.get(url).timeout(Duration::from_secs(12));
+    if let Some(mark) = mark {
+        request = request.header(IF_NONE_MATCH, mark);
+    }
+    let mut res = request.send().await.ok()?.error_for_status().ok()?;
+    if res.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Some(Sent::Same);
+    }
+    let mark = res.headers().get(ETAG).and_then(|m| m.to_str().ok());
+    let mark = mark
+        .filter(|_| !crate::kept::lasting(url))
+        .map(str::to_owned);
     const MAX_BODY: usize = 12 * 1024 * 1024;
     // Sized from the answer when it says how long it is: growing by doubling would leave
     // up to twice the picture's bytes allocated while it downloads.
@@ -499,7 +625,7 @@ async fn download(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
         }
         bytes.extend(chunk);
     }
-    Some(bytes)
+    Some(Sent::Picture(bytes, mark))
 }
 /// Decodes, scales and measures a downloaded picture. Blocking.
 fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
@@ -932,6 +1058,7 @@ fn focus(img: &RgbaImage) -> Pos2 {
 mod tests {
     use super::*;
     use image::Rgba;
+    use std::sync::Mutex;
 
     #[test]
     fn finds_bright_subject_on_the_right() {
@@ -1042,7 +1169,10 @@ mod tests {
         // Never larger than the address names, never a size TMDB does not have.
         assert_eq!(sized_url(&tmdb("w300"), 440), tmdb("w300"));
         assert_eq!(sized_url(&tmdb("original"), 1920), tmdb("original"));
-        assert_eq!(sized_url(&tmdb("w1280"), 1920), tmdb("w1280"));
+        // A backdrop on a full HD screen has a size of its own.
+        let full = tmdb("w1920_and_h1080_multi_faces");
+        assert_eq!(sized_url(&tmdb("w1280"), 1920), full);
+        assert_eq!(sized_url(&tmdb("w1280"), 300), tmdb("w300"));
         // Cropped sizes and other hosts stay as they are.
         let face = tmdb("w276_and_h350_face");
         assert_eq!(sized_url(&face, 100), face);
@@ -1055,6 +1185,12 @@ mod tests {
             "https://images.metahub.space/poster/medium/tt1/img"
         );
         assert_eq!(sized_url(large, 800), large);
+        let room = "https://images.metahub.space/background/medium/tt1/img";
+        assert_eq!(sized_url(room, 1280), room);
+        assert_eq!(
+            sized_url(room, 480),
+            "https://images.metahub.space/background/small/tt1/img"
+        );
     }
 
     #[test]
@@ -1195,6 +1331,106 @@ mod tests {
         base
     }
 
+    /// A server that marks its picture, and answers 304 to who has it: the picture (one colour) and
+    /// how often it was asked for and sent.
+    fn marking_server(colour: Arc<Mutex<u8>>) -> (String, Arc<Mutex<(u32, u32)>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(Mutex::new((0, 0)));
+        let counted = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let asked: Vec<String> = lines
+                    .map_while(Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                let c = *colour.lock().unwrap();
+                let mark = format!("\"{c}\"");
+                let same = asked.iter().any(|l| {
+                    let l = l.to_lowercase();
+                    l.starts_with("if-none-match:") && l.ends_with(&mark)
+                });
+                let mut body = Vec::new();
+                if !same {
+                    DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([c, c, c, 255])))
+                        .write_to(
+                            &mut std::io::Cursor::new(&mut body),
+                            image::ImageFormat::Png,
+                        )
+                        .unwrap();
+                }
+                {
+                    let mut n = counted.lock().unwrap();
+                    *n = (n.0 + 1, n.1 + u32::from(!same));
+                }
+                let status = if same { "304 Not Modified" } else { "200 OK" };
+                let long = body.len();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nETag: {mark}\r\nContent-Length: {long}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (base, count)
+    }
+
+    #[test]
+    fn a_kept_poster_is_shown_at_once_and_changes_when_its_service_has_another() {
+        let store = tempfile::tempdir().unwrap();
+        let kept = crate::kept::pictures(store.path());
+        let colour = Arc::new(Mutex::new(40u8));
+        let (base, count) = marking_server(colour.clone());
+        let url = format!("{base}/poster.png");
+        let places = || Arc::new(tokio::sync::Semaphore::new(2));
+        let source = Source {
+            http: veylo_http::client().build().unwrap(),
+            host: places(),
+            slots: places(),
+            decodes: places(),
+            disk: Some(kept),
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let shade = |d: &Decoded| d.0.pixels()[0].r();
+        let get = || runtime.block_on(fetch(&source, &url, 300, 4096)).unwrap();
+        let days_pass = || {
+            let folder = store.path().join("art-cache");
+            for file in std::fs::read_dir(folder).unwrap().flatten() {
+                let file = std::fs::File::options().write(true).open(file.path());
+                let then = std::time::SystemTime::now() - 2 * RENEW;
+                file.unwrap().set_modified(then).unwrap();
+            }
+        };
+        let (first, due) = get();
+        assert!(shade(&first) == 40 && due.is_none());
+        // Young: from the disk, and nobody is asked.
+        assert!(get().1.is_none());
+        assert_eq!(*count.lock().unwrap(), (1, 1));
+        // Old, and still the same: not sent again, and young once more.
+        days_pass();
+        let (again, due) = get();
+        let due = due.expect("to be asked about");
+        assert_eq!(shade(&again), 40);
+        let ask = |due: Due| load(&source, &url, due.name, Some(due.mark), 300, 4096);
+        assert!(runtime.block_on(ask(due)).is_none());
+        assert_eq!(*count.lock().unwrap(), (2, 1));
+        assert!(get().1.is_none());
+        // Another one in its place: it takes over here and on the disk.
+        *colour.lock().unwrap() = 200;
+        days_pass();
+        let due = get().1.expect("to be asked about");
+        assert_eq!(
+            shade(&runtime.block_on(ask(due)).expect("a newer one")),
+            200
+        );
+        let (kept, due) = get();
+        assert!(shade(&kept) == 200 && due.is_none());
+        assert_eq!(*count.lock().unwrap(), (3, 2));
+    }
+
     /// Regression: every server shared five places and one queue of 28, and a saved picture
     /// waited in it too, so one server that never answered left all artwork blank for a minute.
     #[test]
@@ -1203,14 +1439,15 @@ mod tests {
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([200, 40, 40, 255])))
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("veylo-art-hang-{}", std::process::id()));
+        let store = tempfile::tempdir().unwrap();
+        let kept = crate::kept::pictures(store.path());
         let (dead, good) = (image_server(None), image_server(Some(png.clone())));
         // A picture of the dead server that was saved while it still answered.
         let saved = format!("{dead}/saved.png");
-        crate::art_disk::write(&dir, &saved, &png);
+        kept.write(&kept_as(&saved, 300), &png);
         let ctx = Context::default();
         let mut cache = Cache {
-            disk: Some(Arc::new(dir.clone())),
+            disk: Some(kept),
             ..Cache::default()
         };
         // Twice what may wait for one server is on the page before anything else.
@@ -1243,7 +1480,27 @@ mod tests {
             "a server is forgotten when it is done"
         );
         assert_eq!(cache.pending, HOST_PENDING);
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_card_is_kept_at_its_size_when_that_is_worth_it() {
+        let picture =
+            |w, h, a| ColorImage::filled([w, h], C::from_rgba_unmultiplied(120, 60, 30, a));
+        // A WebP poster is kept as the JPEG of what is shown.
+        let webp = vec![0x52; 70_000];
+        let card = card_file(&picture(293, 440, 255), 440, &webp).unwrap();
+        assert!(card.starts_with(&[0xff, 0xd8]) && decode(&card, 440, 4096).is_some());
+        // A JPEG that is already its size stays as it came, one far larger does not.
+        let jpeg = |n| [vec![0xff, 0xd8], vec![0; n]].concat();
+        assert!(card_file(&picture(293, 440, 255), 440, &jpeg(card.len())).is_none());
+        assert!(card_file(&picture(293, 440, 255), 440, &jpeg(200_000)).is_some());
+        // What shows through, and what fills the screen, is kept as it came.
+        assert!(card_file(&picture(293, 440, 90), 440, &webp).is_none());
+        assert!(card_file(&picture(1280, 720, 255), 1280, &webp).is_none());
+        assert_ne!(
+            kept_as("https://a.example/x", 440),
+            kept_as("https://a.example/x", 300)
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! clippy refuses `reqwest::Client::new` and friends elsewhere (see `clippy.toml`).
 
 mod names;
+pub mod packed;
 
 use std::sync::OnceLock;
 

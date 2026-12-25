@@ -40,7 +40,20 @@ impl App {
             .as_deref()
             .and_then(|url| self.art.get(ctx, url, 342))
             .map(|(t, _)| t);
-        portrait(p, r, photo.as_ref(), &who.name, 20. * u, u);
+        // The portrait comes out of the card that was pressed.
+        self.motion.mark(p, Part::Hero);
+        let radius = 20. * u;
+        let on_way = self.motion.flight(r, radius);
+        let (frame, corner) = on_way.map_or((r, radius), |f| (f.rect, f.radius));
+        portrait(p, frame, photo.as_ref(), &who.name, corner, u);
+        self.motion.hero(Pane {
+            rect: r,
+            radius,
+            picture: photo,
+            keep: tv_title::FACE,
+            soft: false,
+        });
+        self.motion.mark(p, Part::Words(0));
         // The name, as large as its two lines allow.
         let mut size = 72.;
         let name = loop {
@@ -84,10 +97,12 @@ impl App {
         let ctx = ui.ctx().clone();
         let u = unit(&ctx);
         let p = ui.painter_at(screen);
+        self.motion.mark(&p, Part::Room);
         p.rect_filled(screen, 0., C::from_gray(8));
         if let Some(who) = place.person() {
             self.tv_person(&ctx, &p, screen, who);
         }
+        self.motion.mark(&p, Part::Words(1));
         let line = if place.waiting {
             tr!("Looking for their films…")
         } else {

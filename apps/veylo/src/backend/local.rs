@@ -63,21 +63,30 @@ impl Media {
     }
     /// The poster to show: in Italian BetterPosters' own Italian one (title, genre and awards are
     /// part of the picture), for its posters and for Cinemeta's, which are named by IMDb id. The
-    /// caller falls back to `poster` when it cannot be had (`art::Cache::poster`).
+    /// rating it carries is asked to be IMDb's, as everywhere else in the app: its own is an
+    /// average of several. The caller falls back to `poster` when it cannot be had
+    /// (`art::Cache::poster`).
     pub fn shown_poster(&self) -> Cow<'_, str> {
         shown_poster(&self.poster, crate::lang::italian() && better_posters_on())
     }
 }
 
 fn shown_poster(poster: &str, italian: bool) -> Cow<'_, str> {
-    if !italian {
-        return Cow::Borrowed(poster);
-    }
     if let Some(rest) = poster.strip_prefix(BP_BASE) {
-        if rest.starts_with("/poster") && !rest.contains("lang=") {
-            let join = if rest.contains('?') { '&' } else { '?' };
-            return Cow::Owned(format!("{poster}{join}lang=it"));
+        if !rest.starts_with("/poster") {
+            return Cow::Borrowed(poster);
         }
+        let mut url = poster.to_owned();
+        for (name, wanted) in [("lang=it", italian), ("rs=IM", true)] {
+            let key = &name[..name.find('=').unwrap_or(0) + 1];
+            if wanted && !rest.contains(key) {
+                url.push(if url.contains('?') { '&' } else { '?' });
+                url.push_str(name);
+            }
+        }
+        return Cow::Owned(url);
+    }
+    if !italian {
         return Cow::Borrowed(poster);
     }
     let named = poster
@@ -86,7 +95,7 @@ fn shown_poster(poster: &str, italian: bool) -> Cow<'_, str> {
         .filter(|id| valid_imdb(id));
     match named {
         Some(id) => Cow::Owned(format!(
-            "{BP_BASE}/poster-q/imdb/poster-default/{id}.jpg?lang=it"
+            "{BP_BASE}/poster-q/imdb/poster-default/{id}.jpg?lang=it&rs=IM"
         )),
         None => Cow::Borrowed(poster),
     }
@@ -113,7 +122,7 @@ pub(crate) fn commons_file(file: &str, width: u32) -> String {
 
 /// ElfHosted's answer for a title when the interface speaks another language than the catalogs.
 /// The title page waits for it a little, never for long: without it the page is in English.
-pub(super) async fn local_words(m: &Media) -> Option<Value> {
+pub(super) async fn local_words(m: &Media) -> Option<Answer> {
     if !crate::lang::italian() {
         return None;
     }
@@ -173,15 +182,15 @@ mod tests {
         let it = |url: &str| shown_poster(url, true).into_owned();
         assert_eq!(
             it("https://btttr.cc/poster/movie/tt0099785/auto~gr.png"),
-            "https://btttr.cc/poster/movie/tt0099785/auto~gr.png?lang=it"
+            "https://btttr.cc/poster/movie/tt0099785/auto~gr.png?lang=it&rs=IM"
         );
         assert_eq!(
             it("https://btttr.cc/poster-q/imdb/poster-default/tt1.jpg?r=2"),
-            "https://btttr.cc/poster-q/imdb/poster-default/tt1.jpg?r=2&lang=it"
+            "https://btttr.cc/poster-q/imdb/poster-default/tt1.jpg?r=2&lang=it&rs=IM"
         );
         assert_eq!(
             it("https://images.metahub.space/poster/medium/tt0068646/img"),
-            "https://btttr.cc/poster-q/imdb/poster-default/tt0068646.jpg?lang=it"
+            "https://btttr.cc/poster-q/imdb/poster-default/tt0068646.jpg?lang=it&rs=IM"
         );
         // Only a well-formed id goes into an address, and other pictures stay as they are.
         for same in [
@@ -192,8 +201,11 @@ mod tests {
         ] {
             assert_eq!(it(same), same);
         }
+        // In English only the rating is asked for: IMDb's, like the one beside the title.
         let url = "https://btttr.cc/poster/movie/tt0099785/auto~gr.png";
-        assert_eq!(shown_poster(url, false), url);
+        assert_eq!(shown_poster(url, false), format!("{url}?rs=IM"));
+        let own = "https://images.metahub.space/poster/medium/tt0068646/img";
+        assert_eq!(shown_poster(own, false), own);
     }
 
     #[test]

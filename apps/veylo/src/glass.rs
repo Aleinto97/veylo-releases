@@ -174,8 +174,6 @@ pub(crate) struct Pill<'a> {
     pub size: Size,
     /// A glass pill that is "on" keeps a pearl edge.
     pub on: bool,
-    /// The icon follows the label instead of leading it (a dropdown's chevron).
-    pub trailing: bool,
     /// The pill is at least this wide; the content stays centred.
     pub min_width: f32,
 }
@@ -187,13 +185,8 @@ impl<'a> Pill<'a> {
             look: Look::Glass,
             size: Size::Normal,
             on: false,
-            trailing: false,
             min_width: 0.,
         }
-    }
-    pub fn trailing(mut self) -> Self {
-        self.trailing = true;
-        self
     }
     pub fn min_width(mut self, w: f32) -> Self {
         self.min_width = w;
@@ -351,56 +344,22 @@ pub(crate) fn pill(ui: &mut Ui, lamp: C, it: Pill) -> Response {
         ink
     };
     let mut x = r.center().x - inner / 2. + (left - right) / 2.;
-    if it.trailing {
-        // Label first, then the icon: the label keeps the left pad, the icon the right.
-        if let Some(text) = text {
-            let tw = text.size().x;
-            let lx = if it.min_width > 0. {
-                r.left() + left * scale
-            } else {
-                x
-            };
-            p.galley_with_override_text_color(
-                pos2(lx, r.center().y - text.size().y / 2.),
-                text,
-                ink,
-            );
-            x = lx + tw + gap;
-        }
-        if let Some(icon) = it.icon {
-            let ix = if it.min_width > 0. {
-                r.right() - right * scale - icon_size
-            } else {
-                x
-            };
-            let square = Rect::from_center_size(
-                pos2(ix + icon_size / 2., r.center().y),
-                Vec2::splat(icon_size),
-            );
-            icons::paint(p, square, icon, ink, enabled && it.on);
-        }
-    } else {
-        if let Some(icon) = it.icon {
-            let square = Rect::from_center_size(
-                pos2(x + icon_size / 2., r.center().y),
-                Vec2::splat(icon_size),
-            );
-            icons::paint(
-                p,
-                square,
-                icon,
-                ink,
-                enabled && (matches!(it.look, Look::Accent | Look::Solid) || it.on),
-            );
-            x += icon_size + gap;
-        }
-        if let Some(text) = text {
-            p.galley_with_override_text_color(
-                pos2(x, r.center().y - text.size().y / 2.),
-                text,
-                ink,
-            );
-        }
+    if let Some(icon) = it.icon {
+        let square = Rect::from_center_size(
+            pos2(x + icon_size / 2., r.center().y),
+            Vec2::splat(icon_size),
+        );
+        icons::paint(
+            p,
+            square,
+            icon,
+            ink,
+            enabled && (matches!(it.look, Look::Accent | Look::Solid) || it.on),
+        );
+        x += icon_size + gap;
+    }
+    if let Some(text) = text {
+        p.galley_with_override_text_color(pos2(x, r.center().y - text.size().y / 2.), text, ink);
     }
     if resp.has_focus() {
         ring(p, r, radius);
@@ -414,6 +373,8 @@ pub(crate) struct Orb {
     pub look: Look,
     /// Bare orbs have no glass until touched (used on top of other glass).
     pub bare: bool,
+    /// How it says that it was just turned on.
+    pub answer: Option<(crate::reward::Reward, f32)>,
 }
 impl Default for Orb {
     fn default() -> Self {
@@ -421,6 +382,7 @@ impl Default for Orb {
             size: 48.,
             look: Look::Glass,
             bare: false,
+            answer: None,
         }
     }
 }
@@ -470,13 +432,17 @@ pub(crate) fn orb(ui: &mut Ui, lamp: C, icon: &'static Icon, name: &str, it: Orb
     } else {
         22.
     };
-    icons::paint(
-        p,
-        Rect::from_center_size(r.center(), Vec2::splat(icon_size)),
-        icon,
-        ink.gamma_multiply(dim),
-        matches!(it.look, Look::Accent | Look::Solid),
-    );
+    let at = Rect::from_center_size(r.center(), Vec2::splat(icon_size));
+    let solid = matches!(it.look, Look::Accent | Look::Solid);
+    let ink = ink.gamma_multiply(dim);
+    match it.answer {
+        Some(answer) => {
+            // Its sparks fly past the button, over what is around it.
+            let p = p.with_clip_rect(ui.ctx().content_rect());
+            crate::reward::paint(&p, at, radius, icon, ink, solid, answer, lamp);
+        }
+        None => icons::paint(p, at, icon, ink, solid),
+    }
     if resp.has_focus() {
         ring(p, r, radius);
     }
@@ -1040,8 +1006,8 @@ fn arrow_pressed(events: &[egui::Event]) -> bool {
 /// a finger scrolls the pages through `touch`, which hands each swipe to the list along
 /// its axis (egui would give a vertical swipe over a shelf to the shelf).
 pub(crate) fn scroller(ui: &Ui, area: ScrollArea) -> ScrollArea {
-    // No bar is ever drawn over the posters: the wheel, a swipe, the remote and the shelf
-    // arrows (see [`shelf_scroll`]) move the lists.
+    // No bar is ever drawn over the posters: the wheel, a swipe, the remote and the ends of a
+    // shelf (see [`shelf_scroll`]) move the lists.
     let _ = ui;
     area.scroll_source(scroll_area::ScrollSource {
         drag: scroll_area::DragScroll::Never,
@@ -1049,11 +1015,11 @@ pub(crate) fn scroller(ui: &Ui, area: ScrollArea) -> ScrollArea {
     })
     .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
-/// How far a shelf arrow moves the row, as a share of what is visible.
+/// How far a press at a shelf's end moves the row, as a share of what is visible.
 const SHELF_PAGE: f32 = 0.75;
 /// How long that move takes.
 const SHELF_TIME: f32 = 0.32;
-/// Where a shelf lands after an arrow press: a page along `dir` (-1 or 1), kept in range.
+/// Where a shelf lands after a press at its end: a page along `dir` (-1 or 1), kept in range.
 pub(crate) fn shelf_target(offset: f32, visible: f32, content: f32, dir: f32) -> f32 {
     let max = (content - visible).max(0.);
     (offset + dir * visible * SHELF_PAGE).clamp(0., max)
@@ -1065,9 +1031,9 @@ pub(crate) fn shelf_more(offset: f32, visible: f32, content: f32) -> (bool, bool
 /// How far a sideways row's clip reaches past its column on each side, so a lifted card
 /// or its focus ring at the edge is not cut.
 const BLEED: f32 = 8.;
-/// A sideways row of cards in a scroll area with no bar. With a mouse in hand, round glass
-/// `<` and `>` buttons float at its ends while the pointer is over it and there is more to
-/// reach; they page the row (a jump under Reduce motion). A finger swipes, a remote steps.
+/// A sideways row of cards in a scroll area with no bar. With a mouse in hand, an end with
+/// more past it darkens under the pointer and says so, and a press there pages the row (a jump
+/// under Reduce motion). A finger swipes, a remote steps.
 pub(crate) fn shelf_scroll<R>(
     ui: &mut Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
@@ -1124,39 +1090,41 @@ pub(crate) fn shelf_scroll<R>(
         .input(|i| i.pointer.hover_pos())
         .is_some_and(|p| view.contains(p));
     if over && (left || right) && view.height() > 80. {
-        const SIZE: f32 = 40.;
-        let y = view.top() + ((view.height() - 8.) / 2.).min(120.) - SIZE / 2.;
-        for (shown, dir, icon, name, x) in [
-            (
-                left,
-                -1.,
-                &icons::CHEVRON_LEFT,
-                tr!("Scroll left"),
-                view.left() + 6.,
-            ),
-            (
-                right,
-                1.,
-                &icons::CHEVRON_RIGHT,
-                tr!("Scroll right"),
-                view.right() - 6. - SIZE,
-            ),
+        // How far the end reaches into the row: less than half a card.
+        const END: f32 = 84.;
+        let span = view.x_range().expand(BLEED);
+        for (shown, dir, name, x) in [
+            (left, -1., tr!("Scroll left"), span.min..=span.min + END),
+            (right, 1., tr!("Scroll right"), span.max - END..=span.max),
         ] {
             if !shown {
                 continue;
             }
-            let r = Rect::from_min_size(pos2(x, y), Vec2::splat(SIZE));
+            let r = Rect::from_x_y_ranges(x, view.y_range());
+            let id = base.with(("shelf-end", dir as i32));
+            let resp = ui
+                .interact(r, id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+            let hot = ctx.animate_bool_with_time(id, resp.hovered(), ui.style().animation_time);
             let p = ui.painter();
-            shadow(p, r, SIZE / 2., C::from_black_alpha(120), 14, 4);
-            p.rect_filled(r, SIZE / 2., C::from_black_alpha(150));
-            p.rect_stroke(
-                r,
-                SIZE / 2.,
-                Stroke::new(1.0_f32, edge()),
-                StrokeKind::Inside,
-            );
-            let id = base.with(("shelf-arrow", dir as i32));
-            if activate(orb_at(ui, r, id, icon, name, false)) {
+            // Dark enough at the very end for a word to be read over any poster.
+            let deep = egui::lerp(0.42..=0.9, hot);
+            crate::art::sheet(p, r, &[0., 0.3, 0.62, 1.], &[0., 1.], None, |x, _| {
+                let x = if dir < 0. { 1. - x } else { x };
+                let a = crate::art::ramp(&[(0., 0.), (0.3, 0.34), (0.7, 0.92), (1., 1.)], x);
+                C::from_black_alpha((255. * deep * a) as u8)
+            });
+            if hot > 0. {
+                let g = p.layout_no_wrap(tr!("More").to_owned(), strong(13.), WHITE);
+                let at = if dir < 0. {
+                    Align2::LEFT_CENTER.align_size_within_rect(g.size(), r.shrink2(vec2(12., 0.)))
+                } else {
+                    Align2::RIGHT_CENTER.align_size_within_rect(g.size(), r.shrink2(vec2(12., 0.)))
+                };
+                p.galley(at.min, g, white(hot));
+            }
+            if activate(resp) {
                 let from = offset;
                 let to = shelf_target(offset, visible, content, dir);
                 // Read the clock before taking the context's data: the two share one lock.

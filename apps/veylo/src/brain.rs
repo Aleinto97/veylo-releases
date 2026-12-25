@@ -164,15 +164,13 @@ impl Item {
                 .map(|g| (*g).to_owned())
                 .collect(),
             animated: rules::is_animated(m),
-            rating: ["imdbRating", "tmdbRating", "tvmazeRating"]
-                .iter()
-                .find_map(|k| {
-                    m.raw[*k]
-                        .as_str()
-                        .and_then(|r| r.trim().parse::<f64>().ok())
-                        .or_else(|| m.raw[*k].as_f64())
-                        .filter(|r| r.is_finite() && *r > 0.0 && *r <= 10.0)
-                }),
+            rating: rules::RATINGS.iter().find_map(|k| {
+                m.raw[*k]
+                    .as_str()
+                    .and_then(|r| r.trim().parse::<f64>().ok())
+                    .or_else(|| m.raw[*k].as_f64())
+                    .filter(|r| r.is_finite() && *r > 0.0 && *r <= 10.0)
+            }),
             emb: picks_ai::embedding(m).map(Into::into),
             mood: false,
         }

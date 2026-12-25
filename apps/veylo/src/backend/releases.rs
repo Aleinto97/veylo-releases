@@ -1,12 +1,22 @@
 //! Home's "New digital releases" shelf and Home movie quality filter, powered by keyless
 //! BetterPosters (`btttr.cc`) quality-badge availability (4K, 1080p, Dolby Vision, Atmos),
-//! probed cleanly via zero-body `HEAD` requests. A verdict is asked for again after 6 hours and
-//! stands until the new answer is in.
+//! probed cleanly via zero-body `HEAD` requests. That a film is out holds for good; that it is not
+//! is asked for again after 6 hours, and stands until the new answer is in.
 use super::*;
 
 const FEED_TTL: Duration = Duration::from_secs(45 * 60);
 const FEED_CACHE_FILE: &str = "digital-releases-v3.json";
 const QUALITY_TTL_SECS: i64 = 6 * 3600;
+/// A film that is out stays out: it is looked at again only for a badge given by mistake.
+const RELEASED_TTL_SECS: i64 = 30 * 24 * 3600;
+fn verdict_stands((at, released): (i64, bool), now: i64) -> bool {
+    let good = if released {
+        RELEASED_TTL_SECS
+    } else {
+        QUALITY_TTL_SECS
+    };
+    now - at < good
+}
 const QUALITY_CACHE_FILE: &str = "home-quality-v1.json";
 
 static FEED_MEM: OnceLock<Mutex<(std::time::Instant, Vec<Media>)>> = OnceLock::new();
@@ -115,8 +125,8 @@ fn schedule_quality_probe(runtime: &Runtime, imdb: String) -> QualityProbe {
     }
     // Another shelf might have filled the cache since this caller collected its misses.
     let cached = quality_cache().lock().ok().and_then(|cache| {
-        let &(at, verdict) = cache.get(&imdb)?;
-        (now_secs() - at < QUALITY_TTL_SECS).then_some(verdict)
+        let &verdict = cache.get(&imdb)?;
+        verdict_stands(verdict, now_secs()).then_some(verdict.1)
     });
     let (sender, receiver) = tokio::sync::watch::channel(cached);
     if cached.is_some() {
@@ -240,9 +250,7 @@ async fn filter_with(
             // An old verdict stands until its film is checked again.
             known.insert(id.clone(), verdict);
         }
-        if verdict.is_some_and(|(at, _)| now - at < QUALITY_TTL_SECS)
-            || asked.len() >= 40
-            || !asked.insert(id)
+        if verdict.is_some_and(|v| verdict_stands(v, now)) || asked.len() >= 40 || !asked.insert(id)
         {
             continue;
         }
@@ -344,7 +352,7 @@ pub async fn new_digital_releases() -> Vec<Media> {
 
     let year = current_year();
     if better_posters_on() {
-        if let Some(v) = bp_get("catalog/movie/trakt-trending.json".into()).await {
+        if let Some(v) = bp_chart("movie/trakt-trending.json".into()).await {
             let items = filter_recent_movies(bp_titles(&v, CINEMETA), year, 30);
             let shelf = proven(items.clone()).await;
             if !shelf.is_empty() {
@@ -453,7 +461,12 @@ mod tests {
             let got = shelf(&[cinema, out], unproven, late, &cached, silent).await;
             assert_eq!(got, [out]);
         }
-        assert_eq!(*asked.lock().unwrap(), [cinema, out, cinema, out]);
+        // Only the one not out is asked about again, until the other's month is over.
+        assert_eq!(*asked.lock().unwrap(), [cinema, cinema]);
+        asked.lock().unwrap().clear();
+        let month = [(out, (NOW - RELEASED_TTL_SECS, true))];
+        shelf(&[out], Unproven::Hidden, late, &month, silent).await;
+        assert_eq!(*asked.lock().unwrap(), [out]);
         // The new answer replaces the old one: the film came out since.
         let now_out = |_: &str| answers(true, Some(Duration::from_millis(5)));
         let long = Duration::from_secs(20);

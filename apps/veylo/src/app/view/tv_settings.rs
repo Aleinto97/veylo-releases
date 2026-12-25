@@ -10,7 +10,7 @@ use super::*;
 /// The categories, in the list's order.
 pub(in crate::app) const CATS: [(&str, &icons::Icon); 5] = [
     (word!("Account"), &icons::USERS),
-    (word!("Playback"), &icons::PLAY),
+    (word!("Playback"), &icons::CLAPPER),
     (word!("Providers"), &icons::STACK),
     (word!("Display"), &icons::TV),
     (word!("Privacy & About"), &icons::LOCK),

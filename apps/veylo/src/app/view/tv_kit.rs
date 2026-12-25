@@ -4,10 +4,10 @@
 //!
 //! - [`Keys`]: the remote taken from egui on a page that moves its own focus.
 //! - [`TvPanel`]: the drawer on the right where every choice opens (never a dropdown).
-//! - [`big_row`], [`orb`], [`season_chip`], [`episode_card`]: the ten-foot controls.
+//! - [`big_row`], [`orb`], [`season_row`], [`episode_card`]: the ten-foot controls.
 //!
 //! Sizes are 1080p pixels times `u` (see `tv_home::unit`).
-use super::tv_home::{tv_ring, unit, SAFE_X, SAFE_Y};
+use super::tv_home::{unit, SAFE_X, SAFE_Y};
 use super::*;
 
 /// A remote press, as a TV page reads it.
@@ -172,8 +172,6 @@ pub(in crate::app) enum RowEnd {
     None,
     /// A choice in a list: ticked when it is the current one.
     Check(bool),
-    /// Opens something further.
-    Chevron,
 }
 /// One big row: a label, an optional line under it, chips before it and an end.
 #[derive(Clone, Debug, PartialEq)]
@@ -279,10 +277,6 @@ pub(in crate::app) fn big_row(p: &Painter, r: Rect, row: &Row, lit: f32, lamp: C
             }
             end_left = right - 44. * u;
         }
-        RowEnd::Chevron => {
-            chevron(p, pos2(right - 8. * u, r.center().y), 0., ink, u);
-            end_left = right - 30. * u;
-        }
     }
     let room = (end_left - x - 12. * u).max(40. * u);
     let title = one(p, &row.label, strong(26. * u), ink, room);
@@ -297,20 +291,6 @@ pub(in crate::app) fn big_row(p: &Painter, r: Rect, row: &Row, lit: f32, lamp: C
         p.galley(pos2(x, y + th + 4. * u), sub, soft);
     }
 }
-/// A chevron pointing right (`turn` 0), left (PI), down (PI/2) or up (-PI/2).
-pub(in crate::app) fn chevron(p: &Painter, c: Pos2, turn: f32, ink: C, u: f32) {
-    let (s, co) = turn.sin_cos();
-    let rot = |v: Vec2| vec2(v.x * co - v.y * s, v.x * s + v.y * co);
-    p.line(
-        vec![
-            c + rot(vec2(-5., -10.) * u),
-            c + rot(vec2(5., 0.) * u),
-            c + rot(vec2(-5., 10.) * u),
-        ],
-        Stroke::new(3. * u, ink),
-    );
-}
-
 /// The drawer on the right where a TV page's choices open: a title, a line under it and big
 /// rows. Up and Down move (the list slides under a still focus once it is longer than the
 /// drawer), OK chooses, Back closes it (the app's Back chain drops the panel).
@@ -493,32 +473,26 @@ impl TvPanel {
                         out = Some(PanelOut::Chosen(i));
                     }
                 }
+                // The list goes into the dark where there is more of it.
+                let dark = C::from_rgb(14, 14, 16);
+                let edge = 72. * u;
                 if scroll > 1. {
-                    chevron(
-                        &lp,
-                        pos2((left + right) / 2., list.top() + 6. * u),
-                        -std::f32::consts::FRAC_PI_2,
-                        white(0.5),
-                        u,
-                    );
+                    let r = list.with_max_y(list.top() + edge);
+                    art::gradient(&lp, r, dark, C::TRANSPARENT, true);
                 }
                 if total - scroll > room + 1. {
-                    chevron(
-                        &lp,
-                        pos2((left + right) / 2., list.bottom() - 12. * u),
-                        std::f32::consts::FRAC_PI_2,
-                        white(0.5),
-                        u,
-                    );
+                    let r = list.with_min_y(list.bottom() - edge);
+                    art::gradient(&lp, r, C::TRANSPARENT, dark, true);
                 }
             });
         out
     }
 }
 
-/// A round action for a TV page: glass at rest, pearl with black ink and a ring when focused.
-/// Its name shows under it only while it has the focus. `on` tints the icon with the lamp
-/// (saved, liked) and fills it.
+/// A round action for a TV page: glass at rest, pearl with black ink in the light (which the
+/// caller brings: see `tv_light`). Its name shows under it only while it has the focus. `on`
+/// tints the icon with the lamp (saved, liked) and fills it, and `answer` is how it says so when
+/// it was just pressed. Returns where it stands when lit.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn orb(
     p: &Painter,
@@ -527,10 +501,12 @@ pub(in crate::app) fn orb(
     label: &str,
     lit: f32,
     on: bool,
+    answer: Option<(Reward, f32)>,
     lamp: C,
     u: f32,
-) {
-    let d = ORB * u * (1. + 0.06 * lit);
+) -> Rect {
+    const GROWN: f32 = 1.06;
+    let d = ORB * u * (1. + (GROWN - 1.) * lit);
     let r = Rect::from_center_size(c, Vec2::splat(d));
     shadow(p, r, d / 2., C::from_black_alpha(120), 16, 4);
     p.circle_filled(c, d / 2., glass(C::BLACK, 0.55).lerp_to_gamma(WHITE, lit));
@@ -542,15 +518,12 @@ pub(in crate::app) fn orb(
     } else {
         white(0.92).lerp_to_gamma(C::BLACK, lit)
     };
-    icons::paint(
-        p,
-        Rect::from_center_size(c, Vec2::splat(34. * u)),
-        icon,
-        ink,
-        on,
-    );
-    if lit > 0.01 {
-        tv_ring(p, r, d / 2., u, lit);
+    let at = Rect::from_center_size(c, Vec2::splat(34. * u));
+    match answer {
+        Some(answer) => reward::paint(p, at, d / 2., icon, ink, on, answer, lamp),
+        None => icons::paint(p, at, icon, ink, on),
+    }
+    if lit > 0.01 && !label.is_empty() {
         let g = p.layout_no_wrap(label.to_owned(), strong(22. * u), white(0.92 * lit));
         p.galley(
             pos2(c.x - g.size().x / 2., r.bottom() + 14. * u),
@@ -558,6 +531,7 @@ pub(in crate::app) fn orb(
             white(0.92 * lit),
         );
     }
+    Rect::from_center_size(c, Vec2::splat(ORB * GROWN * u))
 }
 /// [`orb`] with its name at its right, where something stands right under it.
 pub(in crate::app) fn orb_beside(
@@ -568,8 +542,8 @@ pub(in crate::app) fn orb_beside(
     lit: f32,
     lamp: C,
     u: f32,
-) {
-    orb(p, c, icon, "", lit, false, lamp, u);
+) -> Rect {
+    let r = orb(p, c, icon, "", lit, false, None, lamp, u);
     if lit > 0.01 {
         p.text(
             c + vec2((ORB / 2. + 20.) * u, 0.),
@@ -579,60 +553,80 @@ pub(in crate::app) fn orb_beside(
             white(0.92 * lit),
         );
     }
+    r
 }
 /// The orbs' size, in 1080p pixels.
 pub(in crate::app) const ORB: f32 = 76.;
+/// How much larger an episode's, a clip's or a person's card stands in the light, and the
+/// rounding of its corners.
+pub(in crate::app) const CARD_GROWN: f32 = 1.08;
+pub(in crate::app) const CARD_CORNER: f32 = 14.;
 
-/// The season selector in the Episodes header: "‹ Season 2 ›", the arrows showing only
-/// where there is a season to go to.
-pub(in crate::app) fn season_chip(
+/// The most seasons shown on either side of the one on show.
+const SEASONS_BESIDE: usize = 6;
+/// The season selector in the Episodes header: the season on show in a chip, the numbers of the
+/// others on either side of it, fainter as they are farther. `at` is where the chip stands among
+/// them, on its way when it is not whole. Returns the chip and every number's place.
+pub(in crate::app) fn season_row(
     p: &Painter,
     left_mid: Pos2,
+    order: &[i64],
+    current: usize,
     label: &str,
     lit: f32,
-    prev: bool,
-    next: bool,
     u: f32,
-) -> Rect {
+) -> (Rect, Vec<(usize, Rect)>) {
+    let mut spots = vec![];
+    let mut x = left_mid.x;
+    let font = strong(24. * u);
+    let beside = |x: f32, i: usize, spots: &mut Vec<(usize, Rect)>| {
+        let away = i.abs_diff(current) as f32;
+        let ink = white((0.74 - 0.1 * away).max(0.16));
+        let word = match order[i] {
+            s if s <= 0 => tr!("S##specials").to_owned(),
+            s => s.to_string(),
+        };
+        let g = p.layout_no_wrap(word, font.clone(), ink);
+        let w = g.size().x;
+        let r = Rect::from_min_size(pos2(x, left_mid.y - 26. * u), vec2(w.max(18. * u), 52. * u));
+        p.galley(
+            pos2(r.center().x - w / 2., left_mid.y - g.size().y / 2.),
+            g,
+            ink,
+        );
+        spots.push((i, r));
+        r.right() + 24. * u
+    };
+    for i in current.saturating_sub(SEASONS_BESIDE)..current {
+        x = beside(x, i, &mut spots);
+    }
     let g = p.layout_no_wrap(label.to_owned(), strong(26. * u), WHITE);
     let r = Rect::from_min_size(
-        pos2(left_mid.x, left_mid.y - 26. * u),
-        vec2(g.size().x + 112. * u, 52. * u),
+        pos2(x, left_mid.y - 26. * u),
+        vec2(g.size().x + 56. * u, 52. * u),
     );
-    p.rect_filled(r, 26. * u, white(0.08).lerp_to_gamma(WHITE, lit));
-    if lit > 0.01 {
-        tv_ring(p, r, 26. * u, u, lit);
-    } else {
-        rim(p, r, 26. * u, edge(), sheen(), 1.);
+    p.rect_filled(r, 26. * u, white(0.1).lerp_to_gamma(WHITE, lit));
+    if lit < 0.99 {
+        rim(p, r, 26. * u, edge(), sheen(), 1. - lit);
     }
-    let ink = WHITE.lerp_to_gamma(C::BLACK, lit);
-    let faint = |on: bool| if on { ink } else { ink.gamma_multiply(0.25) };
-    chevron(
+    crate::roll::paint(
         p,
-        pos2(r.left() + 30. * u, r.center().y),
-        std::f32::consts::PI,
-        faint(prev),
-        u,
-    );
-    chevron(
-        p,
-        pos2(r.right() - 30. * u, r.center().y),
-        0.,
-        faint(next),
-        u,
-    );
-    p.text(
+        Id::unique("tv-season"),
         r.center(),
         Align2::CENTER_CENTER,
         label,
-        strong(26. * u),
-        ink,
+        &strong(26. * u),
+        WHITE.lerp_to_gamma(C::BLACK, lit),
     );
-    r
+    x = r.right() + 24. * u;
+    for i in current + 1..(current + 1 + SEASONS_BESIDE).min(order.len()) {
+        x = beside(x, i, &mut spots);
+    }
+    (r, spots)
 }
 
 /// A landscape episode card: the still, "E3" and the title over a shade at its foot, the
-/// runtime, and how far it has been watched. Focused (`lift` 1) it stands larger in the ring.
+/// runtime, and how far it has been watched. Focused (`lift` 1) it stands larger, in the light.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn episode_card(
     p: &Painter,
@@ -647,9 +641,9 @@ pub(in crate::app) fn episode_card(
     lamp: C,
     u: f32,
 ) {
-    let scale = 1. + 0.08 * ease_out(lift);
+    let scale = 1. + (CARD_GROWN - 1.) * ease_out(lift);
     let r = Rect::from_center_size(r.center(), r.size() * scale);
-    let radius = 14. * u;
+    let radius = CARD_CORNER * u;
     shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
     p.rect_filled(r, radius, SEAT);
     if let Some(tex) = still {
@@ -712,9 +706,6 @@ pub(in crate::app) fn episode_card(
     let dim = 0.3 * (1. - lift);
     if dim > 0.005 {
         p.rect_filled(r, radius, C::from_black_alpha((dim * 255.).round() as u8));
-    }
-    if lift > 0.01 {
-        tv_ring(p, r, radius, u, lift);
     }
 }
 

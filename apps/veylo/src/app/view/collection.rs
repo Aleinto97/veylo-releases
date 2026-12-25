@@ -16,7 +16,7 @@ fn emblem_of(tab: usize) -> &'static icons::Icon {
         0 => &icons::GRID,
         1 => &icons::FILM,
         2 => &icons::TV,
-        3 => &icons::PLAY_CIRCLE,
+        3 => &icons::CLOCK,
         4 => &icons::CHECK,
         5 => &icons::BOOKMARK,
         _ => &icons::DOWNLOAD,
@@ -43,7 +43,7 @@ const TOP: f32 = 6.;
 const CATEGORIES: [(&str, &icons::Icon); 6] = [
     (word!("All"), &icons::SLIDERS),
     (word!("Account"), &icons::USERS),
-    (word!("Playback"), &icons::PLAY),
+    (word!("Playback"), &icons::CLAPPER),
     (word!("Providers"), &icons::STACK),
     (word!("Display"), &icons::TV),
     (word!("Privacy & About"), &icons::LOCK),
@@ -199,9 +199,7 @@ fn choice_row(
         let mut ask = false;
         row(ui, key, label, about, |ui| {
             let it = Pill::new(choice_name(options, current))
-                .icon(&icons::CHEVRON)
                 .size(Size::Small)
-                .trailing()
                 .min_width(180.);
             ask = activate(pill(ui, MIST, it));
         });
@@ -223,12 +221,7 @@ fn choice_row(
     let mut flip = false;
     row(ui, key, label, about, |ui| {
         let name = choice_name(options, current);
-        let it = Pill::new(name)
-            .icon(&icons::CHEVRON)
-            .size(Size::Small)
-            .on(open)
-            .trailing()
-            .min_width(180.);
+        let it = Pill::new(name).size(Size::Small).on(open).min_width(180.);
         flip = activate(pill(ui, MIST, it));
     });
     let mut picked = None;
@@ -1195,7 +1188,7 @@ impl App {
             self.forget_title(&m);
         }
         if pick_from_saved {
-            self.nav(Page::Picks);
+            self.go(Page::Picks);
             self.picks_saved_only = true;
             // Every saved title takes part, with no mood left in the ranking either.
             self.duel.clear_filters();
@@ -1268,7 +1261,8 @@ impl App {
                                     confirming = None;
                                 }
                             } else {
-                                let play = small(tr!("Play"), &icons::PLAY).look(Look::Accent);
+                                let play = Pill::new(tr!("Play")).size(Size::Small);
+                                let play = play.look(Look::Accent);
                                 if activate(pill(ui, MIST, play)) {
                                     action = Some((DownloadAct::Play, entry.clone()));
                                 }
@@ -1493,7 +1487,7 @@ impl App {
         };
         ui.add_space(26.);
         if empty_card(ui, emblem_of(f), head, &hint, Some((go, icon))) {
-            self.nav(to);
+            self.go(to);
         }
         // The empty card lists no titles of its own, so nothing is held back.
         self.tonight(ui, &HashSet::new());
@@ -1551,7 +1545,7 @@ impl App {
                     }
                     if chosen == 0 || chosen == 2 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
-                        group(ui, Some(&icons::PLAY), tr!("Playback"), None);
+                        group(ui, Some(&icons::CLAPPER), tr!("Playback"), None);
                         ui.add_space(5.);
                         card(ui, |ui| self.playback_body(ui));
                     }
@@ -1829,7 +1823,8 @@ impl App {
             tr!("Test player"),
             tr!("Open the Sintel open-movie test stream to check decoding, audio and picture settings."),
             |ui| {
-                let test_btn = small(tr!("Play Sintel"), &icons::PLAY).look(Look::Accent);
+                let test_btn = Pill::new(tr!("Play Sintel")).size(Size::Small);
+                let test_btn = test_btn.look(Look::Accent);
                 if activate(pill(ui, MIST, test_btn)) {
                     self.open_video(
                         backend::DEMO_STREAM.to_owned(),
@@ -1885,10 +1880,7 @@ impl App {
                     None,
                 );
                 let ready = !self.path.trim().is_empty();
-                let play = Pill::new(tr!("Play"))
-                    .icon(&icons::PLAY)
-                    .size(Size::Small)
-                    .look(Look::Accent);
+                let play = Pill::new(tr!("Play")).size(Size::Small).look(Look::Accent);
                 let hit = ui
                     .add_enabled_ui(ready, |ui| activate(pill(ui, MIST, play)))
                     .inner;

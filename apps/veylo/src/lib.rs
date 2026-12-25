@@ -130,15 +130,17 @@ mod account;
 mod android;
 mod app;
 mod art;
-mod art_disk;
 mod atlas;
 mod icons;
 mod insets;
 #[cfg(any(windows, target_os = "linux"))]
 mod instance;
+mod kept;
 mod lang;
 mod light;
 mod probe;
+mod reward;
+mod roll;
 mod touch;
 /// LG televisions: the window, the remote and the event loop.
 #[cfg(feature = "webos")]

@@ -179,6 +179,9 @@ fn flatten(d: &str) -> Vec<Contour> {
     let mut start = Pos2::ZERO;
     let finish = |now: &mut Vec<Pos2>, closed: bool, done: &mut Vec<Contour>| {
         if now.len() > 1 {
+            // A line that comes back to where it began is an outline too (a thumb), and fills.
+            let back = now.len() > 3 && now[0].distance(now[now.len() - 1]) < 0.03;
+            let closed = closed || back;
             done.push(Contour {
                 points: std::mem::take(now),
                 closed,
@@ -278,6 +281,29 @@ fn outlines(icon: &'static Icon) -> std::sync::Arc<Vec<Contour>> {
         .clone()
 }
 
+/// The first `drawn` (0..1) of a line's length, from its left end.
+fn part_of(mut points: Vec<Pos2>, drawn: f32) -> Vec<Pos2> {
+    if points.first().map(|p| p.x) > points.last().map(|p| p.x) {
+        points.reverse();
+    }
+    let length = |a: &Pos2, b: &Pos2| a.distance(*b);
+    let whole: f32 = points.windows(2).map(|w| length(&w[0], &w[1])).sum();
+    let mut left = whole * drawn.clamp(0., 1.);
+    let mut out: Vec<Pos2> = points.first().copied().into_iter().collect();
+    for w in points.windows(2) {
+        let step = length(&w[0], &w[1]);
+        if step >= left {
+            if step > 0. {
+                out.push(w[0] + (w[1] - w[0]) * (left / step));
+            }
+            break;
+        }
+        left -= step;
+        out.push(w[1]);
+    }
+    out
+}
+
 /// Ear clipping: these outlines (a heart, a star, a bookmark) are simple but not convex.
 fn fill(mesh: &mut Mesh, points: &[Pos2], colour: Color32) {
     let mut ring: Vec<Pos2> = points.to_vec();
@@ -336,16 +362,32 @@ fn fill(mesh: &mut Mesh, points: &[Pos2], colour: Color32) {
 
 /// Draw `icon` inside the square `rect`. `solid` fills a fillable icon's closed shapes.
 pub fn paint(p: &Painter, rect: Rect, icon: &'static Icon, colour: Color32, solid: bool) {
+    paint_as(p, rect, icon, colour, solid, 1., |q| q);
+}
+/// [`paint`] with every point moved by `to`, and only the first `drawn` (0..1) of each open line:
+/// a tick on its way, from the end a hand would start at.
+pub fn paint_as(
+    p: &Painter,
+    rect: Rect,
+    icon: &'static Icon,
+    colour: Color32,
+    solid: bool,
+    drawn: f32,
+    to: impl Fn(Pos2) -> Pos2,
+) {
     let k = rect.width().min(rect.height()) / 24.;
     let origin = rect.center() - vec2(12., 12.) * k;
-    let place = |q: Pos2| origin + q.to_vec2() * k;
+    let place = |q: Pos2| to(origin + q.to_vec2() * k);
     let stroke = Stroke::new((STROKE * k).max(1.25), colour);
     let solid = solid && icon.fillable;
     let mut mesh = Mesh::default();
     for c in outlines(icon).iter() {
-        let points: Vec<Pos2> = c.points.iter().map(|q| place(*q)).collect();
+        let mut points: Vec<Pos2> = c.points.iter().map(|q| place(*q)).collect();
         if solid && c.closed {
             fill(&mut mesh, &points, colour);
+        }
+        if drawn < 1. && !c.closed {
+            points = part_of(points, drawn);
         }
         p.add(if c.closed {
             Shape::closed_line(points, stroke)
@@ -385,7 +427,7 @@ mod tests {
     fn every_icon_flattens_inside_its_box() {
         for (name, icon) in [
             ("house", &HOUSE),
-            ("play", &PLAY),
+            ("pause", &PAUSE),
             ("star", &STAR),
             ("heart", &HEART),
             ("thumb", &THUMB_UP),
@@ -422,6 +464,17 @@ mod tests {
             (top - 2.).abs() < 0.05 && (bottom - 22.).abs() < 0.05,
             "{top} {bottom}"
         );
+    }
+
+    #[test]
+    fn a_tick_is_drawn_from_its_left_end() {
+        let check = outlines(&CHECK)[0].points.clone();
+        let far = |v: &[Pos2]| v.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+        let half = part_of(check.clone(), 0.5);
+        assert!(half[0].x < 6. && far(&half) < far(&check) - 3., "{half:?}");
+        let whole = part_of(check.clone(), 1.);
+        assert!((far(&whole) - far(&check)).abs() < 1e-3);
+        assert_eq!(part_of(check, 0.).len(), 2, "a point where it starts");
     }
 
     #[test]
