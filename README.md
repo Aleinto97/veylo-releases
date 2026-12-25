@@ -152,7 +152,7 @@ cargo test --workspace --locked && cargo clippy --workspace --all-targets --lock
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, only for what a change touches:
 
 * **First signal in minutes:** formatting, a privacy gate (no local paths, private addresses or keys in tracked files), clippy with warnings denied and the unit tests of every crate, plus a font coverage test (every character the interface can draw exists in the bundled fonts).
-* **Every platform compiles and tests itself:** Windows and macOS run the app's clippy and tests natively; Android `arm64` and 32-bit `armv7` are checked with clippy.
+* **Every platform compiles and tests itself:** Windows and macOS run the app's clippy and tests natively; Android `arm64` and 32-bit `armv7` are checked with clippy; the LG build plays whole films against a stand-in for the television's pipeline.
 * **The package is the product:** each platform's package is built by `tools/release.sh`, installed with the real installer, and the *installed* copy is started; it must stay up, log no panic, play colour bars that a screenshot check recognises, and pass a scripted walk through every screen that fails on a black, frozen or endlessly repainting screen.
 * **Android:** the APK is started on a phone emulator and an Android TV emulator through its launcher entries, and must install over the previous build with its data intact; the release APKs must be able to replace the published ones (same package, same signer, higher version code).
 
