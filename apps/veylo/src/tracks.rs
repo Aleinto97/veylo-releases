@@ -1064,7 +1064,7 @@ fn mp4_picture(head: &[u8]) -> Option<Picture> {
                 (uint(h.get(12..16)?), uint(h.get(16..20)?))
             };
             (scale > 0)
-                .then(|| duration as f64 / scale as f64)
+                .then_some(duration as f64 / scale as f64)
                 .and_then(plausible)
         });
     let child = |b: &[u8], kind: &[u8; 4]| {

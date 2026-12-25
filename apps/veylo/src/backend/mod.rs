@@ -1741,7 +1741,7 @@ pub fn autoplay_context_for_media(
         .as_ref()
         .and_then(|m| parse_runtime_seconds(&m.runtime))
         .or_else(|| parse_runtime_seconds(&s(&media.raw, "runtime")))
-        .or_else(|| (media.duration_ms >= 60_000).then(|| media.duration_ms as f64 / 1000.0))
+        .or_else(|| (media.duration_ms >= 60_000).then_some(media.duration_ms as f64 / 1000.0))
         .or_else(|| art.as_ref().and_then(|a| a.runtime_secs));
 
     let original_language = meta

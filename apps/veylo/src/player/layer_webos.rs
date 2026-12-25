@@ -6,16 +6,13 @@
 use crate::presenter::VideoPresenter;
 use crate::video_layer;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use veylo_player::engine::{
     EngineCommand as Cmd, EngineFrame, EngineState, PlayerHandle, StateWatch,
 };
 use veylo_player::hwdec::direct_output as policy;
 use veylo_player::hwdec::starfish;
 use veylo_player::FitMode;
-
-/// A stream is asked for again at most this often.
-const RESEEK_EVERY: Duration = Duration::from_millis(1500);
 
 /// The picture handed over last is on the television's layer, not one to draw here.
 static ON_LAYER: AtomicBool = AtomicBool::new(false);
@@ -88,7 +85,7 @@ fn caption_of(s: &EngineState) -> u64 {
 /// One player session's link to the layer.
 pub(super) struct LayerLink {
     generation: u64,
-    last_reseek: Option<Instant>,
+    revive: starfish::Revive,
     cleared_gpu_picture: bool,
     pictures: u64,
 }
@@ -97,7 +94,7 @@ impl LayerLink {
     pub(super) fn new(_: &VideoPresenter, _: &crate::backend::Settings) -> Self {
         Self {
             generation: 0,
-            last_reseek: None,
+            revive: Default::default(),
             cleared_gpu_picture: false,
             pictures: 0,
         }
@@ -149,9 +146,8 @@ impl LayerLink {
             return false;
         };
         if showing.lost && s.loaded && !s.ended {
-            if self.last_reseek.is_none_or(|t| t.elapsed() >= RESEEK_EVERY) {
-                self.last_reseek = Some(Instant::now());
-                let _ = handle.send(Cmd::SeekAbsolute(s.position_secs.max(0.0)));
+            if let Some(at) = self.revive.at(&showing, s) {
+                let _ = handle.send(Cmd::SeekAbsolute(at));
             }
             ctx.request_repaint_after(Duration::from_millis(200));
         }

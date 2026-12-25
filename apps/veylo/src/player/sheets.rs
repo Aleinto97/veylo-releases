@@ -375,6 +375,23 @@ pub(super) fn delay_secs(v: f64) -> String {
     }
 }
 
+/// An LG plays Dolby surround itself, and only as it is in the file: whatever Veylo does to the
+/// sound makes it stereo. Nothing else says so.
+pub(super) fn dolby_note(s: &EngineState) -> Option<&'static str> {
+    let track = s
+        .audio_tracks
+        .iter()
+        .find(|t| Some(t.track_id) == s.selected_audio_id)?;
+    let surround = matches!(track.codec, AudioCodec::Ac3 | AudioCodec::Eac3) && track.channels > 2;
+    let as_is =
+        !s.muted && s.volume == 1.0 && s.speed == 1.0 && s.audio_dsp == AudioDspSettings::default();
+    surround.then_some(if as_is {
+        "Dolby surround is on. Any change here makes it stereo."
+    } else {
+        "In stereo now. Dolby surround needs normal speed, volume at 100% and everything here off."
+    })
+}
+
 /// Audio: the track (when there is a choice), volume up to 150 %, the
 /// engine's Dialogue Boost, Night Mode and Spatial Audio, and the delay.
 pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
@@ -396,6 +413,9 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
         }
     }
     rows.push(MenuRow::head("Sound"));
+    if let Some(note) = dolby_note(s).filter(|_| cfg!(feature = "webos")) {
+        rows.push(MenuRow::note(note));
+    }
     let v = s.volume;
     rows.push(MenuRow::step(
         "Volume",
@@ -765,11 +785,14 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
     }
 
     rows.push(MenuRow::head("Streaming"));
-    rows.push(MenuRow::toggle(
-        "SSD ring cache (256 MiB)",
-        prefs.ssd_cache,
-        Act::Render(RenderAction::SsdCache(!prefs.ssd_cache)),
-    ));
+    // (A television keeps the stream in memory.)
+    if !crate::is_tv() {
+        rows.push(MenuRow::toggle(
+            "SSD ring cache (256 MiB)",
+            prefs.ssd_cache,
+            Act::Render(RenderAction::SsdCache(!prefs.ssd_cache)),
+        ));
+    }
     rows.push(MenuRow::toggle(
         "Parallel HTTP boost",
         prefs.parallel_http,

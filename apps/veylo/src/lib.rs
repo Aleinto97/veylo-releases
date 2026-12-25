@@ -1,6 +1,7 @@
 //! Native Veylo: the egui shell, the data modules and the bridge to `veylo-player`.
 #[allow(dead_code)]
 mod addons;
+mod awake;
 #[allow(dead_code)]
 mod backend;
 #[allow(dead_code)]
