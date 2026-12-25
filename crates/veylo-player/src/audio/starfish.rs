@@ -117,6 +117,11 @@ impl StarfishStream {
         }))
     }
 
+    /// Seconds of sound the pipeline has and did not play yet.
+    pub(super) fn lead(&self) -> f64 {
+        self.feeder.lead()
+    }
+
     /// A pause began or ended.
     pub(super) fn wake(&self) {
         self.control.wake();
@@ -196,12 +201,12 @@ fn chosen(inner: &Inner, own: &Own) -> Sound {
 fn hand_over(feeder: &AudioFeeder, control: &Control, until: f64, delay: f64) -> bool {
     loop {
         let mut own = control.own();
-        let Some((pts, secs, data)) = own.packets.front() else {
+        let due = own.packets.front().filter(|p| p.0 + delay < until);
+        let Some((pts, secs, data)) = due else {
+            drop(own);
+            feeder.fill_to(until);
             return true;
         };
-        if pts + delay >= until {
-            return true;
-        }
         match feeder.feed_packet(Some((data, pts + delay, *secs))) {
             AudioFed::Taken => {
                 own.packets.pop_front();
@@ -253,6 +258,8 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
             let going = if until.is_finite() {
                 hand_over(feeder, control, until, inner.delay())
             } else {
+                // Nothing decoded: silence, as slowly as it is needed.
+                control.nap(NAP);
                 feeder.feed_packet(None) != AudioFed::Gone
             };
             if !going {
@@ -267,6 +274,9 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
             .packets
             .retain(|p| media.is_nan() || p.0 + p.1 >= media);
         to_pcm(&block, &mut pcm);
+        if media.is_nan() {
+            control.nap(NAP);
+        }
         loop {
             match feeder.feed(&pcm, media) {
                 AudioFed::Taken => break,

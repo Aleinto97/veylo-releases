@@ -175,7 +175,7 @@ impl CMTime {
 
     pub fn secs(&self) -> Option<f64> {
         (self.flags & CMTIME_VALID != 0 && self.timescale > 0)
-            .then(|| self.value as f64 / self.timescale as f64)
+            .then_some(self.value as f64 / self.timescale as f64)
     }
 }
 

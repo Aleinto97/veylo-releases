@@ -600,6 +600,24 @@ pub trait Demuxer: Send {
     fn info(&self) -> &MediaInfo;
     /// Next packet in decode order; `Ok(None)` at end of stream.
     fn next_packet(&mut self) -> Result<Option<Packet>>;
+    /// The next packet if it is there: a source read on a thread of its own
+    /// answers at once ([`std::task::Poll::Pending`]: on its way, see
+    /// [`Self::arrivals`]), any other is read now.
+    fn poll_packet(&mut self) -> Result<std::task::Poll<Option<Packet>>> {
+        self.next_packet().map(std::task::Poll::Ready)
+    }
+    /// Says when a packet came after [`Self::poll_packet`] had none. `None`
+    /// for a source that never answers so.
+    fn arrivals(&self) -> Option<crossbeam_channel::Receiver<()>> {
+        None
+    }
+    /// Takes the source back from the thread that reads it, before a call
+    /// that may wait here.
+    fn hold(&mut self) {}
+    /// That gave a read up half way: a seek comes before the next packet.
+    fn needs_seek(&self) -> bool {
+        false
+    }
     /// Seek to the keyframe at or before `time_secs`.
     fn seek(&mut self, time_secs: f64) -> Result<()>;
     /// A live stream still going on: opened again, its times start anew.
@@ -854,6 +872,14 @@ pub trait VideoDecoder: Send {
     fn held_retry(&self) -> Option<std::time::Duration> {
         None
     }
+    /// How soon a packet turned away for want of room is offered again, for
+    /// a backend that holds so many that a while makes no difference. `None`:
+    /// very soon.
+    fn input_retry(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// The stream's frame rate, which its headers did not say.
+    fn set_frame_rate(&mut self, _fps: f64) {}
     /// The most pictures worth queueing when this backend lends out only a
     /// few output buffers at once. `None`: no such limit.
     fn picture_queue_limit(&self) -> Option<usize> {

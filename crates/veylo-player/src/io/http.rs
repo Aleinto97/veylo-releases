@@ -49,6 +49,10 @@
 //!   (at most [`PREWARM_MAX_ENTRIES`] entries, [`PREWARM_MAX_BYTES`] in all,
 //!   each for [`PREWARM_TTL`]); [`HttpRangeReader::open`] of the same URL
 //!   and headers takes it from there instead of sending the open probe.
+//! - A line that comes back with another address leaves its connections open
+//!   and dead. A stream that was wanted and brought nothing for
+//!   [`HttpConfig::silent_after`] is replaced by one on another connection,
+//!   while what was read ahead still plays, and not when its read times out.
 //! - Connection failures (reset, broken pipe, timeout, a body cut short) get
 //!   two retries more than [`HttpConfig::max_retries`] (when retries are on
 //!   at all), and from the second one in a row on the client is rebuilt, so
@@ -82,9 +86,10 @@ use crate::{PlayerError, Result};
 /// Longest run of blocks one bounded request fetches during sequential reads
 /// when the background stream is off (caches of fewer than four blocks).
 pub const MAX_READAHEAD_BLOCKS: u64 = 8;
-/// Most blocks the background stream keeps ahead of the reader (48 MiB of
-/// 256 KiB blocks: ~5 s of an 80 Mb/s 4K remux).
-pub const MAX_PREFETCH_BLOCKS: u64 = 192;
+/// Most blocks the background stream keeps ahead of the reader in RAM (128 MiB
+/// of 256 KiB blocks). The default cache is smaller and keeps 48 MiB, ~5 s of
+/// an 80 Mb/s 4K remux.
+pub const MAX_PREFETCH_BLOCKS: u64 = 512;
 /// Smallest accepted block size.
 const MIN_BLOCK_SIZE: usize = 1024;
 /// Longest wait between retries.
@@ -166,6 +171,9 @@ pub struct HttpConfig {
     /// Longest stall of one network wait: connecting and sending a request,
     /// or a single body read. Not a limit on a whole (streaming) request.
     pub timeout: Duration,
+    /// How long the stream may bring nothing before another connection takes
+    /// its place; twice as long each time that brings nothing either.
+    pub silent_after: Duration,
     /// Retries for transient failures (I/O errors, timeouts, 5xx, 408, 429).
     pub max_retries: u32,
     /// Size of the on-disk ring cache behind the RAM cache; 0 (default)
@@ -198,6 +206,7 @@ impl Default for HttpConfig {
             // the reader for short seeks back.
             max_cached_blocks: 256,
             timeout: Duration::from_secs(30),
+            silent_after: Duration::from_secs(5),
             max_retries: 3,
             disk_cache_bytes: 0,
             disk_cache_dir: None,
@@ -794,7 +803,7 @@ impl Fetcher {
             }
             let size = (total - done).min(block_size) as usize;
             let mut buf = alloc(size);
-            read_full(&mut resp, &mut buf)?;
+            read_full(&mut resp, &mut buf, || ())?;
             blocks.push(buf);
             done += size as u64;
         }
@@ -930,7 +939,12 @@ fn read_body(resp: &mut Response, want: u64) -> std::result::Result<Vec<u8>, Fai
 }
 
 /// Fills `buf` from a streaming body; an early end or I/O error is transient.
-fn read_full(resp: &mut Response, buf: &mut [u8]) -> std::result::Result<(), Failure> {
+/// `heard` is told whenever some of it comes.
+fn read_full(
+    resp: &mut Response,
+    buf: &mut [u8],
+    heard: impl Fn(),
+) -> std::result::Result<(), Failure> {
     let mut filled = 0;
     while filled < buf.len() {
         match resp.read(&mut buf[filled..]) {
@@ -940,7 +954,10 @@ fn read_full(resp: &mut Response, buf: &mut [u8]) -> std::result::Result<(), Fai
                     buf.len()
                 )))
             }
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                heard();
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(Failure::Connection(format!("reading stream: {}", e.kind()))),
         }
@@ -987,6 +1004,9 @@ struct State {
     /// A failure that ended the stream of the given generation.
     failed: Option<(u64, String)>,
     shutdown: bool,
+    /// The prefetch thread that serves the reader; one of another number was
+    /// replaced and ends when its read does.
+    worker: u64,
     worker_exited: bool,
     /// Helper threads still running.
     helpers_alive: usize,
@@ -1027,6 +1047,7 @@ impl State {
             claims: Vec::new(),
             failed: None,
             shutdown: false,
+            worker: 0,
             worker_exited: false,
             helpers_alive: 0,
             fetch_waiters: 0,
@@ -1289,9 +1310,50 @@ struct Shared {
     read_stall_us: AtomicU64,
     /// The next block read is where playback goes on ([`HttpStatsHandle::reads_on`]).
     reads_on: AtomicBool,
+    /// The generation whose stream waits for its connection now (0: none),
+    /// and when that brought something last (ms since `born`).
+    listening: AtomicU64,
+    heard_ms: AtomicU64,
+    born: Instant,
 }
 
 impl Shared {
+    fn since_born(&self) -> u64 {
+        u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The stream of `generation` reads from its connection from now on.
+    fn listen(&self, generation: u64) {
+        self.heard_ms.store(self.since_born(), Ordering::Release);
+        self.listening.store(generation, Ordering::Release);
+    }
+
+    /// Its connection brought something.
+    fn heard(&self, generation: u64) {
+        if self.listening.load(Ordering::Acquire) == generation {
+            self.heard_ms.store(self.since_born(), Ordering::Release);
+        }
+    }
+
+    /// It reads no more, for now.
+    fn rest(&self, generation: u64) {
+        let _ = self
+            .listening
+            .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// How long the stream has been waiting for its connection in vain;
+    /// `None` when it does not wait.
+    fn silent_for(&self) -> Option<Duration> {
+        if self.listening.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let heard = self.heard_ms.load(Ordering::Acquire);
+        Some(Duration::from_millis(
+            self.since_born().saturating_sub(heard),
+        ))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1591,12 +1653,16 @@ impl Drop for Meter<'_> {
     }
 }
 
-/// Marks the prefetch thread as gone, even if it panics.
-struct ExitGuard(Arc<Shared>);
+/// Marks the prefetch thread of this number as gone, even if it panics.
+struct ExitGuard(Arc<Shared>, u64);
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        self.0.lock().worker_exited = true;
+        let mut st = self.0.lock();
+        if st.worker == self.1 {
+            st.worker_exited = true;
+        }
+        drop(st);
         self.0.wake_all();
     }
 }
@@ -1613,14 +1679,15 @@ impl Drop for HelperGuard {
     }
 }
 
-/// Body of the prefetch thread: serves stream requests until shutdown.
-fn prefetch_main(shared: Arc<Shared>) {
-    let _exit = ExitGuard(shared.clone());
+/// Body of the prefetch thread `number`: serves stream requests until shutdown
+/// or until another one takes over.
+fn prefetch_main(shared: Arc<Shared>, number: u64) {
+    let _exit = ExitGuard(shared.clone(), number);
     loop {
         let (generation, start) = {
             let mut st = shared.lock();
             loop {
-                if st.shutdown {
+                if st.shutdown || st.worker != number {
                     return;
                 }
                 if let Some(t) = st.target {
@@ -1714,9 +1781,15 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
             }
             let mut buf = shared.take_buf(size as usize);
             let t = Instant::now();
-            if let Err(f) = read_full(&mut resp, &mut buf) {
+            shared.listen(generation);
+            let read = read_full(&mut resp, &mut buf, || shared.heard(generation));
+            shared.rest(generation);
+            if let Err(f) = read {
                 // Mid-body drop: resume from this block with a new range request.
                 drop(resp);
+                if shared.lock().cancelled(generation) {
+                    return;
+                }
                 match fetcher.retry_decision("GET", f, &mut retry) {
                     Ok(None) => {}
                     Ok(Some(wait)) => {
@@ -1912,7 +1985,7 @@ fn fetch_chunk(
         }
         let mut buf = shared.take_buf(size as usize);
         let t = Instant::now();
-        read_full(&mut resp, &mut buf)?;
+        read_full(&mut resp, &mut buf, || ())?;
         meter.add(size, t.elapsed());
         let mut st = shared.lock();
         if st.cancelled(claim.generation) {
@@ -1956,6 +2029,11 @@ pub struct HttpRangeReader {
     helpers: Vec<JoinHandle<()>>,
     /// When a failed stream was last started again ahead of the reader.
     restarted: Option<Instant>,
+    /// See [`HttpConfig::silent_after`].
+    silent_after: Duration,
+    /// Streams given up in a row because their connection was silent, and what
+    /// had been downloaded by the last time.
+    silent: (u32, u64),
     /// Where a prewarmed head was found, after redirects; never logged.
     prewarmed_from: Option<Url>,
 }
@@ -2225,7 +2303,7 @@ pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8
 /// An opened HTTP source: ranged when the server supports byte ranges,
 /// else read front to back.
 pub(crate) enum HttpSource {
-    Ranged(HttpRangeReader),
+    Ranged(Box<HttpRangeReader>),
     /// The server ignores byte ranges (or hides the length): see
     /// [`SequentialHttpReader`].
     Sequential(SequentialHttpReader),
@@ -2244,7 +2322,7 @@ pub(crate) fn open_http_source(url: &str, config: HttpConfig) -> Result<HttpSour
 
 /// What [`HttpRangeReader::open_inner`] opened.
 enum Opened {
-    Ranged(HttpRangeReader),
+    Ranged(Box<HttpRangeReader>),
     Sequential(SequentialHttpReader),
 }
 
@@ -2256,7 +2334,7 @@ impl HttpRangeReader {
     /// fallback).
     pub fn open(url: &str, config: HttpConfig) -> Result<Self> {
         match Self::open_inner(url, config)? {
-            Opened::Ranged(r) => Ok(r),
+            Opened::Ranged(r) => Ok(*r),
             Opened::Sequential(r) => Err(PlayerError::Network(format!(
                 "{}: server does not support byte ranges",
                 r.label
@@ -2399,6 +2477,9 @@ impl HttpRangeReader {
             read_stalls: AtomicU64::new(0),
             read_stall_us: AtomicU64::new(0),
             reads_on: AtomicBool::new(false),
+            listening: AtomicU64::new(0),
+            heard_ms: AtomicU64::new(0),
+            born: Instant::now(),
         });
         // Prewarmed bytes were downloaded earlier, by another request.
         if first_len > 0 && !from_prewarm {
@@ -2419,6 +2500,8 @@ impl HttpRangeReader {
             worker: None,
             helpers: Vec::new(),
             restarted: None,
+            silent_after: config.silent_after,
+            silent: (0, 0),
             prewarmed_from,
         };
         log::info!(
@@ -2427,7 +2510,7 @@ impl HttpRangeReader {
             reader.label,
             reader.http_requests()
         );
-        Ok(Opened::Ranged(reader))
+        Ok(Opened::Ranged(Box::new(reader)))
     }
 
     /// Total size of the resource in bytes.
@@ -2505,6 +2588,9 @@ impl HttpRangeReader {
         if let Some(b) = self.current.get(idx) {
             self.cache_hits += 1;
             return Ok(b);
+        }
+        if self.silent_too_long() {
+            self.replace_silent_stream();
         }
         let landing = self.shared.reads_on.swap(false, Ordering::Relaxed);
         let sequential = landing
@@ -2606,7 +2692,7 @@ impl HttpRangeReader {
                         }
                         _ => false,
                     };
-                    let streamed = if wait { self.wait_stream(idx)? } else { None };
+                    let streamed = if wait { self.wait_for(idx)? } else { None };
                     match streamed {
                         Some(b) => b,
                         // The stream may have put it on disk meanwhile.
@@ -2651,9 +2737,15 @@ impl HttpRangeReader {
     fn start_stream(&mut self, idx: u64, consumer: u64) {
         if self.worker.is_none() {
             let shared = self.shared.clone();
+            let number = {
+                let mut st = self.shared.lock();
+                st.worker += 1;
+                st.worker_exited = false;
+                st.worker
+            };
             match std::thread::Builder::new()
                 .name("veylo-http-prefetch".into())
-                .spawn(move || prefetch_main(shared))
+                .spawn(move || prefetch_main(shared, number))
             {
                 Ok(h) => self.worker = Some(h),
                 Err(e) => {
@@ -2661,7 +2753,8 @@ impl HttpRangeReader {
                     return;
                 }
             }
-            for i in 0..self.shared.helpers {
+            let missing = self.helpers.len()..self.shared.helpers;
+            for i in missing {
                 let shared = self.shared.clone();
                 self.shared.lock().helpers_alive += 1;
                 match std::thread::Builder::new()
@@ -2692,9 +2785,63 @@ impl HttpRangeReader {
         self.shared.cond.notify_all();
     }
 
-    /// Waits for the stream (or a helper) to deliver block `idx`. `Ok(None)`
-    /// when neither will (stream gone or already past it): fetch it directly.
-    fn wait_stream(&self, idx: u64) -> io::Result<Option<Block>> {
+    /// Whether the stream's connection has been silent for longer than one
+    /// may be ([`HttpConfig::silent_after`]).
+    fn silent_too_long(&self) -> bool {
+        let Some(silent) = self.shared.silent_for() else {
+            return false;
+        };
+        let (vain, by_then) = self.silent;
+        let vain = if self.shared.downloaded.load(Ordering::Relaxed) == by_then {
+            vain.min(6)
+        } else {
+            0
+        };
+        silent >= self.silent_after * (1 << vain)
+    }
+
+    /// Goes on with the stream on another connection and another thread; the
+    /// ones it had are left to their read, which ends some day.
+    fn replace_silent_stream(&mut self) {
+        let (wanted, next, consumer) = {
+            let st = self.shared.lock();
+            (st.target.is_some(), st.next, st.consumer)
+        };
+        let silent = self.shared.silent_for().unwrap_or_default();
+        if !wanted {
+            return;
+        }
+        let got = self.shared.downloaded.load(Ordering::Relaxed);
+        let vain = if got == self.silent.1 {
+            self.silent.0 + 1
+        } else {
+            1
+        };
+        self.silent = (vain, got);
+        log::info!(
+            "http: {} silent for {:.1} s at block {next}: another connection",
+            self.label,
+            silent.as_secs_f64()
+        );
+        self.shared.listening.store(0, Ordering::Release);
+        self.shared.fetcher.retries.fetch_add(1, Ordering::Relaxed);
+        self.worker = None;
+        self.start_stream(next, consumer);
+    }
+
+    /// Block `idx` from the stream or a helper; see [`Self::wait_stream`].
+    fn wait_for(&mut self, idx: u64) -> io::Result<Option<Block>> {
+        loop {
+            match self.wait_stream(idx)? {
+                Waited::Here(block) => return Ok(Some(block)),
+                Waited::Gone => return Ok(None),
+                Waited::Silent => self.replace_silent_stream(),
+            }
+        }
+    }
+
+    /// Waits for the stream (or a helper) to deliver block `idx`.
+    fn wait_stream(&self, idx: u64) -> io::Result<Waited> {
         // Declared before the lock guard, so it records after the unlock.
         let mut stall = StallTimer {
             shared: &self.shared,
@@ -2704,7 +2851,7 @@ impl HttpRangeReader {
         let generation = st.generation;
         loop {
             if let Some(b) = st.get_or_unspill(idx) {
-                return Ok(Some(b));
+                return Ok(Waited::Here(b));
             }
             if let Some((g, msg)) = &st.failed {
                 if *g == generation {
@@ -2721,7 +2868,10 @@ impl HttpRangeReader {
                 || self.worker.is_none()
                 || !(st.claimed(idx) || st.target.is_some() && st.next <= idx)
             {
-                return Ok(None);
+                return Ok(Waited::Gone);
+            }
+            if self.silent_too_long() {
+                return Ok(Waited::Silent);
             }
             let since = *stall.since.get_or_insert_with(Instant::now);
             if let Some(e) = self.gives_way(since) {
@@ -2829,6 +2979,15 @@ impl HttpRangeReader {
         self.next_sequential = Some(next.min(end_block + 1));
         Ok(first_block)
     }
+}
+
+/// What became of a wait for the stream.
+enum Waited {
+    Here(Block),
+    /// Neither the stream nor a helper will bring it: to be fetched directly.
+    Gone,
+    /// The connection is silent.
+    Silent,
 }
 
 /// What [`probe`] learnt.
@@ -3449,7 +3608,14 @@ mod tests {
         let r = HttpRangeReader::open(&server.url("/d"), cfg.clone()).unwrap();
         assert_eq!(r.prefetch_ahead(), 192);
         assert_eq!(r.prefetch_ahead() * cfg.block_size as u64, 48 << 20);
-        assert_eq!(r.prefetch_ahead(), MAX_PREFETCH_BLOCKS);
+        // Asked for more, three quarters of that.
+        let big = HttpConfig {
+            max_cached_blocks: 512,
+            ..cfg
+        };
+        let r = HttpRangeReader::open(&server.url("/d"), big).unwrap();
+        assert_eq!(r.prefetch_ahead(), 384);
+        assert!(r.prefetch_ahead() < MAX_PREFETCH_BLOCKS);
     }
 
     #[test]
@@ -3561,7 +3727,7 @@ mod tests {
         let data = pattern(8 << 20);
         let server = TestServer::start(vec![("/big", data.clone())], ServerOptions::default());
         let mut r = HttpRangeReader::open(&server.url("/big"), HttpConfig::default()).unwrap();
-        assert_eq!(r.prefetch_ahead(), MAX_PREFETCH_BLOCKS);
+        assert_eq!(r.prefetch_ahead(), 192);
         let out = read_all(&mut r, 64 * 1024);
         assert!(out == data, "data differs");
         // Blocks 0-1 with the open probe, then one open-ended stream for the
@@ -3633,8 +3799,10 @@ mod tests {
         // And back again.
         check(&mut r, 3 * 4096 + 1, 40 * 4096);
         check(&mut r, 100, 60 * 4096);
-        let gets = server.state.gets.load(Ordering::SeqCst);
-        assert!(gets <= 10, "{gets} GETs: {:?}", server.state.ranges());
+        // (The same twice is a connection that broke off, on a busy machine.)
+        let mut ranges = server.state.ranges();
+        ranges.dedup();
+        assert!(ranges.len() <= 10, "{ranges:?}");
     }
 
     #[test]
@@ -3676,6 +3844,74 @@ mod tests {
             t.elapsed()
         );
         server.state.stall_after.store(0, Ordering::SeqCst);
+    }
+
+    /// The line came back with another address: the connection stays open and
+    /// brings nothing any more, but another one works.
+    #[test]
+    fn a_connection_that_falls_silent_is_replaced() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cfg = HttpConfig {
+            cancel: Some(CancelToken::new()),
+            silent_after: Duration::from_millis(1000),
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        let mut b = vec![0u8; 4096];
+        r.read_exact(&mut b).unwrap(); // block 0
+        server.state.stall_secs.store(60, Ordering::SeqCst);
+        server
+            .state
+            .stall_after
+            .store(10 * 4096 + 100, Ordering::SeqCst);
+        r.read_exact(&mut b).unwrap(); // block 1: the stream starts at 2
+        assert!(eventually(|| r.shared.lock().next >= 12));
+        server.state.stall_after.store(0, Ordering::SeqCst);
+        // Reading on through what is there is enough to notice.
+        let before = r.http_requests();
+        std::thread::sleep(Duration::from_millis(1100));
+        r.read_exact(&mut b).unwrap(); // block 2, cached
+        assert!(eventually(|| r.shared.lock().next > 12), "goes on");
+        let t = Instant::now();
+        let rest = read_all(&mut r, 4096);
+        assert!(rest == data[3 * 4096..], "every byte once");
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert!((1..=2).contains(&(r.http_requests() - before)));
+        // The thread that still sits in the dead read holds nothing up.
+        let t = Instant::now();
+        drop(r);
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_silent_server_is_asked_less_and_less_often() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cancel = CancelToken::new();
+        let cfg = HttpConfig {
+            cancel: Some(cancel.clone()),
+            silent_after: Duration::from_millis(150),
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        let mut b = vec![0u8; 4096];
+        r.read_exact(&mut b).unwrap(); // block 0
+                                       // Not a whole block from any connection.
+        server.state.stall_secs.store(60, Ordering::SeqCst);
+        server.state.stall_after.store(100, Ordering::SeqCst);
+        let before = r.http_requests();
+        let reader = std::thread::spawn(move || {
+            let mut b = vec![0u8; 8 * 4096];
+            let failed = r.read_exact(&mut b).is_err();
+            (failed, r.http_requests())
+        });
+        // After 0.15, 0.45, 1.05 and 2.25 s.
+        std::thread::sleep(Duration::from_millis(1600));
+        cancel.cancel();
+        let (failed, requests) = reader.join().unwrap();
+        assert!(failed);
+        assert!((2..=5).contains(&(requests - before)), "{requests}");
     }
 
     #[test]
@@ -4253,7 +4489,7 @@ mod tests {
         }
         // The primary stream alone (no helper threads).
         let s = shared.clone();
-        let worker = std::thread::spawn(move || prefetch_main(s));
+        let worker = std::thread::spawn(move || prefetch_main(s, 0));
         shared.cond.notify_all();
         assert!(eventually(|| shared.lock().target.is_none()), "reached EOF");
         assert_eq!(

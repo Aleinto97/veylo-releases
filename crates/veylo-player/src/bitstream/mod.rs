@@ -420,6 +420,54 @@ pub fn parse_sei_dynamic_hdr_metadata(rbsp: &[u8]) -> Option<DynamicHdrMetadata>
     None
 }
 
+/// What [`sei_without_hdr10_plus`] left of an SEI RBSP.
+pub(crate) enum SeiRest {
+    All,
+    Some(Vec<u8>),
+    Nothing,
+}
+
+/// An SEI RBSP without its HDR10+ messages. One that cannot be read to its
+/// end is left whole.
+pub(crate) fn sei_without_hdr10_plus(rbsp: &[u8]) -> SeiRest {
+    const HDR10_PLUS: [u8; 6] = [0xb5, 0, 0x3c, 0, 1, HDR10_PLUS_APPLICATION_IDENTIFIER];
+    let ff_coded = |pos: &mut usize| -> Option<u32> {
+        let mut value = 0u32;
+        loop {
+            let b = *rbsp.get(*pos)?;
+            *pos += 1;
+            value = value.checked_add(u32::from(b))?;
+            if b != 0xff {
+                return Some(value);
+            }
+        }
+    };
+    let (mut kept, mut left_out, mut pos) = (Vec::new(), false, 0);
+    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0)) {
+        let start = pos;
+        let message = (|| {
+            let kind = ff_coded(&mut pos)?;
+            let size = ff_coded(&mut pos)? as usize;
+            let payload = rbsp.get(pos..pos.checked_add(size)?)?;
+            pos += size;
+            Some(kind == SEI_USER_DATA_REGISTERED_ITU_T_T35 && payload.starts_with(&HDR10_PLUS))
+        })();
+        match message {
+            Some(true) => left_out = true,
+            Some(false) => kept.extend_from_slice(&rbsp[start..pos]),
+            None => return SeiRest::All,
+        }
+    }
+    match (left_out, kept.is_empty()) {
+        (false, _) => SeiRest::All,
+        (true, true) => SeiRest::Nothing,
+        (true, false) => {
+            kept.push(0x80);
+            SeiRest::Some(kept)
+        }
+    }
+}
+
 /// Validated mastering display chromaticities: `primaries` as red, green,
 /// blue CIE 1931 xy pairs and the white point. Each is `None` when it is
 /// absent in practice (all zero, or outside the 0..=1 chromaticity range).

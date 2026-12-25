@@ -4,6 +4,8 @@
 //! scaling lists) and slice segment headers. All parsers take an RBSP
 //! *without* the two-byte NAL header (see [`ParsedNal`]).
 
+use std::borrow::Cow;
+
 use super::{BitReader, ColorSignal};
 use crate::{ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction};
 
@@ -149,6 +151,26 @@ pub fn sei_dynamic_hdr_metadata(raw: &[u8]) -> Option<super::DynamicHdrMetadata>
         )),
         NAL_PREFIX_SEI | NAL_SUFFIX_SEI => super::sei_dynamic_hdr_metadata_from_ebsp(&raw[2..]),
         _ => None,
+    }
+}
+
+/// An SEI NAL unit (`raw`: 2-byte header + EBSP) without its HDR10+ messages:
+/// as it is when it has none, `None` when it has nothing else. Every other NAL
+/// unit is left alone.
+pub fn without_hdr10_plus(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let sei = HevcNalHeader::parse(raw)
+        .is_ok_and(|h| matches!(h.nal_unit_type, NAL_PREFIX_SEI | NAL_SUFFIX_SEI));
+    if !sei || !super::sei_may_carry_dynamic_hdr(&raw[2..]) {
+        return Some(Cow::Borrowed(raw));
+    }
+    match super::sei_without_hdr10_plus(&super::rbsp_from_ebsp(&raw[2..])) {
+        super::SeiRest::All => Some(Cow::Borrowed(raw)),
+        super::SeiRest::Nothing => None,
+        super::SeiRest::Some(rbsp) => {
+            let mut nal = raw[..2].to_vec();
+            super::ebsp_from_rbsp(&rbsp, &mut nal);
+            Some(Cow::Owned(nal))
+        }
     }
 }
 
@@ -2722,7 +2744,26 @@ pub(crate) mod tests {
             assert!(!is_dolby_vision_rpu_nal(&nal));
         }
 
-        // Dolby Vision RPU NAL type 62 (UNSPEC62).
+        // Dolby Vision RPU NAL type 62 (UNSPEC62), below. First: what is left
+        // of an SEI unit without its HDR10+.
+        let unit = |rbsp: &[u8]| [&[NAL_PREFIX_SEI << 1, 1][..], &ebsp(rbsp)].concat();
+        let t35 = &rbsp[..rbsp.len() - 1];
+        let light = [144, 4, 0, 0, 1, 0];
+        assert_eq!(without_hdr10_plus(&unit(&rbsp)), None, "nothing else in it");
+        let both = [&light[..], t35, &light, &[0x80]].concat();
+        let left = [&light[..], &light, &[0x80]].concat();
+        assert_eq!(without_hdr10_plus(&unit(&both)).unwrap(), unit(&left));
+        // Another T.35 message, a cut one and a picture stay as they are.
+        for kept in [
+            unit(&[4, 3, 0xb5, 0, 0x31, 0x80]),
+            unit(&[4, 90, 0xb5, 0, 0x3c, 0, 1, 4]),
+            unit(&[&light[..], &[0x80]].concat()),
+            vec![NAL_TRAIL_R << 1, 1, 4, 6, 0xb5, 0, 0x3c, 0, 1, 4],
+        ] {
+            let same = without_hdr10_plus(&kept);
+            assert!(matches!(same, Some(Cow::Borrowed(n)) if n == kept));
+        }
+
         let mut dv_nal = HevcNalHeader {
             nal_unit_type: NAL_UNSPEC62,
             nuh_layer_id: 0,
