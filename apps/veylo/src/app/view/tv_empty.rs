@@ -23,14 +23,6 @@ impl Fix {
             Fix::Everything => tr!("Show everything"),
         }
     }
-    fn icon(self) -> &'static icons::Icon {
-        match self {
-            Fix::Providers => &icons::STACK,
-            Fix::Retry => &icons::REFRESH,
-            Fix::Home => &icons::HOUSE,
-            Fix::Everything => &icons::STACK,
-        }
-    }
 }
 /// What the empty `page` says and offers; `loading` while the catalogs are still arriving,
 /// `filtered` when the Library shows only films or only series.
@@ -70,7 +62,7 @@ pub(in crate::app) fn step(at: usize, n: usize, key: TvKey) -> Option<usize> {
 impl App {
     /// Settings, on Providers.
     pub(super) fn tv_open_providers(&mut self) {
-        self.nav(Page::Settings);
+        self.go(Page::Settings);
         self.tv.settings.cat = tv_settings::CATS
             .iter()
             .position(|(name, _)| *name == "Providers")
@@ -140,7 +132,7 @@ impl App {
             let resp = ui.interact(r, id.with(i), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, fix.label()));
             let on = keys && at == i && !self.tv.pointer.on;
-            tv_glass_pill(&p, r, fix.label(), fix.icon(), on, resp.hovered(), u);
+            tv_glass_pill(&p, r, fix.label(), on, resp.hovered(), u);
             if resp.clicked_by(PointerButton::Primary) {
                 go = Some(*fix);
                 at = i;
@@ -151,7 +143,7 @@ impl App {
         match go {
             Some(Fix::Providers) => self.tv_open_providers(),
             Some(Fix::Retry) => self.refresh(),
-            Some(Fix::Home) => self.nav(Page::Home),
+            Some(Fix::Home) => self.go(Page::Home),
             Some(Fix::Everything) => self.tv.library.kind = tv_library::Kind::All,
             None => {}
         }

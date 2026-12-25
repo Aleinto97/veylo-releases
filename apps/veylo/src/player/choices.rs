@@ -346,6 +346,16 @@ impl EpisodeChoices {
         self.current.and_then(|i| self.choose(i))
     }
 
+    /// "S1 E4 · The title" of the episode with this id.
+    pub fn line_of(&self, video_id: &str) -> Option<String> {
+        let e = self.choose(find_episode_index(&self.list, video_id)?)?;
+        Some(if e.title.is_empty() {
+            e.tag
+        } else {
+            format!("{} · {}", e.tag, e.title)
+        })
+    }
+
     pub fn rows(&self) -> Vec<Row> {
         self.list
             .iter()

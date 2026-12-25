@@ -2,14 +2,6 @@
 //! layout plan of the bars, notices and the title line.
 use super::*;
 
-/// Lucide `rotate-ccw`: the centre play once the film has ended.
-pub(super) static REPLAY: Icon = Icon {
-    prims: &[
-        Prim::Path("M3 12a9 9 0 1 0 9-9a9.75 9.75 0 0 0-6.74 2.74L3 8"),
-        Prim::Path("M3 3v5h5"),
-    ],
-    fillable: false,
-};
 /// Lucide `minimize`: leave full screen (the corners point inwards).
 pub(super) static SHRINK: Icon = Icon {
     prims: &[Prim::Path(
@@ -562,8 +554,7 @@ pub(super) fn thumb_shadow(p: &egui::Painter, c: egui::Pos2, d: f32, alpha: f32)
 
 /// A HUD control drawn with a Lucide icon. Bare at rest, it warms under the hand
 /// or focus; `lit` marks a live state (menu open, full screen) with a pearl disc
-/// and a black icon; `disc` is the transport in the middle of the picture, which
-/// has no scrim behind it and so carries its own dark disc with a thin edge.
+/// and a black icon.
 /// A `label` makes it a pill. The tooltip carries the accessible label.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn icon_button(
@@ -572,6 +563,45 @@ pub(super) fn icon_button(
     r: egui::Rect,
     icon: &'static Icon,
     label: &str,
+    tip: &str,
+    lit: bool,
+    hud: &Hud,
+    t: f32,
+) -> egui::Response {
+    button(ui, id, r, Face::Icon(icon, label), tip, lit, false, hud, t)
+}
+
+/// The transport in the middle of the picture, which has no scrim behind it and so carries
+/// its own dark disc with a thin edge: a sign, or words. `lit`: it is held, and shines like
+/// the lamp beside a player's pause key.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn disc_button(
+    ui: &egui::Ui,
+    id: egui::Id,
+    r: egui::Rect,
+    face: Face,
+    tip: &str,
+    lit: bool,
+    hud: &Hud,
+    t: f32,
+) -> egui::Response {
+    button(ui, id, r, face, tip, lit, true, hud, t)
+}
+
+/// What a control shows.
+#[derive(Clone, Copy)]
+pub(super) enum Face<'a> {
+    /// An icon, with a word beside it where that is not empty.
+    Icon(&'static Icon, &'a str),
+    Word(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button(
+    ui: &egui::Ui,
+    id: egui::Id,
+    r: egui::Rect,
+    face: Face,
     tip: &str,
     lit: bool,
     disc: bool,
@@ -602,15 +632,19 @@ pub(super) fn icon_button(
     let body = egui::Rect::from_center_size(r.center(), r.size() * scale);
     let radius = body.height() / 2.;
     let ink = if disc {
+        let time = ui.style().animation_time;
+        let on = ui
+            .ctx()
+            .animate_bool_with_time(id.with("lit"), lit, time.min(0.16));
         let fill = rgba(10, 11, 15, DISC_REST).lerp_to_gamma(rgba(18, 19, 24, DISC_HOT), hot);
-        p.rect_filled(body, radius, tone(fill, t));
+        p.rect_filled(body, radius, tone(fill.lerp_to_gamma(PEARL, on), t));
         p.rect_stroke(
             body,
             radius,
             egui::Stroke::new(1.0_f32, tone(edge().lerp_to_gamma(sheen(), hot), t)),
             egui::StrokeKind::Inside,
         );
-        PEARL
+        PEARL.lerp_to_gamma(C::BLACK, on)
     } else if lit {
         p.rect_filled(body, radius, tone(PEARL, t));
         C::BLACK
@@ -622,6 +656,19 @@ pub(super) fn icon_button(
     };
     let ink = tone(ink, t);
     let c = body.center();
+    let (icon, label) = match face {
+        Face::Icon(icon, label) => (icon, label),
+        Face::Word(word) => {
+            let size = if large { 15. } else { 16. };
+            let g = p.layout_no_wrap(word.to_owned(), strong(size * scale * u), C::WHITE);
+            p.galley_with_override_text_color(c - g.size() / 2., g, ink);
+            if resp.has_focus() {
+                ring(p, body, radius, t);
+            }
+            crate::glass::orb_tip(ui, &resp, r, tip);
+            return resp;
+        }
+    };
     let glyph = scale
         * u
         * if large {
@@ -1385,23 +1432,22 @@ pub(super) fn pill_width(ui: &egui::Ui, label: &str, hud: &Hud) -> f32 {
     let g = ui
         .painter()
         .layout_no_wrap(label.to_owned(), strong(13.5 * u), C::WHITE);
-    g.size().x + 18. * u + 6. * u + 2. * 14. * u
+    g.size().x + 2. * 18. * u
 }
 
-/// A glass pill button over the picture: lamp-filled when `accent`, focus ring, accessible
+/// A glass pill button over the picture, a word and nothing else: lamp-filled when `accent`, focus ring, accessible
 /// label. Used by the prompts and the error panel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pill_button(
     ui: &egui::Ui,
     id: egui::Id,
     r: egui::Rect,
-    icon: &'static Icon,
     label: &str,
     accent: bool,
     glass: bool,
     hud: &Hud,
 ) -> egui::Response {
-    pill_button_alpha(ui, id, r, icon, label, accent, glass, hud, 1.)
+    pill_button_alpha(ui, id, r, label, accent, glass, hud, 1.)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1409,7 +1455,6 @@ pub(super) fn pill_button_alpha(
     ui: &egui::Ui,
     id: egui::Id,
     r: egui::Rect,
-    icon: &'static Icon,
     label: &str,
     accent: bool,
     glass: bool,
@@ -1448,26 +1493,8 @@ pub(super) fn pill_button_alpha(
         p.rect_filled(r, radius, tone(white(if hot { 0.16 } else { 0.09 }), t));
         tone(PEARL, t)
     };
-    let u = hud.u;
-    let glyph = 18. * u;
-    let g = p.layout_no_wrap(label.to_owned(), strong(13.5 * u), C::WHITE);
-    let gap = 6. * u;
-    let x = r.center().x - (glyph + gap + g.size().x) / 2.;
-    icons::paint(
-        p,
-        egui::Rect::from_center_size(
-            egui::pos2(x + glyph / 2., r.center().y),
-            egui::Vec2::splat(glyph),
-        ),
-        icon,
-        ink,
-        accent,
-    );
-    p.galley_with_override_text_color(
-        egui::pos2(x + glyph + gap, r.center().y - g.size().y / 2.),
-        g,
-        ink,
-    );
+    let g = p.layout_no_wrap(label.to_owned(), strong(13.5 * hud.u), C::WHITE);
+    p.galley_with_override_text_color(r.center() - g.size() / 2., g, ink);
     if resp.has_focus() {
         ring(p, r, radius, t);
     }
@@ -1506,13 +1533,6 @@ impl NoticeButton {
             NoticeButton::Retry => tr!("Retry"),
             NoticeButton::Switch => tr!("Switch source"),
             NoticeButton::Close => tr!("Close"),
-        }
-    }
-    pub(super) fn icon(self) -> &'static Icon {
-        match self {
-            NoticeButton::Retry => &icons::REFRESH,
-            NoticeButton::Switch => &icons::LAYERS,
-            NoticeButton::Close => &icons::CLOSE,
         }
     }
 }
@@ -1637,18 +1657,7 @@ impl Notice {
             for (n, (b, bw)) in items.iter().enumerate() {
                 let br = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(*bw, 40. * u));
                 let accent = row.start + n == 0;
-                if pill_button(
-                    ui,
-                    hid.with(b.key()),
-                    br,
-                    b.icon(),
-                    b.label(),
-                    accent,
-                    false,
-                    hud,
-                )
-                .clicked()
-                {
+                if pill_button(ui, hid.with(b.key()), br, b.label(), accent, false, hud).clicked() {
                     pressed = Some(*b);
                 }
                 x += bw + 10. * u;

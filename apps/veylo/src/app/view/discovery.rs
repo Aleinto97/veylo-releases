@@ -270,7 +270,7 @@ impl App {
     }
     fn choose(&mut self, channel: Option<usize>) {
         if channel == Some(MOOD) {
-            self.nav(Page::Search);
+            self.go(Page::Search);
             self.switch_search(true);
             return;
         }
@@ -363,7 +363,7 @@ impl App {
                         self.refresh()
                     }
                     if btn(ui, word!("Settings"), false) {
-                        self.nav(Page::Settings)
+                        self.go(Page::Settings)
                     }
                 }
             });
@@ -435,8 +435,7 @@ impl App {
             let mut go = None;
             match turn {
                 Some(stage::Turn::Choose(i)) => go = Some(first + i),
-                Some(stage::Turn::Next) if picks => go = Some((current + 1) % pool.len()),
-                Some(stage::Turn::Next) => self.nav(Page::Picks),
+                Some(stage::Turn::Next) => go = Some((current + 1) % pool.len()),
                 None => {}
             }
             let mut shift = 0;
@@ -473,7 +472,7 @@ impl App {
             inset(ui, |ui| {
                 self.resume_shelf(ui, resume);
                 for (name, films) in shelves {
-                    self.shelf(ui, name, films);
+                    self.shelf(ui, say(name), films);
                 }
                 ui.add_space(30.);
             });
@@ -672,17 +671,10 @@ impl App {
                     let sub_y = r.bottom() - 18.;
                     let name_y = sub_y - 19. - name.size().y;
                     p.galley(pos2(r.left() + 14., name_y), name, WHITE);
-                    // Play icon + resume context line.
-                    icons::paint(
-                        p,
-                        Rect::from_center_size(pos2(r.left() + 20., sub_y - 7.), Vec2::splat(12.)),
-                        &icons::PLAY,
-                        WHITE,
-                        true,
-                    );
-                    let sub_g = limited(p, &sub_line, strong(13.), GREY, r.width() - 46., 1);
+                    // Where it goes on.
+                    let sub_g = limited(p, &sub_line, strong(13.), GREY, r.width() - 28., 1);
                     p.galley(
-                        pos2(r.left() + 32., sub_y - 7. - sub_g.size().y * 0.5),
+                        pos2(r.left() + 14., sub_y - 7. - sub_g.size().y * 0.5),
                         sub_g,
                         GREY,
                     );
@@ -1079,7 +1071,6 @@ impl Duel {
 #[derive(Clone, Copy)]
 enum KeyHint {
     Text(&'static str),
-    Icon(&'static icons::Icon),
     /// A bare trailing icon (e.g. close on an active removable mood chip), not inside a keycap box.
     PlainIcon(&'static icons::Icon),
 }
@@ -1146,7 +1137,6 @@ fn pill_metrics(size: Size) -> (f32, f32, f32, f32, f32) {
 fn keycap_width(ui: &Ui, hint: KeyHint) -> f32 {
     match hint {
         KeyHint::Text(s) => (text_width(ui, s, strong(12.)) + 12.).max(22.),
-        KeyHint::Icon(_) => 22.,
         KeyHint::PlainIcon(_) => 14.,
     }
 }
@@ -1281,7 +1271,7 @@ fn pill_with_keycap(ui: &mut Ui, lamp: C, it: Pill, hint: Option<KeyHint>) -> Re
                 false,
             );
         }
-        KeyHint::Text(_) | KeyHint::Icon(_) => {
+        KeyHint::Text(s) => {
             let cap_r =
                 Rect::from_center_size(pos2(x + cap_w / 2., r.center().y), vec2(cap_w, 22.));
             let (cap_fill, cap_stroke) = if ink == C::BLACK {
@@ -1294,22 +1284,8 @@ fn pill_with_keycap(ui: &mut Ui, lamp: C, it: Pill, hint: Option<KeyHint>) -> Re
             };
             p.rect_filled(cap_r, 6., cap_fill);
             p.rect_stroke(cap_r, 6., cap_stroke, StrokeKind::Inside);
-            match hint {
-                KeyHint::Text(s) => {
-                    let g = p.layout_no_wrap(s.to_owned(), strong(12.), ink_dim);
-                    p.galley_with_override_text_color(cap_r.center() - g.size() * 0.5, g, ink_dim);
-                }
-                KeyHint::Icon(ic) => {
-                    icons::paint(
-                        p,
-                        Rect::from_center_size(cap_r.center(), Vec2::splat(13.)),
-                        ic,
-                        ink_dim,
-                        false,
-                    );
-                }
-                KeyHint::PlainIcon(_) => {}
-            }
+            let g = p.layout_no_wrap(s.to_owned(), strong(12.), ink_dim);
+            p.galley_with_override_text_color(cap_r.center() - g.size() * 0.5, g, ink_dim);
         }
     }
     if resp.has_focus() {
@@ -2379,7 +2355,7 @@ impl App {
                     ui.spacing_mut().item_spacing = vec2(10., 8.);
                     let keys = shows_keyboard_hints(ui, wide);
                     let sz = if wide { Size::Normal } else { Size::Small };
-                    let skip = Pill::new(tr!("Skip")).icon(&icons::NEXT).size(sz);
+                    let skip = Pill::new(tr!("Skip")).size(sz);
                     if activate(pill_with_keycap(
                         ui,
                         MIST,
@@ -2388,7 +2364,7 @@ impl App {
                     )) {
                         pass = Some(false);
                     }
-                    let neither = Pill::new(tr!("Neither")).icon(&icons::CLOSE).size(sz);
+                    let neither = Pill::new(tr!("Neither")).size(sz);
                     if activate(pill_with_keycap(
                         ui,
                         MIST,
@@ -2398,16 +2374,8 @@ impl App {
                         pass = Some(true);
                     }
                     if !wide {
-                        let other_icon = if self.duel.phone_side == 0 {
-                            &icons::ARROW_RIGHT
-                        } else {
-                            &icons::ARROW_LEFT
-                        };
                         let sw_lbl = format!("{} / 2", self.duel.phone_side + 1);
-                        let sw = Pill::new(&sw_lbl)
-                            .icon(other_icon)
-                            .size(Size::Small)
-                            .look(Look::Solid);
+                        let sw = Pill::new(&sw_lbl).size(Size::Small).look(Look::Solid);
                         if activate(pill(ui, self.accent, sw).tip(tr!("Compare the other title"))) {
                             self.duel.phone_side = 1 - self.duel.phone_side.min(1);
                         }
@@ -2621,11 +2589,7 @@ impl App {
                     {
                         open = true;
                     }
-                    let p_orb = Orb {
-                        size: 34.,
-                        ..Default::default()
-                    };
-                    if activate(orb(ui, lamp, &icons::PLAY, tr!("Play"), p_orb)) {
+                    if activate(pill(ui, lamp, Pill::new(tr!("Play")).size(Size::Small))) {
                         play = true;
                     }
                     let rm_orb = Orb {
@@ -2702,6 +2666,7 @@ impl App {
         );
         let extra = self.extra_shared(m);
         let depth = self.depth_shared(m);
+        let known = self.extra_shared(m).and_then(|a| a.rating.clone());
         let backdrop = extra
             .as_ref()
             .and_then(|a| a.backdrop.clone())
@@ -2900,10 +2865,10 @@ impl App {
         let action_row_h = if small { 44. } else { 48. };
         let action_gap = if small { 6. } else { 8. };
         let show_keys = shows_keyboard_hints(ui, !compact);
-        let keep_hint = show_keys.then_some(KeyHint::Icon(if side == 0 {
-            &icons::ARROW_LEFT
+        let keep_hint = show_keys.then_some(KeyHint::Text(if side == 0 {
+            tr!("Left")
         } else {
-            &icons::ARROW_RIGHT
+            tr!("Right")
         }));
         let play_label = if backend::in_progress(&f) {
             tr!("Resume")
@@ -2986,10 +2951,9 @@ impl App {
         }
 
         // Wrapped facts chips: ScoresPill + Runtime + Year + Genres (never clipped at 360/390/800).
-        let rating = m
-            .raw
-            .get("imdbRating")
-            .and_then(|v| v.as_str())
+        let rating = known
+            .as_deref()
+            .or_else(|| m.raw.get("imdbRating").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty());
         let runtime = m.raw["runtime"].as_str().filter(|s| !s.is_empty());
         let rt_score = depth.as_ref().and_then(|d| d.scores.tomatometer);
@@ -3134,11 +3098,7 @@ impl App {
         {
             let mut slot = place(ui, idx, play_w, "play");
             idx += 1;
-            if activate(pill(
-                &mut slot,
-                card_lamp,
-                Pill::new(play_label).icon(&icons::PLAY).size(size),
-            )) {
+            if activate(pill(&mut slot, card_lamp, Pill::new(play_label).size(size))) {
                 verdict = Some(Verdict::Play);
             }
         }

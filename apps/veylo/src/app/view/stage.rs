@@ -121,6 +121,11 @@ impl App {
             if !url.starts_with("https://") || firsts[..i.min(3)].contains(&url) {
                 continue;
             }
+            // Cinemeta's logos are close to a megabyte each: one is asked for only when the
+            // title's details, which name a light one, have come without.
+            if waiting && url.starts_with("https://images.metahub.space/logo/") {
+                break;
+            }
             match self.art.get(ctx, url, art::LOGO_SIZE) {
                 Some((tex, _)) => {
                     if self.art.scene(&tex).logo_ok && (0.65..9.).contains(&tex.aspect_ratio()) {
@@ -146,6 +151,10 @@ impl App {
             .titled
             .as_ref()
             .map_or(Duration::ZERO, |(_, at)| at.elapsed());
+        // In Italian a logo that may be the English one waits for the Italian to say it is there.
+        if crate::lang::italian() && !settled && held < HOLD {
+            mark = None;
+        }
         let hold = mark.is_none() && waiting && held < HOLD;
         if hold {
             ctx.request_repaint_after(HOLD - held);
@@ -363,23 +372,64 @@ impl App {
         let current = Id::unique("hero-current");
         let previous = Id::unique("hero-previous");
         let still = self.reduce_motion || self.software_ui;
+        let mut art = art;
+        // A title's page opens with this picture: it grows out of the poster that was pressed.
+        let flight = if detail {
+            self.motion.mark(&p, Part::Room);
+            self.motion.flight(r, 0.)
+        } else {
+            None
+        };
+        let (frame, p) = match &flight {
+            Some(f) => (f.rect, p.with_clip_rect(viewport)),
+            None => (r, p),
+        };
+        let lent = Id::unique("hero-lent");
+        if let Some(card) = flight.as_ref().and_then(|f| f.card.clone()) {
+            // The poster first, lent until the page's own picture comes up over it.
+            self.revealed = None;
+            ui.ctx().data_mut(|d| {
+                d.remove::<(egui::TextureHandle, Vec2)>(previous);
+                d.remove::<(egui::TextureHandle, Vec2)>(current);
+                if let Some(t) = &card.picture {
+                    d.insert_temp(current, (t.clone(), card.keep));
+                    d.insert_temp(lent, t.id());
+                    // It is there already: it does not rise as a first picture does.
+                    let then = Instant::now().checked_sub(Duration::from_secs(1));
+                    self.revealed = Some((t.id(), then.unwrap_or_else(Instant::now)));
+                }
+            });
+        }
+        let alone = flight.as_ref().is_some_and(|f| f.alone);
+        if detail && (alone || art.is_none()) {
+            let ctx = ui.ctx();
+            let kept = ctx.data(|d| d.get_temp::<(egui::TextureHandle, Vec2)>(current));
+            let ours = ctx.data(|d| d.get_temp::<egui::TextureId>(lent));
+            if let Some((t, _)) = kept.filter(|(t, _)| ours == Some(t.id())) {
+                art = Some((t, MIST));
+            }
+        }
+        if let Some(f) = &flight {
+            f.ground(&p);
+        }
         if let Some((tex, _)) = &art {
             let ctx = ui.ctx();
             if self.revealed.is_some_and(|(id, _)| id != tex.id()) {
-                let was = ctx.data(|d| d.get_temp::<(egui::TextureHandle, f32)>(current));
+                let was = ctx.data(|d| d.get_temp::<(egui::TextureHandle, Vec2)>(current));
                 match was.filter(|(old, _)| !still && old.id() != tex.id()) {
                     Some(old) => ctx.data_mut(|d| {
                         d.insert_temp(previous, old);
                     }),
-                    None => ctx.data_mut(|d| d.remove::<(egui::TextureHandle, f32)>(previous)),
+                    None => ctx.data_mut(|d| d.remove::<(egui::TextureHandle, Vec2)>(previous)),
                 }
                 self.revealed = Some((tex.id(), Instant::now()));
             }
             if ctx
-                .data(|d| d.get_temp::<(egui::TextureHandle, f32)>(current))
+                .data(|d| d.get_temp::<(egui::TextureHandle, Vec2)>(current))
                 .is_none_or(|(t, _)| t.id() != tex.id())
             {
-                ctx.data_mut(|d| d.insert_temp(current, (tex.clone(), scene.focus.x)));
+                let keep = vec2(scene.focus.x, 0.3);
+                ctx.data_mut(|d| d.insert_temp(current, (tex.clone(), keep)));
             }
             let (_, at) = *self
                 .revealed
@@ -389,7 +439,7 @@ impl App {
             let mut wash = 1.;
             let mut under = None;
             if !still {
-                match ctx.data(|d| d.get_temp::<(egui::TextureHandle, f32)>(previous)) {
+                match ctx.data(|d| d.get_temp::<(egui::TextureHandle, Vec2)>(previous)) {
                     // Between films: the new picture comes up over the old one.
                     Some(old) if elapsed < CROSS_FADE => {
                         shown = ease_out(elapsed / CROSS_FADE);
@@ -398,7 +448,7 @@ impl App {
                         ctx.request_repaint();
                     }
                     Some(_) => {
-                        ctx.data_mut(|d| d.remove::<(egui::TextureHandle, f32)>(previous));
+                        ctx.data_mut(|d| d.remove::<(egui::TextureHandle, Vec2)>(previous));
                     }
                     // The first picture rises out of the room.
                     None if elapsed < REVEAL => {
@@ -411,16 +461,37 @@ impl App {
                 }
             }
             self.wash = Some((scene.wash, wash));
-            if let Some((old, focus)) = &under {
-                let uv = art::cover_uv(old.aspect_ratio(), r.aspect_ratio(), *focus, 0.3);
-                art::sheet(&p, r, &[0., 1.], rows, Some((old.id(), uv)), |_, y| {
-                    white(art::ramp(mask, y))
+            // In the poster's place it has edges; at home it dissolves into the page.
+            let (soft, up) = flight.as_ref().map_or((1., 1.), |f| (f.way, f.up));
+            let mask = |y: f32| egui::lerp(1.0..=art::ramp(mask, y), soft) * up;
+            let shape = frame.aspect_ratio();
+            if let Some((old, keep)) = &under {
+                let uv = art::cover_uv(old.aspect_ratio(), shape, keep.x, keep.y);
+                art::sheet(&p, frame, &[0., 1.], rows, Some((old.id(), uv)), |_, y| {
+                    white(mask(y))
                 });
             }
-            let uv = art::cover_uv(tex.aspect_ratio(), r.aspect_ratio(), scene.focus.x, 0.3);
-            art::sheet(&p, r, &[0., 1.], rows, Some((tex.id(), uv)), |_, y| {
-                white(art::ramp(mask, y) * shown)
+            let keep = ui
+                .ctx()
+                .data(|d| d.get_temp::<(egui::TextureHandle, Vec2)>(current));
+            let keep = keep.map_or(vec2(scene.focus.x, 0.3), |(_, k)| k);
+            let uv = art::cover_uv(tex.aspect_ratio(), shape, keep.x, keep.y);
+            art::sheet(&p, frame, &[0., 1.], rows, Some((tex.id(), uv)), |_, y| {
+                white(mask(y) * shown)
             });
+        }
+        if detail {
+            self.motion.hero(Pane {
+                rect: r,
+                radius: 0.,
+                picture: art.as_ref().map(|(t, _)| t.clone()),
+                keep: vec2(scene.focus.x, 0.3),
+                soft: true,
+            });
+            self.motion.mark(&p, Part::Shade);
+        }
+        let p = ui.painter_at(r);
+        if art.is_some() {
             // Shade for the copy: from the left, and (on the stage) from above and below.
             if detail {
                 let across = [(0., 0.91), (0.5, 0.48), (0.85, 0.)];
@@ -446,11 +517,14 @@ impl App {
             // Nothing on stage yet: the next picture rises out of the dark instead of
             // crossing over a film the viewer has already left.
             ui.ctx().data_mut(|d| {
-                d.remove::<(egui::TextureHandle, f32)>(current);
-                d.remove::<(egui::TextureHandle, f32)>(previous);
+                d.remove::<(egui::TextureHandle, Vec2)>(current);
+                d.remove::<(egui::TextureHandle, Vec2)>(previous);
             });
         }
 
+        if detail {
+            self.motion.mark(&p, Part::Words(0));
+        }
         let left = r.left() + g;
         let beside = if below || tray_size.x == 0. {
             0.
@@ -460,10 +534,10 @@ impl App {
         let reach = w - 2. * g - beside;
         let column = reach.min(if detail { 780. } else { 640. });
         let data = meta.as_deref();
-        let rating = m
-            .raw
-            .get("imdbRating")
-            .and_then(|v| v.as_str())
+        let rating = extra
+            .as_deref()
+            .and_then(|a| a.rating.as_deref())
+            .or_else(|| m.raw.get("imdbRating").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty())
             .or_else(|| data.map(|t| t.rating.as_str()).filter(|s| !s.is_empty()));
         let runtime = m.raw["runtime"]
@@ -598,12 +672,10 @@ impl App {
             // The logo is on its way: keep its place rather than flash the name as text.
         } else if let Some(tex) = mark {
             let size = tex.resolution_vec2() * (slot / tex.resolution_vec2()).min_elem().min(1.6);
-            p.image(
-                tex.id(),
-                Rect::from_min_size(pos2(left, y - size.y), size),
-                art::full(),
-                C::WHITE,
-            );
+            let from = motion::painted(ui.ctx(), ui.layer_id());
+            let at = Rect::from_min_size(pos2(left, y - size.y), size);
+            p.image(tex.id(), at, art::full(), C::WHITE);
+            self.motion.name(&p, m.key(), at, from);
         } else {
             let wide = viewport.width();
             let mut size = if detail {
@@ -656,7 +728,7 @@ impl App {
                             &genres
                                 .iter()
                                 .take(3)
-                                .cloned()
+                                .map(|g| say(g))
                                 .collect::<Vec<_>>()
                                 .join(", "),
                         );
@@ -693,9 +765,9 @@ impl App {
         ui.spacing_mut().item_spacing.x = if w <= 430. { 8. } else { 10. };
         let (mut label, target_ep) = series_primary_cta(m, &f, data);
         // A narrow phone has no room for every word here, and what ran over left the screen: an
-        // episode goes without "Resume" (the play sign says it), Details becomes its icon.
+        // episode goes without "Resume" (the button's light says it), Details becomes its icon.
         let after = Orb::default().size + ui.spacing().item_spacing.x;
-        let play = |label: &str| Pill::new(label).icon(&icons::PLAY).width(ui);
+        let play = |label: &str| Pill::new(label).width(ui);
         if detail && play(&label) + 3. * after > bar.width() {
             if let Some((_, episode)) = label.split_once(' ') {
                 label = episode.to_owned();
@@ -708,13 +780,13 @@ impl App {
             self.play(&f, target_ep, false);
         }
         if detail {
-            if feedback(ui, Change::Saved, f.saved, accent) {
+            if feedback(ui, &f, Change::Saved, f.saved, accent) {
                 self.change(&f, Change::Saved);
             }
-            if feedback(ui, Change::Like, f.liked > 0, accent) {
+            if feedback(ui, &f, Change::Like, f.liked > 0, accent) {
                 self.change(&f, Change::Like);
             }
-            if feedback(ui, Change::Dislike, f.liked < 0, accent) {
+            if feedback(ui, &f, Change::Dislike, f.liked < 0, accent) {
                 self.change(&f, Change::Dislike);
             }
             if w >= 980. {
@@ -737,22 +809,18 @@ impl App {
             }
             let picks = self.page == Page::Picks;
             if picks && w > 520. {
-                if feedback(ui, Change::Saved, f.saved, accent) {
+                if feedback(ui, &f, Change::Saved, f.saved, accent) {
                     self.change(&f, Change::Saved);
                 }
-                if feedback(ui, Change::Like, f.liked > 0, accent) {
+                if feedback(ui, &f, Change::Like, f.liked > 0, accent) {
                     self.change(&f, Change::Like);
                 }
             }
-            if feedback(ui, Change::Dislike, f.liked < 0, accent) {
+            if feedback(ui, &f, Change::Dislike, f.liked < 0, accent) {
                 self.change(&f, Change::Dislike);
             }
-            let onward = if picks {
-                tr!("Next pick")
-            } else {
-                tr!("More picks")
-            };
-            if activate(orb(ui, accent, &icons::ARROW_RIGHT, onward, Orb::default())) {
+            // Past the four of the tray: a finger or a key turns to them, a mouse has this.
+            if picks && w > 520. && action(ui, word!("Next pick"), false, accent, false) {
                 turn = Some(Turn::Next);
             }
         }

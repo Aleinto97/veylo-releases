@@ -62,7 +62,7 @@ for line in SRC.read_text(encoding="utf-8").splitlines():
         )
     )
     count += 1
-assert count >= 60, count
+assert count >= 50, count
 with open(OUT, "w", encoding="utf-8") as fh:
     fh.write("\n".join(out) + "\n")
 print(f"{count} icons -> {OUT}")

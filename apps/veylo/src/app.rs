@@ -87,6 +87,8 @@ enum Msg {
     ClipUnavailable(u64, String),
     Changed(Film, bool),
     Forgotten(bool),
+    /// The source chosen for the film being opened (its number): what it says of itself.
+    Found(u64, String),
     /// Something to tell the viewer about work done in the background.
     Note(&'static str),
     Providers(u64, Vec<addons::Row>),
@@ -488,6 +490,10 @@ pub struct App {
     place_id: u64,
     /// The titles' pages Back returns through.
     trail: Vec<places::Step>,
+    /// How one page gives way to the next.
+    motion: view::Motion,
+    /// The dark room, from Play until the film's first picture.
+    lights: Option<view::Lights>,
     /// The details of the title on a television's stage (see [`App::stage_meta`]).
     staged: (String, Option<Arc<TitleMeta>>),
     /// Shared with the film page's frame (see `view::details`), never copied per frame.
@@ -637,6 +643,8 @@ impl App {
             place: None,
             place_id: 0,
             trail: vec![],
+            motion: Default::default(),
+            lights: None,
             staged: Default::default(),
             similar: Default::default(),
             detail: None,
@@ -1616,6 +1624,9 @@ impl App {
         self.cancel_open();
         let opener = self.opener();
         self.opening = true;
+        if self.player.is_none() {
+            self.lights = Some(view::Lights::new(None, launch.title.clone(), String::new()));
+        }
         self.begin_open(opener.open(launch, start, lineup, others, failed));
     }
     fn play(&mut self, m: &Film, episode: Option<String>, download: bool) {
@@ -1720,6 +1731,18 @@ impl App {
         let id = self.play_id;
         let opener = self.opener();
         self.opening = true;
+        // Which episode it is, as far as that is known; the one after a watched one is not yet.
+        let named = known_episodes.as_ref().and_then(|e| e.line_of(&video));
+        let line = named
+            .or_else(|| backend::episode_label(&video).filter(|_| episodic))
+            .filter(|_| !advance_next)
+            .unwrap_or_else(|| tr!("Finding the best source").to_owned());
+        self.lights = Some(view::Lights::new(
+            Some(m.clone()),
+            m.title().into_owned(),
+            line,
+        ));
+        let jobs = self.jobs.clone();
         self.begin_open(async move {
             let mut episodes = match known_episodes {
                 Some(mut e) => {
@@ -1772,6 +1795,8 @@ impl App {
                 let Some(src) = source.filter(|s| s.kind == backend::SourceKind::Direct) else {
                     return Msg::Playing(id, Err(why.into()));
                 };
+                let language = backend::stream_language();
+                jobs.post(Msg::Found(id, opening::said(&src, language.as_deref())));
                 sources.mark_current(&src.url);
                 (src.url, src.headers)
             };
@@ -2199,8 +2224,17 @@ impl App {
                         *items = Some(list);
                     }
                 }
+                Msg::Found(id, line) if id == self.play_id && self.opening => {
+                    if let Some(l) = self.lights.as_mut() {
+                        l.at(view::LightStep::Found);
+                        l.say(line);
+                    }
+                }
                 Msg::OpeningNext(id) if id == self.play_id && self.opening => {
                     self.opening_next = true;
+                    if let Some(l) = self.lights.as_mut() {
+                        l.say(tr!("Trying another source").into());
+                    }
                     if let Some(p) = self.player.as_mut() {
                         p.trying_another();
                     }
@@ -2228,6 +2262,11 @@ impl App {
                                 p.light = self.accent;
                             }
                             p.set_appearance(self.look);
+                            // Out of the dark comes the film alone: the controls wait for a key.
+                            p.veil(self.lights.is_some());
+                            if let Some(l) = self.lights.as_mut() {
+                                l.arrived();
+                            }
                             self.launch = Some(launch);
                             self.player = Some(p);
                             if let Some(t) = self.theatre.as_mut() {
@@ -2537,7 +2576,28 @@ impl eframe::App for App {
             self.wheel.hook(raw_input, now, self.reduce_motion);
             self.touch.hook(ctx, raw_input);
         }
-        if crate::is_tv() && self.player.is_none() {
+        // Whoever presses on does not wait for a page still on its way.
+        if raw_input.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            ) || matches!(e, Event::PointerButton { pressed: true, .. })
+        }) {
+            self.motion.hurry();
+        }
+        let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
+        if self.player.is_none() && dark {
+            // Only Back means something while a film opens.
+            raw_input.events.retain(|e| match e {
+                Event::Key { key, .. } => *key == Key::Escape,
+                Event::Text(_) | Event::Paste(_) => false,
+                _ => true,
+            });
+        } else if crate::is_tv() && self.player.is_none() {
             // Pointer mode first (it holds OK back to tell a long press from a click), then
             // the spine, then the Channels screen, then the pages' own Up/Down.
             let screen = ctx.content_rect();
@@ -2645,6 +2705,8 @@ impl eframe::App for App {
                 self.local(path.to_string_lossy().to_string());
             }
         }
+        // In the dark the page is not there: nothing of it is drawn, and nothing takes a key.
+        let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
         // A picture on a layer of its own under the window shows through a transparent panel.
         let under_layer = self.player.is_some() && self.presenter.under_layer_active();
         CentralPanel::default()
@@ -2656,6 +2718,7 @@ impl eframe::App for App {
             .show(root, |ui| {
                 let action = match &mut self.player {
                     Some(session) => session.show(ui, &self.presenter, self.reduce_motion),
+                    None if dark => None,
                     None => {
                         self.view(ui);
                         None
@@ -2665,6 +2728,7 @@ impl eframe::App for App {
                     self.player_action(action);
                 }
             });
+        self.lights(ctx);
         // A glide whose wheel no list took has reached the end of its list.
         let unconsumed = ctx.input(|i| i.smooth_scroll_delta);
         self.touch.after_frame(unconsumed);

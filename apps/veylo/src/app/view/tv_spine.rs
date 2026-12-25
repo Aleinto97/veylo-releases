@@ -177,10 +177,10 @@ impl App {
                     self.tv.spine.at = to;
                     // A section opens as soon as the remote is on it.
                     if let Some((page, _, _)) = SECTIONS.get(to) {
-                        if !self.on(*page) {
-                            self.nav(*page);
-                            // Search's field waits for the spine to close.
-                            self.focus = false;
+                        if self.on(*page) {
+                            self.motion.then = None;
+                        } else {
+                            self.go(*page);
                         }
                     }
                     ctx.memory_mut(|m| m.request_focus(entry_id(to)));
@@ -192,7 +192,7 @@ impl App {
                 Key::Enter if self.detail.is_some() || self.place.is_some() => {
                     // OK on the section already lit, from a title's page or a place: that section.
                     if let Some((page, _, _)) = SECTIONS.get(self.tv.spine.at) {
-                        self.nav(*page);
+                        self.go(*page);
                     }
                     self.tv.spine.back_to = None;
                     self.tv_spine_close(ctx);
@@ -253,6 +253,8 @@ impl App {
         let lamp = self.accent;
         let settings_dot = self.has_settings_dot();
         let last = self.last_played.clone().map(|m| self.known(&m));
+        let small = last.as_ref().and_then(|m| self.art.poster(ctx, m, 300));
+        let small = small.map(|(t, _)| t);
         let mut go: Option<usize> = None;
         // The arrow over the rail shows its names, without taking the remote.
         let reach = if open { 440. } else { 140. };
@@ -271,9 +273,19 @@ impl App {
                     open || hover,
                     0.18,
                 );
-                if quiet && wide < 0.01 {
+                // On a title's page the closed rail goes, and comes back with the page under it.
+                let rail = match still(ui.ctx()) {
+                    true => f32::from(u8::from(!quiet)),
+                    false => {
+                        let id = Id::unique("tv-spine-rail");
+                        ui.ctx().animate_bool_with_time(id, !quiet, 0.2)
+                    }
+                };
+                let shown = rail.max(wide);
+                if shown < 0.01 {
                     return;
                 }
+                ui.multiply_opacity(shown);
                 let p = ui.painter();
                 let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
                 // At rest a soft shade keeps the icons legible on a bright picture; open, the
@@ -290,19 +302,17 @@ impl App {
                     &[0., 1.],
                     None,
                     |x, _| {
-                        let calm = if quiet { 0. } else { art::ramp(&rest, x) };
+                        let calm = art::ramp(&rest, x);
                         shade(calm * (1. - wide) + art::ramp(&scrim, x) * wide)
                     },
                 );
                 let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
                 // Veylo's mark above the rail.
-                if !quiet || wide > 0.5 {
-                    super::chrome::brand_mark(
-                        p,
-                        Rect::from_center_size(at(CX, 96.), Vec2::splat(56. * u)),
-                        WHITE,
-                    );
-                }
+                super::chrome::brand_mark(
+                    p,
+                    Rect::from_center_size(at(CX, 96.), Vec2::splat(56. * u)),
+                    WHITE,
+                );
                 let x0 = CX - ORB / 2.;
                 let reach = ORB + 300. * wide;
                 for i in 0..count {
@@ -347,7 +357,7 @@ impl App {
                             }
                         }
                         None => {
-                            // Last played: a play mark in a ring of how far it has come.
+                            // Last played: its picture in a ring of how far it has come.
                             let frac = last
                                 .as_ref()
                                 .map_or(0., |m| backend::progress_fraction(m) as f32);
@@ -371,16 +381,7 @@ impl App {
                                     Stroke::new(3. * u, if hot { C::BLACK } else { lamp }),
                                 ));
                             }
-                            icons::paint(
-                                p,
-                                Rect::from_center_size(
-                                    icon_at + vec2(2. * u, 0.),
-                                    Vec2::splat(22. * u),
-                                ),
-                                &icons::PLAY,
-                                ink,
-                                true,
-                            );
+                            chrome::round_picture(p, icon_at, 17. * u, small.as_ref());
                         }
                     }
                     if wide > 0.05 {
@@ -426,7 +427,7 @@ impl App {
             match SECTIONS.get(i) {
                 Some((page, _, _)) => {
                     self.tv.spine.open = false;
-                    self.nav(*page);
+                    self.go(*page);
                 }
                 None => {
                     if let Some(m) = last {

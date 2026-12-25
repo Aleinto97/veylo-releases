@@ -6,8 +6,8 @@
 //! Play has the remote when the page opens. Like and Not for me sit at the end of the action
 //! row, so they are reached only by walking to them.
 use super::details::{episode_progress_fraction, lead_trailer};
-use super::tv_home::{tv_pill, tv_pill_width, unit, HEADLINE, LEFT};
-use super::tv_kit::{episode_card, orb, season_chip, TvKey, ORB};
+use super::tv_home::{grown, tv_pill, tv_pill_width, unit, FOCUS_SCALE, HEADLINE, LEFT};
+use super::tv_kit::{episode_card, orb, season_row, TvKey, CARD_CORNER, CARD_GROWN, ORB};
 use super::*;
 use std::collections::HashMap;
 
@@ -319,7 +319,8 @@ impl App {
         });
         // ---- The room and the headline.
         let p = ui.painter_at(screen);
-        self.tv_room(&ctx, &p, screen, m, now, still, &HEADLINE);
+        self.tv_room(&ctx, &p, screen, m, now, still, &HEADLINE, true);
+        tv_light::ground(&p);
         let y = self.tv_headline(&ctx, &p, screen, m, t, 84., 3, false);
         // ---- The actions: Play, then the orbs.
         let row_y = y + 34. * u;
@@ -344,12 +345,18 @@ impl App {
         }
         let pointer = self.tv.pointer.on;
         let mut clicked: Option<usize> = None;
+        self.motion
+            .stay(&p, format!("{label} {}", m.key()), play_rect.min);
         for (i, a) in acts.iter().enumerate() {
+            if i == 1 {
+                self.motion.mark(&p, Part::Words(1));
+            }
             let r = rects[i];
             let id = Id::unique(("tv-title-act", i));
             let resp = ui.interact(r, id, Sense::click());
             let (icon, name, on): (&'static icons::Icon, &str, bool) = match a {
-                Act::Play => (&icons::PLAY, label.as_str(), false),
+                // Only its words are painted.
+                Act::Play => (&icons::CLAPPER, label.as_str(), false),
                 Act::Save => (
                     &icons::BOOKMARK,
                     if f.saved {
@@ -399,18 +406,30 @@ impl App {
                 ctx.animate_bool_with_time(id.with("lit"), focused, 0.12)
             };
             if *a == Act::Play {
-                tv_pill(&p, r, name, lamp, lit > 0.5, false, u);
-                if lit > 0.01 {
-                    super::tv_home::tv_ring(&p, r, r.height() / 2., u, lit);
-                }
+                tv_pill(&p, r, name, lamp, focused, false, u);
             } else {
-                orb(&p, r.center(), icon, name, lit, on, lamp, u);
+                let kind = match a {
+                    Act::Save => Some(Reward::Drop),
+                    Act::Like => Some(Reward::Sparks),
+                    Act::Dislike => Some(Reward::Sink),
+                    Act::Watched => Some(Reward::Tick),
+                    _ => None,
+                };
+                let answer = kind.and_then(|k| {
+                    let of = id.with((m.key(), "turned on"));
+                    Some((k, reward::since_on(&ctx, of, on)?))
+                });
+                let r = orb(&p, r.center(), icon, name, lit, on, answer, lamp, u);
+                if focused {
+                    tv_light::rest(&p, r, r.height() / 2., lamp);
+                }
             }
             if resp.clicked_by(PointerButton::Primary) {
                 clicked = Some(i);
             }
         }
         // ---- The channel: its name (and the season selector), its neighbours, its row.
+        self.motion.mark(&p, Part::Words(2));
         let mut season_click: Option<i32> = None;
         let mut card_click: Option<usize> = None;
         let mut chan_click: Option<usize> = None;
@@ -442,34 +461,34 @@ impl App {
                     tr!("Season {s}")
                 };
                 let i = order.iter().position(|o| Some(*o) == season).unwrap_or(0);
-                let lit = f32::from(u8::from(spot == Spot::Season && keys && !pointer));
-                let r = season_chip(
-                    &rp,
-                    pos2(at(LEFT, 0.).x + name_w + 28. * u, name_mid),
-                    &label,
-                    lit,
-                    i > 0,
-                    i + 1 < order.len(),
-                    u,
-                );
-                // A pointer steps the season from either half of the chip.
-                let resp = ui.interact(r, Id::unique("tv-title-season"), Sense::click());
-                if resp.clicked_by(PointerButton::Primary) {
-                    let right = ctx
-                        .input(|i| i.pointer.interact_pos())
-                        .is_some_and(|p| p.x > r.center().x);
-                    season_click = Some(if right { 1 } else { -1 });
+                let on = spot == Spot::Season && keys && !pointer;
+                let lit = f32::from(u8::from(on));
+                let from = pos2(at(LEFT, 0.).x + name_w + 28. * u, name_mid);
+                let (chip, others) = season_row(&rp, from, order, i, &label, lit, u);
+                if on {
+                    tv_light::rest(&p, chip, 26. * u, WHITE);
+                }
+                // A pointer goes to the season it clicks.
+                for (to, r) in others {
+                    let id = Id::unique(("tv-title-season", to));
+                    let r = r.expand2(vec2(10. * u, 0.));
+                    if ui
+                        .interact(r, id, Sense::click())
+                        .clicked_by(PointerButton::Primary)
+                    {
+                        season_click = Some(to as i32 - i as i32);
+                    }
                 }
             }
             // The channel below, named under the row as on Home.
             let ci = self.tv.title.chan;
             if let Some((next, _)) = chans.get(ci + 1) {
                 let g = p.layout_no_wrap(next.name().to_owned(), strong(24. * u), white(0.7));
-                let gx = at(LEFT + 32., 0.).x;
+                let gx = at(LEFT, 0.).x;
                 let cy = at(0., ROW_TOP + card_size(c).y + 46.).y;
                 // A pointer goes there by a click on the name.
                 let hit = Rect::from_min_max(
-                    pos2(gx - 44. * u, cy - 30. * u),
+                    pos2(gx - 20. * u, cy - 30. * u),
                     pos2(gx + g.size().x + 20. * u, cy + 30. * u),
                 );
                 if ui
@@ -479,8 +498,6 @@ impl App {
                     chan_click = Some(ci + 1);
                 }
                 p.galley(pos2(gx, cy - g.size().y / 2.), g, white(0.7));
-                let tip = pos2(gx - 20. * u, cy);
-                super::tv_kit::chevron(&p, tip, std::f32::consts::FRAC_PI_2, white(0.7), u);
             }
             // Every channel's name, always at the upper right.
             let names: Vec<&str> = chans.iter().map(|c| c.0.name()).collect();
@@ -525,6 +542,16 @@ impl App {
                 };
                 let mut cp = rp.clone();
                 cp.multiply_opacity(fade_l);
+                // The light keeps the row's first place while the cards run under it.
+                let light = |glow: C, scale: f32| {
+                    if hot {
+                        let x = LEFT + (i as f32 - card as f32) * (size.x + GAP);
+                        let seat = Rect::from_min_size(at(x, ROW_TOP), size * u);
+                        tv_light::rest(&p, grown(seat, scale), CARD_CORNER * u, glow);
+                    }
+                };
+                let here = i == card && !pointer && spot == Spot::Cards;
+                let from = motion::painted(&ctx, p.layer_id());
                 match c {
                     Chan::Episodes => {
                         let ep = list[i];
@@ -564,6 +591,7 @@ impl App {
                             lamp,
                             u,
                         );
+                        light(lamp, CARD_GROWN);
                     }
                     Chan::Trailers => {
                         let clip = page.clips.get(i);
@@ -592,6 +620,7 @@ impl App {
                             lamp,
                             u,
                         );
+                        light(lamp, CARD_GROWN);
                     }
                     Chan::Cast => {
                         let (name, role, photo) = &people[i];
@@ -600,14 +629,24 @@ impl App {
                             .as_deref()
                             .and_then(|url| self.art.get(&ctx, url, 342))
                             .map(|(t, _)| t);
-                        person_card(&cp, r, tex.as_ref(), name, role, lift, u);
+                        let pane = person_card(&cp, r, tex, name, role, lift, u);
+                        light(lamp, CARD_GROWN);
+                        let who = watched::person_query(name);
+                        let opens = who.as_deref().unwrap_or(name);
+                        if hot || here || self.motion.awaits(|| opens.to_owned()) {
+                            self.motion.card(&p, opens, pane, from);
+                        }
                     }
                     Chan::Similar => {
                         let s = similar[i].clone();
                         resp.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, s.title().into_owned())
                         });
-                        self.tv_card(&ctx, &cp, r, &s, false, lift, lamp, u);
+                        let on_show = self.tv_card(&ctx, &cp, r, &s, false, lift, lamp, u);
+                        light(on_show.glow, FOCUS_SCALE);
+                        if hot || here || self.motion.awaits(|| s.key()) {
+                            self.motion.card(&p, &s.key(), on_show.pane, from);
+                        }
                     }
                 }
                 if resp.clicked_by(PointerButton::Primary) {
@@ -781,17 +820,17 @@ fn clip_name(clips: &[TrailerClip], i: usize) -> String {
 pub(super) fn person_card(
     p: &Painter,
     r: Rect,
-    photo: Option<&egui::TextureHandle>,
+    photo: Option<egui::TextureHandle>,
     name: &str,
     role: &str,
     lift: f32,
     u: f32,
-) {
-    let r = Rect::from_center_size(r.center(), r.size() * (1. + 0.08 * ease_out(lift)));
-    let radius = 14. * u;
+) -> Pane {
+    let r = grown(r, 1. + (CARD_GROWN - 1.) * ease_out(lift));
+    let radius = CARD_CORNER * u;
     shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
     p.rect_filled(r, radius, SEAT);
-    match photo {
+    match &photo {
         Some(tex) => art::face(p, r, tex, radius.round() as u8),
         None => {
             p.text(
@@ -825,10 +864,16 @@ pub(super) fn person_card(
     if dim > 0.005 {
         p.rect_filled(r, radius, C::from_black_alpha((dim * 255.).round() as u8));
     }
-    if lift > 0.01 {
-        super::tv_home::tv_ring(p, r, radius, u, lift);
+    Pane {
+        rect: r,
+        radius,
+        picture: photo,
+        keep: FACE,
+        soft: false,
     }
 }
+/// What a portrait's crop keeps: the upper part, where the face is (`art::face`).
+pub(super) const FACE: Vec2 = vec2(0.5, 0.18);
 impl App {
     /// The sources of a film or episode in the TV drawer: each stream as a big row with its
     /// quality and HDR as the provider gives them, its size and provider. OK plays it; Back

@@ -150,17 +150,7 @@ pub(in crate::app) enum Menu {
     Sort(TvPanel),
 }
 fn card_panel(name: &str, acts: &[Act]) -> TvPanel {
-    let rows = acts
-        .iter()
-        .map(|a| {
-            let r = Row::new(a.label());
-            if *a == Act::SortFilter {
-                r.end(RowEnd::Chevron)
-            } else {
-                r
-            }
-        })
-        .collect();
+    let rows = acts.iter().map(|a| Row::new(a.label())).collect();
     TvPanel::new(name, rows)
 }
 const SORTS: [(Sort, &str); 3] = [

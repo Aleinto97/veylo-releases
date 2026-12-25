@@ -390,6 +390,51 @@ async fn stale_force_no_store_and_missing_fields() {
     }
     assert_eq!(no_store.count("/catalog/"), 2);
 }
+/// A film's kept details are on screen at once and renewed behind; a series' wait for the answer,
+/// for an episode may have come out since.
+#[tokio::test]
+async fn a_films_kept_details_are_told_at_once_and_renewed_behind() {
+    let edition = Arc::new(AtomicUsize::new(1));
+    let now = edition.clone();
+    let s = Server::new(move |p| {
+        if p.contains("manifest.json") {
+            return Reply::ok(manifest());
+        }
+        let name = format!("Edition {}", now.load(Ordering::SeqCst));
+        Reply {
+            // Kept, and old as soon as it is.
+            cache: "max-age=0",
+            ..Reply::ok(json!({"meta":{"id":"tt1","type":"movie","name":name}}))
+        }
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &s).await;
+    let ask = |kind: &'static str| {
+        let core = core.clone();
+        let req = json!({"op":"meta","addon_url":s.url(),"type":kind,"id":"tt1"});
+        async move {
+            let said = core.execute(req).await.unwrap();
+            said["meta"]["name"].as_str().unwrap().to_owned()
+        }
+    };
+    assert_eq!(ask("movie").await, "Edition 1");
+    assert_eq!(ask("series").await, "Edition 1");
+    edition.store(2, Ordering::SeqCst);
+    assert_eq!(ask("movie").await, "Edition 1", "what is here comes first");
+    assert_eq!(ask("series").await, "Edition 2");
+    // The film's newer one is kept once it has come.
+    let mut said = String::new();
+    for _ in 0..100 {
+        said = ask("movie").await;
+        if said == "Edition 2" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(said, "Edition 2");
+}
 #[tokio::test]
 async fn http_consent_redirect_validation_and_bad_requests() {
     let d = Data::new();

@@ -1227,7 +1227,6 @@ pub(super) fn sheet(
                         "",
                         tr!("Close"),
                         false,
-                        false,
                         hud,
                         1.,
                     )

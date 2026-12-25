@@ -7,8 +7,8 @@
 //! them; a genre ("commedia italiana anni 80") and its films; the titles of that name. A tile and
 //! a person open a page of their own (see `app/places.rs`). Back returns to the keys, clears what
 //! is typed, then leaves (see `chrome::view`).
-use super::tv_home::{unit, LEFT, SAFE_X, SAFE_Y};
-use super::tv_kit::TvKey;
+use super::tv_home::{grown, unit, FOCUS_SCALE, LEFT, SAFE_X, SAFE_Y};
+use super::tv_kit::{TvKey, CARD_CORNER, CARD_GROWN};
 use super::*;
 use crate::app::finder::{films_with, work_name};
 use crate::atlas::{self, Browse, Person, Theme};
@@ -232,6 +232,13 @@ enum Opens {
     Asked(Browse),
 }
 impl Tile {
+    /// The name of the page it opens.
+    fn opens_name(&self) -> &str {
+        match &self.opens {
+            Opens::Theme(_) => &self.name,
+            Opens::Asked(b) => &b.name,
+        }
+    }
     fn of(theme: &'static Theme) -> Self {
         Self {
             name: say(theme.name).to_owned(),
@@ -531,7 +538,10 @@ impl App {
         let lamp = self.accent;
         let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
         let p = ui.painter_at(screen);
+        self.motion.mark(&p, Part::Room);
         p.rect_filled(screen, 0., C::from_gray(8));
+        tv_light::ground(&p);
+        self.motion.mark(&p, Part::Words(0));
         self.meet_people();
         // ---- What the right side answers: rows, and a line over them when there is one to say.
         let typed = !self.query.trim().is_empty();
@@ -773,6 +783,7 @@ impl App {
             0.
         };
         let shift = glide(&ctx, Id::unique("tv-search-rows"), want, 0.2);
+        self.motion.mark(&p, Part::Words(1));
         let pane = Rect::from_min_max(at(PANE - 40., 0.), screen.max);
         let p = p.with_clip_rect(pane.intersect(p.clip_rect()));
         if let Some((line, sub)) = &note {
@@ -805,6 +816,8 @@ impl App {
                 rp.galley(at(PANE, y + 18.) - vec2(0., g.size().y / 2.), g, WHITE);
             }
             let y = y + line.head();
+            // Where the row stands once it has slid up.
+            let rest_y = TOP + tops[ri] - want + line.head();
             // Where each card stands, and how far the row has slid.
             let mut x = 0.;
             let places: Vec<(f32, f32)> = (0..line.len())
@@ -825,14 +838,10 @@ impl App {
                 .search
                 .card(&line.key)
                 .min(line.len().saturating_sub(1));
-            let slid = glide(
-                &ctx,
-                Id::unique(("tv-search-row", &line.key)),
-                slide(&places, card),
-                0.15,
-            );
-            for (i, (x, w)) in places.iter().enumerate() {
-                let x = x - slid;
+            let rest = slide(&places, card);
+            let slid = glide(&ctx, Id::unique(("tv-search-row", &line.key)), rest, 0.15);
+            for (i, (place, w)) in places.iter().enumerate() {
+                let x = place - slid;
                 if x > ROOM + SAFE_X + 40. {
                     break;
                 }
@@ -852,12 +861,22 @@ impl App {
                 };
                 let mut cp = rp.clone();
                 cp.multiply_opacity(fade);
+                let light = |glow: C, scale: f32, corner: f32| {
+                    if hot {
+                        let min = at(PANE + place - rest, rest_y);
+                        let seat = Rect::from_min_size(min, vec2(*w, line.card_height()) * u);
+                        tv_light::rest(&p, grown(seat, scale), corner * u, glow);
+                    }
+                };
+                let here = ri == row_at && i == card && zone == Zone::Answer && !pointer;
+                let from = motion::painted(&ctx, p.layer_id());
                 match &line.cards {
                     Cards::Words(words) => {
                         resp.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, words[i].clone())
                         });
                         word_pill(&cp, r, &words[i], lift, u);
+                        light(WHITE, WORD_GROWN, line.card_height() * WORD_GROWN / 2.);
                     }
                     Cards::Tiles(tiles) => {
                         let t = &tiles[i];
@@ -869,7 +888,11 @@ impl App {
                             .as_deref()
                             .and_then(|url| self.art.get(&ctx, url, 480))
                             .map(|(t, _)| t);
-                        genre_tile(&cp, r, tex.as_ref(), &t.name, lift, u);
+                        let pane = genre_tile(&cp, r, tex, &t.name, lift, u);
+                        light(MIST, TILE_GROWN, TILE_CORNER);
+                        if hot || here || self.motion.awaits(|| t.opens_name().to_owned()) {
+                            self.motion.card(&p, t.opens_name(), pane, from);
+                        }
                     }
                     Cards::People(people) => {
                         let who = people[i];
@@ -882,7 +905,11 @@ impl App {
                             .and_then(|url| self.art.get(&ctx, &url, 342))
                             .map(|(t, _)| t);
                         let role = who.role().label();
-                        tv_title::person_card(&cp, r, tex.as_ref(), who.name(), role, lift, u);
+                        let pane = tv_title::person_card(&cp, r, tex, who.name(), role, lift, u);
+                        light(MIST, CARD_GROWN, CARD_CORNER);
+                        if hot || here || self.motion.awaits(|| who.name().to_owned()) {
+                            self.motion.card(&p, who.name(), pane, from);
+                        }
                     }
                     Cards::Films(films) => {
                         let f = &films[i];
@@ -892,7 +919,11 @@ impl App {
                         if on {
                             self.dwell(&ctx, f);
                         }
-                        self.tv_card(&ctx, &cp, r, f, false, lift, lamp, u);
+                        let card_on = self.tv_card(&ctx, &cp, r, f, false, lift, lamp, u);
+                        light(card_on.glow, FOCUS_SCALE, CARD_CORNER);
+                        if hot || here || self.motion.awaits(|| f.key()) {
+                            self.motion.card(&p, &f.key(), card_on.pane, from);
+                        }
                     }
                 }
                 if resp.clicked_by(PointerButton::Primary) || (on && asks.contains(&Ask::Choose)) {
@@ -994,7 +1025,7 @@ fn pill_width(p: &Painter, words: &str, u: f32) -> f32 {
 }
 /// A recent search.
 fn word_pill(p: &Painter, r: Rect, words: &str, lift: f32, u: f32) {
-    let r = Rect::from_center_size(r.center(), r.size() * (1. + 0.05 * ease_out(lift)));
+    let r = grown(r, 1. + (WORD_GROWN - 1.) * ease_out(lift));
     let radius = r.height() / 2.;
     p.rect_filled(r, radius, white(0.09).lerp_to_gamma(WHITE, lift));
     if lift < 0.5 {
@@ -1032,16 +1063,16 @@ pub(super) fn foot_shade(p: &Painter, r: Rect, from: f32, shade: C, radius: f32)
 pub(super) fn genre_tile(
     p: &Painter,
     r: Rect,
-    picture: Option<&egui::TextureHandle>,
+    picture: Option<egui::TextureHandle>,
     name: &str,
     lift: f32,
     u: f32,
-) {
-    let r = Rect::from_center_size(r.center(), r.size() * (1. + 0.06 * ease_out(lift)));
-    let radius = 16. * u;
+) -> Pane {
+    let r = grown(r, 1. + (TILE_GROWN - 1.) * ease_out(lift));
+    let radius = TILE_CORNER * u;
     shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
     p.rect_filled(r, radius, SEAT);
-    if let Some(tex) = picture {
+    if let Some(tex) = &picture {
         art::cover(p, r, tex, radius.round() as u8);
     }
     // Dark enough for white type on any frame; the lit one shows more of its picture.
@@ -1060,10 +1091,18 @@ pub(super) fn genre_tile(
         Stroke::new(1.0_f32, edge().lerp_to_gamma(white(0.5), lift)),
         StrokeKind::Inside,
     );
-    if lift > 0.01 {
-        tv_home::tv_ring(p, r, radius, u, lift);
+    Pane {
+        rect: r,
+        radius,
+        picture,
+        keep: Vec2::splat(0.5),
+        soft: false,
     }
 }
+/// How much larger a recent search and a genre's tile stand in the light.
+const WORD_GROWN: f32 = 1.05;
+const TILE_GROWN: f32 = 1.06;
+const TILE_CORNER: f32 = 16.;
 
 #[cfg(test)]
 mod tests {

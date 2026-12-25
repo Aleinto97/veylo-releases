@@ -89,6 +89,26 @@ pub fn open_first<T>(
     ticket.open(|cancel| open(&choice.source, cancel))
 }
 
+/// What the source chosen says of itself: "4K · Dolby Vision · Italian".
+pub fn said(s: &Source, language: Option<&str>) -> String {
+    let label = s.label.to_lowercase();
+    let mut words: Vec<&str> = s.quality.into_iter().collect();
+    let vision = ["dolby vision", "dolbyvision", "dovi", " dv ", ".dv."];
+    match s.hdr {
+        Some("DV") => words.push("Dolby Vision"),
+        Some(_) if vision.iter().any(|v| label.contains(v)) => words.push("Dolby Vision"),
+        hdr => words.extend(hdr),
+    }
+    if label.contains("atmos") {
+        words.push("Dolby Atmos");
+    }
+    let spoken = language.filter(|l| may_speak(s, l));
+    if let Some(l) = spoken.and_then(addons::language) {
+        words.push(crate::lang::say(l.label));
+    }
+    words.join(" · ")
+}
+
 /// Whether a source may have this audio: its own tracks say so, else its label.
 fn may_speak(s: &Source, language: &str) -> bool {
     s.in_language
@@ -165,6 +185,31 @@ mod tests {
             language: Some("italian".into()),
             unchecked: false,
         }
+    }
+
+    #[test]
+    fn a_source_says_what_it_brings() {
+        let mut s = source(
+            "a",
+            "Prova 4K DV\nFilm.2160p.WEB-DL.DV.HDR10.Atmos.H265.mkv",
+        );
+        s.quality = Some("4K");
+        s.hdr = Some("DV");
+        assert_eq!(said(&s, None), "4K · Dolby Vision · Dolby Atmos");
+        s.in_language = Some(true);
+        assert_eq!(
+            said(&s, Some("italian")),
+            "4K · Dolby Vision · Dolby Atmos · Italian"
+        );
+        // Its header has HDR, its name the Vision in it.
+        s.hdr = Some("HDR10");
+        assert!(said(&s, None).starts_with("4K · Dolby Vision"));
+        // A plain one is not made more than it is, and one that says nothing gets no line.
+        let mut plain = source("b", "Film.1080p.x264.mkv");
+        plain.quality = Some("1080p");
+        plain.in_language = Some(false);
+        assert_eq!(said(&plain, Some("italian")), "1080p");
+        assert_eq!(said(&source("c", "Film"), None), "");
     }
 
     /// Opens with `files`: a name and the languages of its tracks; others fail. Returns what

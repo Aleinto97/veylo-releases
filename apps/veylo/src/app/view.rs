@@ -3,6 +3,8 @@ mod chrome;
 pub(super) mod collection;
 mod details;
 pub(super) mod discovery;
+mod lights;
+mod motion;
 mod place;
 mod search;
 mod stage;
@@ -12,6 +14,7 @@ mod tv_empty;
 mod tv_home;
 mod tv_kit;
 mod tv_library;
+mod tv_light;
 mod tv_picks;
 mod tv_place;
 mod tv_pointer;
@@ -60,7 +63,11 @@ use super::*;
 pub(super) use crate::glass::BLACK;
 use crate::glass::*;
 use crate::icons;
+use crate::reward::{self, Reward};
 use egui::{emath::GuiRounding as _, Color32 as C};
+pub(super) use lights::{Lights, Step as LightStep};
+pub(super) use motion::Motion;
+use motion::{Pane, Part};
 pub(super) use tv_home::Shelf;
 pub(super) use tv_title::TitleNav;
 pub(super) fn setup(ctx: &Context) {
@@ -205,7 +212,6 @@ fn emblem(label: &str) -> Option<&'static icons::Icon> {
         "Mark watched" | "Watched" | "Already watched" => &icons::EYE_OFF,
         "Retry" | "Try again" => &icons::REFRESH,
         "Search" => &icons::SEARCH,
-        "Back" => &icons::ARROW_LEFT,
         "Close" => &icons::CLOSE,
         _ => return None,
     })
@@ -216,7 +222,7 @@ fn action(ui: &mut Ui, label: &str, on: bool, lamp: C, play: bool) -> bool {
     let compact = ui.ctx().content_rect().width() < 700.;
     let mut it = Pill::new(say(label)).on(on);
     if play {
-        it = it.look(Look::Accent).icon(&icons::PLAY);
+        it = it.look(Look::Accent);
         if !compact {
             it = it.size(Size::Big);
         }
@@ -241,7 +247,14 @@ fn tab(ui: &mut Ui, label: &str, on: bool) -> bool {
         .look(if on { Look::Solid } else { Look::Glass });
     activate(pill(ui, MIST, it))
 }
-fn feedback(ui: &mut Ui, action: Change, on: bool, lamp: C) -> bool {
+fn feedback(ui: &mut Ui, of: &Film, action: Change, on: bool, lamp: C) -> bool {
+    let kind = match action {
+        Change::Saved => Reward::Drop,
+        Change::Like => Reward::Sparks,
+        _ => Reward::Sink,
+    };
+    let id = ui.make_persistent_id(("turned on", of.key(), kind as u8));
+    let answer = reward::since_on(ui.ctx(), id, on).map(|t| (kind, t));
     let (icon, name) = match action {
         Change::Saved => (
             &icons::BOOKMARK,
@@ -272,6 +285,7 @@ fn feedback(ui: &mut Ui, action: Change, on: bool, lamp: C) -> bool {
         name,
         Orb {
             look,
+            answer,
             ..Default::default()
         },
     ))
@@ -575,6 +589,7 @@ impl App {
         let scale = lift(ui.ctx(), resp.id, raised, resp.is_pointer_button_down_on());
         let seat = Rect::from_min_size(outer.min + vec2(0., 4.), vec2(width, poster_height(width)));
         let r = Rect::from_center_size(seat.center(), seat.size() * scale);
+        let from = motion::painted(ui.ctx(), ui.layer_id());
         let p = ui.painter();
         shadow(
             p,
@@ -585,11 +600,10 @@ impl App {
             10,
         );
         p.rect_filled(r, POSTER_RADIUS, SEAT);
-        if let Some((tex, _)) =
-            self.art
-                .poster(ui.ctx(), f, art::poster_size(ui.ctx().pixels_per_point()))
-        {
-            art::cover(p, r, &tex, POSTER_RADIUS as u8);
+        let size = art::poster_size(ui.ctx().pixels_per_point());
+        let poster = self.art.poster(ui.ctx(), f, size).map(|(t, _)| t);
+        if let Some(tex) = &poster {
+            art::cover(p, r, tex, POSTER_RADIUS as u8);
         } else {
             // No picture: the film's name, centred, in the display face at 60 % white.
             let mut job = heading(&f.title(), head(18.), white(0.6));
@@ -685,7 +699,19 @@ impl App {
                 }
             }
         }
-        if !corner_clicked && activate(resp) {
+        let pressed = !corner_clicked && activate(resp);
+        if pressed || self.motion.awaits(|| f.key()) {
+            // Its page grows out of here, and folds back into it.
+            let pane = Pane {
+                rect: r,
+                radius: POSTER_RADIUS,
+                picture: poster,
+                keep: Vec2::splat(0.5),
+                soft: false,
+            };
+            self.motion.card(ui.painter(), &f.key(), pane, from);
+        }
+        if pressed {
             if is_armed {
                 if let Some(remove) = remove.as_mut() {
                     *remove.armed = None;

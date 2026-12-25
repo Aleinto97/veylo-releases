@@ -141,13 +141,18 @@ impl App {
             .map(|(t, _)| t);
         // The television's tile at this width's scale.
         let u = (size.x / 340.).clamp(0.52, 0.8);
-        tv_search::genre_tile(ui.painter(), r, tex.as_ref(), name, 0., u);
+        let from = motion::painted(ui.ctx(), ui.layer_id());
+        let pane = tv_search::genre_tile(ui.painter(), r, tex, name, 0., u);
         let p = ui.painter();
         p.rect_filled(r, 16. * u, white(0.07 * hot));
         if resp.has_focus() {
             ring(p, r, 16. * u);
         }
-        activate(resp)
+        let pressed = activate(resp);
+        if pressed || self.motion.awaits(|| name.to_owned()) {
+            self.motion.card(ui.painter(), name, pane, from);
+        }
+        pressed
     }
     /// A row of people with what each does; the one pressed opens their page.
     pub(super) fn faces_strip(&mut self, ui: &mut Ui, salt: &str, people: &[atlas::Person]) {

@@ -22,6 +22,26 @@ Next episode
 = Prossimo episodio
 Back
 = Indietro
+Finding the best source
+= Cerco la fonte migliore
+Trying another source
+= Provo un’altra fonte
+Enjoy the film
+= Buona visione
+Back to cancel
+= Indietro per annullare
+Paused
+= In pausa
+Up
+= Su
+Down
+= Giù
+Left
+= Sinistra
+Right
+= Destra
+S##specials
+= S
 Search   /
 = Cerca   /
 Opening source…      Back to cancel

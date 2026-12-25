@@ -1,0 +1,531 @@
+//! The room goes dark while a film opens, as in a cinema: its title stands in the middle and
+//! fills with light as the film comes, then the dark opens on the picture. The same on every
+//! screen, from Play until the film moves, and nothing in it makes the film wait.
+use super::motion::{between, fade, smooth, swift};
+use super::*;
+use egui::{epaint::ClippedShape, TextureHandle};
+
+/// What is known of the film on its way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::app) enum Step {
+    /// Its sources are asked for.
+    Looking,
+    /// One was chosen and is being opened.
+    Found,
+    /// It is open: the first picture is on its way.
+    Open,
+    /// The picture is there.
+    Shown,
+}
+impl Step {
+    /// How much of the title is lit by the end of this step, and how slowly it gets there: none
+    /// of them says how long it will take, so the light never stops and never arrives too early.
+    fn fill(self) -> (f32, f32) {
+        match self {
+            Step::Looking => (0.46, 2.6),
+            Step::Found => (0.88, 3.2),
+            Step::Open => (0.98, 1.1),
+            Step::Shown => (1., 0.06),
+        }
+    }
+}
+/// Seconds the room takes to go dark, the light to come back on the page, and the dark to open.
+const DOWN: f32 = 0.5;
+const UP: f32 = 0.35;
+const OPEN: f32 = 0.95;
+/// The black above and below, as a share of the height: a cinema's own shape.
+const BARS: f32 = 0.13;
+/// How soft the edge of the light is, as a share of the title.
+const EDGE: f32 = 0.1;
+/// Seconds before it is said how to go back.
+const PATIENCE: f32 = 5.;
+/// Seconds a line stays at least: one nobody can read is only noise.
+const READ: f32 = 0.9;
+
+/// What a frame of it asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum Out {
+    /// Give the film up.
+    Cancel,
+    /// It is over: nothing is left of it on screen.
+    Gone,
+}
+pub(in crate::app) struct Lights {
+    film: Option<Film>,
+    name: String,
+    mark: Option<TextureHandle>,
+    /// Where the page had the title: it leaves from there.
+    from: Option<Rect>,
+    /// The page as it was, going dark.
+    page: Vec<ClippedShape>,
+    step: Step,
+    clock: f64,
+    /// Seconds since Play, and since the room began to open (on the film, or back on the page).
+    age: f32,
+    going: Option<(bool, f32)>,
+    /// How dark the room is (0..1, linear in time), and how much of the title is lit.
+    dark: f32,
+    lit: f32,
+    /// What is said under the title, the seconds it has been there, what was said before, and
+    /// what comes next.
+    line: (String, f32),
+    before: String,
+    next: Option<String>,
+}
+impl Lights {
+    pub fn new(film: Option<Film>, name: String, line: String) -> Self {
+        Self {
+            film,
+            name,
+            mark: None,
+            from: None,
+            page: vec![],
+            step: Step::Looking,
+            clock: f64::NAN,
+            age: 0.,
+            going: None,
+            dark: 0.,
+            lit: 0.,
+            line: (line, 0.),
+            before: String::new(),
+            next: None,
+        }
+    }
+    pub fn film(&self) -> Option<&Film> {
+        self.film.as_ref()
+    }
+    /// Nothing of it was painted yet.
+    pub fn fresh(&self) -> bool {
+        self.clock.is_nan()
+    }
+    /// The page left behind (without its title, which stood at `from`) goes dark under it.
+    pub fn leave(&mut self, page: Vec<ClippedShape>, from: Option<Rect>) {
+        self.page = page;
+        self.from = from;
+    }
+    /// Nothing painted under it is seen.
+    pub fn covers(&self) -> bool {
+        self.going.is_none()
+    }
+    /// The film came this far. It never goes back: another source tried goes on from here.
+    pub fn at(&mut self, step: Step) {
+        self.step = self.step.max(step);
+    }
+    pub fn say(&mut self, line: String) {
+        if !line.is_empty() {
+            self.next = Some(line);
+            self.turn();
+        }
+    }
+    /// The next line takes its place once the one there was read.
+    fn turn(&mut self) {
+        if self.line.1 < READ && !self.line.0.is_empty() {
+            return;
+        }
+        if let Some(line) = self.next.take().filter(|l| *l != self.line.0) {
+            self.before = std::mem::replace(&mut self.line.0, line);
+            self.line.1 = 0.;
+        }
+    }
+    /// A player has the film: what it shows from now on is this film's.
+    pub fn arrived(&mut self) {
+        self.at(Step::Open);
+    }
+    /// The film's picture is on screen, or it will not come: the room opens on what is there.
+    pub fn open(&mut self, film: bool) {
+        if self.going.is_none() {
+            self.going = Some((film, 0.));
+            if film {
+                self.at(Step::Shown);
+                // A line that only just came stays: what the film is says more than a wish.
+                self.next = None;
+                if self.line.1 >= READ {
+                    self.say(tr!("Enjoy the film").into());
+                }
+            }
+        }
+    }
+    /// The film's title stands here once the room is dark.
+    fn place(&self, screen: Rect, tv: bool) -> Rect {
+        let room = if tv {
+            vec2(screen.width() * 0.47, screen.height() * 0.235)
+        } else {
+            vec2(
+                (screen.width() * 0.62).clamp(220., 620.),
+                (screen.height() * 0.2).clamp(90., 190.),
+            )
+        };
+        let size = match &self.mark {
+            Some(tex) => tex.resolution_vec2() * (room / tex.resolution_vec2()).min_elem(),
+            None => room,
+        };
+        let middle = pos2(screen.center().x, screen.top() + screen.height() * 0.46);
+        Rect::from_center_size(middle, size)
+    }
+    /// One frame of it. `bars` is the black the film itself has above and below.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        lamp: C,
+        wash: Option<[[u8; 3]; 24]>,
+        bars: f32,
+        tv: bool,
+    ) -> Option<Out> {
+        let calm = still(ctx);
+        let now = ctx.input(|i| i.time);
+        let dt = (now - self.clock).clamp(0., 0.05) as f32;
+        let dt = if dt.is_finite() { dt } else { 0. };
+        self.clock = now;
+        self.age += dt;
+        self.line.1 += dt;
+        self.turn();
+        self.dark = (self.dark + dt / DOWN).min(1.);
+        let (goal, slow) = self.step.fill();
+        self.lit += (goal - self.lit).max(0.) * (1. - (-dt / slow).exp());
+        if calm {
+            self.dark = 1.;
+        }
+        let (mut cover, mut left, mut on_film) = (smooth(self.dark), 1., 0.);
+        if let Some((film, t)) = &mut self.going {
+            *t += dt / if *film { OPEN } else { UP };
+            if *t >= 1. || calm {
+                return Some(Out::Gone);
+            }
+            if *film {
+                on_film = *t;
+                cover *= 1. - smooth(*t / 0.8);
+                left = 1. - smooth((*t - 0.22) / 0.4);
+            } else {
+                cover *= 1. - smooth(*t);
+                left = 1. - smooth(*t / 0.6);
+            }
+        }
+        let screen = ctx.content_rect();
+        let u = if tv { screen.height() / 1080. } else { 0.62 };
+        let layer = LayerId::new(Order::Foreground, Id::unique("lights"));
+        let p = ctx.layer_painter(layer).with_clip_rect(screen);
+        // ---- The page goes dark (or the episode before this one, which plays on under it), and
+        // the film's own colours stay in the room.
+        if self.covers() && self.dark < 1. && !self.page.is_empty() {
+            p.rect_filled(screen, 0, C::BLACK);
+            let gone = 1. - smooth(self.dark);
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                for s in &self.page {
+                    let mut s = s.clone();
+                    fade(&mut s.shape, gone);
+                    list.add(s.clip_rect, s.shape);
+                }
+            });
+        } else {
+            self.page = vec![];
+            p.rect_filled(screen, 0, C::from_black_alpha((255. * cover) as u8));
+        }
+        let glow = cover * smooth((self.dark - 0.4) / 0.6);
+        if glow > 0.01 {
+            let mut mesh = super::chrome::dusk(screen, lamp, wash);
+            for v in &mut mesh.vertices {
+                v.color = v.color.gamma_multiply(glow);
+            }
+            p.add(mesh);
+        }
+        // ---- The bars: in with the dark, then out to where the film's own are.
+        let high = if self.covers() {
+            BARS * swift(self.dark)
+        } else {
+            egui::lerp(BARS..=bars.clamp(0., 0.4), swift(on_film)) * smooth(self.dark)
+        };
+        if high > 0. && self.going.is_none_or(|g| g.0) {
+            let h = high * screen.height();
+            let top = screen.with_max_y(screen.top() + h);
+            let foot = screen.with_min_y(screen.bottom() - h);
+            p.rect_filled(top, 0, C::BLACK);
+            p.rect_filled(foot, 0, C::BLACK);
+        }
+        let mut out = None;
+        // ---- The title, unlit and then lit from the left.
+        let place = self.place(screen, tv);
+        let travel = if calm { 1. } else { swift(self.age / 0.7) };
+        let mut r = match self.from {
+            Some(from) => between(from, place, travel),
+            None => place,
+        };
+        r = Rect::from_center_size(r.center(), r.size() * (1. + 0.06 * on_film));
+        // From the page it comes lit and goes out; from nowhere it comes up unlit.
+        let up = |t: f32| if calm { 1. } else { smooth(t) };
+        let seen = left
+            * if self.from.is_some() {
+                1.
+            } else {
+                up(self.age / 0.5)
+            };
+        let off = if self.from.is_some() {
+            egui::lerp(1.0..=0.2, smooth(self.age / 0.45))
+        } else {
+            0.2
+        };
+        let on = up((self.age - 0.35) / 0.3);
+        let edge = self.lit * (1. + 2. * EDGE) - EDGE;
+        if on > 0. && !calm {
+            // The lamp behind it, where the light has come to.
+            let breath = 0.88 + 0.12 * (self.age * 2.1).sin();
+            let at = pos2(egui::lerp(r.x_range(), edge.clamp(0., 1.)), r.center().y);
+            let h = r.height().max(60. * u);
+            let bulb = Rect::from_center_size(at, vec2(h * 1.1, h * 0.5));
+            let ink = lamp.gamma_multiply(0.3 * on * seen * breath);
+            shadow(&p, bulb, h * 0.25, ink, (h * 1.3).clamp(20., 255.) as u8, 0);
+        }
+        match &self.mark {
+            Some(tex) => {
+                let grey = (255. * off) as u8;
+                let tint = C::from_gray(grey).gamma_multiply(seen);
+                p.image(tex.id(), r, art::full(), tint);
+                let stops = [0., edge - EDGE, edge + EDGE, 1.].map(|x| x.clamp(0., 1.));
+                let id = Some((tex.id(), art::full()));
+                art::sheet(&p, r, &stops, &[0., 1.], id, |x, _| {
+                    let a = 1. - smooth((x - edge + EDGE) / (2. * EDGE));
+                    C::from_white_alpha((255. * a * on * seen) as u8)
+                });
+            }
+            None => {
+                let ink = WHITE.gamma_multiply(off * seen);
+                let g = name_in(&p, &self.name, r.size(), ink);
+                let at = r.center() - g.size() / 2.;
+                p.galley(at, g.clone(), ink);
+                // The same words lit, their edge in a few steps.
+                const STEPS: usize = 7;
+                let words = Rect::from_min_size(at, g.size());
+                let lamp = WHITE.lerp_to_gamma(lamp, 0.35);
+                for i in 0..STEPS {
+                    let a = 1. - i as f32 / STEPS as f32;
+                    let x = |k: usize| edge - EDGE + 2. * EDGE * k as f32 / STEPS as f32;
+                    let from = if i == 0 { 0. } else { x(i) };
+                    let part = Rect::from_x_y_ranges(
+                        egui::lerp(words.x_range(), from.clamp(0., 1.))
+                            ..=egui::lerp(words.x_range(), x(i + 1).clamp(0., 1.)),
+                        words.y_range(),
+                    );
+                    if part.width() > 0. {
+                        let ink = lamp.gamma_multiply(a * on * seen);
+                        p.with_clip_rect(part.intersect(screen))
+                            .galley_with_override_text_color(at, g.clone(), ink);
+                    }
+                }
+            }
+        }
+        // ---- What is known, under it.
+        let font = strong(28. * u);
+        let y = place.bottom() + 74. * u;
+        let after = up((self.age - 0.45) / 0.3) * left;
+        let words = |text: &str, a: f32, dy: f32| {
+            if a > 0.01 && !text.is_empty() {
+                let ink = white(0.78 * a);
+                let at = pos2(screen.center().x, y + dy * u);
+                p.text(at, Align2::CENTER_CENTER, text, font.clone(), ink);
+            }
+        };
+        // One goes, then the other comes: never two over each other.
+        let come = if calm { 1. } else { self.line.1 / 0.42 };
+        let (old, new) = (come / 0.36, (come - 0.36) / 0.64);
+        words(&self.before, (1. - smooth(old)) * after, -10. * swift(old));
+        words(&self.line.0, smooth(new) * after, 12. * (1. - swift(new)));
+        // ---- How to go back, once it has taken a while.
+        if self.covers() {
+            let a = smooth((self.age - if tv { PATIENCE } else { 1.2 }) / 0.6);
+            let at = pos2(screen.center().x, screen.bottom() - 56. * u);
+            let text = if tv {
+                tr!("Back to cancel")
+            } else {
+                tr!("Cancel")
+            };
+            if a > 0.01 {
+                let g = p.layout_no_wrap(text.to_owned(), strong(24. * u), white(0.5 * a));
+                let r = Rect::from_center_size(at, g.size());
+                let hot = !tv
+                    && ctx
+                        .pointer_hover_pos()
+                        .is_some_and(|m| r.expand(18.).contains(m));
+                let ink = white(if hot { 0.95 } else { 0.5 } * a);
+                p.galley_with_override_text_color(r.min, g, ink);
+                if hot {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if ctx.input(|i| i.pointer.primary_clicked()) {
+                        out = Some(Out::Cancel);
+                    }
+                }
+            }
+        }
+        // Quick while something travels, then as slow as the light itself.
+        if self.age < 1.2 || self.going.is_some() || self.line.1 < 0.4 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        out
+    }
+}
+/// The title in the display face, as large as `room` allows on two lines.
+fn name_in(p: &Painter, name: &str, room: Vec2, ink: C) -> Arc<egui::Galley> {
+    let mut size = room.y * 0.62;
+    loop {
+        let mut job = heading(name, display(size), ink);
+        job.wrap.max_width = room.x;
+        job.wrap.max_rows = 2;
+        job.halign = Align::LEFT;
+        job.sections[0].format.line_height = Some((size * 1.04).round());
+        let g = p.layout_job(job);
+        if (!g.elided && g.size().y <= room.y) || size <= 18. {
+            return g;
+        }
+        size *= 0.92;
+    }
+}
+impl App {
+    /// Each frame, over the page or the player: where the film on its way is.
+    pub(in crate::app) fn lights(&mut self, ctx: &Context) {
+        let Some(mut lights) = self.lights.take() else {
+            return;
+        };
+        if lights.mark.is_none() && lights.age < 1. {
+            if let Some(m) = lights.film.clone() {
+                let meta = self.meta.clone();
+                lights.mark = self.title_mark(ctx, &m, meta.as_deref()).0;
+            }
+        }
+        if lights.covers() {
+            // Not the film before, still on screen when the next one could not be opened.
+            let player = self.player.as_ref().filter(|_| lights.step >= Step::Open);
+            if !self.opening {
+                match player {
+                    Some(p) if p.plays() => lights.open(true),
+                    // Its first picture is there and does not move yet.
+                    Some(p) if p.shown() => lights.at(Step::Shown),
+                    Some(p) if p.waits() => {}
+                    _ => lights.open(false),
+                }
+            }
+        }
+        // The remote's Back (the player answers it itself once it has the screen).
+        let back = self.player.is_none()
+            && lights.covers()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let film = lights.film.clone();
+        let scene = film.as_ref().and_then(|m| {
+            let (tex, _) = self.art.peek(m.backdrop())?;
+            Some(self.art.scene(&tex))
+        });
+        let wash = scene.as_ref().map(|s| s.wash);
+        if let Some(s) = scene.filter(|_| lights.covers()) {
+            // The page left may have been lit by another film.
+            self.accent = stage::ease(ctx, s.lamp.unwrap_or(MIST));
+        }
+        let bars = self.player.as_ref().map_or(0., |p| p.bars(ctx));
+        let out = lights.show(ctx, self.accent, wash, bars, crate::is_tv());
+        if back || out == Some(Out::Cancel) {
+            self.cancel_open();
+            if let Some(p) = self.player.as_mut() {
+                p.open_cancelled();
+            }
+            lights.open(false);
+        }
+        if out != Some(Out::Gone) {
+            self.lights = Some(lights);
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.veil(self.lights.as_ref().is_some_and(Lights::covers));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(at: f64) -> egui::RawInput {
+        egui::RawInput {
+            time: Some(at),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 540.))),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn the_light_only_grows_and_fills_the_title_with_the_picture() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut l = Lights::new(
+            None,
+            "Il gattopardo".into(),
+            "Finding the best source".into(),
+        );
+        let mut lit = 0.;
+        let mut at = 0.;
+        let mut run = |l: &mut Lights, secs: f64| {
+            let mut out = None;
+            for _ in 0..(secs * 60.) as usize {
+                at += 1. / 60.;
+                let input = frame(at);
+                crate::run_headless(&ctx, input, |ui| {
+                    out = l.show(ui.ctx(), MIST, None, 0.12, true);
+                });
+                assert!(l.lit >= lit && l.lit <= 1.);
+                lit = l.lit;
+                if out.is_some() {
+                    break;
+                }
+            }
+            out
+        };
+        // A slow list of sources never fills it.
+        run(&mut l, 30.);
+        assert!(l.lit < Step::Looking.fill().0 && l.covers());
+        l.at(Step::Found);
+        run(&mut l, 2.);
+        // Another source tried goes on from there.
+        l.at(Step::Looking);
+        assert_eq!(l.step, Step::Found);
+        l.at(Step::Open);
+        run(&mut l, 1.);
+        assert!(l.lit < 1.);
+        l.open(true);
+        assert!(!l.covers());
+        run(&mut l, 0.4);
+        assert!(l.lit > 0.99, "{}", l.lit);
+        assert_eq!(run(&mut l, 2.), Some(Out::Gone));
+    }
+    #[test]
+    fn every_line_can_be_read() {
+        let mut l = Lights::new(None, "Sud".into(), "S1 E1".into());
+        l.say("4K".into());
+        assert_eq!(l.line.0, "S1 E1", "just there");
+        l.say("1080p".into());
+        l.line.1 = READ;
+        l.turn();
+        assert_eq!((l.line.0.as_str(), l.before.as_str()), ("1080p", "S1 E1"));
+        // The film is here before anyone read that: no wish on top of it.
+        l.open(true);
+        assert_eq!(l.line.0, "1080p");
+        // A room that has said nothing yet speaks at once.
+        let mut l = Lights::new(None, "Sud".into(), String::new());
+        l.say("Trailer".into());
+        assert_eq!(l.line.0, "Trailer");
+    }
+    #[test]
+    fn a_film_given_up_gives_the_page_back() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut l = Lights::new(None, "Sud".into(), String::new());
+        l.open(false);
+        let mut out = None;
+        for i in 0..60 {
+            let input = frame(f64::from(i) / 60.);
+            crate::run_headless(&ctx, input, |ui| {
+                out = out.or(l.show(ui.ctx(), MIST, None, 0., false));
+            });
+        }
+        assert_eq!(out, Some(Out::Gone));
+        // The picture that comes too late does not take the page away again.
+        l.open(true);
+        assert!(matches!(l.going, Some((false, _))));
+    }
+}

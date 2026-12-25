@@ -36,13 +36,16 @@ macro_rules! static_re {
     };
 }
 
+use answers::Answer;
 mod account;
+mod answers;
 mod downloads;
 mod home_snapshot;
 mod local;
 mod metadata;
 mod open;
 mod people;
+mod ratings;
 mod releases;
 mod sources;
 mod store;
@@ -262,6 +265,11 @@ pub(super) fn cache_insert<K: Eq + std::hash::Hash + Clone, V>(
 pub(crate) fn try_data_dir() -> Option<PathBuf> {
     BACKEND.get().map(|b| b.data_dir.clone())
 }
+/// The client every service here is asked through (`None` before the backend has started). It has a
+/// User-Agent: Wikimedia Commons (studio marks, portraits) answers 403 to a client with none.
+pub(crate) fn http() -> Option<reqwest::Client> {
+    BACKEND.get().map(|b| b.http.clone())
+}
 pub(crate) fn backend_data_dir() -> PathBuf {
     backend().data_dir.clone()
 }
@@ -442,7 +450,7 @@ pub async fn seed_catalogs() -> Vec<Media> {
                 let order = idx;
                 idx += 1;
                 jobs.spawn(async move {
-                    let items = bp_get(format!("catalog/{kind}/{id}.json"))
+                    let items = bp_chart(format!("{kind}/{id}.json"))
                         .await
                         .map(|v| bp_titles(&v, CINEMETA))
                         .unwrap_or_default();
@@ -731,7 +739,7 @@ fn index_titles(titles: Vec<Media>) {
 pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
     // A BetterPosters chart; Cinemeta's popular list of the same type when it can't answer.
     if row.key.starts_with(BP_ROW) {
-        let mut titles = bp_get(format!("catalog/{}/{}.json", row.kind, row.id))
+        let mut titles = bp_chart(format!("{}/{}.json", row.kind, row.id))
             .await
             .map(|v| bp_titles(&v, &row.addon_url))
             .unwrap_or_default();
@@ -1195,13 +1203,19 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
     // slower artwork/TVmaze/TMDB calls (which `use_title_artwork` loads independently).
     let (addon, bp, words) = tokio::join!(request, bp_meta(media), local_words(media));
     let meta = match (addon, bp) {
-        (Ok(v), bp) => merge_meta(v.get("meta").cloned().unwrap_or(v), bp.as_ref()),
+        (Ok(mut v), bp) => {
+            let own = match v.get_mut("meta") {
+                Some(meta) => meta.take(),
+                None => v,
+            };
+            merge_meta(own, bp.as_ref().map(|b| &b["meta"]))
+        }
         // A title Cinemeta doesn't know yet: BetterPosters alone.
-        (Err(_), Some(bp)) => bp,
+        (Err(_), Some(bp)) => bp["meta"].clone(),
         (Err(e), None) => return Err(e),
     };
     let meta = match &words {
-        Some(words) => with_words(meta, words),
+        Some(words) => with_words(meta, &words["meta"]),
         None => meta,
     };
     let meta = &meta;

@@ -392,10 +392,14 @@ pub struct Session {
     /// Playback figures printed under `VEYLO_PROFILE`, `None` otherwise.
     profile: Option<Profile>,
     seen: bool,
+    /// When its first picture came.
+    seen_at: Option<Instant>,
     failed: bool,
     fullscreen: bool,
     stats: StatsHud,
     bitmap: Option<(u64, egui::TextureHandle)>,
+    /// The dark room a film opens in is over the picture (see [`Session::veil`]).
+    veiled: bool,
     /// HUD was on screen last frame (decides whether a tap only wakes it).
     visible: bool,
     swallow_click: bool,
@@ -582,10 +586,12 @@ impl Session {
             watched: 0.,
             profile: crate::profile_enabled().then(Profile::default),
             seen: false,
+            seen_at: None,
             failed: false,
             fullscreen: ALWAYS_FULL,
             stats: StatsHud::default(),
             bitmap: None,
+            veiled: false,
             visible: false,
             swallow_click: false,
             wake_press: false,
@@ -747,6 +753,41 @@ impl Session {
         Ok(())
     }
 
+    /// Its first picture is on screen.
+    pub fn shown(&self) -> bool {
+        self.seen
+    }
+    /// That picture moves. One that stands there for long (a slow line) is seen as it is, with
+    /// what the player says of it.
+    pub fn plays(&self) -> bool {
+        const STANDS: Duration = Duration::from_secs(3);
+        let still = self.handle.as_ref().is_some_and(|h| {
+            let s = h.state_arc();
+            s.buffering && !s.paused && !s.ended && s.error.is_none()
+        });
+        self.seen && (!still || self.seen_at.is_none_or(|t| t.elapsed() > STANDS))
+    }
+    /// That picture may still come: nothing says that this source does not play.
+    pub fn waits(&self) -> bool {
+        !self.seen && !self.notice_shown
+    }
+    /// The dark room is over the picture: the wait is said there, and once it opens the film
+    /// stands alone until a key asks for the controls.
+    pub fn veil(&mut self, on: bool) {
+        self.veiled = on;
+        self.tap_hidden |= on;
+    }
+    /// The black the film leaves above and below its picture, each a share of the height.
+    pub fn bars(&self, ctx: &egui::Context) -> f32 {
+        let state = self.handle.as_ref().map(|h| h.state_arc());
+        let Some(s) = state.filter(|s| s.width > 0 && s.height > 0) else {
+            return 0.;
+        };
+        let rect = ctx.content_rect();
+        let picture = fitted_rect(rect, s.width as f32 / s.height as f32, self.fit);
+        ((rect.height() - picture.height()) / 2. / rect.height()).max(0.)
+    }
+
     /// The title's other sources, the series' episodes and the title's clips.
     pub fn set_lineup(&mut self, lineup: Lineup) {
         self.lineup = lineup;
@@ -803,6 +844,12 @@ impl Session {
         self.busy = None;
         self.next_gate.failed();
         self.flash = Some((playback::redact_message(message), Instant::now() + FLASH));
+    }
+
+    /// The viewer gave up what was being opened: this film stays, with nothing to say about it.
+    pub fn open_cancelled(&mut self) {
+        self.busy = None;
+        self.next_gate.failed();
     }
 
     /// The source asked for did not open and the next one is tried.
@@ -1166,6 +1213,7 @@ impl Session {
                 || under_layer)
         {
             self.seen = true;
+            self.seen_at = Some(Instant::now());
             // How this stream reaches the screen: zero-copy or copied, HDR or tone-mapped, why.
             #[cfg(windows)]
             eprintln!("{}", presenter.video_path_line(s.transfer));
@@ -1822,7 +1870,7 @@ impl Session {
                 Some(NoticeButton::Close) => close = true,
                 None => {}
             }
-        } else if waiting {
+        } else if waiting && !self.veiled {
             let c = egui::pos2(safe.center().x, centre_y);
             spinner(ui.painter(), c, ctx.input(|i| i.time), &hud);
             let refill = s.refill.map(|part| {
@@ -1987,10 +2035,9 @@ impl Session {
                 ui,
                 id("back"),
                 back_r,
-                &icons::ARROW_LEFT,
+                &icons::CLOSE,
                 "",
                 tr!("Back (Esc)"),
-                false,
                 false,
                 &hud,
                 t,
@@ -2068,15 +2115,17 @@ impl Session {
                         );
                     }
                     Item::Play => {
-                        let (ico, tip): (&'static Icon, &str) = if s.ended {
-                            (&REPLAY, tr!("Replay"))
+                        // One sign for both: it shines while the film is held.
+                        let bars = Face::Icon(&icons::PAUSE, "");
+                        let (face, tip) = if s.ended {
+                            (Face::Word(tr!("Replay")), tr!("Replay"))
                         } else if s.paused {
-                            (&icons::PLAY, tr!("Play"))
+                            (bars, tr!("Play"))
                         } else {
-                            (&icons::PAUSE, tr!("Pause"))
+                            (bars, tr!("Pause"))
                         };
-                        let resp =
-                            icon_button(ui, id("play"), r, ico, "", tip, false, true, &hud, t);
+                        let held = s.paused && !s.ended;
+                        let resp = disc_button(ui, id("play"), r, face, tip, held, &hud, t);
                         // Up from the seek bar lands on Play, not on a neighbour.
                         focus_span(ui, id("play"), r.with_max_y(r.bottom() + 10. * u));
                         if resp.clicked() {
@@ -2086,14 +2135,13 @@ impl Session {
                         }
                     }
                     Item::Back10 | Item::Fwd10 => {
-                        let (ico, tip, step): (&'static Icon, _, _) = if item == Item::Back10 {
-                            (&icons::REWIND10, tr!("Back 10 seconds"), -KEY_SEEK)
+                        let (word, tip, step) = if item == Item::Back10 {
+                            ("−10", tr!("Back 10 seconds"), -KEY_SEEK)
                         } else {
-                            (&icons::FORWARD10, tr!("Forward 10 seconds"), KEY_SEEK)
+                            ("+10", tr!("Forward 10 seconds"), KEY_SEEK)
                         };
-                        if icon_button(ui, id(item.key()), r, ico, "", tip, false, true, &hud, t)
-                            .clicked()
-                        {
+                        let (id, face) = (id(item.key()), Face::Word(word));
+                        if disc_button(ui, id, r, face, tip, false, &hud, t).clicked() {
                             nudge += step;
                         }
                     }
@@ -2103,8 +2151,7 @@ impl Session {
                         } else {
                             (&icons::AUDIO, tr!("Mute (M)"))
                         };
-                        if icon_button(ui, id("mute"), r, ico, "", tip, false, false, &hud, t)
-                            .clicked()
+                        if icon_button(ui, id("mute"), r, ico, "", tip, false, &hud, t).clicked()
                             || poked(item, r)
                         {
                             send(Cmd::ToggleMute)
@@ -2131,34 +2178,15 @@ impl Session {
                         } else {
                             (&icons::EXPAND, tr!("Full screen (F)"))
                         };
-                        full |= icon_button(
-                            ui,
-                            id("full"),
-                            r,
-                            ico,
-                            "",
-                            tip,
-                            self.fullscreen,
-                            false,
-                            &hud,
-                            t,
-                        )
-                        .clicked()
-                            || poked(item, r);
+                        full |=
+                            icon_button(ui, id("full"), r, ico, "", tip, self.fullscreen, &hud, t)
+                                .clicked()
+                                || poked(item, r);
                     }
                     Item::Next => {
                         let label = avail.next.map_or(tr!("Next"), NextKind::label);
-                        let resp = pill_button_alpha(
-                            ui,
-                            id("next"),
-                            r,
-                            &icons::NEXT,
-                            label,
-                            false,
-                            false,
-                            &hud,
-                            t,
-                        );
+                        let resp =
+                            pill_button_alpha(ui, id("next"), r, label, false, false, &hud, t);
                         let tip = if next_episode.is_some() {
                             tr!("Play the next episode (N)")
                         } else {
@@ -2187,7 +2215,6 @@ impl Session {
                             &icons::PIP,
                             "",
                             tr!("Picture in picture"),
-                            false,
                             false,
                             &hud,
                             t,
@@ -2274,7 +2301,6 @@ impl Session {
                             "",
                             &tip,
                             lit,
-                            false,
                             &hud,
                             t,
                         );
@@ -2627,22 +2653,19 @@ impl Session {
                 seek_abs = Some(seek_target(seg.end, 0., s.duration_secs).unwrap_or(seg.end));
             }
         }
-        let pill: Option<(&'static Icon, &str)> = if self.skip_undo.is_some() && live {
-            Some((&icons::UNDO, tr!("Undo skip")))
+        let pill: Option<&str> = if self.skip_undo.is_some() && live {
+            Some(tr!("Undo skip"))
         } else {
-            skip.map(|seg| -> (&'static Icon, &str) {
-                (
-                    &icons::NEXT,
-                    if seg.kind == SegmentKind::Recap {
-                        tr!("Skip recap")
-                    } else {
-                        tr!("Skip intro")
-                    },
-                )
+            skip.map(|seg| -> &str {
+                if seg.kind == SegmentKind::Recap {
+                    tr!("Skip recap")
+                } else {
+                    tr!("Skip intro")
+                }
             })
         };
         let mut skip_enter = false;
-        if let Some((icon, label)) = pill {
+        if let Some(label) = pill {
             let w = pill_width(ui, label, &hud);
             let r = egui::Rect::from_min_max(
                 egui::pos2(right - w, bottom - 40. * u),
@@ -2650,7 +2673,7 @@ impl Session {
             );
             let on = lit == Some(tv::Prompt::Skip);
             let hud = look(tv::Prompt::Skip);
-            let pressed = pill_button(ui, id("skip"), r, icon, label, on, true, hud).clicked()
+            let pressed = pill_button(ui, id("skip"), r, label, on, true, hud).clicked()
                 || (gate.letters && key(Key::S))
                 || enter
                 || asked(tv::Prompt::Skip);
@@ -2763,7 +2786,6 @@ impl Session {
                 ui,
                 id("up-next-play"),
                 play_r,
-                &icons::PLAY,
                 tr!("Play now"),
                 true,
                 false,
@@ -2785,7 +2807,6 @@ impl Session {
                 ui,
                 id("up-next-dismiss"),
                 dismiss_r,
-                &icons::CLOSE,
                 tr!("Dismiss"),
                 lit == Some(tv::Prompt::Dismiss),
                 false,
@@ -2834,7 +2855,6 @@ impl Session {
                     ui,
                     id("start-over"),
                     sr,
-                    &icons::UNDO,
                     tr!("Start over"),
                     lit == Some(tv::Prompt::StartOver),
                     false,

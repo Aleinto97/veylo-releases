@@ -67,87 +67,29 @@ pub fn better_posters_on() -> bool {
     BETTER_POSTERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Answers by path and when they came: kept 15 minutes, a failure 2 minutes, so a stalled
-/// server isn't asked again on every screen.
-pub(super) type Answers = HashMap<String, (i64, Option<Value>)>;
-pub(super) static BP_CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
-type InflightMap<T> = OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::OnceCell<T>>>>>;
-static BP_INFLIGHT: InflightMap<Option<Value>> = OnceLock::new();
-static ELF_INFLIGHT: InflightMap<Option<Value>> = OnceLock::new();
-
-async fn dedup_inflight<T: Clone + Send + Sync + 'static>(
-    map: &'static InflightMap<T>,
-    key: &str,
-    fetch: impl Future<Output = T>,
-) -> T {
-    let cell = {
-        let mut g = map
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        g.entry(key.to_owned())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::OnceCell::new()))
-            .clone()
-    };
-    let val = cell.get_or_init(|| fetch).await.clone();
-    if let Ok(mut g) = map.get_or_init(Default::default).lock() {
-        if g.get(key).is_some_and(|c| std::sync::Arc::ptr_eq(c, &cell)) {
-            g.remove(key);
-        }
-    }
-    val
-}
-
-pub(super) async fn bp_get(path: String) -> Option<Value> {
-    let cache = BP_CACHE.get_or_init(Default::default);
-    let now = now_secs();
-    if let Some((at, hit)) = cache.lock().ok().and_then(|c| c.get(&path).cloned()) {
-        if now - at < if hit.is_some() { 900 } else { 120 } {
-            return hit;
-        }
-    }
-    let key = path.clone();
-    dedup_inflight(&BP_INFLIGHT, &key, async move {
-        let now = now_secs();
-        if let Some((at, hit)) = cache.lock().ok().and_then(|c| c.get(&path).cloned()) {
-            if now - at < if hit.is_some() { 900 } else { 120 } {
-                return hit;
-            }
-        }
-        let url = format!("{BP_BASE}/{path}");
-        let got = on_runtime(async move {
-            let response = backend()
-                .http
-                .get(url)
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            response.json::<Value>().await.ok()
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Ok(mut c) = cache.lock() {
-            // Expired answers (whole charts among them) go before a new one is kept.
-            c.retain(|_, (at, hit)| now - *at < if hit.is_some() { 900 } else { 120 });
-            cache_insert(&mut c, 400, path, (now, got.clone()));
-        }
-        got
-    })
-    .await
+/// The titles of one of BetterPosters' charts, by its `path`.
+pub(super) async fn bp_chart(path: String) -> Option<Answer> {
+    answers::answer(format!("{BP_BASE}/catalog/{path}"), answers::LIST).await
 }
 
 /// A chart's titles as Cinemeta titles (`origin`): only IMDb ids, which Cinemeta also serves.
+/// The rating a chart gives as IMDb's is TMDB's (7.5 where IMDb says 7.8, and 0.4 to 0.9 away on
+/// average; the title's own details have the right one): it goes by its own name, and nobody sees
+/// one number turn into another.
 pub(super) fn bp_titles(v: &Value, origin: &str) -> Vec<Media> {
+    let named = |m: &Value| {
+        let mut m = m.clone();
+        if let Some(rating) = m.as_object_mut().and_then(|m| m.remove("imdbRating")) {
+            m["tmdbRating"] = rating;
+        }
+        m
+    };
     v["metas"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|m| valid_imdb(&s(m, "id")))
-        .filter_map(|m| Media::from_json(m, origin))
+        .filter_map(|m| Media::from_json(&named(m), origin))
         .scan(HashSet::new(), |seen, m| {
             Some(seen.insert(m.key()).then_some(m))
         })
@@ -155,17 +97,20 @@ pub(super) fn bp_titles(v: &Value, origin: &str) -> Vec<Media> {
         .collect()
 }
 
-/// BetterPosters' metadata for a film or series with an IMDb id.
-pub(super) async fn bp_meta(m: &Media) -> Option<Value> {
+/// BetterPosters' details of a film or series with an IMDb id (under `meta`).
+pub(super) async fn bp_meta(m: &Media) -> Option<Answer> {
     if !better_posters_on() || !matches!(m.kind.as_str(), "movie" | "series") {
         return None;
     }
     let id = imdb_of(m)?;
-    bp_get(format!("meta/{}/{id}.json", m.kind))
-        .await?
-        .get("meta")
-        .filter(|v| v.is_object())
-        .cloned()
+    // A new title's rating changes from day to day.
+    let rule = if ratings::is_new(m) {
+        answers::AIRING
+    } else {
+        answers::TITLE
+    };
+    let said = answers::answer(format!("{BP_BASE}/meta/{}/{id}.json", m.kind), rule).await?;
+    said["meta"].is_object().then_some(said)
 }
 
 pub(super) fn filled(v: &Value) -> bool {
@@ -184,6 +129,7 @@ pub(super) fn merge_meta(mut meta: Value, bp: Option<&Value>) -> Value {
     if !meta.is_object() {
         return bp.clone();
     }
+    let new = ratings::details_new(&meta);
     for key in [
         "logo",
         "runtime",
@@ -196,7 +142,9 @@ pub(super) fn merge_meta(mut meta: Value, bp: Option<&Value>) -> Value {
         "cast",
         "writer",
     ] {
-        if let Some(v) = bp.get(key).filter(|v| filled(v)) {
+        // Each has the rating right for some titles (see `ratings`).
+        let told = key == "imdbRating" && filled(&meta[key]) && !new;
+        if let Some(v) = bp.get(key).filter(|v| filled(v) && !told) {
             meta[key] = v.clone();
         }
     }
@@ -365,11 +313,11 @@ pub async fn today_rank(m: &Media) -> Option<u64> {
     }
     let id = imdb_of(m)?;
     let chart = if m.kind == "series" {
-        "catalog/series/tmdb-today-shows.json"
+        "series/tmdb-today-shows.json"
     } else {
-        "catalog/movie/tmdb-today.json"
+        "movie/tmdb-today.json"
     };
-    let v = bp_get(chart.into()).await?;
+    let v = bp_chart(chart.into()).await?;
     v["metas"]
         .as_array()?
         .iter()
@@ -377,9 +325,23 @@ pub async fn today_rank(m: &Media) -> Option<u64> {
         .and_then(|x| x["_rank"].as_u64())
 }
 
+/// A logo by its lighter address: fanart.tv keeps the same drawing 400 pixels wide in 18 KB, where
+/// the one it is named by is 800 wide and close to a megabyte.
+fn light_logo(url: String) -> String {
+    const FANART: &str = "https://assets.fanart.tv/";
+    match url
+        .strip_prefix(FANART)
+        .and_then(|r| r.strip_prefix("fanart/"))
+    {
+        Some(name) => format!("{FANART}bigpreview/{name}"),
+        None => url,
+    }
+}
+
 /// Without a TMDB key, BetterPosters lends the same TMDB backdrop, logo and trailers.
 pub(super) async fn bp_artwork(m: &Media) -> Option<Artwork> {
-    let meta = bp_meta(m).await?;
+    let said = bp_meta(m).await?;
+    let meta = &said["meta"];
     let art = Artwork {
         genres: meta["genres"]
             .as_array()
@@ -388,8 +350,9 @@ pub(super) async fn bp_artwork(m: &Media) -> Option<Artwork> {
             .filter_map(Value::as_str)
             .map(crate::picks_rules::canonical_genre)
             .collect(),
-        backdrop: Some(s(&meta, "background")).filter(|u| u.starts_with("https://")),
-        logo: Some(s(&meta, "logo")).filter(|u| u.starts_with("https://")),
+        backdrop: Some(s(meta, "background")).filter(|u| u.starts_with("https://")),
+        logo: Some(s(meta, "logo")).filter(|u| u.starts_with("https://")),
+        rating: ratings::told(meta),
         trailers: meta["trailers"]
             .as_array()
             .into_iter()
@@ -435,6 +398,8 @@ pub struct Artwork {
     pub runtime_secs: Option<f64>,
     pub season_posters: HashMap<i64, String>,
     pub videos: Vec<Video>,
+    /// IMDb's rating.
+    pub rating: Option<String>,
     /// The title and synopsis in the interface's language, when that is not the catalogs' English.
     pub title: Option<String>,
     pub overview: Option<String>,
@@ -465,7 +430,6 @@ const ELFHOSTED_BASE: &str = "https://tmdb.elfhosted.com";
 /// The add-on's own option (`{"language":"it-IT"}` in its address) that has it answer in Italian:
 /// name, synopsis, logo, trailers and a series' episodes.
 const ELFHOSTED_ITALIAN: &str = "/%7B%22language%22%3A%22it-IT%22%7D";
-pub(super) static ELF_CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
 pub(super) static ARTWORK: OnceLock<Mutex<HashMap<String, Artwork>>> = OnceLock::new();
 
 /// An IMDb id safe to put in a URL path or query: "tt" and 1-10 digits, nothing else.
@@ -534,9 +498,11 @@ pub(super) fn parse_runtime_secs(raw: &str) -> Option<f64> {
     (mins > 0 && mins <= 600).then(|| (mins * 60) as f64)
 }
 
-/// Fetch keyless Stremio-protocol metadata from ElfHosted (`tmdb.elfhosted.com`), in the
-/// interface's language, cached 15 min.
-pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Value> {
+/// The address of ElfHosted's keyless TMDB add-on for a title, in the interface's language. One
+/// answer of 3 to 5 KB (compressed) has all that a page shows first: the synopsis and the logo in
+/// that language, the picture, the cast with their photos, the certificate, IMDb's rating of a
+/// title that is not new.
+fn elfhosted_address(kind: &str, imdb: &str) -> Option<String> {
     if !matches!(kind, "movie" | "series") || !valid_imdb(imdb) {
         return None;
     }
@@ -545,47 +511,19 @@ pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Value> {
     } else {
         ""
     };
-    // The address is the key: each language has its own answer.
-    let path = format!("{option}/meta/{kind}/{imdb}.json");
-    let cache = ELF_CACHE.get_or_init(Default::default);
-    let now = now_secs();
-    if let Some((at, hit)) = cache.lock().ok().and_then(|c| c.get(&path).cloned()) {
-        if now - at < if hit.is_some() { 900 } else { 120 } {
-            return hit;
-        }
-    }
-    let key = path.clone();
-    dedup_inflight(&ELF_INFLIGHT, &key, async move {
-        let now = now_secs();
-        if let Some((at, hit)) = cache.lock().ok().and_then(|c| c.get(&path).cloned()) {
-            if now - at < if hit.is_some() { 900 } else { 120 } {
-                return hit;
-            }
-        }
-        let url = format!("{ELFHOSTED_BASE}{path}");
-        let got = on_runtime(async move {
-            let response = backend()
-                .http
-                .get(url)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            let v = response.json::<Value>().await.ok()?;
-            v.get("meta").filter(|m| m.is_object()).cloned()
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Ok(mut c) = cache.lock() {
-            c.retain(|_, (at, hit)| now - *at < if hit.is_some() { 900 } else { 120 });
-            cache_insert(&mut c, 400, path, (now, got.clone()));
-        }
-        got
-    })
-    .await
+    // The address is what the answer is kept under: each language has its own.
+    Some(format!("{ELFHOSTED_BASE}{option}/meta/{kind}/{imdb}.json"))
+}
+/// What it answers for a title (under `meta`).
+pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Answer> {
+    // A series gets new episodes, whose names are in here.
+    let rule = if kind == "series" {
+        answers::AIRING
+    } else {
+        answers::TITLE
+    };
+    let said = answers::answer(elfhosted_address(kind, imdb)?, rule).await?;
+    said["meta"].is_object().then_some(said)
 }
 
 /// The most titles of a kind taken from one of TMDB's answers.
@@ -656,16 +594,8 @@ async fn tmdb_found(kind: &str, words: &str) -> Vec<(String, Value)> {
     };
     let words = people::in_address(words);
     let url = format!("{ELFHOSTED_BASE}{option}/catalog/{kind}/tmdb.search/search={words}.json");
-    let answer = on_runtime(async move {
-        let request = backend().http.get(url).timeout(Duration::from_secs(9));
-        let response = request.send().await.ok()?.error_for_status().ok()?;
-        response.json::<Value>().await.ok()
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
-    found_titles(&answer)
+    let answer = answers::answer(url, answers::WORDS).await;
+    answer.map_or(vec![], |a| found_titles(&a))
 }
 fn found_titles(answer: &Value) -> Vec<(String, Value)> {
     answer["metas"]
@@ -712,7 +642,7 @@ pub(super) fn parse_elfhosted_artwork(meta: &Value) -> Artwork {
     // TMDB draws its vector logos as pictures too, under the same name.
     let logo = url_of("logo", "w500").map(|u| match u.strip_suffix(".svg") {
         Some(name) if u.contains("image.tmdb.org") => format!("{name}.png"),
-        _ => u,
+        _ => light_logo(u),
     });
     let said = |key: &str| Some(s(meta, key)).filter(|t| crate::lang::italian() && !t.is_empty());
     let genres: Vec<String> = meta["genres"]
@@ -802,6 +732,7 @@ pub(super) fn parse_elfhosted_artwork(meta: &Value) -> Artwork {
         backdrop: url_of("background", "w1280"),
         logo,
         poster: url_of("poster", "w780"),
+        rating: ratings::told(meta),
         trailers,
         cast,
         crew,
@@ -846,8 +777,8 @@ pub async fn elfhosted_artwork(m: &Media) -> Option<Artwork> {
     if let Some(hit) = cache.lock().ok()?.get(&imdb).cloned() {
         return Some(hit);
     }
-    let meta = elfhosted_meta(kind, &imdb).await?;
-    let art = parse_elfhosted_artwork(&meta);
+    let said = elfhosted_meta(kind, &imdb).await?;
+    let art = parse_elfhosted_artwork(&said["meta"]);
     if let Some(name) = &art.title {
         super::local::learn(&imdb, name);
     }
@@ -888,6 +819,7 @@ const TITLE_ART_DEGRADED_TTL: Duration = Duration::from_secs(90);
 
 /// The language on screen changed: what was kept in the old one is asked for again.
 pub fn forget_worded() {
+    answers::let_go();
     clear_title_meta_cache();
     if let Some(Ok(mut c)) = TITLE_ART_CACHE.get().map(|c| c.lock()) {
         c.clear();
@@ -926,15 +858,72 @@ pub fn cached_artwork(m: &Media) -> Option<Artwork> {
     ARTWORK.get()?.lock().ok()?.get(&imdb).cloned()
 }
 
-/// Fast title hero artwork (~90-200ms): runs BetterPosters + keyless ElfHosted in parallel
-/// without waiting on slower TVmaze/AniList/Wikidata calls.
+/// How long the service that has a title's words may take before the other is asked too.
+const WORDS_WAIT: Duration = Duration::from_millis(1200);
+/// How long the words that are here wait for the rating of a new title.
+const RATING_WAIT: Duration = Duration::from_millis(250);
+/// What `first` gives, and what `second`, asked at the same time, gives by then or a little later.
+async fn with_grace<A, B>(
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+    grace: Duration,
+) -> (A, Option<B>) {
+    tokio::pin!(first, second);
+    let mut b = None;
+    let a = loop {
+        tokio::select! {
+            a = &mut first => break a,
+            v = &mut second, if b.is_none() => b = Some(v),
+        }
+    };
+    if b.is_none() {
+        b = tokio::time::timeout(grace, &mut second).await.ok();
+    }
+    (a, b)
+}
+/// BetterPosters' and ElfHosted's artwork, and whether BetterPosters was asked. In Italian one
+/// answer of ElfHosted's has everything but a new title's rating: the other is asked for that, and
+/// when the first is slow or has a gap. In English they are asked together, BetterPosters being
+/// the quicker one.
+async fn in_words_first(m: &Media) -> (Option<Artwork>, Option<Artwork>, bool) {
+    if !crate::lang::italian() {
+        let (bp, elf) = tokio::join!(bp_artwork(m), elfhosted_artwork(m));
+        return (bp, elf, true);
+    }
+    if ratings::is_new(m) {
+        let (elf, bp) = with_grace(elfhosted_artwork(m), bp_artwork(m), RATING_WAIT).await;
+        return (bp.flatten(), elf, true);
+    }
+    let elf = elfhosted_artwork(m);
+    tokio::pin!(elf);
+    match tokio::time::timeout(WORDS_WAIT, &mut elf).await {
+        Ok(Some(e)) if e.backdrop.is_some() && e.logo.is_some() => (None, Some(e), false),
+        Ok(e) => (bp_artwork(m).await, e, true),
+        Err(_) => {
+            let (bp, elf) = tokio::join!(bp_artwork(m), elf);
+            (bp, elf, true)
+        }
+    }
+}
+
+/// Fast title hero artwork: BetterPosters and keyless ElfHosted, without waiting on slower
+/// TVmaze/AniList/Wikidata calls. Their answers are kept on disk, so a title seen before has it in
+/// a few milliseconds.
 pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
     if let Some(hit) = cached_title_artwork(m) {
         return Some(hit);
     }
-    let (bp, elf) = tokio::join!(bp_artwork(m), elfhosted_artwork(m));
-    // One source missing (when BetterPosters is on, it is expected to answer) is a degraded answer.
-    let mut degraded = elf.is_none() || (better_posters_on() && bp.is_none());
+    let (bp, elf, asked) = in_words_first(m).await;
+    // One source missing (when BetterPosters was asked, it is expected to answer) is a degraded
+    // answer.
+    let mut degraded = elf.is_none() || (asked && better_posters_on() && bp.is_none());
+    let rating = |a: &Option<Artwork>| a.as_ref().and_then(|a| a.rating.clone());
+    let rating = ratings::right(
+        ratings::is_new(m),
+        ratings::told(&m.raw),
+        rating(&bp),
+        rating(&elf),
+    );
     let bp = in_words(bp, elf.as_ref());
     let mut out = match (bp, elf) {
         (Some(f), Some(e)) => Some(with_extras(f, e)),
@@ -944,6 +933,7 @@ pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
     };
     // A second frame via Metahub (usually a distinct textless backdrop from BetterPosters).
     if let Some(ref mut art) = out {
+        art.rating = rating;
         if art.stills.is_empty() && art.backdrop.is_some() {
             if let Some(imdb) = imdb_of(m) {
                 let metahub = format!("https://images.metahub.space/background/medium/{imdb}/img");
@@ -1019,10 +1009,10 @@ pub async fn season_stills(m: &Media, season: i64) -> HashMap<i64, String> {
         return out;
     }
     let Some(imdb) = imdb_of(m) else { return out };
-    let Some(meta) = elfhosted_meta("series", &imdb).await else {
+    let Some(said) = elfhosted_meta("series", &imdb).await else {
         return out;
     };
-    for e in meta["videos"].as_array().into_iter().flatten() {
+    for e in said["meta"]["videos"].as_array().into_iter().flatten() {
         if e["season"].as_i64() != Some(season) {
             continue;
         }

@@ -21,3 +21,5 @@ blocking = ["reqwest/blocking"]
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-root-certs = "1"
+# Already here with the PNG decoder: it opens the answers asked for compressed.
+flate2 = "1.1"

@@ -7,6 +7,7 @@
 //! failed answer isn't kept, so the next visit asks again.
 use super::*;
 use std::sync::Arc;
+use veylo_http::packed::{self, Packed};
 
 const OPEN_UA: &str = concat!(
     "Veylo/",
@@ -28,84 +29,79 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> i64 {
 }
 
 /// GET JSON from a fixed public endpoint, with Wikimedia-compliant User-Agent, per-host
-/// concurrency gating and 429 cooldowns for Wikidata and TVmaze.
+/// concurrency gating and 429 cooldowns for Wikidata and TVmaze. Answers are kept (see
+/// `answers.rs`), most of them as long as a title's details.
 pub(super) async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Value> {
-    get_json_queued(url, query, true).await
+    get_json_ruled(url, query, answers::TITLE, in_turn).await
 }
-
-/// `get_json`; with `queued` false a Wikidata request doesn't wait behind the artwork and credits
-/// ones (Play is waiting for it).
-async fn get_json_queued(
+async fn get_json_ruled(
     url: String,
     query: Vec<(&'static str, String)>,
-    queued: bool,
+    rule: answers::Rule,
+    way: answers::Ask,
 ) -> Option<Value> {
+    let mut url = url::Url::parse(&url).ok()?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    let said = answers::answer_by(url.into(), rule, way).await?;
+    Some(Arc::unwrap_or_clone(said))
+}
+type Asking = std::pin::Pin<Box<dyn Future<Output = Option<Packed>> + Send>>;
+/// Asks behind the others that wait for the same service.
+fn in_turn(url: String, wait: Duration) -> Asking {
+    Box::pin(gated(url, wait, true))
+}
+/// Asks Wikidata at once, not behind the artwork's and the credits' (Play is waiting for it).
+fn before_others(url: String, wait: Duration) -> Asking {
+    Box::pin(gated(url, wait, false))
+}
+async fn gated(url: String, wait: Duration, queued: bool) -> Option<Packed> {
     let is_wikidata = url.contains("wikidata.org");
     let is_tvmaze = url.contains("tvmaze.com");
-    if is_wikidata
-        && now_secs() < WIKIDATA_COOLDOWN_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return None;
-    }
-    if is_tvmaze && now_secs() < TVMAZE_COOLDOWN_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    on_runtime(async move {
-        let _permit = if is_wikidata && queued {
-            Some(
-                WIKIDATA_GATE
-                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .ok()?,
-            )
-        } else if is_tvmaze {
-            Some(
-                TVMAZE_GATE
-                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(3)))
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .ok()?,
-            )
-        } else {
-            None
+    let cooling = || {
+        let until = match (is_wikidata, is_tvmaze) {
+            (true, _) => &WIKIDATA_COOLDOWN_UNTIL,
+            (_, true) => &TVMAZE_COOLDOWN_UNTIL,
+            _ => return false,
         };
-        if is_wikidata
-            && now_secs() < WIKIDATA_COOLDOWN_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
+        now_secs() < until.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    if cooling() {
+        return None;
+    }
+    let gate = match (is_wikidata && queued, is_tvmaze) {
+        (true, _) => Some((&WIKIDATA_GATE, 2)),
+        (_, true) => Some((&TVMAZE_GATE, 3)),
+        _ => None,
+    };
+    let _permit = match gate {
+        Some((gate, places)) => {
+            let gate = gate.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(places)));
+            Some(gate.clone().acquire_owned().await.ok()?)
         }
-        if is_tvmaze
-            && now_secs() < TVMAZE_COOLDOWN_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
+        None => None,
+    };
+    if cooling() {
+        return None;
+    }
+    let response = packed::ask(backend().http.get(url))
+        .header(reqwest::header::USER_AGENT, OPEN_UA)
+        .timeout(wait)
+        .send()
+        .await
+        .ok()?;
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let until = now_secs() + retry_after_secs(response.headers());
+        if is_wikidata {
+            WIKIDATA_COOLDOWN_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
         }
-        let response = backend()
-            .http
-            .get(url)
-            .query(&query)
-            .header(reqwest::header::USER_AGENT, OPEN_UA)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
-            .ok()?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let until = now_secs() + retry_after_secs(response.headers());
-            if is_wikidata {
-                WIKIDATA_COOLDOWN_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
-            }
-            if is_tvmaze {
-                TVMAZE_COOLDOWN_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
-            }
-            return None;
+        if is_tvmaze {
+            TVMAZE_COOLDOWN_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
         }
-        response.error_for_status().ok()?.json::<Value>().await.ok()
-    })
-    .await
-    .ok()
-    .flatten()
+        return None;
+    }
+    packed::read(response.error_for_status().ok()?, answers::SENT).await
 }
 
 /// POST JSON to a fixed public endpoint (e.g. AniList's keyless GraphQL API).
@@ -183,7 +179,9 @@ async fn tvmaze_show(m: &Media) -> Option<Value> {
         ]
         .map(|e| ("embed[]", e.to_owned()))
         .to_vec();
-        get_json(format!("https://api.tvmaze.com/shows/{id}"), embed).await
+        // When its next episode airs changes with the days.
+        let show = format!("https://api.tvmaze.com/shows/{id}");
+        get_json_ruled(show, embed, answers::AIRING, in_turn).await
     })
     .await
 }
@@ -632,7 +630,13 @@ pub async fn new_episodes() -> Vec<Media> {
                         query.push(("country", c.to_owned()));
                     }
                     let key = format!("{url}|{day}");
-                    once(&SCHEDULES, key, get_json(url.into(), query)).await
+                    let rule = if day == day_label(today) {
+                        answers::LIST
+                    } else {
+                        answers::PAST
+                    };
+                    let ask = get_json_ruled(url.into(), query, rule, in_turn);
+                    once(&SCHEDULES, key, ask).await
                 });
             }
         }
@@ -689,10 +693,11 @@ pub(super) async fn sparql(query: String) -> Option<Value> {
 }
 
 async fn sparql_queued(query: String, queued: bool) -> Option<Value> {
-    let v = get_json_queued(
+    let v = get_json_ruled(
         SPARQL.into(),
         vec![("query", query), ("format", "json".into())],
-        queued,
+        answers::TITLE,
+        if queued { in_turn } else { before_others },
     )
     .await?;
     Some(v["results"]["bindings"].clone()).filter(Value::is_array)
@@ -1187,6 +1192,7 @@ pub fn with_extras(mut art: Artwork, extra: Artwork) -> Artwork {
     if art.genres.is_empty() {
         art.genres = extra.genres;
     }
+    art.rating = art.rating.or(extra.rating);
     art.title = art.title.or(extra.title);
     art.overview = art.overview.or(extra.overview);
     if extra.backdrop_clean && !art.backdrop_clean {

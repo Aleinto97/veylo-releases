@@ -73,15 +73,15 @@ fn season_episode_label(total: usize) -> String {
         tr!("{total} episodes")
     }
 }
+/// IMDb's rating (`known`: the one the title's artwork came with) and the critics' two.
 fn title_scores<'a>(
     m: &'a Film,
     t: &'a TitleMeta,
+    known: Option<&'a str>,
     depth: Option<&Depth>,
 ) -> (Option<&'a str>, Option<u8>, Option<u8>) {
-    let imdb = m
-        .raw
-        .get("imdbRating")
-        .and_then(|v| v.as_str())
+    let imdb = known
+        .or_else(|| m.raw.get("imdbRating").and_then(|v| v.as_str()))
         .filter(|s| !s.is_empty())
         .or_else(|| (!t.rating.is_empty()).then_some(t.rating.as_str()))
         .map(str::trim)
@@ -821,12 +821,11 @@ impl App {
         let sources = id.with("sources");
         let marked = id.with("seen");
         // The watched and sources buttons sit in the footer, so the tile is lit by the
-        // pointer or focus being anywhere over it, while the play disc lights for play itself.
+        // pointer or focus being anywhere over it.
         let lit = resp.has_focus()
             || ui.memory(|mem| mem.has_focus(sources) || mem.has_focus(marked))
             || (ui.is_enabled() && ui.rect_contains_pointer(tile));
         let hot = warm(ui, id.with("hot"), lit);
-        let play_hot = warm(ui, id.with("play-hot"), resp.hovered() || resp.has_focus());
         let r = tile.translate(vec2(0., -3. * hot));
         let w = r.width();
         let thumb = Rect::from_min_size(r.min, vec2(w, (w * 9. / 16.).round()));
@@ -929,39 +928,6 @@ impl App {
                     WHITE,
                 );
             }
-            // The play disc: 44 px, dark at rest, pearl on the episode to watch next, lit under the hand.
-            let mark = Rect::from_center_size(
-                pos2(thumb.left() + 32., thumb.bottom() - 32.),
-                Vec2::splat(44.),
-            );
-            let rest = if next {
-                WHITE
-            } else {
-                C::from_rgba_unmultiplied(12, 13, 18, 199)
-            };
-            p.rect_filled(mark, 22., rest.lerp_to_gamma(accent, play_hot));
-            if !next {
-                p.rect_stroke(
-                    mark,
-                    22.,
-                    Stroke::new(1.0_f32, edge().gamma_multiply(1. - play_hot)),
-                    StrokeKind::Inside,
-                );
-            }
-            let ink = if play_hot > 0.5 {
-                on_lamp(accent)
-            } else if next {
-                C::BLACK
-            } else {
-                WHITE
-            };
-            icons::paint(
-                &p,
-                Rect::from_center_size(mark.center() + vec2(1., 0.), Vec2::splat(19.)),
-                &icons::PLAY,
-                ink,
-                true,
-            );
             if progress > 0. {
                 let track = Rect::from_min_max(pos2(thumb.left(), thumb.bottom() - 3.), thumb.max);
                 p.rect_filled(track, 0, white(0.14));
@@ -1191,11 +1157,7 @@ impl App {
                 } else {
                     tr!("Show all {} episodes", list.len())
                 };
-                let mut it = Pill::new(&label);
-                if !expanded {
-                    it = it.icon(&icons::CHEVRON).trailing();
-                }
-                let resp = pill(ui, self.accent, it);
+                let resp = pill(ui, self.accent, Pill::new(&label));
                 if ui
                     .data_mut(|d| d.remove_temp::<bool>(scroll_toggle_key))
                     .unwrap_or(false)
@@ -1269,23 +1231,8 @@ impl App {
                 Stroke::new(1.0_f32, edge().lerp_to_gamma(sheen(), hot)),
                 StrokeKind::Inside,
             );
-            let play = Rect::from_center_size(pic.center(), Vec2::splat(46. * (1. + 0.08 * hot)));
-            let dark = C::from_rgba_unmultiplied(12, 13, 18, 199);
-            p.rect_filled(play, play.height() / 2., dark.lerp_to_gamma(WHITE, hot));
-            p.rect_stroke(
-                play,
-                play.height() / 2.,
-                Stroke::new(1.0_f32, edge()),
-                StrokeKind::Inside,
-            );
-            let ink = if hot > 0.5 { C::BLACK } else { WHITE };
-            icons::paint(
-                p,
-                Rect::from_center_size(play.center(), Vec2::splat(20.)),
-                &icons::PLAY,
-                ink,
-                true,
-            );
+            // Lit under the hand: the picture itself is the button.
+            p.rect_filled(pic, 14., white(0.1 * hot));
             plate(p, pic.min + vec2(8., 8.), false, kind, 11., 8., 20.);
             let name = one(p, label, strong(14.), WHITE, w);
             p.galley(pos2(r.left(), r.top() + 6. + th + 8.), name, WHITE);
@@ -1384,6 +1331,7 @@ impl App {
         // Shared handles: the page borrows its sources and their sections, nothing is copied.
         let page = self.sections(ui.ctx(), m);
         self.hero(ui, m, &page.reason, true, &[]);
+        self.motion.mark(ui.painter(), Part::Words(1));
         let depth = self.depth_shared(m);
         let t = self.meta.clone().unwrap_or_else(no_meta);
         let similar = self.similar.clone();
@@ -1636,7 +1584,10 @@ impl App {
         let loading = self.meta.is_none();
         let still = self.reduce_motion || self.software_ui;
         let (rows, website) = (&page.facts, &page.website);
-        let (imdb, tomato, metascore) = title_scores(m, t, depth);
+        let extra = self.extras.get(&m.key());
+        let extra = extra.and_then(|e| e.art.as_ref()?.as_deref());
+        let known = extra.and_then(|a| a.rating.as_deref());
+        let (imdb, tomato, metascore) = title_scores(m, t, known, depth);
         // The first group sits level with the synopsis; the rest keep the body's 28.
         let mut above = 0.;
         ui.push_id("facts", |ui| {
@@ -1704,7 +1655,9 @@ impl App {
         let avail = ui.available_width();
         let idents = depth.map(|d| d.studios.as_slice()).unwrap_or_default();
         let marks = self.studio_marks(ui.ctx(), idents);
-        let (imdb, tomato, metascore) = title_scores(m, t, depth);
+        let extra = self.extra_shared(m);
+        let known = extra.as_deref().and_then(|a| a.rating.as_deref());
+        let (imdb, tomato, metascore) = title_scores(m, t, known, depth);
         // A film has no episodes to fill the main column, so its credits and studios join
         // the synopsis there and the side column keeps to the card of facts and scores.
         let credits = m.kind != "series";
@@ -2072,7 +2025,8 @@ impl App {
                                 facts.push(item.addon.trim().to_owned());
                             }
                             let left = column.right() + 12.;
-                            let room = (row.right() - 104. - left).max(60.);
+                            let play_w = pill_width(ui, tr!("Play"), false, Size::Small);
+                            let room = (row.right() - 66. - play_w - left).max(60.);
                             let title = one(&p, name, strong(15.), WHITE, room);
                             let meta = one(
                                 &p,
@@ -2085,43 +2039,24 @@ impl App {
                             let top = row.center().y - (tall + 2. + meta.size().y) / 2.;
                             p.galley(pos2(left, top), title, WHITE);
                             p.galley(pos2(left, top + tall + 2.), meta, GREY);
-                            let button = |ui: &mut Ui,
-                                          salt: &str,
-                                          x: f32,
-                                          icon: &'static icons::Icon,
-                                          name: &str,
-                                          it: Orb| {
-                                let place = Rect::from_center_size(
+                            let place = |ui: &mut Ui, salt: &str, x: f32, w: f32| {
+                                let r = Rect::from_center_size(
                                     pos2(x, row.center().y),
-                                    Vec2::splat(44.),
+                                    vec2(w, 44.),
                                 );
-                                let mut child = ui
-                                    .new_child(UiBuilder::new().id_salt((n, salt)).max_rect(place));
-                                orb(&mut child, accent, icon, name, it)
+                                let it = UiBuilder::new().id_salt((n, salt)).max_rect(r);
+                                ui.new_child(it.layout(Layout::left_to_right(Align::Center)))
                             };
-                            let save = button(
-                                ui,
-                                "download",
-                                row.right() - 75.,
-                                &icons::DOWNLOAD,
-                                tr!("Download"),
-                                Orb {
-                                    size: 38.,
-                                    ..Default::default()
-                                },
-                            );
-                            let play = button(
-                                ui,
-                                "play",
-                                row.right() - 28.,
-                                &icons::PLAY,
-                                tr!("Play"),
-                                Orb {
-                                    size: 40.,
-                                    look: Look::Accent,
-                                    bare: false,
-                                },
-                            );
+                            let mut at = place(ui, "download", row.right() - play_w - 36., 44.);
+                            let it = Orb {
+                                size: 38.,
+                                ..Default::default()
+                            };
+                            let save = orb(&mut at, accent, &icons::DOWNLOAD, tr!("Download"), it);
+                            let x = row.right() - 8. - play_w / 2.;
+                            let mut at = place(ui, "play", x, play_w);
+                            let it = Pill::new(tr!("Play")).size(Size::Small);
+                            let play = pill(&mut at, accent, it.look(Look::Accent));
                             first.get_or_insert(play.id);
                             if activate(save) {
                                 chosen = Some((item.clone(), true));
