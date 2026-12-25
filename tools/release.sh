@@ -434,6 +434,14 @@ if [[ "$version" == *-* ]]; then
     gh release edit "$tag" --repo "$REPO" --draft=false --prerelease
     echo "Published pre-release $tag (Android versionCode $version_code): installed copies don't see it."
 else
-    gh release edit "$tag" --repo "$REPO" --draft=false --latest
-    echo "Published $tag (Android versionCode $version_code): installs and in-app updates now get it."
+    # The latest is the highest version, not the last to come out: a run that waited long for a
+    # machine, or was started again, must not put its version above a newer one.
+    highest=$({ gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'; echo "$tag"; } | sort -V | tail -1)
+    if [ "$highest" = "$tag" ]; then
+        gh release edit "$tag" --repo "$REPO" --draft=false --latest
+        echo "Published $tag (Android versionCode $version_code): installs and in-app updates now get it."
+    else
+        gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
+        echo "Published $tag; $highest stays the latest."
+    fi
 fi
