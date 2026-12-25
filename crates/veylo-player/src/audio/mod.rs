@@ -1478,14 +1478,7 @@ impl Inner {
             } else {
                 0.0
             };
-            ps.base_pts = base;
-            ps.pushed = 0;
-            ps.empty_timeline = false;
-            // Before the first sample: the callback reads the base once it
-            // sees samples of this generation.
-            self.timeline_base.store(base.to_bits(), Ordering::Release);
-            self.timeline_gen
-                .store(self.clear_gen.load(Ordering::Acquire), Ordering::Release);
+            self.start_timeline(ps, base);
         } else if frame.pts_secs.is_finite() {
             // Where this frame lands against where its timestamp says it
             // belongs. Timestamps jitter (millisecond container clocks), so
@@ -1528,6 +1521,31 @@ impl Inner {
         ps.scratch_mix = mixed;
         ps.scratch_rate = converted;
         Ok(())
+    }
+
+    /// Begins a new timeline (after an open or a clear) at `base`, ahead of its
+    /// first frame: the silence up to that is filled in like any gap, a long one
+    /// at once (played first, that frame would be heard far too early). Nothing
+    /// happens once there is a frame, or where the gap is too long to fill.
+    fn begin_at(&self, base: f64, first: f64) {
+        let mut ps = self.lock_push();
+        let base = base - self.delay();
+        let longest = hole_fill_max_secs(self.device_channels);
+        if ps.empty_timeline && (0.0..=longest).contains(&(first - base)) {
+            self.start_timeline(&mut ps, base.max(0.0));
+            ps.hole_secs = HOLE_CONFIRM_SECS;
+        }
+    }
+
+    fn start_timeline(&self, ps: &mut PushState, base: f64) {
+        ps.base_pts = base;
+        ps.pushed = 0;
+        ps.empty_timeline = false;
+        // Before the first sample: the callback reads the base once it
+        // sees samples of this generation.
+        self.timeline_base.store(base.to_bits(), Ordering::Release);
+        self.timeline_gen
+            .store(self.clear_gen.load(Ordering::Acquire), Ordering::Release);
     }
 
     fn set_dsp(&self, settings: AudioDspSettings) {
@@ -2787,6 +2805,12 @@ impl AudioOutput {
         self.inner.push(frame)
     }
 
+    /// The first sound after an open or a seek (at `first`) comes later than
+    /// the picture (at `from`): silence until then.
+    pub(crate) fn begin_at(&self, from: f64, first: f64) {
+        self.inner.begin_at(from, first);
+    }
+
     /// The track that is played from now on: an output that plays some codecs
     /// as they are in the file gets to know this one.
     pub(crate) fn set_track(&self, track: &AudioTrackInfo) {
@@ -2888,6 +2912,17 @@ impl AudioOutput {
     /// Seconds of audio queued and not yet handed to the device.
     pub fn buffered_secs(&self) -> f64 {
         self.inner.buffered_secs()
+    }
+
+    /// Seconds of audio still to be heard: those, and what an output that
+    /// hands the sound over well ahead of its time has on its way.
+    pub(crate) fn unheard_secs(&self) -> f64 {
+        let on_its_way = match &self.backend {
+            #[cfg(feature = "webos")]
+            OutputBackend::Starfish(s) => s.lead(),
+            _ => 0.0,
+        };
+        self.buffered_secs() + on_its_way
     }
 
     /// Dialogue Boost, Smart Night Mode and Headphone Spatial Audio. Applied
@@ -3384,6 +3419,42 @@ mod tests {
             push(500.0 + f64::from(i) * 0.1);
         }
         assert!((inner.buffered_secs() - 8.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sound_that_begins_late_has_silence_before_it() {
+        let start = |channels: usize, from: f64, first: f64| {
+            let inner = Inner::new(48_000, 48_000, channels, paused_clock());
+            inner.begin_at(from, first);
+            inner.push(&frame(first, 48_000, 2, 4_800, 0.1)).unwrap();
+            let base = f64::from_bits(inner.timeline_base.load(Ordering::Acquire));
+            let silent = inner
+                .queued_samples()
+                .iter()
+                .take_while(|s| **s == 0.0)
+                .count();
+            (base, silent / channels, inner)
+        };
+        // Within what a hole in the middle may be, too.
+        for (from, first) in [(0.0, 0.3), (0.5, 2.0), (0.0, 15.0)] {
+            let (base, silent, inner) = start(2, from, first);
+            assert_eq!(base, from);
+            assert_eq!(silent, ((first - from) * 48_000.0) as usize);
+            inner
+                .push(&frame(first + 0.1, 48_000, 2, 4_800, 0.1))
+                .unwrap();
+            assert!((inner.buffered_secs() - (first - from) - 0.2).abs() < 1e-6);
+        }
+        // Too much to hold, or from before: where the sound is.
+        for (channels, from, first) in [(8, 0.0, 40.0), (2, 0.0, 90.0), (2, 3.0, 2.0)] {
+            let (base, silent, _) = start(channels, from, first);
+            assert_eq!((base, silent), (first, 0));
+        }
+        // Once there is sound nothing begins any more.
+        let (_, _, inner) = start(2, 7.0, 7.0);
+        inner.begin_at(1.0, 9.0);
+        let base = f64::from_bits(inner.timeline_base.load(Ordering::Acquire));
+        assert_eq!(base, 7.0);
     }
 
     #[test]

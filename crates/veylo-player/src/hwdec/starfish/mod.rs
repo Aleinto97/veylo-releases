@@ -17,17 +17,27 @@
 //! The pipeline's times are the media's own ([`timeline::Timeline`]), so
 //! picture and sound need not know of each other.
 
+#[cfg_attr(test, allow(dead_code))]
 mod api;
 pub mod payload;
+#[cfg(test)]
+pub(crate) mod sim;
+#[cfg(test)]
+mod tests;
 pub mod timeline;
 
+use std::borrow::Cow;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use self::api::Fed;
+#[cfg(not(test))]
+use self::api::Player;
 use self::payload::{LoadParams, Sound};
+#[cfg(test)]
+use self::sim::Player;
 use self::timeline::{Reorder, Timeline};
 use crate::bitstream::dovi_rpu::{self, SingleLayer};
 use crate::bitstream::{self, hevc::HvccConfig, AvccConfig};
@@ -46,15 +56,37 @@ const LEAD_SECS: f64 = 1.2;
 const PRIME_SECS: f64 = 0.03;
 /// A longer hole between two packets of sound is filled with silence.
 const GAP_SECS: f64 = 0.04;
-/// A stream loads this long at most before it counts as refused.
-const LOAD_LIMIT: Duration = Duration::from_secs(10);
-/// A pipeline that plays says where it is far more often than this.
-const STUCK_LIMIT: Duration = Duration::from_secs(4);
+/// A stream loads this long at most, having got all it needs for that, before
+/// it counts as refused.
+const LOAD_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 6000 });
+/// The pictures it needs for that, and some.
+const LOAD_PICTURES: usize = 8;
+/// The picture stands still when the next one is overdue by this much.
+const STUCK_SECS: f64 = if cfg!(test) { 0.8 } else { 3.0 };
+/// It does too when nothing more is taken for this long although all there was
+/// has been shown.
+const FULL_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 1500 });
+/// How soon a picture there was no room for is offered again: over a second of
+/// them is waiting in the pipeline then.
+const FULL_RETRY: Duration = Duration::from_millis(20);
 /// A step between two reports of the position this far off the time that went
 /// by (seconds) is an uneven one: more than a picture of a film.
 const UNEVEN_SECS: f64 = 0.055;
 /// The steps are summed up in the log this often: about once a minute.
 const PACE_STEPS: u32 = 300;
+/// One uneven step in this many over all that time is judder a viewer sees
+/// (measured: one in six where Dolby Vision was, one in two hundred elsewhere).
+const PACE_JUDDER: u32 = 12;
+/// Loads in a row whose picture may stand still before the stream is given up,
+/// and how long one plays to count as well again (seconds).
+const STOOD_LIMIT: u32 = 2;
+const WELL_SECS: f64 = 10.0;
+/// The words that make the engine look for another decoder, the stream not
+/// being for this one.
+const GIVES_UP: &str = "internal decoding error";
+/// Pictures wait this long for sound to begin where they do. A track that
+/// starts late, or ended before the place sought, gives none: silence then.
+const SOUND_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 600 });
 /// How soon a stream whose pipeline is gone is asked about again.
 const LOST_RETRY: Duration = Duration::from_millis(250);
 /// The longest the position is carried on between two reports of the pipeline.
@@ -107,6 +139,9 @@ pub struct Showing {
     /// The television took its decoder back (another app, the screen going
     /// off): the stream shows again after a seek to where it is.
     pub lost: bool,
+    /// The picture stood still while the time went on: the media time of the
+    /// one on the screen, to go on from.
+    pub stood_at: Option<f64>,
     pub generation: u64,
 }
 
@@ -119,25 +154,53 @@ pub fn showing() -> Option<Showing> {
     let visible = inner.settle();
     // A pipeline that refused the stream, never came up with what it was
     // given or stopped with pictures left starts over where playback is.
-    let still = if visible {
-        inner.position();
-        inner.playing
-            && inner.video_end > inner.reported + 0.5
-            && inner.reported_at.elapsed() > STUCK_LIMIT
-    } else {
-        inner.player.is_some() && inner.fed_at.elapsed() > LOAD_LIMIT
-    };
-    if still && !shared.events.lost.swap(true, Ordering::AcqRel) {
-        log::warn!("starfish: no movement at {:.3} s", inner.reported);
+    let events = &shared.events;
+    if !events.lost.load(Ordering::Acquire) {
+        if let Some(why) = inner.trouble() {
+            let at = inner.timeline.media_secs(inner.reported);
+            log::warn!("starfish: {why} at {at:.3} s, dolby={:?}", inner.dolby);
+            events.stuck.store(true, Ordering::Release);
+            events.lost.store(true, Ordering::Release);
+        }
     }
-    let failed = shared.events.failed.load(Ordering::Acquire);
+    let stood = visible && events.stuck.load(Ordering::Acquire);
+    let failed = events.failed.load(Ordering::Acquire);
     Some(Showing {
         width: inner.picture.0,
         height: inner.picture.1,
         visible,
-        lost: failed || shared.events.lost.load(Ordering::Acquire),
+        lost: failed || events.lost.load(Ordering::Acquire),
+        stood_at: stood.then(|| inner.timeline.media_secs(inner.reported)),
         generation: GENERATION.load(Ordering::Relaxed),
     })
+}
+
+/// When the host asks for a stream the television lost again, and where: from
+/// nothing, each time, so hardly ever while it is still on its way.
+#[derive(Debug, Default)]
+pub struct Revive(Option<Instant>);
+
+const ASK_EVERY: Duration = Duration::from_millis(1500);
+const ASK_LOADING: Duration = Duration::from_secs(12);
+
+impl Revive {
+    /// Where to seek now, if at all.
+    pub fn at(&mut self, showing: &Showing, state: &crate::engine::EngineState) -> Option<f64> {
+        if !showing.lost || !state.loaded || state.ended {
+            return None;
+        }
+        let every = if state.buffering {
+            ASK_LOADING
+        } else {
+            ASK_EVERY
+        };
+        if self.0.is_some_and(|asked| asked.elapsed() < every) {
+            return None;
+        }
+        self.0 = Some(Instant::now());
+        // From the picture on the screen: the sound may have gone on without it.
+        Some(showing.stood_at.unwrap_or(state.position_secs).max(0.0))
+    }
 }
 
 /// The app leaves the screen: the television wants its decoder back.
@@ -153,6 +216,10 @@ pub fn release_for_background() {
 struct Events {
     failed: AtomicBool,
     lost: AtomicBool,
+    /// It was lost by what the decoder did with the stream ([`Inner::trouble`]).
+    stuck: AtomicBool,
+    /// The pictures of the last minute came unevenly.
+    judder: AtomicBool,
     /// The pipeline's position (its own seconds) and when it said so, about
     /// five times a second.
     time: Mutex<Option<(f64, Instant)>>,
@@ -176,18 +243,20 @@ impl Pace {
         }
     }
 
-    /// For the log, once there is something to tell.
-    fn sum_up(&mut self) {
+    /// For the log, once there is something to tell. Whether it was judder.
+    fn sum_up(&mut self) -> bool {
         if self.steps > 0 {
             log::info!("starfish: {} of {} steps uneven", self.uneven, self.steps);
         }
+        let judder = self.steps >= PACE_STEPS && self.uneven * PACE_JUDDER >= self.steps;
         *self = Self::default();
+        judder
     }
 }
 
 struct Inner {
     /// Goes before `events` does: its callbacks use them.
-    player: Option<api::Player>,
+    player: Option<Player>,
     events: Arc<Events>,
     timeline: Timeline,
     playing: bool,
@@ -201,39 +270,104 @@ struct Inner {
     picture: (u32, u32),
     /// The sound the pipeline was loaded for.
     audio: Option<Sound>,
+    /// The Dolby Vision profile it was loaded for.
+    dolby: Option<u8>,
     /// The end of what was handed over, pipeline seconds.
     video_end: f64,
-    /// Where the first picture since the last start is.
+    /// Where the first picture since the last start is, and when it came.
     video_first: Option<f64>,
+    first_at: Instant,
     audio_next: Option<f64>,
     /// The position last reported, when, and whether it moved since playback
     /// (re)started.
     reported: f64,
     reported_at: Instant,
     moving: bool,
+    /// When the picture last changed (or could have begun to).
+    moved_at: Instant,
+    /// The times of the pictures handed over and not shown yet.
+    waiting: Vec<f64>,
+    /// Since when there has been no room for another picture.
+    full_since: Option<Instant>,
     /// The decoder is gone; a newer one may have taken its place.
     retired: bool,
 }
 
 impl Inner {
-    fn close(&mut self) {
-        // Stops the library's callbacks before anything else goes.
-        self.player = None;
+    /// Nothing loaded yet.
+    fn new(track: &VideoTrackInfo, events: Arc<Events>) -> Self {
+        let now = Instant::now();
+        Self {
+            player: None,
+            events,
+            timeline: Timeline::new(0.0, 1.0, 0.0),
+            playing: false,
+            loaded: false,
+            held: false,
+            fed_at: now,
+            picture: square_pixels(track),
+            audio: None,
+            dolby: None,
+            video_end: 0.0,
+            video_first: None,
+            first_at: now,
+            audio_next: None,
+            reported: 0.0,
+            reported_at: now,
+            moving: false,
+            moved_at: now,
+            waiting: Vec::new(),
+            full_since: None,
+            retired: false,
+        }
+    }
+
+    /// Ends the pipeline. What comes back stops the library's callbacks when
+    /// it is dropped, which takes the library a while.
+    #[must_use]
+    fn take_player(&mut self) -> Option<Player> {
         guard(&self.events.pace).sum_up();
         self.loaded = false;
         self.held = false;
         self.moving = false;
+        self.player.take()
+    }
+
+    fn close(&mut self) {
+        drop(self.take_player());
+    }
+
+    /// What is wrong with what the television shows, if anything: with the
+    /// stream, not with the network (then there is nothing left to show).
+    fn trouble(&mut self) -> Option<&'static str> {
+        if !self.settle() {
+            // It comes up with pictures and sound, not before.
+            let enough = self.waiting.len() >= LOAD_PICTURES
+                && (self.audio.is_none() || self.audio_next.is_some());
+            let late = enough && self.fed_at.elapsed() > LOAD_LIMIT;
+            return (self.player.is_some() && late).then_some("it never came up");
+        }
+        self.position();
+        let next = self.waiting.iter().copied().fold(f64::INFINITY, f64::min);
+        let due = self.reported + self.moved_at.elapsed().as_secs_f64();
+        let full = self.full_since.is_some_and(|t| t.elapsed() > FULL_LIMIT);
+        if self.playing && due - next > STUCK_SECS {
+            Some("the picture stands still")
+        } else if full && next.is_infinite() {
+            Some("no more pictures are taken")
+        } else if self.dolby.is_some_and(has_base)
+            && self.events.judder.swap(false, Ordering::AcqRel)
+        {
+            Some("the pictures come unevenly")
+        } else {
+            None
+        }
     }
 
     /// Whether the pipeline is up. What it was told to do before that counts
     /// from then on.
     fn settle(&mut self) -> bool {
-        if !self.loaded
-            && self
-                .player
-                .as_ref()
-                .is_some_and(api::Player::load_completed)
-        {
+        if !self.loaded && self.player.as_ref().is_some_and(Player::load_completed) {
             self.loaded = true;
             log::debug!("starfish: loaded, playing={}", self.playing);
             // Neither was told yet.
@@ -258,8 +392,12 @@ impl Inner {
         }
         if at > self.reported_at {
             self.moving |= self.playing;
+            if raw != self.reported {
+                self.moved_at = at;
+            }
             self.reported = raw;
             self.reported_at = at;
+            self.waiting.retain(|&t| t > raw + 0.001);
         }
         let carried = if self.playing && self.moving {
             self.reported_at.elapsed().as_secs_f64().min(CARRY_LIMIT)
@@ -267,6 +405,13 @@ impl Inner {
             0.0
         };
         (self.reported + carried).clamp(start, end.max(start))
+    }
+
+    /// Where silence goes while there is no sound to play: after what came
+    /// before it, or (see [`SOUND_WAIT`]) where the pictures begin.
+    fn silence_from(&self) -> Option<f64> {
+        let waited = self.first_at.elapsed() > SOUND_WAIT;
+        self.audio_next.or(self.video_first.filter(|_| waited))
     }
 
     /// Silence on the pipeline's own clock; `None` when it takes none now,
@@ -290,7 +435,10 @@ impl Inner {
         self.audio_next = None;
         self.reported = start;
         self.reported_at = Instant::now();
+        self.moved_at = self.reported_at;
         self.moving = false;
+        self.waiting.clear();
+        self.full_since = None;
     }
 
     fn set_playing(&mut self, on: bool) {
@@ -300,6 +448,7 @@ impl Inner {
             self.reported = at;
         }
         self.reported_at = Instant::now();
+        self.moved_at = self.reported_at;
         self.moving = false;
         self.playing = on;
         // (Told twice to pause, it never says that it has.)
@@ -313,14 +462,27 @@ impl Inner {
 }
 
 /// See [`Inner::feed_silence`].
-fn feed_silence(player: &mut api::Player, sound: Sound, from: f64, to: f64) -> Option<f64> {
-    let Some(frame) = sound.silence() else {
-        let frames = ((to - from) * f64::from(payload::PCM_RATE)) as usize;
-        let silence = vec![0_u8; frames * payload::PCM_CHANNELS * 2];
-        let message = payload::feed(&silence, (from * 1e9) as i64, true);
-        return (player.feed(&message) == Fed::Taken).then_some(to);
-    };
+fn feed_silence(player: &mut Player, sound: Sound, from: f64, to: f64) -> Option<f64> {
     let mut at = from;
+    let Some(frame) = sound.silence() else {
+        // In pieces: the pipeline takes about a second of it at once, and the
+        // place sought can be many seconds after the keyframe.
+        static PIECE: [u8; 4800 * 2 * payload::PCM_CHANNELS] =
+            [0; 4800 * 2 * payload::PCM_CHANNELS];
+        let width = payload::PCM_CHANNELS * 2;
+        let rate = f64::from(payload::PCM_RATE);
+        let mut left = ((to - from) * rate).round() as usize;
+        while left > 0 {
+            let frames = left.min(PIECE.len() / width);
+            let message = payload::feed(&PIECE[..frames * width], (at * 1e9) as i64, true);
+            if player.feed(&message) != Fed::Taken {
+                break;
+            }
+            left -= frames;
+            at += frames as f64 / rate;
+        }
+        return (at > from || left == 0).then_some(if left == 0 { to } else { at });
+    };
     // Whole frames: a gap shorter than half of one is none.
     while at + payload::SILENCE_SECS / 2.0 < to {
         if player.feed(&payload::feed(frame, (at * 1e9) as i64, true)) != Fed::Taken {
@@ -362,8 +524,8 @@ fn note_event(events: &Events, kind: c_int, value: i64, text: &str) {
         if let Some((last, then)) = guard(&events.time).replace((at, now)) {
             let mut pace = guard(&events.pace);
             pace.note(at - last, now.duration_since(then).as_secs_f64());
-            if pace.steps >= PACE_STEPS {
-                pace.sum_up();
+            if pace.steps >= PACE_STEPS && pace.sum_up() {
+                events.judder.store(true, Ordering::Release);
             }
         }
         log::trace!("starfish: event 0 value={value}");
@@ -522,7 +684,7 @@ impl AudioFeeder {
             return AudioFed::Later;
         }
         let Some((data, media, secs)) = packet else {
-            if let Some(next) = inner.audio_next {
+            if let Some(next) = inner.silence_from() {
                 match inner.feed_silence(next, next + payload::SILENCE_SECS) {
                     Some(end) => inner.audio_next = Some(end),
                     None => return AudioFed::Later,
@@ -541,7 +703,14 @@ impl AudioFeeder {
             log::trace!("starfish: sound {own:.3} left out, {next:.3} is next");
             return AudioFed::Taken;
         }
-        if own - next > GAP_SECS {
+        // At the start as near to its place as whole frames allow: what it is
+        // off there it stays off.
+        let slack = if inner.audio_next.is_none() {
+            payload::SILENCE_SECS / 2.0
+        } else {
+            GAP_SECS
+        };
+        if own - next > slack {
             match inner.feed_silence(next, own) {
                 Some(end) => inner.audio_next = Some(end),
                 None => return AudioFed::Later,
@@ -564,6 +733,27 @@ impl AudioFeeder {
         AudioFed::Taken
     }
 
+    /// The stream has no sound of its own before `media` seconds: silence is
+    /// what is played there, and goes along.
+    pub(crate) fn fill_to(&self, media: f64) {
+        if FEEDER.load(Ordering::Acquire) != self.token {
+            return;
+        }
+        let shared = self.shared();
+        let mut inner = guard(&shared.inner);
+        if inner.player.is_none() || matches!(inner.audio, None | Some(Sound::Pcm)) {
+            return;
+        }
+        let own = inner.timeline.pipe_secs(media);
+        if let Some(next) = inner.audio_next.or(inner.video_first) {
+            if own - next > payload::SILENCE_SECS {
+                if let Some(end) = inner.feed_silence(next, own) {
+                    inner.audio_next = Some(end);
+                }
+            }
+        }
+    }
+
     /// `pcm` (16-bit stereo at [`payload::PCM_RATE`]) that belongs at `media`
     /// seconds of the stream (NaN: right after what came before).
     pub(crate) fn feed(&self, pcm: &[i16], media: f64) -> AudioFed {
@@ -580,23 +770,30 @@ impl AudioFeeder {
         if inner.player.is_none() || inner.audio != Some(Sound::Pcm) {
             return AudioFed::Later;
         }
-        let own = inner.timeline.pipe_secs(media);
+        let mut own = inner.timeline.pipe_secs(media);
         if inner.audio_next.is_none() && !own.is_finite() {
             // Silence before anything was heard has no place yet.
-            return AudioFed::Taken;
+            let Some(from) = inner.silence_from() else {
+                return AudioFed::Taken;
+            };
+            own = from;
         }
-        if inner.audio_next.is_none() {
-            // The pipeline runs by its sound: it waits for ever where the
-            // pictures begin (at a keyframe, before the place sought) unless
-            // the sound begins there too.
-            let Some(first) = inner.video_first else {
+        // The pipeline runs by its sound: it waits for ever where the pictures
+        // begin (at a keyframe, before the place sought) unless the sound
+        // begins there too, and where there is a hole in it.
+        let (next, slack) = match (inner.audio_next, inner.video_first) {
+            (Some(next), _) => (next, GAP_SECS),
+            // To the sample: what it is off at the start it stays off.
+            (None, Some(first)) => (first, 0.5 / f64::from(payload::PCM_RATE)),
+            (None, None) => return AudioFed::Later,
+        };
+        if own - next > slack {
+            let Some(end) = inner.feed_silence(next, own) else {
                 return AudioFed::Later;
             };
-            if first < own {
-                if inner.feed_silence(first, own).is_none() {
-                    return AudioFed::Later;
-                }
-                inner.audio_next = Some(own);
+            inner.audio_next = Some(end);
+            if end + slack < own {
+                return AudioFed::Later;
             }
         }
         let place = timeline::audio_place(inner.audio_next, own);
@@ -787,8 +984,16 @@ impl NalStream {
             if self.hevc && !self.keep_dolby && HEVC_DOLBY.contains(&self.kind(nal)) {
                 continue;
             }
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(nal);
+            // LG shows no HDR10+, and it is known to upset its Dolby Vision.
+            let left = if self.hevc {
+                bitstream::hevc::without_hdr10_plus(nal)
+            } else {
+                Some(Cow::Borrowed(*nal))
+            };
+            if let Some(nal) = left {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&nal);
+            }
         }
     }
 }
@@ -799,6 +1004,17 @@ fn dolby_profile(track: &VideoTrackInfo) -> Option<u8> {
     track
         .dolby_vision_profile
         .filter(|p| track.codec == VideoCodec::Hevc && matches!(p, 5 | 8))
+}
+
+/// Whether a stream of this Dolby Vision profile is a picture without it too:
+/// all but profile 5, whose colours are its own.
+fn has_base(profile: u8) -> bool {
+    profile != 5
+}
+
+/// The sound a pipeline is loaded for now.
+fn wanted_sound() -> Option<Sound> {
+    (FEEDER.load(Ordering::Acquire) != 0).then(|| *guard(&SOUND))
 }
 
 /// A stream on the television's own pipeline (see the module).
@@ -812,8 +1028,10 @@ pub struct StarfishDecoder {
     two_layers: Option<SingleLayer>,
     hdr: HdrMetadata,
     reorder: Reorder,
-    /// The access unit being handed over (kept for its memory).
+    /// The access unit being handed over (kept for its memory), and the time
+    /// (its bits) of the packet it was made of when there was no room for it.
     unit: Vec<u8>,
+    made: Option<u64>,
     seek_floor: Option<f64>,
     /// The keyframe the pipeline started at last.
     first: f64,
@@ -824,6 +1042,8 @@ pub struct StarfishDecoder {
     hdr_told: bool,
     /// Loads in a row that ended in an error.
     failures: u32,
+    /// Loads in a row whose picture stood still.
+    stood: u32,
     /// What stands in for the picture's DMA-BUF.
     null: std::fs::File,
 }
@@ -871,24 +1091,7 @@ impl StarfishDecoder {
         refuse_ten_bit_h264(track, nals.as_ref())?;
         let events = Arc::new(Events::default());
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                player: None,
-                events: Arc::clone(&events),
-                timeline: Timeline::new(0.0, 1.0, 0.0),
-                playing: false,
-                loaded: false,
-                held: false,
-                fed_at: Instant::now(),
-                picture: square_pixels(track),
-                audio: None,
-                video_end: 0.0,
-                video_first: None,
-                audio_next: None,
-                reported: 0.0,
-                reported_at: Instant::now(),
-                moving: false,
-                retired: false,
-            }),
+            inner: Mutex::new(Inner::new(track, Arc::clone(&events))),
             events,
         });
         *guard(&ACTIVE) = Arc::downgrade(&shared);
@@ -903,12 +1106,14 @@ impl StarfishDecoder {
             hdr: track.hdr_metadata,
             reorder: Reorder::default(),
             unit: Vec::new(),
+            made: None,
             seek_floor: None,
             first: 0.0,
             speed: 1.0,
             restart: true,
             hdr_told: false,
             failures: 0,
+            stood: 0,
             null: std::fs::File::open("/dev/null")?,
         })
     }
@@ -932,14 +1137,22 @@ impl StarfishDecoder {
     /// `first` is where its first picture, a keyframe, is.
     fn start_at(&mut self, media: f64, first: f64) -> Result<()> {
         let events = &self.shared.events;
-        let mut inner = guard(&self.shared.inner);
         self.reorder.clear();
-        inner.close();
+        // The library takes some 0.3 s to end one and to load the next: not
+        // with the lock held, which the interface asks for with every frame.
+        let old = guard(&self.shared.inner).take_player();
+        drop(old);
         let timeline = Timeline::new(media, self.speed, first);
-        inner.rebase(timeline);
-        inner.audio = (FEEDER.load(Ordering::Acquire) != 0).then(|| *guard(&SOUND));
-        events.failed.store(false, Ordering::Release);
-        events.lost.store(false, Ordering::Release);
+        let audio = wanted_sound();
+        {
+            let mut inner = guard(&self.shared.inner);
+            inner.rebase(timeline);
+            inner.audio = audio;
+            inner.dolby = self.dolby;
+        }
+        for event in [&events.failed, &events.lost, &events.judder] {
+            event.store(false, Ordering::Release);
+        }
         let host = guard(&HOST)
             .clone()
             .ok_or_else(|| PlayerError::HwDec("starfish: no window for the picture".into()))?;
@@ -950,19 +1163,18 @@ impl StarfishDecoder {
             width: self.track.width,
             height: self.track.height,
             fps: self.track.fps,
-            audio: inner.audio,
+            audio,
             start_ns: (timeline.start() * 1e9) as i64,
             dolby_vision: self.dolby,
         });
         log::trace!("starfish: {message}");
-        let mut player =
-            api::Player::new().map_err(|e| PlayerError::HwDec(format!("starfish: {e}")))?;
+        let mut player = Player::new().map_err(|e| PlayerError::HwDec(format!("starfish: {e}")))?;
         let user = Arc::as_ptr(events).cast_mut().cast::<c_void>();
         // `events` lives in the Arc whose drop closes the player first.
         let started = player.load(&message, on_event, user);
         log::info!(
-            "starfish: loads {} {}x{} {:.3} fps, sound={:?} dolby={:?} at {media:.3} s, started={started}",
-            self.codec, self.track.width, self.track.height, self.track.fps, inner.audio, self.dolby
+            "starfish: loads {} {}x{} {:.3} fps, sound={audio:?} dolby={:?} at {media:.3} s, started={started}",
+            self.codec, self.track.width, self.track.height, self.track.fps, self.dolby
         );
         if !started {
             return Err(PlayerError::HwDec(
@@ -970,8 +1182,14 @@ impl StarfishDecoder {
             ));
         }
         GENERATION.fetch_add(1, Ordering::Relaxed);
+        let mut inner = guard(&self.shared.inner);
         inner.player = Some(player);
         inner.fed_at = Instant::now();
+        if wanted_sound() != audio {
+            // Another one was chosen meanwhile.
+            events.lost.store(true, Ordering::Release);
+        }
+        drop(inner);
         self.hdr_told = false;
         self.restart = false;
         let signal = match (self.dolby, self.transfer()) {
@@ -988,27 +1206,20 @@ impl StarfishDecoder {
     /// and when it refused the stream.
     fn ready(&mut self) -> Result<()> {
         let events = &self.shared.events;
-        let late = {
-            let mut inner = guard(&self.shared.inner);
-            !inner.settle() && inner.player.is_some() && inner.fed_at.elapsed() > LOAD_LIMIT
-        };
-        if events.failed.load(Ordering::Acquire) || late {
+        if events.failed.load(Ordering::Acquire) {
             self.failures += 1;
-            guard(&self.shared.inner).close();
+            let mut inner = guard(&self.shared.inner);
+            // (The television takes a pipeline that played away with an error too.)
+            let came_up = inner.settle() && inner.moving;
+            let old = inner.take_player();
+            drop(inner);
+            drop(old);
             self.restart = true;
-            if self.two_layers.take().is_some() {
-                // Then as before: the HDR10 base layer alone.
-                log::warn!("starfish: no Dolby Vision for this two-layer stream");
+            if (!came_up || self.two_layers.is_some()) && self.leave_dolby() {
                 self.failures = 0;
-                self.dolby = None;
-                if let Some(n) = self.nals.as_mut() {
-                    n.keep_dolby = false;
-                }
             }
-            // Said twice, the stream is not for this decoder: "internal
-            // decoding error" makes the engine look for another one.
             let words = if self.failures >= 2 {
-                "internal decoding error"
+                GIVES_UP
             } else {
                 "the pipeline reported an error"
             };
@@ -1037,6 +1248,21 @@ impl StarfishDecoder {
         self.shared.events.lost.load(Ordering::Acquire)
     }
 
+    /// From here on without the Dolby Vision the television did not cope with,
+    /// where the stream has a picture without it ([`has_base`]).
+    fn leave_dolby(&mut self) -> bool {
+        if !self.dolby.is_some_and(has_base) {
+            return false;
+        }
+        log::warn!("starfish: goes on without Dolby Vision, in the base layer's HDR10");
+        self.dolby = None;
+        self.two_layers = None;
+        if let Some(n) = self.nals.as_mut() {
+            n.keep_dolby = false;
+        }
+        true
+    }
+
     /// Hands one packet over. `false`: it was left out (waiting for a keyframe).
     fn hand_over(&mut self, packet: &Packet) -> Result<bool> {
         let mut unit = std::mem::take(&mut self.unit);
@@ -1049,6 +1275,72 @@ impl StarfishDecoder {
         if self.lost() && !self.restart {
             return Err(would_block());
         }
+        if self.restart && self.shared.events.stuck.swap(false, Ordering::AcqRel) {
+            self.stood += 1;
+            if self.leave_dolby() {
+                self.stood = 0;
+            } else if self.stood > STOOD_LIMIT {
+                return Err(PlayerError::HwDec(format!("starfish: {GIVES_UP}")));
+            }
+        }
+        // Turned away for want of room, it is there as it was.
+        let made = self.made.take() == Some(packet.pts_secs.to_bits()) && !self.restart;
+        if !made && !self.prepare(packet, unit)? {
+            return Ok(false);
+        }
+        self.ready()?;
+        let data: &[u8] = if self.nals.is_some() {
+            unit
+        } else {
+            &packet.data
+        };
+        if data.is_empty() {
+            return Ok(false);
+        }
+        let mut inner = guard(&self.shared.inner);
+        let mut pts = inner.timeline.pipe_ns(packet.pts_secs);
+        if self.dolby.is_some() {
+            pts = timeline::mid_tick(pts);
+        }
+        let Some(player) = inner.player.as_mut() else {
+            return Err(would_block());
+        };
+        match player.feed(&payload::feed(data, pts, false)) {
+            Fed::Taken => {
+                let at = pts as f64 / 1e9;
+                inner.video_end = inner.video_end.max(at);
+                log::trace!("starfish: fed {:.3}, {} bytes", packet.pts_secs, data.len());
+                let base = inner.base();
+                if inner.video_first.is_none() {
+                    inner.video_first = Some(at.max(base));
+                    inner.first_at = Instant::now();
+                }
+                if at >= base - 0.001 {
+                    inner.waiting.push(at);
+                }
+                inner.fed_at = Instant::now();
+                inner.full_since = None;
+                if inner.loaded {
+                    self.failures = 0;
+                }
+                if inner.reported > base + WELL_SECS {
+                    self.stood = 0;
+                }
+                Ok(true)
+            }
+            Fed::Later => {
+                log::trace!("starfish: no room for {:.3}", packet.pts_secs);
+                inner.full_since.get_or_insert_with(Instant::now);
+                self.made = Some(packet.pts_secs.to_bits());
+                Err(would_block())
+            }
+            Fed::Refused => Err(PlayerError::HwDec("starfish: a picture was refused".into())),
+        }
+    }
+
+    /// Makes the access unit of `packet`, having loaded a pipeline where one
+    /// starts. `false`: the packet is left out.
+    fn prepare(&mut self, packet: &Packet, unit: &mut Vec<u8>) -> Result<bool> {
         let mut keyframe = packet.is_keyframe;
         if let Some(stream) = self.nals.as_mut() {
             let nals = stream.split(&packet.data)?;
@@ -1084,53 +1376,24 @@ impl StarfishDecoder {
             // seek, and the pipeline stops at what lies before its start.
             return Ok(false);
         }
-        self.ready()?;
-        let before = self.seek_floor.is_some_and(|f| packet.pts_secs < f - 0.001);
-        let data: &[u8] = match self.nals.as_ref() {
-            Some(stream) => {
-                let nals = stream.split(&packet.data)?;
-                if before && stream.disposable(&nals) {
-                    // Nobody sees it, and it would take a turn of the screen.
-                    return Ok(false);
-                }
-                match self.two_layers.as_mut().filter(|_| stream.keep_dolby) {
-                    Some(layers) => {
-                        let single = layers.access_unit(&nals);
-                        let single: Vec<&[u8]> = single.iter().map(AsRef::as_ref).collect();
-                        stream.access_unit(&single, keyframe, unit);
-                    }
-                    None => stream.access_unit(&nals, keyframe, unit),
-                }
-                unit
-            }
-            None => &packet.data,
+        let Some(stream) = self.nals.as_ref() else {
+            return Ok(true);
         };
-        if data.is_empty() {
+        let before = self.seek_floor.is_some_and(|f| packet.pts_secs < f - 0.001);
+        let nals = stream.split(&packet.data)?;
+        if before && stream.disposable(&nals) {
+            // Nobody sees it, and it would take a turn of the screen.
             return Ok(false);
         }
-        let mut inner = guard(&self.shared.inner);
-        let pts = inner.timeline.pipe_ns(packet.pts_secs);
-        let Some(player) = inner.player.as_mut() else {
-            return Err(would_block());
-        };
-        match player.feed(&payload::feed(data, pts, false)) {
-            Fed::Taken => {
-                inner.video_end = inner.video_end.max(pts as f64 / 1e9);
-                log::trace!("starfish: fed {:.3}, {} bytes", packet.pts_secs, data.len());
-                let first = (pts as f64 / 1e9).max(inner.base());
-                inner.video_first.get_or_insert(first);
-                inner.fed_at = Instant::now();
-                if inner.loaded {
-                    self.failures = 0;
-                }
-                Ok(true)
+        match self.two_layers.as_mut().filter(|_| stream.keep_dolby) {
+            Some(layers) => {
+                let single = layers.access_unit(&nals);
+                let single: Vec<&[u8]> = single.iter().map(AsRef::as_ref).collect();
+                stream.access_unit(&single, keyframe, unit);
             }
-            Fed::Later => {
-                log::trace!("starfish: no room for {:.3}", packet.pts_secs);
-                Err(would_block())
-            }
-            Fed::Refused => Err(PlayerError::HwDec("starfish: a picture was refused".into())),
+            None => stream.access_unit(&nals, keyframe, unit),
         }
+        Ok(true)
     }
 
     fn frame(&self, pts: f64) -> Result<ZeroCopyFrame> {
@@ -1208,7 +1471,9 @@ impl Drop for StarfishDecoder {
         // An output may still hold the pipeline: it goes with the decoder.
         let mut inner = guard(&self.shared.inner);
         inner.retired = true;
-        inner.close();
+        let old = inner.take_player();
+        drop(inner);
+        drop(old);
     }
 }
 
@@ -1260,6 +1525,15 @@ impl VideoDecoder for StarfishDecoder {
         self.lost().then_some(LOST_RETRY)
     }
 
+    fn input_retry(&self) -> Option<Duration> {
+        guard(&self.shared.inner).loaded.then_some(FULL_RETRY)
+    }
+
+    fn set_frame_rate(&mut self, fps: f64) {
+        // For the next time it loads.
+        self.track.fps = fps;
+    }
+
     fn holds_clock(&self) -> bool {
         let mut inner = guard(&self.shared.inner);
         inner.position();
@@ -1288,116 +1562,5 @@ impl VideoDecoder for StarfishDecoder {
         let changed = (speed - self.speed).abs() > 1e-6;
         self.speed = speed;
         changed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn track(codec: VideoCodec) -> VideoTrackInfo {
-        VideoTrackInfo {
-            track_id: 1,
-            codec,
-            width: 1440,
-            height: 1080,
-            fps: 23.976,
-            timescale: 1000,
-            duration_secs: 60.0,
-            extra_data: Vec::new(),
-            nal_length_size: 4,
-            color_space: None,
-            color_range: None,
-            transfer: None,
-            hdr_metadata: HdrMetadata::default(),
-            sar: (4, 3),
-            rotation_deg: 0,
-            dolby_vision_profile: None,
-        }
-    }
-
-    #[test]
-    fn a_picture_is_measured_in_square_pixels() {
-        let mut t = track(VideoCodec::H264);
-        assert_eq!(square_pixels(&t), (1920, 1080));
-        t.rotation_deg = 90;
-        assert_eq!(square_pixels(&t), (1080, 1920));
-    }
-
-    #[test]
-    fn single_layer_dolby_vision_goes_to_the_television() {
-        let mut t = track(VideoCodec::Hevc);
-        assert_eq!(dolby_profile(&t), None);
-        for (profile, taken) in [(5, true), (7, false), (8, true)] {
-            t.dolby_vision_profile = Some(profile);
-            assert_eq!(dolby_profile(&t), taken.then_some(profile));
-        }
-        t.codec = VideoCodec::Av1;
-        assert_eq!(dolby_profile(&t), None);
-    }
-
-    #[test]
-    fn an_access_unit_carries_its_parameter_sets() {
-        let mut s = NalStream {
-            hevc: true,
-            length_size: 4,
-            parameter_sets: vec![0, 0, 0, 1, 0x42, 1, 9],
-            ..NalStream::default()
-        };
-        // An IDR picture (type 19) and a Dolby Vision unit (type 62).
-        let data = [0, 0, 0, 3, 19 << 1, 1, 7, 0, 0, 0, 3, 62 << 1, 1, 8];
-        let nals = s.split(&data).unwrap();
-        assert!(s.random_access(&nals));
-        let mut out = Vec::new();
-        s.access_unit(&nals, true, &mut out);
-        assert_eq!(
-            out,
-            [0, 0, 0, 1, 0x42, 1, 9, 0, 0, 0, 1, 19 << 1, 1, 7],
-            "the base layer alone"
-        );
-        s.keep_dolby = true;
-        s.access_unit(&nals, false, &mut out);
-        assert_eq!(out, [0, 0, 0, 1, 19 << 1, 1, 7, 0, 0, 0, 1, 62 << 1, 1, 8]);
-    }
-
-    #[test]
-    fn pictures_nothing_is_made_from_are_told_apart() {
-        let mut s = NalStream::default();
-        assert!(s.disposable(&[&[0x01, 9]]), "H.264 with nal_ref_idc 0");
-        assert!(!s.disposable(&[&[0x41, 9]]));
-        assert!(!s.disposable(&[&[0x67, 9]]), "no picture in it");
-        s.hevc = true;
-        s.layers = 1;
-        assert!(s.disposable(&[&[0, 1, 9]]), "TRAIL_N in the only layer");
-        assert!(!s.disposable(&[&[1 << 1, 1, 9]]), "TRAIL_R");
-        s.layers = 2;
-        assert!(!s.disposable(&[&[0, 1, 9]]), "a higher layer may use it");
-        assert!(s.disposable(&[&[0, 2, 9]]));
-    }
-
-    #[test]
-    fn uneven_steps_are_told_from_pauses() {
-        let mut p = Pace::default();
-        // Four or five pictures of a film in 0.2 s, then two and seven.
-        for moved in [0.167, 0.209, 0.083, 0.292] {
-            p.note(moved, 0.2);
-        }
-        assert_eq!((p.steps, p.uneven), (4, 2));
-        // A pause, a wait, a seek back.
-        p.note(0.0, 0.2);
-        p.note(0.2, 1.4);
-        p.note(-7.0, 0.2);
-        assert_eq!(p.steps, 4);
-    }
-
-    #[test]
-    fn events_are_read_by_their_words() {
-        let e = Events::default();
-        note_event(&e, 22, 0, "true");
-        assert!(!e.failed.load(Ordering::Relaxed));
-        note_event(&e, 9, 101, "Video Codec Not Supported");
-        assert!(e.failed.load(Ordering::Relaxed) && !e.lost.load(Ordering::Relaxed));
-        note_event(&e, 9, 0, "resource released by policy action[x]");
-        assert!(e.lost.load(Ordering::Relaxed));
     }
 }

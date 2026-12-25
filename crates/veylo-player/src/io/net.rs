@@ -16,6 +16,7 @@
 //!
 //! Privacy: nothing here logs a URL or a header value.
 
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -68,6 +69,14 @@ struct Reads {
     given_up: AtomicBool,
     /// Longest wait for a server's first answer, in ms (0: no limit).
     answer_limit_ms: AtomicU64,
+    /// The engine wants the source back from the thread that reads ahead.
+    wanted_back: AtomicBool,
+}
+
+thread_local! {
+    /// This thread reads a source ahead of the engine (`Some`), and whether
+    /// the read under way was given up.
+    static AHEAD: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 impl CancelToken {
@@ -115,6 +124,23 @@ impl CancelToken {
         self.reads.since.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// This thread starts a read ahead of the engine, which goes on
+    /// meanwhile: no command waits for it, and it is not playback that waits.
+    pub(crate) fn begin_ahead() {
+        AHEAD.set(Some(false));
+    }
+
+    /// That read is over; true when it was given up ([`Self::take_back`]).
+    pub(crate) fn end_ahead() -> bool {
+        AHEAD.take() == Some(true)
+    }
+
+    /// The engine wants the source (`true`), or has it: a read ahead that
+    /// waits for data gives way at once, whoever wants it back seeks next.
+    pub(crate) fn take_back(&self, wanted: bool) {
+        self.reads.wanted_back.store(wanted, Ordering::Release);
+    }
+
     /// A command waits for the engine thread: a read stuck waiting for data
     /// gives up. Call it after the command was queued.
     pub(crate) fn interrupt(&self) {
@@ -125,11 +151,24 @@ impl CancelToken {
     /// waiting command. Only while the engine reads (not while it opens a
     /// source), and never for a wait short of [`READ_STALL`].
     pub(crate) fn gives_way(&self, since: Instant) -> bool {
+        if AHEAD.get().is_some() {
+            return self.taken_back();
+        }
         let yes = self.reads.wanted.load(Ordering::Acquire)
             && since.elapsed() >= READ_STALL
             && self.since().is_some();
         if yes {
             self.reads.given_up.store(true, Ordering::Release);
+        }
+        yes
+    }
+
+    /// Whether this thread reads ahead and the engine wants the source: its
+    /// waits end, and what they waited for is asked for again after a seek.
+    pub(crate) fn taken_back(&self) -> bool {
+        let yes = AHEAD.get().is_some() && self.reads.wanted_back.load(Ordering::Acquire);
+        if yes {
+            AHEAD.set(Some(true));
         }
         yes
     }
@@ -229,7 +268,7 @@ where
     let Some(cancel) = cancel else {
         return f();
     };
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || cancel.taken_back() {
         return Err(cancelled(what));
     }
     // Kept here too, so the work still runs (inline) without a thread.
@@ -255,7 +294,7 @@ where
         match rx.recv_timeout(POLL) {
             Ok(r) => return r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || cancel.taken_back() {
                     return Err(cancelled(what));
                 }
                 if let Some(e) = give_up() {

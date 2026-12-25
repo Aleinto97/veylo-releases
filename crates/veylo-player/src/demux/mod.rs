@@ -24,6 +24,7 @@
 //! - FLAC: `extra_data` is the 34-byte STREAMINFO block body.
 //! - Opus: `extra_data` is an `OpusHead` structure (MP4 `dOps` is converted).
 
+pub(crate) mod ahead;
 pub mod dash;
 pub mod dash_mpd;
 pub mod dovi_probe;
@@ -303,7 +304,7 @@ pub(crate) fn open_http(
                     drop(reader);
                     open_manifest(format, base, &origin, &headers, cancel, &text)
                 }
-                _ => Ok((open_format(Box::new(reader), format)?, Some(stats))),
+                _ => Ok((open_format(reader, format)?, Some(stats))),
             }
         }
         HttpSource::Sequential(mut reader) => {
