@@ -1,6 +1,6 @@
 # Veylo Privacy Policy
 
-Last updated: 2026-12-22 (applies to Veylo 0.17.6 and later)
+Last updated: 2026-12-25 (applies to Veylo 0.19.0 and later)
 
 Veylo is a local-first media app for Android, Android TV, Windows, macOS and Linux. You can use it
 without an account, and nothing is sent to the Veylo maintainer unless you turn on diagnostics or
@@ -101,9 +101,13 @@ players); never your account, history or settings.
   image server (`image.tmdb.org`), Metahub (`images.metahub.space`), TheTVDB artwork
   (`artworks.thetvdb.com`), TVmaze (`api.tvmaze.com`, `static.tvmaze.com`), Wikidata and Wikimedia
   Commons (`www.wikidata.org`, `query.wikidata.org`, `commons.wikimedia.org`,
-  `upload.wikimedia.org`), Wikipedia (`en.wikipedia.org`), AniList (`graphql.anilist.co`, images
+  `upload.wikimedia.org`, `thumb.wikimedia.org`), Wikipedia (`en.wikipedia.org`, and `it.wikipedia.org` when the app speaks
+  Italian), AniList (`graphql.anilist.co`, images
   from `s4.anilist.co`), and the anime id maps `arm.haglund.dev` and `api.ani.zip`. Add-ons and
   these services can name pictures on other servers, which are then loaded from there.
+- **Search:** what you type is answered first by an index inside the app, on your device, and then
+  sent to the catalogs you have (Cinemeta, Kitsu and add-ons with search). Opening a person's page
+  asks Wikidata and Wikipedia about that person.
 - **During playback:** the stream addresses your add-ons return; subtitles from the OpenSubtitles
   add-on (`opensubtitles-v3.strem.io`); intro/credits markers from IntroDB (`api.introdb.app`),
   AniSkip (`api.aniskip.com`) and Kitsu (`kitsu.app`).
