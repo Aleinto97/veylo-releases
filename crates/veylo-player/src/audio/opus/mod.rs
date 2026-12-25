@@ -409,12 +409,12 @@ impl OpusDecoder {
 
     /// Drop the pre-skip, apply the gain and wrap the samples.
     ///
-    /// `pts` is the packet's container timestamp, which counts the
-    /// pre-skip (Matroska's `CodecDelay`, Ogg's granule offset) as media
-    /// time: the packet's first decoded sample plays at
-    /// `pts - pre_skip / 48000`. The frame is stamped with the media time
-    /// of its first kept sample, so timestamps are exact after the
-    /// pre-skip, after a seek's pre-roll and in steady playback alike.
+    /// `pts` is when the packet's first decoded sample plays, before the
+    /// start for the pre-skip: the demuxers take what a container adds for
+    /// it (Matroska's `CodecDelay`, an MP4's edit list) off. The frame is
+    /// stamped with the media time of its first kept sample, so timestamps
+    /// are exact after the pre-skip, after a seek's pre-roll and in steady
+    /// playback alike.
     fn emit(&mut self, frames: usize, pts: f64) -> Option<AudioFrame> {
         let frames = frames.min(MAX_PACKET_SAMPLES);
         let skip = self.skip.min(frames);
@@ -422,7 +422,7 @@ impl OpusDecoder {
         if skip == frames {
             return None;
         }
-        let pts = pts + (skip as f64 - f64::from(self.head.pre_skip)) / f64::from(OPUS_RATE);
+        let pts = pts + skip as f64 / f64::from(OPUS_RATE);
         let ch = usize::from(self.head.channels);
         let src = &self.pcm[skip * ch..frames * ch];
         // One pass: copy and apply the header gain together.
@@ -578,13 +578,14 @@ mod tests {
         let mut dec = OpusDecoder::new(&head(312), 1).unwrap();
         // Stream start: the pre-skip goes, and the first kept sample is
         // media time 0.
-        let f = dec.decode(&packet, 0.0).unwrap();
+        let before = 312.0 / 48_000.0;
+        let f = dec.decode(&packet, -before).unwrap();
         assert_eq!(f[0].samples.len(), 960 - 312);
         assert!(f[0].pts_secs.abs() < 1e-9, "{}", f[0].pts_secs);
-        // Steady playback: a packet at 20 ms starts 6.5 ms earlier.
-        let f = dec.decode(&packet, 0.02).unwrap();
+        // Steady playback: as the packet says.
+        let f = dec.decode(&packet, 0.02 - before).unwrap();
         assert_eq!(f[0].samples.len(), 960);
-        assert!((f[0].pts_secs - (0.02 - 312.0 / 48_000.0)).abs() < 1e-9);
+        assert!((f[0].pts_secs - (0.02 - before)).abs() < 1e-9);
         // A seek: 80 ms (four packets) decoded and dropped, then exact.
         dec.reset();
         for k in 0..4 {
@@ -595,10 +596,10 @@ mod tests {
         }
         let f = dec.decode(&packet, 10.08).unwrap();
         assert_eq!(f[0].samples.len(), 960);
-        assert!((f[0].pts_secs - (10.08 - 312.0 / 48_000.0)).abs() < 1e-9);
+        assert!((f[0].pts_secs - 10.08).abs() < 1e-9);
         // A seek back to the start: just the pre-skip, as at open.
         dec.reset();
-        let f = dec.decode(&packet, 0.0).unwrap();
+        let f = dec.decode(&packet, -before).unwrap();
         assert_eq!(f[0].samples.len(), 960 - 312);
     }
 }

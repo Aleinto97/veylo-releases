@@ -62,6 +62,8 @@ const FLAG_ENABLED: u32 = 0xB9;
 const FLAG_DEFAULT: u32 = 0x88;
 const FLAG_FORCED: u32 = 0x55AA;
 const DEFAULT_DURATION: u32 = 0x23_E383;
+/// What the codec puts before the first sample, counted in the timestamps.
+const CODEC_DELAY: u32 = 0x56AA;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const NAME: u32 = 0x536E;
@@ -531,6 +533,7 @@ struct TrackEntry {
     language: String,
     language_bcp47: Option<String>,
     default_duration_ns: u64,
+    codec_delay_ns: u64,
     width: u64,
     height: u64,
     sample_rate: f64,
@@ -749,6 +752,7 @@ fn parse_track_entry(b: &[u8]) -> TrackEntry {
             FLAG_DEFAULT => t.default = read_uint(body) != 0,
             FLAG_FORCED => t.forced = read_uint(body) != 0,
             DEFAULT_DURATION => t.default_duration_ns = read_uint(body),
+            CODEC_DELAY => t.codec_delay_ns = read_uint(body),
             CODEC_ID => t.codec_id = read_string(body),
             CODEC_PRIVATE => t.private = body.to_vec(),
             NAME => t.name = read_string(body),
@@ -1057,8 +1061,21 @@ fn audio_track(t: &TrackEntry, duration_secs: f64) -> (AudioTrackInfo, Selected)
         kind: TrackKind::Audio,
         encodings: t.encodings.clone(),
         frame_secs,
+        delay_secs: codec_delay(t),
     };
     (info, sel)
+}
+
+/// The track's `CodecDelay` in seconds: "must be subtracted from each block
+/// timestamp". Muxers that write it had pushed the blocks back by as much, so
+/// that the first one starts at 0.
+fn codec_delay(t: &TrackEntry) -> f64 {
+    let secs = t.codec_delay_ns as f64 / 1e9;
+    if secs <= 1.0 {
+        secs
+    } else {
+        0.0
+    }
 }
 
 /// AudioSpecificConfig object type for legacy `A_AAC/MPEGx/PROFILE` IDs.
@@ -1096,6 +1113,8 @@ struct Selected {
     encodings: Vec<Encoding>,
     /// Per-frame duration fallback in seconds (0 when unknown).
     frame_secs: f64,
+    /// How much later than its time the timestamps put a frame.
+    delay_secs: f64,
 }
 
 /// Cluster-scan fallback index for files without Cues.
@@ -1355,6 +1374,7 @@ impl MkvDemuxer {
                 kind: TrackKind::Video,
                 encodings: t.encodings.clone(),
                 frame_secs,
+                delay_secs: codec_delay(&t),
             });
         }
 
@@ -1391,6 +1411,7 @@ impl MkvDemuxer {
                 kind: TrackKind::Subtitle,
                 encodings: t.encodings.clone(),
                 frame_secs: t.default_duration_ns as f64 / 1e9,
+                delay_secs: codec_delay(t),
             });
         }
 
@@ -1491,6 +1512,7 @@ impl MkvDemuxer {
         let Some(sel) = Self::pick(&self.video, &self.audio, &self.subtitle, block.track) else {
             return;
         };
+        let start = start - sel.delay_secs;
         let drop_frame = |sel: &Selected| {
             log::warn!(
                 "mkv: dropping a frame of track {} that does not decompress",
@@ -2064,7 +2086,9 @@ impl Demuxer for MkvDemuxer {
         self.gate = Some(Gate {
             floor,
             video_open: self.video.is_none(),
-            audio_open: self.audio.is_none(),
+            // At the very start there is nothing to leave out: what comes
+            // before it gets the codec going.
+            audio_open: self.audio.is_none() || floor <= EPS,
         });
         Ok(())
     }
@@ -2626,6 +2650,30 @@ mod tests {
         assert_eq!(got[0], (TrackKind::Audio, 0.0, pcm));
         assert_eq!(got[1], (TrackKind::Subtitle, 0.0, raw.clone()));
         assert_eq!(got[2], (TrackKind::Subtitle, 0.9, raw[..10].to_vec()));
+    }
+
+    /// Regression: the sound of files that say how long their codec takes to
+    /// get going came late by that much (21 ms with AAC).
+    #[test]
+    fn the_codec_delay_is_taken_off_the_timestamps() {
+        let first = |delay_ns: u64| {
+            let audio = pcm_track_with(1, "A_PCM/INT/LIT", 16, &uint(CODEC_DELAY, delay_ns));
+            let pcm = vec![0x11u8; 400];
+            let bytes = mkv_file(
+                &[audio],
+                &[simple_block(1, 0, &pcm), simple_block(1, 100, &pcm)],
+            );
+            let mut demux = open_bytes(bytes);
+            let times: Vec<f64> = std::iter::from_fn(|| demux.next_packet().unwrap())
+                .map(|p| p.pts_secs)
+                .collect();
+            assert_eq!(times.len(), 2);
+            assert!((times[1] - times[0] - 0.1).abs() < 1e-9);
+            times[0]
+        };
+        assert_eq!(first(0), 0.0);
+        assert!((first(21_333_333) + 0.021_333_333).abs() < 1e-9);
+        assert_eq!(first(5_000_000_000), 0.0, "nonsense");
     }
 
     fn vobsub_track(n: u64, private: &[u8], compressed: bool) -> Vec<u8> {
