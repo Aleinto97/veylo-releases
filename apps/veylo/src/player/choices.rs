@@ -202,7 +202,7 @@ fn source_label(s: &Source, index: usize) -> String {
         .filter(|p| !p.trim().is_empty())
         .collect();
     if parts.is_empty() {
-        format!("Source {}", index + 1)
+        tr!("Source {}", index + 1)
     } else {
         parts.join(" · ")
     }
@@ -413,7 +413,7 @@ fn parse_season_episode(video_id: &str) -> Option<(i64, i64)> {
 
 fn episode_tag(e: &Episode) -> String {
     if e.season <= 0 {
-        format!("Special {}", e.number)
+        tr!("Special {}", e.number)
     } else {
         backend::episode_tag(e.season, e.number)
     }
@@ -539,9 +539,9 @@ impl ClipChoices {
 
     fn label(&self, index: usize) -> String {
         if self.list.len() == 1 {
-            "Trailer".into()
+            tr!("Trailer").into()
         } else {
-            format!("Trailer {}", index + 1)
+            tr!("Trailer {}", index + 1)
         }
     }
 }

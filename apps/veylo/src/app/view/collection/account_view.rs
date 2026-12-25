@@ -178,7 +178,7 @@ fn google_button(ui: &mut Ui, label: &str) -> Response {
 /// A QR code on a white tile, each module a whole number of screen pixels so it stays crisp.
 fn qr_tile(ui: &mut Ui, qr: &QrMatrix, side: f32) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Sign-in QR code"));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, tr!("Sign-in QR code")));
     let p = ui.painter();
     p.rect_filled(r, 16., C::WHITE);
     let inner = r.shrink(8.);
@@ -205,7 +205,7 @@ fn qr_tile(ui: &mut Ui, qr: &QrMatrix, side: f32) {
 
 impl App {
     pub(super) fn account_section(&mut self, ui: &mut Ui) {
-        group(ui, Some(&icons::USERS), "Account & Sync", None);
+        group(ui, Some(&icons::USERS), tr!("Account & Sync"), None);
         ui.add_space(5.);
         card(ui, |ui| self.account_body(ui));
     }
@@ -216,8 +216,8 @@ impl App {
             row(
                 ui,
                 "account-off",
-                "Accounts aren't set up in this build",
-                "This build was made without the account service's values, so sign-in and sync are off. Your library stays on this device.",
+                tr!("Accounts aren't set up in this build"),
+                tr!("This build was made without the account service's values, so sign-in and sync are off. Your library stays on this device."),
                 |_| {},
             );
         } else if a.signed_in() {
@@ -280,9 +280,9 @@ impl App {
                             ui.spacing_mut().item_spacing = vec2(8., 4.);
                             ui.label(RichText::new(&name).font(strong(15.5)).color(WHITE));
                             if key_needed {
-                                status(ui, Some(&icons::ALERT), "Key needed", Tone::Warn);
+                                status(ui, Some(&icons::ALERT), tr!("Key needed"), Tone::Warn);
                             } else {
-                                status(ui, Some(&icons::LOCK), "E2EE active", Tone::Ok);
+                                status(ui, Some(&icons::LOCK), tr!("E2EE active"), Tone::Ok);
                             }
                         });
                         ui.add_space(3.);
@@ -293,17 +293,17 @@ impl App {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let reveal = if a.show_email {
-                    "Hide email"
+                    tr!("Hide email")
                 } else {
-                    "Show email"
+                    tr!("Show email")
                 };
                 if activate(pill(ui, MIST, Pill::new(reveal).size(Size::Small))) {
                     a.show_email = !a.show_email;
                 }
                 let label = if busy == Some(Busy::Sync) {
-                    "Syncing\u{2026}"
+                    tr!("Syncing\u{2026}")
                 } else {
-                    "Sync now"
+                    tr!("Sync now")
                 };
                 if ui
                     .add_enabled_ui(busy.is_none(), |ui| {
@@ -318,30 +318,35 @@ impl App {
         rule(ui);
         // The end-to-end encryption key.
         let about = if key_needed {
-            "This account has encrypted cloud data (library, settings and add-ons) from another device. Enter its Recovery Key below to unlock and install them here."
+            tr!("This account has encrypted cloud data (library, settings and add-ons) from another device. Enter its Recovery Key below to unlock and install them here.")
         } else {
-            "Library, progress, likes, preferences and add-ons are AES-256-GCM encrypted on this device. Keep a copy of your Recovery Key for new devices."
+            tr!("Library, progress, likes, preferences and add-ons are AES-256-GCM encrypted on this device. Keep a copy of your Recovery Key for new devices.")
         };
         let shown = a.recovery_shown();
         row(
             ui,
             "account-key",
-            "End-to-end encryption key",
+            tr!("End-to-end encryption key"),
             about,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 if shown.is_some() {
-                    let label = if a.show_key { "Hide" } else { "Reveal" };
+                    let label = if a.show_key {
+                        tr!("Hide")
+                    } else {
+                        tr!("Reveal")
+                    };
                     if activate(pill(ui, MIST, small(label, &icons::LOCK))) {
                         a.show_key = !a.show_key;
                     }
-                    if activate(pill(ui, MIST, small("Copy", &icons::COPY))) {
+                    if activate(pill(ui, MIST, small(tr!("Copy"), &icons::COPY))) {
                         if let Some(code) = a.recovery_code() {
                             if copy_to_clipboard(ui.ctx(), "Veylo Recovery Key", &code) {
-                                a.note =
-                                    Some("Recovery Key copied. Keep it somewhere safe.".into());
+                                a.note = Some(
+                                    tr!("Recovery Key copied. Keep it somewhere safe.").into(),
+                                );
                             } else {
-                                a.problem = Some("Couldn't copy to the clipboard.".into());
+                                a.problem = Some(tr!("Couldn't copy to the clipboard.").into());
                             }
                         }
                     }
@@ -361,25 +366,25 @@ impl App {
                         ui,
                         Id::unique("account-recovery"),
                         &mut a.recovery_input,
-                        "Recovery Key (VEYLO-\u{2026})",
+                        tr!("Recovery Key (VEYLO-\u{2026})"),
                         true,
                         w,
                         None,
                         None,
                     );
                     #[cfg(target_os = "android")]
-                    if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                    if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                         if let Some(text) = crate::account::paste_from_clipboard() {
                             a.recovery_input = text.trim().to_owned();
                             a.problem = None;
                         } else {
-                            a.problem = Some("Clipboard is empty.".into());
+                            a.problem = Some(tr!("Clipboard is empty.").into());
                         }
                     }
                     let label = if busy == Some(Busy::Recovery) {
-                        "Unlocking\u{2026}"
+                        tr!("Unlocking\u{2026}")
                     } else {
-                        "Unlock & sync"
+                        tr!("Unlock & sync")
                     };
                     let ready = busy.is_none() && !a.recovery_input.trim().is_empty();
                     let hit = pill_if(
@@ -400,10 +405,10 @@ impl App {
         row(
             ui,
             "account-send",
-            "Sign in another device",
-            "Transfers your account, Recovery Key and add-ons. On the other device choose Link from Veylo, then paste its code or sign-in link here (not the six digits: those only confirm the match).",
+            tr!("Sign in another device"),
+            tr!("Transfers your account, Recovery Key and add-ons. On the other device choose Link from Veylo, then paste its code or sign-in link here (not the six digits: those only confirm the match)."),
             |ui| {
-                if activate(pill(ui, MIST, small("Enter code", &icons::GRID).on(sending))) {
+                if activate(pill(ui, MIST, small(tr!("Enter code"), &icons::GRID).on(sending))) {
                     a.open(Panel::Sender);
                 }
             },
@@ -417,7 +422,7 @@ impl App {
                         ui,
                         Id::unique("account-link"),
                         &mut a.link_input,
-                        "Sign-in code or link",
+                        tr!("Sign-in code or link"),
                         true,
                         w,
                         None,
@@ -427,13 +432,13 @@ impl App {
                         a.checked = None;
                     }
                     #[cfg(target_os = "android")]
-                    if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                    if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                         if let Some(text) = crate::account::paste_from_clipboard() {
                             a.link_input = text.trim().to_owned();
                             a.checked = None;
                             a.check_code();
                         } else {
-                            a.problem = Some("Clipboard is empty.".into());
+                            a.problem = Some(tr!("Clipboard is empty.").into());
                         }
                     }
                     let ready = !a.link_input.trim().is_empty();
@@ -441,7 +446,7 @@ impl App {
                         ui,
                         ready && busy.is_none(),
                         MIST,
-                        small("Check code", &icons::CHECK),
+                        small(tr!("Check code"), &icons::CHECK),
                     );
                     if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                         a.check_code();
@@ -452,13 +457,13 @@ impl App {
                     status(
                         ui,
                         Some(&icons::LOCK),
-                        &format!("Verification code: {}", checked.check_code),
+                        &tr!("Verification code: {}", checked.check_code),
                         Tone::Ok,
                     );
                     ui.add_space(8.);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
+                            RichText::new(tr!(
                                 "Confirm that the other device shows {}. This shares your session, encryption key and add-ons with it.",
                                 checked.check_code
                             ))
@@ -469,9 +474,9 @@ impl App {
                     );
                     ui.add_space(10.);
                     let label = if busy == Some(Busy::Answer) {
-                        "Confirming\u{2026}"
+                        tr!("Confirming\u{2026}")
                     } else {
-                        "Confirm"
+                        tr!("Confirm")
                     };
                     if ui
                         .add_enabled_ui(busy.is_none(), |ui| {
@@ -493,8 +498,8 @@ impl App {
         row(
             ui,
             "account-session",
-            "Session & cloud data",
-            "Signing out keeps your library on this device. Deleting removes your account and all its encrypted cloud data.",
+            tr!("Session & cloud data"),
+            tr!("Signing out keeps your library on this device. Deleting removes your account and all its encrypted cloud data."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let idle = busy.is_none();
@@ -513,35 +518,35 @@ impl App {
                     Some(_) => a.confirm_delete = false,
                     None => {}
                 }
-                if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, Pill::new("Sign out").size(Size::Small)))).inner {
+                if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, Pill::new(tr!("Sign out")).size(Size::Small)))).inner {
                     if tv {
                         tv_confirm::ask(
                             ui.ctx(),
-                            tv_confirm::Ask::new("sign-out", "Sign out?", "Sign out")
-                                .note("Your library stays on this device."),
+                            tv_confirm::Ask::new("sign-out", tr!("Sign out?"), tr!("Sign out"))
+                                .note(tr!("Your library stays on this device.")),
                         );
                     } else {
                         a.sign_out();
                     }
                 }
                 if tv && !a.confirm_delete {
-                    if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small("Delete account", &icons::TRASH).look(Look::Danger)))).inner {
+                    if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small(tr!("Delete account"), &icons::TRASH).look(Look::Danger)))).inner {
                         tv_confirm::ask(
                             ui.ctx(),
-                            tv_confirm::Ask::new("delete-account", "Delete your account?", "Delete account")
-                                .note("Your account and all its encrypted cloud data are removed for good. The library on this device stays.")
-                                .no("Keep account"),
+                            tv_confirm::Ask::new("delete-account", tr!("Delete your account?"), tr!("Delete account"))
+                                .note(tr!("Your account and all its encrypted cloud data are removed for good. The library on this device stays."))
+                                .no(tr!("Keep account")),
                         );
                     }
                 } else if a.confirm_delete {
-                    let label = if busy == Some(Busy::Delete) { "Deleting\u{2026}" } else { "Confirm delete" };
+                    let label = if busy == Some(Busy::Delete) { tr!("Deleting\u{2026}") } else { tr!("Confirm delete") };
                     if ui.add_enabled_ui(idle, |ui| activate(confirm(ui, label))).inner {
                         a.delete_account();
                     }
-                    if activate(orb(ui, MIST, &icons::CLOSE, "Keep account", Orb { size: 36., ..Default::default() })) {
+                    if activate(orb(ui, MIST, &icons::CLOSE, tr!("Keep account"), Orb { size: 36., ..Default::default() })) {
                         a.confirm_delete = false;
                     }
-                } else if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small("Delete account", &icons::TRASH).look(Look::Danger)))).inner {
+                } else if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small(tr!("Delete account"), &icons::TRASH).look(Look::Danger)))).inner {
                     a.delete_account();
                 }
             },
@@ -555,7 +560,7 @@ impl App {
         ui.add_space(16.);
         ui.add(
             egui::Label::new(
-                RichText::new("Sign in to end-to-end encrypt and sync your library, progress, likes, preferences and add-ons across devices.")
+                RichText::new(tr!("Sign in to end-to-end encrypt and sync your library, progress, likes, preferences and add-ons across devices."))
                     .font(FontId::proportional(13.))
                     .line_height(Some(19.))
                     .color(GREY),
@@ -569,11 +574,11 @@ impl App {
             let primary_busy = busy == Some(Busy::Web);
             if tv {
                 let label = if primary_busy {
-                    "Preparing QR\u{2026}"
+                    tr!("Preparing QR\u{2026}")
                 } else if web_active {
-                    "Waiting for phone\u{2026}"
+                    tr!("Waiting for phone\u{2026}")
                 } else {
-                    "Sign in with phone"
+                    tr!("Sign in with phone")
                 };
                 if activate(pill(
                     ui,
@@ -585,9 +590,9 @@ impl App {
             } else if cfg!(target_os = "android") && a.snap.google {
                 let gbusy = busy == Some(Busy::Google);
                 let label = if gbusy {
-                    "Signing in\u{2026}"
+                    tr!("Signing in\u{2026}")
                 } else {
-                    "Sign in with Google"
+                    tr!("Sign in with Google")
                 };
                 if ui
                     .add_enabled_ui(busy.is_none(), |ui| activate(google_button(ui, label)))
@@ -597,11 +602,11 @@ impl App {
                     a.google_native();
                 }
                 let web_label = if primary_busy {
-                    "Opening browser\u{2026}"
+                    tr!("Opening browser\u{2026}")
                 } else if web_active {
-                    "Finish in browser\u{2026}"
+                    tr!("Finish in browser\u{2026}")
                 } else {
-                    "Browser / Email"
+                    tr!("Browser / Email")
                 };
                 if pill_if(
                     ui,
@@ -620,7 +625,7 @@ impl App {
                         ui,
                         MIST,
                         &icons::CLOSE,
-                        "Cancel sign-in",
+                        tr!("Cancel sign-in"),
                         Orb {
                             size: 36.,
                             ..Default::default()
@@ -631,11 +636,11 @@ impl App {
                 }
             } else if a.snap.google {
                 let label = if primary_busy {
-                    "Opening browser\u{2026}"
+                    tr!("Opening browser\u{2026}")
                 } else if web_active {
-                    "Finish in browser\u{2026}"
+                    tr!("Finish in browser\u{2026}")
                 } else {
-                    "Sign in with Google"
+                    tr!("Sign in with Google")
                 };
                 if ui
                     .add_enabled_ui(!primary_busy, |ui| activate(google_button(ui, label)))
@@ -652,7 +657,7 @@ impl App {
                         ui,
                         MIST,
                         &icons::CLOSE,
-                        "Cancel sign-in",
+                        tr!("Cancel sign-in"),
                         Orb {
                             size: 36.,
                             ..Default::default()
@@ -663,11 +668,11 @@ impl App {
                 }
             } else {
                 let label = if primary_busy {
-                    "Opening browser\u{2026}"
+                    tr!("Opening browser\u{2026}")
                 } else if web_active {
-                    "Finish in browser\u{2026}"
+                    tr!("Finish in browser\u{2026}")
                 } else {
-                    "Sign in in browser"
+                    tr!("Sign in in browser")
                 };
                 if pill_if(
                     ui,
@@ -689,7 +694,7 @@ impl App {
                         ui,
                         MIST,
                         &icons::CLOSE,
-                        "Cancel sign-in",
+                        tr!("Cancel sign-in"),
                         Orb {
                             size: 36.,
                             ..Default::default()
@@ -702,7 +707,7 @@ impl App {
             if activate(pill(
                 ui,
                 MIST,
-                small("Link from Veylo", &icons::GRID).on(a.panel == Panel::Code),
+                small(tr!("Link from Veylo"), &icons::GRID).on(a.panel == Panel::Code),
             )) {
                 a.open(Panel::Code);
             }
@@ -711,7 +716,7 @@ impl App {
                 && activate(pill(
                     ui,
                     MIST,
-                    small("Email & password", &icons::PEN).on(a.panel == Panel::Email),
+                    small(tr!("Email & password"), &icons::PEN).on(a.panel == Panel::Email),
                 ))
             {
                 a.open(Panel::Email);
@@ -728,7 +733,7 @@ impl App {
                         ui,
                         Id::unique("account-email"),
                         &mut a.email,
-                        "Email",
+                        tr!("Email"),
                         false,
                         w,
                         None,
@@ -738,7 +743,7 @@ impl App {
                         ui,
                         Id::unique("account-password"),
                         &mut a.password,
-                        "Password",
+                        tr!("Password"),
                         true,
                         w,
                         None,
@@ -749,9 +754,9 @@ impl App {
                         busy.is_none() && !a.email.trim().is_empty() && !a.password.is_empty();
                     ui.end_row();
                     let label = if busy == Some(Busy::SignIn) {
-                        "Signing in\u{2026}"
+                        tr!("Signing in\u{2026}")
                     } else {
-                        "Sign in"
+                        tr!("Sign in")
                     };
                     if pill_if(
                         ui,
@@ -763,9 +768,9 @@ impl App {
                         a.email_sign_in(false);
                     }
                     let label = if busy == Some(Busy::SignUp) {
-                        "Creating\u{2026}"
+                        tr!("Creating\u{2026}")
                     } else {
-                        "Create account"
+                        tr!("Create account")
                     };
                     if pill_if(ui, ready, MIST, Pill::new(label).size(Size::Small)) {
                         a.email_sign_in(true);
@@ -773,7 +778,7 @@ impl App {
                     let forgot = ui.add_enabled(
                         busy.is_none(),
                         egui::Button::new(
-                            RichText::new("Forgot password?")
+                            RichText::new(tr!("Forgot password?"))
                                 .font(strong(13.5))
                                 .color(GREY),
                         )
@@ -797,14 +802,14 @@ impl App {
         panel(ui, C::from_black_alpha(56), |ui| {
             let Some(shown) = &a.shown else {
                 let words = if busy == Some(Busy::Web) {
-                    "Preparing sign-in\u{2026}"
+                    tr!("Preparing sign-in\u{2026}")
                 } else {
-                    "Sign-in didn't start."
+                    tr!("Sign-in didn't start.")
                 };
                 ui.label(RichText::new(words).size(13.5).color(GREY));
                 if busy.is_none() {
                     ui.add_space(10.);
-                    if activate(pill(ui, MIST, small("Try again", &icons::REFRESH))) {
+                    if activate(pill(ui, MIST, small(tr!("Try again"), &icons::REFRESH))) {
                         a.start_web_sign_in(!tv);
                     }
                 }
@@ -816,9 +821,9 @@ impl App {
             let qr = shown.qr.clone();
             let mut words = |ui: &mut Ui| {
                 let instructions = if tv {
-                    "Scan this QR code with your phone camera, check that the verification code matches, and sign in with Google or email. This TV signs in automatically."
+                    tr!("Scan this QR code with your phone camera, check that the verification code matches, and sign in with Google or email. This TV signs in automatically.")
                 } else {
-                    "Finish signing in with Google or email in your browser — or scan this QR code with your phone camera. Veylo signs in automatically as soon as you return."
+                    tr!("Finish signing in with Google or email in your browser — or scan this QR code with your phone camera. Veylo signs in automatically as soon as you return.")
                 };
                 ui.add(
                     egui::Label::new(
@@ -833,7 +838,7 @@ impl App {
                 status(
                     ui,
                     Some(&icons::LOCK),
-                    &format!("Verification code: {check}"),
+                    &tr!("Verification code: {check}"),
                     Tone::Ok,
                 );
                 ui.add_space(12.);
@@ -843,26 +848,27 @@ impl App {
                         && activate(pill(
                             ui,
                             MIST,
-                            Pill::new("Open browser")
+                            Pill::new(tr!("Open browser"))
                                 .size(Size::Small)
                                 .look(Look::Accent),
                         ))
                     {
                         a.reopen_web_sign_in();
                     }
-                    if !tv && activate(pill(ui, MIST, small("Copy link", &icons::COPY))) {
+                    if !tv && activate(pill(ui, MIST, small(tr!("Copy link"), &icons::COPY))) {
                         if copy_to_clipboard(ui.ctx(), "Veylo sign-in link", &link) {
                             a.note = Some(
-                                "Sign-in link copied. Open it in any browser to finish.".into(),
+                                tr!("Sign-in link copied. Open it in any browser to finish.")
+                                    .into(),
                             );
                         } else {
-                            a.problem = Some("Couldn't copy to the clipboard.".into());
+                            a.problem = Some(tr!("Couldn't copy to the clipboard.").into());
                         }
                     }
-                    if activate(pill(ui, MIST, small("New code", &icons::REFRESH))) {
+                    if activate(pill(ui, MIST, small(tr!("New code"), &icons::REFRESH))) {
                         a.start_web_sign_in(!tv);
                     }
-                    if activate(pill(ui, MIST, Pill::new("Cancel").size(Size::Small))) {
+                    if activate(pill(ui, MIST, Pill::new(tr!("Cancel")).size(Size::Small))) {
                         a.cancel_offer();
                     }
                 });
@@ -894,14 +900,14 @@ impl App {
         panel(ui, C::from_black_alpha(56), |ui| {
             let Some(shown) = &a.shown else {
                 let words = if busy == Some(Busy::Offer) {
-                    "Making a sign-in code\u{2026}"
+                    tr!("Making a sign-in code\u{2026}")
                 } else {
-                    "No sign-in code yet."
+                    tr!("No sign-in code yet.")
                 };
                 ui.label(RichText::new(words).size(13.5).color(GREY));
                 if busy.is_none() {
                     ui.add_space(10.);
-                    if activate(pill(ui, MIST, small("New code", &icons::REFRESH))) {
+                    if activate(pill(ui, MIST, small(tr!("New code"), &icons::REFRESH))) {
                         a.new_code();
                     }
                 }
@@ -915,7 +921,7 @@ impl App {
             let mut words = |ui: &mut Ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("On a signed-in Veylo device, open Settings > Account & Sync > Sign in another device. Scan or enter this code to transfer your account, Recovery Key and add-ons automatically.")
+                        RichText::new(tr!("On a signed-in Veylo device, open Settings > Account & Sync > Sign in another device. Scan or enter this code to transfer your account, Recovery Key and add-ons automatically."))
                             .font(FontId::proportional(13.))
                             .line_height(Some(19.))
                             .color(GREY),
@@ -926,7 +932,7 @@ impl App {
                 status(
                     ui,
                     Some(&icons::LOCK),
-                    &format!("Verification code: {check}"),
+                    &tr!("Verification code: {check}"),
                     Tone::Ok,
                 );
                 ui.add_space(10.);
@@ -943,25 +949,26 @@ impl App {
                     ui.spacing_mut().item_spacing = vec2(8., 8.);
                     if !crate::is_tv() {
                         let label = if a.show_code {
-                            "Hide sign-in code"
+                            tr!("Hide sign-in code")
                         } else {
-                            "Show sign-in code"
+                            tr!("Show sign-in code")
                         };
                         if activate(pill(ui, MIST, Pill::new(label).size(Size::Small))) {
                             a.show_code = !a.show_code;
                         }
                     }
-                    if !crate::is_tv() && activate(pill(ui, MIST, small("Copy", &icons::COPY))) {
+                    if !crate::is_tv() && activate(pill(ui, MIST, small(tr!("Copy"), &icons::COPY)))
+                    {
                         if copy_to_clipboard(ui.ctx(), "Veylo sign-in code", &code) {
-                            a.note = Some("Sign-in code copied.".into());
+                            a.note = Some(tr!("Sign-in code copied.").into());
                         } else {
-                            a.problem = Some("Couldn't copy to the clipboard.".into());
+                            a.problem = Some(tr!("Couldn't copy to the clipboard.").into());
                         }
                     }
-                    if activate(pill(ui, MIST, small("New code", &icons::REFRESH))) {
+                    if activate(pill(ui, MIST, small(tr!("New code"), &icons::REFRESH))) {
                         a.new_code();
                     }
-                    if activate(pill(ui, MIST, Pill::new("Cancel").size(Size::Small))) {
+                    if activate(pill(ui, MIST, Pill::new(tr!("Cancel")).size(Size::Small))) {
                         a.cancel_offer();
                     }
                 });

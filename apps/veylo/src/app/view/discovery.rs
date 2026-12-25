@@ -188,14 +188,14 @@ impl App {
         let mut resume = vec![];
         let mut shelves = vec![];
         if picks {
-            channels.push((None, "For you".to_owned()));
+            channels.push((None, tr!("For you").to_owned()));
             if self.channel == Some(SHORT) || pool.iter().any(|m| short(m)) {
-                channels.push((Some(SHORT), "Under 2 hours".into()));
+                channels.push((Some(SHORT), tr!("Under 2 hours").into()));
             }
             channels.extend([
-                (Some(CLASSICS), "Before 2000".into()),
-                (Some(SURPRISE), "Off the beaten path".into()),
-                (Some(MOOD), "Explore a mood".into()),
+                (Some(CLASSICS), tr!("Before 2000").into()),
+                (Some(SURPRISE), tr!("Off the beaten path").into()),
+                (Some(MOOD), tr!("Explore a mood").into()),
             ]);
             if let Some(anchor) = &self.anchor {
                 pool.retain(|m| !same(m, anchor));
@@ -320,19 +320,19 @@ impl App {
                 title(
                     ui,
                     if self.channel.is_some() {
-                        "No matching films"
+                        tr!("No matching films")
                     } else if picks {
-                        "Finding your next film"
+                        tr!("Finding your next film")
                     } else {
-                        "Discover films"
+                        tr!("Discover films")
                     },
                 );
                 if self.channel.is_some() {
-                    if btn(ui, "Show all", true) {
+                    if btn(ui, word!("Show all"), true) {
                         self.choose(None);
                     }
                 } else if self.loading_since.elapsed() < Duration::from_secs(12) {
-                    line(ui, "Loading your catalogs…");
+                    line(ui, tr!("Loading your catalogs…"));
                     let (r, _) = ui.allocate_exact_size(
                         vec2(ui.available_width().min(420.), 3.),
                         Sense::hover(),
@@ -357,12 +357,12 @@ impl App {
                 } else {
                     line(
                         ui,
-                        "No titles available. Check your connection or providers.",
+                        tr!("No titles available. Check your connection or providers."),
                     );
-                    if btn(ui, "Try again", true) {
+                    if btn(ui, word!("Try again"), true) {
                         self.refresh()
                     }
-                    if btn(ui, "Settings", false) {
+                    if btn(ui, word!("Settings"), false) {
                         self.nav(Page::Settings)
                     }
                 }
@@ -375,7 +375,7 @@ impl App {
             ui.add_space(if picks { 134. } else { 96. } + system_insets(ui.ctx()).top);
             if picks {
                 inset(ui, |ui| {
-                    title(ui, "No matching films");
+                    title(ui, tr!("No matching films"));
                     self.filters(ui, channels);
                 });
                 return;
@@ -394,21 +394,27 @@ impl App {
                     .iter()
                     .find(|g| m.genres.contains(g))
                     .map_or_else(
-                        || "From your picks".into(),
-                        |g| format!("Because you liked {}: {}", anchor.name, g.to_lowercase()),
+                        || tr!("From your picks").into(),
+                        |g| {
+                            tr!(
+                                "Because you liked {}: {}",
+                                anchor.title(),
+                                say(g).to_lowercase()
+                            )
+                        },
                     )
             } else if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
-                m.reason.clone()
+                crate::lang::reason(&m.reason)
             } else if !picks {
                 String::new()
             } else if self.channel == Some(SURPRISE) {
-                "Beyond the top ten in your catalogs".into()
+                tr!("Beyond the top ten in your catalogs").into()
             } else if !*has_taste {
-                "Like a film to shape your picks".into()
+                tr!("Like a film to shape your picks").into()
             } else if self.picks.iter().any(|v| same(v, &m)) {
-                "Selected for you".into()
+                tr!("Selected for you").into()
             } else {
-                "From your catalogs".into()
+                tr!("From your catalogs").into()
             };
             // The tray shows the four films around the one on stage.
             let first = current / TONIGHT * TONIGHT;
@@ -478,7 +484,7 @@ impl App {
             self.filters(ui, channels);
             if picks && self.duel.browse {
                 ui.add_space(2.);
-                if pool.len() >= 2 && tab(ui, "Back to the duel", false) {
+                if pool.len() >= 2 && tab(ui, tr!("Back to the duel"), false) {
                     self.duel.browse = false;
                 }
             } else if picks && !pool.is_empty() {
@@ -486,11 +492,11 @@ impl App {
                 ui.add_space(2.);
                 line(
                     ui,
-                    "That is tonight\u{2019}s duel. Start a new night for fresh pairs.",
+                    tr!("That is tonight\u{2019}s duel. Start a new night for fresh pairs."),
                 );
                 // The same new night as the header's: the moods go from the taste too, not
                 // only from the chips.
-                if tab(ui, "New night", false) {
+                if tab(ui, tr!("New night"), false) {
                     self.start_new_night();
                 }
             }
@@ -498,7 +504,7 @@ impl App {
                 ui.add_space(2.);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8., 8.);
-                    if self.anchor.is_some() && tab(ui, "Clear influence", false) {
+                    if self.anchor.is_some() && tab(ui, tr!("Clear influence"), false) {
                         self.anchor = None;
                         self.programme = None;
                         self.selection = None;
@@ -507,7 +513,7 @@ impl App {
                     for f in self.library.iter().filter(|f| f.liked > 0).take(4) {
                         if tab(
                             ui,
-                            &format!("More like {}", clip(&f.name, 22)),
+                            &tr!("More like {}", clip(&f.title(), 22)),
                             self.anchor.as_ref().is_some_and(|a| same(a, f)),
                         ) {
                             self.anchor = Some(f.clone());
@@ -519,7 +525,7 @@ impl App {
                 });
             }
             ui.add_space(22.);
-            ui.label(heading("More to explore", head(20.), WHITE));
+            ui.label(heading(tr!("More to explore"), head(20.), WHITE));
             ui.add_space(4.);
             self.grid(ui, pool);
         });
@@ -588,7 +594,7 @@ impl App {
             return;
         }
         ui.add_space(14.);
-        ui.label(heading("Continue watching", head(20.), WHITE));
+        ui.label(heading(tr!("Continue watching"), head(20.), WHITE));
         ui.add_space(4.);
         let accent = self.accent;
         let size = vec2(312_f32.min(ui.available_width() - 24.), 176.);
@@ -611,7 +617,7 @@ impl App {
                     }
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     resp.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, format!("Resume {}", f.name))
+                        WidgetInfo::labeled(Role::Button, true, tr!("Resume {}", f.title()))
                     });
                     let is_armed = armed.as_deref() == Some(key.as_str());
                     let pointer_in = ui.is_enabled() && ui.rect_contains_pointer(outer);
@@ -662,7 +668,7 @@ impl App {
                     let status = self.known(f);
                     let fraction = backend::progress_fraction(&status) as f32;
                     let sub_line = continue_subtitle(&status);
-                    let name = limited(p, &f.name, head(19.), WHITE, r.width() - 28., 1);
+                    let name = limited(p, &f.title(), head(19.), WHITE, r.width() - 28., 1);
                     let sub_y = r.bottom() - 18.;
                     let name_y = sub_y - 19. - name.size().y;
                     p.galley(pos2(r.left() + 14., name_y), name, WHITE);
@@ -711,7 +717,7 @@ impl App {
                                 pos2(r.right() - 26., r.top() + 26.),
                                 cid.with("keep"),
                                 &icons::CLOSE,
-                                "Keep",
+                                tr!("Keep"),
                                 36.,
                                 16.,
                             );
@@ -719,7 +725,7 @@ impl App {
                                 ui,
                                 pos2(r.right() - 50., r.top() + 9.),
                                 cid.with("remove"),
-                                "Remove",
+                                tr!("Remove"),
                             );
                             if activate(yes) {
                                 corner_hit = true;
@@ -735,7 +741,7 @@ impl App {
                                 pos2(r.right() - 26., r.top() + 26.),
                                 cid.with("trash"),
                                 &icons::TRASH,
-                                "Remove from Continue watching",
+                                tr!("Remove from Continue watching"),
                                 36.,
                                 16.,
                             );
@@ -744,7 +750,7 @@ impl App {
                                 pos2(r.right() - 68., r.top() + 26.),
                                 cid.with("info"),
                                 &icons::INFO,
-                                "Details",
+                                tr!("Details"),
                                 36.,
                                 17.,
                             );
@@ -798,7 +804,7 @@ pub(super) fn continue_subtitle(m: &Media) -> String {
         (Some(e), Some(l)) => format!("{e} · {l}"),
         (Some(e), None) => e,
         (None, Some(l)) => l,
-        (None, None) => "Continue".to_owned(),
+        (None, None) => tr!("Continue").to_owned(),
     }
 }
 
@@ -825,16 +831,16 @@ pub(super) fn year_validation_error(from: &str, to: &str) -> Option<&'static str
     let f = from.trim();
     let t = to.trim();
     if !f.is_empty() && (f.len() != 4 || !f.bytes().all(|b| b.is_ascii_digit())) {
-        return Some("Enter 4 digits");
+        return Some(tr!("Enter 4 digits"));
     }
     if !t.is_empty() && (t.len() != 4 || !t.bytes().all(|b| b.is_ascii_digit())) {
-        return Some("Enter 4 digits");
+        return Some(tr!("Enter 4 digits"));
     }
     if !f.is_empty() && !t.is_empty() {
         let fi = f.parse::<i32>().ok()?;
         let ti = t.parse::<i32>().ok()?;
         if fi > ti {
-            return Some("From must be ≤ To");
+            return Some(tr!("From must be ≤ To"));
         }
     }
     None
@@ -922,17 +928,17 @@ impl Duel {
     pub fn filter_label(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         match self.kind.as_deref() {
-            Some("movie") => parts.push("Films".into()),
-            Some("series") => parts.push("Series".into()),
+            Some("movie") => parts.push(tr!("Films").into()),
+            Some("series") => parts.push(tr!("Series").into()),
             _ => {}
         }
         match self.style {
-            Style::Live => parts.push("Live".into()),
-            Style::Animation => parts.push("Animation".into()),
+            Style::Live => parts.push(tr!("Live").into()),
+            Style::Animation => parts.push(tr!("Animation").into()),
             Style::Both => {}
         }
         for g in self.genres.iter().take(2) {
-            parts.push(g.clone());
+            parts.push(say(g).to_owned());
         }
         let f = self.from_year.trim();
         let t = self.to_year.trim();
@@ -940,11 +946,11 @@ impl Duel {
             parts.push(format!(
                 "{}–{}",
                 if f.is_empty() { "…" } else { f },
-                if t.is_empty() { "now" } else { t }
+                if t.is_empty() { tr!("now") } else { t }
             ));
         }
         if parts.is_empty() {
-            "Filters".into()
+            tr!("Filters").into()
         } else {
             parts.join(" · ")
         }
@@ -1104,23 +1110,30 @@ fn shows_keyboard_hints(ui: &Ui, wide: bool) -> bool {
 fn taste_meter_caption(lamps: usize, votes: u32, compact: bool) -> String {
     let n = lamps.min(5);
     if votes == 0 {
-        format!("Taste {n}/5")
+        tr!("Taste {n}/5")
     } else {
-        let word = if votes == 1 { "vote" } else { "votes" };
+        let votes = vote_count(votes);
         if compact {
-            format!("{n}/5 · {votes} {word}")
+            format!("{n}/5 · {votes}")
         } else {
-            format!("Taste {n}/5 · {votes} {word}")
+            tr!("Taste {n}/5 · {votes}")
         }
+    }
+}
+fn vote_count(votes: u32) -> String {
+    if votes == 1 {
+        tr!("{votes} vote")
+    } else {
+        tr!("{votes} votes")
     }
 }
 fn taste_meter_tip(lamps: usize, votes: u32) -> String {
     let n = lamps.min(5);
     if votes == 0 {
-        format!("Tonight\u{2019}s taste meter ({n} of 5): fills as you keep titles so Picks learns your mood.")
+        tr!("Tonight\u{2019}s taste meter ({n} of 5): fills as you keep titles so Picks learns your mood.")
     } else {
-        let word = if votes == 1 { "vote" } else { "votes" };
-        format!("Tonight\u{2019}s taste meter ({n} of 5, {votes} {word}): how well Picks knows your mood tonight.")
+        let votes = vote_count(votes);
+        tr!("Tonight\u{2019}s taste meter ({n} of 5, {votes}): how well Picks knows your mood tonight.")
     }
 }
 fn pill_metrics(size: Size) -> (f32, f32, f32, f32, f32) {
@@ -1307,9 +1320,10 @@ fn pill_with_keycap(ui: &mut Ui, lamp: C, it: Pill, hint: Option<KeyHint>) -> Re
 /// A quiet, non-interactive mood tag shared by the header's "Leaning" row and each card's
 /// "Feels" row: flat dark translucent rounded-rect with no button border or hover state.
 fn mood_tag_width(ui: &Ui, word: &str) -> f32 {
-    text_width(ui, word, strong(12.5)) + 18.
+    text_width(ui, say(word), strong(12.5)) + 18.
 }
 fn mood_tag(ui: &mut Ui, word: &str) {
+    let word = say(word);
     let galley =
         ui.painter()
             .layout_no_wrap(word.to_owned(), strong(12.5), WHITE.gamma_multiply(0.88));
@@ -1367,13 +1381,13 @@ fn fit_genres_label(ui: &Ui, genres: &[String], max_w: f32) -> Option<String> {
     let two = genres
         .iter()
         .take(2)
-        .cloned()
+        .map(|g| say(g))
         .collect::<Vec<_>>()
         .join(", ");
     if chip_width(ui, true, &two) <= max_w || genres.len() == 1 {
         Some(two)
     } else {
-        Some(genres[0].clone())
+        Some(say(&genres[0]).to_owned())
     }
 }
 /// The buttons at the foot of a popover, from the right: one row, not the height that is left.
@@ -1385,8 +1399,8 @@ fn popover_foot(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// entries so the page never jumps when the first title is kept.
 fn shortlist_empty_card(ui: &mut Ui, lamp: C) {
     let avail = ui.available_width();
-    let title = "No picks kept yet";
-    let sub = "Titles you keep land here, best first.";
+    let title = tr!("No picks kept yet");
+    let sub = tr!("Titles you keep land here, best first.");
     let text_w =
         text_width(ui, title, strong(14.)).max(text_width(ui, sub, FontId::proportional(12.5)));
     let card_w = (6. + 48. + 12. + text_w + 18.)
@@ -1487,11 +1501,14 @@ fn card_trailers(art: Option<&backend::Artwork>) -> Vec<TrailerClip> {
 }
 fn why_text(why: brain::Why) -> String {
     match why {
-        brain::Why::Kept(name) => format!("Like {name}, which you kept"),
-        brain::Why::Liked(name) => format!("Close to {name}, which you liked"),
-        brain::Why::Mood(mood) => format!("Fits tonight\u{2019}s {mood} mood"),
-        brain::Why::Explore => "Something different to test the water".into(),
-        brain::Why::Fits => "Fits your taste tonight".into(),
+        brain::Why::Kept(name) => tr!("Like {name}, which you kept"),
+        brain::Why::Liked(name) => tr!("Close to {name}, which you liked"),
+        brain::Why::Mood(mood) => {
+            let mood = say(&mood);
+            tr!("Fits tonight\u{2019}s {mood} mood")
+        }
+        brain::Why::Explore => tr!("Something different to test the water").into(),
+        brain::Why::Fits => tr!("Fits your taste tonight").into(),
     }
 }
 /// What the duel shows of the taste, worked out when something changes it and not on every
@@ -1591,9 +1608,9 @@ impl Reading {
         let why = if let Some(w) = taste.and_then(|b| b.why(m, &kept)) {
             why_text(w)
         } else if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
-            m.reason.clone()
+            crate::lang::reason(&m.reason)
         } else {
-            "Selected for you".into()
+            tr!("Selected for you").into()
         };
         self.words.insert(m.key(), (feels.clone(), why.clone()));
         (feels, why)
@@ -1670,7 +1687,7 @@ impl App {
             let very_narrow = ui.available_width() < 350.;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(if very_narrow { 8. } else { 12. }, 4.);
-                ui.label(heading("Tonight", display(32.), WHITE));
+                ui.label(heading(tr!("Tonight"), display(32.), WHITE));
                 // 5-bar lamp taste-learning meter with caption, tooltip and accessibility label.
                 let bar_w = if very_narrow { 14. } else { 18. };
                 let bar_gap = if very_narrow { 3. } else { 4. };
@@ -1681,7 +1698,7 @@ impl App {
                     WidgetInfo::labeled(
                         Role::ProgressIndicator,
                         true,
-                        format!("Tonight\u{2019}s taste meter: {} of 5", lamps.min(5)),
+                        tr!("Tonight\u{2019}s taste meter: {} of 5", lamps.min(5)),
                     )
                 });
                 let p = ui.painter();
@@ -1705,9 +1722,9 @@ impl App {
             });
             ui.add_space(6.);
             let hint = if votes == 0 {
-                "Keep the one you\u{2019}d rather watch. Picks learns as you go."
+                tr!("Keep the one you\u{2019}d rather watch. Picks learns as you go.")
             } else {
-                "Getting to know tonight\u{2026}"
+                tr!("Getting to know tonight\u{2026}")
             };
             let hint = RichText::new(hint).size(14.).color(GREY);
             // Alone, the hint wraps on a narrow phone; in the row it would run off the screen.
@@ -1721,7 +1738,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.;
                         if !leaning.is_empty() {
-                            ui.label(RichText::new("Leaning").size(13.5).color(GREY));
+                            ui.label(RichText::new(tr!("Leaning")).size(13.5).color(GREY));
                             for tag_word in leaning {
                                 mood_tag(ui, tag_word);
                             }
@@ -1740,7 +1757,7 @@ impl App {
                                     p_chip,
                                     Some(KeyHint::PlainIcon(&icons::CLOSE)),
                                 )
-                                .tip("Tap to remove mood"),
+                                .tip(tr!("Tap to remove mood")),
                             ) {
                                 *toggle_mood_off = Some(label.clone());
                             }
@@ -1760,7 +1777,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 6.);
                 if saved_only {
-                    let s = Pill::new("Saved only")
+                    let s = Pill::new(tr!("Saved only"))
                         .icon(&icons::BOOKMARK)
                         .size(size)
                         .on(true);
@@ -1769,7 +1786,7 @@ impl App {
                     }
                 }
                 let mood_on = slot == Some(PicksSlot::Mood) || !moods.is_empty();
-                let mood_p = Pill::new("Mood")
+                let mood_p = Pill::new(tr!("Mood"))
                     .icon(&icons::SPARKLES)
                     .size(size)
                     .on(mood_on);
@@ -1782,7 +1799,7 @@ impl App {
                     };
                 }
                 let flabel = if compact {
-                    "Filters"
+                    tr!("Filters")
                 } else {
                     filter_label.as_str()
                 };
@@ -1800,7 +1817,7 @@ impl App {
                     };
                 }
                 if *next_arm {
-                    let reset = Pill::new("Reset tonight")
+                    let reset = Pill::new(tr!("Reset tonight"))
                         .icon(&icons::MOON)
                         .size(size)
                         .look(Look::Danger);
@@ -1813,7 +1830,7 @@ impl App {
                         ui,
                         MIST,
                         &icons::CLOSE,
-                        "Keep tonight",
+                        tr!("Keep tonight"),
                         Orb {
                             size: if compact { 36. } else { 42. },
                             ..Default::default()
@@ -1823,7 +1840,7 @@ impl App {
                         *next_arm = false;
                     }
                 } else {
-                    let night = Pill::new("New night").icon(&icons::MOON).size(size);
+                    let night = Pill::new(tr!("New night")).icon(&icons::MOON).size(size);
                     if activate(pill(ui, lamp, night)) {
                         if !night_has_state {
                             *do_new_night = true;
@@ -1934,7 +1951,7 @@ impl App {
                             PicksSlot::Mood => {
                                 ui.add(
                                     Label::new(
-                                        RichText::new("Pick a mood or describe one. Picks leans toward it all night; tap again to drop it.")
+                                        RichText::new(tr!("Pick a mood or describe one. Picks leans toward it all night; tap again to drop it."))
                                             .size(13.5)
                                             .color(GREY),
                                     )
@@ -1955,20 +1972,20 @@ impl App {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.;
-                                    let add_w = pill_width(ui, "Add", true, Size::Small);
+                                    let add_w = pill_width(ui, tr!("Add"), true, Size::Small);
                                     let fw = (ui.available_width() - add_w - 10.).max(140.);
                                     let (fresp, _) = field(
                                         ui,
                                         Id::unique("picks-mood-input"),
                                         &mut self.duel.mood_input,
-                                        "Describe a mood: \u{201c}slow-burn heist in the snow\u{201d}",
+                                        tr!("Describe a mood: \u{201c}slow-burn heist in the snow\u{201d}"),
                                         false,
                                         fw,
                                         None,
                                         None,
                                     );
                                     let ready = !self.duel.mood_input.trim().is_empty();
-                                    let add_btn = Pill::new("Add")
+                                    let add_btn = Pill::new(tr!("Add"))
                                         .icon(&icons::SPARKLES)
                                         .size(Size::Small)
                                         .look(Look::Accent);
@@ -1989,7 +2006,7 @@ impl App {
                                     if activate(pill(
                                         ui,
                                         lamp,
-                                        Pill::new("Done")
+                                        Pill::new(tr!("Done"))
                                             .icon(&icons::CHECK)
                                             .size(Size::Small)
                                             .look(Look::Accent),
@@ -2000,7 +2017,7 @@ impl App {
                                         && activate(pill(
                                             ui,
                                             MIST,
-                                            Pill::new("Clear moods")
+                                            Pill::new(tr!("Clear moods"))
                                                 .icon(&icons::UNDO)
                                                 .size(Size::Small),
                                         ))
@@ -2020,7 +2037,7 @@ impl App {
                                     if let Some(i) = segmented(
                                         ui,
                                         "picks-kind",
-                                        &["All", "Films", "Series"],
+                                        &[word!("All"), word!("Films"), word!("Series")],
                                         kind_idx,
                                         true,
                                     ) {
@@ -2039,7 +2056,7 @@ impl App {
                                     if let Some(i) = segmented(
                                         ui,
                                         "picks-style",
-                                        &["Both", "Live", "Animation"],
+                                        &[word!("Both"), word!("Live"), word!("Animation")],
                                         style_idx,
                                         true,
                                     ) {
@@ -2050,14 +2067,14 @@ impl App {
                                         };
                                         filters_changed = true;
                                     }
-                                    let hw = Pill::new("Hide watched")
+                                    let hw = Pill::new(tr!("Hide watched"))
                                         .icon(&icons::EYE_OFF)
                                         .size(Size::Small)
                                         .on(self.duel.hide_watched);
                                     if activate(pill(ui, lamp, hw)) {
                                         toggle_hide_watched = true;
                                     }
-                                    let so = Pill::new("Saved only")
+                                    let so = Pill::new(tr!("Saved only"))
                                         .icon(&icons::BOOKMARK)
                                         .size(Size::Small)
                                         .on(self.picks_saved_only);
@@ -2068,14 +2085,14 @@ impl App {
                                 // Years From – To row with 4-digit validation.
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8., 6.);
-                                    ui.label(RichText::new("Years").font(strong(13.5)).color(GREY));
+                                    ui.label(RichText::new(tr!("Years")).font(strong(13.5)).color(GREY));
                                     let prev_f = self.duel.from_year.clone();
                                     let prev_t = self.duel.to_year.clone();
                                     let _ = field(
                                         ui,
                                         Id::unique("picks-year-from"),
                                         &mut self.duel.from_year,
-                                        "From",
+                                        tr!("From"),
                                         false,
                                         84.,
                                         None,
@@ -2088,7 +2105,7 @@ impl App {
                                         ui,
                                         Id::unique("picks-year-to"),
                                         &mut self.duel.to_year,
-                                        "To",
+                                        tr!("To"),
                                         false,
                                         84.,
                                         None,
@@ -2110,7 +2127,7 @@ impl App {
                                             ui,
                                             MIST,
                                             &icons::CLOSE,
-                                            "Clear years",
+                                            tr!("Clear years"),
                                             Orb { size: 32., bare: true, ..Default::default() },
                                         );
                                         if activate(clr) {
@@ -2123,13 +2140,13 @@ impl App {
                                 // Multi-genre chips.
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(6., 6.);
-                                    if tab(ui, "Any genre", self.duel.genres.is_empty()) {
+                                    if tab(ui, tr!("Any genre"), self.duel.genres.is_empty()) {
                                         self.duel.genres.clear();
                                         filters_changed = true;
                                     }
                                     for g in available_genres {
                                         let on = self.duel.genres.contains(g);
-                                        if tab(ui, g, on) {
+                                        if tab(ui, say(g), on) {
                                             if let Some(pos) =
                                                 self.duel.genres.iter().position(|x| x == g)
                                             {
@@ -2146,7 +2163,7 @@ impl App {
                                     if activate(pill(
                                         ui,
                                         lamp,
-                                        Pill::new("Done")
+                                        Pill::new(tr!("Done"))
                                             .icon(&icons::CHECK)
                                             .size(Size::Small)
                                             .look(Look::Accent),
@@ -2157,7 +2174,7 @@ impl App {
                                         && activate(pill(
                                             ui,
                                             MIST,
-                                            Pill::new("Clear filters")
+                                            Pill::new(tr!("Clear filters"))
                                                 .icon(&icons::UNDO)
                                                 .size(Size::Small),
                                         ))
@@ -2213,15 +2230,15 @@ impl App {
             ui.vertical_centered(|ui| {
                 let (says, more, act) = if over {
                     (
-                        "That is tonight\u{2019}s duel",
-                        "Every title here had its turn. Start a new night for fresh pairs.",
-                        Pill::new("New night").icon(&icons::MOON),
+                        tr!("That is tonight\u{2019}s duel"),
+                        tr!("Every title here had its turn. Start a new night for fresh pairs."),
+                        Pill::new(tr!("New night")).icon(&icons::MOON),
                     )
                 } else {
                     (
-                        "Nothing matches these filters",
-                        "Loosen a filter or clear tonight\u{2019}s moods to see fresh pairs.",
-                        Pill::new("Clear filters").icon(&icons::UNDO),
+                        tr!("Nothing matches these filters"),
+                        tr!("Loosen a filter or clear tonight\u{2019}s moods to see fresh pairs."),
+                        Pill::new(tr!("Clear filters")).icon(&icons::UNDO),
                     )
                 };
                 ui.label(heading(says, head(22.), WHITE));
@@ -2362,7 +2379,7 @@ impl App {
                     ui.spacing_mut().item_spacing = vec2(10., 8.);
                     let keys = shows_keyboard_hints(ui, wide);
                     let sz = if wide { Size::Normal } else { Size::Small };
-                    let skip = Pill::new("Skip").icon(&icons::NEXT).size(sz);
+                    let skip = Pill::new(tr!("Skip")).icon(&icons::NEXT).size(sz);
                     if activate(pill_with_keycap(
                         ui,
                         MIST,
@@ -2371,7 +2388,7 @@ impl App {
                     )) {
                         pass = Some(false);
                     }
-                    let neither = Pill::new("Neither").icon(&icons::CLOSE).size(sz);
+                    let neither = Pill::new(tr!("Neither")).icon(&icons::CLOSE).size(sz);
                     if activate(pill_with_keycap(
                         ui,
                         MIST,
@@ -2391,11 +2408,11 @@ impl App {
                             .icon(other_icon)
                             .size(Size::Small)
                             .look(Look::Solid);
-                        if activate(pill(ui, self.accent, sw).tip("Compare the other title")) {
+                        if activate(pill(ui, self.accent, sw).tip(tr!("Compare the other title"))) {
                             self.duel.phone_side = 1 - self.duel.phone_side.min(1);
                         }
                     }
-                    let browse = Pill::new("Browse all").icon(&icons::GRID).size(sz);
+                    let browse = Pill::new(tr!("Browse all")).icon(&icons::GRID).size(sz);
                     if activate(pill(ui, MIST, browse)) {
                         self.duel.browse = true;
                         self.programme = None;
@@ -2445,7 +2462,7 @@ impl App {
                 let m = if side == 0 { &a } else { &b };
                 let clips = card_trailers(self.extra(m));
                 if !clips.is_empty() {
-                    self.play_any_trailer(m.name.clone(), clips, 0);
+                    self.play_any_trailer(m.title().into(), clips, 0);
                 }
             }
             (Some((side, Verdict::Save)), _) => {
@@ -2478,7 +2495,11 @@ impl App {
             ui.spacing_mut().item_spacing.x = 7.;
             let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
             icons::paint(ui.painter(), ir, &icons::TROPHY, AMBER, false);
-            ui.label(RichText::new("Shortlist").font(strong(15.)).color(GREY));
+            ui.label(
+                RichText::new(tr!("Shortlist"))
+                    .font(strong(15.))
+                    .color(GREY),
+            );
         });
         if self.duel.shortlist.is_empty() {
             shortlist_empty_card(ui, self.accent);
@@ -2548,7 +2569,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.;
                     let (thumb, resp) = ui.allocate_exact_size(vec2(84., 48.), Sense::click());
                     resp.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, format!("Open {}", m.name))
+                        WidgetInfo::labeled(Role::Button, true, tr!("Open {}", m.title()))
                     });
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     let p = ui.painter();
@@ -2573,7 +2594,7 @@ impl App {
                     if resp.has_focus() {
                         ring(p, thumb, 10.);
                     }
-                    if activate(resp.tip(&m.name)) {
+                    if activate(resp.tip(&*m.title())) {
                         open = true;
                     }
                     if star {
@@ -2587,7 +2608,7 @@ impl App {
                     };
                     let title_resp = ui.add(
                         Label::new(
-                            RichText::new(clip(&m.name, 20))
+                            RichText::new(clip(&m.title(), 20))
                                 .font(strong(13.5))
                                 .color(WHITE),
                         )
@@ -2604,7 +2625,7 @@ impl App {
                         size: 34.,
                         ..Default::default()
                     };
-                    if activate(orb(ui, lamp, &icons::PLAY, "Play", p_orb)) {
+                    if activate(orb(ui, lamp, &icons::PLAY, tr!("Play"), p_orb)) {
                         play = true;
                     }
                     let rm_orb = Orb {
@@ -2615,7 +2636,7 @@ impl App {
                         ui,
                         MIST,
                         &icons::CLOSE,
-                        "Remove from shortlist",
+                        tr!("Remove from shortlist"),
                         rm_orb,
                     )) {
                         remove = true;
@@ -2650,9 +2671,7 @@ impl App {
         };
         let resp = ui.interact(r, id, sense);
         if !crate::is_tv() {
-            resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, format!("Keep {}", m.name))
-            });
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Keep {}", m.title())));
         }
 
         // Drag-to-keep gesture on wide cards (release after |dx| >= 72px keeps the card).
@@ -2833,7 +2852,7 @@ impl App {
             &mut rate_row,
             card_lamp,
             &icons::THUMB_DOWN,
-            "Not for me",
+            tr!("Not for me"),
             orb_sz,
         )) {
             verdict = Some(Verdict::Dislike);
@@ -2851,7 +2870,7 @@ impl App {
             &mut rate_row,
             card_lamp,
             &icons::THUMB_UP,
-            "Like",
+            tr!("Like"),
             like_orb,
         )) {
             verdict = Some(Verdict::Like);
@@ -2865,7 +2884,7 @@ impl App {
             &mut rate_row,
             card_lamp,
             &icons::BOOKMARK,
-            "Save to Library",
+            tr!("Save to Library"),
             save_orb,
         )) {
             verdict = Some(Verdict::Save);
@@ -2887,11 +2906,11 @@ impl App {
             &icons::ARROW_RIGHT
         }));
         let play_label = if backend::in_progress(&f) {
-            "Resume"
+            tr!("Resume")
         } else {
-            "Play"
+            tr!("Play")
         };
-        let keep_w = pill_with_keycap_width(ui, "Keep", true, size, keep_hint);
+        let keep_w = pill_with_keycap_width(ui, tr!("Keep"), true, size, keep_hint);
         let play_w = pill_with_keycap_width(ui, play_label, true, size, None);
         let mut action_widths = vec![keep_w, play_w];
         if !clips.is_empty() {
@@ -2929,7 +2948,7 @@ impl App {
             // Feels tags (wide cards, wrapped so narrow tablets never clip).
             if !feels.is_empty() {
                 let feels_words: Vec<&String> = feels.iter().take(3).collect();
-                let lbl_w = text_width(ui, "Feels", FontId::proportional(12.5));
+                let lbl_w = text_width(ui, tr!("Feels"), FontId::proportional(12.5));
                 let mut f_widths = Vec::with_capacity(1 + feels_words.len());
                 f_widths.push(lbl_w);
                 for word in &feels_words {
@@ -2944,7 +2963,7 @@ impl App {
                 ui.painter().text(
                     lbl_rect.left_center(),
                     Align2::LEFT_CENTER,
-                    "Feels",
+                    tr!("Feels"),
                     FontId::proportional(12.5),
                     GREY,
                 );
@@ -3043,7 +3062,7 @@ impl App {
         } else {
             let name = limited(
                 p,
-                &m.name,
+                &m.title(),
                 display(if compact { 25. } else { 30. }),
                 WHITE,
                 inner.width(),
@@ -3095,7 +3114,7 @@ impl App {
         {
             let mut slot = place(ui, idx, keep_w, "keep");
             idx += 1;
-            let keep = Pill::new("Keep")
+            let keep = Pill::new(tr!("Keep"))
                 .icon(&icons::CHECK)
                 .look(Look::Accent)
                 .size(size);
@@ -3134,7 +3153,7 @@ impl App {
                 &mut slot,
                 card_lamp,
                 &icons::CLAPPER,
-                "Trailer",
+                tr!("Trailer"),
                 card_orb_style,
             )) {
                 verdict = Some(Verdict::Trailer);
@@ -3146,7 +3165,7 @@ impl App {
                 &mut slot,
                 card_lamp,
                 &icons::INFO,
-                "Details",
+                tr!("Details"),
                 card_orb_style,
             )) {
                 verdict = Some(Verdict::Details);

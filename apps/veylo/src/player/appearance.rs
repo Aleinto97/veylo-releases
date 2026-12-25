@@ -65,10 +65,10 @@ impl Adjust {
 
     pub fn label(self) -> &'static str {
         match self {
-            Adjust::Brightness => "Brightness",
-            Adjust::Contrast => "Contrast",
-            Adjust::Saturation => "Saturation",
-            Adjust::Gamma => "Gamma",
+            Adjust::Brightness => tr!("Brightness"),
+            Adjust::Contrast => tr!("Contrast"),
+            Adjust::Saturation => tr!("Saturation"),
+            Adjust::Gamma => tr!("Gamma"),
         }
     }
 
@@ -105,10 +105,10 @@ impl CaptionColor {
 
     pub fn label(self) -> &'static str {
         match self {
-            CaptionColor::Bone => "Bone",
-            CaptionColor::White => "White",
-            CaptionColor::Yellow => "Yellow",
-            CaptionColor::Cyan => "Cyan",
+            CaptionColor::Bone => tr!("Bone"),
+            CaptionColor::White => tr!("White"),
+            CaptionColor::Yellow => tr!("Yellow"),
+            CaptionColor::Cyan => tr!("Cyan"),
         }
     }
 
@@ -330,30 +330,30 @@ impl Appearance {
         match action {
             Action::Adjust(a, _) => format!("{} {}", a.label(), self.level_value(a)),
             Action::ToggleHighQualityScaling => {
-                format!(
+                tr!(
                     "High quality scaling {}",
                     self.scaling_value().to_lowercase()
                 )
             }
-            Action::ResetPicture => "Picture reset".to_owned(),
-            Action::CaptionSize(_) => format!("Subtitle size {}", self.caption_size_value()),
+            Action::ResetPicture => tr!("Picture reset").to_owned(),
+            Action::CaptionSize(_) => tr!("Subtitle size {}", self.caption_size_value()),
             Action::CaptionPosition(_) => {
-                format!("Subtitle position {}", self.caption_position_value())
+                tr!("Subtitle position {}", self.caption_position_value())
             }
             Action::ToggleCaptionBox => {
-                format!("Subtitle box {}", self.caption_box_value().to_lowercase())
+                tr!("Subtitle box {}", self.caption_box_value().to_lowercase())
             }
-            Action::CaptionColor(c) => format!("Subtitle colour {}", c.label().to_lowercase()),
-            Action::ResetCaptions => "Subtitle style reset".to_owned(),
+            Action::CaptionColor(c) => tr!("Subtitle colour {}", c.label().to_lowercase()),
+            Action::ResetCaptions => tr!("Subtitle style reset").to_owned(),
         }
     }
 }
 
 pub fn on_off(on: bool) -> &'static str {
     if on {
-        "On"
+        tr!("On")
     } else {
-        "Off"
+        tr!("Off")
     }
 }
 

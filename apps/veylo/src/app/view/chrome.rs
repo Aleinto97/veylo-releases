@@ -3,18 +3,18 @@ use super::*;
 
 /// The sections, in the order the bar shows them. Search is an orb of its own.
 const LINKS: [(Page, &str, &icons::Icon); 4] = [
-    (Page::Home, "Home", &icons::HOUSE),
-    (Page::Picks, "Picks", &icons::SPARKLES),
-    (Page::Library, "Library", &icons::STACK),
-    (Page::Settings, "Settings", &icons::SLIDERS),
+    (Page::Home, word!("Home"), &icons::HOUSE),
+    (Page::Picks, word!("Picks"), &icons::SPARKLES),
+    (Page::Library, word!("Library"), &icons::STACK),
+    (Page::Settings, word!("Settings"), &icons::SLIDERS),
 ];
 /// The phone's bottom bar (`< 600 px`): all five sections (hidden on Title Details & keyboard up).
 const DOCK: [(Page, &str, &icons::Icon); 5] = [
-    (Page::Home, "Home", &icons::HOUSE),
-    (Page::Picks, "Picks", &icons::SPARKLES),
-    (Page::Search, "Search", &icons::SEARCH),
-    (Page::Library, "Library", &icons::STACK),
-    (Page::Settings, "Settings", &icons::SLIDERS),
+    (Page::Home, word!("Home"), &icons::HOUSE),
+    (Page::Picks, word!("Picks"), &icons::SPARKLES),
+    (Page::Search, word!("Search"), &icons::SEARCH),
+    (Page::Library, word!("Library"), &icons::STACK),
+    (Page::Settings, word!("Settings"), &icons::SLIDERS),
 ];
 /// Amber notification dot with a thin dark halo so it stays crisp over glass or solid fills.
 fn paint_badge_dot(p: &Painter, at: Pos2) {
@@ -37,7 +37,7 @@ fn paint_keycap(ui: &mut Ui, label: &str) {
 const DOCK_H: f32 = 64.;
 /// How long the navigation's lit capsule takes to slide to a new section.
 const TAB_SLIDE: f32 = 0.28;
-/// The name the bar gives a page, which is also its focus id.
+/// The name the bar gives a page (said with `say`), which is also its focus id.
 pub(super) fn link(page: Page) -> &'static str {
     match page {
         Page::Home => "Home",
@@ -49,7 +49,7 @@ pub(super) fn link(page: Page) -> &'static str {
 }
 fn hit(ui: &Ui, r: Rect, name: &str, selected: bool) -> Response {
     let resp = ui.interact(r, Id::unique(("navigation", name)), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, name));
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, say(name)));
     resp
 }
 /// The official Veylo closed-eye mark (`branding/veylo-symbol.svg`): one lower semicircle lid
@@ -153,17 +153,17 @@ pub(super) fn last_played_line(m: &Media) -> String {
             return parts.join(", ");
         }
         let ctx = backend::resume_context(m);
-        if !ctx.is_empty() && ctx != "In progress" {
+        if !ctx.is_empty() && ctx != tr!("In progress") {
             return ctx;
         }
-        return "Resume".to_owned();
+        return tr!("Resume").to_owned();
     }
     if m.kind == "movie" {
-        "Watch again".to_owned()
+        tr!("Watch again").to_owned()
     } else if m.video_watched {
-        "Next episode".to_owned()
+        tr!("Next episode").to_owned()
     } else {
-        "Resume".to_owned()
+        tr!("Resume").to_owned()
     }
 }
 
@@ -193,7 +193,7 @@ fn last_played_pill(
     let title_font = strong(14.5);
     let line_font = FontId::proportional(12.5);
     let tw = p
-        .layout_no_wrap(m.name.clone(), title_font.clone(), WHITE)
+        .layout_no_wrap(m.title().into_owned(), title_font.clone(), WHITE)
         .size()
         .x
         .max(
@@ -205,7 +205,7 @@ fn last_played_pill(
     let show_text = avail >= full_w.min(180.);
     let w = if show_text { avail.min(full_w) } else { 48. };
     let r = Rect::from_min_max(pos2(right_edge - w, y - 24.), pos2(right_edge, y + 24.));
-    let spoken = format!("{line}: {}", m.name);
+    let spoken = format!("{line}: {}", m.title());
     let resp = ui
         .interact(r, Id::unique(("navigation", "last-played")), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -226,7 +226,7 @@ fn last_played_pill(
     if show_text {
         let tx = r.left() + 48. + 4.;
         let max_tw = (r.right() - 16. - tx).max(16.);
-        let g_title = one(p, &m.name, title_font, WHITE, max_tw);
+        let g_title = one(p, &m.title(), title_font, WHITE, max_tw);
         let g_line = one(p, &line, line_font, GREY, max_tw);
         let gap = 1.5;
         let total_h = g_title.size().y + gap + g_line.size().y;
@@ -441,15 +441,19 @@ impl App {
                 C::from_black_alpha((a * 255.).round() as u8)
             },
         );
-        let detail = self.detail.is_some();
+        let detail = self.detail.is_some() || self.place.is_some();
         let mut x = nav.left() + g;
         let mut left_end;
         if detail {
             let at = pos2(x + 24., y);
-            if press(bar_orb(ui, lamp, at, &icons::ARROW_LEFT, "Back", false).tip("Back")) {
+            if press(
+                bar_orb(ui, lamp, at, &icons::ARROW_LEFT, word!("Back"), false).tip(tr!("Back")),
+            ) {
                 self.cancel_open();
                 self.sources = None;
-                self.detail = None;
+                if !self.step_back() && self.detail.take().is_none() {
+                    self.place = None;
+                }
             }
             left_end = x + 48.;
         } else {
@@ -494,7 +498,7 @@ impl App {
                 p.text(
                     c + vec2(0., 46.),
                     Align2::CENTER_CENTER,
-                    name,
+                    say(name),
                     strong(11.5),
                     ink,
                 );
@@ -517,7 +521,7 @@ impl App {
                 if self.page == page {
                     16. + 20.
                         + 9.
-                        + p.layout_no_wrap(name.to_owned(), label.clone(), WHITE)
+                        + p.layout_no_wrap(say(name).to_owned(), label.clone(), WHITE)
                             .size()
                             .x
                         + 18.
@@ -575,7 +579,7 @@ impl App {
                     p.text(
                         pos2(r.left() + 16. + 20. + 9., y),
                         Align2::LEFT_CENTER,
-                        name,
+                        say(name),
                         label.clone(),
                         WHITE,
                     );
@@ -600,7 +604,7 @@ impl App {
                 if resp.has_focus() {
                     ring(p, r, 23.);
                 }
-                let resp = if selected { resp } else { resp.tip(name) };
+                let resp = if selected { resp } else { resp.tip(say(name)) };
                 if press(resp) {
                     self.nav(page);
                 }
@@ -612,7 +616,9 @@ impl App {
         let mut at = pos2(nav.right() - g - 24., y);
         if !small {
             let on = !detail && self.page == Page::Search;
-            if press(bar_orb(ui, lamp, at, &icons::SEARCH, "Search", on).tip("Search   /")) {
+            if press(
+                bar_orb(ui, lamp, at, &icons::SEARCH, word!("Search"), on).tip(tr!("Search   /")),
+            ) {
                 self.nav(Page::Search);
             }
             at.x -= 60.;
@@ -651,15 +657,10 @@ impl App {
                 // A card's actions close and the card keeps the remote.
             } else if self.tv.choice.take().is_some() {
                 // A setting's choices close and the row keeps the remote.
-            } else if self.page == Page::Picks
-                && self.detail.is_none()
-                && self.sources.is_none()
-                && self.duel.close_sheet()
-            {
+            } else if self.on(Page::Picks) && self.sources.is_none() && self.duel.close_sheet() {
                 // The Mood or Filters sheet closes and Picks stays.
             } else if crate::is_tv()
-                && self.page == Page::Settings
-                && self.detail.is_none()
+                && self.on(Page::Settings)
                 && self.sources.is_none()
                 && std::mem::take(&mut self.tv.settings.inside)
             {
@@ -668,14 +669,20 @@ impl App {
                 // Back from the system keyboard puts it away and goes no further (egui has
                 // already taken the words' focus for this Escape).
                 ctx.memory_mut(|m| m.surrender_focus(tv_search::field_id()));
-            } else if self.sources.is_none() && crate::is_tv() && self.tv_step_back() {
+            } else if self.sources.is_none() && self.step_back() {
                 // A title (or a person) reached from a title's page goes back to that page.
             } else if self.sources.take().is_none() && self.detail.take().is_none() {
-                if self.tv.rate.take().is_some() {
+                if self.place.take().is_some() {
+                    // A genre or a person goes back to where it was opened.
+                } else if self.tv.rate.take().is_some() {
                     // Rate closes on Picks, with Rate still under the remote.
+                } else if crate::is_tv()
+                    && self.page == Page::Search
+                    && self.tv.search.back_to_keys()
+                {
+                    // Back from the answer: the keys have the remote, the words are still there.
                 } else if self.page == Page::Search && !self.query.is_empty() {
                     self.clear_search();
-                    self.tv.search.zone = tv_search::Zone::Keys;
                 } else if self.page == Page::Library && !self.library_query.is_empty() {
                     self.library_query.clear();
                 } else if crate::is_tv() {
@@ -834,7 +841,7 @@ impl App {
         let foot = if dock.is_some() { 0. } else { bars.bottom };
         // Pages with a picture start under the bar; the others start below it. Either way
         // the page scrolls beneath the bar, which floats over the room.
-        let picture = self.detail.is_some() || matches!(self.page, Page::Home | Page::Picks);
+        let picture = self.detail.is_some() || self.on(Page::Home) || self.on(Page::Picks);
         if !picture {
             self.accent = MIST;
             // The Library takes its colours from the newest thing kept in it.
@@ -945,8 +952,12 @@ impl App {
         });
         // Opening a film by key lands on Play; coming back returns to where it was opened.
         let view = (
-            Id::unique((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id)))),
-            self.detail.is_some(),
+            Id::unique((
+                self.page,
+                self.place.as_ref().map(|p| p.id),
+                self.detail.as_ref().map(|m| (&m.kind, &m.id)),
+            )),
+            self.detail.is_some() || self.place.is_some(),
         );
         let was = ctx.data_mut(|d| {
             let was = d.get_temp::<(Id, bool)>(Id::unique("view-last"));
@@ -1042,13 +1053,17 @@ impl App {
             }
             self.tv_spine(&ctx, screen, self.detail.is_some());
         }
-        let rating =
-            tv && self.page == Page::Picks && self.detail.is_none() && self.tv.rate.is_some();
+        let rating = tv && self.on(Page::Picks) && self.tv.rate.is_some();
         let shelves = if tv && !rating {
             self.tv_shelves()
         } else {
             None
         };
+        // Somebody whose titles are not known yet: the page says so.
+        let bare = self
+            .place
+            .clone()
+            .filter(|p| tv && self.detail.is_none() && p.shelves.is_empty());
         self.tv.channels.active = shelves.is_some();
         let title = self.detail.clone().filter(|_| tv);
         if let Some(m) = title {
@@ -1064,6 +1079,9 @@ impl App {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_channels(&mut child, screen, &shelves, keys);
+        } else if let Some(place) = bare {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_place_bare(&mut child, screen, &place);
         } else if tv && matches!(self.page, Page::Home | Page::Picks | Page::Library) {
             // Nothing to show yet: what is missing and the button that fixes it.
             let keys = !overlay && !self.tv.spine.open;
@@ -1132,7 +1150,8 @@ impl App {
         let ctx = ui.ctx().clone();
         // The navigation lives on its own layer above the page: it is laid out first,
         // so Tab reaches it first, and painted last, so the picture scrolls under it.
-        let offset_id = Id::unique(("page-offset", self.page, self.detail.is_some()));
+        let place = self.place.as_ref().map(|p| p.id);
+        let offset_id = Id::unique(("page-offset", self.page, place, self.detail.is_some()));
         let scrolled = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.);
         if !tv {
             egui::Area::new(Id::unique("chrome"))
@@ -1156,7 +1175,7 @@ impl App {
         child.set_clip_rect(body);
         let scroll = scroller(&child, ScrollArea::vertical())
             .id_salt((
-                self.page,
+                (self.page, place),
                 self.detail.as_ref().map(|m| (&m.kind, &m.id)),
                 // Each of the television's Settings categories starts at its top.
                 self.tv.settings.cat,
@@ -1173,6 +1192,8 @@ impl App {
                 }
                 if let Some(m) = self.detail.clone() {
                     self.details(ui, &m)
+                } else if let Some(place) = self.place.clone() {
+                    self.place_view(ui, &place)
                 } else {
                     match self.page {
                         Page::Home | Page::Picks => self.discovery(ui),
@@ -1219,10 +1240,10 @@ impl App {
             None
         } else if self.opening {
             Some(match (self.opening_next, tv) {
-                (false, true) => "Opening source…      Back to cancel",
-                (false, false) => "Opening source…      Cancel",
-                (true, true) => "Trying another source…      Back to cancel",
-                (true, false) => "Trying another source…      Cancel",
+                (false, true) => tr!("Opening source…      Back to cancel"),
+                (false, false) => tr!("Opening source…      Cancel"),
+                (true, true) => tr!("Trying another source…      Back to cancel"),
+                (true, false) => tr!("Trying another source…      Cancel"),
             })
         } else {
             self.toast
@@ -1261,7 +1282,7 @@ impl App {
             rim(&p, bg, radius, edge(), sheen(), 1.);
             p.galley(r.min, galley, WHITE);
             if self.opening {
-                let cancel = hit(ui, bg, "Cancel opening", false);
+                let cancel = hit(ui, bg, tr!("Cancel opening"), false);
                 if activate(cancel) {
                     self.cancel_open();
                 }
@@ -1343,13 +1364,13 @@ impl App {
                 veiled(&p, pic, 18, &scrim);
                 p.rect_stroke(pic, 18., Stroke::new(1.0_f32, edge()), StrokeKind::Inside);
                 let kind = if clip.kind.is_empty() {
-                    "Trailer"
+                    tr!("Trailer")
                 } else {
-                    clip.kind.as_str()
+                    say(&clip.kind)
                 };
                 plate(&p, pic.min + vec2(12., 12.), false, kind, 11., 8., 20.);
                 if count > 1 {
-                    let n = format!("{index} of {count}");
+                    let n = tr!("{index} of {count}");
                     plate(
                         &p,
                         pic.right_top() + vec2(-12., 12.),
@@ -1387,7 +1408,7 @@ impl App {
                     y += h;
                 }
                 y += 10.;
-                let status = failed.as_deref().unwrap_or("Loading trailer…");
+                let status = failed.as_deref().unwrap_or(tr!("Loading trailer…"));
                 let colour = if failed.is_some() { SYNOPSIS } else { GREY };
                 let g = limited(&p, status, strong(14.), colour, w, 2);
                 let h = g.size().y;
@@ -1405,7 +1426,9 @@ impl App {
                     let retry = pill(
                         &mut ui,
                         lamp,
-                        Pill::new("Retry").icon(&icons::REFRESH).look(Look::Accent),
+                        Pill::new(tr!("Retry"))
+                            .icon(&icons::REFRESH)
+                            .look(Look::Accent),
                     );
                     ours.push(retry.id);
                     if press(retry) {
@@ -1414,19 +1437,19 @@ impl App {
                     let open = pill(
                         &mut ui,
                         lamp,
-                        Pill::new("Open in browser").icon(&icons::GLOBE),
+                        Pill::new(tr!("Open in browser")).icon(&icons::GLOBE),
                     );
                     ours.push(open.id);
-                    if press(open.tip("Opens YouTube in your browser")) {
+                    if press(open.tip(tr!("Opens YouTube in your browser"))) {
                         act = Some(TheatreAct::Browser);
                     }
-                    let close = pill(&mut ui, lamp, Pill::new("Close").icon(&icons::CLOSE));
+                    let close = pill(&mut ui, lamp, Pill::new(tr!("Close")).icon(&icons::CLOSE));
                     ours.push(close.id);
                     if press(close) {
                         act = Some(TheatreAct::Close);
                     }
                 } else {
-                    let cancel = pill(&mut ui, lamp, Pill::new("Cancel").icon(&icons::CLOSE));
+                    let cancel = pill(&mut ui, lamp, Pill::new(tr!("Cancel")).icon(&icons::CLOSE));
                     ours.push(cancel.id);
                     if press(cancel) {
                         act = Some(TheatreAct::Close);
@@ -1452,37 +1475,41 @@ impl App {
         }
         let mut rows: Vec<(&[&str], &str)> = Vec::new();
         let heading_ctx = if self.opening {
-            rows.push((&["Esc"], "Cancel opening"));
-            "Opening"
-        } else if self.page == Page::Search && self.detail.is_none() {
-            rows.push((&["Enter"], "Open best match or search"));
-            rows.push((&["Esc"], "Clear or close search"));
-            "Search"
+            rows.push((&["Esc"], tr!("Cancel opening")));
+            word!("Opening")
+        } else if self.on(Page::Search) {
+            rows.push((&["Enter"], tr!("Open best match or search")));
+            rows.push((&["Esc"], tr!("Clear or close search")));
+            word!("Search")
         } else if self.detail.is_some() {
-            rows.push((&["P"], "Play or resume"));
-            rows.push((&["L"], "Like"));
-            rows.push((&["D"], "Not for me"));
-            rows.push((&["S"], "Save"));
-            rows.push((&["W"], "Watched"));
-            rows.push((&["O"], "Choose source"));
-            rows.push((&["Esc"], "Back"));
-            "Title"
+            rows.push((&["P"], tr!("Play or resume")));
+            rows.push((&["L"], tr!("Like")));
+            rows.push((&["D"], tr!("Not for me")));
+            rows.push((&["S"], tr!("Save")));
+            rows.push((&["W"], tr!("Mark watched")));
+            rows.push((&["O"], tr!("Choose source")));
+            rows.push((&["Esc"], tr!("Back")));
+            word!("Title")
+        } else if self.place.is_some() {
+            rows.push((&["Esc"], tr!("Back")));
+            word!("Title")
         } else {
             if self.page == Page::Picks {
-                rows.push((&["Left", "Right"], "Keep the left or right card"));
-                rows.push((&["S"], "Skip: two other titles, nothing learned"));
-                rows.push((&["N"], "Neither: steer away from both"));
+                rows.push((&["Left", "Right"], tr!("Keep the left or right card")));
+                rows.push((&["S"], tr!("Skip: two other titles, nothing learned")));
+                rows.push((&["N"], tr!("Neither: steer away from both")));
             }
             link(self.page)
         };
         if !self.opening {
-            rows.push((&["Ctrl", "K"], "Search"));
-            rows.push((&["Ctrl", "1–4"], "Home / Picks / Library / Settings"));
-            if self.page != Page::Search || self.detail.is_some() {
-                rows.push((&["/"], "Search"));
+            rows.push((&["Ctrl", "K"], tr!("Search")));
+            rows.push((&["Ctrl", "1–4"], tr!("Home / Picks / Library / Settings")));
+            if !self.on(Page::Search) {
+                rows.push((&["/"], tr!("Search")));
             }
         }
-        rows.push((&["?"], "Show or hide shortcuts"));
+        rows.push((&["?"], tr!("Show or hide shortcuts")));
+        let heading_ctx = say(heading_ctx);
 
         let lamp = self.accent;
         let mut close = false;
@@ -1523,7 +1550,7 @@ impl App {
                 p.text(
                     pos2(badge_c.x + 29., header.center().y),
                     Align2::LEFT_CENTER,
-                    format!("{heading_ctx} shortcuts"),
+                    tr!("{heading_ctx} shortcuts"),
                     head(18.),
                     WHITE,
                 );
@@ -1536,7 +1563,7 @@ impl App {
                     close_r,
                     Id::unique("shortcuts-close"),
                     &icons::CLOSE,
-                    "Close shortcuts",
+                    tr!("Close shortcuts"),
                     false,
                 )) {
                     close = true;
@@ -1689,7 +1716,7 @@ impl App {
                         bare: true,
                         ..Default::default()
                     };
-                    if activate(orb(&mut row, lamp, &icons::CLOSE, "Later", close_orb)) {
+                    if activate(orb(&mut row, lamp, &icons::CLOSE, tr!("Later"), close_orb)) {
                         later = true;
                     }
                 }

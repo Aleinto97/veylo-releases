@@ -9,7 +9,7 @@
 //! BetterPosters, TMDB, TVmaze) and `store` (settings, search history) hold the
 //! rest, all re-exported here as `crate::backend::*`.
 
-use crate::picks_rules::Style;
+use crate::{lang::say, picks_rules::Style};
 use anyhow::{anyhow, Context, Result};
 use rustmedia_core::Core;
 use serde_json::{json, Value};
@@ -39,8 +39,10 @@ macro_rules! static_re {
 mod account;
 mod downloads;
 mod home_snapshot;
+mod local;
 mod metadata;
 mod open;
+mod people;
 mod releases;
 mod sources;
 mod store;
@@ -49,15 +51,17 @@ mod telemetry;
 pub use account::*;
 pub use downloads::*;
 pub use home_snapshot::*;
+pub(crate) use local::*;
 pub use metadata::*;
 pub use open::*;
+pub use people::*;
 pub use releases::*;
 pub use sources::*;
 pub use store::*;
 pub use subtitles::*;
 pub use telemetry::*;
 
-const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
+pub(crate) const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 /// Kitsu stays installed only so anime already in your Library keeps opening (its titles have
 /// Kitsu ids); it is no longer shown or browsed: Home, Search, Picks and Settings skip it.
 const KITSU_HOST: &str = "anime-kitsu.strem.fun";
@@ -217,6 +221,7 @@ pub fn init() -> Result<()> {
     set_prefetch_sources_enabled(saved["prefetch_sources"].as_bool().unwrap_or(false));
     set_max_bitrate_mbps(parse_max_bitrate(&saved));
     set_stream_language(Some(audio_language(&saved)));
+    crate::lang::set(app_language(&saved["app_language"]).as_deref());
     RUNTIME
         .set(runtime)
         .map_err(|_| anyhow!("Backend already started"))?;
@@ -393,7 +398,7 @@ impl Media {
     pub fn meta_line(&self, with_type: bool) -> String {
         let mut parts = Vec::new();
         if with_type {
-            parts.push(type_label(&self.kind));
+            parts.push(say(&type_label(&self.kind)).to_owned());
         }
         if !self.year.is_empty() {
             parts.push(self.year.clone());
@@ -506,7 +511,7 @@ const NEW_EPISODES_ROW: &str = "tvmaze|new-episodes";
 /// Home's "New digital releases" shelf (official TMDB Digital/Physical releases or BetterPosters/Cinemeta).
 const NEW_DIGITAL_RELEASES_ROW: &str = "releases|new-digital";
 /// The shelf of films out digitally, by the name Home shows (and finds) it under.
-pub(crate) const NEW_DIGITAL_RELEASES: &str = "New digital releases";
+pub(crate) const NEW_DIGITAL_RELEASES: &str = word!("New digital releases");
 
 struct RawRow {
     key: String,
@@ -581,7 +586,7 @@ pub async fn home_rows() -> Result<Vec<CatalogRow>> {
         if let Some(c) = animation {
             raw.push(RawRow {
                 key: format!("{url}|series|top|genre=Animation"),
-                title: "Anime & animation".into(),
+                title: word!("Anime & animation").into(),
                 addon_id: aid.clone(),
                 addon_name: aname.clone(),
                 addon_url: url.clone(),
@@ -635,7 +640,7 @@ pub async fn home_rows() -> Result<Vec<CatalogRow>> {
         at + 1,
         RawRow {
             key: NEW_EPISODES_ROW.into(),
-            title: "New episodes".into(),
+            title: word!("New episodes").into(),
             addon_id: "tvmaze".into(),
             addon_name: "TVmaze".into(),
             addon_url: CINEMETA.into(),
@@ -825,9 +830,9 @@ pub fn remaining_label(m: &Media) -> Option<String> {
         return None;
     }
     Some(if minutes >= 60 {
-        format!("{} h {} min left", minutes / 60, minutes % 60)
+        tr!("{} h {} min left", minutes / 60, minutes % 60)
     } else {
-        format!("{minutes} min left")
+        tr!("{minutes} min left")
     })
 }
 
@@ -858,9 +863,9 @@ pub fn resume_context(m: &Media) -> String {
     if m.duration_ms > 0 {
         let f = progress_fraction(m);
         let pct = (f * 100.0).round() as i64;
-        format!("{}% complete", if f > 0.0 { pct.max(1) } else { pct })
+        tr!("{}% complete", if f > 0.0 { pct.max(1) } else { pct })
     } else {
-        "In progress".into()
+        tr!("In progress").into()
     }
 }
 
@@ -1081,6 +1086,9 @@ pub fn date_label(raw: &str) -> String {
     ];
     match parts.as_slice() {
         [y, m, day] if y.len() == 4 => match (m.parse::<usize>(), day.parse::<u32>()) {
+            (Ok(m @ 1..=12), Ok(day)) if crate::lang::italian() => {
+                format!("{day} {} {y}", month_short(m as u32))
+            }
             (Ok(m @ 1..=12), Ok(day)) => format!("{day} {} {y}", MONTHS[m - 1]),
             _ => raw.to_owned(),
         },
@@ -1185,12 +1193,16 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
         exec(json!({"op":"meta","type":media.kind,"id":media.id,"addon_url":media.addon_url}));
     // Fetch add-on meta and BetterPosters overlay concurrently — do not block title details on
     // slower artwork/TVmaze/TMDB calls (which `use_title_artwork` loads independently).
-    let (addon, bp) = tokio::join!(request, bp_meta(media));
+    let (addon, bp, words) = tokio::join!(request, bp_meta(media), local_words(media));
     let meta = match (addon, bp) {
         (Ok(v), bp) => merge_meta(v.get("meta").cloned().unwrap_or(v), bp.as_ref()),
         // A title Cinemeta doesn't know yet: BetterPosters alone.
         (Err(_), Some(bp)) => bp,
         (Err(e), None) => return Err(e),
+    };
+    let meta = match &words {
+        Some(words) => with_words(meta, words),
+        None => meta,
     };
     let meta = &meta;
     let episodes = title_episodes(&media.kind, &media.id, meta);
@@ -1358,76 +1370,43 @@ pub async fn collection_parts(m: &Media) -> Option<CollectionShelf> {
     None
 }
 
-/// Titles similar to `m`: merges `crates/core`'s local `similar` + TMDB/Cinemeta `related()`,
-/// and re-ranks by on-device `bge-small-en-v1.5` synopsis cosine similarity + learned taste.
+/// Titles like `m`, nearest first. The index inside the app has worked them out from what each is
+/// about, its genres, people, time and country (`atlas.rs`); one newer than the index is placed by
+/// what its page says. The row answers for the title on the page, so the viewer's taste neither
+/// reorders it nor adds to it: it only leaves out what they disliked.
 pub async fn similar_titles(m: &Media) -> Vec<Media> {
-    let core_fut =
-        exec(json!({"op":"similar","type":m.kind,"id":m.id,"addon_url":m.addon_url,"limit":16}));
-    let (core_res, rel) = tokio::join!(core_fut, related(m));
-    let mut combined = Vec::new();
-    let mut seen = HashSet::new();
-    seen.insert(m.key());
-    let mut push = |item: Media| {
-        if item.liked < 0 || item.id == m.id {
-            return;
-        }
-        if seen.insert(item.key()) {
-            combined.push(item);
-        }
+    use crate::atlas::{like, title_of, Clues, ENOUGH};
+    let near = |m: Media, clues: Clues| async move {
+        on_runtime(async move { tokio::task::spawn_blocking(move || like(&m, &clues)).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default()
     };
-    for item in rel {
-        push(item);
+    let mut list = if title_of(m).is_some() {
+        near(m.clone(), Clues::default()).await
+    } else {
+        vec![]
+    };
+    if list.len() < ENOUGH {
+        let about = title_meta(m).await.unwrap_or_default();
+        let clues = Clues {
+            directors: about.directors,
+            cast: about.cast,
+            genres: about.genres,
+            country: about.country,
+        };
+        list = near(m.clone(), clues).await;
     }
-    if let Ok(v) = core_res {
-        for item in metas(&v, "") {
-            push(item);
-        }
-    }
-    if combined.len() <= 1 {
-        return combined;
-    }
-    // Re-rank with on-device synopsis embeddings + lasting taste when available.
-    let target = m.clone();
-    if !crate::picks_ai::failed() && crate::picks_ai::embedding(&target).is_none() {
-        let _ = crate::picks_ai::embed(&target).await;
-    }
-    let target_emb = crate::picks_ai::embedding(&target);
-    let list = combined.clone();
-    let library = library().await.unwrap_or_default();
-    on_runtime(async move {
-        tokio::task::spawn_blocking(move || {
-            rank_similar(list, target_emb, crate::brain::load(0), &library)
-        })
+    let disliked: HashSet<String> = library()
         .await
-        .unwrap_or(combined)
-    })
-    .await
-    .unwrap_or_default()
-}
-
-/// "More like this" in order: how close each title is, a little of the viewer's lasting taste
-/// (their library's likes, dislikes and finishes with it), and the order it came in.
-fn rank_similar(
-    list: Vec<Media>,
-    target_emb: Option<Vec<f32>>,
-    mut taste: crate::brain::Brain,
-    library: &[Media],
-) -> Vec<Media> {
-    taste.set_facts(crate::brain::facts(library));
-    let mut scored: Vec<(f64, Media)> = list
+        .unwrap_or_default()
         .into_iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let sim = match (&target_emb, crate::picks_ai::embedding(&item)) {
-                (Some(a), Some(b)) => crate::picks_ai::cosine(a, &b) * 2.0,
-                _ => 0.0,
-            };
-            let score = sim + taste.lasting(&item) * 0.15 - (i as f64) * 0.015;
-            (score, item)
-        })
+        .filter(|m| m.liked < 0)
+        .filter_map(|m| imdb_of(&m))
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored.into_iter().map(|(_, item)| item).take(16).collect()
+    list.retain(|m| !disliked.contains(&m.id));
+    list
 }
 
 /// On-device semantic / "Vibe" search using `bge-small-en-v1.5` query embeddings against the
@@ -2158,40 +2137,50 @@ pub fn civil(secs: i64) -> (i64, u32, u32, u32) {
 
 pub fn month_name(m: u32) -> &'static str {
     [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
+        word!("January"),
+        word!("February"),
+        word!("March"),
+        word!("April"),
+        word!("May"),
+        word!("June"),
+        word!("July"),
+        word!("August"),
+        word!("September"),
+        word!("October"),
+        word!("November"),
+        word!("December"),
     ][(m.clamp(1, 12) - 1) as usize]
+}
+
+/// "Oct"; "ott" in Italian, whose months take no capital inside a line.
+fn month_short(m: u32) -> String {
+    let short: String = say(month_name(m)).chars().take(3).collect();
+    if crate::lang::italian() {
+        short.to_lowercase()
+    } else {
+        short
+    }
 }
 
 /// "Today", "Yesterday", a weekday within the week, else "12 Oct".
 pub fn when_label(at: i64, now: i64) -> String {
     let (day_at, day_now) = (at.div_euclid(86_400), now.div_euclid(86_400));
     match day_now - day_at {
-        0 => "Today".into(),
-        1 => "Yesterday".into(),
-        2..=6 => [
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-            "Sunday",
-        ][civil(at).3 as usize]
-            .into(),
+        0 => tr!("Today").into(),
+        1 => tr!("Yesterday").into(),
+        2..=6 => say([
+            word!("Monday"),
+            word!("Tuesday"),
+            word!("Wednesday"),
+            word!("Thursday"),
+            word!("Friday"),
+            word!("Saturday"),
+            word!("Sunday"),
+        ][civil(at).3 as usize])
+        .into(),
         _ => {
             let (_, m, d, _) = civil(at);
-            format!("{d} {}", &month_name(m)[..3])
+            format!("{d} {}", month_short(m))
         }
     }
 }
@@ -2723,10 +2712,10 @@ mod subtitle_tests {
 mod tests {
     use super::*;
 
-    /// Regression: both lists were ordered by a taste that never saw the library, so a like, a
-    /// dislike or a finished film changed neither.
+    /// Regression: the list was ordered by a taste that never saw the library, so a like, a
+    /// dislike or a finished film did not change it.
     #[test]
-    fn similar_titles_and_vibe_search_follow_the_library() {
+    fn vibe_search_follows_the_library() {
         let film = |name: &str, genre: &str| {
             let raw = json!({"id": format!("library-taste:{name}"), "type": "movie", "name": name,
                 "releaseInfo": "2020", "genres": [genre],
@@ -2741,16 +2730,13 @@ mod tests {
         }
         let names = |v: Vec<Media>| v.into_iter().map(|m| m.name).collect::<Vec<_>>();
         let taste = crate::brain::Brain::default;
-        let similar = |lib: &[Media]| names(rank_similar(list.clone(), None, taste(), lib));
         let vibe = |lib: &[Media]| names(rank_vibe(list.clone(), &embedding, taste(), lib));
-        assert_eq!(similar(&[]), ["Near a", "Near b"]);
         assert_eq!(vibe(&[]), ["Near a", "Near b"]);
         let mut disliked = film("Disliked", "Horror");
         disliked.liked = -1;
         let mut finished = film("Finished", "Comedy");
         finished.watched = true;
         for library in [[disliked], [finished]] {
-            assert_eq!(similar(&library), ["Near b", "Near a"]);
             assert_eq!(vibe(&library), ["Near b", "Near a"]);
         }
     }
@@ -2811,22 +2797,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["tt1160419", "tt15239678"]
         );
-
-        let (bio, photo, qid) = parse_wiki_summary(&json!({
-            "type": "standard",
-            "extract": "Denis Villeneuve is a Canadian filmmaker.",
-            "thumbnail": {"source": "https://upload.wikimedia.org/dv.jpg"},
-            "wikibase_item": "Q3022982"
-        }));
-        assert_eq!(
-            bio.as_deref(),
-            Some("Denis Villeneuve is a Canadian filmmaker.")
-        );
-        assert_eq!(
-            photo.as_deref(),
-            Some("https://upload.wikimedia.org/dv.jpg")
-        );
-        assert_eq!(qid.as_deref(), Some("Q3022982"));
     }
 
     #[test]

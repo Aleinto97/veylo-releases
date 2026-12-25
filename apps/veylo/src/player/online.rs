@@ -40,14 +40,14 @@ const MAX_LABEL_CHARS: usize = 80;
 /// The engine's warning for a file it could not read starts like this.
 const LOAD_ERROR_PREFIX: &str = "loading subtitles";
 
-const SEARCHING: &str = "Searching online subtitles…";
-const LOADING: &str = "Loading subtitle…";
-const UNAVAILABLE: &str = "Online subtitles are unavailable";
-const NONE_AVAILABLE: &str = "No online subtitles available";
-const NONE_IN_LANGUAGE: &str = "No subtitles in that language for this video";
-const LOAD_FAILED: &str = "Could not load subtitle";
+const SEARCHING: &str = word!("Searching online subtitles…");
+const LOADING: &str = word!("Loading subtitle…");
+const UNAVAILABLE: &str = word!("Online subtitles are unavailable");
+const NONE_AVAILABLE: &str = word!("No online subtitles available");
+const NONE_IN_LANGUAGE: &str = word!("No subtitles in that language for this video");
+const LOAD_FAILED: &str = word!("Could not load subtitle");
 /// The engine cannot tell this load's outcome apart from an earlier failure.
-const NOT_CONFIRMED: &str = "Could not confirm the subtitle";
+const NOT_CONFIRMED: &str = word!("Could not confirm the subtitle");
 
 /// A job on the backend runtime. Dropping it cancels the work.
 struct Job<T> {
@@ -662,15 +662,15 @@ impl Online {
             .list
             .get(index)
             .map(|s| language_label(&s.language))
-            .unwrap_or_else(|| "Subtitle".into());
+            .unwrap_or_else(|| tr!("Subtitle").into());
         if let Some((label, forced)) = self.auto_label.take() {
             self.flash = Some(if forced {
-                format!("Subtitles: {label} (forced, downloaded)")
+                tr!("Subtitles: {label} (forced, downloaded)")
             } else {
-                format!("Subtitles: {label} (downloaded)")
+                tr!("Subtitles: {label} (downloaded)")
             });
         }
-        self.note = Some(format!("Subtitles: {language}"));
+        self.note = Some(tr!("Subtitles: {language}"));
     }
 
     fn matches(&self) -> impl Iterator<Item = (usize, &OnlineSubtitle)> + '_ {
@@ -718,7 +718,7 @@ fn label(sub: &OnlineSubtitle) -> String {
 
 /// The language as shown, "Subtitle" when missing or unsafe.
 fn language_label(language: &str) -> String {
-    safe_text(language).unwrap_or_else(|| "Subtitle".into())
+    safe_text(crate::lang::say(language.trim())).unwrap_or_else(|| tr!("Subtitle").into())
 }
 
 /// Provider text fit for a label: one clean, bounded line, or `None` when

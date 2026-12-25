@@ -1,4 +1,9 @@
 //! Native Veylo: the egui shell, the data modules and the bridge to `veylo-player`.
+
+// `tr!` and `word!`, in every module: the interface's text in English and Italian (`lang.rs`).
+#[macro_use]
+extern crate veylo_lang;
+
 #[allow(dead_code)]
 mod addons;
 #[allow(dead_code)]
@@ -70,10 +75,13 @@ mod display {
         if crate::webos::has_video_window() {
             return (
                 "Dolby Vision, HDR10, HLG".into(),
-                "The television shows the picture itself.".into(),
+                tr!("The television shows the picture itself.").into(),
             );
         }
-        ("SDR".into(), "HDR is tone-mapped for this surface.".into())
+        (
+            "SDR".into(),
+            tr!("HDR is tone-mapped for this surface.").into(),
+        )
     }
 }
 /// Lower-case hex of `bytes` (digests, cache keys).
@@ -122,10 +130,12 @@ mod android;
 mod app;
 mod art;
 mod art_disk;
+mod atlas;
 mod icons;
 mod insets;
 #[cfg(any(windows, target_os = "linux"))]
 mod instance;
+mod lang;
 mod light;
 mod probe;
 mod touch;
@@ -262,7 +272,7 @@ thread_local! {
 fn launch(mut opts: eframe::NativeOptions) {
     if backend::init().is_err() {
         eprintln!("Could not open the Veylo store");
-        start_failed("Veylo could not open its data folder.", None);
+        start_failed(tr!("Veylo could not open its data folder."), None);
         return;
     }
     opts.viewport = egui::ViewportBuilder::default()
@@ -278,7 +288,7 @@ fn launch(mut opts: eframe::NativeOptions) {
     }
     #[cfg(feature = "webos")]
     if let Err(e) = webos::run(|cc| picture_test::wrap(app::App::new(cc))) {
-        start_failed("Veylo could not open its window.", Some(&e));
+        start_failed(tr!("Veylo could not open its window."), Some(&e));
     }
     #[cfg(not(feature = "webos"))]
     launch_eframe(opts);
@@ -295,9 +305,11 @@ fn launch_eframe(mut opts: eframe::NativeOptions) {
     ) {
         eprintln!("Could not create the native GPU window");
         start_failed(
-            "Veylo could not open its window: this computer's graphics driver could not start \
-             the graphics Veylo draws with. Installing the latest graphics driver from the maker \
-             of the graphics card (Intel, AMD or NVIDIA) usually fixes this.",
+            tr!(
+                "Veylo could not open its window: this computer's graphics driver could not start \
+                 the graphics Veylo draws with. Installing the latest graphics driver from the \
+                 maker of the graphics card (Intel, AMD or NVIDIA) usually fixes this."
+            ),
             Some(&e.to_string()),
         );
     }

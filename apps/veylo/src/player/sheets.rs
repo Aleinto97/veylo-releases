@@ -18,30 +18,33 @@ pub(super) enum RenderAction {
 }
 
 pub(super) const TONE_MAPS: [(&str, &str); 4] = [
-    ("spline", "Spline"),
-    ("bt2390", "BT.2390"),
-    ("hable", "Hable"),
-    ("reinhard", "Reinhard"),
+    ("spline", word!("Spline")),
+    ("bt2390", word!("BT.2390")),
+    ("hable", word!("Hable")),
+    ("reinhard", word!("Reinhard")),
 ];
 
 pub(super) const TARGET_NITS_STEPS: [f32; 10] =
     [100., 150., 203., 250., 300., 400., 500., 600., 800., 1000.];
 
-pub(super) const OUTPUT_GAMUTS: [(&str, &str); 3] =
-    [("auto", "Auto"), ("bt709", "Rec.709"), ("p3", "Display P3")];
+pub(super) const OUTPUT_GAMUTS: [(&str, &str); 3] = [
+    ("auto", word!("Auto")),
+    ("bt709", word!("Rec.709")),
+    ("p3", word!("Display P3")),
+];
 
 pub(super) fn tone_map_display(key: &str) -> &'static str {
     TONE_MAPS
         .iter()
         .find(|(k, _)| *k == key.trim())
-        .map_or("Spline", |(_, l)| *l)
+        .map_or(tr!("Spline"), |(_, l)| *l)
 }
 
 pub(super) fn output_gamut_display(key: &str) -> &'static str {
     OUTPUT_GAMUTS
         .iter()
         .find(|(k, _)| *k == key.trim())
-        .map_or("Auto", |(_, l)| *l)
+        .map_or(tr!("Auto"), |(_, l)| *l)
 }
 
 pub(super) fn percent_label(v: f32) -> String {
@@ -52,32 +55,32 @@ pub(super) fn apply_render_action(prefs: &mut RenderPrefs, act: RenderAction) ->
     match act {
         RenderAction::Sharpness(v) => {
             prefs.sharpness = (v * 10.).round().clamp(0., 10.) / 10.;
-            format!("Sharpness {}", percent_label(prefs.sharpness))
+            tr!("Sharpness {}", percent_label(prefs.sharpness))
         }
         RenderAction::Deband(v) => {
             prefs.deband = (v * 10.).round().clamp(0., 10.) / 10.;
-            format!("Deband {}", percent_label(prefs.deband))
+            tr!("Deband {}", percent_label(prefs.deband))
         }
         RenderAction::ToneMap(k) => {
             prefs.hdr_tone_map = k.to_owned();
-            format!("HDR tone map {}", tone_map_display(k))
+            tr!("HDR tone map {}", say(tone_map_display(k)))
         }
         RenderAction::TargetNits(n) => {
             prefs.hdr_target_nits = n.clamp(80., 1000.);
-            format!("HDR target {} nits", prefs.hdr_target_nits.round() as i32)
+            tr!("HDR target {} nits", prefs.hdr_target_nits.round() as i32)
         }
         RenderAction::DynamicPeak(on) => {
             prefs.dynamic_peak = on;
             if on {
-                "Dynamic peak on"
+                tr!("Dynamic peak on")
             } else {
-                "Dynamic peak off"
+                tr!("Dynamic peak off")
             }
             .to_owned()
         }
         RenderAction::ContrastRecovery(v) => {
             prefs.contrast_recovery = (v * 10.).round().clamp(0., 10.) / 10.;
-            format!(
+            tr!(
                 "Contrast recovery {}",
                 percent_label(prefs.contrast_recovery)
             )
@@ -85,23 +88,23 @@ pub(super) fn apply_render_action(prefs: &mut RenderPrefs, act: RenderAction) ->
         RenderAction::PerceptualGamut(on) => {
             prefs.perceptual_gamut = on;
             if on {
-                "Perceptual gamut on"
+                tr!("Perceptual gamut on")
             } else {
-                "Perceptual gamut off"
+                tr!("Perceptual gamut off")
             }
             .to_owned()
         }
         RenderAction::OutputGamut(k) => {
             prefs.output_gamut = k.to_owned();
-            format!("Output gamut {}", output_gamut_display(k))
+            tr!("Output gamut {}", say(output_gamut_display(k)))
         }
         RenderAction::SsdCache(on) => {
             prefs.ssd_cache = on;
-            "Applies from the next source".to_owned()
+            tr!("Applies from the next source").to_owned()
         }
         RenderAction::ParallelHttp(on) => {
             prefs.parallel_http = on;
-            "Applies from the next source".to_owned()
+            tr!("Applies from the next source").to_owned()
         }
     }
 }
@@ -283,17 +286,24 @@ pub(super) struct OnlineView {
 /// A track's name: its language and title, whichever it has.
 pub(super) fn track_label(lang: &str, title: &str, n: usize) -> String {
     let lang = lang.trim();
-    let lang = if lang.is_empty() || lang.eq_ignore_ascii_case("und") {
+    let english = if lang.is_empty() || lang.eq_ignore_ascii_case("und") {
         String::new()
     } else {
         crate::engine::language_name(lang)
     };
+    let lang = say(&english).to_owned();
     let title = title.trim();
     match (lang.is_empty(), title.is_empty()) {
-        (true, true) => format!("Track {n}"),
+        (true, true) => tr!("Track {n}"),
         (false, true) => lang,
         (true, false) => title.to_owned(),
-        (false, false) if title.eq_ignore_ascii_case(&lang) => lang,
+        (false, false)
+            if [&english, &lang]
+                .iter()
+                .any(|l| title.eq_ignore_ascii_case(l)) =>
+        {
+            lang
+        }
         (false, false) => format!("{lang} · {title}"),
     }
 }
@@ -317,7 +327,7 @@ pub(super) fn subtitle_codec_name(c: &SubtitleCodec) -> String {
         SubtitleCodec::Srt => "SubRip".into(),
         SubtitleCodec::WebVtt => "WebVTT".into(),
         SubtitleCodec::Ass => "ASS".into(),
-        SubtitleCodec::Tx3g => "Timed text".into(),
+        SubtitleCodec::Tx3g => tr!("Timed text").into(),
         SubtitleCodec::Pgs => "PGS".into(),
         SubtitleCodec::VobSub => "VobSub".into(),
         SubtitleCodec::Unknown(s) => s.to_uppercase(),
@@ -331,7 +341,7 @@ pub(super) fn channels_name(n: u16) -> String {
         2 => "Stereo".into(),
         6 => "5.1".into(),
         8 => "7.1".into(),
-        n => format!("{n} ch"),
+        n => tr!("{n} ch"),
     }
 }
 
@@ -380,7 +390,7 @@ pub(super) fn delay_secs(v: f64) -> String {
 pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
     let mut rows = Vec::new();
     if s.audio_tracks.len() >= 2 {
-        rows.push(MenuRow::head("Track"));
+        rows.push(MenuRow::head(tr!("Track")));
         for (n, tr) in s.audio_tracks.iter().enumerate() {
             let sub = [audio_codec_name(&tr.codec), channels_name(tr.channels)]
                 .into_iter()
@@ -395,10 +405,10 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
             ));
         }
     }
-    rows.push(MenuRow::head("Sound"));
+    rows.push(MenuRow::head(tr!("Sound")));
     let v = s.volume;
     rows.push(MenuRow::step(
-        "Volume",
+        tr!("Volume"),
         format!("{}%", (v * 100.).round() as i64),
         (v > 1e-6).then(|| Act::Volume(volume_step(v, -1))),
         (v < MAX_VOLUME - 1e-6).then(|| Act::Volume(volume_step(v, 1))),
@@ -406,9 +416,9 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
     let dsp = s.audio_dsp;
     let db = dsp.dialogue_boost_db;
     rows.push(MenuRow::step(
-        "Dialogue boost",
+        tr!("Dialogue boost"),
         if db <= 0. {
-            "Off".into()
+            tr!("Off").into()
         } else {
             format!("+{} dB", db.round() as i32)
         },
@@ -417,12 +427,12 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
             .then(|| Act::Boost((db + BOOST_STEP).min(MAX_DIALOGUE_BOOST_DB))),
     ));
     rows.push(MenuRow::toggle(
-        "Night mode",
+        tr!("Night mode"),
         dsp.night_mode,
         Act::Night(!dsp.night_mode),
     ));
     rows.push(MenuRow::toggle(
-        "Spatial audio",
+        tr!("Spatial audio"),
         dsp.spatial_audio,
         Act::Spatial(!dsp.spatial_audio),
     ));
@@ -432,7 +442,7 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
     rows.push(MenuRow::step(
         "ReplayGain",
         if rg.abs() < 0.05 {
-            "Off".into()
+            tr!("Off").into()
         } else {
             format!("{:+.0} dB", rg.round())
         },
@@ -444,18 +454,18 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
     let eq = dsp.eq_gains_db;
     rows.push(MenuRow::step(
         "EQ",
-        eq_preset_name(eq).to_owned(),
+        say(eq_preset_name(eq)).to_owned(),
         Some(Act::EqPreset(eq_preset_step(eq, -1))),
         Some(Act::EqPreset(eq_preset_step(eq, 1))),
     ));
     if eq.iter().any(|g| g.abs() > 0.05) {
         rows.push(MenuRow::option(
-            "Reset EQ".to_owned(),
+            tr!("Reset EQ").to_owned(),
             false,
             Act::EqPreset([0.0; 5]),
         ));
     }
-    rows.push(MenuRow::head("Timing"));
+    rows.push(MenuRow::head(tr!("Timing")));
     let (dec, inc) = step_acts(
         s.audio_delay_secs,
         AUDIO_DELAY_STEP,
@@ -463,7 +473,7 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
         Act::AudioDelay,
     );
     rows.push(MenuRow::step(
-        "Audio delay",
+        tr!("Audio delay"),
         delay_ms(s.audio_delay_secs),
         dec,
         inc,
@@ -479,16 +489,21 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
 pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec<MenuRow> {
     let mut rows = Vec::new();
     if !s.subtitle_tracks.is_empty() || s.has_external_subtitle {
-        rows.push(MenuRow::head("Track"));
+        rows.push(MenuRow::head(tr!("Track")));
         // `SelectSubtitle(None)` keeps `subtitle_enabled`, and a disabled
         // track stays selected: both read as Off.
         let enabled = s.subtitle_enabled;
         let showing = enabled && (s.selected_subtitle_id.is_some() || s.using_external_subtitle);
-        rows.push(MenuRow::option("Off".to_owned(), !showing, Act::SubOff));
+        rows.push(MenuRow::option(
+            tr!("Off").to_owned(),
+            !showing,
+            Act::SubOff,
+        ));
         for (n, tr) in s.subtitle_tracks.iter().enumerate() {
             let mut sub = subtitle_codec_name(&tr.codec);
             if tr.forced {
-                sub.push_str(" · Forced");
+                sub.push_str(" · ");
+                sub.push_str(tr!("Forced"));
             }
             rows.push(MenuRow::pick(
                 track_label(&tr.lang, &tr.title, n + 1),
@@ -499,7 +514,7 @@ pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec
                 Act::Sub(tr.track_id),
             ));
         }
-        rows.push(MenuRow::head("Timing"));
+        rows.push(MenuRow::head(tr!("Timing")));
         let (dec, inc) = step_acts(
             s.subtitle_delay_secs,
             SUBTITLE_DELAY_STEP,
@@ -507,14 +522,14 @@ pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec
             Act::SubDelay,
         );
         rows.push(MenuRow::step(
-            "Subtitle delay",
+            tr!("Subtitle delay"),
             delay_secs(s.subtitle_delay_secs),
             dec,
             inc,
         ));
     }
     if let Some(o) = online {
-        rows.push(MenuRow::head("Online subtitles"));
+        rows.push(MenuRow::head(tr!("Online subtitles")));
         if !o.languages.is_empty() {
             let at = o
                 .language
@@ -523,18 +538,18 @@ pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec
                 .map_or(0, |i| i + 1);
             let lang = |i: usize| Act::Lang((i > 0).then(|| o.languages[i - 1].clone()));
             rows.push(MenuRow::step(
-                "Language",
+                tr!("Language"),
                 if at == 0 {
-                    "Any".to_owned()
+                    tr!("Any").to_owned()
                 } else {
-                    o.languages[at - 1].clone()
+                    say(&o.languages[at - 1]).to_owned()
                 },
                 (at > 0).then(|| lang(at - 1)),
                 (at < o.languages.len()).then(|| lang(at + 1)),
             ));
         }
         rows.push(MenuRow::option(
-            "Search online".to_owned(),
+            tr!("Search online").to_owned(),
             false,
             Act::Search,
         ));
@@ -662,7 +677,7 @@ pub(super) fn choice_rows(rows: Vec<choices::Row>, make: fn(usize) -> Act) -> Ve
 /// streaming cache/HTTP toggles (matching Flutter's Picture sheet).
 pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> {
     let look = |action: appearance::Action| a.can(action).then_some(Act::Look(action));
-    let mut rows = vec![MenuRow::head("Levels")];
+    let mut rows = vec![MenuRow::head(tr!("Levels"))];
     for adj in Adjust::ALL {
         rows.push(MenuRow::step(
             adj.label(),
@@ -672,17 +687,17 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         ));
     }
 
-    rows.push(MenuRow::head("Enhancement & HDR"));
+    rows.push(MenuRow::head(tr!("Enhancement & HDR")));
     let sharp = prefs.sharpness.clamp(0., 1.);
     rows.push(MenuRow::step(
-        "Sharpness (CAS)",
+        tr!("Sharpness (CAS)"),
         percent_label(sharp),
         (sharp > 0.005).then(|| Act::Render(RenderAction::Sharpness((sharp - 0.1).max(0.)))),
         (sharp < 0.995).then(|| Act::Render(RenderAction::Sharpness((sharp + 0.1).min(1.)))),
     ));
     let deband = prefs.deband.clamp(0., 1.);
     rows.push(MenuRow::step(
-        "Deband",
+        tr!("Deband"),
         percent_label(deband),
         (deband > 0.005).then(|| Act::Render(RenderAction::Deband((deband - 0.1).max(0.)))),
         (deband < 0.995).then(|| Act::Render(RenderAction::Deband((deband + 0.1).min(1.)))),
@@ -692,8 +707,8 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         .position(|(k, _)| *k == prefs.hdr_tone_map.trim())
         .unwrap_or(0);
     rows.push(MenuRow::step(
-        "HDR tone map",
-        TONE_MAPS[tm_idx].1.to_owned(),
+        tr!("HDR tone map"),
+        say(TONE_MAPS[tm_idx].1).to_owned(),
         Some(Act::Render(RenderAction::ToneMap(
             TONE_MAPS[(tm_idx + TONE_MAPS.len() - 1) % TONE_MAPS.len()].0,
         ))),
@@ -711,27 +726,27 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         })
         .map_or(2, |(i, _)| i);
     rows.push(MenuRow::step(
-        "HDR target",
-        format!("{} nits", prefs.hdr_target_nits.round() as i32),
+        tr!("HDR target"),
+        tr!("{} nits", prefs.hdr_target_nits.round() as i32),
         (nits_idx > 0)
             .then(|| Act::Render(RenderAction::TargetNits(TARGET_NITS_STEPS[nits_idx - 1]))),
         (nits_idx + 1 < TARGET_NITS_STEPS.len())
             .then(|| Act::Render(RenderAction::TargetNits(TARGET_NITS_STEPS[nits_idx + 1]))),
     ));
     rows.push(MenuRow::toggle(
-        "Dynamic peak",
+        tr!("Dynamic peak"),
         prefs.dynamic_peak,
         Act::Render(RenderAction::DynamicPeak(!prefs.dynamic_peak)),
     ));
     let cr = prefs.contrast_recovery.clamp(0., 1.);
     rows.push(MenuRow::step(
-        "Contrast recovery",
+        tr!("Contrast recovery"),
         percent_label(cr),
         (cr > 0.005).then(|| Act::Render(RenderAction::ContrastRecovery((cr - 0.1).max(0.)))),
         (cr < 0.995).then(|| Act::Render(RenderAction::ContrastRecovery((cr + 0.1).min(1.)))),
     ));
     rows.push(MenuRow::toggle(
-        "Perceptual gamut (Oklab)",
+        tr!("Perceptual gamut (Oklab)"),
         prefs.perceptual_gamut,
         Act::Render(RenderAction::PerceptualGamut(!prefs.perceptual_gamut)),
     ));
@@ -740,8 +755,8 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         .position(|(k, _)| *k == prefs.output_gamut.trim())
         .unwrap_or(0);
     rows.push(MenuRow::step(
-        "Output gamut",
-        OUTPUT_GAMUTS[g_idx].1.to_owned(),
+        tr!("Output gamut"),
+        say(OUTPUT_GAMUTS[g_idx].1).to_owned(),
         Some(Act::Render(RenderAction::OutputGamut(
             OUTPUT_GAMUTS[(g_idx + OUTPUT_GAMUTS.len() - 1) % OUTPUT_GAMUTS.len()].0,
         ))),
@@ -750,28 +765,28 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         ))),
     ));
 
-    rows.push(MenuRow::head("Scaling"));
+    rows.push(MenuRow::head(tr!("Scaling")));
     rows.push(MenuRow::toggle(
-        "High quality scaling",
+        tr!("High quality scaling"),
         a.picture.high_quality_scaling,
         Act::Look(appearance::Action::ToggleHighQualityScaling),
     ));
     if !a.picture.is_default() || !prefs.is_picture_default() {
         rows.push(MenuRow::option(
-            "Reset picture".to_owned(),
+            tr!("Reset picture").to_owned(),
             false,
             Act::ResetAllPicture,
         ));
     }
 
-    rows.push(MenuRow::head("Streaming"));
+    rows.push(MenuRow::head(tr!("Streaming")));
     rows.push(MenuRow::toggle(
-        "SSD ring cache (256 MiB)",
+        tr!("SSD ring cache (256 MiB)"),
         prefs.ssd_cache,
         Act::Render(RenderAction::SsdCache(!prefs.ssd_cache)),
     ));
     rows.push(MenuRow::toggle(
-        "Parallel HTTP boost",
+        tr!("Parallel HTTP boost"),
         prefs.parallel_http,
         Act::Render(RenderAction::ParallelHttp(!prefs.parallel_http)),
     ));
@@ -782,30 +797,30 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
 pub(super) fn caption_rows(a: &Appearance) -> Vec<MenuRow> {
     let look = |action: appearance::Action| a.can(action).then_some(Act::Look(action));
     let mut rows = vec![
-        MenuRow::head("Appearance"),
+        MenuRow::head(tr!("Appearance")),
         MenuRow::step(
-            "Size",
+            tr!("Size"),
             a.caption_size_value(),
             look(appearance::Action::CaptionSize(Step::Down)),
             look(appearance::Action::CaptionSize(Step::Up)),
         ),
         // `−` raises the captions, `+` lowers them towards the edge.
         MenuRow::step(
-            "Position",
+            tr!("Position"),
             a.caption_position_value(),
             look(appearance::Action::CaptionPosition(Step::Down)),
             look(appearance::Action::CaptionPosition(Step::Up)),
         ),
-        MenuRow::swatches("Colour", a.captions.color),
+        MenuRow::swatches(tr!("Colour"), a.captions.color),
         MenuRow::toggle(
-            "Background box",
+            tr!("Background box"),
             a.captions.boxed,
             Act::Look(appearance::Action::ToggleCaptionBox),
         ),
     ];
     if a.captions != appearance::Captions::default() {
         rows.push(MenuRow::option(
-            "Reset subtitle style".to_owned(),
+            tr!("Reset subtitle style").to_owned(),
             false,
             Act::Look(appearance::Action::ResetCaptions),
         ));
@@ -822,7 +837,7 @@ pub(super) fn chapter_rows(chapters: &[ChapterInfo], pos: f64, long: bool) -> Ve
             let title = c.title.trim();
             MenuRow::pick(
                 if title.is_empty() {
-                    format!("Chapter {}", n + 1)
+                    tr!("Chapter {}", n + 1)
                 } else {
                     title.to_owned()
                 },
@@ -840,9 +855,9 @@ pub(super) fn speed_rows(speed: f64) -> Vec<MenuRow> {
         .map(|&v| {
             MenuRow::option(
                 if v == 1. {
-                    "Normal".into()
+                    tr!("Normal").into()
                 } else {
-                    format!("{v}×")
+                    tr!("{v}×")
                 },
                 (speed - v).abs() < 0.01,
                 Act::Speed(v),
@@ -864,7 +879,7 @@ pub(super) fn time_left(d: Duration) -> String {
 /// `running`: countdown minutes + remaining duration, or end of current video.
 pub(super) fn sleep_rows(running: Option<SleepView>) -> Vec<MenuRow> {
     let mut rows = vec![MenuRow::option(
-        "Off".to_owned(),
+        tr!("Off").to_owned(),
         running.is_none(),
         Act::Sleep(None),
     )];
@@ -874,15 +889,16 @@ pub(super) fn sleep_rows(running: Option<SleepView>) -> Vec<MenuRow> {
             _ => None,
         };
         rows.push(MenuRow::pick(
-            format!("{m} minutes"),
-            chosen.map(|left| format!("Pauses in {}", time_left(left))),
+            tr!("{m} minutes"),
+            chosen.map(|left| tr!("Pauses in {}", time_left(left))),
             chosen.is_some(),
             Act::Sleep(Some(m)),
         ));
     }
     rows.push(MenuRow::pick(
-        "End of current video".to_owned(),
-        (running == Some(SleepView::EndOfVideo)).then(|| "Stops when this video ends".to_owned()),
+        tr!("End of current video").to_owned(),
+        (running == Some(SleepView::EndOfVideo))
+            .then(|| tr!("Stops when this video ends").to_owned()),
         running == Some(SleepView::EndOfVideo),
         Act::SleepEndOfVideo,
     ));
@@ -893,18 +909,18 @@ pub(super) fn sleep_rows(running: Option<SleepView>) -> Vec<MenuRow> {
 pub(super) fn details_rows(s: &EngineState, title: &str, stats: bool) -> Vec<MenuRow> {
     let mut rows = Vec::new();
     if !title.trim().is_empty() {
-        rows.push(MenuRow::line("Title", title.trim().to_owned()));
+        rows.push(MenuRow::line(tr!("Title"), title.trim().to_owned()));
     }
     if s.duration_secs.is_finite() && s.duration_secs > 0. {
         rows.push(MenuRow::line(
-            "Runtime",
+            tr!("Runtime"),
             clock(s.duration_secs, s.duration_secs >= 3600.),
         ));
     }
     if s.width > 0 && s.height > 0 {
         let class = resolution_class(i64::from(s.width), i64::from(s.height));
         rows.push(MenuRow::line(
-            "Picture",
+            tr!("Picture"),
             format!("{} × {} · {class}", s.width, s.height),
         ));
     }
@@ -913,7 +929,7 @@ pub(super) fn details_rows(s: &EngineState, title: &str, stats: bool) -> Vec<Men
         if s.video_fps > 0. {
             v.push_str(&format!(" · {:.3} fps", s.video_fps).replace(".000", ""));
         }
-        rows.push(MenuRow::line("Video", v));
+        rows.push(MenuRow::line(tr!("Video"), v));
     }
     if !s.pixel_format.is_empty() {
         let range = match s.transfer {
@@ -922,12 +938,12 @@ pub(super) fn details_rows(s: &EngineState, title: &str, stats: bool) -> Vec<Men
             TransferFunction::Hlg => "HLG",
         };
         rows.push(MenuRow::line(
-            "Format",
+            tr!("Format"),
             format!("{} · {range}", s.pixel_format),
         ));
     }
     if !s.hwdec.is_empty() {
-        rows.push(MenuRow::line("Decoder", s.hwdec.clone()));
+        rows.push(MenuRow::line(tr!("Decoder"), s.hwdec.clone()));
     }
     if let Some((n, tr)) = s
         .audio_tracks
@@ -944,30 +960,31 @@ pub(super) fn details_rows(s: &EngineState, title: &str, stats: bool) -> Vec<Men
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-        rows.push(MenuRow::line("Audio", v));
+        rows.push(MenuRow::line(tr!("Audio"), v));
     }
     if let Some(h) = s.http_stats.as_ref().filter(|h| h.throughput_bps > 0) {
         rows.push(MenuRow::line(
-            "Network",
+            tr!("Network"),
             format!("{:.1} Mbit/s", h.throughput_bps as f64 * 8. / 1e6),
         ));
     }
     if s.buffered_ahead_secs > 0. {
         rows.push(MenuRow::line(
-            "Buffer",
-            format!("{:.0} s ahead", s.buffered_ahead_secs),
+            tr!("Buffer"),
+            tr!("{:.0} s ahead", s.buffered_ahead_secs),
         ));
     }
     rows.push(MenuRow::line(
-        "Frames",
-        format!(
+        tr!("Frames"),
+        tr!(
             "{} decoded · {} dropped",
-            s.decoded_frames, s.dropped_frames
+            s.decoded_frames,
+            s.dropped_frames
         ),
     ));
-    rows.push(MenuRow::toggle("Stats overlay", stats, Act::Stats));
+    rows.push(MenuRow::toggle(tr!("Stats overlay"), stats, Act::Stats));
     rows.push(MenuRow::option(
-        "Playback diagnostics".to_owned(),
+        tr!("Playback diagnostics").to_owned(),
         false,
         Act::StatsExpanded,
     ));
@@ -977,25 +994,31 @@ pub(super) fn details_rows(s: &EngineState, title: &str, stats: bool) -> Vec<Men
 /// The keys the player answers to, exactly as [`Session::show`] reads them.
 pub(super) fn shortcut_rows() -> Vec<MenuRow> {
     [
-        ("Space / K", "Play or pause"),
-        ("Left / Right", "Back or forward 10 seconds"),
-        ("J / L", "Back or forward 10 seconds"),
-        ("Page Up / Page Down", "Previous or next chapter"),
-        ("Home", "Back to the start"),
-        ("S / Enter", "Skip intro or recap, or undo the skip"),
-        ("N", "Next episode or clip"),
-        ("Up / Down", "Show the controls and move between them"),
-        ("Tab", "Next control"),
-        ("M", "Mute"),
-        ("C", "Next subtitle track"),
-        ("Z", "Fit, fill, stretch"),
-        ("F", "Full screen"),
-        ("Double-click", "Full screen"),
-        ("I", "Stats overlay"),
-        ("Shift+I", "Expand or compact the stats HUD"),
-        ("B", "Set or clear A-B loop"),
-        (".", "Next frame while paused"),
-        ("Esc", "Close a panel, leave full screen, then go back"),
+        (tr!("Space / K"), tr!("Play or pause")),
+        (tr!("Left / Right"), tr!("Back or forward 10 seconds")),
+        ("J / L", tr!("Back or forward 10 seconds")),
+        (tr!("Page Up / Page Down"), tr!("Previous or next chapter")),
+        ("Home", tr!("Back to the start")),
+        (
+            tr!("S / Enter"),
+            tr!("Skip intro or recap, or undo the skip"),
+        ),
+        ("N", tr!("Next episode or clip")),
+        (
+            tr!("Up / Down"),
+            tr!("Show the controls and move between them"),
+        ),
+        ("Tab", tr!("Next control")),
+        ("M", tr!("Mute")),
+        ("C", tr!("Next subtitle track")),
+        ("Z", tr!("Fit, fill, stretch")),
+        ("F", tr!("Full screen")),
+        (tr!("Double-click"), tr!("Full screen")),
+        ("I", tr!("Stats overlay")),
+        (tr!("Shift+I"), tr!("Expand or compact the stats HUD")),
+        ("B", tr!("Set or clear A-B loop")),
+        (".", tr!("Next frame while paused")),
+        ("Esc", tr!("Close a panel, leave full screen, then go back")),
     ]
     .into_iter()
     .map(|(k, what)| MenuRow::keys(k, what))
@@ -1179,7 +1202,7 @@ pub(super) fn sheet(
                         close_r,
                         &icons::CLOSE,
                         "",
-                        "Close",
+                        tr!("Close"),
                         false,
                         false,
                         hud,
@@ -1530,7 +1553,7 @@ pub(super) fn sheet_row(
             let round = 16. * u;
             let hot = resp.hovered() || resp.has_focus();
             p.rect_filled(r, round, white(if hot { 0.08 } else { 0.04 }));
-            let text = if *on { "On" } else { "Off" };
+            let text = if *on { tr!("On") } else { tr!("Off") };
             let g = p.layout_no_wrap(text.to_owned(), strong(13. * u), C::WHITE);
             let b = egui::Rect::from_min_size(
                 egui::pos2(

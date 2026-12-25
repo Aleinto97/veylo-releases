@@ -21,14 +21,14 @@ const REACH: f32 = 4.;
 #[derive(Default)]
 pub(in crate::app) struct Dial {
     until: f64,
-    page: Option<Page>,
+    page: Option<tv_home::Where>,
 }
 impl Dial {
     pub(super) fn show(&mut self, now: f64) {
         self.until = self.until.max(now + STAY);
     }
     /// The page on show: arriving on another one greets with its names.
-    pub(super) fn arrive(&mut self, page: Page, now: f64) {
+    pub(super) fn arrive(&mut self, page: tv_home::Where, now: f64) {
         if self.page != Some(page) {
             self.page = Some(page);
             self.until = now + GREET;
@@ -168,13 +168,13 @@ mod tests {
     #[test]
     fn arriving_greets_once_and_a_change_brings_the_names_out() {
         let mut d = Dial::default();
-        d.arrive(Page::Home, 10.);
+        d.arrive((Page::Home, 0), 10.);
         assert_eq!(d.until, 10. + GREET);
-        d.arrive(Page::Home, 20.);
+        d.arrive((Page::Home, 0), 20.);
         assert_eq!(d.until, 10. + GREET);
         d.show(20.);
         assert_eq!(d.until, 20. + STAY);
-        d.arrive(Page::Library, 30.);
+        d.arrive((Page::Library, 0), 30.);
         assert_eq!(d.until, 30. + GREET);
     }
 }

@@ -1,0 +1,2324 @@
+# The interface in Italian: an English line as the code has it (`tr!`, `word!`) and, under it,
+# the Italian after "= ". A line of the code without a translation here does not compile.
+# {names} are values: keep them all, in any order. See crates/lang/src/table.rs.
+
+
+# Navigation, dialogs and the television's screens
+Home
+= Home
+Picks
+= Consigli
+Library
+= Libreria
+Settings
+= Impostazioni
+Search
+= Cerca
+Resume
+= Riprendi
+Watch again
+= Guarda di nuovo
+Next episode
+= Prossimo episodio
+Back
+= Indietro
+Search   /
+= Cerca   /
+Opening source…      Back to cancel
+= Apro la fonte…      Indietro per annullare
+Opening source…      Cancel
+= Apro la fonte…      Annulla
+Trying another source…      Back to cancel
+= Provo un’altra fonte…      Indietro per annullare
+Trying another source…      Cancel
+= Provo un’altra fonte…      Annulla
+Cancel opening
+= Annulla l’apertura
+Trailer
+= Trailer
+{index} of {count}
+= {index} di {count}
+Loading trailer…
+= Carico il trailer…
+Retry
+= Riprova
+Open in browser
+= Apri nel browser
+Opens YouTube in your browser
+= Apre YouTube nel browser
+Close
+= Chiudi
+Cancel
+= Annulla
+Opening
+= Apertura
+Open best match or search
+= Apri il risultato migliore o cerca
+Clear or close search
+= Cancella o chiudi la ricerca
+Play or resume
+= Riproduci o riprendi
+Like
+= Mi piace
+Not for me
+= Non fa per me
+Save
+= Salva
+Watched
+= Visti
+Watched##title
+= Visto
+Choose source
+= Scegli la fonte
+Title
+= Titolo
+Keep the left or right card
+= Tieni la carta a sinistra o a destra
+Skip: two other titles, nothing learned
+= Salta: altri due titoli, senza imparare nulla
+Neither: steer away from both
+= Nessuno dei due: allontanati da entrambi
+Home / Picks / Library / Settings
+= Home / Consigli / Libreria / Impostazioni
+Show or hide shortcuts
+= Mostra o nascondi le scorciatoie
+{heading_ctx} shortcuts
+= Scorciatoie: {heading_ctx}
+Close shortcuts
+= Chiudi le scorciatoie
+Later
+= Più tardi
+Play
+= Riproduci
+Resume {tag}
+= Riprendi {tag}
+Play {}
+= Riproduci {}
+Series
+= Serie
+Film
+= Film
+#{n} today
+= N. {n} oggi
+Details
+= Dettagli
+Next pick
+= Prossimo consiglio
+More picks
+= Altri consigli
+Remove from saved
+= Togli dai salvati
+Remove like
+= Togli il Mi piace
+Undo dismissal
+= Annulla “Non fa per me”
+Confirm: {label}
+= Conferma: {label}
+Keep
+= Tieni
+Leave Veylo?
+= Uscire da Veylo?
+Leave
+= Esci
+Stay
+= Resta
+Continue watching
+= Continua a guardare
+Picks for you
+= Consigliati per te
+Saved
+= Salvati
+Saved##title
+= Salvato
+Liked
+= Piaciuti
+Rate titles
+= Vota i titoli
+More
+= Altro
+Open Providers
+= Apri Provider
+Try again
+= Riprova
+Browse Home
+= Vai alla Home
+Show everything
+= Mostra tutto
+Nothing here with this filter
+= Niente con questo filtro
+Your Library shows only films or only series now.
+= Ora la Libreria mostra solo film o solo serie.
+Your Library is empty
+= La Libreria è vuota
+Titles you save, like, watch or download gather here.
+= Qui si raccolgono i titoli che salvi, che ti piacciono, che guardi o che scarichi.
+Loading your catalogs…
+= Carico i cataloghi…
+No titles yet
+= Ancora nessun titolo
+Add a provider in Settings › Providers to see titles, or check your connection.
+= Aggiungi un provider in Impostazioni › Provider per vedere i titoli, o controlla la connessione.
+Open
+= Apri
+Play download
+= Riproduci il download
+Delete download
+= Elimina il download
+Remove from Continue watching
+= Togli da Continua a guardare
+Remove from Saved
+= Togli dai Salvati
+Mark watched
+= Segna come visto
+Mark unwatched
+= Segna come non visto
+Sort and filter
+= Ordina e filtra
+Delete this download?
+= Eliminare questo download?
+{name} will be removed from this device.
+= {name} verrà tolto da questo dispositivo.
+Delete
+= Elimina
+Remove from Continue watching?
+= Togliere da Continua a guardare?
+{name} and where you left it go. Saved and liked titles stay.
+= {name} e il punto in cui l’hai lasciato spariscono. I titoli salvati e piaciuti restano.
+Remove
+= Togli
+Newest first
+= Prima i più recenti
+Title A–Z
+= Titolo A–Z
+Year
+= Anno
+Films and series
+= Film e serie
+Films
+= Film
+Order
+= Ordine
+Show
+= Mostra
+That download is no longer on this device.
+= Quel download non è più su questo dispositivo.
+Download deleted.
+= Download eliminato.
+Couldn’t delete that download.
+= Non è stato possibile eliminare il download.
+Downloads
+= Download
+Episodes
+= Episodi
+Trailers
+= Trailer
+Cast
+= Cast
+More like this
+= Simili a questo
+Series watched
+= Serie vista
+Mark series watched
+= Segna la serie come vista
+Already watched
+= Già visto
+Download best source
+= Scarica la fonte migliore
+Choose a source
+= Scegli una fonte
+Specials
+= Speciali
+Season {s}
+= Stagione {s}
+Episode {}
+= Episodio {}
+Play {name}
+= Riproduci {name}
+Season pack
+= Stagione intera
+Stream
+= Stream
+None of your providers has a stream for this title now.
+= Nessuno dei tuoi provider ha uno stream per questo titolo, adesso.
+Top picks
+= I migliori per te
+Your shortlist
+= La tua rosa
+Because you liked {}
+= Perché ti è piaciuto {}
+Under 2 hours
+= Meno di 2 ore
+Before 2000
+= Prima del 2000
+Off the beaten path
+= Fuori dai soliti giri
+Each one sharpens your picks.
+= Ogni voto affina i tuoi consigli.
+{} to rate
+= {} da votare
+{rated} rated
+= {rated} votati
+Nothing to rate right now
+= Niente da votare, per ora
+New picks arrive as your catalogs load.
+= I nuovi consigli arrivano mentre si caricano i cataloghi.
+That’s all for now
+= Per ora è tutto
+Your picks have been updated.
+= I tuoi consigli sono aggiornati.
+Undo
+= Annulla
+Done
+= Fatto
+Skip
+= Salta
+Checking your providers…
+= Controllo i tuoi provider…
+Nothing to choose here.
+= Qui non c’è nulla da scegliere.
+Hold OK on a title for more
+= Tieni premuto OK su un titolo per altre azioni
+Hold OK to use a pointer
+= Tieni premuto OK per usare un puntatore
+Last played
+= Ultimo visto
+Account
+= Account
+Playback
+= Riproduzione
+Providers
+= Provider
+Display
+= Schermo
+Privacy & About
+= Privacy e info
+Version {}
+= Versione {}
+Install add-on?
+= Installare l’add-on?
+An external link asked Veylo to add an add-on from {}.
+= Un link esterno ha chiesto a Veylo di aggiungere un add-on da {}.
+Inspect the add-on before deciding whether to install it.
+= Esamina l’add-on prima di decidere se installarlo.
+Reading the add-on from {}…
+= Leggo l’add-on da {}…
+Host: {}
+= Host: {}
+Inspect add-on
+= Esamina l’add-on
+Install
+= Installa
+Installing…
+= Installo…
+
+# Search
+A slow atmospheric science-fiction film
+= Un film di fantascienza lento e pieno d’atmosfera
+Something like Arrival
+= Qualcosa come Arrival
+A comforting film under two hours
+= Un film rassicurante sotto le due ore
+A tense thriller that happens in one night
+= Un thriller teso che si svolge in una notte
+{shown} of {total}
+= {shown} di {total}
+{count} closest to “{query}”
+= {count} più vicini a “{query}”
+{count} result for “{query}”
+= {count} risultato per “{query}”
+{count} results for “{query}”
+= {count} risultati per “{query}”
+Other
+= Altro
+Vibe
+= Atmosfera
+On-device search by mood, plot or vibe
+= Ricerca per umore, trama o atmosfera, fatta su questo dispositivo
+A quiet film about memory, shot in winter
+= Un film quieto sulla memoria, girato d’inverno
+Quiet, about memory, in winter
+= Quieto, sulla memoria, d’inverno
+Something quiet, in winter
+= Qualcosa di quieto, d’inverno
+Quiet and wintry
+= Quieto e invernale
+Clear search
+= Cancella la ricerca
+Clear
+= Cancella
+Matching stories on this device…
+= Confronto le storie su questo dispositivo…
+Searching catalogs…
+= Cerco nei cataloghi…
+The search did not finish
+= La ricerca non è arrivata in fondo
+On-device matching is unavailable right now. Nothing was lost; your words are still above.
+= Il confronto sul dispositivo non è disponibile adesso. Non hai perso nulla: le tue parole sono ancora qui sopra.
+The catalogs could not be reached. Nothing was lost; your words are still above.
+= I cataloghi non rispondono. Non hai perso nulla: le tue parole sono ancora qui sopra.
+Search by title instead
+= Cerca invece per titolo
+Nothing matched “{}”
+= Nessun risultato per “{}”
+No film in the installed catalogs sits close to those words. Try describing the mood or story, or search the exact name.
+= Nessun film nei cataloghi installati si avvicina a quelle parole. Prova a descrivere l’umore o la storia, oppure cerca il nome esatto.
+No title in the catalogs carries that name. Check the spelling, or describe it instead.
+= Nessun titolo nei cataloghi ha quel nome. Controlla come è scritto, oppure descrivilo.
+Try it as a title
+= Provalo come titolo
+Try it as a vibe
+= Provalo come atmosfera
+{names} offline — results may be incomplete.
+= {names} non risponde: i risultati possono essere incompleti.
+Films only
+= Solo film
+{unknown} without a listed runtime is hidden.
+= {unknown} senza durata indicata è nascosto.
+{unknown} without a listed runtime are hidden.
+= {unknown} senza durata indicata sono nascosti.
+None of these fit
+= Nessuno di questi va bene
+Loosen a refinement to see the rest.
+= Allenta un filtro per vedere gli altri.
+Show all results
+= Mostra tutti i risultati
+Vibe matches
+= Con quell’atmosfera
+Anime
+= Anime
+Best match: {}, {}
+= Risultato migliore: {}, {}
+Best match
+= Risultato migliore
+Say what you want in plain words. Veylo ranks the films in your installed catalogs by meaning, on this device. It is not a chatbot and cannot tell where a title streams; years and lengths in your words are hints, not filters.
+= Di’ cosa vuoi con parole tue (meglio in inglese). Veylo ordina i film dei cataloghi installati in base al significato, su questo dispositivo. Non è un chatbot e non sa dire dove si guarda un titolo; anni e durate nelle tue parole sono indizi, non filtri.
+Try asking
+= Prova a chiedere
+Recent searches
+= Ricerche recenti
+Keep history
+= Tieni la cronologia
+Clear history
+= Cancella la cronologia
+Recent
+= Recenti
+From your picks
+= Dai tuoi consigli
+Search by mood
+= Cerca per umore
+Quiet science fiction
+= Fantascienza silenziosa
+A neon city after midnight
+= Una città al neon dopo mezzanotte
+A slow-burning mystery
+= Un mistero a fuoco lento
+A summer in Italy
+= Un’estate in Italia
+Search by mood: {query}
+= Cerca per umore: {query}
+
+# Search, the field
+
+# Library
+All
+= Tutti
+Movies
+= Film
+In progress
+= In corso
+A–Z
+= A–Z
+Newest
+= Più nuovi
+Oldest
+= Più vecchi
+Most recently changed first
+= Prima quelli modificati di recente
+By title
+= Per titolo
+By release year, newest first
+= Per anno di uscita, dal più nuovo
+By release year, oldest first
+= Per anno di uscita, dal più vecchio
+{n} film
+= {n} film
+{n} films
+= {n} film
+{wm} film watched
+= {wm} film visto
+{wm} films watched
+= {wm} film visti
+{ws} series finished##one
+= {ws} serie finita
+{ws} series finished
+= {ws} serie finite
+{ip} in progress
+= {ip} in corso
+{saved} saved##one
+= {saved} salvato
+{saved} saved
+= {saved} salvati
+{sz} offline
+= {sz} offline
+{liked} liked##one
+= {liked} piaciuto
+{liked} liked
+= {liked} piaciuti
+{watched} watched##one
+= {watched} visto
+{watched} watched
+= {watched} visti
+Your taste leans {genre}
+= Genere preferito: {genre}
+Earlier
+= Prima
+Filter by title, year or genre
+= Filtra per titolo, anno o genere
+Filter library…
+= Filtra la libreria…
+Clear filter
+= Cancella il filtro
+Remove from history
+= Togli dalla cronologia
+Downloading
+= In download
+Pick from Saved
+= Scegli dai salvati
+Unsave
+= Togli dai salvati
+This week
+= Questa settimana
+Nothing in {} fits “{}”
+= Niente in {} corrisponde a “{}”
+Try a shorter word, a year or a genre.
+= Prova una parola più corta, un anno o un genere.
+Clear the filter
+= Cancella il filtro
+{} will be removed from this device.
+= {} verrà tolto da questo dispositivo.
+Retry unavailable.
+= Non si può riprovare.
+Dismiss
+= Ignora
+Consider for tonight
+= Un’idea per stasera
+Nothing watched yet
+= Ancora niente di visto
+Films and series you save, start or finish appear here.
+= I film e le serie che salvi, inizi o finisci compaiono qui.
+Find a film in Discover
+= Trova un film nella Home
+No movies in your library
+= Nessun film nella tua libreria
+Save or watch a film and it lands here.
+= Salva o guarda un film e lo trovi qui.
+No series in your library
+= Nessuna serie nella tua libreria
+Save or start a series and it lands here.
+= Salva o inizia una serie e la trovi qui.
+Find a series in Discover
+= Trova una serie nella Home
+Nothing in progress
+= Niente in corso
+Start a film or series and return here to resume where you stopped.
+= Inizia un film o una serie e torna qui per riprendere da dove eri rimasto.
+Find something to start
+= Trova qualcosa da iniziare
+No finished titles yet
+= Ancora nessun titolo finito
+You have {} saved. Finish one or mark it watched and it lands here.
+= Hai {} tra i salvati. Finiscine uno o segnalo come visto e lo trovi qui.
+Finish a film or mark it watched.
+= Finisci un film o segnalo come visto.
+Nothing saved yet
+= Ancora niente di salvato
+You liked {}. Save the ones you want to return to.
+= Ti sono piaciuti {}. Salva quelli a cui vuoi tornare.
+Open your picks
+= Apri i tuoi consigli
+Bookmark any film or series to build your watchlist.
+= Salva un film o una serie per creare la tua lista.
+No offline downloads yet
+= Ancora nessun download
+Open any title’s Sources list and tap Download to save it for offline playback.
+= Apri l’elenco Fonti di un titolo e premi Scarica per guardarlo senza connessione.
+v{APP_VERSION}
+= v{APP_VERSION}
+
+# Settings
+Automatic
+= Automatica
+GPU
+= GPU
+Direct
+= Diretta
+Spline
+= Spline
+BT.2390
+= BT.2390
+Hable
+= Hable
+Reinhard
+= Reinhard
+Passthrough
+= Nessuna
+Auto
+= Auto
+Rec.709
+= Rec.709
+P3
+= P3
+Unlimited
+= Senza limiti
+80 Mbps
+= 80 Mbps
+40 Mbps
+= 40 Mbps
+20 Mbps
+= 20 Mbps
+10 Mbps
+= 10 Mbps
+5 Mbps
+= 5 Mbps
+On
+= Sì
+Off
+= No
++3 dB
+= +3 dB
++6 dB
+= +6 dB
++9 dB
+= +9 dB
++12 dB
+= +12 dB
+Copy
+= Copia
+Display & Discovery
+= Schermo e scoperta
+Checking…
+= Controllo…
+Check updates
+= Cerca aggiornamenti
+Audio language
+= Lingua dell’audio
+Smart Play prefers streams and embedded audio tracks in this language.
+= Riproduci sceglie per prime le fonti e le tracce audio in questa lingua.
+Same as audio
+= Come l’audio
+Subtitle language
+= Lingua dei sottotitoli
+The language to look for first when you search for subtitles.
+= La lingua da cercare per prima quando cerchi i sottotitoli.
+Couldn’t save the subtitle language.
+= Non è stato possibile salvare la lingua dei sottotitoli.
+Cap Smart Play stream bitrate. Auto matches your connection (recently ~{:.0} Mbps).
+= Limita il bitrate delle fonti scelte da Riproduci. Auto si adatta alla tua connessione (di recente ~{:.0} Mbps).
+Cap Smart Play stream bitrate. Auto matches your connection speed.
+= Limita il bitrate delle fonti scelte da Riproduci. Auto si adatta alla velocità della tua connessione.
+Max streaming bitrate
+= Bitrate massimo in streaming
+Night mode
+= Modalità notte
+Compress loud scenes so dialogue stays clear at low speaker volume.
+= Attenua le scene rumorose, così i dialoghi restano chiari anche a volume basso.
+Dialogue boost
+= Dialoghi più forti
+Lift the centre dialogue channel on surround tracks.
+= Alza il canale centrale, quello dei dialoghi, nelle tracce surround.
+Spatial audio
+= Audio spaziale
+Headphone-friendly surround downmix to stereo.
+= Porta il surround in stereo pensando alle cuffie.
+Up Next countdown
+= Conto alla rovescia per il prossimo episodio
+Show a short countdown to the next episode at credits or episode end.
+= Mostra un breve conto alla rovescia per il prossimo episodio sui titoli di coda o alla fine.
+Skip intros automatically
+= Salta le sigle da solo
+Skips intros and recaps the first time they play; a button lets you undo.
+= Salta sigle e riassunti la prima volta che partono; un pulsante permette di tornare indietro.
+Hardware video decoding
+= Decodifica video hardware
+Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding.
+= Auto usa la GPU senza copie; Copia riporta i fotogrammi in memoria; No decodifica via software.
+Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.
+= Auto usa la GPU senza copie; Copia riporta i fotogrammi in memoria; No decodifica via software. Premi I durante la riproduzione per controllare.
+SSD ring cache
+= Cache su disco
+Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking.
+= Tiene su disco lo stream già letto (256 MiB), per spostarsi nel film senza scatti.
+Parallel HTTP boost
+= Download in parallelo
+Fetch high-bitrate streams over several parallel HTTP range requests.
+= Scarica gli stream ad alto bitrate con più richieste HTTP insieme.
+Prefetch sources
+= Cerca le fonti in anticipo
+Query installed stream add-ons while browsing a title page (off by default for privacy).
+= Interroga gli add-on già mentre guardi la pagina di un titolo (di norma spento, per la privacy).
+Test player
+= Prova il lettore
+Open the Sintel open-movie test stream to check decoding, audio and picture settings.
+= Apre lo stream di prova del film libero Sintel, per controllare decodifica, audio e immagine.
+Play Sintel
+= Riproduci Sintel
+Sintel · Test stream
+= Sintel · Stream di prova
+Reduce motion
+= Riduci i movimenti
+Turns off fades and animated transitions.
+= Spegne dissolvenze e transizioni animate.
+Motion preference applies to this session only.
+= La scelta sui movimenti vale solo per questa sessione.
+Play a file from this device
+= Riproduci un file da questo dispositivo
+Drop a video onto the window, or enter its path.
+= Trascina un video sulla finestra, o scrivi il suo percorso.
+Path to a video file
+= Percorso di un file video
+Video output
+= Uscita video
+Direct sends the decoder's picture straight to the display; GPU draws it first, for the picture controls. Both keep HDR on an HDR display. Automatic picks Direct where it can.
+= Diretta manda l’immagine del decoder subito allo schermo; GPU prima la ridisegna, per i controlli dell’immagine. Entrambe tengono l’HDR su uno schermo HDR. Automatica sceglie Diretta dove può.
+HDR tone mapping
+= Conversione dell’HDR
+How HDR highlights are fitted to a screen that cannot show them. Spline suits most films.
+= Come si adattano le luci dell’HDR a uno schermo che non può mostrarle. Spline va bene per quasi tutti i film.
+HDR target brightness (nits)
+= Luminosità di riferimento dell’HDR (nit)
+Reference peak brightness HDR highlights are tone-mapped to (203 nits is SDR reference white).
+= Il picco di luminosità a cui si portano le luci dell’HDR (203 nit è il bianco di riferimento SDR).
+Dynamic peak detection
+= Picco misurato scena per scena
+Follow each scene’s measured peak brightness instead of static HDR metadata.
+= Segue la luminosità misurata in ogni scena invece dei metadati HDR fissi.
+HDR contrast recovery
+= Recupero del contrasto HDR
+Preserve local highlight contrast after tone-mapping.
+= Conserva il contrasto nei dettagli luminosi dopo la conversione.
+Perceptual gamut mapping (Oklab)
+= Colori adattati alla percezione (Oklab)
+Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping.
+= Porta i colori HDR fuori gamma in Oklab, seguendo la percezione, invece di tagliarli.
+SDR colour gamut
+= Gamma dei colori SDR
+Auto uses Display P3 on a wide-gamut screen.
+= Auto usa Display P3 su uno schermo ad ampia gamma.
+CAS sharpness
+= Nitidezza CAS
+Contrast Adaptive Sharpening filter during video playback.
+= Filtro di nitidezza adattiva (CAS) durante la riproduzione.
+Deband
+= Riduzione delle bande
+Smooth compression colour banding in dark gradients.
+= Ammorbidisce le bande di colore da compressione nelle sfumature scure.
+BetterPosters & charts
+= BetterPosters e classifiche
+Use BetterPosters (btttr.cc) for tagged posters and trending charts.
+= Usa BetterPosters (btttr.cc) per le locandine con le etichette e le classifiche del momento.
+Hide watched in Picks
+= Nascondi i già visti nei Consigli
+Leave out films and series you already finished watching when choosing tonight’s pairs.
+= Lascia fuori i film e le serie che hai già finito quando si scelgono le coppie della serata.
+Reset learned taste
+= Azzera i gusti imparati
+Forget every Picks duel vote and learned taste profile on this device. Your Library and watch history stay untouched.
+= Dimentica ogni voto dei duelli e i gusti imparati su questo dispositivo. Libreria e cronologia restano come sono.
+Reset taste
+= Azzera i gusti
+Reset learned taste?
+= Azzerare i gusti imparati?
+Reset
+= Azzera
+Every Picks vote and the taste learned on this device go. Your Library and history stay.
+= Spariscono tutti i voti dei Consigli e i gusti imparati su questo dispositivo. Libreria e cronologia restano.
+Learned taste reset.
+= Gusti azzerati.
+App update
+= Aggiornamento dell’app
+Keyboard shortcuts
+= Scorciatoie da tastiera
+View keyboard shortcuts for browsing, search and playback (or press ? anytime).
+= Le scorciatoie per navigare, cercare e riprodurre (o premi ? quando vuoi).
+View
+= Vedi
+Watch history export & import
+= Esporta e importa la cronologia
+Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.
+= Esporta la cronologia in JSON, o importala da JSON di Veylo, JSON di Trakt o CSV di IMDb.
+Export
+= Esporta
+Import
+= Importa
+Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:
+= Incolla un’esportazione JSON di Veylo, il JSON dei visti di Trakt o il CSV dei voti di IMDb:
+Paste JSON or CSV here…
+= Incolla qui JSON o CSV…
+Paste
+= Incolla
+Clipboard is empty.
+= Gli appunti sono vuoti.
+Import history
+= Importa la cronologia
+Opt-in diagnostics
+= Diagnostica facoltativa
+Share redacted crash, playback and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.
+= Condividi dati ripuliti su arresti, riproduzione e prestazioni per migliorare Veylo. Link degli add-on, token e cronologia non vengono mai inviati.
+Diagnostics report
+= Rapporto di diagnostica
+Inspect or copy a redacted report of recent playback and app events.
+= Leggi o copia un rapporto ripulito sugli ultimi eventi della riproduzione e dell’app.
+Copy report
+= Copia il rapporto
+Redacted diagnostics copied.
+= Diagnostica ripulita copiata.
+Could not copy diagnostics.
+= Non è stato possibile copiare la diagnostica.
+Hide
+= Nascondi
+Open-source licences
+= Licenze open source
+Veylo’s own licence and notices for third-party libraries and assets.
+= La licenza di Veylo e gli avvisi per le librerie e i materiali di terzi.
+Hide licences
+= Nascondi le licenze
+View licences
+= Vedi le licenze
+Veylo License
+= Licenza di Veylo
+Third-Party Notices
+= Avvisi di terze parti
+Privacy policy
+= Informativa sulla privacy
+How Veylo handles your data.
+= Come Veylo tratta i tuoi dati.
+Open policy
+= Apri l’informativa
+Metadata and ratings
+= Metadati e voti
+TVmaze.com
+= TVmaze.com
+
+# Settings, providers
+No providers installed yet.
+= Ancora nessun provider installato.
+Built in
+= Integrato
+Working…
+= Attendi…
+Configure
+= Configura
+Update {}
+= Aggiorna {}
+Remove {}?
+= Togliere {}?
+Its catalogs and sources leave Veylo. You can add it again later.
+= I suoi cataloghi e le sue fonti lasciano Veylo. Potrai aggiungerlo di nuovo.
+Add a provider
+= Aggiungi un provider
+Link
+= Link
+Bundle
+= Pacchetto
+Stremio
+= Stremio
+Directory
+= Elenco
+Add-ons bring catalogs and playback sources. Links are hidden while you type, and installed links are never displayed.
+= Gli add-on portano cataloghi e fonti da riprodurre. I link sono nascosti mentre scrivi, e quelli installati non vengono mai mostrati.
+Add-on link
+= Link dell’add-on
+Paste an add-on manifest link
+= Incolla il link del manifest di un add-on
+Export your custom add-ons as a portable JSON bundle, or paste a Veylo bundle, Stremio collection, or one manifest link per line to import.
+= Esporta i tuoi add-on in un pacchetto JSON, oppure incolla un pacchetto di Veylo, una raccolta di Stremio o un link per riga da importare.
+Export bundle
+= Esporta il pacchetto
+Paste bundle JSON or manifest links (one per line)…
+= Incolla il JSON del pacchetto o i link dei manifest (uno per riga)…
+Import bundle
+= Importa il pacchetto
+One-time on-device import of your own add-ons from your Stremio account. Your credentials are used only for this call and are never stored.
+= Importa una volta sola, su questo dispositivo, gli add-on del tuo account Stremio. Le credenziali servono solo per questa chiamata e non vengono mai salvate.
+Stremio email
+= Email di Stremio
+Password
+= Password
+Import from Stremio
+= Importa da Stremio
+Browse any user-supplied Stremio add-on directory JSON URL. Veylo ships with zero pre-installed stream directories.
+= Sfoglia un elenco di add-on Stremio dal suo indirizzo JSON. Veylo non include nessun elenco di stream.
+Load
+= Carica
+Installed
+= Installato
+
+# Home and Picks
+For you
+= Per te
+Explore a mood
+= Esplora un umore
+No matching films
+= Nessun film corrisponde
+Finding your next film
+= Cerco il tuo prossimo film
+Discover films
+= Scopri i film
+Show all
+= Mostra tutti
+No titles available. Check your connection or providers.
+= Nessun titolo disponibile. Controlla la connessione o i provider.
+Because you liked {}: {}
+= Perché ti è piaciuto {}: {}
+Beyond the top ten in your catalogs
+= Oltre i primi dieci dei tuoi cataloghi
+Like a film to shape your picks
+= Metti Mi piace a un film per guidare i consigli
+Selected for you
+= Scelto per te
+From your catalogs
+= Dai tuoi cataloghi
+Back to the duel
+= Torna al duello
+That is tonight’s duel. Start a new night for fresh pairs.
+= Il duello di stasera finisce qui. Inizia una nuova serata per altre coppie.
+New night
+= Nuova serata
+Clear influence
+= Togli l’influenza
+More like {}
+= Simili a {}
+More to explore
+= Altro da esplorare
+Resume {}
+= Riprendi {}
+Continue
+= Continua
+Enter 4 digits
+= Scrivi 4 cifre
+From must be ≤ To
+= Da deve essere ≤ A
+Live
+= Dal vero
+Filters
+= Filtri
+now
+= oggi
+Taste {n}/5
+= Gusti {n}/5
+{votes} vote
+= {votes} voto
+{votes} votes
+= {votes} voti
+Taste {n}/5 · {votes}
+= Gusti {n}/5 · {votes}
+Tonight’s taste meter ({n} of 5): fills as you keep titles so Picks learns your mood.
+= I gusti di stasera ({n} su 5): si riempie man mano che tieni dei titoli, così i Consigli imparano il tuo umore.
+Tonight’s taste meter ({n} of 5, {votes}): how well Picks knows your mood tonight.
+= I gusti di stasera ({n} su 5, {votes}): quanto i Consigli conoscono il tuo umore di stasera.
+No picks kept yet
+= Ancora nessun titolo tenuto
+Titles you keep land here, best first.
+= I titoli che tieni finiscono qui, il migliore per primo.
+Like {name}, which you kept
+= Come {name}, che hai tenuto
+Close to {name}, which you liked
+= Vicino a {name}, che ti è piaciuto
+Fits tonight’s {mood} mood
+= Adatto all’umore di stasera: {mood}
+Something different to test the water
+= Qualcosa di diverso, per sondare il terreno
+Fits your taste tonight
+= Adatto ai tuoi gusti di stasera
+Tonight
+= Stasera
+Tonight’s taste meter: {} of 5
+= I gusti di stasera: {} su 5
+Keep the one you’d rather watch. Picks learns as you go.
+= Tieni quello che guarderesti più volentieri. I Consigli imparano strada facendo.
+Getting to know tonight…
+= Conosco la serata…
+Leaning
+= Tendenza
+Tap to remove mood
+= Tocca per togliere l’umore
+Saved only
+= Solo salvati
+Mood
+= Umore
+Reset tonight
+= Azzera la serata
+Keep tonight
+= Tieni la serata
+Pick a mood or describe one. Picks leans toward it all night; tap again to drop it.
+= Scegli un umore o descrivilo. I Consigli lo seguono per tutta la serata; toccalo di nuovo per toglierlo.
+Add
+= Aggiungi
+Describe a mood: “slow-burn heist in the snow”
+= Descrivi un umore: “slow-burn heist in the snow”
+Clear moods
+= Togli gli umori
+Both
+= Entrambi
+Hide watched
+= Nascondi i visti
+Years
+= Anni
+From
+= Da
+To
+= A
+Clear years
+= Togli gli anni
+Any genre
+= Ogni genere
+Clear filters
+= Togli i filtri
+That is tonight’s duel
+= Il duello di stasera finisce qui
+Every title here had its turn. Start a new night for fresh pairs.
+= Ogni titolo ha avuto il suo turno. Inizia una nuova serata per altre coppie.
+Nothing matches these filters
+= Niente corrisponde a questi filtri
+Loosen a filter or clear tonight’s moods to see fresh pairs.
+= Allenta un filtro o togli gli umori di stasera per vedere altre coppie.
+Neither
+= Nessuno
+Compare the other title
+= Confronta l’altro titolo
+Browse all
+= Sfoglia tutti
+Shortlist
+= La rosa
+Open {}
+= Apri {}
+Remove from shortlist
+= Togli dalla rosa
+Keep {}
+= Tieni {}
+Save to Library
+= Salva nella Libreria
+Feels
+= Sa di
+
+# Title pages
+1 episode
+= 1 episodio
+{total} episodes
+= {total} episodi
+Certificate
+= Classificazione
+Released
+= Uscita
+Country
+= Paese
+Language
+= Lingua
+Original language
+= Lingua originale
+Awards
+= Premi
+Also known as
+= Conosciuto anche come
+Directed by {d}
+= Regia di {d}
+Production
+= Produzione
+Season {n}
+= Stagione {n}
+Play episode {}: {name}
+= Riproduci l’episodio {}: {name}
+Up next
+= Il prossimo
+Sources for episode {}
+= Fonti per l’episodio {}
+Mark episode {} as not watched
+= Segna l’episodio {} come non visto
+Mark episode {} as watched
+= Segna l’episodio {} come visto
+Show fewer
+= Mostra meno
+Show all {} episodes
+= Mostra tutti i {} episodi
+Video
+= Video
+{label}, plays in Veylo
+= {label}, si apre in Veylo
+Play in Veylo
+= Riproduci in Veylo
+Search for {name}
+= Cerca {name}
+Still
+= Fotogramma
+No episodes are listed for this series.
+= Per questa serie non c’è nessun episodio in elenco.
+Trailers & Clips
+= Trailer e clip
+Website
+= Sito web
+Collection
+= Saga
+Stills
+= Fotogrammi
+Scores
+= Voti
+Crew
+= Troupe
+Studios
+= Case di produzione
+No matching direct streams. Check your providers in Settings.
+= Nessuno stream diretto corrisponde. Controlla i provider nelle Impostazioni.
+Torrent
+= Torrent
+External
+= Esterno
+Download
+= Scarica
+
+# Account and sync
+Sign-in QR code
+= Codice QR per l’accesso
+Account & Sync
+= Account e sincronizzazione
+Accounts aren't set up in this build
+= Gli account non sono attivi in questa versione
+This build was made without the account service's values, so sign-in and sync are off. Your library stays on this device.
+= Questa versione è stata creata senza i dati del servizio account: accesso e sincronizzazione sono spenti. La libreria resta su questo dispositivo.
+Key needed
+= Serve la chiave
+E2EE active
+= Cifratura attiva
+Hide email
+= Nascondi l’email
+Show email
+= Mostra l’email
+Syncing…
+= Sincronizzo…
+Sync now
+= Sincronizza ora
+This account has encrypted cloud data (library, settings and add-ons) from another device. Enter its Recovery Key below to unlock and install them here.
+= Questo account ha dati cifrati nel cloud (libreria, impostazioni e add-on) da un altro dispositivo. Scrivi qui sotto la sua Chiave di recupero per sbloccarli e portarli qui.
+Library, progress, likes, preferences and add-ons are AES-256-GCM encrypted on this device. Keep a copy of your Recovery Key for new devices.
+= Libreria, avanzamento, Mi piace, preferenze e add-on vengono cifrati con AES-256-GCM su questo dispositivo. Tieni una copia della Chiave di recupero per i nuovi dispositivi.
+End-to-end encryption key
+= Chiave di cifratura end-to-end
+Reveal
+= Mostra
+Recovery Key copied. Keep it somewhere safe.
+= Chiave di recupero copiata. Tienila in un posto sicuro.
+Couldn't copy to the clipboard.
+= Non è stato possibile copiare negli appunti.
+Recovery Key (VEYLO-…)
+= Chiave di recupero (VEYLO-…)
+Unlocking…
+= Sblocco…
+Unlock & sync
+= Sblocca e sincronizza
+Sign in another device
+= Accedi su un altro dispositivo
+Transfers your account, Recovery Key and add-ons. On the other device choose Link from Veylo, then paste its code or sign-in link here (not the six digits: those only confirm the match).
+= Trasferisce account, Chiave di recupero e add-on. Sull’altro dispositivo scegli Collega da Veylo, poi incolla qui il suo codice o il link di accesso (non le sei cifre: quelle confermano solo la corrispondenza).
+Enter code
+= Scrivi il codice
+Sign-in code or link
+= Codice o link di accesso
+Check code
+= Controlla il codice
+Verification code: {}
+= Codice di verifica: {}
+Verification code: {check}
+= Codice di verifica: {check}
+Confirm that the other device shows {}. This shares your session, encryption key and add-ons with it.
+= Conferma che l’altro dispositivo mostra {}. Così condividi con lui sessione, chiave di cifratura e add-on.
+Confirming…
+= Confermo…
+Confirm
+= Conferma
+Session & cloud data
+= Sessione e dati nel cloud
+Signing out keeps your library on this device. Deleting removes your account and all its encrypted cloud data.
+= Se esci, la libreria resta su questo dispositivo. Se elimini, spariscono l’account e tutti i suoi dati cifrati nel cloud.
+Sign out
+= Esci
+Sign out?
+= Uscire dall’account?
+Your library stays on this device.
+= La libreria resta su questo dispositivo.
+Delete account
+= Elimina l’account
+Delete your account?
+= Eliminare il tuo account?
+Your account and all its encrypted cloud data are removed for good. The library on this device stays.
+= L’account e tutti i suoi dati cifrati nel cloud vengono eliminati per sempre. La libreria su questo dispositivo resta.
+Keep account
+= Tieni l’account
+Deleting…
+= Elimino…
+Confirm delete
+= Conferma l’eliminazione
+Sign in to end-to-end encrypt and sync your library, progress, likes, preferences and add-ons across devices.
+= Accedi per sincronizzare tra i dispositivi, con cifratura end-to-end, libreria, avanzamento, Mi piace, preferenze e add-on.
+Preparing QR…
+= Preparo il QR…
+Waiting for phone…
+= Aspetto il telefono…
+Sign in with phone
+= Accedi con il telefono
+Signing in…
+= Accesso…
+Sign in with Google
+= Accedi con Google
+Opening browser…
+= Apro il browser…
+Finish in browser…
+= Finisci nel browser…
+Browser / Email
+= Browser / Email
+Cancel sign-in
+= Annulla l’accesso
+Sign in in browser
+= Accedi dal browser
+Link from Veylo
+= Collega da Veylo
+Email & password
+= Email e password
+Email
+= Email
+Sign in
+= Accedi
+Creating…
+= Creo…
+Create account
+= Crea un account
+Forgot password?
+= Password dimenticata?
+Preparing sign-in…
+= Preparo l’accesso…
+Sign-in didn't start.
+= L’accesso non è partito.
+Scan this QR code with your phone camera, check that the verification code matches, and sign in with Google or email. This TV signs in automatically.
+= Inquadra questo codice QR con la fotocamera del telefono, controlla che il codice di verifica sia lo stesso e accedi con Google o email. Questa TV accede da sola.
+Finish signing in with Google or email in your browser — or scan this QR code with your phone camera. Veylo signs in automatically as soon as you return.
+= Completa l’accesso con Google o email nel browser, oppure inquadra questo codice QR con il telefono. Veylo accede da solo appena torni qui.
+Open browser
+= Apri il browser
+Copy link
+= Copia il link
+Sign-in link copied. Open it in any browser to finish.
+= Link di accesso copiato. Aprilo in un browser qualsiasi per finire.
+New code
+= Nuovo codice
+Making a sign-in code…
+= Creo un codice di accesso…
+No sign-in code yet.
+= Ancora nessun codice di accesso.
+On a signed-in Veylo device, open Settings > Account & Sync > Sign in another device. Scan or enter this code to transfer your account, Recovery Key and add-ons automatically.
+= Su un dispositivo dove hai già fatto l’accesso a Veylo, apri Impostazioni > Account e sincronizzazione > Accedi su un altro dispositivo. Inquadra o scrivi questo codice per trasferire da sé account, Chiave di recupero e add-on.
+Hide sign-in code
+= Nascondi il codice di accesso
+Show sign-in code
+= Mostra il codice di accesso
+Sign-in code copied.
+= Codice di accesso copiato.
+Not synced yet
+= Non ancora sincronizzato
+Synced just now
+= Sincronizzato proprio ora
+Synced {} min ago
+= Sincronizzato {} min fa
+Synced {} h ago
+= Sincronizzato {} h fa
+Synced {} d ago
+= Sincronizzato {} g fa
+Not a web address
+= Non è un indirizzo web
+Couldn't open the browser
+= Non è stato possibile aprire il browser
+Something went wrong. Try again.
+= Qualcosa è andato storto. Riprova.
+Linked device
+= Dispositivo collegato
+Settings and add-ons arrived from your account.
+= Impostazioni e add-on sono arrivati dal tuo account.
+Settings and add-ons arrived from {from}.
+= Impostazioni e add-on sono arrivati da {from}.
+Sign-in cancelled.
+= Accesso annullato.
+Recovery Key applied ({took} in, {sent} out).
+= Chiave di recupero applicata ({took} ricevuti, {sent} inviati).
+Everything is up to date.
+= È tutto aggiornato.
+Synced: {took} in, {sent} out.
+= Sincronizzato: {took} ricevuti, {sent} inviati.
+Check your email for a link to choose a new password.
+= Controlla l’email: c’è un link per scegliere una nuova password.
+Sign-in isn't set up correctly in this build.
+= In questa versione l’accesso non è configurato bene.
+{}. Scan the QR code or copy the link instead.
+= {}. Inquadra il codice QR oppure copia il link.
+Finish signing in in your browser — Veylo will pick it up automatically.
+= Completa l’accesso nel browser: Veylo se ne accorge da solo.
+Signed in.
+= Accesso fatto.
+Device linked and signed in.
+= Dispositivo collegato, accesso fatto.
+Sign-in approved. Check the other device.
+= Accesso approvato. Guarda l’altro dispositivo.
+Account deleted.
+= Account eliminato.
+Google sign-in isn't set up in this build.
+= In questa versione l’accesso con Google non è configurato.
+Signed in with Google.
+= Accesso fatto con Google.
+Google sign-in didn't work. Try again.
+= L’accesso con Google non è riuscito. Riprova.
+Google sign-in didn't work: {msg}
+= L’accesso con Google non è riuscito: {msg}
+Sign-in took too long. Try again.
+= L’accesso ha impiegato troppo tempo. Riprova.
+Browser opened — finish signing in there and Veylo will pick it up.
+= Browser aperto: completa lì l’accesso e Veylo se ne accorge da solo.
+Account created.
+= Account creato.
+Type your email first.
+= Scrivi prima la tua email.
+Signed out. Your library stays on this device.
+= Sei uscito dall’account. La libreria resta su questo dispositivo.
+That sign-in request expired. Try again.
+= Quella richiesta di accesso è scaduta. Riprova.
+
+# Shared controls
+Scroll left
+= Scorri a sinistra
+Scroll right
+= Scorri a destra
+IMDb {v} out of 10
+= IMDb {v} su 10
+Tomatometer {v} percent
+= Tomatometer {v} per cento
+Metascore {v} out of 100
+= Metascore {v} su 100
+Opens in your browser
+= Si apre nel browser
+
+# Player
+Display P3
+= Display P3
+Sharpness {}
+= Nitidezza {}
+Deband {}
+= Riduzione delle bande {}
+HDR tone map {}
+= Conversione HDR {}
+HDR target {} nits
+= Riferimento HDR {} nit
+Dynamic peak on
+= Picco dinamico attivo
+Dynamic peak off
+= Picco dinamico spento
+Contrast recovery {}
+= Recupero del contrasto {}
+Perceptual gamut on
+= Gamma percettiva attiva
+Perceptual gamut off
+= Gamma percettiva spenta
+Output gamut {}
+= Gamma in uscita {}
+Applies from the next source
+= Vale dalla prossima fonte
+Track {n}
+= Traccia {n}
+Timed text
+= Testo a tempo
+{n} ch
+= {n} canali
+Track
+= Traccia
+Sound
+= Suono
+Volume
+= Volume
+Reset EQ
+= Azzera l’equalizzatore
+Timing
+= Sincronia
+Audio delay
+= Ritardo dell’audio
+Forced
+= Forzati
+Subtitle delay
+= Ritardo dei sottotitoli
+Online subtitles
+= Sottotitoli online
+Any
+= Qualsiasi
+Search online
+= Cerca online
+Levels
+= Livelli
+Enhancement & HDR
+= Miglioramenti e HDR
+Sharpness (CAS)
+= Nitidezza (CAS)
+HDR tone map
+= Conversione HDR
+HDR target
+= Riferimento HDR
+{} nits
+= {} nit
+Dynamic peak
+= Picco dinamico
+Contrast recovery
+= Recupero del contrasto
+Perceptual gamut (Oklab)
+= Gamma percettiva (Oklab)
+Output gamut
+= Gamma in uscita
+Scaling
+= Ridimensionamento
+High quality scaling
+= Alta qualità
+Reset picture
+= Azzera l’immagine
+Streaming
+= Streaming
+SSD ring cache (256 MiB)
+= Cache su disco (256 MiB)
+Appearance
+= Aspetto
+Size
+= Dimensione
+Position
+= Posizione
+Colour
+= Colore
+Background box
+= Riquadro di sfondo
+Reset subtitle style
+= Azzera lo stile dei sottotitoli
+Chapter {}
+= Capitolo {}
+Normal
+= Normale
+{v}×
+= {v}×
+{m} minutes
+= {m} minuti
+Pauses in {}
+= Pausa tra {}
+End of current video
+= Alla fine di questo video
+Stops when this video ends
+= Si ferma quando finisce questo video
+Runtime
+= Durata
+Picture
+= Immagine
+Format
+= Formato
+Decoder
+= Decoder
+Audio
+= Audio
+Network
+= Rete
+Buffer
+= Buffer
+{:.0} s ahead
+= {:.0} s di anticipo
+Frames
+= Fotogrammi
+{} decoded · {} dropped
+= {} decodificati · {} persi
+Stats overlay
+= Statistiche a schermo
+Playback diagnostics
+= Diagnostica della riproduzione
+Space / K
+= Spazio / K
+Play or pause
+= Riproduci o metti in pausa
+Left / Right
+= Sinistra / Destra
+Back or forward 10 seconds
+= Indietro o avanti di 10 secondi
+Page Up / Page Down
+= Pag su / Pag giù
+Previous or next chapter
+= Capitolo precedente o successivo
+Back to the start
+= Torna all’inizio
+S / Enter
+= S / Invio
+Skip intro or recap, or undo the skip
+= Salta la sigla o il riassunto, o annulla il salto
+Next episode or clip
+= Prossimo episodio o clip
+Up / Down
+= Su / Giù
+Show the controls and move between them
+= Mostra i comandi e spostati tra loro
+Next control
+= Comando successivo
+Mute
+= Togli l’audio
+Next subtitle track
+= Traccia di sottotitoli successiva
+Fit, fill, stretch
+= Adatta, riempi, estendi
+Full screen
+= Schermo intero
+Double-click
+= Doppio clic
+Shift+I
+= Maiusc+I
+Expand or compact the stats HUD
+= Allarga o riduci le statistiche
+Set or clear A-B loop
+= Imposta o togli la ripetizione A-B
+Next frame while paused
+= Fotogramma successivo, in pausa
+Close a panel, leave full screen, then go back
+= Chiudi un pannello, esci dallo schermo intero, poi torna indietro
+Flat
+= Piatto
+Cinema
+= Cinema
+Bass
+= Bassi
+Vocal
+= Voce
+Treble
+= Alti
+Custom
+= Personale
+Subtitles
+= Sottotitoli
+Switch source
+= Cambia fonte
+Chapters
+= Capitoli
+Playback speed
+= Velocità
+Sleep timer
+= Timer di spegnimento
+Next
+= Prossimo
+Next clip
+= Prossima clip
+Stretch
+= Estendi
+Fit
+= Adatta
+Fill
+= Riempi
+Downloaded
+= Scaricati
+Volume: muted
+= Volume: muto
+Volume {}%
+= Volume {}%
+Unable to play this source
+= Questa fonte non si può riprodurre
+Trying another source…
+= Provo un’altra fonte…
+Subtitles: {label}
+= Sottotitoli: {label}
+Subtitles: {label} (forced)
+= Sottotitoli: {label} (forzati)
+A-B loop off
+= Ripetizione A-B tolta
+Opening again…
+= Riapro…
+Trying the next source…
+= Provo la prossima fonte…
+Switching source…
+= Cambio fonte…
+Slow connection. Loading ahead… {percent}%
+= Connessione lenta. Carico in anticipo… {percent}%
+No connection. Playback goes on when it is back.
+= Nessuna connessione. La riproduzione riparte quando torna.
+Loading picture…
+= Carico l’immagine…
+End
+= Fine
+Sleep timer: {label}
+= Timer di spegnimento: {label}
+Back (Esc)
+= Indietro (Esc)
+Replay
+= Da capo
+Pause
+= Pausa
+Back 10 seconds
+= Indietro di 10 secondi
+Forward 10 seconds
+= Avanti di 10 secondi
+Unmute (M)
+= Riattiva l’audio (M)
+Mute (M)
+= Togli l’audio (M)
+Picture size: {word} (Z)
+= Formato dell’immagine: {word} (Z)
+Leave full screen (F)
+= Esci dallo schermo intero (F)
+Full screen (F)
+= Schermo intero (F)
+Play the next episode (N)
+= Riproduci il prossimo episodio (N)
+Play the next clip (N)
+= Riproduci la prossima clip (N)
+Opening the next episode…
+= Apro il prossimo episodio…
+Opening the next clip…
+= Apro la prossima clip…
+Picture in picture
+= Finestra mobile
+Playback speed ({speed_label})
+= Velocità ({speed_label})
+Sleep timer: pauses in {}
+= Timer di spegnimento: pausa tra {}
+Sleep timer: end of current video
+= Timer di spegnimento: alla fine di questo video
+Sleep timer: off
+= Timer di spegnimento: spento
+Audio: {v}
+= Audio: {v}
+Subtitles: {} (C)
+= Sottotitoli: {} (C)
+Chapters: {n}
+= Capitoli: {n}
+Picture: adjusted
+= Immagine: regolata
+Details (I for stats)
+= Dettagli (I per le statistiche)
+Picture reset
+= Immagine azzerata
+Opening the episode…
+= Apro l’episodio…
+Opening the clip…
+= Apro la clip…
+Undo skip
+= Annulla il salto
+Skip recap
+= Salta il riassunto
+Skip intro
+= Salta la sigla
+UP NEXT · {secs}S
+= TRA POCO · {secs}S
+UP NEXT
+= TRA POCO
+Play now
+= Riproduci ora
+Start over
+= Ricomincia
+Exit full screen
+= Esci dallo schermo intero
+Brightness
+= Luminosità
+Could not jump there
+= Non è stato possibile saltare lì
+Could not resume there; playing from the start
+= Non è stato possibile riprendere da lì; si parte dall’inizio
+Could not switch the audio track
+= Non è stato possibile cambiare traccia audio
+Could not switch the subtitles
+= Non è stato possibile cambiare i sottotitoli
+Ends at {h:02}:{m:02}
+= Finisce alle {h:02}:{m:02}
+Searching online subtitles…
+= Cerco i sottotitoli online…
+Loading subtitle…
+= Carico i sottotitoli…
+Online subtitles are unavailable
+= I sottotitoli online non sono disponibili
+No online subtitles available
+= Nessun sottotitolo online disponibile
+No subtitles in that language for this video
+= Nessun sottotitolo in quella lingua per questo video
+Could not load subtitle
+= Non è stato possibile caricare i sottotitoli
+Could not confirm the subtitle
+= Non è stato possibile verificare i sottotitoli
+Subtitle
+= Sottotitoli
+Subtitles: {label} (forced, downloaded)
+= Sottotitoli: {label} (forzati, scaricati)
+Subtitles: {label} (downloaded)
+= Sottotitoli: {label} (scaricati)
+Subtitles: {language}
+= Sottotitoli: {language}
+Contrast
+= Contrasto
+Saturation
+= Saturazione
+Gamma
+= Gamma
+Bone
+= Avorio
+White
+= Bianco
+Yellow
+= Giallo
+Cyan
+= Ciano
+High quality scaling {}
+= Alta qualità: {}
+Subtitle size {}
+= Dimensione dei sottotitoli {}
+Subtitle position {}
+= Posizione dei sottotitoli {}
+Subtitle box {}
+= Riquadro dei sottotitoli: {}
+Subtitle colour {}
+= Colore dei sottotitoli: {}
+Subtitle style reset
+= Stile dei sottotitoli azzerato
+Source {}
+= Fonte {}
+Special {}
+= Speciale {}
+Trailer {}
+= Trailer {}
+{} of {} episode watched
+= {} episodio su {} visto
+{} of {} episodes watched
+= {} episodi su {} visti
+{} episode
+= {} episodio
+{} episodes
+= {} episodi
+Episodes are still loading.
+= Gli episodi si stanno ancora caricando.
+No episode has aired yet.
+= Nessun episodio è ancora uscito.
+
+# Messages
+Veylo could not open its data folder.
+= Veylo non riesce ad aprire la sua cartella dei dati.
+Veylo could not open its window.
+= Veylo non riesce ad aprire la sua finestra.
+Veylo could not open its window: this computer's graphics driver could not start the graphics Veylo draws with. Installing the latest graphics driver from the maker of the graphics card (Intel, AMD or NVIDIA) usually fixes this.
+= Veylo non riesce ad aprire la sua finestra: il driver grafico di questo computer non avvia la grafica con cui Veylo disegna. Di solito basta installare l’ultimo driver dal sito di chi produce la scheda grafica (Intel, AMD o NVIDIA).
+The television shows the picture itself.
+= L’immagine la mostra direttamente la televisione.
+HDR is tone-mapped for this surface.
+= L’HDR viene convertito per questo schermo.
+HDR is tone-mapped to SDR (turned off for testing).
+= L’HDR viene convertito in SDR (spento per prova).
+HDR films are sent to the display as they are. No Dolby Vision decoder: Dolby Vision plays as HDR10 or tone-mapped.
+= I film HDR arrivano allo schermo così come sono. Manca un decoder Dolby Vision: il Dolby Vision si vede in HDR10 o convertito.
+HDR films are sent to the display as they are.
+= I film HDR arrivano allo schermo così come sono.
+This source streams only and can’t be downloaded.
+= Questa fonte è solo in streaming: non si può scaricare.
+This source streams only and can’t be downloaded
+= Questa fonte è solo in streaming: non si può scaricare
+None of the sources tried could be opened.
+= Nessuna delle fonti provate si è aperta.
+This trailer could not be loaded. {reason}
+= Non è stato possibile caricare questo trailer. {reason}
+From the archive
+= Dall’archivio
+Veylo {} is available in Settings, Privacy & About
+= Veylo {} è disponibile in Impostazioni, Privacy e info
+No playable trailer for this title.
+= Nessun trailer da riprodurre per questo titolo.
+This trailer could not be played.
+= Non è stato possibile riprodurre questo trailer.
+Choose an existing video file.
+= Scegli un file video che esiste.
+Unable to play this file.
+= Questo file non si può riprodurre.
+Finding a source to download…
+= Cerco una fonte da scaricare…
+Already available in Downloads.
+= È già nei Download.
+Download started.
+= Download iniziato.
+Download unavailable.
+= Download non disponibile.
+This source could not be opened.
+= Non è stato possibile aprire questa fonte.
+This episode could not be opened.
+= Non è stato possibile aprire questo episodio.
+This clip could not be opened.
+= Non è stato possibile aprire questa clip.
+Could not remove from history.
+= Non è stato possibile toglierlo dalla cronologia.
+Vibe search unavailable. Try a title instead.
+= La ricerca per atmosfera non è disponibile. Prova con un titolo.
+Catalog search unavailable. Try again.
+= La ricerca nei cataloghi non è disponibile. Riprova.
+Provider installed.
+= Provider installato.
+Could not save this change.
+= Non è stato possibile salvare la modifica.
+No custom add-ons to export.
+= Nessun add-on tuo da esportare.
+Exported {count} add-on to clipboard & veylo-addons-bundle.json.
+= {count} add-on esportato negli appunti e in veylo-addons-bundle.json.
+Exported {count} add-ons to clipboard & veylo-addons-bundle.json.
+= {count} add-on esportati negli appunti e in veylo-addons-bundle.json.
+Saved {count} add-on to veylo-addons-bundle.json.
+= {count} add-on salvato in veylo-addons-bundle.json.
+Saved {count} add-ons to veylo-addons-bundle.json.
+= {count} add-on salvati in veylo-addons-bundle.json.
+Imported {ok} add-ons ({failed} could not be installed).
+= {ok} add-on importati ({failed} non installati).
+Imported {ok} add-on.
+= {ok} add-on importato.
+Imported {ok} add-ons.
+= {ok} add-on importati.
+Could not install {failed} add-ons.
+= Non è stato possibile installare {failed} add-on.
+All add-ons in that list are already installed.
+= Tutti gli add-on di quell’elenco sono già installati.
+No add-ons found in that directory.
+= Nessun add-on in quell’elenco.
+Loaded {n} add-on from directory.
+= {n} add-on caricato dall’elenco.
+Loaded {n} add-ons from directory.
+= {n} add-on caricati dall’elenco.
+Watch history copied to clipboard.
+= Cronologia copiata negli appunti.
+Could not copy watch history to clipboard.
+= Non è stato possibile copiare la cronologia negli appunti.
+Nothing new to import: your history already has it all.
+= Niente di nuovo da importare: la cronologia ha già tutto.
+Imported {n} title into your history.
+= {n} titolo importato nella cronologia.
+Imported {n} titles into your history.
+= {n} titoli importati nella cronologia.
+Provider removed.
+= Provider tolto.
+Could not remove this provider.
+= Non è stato possibile togliere questo provider.
+Provider updated.
+= Provider aggiornato.
+Could not update this provider.
+= Non è stato possibile aggiornare questo provider.
+Could not install this provider.
+= Non è stato possibile installare questo provider.
+No playable source. Add a provider in Settings.
+= Nessuna fonte da riprodurre. Aggiungi un provider nelle Impostazioni.
+Your providers have nothing to play for this title right now. Try again later.
+= I tuoi provider non hanno nulla per questo titolo, adesso. Riprova più tardi.
+This source is still preparing the file. Try again later or choose another source.
+= Questa fonte sta ancora preparando il file. Riprova più tardi o scegli un’altra fonte.
+This source could not provide the file. Choose another source.
+= Questa fonte non ha potuto fornire il file. Scegline un’altra.
+Your sources are refusing requests for a moment (too many at once). Try again in a minute.
+= Per un momento le tue fonti rifiutano le richieste (troppe insieme). Riprova tra un minuto.
+No source is 1080p or better, so Play didn't choose one. Use "Choose a source" on its page.
+= Nessuna fonte è almeno in 1080p, quindi Riproduci non ne ha scelta una. Usa “Scegli una fonte” nella sua pagina.
+No source matched this title, so Play didn't start the wrong one. Use "Choose a source" on its page.
+= Nessuna fonte corrisponde a questo titolo, quindi Riproduci non è partito con quella sbagliata. Usa “Scegli una fonte” nella sua pagina.
+No source responded. Try again or choose another source.
+= Nessuna fonte ha risposto. Riprova o scegline un’altra.
+The stream could not be reached.
+= Lo stream non è raggiungibile.
+This video uses a format the player cannot decode.
+= Questo video usa un formato che il lettore non sa decodificare.
+No audio output is available.
+= Nessuna uscita audio disponibile.
+The hardware video decoder failed.
+= Il decoder video hardware ha fallito.
+The stream could not be opened.
+= Non è stato possibile aprire lo stream.
+Playback stopped because of an error.
+= La riproduzione si è fermata per un errore.
+YouTube returned {status}: {reason}
+= YouTube ha risposto {status}: {reason}
+No playable YouTube stream found
+= Nessuno stream di YouTube da riprodurre
+YouTube could not be reached
+= YouTube non è raggiungibile
+Close to {}, which you liked
+= Vicino a {}, che ti è piaciuto
+Close to {}, which you watched
+= Vicino a {}, che hai visto
+No titles found. Paste a Trakt watched JSON, Veylo export JSON, or IMDb CSV.
+= Nessun titolo trovato. Incolla il JSON dei visti di Trakt, un’esportazione JSON di Veylo o il CSV di IMDb.
+Couldn't save the imported titles to your local library.
+= Non è stato possibile salvare i titoli importati nella libreria.
+
+# Time and shelves
+Today
+= Oggi
+Yesterday
+= Ieri
+Monday
+= Lunedì
+Tuesday
+= Martedì
+Wednesday
+= Mercoledì
+Thursday
+= Giovedì
+Friday
+= Venerdì
+Saturday
+= Sabato
+Sunday
+= Domenica
+January
+= Gennaio
+February
+= Febbraio
+March
+= Marzo
+April
+= Aprile
+May
+= Maggio
+June
+= Giugno
+July
+= Luglio
+August
+= Agosto
+September
+= Settembre
+October
+= Ottobre
+November
+= Novembre
+December
+= Dicembre
+{} h {} min left
+= restano {} h {} min
+{minutes} min left
+= restano {minutes} min
+{}% complete
+= {}% visto
+Next: {}, {when}
+= Prossimo: {}, {when}
+New digital releases
+= Novità in digitale
+Anime & animation
+= Anime e animazione
+New episodes
+= Nuovi episodi
+Trending movies
+= Film del momento
+Trending series
+= Serie del momento
+Top 10 movies today
+= I 10 film di oggi
+Top 10 series today
+= Le 10 serie di oggi
+Popular movies
+= Film popolari
+Popular series
+= Serie popolari
+Top rated movies
+= Film più votati
+
+# Add-ons
+All {total} add-ons are on their latest version.
+= Tutti i {total} add-on sono all’ultima versione.
+1 update available: tap Update on it.
+= 1 aggiornamento disponibile: premi Aggiorna.
+{n} updates available: tap Update on each.
+= {n} aggiornamenti disponibili: premi Aggiorna su ognuno.
+Couldn't reach {}.
+= {} non risponde.
+Paste a Stremio add-on manifest URL.
+= Incolla l’indirizzo del manifest di un add-on Stremio.
+That doesn't look like a valid add-on URL.
+= Non sembra l’indirizzo di un add-on.
+Add-on links must start with https:// (or stremio://).
+= I link degli add-on devono iniziare con https:// (o stremio://).
+Couldn't prepare the add-on check.
+= Non è stato possibile preparare il controllo dell’add-on.
+Add-on links must stay on https://.
+= I link degli add-on devono restare su https://.
+Couldn't reach that add-on server.
+= Il server di quell’add-on non risponde.
+That add-on link redirected too many times.
+= Quel link rimanda altrove troppe volte.
+That add-on server sent an invalid redirect.
+= Il server di quell’add-on ha mandato un rinvio non valido.
+That add-on server didn't return a manifest.
+= Il server di quell’add-on non ha dato un manifest.
+That add-on manifest is unexpectedly large.
+= Il manifest di quell’add-on è troppo grande.
+Couldn't finish reading that add-on manifest.
+= Non è stato possibile leggere fino in fondo il manifest dell’add-on.
+That link didn't return a valid Stremio manifest.
+= Quel link non ha dato un manifest Stremio valido.
+That add-on couldn't be installed. Check the link and your connection.
+= Non è stato possibile installare quell’add-on. Controlla il link e la connessione.
+Add-on
+= Add-on
+No valid add-on URLs found. Paste a bundle JSON or one https:// or stremio:// link per line.
+= Nessun indirizzo di add-on valido. Incolla il JSON di un pacchetto, o un link https:// o stremio:// per riga.
+Enter your Stremio email and password.
+= Scrivi email e password di Stremio.
+Couldn't reach Stremio's account server.
+= Il server degli account di Stremio non risponde.
+Stremio sign-in failed: {err}
+= Accesso a Stremio non riuscito: {err}
+Stremio sign-in failed. Check your email and password.
+= Accesso a Stremio non riuscito. Controlla email e password.
+Couldn't fetch your Stremio add-on collection.
+= Non è stato possibile prendere i tuoi add-on da Stremio.
+No custom add-ons were found in that Stremio account.
+= In quell’account Stremio non c’è nessun add-on tuo.
+That doesn't look like a valid directory URL.
+= Non sembra l’indirizzo di un elenco.
+Directory URLs must start with https://.
+= Gli indirizzi degli elenchi devono iniziare con https://.
+Couldn't reach that directory URL.
+= Quell’indirizzo non risponde.
+That directory server returned an error.
+= Il server di quell’elenco ha dato un errore.
+That URL didn't return a valid JSON directory.
+= Quell’indirizzo non ha dato un elenco JSON valido.
+No Stremio add-ons were found in that directory.
+= In quell’elenco non c’è nessun add-on Stremio.
+Your add-ons could not be read.
+= Non è stato possibile leggere i tuoi add-on.
+
+# Updates
+Update refused: missing verified SHA-256 checksum.
+= Aggiornamento rifiutato: manca il codice SHA-256 verificato.
+Couldn't download the update
+= Non è stato possibile scaricare l’aggiornamento
+The update file is unexpectedly large.
+= Il file dell’aggiornamento è troppo grande.
+Couldn't save the update
+= Non è stato possibile salvare l’aggiornamento
+The download was interrupted
+= Il download si è interrotto
+The downloaded update failed verification. Try again.
+= L’aggiornamento scaricato non ha superato la verifica. Riprova.
+Couldn't generate an update folder name
+= Non è stato possibile creare un nome per la cartella dell’aggiornamento
+Couldn't prepare the update folder
+= Non è stato possibile preparare la cartella dell’aggiornamento
+No update for this platform
+= Nessun aggiornamento per questa piattaforma
+The installer could not start
+= Il programma di installazione non è partito
+Couldn't start Android's installer
+= Non è stato possibile avviare il programma di installazione di Android
+Couldn't find Veylo's folder
+= Non si trova la cartella di Veylo
+Couldn't locate Veylo's folder
+= Non si trova la cartella di Veylo
+Couldn't locate Veylo.app's folder
+= Non si trova la cartella di Veylo.app
+Install Veylo with the install command first so it can update itself
+= Installa prima Veylo con il comando di installazione, così può aggiornarsi da solo
+Install Veylo with the install script first so it can update itself
+= Installa prima Veylo con lo script di installazione, così può aggiornarsi da solo
+Couldn't start the updater
+= Non è stato possibile avviare l’aggiornamento
+Only an installed Veylo.app can update itself: run the install command again
+= Solo una Veylo.app installata può aggiornarsi da sola: esegui di nuovo il comando di installazione
+Veylo doesn't have permission to update the folder Veylo.app is in
+= Veylo non ha il permesso di aggiornare la cartella dove si trova Veylo.app
+Veylo doesn't have permission to update its install folder
+= Veylo non ha il permesso di aggiornare la sua cartella
+Update Veylo by building it again
+= Aggiorna Veylo compilandolo di nuovo
+Allow Veylo to install updates, then press Update again
+= Permetti a Veylo di installare gli aggiornamenti, poi premi di nuovo Aggiorna
+Update
+= Aggiorna
+Installing Veylo {version}…
+= Installo Veylo {version}…
+Downloading Veylo {version}… {}%
+= Scarico Veylo {version}… {}%
+Downloading Veylo {version}… {} MB
+= Scarico Veylo {version}… {} MB
+Downloading Veylo {version}…
+= Scarico Veylo {version}…
+Updating…
+= Aggiorno…
+Veylo {version} is available
+= È disponibile Veylo {version}
+
+# Downloads
+The source’s link no longer works (HTTP {status})
+= Il link della fonte non funziona più (HTTP {status})
+The source sent a web page instead of the video
+= La fonte ha mandato una pagina web invece del video
+Not enough space: needs {}, {} free
+= Spazio insufficiente: servono {}, liberi {}
+Not enough space on this device
+= Spazio insufficiente su questo dispositivo
+Couldn’t write the file: {e}
+= Non è stato possibile scrivere il file: {e}
+Couldn't delete the downloaded file
+= Non è stato possibile eliminare il file scaricato
+Cancelled
+= Annullato
+Download redirected to an unsupported address
+= Il download rimanda a un indirizzo non supportato
+Download redirect left HTTPS
+= Il download rimanda fuori da HTTPS
+Download redirected to a local address
+= Il download rimanda a un indirizzo locale
+Invalid download URL
+= Indirizzo del download non valido
+Could not reach the download source
+= La fonte del download non è raggiungibile
+Invalid redirect URL
+= Indirizzo del rinvio non valido
+Too many redirects
+= Troppi rinvii
+The download source is not answering (HTTP {status})
+= La fonte del download non risponde (HTTP {status})
+Download failed (HTTP {status})
+= Download non riuscito (HTTP {status})
+Download source returned partial or unexpected status (HTTP {})
+= La fonte ha dato una risposta parziale o inattesa (HTTP {})
+Connection interrupted
+= Connessione interrotta
+Download returned no data
+= Il download non ha dato alcun dato
+Download size mismatch ({on_disk}/{expected} bytes)
+= La dimensione del download non torna ({on_disk}/{expected} byte)
+Download size mismatch ({written}/{expected} bytes)
+= La dimensione del download non torna ({written}/{expected} byte)
+Couldn't save the downloads index
+= Non è stato possibile salvare l’elenco dei download
+
+# Account messages
+No browser could open the page
+= Nessun browser ha potuto aprire la pagina
+That doesn't look like a valid Veylo recovery key.
+= Non sembra una Chiave di recupero di Veylo.
+That recovery key is the wrong length.
+= Quella Chiave di recupero ha una lunghezza sbagliata.
+Couldn't save the encryption key
+= Non è stato possibile salvare la chiave di cifratura
+Couldn't read this device's encryption key ({why}). It was left untouched.
+= Non è stato possibile leggere la chiave di cifratura di questo dispositivo ({why}). È rimasta com’era.
+Couldn't read this account's saved encryption key ({why}). It was left untouched.
+= Non è stato possibile leggere la chiave di cifratura salvata di questo account ({why}). È rimasta com’era.
+Couldn't generate an encryption key
+= Non è stato possibile creare una chiave di cifratura
+Couldn't back up the current encryption key first
+= Non è stato possibile mettere prima in salvo la chiave di cifratura attuale
+That Recovery Key doesn't match this account's encrypted data.
+= Quella Chiave di recupero non corrisponde ai dati cifrati di questo account.
+You were signed out.
+= L’accesso è scaduto.
+An account with this email already exists. Sign in instead.
+= Esiste già un account con questa email. Accedi con quello.
+Wrong email or password.
+= Email o password sbagliate.
+That email address doesn't look right.
+= Quell’indirizzo email non sembra giusto.
+Choose a password of at least 6 characters.
+= Scegli una password di almeno 6 caratteri.
+Type a password.
+= Scrivi una password.
+This account has been disabled.
+= Questo account è stato disattivato.
+Too many attempts. Try again in a few minutes.
+= Troppi tentativi. Riprova tra qualche minuto.
+You were signed out. Sign in again.
+= L’accesso è scaduto. Accedi di nuovo.
+For security, sign in again first, then retry.
+= Per sicurezza, prima accedi di nuovo, poi riprova.
+This sign-in method isn't turned on for Veylo's accounts yet.
+= Questo tipo di accesso non è ancora attivo per gli account di Veylo.
+Couldn't reach Veylo's accounts. Check your connection and try again.
+= Gli account di Veylo non rispondono. Controlla la connessione e riprova.
+Google sign-in isn't set up in this build
+= In questa versione l’accesso con Google non è configurato
+Not signed in
+= Accesso non fatto
+Could not reach the account service
+= Il servizio account non risponde
+For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted.
+= Per sicurezza, esci e accedi di nuovo, poi elimina l’account entro pochi minuti. Non è stato eliminato nulla.
+Your synced data is encrypted with another device's Recovery Key. Enter it under Settings › Account.
+= I tuoi dati sincronizzati sono cifrati con la Chiave di recupero di un altro dispositivo. Scrivila in Impostazioni › Account.
+Your synced settings are encrypted with another device's Recovery Key. Enter it under Settings › Account.
+= Le tue impostazioni sincronizzate sono cifrate con la Chiave di recupero di un altro dispositivo. Scrivila in Impostazioni › Account.
+Could not reach the sync service
+= Il servizio di sincronizzazione non risponde
+Sync service returned an unreadable response
+= Il servizio di sincronizzazione ha dato una risposta illeggibile
+Settings changed on another device while syncing; retrying.
+= Le impostazioni sono cambiate su un altro dispositivo durante la sincronizzazione; riprovo.
+Those six digits only confirm that both screens match. Scan the other device's QR code with your phone's camera and sign in there, or paste the link it opens here.
+= Quelle sei cifre confermano solo che i due schermi corrispondono. Inquadra il codice QR dell’altro dispositivo con il telefono e accedi lì, oppure incolla qui il link che apre.
+That isn't a Veylo sign-in code.
+= Non è un codice di accesso di Veylo.
+Couldn't create a sign-in code. Try again.
+= Non è stato possibile creare un codice di accesso. Riprova.
+no connection
+= nessuna connessione
+the service is busy
+= il servizio è occupato
+unreadable answer
+= risposta illeggibile
+Couldn't check for the other device ({what}). Trying again…
+= Non è stato possibile cercare l’altro dispositivo ({what}). Riprovo…
+The code didn't match. Show a new one and scan it again.
+= Il codice non corrisponde. Mostrane uno nuovo e inquadralo di nuovo.
+Enter this account's Recovery Key first: this device can't open its encrypted data yet.
+= Scrivi prima la Chiave di recupero di questo account: questo dispositivo non può ancora aprire i suoi dati cifrati.
+That code has expired. Show a new one on the other device.
+= Quel codice è scaduto. Mostrane uno nuovo sull’altro dispositivo.
+Scan cancelled.
+= Scansione annullata.
+Scan took too long. Try again.
+= La scansione ha impiegato troppo tempo. Riprova.
+The scanner didn't open: {msg}
+= Lo scanner non si è aperto: {msg}
+You're signed in. You can close this tab and go back to Veylo.
+= Accesso fatto. Puoi chiudere questa scheda e tornare a Veylo.
+Sign-in was cancelled. You can close this tab.
+= Accesso annullato. Puoi chiudere questa scheda.
+
+# Credits
+This product uses the TMDB API but is not endorsed or certified by TMDB. IMDb, Rotten Tomatoes and Metacritic and their logos are trademarks of their owners, who do not endorse Veylo. TV data from TVmaze.com (CC BY-SA 4.0). The search index is made from Wikidata (CC0); biographies come from Wikipedia (CC BY-SA 4.0) and portraits from Wikimedia Commons. Veylo is independent and not affiliated with or endorsed by Stremio.
+= This product uses the TMDB API but is not endorsed or certified by TMDB. IMDb, Rotten Tomatoes e Metacritic, con i loro loghi, sono marchi dei rispettivi proprietari, che non sostengono Veylo. Dati TV da TVmaze.com (CC BY-SA 4.0). L’indice della ricerca è fatto con Wikidata (CC0); le biografie vengono da Wikipedia (CC BY-SA 4.0) e i ritratti da Wikimedia Commons. Veylo è indipendente: non è affiliato a Stremio né sostenuto da Stremio.
+
+# Stats overlay
+Timing##stats
+= Tempi
+Drops
+= Persi
+Buffers
+= Buffer
+Pipeline
+= Percorso
+Drops {drops}
+= Persi {drops}
+Buf {:.1}s
+= Buffer {:.1}s
+
+# Settings, language
+Automatic ({})
+= Automatica ({})
+App language
+= Lingua dell’app
+Menus, messages, and titles and descriptions where they exist in that language.
+= Menu, messaggi, e anche titoli e trame quando esistono in quella lingua.
+
+# Search, genres and people
+Actor
+= Attore
+Actress
+= Attrice
+Director
+= Regista
+Actor and director
+= Attore e regista
+Actress and director
+= Attrice e regista
+Director and actor
+= Regista e attore
+Director and actress
+= Regista e attrice
+Best known
+= I più amati
+New
+= Novità
+Italian films
+= Italiani
+The {decade}s
+= Anni {decade}
+The {short}s
+= Anni ’{short}
+the {decade}s
+= anni {decade}
+Classics
+= Classici
+
+# Search, genres and people
+born in {y}
+= nato nel {y}
+As director
+= Da regista
+As actor
+= Da attore
+As actress
+= Da attrice
+Popular now
+= Popolari adesso
+Looking for their films…
+= Cerco i suoi film…
+No titles found for this name.
+= Nessun titolo trovato per questo nome.
+Genres
+= Generi
+Actors and directors
+= Attori e registi
+More genres and themes
+= Altri generi e temi
+Fewer genres
+= Meno generi
+Directed by {name}
+= Diretti da {name}
+With {name}
+= Con {name}
+Searching…
+= Sto cercando…
+Nothing found for “{}”
+= Nessun risultato per “{}”
+Check the spelling, or start from a genre.
+= Controlla come è scritto, o parti da un genere.
+Results for “{read}”
+= Risultati per “{read}”
+Titles, people, genres
+= Titoli, persone, generi
+A film, a series, an actor, a director or a genre
+= Un film, una serie, un attore, un regista o un genere
+Space
+= Spazio
+System keyboard
+= Tastiera di sistema
+OK opens the system keyboard, for voice too
+= OK apre la tastiera di sistema, anche per la voce
+OK clears the search
+= OK cancella la ricerca
+Try “italian comedy 80s” or an actor’s name
+= Prova “commedia italiana anni 80” o il nome di un attore
+What {name} made
+= I film di {name}
+
+# Television, the sources drawer
+{count} source
+= {count} sorgente
+{count} sources
+= {count} sorgenti
+
+# Android's updater, said by its Java side
+The update wasn't installed: {why}
+= L'aggiornamento non è stato installato: {why}
+The update wasn't installed.
+= L'aggiornamento non è stato installato.
+Android's installer sent no confirmation screen.
+= Il programma di installazione di Android non ha mostrato la conferma.
+The installer's confirmation screen can't be opened on this device.
+= La conferma dell'installazione non si può aprire su questo dispositivo.
+The update confirmation did not come from Android's own installer, so it was not opened.
+= La conferma dell'aggiornamento non veniva dal programma di installazione di Android, quindi non è stata aperta.
+The installer's confirmation screen couldn't be shown.
+= Non è stato possibile mostrare la conferma dell'installazione.
+
+# Television, a title's page
+Creator
+= Ideatore
+Cast and director
+= Cast e regista
+
+# Search, genres and people
+More like {title}
+= Simili a {title}
+Who made {title}
+= Chi ha fatto {title}
+
+# Search, genres and people
+Appears in
+= Compare in

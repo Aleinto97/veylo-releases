@@ -56,6 +56,7 @@ use stats_hud::StatsHud;
 use crate::glass::{
     divider, edge, head, sheen, strong, white, AMBER, GREY as DUST, WHITE as PEARL,
 };
+use crate::lang::say;
 use gestures::{DragKind, Gesture, Gestures};
 use std::{
     sync::{
@@ -790,7 +791,7 @@ impl Session {
     /// The source asked for did not open and the next one is tried.
     pub fn trying_another(&mut self) {
         if self.busy.is_some() {
-            self.busy = Some("Trying another source…");
+            self.busy = Some(tr!("Trying another source…"));
         }
     }
 
@@ -1024,18 +1025,16 @@ impl Session {
                         self.online.cancel_selection();
                         let _ = handle.send(Cmd::SelectSubtitle(Some(tid)));
                         let _ = handle.send(Cmd::SetSubtitleEnabled(true));
-                        let label = target_lang.map_or("On", |l| l.label);
-                        self.flash = Some((format!("Subtitles: {label}"), Instant::now() + FLASH));
+                        let label = target_lang.map_or(tr!("On"), |l| l.label);
+                        self.flash = Some((tr!("Subtitles: {label}"), Instant::now() + FLASH));
                     }
                     playback::config::SubtitlePlan::EmbeddedForced(tid) => {
                         self.online.cancel_selection();
                         let _ = handle.send(Cmd::SelectSubtitle(Some(tid)));
                         let _ = handle.send(Cmd::SetSubtitleEnabled(true));
-                        let label = target_lang.map_or("On", |l| l.label);
-                        self.flash = Some((
-                            format!("Subtitles: {label} (forced)"),
-                            Instant::now() + FLASH,
-                        ));
+                        let label = target_lang.map_or(tr!("On"), |l| l.label);
+                        self.flash =
+                            Some((tr!("Subtitles: {label} (forced)"), Instant::now() + FLASH));
                     }
                     playback::config::SubtitlePlan::Download => {
                         if let (Some((media, video)), Some(lang)) = (&self.source, target_lang) {
@@ -1346,7 +1345,7 @@ impl Session {
                         Some((a, b)) => {
                             format!("A-B {} - {}", clock(a, long_pos), clock(b, long_pos))
                         }
-                        None => "A-B loop off".to_owned(),
+                        None => tr!("A-B loop off").to_owned(),
                     };
                     self.flash = Some((label, Instant::now() + OSD));
                 } else if let Some(a) = next_mark {
@@ -1640,7 +1639,10 @@ impl Session {
         {
             self.fallback_tried = true;
             presenter.skip_dmabuf_once();
-            action = Some((PlayerAction::Retry { at: self.start }, "Opening again…"));
+            action = Some((
+                PlayerAction::Retry { at: self.start },
+                tr!("Opening again…"),
+            ));
         }
         // A source that never showed a picture falls through to the next one once, by itself. So
         // does one whose link stopped working on the way (it expired during a long pause): the
@@ -1660,7 +1662,7 @@ impl Session {
                         at: if self.seen { shown_pos } else { self.start },
                         others: true,
                     },
-                    "Trying the next source…",
+                    tr!("Trying the next source…"),
                 ));
             }
         }
@@ -1785,7 +1787,7 @@ impl Session {
                         PlayerAction::Retry {
                             at: if self.seen { shown_pos } else { self.start },
                         },
-                        "Opening again…",
+                        tr!("Opening again…"),
                     ))
                 }
                 Some(NoticeButton::Switch) => {
@@ -1796,7 +1798,7 @@ impl Session {
                                 at: if self.seen { shown_pos } else { self.start },
                                 others: true,
                             },
-                            "Switching source…",
+                            tr!("Switching source…"),
                         ))
                     }
                 }
@@ -1808,14 +1810,14 @@ impl Session {
             spinner(ui.painter(), c, ctx.input(|i| i.time), &hud);
             let refill = s.refill.map(|part| {
                 let percent = (part * 100.).clamp(0., 99.) as u32;
-                format!("Slow connection. Loading ahead… {percent}%")
+                tr!("Slow connection. Loading ahead… {percent}%")
             });
             let text: Option<&str> = match (self.busy, action.as_ref()) {
                 (Some(b), _) => Some(b),
                 (None, Some((_, b))) => Some(b),
-                _ if s.offline => Some("No connection. Playback goes on when it is back."),
+                _ if s.offline => Some(tr!("No connection. Playback goes on when it is back.")),
                 _ if refill.is_some() => refill.as_deref(),
-                _ => (!self.seen).then_some("Loading picture…"),
+                _ => (!self.seen).then_some(tr!("Loading picture…")),
             };
             if let Some(text) = text {
                 note(ui.painter(), c + egui::vec2(0., 72. * hud.u), text, &hud);
@@ -1904,7 +1906,7 @@ impl Session {
                         let left = at.saturating_duration_since(Instant::now()).as_secs_f64();
                         clock(left.ceil(), left >= 3600.)
                     }
-                    SleepTimer::EndOfVideo => "End".to_owned(),
+                    SleepTimer::EndOfVideo => tr!("End").to_owned(),
                 };
                 let (w, badge_r) = sleep_badge(
                     ui.painter(),
@@ -1916,7 +1918,7 @@ impl Session {
                 let badge_resp = ui
                     .interact(badge_r, id("sleep-badge"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let badge_tip = format!("Sleep timer: {label}");
+                let badge_tip = tr!("Sleep timer: {label}");
                 badge_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, &badge_tip)
                 });
@@ -1970,7 +1972,7 @@ impl Session {
                 back_r,
                 &icons::ARROW_LEFT,
                 "",
-                "Back (Esc)",
+                tr!("Back (Esc)"),
                 false,
                 false,
                 &hud,
@@ -2050,11 +2052,11 @@ impl Session {
                     }
                     Item::Play => {
                         let (ico, tip): (&'static Icon, &str) = if s.ended {
-                            (&REPLAY, "Replay")
+                            (&REPLAY, tr!("Replay"))
                         } else if s.paused {
-                            (&icons::PLAY, "Play")
+                            (&icons::PLAY, tr!("Play"))
                         } else {
-                            (&icons::PAUSE, "Pause")
+                            (&icons::PAUSE, tr!("Pause"))
                         };
                         let resp =
                             icon_button(ui, id("play"), r, ico, "", tip, false, true, &hud, t);
@@ -2068,9 +2070,9 @@ impl Session {
                     }
                     Item::Back10 | Item::Fwd10 => {
                         let (ico, tip, step): (&'static Icon, _, _) = if item == Item::Back10 {
-                            (&icons::REWIND10, "Back 10 seconds", -KEY_SEEK)
+                            (&icons::REWIND10, tr!("Back 10 seconds"), -KEY_SEEK)
                         } else {
-                            (&icons::FORWARD10, "Forward 10 seconds", KEY_SEEK)
+                            (&icons::FORWARD10, tr!("Forward 10 seconds"), KEY_SEEK)
                         };
                         if icon_button(ui, id(item.key()), r, ico, "", tip, false, true, &hud, t)
                             .clicked()
@@ -2080,9 +2082,9 @@ impl Session {
                     }
                     Item::Mute => {
                         let (ico, tip): (&'static Icon, &str) = if s.muted {
-                            (&icons::MUTED, "Unmute (M)")
+                            (&icons::MUTED, tr!("Unmute (M)"))
                         } else {
-                            (&icons::AUDIO, "Mute (M)")
+                            (&icons::AUDIO, tr!("Mute (M)"))
                         };
                         if icon_button(ui, id("mute"), r, ico, "", tip, false, false, &hud, t)
                             .clicked()
@@ -2102,15 +2104,15 @@ impl Session {
                         // The mode itself, as a word: never a second corner-arrow
                         // glyph next to full screen's.
                         let word = fit_label_str(self.fit);
-                        let tip = format!("Picture size: {word} (Z)");
+                        let tip = tr!("Picture size: {word} (Z)");
                         cycle_fit |= word_button(ui, id("fit"), r, word, &tip, &hud, t).clicked()
                             || poked(item, r);
                     }
                     Item::Full => {
                         let (ico, tip): (&'static Icon, &str) = if self.fullscreen {
-                            (&SHRINK, "Leave full screen (F)")
+                            (&SHRINK, tr!("Leave full screen (F)"))
                         } else {
-                            (&icons::EXPAND, "Full screen (F)")
+                            (&icons::EXPAND, tr!("Full screen (F)"))
                         };
                         full |= icon_button(
                             ui,
@@ -2128,7 +2130,7 @@ impl Session {
                             || poked(item, r);
                     }
                     Item::Next => {
-                        let label = avail.next.map_or("Next", NextKind::label);
+                        let label = avail.next.map_or(tr!("Next"), NextKind::label);
                         let resp = pill_button_alpha(
                             ui,
                             id("next"),
@@ -2141,20 +2143,22 @@ impl Session {
                             t,
                         );
                         let tip = if next_episode.is_some() {
-                            "Play the next episode (N)"
+                            tr!("Play the next episode (N)")
                         } else {
-                            "Play the next clip (N)"
+                            tr!("Play the next clip (N)")
                         };
                         crate::glass::orb_tip(ui, &resp, r, tip);
                         if resp.clicked() {
                             if let Some(ep) = next_episode.clone() {
                                 action = Some((
                                     PlayerAction::PlayEpisode(ep),
-                                    "Opening the next episode…",
+                                    tr!("Opening the next episode…"),
                                 ));
                             } else if let Some(clip) = next_clip.clone() {
-                                action =
-                                    Some((PlayerAction::PlayClip(clip), "Opening the next clip…"));
+                                action = Some((
+                                    PlayerAction::PlayClip(clip),
+                                    tr!("Opening the next clip…"),
+                                ));
                             }
                         }
                     }
@@ -2165,7 +2169,7 @@ impl Session {
                             r,
                             &icons::PIP,
                             "",
-                            "Picture in picture",
+                            tr!("Picture in picture"),
                             false,
                             false,
                             &hud,
@@ -2218,31 +2222,31 @@ impl Session {
                                 && (!self.appearance.picture.is_default()
                                     || !self.render_prefs.is_picture_default()));
                         let tip = match which {
-                            Menu::Speed => format!("Playback speed ({speed_label})"),
+                            Menu::Speed => tr!("Playback speed ({speed_label})"),
                             Menu::Sleep => match self.sleep {
-                                Some(SleepTimer::Until(at, _)) => format!(
+                                Some(SleepTimer::Until(at, _)) => tr!(
                                     "Sleep timer: pauses in {}",
                                     time_left(at.saturating_duration_since(Instant::now()))
                                 ),
                                 Some(SleepTimer::EndOfVideo) => {
-                                    "Sleep timer: end of current video".to_owned()
+                                    tr!("Sleep timer: end of current video").to_owned()
                                 }
-                                None => "Sleep timer: off".to_owned(),
+                                None => tr!("Sleep timer: off").to_owned(),
                             },
                             Menu::Audio => match audio_now(s) {
-                                Some(v) => format!("Audio: {v}"),
-                                None => "Audio".to_owned(),
+                                Some(v) => tr!("Audio: {v}"),
+                                None => tr!("Audio").to_owned(),
                             },
-                            Menu::Subtitles => format!("Subtitles: {} (C)", subtitles_now(s)),
+                            Menu::Subtitles => tr!("Subtitles: {} (C)", subtitles_now(s)),
                             Menu::Chapters => match current_chapter(&s.chapters, shown_pos)
                                 .map(|i| s.chapters[i].title.trim())
                                 .filter(|n| !n.is_empty())
                             {
-                                Some(n) => format!("Chapters: {n}"),
-                                None => "Chapters".to_owned(),
+                                Some(n) => tr!("Chapters: {n}"),
+                                None => tr!("Chapters").to_owned(),
                             },
-                            Menu::Picture if lit && !open => "Picture: adjusted".to_owned(),
-                            Menu::Details => "Details (I for stats)".to_owned(),
+                            Menu::Picture if lit && !open => tr!("Picture: adjusted").to_owned(),
+                            Menu::Details => tr!("Details (I for stats)").to_owned(),
                             _ => which.title().to_owned(),
                         };
                         let resp = icon_button(
@@ -2291,7 +2295,7 @@ impl Session {
             if let Some(menu) = self.menu {
                 let online =
                     (menu == Menu::Subtitles && self.source.is_some()).then(|| OnlineView {
-                        status: self.online.status().map(str::to_owned),
+                        status: self.online.status().map(|s| say(s).to_owned()),
                         results: self.online.results(),
                         languages: self.online.languages(),
                         language: self.online.language().map(str::to_owned),
@@ -2314,16 +2318,16 @@ impl Session {
                         if crate::gpu::running() == Some(crate::gpu::Backend::Wgpu) {
                             // Only the GLES shader has these; on wgpu they would do nothing.
                             const GLES_ONLY: [&str; 4] = [
-                                "Sharpness (CAS)",
-                                "Deband",
-                                "Dynamic peak",
-                                "Contrast recovery",
+                                word!("Sharpness (CAS)"),
+                                word!("Deband"),
+                                word!("Dynamic peak"),
+                                word!("Contrast recovery"),
                             ];
-                            rows.retain(|r| !GLES_ONLY.contains(&r.label.as_str()));
+                            rows.retain(|r| !GLES_ONLY.iter().any(|k| say(k) == r.label));
                         }
                         if cfg!(feature = "webos") {
                             // The television itself shows the picture, with its own settings.
-                            let streaming = rows.iter().position(|r| r.label == "Streaming");
+                            let streaming = rows.iter().position(|r| r.label == tr!("Streaming"));
                             rows.drain(..streaming.unwrap_or(0));
                         }
                         rows
@@ -2472,8 +2476,10 @@ impl Session {
                                 self.render_prefs
                                     .persist_and_apply(presenter, &self.appearance);
                                 if !dead {
-                                    self.flash =
-                                        Some(("Picture reset".to_owned(), Instant::now() + OSD));
+                                    self.flash = Some((
+                                        tr!("Picture reset").to_owned(),
+                                        Instant::now() + OSD,
+                                    ));
                                 }
                                 ctx.request_repaint();
                             }
@@ -2508,7 +2514,7 @@ impl Session {
                                             at: shown_pos,
                                             others: false,
                                         },
-                                        "Switching source…",
+                                        tr!("Switching source…"),
                                     ));
                                 }
                             }
@@ -2518,7 +2524,7 @@ impl Session {
                                 if let Some(ep) = self.lineup.episodes.choose(i) {
                                     action = Some((
                                         PlayerAction::PlayEpisode(ep),
-                                        "Opening the episode…",
+                                        tr!("Opening the episode…"),
                                     ));
                                 }
                             }
@@ -2526,8 +2532,10 @@ impl Session {
                         Act::Clip(i) => {
                             if self.lineup.clips.current() != Some(i) {
                                 if let Some(clip) = self.lineup.clips.get(i) {
-                                    action =
-                                        Some((PlayerAction::PlayClip(clip), "Opening the clip…"));
+                                    action = Some((
+                                        PlayerAction::PlayClip(clip),
+                                        tr!("Opening the clip…"),
+                                    ));
                                 }
                             }
                         }
@@ -2603,15 +2611,15 @@ impl Session {
             }
         }
         let pill: Option<(&'static Icon, &str)> = if self.skip_undo.is_some() && live {
-            Some((&icons::UNDO, "Undo skip"))
+            Some((&icons::UNDO, tr!("Undo skip")))
         } else {
             skip.map(|seg| -> (&'static Icon, &str) {
                 (
                     &icons::NEXT,
                     if seg.kind == SegmentKind::Recap {
-                        "Skip recap"
+                        tr!("Skip recap")
                     } else {
-                        "Skip intro"
+                        tr!("Skip intro")
                     },
                 )
             })
@@ -2692,9 +2700,9 @@ impl Session {
             f.extra_letter_spacing = 0.7 * u;
             let auto = self.next_gate.auto(self.auto_next);
             let eyebrow = if auto {
-                format!("UP NEXT · {secs}S")
+                tr!("UP NEXT · {secs}S")
             } else {
-                "UP NEXT".to_owned()
+                tr!("UP NEXT").to_owned()
             };
             job.append(&eyebrow, 0., f);
             let eyebrow = ui.painter().layout_job(job);
@@ -2724,12 +2732,12 @@ impl Session {
             ui.painter()
                 .galley(egui::pos2(card.left() + pad_x, y), title, PEARL);
             y += title_h + 10. * u;
-            let play_w = pill_width(ui, "Play now", &hud);
+            let play_w = pill_width(ui, tr!("Play now"), &hud);
             let play_r = egui::Rect::from_min_size(
                 egui::pos2(card.left() + pad_x, y),
                 egui::vec2(play_w, 36. * u),
             );
-            let dismiss_w = pill_width(ui, "Dismiss", &hud);
+            let dismiss_w = pill_width(ui, tr!("Dismiss"), &hud);
             let dismiss_r = egui::Rect::from_min_size(
                 egui::pos2(play_r.right() + 8. * u, y),
                 egui::vec2(dismiss_w, 36. * u),
@@ -2739,7 +2747,7 @@ impl Session {
                 id("up-next-play"),
                 play_r,
                 &icons::PLAY,
-                "Play now",
+                tr!("Play now"),
                 true,
                 false,
                 look(tv::Prompt::Next),
@@ -2761,7 +2769,7 @@ impl Session {
                 id("up-next-dismiss"),
                 dismiss_r,
                 &icons::CLOSE,
-                "Dismiss",
+                tr!("Dismiss"),
                 lit == Some(tv::Prompt::Dismiss),
                 false,
                 look(tv::Prompt::Dismiss),
@@ -2774,13 +2782,13 @@ impl Session {
             } else if play.clicked() || (enter && !skip_enter) || asked(tv::Prompt::Next) {
                 action = Some((
                     PlayerAction::PlayEpisode(choice),
-                    "Opening the next episode…",
+                    tr!("Opening the next episode…"),
                 ));
             } else if up_next_fires(c.left, auto) {
                 self.next_gate.fired();
                 action = Some((
                     PlayerAction::PlayEpisode(choice),
-                    "Opening the next episode…",
+                    tr!("Opening the next episode…"),
                 ));
             }
         } else if live && !self.resume_done && self.lineup.resumed_from.is_some() {
@@ -2793,7 +2801,7 @@ impl Session {
             if now >= *until {
                 self.resume_done = true;
             } else {
-                let sw = pill_width(ui, "Start over", &hud);
+                let sw = pill_width(ui, tr!("Start over"), &hud);
                 let pad = 10. * u;
                 let card = egui::Rect::from_min_max(
                     egui::pos2(right - (sw + 2. * pad), bottom - 36. * u - 2. * pad),
@@ -2810,7 +2818,7 @@ impl Session {
                     id("start-over"),
                     sr,
                     &icons::UNDO,
-                    "Start over",
+                    tr!("Start over"),
                     lit == Some(tv::Prompt::StartOver),
                     false,
                     look(tv::Prompt::StartOver),
@@ -2828,9 +2836,12 @@ impl Session {
         }
         if live && gate.letters && key(Key::N) {
             if let Some(ep) = next_episode.clone() {
-                action = Some((PlayerAction::PlayEpisode(ep), "Opening the next episode…"));
+                action = Some((
+                    PlayerAction::PlayEpisode(ep),
+                    tr!("Opening the next episode…"),
+                ));
             } else if let Some(clip) = next_clip.clone() {
-                action = Some((PlayerAction::PlayClip(clip), "Opening the next clip…"));
+                action = Some((PlayerAction::PlayClip(clip), tr!("Opening the next clip…")));
             }
         }
         // A short status line: a switch that did not open.
@@ -2912,9 +2923,9 @@ impl Session {
             apply_fullscreen(&ctx, self.fullscreen);
             if full {
                 let label = if self.fullscreen {
-                    "Full screen"
+                    tr!("Full screen")
                 } else {
-                    "Exit full screen"
+                    tr!("Exit full screen")
                 };
                 self.flash = Some((label.to_owned(), Instant::now() + OSD));
             }
@@ -3138,9 +3149,9 @@ fn next_fit_mode(fit: FitMode) -> FitMode {
 
 fn fit_label_str(fit: FitMode) -> &'static str {
     match fit {
-        FitMode::Fit => "Fit",
-        FitMode::Fill => "Fill",
-        FitMode::Stretch => "Stretch",
+        FitMode::Fit => tr!("Fit"),
+        FitMode::Fill => tr!("Fill"),
+        FitMode::Stretch => tr!("Stretch"),
     }
 }
 
@@ -3342,8 +3353,8 @@ fn paint_scrub(p: &egui::Painter, rect: egui::Rect, to: f64, delta: f64, long: b
 /// The volume (right) or brightness (left) pill while a vertical drag adjusts it.
 fn paint_level(p: &egui::Painter, rect: egui::Rect, kind: DragKind, value: f32, hud: &Hud) {
     let (label, max) = match kind {
-        DragKind::Volume => ("Volume", VOLUME_MAX as f32),
-        DragKind::Brightness => ("Brightness", gestures::BRIGHTNESS_MAX),
+        DragKind::Volume => (tr!("Volume"), VOLUME_MAX as f32),
+        DragKind::Brightness => (tr!("Brightness"), gestures::BRIGHTNESS_MAX),
         DragKind::Scrub => return,
     };
     let u = hud.u;
@@ -3535,14 +3546,14 @@ fn fatal_error(error: Option<&str>) -> bool {
 fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
     if warning.starts_with("seek to ") {
         Some(if seen {
-            "Could not jump there"
+            tr!("Could not jump there")
         } else {
-            "Could not resume there; playing from the start"
+            tr!("Could not resume there; playing from the start")
         })
     } else if warning.starts_with("selecting audio track") {
-        Some("Could not switch the audio track")
+        Some(tr!("Could not switch the audio track"))
     } else if warning.starts_with("subtitle track not available") {
-        Some("Could not switch the subtitles")
+        Some(tr!("Could not switch the subtitles"))
     } else {
         None
     }

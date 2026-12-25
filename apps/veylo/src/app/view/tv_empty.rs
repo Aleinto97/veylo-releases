@@ -17,10 +17,10 @@ pub(in crate::app) enum Fix {
 impl Fix {
     fn label(self) -> &'static str {
         match self {
-            Fix::Providers => "Open Providers",
-            Fix::Retry => "Try again",
-            Fix::Home => "Browse Home",
-            Fix::Everything => "Show everything",
+            Fix::Providers => tr!("Open Providers"),
+            Fix::Retry => tr!("Try again"),
+            Fix::Home => tr!("Browse Home"),
+            Fix::Everything => tr!("Show everything"),
         }
     }
     fn icon(self) -> &'static icons::Icon {
@@ -41,19 +41,19 @@ pub(in crate::app) fn copy(
 ) -> (&'static str, &'static str, &'static [Fix]) {
     match page {
         Page::Library if filtered => (
-            "Nothing here with this filter",
-            "Your Library shows only films or only series now.",
+            tr!("Nothing here with this filter"),
+            tr!("Your Library shows only films or only series now."),
             &[Fix::Everything, Fix::Home],
         ),
         Page::Library => (
-            "Your Library is empty",
-            "Titles you save, like, watch or download gather here.",
+            tr!("Your Library is empty"),
+            tr!("Titles you save, like, watch or download gather here."),
             &[Fix::Home],
         ),
-        _ if loading => ("Loading your catalogs\u{2026}", "", &[]),
+        _ if loading => (tr!("Loading your catalogs\u{2026}"), "", &[]),
         _ => (
-            "No titles yet",
-            "Add a provider in Settings \u{203a} Providers to see titles, or check your connection.",
+            tr!("No titles yet"),
+            tr!("Add a provider in Settings \u{203a} Providers to see titles, or check your connection."),
             &[Fix::Providers, Fix::Retry],
         ),
     }

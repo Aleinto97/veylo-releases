@@ -1,12 +1,18 @@
 //! The television's Search. The left third is a keyboard for the remote: a grid of big keys
 //! (a–z, 0–9, space, delete, clear, and one that opens the system keyboard for voice and
-//! other input). The right two thirds answer as you type: recent searches while nothing is
-//! typed, then the results in channels by kind (Films, Series…) that slide under a fixed
-//! focus. Back clears what is typed, then leaves (see `chrome::view`).
-use super::tv_home::{unit, LEFT, SAFE_X};
-use super::tv_kit::{big_row, Row, RowEnd, TvKey};
+//! other input). The right two thirds answer every letter, in rows that slide under the remote.
+//!
+//! Before anything is typed: the recent searches, the genres as tiles and people to meet. Then
+//! what the words mean: somebody, with their picture and what they do, and their films under
+//! them; a genre ("commedia italiana anni 80") and its films; the titles of that name. A tile and
+//! a person open a page of their own (see `app/places.rs`). Back returns to the keys, clears what
+//! is typed, then leaves (see `chrome::view`).
+use super::tv_home::{unit, LEFT, SAFE_X, SAFE_Y};
+use super::tv_kit::TvKey;
 use super::*;
-use std::collections::HashMap;
+use crate::app::finder::{films_with, work_name};
+use crate::atlas::{self, Browse, Person, Theme};
+use std::{borrow::Cow, collections::HashMap};
 
 /// One key of the remote's keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,7 +44,7 @@ fn caps() -> Vec<(Cap, usize, usize, usize)> {
 pub(in crate::app) enum Zone {
     #[default]
     Keys,
-    /// The answer on the right: a result row, or the recent searches.
+    /// The rows on the right.
     Answer,
 }
 /// The remote's place on Search.
@@ -49,31 +55,78 @@ pub(in crate::app) struct SearchNav {
     key: usize,
     /// The column Up and Down keep to.
     col: usize,
-    /// The row of the answer, and the card on each row (by the row's name).
+    /// The row of the answer and its name: rows come and go above it while an answer completes.
     row: usize,
-    cards: HashMap<&'static str, usize>,
+    row_key: Cow<'static, str>,
+    /// The card on each row, by the row's name.
+    cards: HashMap<Cow<'static, str>, usize>,
     /// The system keyboard had the words at the end of the last frame.
     pub typing: bool,
     /// A recent search was chosen: its first results take the remote.
     follow: bool,
+    /// The films of the person under the remote, kept while it is on them.
+    work: Option<(Person, Films)>,
 }
 impl SearchNav {
-    /// The words changed: their results are read from the first card again.
+    /// The words changed: their results are read from the first card again, and the remote is
+    /// back on the keys (a letter typed on a keyboard moves it there).
     pub(super) fn restart(&mut self) {
+        self.zone = Zone::Keys;
         self.row = 0;
+        self.row_key = Cow::Borrowed("");
         self.cards.clear();
         self.follow = false;
     }
-    /// The answer of this frame: `rows` of results, or `waiting` for them.
+    /// Back: from the rows to the keys. `false` when it was on them already.
+    pub(super) fn back_to_keys(&mut self) -> bool {
+        std::mem::take(&mut self.zone) == Zone::Answer
+    }
+    /// The answer of this frame: whether it has `rows`, or is still `waiting` for them.
     fn answered(&mut self, rows: bool, waiting: bool) {
         if self.follow && !waiting {
             self.follow = false;
             if rows {
                 self.zone = Zone::Answer;
                 self.row = 0;
+                self.row_key = Cow::Borrowed("");
             }
         }
     }
+    /// Up or Down meant for the rows while the keys have the remote: the rows take it, where they
+    /// were left.
+    fn enter_rows(&mut self, rows: &[Slot], key: TvKey) -> bool {
+        let enters =
+            self.zone == Zone::Keys && matches!(key, TvKey::Up | TvKey::Down) && !rows.is_empty();
+        if enters {
+            self.zone = Zone::Answer;
+            go_to(self, rows, self.row.min(rows.len() - 1));
+        }
+        enters
+    }
+    fn card(&self, row: &str) -> usize {
+        self.cards.get(row).copied().unwrap_or(0)
+    }
+    /// Find the row the remote was on among this frame's.
+    fn settle(&mut self, rows: &[Slot]) {
+        if rows.is_empty() {
+            self.zone = Zone::Keys;
+        }
+        // Until the remote has been on a row, the first one is it, whichever that is.
+        if !self.row_key.is_empty() {
+            if let Some(i) = rows.iter().position(|r| r.key == self.row_key) {
+                self.row = i;
+            }
+        }
+        self.row = self.row.min(rows.len().saturating_sub(1));
+    }
+}
+/// A row as the remote sees it.
+#[derive(Clone, Debug)]
+struct Slot {
+    key: Cow<'static, str>,
+    len: usize,
+    /// One line of a grid: the column is kept from line to line.
+    grid: bool,
 }
 /// What a press asks beyond moving.
 #[derive(Debug, PartialEq)]
@@ -84,8 +137,8 @@ enum Ask {
     Choose,
     Spine,
 }
-/// One press on the keyboard and an answer of `rows` (each its length). Pure.
-fn step(nav: &mut SearchNav, rows: &[usize], key: TvKey) -> Ask {
+/// One press on the keyboard and an answer of `rows`. Pure.
+fn step(nav: &mut SearchNav, rows: &[Slot], key: TvKey) -> Ask {
     if std::mem::take(&mut nav.follow) && key == TvKey::Ok {
         // A second OK while the recent search is on its way is meant for its results.
         nav.follow = true;
@@ -114,7 +167,7 @@ fn step(nav: &mut SearchNav, rows: &[usize], key: TvKey) -> Ask {
             if col + span >= COLS {
                 if !rows.is_empty() {
                     nav.zone = Zone::Answer;
-                    nav.row = nav.row.min(rows.len() - 1);
+                    go_to(nav, rows, nav.row.min(rows.len() - 1));
                 }
             } else if let Some(i) = find(row, col + span) {
                 nav.key = i;
@@ -132,20 +185,140 @@ fn step(nav: &mut SearchNav, rows: &[usize], key: TvKey) -> Ask {
             }
         }
         (Zone::Answer, TvKey::Ok) => return Ask::Choose,
-        (Zone::Answer, TvKey::Up | TvKey::PrevPage) if nav.row > 0 => nav.row -= 1,
-        (Zone::Answer, TvKey::Down | TvKey::NextPage) if nav.row + 1 < rows.len() => nav.row += 1,
+        (Zone::Answer, TvKey::Left | TvKey::Right) => {
+            let Some(row) = rows.get(nav.row) else {
+                return Ask::None;
+            };
+            let card = nav.cards.entry(row.key.clone()).or_default();
+            *card = (*card).min(row.len.saturating_sub(1));
+            if key == TvKey::Right {
+                *card = (*card + 1).min(row.len.saturating_sub(1));
+            } else if *card == 0 {
+                nav.zone = Zone::Keys;
+            } else {
+                *card -= 1;
+            }
+        }
+        (Zone::Answer, TvKey::Up | TvKey::PrevPage) if nav.row > 0 => {
+            go_to(nav, rows, nav.row - 1);
+        }
+        (Zone::Answer, TvKey::Down | TvKey::NextPage) if nav.row + 1 < rows.len() => {
+            go_to(nav, rows, nav.row + 1);
+        }
         _ => {}
     }
     Ask::None
 }
-/// The answer on the right of the page.
-enum Answer {
-    /// Nothing typed: the recent searches.
-    Recent(Vec<String>),
-    /// Result rows: a name and the titles.
-    Rows(Vec<(&'static str, Films)>),
-    /// A line instead (waiting, nothing found).
-    Line(String, String),
+/// The remote goes to row `to`; between two lines of a grid it keeps its column.
+fn go_to(nav: &mut SearchNav, rows: &[Slot], to: usize) {
+    let (from, next) = (rows.get(nav.row), &rows[to]);
+    if let Some(from) = from.filter(|f| f.grid && next.grid) {
+        let col = nav.card(&from.key).min(next.len.saturating_sub(1));
+        nav.cards.insert(next.key.clone(), col);
+    }
+    nav.row = to;
+    nav.row_key = next.key.clone();
+}
+
+/// A genre's tile.
+struct Tile {
+    name: String,
+    picture: Option<String>,
+    opens: Opens,
+}
+#[derive(Clone)]
+enum Opens {
+    Theme(&'static Theme),
+    Asked(Browse),
+}
+impl Tile {
+    fn of(theme: &'static Theme) -> Self {
+        Self {
+            name: say(theme.name).to_owned(),
+            picture: Some(theme.backdrop()),
+            opens: Opens::Theme(theme),
+        }
+    }
+}
+/// What a row of the answer holds.
+enum Cards {
+    /// Recent searches.
+    Words(Vec<String>),
+    Tiles(Vec<Tile>),
+    People(Vec<Person>),
+    Films(Films),
+}
+struct Line {
+    /// The remote's place on the row is kept under this name.
+    key: Cow<'static, str>,
+    /// Said above it; empty for the next line of a grid.
+    name: String,
+    cards: Cards,
+    grid: bool,
+}
+impl Line {
+    fn new(key: impl Into<Cow<'static, str>>, name: impl Into<String>, cards: Cards) -> Self {
+        Self {
+            key: key.into(),
+            name: name.into(),
+            cards,
+            grid: false,
+        }
+    }
+    fn len(&self) -> usize {
+        match &self.cards {
+            Cards::Words(w) => w.len(),
+            Cards::Tiles(t) => t.len(),
+            Cards::People(p) => p.len(),
+            Cards::Films(f) => f.len(),
+        }
+    }
+    fn slot(&self) -> Slot {
+        Slot {
+            key: self.key.clone(),
+            len: self.len(),
+            grid: self.grid,
+        }
+    }
+    /// The room its name takes above the cards.
+    fn head(&self) -> f32 {
+        if self.name.is_empty() {
+            0.
+        } else {
+            NAME
+        }
+    }
+    fn card_height(&self) -> f32 {
+        match self.cards {
+            Cards::Words(_) => PILL,
+            Cards::Tiles(_) => TILE.y,
+            Cards::People(_) => FACE.y,
+            Cards::Films(_) => POSTER.y,
+        }
+    }
+    /// From its top to the next row's.
+    fn height(&self) -> f32 {
+        self.head() + self.card_height() + if self.grid { TILE_GAP } else { ROW_GAP }
+    }
+}
+/// Tiles in lines of three, the first under `name`.
+fn grid(key: &str, name: &str, themes: &[&'static Theme]) -> Vec<Line> {
+    let lines = themes.chunks(TILES_ACROSS);
+    let count = lines.len();
+    lines
+        .enumerate()
+        .map(|(i, line)| Line {
+            key: format!("{key}{i}").into(),
+            name: if i == 0 {
+                name.to_owned()
+            } else {
+                String::new()
+            },
+            cards: Cards::Tiles(line.iter().copied().map(Tile::of).collect()),
+            // The last line of one grid stands apart from what follows it.
+            grid: i + 1 < count,
+        })
+        .collect()
 }
 const DIGITS: [Key; 10] = [
     Key::Num0,
@@ -159,23 +332,183 @@ const DIGITS: [Key; 10] = [
     Key::Num8,
     Key::Num9,
 ];
-/// The right pane, 1080p pixels.
+/// The right pane, 1080p pixels: from here to the safe area's edge.
 const PANE: f32 = 760.;
+const ROOM: f32 = 1920. - SAFE_X - PANE;
+/// Where its first row begins.
+const TOP: f32 = 86.;
 const KEY_W: f32 = 84.;
 const KEY_H: f32 = 68.;
 const KEY_GAP: f32 = 10.;
 const KEYS_TOP: f32 = 210.;
+/// A row's name over its cards.
+const NAME: f32 = 58.;
+const ROW_GAP: f32 = 44.;
 const POSTER: Vec2 = vec2(176., 264.);
+const FACE: Vec2 = vec2(176., 248.);
 const CARD_GAP: f32 = 28.;
-/// From one result row to the next.
-const ROW_STEP: f32 = 372.;
-/// The focused row's name.
-const ROW_NAME: f32 = 230.;
+const PILL: f32 = 60.;
+const PILL_GAP: f32 = 16.;
+const TILES_ACROSS: usize = 3;
+const TILE_GAP: f32 = 22.;
+const TILE: Vec2 = vec2((ROOM - TILE_GAP * 2.) / 3., 150.);
+/// The genres shown before the people: the ones most looked for.
+const FIRST_TILES: usize = 12;
+/// People to meet before anything is typed.
+const FACES: usize = 24;
 /// The id of the words, also the system keyboard's field.
 pub(in crate::app) fn field_id() -> Id {
     Id::unique("tv-search-field")
 }
+/// How far a row of cards has slid once card `at` is under the remote: the card takes the first
+/// place, until the row's end is on screen.
+fn slide(cards: &[(f32, f32)], at: usize) -> f32 {
+    let end = cards.last().map_or(0., |(x, w)| x + w);
+    cards
+        .get(at)
+        .map_or(0., |(x, _)| x.min((end - ROOM).max(0.)))
+}
 impl App {
+    /// The rows before anything is typed.
+    fn tv_search_idle(&self) -> Vec<Line> {
+        let mut lines = vec![];
+        if !self.history.queries.is_empty() {
+            let words = self.history.queries.iter().take(8).cloned().collect();
+            lines.push(Line::new(
+                "recent",
+                tr!("Recent searches"),
+                Cards::Words(words),
+            ));
+        }
+        let themes: Vec<&'static Theme> = atlas::themes().collect();
+        let (first, rest) = themes.split_at(FIRST_TILES.min(themes.len()));
+        lines.extend(grid("genres", tr!("Genres"), first));
+        if !self.faces.1.is_empty() {
+            lines.push(Line::new(
+                "faces",
+                tr!("Actors and directors"),
+                Cards::People(self.faces.1.to_vec()),
+            ));
+        }
+        lines.extend(grid("themes", tr!("More genres and themes"), rest));
+        lines
+    }
+    /// The rows that answer the words typed.
+    fn tv_search_rows(&mut self, ui: &Ui) -> Vec<Line> {
+        let answer = self.answer.clone();
+        let page = self.shelves(ui);
+        let mut lines = vec![];
+        let people = |lines: &mut Vec<Line>, nav: &mut SearchNav| {
+            if answer.people.is_empty() {
+                return;
+            }
+            let at = nav.card("people").min(answer.people.len() - 1);
+            lines.push(Line::new(
+                "people",
+                tr!("Actors and directors"),
+                Cards::People(answer.people.clone()),
+            ));
+            // Under them, the films of the one with the remote.
+            let who = answer.people[at];
+            if nav.work.as_ref().is_none_or(|(p, _)| *p != who) {
+                nav.work = Some((who, films_with(who)));
+            }
+            let films = nav.work.as_ref().map(|w| w.1.clone()).unwrap_or_default();
+            if !films.is_empty() {
+                let key = format!("work {}", who.item());
+                lines.push(Line::new(key, work_name(who), Cards::Films(films)));
+            }
+        };
+        if answer.person_first {
+            people(&mut lines, &mut self.tv.search);
+        }
+        let mut tiles: Vec<Tile> = vec![];
+        if let Some((asked, films)) = &answer.asked {
+            if asked.theme().is_none() {
+                tiles.push(Tile {
+                    name: asked.name.clone(),
+                    picture: films.first().map(|m| m.background.clone()),
+                    opens: Opens::Asked(asked.clone()),
+                });
+            }
+        }
+        let own = answer.asked.as_ref().and_then(|(a, _)| a.theme());
+        tiles.extend(own.map(Tile::of));
+        let others = answer.themes.iter().copied();
+        tiles.extend(others.filter(|t| own != Some(*t)).map(Tile::of));
+        if !tiles.is_empty() {
+            lines.push(Line::new("genre", tr!("Genres"), Cards::Tiles(tiles)));
+        }
+        if let Some((asked, films)) = &answer.asked {
+            lines.push(Line::new(
+                "asked",
+                asked.name.clone(),
+                Cards::Films(films.clone()),
+            ));
+        }
+        let mut groups = page.groups.clone();
+        // The best match leads the row of its kind.
+        if let Some(b) = &page.best {
+            let slot = match b.kind.as_str() {
+                "movie" => 0,
+                "series" => 1,
+                "anime" => 2,
+                _ => 3,
+            };
+            groups[slot].insert(0, b.clone());
+        }
+        if answer.person_first {
+            // A catalog answers a name with their films: those stand under them already.
+            if let Some((_, work)) = &self.tv.search.work {
+                let there: HashSet<&str> = work.iter().map(|m| m.id.as_str()).collect();
+                for g in &mut groups {
+                    g.retain(|m| !there.contains(m.id.as_str()));
+                }
+            }
+        }
+        // Vibe results are one ranked row.
+        if groups.iter().all(Vec::is_empty) && !page.shown.is_empty() && self.vibe {
+            groups[0] = page.shown.clone();
+        }
+        // The kind of the best answer first.
+        let series_first = page.shown.first().is_some_and(|m| m.kind == "series");
+        let [films, series, anime, more] = groups;
+        let mut kinds = [
+            ("films", tr!("Films"), films),
+            ("series", tr!("Series"), series),
+        ];
+        if series_first {
+            kinds.reverse();
+        }
+        let [first, second] = kinds.map(|(key, name, films)| {
+            (!films.is_empty()).then(|| Line::new(key, name, Cards::Films(films)))
+        });
+        lines.extend(first);
+        if let Some(named) = &answer.named {
+            let title = &named.title;
+            if !named.like.is_empty() {
+                let like = Cards::Films(named.like.clone());
+                lines.push(Line::new("like", tr!("More like {title}"), like));
+            }
+            if answer.people.is_empty() && !named.people.is_empty() {
+                let people = Cards::People(named.people.clone());
+                lines.push(Line::new("made by", tr!("Who made {title}"), people));
+            }
+        }
+        lines.extend(second);
+        if !answer.person_first {
+            people(&mut lines, &mut self.tv.search);
+        }
+        for (key, name, films) in [
+            ("anime", tr!("Anime"), anime),
+            ("more", page.other.as_str(), more),
+        ] {
+            if !films.is_empty() {
+                lines.push(Line::new(key, name, Cards::Films(films)));
+            }
+        }
+        lines
+    }
     /// The television's Search, in place of the scrolling page.
     pub(super) fn tv_search(&mut self, ui: &mut Ui, screen: Rect, keys: bool) {
         let ctx = ui.ctx().clone();
@@ -185,82 +518,55 @@ impl App {
         let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
         let p = ui.painter_at(screen);
         p.rect_filled(screen, 0., C::from_gray(8));
-        // ---- What the right side answers.
+        self.meet_people();
+        // ---- What the right side answers: rows, and a line over them when there is one to say.
         let typed = !self.query.trim().is_empty();
-        let answer = if !typed {
-            Answer::Recent(self.history.queries.iter().take(7).cloned().collect())
-        } else if self.results.is_empty() {
-            if self.searching || self.search_debounce.is_some() {
-                Answer::Line("Searching…".into(), "Results come as you type.".into())
-            } else if self.submitted.is_empty() {
-                Answer::Line(String::new(), String::new())
-            } else {
-                Answer::Line(
-                    format!("Nothing found for “{}”", self.query.trim()),
-                    "Check the spelling, or add a provider in Settings › Providers.".into(),
-                )
-            }
+        let waiting = self.searching
+            || self.search_debounce.is_some()
+            || (typed && !self.vibe && self.answer.query != self.query.trim());
+        let mut note: Option<(String, String)> = None;
+        let mut lines = if typed {
+            self.tv_search_rows(ui)
         } else {
-            let page = self.shelves(ui);
-            let mut groups = page.groups.clone();
-            // The best match leads the row of its kind.
-            if let Some(b) = &page.best {
-                let slot = match b.kind.as_str() {
-                    "movie" => 0,
-                    "series" => 1,
-                    "anime" => 2,
-                    _ => 3,
-                };
-                groups[slot].insert(0, b.clone());
+            vec![]
+        };
+        if lines.is_empty() {
+            let letters = self.query.trim().chars().count();
+            if typed && letters > 1 {
+                note = Some(if waiting {
+                    (tr!("Searching…").into(), String::new())
+                } else {
+                    (
+                        tr!("Nothing found for “{}”", self.query.trim()),
+                        tr!("Check the spelling, or start from a genre.").into(),
+                    )
+                });
             }
-            let rows: Vec<(&'static str, Films)> = if groups.iter().all(Vec::is_empty) {
-                // Vibe results are one ranked row.
-                vec![("Results", page.shown.clone())]
-            } else {
-                ["Films", "Series", "Anime", "More"]
-                    .into_iter()
-                    .zip(groups)
-                    .filter(|(_, g)| !g.is_empty())
-                    .collect()
-            };
-            Answer::Rows(rows)
-        };
-        let lens: Vec<usize> = match &answer {
-            Answer::Recent(q) if !q.is_empty() => vec![1; q.len()],
-            Answer::Rows(r) => r.iter().map(|(_, f)| f.len()).collect(),
-            _ => vec![],
-        };
-        self.tv.search.answered(
-            matches!(answer, Answer::Rows(_)),
-            self.searching || self.search_debounce.is_some(),
-        );
+            // One letter means nothing yet, and a search that found nothing is no dead end.
+            if !waiting || letters < 2 {
+                lines = self.tv_search_idle();
+            }
+        } else if let Some(read) = &self.answer.read_as {
+            note = Some((tr!("Results for “{read}”"), String::new()));
+        }
+        let slots: Vec<Slot> = lines.iter().map(Line::slot).collect();
+        self.tv.search.settle(&slots);
+        self.tv.search.answered(typed && !lines.is_empty(), waiting);
         // ---- The remote, unless the system keyboard has the words.
         let typing = ctx.memory(|m| m.has_focus(field_id()));
         let mut asks = vec![];
+        // An LG remote's wheel comes as Up and Down: turned over the rows, it is for them.
+        let over_rows = ctx.input(|i| {
+            let here = i.pointer.latest_pos().is_some_and(|p| p.x > at(PANE, 0.).x);
+            here && i.pointer.time_since_last_movement() < 3.
+        });
         if keys && !typing && !self.tv.pointer.on {
             for k in self.tv.keys.take(&ctx) {
                 let nav = &mut self.tv.search;
-                let a = match (&answer, nav.zone, k) {
-                    // Across a result row; Left from its first card back to the keys.
-                    (Answer::Rows(rows), Zone::Answer, TvKey::Left | TvKey::Right) => {
-                        let name = rows[nav.row.min(rows.len() - 1)].0;
-                        let len = rows[nav.row.min(rows.len() - 1)].1.len();
-                        let c = nav.cards.entry(name).or_default();
-                        if k == TvKey::Right {
-                            *c = (*c + 1).min(len.saturating_sub(1));
-                        } else if *c == 0 {
-                            nav.zone = Zone::Keys;
-                        } else {
-                            *c -= 1;
-                        }
-                        Ask::None
-                    }
-                    (Answer::Recent(_), Zone::Answer, TvKey::Left) => {
-                        nav.zone = Zone::Keys;
-                        Ask::None
-                    }
-                    _ => step(nav, &lens, k),
-                };
+                if over_rows && nav.enter_rows(&slots, k) {
+                    continue;
+                }
+                let a = step(nav, &slots, k);
                 if a != Ask::None {
                     asks.push(a);
                 }
@@ -291,16 +597,10 @@ impl App {
                     self.query.pop();
                 }
                 self.query.push_str(&typed.0);
-                self.tv.search.zone = Zone::Keys;
                 self.query_edited();
             }
         }
-        let nav = &mut self.tv.search;
-        if lens.is_empty() {
-            nav.zone = Zone::Keys;
-        }
-        nav.row = nav.row.min(lens.len().saturating_sub(1));
-        let zone = nav.zone;
+        let zone = self.tv.search.zone;
         let pointer = self.tv.pointer.on;
         let lit_page = keys && !typing && !pointer;
 
@@ -343,8 +643,8 @@ impl App {
                 .text_color(WHITE)
                 .desired_width(words.width())
                 .hint_text(
-                    RichText::new("Films and series")
-                        .size(34. * u)
+                    RichText::new(tr!("Titles, people, genres"))
+                        .size(32. * u)
                         .color(white(0.45)),
                 ),
         );
@@ -402,7 +702,7 @@ impl App {
                     p.text(
                         r.center(),
                         Align2::CENTER_CENTER,
-                        "Space",
+                        tr!("Space"),
                         strong(24. * u),
                         ink,
                     );
@@ -414,10 +714,10 @@ impl App {
             resp.widget_info(|| {
                 let name = match cap {
                     Cap::Char(c) => c.to_string(),
-                    Cap::Space => "Space".into(),
-                    Cap::Delete => "Delete".into(),
-                    Cap::Clear => "Clear".into(),
-                    Cap::System => "System keyboard".into(),
+                    Cap::Space => tr!("Space").into(),
+                    Cap::Delete => tr!("Delete").into(),
+                    Cap::Clear => tr!("Clear").into(),
+                    Cap::System => tr!("System keyboard").into(),
                 };
                 WidgetInfo::labeled(Role::Button, true, name)
             });
@@ -428,153 +728,161 @@ impl App {
             }
         }
         // What the focused key does, under the keyboard.
-        let note = match caps[self.tv.search.key.min(caps.len() - 1)].0 {
-            Cap::System if zone == Zone::Keys => "OK opens the system keyboard, for voice too",
-            Cap::Clear if zone == Zone::Keys => "OK clears the search",
-            _ => "Results update as you type",
+        let hint = match caps[self.tv.search.key.min(caps.len() - 1)].0 {
+            Cap::System if zone == Zone::Keys => tr!("OK opens the system keyboard, for voice too"),
+            Cap::Clear if zone == Zone::Keys => tr!("OK clears the search"),
+            _ => tr!("Try “italian comedy 80s” or an actor’s name"),
         };
-        p.text(
+        let hint = limited(&p, hint, strong(22. * u), white(0.55), field.width(), 2);
+        p.galley(
             at(LEFT, KEYS_TOP + 7. * (KEY_H + KEY_GAP) + 18.),
-            Align2::LEFT_TOP,
-            note,
-            strong(22. * u),
+            hint,
             white(0.55),
         );
 
-        // ---- The answer.
-        let x0 = PANE;
-        let right = 1920. - SAFE_X;
-        let mut choose: Option<Film> = None;
-        let mut run: Option<String> = None;
-        let on_answer = lit_page && zone == Zone::Answer;
-        match &answer {
-            Answer::Recent(queries) => {
-                p.text(
-                    at(x0, 96.),
-                    Align2::LEFT_TOP,
-                    "Recent searches",
-                    head(34. * u),
-                    WHITE,
-                );
-                if queries.is_empty() {
-                    p.text(
-                        at(x0, 160.),
-                        Align2::LEFT_TOP,
-                        "Type a title with the keys at the left.",
-                        strong(24. * u),
-                        white(0.6),
-                    );
-                }
-                let mut y = 168.;
-                for (i, q) in queries.iter().enumerate() {
-                    let row = Row::new(q.clone()).end(RowEnd::Chevron);
-                    let r = Rect::from_min_size(at(x0, y), vec2(right - x0, row.height()) * u);
-                    let resp = ui.interact(r, Id::unique(("tv-search-recent", i)), Sense::click());
-                    let on = on_answer && self.tv.search.row == i;
-                    let lit = f32::from(u8::from(on || (pointer && resp.hovered())));
-                    big_row(&p, r, &row, lit, lamp, u);
-                    if resp.clicked_by(PointerButton::Primary)
-                        || (on && asks.contains(&Ask::Choose))
-                    {
-                        run = Some(q.clone());
-                    }
-                    y += row.height() + 10.;
-                }
+        // ---- The answer, in rows that slide up until the remote's is the first.
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut top = 0.;
+        let mut tops = vec![];
+        if note.is_some() {
+            top += 92.;
+        }
+        for line in &lines {
+            tops.push(top);
+            top += line.height();
+        }
+        let most = (top - ROW_GAP - (1080. - SAFE_Y - TOP)).max(0.);
+        let row_at = self.tv.search.row;
+        let want = if zone == Zone::Answer && row_at > 0 {
+            tops.get(row_at).copied().unwrap_or(0.).min(most)
+        } else {
+            0.
+        };
+        let shift = glide(&ctx, Id::unique("tv-search-rows"), want, 0.2);
+        let pane = Rect::from_min_max(at(PANE - 40., 0.), screen.max);
+        let p = p.with_clip_rect(pane.intersect(p.clip_rect()));
+        if let Some((line, sub)) = &note {
+            let mut p = p.clone();
+            p.multiply_opacity((1. - shift / 92.).clamp(0., 1.));
+            let g = limited(&p, line, head(34. * u), WHITE, ROOM * u, 1);
+            p.galley(at(PANE, TOP - shift), g, WHITE);
+            p.text(
+                at(PANE, TOP + 48. - shift),
+                Align2::LEFT_TOP,
+                sub,
+                strong(24. * u),
+                white(0.6),
+            );
+        }
+        for (ri, line) in lines.iter().enumerate() {
+            let y = TOP + tops[ri] - shift;
+            if y > 1080. || y + line.height() < 0. {
+                continue;
             }
-            Answer::Line(head_line, sub) => {
-                p.text(
-                    at(x0, 96.),
-                    Align2::LEFT_TOP,
-                    head_line,
-                    head(34. * u),
-                    WHITE,
-                );
-                p.text(
-                    at(x0, 150.),
-                    Align2::LEFT_TOP,
-                    sub,
-                    strong(24. * u),
-                    white(0.6),
-                );
+            // A row leaving at the top fades as it goes.
+            let gone = ((shift - tops[ri]) / line.height()).clamp(0., 1.);
+            if gone >= 0.98 {
+                continue;
             }
-            Answer::Rows(rows) => {
-                let count = rows.iter().map(|r| r.1.len()).sum::<usize>();
-                p.text(
-                    at(x0, 96.),
-                    Align2::LEFT_TOP,
-                    format!(
-                        "{count} {} for “{}”",
-                        if count == 1 { "result" } else { "results" },
-                        self.query.trim()
-                    ),
-                    head(34. * u),
-                    WHITE,
-                );
-                // The rows slide up under a focus that stays on the first.
-                let focus_row = self.tv.search.row as f32;
-                let shift = glide(&ctx, Id::unique("tv-search-rows"), focus_row, 0.2);
-                let clip = Rect::from_min_max(at(x0 - 40., 150.), screen.max);
-                for (ri, (name, films)) in rows.iter().enumerate() {
-                    let dy = (ri as f32 - shift) * ROW_STEP;
-                    if dy < -ROW_STEP || dy > 1080. {
-                        continue;
-                    }
-                    let fade = (1. + (ri as f32 - shift)).clamp(0., 1.);
-                    let mut rp = p.with_clip_rect(clip.intersect(p.clip_rect()));
-                    rp.multiply_opacity(fade);
-                    rp.text(
-                        at(x0, ROW_NAME + dy),
-                        Align2::LEFT_CENTER,
-                        *name,
-                        head(30. * u),
-                        WHITE,
-                    );
-                    let card = self.tv.search.cards.get(name).copied().unwrap_or(0);
-                    let card = card.min(films.len().saturating_sub(1));
-                    let offset = glide(
-                        &ctx,
-                        Id::unique(("tv-search-row", *name)),
-                        card as f32,
-                        0.15,
-                    );
-                    let first = (offset.floor() as usize).saturating_sub(1);
-                    let row_clip = Rect::from_min_max(at(x0 - 40., 0.), screen.max);
-                    let cp_base = rp.with_clip_rect(row_clip.intersect(rp.clip_rect()));
-                    for (i, f) in films.iter().enumerate().skip(first) {
-                        let x = x0 + (i as f32 - offset) * (POSTER.x + CARD_GAP);
-                        if x > 1920. + 40. {
-                            break;
-                        }
-                        let fade_l = if (i as f32) < offset {
-                            (1. - (offset - i as f32)).clamp(0., 1.)
-                        } else {
-                            1.
-                        };
-                        if fade_l <= 0.01 {
-                            continue;
-                        }
-                        let r = Rect::from_min_size(at(x, ROW_NAME + 36. + dy), POSTER * u);
-                        let id = Id::unique(("tv-search-card", *name, i));
-                        let resp = ui.interact(r, id, Sense::click());
-                        let on = on_answer && ri == self.tv.search.row && i == card;
-                        let hot = on || (pointer && resp.hovered());
-                        let lift = if still {
-                            f32::from(u8::from(hot))
-                        } else {
-                            ctx.animate_bool_with_time(id.with("lift"), hot, 0.15)
-                        };
-                        let mut cp = cp_base.clone();
-                        cp.multiply_opacity(fade_l);
+            let mut rp = p.clone();
+            rp.multiply_opacity(1. - gone);
+            if !line.name.is_empty() {
+                let g = limited(&rp, &line.name, head(30. * u), WHITE, ROOM * u, 1);
+                rp.galley(at(PANE, y + 18.) - vec2(0., g.size().y / 2.), g, WHITE);
+            }
+            let y = y + line.head();
+            // Where each card stands, and how far the row has slid.
+            let mut x = 0.;
+            let places: Vec<(f32, f32)> = (0..line.len())
+                .map(|i| {
+                    let (w, gap) = match &line.cards {
+                        Cards::Words(words) => (pill_width(&rp, &words[i], u), PILL_GAP),
+                        Cards::Tiles(_) => (TILE.x, TILE_GAP),
+                        Cards::People(_) => (FACE.x, CARD_GAP),
+                        Cards::Films(_) => (POSTER.x, CARD_GAP),
+                    };
+                    let at = x;
+                    x += w + gap;
+                    (at, w)
+                })
+                .collect();
+            let card = self
+                .tv
+                .search
+                .card(&line.key)
+                .min(line.len().saturating_sub(1));
+            let slid = glide(
+                &ctx,
+                Id::unique(("tv-search-row", &line.key)),
+                slide(&places, card),
+                0.15,
+            );
+            for (i, (x, w)) in places.iter().enumerate() {
+                let x = x - slid;
+                if x > ROOM + SAFE_X + 40. {
+                    break;
+                }
+                let fade = (1. + x / w).clamp(0., 1.);
+                if fade <= 0.01 {
+                    continue;
+                }
+                let r = Rect::from_min_size(at(PANE + x, y), vec2(*w, line.card_height()) * u);
+                let id = Id::unique(("tv-search-card", &line.key, i));
+                let resp = ui.interact(r.intersect(pane), id, Sense::click());
+                let on = lit_page && zone == Zone::Answer && ri == row_at && i == card;
+                let hot = on || (pointer && resp.hovered());
+                let lift = if still {
+                    f32::from(u8::from(hot))
+                } else {
+                    ctx.animate_bool_with_time(id.with("lift"), hot, 0.15)
+                };
+                let mut cp = rp.clone();
+                cp.multiply_opacity(fade);
+                match &line.cards {
+                    Cards::Words(words) => {
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, f.name.clone())
+                            WidgetInfo::labeled(Role::Button, true, words[i].clone())
                         });
-                        self.tv_card(&ctx, &cp, r, f, false, lift, lamp, u);
-                        if resp.clicked_by(PointerButton::Primary)
-                            || (on && asks.contains(&Ask::Choose))
-                        {
-                            choose = Some(f.clone());
-                        }
+                        word_pill(&cp, r, &words[i], lift, u);
                     }
+                    Cards::Tiles(tiles) => {
+                        let t = &tiles[i];
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, t.name.clone())
+                        });
+                        let tex = t
+                            .picture
+                            .as_deref()
+                            .and_then(|url| self.art.get(&ctx, url, 480))
+                            .map(|(t, _)| t);
+                        genre_tile(&cp, r, tex.as_ref(), &t.name, lift, u);
+                    }
+                    Cards::People(people) => {
+                        let who = people[i];
+                        resp.widget_info(|| {
+                            let said = format!("{}, {}", who.name(), who.role().label());
+                            WidgetInfo::labeled(Role::Button, true, said)
+                        });
+                        let tex = who
+                            .portrait(330)
+                            .and_then(|url| self.art.get(&ctx, &url, 342))
+                            .map(|(t, _)| t);
+                        let role = who.role().label();
+                        tv_title::person_card(&cp, r, tex.as_ref(), who.name(), role, lift, u);
+                    }
+                    Cards::Films(films) => {
+                        let f = &films[i];
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, f.title().into_owned())
+                        });
+                        if on {
+                            self.dwell(&ctx, f);
+                        }
+                        self.tv_card(&ctx, &cp, r, f, false, lift, lamp, u);
+                    }
+                }
+                if resp.clicked_by(PointerButton::Primary) || (on && asks.contains(&Ask::Choose)) {
+                    chosen = Some((ri, i));
                 }
             }
         }
@@ -607,23 +915,154 @@ impl App {
             }
             None => {}
         }
-        if let Some(q) = run {
-            self.run(&q);
-            self.tv.search.zone = Zone::Keys;
-            self.tv.search.follow = true;
-        }
-        if let Some(f) = choose {
+        if let Some((row, card)) = chosen {
+            let line = &lines[row];
+            // A pointer's choice is where the remote goes on from.
+            let nav = &mut self.tv.search;
+            nav.zone = Zone::Answer;
+            nav.row = row;
+            nav.row_key = line.key.clone();
+            nav.cards.insert(line.key.clone(), card);
             // Searches run as they are typed: the one that found something is worth keeping.
-            backend::remember_query(&mut self.history, self.query.trim());
-            self.open(f);
+            let words = self.query.trim().to_owned();
+            match &line.cards {
+                Cards::Words(q) => {
+                    let q = q[card].clone();
+                    self.run(&q);
+                    self.tv.search.follow = true;
+                }
+                Cards::Tiles(tiles) => {
+                    let page = match &tiles[card].opens {
+                        Opens::Theme(t) => t.browse(),
+                        Opens::Asked(b) => b.clone(),
+                    };
+                    if typed {
+                        backend::remember_query(&mut self.history, &words);
+                    }
+                    self.open_genre(page);
+                }
+                Cards::People(people) => {
+                    if typed {
+                        backend::remember_query(&mut self.history, people[card].name());
+                    }
+                    self.open_known(people[card]);
+                }
+                Cards::Films(films) => {
+                    if typed {
+                        backend::remember_query(&mut self.history, &words);
+                    }
+                    self.open(films[card].clone());
+                }
+            }
         }
+    }
+    /// Choose the people Search shows before anything is typed: the ones behind what the library
+    /// holds come first.
+    pub(super) fn meet_people(&mut self) {
+        let revision = self.library.revision();
+        if self.faces.0 == Some(revision) {
+            return;
+        }
+        self.faces.0 = Some(revision);
+        let kept: Vec<Media> = self.library.iter().map(|m| (**m).clone()).collect();
+        let jobs = self.jobs.clone();
+        if let Ok(rt) = backend::runtime() {
+            rt.spawn_blocking(move || {
+                jobs.post(Msg::Faces(atlas::faces(&kept, FACES)));
+                atlas::warm();
+            });
+        }
+    }
+}
+fn pill_width(p: &Painter, words: &str, u: f32) -> f32 {
+    let g = limited(p, words, strong(26. * u), WHITE, 420. * u, 1);
+    (g.size().x / u).ceil() + 34. + 30. + 12. + 34.
+}
+/// A recent search.
+fn word_pill(p: &Painter, r: Rect, words: &str, lift: f32, u: f32) {
+    let r = Rect::from_center_size(r.center(), r.size() * (1. + 0.05 * ease_out(lift)));
+    let radius = r.height() / 2.;
+    p.rect_filled(r, radius, white(0.09).lerp_to_gamma(WHITE, lift));
+    if lift < 0.5 {
+        rim(p, r, radius, edge(), sheen(), 1.);
+    }
+    let ink = white(0.92).lerp_to_gamma(C::BLACK, lift);
+    let icon = pos2(r.left() + (34. + 15.) * u, r.center().y);
+    icons::paint(
+        p,
+        Rect::from_center_size(icon, Vec2::splat(28. * u)),
+        &icons::HISTORY,
+        ink.gamma_multiply(0.8),
+        false,
+    );
+    let g = limited(p, words, strong(26. * u), ink, 420. * u, 1);
+    let x = r.left() + (34. + 30. + 12.) * u;
+    p.galley(pos2(x, r.center().y - g.size().y / 2.), g, ink);
+}
+/// Shade that gathers toward the foot of a rounded card, from `from` of its height down, and
+/// keeps to its corners.
+pub(super) fn foot_shade(p: &Painter, r: Rect, from: f32, shade: C, radius: f32) {
+    let foot = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * from), r.max);
+    let corner = radius.round() as u8;
+    let round = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: corner,
+        se: corner,
+    };
+    let last = foot.bottom() - radius;
+    art::gradient(p, foot.with_max_y(last), C::TRANSPARENT, shade, true);
+    p.rect_filled(foot.with_min_y(last), round, shade);
+}
+/// A genre's tile: a picture that carries it, its name over a shade at the foot.
+pub(super) fn genre_tile(
+    p: &Painter,
+    r: Rect,
+    picture: Option<&egui::TextureHandle>,
+    name: &str,
+    lift: f32,
+    u: f32,
+) {
+    let r = Rect::from_center_size(r.center(), r.size() * (1. + 0.06 * ease_out(lift)));
+    let radius = 16. * u;
+    shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
+    p.rect_filled(r, radius, SEAT);
+    if let Some(tex) = picture {
+        art::cover(p, r, tex, radius.round() as u8);
+    }
+    // Dark enough for white type on any frame; the lit one shows more of its picture.
+    p.rect_filled(r, radius, C::from_black_alpha((118. - 60. * lift) as u8));
+    let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+    foot_shade(&clip, r, 0.4, C::from_black_alpha(150), radius);
+    let g = limited(p, name, head(29. * u), WHITE, r.width() - 40. * u, 2);
+    p.galley(
+        pos2(r.left() + 20. * u, r.bottom() - 16. * u - g.size().y),
+        g,
+        WHITE,
+    );
+    p.rect_stroke(
+        r,
+        radius,
+        Stroke::new(1.0_f32, edge().lerp_to_gamma(white(0.5), lift)),
+        StrokeKind::Inside,
+    );
+    if lift > 0.01 {
+        tv_home::tv_ring(p, r, radius, u, lift);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn walk(nav: &mut SearchNav, rows: &[usize], keys: &[TvKey]) -> Vec<Ask> {
+    fn rows(lens: &[usize]) -> Vec<Slot> {
+        let slot = |(i, len): (usize, &usize)| Slot {
+            key: format!("row {i}").into(),
+            len: *len,
+            grid: false,
+        };
+        lens.iter().enumerate().map(slot).collect()
+    }
+    fn walk(nav: &mut SearchNav, rows: &[Slot], keys: &[TvKey]) -> Vec<Ask> {
         keys.iter()
             .map(|k| step(nav, rows, *k))
             .filter(|a| *a != Ask::None)
@@ -658,7 +1097,7 @@ mod tests {
         assert_eq!(walk(&mut nav, &[], &[TvKey::Ok]), vec![]);
         nav.answered(true, false);
         assert_eq!(nav.zone, Zone::Answer);
-        assert_eq!(walk(&mut nav, &[3], &[TvKey::Ok]), vec![Ask::Choose]);
+        assert_eq!(walk(&mut nav, &rows(&[3]), &[TvKey::Ok]), vec![Ask::Choose]);
         // An arrow in the meantime keeps the remote where the viewer took it.
         let mut nav = SearchNav {
             follow: true,
@@ -672,11 +1111,12 @@ mod tests {
     fn new_words_start_at_the_first_card() {
         let mut nav = SearchNav {
             row: 1,
+            zone: Zone::Answer,
             ..Default::default()
         };
-        nav.cards.insert("Films", 6);
+        nav.cards.insert("films".into(), 6);
         nav.restart();
-        assert!(nav.row == 0 && nav.cards.is_empty());
+        assert!(nav.row == 0 && nav.cards.is_empty() && nav.zone == Zone::Keys);
     }
     #[test]
     fn the_edges_lead_to_the_spine_and_the_answer() {
@@ -685,10 +1125,86 @@ mod tests {
         // Nothing to the right yet: the remote stays on the keys.
         walk(&mut nav, &[], &[TvKey::Right; 6]);
         assert_eq!((nav.zone, caps()[nav.key].0), (Zone::Keys, Cap::Char('f')));
-        walk(&mut nav, &[4, 2], &[TvKey::Right]);
+        let two = rows(&[4, 2]);
+        walk(&mut nav, &two, &[TvKey::Right]);
         assert_eq!(nav.zone, Zone::Answer);
-        walk(&mut nav, &[4, 2], &[TvKey::Down, TvKey::Down]);
+        walk(&mut nav, &two, &[TvKey::Down, TvKey::Down]);
         assert_eq!(nav.row, 1);
-        assert_eq!(walk(&mut nav, &[4, 2], &[TvKey::Ok]), vec![Ask::Choose]);
+        assert_eq!(walk(&mut nav, &two, &[TvKey::Ok]), vec![Ask::Choose]);
+        // Left from a row's first card is the way back to the keys, on every row.
+        walk(&mut nav, &two, &[TvKey::Right, TvKey::Right, TvKey::Right]);
+        assert_eq!(nav.card("row 1"), 1, "a row ends at its last card");
+        walk(&mut nav, &two, &[TvKey::Left, TvKey::Left]);
+        assert_eq!(nav.zone, Zone::Keys);
+    }
+    #[test]
+    fn a_wheel_turned_over_the_rows_is_for_them() {
+        let mut nav = SearchNav::default();
+        let two = rows(&[4, 2]);
+        assert!(!nav.enter_rows(&two, TvKey::Ok) && !nav.enter_rows(&[], TvKey::Down));
+        assert!(nav.enter_rows(&two, TvKey::Down));
+        assert_eq!((nav.zone, nav.row), (Zone::Answer, 0));
+        // There already: the next notch moves.
+        assert!(!nav.enter_rows(&two, TvKey::Down));
+        walk(&mut nav, &two, &[TvKey::Down]);
+        assert_eq!(nav.row, 1);
+    }
+    #[test]
+    fn a_grid_keeps_the_column_and_other_rows_their_own_card() {
+        let mut lines = rows(&[5, 3, 3, 2, 6]);
+        for l in &mut lines[1..4] {
+            l.grid = true;
+        }
+        let mut nav = SearchNav {
+            zone: Zone::Answer,
+            ..Default::default()
+        };
+        walk(&mut nav, &lines, &[TvKey::Right, TvKey::Right, TvKey::Down]);
+        assert_eq!((nav.row, nav.card("row 1")), (1, 0));
+        walk(&mut nav, &lines, &[TvKey::Right, TvKey::Right, TvKey::Down]);
+        assert_eq!((nav.row, nav.card("row 2")), (2, 2));
+        // A shorter line gives its last tile.
+        walk(&mut nav, &lines, &[TvKey::Down]);
+        assert_eq!((nav.row, nav.card("row 3")), (3, 1));
+        walk(&mut nav, &lines, &[TvKey::Down]);
+        assert_eq!((nav.row, nav.card("row 4")), (4, 0));
+        walk(&mut nav, &lines, &[TvKey::Up; 4]);
+        assert_eq!((nav.row, nav.card("row 0")), (0, 2));
+    }
+    #[test]
+    fn a_row_that_arrives_above_the_remote_does_not_take_its_place() {
+        let mut nav = SearchNav::default();
+        let two = rows(&[4, 2]);
+        nav.settle(&two);
+        walk(&mut nav, &two, &[TvKey::Right; 6]);
+        walk(&mut nav, &two, &[TvKey::Down]);
+        let mut three = two.clone();
+        three.insert(
+            0,
+            Slot {
+                key: "new".into(),
+                len: 3,
+                grid: false,
+            },
+        );
+        nav.settle(&three);
+        assert_eq!((nav.row, &*nav.row_key), (2, "row 1"));
+        // It is gone: the remote stays near where it was; nothing at all: back to the keys.
+        nav.settle(&two[..1]);
+        assert_eq!((nav.row, nav.zone), (0, Zone::Answer));
+        nav.settle(&[]);
+        assert_eq!(nav.zone, Zone::Keys);
+    }
+    #[test]
+    fn a_row_slides_until_its_end_is_on_screen() {
+        let cards: Vec<(f32, f32)> = (0..10).map(|i| (i as f32 * 204., 176.)).collect();
+        assert_eq!(slide(&cards, 0), 0.);
+        assert_eq!(slide(&cards, 2), 408.);
+        assert_eq!(slide(&cards, 9), 9. * 204. + 176. - ROOM);
+        // One that fits does not move.
+        assert_eq!(slide(&cards[..4], 3), 0.);
+        // Three tiles fill the pane exactly.
+        let line = TILE.x * 3. + TILE_GAP * 2.;
+        assert!((line - ROOM).abs() < 0.5);
     }
 }

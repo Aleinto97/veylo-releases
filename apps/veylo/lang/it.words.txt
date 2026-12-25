@@ -1,0 +1,721 @@
+# Names the app meets while it runs, said with `lang::say`: genres, catalog names, jobs.
+# The same format as it.txt.
+
+
+# Genres (as the catalogs and Picks name them)
+Action
+= Azione
+Adventure
+= Avventura
+Animation
+= Animazione
+Biography
+= Biografico
+Comedy
+= Commedia
+Crime
+= Crime
+Documentary
+= Documentario
+Drama
+= Dramma
+Family
+= Famiglia
+Fantasy
+= Fantasy
+History
+= Storico
+Horror
+= Horror
+Kids
+= Bambini
+Music
+= Musica
+Musical
+= Musical
+Mystery
+= Mistero
+Politics
+= Politica
+Romance
+= Romantico
+Sci-Fi
+= Fantascienza
+Science Fiction
+= Fantascienza
+Short
+= Cortometraggio
+Sport
+= Sport
+Thriller
+= Thriller
+TV Movie
+= Film TV
+War
+= Guerra
+War & Politics
+= Guerra e politica
+Western
+= Western
+Film-Noir
+= Noir
+Game Show
+= Quiz
+Game-Show
+= Quiz
+News
+= Notizie
+Reality
+= Reality
+Reality-TV
+= Reality
+Soap
+= Soap
+Talk
+= Talk show
+Talk Show
+= Talk show
+Talk-Show
+= Talk show
+Action & Adventure
+= Azione e avventura
+Sci-Fi & Fantasy
+= Fantascienza e fantasy
+Supernatural
+= Soprannaturale
+Medical
+= Medico
+Legal
+= Legale
+Espionage
+= Spionaggio
+Food
+= Cucina
+Travel
+= Viaggi
+Nature
+= Natura
+
+# Languages
+English
+= Inglese
+French
+= Francese
+German
+= Tedesco
+Italian
+= Italiano
+Spanish
+= Spagnolo
+Spanish (Latin America)
+= Spagnolo (America Latina)
+Latino
+= Spagnolo latino
+Portuguese
+= Portoghese
+Portuguese (Brazil)
+= Portoghese (Brasile)
+Japanese
+= Giapponese
+Korean
+= Coreano
+Chinese
+= Cinese
+Chinese (traditional)
+= Cinese (tradizionale)
+Chinese (bilingual)
+= Cinese (bilingue)
+Mandarin
+= Mandarino
+Cantonese
+= Cantonese
+Hindi
+= Hindi
+Russian
+= Russo
+Swedish
+= Svedese
+Danish
+= Danese
+Norwegian
+= Norvegese
+Finnish
+= Finlandese
+Dutch
+= Olandese
+Polish
+= Polacco
+Turkish
+= Turco
+Thai
+= Thailandese
+Arabic
+= Arabo
+Persian
+= Persiano
+Hebrew
+= Ebraico
+Greek
+= Greco
+Czech
+= Ceco
+Hungarian
+= Ungherese
+Indonesian
+= Indonesiano
+Tamil
+= Tamil
+Telugu
+= Telugu
+Malayalam
+= Malayalam
+Tagalog
+= Tagalog
+Filipino
+= Filippino
+Ukrainian
+= Ucraino
+Romanian
+= Rumeno
+Icelandic
+= Islandese
+Bulgarian
+= Bulgaro
+Croatian
+= Croato
+Serbian
+= Serbo
+Slovenian
+= Sloveno
+Slovak
+= Slovacco
+Estonian
+= Estone
+Latvian
+= Lettone
+Lithuanian
+= Lituano
+Malay
+= Malese
+Vietnamese
+= Vietnamita
+Catalan
+= Catalano
+Basque
+= Basco
+Galician
+= Galiziano
+Macedonian
+= Macedone
+Albanian
+= Albanese
+Bosnian
+= Bosniaco
+Bengali
+= Bengalese
+Urdu
+= Urdu
+Georgian
+= Georgiano
+Armenian
+= Armeno
+Khmer
+= Khmer
+Burmese
+= Birmano
+Afrikaans
+= Afrikaans
+Swahili
+= Swahili
+Kazakh
+= Kazako
+Mongolian
+= Mongolo
+Nepali
+= Nepalese
+Sinhala
+= Singalese
+Esperanto
+= Esperanto
+Irish
+= Irlandese
+Welsh
+= Gallese
+Latin
+= Latino
+Unknown
+= Sconosciuta
+Undetermined
+= Non indicata
+
+# Jobs, kinds of video and of title
+Created by
+= Ideato da
+Directed by
+= Regia
+Written by
+= Sceneggiatura
+Screenplay by
+= Sceneggiatura
+Music by
+= Musiche
+Cinematography by
+= Fotografia
+Teaser
+= Teaser
+Clip
+= Clip
+Featurette
+= Dietro le quinte
+Behind the Scenes
+= Dietro le quinte
+Bloopers
+= Papere
+Opening Credits
+= Sigla
+Recap
+= Riassunto
+Official Trailer
+= Trailer ufficiale
+Official Teaser
+= Teaser ufficiale
+Movie
+= Film
+Channel
+= Canale
+Channels
+= Canali
+Tv
+= TV
+Ended
+= Conclusa
+Known for
+= I più noti
+Self
+= Se stesso
+
+# Countries
+United States
+= Stati Uniti
+United States of America
+= Stati Uniti
+USA
+= Stati Uniti
+United Kingdom
+= Regno Unito
+UK
+= Regno Unito
+Italy
+= Italia
+France
+= Francia
+Germany
+= Germania
+West Germany
+= Germania Ovest
+East Germany
+= Germania Est
+Spain
+= Spagna
+Portugal
+= Portogallo
+Ireland
+= Irlanda
+Belgium
+= Belgio
+Netherlands
+= Paesi Bassi
+Luxembourg
+= Lussemburgo
+Switzerland
+= Svizzera
+Austria
+= Austria
+Sweden
+= Svezia
+Norway
+= Norvegia
+Denmark
+= Danimarca
+Finland
+= Finlandia
+Iceland
+= Islanda
+Poland
+= Polonia
+Czech Republic
+= Repubblica Ceca
+Czechia
+= Repubblica Ceca
+Czechoslovakia
+= Cecoslovacchia
+Slovakia
+= Slovacchia
+Hungary
+= Ungheria
+Romania
+= Romania
+Bulgaria
+= Bulgaria
+Greece
+= Grecia
+Turkey
+= Turchia
+Russia
+= Russia
+Soviet Union
+= Unione Sovietica
+Ukraine
+= Ucraina
+Serbia
+= Serbia
+Yugoslavia
+= Jugoslavia
+Croatia
+= Croazia
+Slovenia
+= Slovenia
+Bosnia and Herzegovina
+= Bosnia ed Erzegovina
+North Macedonia
+= Macedonia del Nord
+Albania
+= Albania
+Estonia
+= Estonia
+Latvia
+= Lettonia
+Lithuania
+= Lituania
+Georgia
+= Georgia
+Kazakhstan
+= Kazakistan
+Malta
+= Malta
+Cyprus
+= Cipro
+Canada
+= Canada
+Mexico
+= Messico
+Cuba
+= Cuba
+Brazil
+= Brasile
+Argentina
+= Argentina
+Chile
+= Cile
+Colombia
+= Colombia
+Peru
+= Perù
+Uruguay
+= Uruguay
+Venezuela
+= Venezuela
+Dominican Republic
+= Repubblica Dominicana
+Japan
+= Giappone
+China
+= Cina
+Hong Kong
+= Hong Kong
+Taiwan
+= Taiwan
+South Korea
+= Corea del Sud
+India
+= India
+Pakistan
+= Pakistan
+Bangladesh
+= Bangladesh
+Thailand
+= Thailandia
+Vietnam
+= Vietnam
+Philippines
+= Filippine
+Indonesia
+= Indonesia
+Malaysia
+= Malaysia
+Singapore
+= Singapore
+Australia
+= Australia
+New Zealand
+= Nuova Zelanda
+Israel
+= Israele
+Palestine
+= Palestina
+Iran
+= Iran
+Iraq
+= Iraq
+Lebanon
+= Libano
+Jordan
+= Giordania
+Saudi Arabia
+= Arabia Saudita
+United Arab Emirates
+= Emirati Arabi Uniti
+Qatar
+= Qatar
+Egypt
+= Egitto
+Morocco
+= Marocco
+Tunisia
+= Tunisia
+Algeria
+= Algeria
+Senegal
+= Senegal
+Nigeria
+= Nigeria
+Kenya
+= Kenya
+South Africa
+= Sudafrica
+
+# Moods
+Funny
+= Divertente
+Dark
+= Cupo
+Tense
+= Teso
+Cosy
+= Rassicurante
+Romantic
+= Romantico
+Mind-bending
+= Rompicapo
+Epic
+= Epico
+Scary
+= Spaventoso
+Thoughtful
+= Profondo
+
+# Stats overlay
+Smooth
+= Fluido
+Judder
+= A scatti
+Dropping
+= Perde colpi
+Stalled
+= Fermo
+Compact
+= Riduci
+Copy Report
+= Copia il rapporto
+Copied
+= Copiato
+Copy failed
+= Copia non riuscita
+Frame interval
+= Intervallo tra fotogrammi
+interval
+= intervallo
+budget
+= limite
+decode
+= decodifica
+Decode time
+= Tempo di decodifica
+Decode
+= Decodifica
+Late
+= Ritardo
+Interval
+= Intervallo
+Upload
+= Caricamento
+GPU draw
+= Disegno GPU
+Budget
+= Limite
+Dropped frames
+= Fotogrammi persi
+Sync late
+= In ritardo
+Host overflow
+= Troppo pieno
+Coalesced
+= Uniti
+Decode err
+= Errori
+Fallback flush
+= Svuotamenti
+Preroll
+= Preparazione
+Rebuffering
+= Attese
+Count
+= Numero
+Total
+= Totale
+Current
+= In corso
+Last cause
+= Ultima causa
+Startup
+= Avvio
+Last seek
+= Ultimo salto
+Reconnects
+= Riconnessioni
+Video queue
+= Coda video
+Pending packets
+= In attesa
+Audio buffer
+= Buffer audio
+HTTP ahead
+= Anticipo HTTP
+Throughput
+= Velocità
+RAM cache
+= Cache in RAM
+Disk hits
+= Dal disco
+Read stalls
+= Letture ferme
+Requests
+= Richieste
+Fetched
+= Scaricati
+SSD cache
+= Cache su disco
+Source
+= Fonte
+Local file or no network data
+= File locale o nessun dato di rete
+Audio output
+= Uscita audio
+Underruns
+= Vuoti
+Short callbacks
+= Richieste corte
+Clock snaps
+= Riallineamenti
+Gap fills
+= Riempimenti
+Device latency
+= Latenza
+Output latency
+= Latenza in uscita
+Near-xruns
+= Quasi vuoti
+HDR meta
+= Metadati HDR
+Yes
+= Sì
+None
+= Nessuno
+Engine
+= Motore
+Picture path
+= Percorso
+Output
+= Uscita
+Hardware
+= Hardware
+Software
+= Software
+Backend
+= Decodifica
+HW faults
+= Errori HW
+Fallback
+= Ripiego
+Zero-copy
+= Senza copie
+Surfaces tight
+= Superfici scarse
+Renderer
+= Disegno
+Declined
+= Scartata
+Reason
+= Motivo
+Display layer (no copy)
+= Livello dello schermo (senza copie)
+Tone map
+= Conversione
+Peak
+= Picco
+Gamut
+= Gamma
+Audio and subtitles
+= Audio e sottotitoli
+Problem
+= Problema
+A/V sync
+= Sincronia A/V
+Night Mode
+= Notte
+Spatial
+= Spaziale
+Starting
+= In avvio
+External file
+= File esterno
+
+# Tiles of Search (genres of two words and themes)
+Italian comedy
+= Commedia italiana
+Italian cinema
+= Cinema italiano
+Romantic comedy
+= Commedia romantica
+Gangsters and mafia
+= Gangster e mafia
+Superheroes
+= Supereroi
+Spies
+= Spie
+Heists
+= Grandi colpi
+Spaghetti western
+= Spaghetti western
+Christmas
+= Natale
+Giallo
+= Giallo
+Noir
+= Noir
+Psychological thriller
+= Thriller psicologico
+Black comedy
+= Commedia nera
+Horror comedy
+= Commedia horror
+Zombies
+= Zombie
+Vampires
+= Vampiri
+Ghosts
+= Fantasmi
+Time travel
+= Viaggi nel tempo
+End of the world
+= Fine del mondo
+Disasters
+= Catastrofi
+Martial arts
+= Arti marziali
+Coming of age
+= Crescere
+Korean cinema
+= Cinema coreano
+Best Picture Oscar
+= Oscar al miglior film

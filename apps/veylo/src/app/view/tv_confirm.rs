@@ -31,7 +31,7 @@ impl Ask {
             key: key.into(),
             title: title.into(),
             yes: yes.into(),
-            no: "Cancel".into(),
+            no: tr!("Cancel").into(),
             ..Default::default()
         }
     }
