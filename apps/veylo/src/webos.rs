@@ -8,6 +8,8 @@
 //! On a computer with SDL2 the same loop runs in a plain window (feature `webos`), without the
 //! television's video layer.
 
+pub mod awake;
+
 use egui_glow::glow::{self, HasContext};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -603,7 +605,7 @@ impl Window {
         // Back and Exit reach the app instead of closing it; the pointer hides when it rests.
         sdl.hint(c"SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", c"true");
         sdl.hint(c"SDL_WEBOS_CURSOR_SLEEP_TIME", c"4000");
-        // The film holds the screen itself, and the pointer must not also arrive as a finger.
+        // The pointer must not also arrive as a finger.
         sdl.hint(c"SDL_TOUCH_MOUSE_EVENTS", c"0");
         // SAFETY: SDL's documented start; checked.
         if unsafe { (sdl.init)(INIT_VIDEO) } != 0 {
@@ -983,11 +985,16 @@ pub fn run(
         }
     }
     log_line("closing");
+    // A film's pipeline is ended here and now, not half way by the end of the program.
+    starfish::release_for_background();
     app.on_exit(Some(&gl));
-    drop(app);
-    painter.destroy();
-    drop(window);
-    Ok(())
+    log_line("closed");
+    // All is saved, and the system takes the rest back. The way out through `main` takes the
+    // television's own libraries apart while threads of theirs still run (the screen saver's
+    // questions come on one); what crashes then hangs on to the television's crash collector, the
+    // app counts as open until the set restarts and neither starts nor updates (seen on an LG CX).
+    // SAFETY: a plain system call.
+    unsafe { libc::_exit(0) }
 }
 
 /// Test builds: `cmd` in [`DIR`](dev::DIR), one command a line, taken and removed.

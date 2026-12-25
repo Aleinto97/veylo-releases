@@ -2322,3 +2322,9 @@ Who made {title}
 # Search, genres and people
 Appears in
 = Compare in
+
+# Player, sound
+Dolby surround is on. Any change here makes it stereo.
+= Il surround Dolby è attivo. Qualsiasi modifica qui lo rende stereo.
+In stereo now. Dolby surround needs normal speed, volume at 100% and everything here off.
+= Ora in stereo. Il surround Dolby vuole velocità normale, volume al 100% e tutto il resto qui spento.

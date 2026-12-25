@@ -975,7 +975,7 @@ pub fn estimated_avg_mbps(s: &Source, size: u64, expected_seconds: Option<f64>) 
         .and_then(|p| p.seconds)
         .or(expected_seconds)
         .unwrap_or(if episode { 2700.0 } else { 6600.0 });
-    (secs > 0.0).then(|| size as f64 * 8.0 / secs / 1e6)
+    (secs > 0.0).then_some(size as f64 * 8.0 / secs / 1e6)
 }
 
 /// True when the source's average bitrate exceeds the current connection/manual budget.

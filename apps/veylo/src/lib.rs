@@ -6,6 +6,7 @@ extern crate veylo_lang;
 
 #[allow(dead_code)]
 mod addons;
+mod awake;
 #[allow(dead_code)]
 mod backend;
 #[allow(dead_code)]

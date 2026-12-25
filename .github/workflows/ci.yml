@@ -12,6 +12,8 @@
 #                    coverage, the committed seed store)
 #   check-desktop    the same player + app checks on Windows and macOS
 #   check-android    clippy -D warnings for aarch64-linux-android and armv7-linux-androideabi
+#   check-webos      the LG build of player and app (feature webos): clippy, and the whole player
+#                    against a stand-in for the television's pipeline
 #   package-linux    tools/release.sh -> install.sh -> the INSTALLED copy: --version, --self-test,
 #                    launch under Xvfb (both renderers) and headless Weston, the colour-bar
 #                    picture test, the renderer colour test (wgpu, OpenGL, the CPU fallback), the
@@ -328,6 +330,34 @@ jobs:
         run: cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --target ${{ matrix.rust_target }} -- -D warnings
       - name: App clippy
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --lib --target ${{ matrix.rust_target }} -- -D warnings
+
+  # The LG build shares most of its code with the others, but its decoder, its sound and its window
+  # are compiled nowhere else. webos.yml makes the package.
+  check-webos:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target
+          shared-key: ci-check-webos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Player clippy
+        run: cargo clippy -p veylo-player --locked --no-default-features --features webos --lib --tests -- -D warnings
+      - name: Player tests (among them whole films on a simulated pipeline)
+        run: cargo test -p veylo-player --locked --no-default-features --features webos --lib
+      - name: App clippy
+        run: cargo clippy -p veylo --locked --features webos-dev --all-targets -- -D warnings
+      - name: App tests
+        run: cargo test -p veylo --locked --features webos-dev --lib webos
 
   package-linux:
     needs: changes
@@ -824,7 +854,7 @@ jobs:
           fi
 
   ci-ok:
-    needs: [changes, lint, test-root, test-player, test-app, check-desktop, check-android, package-linux, package-windows, package-macos, android-apk, android-emulator, licences]
+    needs: [changes, lint, test-root, test-player, test-app, check-desktop, check-android, check-webos, package-linux, package-windows, package-macos, android-apk, android-emulator, licences]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

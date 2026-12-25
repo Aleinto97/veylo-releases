@@ -10,7 +10,7 @@ use veylo_player::AudioTrackInfo;
 
 use crate::backend::Settings;
 
-use veylo_player::io::http::{MAX_PARALLEL_CONNECTIONS, MAX_PREFETCH_BLOCKS};
+use veylo_player::io::http::MAX_PARALLEL_CONNECTIONS;
 
 /// The HTTP disk cache behind the RAM cache when the disk cache setting is on.
 ///
@@ -19,6 +19,31 @@ use veylo_player::io::http::{MAX_PARALLEL_CONNECTIONS, MAX_PREFETCH_BLOCKS};
 /// largest look-ahead; the other half keeps played media for seeking back. Larger values would
 /// only grow the seek-back history, not the buffer that rides out network dips.
 pub const DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A television keeps the stream in memory alone. Its flash is small, slow, not made to be written
+/// to all day and the one its own system runs from, and through the disk ring the whole of every
+/// film goes (18.5 GB of one). So it gets more RAM, a part of what is free now, for nearly the same
+/// look-ahead.
+pub fn television_memory() -> u64 {
+    let free = std::fs::read_to_string("/proc/meminfo").ok();
+    memory_for(free.as_deref().and_then(available_bytes))
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn memory_for(available: Option<u64>) -> u64 {
+    available.map_or(64 * MIB, |a| (a / 3).clamp(64 * MIB, 128 * MIB))
+}
+
+/// `MemAvailable` of a `/proc/meminfo`.
+fn available_bytes(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// Connections streaming one HTTP source when parallel HTTP is on: the engine's maximum (one
 /// stream plus three helpers).
 ///
@@ -46,18 +71,20 @@ pub const START_LEAD_SECS: f64 = if cfg!(feature = "webos") { 0.75 } else { 1.5 
 const _: () =
     assert!(PARALLEL_CONNECTIONS >= 2 && PARALLEL_CONNECTIONS <= MAX_PARALLEL_CONNECTIONS);
 
-/// HTTP block size the engine streams with (its `HttpConfig` default).
+/// HTTP block size the engine streams with, and how many of them it keeps ahead in RAM (its
+/// `HttpConfig` defaults).
 const HTTP_BLOCK_BYTES: u64 = 256 * 1024;
+const RAM_AHEAD_BLOCKS: u64 = 192;
 /// The most the engine streams past the RAM window onto the disk ring.
 const MAX_DISK_AHEAD_BYTES: u64 = 256 * HTTP_BLOCK_BYTES;
 
 /// Bytes the engine can hold ahead of the reader for one HTTP source: the RAM look-ahead plus
 /// the disk look-ahead (half the ring, capped), as `HttpRangeReader::open` sizes them.
 pub fn stream_lead_bytes(disk_cache: bool) -> u64 {
-    let ram = MAX_PREFETCH_BLOCKS * HTTP_BLOCK_BYTES;
+    let ram = RAM_AHEAD_BLOCKS * HTTP_BLOCK_BYTES;
     let disk = if disk_cache {
         let slots = DISK_CACHE_BYTES / HTTP_BLOCK_BYTES;
-        (slots / 2).min(slots.saturating_sub(MAX_PREFETCH_BLOCKS)) * HTTP_BLOCK_BYTES
+        (slots / 2).min(slots.saturating_sub(RAM_AHEAD_BLOCKS)) * HTTP_BLOCK_BYTES
     } else {
         0
     };
@@ -81,12 +108,16 @@ pub struct PlaybackConfig {
     pub prefer_hwdec: bool,
     /// Keep an on-disk ring cache behind the RAM cache (setting; on by default).
     pub disk_cache: bool,
+    /// RAM for the stream; 0 is the engine's own measure.
+    pub memory: u64,
     /// Stream HTTP sources over more than one connection (setting; on by default).
     pub parallel_http: bool,
     /// Play 5.1 / 7.1 as discrete channels instead of a stereo downmix.
     pub prefer_multichannel: bool,
     /// Output device id from [`veylo_player::audio::list_output_devices`]; `None` is the default.
     pub audio_device: Option<String>,
+    /// The sound's settings ([`audio_dsp`]).
+    pub audio_dsp: AudioDspSettings,
     /// A separate audio stream played with the picture. Never logged.
     pub audio_url: Option<String>,
     /// A local external subtitle file.
@@ -103,9 +134,11 @@ impl Default for PlaybackConfig {
             prefer_dmabuf: false,
             prefer_hwdec: true,
             disk_cache: true,
+            memory: 0,
             parallel_http: true,
             prefer_multichannel: false,
             audio_device: None,
+            audio_dsp: AudioDspSettings::default(),
             audio_url: None,
             external_sub: None,
             headers: Vec::new(),
@@ -120,9 +153,11 @@ impl std::fmt::Debug for PlaybackConfig {
             .field("prefer_dmabuf", &self.prefer_dmabuf)
             .field("prefer_hwdec", &self.prefer_hwdec)
             .field("disk_cache", &self.disk_cache)
+            .field("memory", &self.memory)
             .field("parallel_http", &self.parallel_http)
             .field("prefer_multichannel", &self.prefer_multichannel)
             .field("audio_device", &self.audio_device)
+            .field("audio_dsp", &self.audio_dsp)
             .field("audio_url", &self.audio_url.as_ref().map(|_| "<set>"))
             .field("external_sub", &self.external_sub.is_some())
             .field(
@@ -152,6 +187,7 @@ pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfi
     config.prefer_hwdec = opts.prefer_hwdec;
     config.enable_audio_output = true;
     config.disk_cache_bytes = if opts.disk_cache { DISK_CACHE_BYTES } else { 0 };
+    config.memory_cache_bytes = opts.memory;
     config.parallel_connections = if opts.parallel_http {
         PARALLEL_CONNECTIONS
     } else {
@@ -160,6 +196,7 @@ pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfi
     config.start_lead_secs = START_LEAD_SECS;
     config.prefer_multichannel = opts.prefer_multichannel;
     config.audio_device = non_blank(opts.audio_device.as_deref());
+    config.audio_dsp = opts.audio_dsp;
     config.audio_url = non_blank(opts.audio_url.as_deref());
     config.external_sub = opts.external_sub.clone();
     // The app's cache home (`<root>/veylo/stream-cache`); `None` lets the engine pick its default.
@@ -585,6 +622,35 @@ mod tests {
         // A bigger ring would not buffer further ahead: the disk look-ahead is already capped.
         let slots = DISK_CACHE_BYTES / HTTP_BLOCK_BYTES;
         assert!(slots / 2 * HTTP_BLOCK_BYTES >= MAX_DISK_AHEAD_BYTES);
+    }
+
+    #[test]
+    fn a_television_streams_through_its_memory() {
+        let meminfo = "MemTotal:        2681052 kB\nMemFree:           54420 kB\n\
+                       MemAvailable:     558080 kB\nBuffers:            4096 kB\n";
+        assert_eq!(available_bytes(meminfo), Some(558_080 * 1024));
+        assert_eq!(available_bytes("MemAvailable: much"), None);
+        assert_eq!(
+            memory_for(Some(545 * MIB)),
+            128 * MIB,
+            "an LG CX with a film on"
+        );
+        assert_eq!(memory_for(Some(300 * MIB)), 100 * MIB);
+        assert_eq!(
+            memory_for(Some(90 * MIB)),
+            64 * MIB,
+            "never less than elsewhere"
+        );
+        assert_eq!(memory_for(None), 64 * MIB);
+        let opts = PlaybackConfig {
+            disk_cache: false,
+            memory: 128 * MIB,
+            ..Default::default()
+        };
+        let c = build_engine_config("a".into(), &opts);
+        assert_eq!((c.disk_cache_bytes, c.memory_cache_bytes), (0, 128 * MIB));
+        // Three quarters of it ahead: close to what the disk ring reached.
+        assert!(128 * MIB * 3 / 4 >= stream_lead_bytes(true) * 8 / 10);
     }
 
     #[test]

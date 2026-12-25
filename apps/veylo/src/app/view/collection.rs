@@ -1787,17 +1787,20 @@ impl App {
             },
         );
         rule(ui);
-        if let Some(on) = switch_row(
-            ui,
-            "ssd-cache",
-            tr!("SSD ring cache"),
-            tr!("Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking."),
-            cfg.rust_ssd_cache,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.rust_ssd_cache = on);
+        // A television has no disk to spare for it (`playback::config::television_memory`).
+        if !crate::is_tv() {
+            if let Some(on) = switch_row(
+                ui,
+                "ssd-cache",
+                tr!("SSD ring cache"),
+                tr!("Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking."),
+                cfg.rust_ssd_cache,
+                ["On", "Off"],
+            ) {
+                backend::update_settings(|s| s.rust_ssd_cache = on);
+            }
+            rule(ui);
         }
-        rule(ui);
         if let Some(on) = switch_row(
             ui,
             "parallel-http",

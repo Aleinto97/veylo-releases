@@ -53,8 +53,22 @@ impl Timeline {
     }
 
     pub fn pipe_ns(&self, media: f64) -> i64 {
-        (self.pipe_secs(media) * 1e9) as i64
+        (self.pipe_secs(media) * 1e9).round() as i64
     }
+
+    /// The other way round: the media time shown at `pipe` seconds.
+    pub fn media_secs(&self, pipe: f64) -> f64 {
+        self.first + pipe * self.speed
+    }
+}
+
+/// `ns` in the middle of its tick of 90 kHz. The television looks a picture's
+/// Dolby Vision metadata up by that tick, which it works out in two places,
+/// and takes no other: a time on the edge of one (every whole millisecond is)
+/// comes out a tick apart, and the picture gets the metadata of another.
+pub fn mid_tick(ns: i64) -> i64 {
+    let tick = ns.max(0) * 9 / 100_000;
+    (tick * 100_000 + 50_000) / 9
 }
 
 /// How far a run of sound may sit from its place before it is moved there
@@ -160,6 +174,30 @@ mod tests {
             Timeline::new(0.0, 1.0, 0.0)
         );
         assert_eq!(Timeline::new(-3.0, 1.0, 9.0).pipe_ns(0.0), 0);
+    }
+
+    #[test]
+    fn a_time_is_found_again() {
+        let t = Timeline::new(100.0, 2.0, 98.0);
+        assert_eq!(t.media_secs(t.pipe_secs(110.0)), 110.0);
+        // Not a nanosecond less for want of a bit.
+        for ms in 0..5000_i64 {
+            let t = Timeline::new(363.78, 1.0, 363.78);
+            assert_eq!(t.pipe_ns(363.78 + ms as f64 / 1e3), ms * 1_000_000);
+        }
+    }
+
+    #[test]
+    fn metadata_finds_its_picture_however_the_tick_is_worked_out() {
+        let tick = |ns: i64| ns * 9 / 100_000;
+        for ms in (0..400_000_i64).step_by(7) {
+            let ns = mid_tick(ms * 1_000_000);
+            assert!((ns - ms * 1_000_000).abs() <= 11_112, "the same moment");
+            assert_eq!(tick(ns), ms * 90);
+            assert_eq!((tick(ns - 5000), tick(ns + 5000)), (ms * 90, ms * 90));
+            assert_eq!(mid_tick(ns), ns);
+        }
+        assert_eq!(mid_tick(-5), mid_tick(0));
     }
 
     #[test]

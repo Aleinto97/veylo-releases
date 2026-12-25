@@ -258,6 +258,10 @@ impl<J: Send + 'static> Prefetcher<J> {
                 st.slot.discard();
                 return None;
             }
+            if self.cancel.as_ref().is_some_and(CancelToken::taken_back) {
+                // The engine seeks: the download goes on, it may be wanted there.
+                return Some(Err(crate::io::net::cancelled("segment")));
+            }
             st = self
                 .shared
                 .cond

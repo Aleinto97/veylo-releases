@@ -534,14 +534,21 @@ impl Session {
         let direct_only = video_link::direct_only(presenter);
         #[cfg(not(any(target_os = "android", feature = "webos")))]
         let direct_only = false;
+        let tv = crate::is_tv();
         let cfg = playback::build_engine_config(
             url,
             &playback::PlaybackConfig {
                 // Zero-copy only where the presenter can import DMA-BUFs.
                 prefer_dmabuf: dmabuf || direct_only,
                 prefer_hwdec: hardware,
-                disk_cache: settings.rust_ssd_cache,
+                disk_cache: settings.rust_ssd_cache && !tv,
+                memory: if tv {
+                    playback::config::television_memory()
+                } else {
+                    0
+                },
                 parallel_http: settings.rust_parallel_http,
+                audio_dsp: playback::config::audio_dsp(&settings),
                 headers,
                 audio_url,
                 start_secs: resume,
@@ -553,10 +560,6 @@ impl Session {
         #[cfg(any(target_os = "android", feature = "webos"))]
         let layer = video_link::LayerLink::new(presenter, &settings);
         let (handle, frames, _) = PlayerEngine::start_cancellable(cfg, cancel)?;
-        let dsp = playback::config::audio_dsp(&settings);
-        if dsp != AudioDspSettings::default() {
-            let _ = handle.send(Cmd::SetAudioDsp(dsp));
-        }
         Ok(Self {
             handle: Some(handle),
             presenter: presenter.clone(),
@@ -680,9 +683,10 @@ impl Session {
         // surface back to the decoder at once.
         let alive = self.present_alive.clone();
         let target = presenter.clone();
+        let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
+        let watch = handle.state_watch();
         #[cfg(any(target_os = "android", feature = "webos"))]
         let mut pump = {
-            let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
             #[cfg(feature = "webos")]
             {
                 video_link::DirectPump::new(handle.state_watch())
@@ -695,33 +699,37 @@ impl Session {
         self.present_thread = Some(
             std::thread::Builder::new()
                 .name("veylo-present".into())
-                .spawn(move || loop {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(frame) => {
-                            if !alive.load(Relaxed) {
-                                break;
-                            }
-                            // A direct picture goes to the display at its time; the interface
-                            // only hears that one did (captions and the position follow it).
-                            #[cfg(any(target_os = "android", feature = "webos"))]
-                            let frame = match pump.present(frame) {
-                                video_link::Pumped::Layer(wake) => {
-                                    ctx.request_repaint_after(
-                                        wake.unwrap_or(Duration::from_micros(1)),
-                                    );
-                                    continue;
+                .spawn(move || {
+                    let mut film = crate::awake::Film::default();
+                    loop {
+                        film.plays(plays(&watch.state_arc()));
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(frame) => {
+                                if !alive.load(Relaxed) {
+                                    break;
                                 }
-                                video_link::Pumped::Gpu(frame) => frame,
-                            };
-                            if target.submit_frame(frame) {
-                                // Not `request_repaint()`: egui runs two passes for each of
-                                // those, which would draw every picture twice.
-                                ctx.request_repaint_after(Duration::from_micros(1));
+                                // A direct picture goes to the display at its time; the interface
+                                // only hears that one did (captions and the position follow it).
+                                #[cfg(any(target_os = "android", feature = "webos"))]
+                                let frame = match pump.present(frame) {
+                                    video_link::Pumped::Layer(wake) => {
+                                        ctx.request_repaint_after(
+                                            wake.unwrap_or(Duration::from_micros(1)),
+                                        );
+                                        continue;
+                                    }
+                                    video_link::Pumped::Gpu(frame) => frame,
+                                };
+                                if target.submit_frame(frame) {
+                                    // Not `request_repaint()`: egui runs two passes for each of
+                                    // those, which would draw every picture twice.
+                                    ctx.request_repaint_after(Duration::from_micros(1));
+                                }
                             }
+                            Err(e) if e.is_disconnected() => break,
+                            Err(_) if !alive.load(Relaxed) => break,
+                            Err(_) => {}
                         }
-                        Err(e) if e.is_disconnected() => break,
-                        Err(_) if !alive.load(Relaxed) => break,
-                        Err(_) => {}
                     }
                 })?,
         );
@@ -3083,6 +3091,11 @@ fn pip_supported() -> bool {
     }
 }
 
+/// The film goes on: nothing the viewer did, or that went wrong, has stopped it.
+fn plays(s: &EngineState) -> bool {
+    s.loaded && !s.paused && !s.ended && s.error.is_none()
+}
+
 fn enter_pip(w: i32, h: i32) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -4825,6 +4838,36 @@ mod tests {
         assert!(picks(&speed_rows(1.))
             .iter()
             .any(|r| r.0 == "Normal" && r.1));
+    }
+
+    #[test]
+    fn a_dolby_track_says_what_it_takes_to_stay_surround() {
+        use super::{dolby_note, EngineState};
+        use veylo_player::AudioCodec;
+        let mut s = EngineState::default();
+        assert_eq!(dolby_note(&s), None);
+        s.audio_tracks.push(audio_track(1, "eng"));
+        s.audio_tracks[0].codec = AudioCodec::Eac3;
+        s.audio_tracks[0].channels = 6;
+        assert_eq!(dolby_note(&s), None, "not the one that plays");
+        s.selected_audio_id = Some(1);
+        (s.volume, s.speed) = (1., 1.);
+        assert!(dolby_note(&s).unwrap().starts_with("Dolby surround is on"));
+        for change in [
+            |s: &mut EngineState| s.audio_dsp.spatial_audio = true,
+            |s: &mut EngineState| s.volume = 0.9,
+            |s: &mut EngineState| s.speed = 1.25,
+            |s: &mut EngineState| s.muted = true,
+        ] {
+            let mut s = s.clone();
+            change(&mut s);
+            assert!(dolby_note(&s).unwrap().starts_with("In stereo now"));
+        }
+        s.audio_tracks[0].channels = 2;
+        assert_eq!(dolby_note(&s), None);
+        s.audio_tracks[0].channels = 6;
+        s.audio_tracks[0].codec = AudioCodec::Unknown("A_DTS".into());
+        assert_eq!(dolby_note(&s), None, "stereo whatever is chosen");
     }
 
     #[test]
