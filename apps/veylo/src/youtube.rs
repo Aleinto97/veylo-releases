@@ -431,7 +431,7 @@ fn playable(body: &Value) -> Result<Details> {
         } else {
             status
         };
-        return Err(Unavailable(format!("YouTube returned {status}: {reason}")).into());
+        return Err(Unavailable(tr!("YouTube returned {status}: {reason}")).into());
     }
     let text = |p: &str| {
         body.pointer(p)
@@ -460,7 +460,7 @@ fn resolved(id: String, body: &Value, hls: Option<Stream>) -> Result<Resolved> {
         .chain(dual_stream(body, VISIONOS_UA))
         .collect();
     if streams.is_empty() {
-        return Err(Unavailable("No playable YouTube stream found".into()).into());
+        return Err(Unavailable(tr!("No playable YouTube stream found").into()).into());
     }
     Ok(Resolved {
         id,
@@ -582,7 +582,7 @@ pub async fn resolve(id_or_url: &str) -> Result<Resolved> {
     let client = client()?;
     let visitor = visitor_data(client)
         .await
-        .ok_or_else(|| anyhow!("YouTube could not be reached"))?;
+        .ok_or_else(|| anyhow!(tr!("YouTube could not be reached")))?;
     let body = fetch_visionos(client, &id, &visitor).await?;
     let hls = hls_from(client, &body).await;
     resolved(id, &body, hls)

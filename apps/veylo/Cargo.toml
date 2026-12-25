@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.18.2"
+version = "0.19.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -48,6 +48,10 @@ base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "query"] }
 veylo-http = { path = "../../crates/http" }
+# `tr!`: the interface's text in English and Italian, checked while the app is compiled.
+veylo-lang = { path = "../../crates/lang" }
+# The system's language, for the interface's own (egui's system fonts already bring it).
+sys-locale = "0.3.2"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "fs"] }
 unicode-normalization = "0.1"

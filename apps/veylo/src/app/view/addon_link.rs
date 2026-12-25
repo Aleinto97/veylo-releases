@@ -100,7 +100,7 @@ impl App {
                 p.text(
                     pos2(badge.x + 29., badge.y),
                     Align2::LEFT_CENTER,
-                    "Install add-on?",
+                    tr!("Install add-on?"),
                     head(18.),
                     WHITE,
                 );
@@ -121,7 +121,7 @@ impl App {
                     Phase::Ask => {
                         line(
                             &mut col,
-                            &format!(
+                            &tr!(
                                 "An external link asked Veylo to add an add-on from {}.",
                                 link.host
                             ),
@@ -129,17 +129,17 @@ impl App {
                         );
                         line(
                             &mut col,
-                            "Inspect the add-on before deciding whether to install it.",
+                            tr!("Inspect the add-on before deciding whether to install it."),
                             GREY,
                         );
                     }
                     Phase::Reading => line(
                         &mut col,
-                        &format!("Reading the add-on from {}\u{2026}", link.host),
+                        &tr!("Reading the add-on from {}\u{2026}", link.host),
                         GREY,
                     ),
                     Phase::Unreadable(e) => {
-                        line(&mut col, &format!("Host: {}", link.host), GREY);
+                        line(&mut col, &tr!("Host: {}", link.host), GREY);
                         line(&mut col, e, DANGER.lerp_to_gamma(WHITE, 0.35));
                     }
                     Phase::Read(info, _) | Phase::Installing(info) => {
@@ -157,7 +157,7 @@ impl App {
                             Label::new(RichText::new(title).font(strong(15.5)).color(WHITE))
                                 .truncate(),
                         );
-                        let mut about = format!("Host: {}", info.host);
+                        let mut about = tr!("Host: {}", info.host);
                         if !info.offers.is_empty() {
                             about.push_str(&format!(" \u{b7} {}", info.offers));
                         }
@@ -191,10 +191,10 @@ impl App {
                 let lamp = self.accent;
                 let busy = matches!(link.phase, Phase::Reading | Phase::Installing(_));
                 let primary = match &link.phase {
-                    Phase::Ask => Some(("Inspect add-on", &icons::SEARCH, Act::Inspect)),
-                    Phase::Read(..) => Some(("Install", &icons::PLUS, Act::Install)),
+                    Phase::Ask => Some((tr!("Inspect add-on"), &icons::SEARCH, Act::Inspect)),
+                    Phase::Read(..) => Some((tr!("Install"), &icons::PLUS, Act::Install)),
                     Phase::Installing(_) => {
-                        Some(("Installing\u{2026}", &icons::PLUS, Act::Install))
+                        Some((tr!("Installing\u{2026}"), &icons::PLUS, Act::Install))
                     }
                     Phase::Reading | Phase::Unreadable(_) => None,
                 };
@@ -213,9 +213,9 @@ impl App {
                     }
                 }
                 let cancel_word = if matches!(link.phase, Phase::Unreadable(_)) {
-                    "Close"
+                    tr!("Close")
                 } else {
-                    "Cancel"
+                    tr!("Cancel")
                 };
                 let cancel = row
                     .add_enabled_ui(!matches!(link.phase, Phase::Installing(_)), |ui| {

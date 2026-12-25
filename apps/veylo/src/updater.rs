@@ -504,7 +504,7 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
     let expected = expected_sha256.trim().to_ascii_lowercase();
     anyhow::ensure!(
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Update refused: missing verified SHA-256 checksum."
+        tr!("Update refused: missing verified SHA-256 checksum.")
     );
     RECEIVED.store(0, Ordering::Relaxed);
     EXPECTED.store(0, Ordering::Relaxed);
@@ -513,58 +513,58 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|_| anyhow!("Couldn't download the update"))?;
+        .map_err(|_| anyhow!(tr!("Couldn't download the update")))?;
     // A redirect off GitHub's hosts stops the client at the 3xx answer, which is no update file.
     anyhow::ensure!(
         !response.status().is_redirection(),
-        "Couldn't download the update"
+        tr!("Couldn't download the update")
     );
     if let Some(len) = response.content_length() {
         anyhow::ensure!(
             len <= MAX_UPDATE_BYTES,
-            "The update file is unexpectedly large."
+            tr!("The update file is unexpectedly large.")
         );
         EXPECTED.store(len, Ordering::Relaxed);
     }
     if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir).context("Couldn't save the update")?;
+        std::fs::create_dir_all(dir).context(tr!("Couldn't save the update"))?;
     }
     let part = to.with_extension(format!(
         "{}.part",
         to.extension().and_then(|e| e.to_str()).unwrap_or("bin")
     ));
     let _ = std::fs::remove_file(&part);
-    let mut file = std::fs::File::create(&part).context("Couldn't save the update")?;
+    let mut file = std::fs::File::create(&part).context(tr!("Couldn't save the update"))?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     while let Some(chunk) = response.chunk().await.map_err(|_| {
         let _ = std::fs::remove_file(&part);
-        anyhow!("The download was interrupted")
+        anyhow!(tr!("The download was interrupted"))
     })? {
         written = written.saturating_add(chunk.len() as u64);
         if written > MAX_UPDATE_BYTES {
             drop(file);
             let _ = std::fs::remove_file(&part);
-            anyhow::bail!("The update file is unexpectedly large.");
+            anyhow::bail!(tr!("The update file is unexpectedly large."));
         }
         RECEIVED.store(written, Ordering::Relaxed);
         hasher.update(&chunk);
         if let Err(e) = file.write_all(&chunk) {
             drop(file);
             let _ = std::fs::remove_file(&part);
-            return Err(e).context("Couldn't save the update");
+            return Err(e).context(tr!("Couldn't save the update"));
         }
     }
-    file.sync_all().context("Couldn't save the update")?;
+    file.sync_all().context(tr!("Couldn't save the update"))?;
     drop(file);
     let actual = crate::hex(&hasher.finalize());
     if actual != expected {
         let _ = std::fs::remove_file(&part);
-        anyhow::bail!("The downloaded update failed verification. Try again.");
+        anyhow::bail!(tr!("The downloaded update failed verification. Try again."));
     }
     if let Err(e) = std::fs::rename(&part, &to) {
         let _ = std::fs::remove_file(&part);
-        return Err(e).context("Couldn't save the update");
+        return Err(e).context(tr!("Couldn't save the update"));
     }
     Ok(())
 }
@@ -573,7 +573,8 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn update_work_dir(version: &str) -> Result<PathBuf> {
     let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd).map_err(|_| anyhow!("Couldn't generate an update folder name"))?;
+    getrandom::fill(&mut rnd)
+        .map_err(|_| anyhow!(tr!("Couldn't generate an update folder name")))?;
     let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
     let updates = crate::backend::backend_data_dir().join("updates");
     // Staging folders kept by a failed swap (or never cleaned) go after a week.
@@ -597,7 +598,7 @@ fn update_work_dir(version: &str) -> Result<PathBuf> {
         }
     }
     let dir = updates.join(format!("veylo-{}-{suffix}", safe_version(version)));
-    std::fs::create_dir_all(&dir).context("Couldn't prepare the update folder")?;
+    std::fs::create_dir_all(&dir).context(tr!("Couldn't prepare the update folder"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -651,7 +652,7 @@ pub enum Outcome {
 pub async fn download_apk(release: &Release) -> Result<PathBuf> {
     let apk = crate::android::files_dir()?
         .join("updates")
-        .join(ASSET.context("No update for this platform")?);
+        .join(ASSET.context(tr!("No update for this platform"))?);
     let apk_check = apk.clone();
     let expected = release.sha256.clone();
     let fresh = std::fs::read_to_string(apk.with_extension("version"))
@@ -684,7 +685,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     let status = crate::backend::on_runtime(async move {
         tokio::task::spawn_blocking(move || crate::android::install_update(&apk))
             .await
-            .map_err(|_| anyhow!("The installer could not start"))?
+            .map_err(|_| anyhow!(tr!("The installer could not start")))?
     })
     .await??;
     Ok(android_outcome(&status))
@@ -870,14 +871,15 @@ fn bundle_dir_for(exe: &std::path::Path) -> Option<PathBuf> {
 /// Download the release, hand it to the helper and quit so the files can be replaced.
 #[cfg(target_os = "windows")]
 pub async fn install(release: Release) -> Result<Outcome> {
-    let exe = std::env::current_exe().context("Couldn't find Veylo's folder")?;
-    let dest = bundle_dir_for(&exe)
-        .context("Install Veylo with the install command first so it can update itself")?;
+    let exe = std::env::current_exe().context(tr!("Couldn't find Veylo's folder"))?;
+    let dest = bundle_dir_for(&exe).context(tr!(
+        "Install Veylo with the install command first so it can update itself"
+    ))?;
     let work = update_work_dir(&release.version)?;
-    let zip = work.join(ASSET.context("No update for this platform")?);
+    let zip = work.join(ASSET.context(tr!("No update for this platform"))?);
     let script = work.join("apply.ps1");
     download(release.url.clone(), zip.clone(), release.sha256.clone()).await?;
-    std::fs::write(&script, windows_apply_script()).context("Couldn't save the update")?;
+    std::fs::write(&script, windows_apply_script()).context(tr!("Couldn't save the update"))?;
     let ps = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .map(|r| r.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
@@ -910,7 +912,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     // Playback progress still queued is written first: the app quits right after the helper starts.
     crate::backend::flush_progress().await;
     crate::backend::flush_writes();
-    helper.spawn().context("Couldn't start the updater")?;
+    helper.spawn().context(tr!("Couldn't start the updater"))?;
     quit_for_update(&release.version);
 }
 
@@ -950,19 +952,23 @@ pub fn app_bundle() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub async fn install(release: Release) -> Result<Outcome> {
-    let app = app_bundle()
-        .context("Only an installed Veylo.app can update itself: run the install command again")?;
-    let parent = app.parent().context("Couldn't locate Veylo.app's folder")?;
+    let app = app_bundle().context(tr!(
+        "Only an installed Veylo.app can update itself: run the install command again"
+    ))?;
+    let parent = app
+        .parent()
+        .context(tr!("Couldn't locate Veylo.app's folder"))?;
     // Verify the target folder is writable before quitting so we don't fail silently after exit.
     let probe = parent.join(format!(".veylo-update-probe-{}", std::process::id()));
-    std::fs::File::create(&probe)
-        .context("Veylo doesn't have permission to update the folder Veylo.app is in")?;
+    std::fs::File::create(&probe).context(tr!(
+        "Veylo doesn't have permission to update the folder Veylo.app is in"
+    ))?;
     let _ = std::fs::remove_file(&probe);
     let work = update_work_dir(&release.version)?;
-    let zip = work.join(ASSET.context("No update for this platform")?);
+    let zip = work.join(ASSET.context(tr!("No update for this platform"))?);
     let script = work.join("apply.sh");
     download(release.url.clone(), zip.clone(), release.sha256.clone()).await?;
-    std::fs::write(&script, APPLY_MAC).context("Couldn't save the update")?;
+    std::fs::write(&script, APPLY_MAC).context(tr!("Couldn't save the update"))?;
     crate::backend::flush_progress().await;
     crate::backend::flush_writes();
     std::process::Command::new("/bin/sh")
@@ -974,7 +980,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .context("Couldn't start the updater")?;
+        .context(tr!("Couldn't start the updater"))?;
     quit_for_update(&release.version);
 }
 
@@ -1027,18 +1033,22 @@ nohup "$dest/veylo" >/dev/null 2>&1 </dev/null &
 
 #[cfg(target_os = "linux")]
 pub async fn install(release: Release) -> Result<Outcome> {
-    let dest = linux_install_dir()
-        .context("Install Veylo with the install script first so it can update itself")?;
-    let parent = dest.parent().context("Couldn't locate Veylo's folder")?;
+    let dest = linux_install_dir().context(tr!(
+        "Install Veylo with the install script first so it can update itself"
+    ))?;
+    let parent = dest
+        .parent()
+        .context(tr!("Couldn't locate Veylo's folder"))?;
     let probe = parent.join(format!(".veylo-update-probe-{}", std::process::id()));
-    std::fs::File::create(&probe)
-        .context("Veylo doesn't have permission to update its install folder")?;
+    std::fs::File::create(&probe).context(tr!(
+        "Veylo doesn't have permission to update its install folder"
+    ))?;
     let _ = std::fs::remove_file(&probe);
     let work = update_work_dir(&release.version)?;
-    let tarball = work.join(ASSET.context("No update for this platform")?);
+    let tarball = work.join(ASSET.context(tr!("No update for this platform"))?);
     let script = work.join("apply.sh");
     download(release.url.clone(), tarball.clone(), release.sha256.clone()).await?;
-    std::fs::write(&script, APPLY_LINUX).context("Couldn't save the update")?;
+    std::fs::write(&script, APPLY_LINUX).context(tr!("Couldn't save the update"))?;
     crate::backend::flush_progress().await;
     crate::backend::flush_writes();
     std::process::Command::new("/bin/sh")
@@ -1050,7 +1060,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .context("Couldn't start the updater")?;
+        .context(tr!("Couldn't start the updater"))?;
     quit_for_update(&release.version);
 }
 
@@ -1062,7 +1072,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     target_os = "linux"
 )))]
 pub async fn install(_release: Release) -> Result<Outcome> {
-    Err(anyhow!("Update Veylo by building it again"))
+    Err(anyhow!(tr!("Update Veylo by building it again")))
 }
 
 /// Whether this copy can update itself, so whether the app checks for updates at all: a platform
@@ -1158,28 +1168,28 @@ pub fn pill_copy(
     progress: (u64, Option<u64>),
 ) -> (String, &'static str) {
     match step {
-        Step::Failed(error) => (error.clone(), "Try again"),
+        Step::Failed(error) => (error.clone(), tr!("Try again")),
         Step::Permission => (
-            "Allow Veylo to install updates, then press Update again".into(),
-            "Update",
+            tr!("Allow Veylo to install updates, then press Update again").into(),
+            tr!("Update"),
         ),
         Step::Working => {
             let (got, total) = progress;
             let line = match total {
-                Some(total) if got >= total => format!("Installing Veylo {version}\u{2026}"),
-                Some(total) => format!(
+                Some(total) if got >= total => tr!("Installing Veylo {version}\u{2026}"),
+                Some(total) => tr!(
                     "Downloading Veylo {version}\u{2026} {}%",
                     (got.saturating_mul(100) / total.max(1)).min(99)
                 ),
-                None if got > 0 => format!(
+                None if got > 0 => tr!(
                     "Downloading Veylo {version}\u{2026} {} MB",
                     got / (1024 * 1024)
                 ),
-                None => format!("Downloading Veylo {version}\u{2026}"),
+                None => tr!("Downloading Veylo {version}\u{2026}"),
             };
-            (line, "Updating\u{2026}")
+            (line, tr!("Updating\u{2026}"))
         }
-        Step::Offer | Step::Later => (format!("Veylo {version} is available"), "Update"),
+        Step::Offer | Step::Later => (tr!("Veylo {version} is available"), tr!("Update")),
     }
 }
 

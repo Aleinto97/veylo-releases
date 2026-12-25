@@ -89,36 +89,36 @@ const STARTED: f64 = 0.4;
 /// the same model from a short description, so it lives in the titles' space.
 pub const MOODS: [(&str, &str); 10] = [
     (
-        "Funny",
+        word!("Funny"),
         "a funny, light-hearted comedy full of jokes and laughs",
     ),
     (
-        "Dark",
+        word!("Dark"),
         "a dark, gritty and bleak story about crime, violence and despair",
     ),
     (
-        "Tense",
+        word!("Tense"),
         "a tense, suspenseful thriller with danger at every turn",
     ),
-    ("Cosy", "a cosy, warm and comforting feel-good story"),
+    (word!("Cosy"), "a cosy, warm and comforting feel-good story"),
     (
-        "Romantic",
+        word!("Romantic"),
         "a romantic love story about relationships and falling in love",
     ),
     (
-        "Mind-bending",
+        word!("Mind-bending"),
         "a mind-bending, cerebral story with twists, puzzles and strange realities",
     ),
     (
-        "Epic",
+        word!("Epic"),
         "an epic adventure with huge battles, quests and spectacular worlds",
     ),
     (
-        "Scary",
+        word!("Scary"),
         "a scary horror story with monsters, ghosts and terror",
     ),
     (
-        "Thoughtful",
+        word!("Thoughtful"),
         "a thoughtful, moving drama about real life, family and human emotions",
     ),
     (
@@ -1240,9 +1240,9 @@ impl Brain {
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, f)| {
                 if f.liked > 0 {
-                    format!("Close to {}, which you liked", f.item.name)
+                    tr!("Close to {}, which you liked", f.item.name)
                 } else {
-                    format!("Close to {}, which you watched", f.item.name)
+                    tr!("Close to {}, which you watched", f.item.name)
                 }
             })
     }

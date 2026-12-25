@@ -25,12 +25,12 @@ impl ErrorKind {
     /// A short English line for the player's error view.
     pub fn message(self) -> &'static str {
         match self {
-            Self::Network => "The stream could not be reached.",
-            Self::UnsupportedCodec => "This video uses a format the player cannot decode.",
-            Self::AudioUnavailable => "No audio output is available.",
-            Self::HardwareDecoder => "The hardware video decoder failed.",
-            Self::OpenFailed => "The stream could not be opened.",
-            Self::Other => "Playback stopped because of an error.",
+            Self::Network => tr!("The stream could not be reached."),
+            Self::UnsupportedCodec => tr!("This video uses a format the player cannot decode."),
+            Self::AudioUnavailable => tr!("No audio output is available."),
+            Self::HardwareDecoder => tr!("The hardware video decoder failed."),
+            Self::OpenFailed => tr!("The stream could not be opened."),
+            Self::Other => tr!("Playback stopped because of an error."),
         }
     }
 

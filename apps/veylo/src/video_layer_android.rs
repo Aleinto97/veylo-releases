@@ -835,12 +835,14 @@ pub fn summary() -> Option<(String, String)> {
         return None;
     }
     let about = if hdr_off() {
-        "HDR is tone-mapped to SDR (turned off for testing)."
+        tr!("HDR is tone-mapped to SDR (turned off for testing).")
     } else if d.dolby_vision && !decodes_dolby_vision() {
-        "HDR films are sent to the display as they are. No Dolby Vision decoder: Dolby Vision \
+        tr!(
+            "HDR films are sent to the display as they are. No Dolby Vision decoder: Dolby Vision \
          plays as HDR10 or tone-mapped."
+        )
     } else {
-        "HDR films are sent to the display as they are."
+        tr!("HDR films are sent to the display as they are.")
     };
     Some((formats.join(", "), about.into()))
 }

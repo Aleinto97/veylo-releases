@@ -391,7 +391,7 @@ pub(super) fn ends_at(position: f64, duration: f64, speed: f64) -> Option<String
         return None;
     }
     let left = (duration - position).max(0.) / speed.max(0.1);
-    clock_after(left).map(|(h, m)| format!("Ends at {h:02}:{m:02}"))
+    clock_after(left).map(|(h, m)| tr!("Ends at {h:02}:{m:02}"))
 }
 
 /// What the controls were asked by a pointer.

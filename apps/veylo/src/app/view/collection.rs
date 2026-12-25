@@ -2,13 +2,13 @@ use super::*;
 mod account_view;
 
 const TABS: [&str; 7] = [
-    "All",
-    "Movies",
-    "Series",
-    "In progress",
-    "Watched",
-    "Saved",
-    "Downloads",
+    word!("All"),
+    word!("Movies"),
+    word!("Series"),
+    word!("In progress"),
+    word!("Watched"),
+    word!("Saved"),
+    word!("Downloads"),
 ];
 /// The icon a library filter wears on its section head and its empty state.
 fn emblem_of(tab: usize) -> &'static icons::Icon {
@@ -23,12 +23,17 @@ fn emblem_of(tab: usize) -> &'static icons::Icon {
     }
 }
 /// Library order first: the core lists the library by its last change, newest first.
-const ORDERS: [&str; 4] = ["Recent", "A–Z", "Newest", "Oldest"];
+const ORDERS: [&str; 4] = [
+    word!("Recent"),
+    word!("A–Z"),
+    word!("Newest"),
+    word!("Oldest"),
+];
 const ORDER_HINTS: [&str; 4] = [
-    "Most recently changed first",
-    "By title",
-    "By release year, newest first",
-    "By release year, oldest first",
+    word!("Most recently changed first"),
+    word!("By title"),
+    word!("By release year, newest first"),
+    word!("By release year, oldest first"),
 ];
 /// Settings keep to a readable lane in the middle of the room.
 const LANE: f32 = 860.;
@@ -36,12 +41,12 @@ const LANE: f32 = 860.;
 const TOP: f32 = 6.;
 /// The sections of Settings, as the pills that choose between them. The first shows all.
 const CATEGORIES: [(&str, &icons::Icon); 6] = [
-    ("All", &icons::SLIDERS),
-    ("Account", &icons::USERS),
-    ("Playback", &icons::PLAY),
-    ("Providers", &icons::STACK),
-    ("Display", &icons::TV),
-    ("Privacy & About", &icons::LOCK),
+    (word!("All"), &icons::SLIDERS),
+    (word!("Account"), &icons::USERS),
+    (word!("Playback"), &icons::PLAY),
+    (word!("Providers"), &icons::STACK),
+    (word!("Display"), &icons::TV),
+    (word!("Privacy & About"), &icons::LOCK),
 ];
 /// The version this client shows and reports: the crate's own, kept level with the released
 /// client it replaces.
@@ -50,35 +55,42 @@ const PRIVACY_URL: &str = "https://github.com/Aleinto97/veylo-releases/blob/main
 const TVMAZE_URL: &str = "https://www.tvmaze.com/";
 /// "Video output" (Android): the player's `VideoOutputPref` keys and their names.
 #[cfg(target_os = "android")]
-const VIDEO_OUTPUTS: [(&str, &str); 3] =
-    [("auto", "Automatic"), ("gpu", "GPU"), ("direct", "Direct")];
+const VIDEO_OUTPUTS: [(&str, &str); 3] = [
+    ("auto", word!("Automatic")),
+    ("gpu", word!("GPU")),
+    ("direct", word!("Direct")),
+];
 /// HDR tone-mapping curves the player knows (`backend::Settings::rust_hdr_tone_map`).
 const TONE_MAPS: [(&str, &str); 5] = [
-    ("spline", "Spline"),
-    ("bt2390", "BT.2390"),
-    ("hable", "Hable"),
-    ("reinhard", "Reinhard"),
-    ("passthrough", "Passthrough"),
+    ("spline", word!("Spline")),
+    ("bt2390", word!("BT.2390")),
+    ("hable", word!("Hable")),
+    ("reinhard", word!("Reinhard")),
+    ("passthrough", word!("Passthrough")),
 ];
 /// SDR output gamuts (`backend::Settings::rust_output_gamut`).
-const GAMUTS: [(&str, &str); 3] = [("auto", "Auto"), ("bt709", "Rec.709"), ("p3", "P3")];
+const GAMUTS: [(&str, &str); 3] = [
+    ("auto", word!("Auto")),
+    ("bt709", word!("Rec.709")),
+    ("p3", word!("P3")),
+];
 /// Max streaming bitrate cap choices (`backend::Settings::max_bitrate_mbps`).
 const BITRATES: [(&str, &str, Option<u32>); 7] = [
-    ("auto", "Auto", None),
-    ("unlimited", "Unlimited", Some(0)),
-    ("80", "80 Mbps", Some(80)),
-    ("40", "40 Mbps", Some(40)),
-    ("20", "20 Mbps", Some(20)),
-    ("10", "10 Mbps", Some(10)),
-    ("5", "5 Mbps", Some(5)),
+    ("auto", word!("Auto"), None),
+    ("unlimited", word!("Unlimited"), Some(0)),
+    ("80", word!("80 Mbps"), Some(80)),
+    ("40", word!("40 Mbps"), Some(40)),
+    ("20", word!("20 Mbps"), Some(20)),
+    ("10", word!("10 Mbps"), Some(10)),
+    ("5", word!("5 Mbps"), Some(5)),
 ];
 /// Dialogue boost steps in dB (`backend::Settings::rust_dialogue_boost_db`).
 const DIALOGUE_STEPS: [(f32, &str); 5] = [
-    (0.0, "Off"),
-    (3.0, "+3 dB"),
-    (6.0, "+6 dB"),
-    (9.0, "+9 dB"),
-    (12.0, "+12 dB"),
+    (0.0, word!("Off")),
+    (3.0, word!("+3 dB")),
+    (6.0, word!("+6 dB")),
+    (9.0, word!("+9 dB")),
+    (12.0, word!("+12 dB")),
 ];
 /// HDR target peak nits presets (`backend::Settings::rust_hdr_target_nits`).
 const HDR_NITS: [(f32, &str); 5] = [
@@ -89,17 +101,26 @@ const HDR_NITS: [(f32, &str); 5] = [
     (1000.0, "1000"),
 ];
 /// Contrast recovery presets (`backend::Settings::rust_contrast_recovery`).
-const CONTRAST_STEPS: [(f32, &str); 4] = [(0.0, "Off"), (0.3, "30%"), (0.6, "60%"), (1.0, "100%")];
+const CONTRAST_STEPS: [(f32, &str); 4] = [
+    (0.0, word!("Off")),
+    (0.3, "30%"),
+    (0.6, "60%"),
+    (1.0, "100%"),
+];
 /// 5-step percentage presets for CAS sharpness & debanding.
 const LEVEL_STEPS: [(f32, &str); 5] = [
-    (0.0, "Off"),
+    (0.0, word!("Off")),
     (0.25, "25%"),
     (0.5, "50%"),
     (0.75, "75%"),
     (1.0, "100%"),
 ];
 /// Hardware decoding 3-way choices (`backend::Settings::hwdec_mode`).
-const HWDEC_MODES: [(&str, &str); 3] = [("auto", "Auto"), ("copy", "Copy"), ("no", "Off")];
+const HWDEC_MODES: [(&str, &str); 3] = [
+    ("auto", word!("Auto")),
+    ("copy", word!("Copy")),
+    ("no", word!("Off")),
+];
 /// Embedded open-source licences shown in Privacy & About.
 const VEYLO_LICENSE: &str = include_str!("../../../../../LICENSE");
 const THIRD_PARTY_LICENSES: &str = include_str!("../../../../../THIRD_PARTY_LICENSES.md");
@@ -131,7 +152,7 @@ const SUBTITLE_LANGUAGE_FILE: &str = "subtitle-language";
 fn language_choices() -> Vec<(String, String)> {
     crate::addons::LANGUAGES
         .iter()
-        .map(|l| (l.key.to_owned(), l.label.to_owned()))
+        .map(|l| (l.key.to_owned(), say(l.label).to_owned()))
         .collect()
 }
 /// The preferred subtitle language (a key of `addons::LANGUAGES`), `None` for the audio language.
@@ -322,7 +343,7 @@ fn sort(ui: &mut Ui, order: &mut usize) {
     let words = ui.scope_id().with(("segmented", salt));
     for (i, hint) in ORDER_HINTS.iter().enumerate() {
         if let Some(word) = ui.ctx().read_response(words.with(i)) {
-            word.tip(*hint);
+            word.tip(say(hint));
         }
     }
 }
@@ -333,8 +354,8 @@ enum DownloadAct {
 }
 /// What a finished download is called: its own title, else the film's.
 fn download_title(d: &backend::DownloadEntry) -> String {
-    if d.title.trim().is_empty() {
-        d.media.name.clone()
+    if d.title.trim().is_empty() || d.title == d.media.name {
+        d.media.title().into_owned()
     } else {
         d.title.trim().to_owned()
     }
@@ -386,7 +407,11 @@ fn year(m: &Media) -> Option<i32> {
         .ok()
 }
 fn film_count(n: usize) -> String {
-    format!("{n} {}", if n == 1 { "film" } else { "films" })
+    if n == 1 {
+        tr!("{n} film")
+    } else {
+        tr!("{n} films")
+    }
 }
 /// Counts from the viewer's own library: liked, watched, saved, and their leading genre.
 fn taste(lib: &[Film]) -> (usize, usize, usize, Option<String>) {
@@ -477,7 +502,14 @@ impl LibraryLists {
             words.iter().all(|w| hay.contains(w))
         };
         let text_match = |m: &Media| {
-            words.is_empty() || fits(format!("{} {} {}", m.name, m.year, m.genres.join(" ")))
+            words.is_empty()
+                || fits(format!(
+                    "{} {} {} {}",
+                    m.name,
+                    m.title(),
+                    m.year,
+                    m.genres.join(" ")
+                ))
         };
         let mut dl: Vec<backend::DownloadEntry> = downloads
             .into_iter()
@@ -557,33 +589,54 @@ fn library_subtitle(
     let dl_bytes: u64 = downloads.iter().map(|d| d.bytes).sum();
     let mut parts = vec![];
     if wm > 0 {
-        parts.push(format!("{} watched", film_count(wm)));
+        parts.push(if wm == 1 {
+            tr!("{wm} film watched")
+        } else {
+            tr!("{wm} films watched")
+        });
     }
     if ws > 0 {
-        parts.push(format!("{ws} series finished"));
+        parts.push(if ws == 1 {
+            tr!("{ws} series finished##one")
+        } else {
+            tr!("{ws} series finished")
+        });
     }
     if ip > 0 {
-        parts.push(format!("{ip} in progress"));
+        parts.push(tr!("{ip} in progress"));
     }
     if saved > 0 {
-        parts.push(format!("{saved} saved"));
+        parts.push(if saved == 1 {
+            tr!("{saved} saved##one")
+        } else {
+            tr!("{saved} saved")
+        });
     }
     if dl_bytes > 0 {
         let sz = size_label(dl_bytes);
         if !sz.is_empty() {
-            parts.push(format!("{sz} offline"));
+            parts.push(tr!("{sz} offline"));
         }
     }
     if parts.is_empty() {
         let (liked, watched, _, top) = taste(library);
         if liked > 0 {
-            parts.push(format!("{liked} liked"));
+            parts.push(if liked == 1 {
+                tr!("{liked} liked##one")
+            } else {
+                tr!("{liked} liked")
+            });
         }
         if watched > 0 {
-            parts.push(format!("{watched} watched"));
+            parts.push(if watched == 1 {
+                tr!("{watched} watched##one")
+            } else {
+                tr!("{watched} watched")
+            });
         }
         if let Some(genre) = top.filter(|_| !parts.is_empty()) {
-            parts.push(format!("Your taste leans {genre}"));
+            let genre = say(&genre);
+            parts.push(tr!("Your taste leans {genre}"));
         }
     }
     parts.join(" · ")
@@ -606,10 +659,10 @@ fn is_this_week(seen_at: i64, now: i64) -> bool {
 
 fn month_group_label(seen_at: i64) -> String {
     if seen_at <= 0 {
-        return "Earlier".to_owned();
+        return tr!("Earlier").to_owned();
     }
     let (y, m, _, _) = backend::civil(seen_at);
-    format!("{} {y}", backend::month_name(m))
+    format!("{} {y}", say(backend::month_name(m)))
 }
 
 fn week_card_subtitle(seen: &backend::Seen, now: i64) -> String {
@@ -694,11 +747,11 @@ impl App {
             });
         };
         let seek = |this: &mut Self, ui: &mut Ui| {
-            let long = "Filter by title, year or genre";
+            let long = tr!("Filter by title, year or genre");
             let hint = if text_width(ui, long, FontId::proportional(14.)) <= field_w - 60. {
                 long
             } else {
-                "Filter library…"
+                tr!("Filter library…")
             };
             field(
                 ui,
@@ -708,7 +761,7 @@ impl App {
                 false,
                 field_w,
                 Some(&icons::SEARCH),
-                Some("Clear filter"),
+                Some(tr!("Clear filter")),
             );
         };
         if one_line {
@@ -741,7 +794,7 @@ impl App {
             return false;
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, f.name.clone()));
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, f.title().into_owned()));
         let is_armed = armed.as_deref() == Some(card_id.as_str());
         let pointer_in = ui.is_enabled() && ui.rect_contains_pointer(outer);
         let hot = ui.ctx().animate_bool_with_time(
@@ -787,7 +840,7 @@ impl App {
             C::from_black_alpha(228),
         );
         let sub = week_card_subtitle(seen, now);
-        let name = limited(p, &f.name, head(18.), WHITE, r.width() - 28., 1);
+        let name = limited(p, &f.title(), head(18.), WHITE, r.width() - 28., 1);
         let bottom_pad = if backend::in_progress(&seen.media) {
             18.
         } else {
@@ -842,7 +895,7 @@ impl App {
                     pos2(r.right() - 24., r.top() + 24.),
                     cid.with("keep"),
                     &icons::CLOSE,
-                    "Keep",
+                    tr!("Keep"),
                     34.,
                     15.,
                 );
@@ -850,7 +903,7 @@ impl App {
                     ui,
                     pos2(r.right() - 46., r.top() + 7.),
                     cid.with("yes"),
-                    "Remove",
+                    tr!("Remove"),
                 );
                 if activate(yes) {
                     removed = true;
@@ -866,7 +919,7 @@ impl App {
                     pos2(r.right() - 24., r.top() + 24.),
                     cid.with("arm"),
                     &icons::TRASH,
-                    "Remove from history",
+                    tr!("Remove from history"),
                     34.,
                     15.,
                 );
@@ -942,7 +995,7 @@ impl App {
             let query = self.library_query.trim().to_lowercase();
             let mut lists = self.library_lists(f, order, &query);
             ui.add_space(TOP);
-            page_head(ui, "Library", &lists.header, false);
+            page_head(ui, tr!("Library"), &lists.header, false);
             ui.add_space(15.);
 
             let prev_f = f;
@@ -975,7 +1028,7 @@ impl App {
                     group(
                         ui,
                         Some(&icons::DOWNLOAD),
-                        "Downloading",
+                        tr!("Downloading"),
                         Some(active_jobs.len()),
                     );
                     ui.add_space(10.);
@@ -990,7 +1043,7 @@ impl App {
                     group(
                         ui,
                         Some(&icons::DOWNLOAD),
-                        "Downloads",
+                        tr!("Downloads"),
                         Some(dl_entries.len()),
                     );
                     ui.add_space(10.);
@@ -1008,14 +1061,14 @@ impl App {
                     group(
                         ui,
                         Some(&icons::BOOKMARK),
-                        "Saved",
+                        tr!("Saved"),
                         Some(filtered_saved.len()),
                     );
                     // As many as the duel would show: it leaves out what "Hide watched" hides.
                     let hide = self.duel.hide_watched;
                     let pickable = filtered_saved.iter().filter(|m| !hide || !m.watched);
                     if pickable.count() >= 2 {
-                        let pick_pill = Pill::new("Pick from Saved")
+                        let pick_pill = Pill::new(tr!("Pick from Saved"))
                             .icon(&icons::SPARKLES)
                             .size(Size::Small);
                         if activate(pill(ui, self.accent, pick_pill)) {
@@ -1030,7 +1083,7 @@ impl App {
                 });
                 ui.add_space(6.);
                 if let Some(m) =
-                    self.removable_grid(ui, "saved", filtered_saved, "Unsave", &mut armed)
+                    self.removable_grid(ui, "saved", filtered_saved, tr!("Unsave"), &mut armed)
                 {
                     to_unsave = Some(m);
                 }
@@ -1043,7 +1096,7 @@ impl App {
                 let week = &lists.week;
                 if !week.is_empty() {
                     ui.add_space(24.);
-                    group(ui, Some(&icons::CLOCK), "This week", Some(week.len()));
+                    group(ui, Some(&icons::CLOCK), tr!("This week"), Some(week.len()));
                     ui.add_space(12.);
                     let w = ui.available_width();
                     let cols = ((w / 340.).floor() as usize).clamp(1, 4);
@@ -1078,7 +1131,9 @@ impl App {
                     group(ui, Some(&icons::CALENDAR), month_label, Some(items.len()));
                     ui.add_space(6.);
                     let prefix = format!("hist-{mi}");
-                    if let Some(m) = self.removable_grid(ui, &prefix, items, "Remove", &mut armed) {
+                    if let Some(m) =
+                        self.removable_grid(ui, &prefix, items, tr!("Remove"), &mut armed)
+                    {
                         to_forget = Some(m);
                     }
                 }
@@ -1090,13 +1145,13 @@ impl App {
                     if empty_card(
                         ui,
                         &icons::SEARCH,
-                        &format!(
+                        &tr!(
                             "Nothing in {} fits \u{201c}{}\u{201d}",
-                            TABS[f],
+                            say(TABS[f]),
                             clip(self.library_query.trim(), 40)
                         ),
-                        "Try a shorter word, a year or a genre.",
-                        Some(("Clear the filter", &icons::UNDO)),
+                        tr!("Try a shorter word, a year or a genre."),
+                        Some((tr!("Clear the filter"), &icons::UNDO)),
                     ) {
                         self.library_query.clear();
                     }
@@ -1196,7 +1251,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 8.;
                             if confirming.as_deref() == Some(entry.key.as_str()) {
                                 ui.spacing_mut().item_spacing.x = 6.;
-                                let yes = confirm(ui, "Delete");
+                                let yes = confirm(ui, tr!("Delete"));
                                 if seat {
                                     yes.request_focus();
                                     seat = false;
@@ -1205,7 +1260,7 @@ impl App {
                                     size: 36.,
                                     ..Default::default()
                                 };
-                                let no = orb(ui, MIST, &icons::CLOSE, "Keep", keep);
+                                let no = orb(ui, MIST, &icons::CLOSE, tr!("Keep"), keep);
                                 if activate(yes) {
                                     action = Some((DownloadAct::Delete, entry.clone()));
                                     confirming = None;
@@ -1213,7 +1268,7 @@ impl App {
                                     confirming = None;
                                 }
                             } else {
-                                let play = small("Play", &icons::PLAY).look(Look::Accent);
+                                let play = small(tr!("Play"), &icons::PLAY).look(Look::Accent);
                                 if activate(pill(ui, MIST, play)) {
                                     action = Some((DownloadAct::Play, entry.clone()));
                                 }
@@ -1221,20 +1276,26 @@ impl App {
                                     size: 38.,
                                     ..Default::default()
                                 };
-                                if activate(orb(ui, MIST, &icons::TRASH, "Delete download", bin)) {
+                                if activate(orb(
+                                    ui,
+                                    MIST,
+                                    &icons::TRASH,
+                                    tr!("Delete download"),
+                                    bin,
+                                )) {
                                     if crate::is_tv() {
                                         tv_confirm::ask(
                                             ui.ctx(),
                                             tv_confirm::Ask::new(
                                                 ask_key.clone(),
-                                                "Delete this download?",
-                                                "Delete",
+                                                tr!("Delete this download?"),
+                                                tr!("Delete"),
                                             )
-                                            .note(format!(
+                                            .note(tr!(
                                                 "{} will be removed from this device.",
-                                                entry.media.name
+                                                entry.media.title()
                                             ))
-                                            .no("Keep"),
+                                            .no(tr!("Keep")),
                                         );
                                     } else {
                                         confirming = Some(entry.key.clone());
@@ -1261,13 +1322,13 @@ impl App {
         match action {
             Some((DownloadAct::Play, entry)) => match playable(&entry) {
                 Some((path, title)) => self.open_video(path, title),
-                None => self.notify("That download is no longer on this device."),
+                None => self.notify(tr!("That download is no longer on this device.")),
             },
             Some((DownloadAct::Delete, entry)) => {
                 if backend::remove_download(&entry.key).is_ok() {
-                    self.notify("Download deleted.");
+                    self.notify(tr!("Download deleted."));
                 } else {
-                    self.notify("Couldn\u{2019}t delete that download.");
+                    self.notify(tr!("Couldn\u{2019}t delete that download."));
                 }
             }
             None => {}
@@ -1313,7 +1374,7 @@ impl App {
                                 GREY,
                             ),
                             (backend::DownloadState::Running, None) => {
-                                line13(ui, "Downloading", GREY)
+                                line13(ui, tr!("Downloading"), GREY)
                             }
                             (backend::DownloadState::Failed(why), _) => line13(ui, why, AMBER),
                         }
@@ -1322,19 +1383,19 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 8.;
                         match &job.state {
                             backend::DownloadState::Running => {
-                                if activate(pill(ui, MIST, small("Cancel", &icons::CLOSE))) {
+                                if activate(pill(ui, MIST, small(tr!("Cancel"), &icons::CLOSE))) {
                                     backend::cancel_download(&job.key);
                                 }
                                 ui.ctx().request_repaint_after(Duration::from_secs(1));
                             }
                             backend::DownloadState::Failed(_) => {
-                                let retry = small("Retry", &icons::REFRESH).look(Look::Accent);
+                                let retry = small(tr!("Retry"), &icons::REFRESH).look(Look::Accent);
                                 if activate(pill(ui, MIST, retry))
                                     && backend::retry_download(&job.key).is_err()
                                 {
-                                    self.notify("Retry unavailable.");
+                                    self.notify(tr!("Retry unavailable."));
                                 }
-                                if activate(pill(ui, MIST, small("Dismiss", &icons::CLOSE))) {
+                                if activate(pill(ui, MIST, small(tr!("Dismiss"), &icons::CLOSE))) {
                                     backend::cancel_download(&job.key);
                                 }
                             }
@@ -1356,7 +1417,7 @@ impl App {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 10.;
                 ui.add_space(8.);
-                self.shelf(ui, "Consider for tonight", &row);
+                self.shelf(ui, tr!("Consider for tonight"), &row);
             });
         }
     }
@@ -1364,64 +1425,64 @@ impl App {
         let (liked, _, saved, _) = taste(&self.library);
         let (head, hint, go, to) = match f {
             0 => (
-                "Nothing watched yet",
-                "Films and series you save, start or finish appear here.".into(),
-                "Find a film in Discover",
+                tr!("Nothing watched yet"),
+                tr!("Films and series you save, start or finish appear here.").into(),
+                tr!("Find a film in Discover"),
                 Page::Home,
             ),
             1 => (
-                "No movies in your library",
-                "Save or watch a film and it lands here.".into(),
-                "Find a film in Discover",
+                tr!("No movies in your library"),
+                tr!("Save or watch a film and it lands here.").into(),
+                tr!("Find a film in Discover"),
                 Page::Home,
             ),
             2 => (
-                "No series in your library",
-                "Save or start a series and it lands here.".into(),
-                "Find a series in Discover",
+                tr!("No series in your library"),
+                tr!("Save or start a series and it lands here.").into(),
+                tr!("Find a series in Discover"),
                 Page::Home,
             ),
             3 => (
-                "Nothing in progress",
-                "Start a film or series and return here to resume where you stopped.".into(),
-                "Find something to start",
+                tr!("Nothing in progress"),
+                tr!("Start a film or series and return here to resume where you stopped.").into(),
+                tr!("Find something to start"),
                 Page::Home,
             ),
             4 if saved > 0 => (
-                "No finished titles yet",
-                format!(
+                tr!("No finished titles yet"),
+                tr!(
                     "You have {} saved. Finish one or mark it watched and it lands here.",
                     film_count(saved)
                 ),
-                "Find a film in Discover",
+                tr!("Find a film in Discover"),
                 Page::Home,
             ),
             4 => (
-                "No finished titles yet",
-                "Finish a film or mark it watched.".into(),
-                "Find a film in Discover",
+                tr!("No finished titles yet"),
+                tr!("Finish a film or mark it watched.").into(),
+                tr!("Find a film in Discover"),
                 Page::Home,
             ),
             5 if liked > 0 => (
-                "Nothing saved yet",
-                format!(
+                tr!("Nothing saved yet"),
+                tr!(
                     "You liked {}. Save the ones you want to return to.",
                     film_count(liked)
                 ),
-                "Open your picks",
+                tr!("Open your picks"),
                 Page::Picks,
             ),
             5 => (
-                "Nothing saved yet",
-                "Bookmark any film or series to build your watchlist.".into(),
-                "Find a film in Discover",
+                tr!("Nothing saved yet"),
+                tr!("Bookmark any film or series to build your watchlist.").into(),
+                tr!("Find a film in Discover"),
                 Page::Home,
             ),
             _ => (
-                "No offline downloads yet",
-                "Open any title\u{2019}s Sources list and tap Download to save it for offline playback."
+                tr!("No offline downloads yet"),
+                tr!("Open any title\u{2019}s Sources list and tap Download to save it for offline playback.")
                     .into(),
-                "Find a film in Discover",
+                tr!("Find a film in Discover"),
                 Page::Home,
             ),
         };
@@ -1451,7 +1512,7 @@ impl App {
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing.y = 0.;
                     ui.add_space(TOP - 3.);
-                    page_head(ui, "Settings", &format!("v{APP_VERSION}"), true);
+                    page_head(ui, tr!("Settings"), &tr!("v{APP_VERSION}"), true);
                     ui.add_space(16.);
                     let id = Id::unique("veylo-settings-category");
                     let mut chosen = ui
@@ -1469,7 +1530,7 @@ impl App {
                             } else {
                                 Look::Glass
                             };
-                            let it = Pill::new(name).icon(icon).size(Size::Small).look(look);
+                            let it = Pill::new(say(name)).icon(icon).size(Size::Small).look(look);
                             let resp = pill(ui, MIST, it);
                             let has_dot =
                                 (i == 1 && acct_dot) || (i == 3 && prov_dot) || (i == 5 && upd_dot);
@@ -1490,7 +1551,7 @@ impl App {
                     }
                     if chosen == 0 || chosen == 2 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
-                        group(ui, Some(&icons::PLAY), "Playback", None);
+                        group(ui, Some(&icons::PLAY), tr!("Playback"), None);
                         ui.add_space(5.);
                         card(ui, |ui| self.playback_body(ui));
                     }
@@ -1500,13 +1561,13 @@ impl App {
                     }
                     if chosen == 0 || chosen == 4 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
-                        group(ui, Some(&icons::TV), "Display & Discovery", None);
+                        group(ui, Some(&icons::TV), tr!("Display & Discovery"), None);
                         ui.add_space(5.);
                         card(ui, |ui| self.display_body(ui));
                     }
                     if chosen == 0 || chosen == 5 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
-                        group(ui, Some(&icons::LOCK), "Privacy & About", None);
+                        group(ui, Some(&icons::LOCK), tr!("Privacy & About"), None);
                         ui.add_space(5.);
                         card(ui, |ui| self.about_body(ui));
                     }
@@ -1523,18 +1584,18 @@ impl App {
         match cat {
             0 => self.account_section(ui),
             1 => {
-                group(ui, Some(icon), "Playback", None);
+                group(ui, Some(icon), tr!("Playback"), None);
                 ui.add_space(5.);
                 card(ui, |ui| self.playback_body(ui));
             }
             2 => self.providers_section(ui, shared),
             3 => {
-                group(ui, Some(icon), "Display & Discovery", None);
+                group(ui, Some(icon), tr!("Display & Discovery"), None);
                 ui.add_space(5.);
                 card(ui, |ui| self.display_body(ui));
             }
             _ => {
-                group(ui, Some(icon), "Privacy & About", None);
+                group(ui, Some(icon), tr!("Privacy & About"), None);
                 ui.add_space(5.);
                 card(ui, |ui| self.about_body(ui));
             }
@@ -1545,16 +1606,16 @@ impl App {
         let checking = shared.lock().ok().is_some_and(|w| w.checking_updates);
         let mut do_check = false;
         ui.horizontal(|ui| {
-            group(ui, Some(&icons::STACK), "Providers", None);
+            group(ui, Some(&icons::STACK), tr!("Providers"), None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Room for the remote's ring.
                 if crate::is_tv() {
                     ui.add_space(8.);
                 }
                 let lbl = if checking {
-                    "Checking\u{2026}"
+                    tr!("Checking\u{2026}")
                 } else {
-                    "Check updates"
+                    tr!("Check updates")
                 };
                 let btn = small(lbl, &icons::REFRESH);
                 if ui
@@ -1593,8 +1654,8 @@ impl App {
         if let Some(key) = choice_row(
             ui,
             "audio-language",
-            "Audio language",
-            "Smart Play prefers streams and embedded audio tracks in this language.",
+            tr!("Audio language"),
+            tr!("Smart Play prefers streams and embedded audio tracks in this language."),
             &languages,
             &audio,
         ) {
@@ -1603,38 +1664,38 @@ impl App {
             }
         }
         rule(ui);
-        let mut subtitles = vec![(String::new(), "Same as audio".to_owned())];
+        let mut subtitles = vec![(String::new(), tr!("Same as audio").to_owned())];
         subtitles.extend(languages);
         let now = subtitle_language().unwrap_or_default();
         if let Some(key) = choice_row(
             ui,
             "subtitle-language",
-            "Subtitle language",
-            "The language to look for first when you search for subtitles.",
+            tr!("Subtitle language"),
+            tr!("The language to look for first when you search for subtitles."),
             &subtitles,
             &now,
         ) {
             let choice = Some(key.as_str()).filter(|k| !k.is_empty());
             if set_subtitle_language(choice).is_err() {
-                self.notify("Couldn\u{2019}t save the subtitle language.");
+                self.notify(tr!("Couldn\u{2019}t save the subtitle language."));
             }
         }
         rule(ui);
         let br_opts: Vec<(String, String)> = BITRATES
             .iter()
-            .map(|(k, n, _)| ((*k).into(), (*n).into()))
+            .map(|(k, n, _)| ((*k).into(), say(n).into()))
             .collect();
         let br_about = match backend::connection_mbps() {
-            Some(mbps) if mbps > 0.5 => format!(
+            Some(mbps) if mbps > 0.5 => tr!(
                 "Cap Smart Play stream bitrate. Auto matches your connection (recently ~{:.0} Mbps).",
                 mbps
             ),
-            _ => "Cap Smart Play stream bitrate. Auto matches your connection speed.".into(),
+            _ => tr!("Cap Smart Play stream bitrate. Auto matches your connection speed.").into(),
         };
         if let Some(key) = choice_row(
             ui,
             "max-bitrate",
-            "Max streaming bitrate",
+            tr!("Max streaming bitrate"),
             &br_about,
             &br_opts,
             bitrate_key(cfg.max_bitrate_mbps),
@@ -1646,8 +1707,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "night-mode",
-            "Night mode",
-            "Compress loud scenes so dialogue stays clear at low speaker volume.",
+            tr!("Night mode"),
+            tr!("Compress loud scenes so dialogue stays clear at low speaker volume."),
             cfg.audio_night_mode,
             ["On", "Off"],
         ) {
@@ -1659,8 +1720,8 @@ impl App {
         row(
             ui,
             "dialogue-boost",
-            "Dialogue boost",
-            "Lift the centre dialogue channel on surround tracks.",
+            tr!("Dialogue boost"),
+            tr!("Lift the centre dialogue channel on surround tracks."),
             |ui| {
                 if let Some(i) = segmented(ui, "dialogue-boost", &dlg_labels, dlg_idx, true) {
                     let db = DIALOGUE_STEPS[i].0;
@@ -1672,8 +1733,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "spatial-audio",
-            "Spatial audio",
-            "Headphone-friendly surround downmix to stereo.",
+            tr!("Spatial audio"),
+            tr!("Headphone-friendly surround downmix to stereo."),
             cfg.rust_spatial_audio,
             ["On", "Off"],
         ) {
@@ -1683,8 +1744,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "up-next",
-            "Up Next countdown",
-            "Show a short countdown to the next episode at credits or episode end.",
+            tr!("Up Next countdown"),
+            tr!("Show a short countdown to the next episode at credits or episode end."),
             cfg.auto_next,
             ["On", "Off"],
         ) {
@@ -1694,8 +1755,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "skip-intros",
-            "Skip intros automatically",
-            "Skips intros and recaps the first time they play; a button lets you undo.",
+            tr!("Skip intros automatically"),
+            tr!("Skips intros and recaps the first time they play; a button lets you undo."),
             cfg.auto_skip_intro,
             ["On", "Off"],
         ) {
@@ -1710,12 +1771,12 @@ impl App {
         row(
             ui,
             "hardware",
-            "Hardware video decoding",
+            tr!("Hardware video decoding"),
             if crate::is_tv() {
                 // No I key on a remote.
-                "Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding."
+                tr!("Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding.")
             } else {
-                "Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect."
+                tr!("Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.")
             },
             |ui| {
                 if let Some(i) = segmented(ui, "hardware", &hw_labels, hw_idx, true) {
@@ -1731,8 +1792,8 @@ impl App {
             if let Some(on) = switch_row(
                 ui,
                 "ssd-cache",
-                "SSD ring cache",
-                "Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking.",
+                tr!("SSD ring cache"),
+                tr!("Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking."),
                 cfg.rust_ssd_cache,
                 ["On", "Off"],
             ) {
@@ -1743,8 +1804,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "parallel-http",
-            "Parallel HTTP boost",
-            "Fetch high-bitrate streams over several parallel HTTP range requests.",
+            tr!("Parallel HTTP boost"),
+            tr!("Fetch high-bitrate streams over several parallel HTTP range requests."),
             cfg.rust_parallel_http,
             ["On", "Off"],
         ) {
@@ -1754,8 +1815,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "prefetch-sources",
-            "Prefetch sources",
-            "Query installed stream add-ons while browsing a title page (off by default for privacy).",
+            tr!("Prefetch sources"),
+            tr!("Query installed stream add-ons while browsing a title page (off by default for privacy)."),
             cfg.prefetch_sources,
             ["On", "Off"],
         ) {
@@ -1765,14 +1826,14 @@ impl App {
         row(
             ui,
             "test-player",
-            "Test player",
-            "Open the Sintel open-movie test stream to check decoding, audio and picture settings.",
+            tr!("Test player"),
+            tr!("Open the Sintel open-movie test stream to check decoding, audio and picture settings."),
             |ui| {
-                let test_btn = small("Play Sintel", &icons::PLAY).look(Look::Accent);
+                let test_btn = small(tr!("Play Sintel"), &icons::PLAY).look(Look::Accent);
                 if activate(pill(ui, MIST, test_btn)) {
                     self.open_video(
                         backend::DEMO_STREAM.to_owned(),
-                        "Sintel \u{b7} Test stream".to_owned(),
+                        tr!("Sintel \u{b7} Test stream").to_owned(),
                     );
                 }
             },
@@ -1781,8 +1842,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "motion",
-            "Reduce motion",
-            "Turns off fades and animated transitions.",
+            tr!("Reduce motion"),
+            tr!("Turns off fades and animated transitions."),
             self.reduce_motion,
             ["On", "Off"],
         ) {
@@ -1793,13 +1854,13 @@ impl App {
             )
             .is_err()
             {
-                self.notify("Motion preference applies to this session only.");
+                self.notify(tr!("Motion preference applies to this session only."));
             }
         }
         rule(ui);
         // The field takes what the row can spare, measured here so the row's own
         // measurement of its controls stays stable.
-        let play_w = pill_width(ui, "Play", true, Size::Small);
+        let play_w = pill_width(ui, tr!("Play"), true, Size::Small);
         let room = ui.available_width();
         let field_w = if room < 520. {
             room - play_w - 8.
@@ -1809,22 +1870,22 @@ impl App {
         row(
             ui,
             "local",
-            "Play a file from this device",
-            "Drop a video onto the window, or enter its path.",
+            tr!("Play a file from this device"),
+            tr!("Drop a video onto the window, or enter its path."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let (field, _) = field(
                     ui,
                     Id::unique("local-path"),
                     &mut self.path,
-                    "Path to a video file",
+                    tr!("Path to a video file"),
                     false,
                     field_w,
                     None,
                     None,
                 );
                 let ready = !self.path.trim().is_empty();
-                let play = Pill::new("Play")
+                let play = Pill::new(tr!("Play"))
                     .icon(&icons::PLAY)
                     .size(Size::Small)
                     .look(Look::Accent);
@@ -1842,6 +1903,27 @@ impl App {
                 }
             },
         );
+    }
+    /// The language of the interface: the system's, or the one chosen here.
+    fn language_row(&mut self, ui: &mut Ui, cfg: &backend::Settings) {
+        use crate::lang::Lang;
+        const SYSTEM: &str = "system";
+        let mut choices = vec![(
+            SYSTEM.to_owned(),
+            tr!("Automatic ({})", crate::lang::system().name()),
+        )];
+        choices.extend(Lang::ALL.map(|l| (l.key().to_owned(), l.name().to_owned())));
+        let now = cfg.app_language.as_deref().unwrap_or(SYSTEM);
+        if let Some(key) = choice_row(
+            ui,
+            "app-language",
+            tr!("App language"),
+            tr!("Menus, messages, and titles and descriptions where they exist in that language."),
+            &choices,
+            now,
+        ) {
+            backend::update_settings(|s| s.app_language = (key != SYSTEM).then_some(key));
+        }
     }
     /// Picture and discovery preferences, with what this screen can do with HDR said plainly.
     fn display_body(&mut self, ui: &mut Ui) {
@@ -1871,19 +1953,21 @@ impl App {
         });
         ui.add_space(12.);
         rule(ui);
+        self.language_row(ui, &cfg);
+        rule(ui);
         #[cfg(target_os = "android")]
         {
             let outputs: Vec<(String, String)> = VIDEO_OUTPUTS
                 .iter()
-                .map(|(k, n)| ((*k).into(), (*n).into()))
+                .map(|(k, n)| ((*k).into(), say(n).into()))
                 .collect();
             if let Some(key) = choice_row(
                 ui,
                 "video-output",
-                "Video output",
-                "Direct sends the decoder's picture straight to the display; GPU draws it first, \
+                tr!("Video output"),
+                tr!("Direct sends the decoder's picture straight to the display; GPU draws it first, \
                  for the picture controls. Both keep HDR on an HDR display. Automatic picks \
-                 Direct where it can.",
+                 Direct where it can."),
                 &outputs,
                 &cfg.video_output,
             ) {
@@ -1896,13 +1980,13 @@ impl App {
         }
         let curves: Vec<(String, String)> = TONE_MAPS
             .iter()
-            .map(|(k, n)| ((*k).into(), (*n).into()))
+            .map(|(k, n)| ((*k).into(), say(n).into()))
             .collect();
         if let Some(key) = choice_row(
             ui,
             "tone-map",
-            "HDR tone mapping",
-            "How HDR highlights are fitted to a screen that cannot show them. Spline suits most films.",
+            tr!("HDR tone mapping"),
+            tr!("How HDR highlights are fitted to a screen that cannot show them. Spline suits most films."),
             &curves,
             &cfg.rust_hdr_tone_map,
         ) {
@@ -1916,8 +2000,8 @@ impl App {
         row(
             ui,
             "hdr-target-nits",
-            "HDR target brightness (nits)",
-            "Reference peak brightness HDR highlights are tone-mapped to (203 nits is SDR reference white).",
+            tr!("HDR target brightness (nits)"),
+            tr!("Reference peak brightness HDR highlights are tone-mapped to (203 nits is SDR reference white)."),
             |ui| {
                 if let Some(i) = segmented(ui, "hdr-target-nits", &nits_labels, nits_idx, true) {
                     let nits = HDR_NITS[i].0;
@@ -1932,8 +2016,8 @@ impl App {
             if let Some(on) = switch_row(
                 ui,
                 "dynamic-peak",
-                "Dynamic peak detection",
-                "Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata.",
+                tr!("Dynamic peak detection"),
+                tr!("Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata."),
                 cfg.rust_dynamic_peak,
                 ["On", "Off"],
             ) {
@@ -1945,8 +2029,8 @@ impl App {
             row(
                 ui,
                 "contrast-recovery",
-                "HDR contrast recovery",
-                "Preserve local highlight contrast after tone-mapping.",
+                tr!("HDR contrast recovery"),
+                tr!("Preserve local highlight contrast after tone-mapping."),
                 |ui| {
                     if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
                         let v = CONTRAST_STEPS[i].0;
@@ -1959,8 +2043,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "oklab-gamut",
-            "Perceptual gamut mapping (Oklab)",
-            "Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping.",
+            tr!("Perceptual gamut mapping (Oklab)"),
+            tr!("Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping."),
             cfg.rust_perceptual_gamut,
             ["On", "Off"],
         ) {
@@ -1975,8 +2059,8 @@ impl App {
         row(
             ui,
             "gamut",
-            "SDR colour gamut",
-            "Auto uses Display P3 on a wide-gamut screen.",
+            tr!("SDR colour gamut"),
+            tr!("Auto uses Display P3 on a wide-gamut screen."),
             |ui| {
                 if let Some(i) = segmented(ui, "gamut", &gamuts, at, true) {
                     let key = GAMUTS[i].0;
@@ -1990,8 +2074,8 @@ impl App {
         row(
             ui,
             "cas-sharpness",
-            "CAS sharpness",
-            "Contrast Adaptive Sharpening filter during video playback.",
+            tr!("CAS sharpness"),
+            tr!("Contrast Adaptive Sharpening filter during video playback."),
             |ui| {
                 if let Some(i) = segmented(ui, "cas-sharpness", &lvl_labels, sharp_idx, true) {
                     let v = LEVEL_STEPS[i].0;
@@ -2004,8 +2088,8 @@ impl App {
         row(
             ui,
             "deband",
-            "Deband",
-            "Smooth compression colour banding in dark gradients.",
+            tr!("Deband"),
+            tr!("Smooth compression colour banding in dark gradients."),
             |ui| {
                 if let Some(i) = segmented(ui, "deband", &lvl_labels, deband_idx, true) {
                     let v = LEVEL_STEPS[i].0;
@@ -2017,8 +2101,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "better-posters",
-            "BetterPosters & charts",
-            "Use BetterPosters (btttr.cc) for tagged posters and trending charts.",
+            tr!("BetterPosters & charts"),
+            tr!("Use BetterPosters (btttr.cc) for tagged posters and trending charts."),
             cfg.better_posters,
             ["On", "Off"],
         ) {
@@ -2030,8 +2114,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "picks-hide-watched",
-            "Hide watched in Picks",
-            "Leave out films and series you already finished watching when choosing tonight\u{2019}s pairs.",
+            tr!("Hide watched in Picks"),
+            tr!("Leave out films and series you already finished watching when choosing tonight\u{2019}s pairs."),
             cfg.picks_hide_watched,
             ["On", "Off"],
         ) {
@@ -2047,29 +2131,29 @@ impl App {
         row(
             ui,
             "reset-taste",
-            "Reset learned taste",
-            "Forget every Picks duel vote and learned taste profile on this device. Your Library and watch history stay untouched.",
+            tr!("Reset learned taste"),
+            tr!("Forget every Picks duel vote and learned taste profile on this device. Your Library and watch history stay untouched."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
                 if armed {
-                    if activate(confirm(ui, "Reset taste")) {
+                    if activate(confirm(ui, tr!("Reset taste"))) {
                         do_reset = true;
                         armed = false;
                     }
                     let keep = Orb { size: 36., ..Default::default() };
-                    if activate(orb(ui, MIST, &icons::CLOSE, "Cancel", keep)) {
+                    if activate(orb(ui, MIST, &icons::CLOSE, tr!("Cancel"), keep)) {
                         armed = false;
                     }
                 } else if activate(pill(
                     ui,
                     MIST,
-                    small("Reset taste", &icons::UNDO).look(Look::Danger),
+                    small(tr!("Reset taste"), &icons::UNDO).look(Look::Danger),
                 )) {
                     if crate::is_tv() {
                         tv_confirm::ask(
                             ui.ctx(),
-                            tv_confirm::Ask::new("reset-taste", "Reset learned taste?", "Reset")
-                                .note("Every Picks vote and the taste learned on this device go. Your Library and history stay."),
+                            tv_confirm::Ask::new("reset-taste", tr!("Reset learned taste?"), tr!("Reset"))
+                                .note(tr!("Every Picks vote and the taste learned on this device go. Your Library and history stay.")),
                         );
                     } else {
                         armed = true;
@@ -2085,7 +2169,7 @@ impl App {
             self.duel.reset();
             self.programme = None;
             self.rank();
-            self.notify("Learned taste reset.");
+            self.notify(tr!("Learned taste reset."));
         }
     }
     /// Watch history portability, diagnostics, licences, policy and credits.
@@ -2099,7 +2183,7 @@ impl App {
                 crate::updater::pill_copy(step, &release.version, crate::updater::progress());
             let working = *step == crate::updater::Step::Working;
             let mut start = false;
-            row(ui, "app-update", "App update", &line, |ui| {
+            row(ui, "app-update", tr!("App update"), &line, |ui| {
                 let it = small(action, &icons::DOWNLOAD).look(Look::Accent);
                 if activate(ui.add_enabled_ui(!working, |ui| pill(ui, MIST, it)).inner) {
                     start = true;
@@ -2114,10 +2198,10 @@ impl App {
             row(
                 ui,
                 "keyboard-shortcuts",
-                "Keyboard shortcuts",
-                "View keyboard shortcuts for browsing, search and playback (or press ? anytime).",
+                tr!("Keyboard shortcuts"),
+                tr!("View keyboard shortcuts for browsing, search and playback (or press ? anytime)."),
                 |ui| {
-                    if activate(pill(ui, MIST, small("View", &icons::KEYBOARD))) {
+                    if activate(pill(ui, MIST, small(tr!("View"), &icons::KEYBOARD))) {
                         self.shortcuts_open = true;
                     }
                 },
@@ -2131,11 +2215,11 @@ impl App {
         row(
             ui,
             "watch-history-portability",
-            "Watch history export & import",
-            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.",
+            tr!("Watch history export & import"),
+            tr!("Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                if activate(pill(ui, MIST, small("Export", &icons::UPLOAD))) {
+                if activate(pill(ui, MIST, small(tr!("Export"), &icons::UPLOAD))) {
                     self.jobs.run(async {
                         Msg::HistoryExported(
                             backend::export_watch_history()
@@ -2147,7 +2231,7 @@ impl App {
                 if activate(pill(
                     ui,
                     MIST,
-                    small("Import", &icons::DOWNLOAD).on(hist_open),
+                    small(tr!("Import"), &icons::DOWNLOAD).on(hist_open),
                 )) {
                     hist_open = !hist_open;
                 }
@@ -2156,9 +2240,9 @@ impl App {
         if hist_open {
             drawer(ui, |ui| {
                 ui.label(
-                    RichText::new(
-                        "Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:",
-                    )
+                    RichText::new(tr!(
+                        "Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:"
+                    ))
                     .size(13.)
                     .color(GREY),
                 );
@@ -2173,7 +2257,7 @@ impl App {
                         .id(Id::unique("veylo-hist-import-box"))
                         .desired_rows(4)
                         .desired_width(ui.available_width())
-                        .hint_text("Paste JSON or CSV here…"),
+                        .hint_text(tr!("Paste JSON or CSV here…")),
                 );
                 if resp.changed() {
                     if let Ok(mut w) = shared.lock() {
@@ -2184,14 +2268,14 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8., 8.);
                     #[cfg(target_os = "android")]
-                    if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                    if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                         if let Some(clip_text) = crate::account::paste_from_clipboard() {
                             if let Ok(mut w) = shared.lock() {
                                 w.hist_import = clip_text.clone();
                             }
                             text = clip_text;
                         } else {
-                            self.notify("Clipboard is empty.");
+                            self.notify(tr!("Clipboard is empty."));
                         }
                     }
                     let ready = !text.trim().is_empty();
@@ -2199,7 +2283,7 @@ impl App {
                         ui,
                         ready,
                         MIST,
-                        small("Import history", &icons::CHECK).look(Look::Accent),
+                        small(tr!("Import history"), &icons::CHECK).look(Look::Accent),
                     ) {
                         let raw = text.clone();
                         if let Ok(mut w) = shared.lock() {
@@ -2214,7 +2298,7 @@ impl App {
                             )
                         });
                     }
-                    if activate(pill(ui, MIST, small("Close", &icons::CLOSE))) {
+                    if activate(pill(ui, MIST, small(tr!("Close"), &icons::CLOSE))) {
                         hist_open = false;
                     }
                 });
@@ -2225,8 +2309,8 @@ impl App {
         if let Some(on) = switch_row(
             ui,
             "diagnostics-opt-in",
-            "Opt-in diagnostics",
-            "Share redacted crash, playback and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
+            tr!("Opt-in diagnostics"),
+            tr!("Share redacted crash, playback and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent."),
             cfg.telemetry_enabled,
             ["On", "Off"],
         ) {
@@ -2240,22 +2324,26 @@ impl App {
         row(
             ui,
             "diagnostics-report",
-            "Diagnostics report",
-            "Inspect or copy a redacted report of recent playback and app events.",
+            tr!("Diagnostics report"),
+            tr!("Inspect or copy a redacted report of recent playback and app events."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                if activate(pill(ui, MIST, small("Copy report", &icons::COPY))) {
+                if activate(pill(ui, MIST, small(tr!("Copy report"), &icons::COPY))) {
                     let report = backend::diagnostic_report();
                     if crate::account::copy_to_clipboard(ui.ctx(), "Veylo diagnostics", &report) {
-                        self.notify("Redacted diagnostics copied.");
+                        self.notify(tr!("Redacted diagnostics copied."));
                     } else {
-                        self.notify("Could not copy diagnostics.");
+                        self.notify(tr!("Could not copy diagnostics."));
                     }
                 }
                 if activate(pill(
                     ui,
                     MIST,
-                    small(if diag_open { "Hide" } else { "View" }, &icons::INFO).on(diag_open),
+                    small(
+                        if diag_open { tr!("Hide") } else { tr!("View") },
+                        &icons::INFO,
+                    )
+                    .on(diag_open),
                 )) {
                     diag_open = !diag_open;
                 }
@@ -2285,17 +2373,17 @@ impl App {
         row(
             ui,
             "open-source-licences",
-            "Open-source licences",
-            "Veylo\u{2019}s own licence and notices for third-party libraries and assets.",
+            tr!("Open-source licences"),
+            tr!("Veylo\u{2019}s own licence and notices for third-party libraries and assets."),
             |ui| {
                 if activate(pill(
                     ui,
                     MIST,
                     small(
                         if lic_open {
-                            "Hide licences"
+                            tr!("Hide licences")
                         } else {
-                            "View licences"
+                            tr!("View licences")
                         },
                         &icons::LIST,
                     )
@@ -2309,7 +2397,7 @@ impl App {
             drawer(ui, |ui| {
                 tvnav::reading_box(ui, "veylo-licences-scroll", 280., |ui| {
                     ui.label(
-                        RichText::new("Veylo License")
+                        RichText::new(tr!("Veylo License"))
                             .font(strong(14.))
                             .color(WHITE),
                     );
@@ -2324,7 +2412,7 @@ impl App {
                     );
                     ui.add_space(12.);
                     ui.label(
-                        RichText::new("Third-Party Notices")
+                        RichText::new(tr!("Third-Party Notices"))
                             .font(strong(14.))
                             .color(WHITE),
                     );
@@ -2345,10 +2433,10 @@ impl App {
         row(
             ui,
             "privacy",
-            "Privacy policy",
-            "How Veylo handles your data.",
+            tr!("Privacy policy"),
+            tr!("How Veylo handles your data."),
             |ui| {
-                if activate(pill(ui, MIST, small("Open policy", &icons::LINK))) {
+                if activate(pill(ui, MIST, small(tr!("Open policy"), &icons::LINK))) {
                     crate::open_external(PRIVACY_URL);
                 }
             },
@@ -2357,10 +2445,10 @@ impl App {
         row(
             ui,
             "credits",
-            "Metadata and ratings",
-            "This product uses the TMDB API but is not endorsed or certified by TMDB. IMDb, Rotten Tomatoes and Metacritic and their logos are trademarks of their owners, who do not endorse Veylo. TV data from TVmaze.com (CC BY-SA 4.0). Veylo is independent and not affiliated with or endorsed by Stremio.",
+            tr!("Metadata and ratings"),
+            tr!("This product uses the TMDB API but is not endorsed or certified by TMDB. IMDb, Rotten Tomatoes and Metacritic and their logos are trademarks of their owners, who do not endorse Veylo. TV data from TVmaze.com (CC BY-SA 4.0). The search index is made from Wikidata (CC0); biographies come from Wikipedia (CC BY-SA 4.0) and portraits from Wikimedia Commons. Veylo is independent and not affiliated with or endorsed by Stremio."),
             |ui| {
-                if activate(pill(ui, MIST, small("TVmaze.com", &icons::LINK))) {
+                if activate(pill(ui, MIST, small(tr!("TVmaze.com"), &icons::LINK))) {
                     crate::open_external(TVMAZE_URL);
                 }
             },
@@ -2377,7 +2465,7 @@ impl App {
         if self.providers.is_empty() {
             ui.add_space(15.);
             ui.label(
-                RichText::new("No providers installed yet.")
+                RichText::new(tr!("No providers installed yet."))
                     .size(13.5)
                     .color(GREY),
             );
@@ -2409,7 +2497,7 @@ impl App {
                                 tag(ui, &format!("v{}", row.version.trim_start_matches('v')));
                             }
                             if !row.removable() {
-                                tag(ui, "Built in");
+                                tag(ui, tr!("Built in"));
                             }
                         });
                         if !row.offers.is_empty() {
@@ -2422,11 +2510,11 @@ impl App {
                         let seated = seat.as_deref() == Some(row_key.as_str());
                         if busy.as_deref() == Some(row_key.as_str()) {
                             ui.add_enabled_ui(false, |ui| {
-                                pill(ui, MIST, small("Working…", &icons::REFRESH))
+                                pill(ui, MIST, small(tr!("Working…"), &icons::REFRESH))
                             });
                         } else if confirming.as_deref() == Some(row_key.as_str()) {
                             ui.spacing_mut().item_spacing.x = 6.;
-                            let yes = confirm(ui, "Remove");
+                            let yes = confirm(ui, tr!("Remove"));
                             if seated {
                                 yes.request_focus();
                                 seat = None;
@@ -2435,7 +2523,7 @@ impl App {
                                 size: 36.,
                                 ..Default::default()
                             };
-                            let no = orb(ui, MIST, &icons::CLOSE, "Keep", keep);
+                            let no = orb(ui, MIST, &icons::CLOSE, tr!("Keep"), keep);
                             let keyed = no.has_focus();
                             if activate(yes) {
                                 start = Some((row.clone(), true));
@@ -2447,20 +2535,20 @@ impl App {
                         } else {
                             ui.add_enabled_ui(busy.is_none(), |ui| {
                                 if row.configurable {
-                                    let cfg_btn = small("Configure", &icons::SLIDERS);
+                                    let cfg_btn = small(tr!("Configure"), &icons::SLIDERS);
                                     if activate(pill(ui, MIST, cfg_btn)) {
                                         row.open_configure();
                                     }
                                 }
                                 if let Some(update) = &row.update {
-                                    let label = format!("Update {}", clip(update, 14));
+                                    let label = tr!("Update {}", clip(update, 14));
                                     let it = small(&label, &icons::REFRESH).look(Look::Accent);
                                     if activate(pill(ui, MIST, it)) {
                                         start = Some((row.clone(), false));
                                     }
                                 }
                                 if row.removable() {
-                                    let it = small("Remove", &icons::TRASH).look(Look::Danger);
+                                    let it = small(tr!("Remove"), &icons::TRASH).look(Look::Danger);
                                     let remove = pill(ui, MIST, it);
                                     if seated {
                                         remove.request_focus();
@@ -2473,11 +2561,11 @@ impl App {
                                                 ui.ctx(),
                                                 tv_confirm::Ask::new(
                                                     ask_key.clone(),
-                                                    format!("Remove {}?", row.name),
-                                                    "Remove",
+                                                    tr!("Remove {}?", row.name),
+                                                    tr!("Remove"),
                                                 )
-                                                .note("Its catalogs and sources leave Veylo. You can add it again later.")
-                                                .no("Keep"),
+                                                .note(tr!("Its catalogs and sources leave Veylo. You can add it again later."))
+                                                .no(tr!("Keep")),
                                             );
                                         } else {
                                             confirming = Some(row_key.clone());
@@ -2534,14 +2622,19 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10., 8.);
                 ui.label(
-                    RichText::new("Add a provider")
+                    RichText::new(tr!("Add a provider"))
                         .font(strong(15.))
                         .color(WHITE),
                 );
                 if let Some(i) = segmented(
                     ui,
                     "addon-setup-tabs",
-                    &["Link", "Bundle", "Stremio", "Directory"],
+                    &[
+                        word!("Link"),
+                        word!("Bundle"),
+                        word!("Stremio"),
+                        word!("Directory"),
+                    ],
                     setup_tab,
                     true,
                 ) {
@@ -2554,7 +2647,7 @@ impl App {
             match setup_tab {
                 0 => {
                     ui.label(
-                        RichText::new("Add-ons bring catalogs and playback sources. Links are hidden while you type, and installed links are never displayed.")
+                        RichText::new(tr!("Add-ons bring catalogs and playback sources. Links are hidden while you type, and installed links are never displayed."))
                             .font(FontId::proportional(13.))
                             .line_height(Some(19.))
                             .color(GREY),
@@ -2572,29 +2665,29 @@ impl App {
                             Id::unique("provider-link"),
                             &mut self.link,
                             if narrow {
-                                "Add-on link"
+                                tr!("Add-on link")
                             } else {
-                                "Paste an add-on manifest link"
+                                tr!("Paste an add-on manifest link")
                             },
                             !show,
                             if narrow { room } else { room.min(380.) },
                             Some(&icons::LINK),
                             None,
                         );
-                        let word = if show { "Hide" } else { "Show" };
+                        let word = if show { tr!("Hide") } else { tr!("Show") };
                         if activate(pill(ui, MIST, Pill::new(word).size(Size::Small))) {
                             show = !show;
                         }
                         #[cfg(target_os = "android")]
-                        if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                        if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                             if let Some(text) = crate::account::paste_from_clipboard() {
                                 self.link = text.trim().to_owned();
                             } else {
-                                self.notify("Clipboard is empty.");
+                                self.notify(tr!("Clipboard is empty."));
                             }
                         }
                         let ready = !self.link.trim().is_empty();
-                        let install = Pill::new("Install")
+                        let install = Pill::new(tr!("Install"))
                             .icon(&icons::PLUS)
                             .size(Size::Small)
                             .look(Look::Accent);
@@ -2612,13 +2705,13 @@ impl App {
                 }
                 1 => {
                     ui.label(
-                        RichText::new("Export your custom add-ons as a portable JSON bundle, or paste a Veylo bundle, Stremio collection, or one manifest link per line to import.")
+                        RichText::new(tr!("Export your custom add-ons as a portable JSON bundle, or paste a Veylo bundle, Stremio collection, or one manifest link per line to import."))
                             .font(FontId::proportional(13.))
                             .line_height(Some(19.))
                             .color(GREY),
                     );
                     ui.add_space(10.);
-                    if activate(pill(ui, MIST, small("Export bundle", &icons::UPLOAD))) {
+                    if activate(pill(ui, MIST, small(tr!("Export bundle"), &icons::UPLOAD))) {
                         self.jobs.run(async {
                             Msg::BundleExported(
                                 addons::export_bundle()
@@ -2638,7 +2731,7 @@ impl App {
                             .id(Id::unique("provider-bundle-input"))
                             .desired_rows(3)
                             .desired_width(ui.available_width())
-                            .hint_text("Paste bundle JSON or manifest links (one per line)…"),
+                            .hint_text(tr!("Paste bundle JSON or manifest links (one per line)…")),
                     );
                     if resp.changed() {
                         if let Ok(mut w) = shared.lock() {
@@ -2649,14 +2742,14 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8., 8.);
                         #[cfg(target_os = "android")]
-                        if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                        if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                             if let Some(clip_text) = crate::account::paste_from_clipboard() {
                                 if let Ok(mut w) = shared.lock() {
                                     w.bundle_input = clip_text.clone();
                                 }
                                 raw = clip_text;
                             } else {
-                                self.notify("Clipboard is empty.");
+                                self.notify(tr!("Clipboard is empty."));
                             }
                         }
                         let ready = !raw.trim().is_empty();
@@ -2664,7 +2757,7 @@ impl App {
                             ui,
                             ready,
                             MIST,
-                            small("Import bundle", &icons::DOWNLOAD).look(Look::Accent),
+                            small(tr!("Import bundle"), &icons::DOWNLOAD).look(Look::Accent),
                         ) {
                             let payload = raw.clone();
                             if let Ok(mut w) = shared.lock() {
@@ -2682,7 +2775,7 @@ impl App {
                 }
                 2 => {
                     ui.label(
-                        RichText::new("One-time on-device import of your own add-ons from your Stremio account. Your credentials are used only for this call and are never stored.")
+                        RichText::new(tr!("One-time on-device import of your own add-ons from your Stremio account. Your credentials are used only for this call and are never stored."))
                             .font(FontId::proportional(13.))
                             .line_height(Some(19.))
                             .color(GREY),
@@ -2705,7 +2798,7 @@ impl App {
                             ui,
                             Id::unique("stremio-email"),
                             &mut email,
-                            "Stremio email",
+                            tr!("Stremio email"),
                             false,
                             fw,
                             None,
@@ -2715,7 +2808,7 @@ impl App {
                             ui,
                             Id::unique("stremio-pass"),
                             &mut pass,
-                            "Password",
+                            tr!("Password"),
                             true,
                             fw,
                             None,
@@ -2732,7 +2825,7 @@ impl App {
                             ui,
                             ready,
                             MIST,
-                            small("Import from Stremio", &icons::DOWNLOAD).look(Look::Accent),
+                            small(tr!("Import from Stremio"), &icons::DOWNLOAD).look(Look::Accent),
                         );
                         let enter = pf.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (go || enter) && ready {
@@ -2753,7 +2846,7 @@ impl App {
                 }
                 _ => {
                     ui.label(
-                        RichText::new("Browse any user-supplied Stremio add-on directory JSON URL. Veylo ships with zero pre-installed stream directories.")
+                        RichText::new(tr!("Browse any user-supplied Stremio add-on directory JSON URL. Veylo ships with zero pre-installed stream directories."))
                             .font(FontId::proportional(13.))
                             .line_height(Some(19.))
                             .color(GREY),
@@ -2784,14 +2877,14 @@ impl App {
                             }
                         }
                         #[cfg(target_os = "android")]
-                        if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                        if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                             if let Some(clip_text) = crate::account::paste_from_clipboard() {
                                 if let Ok(mut w) = shared.lock() {
                                     w.dir_url = clip_text.trim().to_owned();
                                 }
                                 dir_url = clip_text.trim().to_owned();
                             } else {
-                                self.notify("Clipboard is empty.");
+                                self.notify(tr!("Clipboard is empty."));
                             }
                         }
                         let ready = !dir_url.trim().is_empty();
@@ -2799,7 +2892,7 @@ impl App {
                             ui,
                             ready,
                             MIST,
-                            small("Load", &icons::REFRESH).look(Look::Accent),
+                            small(tr!("Load"), &icons::REFRESH).look(Look::Accent),
                         );
                         let enter = df.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (hit || enter) && ready {
@@ -2855,12 +2948,16 @@ impl App {
                                     |ui| {
                                         if entry.installed {
                                             ui.add_enabled_ui(false, |ui| {
-                                                pill(ui, MIST, small("Installed", &icons::CHECK))
+                                                pill(
+                                                    ui,
+                                                    MIST,
+                                                    small(tr!("Installed"), &icons::CHECK),
+                                                )
                                             });
                                         } else if activate(pill(
                                             ui,
                                             MIST,
-                                            small("Install", &icons::PLUS).look(Look::Accent),
+                                            small(tr!("Install"), &icons::PLUS).look(Look::Accent),
                                         )) {
                                             install_url = Some(entry.manifest_url.clone());
                                         }

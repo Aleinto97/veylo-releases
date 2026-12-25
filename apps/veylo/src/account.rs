@@ -86,14 +86,14 @@ pub fn mask_secret(secret: &str) -> String {
 /// "Synced just now", "Synced 4 min ago", … for the last finished sync (seconds since 1970).
 pub fn synced_label(last: i64, now: i64) -> String {
     if last <= 0 {
-        return "Not synced yet".into();
+        return tr!("Not synced yet").into();
     }
     let ago = (now - last).max(0);
     match ago {
-        0..=59 => "Synced just now".into(),
-        60..=3599 => format!("Synced {} min ago", ago / 60),
-        3600..=86_399 => format!("Synced {} h ago", ago / 3600),
-        _ => format!("Synced {} d ago", ago / 86_400),
+        0..=59 => tr!("Synced just now").into(),
+        60..=3599 => tr!("Synced {} min ago", ago / 60),
+        3600..=86_399 => tr!("Synced {} h ago", ago / 3600),
+        _ => tr!("Synced {} d ago", ago / 86_400),
     }
 }
 
@@ -187,14 +187,14 @@ pub fn relay_sign_in_url(project: &str, offer_code: &str) -> Option<String> {
 /// Hands the sign-in page to the system browser. Never silently falls back to a no-op: if the
 /// browser cannot be opened, the caller reports it and keeps the QR code and copyable link up.
 fn open_in_browser(url: &str) -> Result<()> {
-    anyhow::ensure!(browser_url_ok(url), "Not a web address");
+    anyhow::ensure!(browser_url_ok(url), tr!("Not a web address"));
     #[cfg(target_os = "android")]
     {
-        crate::android::open_url(url).context("Couldn't open the browser")
+        crate::android::open_url(url).context(tr!("Couldn't open the browser"))
     }
     #[cfg(not(target_os = "android"))]
     {
-        open::that_detached(url).context("Couldn't open the browser")
+        open::that_detached(url).context(tr!("Couldn't open the browser"))
     }
 }
 
@@ -430,7 +430,7 @@ impl Default for AccountState {
 fn words(e: &anyhow::Error) -> String {
     let text = backend::redact_diagnostic(&e.to_string());
     if text.trim().is_empty() {
-        "Something went wrong. Try again.".into()
+        tr!("Something went wrong. Try again.").into()
     } else {
         text
     }
@@ -477,8 +477,8 @@ impl AccountState {
     pub fn provider_label(&self) -> &'static str {
         match self.snap.account.as_ref().map(|a| a.provider.as_str()) {
             Some("google") => "Google",
-            Some("password") => "Email",
-            Some(_) => "Linked device",
+            Some("password") => tr!("Email"),
+            Some(_) => tr!("Linked device"),
             None => "",
         }
     }
@@ -528,9 +528,9 @@ impl AccountState {
         }
         if let Some(from) = backend::take_keys_arrived() {
             self.note = Some(if from.trim().is_empty() {
-                "Settings and add-ons arrived from your account.".into()
+                tr!("Settings and add-ons arrived from your account.").into()
             } else {
-                format!("Settings and add-ons arrived from {from}.")
+                tr!("Settings and add-ons arrived from {from}.")
             });
             update.config = true;
             update.library = true;
@@ -594,7 +594,7 @@ impl AccountState {
             #[cfg(target_os = "android")]
             Done::GoogleCancelled => {
                 self.busy = None;
-                self.note = Some("Sign-in cancelled.".into());
+                self.note = Some(tr!("Sign-in cancelled.").into());
             }
             #[cfg(target_os = "android")]
             Done::GoogleFallback => {
@@ -612,14 +612,13 @@ impl AccountState {
                             self.recovery_input.clear();
                             self.recovery = None;
                             self.recovery_failed = None;
-                            self.note =
-                                Some(format!("Recovery Key applied ({took} in, {sent} out)."));
+                            self.note = Some(tr!("Recovery Key applied ({took} in, {sent} out)."));
                             update.config = true;
                         } else {
                             self.note = Some(if took + sent == 0 {
-                                "Everything is up to date.".into()
+                                tr!("Everything is up to date.").into()
                             } else {
-                                format!("Synced: {took} in, {sent} out.")
+                                tr!("Synced: {took} in, {sent} out.")
                             });
                         }
                         self.reread();
@@ -633,8 +632,9 @@ impl AccountState {
                 match result {
                     Ok(()) => {
                         self.problem = None;
-                        self.note =
-                            Some("Check your email for a link to choose a new password.".into());
+                        self.note = Some(
+                            tr!("Check your email for a link to choose a new password.").into(),
+                        );
                     }
                     Err(e) => self.problem = Some(words(&e)),
                 }
@@ -661,20 +661,21 @@ impl AccountState {
                                 .and_then(|c| relay_sign_in_url(c.project, &offer.code));
                             let Some(url) = url else {
                                 backend::cancel_link_soon(offer);
-                                self.problem =
-                                    Some("Sign-in isn't set up correctly in this build.".into());
+                                self.problem = Some(
+                                    tr!("Sign-in isn't set up correctly in this build.").into(),
+                                );
                                 return update;
                             };
                             self.show_offer(id, offer, Some(url.clone()));
                             if open_browser {
                                 if let Err(e) = open_in_browser(&url) {
-                                    self.problem = Some(format!(
+                                    self.problem = Some(tr!(
                                         "{}. Scan the QR code or copy the link instead.",
                                         words(&e)
                                     ));
                                 } else {
                                     self.note = Some(
-                                        "Finish signing in in your browser — Veylo will pick it up automatically."
+                                        tr!("Finish signing in in your browser — Veylo will pick it up automatically.")
                                             .into(),
                                     );
                                 }
@@ -705,9 +706,9 @@ impl AccountState {
                     Ok(_) => {
                         self.problem = None;
                         self.note = Some(if was_web {
-                            "Signed in.".into()
+                            tr!("Signed in.").into()
                         } else {
-                            "Device linked and signed in.".into()
+                            tr!("Device linked and signed in.").into()
                         });
                         self.panel = Panel::Choices;
                         self.reread();
@@ -725,7 +726,7 @@ impl AccountState {
                         self.checked = None;
                         self.link_input.clear();
                         self.panel = Panel::Choices;
-                        self.note = Some("Sign-in approved. Check the other device.".into());
+                        self.note = Some(tr!("Sign-in approved. Check the other device.").into());
                     }
                     Err(e) => self.problem = Some(words(&e)),
                 }
@@ -736,7 +737,7 @@ impl AccountState {
                 match result {
                     Ok(()) => {
                         self.problem = None;
-                        self.note = Some("Account deleted.".into());
+                        self.note = Some(tr!("Account deleted.").into());
                         self.reread();
                     }
                     Err(e) => self.problem = Some(words(&e)),
@@ -807,7 +808,7 @@ impl AccountState {
             return;
         }
         let Some(client) = backend::config().and_then(|c| c.web_client) else {
-            self.problem = Some("Google sign-in isn't set up in this build.".into());
+            self.problem = Some(tr!("Google sign-in isn't set up in this build.").into());
             return;
         };
         self.stop_offer();
@@ -824,7 +825,7 @@ impl AccountState {
                         let token = r["token:".len()..].to_owned();
                         return Done::SignedIn(
                             backend::sign_in_google_token(token).await,
-                            "Signed in with Google.",
+                            tr!("Signed in with Google."),
                         );
                     }
                     Some(r) if r.starts_with("cancel:") => return Done::GoogleCancelled,
@@ -832,18 +833,21 @@ impl AccountState {
                     Some(r) if r.starts_with("error:") => {
                         let msg = r["error:".len()..].trim();
                         let err = if msg.is_empty() {
-                            "Google sign-in didn't work. Try again.".to_owned()
+                            tr!("Google sign-in didn't work. Try again.").to_owned()
                         } else {
-                            format!("Google sign-in didn't work: {msg}")
+                            tr!("Google sign-in didn't work: {msg}")
                         };
-                        return Done::SignedIn(Err(anyhow::anyhow!(err)), "Signed in with Google.");
+                        return Done::SignedIn(
+                            Err(anyhow::anyhow!(err)),
+                            tr!("Signed in with Google."),
+                        );
                     }
                     _ => {}
                 }
             }
             Done::SignedIn(
-                Err(anyhow::anyhow!("Sign-in took too long. Try again.")),
-                "Signed in with Google.",
+                Err(anyhow::anyhow!(tr!("Sign-in took too long. Try again."))),
+                tr!("Signed in with Google."),
             )
         });
     }
@@ -883,11 +887,12 @@ impl AccountState {
             Ok(()) => {
                 self.problem = None;
                 self.note = Some(
-                    "Browser opened — finish signing in there and Veylo will pick it up.".into(),
+                    tr!("Browser opened — finish signing in there and Veylo will pick it up.")
+                        .into(),
                 );
             }
             Err(e) => {
-                self.problem = Some(format!(
+                self.problem = Some(tr!(
                     "{}. Scan the QR code or copy the link instead.",
                     words(&e)
                 ));
@@ -900,7 +905,7 @@ impl AccountState {
         self.stop_offer();
         self.panel = Panel::Choices;
         self.problem = None;
-        self.note = Some("Sign-in cancelled.".into());
+        self.note = Some(tr!("Sign-in cancelled.").into());
     }
 
     pub fn email_sign_in(&mut self, create: bool) {
@@ -910,11 +915,14 @@ impl AccountState {
         }
         if create {
             self.spawn(Some(Busy::SignUp), async move {
-                Done::SignedIn(backend::sign_up(email, password).await, "Account created.")
+                Done::SignedIn(
+                    backend::sign_up(email, password).await,
+                    tr!("Account created."),
+                )
             });
         } else {
             self.spawn(Some(Busy::SignIn), async move {
-                Done::SignedIn(backend::sign_in(email, password).await, "Signed in.")
+                Done::SignedIn(backend::sign_in(email, password).await, tr!("Signed in."))
             });
         }
     }
@@ -925,7 +933,7 @@ impl AccountState {
             return;
         }
         if email.is_empty() {
-            self.problem = Some("Type your email first.".into());
+            self.problem = Some(tr!("Type your email first.").into());
             return;
         }
         self.spawn(Some(Busy::Reset), async move {
@@ -965,7 +973,7 @@ impl AccountState {
         self.reread();
         self.account_changed();
         self.problem = None;
-        self.note = Some("Signed out. Your library stays on this device.".into());
+        self.note = Some(tr!("Signed out. Your library stays on this device.").into());
     }
 
     /// First press arms, second deletes.
@@ -1040,7 +1048,9 @@ impl AccountState {
                     backend::cancel_link(&offer).await;
                     let _ = tx.send(Done::Linked(
                         id,
-                        Err(anyhow::anyhow!("That sign-in request expired. Try again.")),
+                        Err(anyhow::anyhow!(tr!(
+                            "That sign-in request expired. Try again."
+                        ))),
                         true,
                     ));
                     repaint();

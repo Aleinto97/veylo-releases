@@ -38,9 +38,9 @@ pub(in crate::app) fn series_primary_cta(
     if !is_episodic(&m.kind) {
         return (
             if backend::in_progress(f) {
-                "Resume"
+                tr!("Resume")
             } else {
-                "Play"
+                tr!("Play")
             }
             .to_owned(),
             None,
@@ -51,7 +51,7 @@ pub(in crate::app) fn series_primary_cta(
             .last_video_id
             .as_deref()
             .and_then(backend::episode_label)
-            .map_or_else(|| "Resume".to_owned(), |tag| format!("Resume {tag}"));
+            .map_or_else(|| tr!("Resume").to_owned(), |tag| tr!("Resume {tag}"));
         return (label, f.last_video_id.clone());
     }
     if let Some(t) = meta.filter(|t| !t.episodes.is_empty()) {
@@ -65,15 +65,15 @@ pub(in crate::app) fn series_primary_cta(
                     e.id == last_id || last_se.is_some_and(|(s, n)| e.season == s && e.number == n)
                 });
                 if let Some(ep) = cur.and_then(|i| regular.get(i + 1)) {
-                    return (format!("Play {}", ep.label()), Some(ep.id.clone()));
+                    return (tr!("Play {}", ep.label()), Some(ep.id.clone()));
                 }
             }
         }
         if let Some(first) = regular.first().copied().or_else(|| t.episodes.first()) {
-            return (format!("Play {}", first.label()), Some(first.id.clone()));
+            return (tr!("Play {}", first.label()), Some(first.id.clone()));
         }
     }
-    ("Play".to_owned(), f.last_video_id.clone())
+    (tr!("Play").to_owned(), f.last_video_id.clone())
 }
 
 /// What the viewer asked of the stage beyond its own buttons.
@@ -85,6 +85,8 @@ pub(super) enum Turn {
 fn shade(alpha: f32) -> C {
     C::from_black_alpha((alpha.clamp(0., 1.) * 255.).round() as u8)
 }
+/// How long a title's logo and its words may be waited for before what there is stands in.
+const HOLD: Duration = Duration::from_millis(850);
 impl App {
     /// The film's own title treatment, best source first, and whether its slot is held
     /// empty for now. A pending picture holds the slot briefly so the name does not flash
@@ -144,12 +146,39 @@ impl App {
             .titled
             .as_ref()
             .map_or(Duration::ZERO, |(_, at)| at.elapsed());
-        const HOLD: Duration = Duration::from_millis(850);
         let hold = mark.is_none() && waiting && held < HOLD;
         if hold {
             ctx.request_repaint_after(HOLD - held);
         }
         (mark, hold)
+    }
+    /// The synopsis to show for a title. In Italian it is TMDB's Italian one, which comes with the
+    /// artwork: while that is on its way nothing is shown for a moment, as with the logo, so the
+    /// catalog's English does not turn into Italian under the eye. `meta` is the title's details,
+    /// where its page has them.
+    pub(super) fn synopsis(&mut self, ctx: &Context, m: &Film, meta: Option<&TitleMeta>) -> String {
+        let own = m.description.trim();
+        let told = meta.map_or("", |t| t.description.trim());
+        if crate::lang::italian() {
+            let extra = self.extra_shared(m);
+            if let Some(it) = extra.as_deref().and_then(|a| a.overview.as_deref()) {
+                return it.trim().to_owned();
+            }
+            // What the page's details say is Italian already, where there is Italian to have.
+            if !told.is_empty() {
+                return told.to_owned();
+            }
+            let since = self
+                .titled
+                .as_ref()
+                .filter(|(k, _)| k == film_key(&mut self.key_buf, m))
+                .map_or(Duration::ZERO, |(_, at)| at.elapsed());
+            if !self.extra_settled(m) && since < HOLD {
+                ctx.request_repaint_after(HOLD - since);
+                return String::new();
+            }
+        }
+        if own.is_empty() { told } else { own }.to_owned()
     }
     /// The picture is skipped once it scrolls out of view. It is laid out in its own id
     /// scope so that everything beneath it keeps the same widget ids either way, and
@@ -499,10 +528,11 @@ impl App {
             }
             bar = Rect::from_min_size(pos2(left, y - 8. - 56.), vec2(reach, 56.));
             y = bar.top() - 12. - 50.;
-            if !m.description.is_empty() {
+            let synopsis = self.synopsis(ui.ctx(), m, None);
+            if !synopsis.is_empty() {
                 let body = copy(
                     &p,
-                    &m.description,
+                    &synopsis,
                     FontId::proportional(16.),
                     WHITE.gamma_multiply(0.84),
                     column.min(560.),
@@ -523,7 +553,7 @@ impl App {
                 first = false;
             }
             let year = m.first_year().map(|y| y.to_string());
-            let words = [year.as_deref(), genres.first().map(String::as_str), runtime];
+            let words = [year.as_deref(), genres.first().map(|g| say(g)), runtime];
             for word in words.into_iter().flatten() {
                 if !first {
                     job.append(
@@ -582,7 +612,7 @@ impl App {
                 (wide * 0.054).clamp(40., 62.)
             };
             let name = loop {
-                let mut job = heading(&m.name, display(size), WHITE);
+                let mut job = heading(&m.title(), display(size), WHITE);
                 job.wrap.max_width = column;
                 job.wrap.max_rows = 2;
                 job.sections[0].format.line_height = Some(size.round());
@@ -615,9 +645,9 @@ impl App {
                         chip(ui, Some(&icons::CALENDAR), &year.to_string());
                     }
                     if m.kind == "series" {
-                        chip(ui, Some(&icons::TV), "Series");
+                        chip(ui, Some(&icons::TV), tr!("Series"));
                     } else {
-                        chip(ui, Some(&icons::FILM), "Film");
+                        chip(ui, Some(&icons::FILM), tr!("Film"));
                     }
                     if !genres.is_empty() {
                         chip(
@@ -632,7 +662,7 @@ impl App {
                         );
                     }
                     if let Some(n) = depth.as_ref().and_then(|d| d.2) {
-                        chip(ui, Some(&icons::TROPHY), &format!("#{n} today"));
+                        chip(ui, Some(&icons::TROPHY), &tr!("#{n} today"));
                     }
                     if let Some(rated) = certificate.filter(|c| !c.is_empty()) {
                         chip(ui, None, rated);
@@ -671,7 +701,7 @@ impl App {
                 label = episode.to_owned();
             }
         }
-        let details = Pill::new("Details").icon(&icons::INFO).width(ui);
+        let details = Pill::new(tr!("Details")).icon(&icons::INFO).width(ui);
         let gap = ui.spacing().item_spacing.x;
         let spelled = play(&label) + gap + details + 2. * after <= bar.width();
         if action(ui, &label, false, accent, true) {
@@ -692,9 +722,15 @@ impl App {
             }
         } else {
             let pressed = if spelled {
-                action(ui, "Details", false, accent, false)
+                action(ui, word!("Details"), false, accent, false)
             } else {
-                activate(orb(ui, accent, &icons::INFO, "Details", Orb::default()))
+                activate(orb(
+                    ui,
+                    accent,
+                    &icons::INFO,
+                    tr!("Details"),
+                    Orb::default(),
+                ))
             };
             if pressed {
                 self.open(m.clone());
@@ -711,7 +747,11 @@ impl App {
             if feedback(ui, Change::Dislike, f.liked < 0, accent) {
                 self.change(&f, Change::Dislike);
             }
-            let onward = if picks { "Next pick" } else { "More picks" };
+            let onward = if picks {
+                tr!("Next pick")
+            } else {
+                tr!("More picks")
+            };
             if activate(orb(ui, accent, &icons::ARROW_RIGHT, onward, Orb::default())) {
                 turn = Some(Turn::Next);
             }
@@ -747,7 +787,7 @@ impl App {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let on = i == selected_idx;
-                resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &film.name));
+                resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, film.title()));
                 let hot = ui.ctx().animate_bool_with_time(
                     resp.id.with("hot"),
                     resp.hovered() || resp.has_focus(),
@@ -769,7 +809,7 @@ impl App {
                             .with_texture(tex.id(), uv),
                     );
                 } else {
-                    let name = limited(&p, &film.name, head(11.5), WHITE, frame_w - 10., 2);
+                    let name = limited(&p, &film.title(), head(11.5), WHITE, frame_w - 10., 2);
                     p.galley(card.center() - name.size() * 0.5, name, WHITE);
                 }
                 // Match Flutter's dimming: 0 selected, 0.18 hovered, 0.42 idle.
@@ -844,7 +884,7 @@ impl App {
                 .filter(|&i| i != selected_idx)
                 .and_then(|i| tray.get(i))
             {
-                let words = limited(&p, &film.name, strong(13.), WHITE, tray_size.x, 1);
+                let words = limited(&p, &film.title(), strong(13.), WHITE, tray_size.x, 1);
                 let top = line_r.bottom() + 7.;
                 p.galley(pos2(at.x, top), words, WHITE);
             }

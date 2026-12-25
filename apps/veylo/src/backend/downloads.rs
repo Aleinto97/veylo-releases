@@ -213,12 +213,9 @@ impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Stop::Interrupted(why) => f.write_str(why),
-            Stop::LinkGone(status) => {
-                write!(
-                    f,
-                    "The source\u{2019}s link no longer works (HTTP {status})"
-                )
-            }
+            Stop::LinkGone(status) => f.write_str(&tr!(
+                "The source\u{2019}s link no longer works (HTTP {status})"
+            )),
         }
     }
 }
@@ -231,9 +228,11 @@ fn not_a_video(head: &[u8]) -> Option<&'static str> {
     let text = text.trim_ascii_start().to_ascii_lowercase();
     let has = |mark: &str| text.windows(mark.len()).any(|w| w == mark.as_bytes());
     if text.starts_with(b"#extm3u") || (text.starts_with(b"<") && has("<mpd")) {
-        Some("This source streams only and can\u{2019}t be downloaded")
+        Some(tr!(
+            "This source streams only and can\u{2019}t be downloaded"
+        ))
     } else if text.starts_with(b"<") || text.starts_with(b"{") {
-        Some("The source sent a web page instead of the video")
+        Some(tr!("The source sent a web page instead of the video"))
     } else {
         None
     }
@@ -262,11 +261,11 @@ const KEEP_FREE: u64 = 500 * 1024 * 1024;
 fn check_space(needs: u64, free: Option<u64>) -> Result<()> {
     let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
     match free {
-        Some(free) if needs.saturating_add(KEEP_FREE) > free => Err(anyhow!(
+        Some(free) if needs.saturating_add(KEEP_FREE) > free => Err(anyhow!(tr!(
             "Not enough space: needs {}, {} free",
             gb(needs),
             gb(free)
-        )),
+        ))),
         _ => Ok(()),
     }
 }
@@ -323,9 +322,9 @@ fn write_failed(e: std::io::Error, part: &std::path::Path) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::StorageFull {
         let _ = std::fs::remove_file(part);
         let _ = std::fs::remove_file(part_meta_path(part));
-        return anyhow!("Not enough space on this device");
+        return anyhow!(tr!("Not enough space on this device"));
     }
-    anyhow!("Couldn\u{2019}t write the file: {e}")
+    anyhow!(tr!("Couldn\u{2019}t write the file: {e}"))
 }
 
 fn key_hash(key: &str) -> String {
@@ -710,7 +709,7 @@ pub fn remove_download(key: &str) -> Result<()> {
     if let Some(p) = target {
         if let Err(e) = std::fs::remove_file(&p) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e).context("Couldn't delete the downloaded file");
+                return Err(e).context(tr!("Couldn't delete the downloaded file"));
             }
         }
     }
@@ -792,7 +791,7 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
             g = key_lock(&spec.key).lock_owned() => Some(g),
         };
         let res = if key_turn.is_none() {
-            Err(anyhow!("Cancelled"))
+            Err(anyhow!(tr!("Cancelled")))
         } else {
             run_with_retries(
                 &dir,
@@ -874,7 +873,7 @@ async fn run_with_retries(
     loop {
         let permit = tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
             p = slots.clone().acquire_owned() => p.ok(),
         };
         let Err(e) = run_download_to(dir, index_path, spec.clone(), cancel_rx.clone()).await else {
@@ -906,7 +905,7 @@ async fn run_with_retries(
         failures += 1;
         tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
             () = tokio::time::sleep(*wait) => {}
         }
     }
@@ -1026,17 +1025,20 @@ fn dl_local_host(url: &url::Url) -> bool {
 fn check_download_redirect(origin: &url::Url, next: &url::Url) -> Result<()> {
     anyhow::ensure!(
         matches!(next.scheme(), "http" | "https"),
-        "Download redirected to an unsupported address"
+        tr!("Download redirected to an unsupported address")
     );
     anyhow::ensure!(
         next.username().is_empty() && next.password().is_none(),
-        "Download redirected to an unsupported address"
+        tr!("Download redirected to an unsupported address")
     );
     if origin.scheme() == "https" {
-        anyhow::ensure!(next.scheme() == "https", "Download redirect left HTTPS");
+        anyhow::ensure!(
+            next.scheme() == "https",
+            tr!("Download redirect left HTTPS")
+        );
         anyhow::ensure!(
             dl_local_host(origin) || !dl_local_host(next),
-            "Download redirected to a local address"
+            tr!("Download redirected to a local address")
         );
     }
     Ok(())
@@ -1050,7 +1052,7 @@ async fn send_download_request(
     resume_from: u64,
     if_range: Option<&str>,
 ) -> Result<reqwest::Response> {
-    let origin = url::Url::parse(url).context("Invalid download URL")?;
+    let origin = url::Url::parse(url).context(tr!("Invalid download URL"))?;
     let mut current = origin.clone();
     for _ in 0..=5 {
         let mut req = client.get(current.clone());
@@ -1068,14 +1070,14 @@ async fn send_download_request(
         let resp = req
             .send()
             .await
-            .map_err(|_| Stop::Interrupted("Could not reach the download source".into()))?;
+            .map_err(|_| Stop::Interrupted(tr!("Could not reach the download source").into()))?;
         if resp.status().is_redirection() {
             if let Some(loc) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             {
-                let next = current.join(loc).context("Invalid redirect URL")?;
+                let next = current.join(loc).context(tr!("Invalid redirect URL"))?;
                 check_download_redirect(&origin, &next)?;
                 current = next;
                 continue;
@@ -1083,7 +1085,7 @@ async fn send_download_request(
         }
         return Ok(resp);
     }
-    anyhow::bail!("Too many redirects")
+    anyhow::bail!(tr!("Too many redirects"))
 }
 
 async fn run_download_to(
@@ -1122,7 +1124,7 @@ async fn run_download_to(
     let client = &*DOWNLOAD_HTTP;
     let mut resp = tokio::select! {
         biased;
-        _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+        _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
         r = send_download_request(client, &url, &headers, existing, stored_validator.as_deref()) => r?,
     };
     // Verify Content-Range starts at `existing` and covers through EOF on 206 so a server returning
@@ -1154,7 +1156,7 @@ async fn run_download_to(
                 // Mismatched range or partial slice; restart cleanly from byte 0.
                 resp = tokio::select! {
                     biased;
-                    _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+                    _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
                     r = send_download_request(client, &url, &headers, 0, None) => r?,
                 };
                 (false, 0u64, None)
@@ -1162,7 +1164,7 @@ async fn run_download_to(
         } else if existing > 0 && resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
             resp = tokio::select! {
                 biased;
-                _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+                _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
                 r = send_download_request(client, &url, &headers, 0, None) => r?,
             };
             (false, 0u64, None)
@@ -1172,20 +1174,20 @@ async fn run_download_to(
     match resp.status().as_u16() {
         status @ (401 | 403 | 404 | 410) => return Err(Stop::LinkGone(status).into()),
         status @ (408 | 429 | 500..=599) => {
-            let why = format!("The download source is not answering (HTTP {status})");
+            let why = tr!("The download source is not answering (HTTP {status})");
             return Err(Stop::Interrupted(why).into());
         }
         status if resp.status().is_client_error() => {
-            anyhow::bail!("Download failed (HTTP {status})")
+            anyhow::bail!(tr!("Download failed (HTTP {status})"))
         }
         _ => {}
     }
     // Fresh requests must receive a full 200 OK body, never a partial 206 slice.
     if !resumed && resp.status() != reqwest::StatusCode::OK {
-        anyhow::bail!(
+        anyhow::bail!(tr!(
             "Download source returned partial or unexpected status (HTTP {})",
             resp.status().as_u16()
-        );
+        ));
     }
     let validator = extract_strong_validator(resp.headers());
     let total = range_total.or_else(|| {
@@ -1242,9 +1244,9 @@ async fn run_download_to(
             _ = cancel_rx.wait_for(|&c| c) => {
                 drop(file);
                 cleanup_part(&part_path);
-                anyhow::bail!("Cancelled");
+                anyhow::bail!(tr!("Cancelled"));
             }
-            c = resp.chunk() => c.map_err(|_| Stop::Interrupted("Connection interrupted".into()))?,
+            c = resp.chunk() => c.map_err(|_| Stop::Interrupted(tr!("Connection interrupted").into()))?,
         };
         let Some(chunk) = next else { break };
         if let Err(e) = file.write_all(&chunk).await {
@@ -1273,19 +1275,19 @@ async fn run_download_to(
     kept.map_err(|e| write_failed(e, &part_path))?;
     if *cancel_rx.borrow() {
         cleanup_part(&part_path);
-        anyhow::bail!("Cancelled");
+        anyhow::bail!(tr!("Cancelled"));
     }
-    anyhow::ensure!(written > 0, "Download returned no data");
+    anyhow::ensure!(written > 0, tr!("Download returned no data"));
     if let Some(expected) = total {
         anyhow::ensure!(
             written == expected,
-            "Download size mismatch ({written}/{expected} bytes)"
+            tr!("Download size mismatch ({written}/{expected} bytes)")
         );
         // Counted on disk too: a second Veylo on this folder may have written to it as well.
         let on_disk = std::fs::metadata(&part_path)?.len();
         if on_disk != expected {
             cleanup_part(&part_path);
-            anyhow::bail!("Download size mismatch ({on_disk}/{expected} bytes)");
+            anyhow::bail!(tr!("Download size mismatch ({on_disk}/{expected} bytes)"));
         }
     }
     if let Some(why) = not_a_video(&read_head(&part_path)?) {
@@ -1311,7 +1313,7 @@ async fn run_download_to(
     });
     if let Err(e) = write_index(index_path, &list) {
         let _ = std::fs::rename(&final_path, &part_path);
-        return Err(e).context("Couldn't save the downloads index");
+        return Err(e).context(tr!("Couldn't save the downloads index"));
     }
     let _ = std::fs::remove_file(part_meta_path(&part_path));
     if let Some(old) = old_path {

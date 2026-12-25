@@ -497,12 +497,13 @@ pub async fn check() -> (usize, String) {
     let ov = overview().await;
     let total = ov.addons.len();
     let mut note = match ov.updates {
-        0 => format!("All {total} add-ons are on their latest version."),
-        1 => "1 update available: tap Update on it.".to_owned(),
-        n => format!("{n} updates available: tap Update on each."),
+        0 => tr!("All {total} add-ons are on their latest version."),
+        1 => tr!("1 update available: tap Update on it.").to_owned(),
+        n => tr!("{n} updates available: tap Update on each."),
     };
     if !unreachable.is_empty() {
-        note.push_str(&format!(" Couldn't reach {}.", unreachable.join(", ")));
+        note.push(' ');
+        note.push_str(&tr!("Couldn't reach {}.", unreachable.join(", ")));
     }
     (ov.updates, note)
 }
@@ -561,7 +562,10 @@ fn deep_link_manifest(raw: &str) -> Option<String> {
 /// `/manifest.json` if omitted). Rejects non-HTTPS remote URLs; never echoes the URL in errors.
 pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "Paste a Stremio add-on manifest URL.");
+    ensure!(
+        !trimmed.is_empty(),
+        tr!("Paste a Stremio add-on manifest URL.")
+    );
     let normalized = if let Some(rest) = trimmed.strip_prefix("stremio://") {
         format!("https://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("veylo://") {
@@ -578,12 +582,12 @@ pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
         trimmed.to_owned()
     };
     let mut parsed = url::Url::parse(&normalized)
-        .map_err(|_| anyhow::anyhow!("That doesn't look like a valid add-on URL."))?;
+        .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
     let host = parsed.host_str().unwrap_or_default();
     let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
-        "Add-on links must start with https:// (or stremio://)."
+        tr!("Add-on links must start with https:// (or stremio://).")
     );
     if !parsed.path().ends_with("/manifest.json") {
         let base = parsed.path().trim_end_matches('/').to_owned();
@@ -625,70 +629,71 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
                     .ok()
             })
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Couldn't prepare the add-on check."))?;
+            .ok_or_else(|| anyhow::anyhow!(tr!("Couldn't prepare the add-on check.")))?;
         let mut current = url::Url::parse(&fetch_url)
-            .map_err(|_| anyhow::anyhow!("That doesn't look like a valid add-on URL."))?;
+            .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
         let mut resp = None;
         for hop in 0..=3 {
             let h = current.host_str().unwrap_or_default();
             let local = matches!(h, "localhost" | "127.0.0.1" | "::1");
             ensure!(
                 current.scheme() == "https" || (current.scheme() == "http" && local),
-                "Add-on links must stay on https://."
+                tr!("Add-on links must stay on https://.")
             );
             let r = client
                 .get(current.clone())
                 .send()
                 .await
-                .map_err(|_| anyhow::anyhow!("Couldn't reach that add-on server."))?;
+                .map_err(|_| anyhow::anyhow!(tr!("Couldn't reach that add-on server.")))?;
             if r.status().is_redirection() {
-                ensure!(hop < 3, "That add-on link redirected too many times.");
+                ensure!(hop < 3, tr!("That add-on link redirected too many times."));
                 let loc = r
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("That add-on server sent an invalid redirect.")
+                        anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
                     })?;
-                current = current
-                    .join(loc)
-                    .map_err(|_| anyhow::anyhow!("That add-on server sent an invalid redirect."))?;
+                current = current.join(loc).map_err(|_| {
+                    anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
+                })?;
                 continue;
             }
             resp = Some(r);
             break;
         }
-        let mut resp = resp.ok_or_else(|| anyhow::anyhow!("Couldn't reach that add-on server."))?;
+        let mut resp =
+            resp.ok_or_else(|| anyhow::anyhow!(tr!("Couldn't reach that add-on server.")))?;
         ensure!(
             resp.status().is_success(),
-            "That add-on server didn't return a manifest."
+            tr!("That add-on server didn't return a manifest.")
         );
         if let Some(len) = resp.content_length() {
             ensure!(
                 len as usize <= MAX_MANIFEST_BYTES,
-                "That add-on manifest is unexpectedly large."
+                tr!("That add-on manifest is unexpectedly large.")
             );
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|_| anyhow::anyhow!("Couldn't finish reading that add-on manifest."))?
+            .map_err(|_| anyhow::anyhow!(tr!("Couldn't finish reading that add-on manifest.")))?
         {
             ensure!(
                 body.len().saturating_add(chunk.len()) <= MAX_MANIFEST_BYTES,
-                "That add-on manifest is unexpectedly large."
+                tr!("That add-on manifest is unexpectedly large.")
             );
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice::<Value>(&body)
-            .map_err(|_| anyhow::anyhow!("That link didn't return a valid Stremio manifest."))
+            .map_err(|_| anyhow::anyhow!(tr!("That link didn't return a valid Stremio manifest.")))
     })
     .await??;
     let name = s(&v, "name");
     ensure!(
         !name.is_empty(),
-        "That link didn't return a valid Stremio manifest."
+        tr!("That link didn't return a valid Stremio manifest.")
     );
     let offers = v["resources"]
         .as_array()
@@ -718,9 +723,9 @@ pub async fn install_custom(raw: String) -> Result<String> {
     let addon = exec(json!({"op":"install_addon","url":url}))
         .await
         .map_err(|_| {
-            anyhow::anyhow!(
+            anyhow::anyhow!(tr!(
                 "That add-on couldn't be installed. Check the link and your connection."
-            )
+            ))
         })?;
     let mut store = load();
     mark_seen(&mut store, &addon);
@@ -729,7 +734,7 @@ pub async fn install_custom(raw: String) -> Result<String> {
     backend::sync_soon();
     let name = s(&addon, "name");
     Ok(if name.is_empty() {
-        "Add-on".into()
+        tr!("Add-on").into()
     } else {
         name
     })
@@ -815,7 +820,7 @@ pub fn parse_bundle_urls(raw: &str) -> Vec<String> {
 /// Install all valid add-on URLs from a pasted bundle or URL list. Returns `(installed, failed)`.
 pub async fn import_bundle(raw: &str) -> Result<(usize, usize)> {
     let urls = parse_bundle_urls(raw);
-    ensure!(!urls.is_empty(), "No valid add-on URLs found. Paste a bundle JSON or one https:// or stremio:// link per line.");
+    ensure!(!urls.is_empty(), tr!("No valid add-on URLs found. Paste a bundle JSON or one https:// or stremio:// link per line."));
     let _one = CHANGING.lock().await;
     let here: HashSet<String> = installed()
         .await
@@ -851,7 +856,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
     let email = email.trim().to_owned();
     ensure!(
         !email.is_empty() && !password.is_empty(),
-        "Enter your Stremio email and password."
+        tr!("Enter your Stremio email and password.")
     );
     let urls: Vec<String> = on_runtime(async move {
         let http = backend::backend_http();
@@ -861,13 +866,11 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
             .json(&json!({"type": "Login", "email": email, "password": password}))
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Couldn't reach Stremio's account server."))?;
+            .map_err(|_| anyhow::anyhow!(tr!("Couldn't reach Stremio's account server.")))?;
         let login_json: Value = login_resp.json().await.unwrap_or_default();
         if let Some(err) = login_json["error"]["message"].as_str() {
-            bail!(
-                "Stremio sign-in failed: {}",
-                err.chars().take(120).collect::<String>()
-            );
+            let err: String = err.chars().take(120).collect();
+            bail!(tr!("Stremio sign-in failed: {err}"));
         }
         let auth_key = login_json["result"]["authKey"]
             .as_str()
@@ -875,7 +878,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
             .to_owned();
         ensure!(
             !auth_key.is_empty(),
-            "Stremio sign-in failed. Check your email and password."
+            tr!("Stremio sign-in failed. Check your email and password.")
         );
         let col_resp = http
             .post("https://api.strem.io/api/addonCollectionGet")
@@ -883,7 +886,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
             .json(&json!({"type": "AddonCollectionGet", "authKey": auth_key, "update": true}))
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Couldn't fetch your Stremio add-on collection."))?;
+            .map_err(|_| anyhow::anyhow!(tr!("Couldn't fetch your Stremio add-on collection.")))?;
         let col_json: Value = col_resp.json().await.unwrap_or_default();
         // Best-effort logout so the temporary authKey is invalidated immediately.
         let _ = http
@@ -911,7 +914,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
     .await??;
     ensure!(
         !urls.is_empty(),
-        "No custom add-ons were found in that Stremio account."
+        tr!("No custom add-ons were found in that Stremio account.")
     );
     let bundle =
         json!({"addons": urls.iter().map(|u| json!({"transportUrl": u})).collect::<Vec<_>>()})
@@ -936,12 +939,12 @@ pub struct DirectoryEntry {
 pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
     let trimmed = raw_url.trim().to_owned();
     let parsed = url::Url::parse(&trimmed)
-        .map_err(|_| anyhow::anyhow!("That doesn't look like a valid directory URL."))?;
+        .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid directory URL.")))?;
     let host = parsed.host_str().unwrap_or_default();
     let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
-        "Directory URLs must start with https://."
+        tr!("Directory URLs must start with https://.")
     );
     let v: Value = on_runtime(async move {
         let resp = backend::backend_http()
@@ -949,14 +952,14 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Couldn't reach that directory URL."))?;
+            .map_err(|_| anyhow::anyhow!(tr!("Couldn't reach that directory URL.")))?;
         ensure!(
             resp.status().is_success(),
-            "That directory server returned an error."
+            tr!("That directory server returned an error.")
         );
         resp.json::<Value>()
             .await
-            .map_err(|_| anyhow::anyhow!("That URL didn't return a valid JSON directory."))
+            .map_err(|_| anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory.")))
     })
     .await??;
     let here: HashSet<String> = installed()
@@ -1015,7 +1018,7 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
     }
     ensure!(
         !out.is_empty(),
-        "No Stremio add-ons were found in that directory."
+        tr!("No Stremio add-ons were found in that directory.")
     );
     Ok(out)
 }
@@ -1030,7 +1033,7 @@ pub async fn for_handoff(pending: &[String]) -> Result<Value> {
     let v = exec(json!({"op":"addons"})).await?;
     let installed = v["addons"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("Your add-ons could not be read."))?;
+        .ok_or_else(|| anyhow::anyhow!(tr!("Your add-ons could not be read.")))?;
     Ok(handoff(installed, pending, &load()))
 }
 

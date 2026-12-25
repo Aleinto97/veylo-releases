@@ -434,9 +434,9 @@ impl TvPanel {
                 y += 28. * u;
                 if self.rows.is_empty() {
                     let text = if self.waiting {
-                        "Checking your providers…"
+                        tr!("Checking your providers…")
                     } else if self.note.is_empty() {
-                        "Nothing to choose here."
+                        tr!("Nothing to choose here.")
                     } else {
                         ""
                     };

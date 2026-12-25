@@ -71,11 +71,11 @@ pub(super) const BOOST_STEP: f32 = 3.;
 pub(super) const REPLAY_GAIN_STEP: f32 = 1.;
 /// 5-band EQ presets (60 Hz, 250 Hz, 1 kHz, 4 kHz, 12 kHz) in dB.
 pub(super) const EQ_PRESETS: [(&str, [f32; 5]); 5] = [
-    ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0]),
-    ("Cinema", [3.0, 1.0, -1.0, 2.0, 3.0]),
-    ("Bass", [6.0, 3.0, 0.0, -1.0, 0.0]),
-    ("Vocal", [-2.0, 0.0, 3.0, 4.0, 1.0]),
-    ("Treble", [-1.0, -1.0, 0.0, 3.0, 5.0]),
+    (word!("Flat"), [0.0, 0.0, 0.0, 0.0, 0.0]),
+    (word!("Cinema"), [3.0, 1.0, -1.0, 2.0, 3.0]),
+    (word!("Bass"), [6.0, 3.0, 0.0, -1.0, 0.0]),
+    (word!("Vocal"), [-2.0, 0.0, 3.0, 4.0, 1.0]),
+    (word!("Treble"), [-1.0, -1.0, 0.0, 3.0, 5.0]),
 ];
 
 pub(super) fn eq_preset_index(gains: [f32; 5]) -> Option<usize> {
@@ -88,7 +88,7 @@ pub(super) fn eq_preset_index(gains: [f32; 5]) -> Option<usize> {
 }
 
 pub(super) fn eq_preset_name(gains: [f32; 5]) -> &'static str {
-    eq_preset_index(gains).map_or("Custom", |i| EQ_PRESETS[i].0)
+    eq_preset_index(gains).map_or(word!("Custom"), |i| EQ_PRESETS[i].0)
 }
 
 pub(super) fn eq_preset_step(gains: [f32; 5], dir: isize) -> [f32; 5] {
@@ -187,17 +187,17 @@ impl Menu {
     }
     pub(super) fn title(self) -> &'static str {
         match self {
-            Menu::Audio => "Audio",
-            Menu::Subtitles => "Subtitles",
-            Menu::Sources => "Switch source",
-            Menu::Episodes => "Episodes",
-            Menu::Clips => "Trailers & Clips",
-            Menu::Chapters => "Chapters",
-            Menu::Speed => "Playback speed",
-            Menu::Sleep => "Sleep timer",
-            Menu::Picture => "Picture",
-            Menu::Details => "Details",
-            Menu::Shortcuts => "Keyboard shortcuts",
+            Menu::Audio => tr!("Audio"),
+            Menu::Subtitles => tr!("Subtitles"),
+            Menu::Sources => tr!("Switch source"),
+            Menu::Episodes => tr!("Episodes"),
+            Menu::Clips => tr!("Trailers & Clips"),
+            Menu::Chapters => tr!("Chapters"),
+            Menu::Speed => tr!("Playback speed"),
+            Menu::Sleep => tr!("Sleep timer"),
+            Menu::Picture => tr!("Picture"),
+            Menu::Details => tr!("Details"),
+            Menu::Shortcuts => tr!("Keyboard shortcuts"),
         }
     }
     pub(super) fn icon(self) -> &'static Icon {
@@ -342,8 +342,8 @@ pub(super) enum NextKind {
 impl NextKind {
     pub(super) fn label(self) -> &'static str {
         match self {
-            NextKind::Episode => "Next",
-            NextKind::Clip => "Next clip",
+            NextKind::Episode => tr!("Next"),
+            NextKind::Clip => tr!("Next clip"),
         }
     }
 }
@@ -668,14 +668,16 @@ pub(super) fn icon_button(
 }
 
 /// The widest word the fit button shows, so the row never shifts as it cycles.
-pub(super) const FIT_WIDEST: &str = "Stretch";
+pub(super) const FIT_WIDEST: &str = word!("Stretch");
 
 /// The fit button's width: the widest mode word in its outlined pill, never
 /// narrower than a round orb of the row.
 pub(super) fn word_button_width(ui: &egui::Ui, h: f32, u: f32) -> f32 {
-    let g = ui
-        .painter()
-        .layout_no_wrap(FIT_WIDEST.to_owned(), strong(13. * u), C::WHITE);
+    let g = ui.painter().layout_no_wrap(
+        crate::lang::say(FIT_WIDEST).to_owned(),
+        strong(13. * u),
+        C::WHITE,
+    );
     (g.size().x + 2. * 12. * u + 8. * u).max(h)
 }
 
@@ -755,16 +757,16 @@ pub(super) fn audio_now(s: &EngineState) -> Option<String> {
 /// The subtitles on screen, as the sheet reads them: Off, a downloaded file or a track.
 pub(super) fn subtitles_now(s: &EngineState) -> String {
     if !s.subtitle_enabled {
-        return "Off".to_owned();
+        return tr!("Off").to_owned();
     }
     if s.using_external_subtitle {
-        return "Downloaded".to_owned();
+        return tr!("Downloaded").to_owned();
     }
     s.subtitle_tracks
         .iter()
         .position(|tr| Some(tr.track_id) == s.selected_subtitle_id)
         .map_or_else(
-            || "Off".to_owned(),
+            || tr!("Off").to_owned(),
             |n| {
                 let tr = &s.subtitle_tracks[n];
                 track_label(&tr.lang, &tr.title, n + 1)
@@ -1055,7 +1057,7 @@ pub(super) fn volume_slider(
     let resp = ui
         .interact(r, id, egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Volume"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, tr!("Volume")));
     let u = hud.u;
     let (x0, x1) = (r.left() + 6. * u, r.right() - 6. * u);
     let span = (x1 - x0).max(1.);
@@ -1126,9 +1128,9 @@ pub(super) fn volume_slider(
         ring(p, seek_focus(x0, x1, cy, u), 9. * u, t);
     }
     let tip = if muted {
-        "Volume: muted".to_owned()
+        tr!("Volume: muted").to_owned()
     } else {
-        format!("Volume {}%", (shown * 100.).round() as i64)
+        tr!("Volume {}%", (shown * 100.).round() as i64)
     };
     crate::glass::orb_tip(ui, &resp, r, &tip);
     out
@@ -1501,9 +1503,9 @@ impl NoticeButton {
     }
     pub(super) fn label(self) -> &'static str {
         match self {
-            NoticeButton::Retry => "Retry",
-            NoticeButton::Switch => "Switch source",
-            NoticeButton::Close => "Close",
+            NoticeButton::Retry => tr!("Retry"),
+            NoticeButton::Switch => tr!("Switch source"),
+            NoticeButton::Close => tr!("Close"),
         }
     }
     pub(super) fn icon(self) -> &'static Icon {
@@ -1549,7 +1551,7 @@ impl Notice {
             job.halign = egui::Align::Center;
             ui.painter().layout_job(job)
         };
-        let title = centred("Unable to play this source", strong(16. * u), PEARL);
+        let title = centred(tr!("Unable to play this source"), strong(16. * u), PEARL);
         let hint = centred(hint, egui::FontId::proportional(14. * u), DUST);
         let buttons: Vec<(NoticeButton, f32)> = buttons
             .iter()

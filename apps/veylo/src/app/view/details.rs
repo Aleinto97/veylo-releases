@@ -68,9 +68,9 @@ fn episode_tile_rect(line: Rect, col: usize, columns: usize, wide: f32, gap: f32
 }
 fn season_episode_label(total: usize) -> String {
     if total == 1 {
-        "1 episode".to_owned()
+        tr!("1 episode").to_owned()
     } else {
-        format!("{total} episodes")
+        tr!("{total} episodes")
     }
 }
 fn title_scores<'a>(
@@ -177,39 +177,39 @@ pub(super) fn lead_trailer(clips: &[TrailerClip]) -> usize {
 /// "en" -> "English" for the languages a catalogue meets most; others stay as written.
 fn language_name(code: &str) -> String {
     let name = match code.to_ascii_lowercase().as_str() {
-        "en" => "English",
-        "fr" => "French",
-        "de" => "German",
-        "it" => "Italian",
-        "es" => "Spanish",
-        "pt" => "Portuguese",
-        "ja" => "Japanese",
-        "ko" => "Korean",
-        "zh" | "cn" => "Chinese",
-        "hi" => "Hindi",
-        "ru" => "Russian",
-        "sv" => "Swedish",
-        "da" => "Danish",
-        "no" | "nb" => "Norwegian",
-        "fi" => "Finnish",
-        "nl" => "Dutch",
-        "pl" => "Polish",
-        "tr" => "Turkish",
-        "th" => "Thai",
-        "ar" => "Arabic",
-        "fa" => "Persian",
-        "he" => "Hebrew",
-        "el" => "Greek",
-        "cs" => "Czech",
-        "hu" => "Hungarian",
-        "id" => "Indonesian",
-        "ta" => "Tamil",
-        "te" => "Telugu",
-        "ml" => "Malayalam",
-        "tl" => "Tagalog",
-        "uk" => "Ukrainian",
-        "ro" => "Romanian",
-        "is" => "Icelandic",
+        "en" => word!("English"),
+        "fr" => word!("French"),
+        "de" => word!("German"),
+        "it" => word!("Italian"),
+        "es" => word!("Spanish"),
+        "pt" => word!("Portuguese"),
+        "ja" => word!("Japanese"),
+        "ko" => word!("Korean"),
+        "zh" | "cn" => word!("Chinese"),
+        "hi" => word!("Hindi"),
+        "ru" => word!("Russian"),
+        "sv" => word!("Swedish"),
+        "da" => word!("Danish"),
+        "no" | "nb" => word!("Norwegian"),
+        "fi" => word!("Finnish"),
+        "nl" => word!("Dutch"),
+        "pl" => word!("Polish"),
+        "tr" => word!("Turkish"),
+        "th" => word!("Thai"),
+        "ar" => word!("Arabic"),
+        "fa" => word!("Persian"),
+        "he" => word!("Hebrew"),
+        "el" => word!("Greek"),
+        "cs" => word!("Czech"),
+        "hu" => word!("Hungarian"),
+        "id" => word!("Indonesian"),
+        "ta" => word!("Tamil"),
+        "te" => word!("Telugu"),
+        "ml" => word!("Malayalam"),
+        "tl" => word!("Tagalog"),
+        "uk" => word!("Ukrainian"),
+        "ro" => word!("Romanian"),
+        "is" => word!("Icelandic"),
         _ => return code.to_uppercase(),
     };
     name.into()
@@ -232,6 +232,14 @@ pub(super) fn episode_progress_fraction(
     Some((pos as f64 / dur as f64).clamp(0., 1.) as f32)
 }
 
+/// A list of names a catalog gives in English ("Italy, France"), each in the viewer's language.
+fn say_list(names: &str) -> String {
+    if !crate::lang::italian() {
+        return names.to_owned();
+    }
+    let said: Vec<&str> = names.split(',').map(|n| say(n.trim())).collect();
+    said.join(", ")
+}
 /// Label / value pairs, only for what the free sources actually provide.
 fn notes(m: &Film, t: &TitleMeta, art: Option<&backend::Artwork>) -> Vec<(&'static str, String)> {
     let mut out = vec![];
@@ -241,12 +249,12 @@ fn notes(m: &Film, t: &TitleMeta, art: Option<&backend::Artwork>) -> Vec<(&'stat
         }
     };
     add(
-        "Certificate",
+        tr!("Certificate"),
         art.and_then(|a| a.certificate.clone()).unwrap_or_default(),
     );
     // Runtime and genre are already on the hero's meta line.
-    add("Released", backend::date_label(&t.released));
-    add("Country", t.country.clone());
+    add(tr!("Released"), backend::date_label(&t.released));
+    add(tr!("Country"), say_list(&t.country));
     let language = if t.language.is_empty() {
         art.and_then(|a| a.language.clone()).unwrap_or_default()
     } else {
@@ -264,9 +272,12 @@ fn notes(m: &Film, t: &TitleMeta, art: Option<&backend::Artwork>) -> Vec<(&'stat
                 .trim()
                 .eq_ignore_ascii_case(o)
         });
-    add("Language", language);
-    add("Original language", original.unwrap_or_default());
-    add("Awards", t.awards.clone());
+    add(tr!("Language"), say_list(&language));
+    add(
+        tr!("Original language"),
+        say(&original.unwrap_or_default()).to_owned(),
+    );
+    add(tr!("Awards"), crate::lang::awards(&t.awards));
     let mut also: Vec<String> = vec![];
     for a in t
         .alt_titles
@@ -282,7 +293,7 @@ fn notes(m: &Film, t: &TitleMeta, art: Option<&backend::Artwork>) -> Vec<(&'stat
         }
     }
     add(
-        "Also known as",
+        tr!("Also known as"),
         also.into_iter().take(3).collect::<Vec<_>>().join(" · "),
     );
     out
@@ -370,6 +381,8 @@ pub(super) struct Sections {
     pub(super) seasons: Vec<i64>,
     videos: Vec<(backend::Video, String)>,
     pub(super) people: Vec<(String, String, Option<String>)>,
+    /// The television's one row of people: who directed or created it, then the cast.
+    pub(super) faces: Vec<(String, String, Option<String>)>,
     crew: Vec<(String, Vec<String>)>,
     stills: Vec<String>,
     facts: Vec<(&'static str, String)>,
@@ -383,8 +396,8 @@ impl Sections {
         let reason = t
             .directors
             .first()
-            .map(|d| format!("Directed by {d}"))
-            .unwrap_or_else(|| backend::type_label(&m.kind));
+            .map(|d| tr!("Directed by {d}"))
+            .unwrap_or_else(|| say(&backend::type_label(&m.kind)).to_owned());
         let mut seasons: Vec<i64> = vec![];
         for ep in &t.episodes {
             if !seasons.contains(&ep.season) {
@@ -423,6 +436,40 @@ impl Sections {
                 .map(|n| (n.clone(), String::new(), None))
                 .collect();
         }
+        // A name that came without a picture may have one in the index.
+        let portrait = |name: &str| {
+            if !crate::atlas::ready() {
+                return None;
+            }
+            crate::atlas::person_named(name)?.portrait(330)
+        };
+        for (name, _, photo) in &mut people {
+            if photo.is_none() {
+                *photo = portrait(name);
+            }
+        }
+        let crew = crew(t, a);
+        let mut faces: Vec<(String, String, Option<String>)> = vec![];
+        for (job, does) in [
+            ("Directed by", tr!("Director")),
+            ("Created by", tr!("Creator")),
+        ] {
+            let behind = crew.iter().find(|(j, _)| j.eq_ignore_ascii_case(job));
+            for name in behind.iter().flat_map(|(_, names)| names).take(3) {
+                if faces.iter().all(|(n, _, _)| n != name) {
+                    faces.push((name.clone(), does.to_owned(), portrait(name)));
+                }
+            }
+        }
+        let behind = faces.len();
+        for (name, part, photo) in &people {
+            // Who also plays in it stands once, with the part.
+            match faces[..behind].iter_mut().find(|(n, _, _)| n == name) {
+                Some(face) if !part.is_empty() => face.1 = format!("{} · {part}", face.1),
+                Some(_) => {}
+                None => faces.push((name.clone(), part.clone(), photo.clone())),
+            }
+        }
         // Frames beyond the hero's own picture. The free sources give a film at most the
         // one Metahub frame, which is usually the hero itself, so a single frame that is
         // not a repeat is already worth the group.
@@ -452,7 +499,7 @@ impl Sections {
             })
             .unwrap_or_default();
         if !studios.is_empty() {
-            facts.push(("Production", studios.join(" · ")));
+            facts.push((tr!("Production"), studios.join(" · ")));
         }
         let website = Some(t.website.as_str())
             .filter(|w| w.starts_with("https://"))
@@ -476,7 +523,8 @@ impl Sections {
             seasons,
             videos,
             people,
-            crew: crew(t, a),
+            faces,
+            crew,
             stills,
             facts,
             website,
@@ -524,9 +572,9 @@ impl App {
             let key = page.as_ref().map_or_else(|| f.key(), |s| s.key.clone());
             let all = self.seen.of(&key).is_some_and(|s| regular.all_in(s));
             let label = if all {
-                "Series watched"
+                tr!("Series watched")
             } else {
-                "Mark series watched"
+                tr!("Mark series watched")
             };
             let look = if all { Look::Solid } else { Look::Glass };
             if activate(pill(
@@ -550,7 +598,7 @@ impl App {
             if activate(pill(
                 ui,
                 accent,
-                Pill::new("Already watched").icon(mark).on(f.watched),
+                Pill::new(tr!("Already watched")).icon(mark).on(f.watched),
             )) {
                 self.change(f, Change::Watched);
             }
@@ -560,7 +608,7 @@ impl App {
                 ui,
                 accent,
                 &icons::DOWNLOAD,
-                "Download best source",
+                tr!("Download best source"),
                 Orb::default(),
             )) {
                 self.play(f, None, true);
@@ -569,7 +617,7 @@ impl App {
                 ui,
                 accent,
                 &icons::LAYERS,
-                "Choose a source",
+                tr!("Choose a source"),
                 Orb::default(),
             )) {
                 self.choose_source(f.clone(), f.id.clone());
@@ -579,12 +627,12 @@ impl App {
         // an add-on's direct video file plays as it is.
         let clips: &[TrailerClip] = page.as_ref().map_or(&[], |s| &s.clips);
         if !clips.is_empty() {
-            if action(ui, "Trailer", false, accent, false) {
-                self.play_any_trailer(f.name.clone(), clips.to_vec(), lead_trailer(clips));
+            if action(ui, word!("Trailer"), false, accent, false) {
+                self.play_any_trailer(f.title().into(), clips.to_vec(), lead_trailer(clips));
             }
         } else if let Some(link) = page.as_ref().and_then(|s| s.trailer.as_ref()) {
-            if action(ui, "Trailer", false, accent, false) {
-                self.open_video(link.clone(), format!("{} · Trailer", f.name));
+            if action(ui, word!("Trailer"), false, accent, false) {
+                self.open_video(link.clone(), format!("{} · Trailer", f.title()));
             }
         }
     }
@@ -621,9 +669,9 @@ impl App {
         let (w, ph) = (102., 153.);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 4. + ph + 6. + 38.), Sense::click());
         let name = if n > 0 {
-            format!("Season {n}")
+            tr!("Season {n}")
         } else {
-            "Specials".to_owned()
+            tr!("Specials").to_owned()
         };
         resp.widget_info(|| {
             WidgetInfo::selected(Role::Button, true, on, format!("{name}, {}", count.said()))
@@ -759,7 +807,7 @@ impl App {
         );
         let resp = ui.interact(play_area, id, Sense::click());
         let name: std::borrow::Cow<str> = if ep.title.trim().is_empty() {
-            format!("Episode {}", ep.number).into()
+            tr!("Episode {}", ep.number).into()
         } else {
             ep.title.as_str().into()
         };
@@ -767,7 +815,7 @@ impl App {
             WidgetInfo::labeled(
                 Role::Button,
                 true,
-                format!("Play episode {}: {name}", ep.number),
+                tr!("Play episode {}: {name}", ep.number),
             )
         });
         let sources = id.with("sources");
@@ -840,19 +888,19 @@ impl App {
             badge(&p, thumb.min + vec2(10., 10.), &ep.label(), None);
             if next {
                 let wide = p
-                    .layout_no_wrap("Up next".to_owned(), strong(11.5), C::BLACK)
+                    .layout_no_wrap(tr!("Up next").to_owned(), strong(11.5), C::BLACK)
                     .size()
                     .x
                     + 18.;
                 badge(
                     &p,
                     pos2(thumb.right() - 10. - wide, thumb.top() + 10.),
-                    "Up next",
+                    tr!("Up next"),
                     Some(accent),
                 );
             } else if seen {
                 // The watched chip: the dark seat of the other badges, a check and the word.
-                let word = p.layout_no_wrap("Watched".to_owned(), strong(11.), WHITE);
+                let word = p.layout_no_wrap(tr!("Watched").to_owned(), strong(11.), WHITE);
                 let wide = 8. + 12. + 4. + word.size().x + 8.;
                 let chip = Rect::from_min_size(
                     pos2(thumb.right() - 10. - wide, thumb.top() + 10.),
@@ -967,7 +1015,7 @@ impl App {
                 ring(&p, r, 20.);
             }
         }
-        let spoken = format!("Sources for episode {}", ep.number);
+        let spoken = tr!("Sources for episode {}", ep.number);
         let src = dot(
             ui,
             pos2(r.right() - 26., foot + 25.),
@@ -980,9 +1028,9 @@ impl App {
         );
         // The mark-watched orb sits left of the sources one; it lights once the episode is watched.
         let said = if seen {
-            format!("Mark episode {} as not watched", ep.number)
+            tr!("Mark episode {} as not watched", ep.number)
         } else {
-            format!("Mark episode {} as watched", ep.number)
+            tr!("Mark episode {} as watched", ep.number)
         };
         let mark = dot(
             ui,
@@ -1139,9 +1187,9 @@ impl App {
             ui.add_space(16.);
             ui.push_id("episodes-toggle", |ui| {
                 let label = if expanded {
-                    "Show fewer".to_owned()
+                    tr!("Show fewer").to_owned()
                 } else {
-                    format!("Show all {} episodes", list.len())
+                    tr!("Show all {} episodes", list.len())
                 };
                 let mut it = Pill::new(&label);
                 if !expanded {
@@ -1177,7 +1225,7 @@ impl App {
         let (w, th) = (260., 146.);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 6. + th + 8. + 34.), Sense::click());
         let kind = if v.kind.trim().is_empty() {
-            "Video"
+            tr!("Video")
         } else {
             v.kind.trim()
         };
@@ -1187,7 +1235,7 @@ impl App {
             v.name.trim()
         };
         resp.widget_info(|| {
-            WidgetInfo::labeled(Role::Button, true, format!("{label}, plays in Veylo"))
+            WidgetInfo::labeled(Role::Button, true, tr!("{label}, plays in Veylo"))
         });
         if ui.is_rect_visible(r.expand(24.)) {
             let hot = warm(ui, resp.id.with("hot"), resp.hovered() || resp.has_focus());
@@ -1245,18 +1293,24 @@ impl App {
                 ring(p, pic, 14.);
             }
         }
-        activate(resp.tip("Play in Veylo"))
+        activate(resp.tip(tr!("Play in Veylo")))
     }
     /// A portrait with the actor and the part; initials when no photo exists. Pressing it
-    /// (pointer, Enter or OK) is a search for the name.
-    fn person(&mut self, ui: &mut Ui, name: &str, role: &str, photo: Option<&str>) -> bool {
+    /// (pointer, Enter or OK) opens their page.
+    pub(super) fn person(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        role: &str,
+        photo: Option<&str>,
+    ) -> bool {
         let (w, ph) = (124., 186.);
-        let (r, resp) = ui.allocate_exact_size(vec2(w, 6. + ph + 8. + 42.), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 6. + ph + 8. + 58.), Sense::click());
         resp.widget_info(|| {
             let said = if role.is_empty() {
-                format!("Search for {name}")
+                name.to_owned()
             } else {
-                format!("{name} as {role}, search for {name}")
+                format!("{name}, {role}")
             };
             WidgetInfo::labeled(Role::Button, true, said)
         });
@@ -1287,7 +1341,7 @@ impl App {
             StrokeKind::Inside,
         );
         let top = r.top() + 6. + ph + 8.;
-        let who = one(p, name, strong(14.), WHITE, w);
+        let who = limited(p, name, strong(14.), WHITE, w, 2);
         let tall = who.size().y;
         p.galley(pos2(r.left(), top), who, WHITE);
         if !role.is_empty() {
@@ -1297,12 +1351,12 @@ impl App {
         if resp.has_focus() {
             ring(p, pic, 12.);
         }
-        activate(resp.tip(format!("Search for {name}")))
+        activate(resp.tip(tr!("What {name} made")))
     }
     /// A frame from the film, as a rounded card.
     fn still(&mut self, ui: &mut Ui, url: &str) {
         let (r, resp) = ui.allocate_exact_size(vec2(260., 6. + 146. + 6.), Sense::hover());
-        resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Still"));
+        resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, tr!("Still")));
         if !ui.is_rect_visible(r) {
             return;
         }
@@ -1368,11 +1422,7 @@ impl App {
         }
         // Each section sits in its own id scope, present or not, so the sections after
         // it keep their widget ids (and keyboard focus) as slower sources answer.
-        let desc = if m.description.is_empty() {
-            t.description.trim()
-        } else {
-            m.description.trim()
-        };
+        let desc = self.synopsis(ui.ctx(), m, Some(t));
         ui.push_id("synopsis", |ui| {
             if desc.is_empty() {
                 return;
@@ -1415,7 +1465,7 @@ impl App {
             let jump = std::mem::take(&mut self.jump_episodes);
             if t.episodes.is_empty() {
                 if jump {
-                    self.notify("No episodes are listed for this series.");
+                    self.notify(tr!("No episodes are listed for this series."));
                 }
                 return;
             }
@@ -1454,7 +1504,7 @@ impl App {
                 ui,
                 32.,
                 &icons::FILM,
-                "Trailers & Clips",
+                tr!("Trailers & Clips"),
                 Some(videos.len()),
                 2.,
             );
@@ -1467,7 +1517,7 @@ impl App {
                 }
             });
             if let Some(index) = chosen {
-                self.play_trailer(f.name.clone(), page.clips.clone(), index);
+                self.play_trailer(f.title().into(), page.clips.clone(), index);
             }
         });
         let people = &page.people;
@@ -1475,7 +1525,7 @@ impl App {
             if people.is_empty() {
                 return;
             }
-            let name = section(ui, 32., &icons::USERS, "Cast", None, 0.);
+            let name = section(ui, 32., &icons::USERS, tr!("Cast"), None, 0.);
             landing(ui, &name, "Cast");
             strip(ui, "cast-strip", 16., |ui| {
                 for (name, role, photo) in people {
@@ -1487,7 +1537,7 @@ impl App {
         });
         ui.push_id("similar", |ui| {
             if !similar.is_empty() {
-                let _ = section(ui, 28., &icons::SPARKLES, "More like this", None, 4.);
+                let _ = section(ui, 28., &icons::SPARKLES, tr!("More like this"), None, 4.);
                 self.posters(ui, "similar", similar);
             }
         });
@@ -1514,7 +1564,7 @@ impl App {
                 if rows.is_empty() && website.is_none() {
                     return;
                 }
-                let name = section(ui, 32., &icons::INFO, "Details", None, 12.);
+                let name = section(ui, 32., &icons::INFO, tr!("Details"), None, 12.);
                 landing(ui, &name, "Details");
                 ui.set_max_width(wide.min(COLUMN));
                 card(ui, |ui| {
@@ -1522,7 +1572,7 @@ impl App {
                         fact(ui, i == 0, label, value, None);
                     }
                     if let Some((host, url)) = website {
-                        fact(ui, rows.is_empty(), "Website", host, Some(url));
+                        fact(ui, rows.is_empty(), tr!("Website"), host, Some(url));
                     }
                 });
             });
@@ -1536,7 +1586,7 @@ impl App {
         ui.push_id("collection", |ui| {
             if let Some((name, parts)) = collection {
                 let name = if name.trim().is_empty() {
-                    "Collection"
+                    tr!("Collection")
                 } else {
                     name.trim()
                 };
@@ -1552,7 +1602,14 @@ impl App {
             if stills.is_empty() {
                 return;
             }
-            let name = section(ui, 28., &icons::CAMERA, "Stills", Some(stills.len()), 6.);
+            let name = section(
+                ui,
+                28.,
+                &icons::CAMERA,
+                tr!("Stills"),
+                Some(stills.len()),
+                6.,
+            );
             landing(ui, &name, "Stills");
             strip(ui, "stills", 16., |ui| {
                 for url in stills {
@@ -1586,14 +1643,14 @@ impl App {
             if rows.is_empty() && website.is_none() {
                 return;
             }
-            let name = section(ui, above, &icons::INFO, "Details", None, 12.);
+            let name = section(ui, above, &icons::INFO, tr!("Details"), None, 12.);
             landing(ui, &name, "Details");
             card(ui, |ui| {
                 for (i, (label, value)) in rows.iter().enumerate() {
                     fact(ui, i == 0, label, value, None);
                 }
                 if let Some((host, url)) = website {
-                    fact(ui, rows.is_empty(), "Website", host, Some(url));
+                    fact(ui, rows.is_empty(), tr!("Website"), host, Some(url));
                 }
             });
             above = 28.;
@@ -1602,7 +1659,7 @@ impl App {
             if imdb.is_none() && tomato.is_none() && metascore.is_none() {
                 return;
             }
-            let _ = section(ui, above, &icons::STAR, "Scores", None, 12.);
+            let _ = section(ui, above, &icons::STAR, tr!("Scores"), None, 12.);
             scores_pill(ui, imdb, tomato, metascore);
             above = 28.;
         });
@@ -1610,7 +1667,7 @@ impl App {
             if credits || page.crew.is_empty() {
                 return;
             }
-            let name = section(ui, above, &icons::PEN, "Crew", None, 12.);
+            let name = section(ui, above, &icons::PEN, tr!("Crew"), None, 12.);
             let (_, person) = makers(ui, side_w, &page.crew);
             landing(ui, &name, "Made by");
             *asked = asked.take().or(person);
@@ -1620,7 +1677,7 @@ impl App {
             if credits || marks.is_empty() {
                 return;
             }
-            let _ = section(ui, above, &icons::CLAPPER, "Studios", None, 12.);
+            let _ = section(ui, above, &icons::CLAPPER, tr!("Studios"), None, 12.);
             draw_idents(ui, marks, true);
             above = 28.;
         });
@@ -1700,7 +1757,12 @@ impl App {
         );
         ui.add_space(20.);
         if let Some(name) = asked {
-            self.find_person(&name);
+            let photo = page
+                .people
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .and_then(|p| p.2.clone());
+            self.go_to_person(&name, photo);
         }
     }
     pub(super) fn show_sources(&mut self, ctx: &Context) {
@@ -1764,8 +1826,8 @@ impl App {
                 let p = ui.painter().clone();
                 let room = w - 20. - 16. - 44. - 12.;
                 let title = match &episode {
-                    Some((tag, _)) => format!("{}  ·  {tag}", media.name),
-                    None => media.name.clone(),
+                    Some((tag, _)) => format!("{}  ·  {tag}", media.title()),
+                    None => media.title().into_owned(),
                 };
                 let found = items.as_ref().filter(|list| !list.is_empty()).map(|list| {
                     format!(
@@ -1812,7 +1874,7 @@ impl App {
                     &mut corner,
                     accent,
                     &icons::CLOSE,
-                    "Close",
+                    tr!("Close"),
                     Orb {
                         size: 40.,
                         ..Default::default()
@@ -1854,7 +1916,7 @@ impl App {
                         ui.add_space(34.);
                         ui.add(Spinner::new().color(WHITE).size(18.));
                         ui.add_space(12.);
-                        line(ui, "Checking your providers…");
+                        line(ui, tr!("Checking your providers…"));
                         ui.add_space(38. + foot);
                     });
                     if keys && !inside {
@@ -1870,7 +1932,7 @@ impl App {
                             ui.vertical_centered(|ui| {
                                 line(
                                     ui,
-                                    "No matching direct streams. Check your providers in Settings.",
+                                    tr!("No matching direct streams. Check your providers in Settings."),
                                 );
                             });
                         });
@@ -1917,7 +1979,7 @@ impl App {
                                 WidgetInfo::labeled(
                                     Role::Button,
                                     true,
-                                    format!(
+                                    tr!(
                                         "Play {}",
                                         if file.is_empty() { "stream" } else { file }
                                     ),
@@ -1982,7 +2044,7 @@ impl App {
                                 .next()
                                 .unwrap_or_default()
                                 .trim();
-                            let name = if file.is_empty() { "Stream" } else { file };
+                            let name = if file.is_empty() { tr!("Stream") } else { file };
                             let mut facts = vec![];
                             if let Some(v) = item.size_bytes {
                                 facts.push(format!("{:.1} GB", v as f64 / 1e9));
@@ -1999,12 +2061,12 @@ impl App {
                                 );
                             }
                             if item.pack {
-                                facts.push("Season pack".into());
+                                facts.push(tr!("Season pack").into());
                             }
                             match item.kind {
                                 backend::SourceKind::Direct => {}
-                                backend::SourceKind::Torrent => facts.push("Torrent".into()),
-                                backend::SourceKind::External => facts.push("External".into()),
+                                backend::SourceKind::Torrent => facts.push(tr!("Torrent").into()),
+                                backend::SourceKind::External => facts.push(tr!("External").into()),
                             }
                             if !item.addon.trim().is_empty() {
                                 facts.push(item.addon.trim().to_owned());
@@ -2042,7 +2104,7 @@ impl App {
                                 "download",
                                 row.right() - 75.,
                                 &icons::DOWNLOAD,
-                                "Download",
+                                tr!("Download"),
                                 Orb {
                                     size: 38.,
                                     ..Default::default()
@@ -2053,7 +2115,7 @@ impl App {
                                 "play",
                                 row.right() - 28.,
                                 &icons::PLAY,
-                                "Play",
+                                tr!("Play"),
                                 Orb {
                                     size: 40.,
                                     look: Look::Accent,
@@ -2198,7 +2260,15 @@ mod tests {
                 Some("https://example.invalid/p.jpg".into())
             )
         );
-        assert_eq!(page.people[1].2, None);
+        // The address that is not safe is not used; the index may have a portrait of its own.
+        let photo = page.people[1].2.as_deref();
+        assert!(photo.is_none_or(|u| u.starts_with("https://commons.wikimedia.org/")));
+        let first = &page.faces[0];
+        assert_eq!(
+            (first.0.as_str(), first.1.as_str()),
+            ("Vince Gilligan", "Director")
+        );
+        assert_eq!(page.faces.len(), 3, "then the cast");
         // The hero's own frame and repeats are not stills.
         assert_eq!(page.stills, ["https://example.invalid/a.jpg"]);
         assert_eq!(page.videos.len(), 1);

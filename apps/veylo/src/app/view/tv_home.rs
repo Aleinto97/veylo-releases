@@ -11,7 +11,9 @@ use super::*;
 use std::collections::HashMap;
 
 /// One row of the Channels screen.
+#[derive(Clone)]
 pub(in crate::app) struct Shelf {
+    /// Its English name, which is also its key (`say` it where it is shown).
     pub name: String,
     pub films: Films,
     /// Landscape cards (Continue watching) instead of posters.
@@ -47,6 +49,8 @@ pub(in crate::app) enum Zone {
 /// What a page's shelves were built from: a programme's build (or the library's and history's
 /// revisions) and what else they depend on (see `tv_shelves`).
 type Stamp = (u64, u64);
+/// A screen of shelves: a section's, or a place's opened over it (its number; 0 for none).
+pub(super) type Where = (Page, u64);
 /// The Channels screen's own state, kept across frames and pages.
 #[derive(Default)]
 pub(in crate::app) struct Channels {
@@ -55,12 +59,12 @@ pub(in crate::app) struct Channels {
     pub zone: Zone,
     /// The shelf each page was left on, by name (shelves come and go as catalogs load), and
     /// where it stood, for when it is gone.
-    shelf_of: HashMap<Page, (String, usize)>,
+    shelf_of: HashMap<Where, (String, usize)>,
     /// Pages the remote has moved on. Until then a page stands on its first shelf, whichever
     /// that is: Continue watching loads after the catalogs and goes above them.
-    moved: HashSet<Page>,
+    moved: HashSet<Where>,
     /// The card each shelf was left on.
-    card_of: HashMap<(Page, String), usize>,
+    card_of: HashMap<(Where, String), usize>,
     /// Presses taken for one pass, and that pass.
     presses: Vec<Press>,
     pass: u64,
@@ -248,19 +252,17 @@ impl Channels {
             self.zone = Zone::Cards;
             return true;
         }
-        let at_first = self
-            .shelf_of
-            .get(&Page::Home)
-            .is_none_or(|(s, _)| s == first)
+        const HOME: Where = (Page::Home, 0);
+        let at_first = self.shelf_of.get(&HOME).is_none_or(|(s, _)| s == first)
             && self
                 .card_of
-                .get(&(Page::Home, first.to_owned()))
+                .get(&(HOME, first.to_owned()))
                 .is_none_or(|c| *c == 0);
         if at_first {
             return false;
         }
-        self.shelf_of.insert(Page::Home, (first.to_owned(), 0));
-        self.card_of.insert((Page::Home, first.to_owned()), 0);
+        self.shelf_of.insert(HOME, (first.to_owned(), 0));
+        self.card_of.insert((HOME, first.to_owned()), 0);
         true
     }
 }
@@ -290,14 +292,14 @@ pub(super) fn fact_line(m: &Media, meta: Option<&TitleMeta>) -> (Option<String>,
         rest.push(y.to_string());
     }
     if let Some(g) = m.genres.first().or(meta.and_then(|t| t.genres.first())) {
-        rest.push(g.clone());
+        rest.push(say(g).to_owned());
     }
     let runtime = m.raw["runtime"].as_str().filter(|s| !s.is_empty());
     let more = meta.map(|t| t.runtime.as_str()).filter(|s| !s.is_empty());
     if let Some(rt) = runtime.or(more) {
         rest.push(rt.to_owned());
     } else if m.kind == "series" {
-        rest.push("Series".to_owned());
+        rest.push(tr!("Series").to_owned());
     }
     (rating, rest)
 }
@@ -345,7 +347,8 @@ impl App {
         // Backs that led here cannot answer.
         #[cfg(feature = "webos")]
         if !stepped_back {
-            let ask = tv_confirm::Ask::new(LEAVING, "Leave Veylo?", "Leave").no("Stay");
+            let ask =
+                tv_confirm::Ask::new(LEAVING, tr!("Leave Veylo?"), tr!("Leave")).no(tr!("Stay"));
             tv_confirm::ask(&self.jobs.1, ask);
         }
         #[cfg(not(any(target_os = "android", feature = "webos")))]
@@ -354,7 +357,13 @@ impl App {
     /// The shelves the Channels screen shows for the page, or `None` when the page is not
     /// a Channels page or has nothing yet (the ordinary page shows its loading state).
     pub(super) fn tv_shelves(&mut self) -> Option<Arc<Vec<Shelf>>> {
-        if self.detail.is_some() || !matches!(self.page, Page::Home | Page::Library | Page::Picks) {
+        if self.detail.is_some() {
+            return None;
+        }
+        if let Some(place) = &self.place {
+            return (!place.shelves.is_empty()).then(|| place.shelves.clone());
+        }
+        if !matches!(self.page, Page::Home | Page::Library | Page::Picks) {
             return None;
         }
         let programme = if self.page != Page::Library {
@@ -391,7 +400,7 @@ impl App {
                 // What is under way comes first: one press on Play goes on with it.
                 if !p.resume.is_empty() {
                     v.push(Shelf {
-                        name: "Continue watching".into(),
+                        name: word!("Continue watching").into(),
                         films: p.resume.clone(),
                         wide: true,
                     });
@@ -400,7 +409,7 @@ impl App {
                     let films = steady(&self.tv.channels.picks_order, p.pool.clone());
                     self.tv.channels.picks_order = films.iter().map(|m| m.key()).collect();
                     v.push(Shelf {
-                        name: "Picks for you".into(),
+                        name: word!("Picks for you").into(),
                         films,
                         wide: false,
                     });
@@ -455,10 +464,10 @@ impl App {
         // Sort and filter (MENU): Continue watching keeps the order it was watched in.
         let o = self.tv.library;
         [
-            ("Continue watching", o.apply(going, true), true),
-            ("Saved", o.apply(saved, false), false),
-            ("Liked", o.apply(liked, false), false),
-            ("Watched", o.apply(watched, false), false),
+            (word!("Continue watching"), o.apply(going, true), true),
+            (word!("Saved"), o.apply(saved, false), false),
+            (word!("Liked"), o.apply(liked, false), false),
+            (word!("Watched"), o.apply(watched, false), false),
             (tv_library::DOWNLOADS, o.apply(downloads, false), false),
         ]
         .into_iter()
@@ -475,7 +484,9 @@ impl App {
     pub(super) fn tv_channels(&mut self, ui: &mut Ui, screen: Rect, shelves: &[Shelf], keys: bool) {
         let ctx = ui.ctx().clone();
         let u = unit(&ctx);
-        let page = self.page;
+        let page: Where = (self.page, self.place.as_ref().map_or(0, |p| p.id));
+        // Somebody's page: who they are stands where a title's headline and actions do.
+        let person = self.place.as_ref().and_then(|p| p.person()).cloned();
         let now = ctx.input(|i| i.time);
         let still = self.reduce_motion || self.software_ui;
         let pointer = self.tv.pointer.on;
@@ -497,9 +508,12 @@ impl App {
         let mut card = card_at(&self.tv.channels, shelf);
         let mut zone = self.tv.channels.zone;
         // Rate stands on Picks only.
-        let rate_here = page == Page::Picks;
+        let rate_here = self.on(Page::Picks);
         if zone == Zone::Rate && !rate_here {
             zone = Zone::Play;
+        }
+        if person.is_some() {
+            zone = Zone::Cards;
         }
         let rate_id = Id::unique(("tv-rate", page));
         let more_id = Id::unique(("tv-more", page));
@@ -557,6 +571,8 @@ impl App {
                 }
                 match step_on(&lens, (shelf, card, zone), press, rate_here) {
                     None => self.tv.channels.open_spine = true,
+                    // Nothing to press over a person's first shelf.
+                    Some((_, _, z)) if person.is_some() && z != Zone::Cards => {}
                     Some((s, c, z)) => {
                         if s != shelf {
                             // Each shelf keeps its own place.
@@ -617,63 +633,75 @@ impl App {
         // ---- The title: logo or name, facts, two lines of synopsis, Play.
         let left = LEFT;
         let f = self.known(&stage);
-        let mut y = self.tv_headline(&ctx, &p, screen, &stage, None, 112., 2, true);
-        y += 28. * u;
-        let (label, episode) = stage::series_primary_cta(&stage, &f, None);
-        let play_rect = Rect::from_min_size(
-            pos2(at(left, 0.).x, y),
-            vec2(tv_pill_width(&p, &label, u), 72. * u),
-        );
-        let play = ui.interact(play_rect, play_id, Sense::click());
-        play.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-        tv_pill(
-            &p,
-            play_rect,
-            &label,
-            lamp,
-            play.has_focus(),
-            play.hovered(),
-            u,
-        );
-        if play.clicked() {
-            zone = Zone::Play;
-            self.play(&f, episode.clone(), false);
+        let mut y = at(0., 0.).y;
+        match (&person, &self.place) {
+            (Some(who), _) => self.tv_person(&ctx, &p, screen, who),
+            (None, place) => {
+                if let Some(name) = place.as_ref().map(|p| p.name().to_owned()) {
+                    self.tv_kicker(&p, screen, &name);
+                }
+                let meta = self.stage_meta(&stage);
+                y = self.tv_headline(&ctx, &p, screen, &stage, meta.as_deref(), 112., 2, true);
+            }
         }
-        let mut row_end = play_rect.right();
-        // Picks: Rate, which opens the one-title-at-a-time rating (see `tv_picks`).
-        if rate_here {
-            let label = "Rate titles";
-            let r = Rect::from_min_size(
-                pos2(play_rect.right() + 24. * u, y),
-                vec2(tv_pill_width(&p, label, u), 72. * u),
+        y += 28. * u;
+        if person.is_none() {
+            let (label, episode) = stage::series_primary_cta(&stage, &f, None);
+            let play_rect = Rect::from_min_size(
+                pos2(at(left, 0.).x, y),
+                vec2(tv_pill_width(&p, &label, u), 72. * u),
             );
-            let rate = ui.interact(r, rate_id, Sense::click());
-            rate.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-            tv_glass_pill(
+            let play = ui.interact(play_rect, play_id, Sense::click());
+            play.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+            tv_pill(
                 &p,
-                r,
-                label,
-                &icons::SPARKLES,
-                rate.has_focus(),
-                rate.hovered(),
+                play_rect,
+                &label,
+                lamp,
+                play.has_focus(),
+                play.hovered(),
                 u,
             );
-            if rate.clicked() {
-                zone = Zone::Rate;
-                self.tv_rate_open(&ctx);
+            if play.clicked() {
+                zone = Zone::Play;
+                self.play(&f, episode.clone(), false);
             }
-            row_end = r.right();
-        }
-        // The card's own actions (and the Library's order).
-        let c = pos2(row_end + (24. + ORB / 2.) * u, play_rect.center().y);
-        let hit = Rect::from_center_size(c, Vec2::splat(ORB * u));
-        let more = ui.interact(hit, more_id, Sense::click());
-        more.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More"));
-        let lit = f32::from(u8::from(more.has_focus() || more.hovered()));
-        orb_beside(&p, c, &icons::MORE, "More", lit, lamp, u);
-        if more.clicked() {
-            zone = Zone::More;
-            self.tv_menu_open(focused.clone(), &shelves[shelf].name);
+            let mut row_end = play_rect.right();
+            // Picks: Rate, which opens the one-title-at-a-time rating (see `tv_picks`).
+            if rate_here {
+                let label = tr!("Rate titles");
+                let r = Rect::from_min_size(
+                    pos2(play_rect.right() + 24. * u, y),
+                    vec2(tv_pill_width(&p, label, u), 72. * u),
+                );
+                let rate = ui.interact(r, rate_id, Sense::click());
+                rate.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+                tv_glass_pill(
+                    &p,
+                    r,
+                    label,
+                    &icons::SPARKLES,
+                    rate.has_focus(),
+                    rate.hovered(),
+                    u,
+                );
+                if rate.clicked() {
+                    zone = Zone::Rate;
+                    self.tv_rate_open(&ctx);
+                }
+                row_end = r.right();
+            }
+            // The card's own actions (and the Library's order).
+            let c = pos2(row_end + (24. + ORB / 2.) * u, play_rect.center().y);
+            let hit = Rect::from_center_size(c, Vec2::splat(ORB * u));
+            let more = ui.interact(hit, more_id, Sense::click());
+            more.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("More")));
+            let lit = f32::from(u8::from(more.has_focus() || more.hovered()));
+            orb_beside(&p, c, &icons::MORE, tr!("More"), lit, lamp, u);
+            if more.clicked() {
+                zone = Zone::More;
+                self.tv_menu_open(focused.clone(), &shelves[shelf].name);
+            }
         }
 
         // ---- The shelf: its name, its neighbours' names, the row.
@@ -707,13 +735,31 @@ impl App {
             let mut p = p.clone();
             p.multiply_opacity(alpha);
             // The shelf's name.
-            p.text(
+            let name = p.text(
                 at(left, SHELF_NAME_Y + dy),
                 Align2::LEFT_CENTER,
-                &row.name,
+                say(&row.name),
                 head(34. * u),
                 WHITE,
             );
+            // The headline is the person's: the title under the remote is named here.
+            if let Some(m) = person
+                .as_ref()
+                .and(row.films.get(card))
+                .filter(|_| s == shelf)
+            {
+                let line = [m.title().into_owned(), m.year.clone()]
+                    .into_iter()
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                let g = limited(&p, &line, strong(26. * u), white(0.74), 900. * u, 1);
+                p.galley(
+                    pos2(name.right() + 32. * u, name.center().y - g.size().y / 2.),
+                    g,
+                    white(0.74),
+                );
+            }
             let offset = if s == shelf {
                 glide(
                     &ctx,
@@ -746,7 +792,9 @@ impl App {
                 let id = card_id(s, m);
                 let resp = (s == shelf).then(|| ui.interact(r, id, Sense::click()));
                 if let Some(resp) = &resp {
-                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, m.name.clone()));
+                    resp.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, m.title().into_owned())
+                    });
                     if resp.clicked() {
                         open = Some(m.clone());
                         clicked = Some(i);
@@ -773,7 +821,8 @@ impl App {
                 if let Some(next) = shelves.get(s + 1) {
                     let y = at(0., ROW_TOP + size.y + 46. + dy).y;
                     let x = at(left, 0.).x;
-                    let g = p.layout_no_wrap(next.name.clone(), strong(24. * u), white(0.7));
+                    let g =
+                        p.layout_no_wrap(say(&next.name).to_owned(), strong(24. * u), white(0.7));
                     let r = Rect::from_min_max(
                         pos2(x, y - 20. * u),
                         pos2(x + 32. * u + g.size().x, y + 20. * u),
@@ -800,7 +849,7 @@ impl App {
                 }
             }
         }
-        let names: Vec<&str> = shelves.iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = shelves.iter().map(|s| say(&s.name)).collect();
         if let Some(to) = self.tv_dial(
             ui,
             screen,
@@ -865,7 +914,7 @@ impl App {
             self.play(&f, episode, false);
         } else if let Some(m) = open {
             // A finished download plays from this device.
-            let download = page == Page::Library && shelves[shelf].name == tv_library::DOWNLOADS;
+            let download = self.on(Page::Library) && shelves[shelf].name == tv_library::DOWNLOADS;
             if !(download && self.tv_play_download(&m)) {
                 self.open(m);
             }
@@ -907,7 +956,7 @@ impl App {
         } else {
             let mut size = 72.;
             let name = loop {
-                let mut job = heading(&stage.name, display(size * u), WHITE);
+                let mut job = heading(&stage.title(), display(size * u), WHITE);
                 job.wrap.max_width = 900. * u;
                 job.wrap.max_rows = 2;
                 job.sections[0].format.line_height = Some((size * 1.02 * u).round());
@@ -960,14 +1009,11 @@ impl App {
             x += w;
         }
         y += 36. * u + 14. * u;
-        let synopsis = match (stage.description.trim(), meta) {
-            ("", Some(t)) => t.description.trim(),
-            (own, _) => own,
-        };
+        let synopsis = self.synopsis(ctx, stage, meta);
         if !synopsis.is_empty() {
             let body = copy(
                 p,
-                synopsis,
+                &synopsis,
                 FontId::proportional(26. * u),
                 SYNOPSIS,
                 860. * u,
@@ -1085,17 +1131,12 @@ impl App {
         let scale = 1. + (FOCUS_SCALE - 1.) * ease_out(lift);
         let r = Rect::from_center_size(r.center(), r.size() * scale);
         let radius = 14. * u;
-        let url = if wide && !m.backdrop().is_empty() {
-            m.backdrop()
+        let art = if wide && !m.backdrop().is_empty() {
+            self.art.get(ctx, m.backdrop(), 640)
         } else {
-            m.poster.as_str()
+            let size = art::poster_size(ctx.pixels_per_point());
+            self.art.poster(ctx, m, size)
         };
-        let size = if wide {
-            640
-        } else {
-            art::poster_size(ctx.pixels_per_point())
-        };
-        let art = self.art.get(ctx, url, size);
         let glow = art
             .as_ref()
             .and_then(|(t, _)| self.art.scene(t).lamp)
@@ -1115,7 +1156,7 @@ impl App {
         if let Some((tex, _)) = &art {
             art::cover(p, r, tex, radius.round() as u8);
         } else {
-            let mut job = heading(&m.name, head(24. * u), white(0.6));
+            let mut job = heading(&m.title(), head(24. * u), white(0.6));
             job.wrap.max_width = (r.width() - 24. * u).max(24.);
             job.wrap.max_rows = 4;
             job.halign = Align::Center;
@@ -1137,7 +1178,7 @@ impl App {
                 C::from_black_alpha(220),
                 true,
             );
-            let name = limited(p, &m.name, head(30. * u), WHITE, r.width() - 40. * u, 1);
+            let name = limited(p, &m.title(), head(30. * u), WHITE, r.width() - 40. * u, 1);
             let sub = discovery::continue_subtitle(&status);
             let line = limited(
                 p,

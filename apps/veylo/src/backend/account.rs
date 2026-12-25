@@ -116,10 +116,10 @@ pub fn parse_recovery_code(raw: &str) -> Result<[u8; 32]> {
         .unwrap_or(&clean);
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(body)
-        .map_err(|_| anyhow!("That doesn't look like a valid Veylo recovery key."))?;
+        .map_err(|_| anyhow!(tr!("That doesn't look like a valid Veylo recovery key.")))?;
     let key: [u8; 32] = bytes
         .try_into()
-        .map_err(|_| anyhow!("That recovery key is the wrong length."))?;
+        .map_err(|_| anyhow!(tr!("That recovery key is the wrong length.")))?;
     Ok(key)
 }
 
@@ -158,7 +158,7 @@ fn read_key_file(path: &Path) -> KeyFile {
 fn write_key_file(path: &Path, key: &[u8; 32], uid: &str) -> Result<()> {
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
     let data = json!({"v": 3, "key": encoded, "uid": uid}).to_string();
-    write_private_file(path, data.as_bytes()).context("Couldn't save the encryption key")
+    write_private_file(path, data.as_bytes()).context(tr!("Couldn't save the encryption key"))
 }
 
 fn uid_tag(uid: &str) -> String {
@@ -183,9 +183,9 @@ fn previous_key_path(dir: &Path) -> PathBuf {
 fn ensure_sync_key_in(dir: &Path, uid: &str) -> Result<[u8; 32]> {
     let active = dir.join(SYNC_KEY_FILE);
     match read_key_file(&active) {
-        KeyFile::Unreadable(why) => anyhow::bail!(
+        KeyFile::Unreadable(why) => anyhow::bail!(tr!(
             "Couldn't read this device's encryption key ({why}). It was left untouched."
-        ),
+        )),
         KeyFile::Found { key, uid: owner } => {
             match owner {
                 None => {
@@ -206,13 +206,13 @@ fn ensure_sync_key_in(dir: &Path, uid: &str) -> Result<[u8; 32]> {
             let _ = std::fs::remove_file(&parked);
             return Ok(key);
         }
-        KeyFile::Unreadable(why) => anyhow::bail!(
+        KeyFile::Unreadable(why) => anyhow::bail!(tr!(
             "Couldn't read this account's saved encryption key ({why}). It was left untouched."
-        ),
+        )),
         KeyFile::Missing => {}
     }
     let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|_| anyhow!("Couldn't generate an encryption key"))?;
+    getrandom::fill(&mut key).map_err(|_| anyhow!(tr!("Couldn't generate an encryption key")))?;
     write_key_file(&active, &key, uid)?;
     Ok(key)
 }
@@ -236,7 +236,7 @@ fn replace_sync_key_in(dir: &Path, key: &[u8; 32], uid: &str) -> Result<()> {
                 parked_key_path(dir, &owner)
             };
             write_key_file(&backup, &old, &owner)
-                .context("Couldn't back up the current encryption key first")?;
+                .context(tr!("Couldn't back up the current encryption key first"))?;
         }
         KeyFile::Unreadable(_) => {
             // Keep whatever is there too, as bytes, before it is replaced.
@@ -292,14 +292,16 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     let _one = SYNCING.lock().await;
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let project = config().map(|c| c.project).unwrap_or_default();
     if let Some(doc) = get_doc(&token, format!("{base}/users/{uid}/config/keys")).await? {
         if matches!(
             open_keys_payload(&key, &uid, project, &doc["fields"], true),
             KeysOpen::WrongKey
         ) {
-            anyhow::bail!("That Recovery Key doesn't match this account's encrypted data.");
+            anyhow::bail!(tr!(
+                "That Recovery Key doesn't match this account's encrypted data."
+            ));
         }
     }
     let sample = list_items(&token, &uid, None, None, 1).await?;
@@ -307,9 +309,14 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
         .iter()
         .any(|(_, fields)| open_item_fields(fields, &key) == ItemOpen::WrongKey)
     {
-        anyhow::bail!("That Recovery Key doesn't match this account's encrypted data.");
+        anyhow::bail!(tr!(
+            "That Recovery Key doesn't match this account's encrypted data."
+        ));
     }
-    anyhow::ensure!(SESSION_GEN.load(Acquire) == gen, "You were signed out.");
+    anyhow::ensure!(
+        SESSION_GEN.load(Acquire) == gen,
+        tr!("You were signed out.")
+    );
     {
         let _k = SYNC_KEY_LOCK.lock();
         replace_sync_key_in(&backend().data_dir, &key, &uid)?;
@@ -325,7 +332,7 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     st.key_verified = false;
     anyhow::ensure!(
         save_state_checked(&state_path(), gen, &st),
-        "You were signed out."
+        tr!("You were signed out.")
     );
     sync_now_locked().await
 }
@@ -416,23 +423,23 @@ fn set_session(session: Session) -> Account {
 fn auth_error(code: &str) -> String {
     let code = code.split([' ', ':']).next().unwrap_or(code);
     match code {
-        "EMAIL_EXISTS" => "An account with this email already exists. Sign in instead.",
+        "EMAIL_EXISTS" => tr!("An account with this email already exists. Sign in instead."),
         "INVALID_LOGIN_CREDENTIALS" | "INVALID_PASSWORD" | "EMAIL_NOT_FOUND" => {
-            "Wrong email or password."
+            tr!("Wrong email or password.")
         }
-        "INVALID_EMAIL" => "That email address doesn't look right.",
-        "WEAK_PASSWORD" => "Choose a password of at least 6 characters.",
-        "MISSING_PASSWORD" => "Type a password.",
-        "USER_DISABLED" => "This account has been disabled.",
-        "TOO_MANY_ATTEMPTS_TRY_LATER" => "Too many attempts. Try again in a few minutes.",
+        "INVALID_EMAIL" => tr!("That email address doesn't look right."),
+        "WEAK_PASSWORD" => tr!("Choose a password of at least 6 characters."),
+        "MISSING_PASSWORD" => tr!("Type a password."),
+        "USER_DISABLED" => tr!("This account has been disabled."),
+        "TOO_MANY_ATTEMPTS_TRY_LATER" => tr!("Too many attempts. Try again in a few minutes."),
         "TOKEN_EXPIRED" | "USER_NOT_FOUND" | "INVALID_REFRESH_TOKEN" | "INVALID_ID_TOKEN" => {
-            "You were signed out. Sign in again."
+            tr!("You were signed out. Sign in again.")
         }
-        "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" => "For security, sign in again first, then retry.",
+        "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" => tr!("For security, sign in again first, then retry."),
         "OPERATION_NOT_ALLOWED" | "CONFIGURATION_NOT_FOUND" => {
-            "This sign-in method isn't turned on for Veylo's accounts yet."
+            tr!("This sign-in method isn't turned on for Veylo's accounts yet.")
         }
-        _ => "Couldn't reach Veylo's accounts. Check your connection and try again.",
+        _ => tr!("Couldn't reach Veylo's accounts. Check your connection and try again."),
     }
     .to_owned()
 }
@@ -509,7 +516,7 @@ async fn post_session(url: String, body: Value, token: &str) -> Result<Value> {
 }
 
 async fn identity(method: &str, body: Value) -> Result<Value> {
-    let c = config().context("Accounts aren't set up in this build")?;
+    let c = config().context(tr!("Accounts aren't set up in this build"))?;
     post(
         format!(
             "https://identitytoolkit.googleapis.com/v1/accounts:{method}?key={}",
@@ -599,20 +606,21 @@ pub async fn sign_in_google() -> Result<Account> {
 async fn google_id_token() -> Result<String> {
     let client = config()
         .and_then(|c| c.web_client)
-        .context("Google sign-in isn't set up in this build")?;
+        .context(tr!("Google sign-in isn't set up in this build"))?;
     crate::android::google_id_token(client)?;
     for _ in 0..1200 {
         sleep(250).await;
         match crate::android::account_result() {
             Some(r) if r.starts_with("token:") => return Ok(r["token:".len()..].to_owned()),
-            Some(r) if r.starts_with("cancel:") => anyhow::bail!("Sign-in cancelled."),
+            Some(r) if r.starts_with("cancel:") => anyhow::bail!(tr!("Sign-in cancelled.")),
             Some(r) if r.starts_with("error:") => {
-                anyhow::bail!("Google sign-in didn't work: {}", &r["error:".len()..])
+                let msg = &r["error:".len()..];
+                anyhow::bail!(tr!("Google sign-in didn't work: {msg}"))
             }
             _ => {}
         }
     }
-    anyhow::bail!("Sign-in took too long. Try again.")
+    anyhow::bail!(tr!("Sign-in took too long. Try again."))
 }
 
 /// Parse `state` and `id_token` from either a POST form body (preferred: keeps tokens out of
@@ -644,9 +652,9 @@ fn parse_callback_params(request: &str) -> HashMap<String, String> {
 /// a one-off local address (127.0.0.1) with the check value Veylo gave it.
 #[cfg(not(target_os = "android"))]
 async fn google_id_token() -> Result<String> {
-    let c = config().context("Google sign-in isn't set up in this build")?;
+    let c = config().context(tr!("Google sign-in isn't set up in this build"))?;
     c.web_client
-        .context("Google sign-in isn't set up in this build")?;
+        .context(tr!("Google sign-in isn't set up in this build"))?;
     let project = c.project;
     on_runtime(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -686,12 +694,12 @@ async fn google_id_token() -> Result<String> {
                     continue;
                 }
                 let token = q.get("id_token").cloned().filter(|t| !t.is_empty());
-                let page = if token.is_some() { "You're signed in. You can close this tab and go back to Veylo." } else { "Sign-in was cancelled. You can close this tab." };
+                let page = if token.is_some() { tr!("You're signed in. You can close this tab and go back to Veylo.") } else { tr!("Sign-in was cancelled. You can close this tab.") };
                 let body = format!("<!doctype html><meta charset=utf-8><title>Veylo</title><body style=\"font:18px system-ui;background:#0e0e10;color:#f2efea;display:grid;place-items:center;height:90vh\">{page}</body>");
                 let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-                return token.context("Sign-in cancelled.");
+                return token.context(tr!("Sign-in cancelled."));
             }
-        }).await.map_err(|_| anyhow!("Sign-in took too long. Try again."))?
+        }).await.map_err(|_| anyhow!(tr!("Sign-in took too long. Try again.")))?
     }).await?
 }
 
@@ -708,7 +716,7 @@ async fn id_token() -> Result<(String, String)> {
         .lock()
         .ok()
         .and_then(|x| x.clone())
-        .context("Not signed in")?;
+        .context(tr!("Not signed in"))?;
     if !current.id_token.is_empty() && current.expires > now_secs() {
         return Ok((current.id_token, current.account.uid));
     }
@@ -717,11 +725,11 @@ async fn id_token() -> Result<(String, String)> {
         .lock()
         .ok()
         .and_then(|x| x.clone())
-        .context("Not signed in")?;
+        .context(tr!("Not signed in"))?;
     if !current.id_token.is_empty() && current.expires > now_secs() {
         return Ok((current.id_token, current.account.uid));
     }
-    let c = config().context("Accounts aren't set up in this build")?;
+    let c = config().context(tr!("Accounts aren't set up in this build"))?;
     let refresh = current.refresh.clone();
     let expected_uid = current.account.uid.clone();
     let api = c.api_key;
@@ -738,7 +746,7 @@ async fn id_token() -> Result<(String, String)> {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|_| anyhow!("Could not reach the account service"))?;
+            .map_err(|_| anyhow!(tr!("Could not reach the account service")))?;
         let ok = response.status().is_success();
         let v: Value = response.json().await.unwrap_or_default();
         if ok {
@@ -877,7 +885,7 @@ pub async fn delete_account() -> Result<()> {
         .unwrap_or(0);
     anyhow::ensure!(
         sign_in_age(&token, expires, now_secs()).is_none_or(|age| age <= DELETE_WITHIN_SECS),
-        "For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted."
+        tr!("For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted.")
     );
     // Whatever stops this half way (no connection, the app closed), the next sync puts this
     // device's library back in the account: it is still there, and other devices count on it.
@@ -885,7 +893,7 @@ pub async fn delete_account() -> Result<()> {
     st.send_all_again();
     anyhow::ensure!(
         save_state_checked(&state_path(), gen, &st),
-        "You were signed out."
+        tr!("You were signed out.")
     );
     // The synced titles first: a deleted account can't reach them any more.
     loop {
@@ -998,7 +1006,7 @@ fn commit_batches(writes: Vec<Value>) -> Vec<Vec<Value>> {
 }
 
 async fn commit(token: &str, writes: Vec<Value>) -> Result<()> {
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     for chunk in commit_batches(writes) {
         post_session(
             format!("https://firestore.googleapis.com/v1/{base}:commit"),
@@ -1045,7 +1053,7 @@ async fn list_items(
     after_doc: Option<&str>,
     limit: usize,
 ) -> Result<Vec<(String, Value)>> {
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let query = items_query(since, after_doc, limit);
     let v = post_session(
         format!("https://firestore.googleapis.com/v1/{base}/users/{uid}:runQuery"),
@@ -1380,7 +1388,10 @@ fn save_state_checked(path: &Path, gen: u64, st: &State) -> bool {
 
 /// Err if the session changed since `gen`.
 fn still_signed_in(gen: u64) -> Result<()> {
-    anyhow::ensure!(SESSION_GEN.load(Acquire) == gen, "You were signed out.");
+    anyhow::ensure!(
+        SESSION_GEN.load(Acquire) == gen,
+        tr!("You were signed out.")
+    );
     Ok(())
 }
 
@@ -1540,7 +1551,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     // account), the sync stops and writes nothing more of its own.
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let sync_key = ensure_sync_key(&uid)?;
     let mut st = state_for(&uid);
     // Keep legacy acceptance stable across the entire sync pass so encountering one v3 doc never
@@ -1595,7 +1606,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
         }
         if wrong_key_seen {
             SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-            anyhow::bail!("Your synced data is encrypted with another device's Recovery Key. Enter it under Settings › Account.");
+            anyhow::bail!(tr!("Your synced data is encrypted with another device's Recovery Key. Enter it under Settings › Account."));
         }
         still_signed_in(gen)?;
         if !media.is_empty() || !playback.is_empty() {
@@ -1614,7 +1625,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
         }
         anyhow::ensure!(
             save_state_checked(&state_path(), gen, &st),
-            "You were signed out."
+            tr!("You were signed out.")
         );
         if docs.len() < 300 {
             break;
@@ -1801,7 +1812,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     }
     anyhow::ensure!(
         save_state_checked(&state_path(), gen, &st),
-        "You were signed out."
+        tr!("You were signed out.")
     );
     Ok((taken, total_sent))
 }
@@ -1968,7 +1979,7 @@ async fn get_raw(token: String, path: String) -> Result<(reqwest::StatusCode, Op
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| anyhow!("Could not reach the sync service"))?;
+            .map_err(|_| anyhow!(tr!("Could not reach the sync service")))?;
         let status = r.status();
         if !status.is_success() {
             return Ok((status, None));
@@ -1976,7 +1987,7 @@ async fn get_raw(token: String, path: String) -> Result<(reqwest::StatusCode, Op
         r.json::<Value>()
             .await
             .map(|v| (status, Some(v)))
-            .map_err(|_| anyhow!("Sync service returned an unreadable response"))
+            .map_err(|_| anyhow!(tr!("Sync service returned an unreadable response")))
     })
     .await?
 }
@@ -2169,7 +2180,7 @@ fn open_keys_payload(
 async fn keys_snapshot(pending: &[String]) -> Result<Value> {
     let addons = crate::addons::for_handoff(pending).await?;
     let settings = load_settings();
-    Ok(json!({
+    let mut snapshot = json!({
         "stream_language": settings.stream_language,
         "addons": addons,
         "prefs": {
@@ -2185,7 +2196,12 @@ async fn keys_snapshot(pending: &[String]) -> Result<Value> {
             "max_bitrate_mbps": settings.max_bitrate_mbps,
         },
         "track_prefs": export_track_prefs_value(),
-    }))
+    });
+    // Only a language someone chose travels: a device that follows its system says nothing.
+    if let Some(l) = settings.app_language {
+        snapshot["prefs"]["app_language"] = json!(l);
+    }
+    Ok(snapshot)
 }
 
 fn is_create_precondition_failure(status: u16, v: &Value) -> bool {
@@ -2228,7 +2244,7 @@ async fn try_push_keys(
     if create_only {
         write["currentDocument"] = json!({"exists": false});
     }
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let (status, v) = post_session_raw(
         format!("https://firestore.googleapis.com/v1/{base}:commit"),
         json!({"writes": [write]}),
@@ -2324,7 +2340,7 @@ async fn sync_keys(
             Some(KeysOpen::Legacy(v)) => (Some(v), true),
             Some(KeysOpen::WrongKey) => {
                 SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-                anyhow::bail!("Your synced settings are encrypted with another device's Recovery Key. Enter it under Settings › Account.");
+                anyhow::bail!(tr!("Your synced settings are encrypted with another device's Recovery Key. Enter it under Settings › Account."));
             }
             Some(KeysOpen::Empty) | None => (None, false),
         };
@@ -2360,7 +2376,7 @@ async fn sync_keys(
             else {
                 anyhow::ensure!(
                     attempt == 0,
-                    "Settings changed on another device while syncing; retrying."
+                    tr!("Settings changed on another device while syncing; retrying.")
                 );
                 continue;
             };
@@ -2403,7 +2419,7 @@ async fn sync_keys(
                 else {
                     anyhow::ensure!(
                         attempt == 0,
-                        "Settings changed on another device while syncing; retrying."
+                        tr!("Settings changed on another device while syncing; retrying.")
                     );
                     continue;
                 };
@@ -2458,6 +2474,9 @@ async fn adopt_keys(v: &Value) -> Vec<String> {
             s.stream_language = Some(l);
         }
         if let Some(p) = v.get("prefs") {
+            if let Some(l) = app_language(&p["app_language"]) {
+                s.app_language = Some(l);
+            }
             if let Some(b) = p["better_posters"].as_bool() {
                 s.better_posters = b;
             }
@@ -2545,50 +2564,50 @@ fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
     let trimmed = code.trim();
     anyhow::ensure!(
         !is_check_code(trimmed),
-        "Those six digits only confirm that both screens match. Scan the other device's QR code with your phone's camera and sign in there, or paste the link it opens here."
+        tr!("Those six digits only confirm that both screens match. Scan the other device's QR code with your phone's camera and sign in there, or paste the link it opens here.")
     );
     let (link, key_b64): (String, String) =
         if let Some(rest) = trimmed.strip_prefix("veylo-link:1:") {
             let Some((link, key)) = rest.split_once(':') else {
-                anyhow::bail!("That isn't a Veylo sign-in code.")
+                anyhow::bail!(tr!("That isn't a Veylo sign-in code."))
             };
             (link.to_owned(), key.to_owned())
         } else if trimmed.starts_with("https://") {
             let parsed = url::Url::parse(trimmed)
-                .map_err(|_| anyhow!("That isn't a Veylo sign-in code."))?;
+                .map_err(|_| anyhow!(tr!("That isn't a Veylo sign-in code.")))?;
             let host = parsed.host_str().unwrap_or_default();
             let host_ok = host.ends_with(".firebaseapp.com") || host.ends_with(".web.app");
             anyhow::ensure!(
                 parsed.scheme() == "https" && host_ok && parsed.path() == "/sign-in.html",
-                "That isn't a Veylo sign-in code."
+                tr!("That isn't a Veylo sign-in code.")
             );
             let frag = parsed
                 .fragment()
-                .context("That isn't a Veylo sign-in code.")?;
+                .context(tr!("That isn't a Veylo sign-in code."))?;
             let params: HashMap<String, String> = url::form_urlencoded::parse(frag.as_bytes())
                 .into_owned()
                 .collect();
             let link = params
                 .get("link")
                 .cloned()
-                .context("That isn't a Veylo sign-in code.")?;
+                .context(tr!("That isn't a Veylo sign-in code."))?;
             let key = params
                 .get("key")
                 .cloned()
-                .context("That isn't a Veylo sign-in code.")?;
+                .context(tr!("That isn't a Veylo sign-in code."))?;
             (link, key)
         } else {
-            anyhow::bail!("That isn't a Veylo sign-in code.");
+            anyhow::bail!(tr!("That isn't a Veylo sign-in code."));
         };
     anyhow::ensure!(
         !link.is_empty() && link.len() <= 64 && link.bytes().all(|b| b.is_ascii_alphanumeric()),
-        "That isn't a Veylo sign-in code."
+        tr!("That isn't a Veylo sign-in code.")
     );
     let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&key_b64)
         .ok()
         .filter(|k| k.len() == 32)
-        .context("That isn't a Veylo sign-in code.")?;
+        .context(tr!("That isn't a Veylo sign-in code."))?;
     Ok((link, key))
 }
 
@@ -2608,7 +2627,7 @@ pub fn parse_pending_link(code: &str) -> Result<PendingLink> {
 pub async fn offer_link() -> Result<LinkOffer> {
     let v = identity("signUp", json!({"returnSecureToken":true})).await?;
     let (token, uid) = (s(&v, "idToken"), s(&v, "localId"));
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let link = random_text(18).replace(['-', '_'], "x");
     let mut key = vec![0u8; 32];
     getrandom::fill(&mut key).map_err(|_| anyhow!("No randomness"))?;
@@ -2624,7 +2643,7 @@ pub async fn offer_link() -> Result<LinkOffer> {
     if offer_written.is_err() {
         // The passing account was made for nothing: it goes again.
         let _ = identity("delete", json!({"idToken":token})).await;
-        anyhow::bail!("Couldn't create a sign-in code. Try again.");
+        anyhow::bail!(tr!("Couldn't create a sign-in code. Try again."));
     }
     let code = format!(
         "veylo-link:1:{link}:{}",
@@ -2690,7 +2709,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
     );
     let doc: Value = on_runtime(async move {
         let blip = |what: &str| {
-            anyhow::Error::new(Transient(format!(
+            anyhow::Error::new(Transient(tr!(
                 "Couldn't check for the other device ({what}). Trying again…"
             )))
         };
@@ -2701,25 +2720,26 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| blip("no connection"))?;
+            .map_err(|_| blip(tr!("no connection")))?;
         let status = r.status();
         if status.is_server_error()
             || status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || status == reqwest::StatusCode::REQUEST_TIMEOUT
         {
-            return Err(blip("the service is busy"));
+            return Err(blip(tr!("the service is busy")));
         }
         // Anything else that is not an answer (the request is gone, or not ours) reads as unanswered.
         r.json::<Value>()
             .await
-            .map_err(|_| blip("unreadable answer"))
+            .map_err(|_| blip(tr!("unreadable answer")))
     })
     .await??;
     let Some(sealed) = doc["fields"]["sealed"]["stringValue"].as_str() else {
         return Ok(None);
     };
-    let opened = open_sealed(&offer.key, sealed)
-        .context("The code didn't match. Show a new one and scan it again.")?;
+    let opened = open_sealed(&offer.key, sealed).context(tr!(
+        "The code didn't match. Show a new one and scan it again."
+    ))?;
     let v: Value = serde_json::from_slice(&opened)?;
     // The request goes, and so does the passing account the computer waited with.
     cancel_link(offer).await;
@@ -2735,7 +2755,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
     };
     anyhow::ensure!(
         !session.refresh.is_empty() && !session.account.uid.is_empty(),
-        "The code didn't match. Show a new one and scan it again."
+        tr!("The code didn't match. Show a new one and scan it again.")
     );
     // Transfer the E2EE Sync Key before starting sync so encrypted history & add-ons open immediately.
     // The key this device had is backed up first, never overwritten.
@@ -2773,14 +2793,14 @@ pub async fn answer_link(code: &str) -> Result<()> {
     // A device that cannot open the account's data holds the wrong key; handing it on would spread it.
     anyhow::ensure!(
         !sync_key_needed(),
-        "Enter this account's Recovery Key first: this device can't open its encrypted data yet."
+        tr!("Enter this account's Recovery Key first: this device can't open its encrypted data yet.")
     );
     let (token, _) = id_token().await?;
     let session = SESSION
         .lock()
         .ok()
         .and_then(|x| x.clone())
-        .context("Not signed in")?;
+        .context(tr!("Not signed in"))?;
     let sync_key = ensure_sync_key(&session.account.uid)?;
     let a = &session.account;
     // Your settings, add-ons and E2EE Sync Key travel inside the ephemeral encrypted QR handshake.
@@ -2794,7 +2814,7 @@ pub async fn answer_link(code: &str) -> Result<()> {
     })
     .to_string();
     let sealed = seal(&key, plain.as_bytes())?;
-    let base = documents().context("Accounts aren't set up in this build")?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     post_session(
         format!("https://firestore.googleapis.com/v1/{base}:commit"),
         json!({"writes":[{
@@ -2803,7 +2823,11 @@ pub async fn answer_link(code: &str) -> Result<()> {
         &token,
     )
     .await
-    .map_err(|_| anyhow!("That code has expired. Show a new one on the other device."))?;
+    .map_err(|_| {
+        anyhow!(tr!(
+            "That code has expired. Show a new one on the other device."
+        ))
+    })?;
     Ok(())
 }
 
@@ -2820,14 +2844,15 @@ pub async fn scan_link_code() -> Result<PendingLink> {
                 found = Some(r["code:".len()..].to_owned());
                 break;
             }
-            Some(r) if r.starts_with("cancel:") => anyhow::bail!("Scan cancelled."),
+            Some(r) if r.starts_with("cancel:") => anyhow::bail!(tr!("Scan cancelled.")),
             Some(r) if r.starts_with("error:") => {
-                anyhow::bail!("The scanner didn't open: {}", &r["error:".len()..])
+                let msg = &r["error:".len()..];
+                anyhow::bail!(tr!("The scanner didn't open: {msg}"))
             }
             _ => {}
         }
     }
-    let code = found.context("Scan took too long. Try again.")?;
+    let code = found.context(tr!("Scan took too long. Try again."))?;
     parse_pending_link(&code)
 }
 

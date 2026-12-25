@@ -51,13 +51,13 @@ pub(super) const BP_BASE: &str = "https://btttr.cc";
 pub(super) const BP_ROW: &str = "betterposters|";
 /// The "today" charts (TMDB's most watched today) are Top 10 shelves.
 pub(super) const BP_CHARTS: [(&str, &str, &str); 7] = [
-    ("movie", "trakt-trending", "Trending movies"),
-    ("series", "trakt-trending", "Trending series"),
-    ("movie", "tmdb-today", "Top 10 movies today"),
-    ("series", "tmdb-today-shows", "Top 10 series today"),
-    ("movie", "trakt-popular", "Popular movies"),
-    ("series", "trakt-popular", "Popular series"),
-    ("movie", "tmdb-top", "Top rated movies"),
+    ("movie", "trakt-trending", word!("Trending movies")),
+    ("series", "trakt-trending", word!("Trending series")),
+    ("movie", "tmdb-today", word!("Top 10 movies today")),
+    ("series", "tmdb-today-shows", word!("Top 10 series today")),
+    ("movie", "trakt-popular", word!("Popular movies")),
+    ("series", "trakt-popular", word!("Popular series")),
+    ("movie", "tmdb-top", word!("Top rated movies")),
 ];
 pub(super) fn bp_ranked(id: &str) -> bool {
     id.starts_with("tmdb-today")
@@ -435,6 +435,9 @@ pub struct Artwork {
     pub runtime_secs: Option<f64>,
     pub season_posters: HashMap<i64, String>,
     pub videos: Vec<Video>,
+    /// The title and synopsis in the interface's language, when that is not the catalogs' English.
+    pub title: Option<String>,
+    pub overview: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -459,6 +462,9 @@ pub struct Video {
 }
 
 const ELFHOSTED_BASE: &str = "https://tmdb.elfhosted.com";
+/// The add-on's own option (`{"language":"it-IT"}` in its address) that has it answer in Italian:
+/// name, synopsis, logo, trailers and a series' episodes.
+const ELFHOSTED_ITALIAN: &str = "/%7B%22language%22%3A%22it-IT%22%7D";
 pub(super) static ELF_CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
 pub(super) static ARTWORK: OnceLock<Mutex<HashMap<String, Artwork>>> = OnceLock::new();
 
@@ -528,12 +534,19 @@ pub(super) fn parse_runtime_secs(raw: &str) -> Option<f64> {
     (mins > 0 && mins <= 600).then(|| (mins * 60) as f64)
 }
 
-/// Fetch keyless Stremio-protocol metadata from ElfHosted (`tmdb.elfhosted.com`), cached 15 min.
+/// Fetch keyless Stremio-protocol metadata from ElfHosted (`tmdb.elfhosted.com`), in the
+/// interface's language, cached 15 min.
 pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Value> {
     if !matches!(kind, "movie" | "series") || !valid_imdb(imdb) {
         return None;
     }
-    let path = format!("meta/{kind}/{imdb}.json");
+    let option = if crate::lang::italian() {
+        ELFHOSTED_ITALIAN
+    } else {
+        ""
+    };
+    // The address is the key: each language has its own answer.
+    let path = format!("{option}/meta/{kind}/{imdb}.json");
     let cache = ELF_CACHE.get_or_init(Default::default);
     let now = now_secs();
     if let Some((at, hit)) = cache.lock().ok().and_then(|c| c.get(&path).cloned()) {
@@ -549,7 +562,7 @@ pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Value> {
                 return hit;
             }
         }
-        let url = format!("{ELFHOSTED_BASE}/{path}");
+        let url = format!("{ELFHOSTED_BASE}{path}");
         let got = on_runtime(async move {
             let response = backend()
                 .http
@@ -575,6 +588,26 @@ pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Value> {
     .await
 }
 
+/// TMDB's Italian name of a genre in English, which the app's rules know; others as they are.
+fn tmdb_genre(name: &str) -> &str {
+    match name {
+        "Azione" => "Action",
+        "Avventura" => "Adventure",
+        "Animazione" => "Animation",
+        "Commedia" => "Comedy",
+        "Documentario" => "Documentary",
+        "Dramma" => "Drama",
+        "Famiglia" => "Family",
+        "Fantascienza" => "Science Fiction",
+        "Guerra" => "War",
+        "Mistero" => "Mystery",
+        "Musica" => "Music",
+        "Storia" => "History",
+        "televisione film" | "Film TV" => "TV Movie",
+        other => other,
+    }
+}
+
 /// Parse an ElfHosted `/meta/{kind}/{imdb}.json` object into Veylo's `Artwork` model.
 pub(super) fn parse_elfhosted_artwork(meta: &Value) -> Artwork {
     let url_of = |key: &str, size: &str| {
@@ -582,13 +615,19 @@ pub(super) fn parse_elfhosted_artwork(meta: &Value) -> Artwork {
             .filter(|u| u.starts_with("https://"))
             .map(|u| sized_tmdb_img(&u, size))
     };
+    // TMDB draws its vector logos as pictures too, under the same name.
+    let logo = url_of("logo", "w500").map(|u| match u.strip_suffix(".svg") {
+        Some(name) if u.contains("image.tmdb.org") => format!("{name}.png"),
+        _ => u,
+    });
+    let said = |key: &str| Some(s(meta, key)).filter(|t| crate::lang::italian() && !t.is_empty());
     let genres: Vec<String> = meta["genres"]
         .as_array()
         .or_else(|| meta["genre"].as_array())
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(crate::picks_rules::canonical_genre)
+        .map(|g| crate::picks_rules::canonical_genre(tmdb_genre(g)))
         .collect();
     let trailers: Vec<String> = meta["trailers"]
         .as_array()
@@ -664,8 +703,10 @@ pub(super) fn parse_elfhosted_artwork(meta: &Value) -> Artwork {
     let runtime_secs = parse_runtime_secs(&s(meta, "runtime"));
     Artwork {
         genres,
+        title: said("name"),
+        overview: said("description"),
         backdrop: url_of("background", "w1280"),
-        logo: url_of("logo", "w500"),
+        logo,
         poster: url_of("poster", "w780"),
         trailers,
         cast,
@@ -675,6 +716,25 @@ pub(super) fn parse_elfhosted_artwork(meta: &Value) -> Artwork {
         videos,
         ..Artwork::default()
     }
+}
+
+/// BetterPosters' logo and trailers are the English ones: what ElfHosted has in the interface's
+/// language goes before them.
+fn in_words(bp: Option<Artwork>, elf: Option<&Artwork>) -> Option<Artwork> {
+    let mut art = bp?;
+    if let Some(elf) = elf.filter(|_| crate::lang::italian()) {
+        if elf.logo.is_some() {
+            art.logo = elf.logo.clone();
+        }
+        let english = std::mem::take(&mut art.trailers);
+        art.trailers = elf.trailers.clone();
+        for t in english {
+            if !art.trailers.contains(&t) {
+                art.trailers.push(t);
+            }
+        }
+    }
+    Some(art)
 }
 
 /// Keyless ElfHosted artwork & production metadata (backdrop, logo, cast portraits, trailers,
@@ -694,6 +754,9 @@ pub async fn elfhosted_artwork(m: &Media) -> Option<Artwork> {
     }
     let meta = elfhosted_meta(kind, &imdb).await?;
     let art = parse_elfhosted_artwork(&meta);
+    if let Some(name) = &art.title {
+        super::local::learn(&imdb, name);
+    }
     if let Ok(mut c) = cache.lock() {
         cache_insert(&mut c, 800, imdb, art.clone());
     }
@@ -705,6 +768,7 @@ pub async fn elfhosted_artwork(m: &Media) -> Option<Artwork> {
 /// in parallel and fills any gaps (cast portraits, logos, backdrops, trailers, runtime).
 pub async fn artwork(m: &Media) -> Option<Artwork> {
     let (bp, elf) = tokio::join!(bp_artwork(m), elfhosted_artwork(m));
+    let bp = in_words(bp, elf.as_ref());
     let free = match bp {
         Some(art) if art.backdrop.is_some() => Some(art),
         other => match tvmaze_backdrop_artwork(m).await {
@@ -727,6 +791,17 @@ type ArtEntry = (std::time::Instant, bool, Artwork);
 static TITLE_ART_CACHE: OnceLock<Mutex<HashMap<String, ArtEntry>>> = OnceLock::new();
 const TITLE_ART_TTL: Duration = Duration::from_secs(30 * 60);
 const TITLE_ART_DEGRADED_TTL: Duration = Duration::from_secs(90);
+
+/// The language on screen changed: what was kept in the old one is asked for again.
+pub fn forget_worded() {
+    clear_title_meta_cache();
+    if let Some(Ok(mut c)) = TITLE_ART_CACHE.get().map(|c| c.lock()) {
+        c.clear();
+    }
+    if let Some(Ok(mut c)) = ARTWORK.get().map(|c| c.lock()) {
+        c.clear();
+    }
+}
 
 fn art_entry_fresh(entry: &ArtEntry) -> bool {
     entry.0.elapsed()
@@ -766,6 +841,7 @@ pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
     let (bp, elf) = tokio::join!(bp_artwork(m), elfhosted_artwork(m));
     // One source missing (when BetterPosters is on, it is expected to answer) is a degraded answer.
     let mut degraded = elf.is_none() || (better_posters_on() && bp.is_none());
+    let bp = in_words(bp, elf.as_ref());
     let mut out = match (bp, elf) {
         (Some(f), Some(e)) => Some(with_extras(f, e)),
         (Some(f), None) => Some(f),
@@ -809,12 +885,6 @@ pub async fn discover_candidates(
     pages: Vec<u32>,
 ) -> Vec<Media> {
     cinemeta_candidates(selected_genres, kind, style, from, to, pages).await
-}
-
-/// Titles related to one you kept or liked: Cinemeta's lists for its genres, then re-ranked by
-/// Picks' on-device story embedding model.
-pub async fn related(m: &Media) -> Vec<Media> {
-    cinemeta_related(m).await
 }
 
 pub(super) fn tvmaze_genres(s: &Value) -> Vec<String> {

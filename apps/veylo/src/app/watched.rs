@@ -159,15 +159,11 @@ impl Count {
     }
     /// How a screen reader says it.
     pub fn said(self) -> String {
-        let n = if self.total == 1 {
-            "episode"
-        } else {
-            "episodes"
-        };
-        if self.seen > 0 {
-            format!("{} of {} {n} watched", self.seen, self.total)
-        } else {
-            format!("{} {n}", self.total)
+        match (self.seen > 0, self.total == 1) {
+            (true, true) => tr!("{} of {} episode watched", self.seen, self.total),
+            (true, false) => tr!("{} of {} episodes watched", self.seen, self.total),
+            (false, true) => tr!("{} episode", self.total),
+            (false, false) => tr!("{} episodes", self.total),
         }
     }
 }
@@ -221,9 +217,9 @@ impl Regular {
     /// Why there is nothing to mark.
     pub fn nothing(&self) -> &'static str {
         if self.ahead.is_empty() {
-            "Episodes are still loading."
+            tr!("Episodes are still loading.")
         } else {
-            "No episode has aired yet."
+            tr!("No episode has aired yet.")
         }
     }
 }
