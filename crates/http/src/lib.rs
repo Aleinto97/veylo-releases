@@ -6,8 +6,11 @@
 //! the same on every platform. Build clients only through [`client`] and [`blocking_client`]:
 //! clippy refuses `reqwest::Client::new` and friends elsewhere (see `clippy.toml`).
 
+mod names;
+
 use std::sync::OnceLock;
 
+pub use names::ask_the_router_too;
 pub use reqwest;
 
 /// Mozilla's root certificates, parsed once.
@@ -63,7 +66,11 @@ fn prefer_light_ciphers(suites: &mut [rustls::SupportedCipherSuite]) {
 #[allow(clippy::disallowed_methods)]
 pub fn client() -> reqwest::ClientBuilder {
     install_provider();
-    reqwest::Client::builder().tls_certs_only(roots())
+    let builder = reqwest::Client::builder().tls_certs_only(roots());
+    match names::resolver() {
+        Some(names) => builder.dns_resolver(names),
+        None => builder,
+    }
 }
 
 /// A blocking client builder that trusts Mozilla's roots.
@@ -71,7 +78,11 @@ pub fn client() -> reqwest::ClientBuilder {
 #[allow(clippy::disallowed_methods)]
 pub fn blocking_client() -> reqwest::blocking::ClientBuilder {
     install_provider();
-    reqwest::blocking::Client::builder().tls_certs_only(roots())
+    let builder = reqwest::blocking::Client::builder().tls_certs_only(roots());
+    match names::resolver() {
+        Some(names) => builder.dns_resolver(names),
+        None => builder,
+    }
 }
 
 #[cfg(test)]
