@@ -2616,6 +2616,101 @@ mod tests {
         );
     }
 
+    /// The test picture inside a larger one whose border the stream hides:
+    /// it comes out alone, without the hidden columns on its left that
+    /// libavcodec keeps when it is not told otherwise.
+    #[test]
+    fn live_h264_libavcodec_cropped_on_the_left() {
+        if !lavc(VideoCodec::H264, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut args = x264_args();
+        args.extend([
+            "-vf",
+            "pad=336:192:2:4:red",
+            "-bsf:v",
+            "h264_metadata=crop_left=2:crop_right=14:crop_top=4:crop_bottom=8",
+        ]);
+        let clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-h264 (libavcodec)",
+            PixelFormat::Nv12,
+        );
+    }
+
+    /// A stream that does not say how far its pictures are reordered: the
+    /// first ones are not lost while the decoder finds out.
+    #[test]
+    fn live_h264_libavcodec_unsaid_reordering_loses_no_picture() {
+        /// A Main profile SPS (progressive, POC type 0) without its VUI.
+        fn without_vui(nal: &[u8]) -> Vec<u8> {
+            let rbsp = bitstream::rbsp_from_ebsp(&nal[1..]);
+            let mut r = bitstream::BitReader::new(&rbsp);
+            r.skip_bits(24).unwrap(); // profile, constraints, level
+            r.read_ue().unwrap(); // seq_parameter_set_id
+            r.read_ue().unwrap(); // log2_max_frame_num_minus4
+            assert_eq!(r.read_ue().unwrap(), 0, "pic_order_cnt_type");
+            r.read_ue().unwrap(); // log2_max_pic_order_cnt_lsb_minus4
+            r.read_ue().unwrap(); // max_num_ref_frames
+            r.read_flag().unwrap(); // gaps_in_frame_num_value_allowed_flag
+            r.read_ue().unwrap(); // pic_width_in_mbs_minus1
+            r.read_ue().unwrap(); // pic_height_in_map_units_minus1
+            assert!(r.read_flag().unwrap(), "frame_mbs_only_flag");
+            r.read_flag().unwrap(); // direct_8x8_inference_flag
+            if r.read_flag().unwrap() {
+                for _ in 0..4 {
+                    r.read_ue().unwrap(); // frame_crop_*_offset
+                }
+            }
+            let mut w = bitstream::BitWriter::default();
+            w.copy(&mut bitstream::BitReader::new(&rbsp), r.position())
+                .unwrap();
+            assert!(r.read_flag().unwrap(), "x264 writes a VUI");
+            w.bit(false); // vui_parameters_present_flag
+            w.bit(true); // rbsp_stop_one_bit
+            let mut out = vec![nal[0]];
+            bitstream::ebsp_from_rbsp(&w.into_bytes(), &mut out);
+            out
+        }
+
+        if !lavc(VideoCodec::H264, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        // B pictures that others refer to: two pictures wait at a time.
+        let args = [
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "main",
+            "-x264-params",
+            "keyint=16:bframes=3:b-adapt=0:b-pyramid=normal",
+        ];
+        let mut clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
+        let cfg = bitstream::AvccConfig::parse(&clip.track.extra_data).unwrap();
+        let mut avcc = clip.track.extra_data[..5].to_vec();
+        for (count, nals) in [
+            (0xe0, vec![without_vui(&cfg.sps[0])]),
+            (0x00, vec![cfg.pps[0].clone()]),
+        ] {
+            avcc.push(count | nals.len() as u8);
+            for nal in nals {
+                avcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                avcc.extend_from_slice(&nal);
+            }
+        }
+        clip.track.extra_data = avcc;
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-h264 (libavcodec)",
+            PixelFormat::Nv12,
+        );
+    }
+
     #[test]
     fn live_h264_libavcodec_10bit() {
         if !lavc(VideoCodec::H264, "libx264") {

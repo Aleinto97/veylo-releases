@@ -70,6 +70,15 @@ const AV_NOPTS_VALUE: i64 = i64::MIN;
 const AV_LOG_ERROR: c_int = 16;
 /// `FF_THREAD_FRAME | FF_THREAD_SLICE`.
 const THREAD_FRAME_AND_SLICE: i64 = 1 | 2;
+/// `AV_CODEC_FLAG_UNALIGNED`: a picture cropped on its left is handed over
+/// from the first column shown. Without it libavcodec keeps up to 31 hidden
+/// columns (the plane would start at an unaligned address) and calls the
+/// picture that much wider.
+const FLAG_UNALIGNED: i64 = 1;
+/// `FF_COMPLIANCE_STRICT`: a stream that does not say how far its pictures are
+/// reordered is taken at its level's word. Otherwise libavcodec starts with no
+/// reordering at all and loses pictures until it has seen enough of it.
+const COMPLIANCE_STRICT: i64 = 1;
 /// `AVCOL_RANGE_JPEG`.
 const AVCOL_RANGE_JPEG: i64 = 2;
 /// `AVCOL_RANGE_UNSPECIFIED` / `AVCOL_*_UNSPECIFIED` (H.273 code 2).
@@ -731,11 +740,16 @@ impl LibavcodecDecoder {
         self.threads =
             decoder_threads_for_track(self.track.width, self.track.height, self.track.fps);
         let threads = self.threads as i64;
-        for (name, value) in [
+        let mut options = vec![
             (c"threads", threads),
             (c"thread_type", THREAD_FRAME_AND_SLICE),
-        ] {
-            // SAFETY: valid context; both are `AVCodecContext` options.
+            (c"flags", FLAG_UNALIGNED),
+        ];
+        if self.kind == Kind::H264 {
+            options.push((c"strict", COMPLIANCE_STRICT));
+        }
+        for (name, value) in options {
+            // SAFETY: valid context; all are `AVCodecContext` options.
             let r = unsafe { (api.opt_set_int)(self.ctx, name.as_ptr(), value, 0) };
             if r < 0 {
                 log::warn!(
