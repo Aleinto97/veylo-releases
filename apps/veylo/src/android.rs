@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
 };
@@ -758,8 +758,122 @@ pub fn insets_epoch() -> u64 {
     INSETS_EPOCH.load(Ordering::Relaxed)
 }
 
-/// Toggle Android sticky immersive fullscreen (hides status/navigation bars and keeps the
-/// screen awake while playing; restores normal edge-to-edge system bars on exit).
+/// What a film asks of Android and Android of the film (VeyloPlayback.java): the screen stays on
+/// and other sound stops while it plays; it pauses when the headphones go, a call comes or the
+/// app is left.
+pub mod film {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The films in a player, and those of them that play: of two sessions the older one ends
+    /// after the newer has begun.
+    static FILMS: Mutex<(u32, u32)> = Mutex::new((0, 0));
+    /// What was told last (VeyloPlayback's own numbers).
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    /// 0: nothing; 1: pause; 2: go on.
+    static WISH: AtomicU32 = AtomicU32::new(0);
+
+    /// A film in a player.
+    pub struct Open(());
+
+    impl Default for Open {
+        fn default() -> Self {
+            // (What was wished of the one before is not for this one.)
+            WISH.store(0, Ordering::Release);
+            count(|f| f.0 += 1);
+            Self(())
+        }
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            count(|f| f.0 = f.0.saturating_sub(1));
+        }
+    }
+
+    /// One that plays.
+    pub struct Hold(());
+
+    impl Hold {
+        pub fn new() -> Self {
+            count(|f| f.1 += 1);
+            Self(())
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            count(|f| f.1 = f.1.saturating_sub(1));
+        }
+    }
+
+    /// Whether Android wants the film to go on (after a call) or to pause, once.
+    pub fn wish() -> Option<bool> {
+        match WISH.swap(0, Ordering::AcqRel) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn count(change: impl FnOnce(&mut (u32, u32))) {
+        // Held while Java is told, so that the last word is the right one.
+        let mut films = FILMS.lock().unwrap_or_else(|p| p.into_inner());
+        change(&mut films);
+        let state = match *films {
+            (_, 1..) => 2,
+            (1.., 0) => 1,
+            (0, 0) => 0,
+        };
+        if TOLD.swap(state, Ordering::AcqRel) != state {
+            tell(state);
+        }
+    }
+
+    extern "system" fn wished(
+        _env: *mut std::ffi::c_void,
+        _class: *mut std::ffi::c_void,
+        play: jni::sys::jboolean,
+    ) {
+        println!(
+            "Android wants the film to {}",
+            if play { "go on" } else { "pause" }
+        );
+        WISH.store(if play { 2 } else { 1 }, Ordering::Release);
+    }
+
+    fn tell(state: u32) {
+        static LINKED: AtomicBool = AtomicBool::new(false);
+        let told = with_activity(|env, activity| {
+            let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloPlayback")?;
+            if !LINKED.swap(true, Ordering::AcqRel) {
+                // SAFETY: a static native method's function, `(Z)V`: the JNIEnv, the class and a
+                // boolean, and nothing back; it lives as long as the library.
+                unsafe {
+                    let wish = jni::NativeMethod::from_raw_parts(
+                        jni_str!("wish"),
+                        jni_str!("(Z)V"),
+                        wished as *mut std::ffi::c_void,
+                    );
+                    env.register_native_methods(&class, &[wish])?;
+                }
+            }
+            env.call_static_method(
+                &class,
+                jni_str!("film"),
+                jni_sig!("(Landroid/app/Activity;I)V"),
+                &[activity.into(), (state as i32).into()],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = told {
+            eprintln!("Android was not told of the film: {e:#}");
+        }
+    }
+}
+
+/// Toggle Android sticky immersive fullscreen (hides status/navigation bars; restores normal
+/// edge-to-edge system bars on exit).
 pub fn set_immersive(on: bool) {
     INSETS_EPOCH.fetch_add(1, Ordering::Relaxed);
     let _ = with_activity(|env, activity| {

@@ -2,12 +2,12 @@
 //! dim it, lock it or put its screen saver over the picture, the sound going on underneath.
 //!
 //! Paused, or with the player closed, the system does as it likes: a still picture is what screen
-//! savers are for. Android keeps its screen on by a flag of the player's window (`setImmersive`).
+//! savers are for. Android hears more than that: whose sound is to be heard ([`crate::android::film`]).
 
 /// A film on the screen, as the thread that shows its pictures has it: whatever ends that thread
 /// lets the screen go. The interface cannot tell, it draws nothing while its window is hidden.
 #[derive(Default)]
-pub struct Film(Option<system::Hold>);
+pub struct Film(Option<system::Hold>, system::Open);
 
 impl Film {
     /// Whether it plays now. Cheap: told with every picture.
@@ -26,11 +26,16 @@ use crate::webos::awake as system;
 #[path = "awake/linux.rs"]
 mod system;
 
+#[cfg(target_os = "android")]
+use crate::android::film as system;
+
 #[cfg(windows)]
 mod system {
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
     };
+
+    pub type Open = ();
 
     /// Counts for the thread that asked, as long as it runs.
     pub struct Hold(std::marker::PhantomData<*const ()>);
@@ -76,6 +81,7 @@ mod system {
         ) -> *const c_void;
         fn CFRelease(object: *const c_void);
     }
+    pub type Open = ();
     const UTF8: u32 = 0x0800_0100;
     const LEVEL_ON: u32 = 255;
 
@@ -115,17 +121,6 @@ mod system {
                 // SAFETY: an assertion made above, released once.
                 unsafe { IOPMAssertionRelease(id) };
             }
-        }
-    }
-}
-
-#[cfg(not(any(feature = "webos", target_os = "linux", windows, target_os = "macos")))]
-mod system {
-    pub struct Hold;
-
-    impl Hold {
-        pub fn new() -> Self {
-            Self
         }
     }
 }
