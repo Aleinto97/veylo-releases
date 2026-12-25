@@ -129,6 +129,8 @@ pub(crate) struct Browse {
     years: Option<RangeInclusive<u16>>,
     /// Films or series alone, when the words said which.
     series: Option<bool>,
+    /// Only what all of these had a hand in.
+    with: Vec<Person>,
     /// The genre Cinemeta lists by this name, for what is popular there today.
     pub live: Option<&'static str>,
 }
@@ -145,6 +147,7 @@ impl Theme {
             country: self.country.map_or(0, |c| a.country_mark(c)),
             years: None,
             series: None,
+            with: vec![],
             live: match self.genres {
                 [one] if self.country.is_none() => live(one),
                 _ => None,
@@ -187,6 +190,8 @@ impl Browse {
     fn has(&self, t: Title) -> bool {
         let a = atlas();
         a.genres_of(t) & self.mask == self.mask
+            // A trace of a genre is not what somebody opens its page for.
+            && a.has_some_of_each(t, self.mask)
             && !a.is(t, HIDDEN)
             && (self.country == 0 || a.made_in(t, self.country))
             && self
@@ -194,27 +199,58 @@ impl Browse {
                 .as_ref()
                 .is_none_or(|y| y.contains(&a.year_of(t)))
             && self.series.is_none_or(|s| a.is(t, SERIES) == s)
+            && self.with.iter().all(|p| a.people_of(t).0.any(|o| o == *p))
     }
-    /// The best known titles of it.
+    /// Who the words named beside the genre, or together.
+    pub(crate) fn people(&self) -> &[Person] {
+        &self.with
+    }
+    /// One person and nothing else: what they are asked for by their name alone.
+    pub(crate) fn only_a_person(&self) -> bool {
+        let nothing = self.mask == 0 && self.country == 0 && self.years.is_none();
+        self.with.len() == 1 && nothing && self.series != Some(true)
+    }
+    /// The best known titles of it: films, unless series were asked for or there are hardly any
+    /// films.
     pub(crate) fn best(&self) -> Vec<Title> {
         let a = atlas();
         let mut all: Vec<Title> = a.all().filter(|t| self.has(*t)).collect();
+        if self.series.is_none() && all.iter().filter(|t| !a.is(**t, SERIES)).count() >= LEAST {
+            all.retain(|t| !a.is(*t, SERIES));
+        }
         self.sort(&mut all);
         all.truncate(SHELF);
         all
     }
-    /// The best known first. Italian titles for who reads Italian go by how Italy knows them.
+    /// The best known first, those that are most of all of this genre before those that are a
+    /// little of it too. Italian titles for who reads Italian go by how Italy knows them.
     fn sort(&self, titles: &mut [Title]) {
         let a = atlas();
         let at_home = crate::lang::italian() && self.country == a.country_mark("Italy");
-        let known = |t: Title| {
-            if at_home {
+        let this_year = this_year();
+        let standing = |t: Title| {
+            let known = if at_home {
                 a.known_in_italy(t)
             } else {
                 a.known(t)
-            }
+            };
+            let share = a.share_of(t, self.mask);
+            // What has just come out is read about more than it will be.
+            let year = a.year_of(t);
+            let new = match self.years {
+                None if year >= this_year => 0.15,
+                None if year + 1 == this_year => 0.06,
+                _ => 0.,
+            };
+            // Among somebody's films there is no such crowd: the best known first.
+            let weight = if self.with.is_empty() { 0.17 } else { 0.05 };
+            known + weight * share - new
         };
-        titles.sort_by(|x, y| known(*y).total_cmp(&known(*x)));
+        let mut placed: Vec<(f32, Title)> = titles.iter().map(|t| (standing(*t), *t)).collect();
+        placed.sort_by(|x, y| y.0.total_cmp(&x.0));
+        for (slot, (_, t)) in titles.iter_mut().zip(placed) {
+            *slot = t;
+        }
     }
     /// The tile that opens this very page, when there is one.
     pub(crate) fn theme(&self) -> Option<&'static Theme> {
@@ -223,6 +259,7 @@ impl Browse {
             (b.mask, b.country) == (self.mask, self.country)
                 && self.years.is_none()
                 && self.series.is_none()
+                && self.with.is_empty()
         })
     }
     /// The page's shelves: the best known, the newest, the decades, the series and, for who reads
@@ -294,7 +331,11 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("fine del mondo", "End of the world"),
     ("end of the world", "End of the world"),
     ("coming of age", "Coming of age"),
+    ("prima guerra mondiale", "War"),
+    ("seconda guerra mondiale", "War"),
     ("guerra mondiale", "War"),
+    ("second world war", "War"),
+    ("first world war", "War"),
     ("world war", "War"),
     ("black comedy", "Black comedy"),
     ("dark comedy", "Black comedy"),
@@ -309,6 +350,16 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("western all italiana", "Spaghetti western"),
     ("cartoni animati", "Animation"),
     ("film noir", "Noir"),
+    ("commedia romantica", "Romantic comedy"),
+    ("commedie romantiche", "Romantic comedy"),
+    ("romantic comedy", "Romantic comedy"),
+    ("romantic comedies", "Romantic comedy"),
+    ("thriller psicologico", "Psychological thriller"),
+    ("thriller psicologici", "Psychological thriller"),
+    ("psychological thriller", "Psychological thriller"),
+    ("psychological thrillers", "Psychological thriller"),
+    ("premio oscar", "Best Picture Oscar"),
+    ("cartone animato", "Animation"),
     ("sci fi", "Sci-Fi"),
     ("science fiction", "Sci-Fi"),
     ("commedia", "Comedy"),
@@ -321,6 +372,7 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("comedies", "Comedy"),
     ("divertente", "Comedy"),
     ("divertenti", "Comedy"),
+    ("ridere", "Comedy"),
     ("azione", "Action"),
     ("action", "Action"),
     ("avventura", "Adventure"),
@@ -353,7 +405,9 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("drama", "Drama"),
     ("dramas", "Drama"),
     ("famiglia", "Family"),
+    ("famiglie", "Family"),
     ("bambini", "Family"),
+    ("ragazzi", "Family"),
     ("family", "Family"),
     ("kids", "Family"),
     ("fantasy", "Fantasy"),
@@ -371,6 +425,8 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("mystery", "Mystery"),
     ("musical", "Musical"),
     ("musicals", "Musical"),
+    ("musicale", "Musical"),
+    ("musicali", "Musical"),
     ("romantico", "Romance"),
     ("romantici", "Romance"),
     ("romantica", "Romance"),
@@ -378,6 +434,8 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("romantic", "Romance"),
     ("romance", "Romance"),
     ("amore", "Romance"),
+    ("sentimentale", "Romance"),
+    ("sentimentali", "Romance"),
     ("sportivo", "Sport"),
     ("sportivi", "Sport"),
     ("sport", "Sport"),
@@ -420,6 +478,8 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("natale", "Christmas"),
     ("natalizi", "Christmas"),
     ("natalizio", "Christmas"),
+    ("natalizia", "Christmas"),
+    ("natalizie", "Christmas"),
     ("christmas", "Christmas"),
     ("psicologico", "Psychological thriller"),
     ("psicologici", "Psychological thriller"),
@@ -484,18 +544,190 @@ const COUNTRY_WORDS: &[(&str, &str)] = &[
     ("turco", "Turkey"),
     ("turche", "Turkey"),
 ];
+/// What a film can be about, told by the genre nearest to it, when "film" or "serie" stands
+/// beside it; alone, each is a title's word as often as not.
+const ABOUT_WORDS: &[(&str, &str)] = &[
+    ("alieni", "Sci-Fi"),
+    ("aliens", "Sci-Fi"),
+    ("extraterrestri", "Sci-Fi"),
+    ("spazio", "Sci-Fi"),
+    ("space", "Sci-Fi"),
+    ("robot", "Sci-Fi"),
+    ("robots", "Sci-Fi"),
+    ("magia", "Fantasy"),
+    ("magic", "Fantasy"),
+    ("maghi", "Fantasy"),
+    ("streghe", "Fantasy"),
+    ("draghi", "Fantasy"),
+    ("mostri", "Horror"),
+    ("monsters", "Horror"),
+    ("carcere", "Crime"),
+    ("prigione", "Crime"),
+    ("prison", "Crime"),
+    ("medioevo", "History"),
+    ("medievali", "History"),
+    ("gladiatori", "History"),
+    ("nazisti", "War"),
+    ("vietnam", "War"),
+    ("calcio", "Sport"),
+    ("football", "Sport"),
+    ("boxe", "Sport"),
+    ("boxing", "Sport"),
+    ("pugilato", "Sport"),
+    ("ballo", "Musical"),
+    ("musica", "Musical"),
+    ("music", "Musical"),
+    ("adolescenti", "Coming of age"),
+    ("teen", "Coming of age"),
+    ("marvel", "Superheroes"),
+    ("dc", "Superheroes"),
+];
 /// Words between the others that ask for nothing.
 const FILLERS: &[&str] = &[
-    "di", "da", "del", "dei", "degli", "delle", "per", "con", "e", "i", "gli", "le", "il", "la",
-    "un", "una", "the", "a", "of", "from", "and", "in", "cinema", "migliori", "best", "top",
-    "belli", "nuovi", "nuove", "famosi", "tutti",
+    "di",
+    "da",
+    "del",
+    "dei",
+    "degli",
+    "delle",
+    "della",
+    "dello",
+    "d",
+    "per",
+    "con",
+    "e",
+    "i",
+    "gli",
+    "le",
+    "il",
+    "lo",
+    "la",
+    "l",
+    "un",
+    "una",
+    "su",
+    "sul",
+    "sullo",
+    "sulla",
+    "sui",
+    "sugli",
+    "sulle",
+    "all",
+    "alla",
+    "allo",
+    "in",
+    "tra",
+    "fra",
+    "che",
+    "the",
+    "a",
+    "an",
+    "of",
+    "from",
+    "and",
+    "with",
+    "by",
+    "about",
+    "for",
+    "cinema",
+    "tv",
+    "migliori",
+    "migliore",
+    "best",
+    "top",
+    "belli",
+    "bei",
+    "bello",
+    "famosi",
+    "famose",
+    "tutti",
+    "tutte",
+    "all",
+    "regista",
+    "regia",
+    "diretti",
+    "diretto",
+    "diretta",
+    "dirette",
+    "directed",
+    "attore",
+    "attrice",
+    "attori",
+    "starring",
+    "interpretati",
+    "genere",
+    "tipo",
+    "guerre",
+    "mondiali",
+];
+const NEW_WORDS: &[&str] = &[
+    "nuovo", "nuova", "nuovi", "nuove", "recente", "recenti", "ultimo", "ultimi", "ultima",
+    "ultime", "novita", "uscite", "new", "newest", "latest", "recent", "releases",
 ];
 
-/// What the words ask for when they name a genre, a country or a decade and nothing else:
-/// "commedia italiana anni 80", "film horror coreani", "french comedies". `None` for a title.
-pub(crate) fn asked(query: &str) -> Option<Browse> {
+fn this_year() -> u16 {
+    (1970. + crate::backend::now_secs() as f64 / 31_556_952.) as u16
+}
+/// The genre or the country a word with a slip in it was meant to be: "comedia", "trhiller".
+fn mended(word: &str) -> Option<&'static str> {
+    let genres = GENRE_WORDS.iter().chain(ABOUT_WORDS).map(|(w, _)| *w);
+    let countries = COUNTRY_WORDS.iter().map(|(w, _)| *w);
+    genres.chain(countries).find(|w| heard::one_slip(word, w))
+}
+/// The people the words left over name; `true` beside a word that asks for nothing.
+fn people_in(left: &[(&str, bool)]) -> Vec<Person> {
+    let Some(first) = left.iter().position(|w| !w.1) else {
+        return vec![];
+    };
+    let last = left.iter().rposition(|w| !w.1).unwrap_or(first);
+    let from = |at: usize| -> String {
+        let words: Vec<&str> = left[at..=last].iter().map(|w| w.0).collect();
+        words.join(" ")
+    };
+    let known = |p: Person| atlas().known_person(p) >= 0.25;
+    // The little word before it may be the name's: "di caprio", "de sica".
+    let mut said = vec![from(first)];
+    if first > 0 {
+        said.push(from(first - 1));
+    }
+    let one = [false, true].into_iter().find_map(|forgiving| {
+        said.iter().find_map(|words| {
+            let who = who::called(words, forgiving);
+            who.into_iter().map(|w| w.1).find(|p| known(*p))
+        })
+    });
+    one.map_or_else(|| who::together(&said[0]), |p| vec![p])
+}
+
+/// What the words ask for when they name a genre, a country, a decade, or people beside any of
+/// them or together, and nothing else: "commedia italiana anni 80", "film horror coreani", "french
+/// comedies", "film con brad pitt", "bud spencer e terence hill". `None` for a title. People are
+/// looked for only with `people`: not when the words are a title's or somebody's name already.
+pub(crate) fn asked(query: &str, people: bool) -> Option<Browse> {
+    let typed = fold(query);
+    read(&typed, people).or_else(|| {
+        // Not a word of it is a name's: one may have a slip in it.
+        let mut changed = false;
+        let words: Vec<&str> = typed
+            .split(' ')
+            .map(|w| {
+                let known = GENRE_WORDS
+                    .iter()
+                    .chain(COUNTRY_WORDS)
+                    .any(|(k, _)| *k == w);
+                let meant = (!known && !FILLERS.contains(&w))
+                    .then(|| mended(w))
+                    .flatten();
+                changed |= meant.is_some();
+                meant.unwrap_or(w)
+            })
+            .collect();
+        changed.then(|| read(&words.join(" "), people)).flatten()
+    })
+}
+fn read(typed: &str, people: bool) -> Option<Browse> {
     let a = atlas();
-    let mut rest = format!(" {} ", fold(query));
+    let mut rest = format!(" {typed} ");
     let mut genres: Vec<&'static str> = vec![];
     // Runs of words first ("guerra mondiale" before "guerra"): the table is in that order.
     for (words, genre) in GENRE_WORDS {
@@ -508,7 +740,8 @@ pub(crate) fn asked(query: &str) -> Option<Browse> {
         }
     }
     let (mut country, mut years, mut series) = (None, None, None);
-    let mut decade_next = false;
+    let (mut decade_next, mut new) = (false, 0);
+    let mut left: Vec<(&str, bool)> = vec![];
     for w in rest.split_whitespace() {
         // "80s", "1980s", "eighties", and any of them after "anni".
         if decade_next || w.ends_with('s') {
@@ -520,32 +753,65 @@ pub(crate) fn asked(query: &str) -> Option<Browse> {
         }
         if let Some((_, c)) = COUNTRY_WORDS.iter().find(|(k, _)| *k == w) {
             country = Some(*c);
+        } else if w == "anime" {
+            genres.push("Animation");
+            country = Some("Japan");
         } else if matches!(w, "film" | "films" | "movie" | "movies") {
             series = Some(false);
-        } else if matches!(w, "serie" | "series" | "fiction") {
+        } else if matches!(w, "serie" | "series" | "fiction" | "telefilm" | "shows") {
             series = Some(true);
         } else if let Some(y) = w.parse().ok().filter(|y| (1900..2100).contains(y)) {
             years = Some(y..=y);
         } else if matches!(w, "anni" | "years") {
             decade_next = true;
-        } else if !FILLERS.contains(&w) {
-            return None;
+        } else if NEW_WORDS.contains(&w) {
+            new += 1;
+        } else {
+            left.push((w, FILLERS.contains(&w)));
         }
     }
-    // A country or a year alone is a title as often as not ("1917"); with a genre or "film" beside
-    // it, it asks. A decade always does.
-    let decade_said = years.as_ref().is_some_and(|y| y.start() != y.end());
-    let narrowed = country.is_some() || years.is_some();
-    if genres.is_empty() && !decade_said && !(narrowed && series.is_some()) {
+    if series.is_some() && genres.is_empty() {
+        left.retain(|(w, _)| {
+            let genre = ABOUT_WORDS.iter().find(|(k, _)| k == w);
+            genres.extend(genre.map(|(_, g)| *g));
+            genre.is_none()
+        });
+    }
+    let kind = !genres.is_empty() || series.is_some() || country.is_some() || years.is_some();
+    let with = match left.iter().any(|(_, little)| !little) {
+        false => vec![],
+        true if !people => return None,
+        true if kind || new > 0 => people_in(&left),
+        // Without a kind of film beside them, only several names together ask for anything.
+        true => who::together(typed),
+    };
+    if with.is_empty() && left.iter().any(|(_, little)| !little) {
         return None;
     }
-    let alone = country.is_none() && years.is_none() && series.is_none();
+    if new > 0 && years.is_none() {
+        years = Some(this_year() - 1..=this_year());
+    }
+    // A country or a year alone is a title as often as not ("1917"); with a genre or "film" beside
+    // it, it asks. A decade always does, and so do "serie tv" and two people together.
+    let decade_said = years.as_ref().is_some_and(|y| y.start() != y.end()) && new != 1;
+    let narrowed = country.is_some() || years.is_some() || !with.is_empty();
+    let asks = !genres.is_empty()
+        || decade_said
+        || (narrowed && series.is_some())
+        || (years.is_some() && !with.is_empty())
+        || series == Some(true)
+        || with.len() > 1;
+    if !asks {
+        return None;
+    }
+    let alone = country.is_none() && years.is_none() && series.is_none() && with.is_empty();
     let mut page = Browse {
         name: String::new(),
         mask: a.mask(&genres),
         country: country.map_or(0, |c| a.country_mark(c)),
         years,
         series,
+        with,
         live: match genres.as_slice() {
             [one] if alone => live(one),
             _ => None,
@@ -559,6 +825,7 @@ pub(crate) fn asked(query: &str) -> Option<Browse> {
                 .collect();
             name.extend(country.map(|c| crate::lang::say(c).to_owned()));
             name.extend(page.years.as_ref().map(said_years));
+            name.extend((!page.with.is_empty()).then(|| names(&page.with)));
             if series == Some(true) {
                 name.push(tr!("Series").to_owned());
             }
@@ -573,10 +840,25 @@ pub(crate) fn asked(query: &str) -> Option<Browse> {
     );
     Some(page)
 }
+/// "Bud Spencer and Terence Hill".
+fn names(people: &[Person]) -> String {
+    let said: Vec<&str> = people.iter().map(|p| p.name()).collect();
+    match said.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, others)) => {
+            let others = others.join(", ");
+            tr!("{others} and {last}")
+        }
+        None => String::new(),
+    }
+}
 fn said_years(years: &RangeInclusive<u16>) -> String {
     let from = *years.start();
     if from == *years.end() {
         return from.to_string();
+    }
+    if years.end() - from == 1 {
+        return tr!("New").to_owned();
     }
     let decade = if from >= 2000 { from } else { from - 1900 };
     tr!("the {decade}s")

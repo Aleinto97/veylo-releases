@@ -800,6 +800,142 @@ mod tests {
         empty.description.clear();
         assert!(Parts::new(&empty).is_none());
     }
+    /// Part of making the index inside the app (`tools/atlas/build.py`): which titles' stories are
+    /// the nearest to each one's, as the model tells. `VEYLO_STORIES` is a folder with
+    /// `stories.json` (a title's key and its plot); `near.tsv` is written beside it, a line for
+    /// each title: its key, then the nearest others with how near they are.
+    #[test]
+    #[ignore]
+    fn stories_side_by_side() {
+        let folder = PathBuf::from(std::env::var("VEYLO_STORIES").unwrap());
+        let text = std::fs::read_to_string(folder.join("stories.json")).unwrap();
+        let stories: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
+        let stories: Vec<(String, String)> = stories.into_iter().collect();
+        // What was told before is kept (`stories.vec`, in the order of `stories.ids`), so only new
+        // titles take time.
+        let (kept, ids) = (folder.join("stories.vec"), folder.join("stories.ids"));
+        let read = std::fs::read(&kept).unwrap_or_default();
+        let known = std::fs::read_to_string(&ids).unwrap_or_default();
+        let mut told: BTreeMap<String, Vec<f32>> = known
+            .lines()
+            .zip(read.chunks_exact(DIM * 4))
+            .map(|(id, bytes)| {
+                let number = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (id.to_owned(), bytes.chunks_exact(4).map(number).collect())
+            })
+            .collect();
+        let new: Vec<&(String, String)> = stories
+            .iter()
+            .filter(|(id, _)| !told.contains_key(id))
+            .collect();
+        if !new.is_empty() {
+            let (dir, runtime) = paths().unwrap();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done: Mutex<Vec<(String, Vec<f32>)>> = Mutex::default();
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        let mut embedder = Embedder::open(&dir, &runtime).unwrap();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((id, story)) = new.get(i) else {
+                                break;
+                            };
+                            let words = embedder.encode(story).unwrap();
+                            // As much as the model takes at a time, three times; a rest of a few
+                            // words says little.
+                            let mut sum = vec![0f32; DIM];
+                            for (n, part) in words.chunks(MAX_TOKENS - 2).take(3).enumerate() {
+                                if n > 0 && part.len() < 60 {
+                                    break;
+                                }
+                                let mut ids = vec![embedder.cls];
+                                ids.extend(part);
+                                ids.push(embedder.sep);
+                                let weight = part.len() as f32;
+                                let v = embedder.run(ids).unwrap();
+                                sum.iter_mut().zip(v).for_each(|(s, x)| *s += weight * x);
+                            }
+                            done.lock().unwrap().push((id.clone(), unit(&sum).unwrap()));
+                            if i % 1000 == 0 {
+                                eprintln!("{i} of {}", new.len());
+                            }
+                        }
+                    });
+                }
+            });
+            told.extend(done.into_inner().unwrap());
+            let bytes: Vec<u8> = told
+                .values()
+                .flatten()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            std::fs::write(&kept, bytes).unwrap();
+            let names: Vec<&str> = told.keys().map(String::as_str).collect();
+            std::fs::write(&ids, names.join("\n")).unwrap();
+        }
+        let stories: Vec<String> = stories.into_iter().map(|(id, _)| id).collect();
+        let mut vectors: Vec<Vec<f32>> = stories.iter().map(|id| told[id].clone()).collect();
+        drop(told);
+        // What every story has in common says nothing: the mean goes, and the few directions
+        // along which they differ the most (how long a text is, a film or a series).
+        let count = vectors.len() as f32;
+        let mut mean = vec![0f32; DIM];
+        for v in &vectors {
+            mean.iter_mut().zip(v).for_each(|(m, x)| *m += x / count);
+        }
+        for v in &mut vectors {
+            v.iter_mut().zip(&mean).for_each(|(x, m)| *x -= m);
+        }
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        for round in 0..2 {
+            let mut along = unit(&vectors[round * 7 + 1]).unwrap();
+            for _ in 0..30 {
+                let mut sum = vec![0f32; DIM];
+                for v in &vectors {
+                    let far = dot(v, &along);
+                    sum.iter_mut().zip(v).for_each(|(s, x)| *s += far * x);
+                }
+                along = unit(&sum).unwrap();
+            }
+            for v in &mut vectors {
+                let far = dot(v, &along);
+                v.iter_mut().zip(&along).for_each(|(x, a)| *x -= far * a);
+            }
+        }
+        for v in &mut vectors {
+            *v = unit(v).unwrap();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let lines: Mutex<Vec<(usize, String)>> = Mutex::default();
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(v) = vectors.get(i) else { break };
+                    let mut near: Vec<(f32, usize)> = vectors
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(j, o)| (dot(v, o), j))
+                        .collect();
+                    near.select_nth_unstable_by(120, |a, b| b.0.total_cmp(&a.0));
+                    near.truncate(120);
+                    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    let near: Vec<String> = near
+                        .iter()
+                        .map(|(s, j)| format!("{}:{s:.3}", stories[*j]))
+                        .collect();
+                    let line = format!("{}\t{}\n", stories[i], near.join(" "));
+                    lines.lock().unwrap().push((i, line));
+                });
+            }
+        });
+        let mut lines = lines.into_inner().unwrap();
+        lines.sort();
+        let text: String = lines.into_iter().map(|l| l.1).collect();
+        std::fs::write(folder.join("near.tsv"), text).unwrap();
+    }
     /// Regression: only the first 32 catalogue titles were ever embedded, so a mood moved
     /// those and left the rest where they were.
     #[test]

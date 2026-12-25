@@ -20,13 +20,20 @@ pub(super) struct Who {
     /// What they do, when the index knows.
     pub role: Option<Role>,
     pub born: Option<u16>,
+    pub woman: bool,
     pub bio: String,
 }
 impl Who {
     /// "Director and actor · born in 1955".
     pub fn line(&self) -> String {
         let role = self.role.map(|r| r.label().to_owned());
-        let born = self.born.map(|y| tr!("born in {y}"));
+        let born = self.born.map(|y| {
+            if self.woman {
+                tr!("born in {y}##woman")
+            } else {
+                tr!("born in {y}")
+            }
+        });
         [role, born]
             .into_iter()
             .flatten()
@@ -232,6 +239,7 @@ impl App {
             photo: person.and_then(|p| p.portrait(330)).or(photo),
             role: person.map(Person::role),
             born: person.and_then(Person::born),
+            woman: person.is_some_and(Person::woman),
             bio: String::new(),
         };
         let shelves = person.map(person_shelves).unwrap_or_default();
@@ -377,7 +385,7 @@ mod tests {
     }
     #[test]
     fn a_genres_popular_titles_take_the_second_shelf() {
-        let genre = atlas::asked("commedia").unwrap();
+        let genre = atlas::asked("commedia", true).unwrap();
         let mut place = Place {
             id: 1,
             shelves: Arc::new(genre_shelves(&genre)),
@@ -407,6 +415,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(who.line(), "Director · born in 1970");
+        crate::lang::TEST_LANG.set(Some(crate::lang::Lang::Italian));
+        assert_eq!(who.line(), "Regista · nato nel 1970");
+        let she = Who { woman: true, ..who };
+        assert_eq!(she.line(), "Regista · nata nel 1970");
+        crate::lang::TEST_LANG.set(None);
         assert_eq!(Who::default().line(), "");
     }
 }

@@ -3,7 +3,7 @@
 //! (never where the remote starts), and Left or Right vote only as a fresh press made once the
 //! card has been on screen a moment: a stray, early or held press never casts a vote, and
 //! Up takes the last one back.
-use super::tv_home::{fact_line, unit, Shelf, LEFT, SAFE_X};
+use super::tv_home::{fact_line, unit, Shelf, HEADLINE, LEFT, SAFE_X};
 use super::tv_kit::TvKey;
 use super::*;
 
@@ -246,7 +246,7 @@ impl App {
         // The room: the card's picture, quieter than on the shelves.
         let shown = films.get(at).or(films.last()).cloned();
         if let Some(m) = &shown {
-            self.tv_room(&ctx, &p, screen, m, now, still);
+            self.tv_room(&ctx, &p, screen, m, now, still, &HEADLINE);
         }
         p.rect_filled(screen, 0, C::from_black_alpha(110));
         // The heading.

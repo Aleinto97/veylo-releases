@@ -106,8 +106,9 @@ players); never your account, history or settings.
   from `s4.anilist.co`), and the anime id maps `arm.haglund.dev` and `api.ani.zip`. Add-ons and
   these services can name pictures on other servers, which are then loaded from there.
 - **Search:** what you type is answered first by an index inside the app, on your device, and then
-  sent to the catalogs you have (Cinemeta, Kitsu and add-ons with search). Opening a person's page
-  asks Wikidata and Wikipedia about that person.
+  sent to the catalogs you have (Cinemeta, Kitsu and add-ons with search). When the index has
+  nothing called what you typed, ElfHosted's TMDB add-on is asked for it too. Opening a person's
+  page asks Wikidata and Wikipedia about that person.
 - **During playback:** the stream addresses your add-ons return; subtitles from the OpenSubtitles
   add-on (`opensubtitles-v3.strem.io`); intro/credits markers from IntroDB (`api.introdb.app`),
   AniSkip (`api.aniskip.com`) and Kitsu (`kitsu.app`).

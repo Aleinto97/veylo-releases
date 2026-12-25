@@ -55,7 +55,10 @@ enum Msg {
     /// A projection fitted to the titles embedded since that ranking.
     PicksSpace(u64, Box<brain::Space>),
     MoodApplied(String, Option<Vec<f32>>),
-    Results(u64, Result<(Films, Vec<String>), ()>),
+    /// The catalogs' answer to a search; `true` when TMDB is still being asked.
+    Results(u64, Result<(Films, Vec<String>), ()>, bool),
+    /// What TMDB adds to it.
+    Wider(u64, Films),
     /// What the index inside the app answers to the words in Search.
     Answer(Box<finder::Answer>),
     /// What the services add to a genre's or a person's page.
@@ -473,8 +476,9 @@ pub struct App {
     untaught: Vec<(u64, brain::Lesson)>,
     /// What Search shows: the index's titles and the catalogs', in one order (see `finder`).
     results: Films,
-    /// The catalogs' own answer to `submitted`.
+    /// The catalogs' own answer to `submitted`, and what TMDB knows by those words.
     online: Films,
+    wider: Films,
     /// The index's answer to the words typed.
     answer: Arc<finder::Answer>,
     /// People to meet before anything is typed, and the library revision they were chosen for.
@@ -627,6 +631,7 @@ impl App {
             untaught: vec![],
             results: vec![],
             online: vec![],
+            wider: vec![],
             answer: Default::default(),
             faces: Default::default(),
             place: None,
@@ -1089,13 +1094,34 @@ impl App {
         let vibe = self.vibe;
         let jobs = self.jobs.clone();
         self.search_job = Some(backend::runtime().unwrap().spawn(async move {
+            let mut wider = false;
             let result = if vibe {
                 // The model on this device reads English: a prompt of ours goes to it in English.
                 backend::semantic_search(crate::lang::english(&query).to_owned())
                     .await
                     .map(|list| (films(list), Vec::new()))
             } else {
-                backend::search(query.clone()).await.map(|r| {
+                let words = query.clone();
+                let beyond = tokio::task::spawn_blocking(move || finder::Beyond::of(&words))
+                    .await
+                    .unwrap_or_default();
+                wider = beyond.unsure;
+                if wider {
+                    // Slower than the catalogs, so their answer does not wait for it.
+                    let (jobs, words) = (jobs.clone(), query.clone());
+                    tokio::spawn(async move {
+                        let more = films(backend::tmdb_search(words).await);
+                        jobs.post(Msg::Wider(id, more));
+                    });
+                }
+                let mut answer = backend::search(query.clone()).await;
+                // A misspelt name means nothing to a catalog: it is asked for the right one.
+                if let Some(read) = beyond.read_as {
+                    if answer.as_ref().is_ok_and(|a| a.results.is_empty()) {
+                        answer = backend::search(read).await;
+                    }
+                }
+                answer.map(|r| {
                     let failed = r.failed;
                     let ranked: Vec<Media> = backend::rank_search_results(&query, r.results)
                         .into_iter()
@@ -1104,7 +1130,7 @@ impl App {
                     (films(ranked), failed)
                 })
             };
-            jobs.post(Msg::Results(id, result.map_err(|_| ())));
+            jobs.post(Msg::Results(id, result.map_err(|_| ()), wider));
         }));
     }
     fn open(&mut self, m: Film) {
@@ -2057,13 +2083,15 @@ impl App {
                         None => self.programme = None,
                     }
                 }
-                Msg::Results(id, result) if id == self.search_id => {
+                Msg::Results(id, result, wider) if id == self.search_id => {
                     self.searching = false;
                     match result {
                         Ok((list, failed)) => {
                             self.submitted = self.query.trim().to_owned();
                             self.catalogs_answered(list);
                             self.search_failed_addons = failed;
+                            // Nothing found is not said while TMDB may still have it.
+                            self.searching = wider && self.results.is_empty();
                         }
                         // The index has answered already: the catalogs are not missed.
                         Err(_) if !self.vibe && !self.answer.is_empty() => {
@@ -2079,6 +2107,13 @@ impl App {
                                 tr!("Catalog search unavailable. Try again.")
                             });
                         }
+                    }
+                }
+                Msg::Wider(id, list) if id == self.search_id && !self.vibe => {
+                    self.tmdb_answered(list);
+                    // The catalogs have answered these words already.
+                    if self.submitted == self.query.trim() {
+                        self.searching = false;
                     }
                 }
                 Msg::Answer(answer) => self.answered(*answer),

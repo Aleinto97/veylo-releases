@@ -3,45 +3,13 @@
 //! A name answers when every word typed starts one of its words, in any order. The nearest
 //! answers come first: the whole name, a name that begins with the words (after its article),
 //! the words in their order, the words scattered; among those as near, the best known. Accents,
-//! capitals, apostrophes, hyphens and joined words do not matter ("spiderman", "laereo"), and a
-//! word nothing starts with is read as the closest one that exists ("leonrado").
+//! capitals, apostrophes, hyphens and joined words do not matter ("spiderman", "di caprio").
+//! What that does not find for sure is looked for as it sounds (`heard.rs`).
+use super::heard::{letters, look_near, sound};
+use super::who::person_near;
 use super::*;
 use std::{collections::HashMap, sync::OnceLock};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
-
-/// What a person does, as it is said beside their name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Role {
-    Actor { woman: bool },
-    Director,
-    ActorDirector { woman: bool },
-    DirectorActor { woman: bool },
-}
-impl Role {
-    /// Directing is what they are known for first.
-    pub(crate) fn mostly_directs(self) -> bool {
-        matches!(self, Role::Director | Role::DirectorActor { .. })
-    }
-    pub(crate) fn woman(self) -> bool {
-        match self {
-            Role::Actor { woman }
-            | Role::ActorDirector { woman }
-            | Role::DirectorActor { woman } => woman,
-            Role::Director => false,
-        }
-    }
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Role::Actor { woman: false } => tr!("Actor"),
-            Role::Actor { woman: true } => tr!("Actress"),
-            Role::Director => tr!("Director"),
-            Role::ActorDirector { woman: false } => tr!("Actor and director"),
-            Role::ActorDirector { woman: true } => tr!("Actress and director"),
-            Role::DirectorActor { woman: false } => tr!("Director and actor"),
-            Role::DirectorActor { woman: true } => tr!("Director and actress"),
-        }
-    }
-}
 
 /// Letters as they are compared: small, without accents, words apart by one space, sequels'
 /// numbers in figures ("Rocky II" is "rocky 2").
@@ -55,6 +23,7 @@ pub(crate) fn fold(text: &str) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
+        let part = PARTS.contains(&out.trim_end().rsplit(' ').next().unwrap_or_default());
         out.push_str(match word.as_str() {
             "ii" => "2",
             "iii" => "3",
@@ -62,6 +31,7 @@ pub(crate) fn fold(text: &str) -> String {
             "vii" => "7",
             "viii" => "8",
             "ix" => "9",
+            w if part => figure(w),
             w => w,
         });
         word.clear();
@@ -85,84 +55,147 @@ pub(crate) fn fold(text: &str) -> String {
     close(&mut word, &mut out);
     out
 }
+/// Words after which a number is meant, however it is written: "Part Two", "Parte due", "Vol. I".
+const PARTS: [&str; 14] = [
+    "part", "parte", "chapter", "capitolo", "volume", "vol", "episode", "episodio", "act", "atto",
+    "season", "stagione", "book", "libro",
+];
+/// A number in figures, when the word is one.
+pub(super) fn figure(word: &str) -> &str {
+    match word {
+        "i" | "one" | "uno" | "primo" | "prima" => "1",
+        "two" | "due" | "secondo" | "seconda" => "2",
+        "three" | "tre" | "terzo" | "terza" => "3",
+        "four" | "quattro" => "4",
+        "v" | "five" | "cinque" => "5",
+        "vi" | "six" | "sei" => "6",
+        "seven" | "sette" => "7",
+        "eight" | "otto" => "8",
+        "nine" | "nove" => "9",
+        "x" | "ten" | "dieci" => "10",
+        "eleven" | "undici" => "11",
+        "twelve" | "dodici" => "12",
+        w => w,
+    }
+}
 /// Words a title may begin with that nobody types.
-const ARTICLES: [&str; 14] = [
+pub(super) const ARTICLES: [&str; 14] = [
     "the", "a", "an", "il", "lo", "la", "i", "gli", "le", "l", "un", "uno", "una", "el",
 ];
-
-/// Folded names, one a line, and whose each line is.
+/// Words that are often typed where a name has none, or another one.
+pub(super) const LITTLE: [&str; 38] = [
+    "the", "a", "an", "of", "and", "in", "on", "to", "il", "lo", "la", "i", "gli", "le", "l", "un",
+    "uno", "una", "e", "ed", "di", "da", "de", "del", "della", "dei", "degli", "delle", "d", "con",
+    "per", "nel", "nella", "al", "el", "y", "et", "und",
+];
+/// Texts one after the other, each by its place.
 #[derive(Default)]
-struct Names {
+pub(super) struct Texts {
     text: String,
-    /// Where each line begins, and one past the last.
     starts: Vec<u32>,
-    whose: Vec<u16>,
+}
+impl Texts {
+    fn push(&mut self, text: &str) -> u32 {
+        self.starts.push(self.text.len() as u32);
+        self.text.push_str(text);
+        self.starts.len() as u32 - 1
+    }
+    pub(super) fn get(&self, i: usize) -> &str {
+        let end = self.starts.get(i + 1);
+        &self.text[self.starts[i] as usize..end.map_or(self.text.len(), |e| *e as usize)]
+    }
+}
+/// Every different word of the names: as it is written and as it sounds.
+#[derive(Default)]
+pub(super) struct Words {
+    pub written: Texts,
+    pub sounds: Texts,
+    /// The letters in the sound of each, a bit for one: what lacks too many is not compared.
+    pub letters: Vec<u32>,
+}
+/// Folded names, one a line, whose each line is and the words it is made of.
+#[derive(Default)]
+pub(super) struct Names {
+    lines: Texts,
+    pub whose: Vec<u16>,
+    /// The words of all the lines, by their places in [`Words`], and where each line's begin.
+    words: Vec<u32>,
+    first: Vec<u32>,
 }
 impl Names {
-    fn push(&mut self, name: &str, whose: u16) {
-        self.starts.push(self.text.len() as u32);
+    fn push(&mut self, name: &str, whose: u16, words: &mut Words, known: &mut Known) {
+        let name = fold(name);
+        self.lines.push(&name);
         self.whose.push(whose);
-        self.text.push_str(&fold(name));
+        self.first.push(self.words.len() as u32);
+        for w in name.split(' ').filter(|w| !w.is_empty()) {
+            let place = known.get(w).copied().unwrap_or_else(|| {
+                let sound = sound(w);
+                words.letters.push(letters(&sound));
+                words.sounds.push(&sound);
+                let place = words.written.push(w);
+                known.insert(w.to_owned(), place);
+                place
+            });
+            self.words.push(place);
+        }
     }
-    fn done(mut self) -> Self {
-        self.starts.push(self.text.len() as u32);
-        self
+    pub(super) fn line(&self, i: usize) -> &str {
+        self.lines.get(i)
     }
-    fn line(&self, i: usize) -> &str {
-        &self.text[self.starts[i] as usize..self.starts[i + 1] as usize]
+    pub(super) fn words_of(&self, i: usize) -> &[u32] {
+        let end = self.first.get(i + 1);
+        &self.words[self.first[i] as usize..end.map_or(self.words.len(), |e| *e as usize)]
     }
-    fn iter(&self) -> impl Iterator<Item = (&str, u16)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, u16)> {
         let whose = self.whose.iter().enumerate();
         whose.map(|(i, whose)| (self.line(i), *whose))
     }
 }
-struct Lists {
-    titles: Names,
-    people: Names,
+/// The places of the words met so far, while the lists are made.
+type Known = HashMap<String, u32>;
+pub(super) struct Lists {
+    pub titles: Names,
+    pub people: Names,
     /// The people in the order of their names, for finding one by the whole of it.
-    by_name: Vec<u16>,
-    /// Every word of the people's names and of the titles, for reading a mistyped one.
-    words: Vec<(String, f32)>,
+    pub by_name: Vec<u16>,
+    pub words: Words,
 }
 static LISTS: OnceLock<Lists> = OnceLock::new();
-fn lists() -> &'static Lists {
+pub(super) fn lists() -> &'static Lists {
     LISTS.get_or_init(|| {
         let a = atlas();
         let (mut titles, mut people) = (Names::default(), Names::default());
-        let mut words: HashMap<String, f32> = HashMap::new();
+        let (mut words, mut known) = (Words::default(), Known::new());
         for t in a.all() {
             let i = usize::from(t.0);
             for at in [a.name.u32(i), a.name_it.u32(i), a.name_own.u32(i)] {
                 if let Some(name) = a.text(at) {
-                    titles.push(name, t.0);
+                    titles.push(name, t.0, &mut words, &mut known);
                 }
             }
         }
         for p in 0..a.people as u16 {
-            people.push(Person(p).name(), p);
+            people.push(Person(p).name(), p, &mut words, &mut known);
         }
-        let (titles, people) = (titles.done(), people.done());
-        let mut by_name: Vec<u16> = (0..a.people as u16).collect();
-        by_name.sort_by(|x, y| people.line((*x).into()).cmp(people.line((*y).into())));
-        let known = titles
-            .iter()
-            .map(|(n, w)| (n, a.known(Title(w))))
-            .chain(people.iter().map(|(n, w)| (n, a.known_person(Person(w)))));
-        for (name, fame) in known {
-            for word in name.split(' ').filter(|w| w.len() >= 4) {
-                match words.get_mut(word) {
-                    Some(best) => *best = best.max(fame),
-                    None => {
-                        words.insert(word.to_owned(), fame);
-                    }
-                }
+        // What else they are called, after the names they go by.
+        for i in 0..a.akas {
+            if let Some(name) = a.text(a.aka.u32(i)) {
+                titles.push(name, a.aka_of.u16(i), &mut words, &mut known);
             }
         }
+        for i in 0..a.who_akas {
+            if let Some(name) = a.text(a.who_aka.u32(i)) {
+                people.push(name, a.who_aka_of.u16(i), &mut words, &mut known);
+            }
+        }
+        let mut by_name: Vec<u16> = (0..a.people as u16).collect();
+        by_name.sort_by(|x, y| people.line((*x).into()).cmp(people.line((*y).into())));
         Lists {
             titles,
             people,
             by_name,
-            words: words.into_iter().collect(),
+            words,
         }
     })
 }
@@ -175,10 +208,9 @@ pub(crate) fn warm() {
 pub(crate) fn ready() -> bool {
     LISTS.get().is_some()
 }
-
 /// How near `name` is to what was typed, 3 nearest; `None` when it does not answer. `typed` is
 /// folded, `words` its words.
-fn nearness(name: &str, typed: &str, words: &[&str]) -> Option<f32> {
+pub(super) fn nearness(name: &str, typed: &str, words: &[&str]) -> Option<f32> {
     if words.is_empty() {
         return None;
     }
@@ -200,6 +232,15 @@ fn nearness(name: &str, typed: &str, words: &[&str]) -> Option<f32> {
     if let Some(near) = begins(name).or_else(|| begins(bare)) {
         return Some(near);
     }
+    // Each begins the next word of it: "russel crow".
+    let mut parts = bare.split(' ');
+    if words.len() > 1
+        && words
+            .iter()
+            .all(|w| parts.next().is_some_and(|n| n.starts_with(w)))
+    {
+        return Some(1.8);
+    }
     // Every word typed starts a word of the name: in their order, or scattered.
     let mut from = 0;
     let mut in_order = true;
@@ -212,7 +253,11 @@ fn nearness(name: &str, typed: &str, words: &[&str]) -> Option<f32> {
             }
         }
     }
-    Some(if in_order { 1.2 } else { 1. })
+    if in_order {
+        return Some(1.2);
+    }
+    // One word of the name does not answer for two ("la la land" is not John Landis).
+    (name.split(' ').count() >= words.len()).then_some(1.)
 }
 /// Where in `name`, from `from` on, a word begins with `start`.
 fn word_at(name: &str, start: &str, from: usize) -> Option<usize> {
@@ -229,12 +274,58 @@ fn word_at(name: &str, start: &str, from: usize) -> Option<usize> {
     }
     None
 }
-/// The same letters without the spaces between them: "spider man" begins with "spiderman".
-fn begins_joined(name: &str, joined: &str) -> bool {
-    let mut letters = name.bytes().filter(|b| *b != b' ');
-    joined.bytes().all(|b| letters.next() == Some(b))
+/// Where the letters typed stand in a name when the spaces of both are left out.
+struct Run {
+    /// From its first word (or the one after its article) on, not from a later one.
+    first: bool,
+    /// Up to the end of a word, and of the whole name.
+    ends: bool,
+    last: bool,
 }
-
+/// The same letters without the spaces between them, from the beginning of one of its words on:
+/// "spider man" has "spiderman", "leonardo dicaprio" has "di caprio", "robert de niro" "deniro".
+fn run(name: &str, joined: &str) -> Option<Run> {
+    let letters = name.as_bytes();
+    let mut at = 0;
+    loop {
+        let mut rest = joined.bytes();
+        let mut next = rest.next();
+        let mut i = at;
+        while next.is_some() && i < letters.len() {
+            if letters[i] != b' ' {
+                if Some(letters[i]) != next {
+                    break;
+                }
+                next = rest.next();
+            }
+            i += 1;
+        }
+        if next.is_none() {
+            return Some(Run {
+                first: at == 0 || ARTICLES.contains(&&name[..at - 1]),
+                ends: i == letters.len() || letters[i] == b' ',
+                last: i == letters.len(),
+            });
+        }
+        at += name[at..].find(' ')? + 1;
+    }
+}
+pub(super) fn nearness_joined(name: &str, joined: &str) -> Option<f32> {
+    let letters = joined.chars().count();
+    if letters < 4 {
+        return None;
+    }
+    let run = run(name, joined)?;
+    // Short ones have to be whole words: "xmen" is the X-Men, not the beginning of anything.
+    match (run.first, run.ends) {
+        (true, true) if run.last => Some(2.8),
+        (true, true) => Some(1.9),
+        (true, false) if letters >= 6 => Some(1.7),
+        (false, true) if letters >= 5 && run.last => Some(1.6),
+        (false, _) if letters >= 6 => Some(1.1),
+        _ => None,
+    }
+}
 /// How near a name from elsewhere is to what was typed: the score [`search`] gives its own names
 /// before their fame, so the two can be put in one order. `None` when it does not answer.
 pub(crate) fn near_name(name: &str, query: &str) -> Option<f32> {
@@ -242,7 +333,6 @@ pub(crate) fn near_name(name: &str, query: &str) -> Option<f32> {
     let words: Vec<&str> = typed.split(' ').filter(|w| !w.is_empty()).collect();
     nearness(&fold(name), &typed, &words)
 }
-
 /// What the index answers to a search.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Found {
@@ -251,186 +341,176 @@ pub(crate) struct Found {
     pub people: Vec<Person>,
     /// The first person answers better than any title does: the search is for them.
     pub person_first: bool,
-    /// What was read instead of a word nothing starts with.
+    /// What the words were read as, when nothing is called what was typed.
     pub read_as: Option<String>,
+    /// A name is just what was typed, or, read as it sounds, the whole of it is somebody's or a
+    /// title's: the words ask for nothing else.
+    pub sure: bool,
     /// The words are the whole name of the first title.
     pub named: Option<Title>,
 }
 const TITLES: usize = 60;
 const PEOPLE: usize = 12;
-
-/// Everything the index has for `query`, nearest first.
-pub(crate) fn search(query: &str) -> Found {
+/// What answers, with its score, nearest first.
+#[derive(Default)]
+pub(super) struct Hits {
+    pub titles: Vec<(f32, u16)>,
+    pub people: Vec<(f32, u16)>,
+    /// How near the nearest name is, whoever's it is.
+    pub near: f32,
+    /// How many there were before the farther ones were left out.
+    pub all: usize,
+    /// The best of them is the whole of what was typed, read as it sounds.
+    pub entire: bool,
+}
+impl Hits {
+    /// Nobody wants the words read another way: a name is what was typed, or begins with it, and
+    /// is not one nobody knows.
+    fn sure(&self) -> bool {
+        self.near >= 1.9 && self.best() >= 2.6
+    }
+    pub(super) fn best(&self) -> f32 {
+        let of = |list: &[(f32, u16)]| list.first().map_or(0., |h| h.0);
+        of(&self.titles).max(of(&self.people))
+    }
+    /// The nearest first, and no more than are looked at.
+    pub(super) fn sorted(mut self) -> Self {
+        for (list, most) in [(&mut self.titles, TITLES), (&mut self.people, PEOPLE)] {
+            list.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+            list.truncate(most);
+        }
+        self
+    }
+    /// Both, each once by its better score.
+    fn and(mut self, other: Self) -> Self {
+        for (list, more) in [
+            (&mut self.titles, other.titles),
+            (&mut self.people, other.people),
+        ] {
+            for (score, whose) in more {
+                match list.iter_mut().find(|h| h.1 == whose) {
+                    Some(h) => h.0 = h.0.max(score),
+                    None => list.push((score, whose)),
+                }
+            }
+        }
+        self.sorted()
+    }
+}
+/// Everything the index has for `query`, nearest first. With `forgiving`, words that name nothing
+/// are read as they sound and with a slip in them.
+pub(crate) fn search(query: &str, forgiving: bool) -> Found {
     let typed = fold(query);
     // One letter answers with half the index.
     if typed.chars().count() < 2 {
         return Found::default();
     }
-    let found = look(&typed);
-    if !found.titles.is_empty() || !found.people.is_empty() {
-        return found;
+    let hits = look(&typed);
+    if hits.sure() {
+        return Found {
+            sure: true,
+            ..found(hits, &typed, None)
+        };
     }
-    let Some(read) = mended(&typed) else {
-        return found;
-    };
-    let mut found = look(&read);
-    if !found.titles.is_empty() || !found.people.is_empty() {
-        found.read_as = Some(read);
+    if !forgiving {
+        return found(hits, &typed, None);
     }
-    found
+    let (near, read) = look_near(&typed);
+    let entire = near.entire;
+    // As it is written comes before as it may have been meant, unless that is much the better.
+    if near.best() < hits.best() + 0.3 {
+        return found(hits, &typed, None);
+    }
+    Found {
+        sure: entire,
+        ..found(hits.and(near), &typed, read.filter(|r| *r != typed))
+    }
 }
-fn look(typed: &str) -> Found {
+/// Each one once, by its nearest name.
+pub(super) fn once(hits: impl Iterator<Item = (f32, u16)>) -> Vec<(f32, u16)> {
+    let mut best: HashMap<u16, f32> = HashMap::new();
+    for (score, whose) in hits {
+        let kept = best.entry(whose).or_insert(score);
+        *kept = kept.max(score);
+    }
+    best.into_iter().map(|(whose, s)| (s, whose)).collect()
+}
+/// How well known one is, as it counts beside how near its name is. Fame decides among names as
+/// near, and lets a very well-known one pass a forgotten one that is a little nearer.
+pub(super) fn title_fame(t: u16) -> f32 {
+    1.6 * atlas().known(Title(t))
+}
+pub(super) fn person_fame(p: u16) -> f32 {
+    1.6 * atlas().known_person(Person(p))
+}
+/// What answers the words as they are written.
+fn look(typed: &str) -> Hits {
     let a = atlas();
     let lists = lists();
     let words: Vec<&str> = typed.split(' ').collect();
     let joined: String = words.concat();
-    let near = |name: &str| {
-        nearness(name, typed, &words).or_else(|| {
-            // Six letters at least: shorter ones begin too many joined names.
-            (joined.len() >= 6 && begins_joined(name, &joined)).then_some(1.7)
-        })
-    };
-    // Each title once, by its nearest name. Fame decides among names as near, and lets a very
-    // well-known title pass a forgotten one that is a little nearer.
-    let mut best: HashMap<u16, f32> = HashMap::new();
-    let mut keep = |whose: u16, score: f32| {
-        best.entry(whose)
-            .and_modify(|s| *s = s.max(score))
-            .or_insert(score);
-    };
-    for (name, whose) in lists.titles.iter() {
-        if let Some(near) = near(name) {
-            let t = Title(whose);
-            // What is not for a shelf answers to its whole name only.
-            if near < 2.9 && a.is(t, HIDDEN) {
-                continue;
-            }
-            keep(whose, near + 1.6 * a.known(t));
+    let mut nearest: f32 = 0.;
+    let titles = lists.titles.iter().filter_map(|(name, whose)| {
+        let near = nearness(name, typed, &words).or_else(|| nearness_joined(name, &joined))?;
+        // What is not for a shelf answers to its whole name only.
+        if near < 2.9 && a.is(Title(whose), HIDDEN) {
+            return None;
         }
+        nearest = nearest.max(near);
+        Some((near + title_fame(whose), whose))
+    });
+    let titles = once(titles);
+    let people = lists.people.iter().filter_map(|(name, whose)| {
+        let near = person_near(name, typed, &words, &joined)?;
+        nearest = nearest.max(near);
+        Some((near + person_fame(whose), whose))
+    });
+    Hits {
+        people: once(people),
+        titles,
+        near: nearest,
+        all: 0,
+        entire: false,
     }
-    let mut titles: Vec<(f32, u16)> = best.drain().map(|(t, s)| (s, t)).collect();
-    let mut people: Vec<(f32, u16)> = lists
-        .people
-        .iter()
-        .filter_map(|(name, whose)| {
-            let near = near(name)?;
-            // A surname alone is how most people are looked for.
-            let surname = name.rsplit_once(' ').is_some_and(|(_, last)| last == typed);
-            let near = if surname { near.max(2.4) } else { near };
-            Some((near + 1.6 * a.known_person(Person(whose)), whose))
-        })
-        .collect();
-    let first = |list: &mut Vec<(f32, u16)>, most: usize| {
-        list.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-        list.truncate(most);
-    };
-    first(&mut titles, TITLES);
-    first(&mut people, PEOPLE);
+    .sorted()
+}
+fn found(hits: Hits, typed: &str, read_as: Option<String>) -> Found {
+    let a = atlas();
+    let typed = read_as.as_deref().unwrap_or(typed);
+    let words: Vec<&str> = typed.split(' ').collect();
+    let Hits {
+        titles, mut people, ..
+    } = hits;
     // Of people, only those near enough: "la" is no search for Laura.
     if typed.chars().count() < 3 {
         people.clear();
     }
+    let named = titles.first().map(|(_, t)| Title(*t)).filter(|t| {
+        let i = usize::from(t.0);
+        [a.name.u32(i), a.name_it.u32(i), a.name_own.u32(i)]
+            .into_iter()
+            .filter_map(|at| a.text(at))
+            .any(|name| nearness(&fold(name), typed, &words) >= Some(2.9))
+    });
     let top = people.first().map_or(0., |p| p.0);
-    people.retain(|p| p.0 >= 1.3 && p.0 >= top - 1.4);
+    // Who only happens to have a word like it is not looked for with a title's whole name.
+    let title = titles
+        .first()
+        .filter(|_| named.is_some())
+        .map_or(0., |t| t.0);
+    people.retain(|p| p.0 >= 1.3 && p.0 >= top - 1.4 && p.0 >= title - 1.6);
     Found {
         person_first: match (people.first(), titles.first()) {
             (Some(p), Some(t)) => p.0 > t.0,
             (Some(_), None) => true,
             _ => false,
         },
-        named: titles.first().map(|(_, t)| Title(*t)).filter(|t| {
-            let i = usize::from(t.0);
-            [a.name.u32(i), a.name_it.u32(i), a.name_own.u32(i)]
-                .into_iter()
-                .filter_map(|at| a.text(at))
-                .any(|name| nearness(&fold(name), typed, &words) >= Some(2.9))
-        }),
+        named,
         titles: titles.into_iter().map(|(s, t)| (s, Title(t))).collect(),
         people: people.into_iter().map(|(_, p)| Person(p)).collect(),
-        read_as: None,
+        read_as,
+        sure: false,
     }
-}
-/// The words typed with each one nothing starts with read as the closest word there is.
-fn mended(typed: &str) -> Option<String> {
-    let lists = lists();
-    let known = |w: &str| {
-        w.chars().count() < 4 || lists.words.iter().any(|(known, _)| known.starts_with(w))
-    };
-    let mut changed = false;
-    let mended: Vec<String> = typed
-        .split(' ')
-        .map(|w| {
-            if known(w) {
-                return w.to_owned();
-            }
-            match closest(w, &lists.words) {
-                Some(other) => {
-                    changed = true;
-                    other
-                }
-                None => w.to_owned(),
-            }
-        })
-        .collect();
-    changed.then(|| mended.join(" "))
-}
-/// The best-known word one slip away from `typed` (two in a long one).
-fn closest(typed: &str, words: &[(String, f32)]) -> Option<String> {
-    let typed: Vec<char> = typed.chars().collect();
-    let most = if typed.len() >= 8 { 2 } else { 1 };
-    words
-        .iter()
-        .filter(|(w, _)| w.len().abs_diff(typed.len()) <= most + 4)
-        .filter_map(|(w, fame)| {
-            let word: Vec<char> = w.chars().collect();
-            // Typed in part, a word is held against as much of the other one.
-            let slips = slips(&typed, &word, most)?;
-            let left = word.len().abs_diff(typed.len()) as f32;
-            Some((slips as f32 + 0.12 * left - 0.9 * fame, w))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, w)| w.clone())
-}
-/// How many letters were missed, added, changed or swapped between `typed` and the beginning of
-/// `word`; `None` for more than `most`.
-fn slips(typed: &[char], word: &[char], most: usize) -> Option<usize> {
-    let (n, m) = (typed.len(), word.len().min(typed.len() + most));
-    let mut before: Vec<usize> = vec![];
-    let mut last: Vec<usize> = (0..=m).collect();
-    for i in 1..=n {
-        let mut row = vec![i; m + 1];
-        for j in 1..=m {
-            let same = usize::from(typed[i - 1] != word[j - 1]);
-            row[j] = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + same);
-            if i > 1 && j > 1 && typed[i - 1] == word[j - 2] && typed[i - 2] == word[j - 1] {
-                row[j] = row[j].min(before[j - 2] + 1);
-            }
-        }
-        if row.iter().min().is_none_or(|least| *least > most) {
-            return None;
-        }
-        before = std::mem::replace(&mut last, row);
-    }
-    last.into_iter().min().filter(|s| *s <= most)
-}
-impl Atlas {
-    /// The best-known person of exactly this name.
-    pub(super) fn person_named(&self, name: &str) -> Option<Person> {
-        let name = fold(name);
-        let Lists {
-            people, by_name, ..
-        } = lists();
-        let first = by_name.partition_point(|p| people.line((*p).into()) < name.as_str());
-        by_name[first..]
-            .iter()
-            .take_while(|p| people.line((**p).into()) == name)
-            .map(|p| Person(*p))
-            .max_by(|x, y| self.known_person(*x).total_cmp(&self.known_person(*y)))
-    }
-}
-/// The person a title page names, when the index has them.
-pub(crate) fn person_named(name: &str) -> Option<Person> {
-    atlas().person_named(name)
 }
 
 #[cfg(test)]
@@ -447,6 +527,9 @@ mod tests {
         assert_eq!(fold("Rocky III"), "rocky 3");
         assert_eq!(fold("Spider-Man: No Way Home"), "spider man no way home");
         assert_eq!(fold("Così è (se vi pare)"), "cosi e se vi pare");
+        assert_eq!(fold("Dune - Parte due"), "dune parte 2");
+        assert_eq!(fold("The Godfather Part III"), "the godfather part 3");
+        assert_eq!(fold("Due cuori e una capanna"), "due cuori e una capanna");
         assert_eq!(fold("Łukasz Żal"), "lukasz zal");
     }
 
@@ -467,29 +550,26 @@ mod tests {
         assert!(begins > part && part > ordered && ordered > scattered);
         assert_eq!(near("the godfather", "father"), None, "not inside a word");
         assert_eq!(near("the godfather", "god mother"), None);
-        assert!(begins_joined("spider man no way home", "spiderman"));
-        assert!(begins_joined(
-            "mamma ho perso l aereo",
-            "mammahopersolaereo"
-        ));
-        assert!(!begins_joined("spider", "spiderman"));
+        assert_eq!(
+            near("john landis", "la la land"),
+            None,
+            "one word is not two"
+        );
     }
 
     #[test]
-    fn slips_are_counted_against_the_beginning_of_a_word() {
-        let of = |a: &str, b: &str, most| {
-            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-            slips(&a, &b, most)
-        };
-        assert_eq!(
-            of("leonrado", "leonardo", 2),
-            Some(1),
-            "two letters swapped"
-        );
-        assert_eq!(of("sorentino", "sorrentino", 2), Some(1), "one missed");
-        assert_eq!(of("padrono", "padrino", 1), Some(1), "one changed");
-        assert_eq!(of("tarantno", "tarantino", 2), Some(1));
-        assert_eq!(of("scorses", "scorsese", 1), Some(0), "typed in part");
-        assert_eq!(of("matrix", "inception", 2), None);
+    fn joined_and_parted_words_are_the_same() {
+        let near = |name: &str, typed: &str| nearness_joined(name, typed).unwrap_or(0.);
+        assert_eq!(near("top gun", "topgun"), 2.8);
+        assert!(near("spider man no way home", "spiderman") > 1.8);
+        assert!(near("mamma ho perso l aereo", "mammahopersolaereo") > 2.);
+        assert!(near("the x files", "xfiles") > 2.);
+        assert_eq!(near("spider", "spiderman"), 0.);
+        // From a later word on, and to the end: a surname.
+        assert_eq!(near("robert de niro", "deniro"), 1.6);
+        assert_eq!(near("leonardo dicaprio", "dicaprio"), 1.6);
+        // A few letters have to be whole words.
+        assert!(near("x men apocalypse", "xmen") > 1.8);
+        assert_eq!(near("x menace", "xmen"), 0.);
     }
 }

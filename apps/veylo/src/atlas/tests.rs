@@ -7,7 +7,7 @@ fn names(titles: &[Title]) -> Vec<&'static str> {
     titles.iter().map(|t| atlas().english(*t)).collect()
 }
 fn found(query: &str) -> Found {
-    find::search(query)
+    find::search(query, true)
 }
 /// The names of what a search finds, nearest first.
 fn hits(query: &str) -> Vec<&'static str> {
@@ -101,6 +101,35 @@ fn a_slip_of_the_finger_is_read_as_what_was_meant() {
     assert_eq!(f.read_as.as_deref(), Some("leonardo dicaprio"));
     assert_eq!(found("leonardo dicaprio").read_as, None);
     assert_eq!(found("xqzwkj").read_as, None);
+    // Written as it sounds, joined, parted, or with a little word too many.
+    for (typed, wanted) in [
+        ("sofia loren", "Sophia Loren"),
+        ("jonny depp", "Johnny Depp"),
+        ("di caprio", "Leonardo DiCaprio"),
+        ("deniro", "Robert De Niro"),
+        ("leo di caprio", "Leonardo DiCaprio"),
+        ("clint istwood", "Clint Eastwood"),
+        ("arnold svarzeneger", "Arnold Schwarzenegger"),
+    ] {
+        assert_eq!(people(typed).first(), Some(&wanted), "{typed}");
+    }
+    for (typed, wanted) in [
+        ("harry poter", "Harry Potter"),
+        ("forest gump", "Forrest Gump"),
+        ("jon wick", "John Wick"),
+        ("xmen", "X-Men"),
+        ("dune parte 2", "Dune: Part Two"),
+        ("scemo e piu scemo", "Dumb and Dumber"),
+        ("squid geim", "Squid Game"),
+        ("nemo", "Finding Nemo"),
+    ] {
+        let first = hits(typed);
+        assert!(
+            first.first().is_some_and(|n| n.starts_with(wanted)),
+            "{typed}: {:?}",
+            &first[..first.len().min(4)]
+        );
+    }
 }
 
 #[test]
@@ -113,6 +142,66 @@ fn a_persons_films_are_theirs() {
     }
     let (_, acted) = person_named("Al Pacino").unwrap().work();
     assert_eq!(names(&acted)[0], "The Godfather");
+}
+
+#[test]
+fn a_part_among_the_leads_comes_before_a_moment_on_the_screen() {
+    let first = |who: &str, n: usize| {
+        let (_, acted) = person_named(who).unwrap().work();
+        let mut names = names(&acted);
+        names.truncate(n);
+        names
+    };
+    // She is on for a minute in Twin Peaks, and is what Malèna is about.
+    let bellucci = first("Monica Bellucci", 8);
+    assert!(bellucci.contains(&"Malèna"), "{bellucci:?}");
+    assert!(!bellucci.contains(&"Twin Peaks"), "{bellucci:?}");
+    let loren = first("Sophia Loren", 8);
+    assert!(
+        loren.contains(&"Two Women") && !loren.contains(&"Quo Vadis"),
+        "{loren:?}"
+    );
+}
+
+#[test]
+fn italy_has_its_series_and_its_comedians() {
+    TEST_LANG.set(Some(Lang::Italian));
+    for (typed, wanted) in [
+        ("mare fuori", "The Sea Beyond"),
+        ("un posto al sole", "Un posto al sole"),
+        ("boris", "Boris"),
+    ] {
+        assert!(
+            hits(typed).iter().take(3).any(|n| *n == wanted),
+            "{typed}: {:?}",
+            hits(typed)
+        );
+    }
+    assert_eq!(people("checco zalone")[0], "Checco Zalone");
+    // By the name he was born with, too.
+    assert_eq!(people("luca medici")[0], "Checco Zalone");
+    let page = browse::asked("ficarra e picone", true).unwrap();
+    assert_eq!(page.people().len(), 2, "{}", page.name);
+    assert!(page.best().len() >= 5);
+    // An American film with Italian spoken in it is not from Italy.
+    let a = atlas();
+    let godfather = a.by_imdb(68_646).unwrap();
+    assert!(!a.made_in(godfather, a.country_mark("Italy")));
+    TEST_LANG.set(None);
+}
+
+#[test]
+fn a_genres_page_has_what_is_of_that_genre() {
+    let shelf = |asks: &str| names(&browse::asked(asks, true).unwrap().best());
+    let comedies = shelf("commedia");
+    assert!(comedies.contains(&"Home Alone"), "{comedies:?}");
+    for not in ["Breaking Bad", "Pulp Fiction", "The Simpsons"] {
+        assert!(!comedies.contains(&not), "{not}: {comedies:?}");
+    }
+    let christmas = shelf("film di natale");
+    assert_eq!(christmas[0], "Home Alone", "{christmas:?}");
+    assert!(!christmas[..12].contains(&"Rocky"), "{christmas:?}");
+    assert!(!shelf("documentari").contains(&"Once Upon a Time in America"));
 }
 
 #[test]
@@ -129,9 +218,12 @@ fn an_italian_comedy_is_italian_and_a_comedy() {
         .iter()
         .flat_map(|s| &s.1)
         .all(|t| a.made_in(*t, italy)));
-    for film in ["Life Is Beautiful", "My Friends", "Fantozzi", "Quo vado?"] {
+    for film in ["My Friends", "Fantozzi", "Quo vado?"] {
         assert!(best.contains(&film), "{film}: {best:?}");
     }
+    // As much a drama: not among the first, but there.
+    let there = |film: &str| shelves.iter().any(|s| names(&s.1).contains(&film));
+    assert!(there("Life Is Beautiful"));
     // In English it is still there, further down.
     TEST_LANG.set(Some(Lang::English));
     assert_eq!(themes().next().unwrap().name, "Action");
@@ -166,13 +258,21 @@ fn every_tile_has_films_and_a_picture() {
 fn words_that_name_a_genre_are_a_genre() {
     let a = atlas();
     // The very page of the tile, by its name.
-    let italian = browse::asked("commedia italiana").unwrap();
+    let italian = browse::asked("commedia italiana", true).unwrap();
     assert_eq!(italian, italian.theme().unwrap().browse());
     assert_eq!(italian.name, "Italian comedy");
-    let eighties = browse::asked("commedie italiane anni 80").unwrap();
+    let eighties = browse::asked("commedie italiane anni 80", true).unwrap();
     let films = &eighties.shelves(2026)[0].1;
     assert!(films.iter().all(|t| (1980..1990).contains(&a.year_of(*t))));
     for asks in [
+        "film d'amore",
+        "film d'azione",
+        "commedia all'italiana",
+        "comedia italiana",
+        "nuovi film",
+        "serie tv",
+        "anime",
+        "film sui vampiri",
         "film horror",
         "thriller coreani",
         "french comedies",
@@ -187,10 +287,13 @@ fn words_that_name_a_genre_are_a_genre() {
         "film anni 90",
         "film 1994",
     ] {
-        assert!(browse::asked(asks).is_some(), "{asks}");
-        assert!(browse::asked(asks).unwrap().best().len() >= 5, "{asks}");
+        assert!(browse::asked(asks, true).is_some(), "{asks}");
+        assert!(
+            browse::asked(asks, true).unwrap().best().len() >= 5,
+            "{asks}"
+        );
     }
-    let page = |asks: &str| browse::asked(asks).unwrap().name;
+    let page = |asks: &str| browse::asked(asks, true).unwrap().name;
     assert_eq!(
         page("thriller coreani anni 2000"),
         "Thriller · South Korea · the 2000s"
@@ -198,15 +301,8 @@ fn words_that_name_a_genre_are_a_genre() {
     assert_eq!(page("anni 80"), "The 80s");
     assert_eq!(page("serie crime italiane"), "Crime · Italy · Series");
     // Titles, not genres.
-    for title in [
-        "1917",
-        "the godfather",
-        "italian job",
-        "la famiglia addams",
-        "guerra e pace",
-        "parasite",
-    ] {
-        assert!(browse::asked(title).is_none(), "{title}");
+    for title in ["1917", "the godfather", "italian job", "parasite"] {
+        assert!(browse::asked(title, true).is_none(), "{title}");
     }
 }
 

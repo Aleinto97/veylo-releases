@@ -419,11 +419,20 @@ impl App {
                 lines.push(Line::new(key, work_name(who), Cards::Films(films)));
             }
         };
+        // What the people asked for made together, or of the kind asked for, before the rest.
+        let named = answer
+            .asked
+            .as_ref()
+            .filter(|(b, _)| !b.people().is_empty());
+        if let Some((asked, films)) = named {
+            let films = Cards::Films(films.clone());
+            lines.push(Line::new("asked", asked.name.clone(), films));
+        }
         if answer.person_first {
             people(&mut lines, &mut self.tv.search);
         }
         let mut tiles: Vec<Tile> = vec![];
-        if let Some((asked, films)) = &answer.asked {
+        if let Some((asked, films)) = answer.asked.as_ref().filter(|_| named.is_none()) {
             if asked.theme().is_none() {
                 tiles.push(Tile {
                     name: asked.name.clone(),
@@ -439,7 +448,7 @@ impl App {
         if !tiles.is_empty() {
             lines.push(Line::new("genre", tr!("Genres"), Cards::Tiles(tiles)));
         }
-        if let Some((asked, films)) = &answer.asked {
+        if let Some((asked, films)) = answer.asked.as_ref().filter(|_| named.is_none()) {
             lines.push(Line::new(
                 "asked",
                 asked.name.clone(),
@@ -480,10 +489,15 @@ impl App {
         if series_first {
             kinds.reverse();
         }
-        let [first, second] = kinds.map(|(key, name, films)| {
+        // The words name titles of both kinds, or the other kind only has some of them in a name.
+        let both = kinds[1].2.first().is_some_and(|m| answer.names(m));
+        let [first, mut second] = kinds.map(|(key, name, films)| {
             (!films.is_empty()).then(|| Line::new(key, name, Cards::Films(films)))
         });
         lines.extend(first);
+        if both {
+            lines.extend(second.take());
+        }
         if let Some(named) = &answer.named {
             let title = &named.title;
             if !named.like.is_empty() {

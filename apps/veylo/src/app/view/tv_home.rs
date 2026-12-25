@@ -306,6 +306,11 @@ pub(super) fn fact_line(m: &Media, meta: Option<&TitleMeta>) -> (Option<String>,
 /// The key [`App::tv_back`] asks under.
 #[cfg(feature = "webos")]
 const LEAVING: &str = "leave";
+/// How dark the room is behind the words, from the left edge to the right one: a headline's end
+/// about the middle of the screen, a person's stand beside their portrait and go on much farther.
+pub(super) const HEADLINE: [(f32, f32); 4] = [(0., 0.9), (0.3, 0.76), (0.6, 0.26), (1., 0.04)];
+const BESIDE_PORTRAIT: [(f32, f32); 4] = [(0., 0.92), (0.5, 0.8), (0.76, 0.64), (1., 0.34)];
+
 impl App {
     /// Leaves the app once the card [`Self::tv_back`] opened says so.
     #[cfg(feature = "webos")]
@@ -626,7 +631,12 @@ impl App {
         }
         let stage = self.tv.channels.stage.clone().unwrap_or(focused.clone());
         let p = ui.painter_at(screen);
-        self.tv_room(&ctx, &p, screen, &stage, now, still);
+        let shade = if person.is_some() {
+            &BESIDE_PORTRAIT
+        } else {
+            &HEADLINE
+        };
+        self.tv_room(&ctx, &p, screen, &stage, now, still, shade);
         let lamp = self.accent;
         let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
 
@@ -1025,7 +1035,9 @@ impl App {
         y + lines as f32 * 36.4 * u
     }
     /// The room: the title's picture over the whole screen, cross-faded from the last one,
-    /// shaded from the left and from below so the type and the shelf read on any frame.
+    /// shaded from the left (`across`, as far as there are words) and from below so the type and
+    /// the shelf read on any frame.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tv_room(
         &mut self,
         ctx: &Context,
@@ -1034,6 +1046,7 @@ impl App {
         m: &Film,
         now: f64,
         still: bool,
+        across: &[(f32, f32); 4],
     ) {
         // Decoded no wider than the screen: a 1080p set never holds a 4K picture.
         let wide = (screen.width() * ctx.pixels_per_point())
@@ -1100,9 +1113,9 @@ impl App {
             _ => {}
         }
         let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
-        let across = [(0., 0.9), (0.3, 0.74), (0.58, 0.22), (1., 0.04)];
-        art::sheet(p, screen, &[0., 0.3, 0.58, 1.], &[0., 1.], None, |x, _| {
-            shade(art::ramp(&across, x))
+        let stops = across.map(|(x, _)| x);
+        art::sheet(p, screen, &stops, &[0., 1.], None, |x, _| {
+            shade(art::ramp(across, x))
         });
         let down = [(0., 0.3), (0.16, 0.), (0.46, 0.), (0.6, 0.6), (1., 0.94)];
         art::sheet(
