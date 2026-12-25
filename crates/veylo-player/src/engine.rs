@@ -3128,7 +3128,14 @@ impl Worker {
 
         self.clock.set_time(0.0);
         let start = config.start_secs;
-        if start.is_finite() && start > 0.0 && !self.seek_to(start) {
+        if !(start.is_finite() && start > 0.0) {
+            // Read on from here, however little the first seconds take: what
+            // comes with the opening may hold them all, and the start waits
+            // for what follows.
+            if let Some(http) = &self.http_stats {
+                http.reads_on();
+            }
+        } else if !self.seek_to(start) {
             // A source that cannot seek (a live or broken index) still
             // plays: from the start, with the failure only a `warning`.
             log::info!("resume position unreachable; playing from the start");
@@ -4890,6 +4897,8 @@ impl Worker {
                         h.stream_lead_capacity_bytes(),
                     ) {
                         None => true,
+                        // Nothing is on its way: a wait would bring nothing.
+                        Some(_) if !self.rebuffering && !h.loading() => true,
                         Some(need) => {
                             let s = h.stats();
                             let need = need.min(s.remaining_bytes).max(1);
