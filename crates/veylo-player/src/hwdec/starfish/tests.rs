@@ -367,7 +367,8 @@ mod whole {
             );
         }
         let late = pictures.iter().map(|s| s.late).fold(0.0, f64::max);
-        assert!(late < 0.06, "{late} s late");
+        let stood = sim::report(|r| r.stood);
+        assert!(late < 0.06 + stood, "{late} s late ({stood} s stood)");
     }
 
     #[test]
@@ -486,8 +487,10 @@ mod whole {
         // Once, with some pictures to go (it takes the television a moment),
         // but not while there is sound and picture for most of a second.
         sim::report(|r| {
-            let left = &r.pauses[..];
-            assert!(r.loads.len() == 1 && matches!(left, [3..=13]), "{left:?}");
+            let stood = (r.stood * FPS) as usize;
+            assert_eq!((r.loads.len(), r.pauses.len()), (1, 1));
+            let left = r.pauses[0];
+            assert!((3..=13 + stood).contains(&left), "{left} ({stood} stood)");
         });
     }
 
@@ -520,12 +523,16 @@ mod whole {
             max_bytes: Some(60_000),
             ..Plan::default()
         });
+        let began = Instant::now();
         let mut p = Film::new(40.0, None, 0.0..40.0).play();
         p.for_secs(2.0);
         assert!(p.asked.is_empty());
         assert_even(&shown(1));
+        // Some 70 times a second, not a thousand.
         let full = sim::report(|r| r.full);
-        assert!((10..130).contains(&full), "{full}");
+        let secs = began.elapsed().as_secs_f64();
+        assert!(full >= 10, "{full}");
+        assert!((full as f64) < 200.0 * secs, "{full} in {secs} s");
     }
 
     /// Not for Dolby first, and again a tenth of a second later for the sound

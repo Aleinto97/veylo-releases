@@ -352,8 +352,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Player clippy
         run: cargo clippy -p veylo-player --locked --no-default-features --features webos --lib --tests -- -D warnings
-      - name: Player tests (among them whole films on a simulated pipeline)
-        run: cargo test -p veylo-player --locked --no-default-features --features webos --lib
+      - name: Player tests
+        run: cargo test -p veylo-player --locked --no-default-features --features webos --lib -- --skip starfish::tests::whole
+      # They run against the clock: with the machine to themselves.
+      - name: Whole films on a simulated pipeline
+        run: cargo test -p veylo-player --locked --no-default-features --features webos --lib starfish::tests::whole
       - name: App clippy
         run: cargo clippy -p veylo --locked --features webos-dev --all-targets -- -D warnings
       - name: App tests
