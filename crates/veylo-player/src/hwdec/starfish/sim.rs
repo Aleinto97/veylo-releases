@@ -55,6 +55,9 @@ pub struct Report {
     pub units: Vec<Vec<u8>>,
     /// Holes in the sound.
     pub holes: usize,
+    /// Seconds a busy computer kept the television from running: its clock
+    /// stood, the player's did not.
+    pub stood: f64,
 }
 
 static PLAN: Mutex<Plan> = Mutex::new(Plan {
@@ -280,7 +283,11 @@ fn run(pipe: &Pipe, callback: Callback, user: *mut c_void) {
         s = waited.unwrap_or_else(|e| e.into_inner()).0;
         let now = Instant::now();
         // (A busy machine makes nothing late: only the player can.)
-        let took = now.duration_since(then).as_secs_f64().min(0.01);
+        let real = now.duration_since(then).as_secs_f64();
+        let took = real.min(0.01);
+        if real > took {
+            note(|r| r.stood += real - took);
+        }
         then = now;
         if !s.up {
             let sound = !pipe.sound || s.sound_end.is_some_and(|end| end > pipe.start);
