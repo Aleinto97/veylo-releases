@@ -14,6 +14,8 @@ pub struct Settings {
     /// Preferred audio language for streams (a key of `crate::addons::LANGUAGES`): English unless
     /// chosen (there is no "any language"; settings saved without one read as English).
     pub stream_language: Option<String>,
+    /// The interface's language (a `crate::lang::Lang` key); `None` follows the system's.
+    pub app_language: Option<String>,
     /// Android's "Video output": `auto`, `gpu` or `direct` (the player's `VideoOutputPref`).
     pub video_output: String,
     /// Subtitle font scale (0.6..=2.0, default 1.05).
@@ -181,6 +183,7 @@ impl Default for Settings {
             better_posters: true,
             picks_hide_watched: true,
             stream_language: Some(DEFAULT_LANGUAGE.into()),
+            app_language: None,
             video_output: "auto".into(),
             sub_scale: 1.05,
             sub_pos: 100,
@@ -242,11 +245,19 @@ fn video_output(saved: Option<&str>) -> String {
         .to_owned()
 }
 
+/// A saved interface language this version speaks.
+pub(super) fn app_language(v: &Value) -> Option<String> {
+    v.as_str()
+        .and_then(crate::lang::Lang::from_key)
+        .map(|l| l.key().to_owned())
+}
+
 fn parse_settings(v: &Value) -> Settings {
     Settings {
         better_posters: v["better_posters"].as_bool().unwrap_or(true),
         picks_hide_watched: v["picks_hide_watched"].as_bool().unwrap_or(true),
         stream_language: Some(audio_language(v)),
+        app_language: app_language(&v["app_language"]),
         video_output: video_output(v["video_output"].as_str()),
         sub_scale: v["sub_scale"].as_f64().unwrap_or(1.05).clamp(0.6, 2.0),
         sub_pos: v["sub_pos"].as_i64().unwrap_or(100).clamp(70, 100) as i32,
@@ -437,6 +448,7 @@ fn settings_json(settings: &Settings) -> Value {
         "better_posters": settings.better_posters,
         "picks_hide_watched": settings.picks_hide_watched,
         "stream_language": settings.stream_language,
+        "app_language": settings.app_language,
         "video_output": video_output(Some(&settings.video_output)),
         "sub_scale": settings.sub_scale.clamp(0.6, 2.0),
         "sub_pos": settings.sub_pos.clamp(70, 100),
@@ -485,6 +497,7 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
     set_prefetch_sources_enabled(settings.prefetch_sources);
     set_max_bitrate_mbps(settings.max_bitrate_mbps);
     set_stream_language(settings.stream_language.clone());
+    crate::lang::set(settings.app_language.as_deref());
     // Only a change to what shapes source lists (language, bitrate cap, add-ons' prefetch, keys)
     // drops the cached lists; a subtitle colour or a poster toggle keeps them.
     let sources_changed = previous
@@ -1213,12 +1226,14 @@ pub async fn import_watch_history(raw: &str) -> Result<usize> {
     let parsed = parse_watch_history_import(raw);
     anyhow::ensure!(
         !parsed.is_empty(),
-        "No titles found. Paste a Trakt watched JSON, Veylo export JSON, or IMDb CSV."
+        tr!("No titles found. Paste a Trakt watched JSON, Veylo export JSON, or IMDb CSV.")
     );
     let items: Vec<Value> = parsed.iter().map(ImportedTitle::request).collect();
     let done = exec(json!({"op": "import_history", "addon_url": CINEMETA, "items": items}))
         .await
-        .context("Couldn't save the imported titles to your local library.")?;
+        .context(tr!(
+            "Couldn't save the imported titles to your local library."
+        ))?;
     let count = done["imported"].as_u64().unwrap_or(0) as usize;
     if count > 0 {
         resend_library().await;

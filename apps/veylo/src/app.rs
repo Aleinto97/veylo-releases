@@ -2,6 +2,7 @@ use crate::{
     addons, art,
     backend::{self, Media, TitleMeta},
     brain,
+    lang::say,
     picks_rules::Style,
     playback::OpenTicket,
     player::{
@@ -20,6 +21,8 @@ use std::{
 };
 type Film = Arc<Media>;
 type Films = Vec<Film>;
+mod finder;
+mod places;
 mod revised;
 pub(crate) mod view;
 mod watched;
@@ -53,6 +56,14 @@ enum Msg {
     PicksSpace(u64, Box<brain::Space>),
     MoodApplied(String, Option<Vec<f32>>),
     Results(u64, Result<(Films, Vec<String>), ()>),
+    /// What the index inside the app answers to the words in Search.
+    Answer(Box<finder::Answer>),
+    /// What the services add to a genre's or a person's page.
+    Place(u64, places::More),
+    /// The people Search shows before anything is typed.
+    Faces(Vec<crate::atlas::Person>),
+    /// The details of the title on a television's stage, for one whose entry says little.
+    Stage(String, Box<TitleMeta>),
     /// A newer release was found.
     Update(crate::updater::Release),
     /// Install answered (the desktop app quits instead when the helper took over).
@@ -105,7 +116,7 @@ struct Launch {
     title: String,
     source: Option<(Film, String)>,
 }
-const STREAMS_ONLY: &str = "This source streams only and can\u{2019}t be downloaded.";
+const STREAMS_ONLY: &str = word!("This source streams only and can\u{2019}t be downloaded.");
 /// What an open needs off the UI thread.
 struct Opener {
     id: u64,
@@ -167,7 +178,7 @@ impl Opener {
                     p.set_lineup(lineup);
                     Ok((Box::new(p), launch))
                 }
-                Err(_) if tried_others => Err("None of the sources tried could be opened."),
+                Err(_) if tried_others => Err(tr!("None of the sources tried could be opened.")),
                 Err(_) => Err(failed),
             }
         })
@@ -266,7 +277,11 @@ impl Theatre {
         } else {
             c.name.trim()
         };
-        let name = if name.is_empty() { "Trailer" } else { name };
+        let name = if name.is_empty() {
+            tr!("Trailer")
+        } else {
+            name
+        };
         if self.title.trim().is_empty() {
             name.to_owned()
         } else {
@@ -299,7 +314,7 @@ impl Theatre {
 /// What the theatre says when a clip could not be resolved (YouTube's reason stays verbatim).
 fn trailer_error(e: &anyhow::Error) -> String {
     let reason = backend::redact_diagnostic(&e.to_string());
-    format!("This trailer could not be loaded. {reason}")
+    tr!("This trailer could not be loaded. {reason}")
 }
 /// Slower, details-only facts from the keyless sources (Wikidata and friends).
 #[derive(Default, Clone)]
@@ -456,7 +471,21 @@ pub struct App {
     picks_session: u64,
     /// What was said in Picks before the taste had loaded, and on which night.
     untaught: Vec<(u64, brain::Lesson)>,
+    /// What Search shows: the index's titles and the catalogs', in one order (see `finder`).
     results: Films,
+    /// The catalogs' own answer to `submitted`.
+    online: Films,
+    /// The index's answer to the words typed.
+    answer: Arc<finder::Answer>,
+    /// People to meet before anything is typed, and the library revision they were chosen for.
+    faces: (Option<u64>, Arc<Vec<crate::atlas::Person>>),
+    /// A genre's or a person's page, over the section it was opened from.
+    place: Option<places::Place>,
+    place_id: u64,
+    /// The titles' pages Back returns through.
+    trail: Vec<places::Step>,
+    /// The details of the title on a television's stage (see [`App::stage_meta`]).
+    staged: (String, Option<Arc<TitleMeta>>),
     /// Shared with the film page's frame (see `view::details`), never copied per frame.
     similar: Arc<Films>,
     detail: Option<Film>,
@@ -543,6 +572,8 @@ pub struct App {
     wheel: crate::wheel::WheelScroller,
     /// The television's Channels screen, spine and pointer mode.
     tv: view::Tv,
+    /// The language the kept words (shelves, facts, counts) were made in.
+    spoken: crate::lang::Lang,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -595,6 +626,13 @@ impl App {
             picks_session: brain::new_night(),
             untaught: vec![],
             results: vec![],
+            online: vec![],
+            answer: Default::default(),
+            faces: Default::default(),
+            place: None,
+            place_id: 0,
+            trail: vec![],
+            staged: Default::default(),
             similar: Default::default(),
             detail: None,
             jump_episodes: false,
@@ -660,6 +698,7 @@ impl App {
             touch: Default::default(),
             wheel: Default::default(),
             tv: Default::default(),
+            spoken: crate::lang::current(),
         };
         if let Some(path) = std::env::args()
             .nth(1)
@@ -669,6 +708,13 @@ impl App {
         }
         backend::resume_downloads();
         a.refresh();
+        // The search index is made ready once Home has had the processor to itself.
+        if let Ok(runtime) = backend::runtime() {
+            runtime.spawn(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = tokio::task::spawn_blocking(crate::atlas::warm).await;
+            });
+        }
         // Only a release build installed the way releases install looks for updates: a build run
         // from its build folder never offers to replace itself (`updater::enabled`). A development build can show the pill's
         // states for a look (`VEYLO_UPDATE_PREVIEW=offer|working|permission|failed`); that
@@ -753,7 +799,7 @@ impl App {
                 j.post(Msg::Row(
                     generation,
                     ARCHIVE_ROW,
-                    "From the archive".into(),
+                    word!("From the archive").into(),
                     films(list),
                 ));
             });
@@ -785,6 +831,24 @@ impl App {
             while shelves.join_next().await.is_some() {}
             jobs.post(Msg::RowsDone(generation));
         }));
+    }
+    /// The language changed (Settings, or another device through sync): everything kept in words
+    /// is made again, and what the sources said in the old one is asked for in the new.
+    fn relabel(&mut self) {
+        self.programme = None;
+        self.library_lists = None;
+        self.reading = Default::default();
+        self.tv.channels.rebuild();
+        self.extras.clear();
+        self.answer = Default::default();
+        self.staged = Default::default();
+        backend::forget_worded();
+        if let Some(m) = self.detail.clone() {
+            self.jobs.run(async move {
+                let meta = backend::title_meta(&m).await.unwrap_or_default();
+                Msg::Detail(m.key(), Box::new(meta))
+            });
+        }
     }
     fn reload_library(&self) {
         let asked = self.library_asked.get() + 1;
@@ -971,7 +1035,7 @@ impl App {
     /// told once where the update is, and Settings wears a dot.
     fn tell_update(&mut self) {
         if let Some(release) = self.update.as_ref().filter(|_| crate::is_tv()) {
-            let line = format!(
+            let line = tr!(
                 "Veylo {} is available in Settings, Privacy & About",
                 release.version
             );
@@ -1011,11 +1075,11 @@ impl App {
         let query = self.query.trim().to_owned();
         if query.is_empty() {
             self.submitted.clear();
-            self.results.clear();
-            self.search_failed_addons.clear();
+            self.forget_answers();
             self.searching = false;
             return;
         }
+        self.look_up();
         // Keep stale results visible (dimmed) while refining a live query; only replace
         // them when the new answer lands.
         self.searching = true;
@@ -1026,7 +1090,8 @@ impl App {
         let jobs = self.jobs.clone();
         self.search_job = Some(backend::runtime().unwrap().spawn(async move {
             let result = if vibe {
-                backend::semantic_search(query)
+                // The model on this device reads English: a prompt of ours goes to it in English.
+                backend::semantic_search(crate::lang::english(&query).to_owned())
                     .await
                     .map(|list| (films(list), Vec::new()))
             } else {
@@ -1082,6 +1147,25 @@ impl App {
             Some(left) => ctx.request_repaint_after(Duration::from_secs_f64(left)),
             None => {}
         }
+    }
+    /// The details of the title on a television's stage, when its entry says little about it (one
+    /// of the index's own): asked for once the remote has come to rest on it.
+    fn stage_meta(&mut self, m: &Film) -> Option<Arc<TitleMeta>> {
+        if !m.description.is_empty() {
+            return None;
+        }
+        if self.staged.0 != film_key(&mut self.key_buf, m) {
+            let kept = backend::cached_title_meta(m).map(Arc::new);
+            self.staged = (m.key(), kept.clone());
+            if kept.is_none() {
+                let m = m.clone();
+                self.jobs.run(async move {
+                    let meta = backend::title_meta(&m).await.unwrap_or_default();
+                    Msg::Stage(m.key(), Box::new(meta))
+                });
+            }
+        }
+        self.staged.1.clone()
     }
     /// Free keyless artwork and credits for a film (BetterPosters, TVmaze, ElfHosted's TMDB
     /// mirror), fetched once and shared by the feature stage and the film page. Returns
@@ -1299,7 +1383,7 @@ impl App {
                 self.theatre = Some(t);
                 self.open_theatre_clip(index);
             }
-            None => self.notify("No playable trailer for this title."),
+            None => self.notify(tr!("No playable trailer for this title.")),
         }
     }
     /// The theatre's error card: try again.
@@ -1415,7 +1499,7 @@ impl App {
                     return Msg::Playing(id, Ok((Box::new(p), launch)));
                 }
             }
-            Msg::ClipUnavailable(id, "This trailer could not be played.".into())
+            Msg::ClipUnavailable(id, tr!("This trailer could not be played.").into())
         });
     }
     fn opener(&self) -> Opener {
@@ -1454,7 +1538,7 @@ impl App {
     }
     fn local(&mut self, path: String) {
         if !std::path::Path::new(&path).is_file() {
-            self.notify("Choose an existing video file.");
+            self.notify(tr!("Choose an existing video file."));
             return;
         }
         let title = std::path::Path::new(&path)
@@ -1489,7 +1573,7 @@ impl App {
                 ..Lineup::default()
             },
             None,
-            "Unable to play this file.",
+            tr!("Unable to play this file."),
         );
     }
     /// Opens `launch` at `start` with its lineup, off the UI thread. The new session replaces
@@ -1531,10 +1615,10 @@ impl App {
         let video = episode
             .or_else(|| m.last_video_id.clone())
             .unwrap_or_else(|| m.id.clone());
-        self.notify("Finding a source to download\u{2026}");
+        self.notify(tr!("Finding a source to download\u{2026}"));
         self.jobs.run(async move {
             if backend::find_download(&m.key(), &video).is_some() {
-                return Msg::Note("Already available in Downloads.");
+                return Msg::Note(tr!("Already available in Downloads."));
             }
             let source = match selected {
                 Some(s) => s,
@@ -1567,9 +1651,9 @@ impl App {
                 Some(source.filename),
             );
             Msg::Note(if started.is_ok() {
-                "Download started."
+                tr!("Download started.")
             } else {
-                "Download unavailable."
+                tr!("Download unavailable.")
             })
         });
     }
@@ -1697,7 +1781,7 @@ impl App {
                 url: path,
                 audio_url: None,
                 headers,
-                title: m.name.clone(),
+                title: m.title().into_owned(),
                 source: Some((m, video)),
             };
             opener
@@ -1706,7 +1790,7 @@ impl App {
                     start,
                     lineup,
                     others,
-                    "This source could not be opened.",
+                    tr!("This source could not be opened."),
                 )
                 .await
         });
@@ -1735,7 +1819,13 @@ impl App {
                     resumed_from: None,
                     ..p.lineup().clone()
                 };
-                self.start_session(launch, at, lineup, None, "This source could not be opened.");
+                self.start_session(
+                    launch,
+                    at,
+                    lineup,
+                    None,
+                    tr!("This source could not be opened."),
+                );
             }
             PlayerAction::SwitchSource { choice, at, others } => {
                 let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
@@ -1761,7 +1851,7 @@ impl App {
                     at,
                     lineup,
                     others,
-                    "This source could not be opened.",
+                    tr!("This source could not be opened."),
                 );
             }
             PlayerAction::PlayEpisode(ep) => {
@@ -1809,7 +1899,13 @@ impl App {
                     title: format!("{base} · {}", clip.label),
                     source: None,
                 };
-                self.start_session(launch, 0., lineup, None, "This clip could not be opened.");
+                self.start_session(
+                    launch,
+                    0.,
+                    lineup,
+                    None,
+                    tr!("This clip could not be opened."),
+                );
             }
         }
     }
@@ -1911,10 +2007,10 @@ impl App {
                     self.library = list.into();
                     self.rank_at = Some(Instant::now());
                 }
-                Msg::Note(text) => self.notify(text),
+                Msg::Note(text) => self.notify(say(text)),
                 Msg::Forgotten(ok) => {
                     if !ok {
-                        self.notify("Could not remove from history.");
+                        self.notify(tr!("Could not remove from history."));
                     }
                     self.reload_library();
                 }
@@ -1966,20 +2062,30 @@ impl App {
                     match result {
                         Ok((list, failed)) => {
                             self.submitted = self.query.trim().to_owned();
-                            self.results = list;
+                            self.catalogs_answered(list);
                             self.search_failed_addons = failed;
+                        }
+                        // The index has answered already: the catalogs are not missed.
+                        Err(_) if !self.vibe && !self.answer.is_empty() => {
+                            self.submitted = self.query.trim().to_owned();
                         }
                         Err(_) => {
                             self.submitted.clear();
                             self.results.clear();
                             self.search_failed_addons.clear();
                             self.notify(if self.vibe {
-                                "Vibe search unavailable. Try a title instead."
+                                tr!("Vibe search unavailable. Try a title instead.")
                             } else {
-                                "Catalog search unavailable. Try again."
+                                tr!("Catalog search unavailable. Try again.")
                             });
                         }
                     }
+                }
+                Msg::Answer(answer) => self.answered(*answer),
+                Msg::Place(id, more) => self.place_answered(id, more),
+                Msg::Faces(people) => self.faces.1 = Arc::new(people),
+                Msg::Stage(key, meta) if self.staged.0 == key => {
+                    self.staged.1 = Some(Arc::new(*meta));
                 }
                 Msg::Update(release) => {
                     if crate::updater::offer_found(&mut self.update, &mut self.update_step, release)
@@ -2000,7 +2106,7 @@ impl App {
                         match result {
                             Ok(()) => {
                                 self.addon_link = None;
-                                self.notify("Provider installed.");
+                                self.notify(tr!("Provider installed."));
                                 self.refresh();
                             }
                             Err(e) => {
@@ -2073,7 +2179,7 @@ impl App {
                     // leaves the presenter and the window alone.
                     let r = r.and_then(|(mut p, launch)| match p.activate() {
                         Ok(()) => Ok((p, launch)),
-                        Err(_) => Err("This source could not be opened.".into()),
+                        Err(_) => Err(tr!("This source could not be opened.").into()),
                     });
                     match r {
                         Ok((mut p, launch)) => {
@@ -2124,7 +2230,7 @@ impl App {
                         }
                         self.rank_at = Some(Instant::now());
                     } else {
-                        self.notify("Could not save this change.")
+                        self.notify(tr!("Could not save this change."))
                     }
                 }
                 Msg::Providers(generation, rows) if generation == self.catalog_id => {
@@ -2139,21 +2245,23 @@ impl App {
                 Msg::BundleExported(res) => match res {
                     Ok((count, text)) => {
                         if count == 0 {
-                            self.notify("No custom add-ons to export.");
+                            self.notify(tr!("No custom add-ons to export."));
                         } else if crate::account::copy_to_clipboard(
                             &self.jobs.1,
                             "Veylo add-ons bundle",
                             &text,
                         ) {
-                            self.notify(format!(
-                                "Exported {count} add-on{} to clipboard & veylo-addons-bundle.json.",
-                                if count == 1 { "" } else { "s" }
-                            ));
+                            self.notify(if count == 1 {
+                                tr!("Exported {count} add-on to clipboard & veylo-addons-bundle.json.")
+                            } else {
+                                tr!("Exported {count} add-ons to clipboard & veylo-addons-bundle.json.")
+                            });
                         } else {
-                            self.notify(format!(
-                                "Saved {count} add-on{} to veylo-addons-bundle.json.",
-                                if count == 1 { "" } else { "s" }
-                            ));
+                            self.notify(if count == 1 {
+                                tr!("Saved {count} add-on to veylo-addons-bundle.json.")
+                            } else {
+                                tr!("Saved {count} add-ons to veylo-addons-bundle.json.")
+                            });
                         }
                     }
                     Err(e) => self.notify(e),
@@ -2161,13 +2269,15 @@ impl App {
                 Msg::BundleImported(res) => match res {
                     Ok((ok, failed)) => {
                         let msg = if ok > 0 && failed > 0 {
-                            format!("Imported {ok} add-ons ({failed} could not be installed).")
+                            tr!("Imported {ok} add-ons ({failed} could not be installed).")
+                        } else if ok == 1 {
+                            tr!("Imported {ok} add-on.")
                         } else if ok > 0 {
-                            format!("Imported {ok} add-on{}.", if ok == 1 { "" } else { "s" })
+                            tr!("Imported {ok} add-ons.")
                         } else if failed > 0 {
-                            format!("Could not install {failed} add-ons.")
+                            tr!("Could not install {failed} add-ons.")
                         } else {
-                            "All add-ons in that list are already installed.".into()
+                            tr!("All add-ons in that list are already installed.").into()
                         };
                         self.notify(msg);
                         if ok > 0 {
@@ -2180,13 +2290,10 @@ impl App {
                     Ok(entries) => {
                         let n = entries.len();
                         self.directory_entries = entries;
-                        self.notify(if n == 0 {
-                            "No add-ons found in that directory.".into()
-                        } else {
-                            format!(
-                                "Loaded {n} add-on{} from directory.",
-                                if n == 1 { "" } else { "s" }
-                            )
+                        self.notify(match n {
+                            0 => tr!("No add-ons found in that directory.").into(),
+                            1 => tr!("Loaded {n} add-on from directory."),
+                            _ => tr!("Loaded {n} add-ons from directory."),
                         });
                     }
                     Err(e) => self.notify(e),
@@ -2198,22 +2305,20 @@ impl App {
                             "Veylo watch history",
                             &text,
                         ) {
-                            self.notify("Watch history copied to clipboard.");
+                            self.notify(tr!("Watch history copied to clipboard."));
                         } else {
-                            self.notify("Could not copy watch history to clipboard.");
+                            self.notify(tr!("Could not copy watch history to clipboard."));
                         }
                     }
                     Err(e) => self.notify(e),
                 },
                 Msg::HistoryImported(res) => match res {
                     Ok(n) => {
-                        self.notify(if n == 0 {
-                            "Nothing new to import: your history already has it all.".into()
-                        } else {
-                            format!(
-                                "Imported {n} title{} into your history.",
-                                if n == 1 { "" } else { "s" }
-                            )
+                        self.notify(match n {
+                            0 => tr!("Nothing new to import: your history already has it all.")
+                                .into(),
+                            1 => tr!("Imported {n} title into your history."),
+                            _ => tr!("Imported {n} titles into your history."),
                         });
                         if n > 0 {
                             self.reload_library();
@@ -2227,10 +2332,10 @@ impl App {
                         self.providers = rows;
                     }
                     self.notify(match (removed, ok) {
-                        (true, true) => "Provider removed.",
-                        (true, false) => "Could not remove this provider.",
-                        (false, true) => "Provider updated.",
-                        (false, false) => "Could not update this provider.",
+                        (true, true) => tr!("Provider removed."),
+                        (true, false) => tr!("Could not remove this provider."),
+                        (false, true) => tr!("Provider updated."),
+                        (false, false) => tr!("Could not update this provider."),
                     });
                     if ok {
                         self.refresh()
@@ -2245,16 +2350,16 @@ impl App {
                     // the page leaves that page alone (it reads the store when it opens).
                     self.seen.settle(&k, write, &ids, watched, ok);
                     if !ok {
-                        self.notify("Could not save this change.");
+                        self.notify(tr!("Could not save this change."));
                     }
                     self.load_seen();
                     self.reload_library();
                 }
                 Msg::Installed(ok) => {
                     self.notify(if ok {
-                        "Provider installed."
+                        tr!("Provider installed.")
                     } else {
-                        "Could not install this provider."
+                        tr!("Could not install this provider.")
                     });
                     if ok {
                         self.refresh()
@@ -2328,19 +2433,6 @@ impl App {
             Msg::Marked(key, ids, watched, ok, write)
         });
     }
-    /// A name on the film page (cast or crew) as a search on the Search page.
-    fn find_person(&mut self, name: &str) {
-        let Some(query) = watched::person_query(name) else {
-            return;
-        };
-        self.nav(Page::Search);
-        self.vibe = false;
-        self.search_films = false;
-        self.search_short = false;
-        self.focus = false;
-        self.query = query;
-        self.search();
-    }
     // --- end per-episode watched state ---
     fn nav(&mut self, page: Page) {
         // A notch still gliding in does not scroll the new page.
@@ -2350,14 +2442,11 @@ impl App {
         }
         self.programme = None;
         self.page = page;
-        self.theatre = None;
         self.tv.rate = None;
-        self.tv.trail.clear();
-        self.detail = None;
+        self.trail.clear();
+        self.place = None;
         // The film page's facts go with it (episode lists can be long).
-        self.meta = None;
-        self.episode_progress = (String::new(), Default::default());
-        self.similar = Default::default();
+        self.close_title();
         self.feature = 0;
         self.selection = None;
         self.focus = page == Page::Search;
@@ -2367,7 +2456,6 @@ impl App {
         if page != Page::Picks {
             self.picks_saved_only = false;
         }
-        self.sources = None;
     }
 }
 impl eframe::App for App {
@@ -2492,6 +2580,10 @@ impl eframe::App for App {
             }
         }
         self.events();
+        if self.spoken != crate::lang::current() {
+            self.spoken = crate::lang::current();
+            self.relabel();
+        }
         #[cfg(feature = "webos-dev")]
         if let Some(target) = crate::webos::take_open() {
             self.open_video(target, "Test clip".into());

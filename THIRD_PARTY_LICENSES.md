@@ -47,7 +47,9 @@ GPL or LGPL library is part of any release.
 
 - **TVmaze**: series metadata and air schedules, CC BY-SA 4.0. https://www.tvmaze.com/
 - **Wikidata & Wikimedia Commons**: open metadata and franchise links under CC0; images under
-  their authors' licences. https://www.wikidata.org/
+  their authors' licences. The search index inside the app (`apps/veylo/assets/atlas.bin`) is made
+  from Wikidata (CC0) and from Wikipedia's page views (CC0) and category names by `tools/atlas/`.
+  https://www.wikidata.org/
 - **Wikipedia**: person biographies via the Wikipedia REST API, CC BY-SA 4.0.
   https://www.wikipedia.org/
 - **TMDB**: images from TMDB's image server via the keyless ElfHosted TMDB add-on. This product

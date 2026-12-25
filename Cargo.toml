@@ -6,6 +6,7 @@ members = [
     "apps/veylo",
     "crates/core",
     "crates/http",
+    "crates/lang",
     "crates/media-proxy",
     "crates/picture-check",
     "crates/veylo-player",

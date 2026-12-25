@@ -9,11 +9,11 @@ use super::*;
 
 /// The categories, in the list's order.
 pub(in crate::app) const CATS: [(&str, &icons::Icon); 5] = [
-    ("Account", &icons::USERS),
-    ("Playback", &icons::PLAY),
-    ("Providers", &icons::STACK),
-    ("Display", &icons::TV),
-    ("Privacy & About", &icons::LOCK),
+    (word!("Account"), &icons::USERS),
+    (word!("Playback"), &icons::PLAY),
+    (word!("Providers"), &icons::STACK),
+    (word!("Display"), &icons::TV),
+    (word!("Privacy & About"), &icons::LOCK),
 ];
 /// Where the right pane begins, 1080p pixels.
 pub(in crate::app) const PANE: f32 = 504.;
@@ -135,14 +135,14 @@ impl App {
         p.text(
             at(LEFT, 96.),
             Align2::LEFT_TOP,
-            "Settings",
+            tr!("Settings"),
             head(44. * u),
             WHITE,
         );
         p.text(
             at(LEFT, 154.),
             Align2::LEFT_TOP,
-            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            tr!("Version {}", env!("CARGO_PKG_VERSION")),
             strong(22. * u),
             white(0.55),
         );
@@ -188,14 +188,14 @@ impl App {
             p.text(
                 pos2(r.left() + 72. * u, r.center().y),
                 Align2::LEFT_CENTER,
-                *name,
+                say(name),
                 strong(26. * u),
                 ink,
             );
             if dots[i] {
                 p.circle_filled(pos2(r.right() - 26. * u, r.center().y), 7. * u, AMBER);
             }
-            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, *name));
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, say(name)));
             if resp.clicked_by(PointerButton::Primary) {
                 self.tv.settings.cat = i;
             }

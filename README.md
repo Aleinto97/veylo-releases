@@ -90,6 +90,8 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | **Its own player** | `crates/veylo-player`: demuxing (MKV, MP4, MPEG-TS, HLS), audio decoding and A/V sync in Rust, video decoded by the device's own hardware decoder (VA-API, Media Foundation, VideoToolbox, MediaCodec) and drawn by the GPU inside the app's window, with HDR10 / HLG tone mapping. Audio and subtitle tracks, online subtitle search, audio and subtitle delay, subtitle styling, chapters, playback speed, a sleep timer, intro / recap skipping (chapters, IntroDB and AniSkip), an **Up Next** countdown, and per-series audio / subtitle memory. |
 | **Smart Autoplay** | Queries add-ons in parallel, inspects container headers (real resolution, HDR tier, codec, duration, main vs. commentary tracks), rejects broken, sample and non-video links, respects what your screen and decoder can show, and fails over to the next source when one won't play. |
 | **Android, Tablet & TV** | One APK layout for phones, tablets and Android TV (`arm64` + 32-bit `armv7`): remote-first D-pad navigation with a visible focus ring and a Leanback banner, touch gestures in the player (double-tap seek, brightness and volume swipes), and Picture-in-Picture. |
+| **Search** | Answers every letter, offline first: an index of thirty thousand films and series and the people who made them is inside the app, and the add-ons' catalogs join in. Titles are found by their English, Italian or original name, typos included; an actor or a director shows with their picture and opens a page of what they made; genres and themes are tiles to press, and words ask for them too ("italian comedy 80s"). |
+| **English and Italian** | The whole interface, titles, synopses, episode names and posters where they exist, following the system's language or your choice in **Settings → Display**. |
 | **Local AI Picks** | An endless two-card taste duel powered by an on-device INT8 `bge-small-en-v1.5` embedding model (ONNX Runtime, no cloud inference) and online Bayesian preference learning with moods, match reasons, and a live shortlist. Search has a **Vibe** mode that ranks catalog descriptions by meaning. |
 | **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads, and watch-history import / export (Veylo JSON, Trakt JSON, IMDb CSV). |
 | **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. |
@@ -105,9 +107,10 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
+| `crates/lang/` | The macros that hold every line of the interface in English and Italian |
 | `crates/http/` | The HTTP client builders every crate uses: rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
-| `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `ci/` (launch checks, UI walk, privacy gate) |
+| `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `ci/` (launch checks, UI walk, privacy gate) |
 | `licenses/` | The licence texts every package carries |
 | `branding/` | App icon and Android TV banner sources |
 

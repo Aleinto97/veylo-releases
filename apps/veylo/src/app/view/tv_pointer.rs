@@ -306,9 +306,9 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 /// The one-time note of what holding OK does.
 pub(in crate::app) const HINT: &str = if cfg!(feature = "webos") {
-    "Hold OK on a title for more"
+    word!("Hold OK on a title for more")
 } else {
-    "Hold OK to use a pointer"
+    word!("Hold OK to use a pointer")
 };
 const HINT_MARK: &str = if cfg!(feature = "webos") {
     "tv-hold-hint"

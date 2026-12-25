@@ -3,7 +3,10 @@
 //! colour lent by the film's artwork for the primary action. Sizes are the Flutter
 //! client's logical pixels. Also here: how a control takes keyboard and remote focus,
 //! and the few motion helpers, each of which settles and stops asking for frames.
-use crate::icons::{self, Icon};
+use crate::{
+    icons::{self, Icon},
+    lang::say,
+};
 use egui::{Color32 as C, *};
 use std::{sync::Arc, time::Duration};
 
@@ -542,21 +545,17 @@ fn critic(ctx: &Context, name: &'static str) -> Option<egui::TextureHandle> {
 pub(crate) fn scores_pill(ui: &mut Ui, imdb: Option<&str>, tomato: Option<u8>, meta: Option<u8>) {
     let mut parts: Vec<(&'static str, String, String)> = vec![];
     if let Some(v) = imdb.map(str::trim).filter(|v| v.parse::<f32>().is_ok()) {
-        parts.push(("imdb", v.to_owned(), format!("IMDb {v} out of 10")));
+        parts.push(("imdb", v.to_owned(), tr!("IMDb {v} out of 10")));
     }
     if let Some(v) = tomato {
         parts.push((
             if v >= 60 { "fresh" } else { "rotten" },
             format!("{v}%"),
-            format!("Tomatometer {v} percent"),
+            tr!("Tomatometer {v} percent"),
         ));
     }
     if let Some(v) = meta {
-        parts.push((
-            "metacritic",
-            v.to_string(),
-            format!("Metascore {v} out of 100"),
-        ));
+        parts.push(("metacritic", v.to_string(), tr!("Metascore {v} out of 100")));
     }
     if parts.is_empty() {
         return;
@@ -667,7 +666,7 @@ pub(crate) fn segmented(
     let mut size = size;
     let mut widths: Vec<f32> = words
         .iter()
-        .map(|w| text_width(ui, w, strong(size)) + pad * 2.)
+        .map(|w| text_width(ui, say(w), strong(size)) + pad * 2.)
         .collect();
     // A row that wraps is as wide as it gets: on a narrow phone many words sit closer
     // together there, then smaller, rather than leave the screen.
@@ -720,7 +719,9 @@ pub(crate) fn segmented(
         if chosen < words.len() {
             crate::app::view::tvnav::land_on(ui.ctx(), resp.id, id.with(chosen));
         }
-        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, *word));
+        resp.widget_info(|| {
+            WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, say(word))
+        });
         // A word reads black while the thumb is under it, so it never vanishes mid-slide.
         let ink = if thumb.is_some_and(|t| t.contains(r.center())) {
             C::BLACK
@@ -731,7 +732,13 @@ pub(crate) fn segmented(
         } else {
             GREY
         };
-        p.text(r.center(), Align2::CENTER_CENTER, *word, strong(size), ink);
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            say(word),
+            strong(size),
+            ink,
+        );
         if resp.has_focus() {
             ring(&p, r, h / 2.);
         }
@@ -1124,14 +1131,14 @@ pub(crate) fn shelf_scroll<R>(
                 left,
                 -1.,
                 &icons::CHEVRON_LEFT,
-                "Scroll left",
+                tr!("Scroll left"),
                 view.left() + 6.,
             ),
             (
                 right,
                 1.,
                 &icons::CHEVRON_RIGHT,
-                "Scroll right",
+                tr!("Scroll right"),
                 view.right() - 6. - SIZE,
             ),
         ] {
@@ -1263,7 +1270,7 @@ pub(crate) fn pill_width(ui: &Ui, label: &str, icon: bool, size: Size) -> f32 {
 pub(crate) fn segmented_width(ui: &Ui, words: &[&str]) -> f32 {
     words
         .iter()
-        .map(|w| text_width(ui, w, strong(13.)) + 26.)
+        .map(|w| text_width(ui, say(w), strong(13.)) + 26.)
         .sum::<f32>()
         + 8.
 }
@@ -1554,6 +1561,7 @@ pub(crate) const DANGER: C = C::from_rgb(200, 48, 48);
 /// A library filter: a small pill, filled pearl when it is the chosen one, with the
 /// number of titles it holds in quieter ink after its name.
 pub(crate) fn counted(ui: &mut Ui, label: &str, count: usize, on: bool) -> bool {
+    let label = say(label);
     let ink = if on { C::BLACK } else { WHITE };
     let name = ui
         .painter()
@@ -1600,7 +1608,7 @@ pub(crate) fn confirm(ui: &mut Ui, label: &str) -> Response {
         .layout_no_wrap(label.to_owned(), strong(13.5), C::WHITE);
     let inner = 16. + 8. + text.size().x;
     let (r, resp) = ui.allocate_exact_size(vec2(14. + inner + 14., 38.), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Confirm: {label}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Confirm: {label}")));
     if ui.is_rect_visible(r.expand(12.)) {
         let (hot, scale) = touch(ui, &resp);
         let r = Rect::from_center_size(r.center(), r.size() * scale);
@@ -2153,7 +2161,7 @@ pub(crate) fn makers(
     let (mut x, mut y, mut tall) = (0_f32, 0_f32, 0_f32);
     let mut set: Vec<Block> = vec![];
     for (job, names) in rows {
-        let role = one(&p, job, strong(12.5), GREY, limit);
+        let role = one(&p, say(job), strong(12.5), GREY, limit);
         let galleys: Vec<Arc<Galley>> = names
             .iter()
             .map(|n| one(&p, n, strong(14.5), WHITE, limit))
@@ -2190,7 +2198,7 @@ pub(crate) fn makers(
     resp.widget_info(|| {
         let said = rows
             .iter()
-            .map(|(job, names)| format!("{job} {}", names.join(", ")))
+            .map(|(job, names)| format!("{} {}", say(job), names.join(", ")))
             .collect::<Vec<_>>()
             .join(". ");
         WidgetInfo::labeled(Role::Label, true, said)
@@ -2209,7 +2217,7 @@ pub(crate) fn makers(
                     Sense::click(),
                 );
                 link.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, format!("Search for {name}"))
+                    WidgetInfo::labeled(Role::Button, true, tr!("Search for {name}"))
                 });
                 p.galley(rect.min, galley, WHITE);
                 if link.hovered() {
@@ -2277,7 +2285,7 @@ pub(crate) fn fact(ui: &mut Ui, first: bool, label: &str, value: &str, link: Opt
     if press.has_focus() {
         ring(&p, words.expand2(vec2(6., 3.)), 8.);
     }
-    if activate(press.tip("Opens in your browser")) {
+    if activate(press.tip(tr!("Opens in your browser"))) {
         crate::open_external(url);
     }
 }

@@ -11,6 +11,7 @@
 use crate::{
     glass::{divider, edge, sheen, strong, white, AMBER, GREY as DUST, WHITE as PEARL},
     icons,
+    lang::say,
     playback::HostCounters,
     presenter::VideoPresenter,
 };
@@ -45,10 +46,10 @@ impl StatsTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Timing => "Timing",
-            Self::Drops => "Drops",
-            Self::Buffers => "Buffers",
-            Self::Pipeline => "Pipeline",
+            Self::Timing => word!("Timing##stats"),
+            Self::Drops => word!("Drops"),
+            Self::Buffers => word!("Buffers"),
+            Self::Pipeline => word!("Pipeline"),
         }
     }
 }
@@ -263,15 +264,10 @@ impl StatsHud {
                         metric_text(
                             ui,
                             u,
-                            &format!("Drops {drops}"),
+                            &tr!("Drops {drops}"),
                             if drops > 0 { AMBER } else { PEARL },
                         );
-                        metric_text(
-                            ui,
-                            u,
-                            &format!("Buf {:.1}s", state.buffered_ahead_secs),
-                            PEARL,
-                        );
+                        metric_text(ui, u, &tr!("Buf {:.1}s", state.buffered_ahead_secs), PEARL);
                         let hw_col = if fell_back {
                             AMBER
                         } else if hw {
@@ -361,7 +357,7 @@ impl StatsHud {
                 ui.painter().text(
                     r.center(),
                     Align2::CENTER_CENTER,
-                    tab.label(),
+                    say(tab.label()),
                     if active {
                         strong(11. * u)
                     } else {
@@ -949,7 +945,7 @@ fn show_pipeline_tab(
 
 fn quality_badge(ui: &mut egui::Ui, u: f32, q: QualityLevel) {
     let col = q.color();
-    let label = q.label();
+    let label = say(q.label());
     let g = ui
         .painter()
         .layout_no_wrap(label.to_owned(), strong(10. * u), col);
@@ -970,7 +966,7 @@ fn quality_badge(ui: &mut egui::Ui, u: f32, q: QualityLevel) {
 fn small_chip(ui: &mut egui::Ui, u: f32, text: &str, col: C) {
     let g = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), strong(10. * u), col);
+        .layout_no_wrap(say(text).to_owned(), strong(10. * u), col);
     let (r, _) = ui.allocate_exact_size(
         egui::vec2(g.size().x + 12. * u, 18. * u),
         egui::Sense::hover(),
@@ -1002,7 +998,7 @@ fn hud_pill(
 ) -> egui::Response {
     let g = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), strong(11. * u), PEARL);
+        .layout_no_wrap(say(label).to_owned(), strong(11. * u), PEARL);
     let ico_w = if icon.is_some() { 13. * u + 5. * u } else { 0. };
     let (r, resp) = ui.allocate_exact_size(
         egui::vec2(ico_w + g.size().x + 18. * u, 26. * u),
@@ -1041,7 +1037,7 @@ fn section_heading(ui: &mut egui::Ui, u: f32, title: &str) {
     let mut job = egui::text::LayoutJob::default();
     let mut fmt = egui::TextFormat::simple(strong(9.5 * u), DUST);
     fmt.extra_letter_spacing = 0.8 * u;
-    job.append(&title.to_uppercase(), 0., fmt);
+    job.append(&say(title).to_uppercase(), 0., fmt);
     ui.label(job);
 }
 
@@ -1053,14 +1049,14 @@ fn kv_line(ui: &mut egui::Ui, u: f32, key: &str, val: &str, val_color: C) {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(
-                    egui::RichText::new(key)
+                    egui::RichText::new(say(key))
                         .font(egui::FontId::proportional(11. * u))
                         .color(DUST),
                 );
             },
         );
         ui.label(
-            egui::RichText::new(val)
+            egui::RichText::new(say(val))
                 .font(strong(11. * u))
                 .color(val_color),
         );
@@ -1078,14 +1074,14 @@ fn pairs_grid(ui: &mut egui::Ui, u: f32, items: &[(&str, String, bool)]) {
                 ui.painter().text(
                     egui::pos2(r.left(), r.center().y),
                     Align2::LEFT_CENTER,
-                    *k,
+                    say(k),
                     egui::FontId::proportional(11. * u),
                     DUST,
                 );
                 ui.painter().text(
                     egui::pos2(r.right(), r.center().y),
                     Align2::RIGHT_CENTER,
-                    v,
+                    say(v),
                     strong(11. * u),
                     if *warn { AMBER } else { PEARL },
                 );
@@ -1098,7 +1094,7 @@ fn chart_header(ui: &mut egui::Ui, u: f32, title: &str, legend: &[(C, String)]) 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8. * u, 2. * u);
         ui.label(
-            egui::RichText::new(title)
+            egui::RichText::new(say(title))
                 .font(strong(10.5 * u))
                 .color(PEARL),
         );
@@ -1113,7 +1109,7 @@ fn chart_header(ui: &mut egui::Ui, u: f32, title: &str, legend: &[(C, String)]) 
                 ui.painter()
                     .hline(r.x_range(), r.center().y, egui::Stroke::new(2. * u, *col));
                 ui.label(
-                    egui::RichText::new(label)
+                    egui::RichText::new(say(label))
                         .font(egui::FontId::proportional(9.5 * u))
                         .color(DUST),
                 );
@@ -1191,7 +1187,7 @@ fn stats_table_row(ui: &mut egui::Ui, u: f32, label: &str, w: WindowStats, warn_
     p.text(
         egui::pos2(r.left(), r.center().y),
         Align2::LEFT_CENTER,
-        label,
+        say(label),
         egui::FontId::proportional(11. * u),
         DUST,
     );
@@ -1227,7 +1223,7 @@ fn meter_row(ui: &mut egui::Ui, u: f32, label: &str, val: f32, max: f32, text: &
     p.text(
         egui::pos2(r.left(), r.center().y),
         Align2::LEFT_CENTER,
-        label,
+        say(label),
         egui::FontId::proportional(11. * u),
         DUST,
     );

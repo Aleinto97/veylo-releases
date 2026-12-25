@@ -29,7 +29,7 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> i64 {
 
 /// GET JSON from a fixed public endpoint, with Wikimedia-compliant User-Agent, per-host
 /// concurrency gating and 429 cooldowns for Wikidata and TVmaze.
-async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Value> {
+pub(super) async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Value> {
     get_json_queued(url, query, true).await
 }
 
@@ -568,9 +568,9 @@ pub async fn series_status(m: &Media) -> Option<String> {
         let this_year = day_label(now_secs().div_euclid(86_400))[..4].to_owned();
         let when = date_label(date);
         let when = when.strip_suffix(&format!(" {this_year}")).unwrap_or(&when);
-        return Some(format!("Next: {}, {when}", episode_tag(season, number)));
+        return Some(tr!("Next: {}, {when}", episode_tag(season, number)));
     }
-    (show["status"] == "Ended").then(|| "Ended".to_owned())
+    (show["status"] == "Ended").then(|| tr!("Ended").to_owned())
 }
 
 /// A TVmaze show as a Cinemeta title (by its IMDb id), so it opens and plays like any other.
@@ -684,7 +684,7 @@ pub async fn new_episodes() -> Vec<Media> {
 const SPARQL: &str = "https://query.wikidata.org/sparql";
 static TITLES: OnceLock<Mutex<Shared>> = OnceLock::new();
 
-async fn sparql(query: String) -> Option<Value> {
+pub(super) async fn sparql(query: String) -> Option<Value> {
     sparql_queued(query, true).await
 }
 
@@ -773,7 +773,7 @@ pub(super) fn parse_localized_titles(rows: &Value) -> Vec<String> {
     out
 }
 
-fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+pub(super) fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key]["value"].as_str().unwrap_or_default()
 }
 
@@ -1050,7 +1050,7 @@ pub(super) fn parse_wikidata_collection(rows: &Value, today: &str) -> Option<Col
     }
     Some(CollectionShelf {
         name: if col_name.is_empty() {
-            "Collection".into()
+            tr!("Collection").into()
         } else {
             col_name
         },
@@ -1187,6 +1187,8 @@ pub fn with_extras(mut art: Artwork, extra: Artwork) -> Artwork {
     if art.genres.is_empty() {
         art.genres = extra.genres;
     }
+    art.title = art.title.or(extra.title);
+    art.overview = art.overview.or(extra.overview);
     if extra.backdrop_clean && !art.backdrop_clean {
         art.backdrop = extra.backdrop;
         art.backdrop_clean = true;
@@ -1318,164 +1320,6 @@ pub fn with_extras(mut art: Artwork, extra: Artwork) -> Artwork {
     art
 }
 
-/// Filmography for a cast or crew member tapped on a title page.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Filmography {
-    pub person: Person,
-    pub bio: String,
-    pub credits: Vec<(String, Vec<Media>)>,
-}
-
-/// Parse a Wikipedia REST `/page/summary/{title}` payload into `(bio, photo, wikidata_qid)`.
-pub(super) fn parse_wiki_summary(v: &Value) -> (Option<String>, Option<String>, Option<String>) {
-    if v["type"].as_str() == Some("disambiguation") {
-        return (None, None, None);
-    }
-    let bio = v["extract"]
-        .as_str()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map(|b| b.lines().next().unwrap_or(b).chars().take(360).collect());
-    let photo = v["thumbnail"]["source"]
-        .as_str()
-        .filter(|u| u.starts_with("https://"))
-        .map(str::to_owned);
-    let qid = v["wikibase_item"]
-        .as_str()
-        .filter(|q| q.len() > 1 && q.starts_with('Q') && q[1..].bytes().all(|b| b.is_ascii_digit()))
-        .map(str::to_owned);
-    (bio, photo, qid)
-}
-
-async fn wikipedia_summary(name: &str) -> Option<Value> {
-    let title = name.trim().replace(' ', "_");
-    if title.is_empty() {
-        return None;
-    }
-    let encoded: String = title
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
-    let url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}");
-    on_runtime(async move {
-        backend()
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json::<Value>()
-            .await
-            .ok()
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Fetch a person's real filmography & bio (100% keyless via Wikipedia REST, TVmaze and Wikidata).
-pub async fn person_filmography(person: &Person) -> Filmography {
-    let mut out = Filmography {
-        person: person.clone(),
-        ..Default::default()
-    };
-    // 1. Wikipedia REST summary (~70ms): bio, fallback portrait, and Wikidata QID when missing.
-    let wiki_fut = wikipedia_summary(&person.name);
-    let tvm_fut = async {
-        let tvm_id = person.tvmaze_id?;
-        get_json(
-            format!("https://api.tvmaze.com/people/{tvm_id}/castcredits"),
-            vec![("embed", "show".into())],
-        )
-        .await
-    };
-    let (wiki_summary, tvm_list) = tokio::join!(wiki_fut, tvm_fut);
-    let mut qid = person.wikidata_id.clone();
-    if let Some(ref w) = wiki_summary {
-        let (bio, photo, wqid) = parse_wiki_summary(w);
-        if let Some(b) = bio {
-            out.bio = b;
-        }
-        if out.person.photo.is_none() {
-            out.person.photo = photo;
-        }
-        if qid.is_none() {
-            qid = wqid;
-            out.person.wikidata_id = qid.clone();
-        }
-    }
-    // 2. Keyless Wikidata SPARQL filmography (movies & series with IMDb IDs).
-    if let Some(qid) = qid
-        .as_deref()
-        .filter(|q| q.len() > 1 && q.starts_with('Q') && q[1..].bytes().all(|b| b.is_ascii_digit()))
-    {
-        let query = format!(
-            r#"SELECT DISTINCT ?imdb ?fLabel ?year ?isTv WHERE {{
-  {{ ?f wdt:P57 wd:{qid}. }} UNION {{ ?f wdt:P161 wd:{qid}. }} UNION {{ ?f wdt:P170 wd:{qid}. }}
-  ?f wdt:P345 ?imdb.
-  OPTIONAL {{ ?f wdt:P577 ?date. BIND(YEAR(?date) AS ?year) }}
-  BIND(EXISTS {{ ?f wdt:P31/wdt:P279* wd:Q5398426 }} AS ?isTv)
-  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
-}} ORDER BY DESC(?year) LIMIT 24"#
-        );
-        if let Some(rows) = sparql(query).await {
-            let mut seen = HashSet::new();
-            let mut items = Vec::new();
-            for r in rows.as_array().into_iter().flatten() {
-                let imdb = field(r, "imdb");
-                if !valid_imdb(imdb) || !seen.insert(imdb.to_owned()) {
-                    continue;
-                }
-                let Some(name) = label(r, "fLabel") else {
-                    continue;
-                };
-                let kind = if field(r, "isTv") == "true" {
-                    "series"
-                } else {
-                    "movie"
-                };
-                let year = field(r, "year");
-                let meta = json!({
-                    "id": imdb, "type": kind, "name": name, "releaseInfo": year,
-                    "poster": format!("https://images.metahub.space/poster/medium/{imdb}/img"),
-                });
-                if let Some(m) = Media::from_json(&meta, CINEMETA) {
-                    items.push(m);
-                }
-            }
-            if !items.is_empty() {
-                out.credits.push(("Known for".into(), items));
-            }
-        }
-    }
-    // 3. Keyless TVmaze cast credits (series fallback / supplement).
-    if out.credits.is_empty() {
-        if let Some(list) = tvm_list {
-            let mut seen = HashSet::new();
-            let shows: Vec<Media> = list
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| tvmaze_media(&e["_embedded"]["show"]))
-                .filter(|m| seen.insert(m.key()))
-                .take(18)
-                .collect();
-            if !shows.is_empty() {
-                out.credits.push(("Series".into(), shows));
-            }
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- Cinemeta
 
 /// Cinemeta's genre options.
@@ -1600,51 +1444,6 @@ pub(super) async fn cinemeta_candidates(
                 && !m.genres.iter().any(|g| formats.contains(&g.as_str()))
         })
         .collect()
-}
-
-/// More like a title without a TMDB key: Cinemeta's lists for its own first two genres, a little
-/// way down; Picks' local model then ranks them by story.
-pub(super) async fn cinemeta_related(m: &Media) -> Vec<Media> {
-    let kind = if m.kind == "movie" { "movie" } else { "series" };
-    let animated = m.genres.iter().any(|g| g == "Animation" || g == "Anime");
-    let style = if animated {
-        Style::Animation
-    } else {
-        Style::Live
-    };
-    let genres: Vec<String> = m
-        .genres
-        .iter()
-        .filter(|g| !(animated && *g == "Animation"))
-        .take(2)
-        .cloned()
-        .collect();
-    let results = on_runtime(async move {
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, g) in genres.into_iter().enumerate() {
-            let page = 1 + (rand_u64() % 6) as u32;
-            set.spawn(async move {
-                let items: Vec<Media> =
-                    cinemeta_candidates(vec![g], Some(kind.into()), style, None, None, vec![page])
-                        .await
-                        .into_iter()
-                        .take(12)
-                        .collect();
-                (idx, items)
-            });
-        }
-        let mut parts = Vec::new();
-        while let Some(res) = set.join_next().await {
-            if let Ok(item) = res {
-                parts.push(item);
-            }
-        }
-        parts.sort_by_key(|(idx, _)| *idx);
-        parts.into_iter().flat_map(|(_, items)| items).collect()
-    })
-    .await
-    .unwrap_or_default();
-    results
 }
 
 #[cfg(test)]
@@ -2091,9 +1890,9 @@ mod tests {
                 a.len(),
                 a.iter().take(4).map(|m| &m.name).collect::<Vec<_>>()
             );
-            let r = related(&film).await;
+            let r = similar_titles(&film).await;
             println!(
-                "related: {} {:?}",
+                "similar: {} {:?}",
                 r.len(),
                 r.iter().take(5).map(|m| &m.name).collect::<Vec<_>>()
             );

@@ -248,15 +248,20 @@ pub fn install_update(apk: &Path) -> Result<String> {
         let status = env.cast_local::<jni::objects::JString>(status)?;
         status.try_to_string(env)
     })
-    .map_err(|_| anyhow::anyhow!("Couldn't start Android's installer"))
+    .map_err(|_| anyhow::anyhow!(tr!("Couldn't start Android's installer")))
 }
 
 /// Why the last update stopped after it was handed to Android (the installer refused it, or its
-/// confirmation screen could not be shown), once; None while nothing went wrong. Plain English,
+/// confirmation screen could not be shown), once; None while nothing went wrong. Plain words,
 /// never a path or URL: show it with "Try again". Poll it while an update is in progress.
 #[allow(dead_code)] // polled by the app's updater on Android
 pub fn update_error() -> Option<String> {
-    take_static_string("dev.veylo.nativeapp.VeyloUpdate", jni_str!("takeError"))
+    let said = take_static_string("dev.veylo.nativeapp.VeyloUpdate", jni_str!("takeError"))?;
+    // The Java side speaks English; the installer's own words after it are in the system's.
+    Some(match said.strip_prefix("The update wasn't installed: ") {
+        Some(why) => tr!("The update wasn't installed: {why}"),
+        None => crate::lang::say(&said).to_owned(),
+    })
 }
 
 /// The `stremio:` or `veylo:` link that opened the app or reached it while it runs, once
@@ -526,7 +531,10 @@ fn window_insets(
 /// own, started from the activity on the calling thread (any thread; it is attached for the call).
 /// Only https addresses are sent; a Java exception (no browser) is cleared and returned as an error.
 pub fn open_url(url: &str) -> Result<()> {
-    anyhow::ensure!(crate::account::browser_url_ok(url), "Not a web address");
+    anyhow::ensure!(
+        crate::account::browser_url_ok(url),
+        tr!("Not a web address")
+    );
     with_activity(|env, activity| {
         let text = env.new_string(url)?;
         let uri = env
@@ -570,7 +578,7 @@ pub fn open_url(url: &str) -> Result<()> {
         )?;
         Ok(())
     })
-    .map_err(|_| anyhow::anyhow!("No browser could open the page"))
+    .map_err(|_| anyhow::anyhow!(tr!("No browser could open the page")))
 }
 
 /// Run a JNI block with the NativeActivity's local reference, clearing any Java exception on error.

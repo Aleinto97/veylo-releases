@@ -16,11 +16,11 @@ use super::*;
 
 /// The sections, top to bottom.
 pub(in crate::app) const SECTIONS: [(Page, &str, &icons::Icon); 5] = [
-    (Page::Home, "Home", &icons::HOUSE),
-    (Page::Picks, "Picks", &icons::SPARKLES),
-    (Page::Library, "Library", &icons::STACK),
-    (Page::Settings, "Settings", &icons::SLIDERS),
-    (Page::Search, "Search", &icons::SEARCH),
+    (Page::Home, word!("Home"), &icons::HOUSE),
+    (Page::Picks, word!("Picks"), &icons::SPARKLES),
+    (Page::Library, word!("Library"), &icons::STACK),
+    (Page::Settings, word!("Settings"), &icons::SLIDERS),
+    (Page::Search, word!("Search"), &icons::SEARCH),
 ];
 /// The rail's own state.
 #[derive(Default)]
@@ -94,7 +94,7 @@ impl App {
         }
         s.open = false;
         let back = s.back_to.take();
-        let to = if self.page == Page::Search && self.detail.is_none() {
+        let to = if self.on(Page::Search) {
             // The field takes the remote, as when Search is opened any other way.
             self.focus = true;
             None
@@ -177,7 +177,7 @@ impl App {
                     self.tv.spine.at = to;
                     // A section opens as soon as the remote is on it.
                     if let Some((page, _, _)) = SECTIONS.get(to) {
-                        if *page != self.page || self.detail.is_some() {
+                        if !self.on(*page) {
                             self.nav(*page);
                             // Search's field waits for the spine to close.
                             self.focus = false;
@@ -189,8 +189,8 @@ impl App {
                     self.tv.spine.resume = true;
                     self.tv_spine_close(ctx);
                 }
-                Key::Enter if self.detail.is_some() => {
-                    // OK on the section already lit, from a title's page: that section.
+                Key::Enter if self.detail.is_some() || self.place.is_some() => {
+                    // OK on the section already lit, from a title's page or a place: that section.
                     if let Some((page, _, _)) = SECTIONS.get(self.tv.spine.at) {
                         self.nav(*page);
                     }
@@ -311,8 +311,8 @@ impl App {
                     let id = entry_id(i);
                     let resp = ui.interact(r, id, Sense::click());
                     let lit = open && self.tv.spine.at == i;
-                    let current = i == here && self.detail.is_none();
-                    let name = SECTIONS.get(i).map_or("Last played", |s| s.1);
+                    let current = i == here && self.on(self.page);
+                    let name = say(SECTIONS.get(i).map_or(word!("Last played"), |s| s.1));
                     resp.widget_info(|| {
                         WidgetInfo::selected(egui::Role::Button, true, current, name)
                     });
@@ -400,7 +400,7 @@ impl App {
                             }
                             (None, Some(m)) => {
                                 let room = r.right() - tx - 20. * u;
-                                let t = one(&tp, &m.name, strong(24. * u), ink, room);
+                                let t = one(&tp, &m.title(), strong(24. * u), ink, room);
                                 let line = one(
                                     &tp,
                                     &chrome::last_played_line(m),

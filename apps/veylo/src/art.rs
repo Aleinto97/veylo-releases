@@ -382,6 +382,16 @@ impl Cache {
         });
         None
     }
+    /// A title's poster in the interface's language, or the catalog's own where there is none.
+    pub fn poster(&mut self, ctx: &Context, m: &crate::backend::Media, size: u32) -> Option<Art> {
+        if let std::borrow::Cow::Owned(url) = m.shown_poster() {
+            let art = self.get(ctx, &url, size);
+            if art.is_some() || !self.unavailable(&url, size) {
+                return art;
+            }
+        }
+        self.get(ctx, &m.poster, size)
+    }
     pub fn unavailable(&self, url: &str, size: u32) -> bool {
         url.is_empty()
             || self
@@ -585,6 +595,11 @@ fn wash(img: &image::RgbaImage) -> [[u8; 3]; 24] {
 }
 pub fn cover(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
     let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.5);
+    p.add(egui::epaint::RectShape::filled(r, round, C::WHITE).with_texture(tex.id(), uv));
+}
+/// A portrait: the crop keeps the upper part of a tall picture, where the face is.
+pub fn face(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
+    let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.18);
     p.add(egui::epaint::RectShape::filled(r, round, C::WHITE).with_texture(tex.id(), uv));
 }
 pub fn gradient(p: &Painter, r: Rect, a: C, b: C, vertical: bool) {

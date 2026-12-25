@@ -2,29 +2,29 @@ use super::*;
 
 /// Prompts that show what "Vibe" is for. Each one really runs the search.
 const PROMPTS: [&str; 4] = [
-    "A slow atmospheric science-fiction film",
-    "Something like Arrival",
-    "A comforting film under two hours",
-    "A tense thriller that happens in one night",
+    word!("A slow atmospheric science-fiction film"),
+    word!("Something like Arrival"),
+    word!("A comforting film under two hours"),
+    word!("A tense thriller that happens in one night"),
 ];
 /// The search field: a glass capsule this tall.
 const FIELD: f32 = 56.;
 
 /// "12 results for “x”", "4 of 12 results for “x”", "5 closest to “x”".
 fn tally(shown: usize, total: usize, vibe: bool, query: &str) -> String {
+    let query = clip(query, 40);
     let count = if shown == total {
         shown.to_string()
     } else {
-        format!("{shown} of {total}")
+        tr!("{shown} of {total}")
     };
-    let word = if vibe {
-        "closest to"
+    if vibe {
+        tr!("{count} closest to “{query}”")
     } else if total == 1 {
-        "result for"
+        tr!("{count} result for “{query}”")
     } else {
-        "results for"
-    };
-    format!("{count} {word} “{}”", clip(query, 40))
+        tr!("{count} results for “{query}”")
+    }
 }
 /// Results in the order the page shows them: films, series, anime, everything else.
 fn by_kind(list: &[Film]) -> [Films; 4] {
@@ -41,8 +41,8 @@ fn by_kind(list: &[Film]) -> [Films; 4] {
     out
 }
 /// What identifies one set of results under one set of refinements: the search's number,
-/// the answer (its address and length), Films only, Under 2 hours and Vibe.
-type Stamp = (u64, usize, usize, bool, bool, bool);
+/// the answer (its address and length), Films only, Under 2 hours, Vibe, and the language.
+type Stamp = (u64, usize, usize, bool, bool, bool, crate::lang::Lang);
 /// The results as the page lays them out, worked out once per answer and refinement
 /// instead of filtered, grouped and ranked again on every frame.
 #[derive(Default)]
@@ -75,10 +75,10 @@ impl Shelves {
         // 0 exact, 1 starts with the words, 2 every word starts a word, 3 contains them.
         // Vibe matches are ranked by closeness, so none is singled out.
         if !vibe {
-            if let Some((first, tail)) = shown
-                .split_first()
-                .filter(|(f, _)| backend::search_rank(query, &f.name) <= 3)
-            {
+            if let Some((first, tail)) = shown.split_first().filter(|(f, _)| {
+                let near = |name: &str| backend::search_rank(query, name) <= 3;
+                near(&f.name) || near(&f.title())
+            }) {
                 best = Some(first.clone());
                 rest = tail;
             }
@@ -90,9 +90,9 @@ impl Shelves {
         };
         let other = match groups[3].first() {
             Some(first) if groups[3].iter().all(|m| m.kind == first.kind) => {
-                backend::type_label(&first.kind)
+                say(&backend::type_label(&first.kind)).to_owned()
             }
-            _ => "Other".to_owned(),
+            _ => tr!("Other").to_owned(),
         };
         Self {
             stamp,
@@ -157,8 +157,7 @@ impl App {
         self.focus = true;
         self.query.clear();
         self.submitted.clear();
-        self.results.clear();
-        self.search_failed_addons.clear();
+        self.forget_answers();
         self.search_short = false;
         self.search_films = false;
         self.tv.search.restart();
@@ -174,16 +173,15 @@ impl App {
         self.vibe = vibe;
         self.focus = true;
         self.searching = false;
-        self.results.clear();
-        self.search_failed_addons.clear();
+        self.forget_answers();
         let again = !self.submitted.is_empty() && !self.query.trim().is_empty();
         self.submitted.clear();
         if again {
             self.search();
         }
     }
-    /// The words changed: typing makes whatever is still on the way obsolete, while keeping
-    /// previous settled results dimmed on screen until the debounced search answers.
+    /// The words changed: typing makes whatever is still on the way obsolete. The index inside
+    /// the app answers them at once; the catalogs are asked when the typing pauses.
     pub(super) fn query_edited(&mut self) {
         if let Some(job) = self.search_job.take() {
             job.abort();
@@ -195,6 +193,7 @@ impl App {
         if trimmed.is_empty() {
             self.clear_search();
         } else {
+            self.look_up();
             self.search_debounce = Some((Instant::now(), trimmed));
         }
     }
@@ -239,6 +238,7 @@ impl App {
             self.search_films,
             self.search_short,
             self.vibe,
+            self.spoken,
         );
         let id = Id::unique("veylo-search-shelves");
         if let Some(kept) = ui
@@ -248,13 +248,19 @@ impl App {
             return kept;
         }
         let (shown, unknown) = self.refined();
+        // The words these answer: what was typed, or what it was read as.
+        let words = if self.vibe || self.answer.query != self.query.trim() {
+            &self.submitted
+        } else {
+            self.answer.read_as.as_ref().unwrap_or(&self.answer.query)
+        };
         let made = Arc::new(Shelves::new(
             stamp,
             shown,
             unknown,
             self.results.len(),
             self.vibe,
-            &self.submitted,
+            words,
         ));
         ui.data_mut(|d| d.insert_temp(id, made.clone()));
         made
@@ -268,7 +274,7 @@ impl App {
         let field = Rect::from_min_max(
             row.min,
             pos2(
-                row.right() - gap - pill_width(ui, "Vibe", true, size),
+                row.right() - gap - pill_width(ui, tr!("Vibe"), true, size),
                 row.bottom(),
             ),
         );
@@ -285,12 +291,12 @@ impl App {
         let vibe = pill(
             &mut side,
             MIST,
-            Pill::new("Vibe")
+            Pill::new(tr!("Vibe"))
                 .icon(&icons::SPARKLES)
                 .size(size)
                 .on(self.vibe),
         );
-        if activate(vibe.tip("On-device search by mood, plot or vibe")) {
+        if activate(vibe.tip(tr!("On-device search by mood, plot or vibe"))) {
             self.change_mode(!self.vibe);
         }
     }
@@ -342,13 +348,16 @@ impl App {
         // The longest example that fits whole; a hint cut mid-word looks broken.
         let hints: &[&str] = if self.vibe {
             &[
-                "A quiet film about memory, shot in winter",
-                "Quiet, about memory, in winter",
-                "Something quiet, in winter",
-                "Quiet and wintry",
+                tr!("A quiet film about memory, shot in winter"),
+                tr!("Quiet, about memory, in winter"),
+                tr!("Something quiet, in winter"),
+                tr!("Quiet and wintry"),
             ]
         } else {
-            &["Film or series title", "Film or series"]
+            &[
+                tr!("A film, a series, an actor, a director or a genre"),
+                tr!("Titles, people, genres"),
+            ]
         };
         let hint = hints
             .iter()
@@ -455,17 +464,24 @@ impl App {
                 cross,
                 fid.with("clear"),
                 &icons::CLOSE,
-                "Clear search",
+                tr!("Clear search"),
                 false,
             );
-            if activate(clear.tip("Clear")) {
+            if activate(clear.tip(tr!("Clear"))) {
                 self.clear_search();
                 return;
             }
         }
         let sent = go.is_some_and(|go| {
-            let send = orb_at(ui, go, fid.with("go"), &icons::ARROW_RIGHT, "Search", true);
-            activate(send.tip("Search"))
+            let send = orb_at(
+                ui,
+                go,
+                fid.with("go"),
+                &icons::ARROW_RIGHT,
+                tr!("Search"),
+                true,
+            );
+            activate(send.tip(tr!("Search")))
         });
         if sent && typed {
             self.search();
@@ -504,19 +520,21 @@ impl App {
             ui.add_space(if narrow { 6. } else { 12. });
             self.search_head(ui);
             ui.add_space(10.);
-            if self.searching && self.results.is_empty() {
+            // People or a genre are an answer too, with no title of that name.
+            let bare = self.results.is_empty() && (self.vibe || self.answer.is_empty());
+            if self.searching && bare {
                 self.search_loading(ui);
-            } else if !failed.is_empty() && self.results.is_empty() {
+            } else if !failed.is_empty() && bare {
                 self.search_failed(ui);
-            } else if self.submitted.is_empty() && self.results.is_empty() {
+            } else if self.submitted.is_empty() && bare {
                 self.search_idle(ui);
-            } else if self.results.is_empty() {
+            } else if bare {
                 self.partial_offline_banner(ui);
                 self.search_empty(ui);
             } else {
-                // Keep stale results visible and subtly dimmed while refining a live query.
+                // Vibe's results are dimmed while they are for the words before these.
                 self.partial_offline_banner(ui);
-                if self.searching {
+                if self.searching && self.vibe {
                     let top = ui.next_widget_position();
                     ui.scope(|ui| {
                         ui.multiply_opacity(0.48);
@@ -536,9 +554,9 @@ impl App {
         line(
             ui,
             if self.vibe {
-                "Matching stories on this device…"
+                tr!("Matching stories on this device…")
             } else {
-                "Searching catalogs…"
+                tr!("Searching catalogs…")
             },
         );
         ui.add_space(4.);
@@ -567,11 +585,11 @@ impl App {
             ui,
             &icons::ALERT,
             AMBER,
-            "The search did not finish",
+            tr!("The search did not finish"),
             if self.vibe {
-                "On-device matching is unavailable right now. Nothing was lost; your words are still above."
+                tr!("On-device matching is unavailable right now. Nothing was lost; your words are still above.")
             } else {
-                "The catalogs could not be reached. Nothing was lost; your words are still above."
+                tr!("The catalogs could not be reached. Nothing was lost; your words are still above.")
             },
         );
         let size = if ui.available_width() < 520. {
@@ -579,14 +597,14 @@ impl App {
         } else {
             Size::Normal
         };
-        let other = "Search by title instead";
-        let mut width = pill_width(ui, "Try again", true, size);
+        let other = tr!("Search by title instead");
+        let mut width = pill_width(ui, tr!("Try again"), true, size);
         if self.vibe {
             width += 10. + pill_width(ui, other, false, size);
         }
         let (mut again, mut title) = (false, false);
         centre_row(ui, width, |ui| {
-            let retry = Pill::new("Try again")
+            let retry = Pill::new(tr!("Try again"))
                 .icon(&icons::REFRESH)
                 .size(size)
                 .on(true);
@@ -606,11 +624,11 @@ impl App {
             ui,
             &icons::SEARCH,
             GREY,
-            &format!("Nothing matched “{}”", clip(&self.submitted, 40)),
+            &tr!("Nothing matched “{}”", clip(&self.submitted, 40)),
             if self.vibe {
-                "No film in the installed catalogs sits close to those words. Try describing the mood or story, or search the exact name."
+                tr!("No film in the installed catalogs sits close to those words. Try describing the mood or story, or search the exact name.")
             } else {
-                "No title in the catalogs carries that name. Check the spelling, or describe it instead."
+                tr!("No title in the catalogs carries that name. Check the spelling, or describe it instead.")
             },
         );
         let size = if ui.available_width() < 520. {
@@ -619,16 +637,17 @@ impl App {
             Size::Normal
         };
         let other = if self.vibe {
-            "Try it as a title"
+            tr!("Try it as a title")
         } else {
-            "Try it as a vibe"
+            tr!("Try it as a vibe")
         };
-        let width =
-            pill_width(ui, other, false, size) + 10. + pill_width(ui, "Clear search", false, size);
+        let width = pill_width(ui, other, false, size)
+            + 10.
+            + pill_width(ui, tr!("Clear search"), false, size);
         let (mut swap, mut clear) = (false, false);
         centre_row(ui, width, |ui| {
             swap = activate(pill(ui, MIST, Pill::new(other).size(size).on(true)));
-            clear = activate(pill(ui, MIST, Pill::new("Clear search").size(size)));
+            clear = activate(pill(ui, MIST, Pill::new(tr!("Clear search")).size(size)));
         });
         if swap {
             self.change_mode(!self.vibe);
@@ -645,7 +664,7 @@ impl App {
             return;
         }
         let names = self.search_failed_addons.join(", ");
-        let msg = format!("{names} offline \u{2014} results may be incomplete.");
+        let msg = tr!("{names} offline \u{2014} results may be incomplete.");
         let mut retry = false;
         Frame::NONE
             .fill(mix(AMBER, (18, 19, 24, 0.85), 0.14))
@@ -659,7 +678,7 @@ impl App {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
                     icons::paint(ui.painter(), ir, &icons::ALERT, AMBER, false);
                     ui.label(RichText::new(msg).size(13.5).color(WHITE));
-                    let btn = Pill::new("Try again")
+                    let btn = Pill::new(tr!("Try again"))
                         .icon(&icons::REFRESH)
                         .size(Size::Small);
                     if activate(pill(ui, AMBER, btn)) {
@@ -676,15 +695,26 @@ impl App {
     /// of title under its own name.
     fn search_results(&mut self, ui: &mut Ui) {
         let page = self.shelves(ui);
+        let answer = self.answer.clone();
+        // Somebody of that name first when the words are a name before they are a title.
+        if !self.vibe && answer.person_first {
+            self.search_people(ui, &answer);
+        }
+        if !self.vibe {
+            self.search_genres(ui, &answer);
+        }
+        if self.results.is_empty() {
+            return;
+        }
         let unknown = page.unknown;
         ui.add_space(2.);
         // Refinements work only on what is already here; they never fetch anything.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8., 8.);
-            if tab(ui, "Films only", self.search_films) {
+            if tab(ui, tr!("Films only"), self.search_films) {
                 self.search_films = !self.search_films;
             }
-            if tab(ui, "Under 2 hours", self.search_short) {
+            if tab(ui, tr!("Under 2 hours"), self.search_short) {
                 self.search_short = !self.search_short;
             }
             ui.add_space(6.);
@@ -697,10 +727,11 @@ impl App {
         if self.search_short && unknown > 0 {
             line(
                 ui,
-                &format!(
-                    "{unknown} without a listed runtime {} hidden.",
-                    if unknown == 1 { "is" } else { "are" }
-                ),
+                &if unknown == 1 {
+                    tr!("{unknown} without a listed runtime is hidden.")
+                } else {
+                    tr!("{unknown} without a listed runtime are hidden.")
+                },
             );
         }
         ui.add_space(10.);
@@ -709,15 +740,15 @@ impl App {
                 ui,
                 &icons::SLIDERS,
                 GREY,
-                "None of these fit",
-                "Loosen a refinement to see the rest.",
+                tr!("None of these fit"),
+                tr!("Loosen a refinement to see the rest."),
             );
             let mut all = false;
             centre_row(
                 ui,
-                pill_width(ui, "Show all results", false, Size::Normal),
+                pill_width(ui, tr!("Show all results"), false, Size::Normal),
                 |ui| {
-                    all = btn(ui, "Show all results", true);
+                    all = btn(ui, word!("Show all results"), true);
                 },
             );
             if all {
@@ -728,7 +759,7 @@ impl App {
         }
         if self.vibe {
             // Ranked by closeness, so they stay in one run and none is singled out.
-            self.kind(ui, &icons::SPARKLES, "Vibe matches", &page.shown);
+            self.kind(ui, &icons::SPARKLES, tr!("Vibe matches"), &page.shown);
             return;
         }
         if let Some(best) = &page.best {
@@ -742,8 +773,8 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (icon, name, list) in [
-                    (&icons::FILM, "Films", films),
-                    (&icons::TV, "Series", series),
+                    (&icons::FILM, tr!("Films"), films),
+                    (&icons::TV, tr!("Series"), series),
                 ] {
                     ui.push_id(name, |ui| {
                         ui.vertical(|ui| {
@@ -754,11 +785,71 @@ impl App {
                 }
             });
         } else {
-            self.kind(ui, &icons::FILM, "Films", films);
-            self.kind(ui, &icons::TV, "Series", series);
+            self.kind(ui, &icons::FILM, tr!("Films"), films);
+            self.kind(ui, &icons::TV, tr!("Series"), series);
         }
-        self.kind(ui, &icons::BLOSSOM, "Anime", anime);
+        if let Some(named) = answer.named.as_ref().filter(|_| !self.vibe) {
+            let title = &named.title;
+            self.strip(ui, &icons::SPARKLES, &tr!("More like {title}"), &named.like);
+            if answer.people.is_empty() && !named.people.is_empty() {
+                ui.add_space(12.);
+                crate::glass::named(ui, &icons::USERS, &tr!("Who made {title}"), None);
+                self.faces_strip(ui, "made", &named.people);
+            }
+        }
+        if !answer.person_first {
+            self.search_people(ui, &answer);
+        }
+        self.kind(ui, &icons::BLOSSOM, tr!("Anime"), anime);
         self.kind(ui, &icons::GRID, &page.other, other);
+    }
+    /// The people the words name, and the films of the one they name best.
+    fn search_people(&mut self, ui: &mut Ui, answer: &finder::Answer) {
+        let Some(first) = answer.people.first().copied() else {
+            return;
+        };
+        named(ui, &icons::USERS, tr!("Actors and directors"), None);
+        self.faces_strip(ui, "found", &answer.people);
+        if answer.person_first {
+            let id = Id::unique("veylo-search-work");
+            type Kept = (crate::atlas::Person, Arc<Films>);
+            let kept = ui.data(|d| d.get_temp::<Kept>(id)).filter(|k| k.0 == first);
+            let films = match kept {
+                Some(k) => k.1,
+                None => {
+                    let made = Arc::new(finder::films_with(first));
+                    ui.data_mut(|d| d.insert_temp::<Kept>(id, (first, made.clone())));
+                    made
+                }
+            };
+            self.strip(ui, &icons::FILM, &finder::work_name(first), &films);
+        }
+        ui.add_space(14.);
+    }
+    /// The genre the words ask for and the ones they begin, and the films of the first.
+    fn search_genres(&mut self, ui: &mut Ui, answer: &finder::Answer) {
+        let own = answer.asked.as_ref().and_then(|(a, _)| a.theme());
+        let mut themes: Vec<&'static crate::atlas::Theme> = own.into_iter().collect();
+        themes.extend(answer.themes.iter().copied().filter(|t| own != Some(*t)));
+        if !themes.is_empty() {
+            named(ui, &icons::GRID, tr!("Genres"), None);
+            ui.add_space(4.);
+            self.genre_tiles(ui, &themes);
+            ui.add_space(14.);
+        }
+        if let Some((asked, films)) = &answer.asked {
+            self.strip(ui, &icons::FILM, &asked.name, films);
+            // Words with a page of their own but no tile ("thriller coreani anni 2000").
+            if own.is_none() {
+                let all = Pill::new(tr!("Show all"))
+                    .icon(&icons::ARROW_RIGHT)
+                    .size(Size::Small);
+                if activate(pill(ui, MIST, all)) {
+                    self.open_genre(asked.clone());
+                }
+            }
+            ui.add_space(14.);
+        }
     }
     /// One kind of result: its name and count over a grid of posters.
     fn kind(&mut self, ui: &mut Ui, icon: &'static icons::Icon, name: &str, items: &[Film]) {
@@ -787,7 +878,7 @@ impl App {
             WidgetInfo::labeled(
                 Role::Button,
                 true,
-                format!("Best match: {}, {}", f.name, f.meta_line(true)),
+                tr!("Best match: {}, {}", f.title(), f.meta_line(true)),
             )
         });
         let hot = ui.ctx().animate_bool_with_time(
@@ -815,11 +906,10 @@ impl App {
         }
         let art_rect = Rect::from_min_size(r.min + Vec2::splat(pad), poster);
         p.rect_filled(art_rect, POSTER_RADIUS, white(0.06));
-        if let Some((tex, _)) = self.art.get(
-            ui.ctx(),
-            &f.poster,
-            art::poster_size(ui.ctx().pixels_per_point()),
-        ) {
+        if let Some((tex, _)) =
+            self.art
+                .poster(ui.ctx(), f, art::poster_size(ui.ctx().pixels_per_point()))
+        {
             art::cover(&p, art_rect, &tex, POSTER_RADIUS as u8);
         }
         p.rect_stroke(
@@ -831,7 +921,7 @@ impl App {
         let x = art_rect.right() + if compact { 14. } else { 20. };
         let room = (r.right() - pad - x).min(620.);
         // The badge: a star in the lamp and two words.
-        let words = p.layout_no_wrap("Best match".to_owned(), strong(12.), WHITE);
+        let words = p.layout_no_wrap(tr!("Best match").to_owned(), strong(12.), WHITE);
         let tag = Rect::from_min_size(
             pos2(x, art_rect.top()),
             vec2(28. + words.size().x + 11., 26.),
@@ -857,7 +947,7 @@ impl App {
         );
         // The name on one line: large when it fits, smaller before it is cut short.
         let set = |size: f32| {
-            let mut job = heading(&f.name, head(size), WHITE);
+            let mut job = heading(&f.title(), head(size), WHITE);
             job.wrap.max_width = room;
             job.wrap.max_rows = 1;
             p.layout_job(job)
@@ -903,11 +993,11 @@ impl App {
         );
         row.spacing_mut().item_spacing.x = if compact { 8. } else { 10. };
         let label = if backend::in_progress(&status) {
-            "Resume"
+            tr!("Resume")
         } else if status.kind == "series" && status.last_video_id.is_none() {
-            "Episodes"
+            tr!("Episodes")
         } else {
-            "Play"
+            tr!("Play")
         };
         let play = Pill::new(label)
             .look(Look::Accent)
@@ -917,7 +1007,7 @@ impl App {
         let details = activate(pill(
             &mut row,
             MIST,
-            Pill::new("Details").icon(&icons::INFO).size(size),
+            Pill::new(tr!("Details")).icon(&icons::INFO).size(size),
         ));
         if play {
             self.play(&status, None, false);
@@ -1006,7 +1096,7 @@ impl App {
                 ui.set_max_width(room.min(760.));
                 ui.add(
                     Label::new(
-                        RichText::new("Say what you want in plain words. Veylo ranks the films in your installed catalogs by meaning, on this device. It is not a chatbot and cannot tell where a title streams; years and lengths in your words are hints, not filters.")
+                        RichText::new(tr!("Say what you want in plain words. Veylo ranks the films in your installed catalogs by meaning, on this device. It is not a chatbot and cannot tell where a title streams; years and lengths in your words are hints, not filters."))
                             .size(14.)
                             .color(GREY),
                     )
@@ -1014,11 +1104,11 @@ impl App {
                 );
             });
             ui.add_space(10.);
-            named(ui, &icons::SPARKLES, "Try asking", None);
+            named(ui, &icons::SPARKLES, tr!("Try asking"), None);
             ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
-                for q in PROMPTS {
+                for q in PROMPTS.map(say) {
                     if query_chip(ui, &icons::SPARKLES, q, room) {
                         run = Some(q.to_owned());
                     }
@@ -1028,7 +1118,7 @@ impl App {
         if !self.history.queries.is_empty() {
             if self.vibe {
                 ui.add_space(14.);
-                named(ui, &icons::HISTORY, "Recent searches", None);
+                named(ui, &icons::HISTORY, tr!("Recent searches"), None);
                 ui.add_space(4.);
             } else {
                 ui.add_space(6.);
@@ -1052,7 +1142,7 @@ impl App {
                     let yes = pill(
                         ui,
                         MIST,
-                        Pill::new("Clear")
+                        Pill::new(tr!("Clear"))
                             .icon(&icons::TRASH)
                             .size(Size::Small)
                             .look(Look::Danger),
@@ -1061,7 +1151,7 @@ impl App {
                         ui,
                         MIST,
                         &icons::CLOSE,
-                        "Keep history",
+                        tr!("Keep history"),
                         Orb {
                             size: 36.,
                             bare: true,
@@ -1079,7 +1169,7 @@ impl App {
                         bare: true,
                         ..Default::default()
                     };
-                    if activate(orb(ui, MIST, &icons::TRASH, "Clear history", bin)) {
+                    if activate(orb(ui, MIST, &icons::TRASH, tr!("Clear history"), bin)) {
                         arm = true;
                     }
                 }
@@ -1108,9 +1198,17 @@ impl App {
         }
         if self.vibe {
             self.moods(ui);
+        } else {
+            self.meet_people();
+            self.idle_genres(ui);
+            if !self.faces.1.is_empty() {
+                named(ui, &icons::USERS, tr!("Actors and directors"), None);
+                let people = self.faces.1.clone();
+                self.faces_strip(ui, "idle", &people);
+            }
         }
         let recent = self.recent(ui);
-        self.strip(ui, &icons::HISTORY, "Recent", &recent);
+        self.strip(ui, &icons::HISTORY, tr!("Recent"), &recent);
         let picks: Films = self
             .picks
             .iter()
@@ -1118,9 +1216,36 @@ impl App {
             .take(10)
             .cloned()
             .collect();
-        self.strip(ui, &icons::SPARKLES, "From your picks", &picks);
+        self.strip(ui, &icons::SPARKLES, tr!("From your picks"), &picks);
         if !self.vibe {
             self.moods(ui);
+        }
+    }
+    /// The genres as tiles: the most looked for, and the others on demand.
+    fn idle_genres(&mut self, ui: &mut Ui) {
+        ui.add_space(12.);
+        named(ui, &icons::GRID, tr!("Genres"), None);
+        ui.add_space(4.);
+        let all = Id::unique("veylo-search-all-genres");
+        let open = ui.data(|d| d.get_temp::<bool>(all)).unwrap_or(false);
+        let themes: Vec<_> = crate::atlas::themes().collect();
+        // Whole lines of them: two, or five where only two stand side by side.
+        let across = place::tiles_across(ui.available_width());
+        let lines = if across > 3 { 2 } else { 5 };
+        let first = if open {
+            themes.len()
+        } else {
+            (across * lines).min(themes.len())
+        };
+        self.genre_tiles(ui, &themes[..first]);
+        ui.add_space(8.);
+        let label = if open {
+            tr!("Fewer genres")
+        } else {
+            tr!("More genres and themes")
+        };
+        if activate(pill(ui, MIST, Pill::new(label).size(Size::Small))) {
+            ui.data_mut(|d| d.insert_temp(all, !open));
         }
     }
     /// The title whose picture each mood card shows: one that really carries the mood's
@@ -1141,13 +1266,13 @@ impl App {
     /// and the words that will be searched.
     fn moods(&mut self, ui: &mut Ui) {
         ui.add_space(12.);
-        named(ui, &icons::SPARKLES, "Search by mood", None);
+        named(ui, &icons::SPARKLES, tr!("Search by mood"), None);
         ui.add_space(4.);
         let choices = [
-            ("Quiet science fiction", "Sci-Fi"),
-            ("A neon city after midnight", "Crime"),
-            ("A slow-burning mystery", "Mystery"),
-            ("A summer in Italy", "Romance"),
+            (word!("Quiet science fiction"), "Sci-Fi"),
+            (word!("A neon city after midnight"), word!("Crime")),
+            (word!("A slow-burning mystery"), word!("Mystery")),
+            (word!("A summer in Italy"), word!("Romance")),
         ];
         let avail = ui.available_width();
         let cols = if avail < 460. {
@@ -1172,13 +1297,10 @@ impl App {
             for (row, pictures) in choices.chunks(cols).zip(art.chunks(cols)) {
                 ui.horizontal(|ui| {
                     for (&(query, genre), media) in row.iter().zip(pictures) {
+                        let (query, genre) = (say(query), say(genre));
                         let (r, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                         response.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                true,
-                                format!("Search by mood: {query}"),
-                            )
+                            WidgetInfo::labeled(Role::Button, true, tr!("Search by mood: {query}"))
                         });
                         let hot = ui.ctx().animate_bool_with_time(
                             response.id.with("hot"),

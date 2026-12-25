@@ -31,10 +31,10 @@ pub(in crate::app) enum Chan {
 impl Chan {
     fn name(self) -> &'static str {
         match self {
-            Chan::Episodes => "Episodes",
-            Chan::Trailers => "Trailers",
-            Chan::Cast => "Cast",
-            Chan::Similar => "More like this",
+            Chan::Episodes => tr!("Episodes"),
+            Chan::Trailers => tr!("Trailers"),
+            Chan::Cast => tr!("Cast and director"),
+            Chan::Similar => tr!("More like this"),
         }
     }
 }
@@ -66,19 +66,6 @@ pub(in crate::app) struct TitleNav {
     /// arriving twice, never a choice.
     opened: f64,
 }
-/// A title page the viewer went on from (to a title like it, or to a person's), kept as it was:
-/// Back returns to it, one page at a time, instead of dropping the whole way there.
-pub(in crate::app) struct Step {
-    page: Page,
-    film: Film,
-    nav: TitleNav,
-    meta: Option<Arc<TitleMeta>>,
-    similar: Arc<Films>,
-    /// The search it went on to; `None` for another title's page.
-    search: Option<String>,
-}
-/// The most pages Back returns through.
-const TRAIL: usize = 20;
 impl TitleNav {
     /// Nothing has been remembered yet (no title page since the last one closed).
     pub fn is_fresh(&self) -> bool {
@@ -265,8 +252,8 @@ impl App {
         if trailers > 0 {
             chans.push((Chan::Trailers, trailers));
         }
-        if !page.people.is_empty() {
-            chans.push((Chan::Cast, page.people.len()));
+        if !page.faces.is_empty() {
+            chans.push((Chan::Cast, page.faces.len()));
         }
         if !similar.is_empty() {
             chans.push((Chan::Similar, similar.len()));
@@ -365,18 +352,22 @@ impl App {
                 Act::Play => (&icons::PLAY, label.as_str(), false),
                 Act::Save => (
                     &icons::BOOKMARK,
-                    if f.saved { "Saved" } else { "Save" },
+                    if f.saved {
+                        tr!("Saved##title")
+                    } else {
+                        tr!("Save")
+                    },
                     f.saved,
                 ),
-                Act::Trailer => (&icons::CLAPPER, "Trailer", false),
+                Act::Trailer => (&icons::CLAPPER, tr!("Trailer"), false),
                 Act::Watched if series => {
                     let all = self.series_watched(&f, &page);
                     (
                         &icons::CHECK,
                         if all {
-                            "Series watched"
+                            tr!("Series watched")
                         } else {
-                            "Mark series watched"
+                            tr!("Mark series watched")
                         },
                         all,
                     )
@@ -388,16 +379,16 @@ impl App {
                         &icons::EYE_OFF
                     },
                     if f.watched {
-                        "Watched"
+                        tr!("Watched##title")
                     } else {
-                        "Already watched"
+                        tr!("Already watched")
                     },
                     f.watched,
                 ),
-                Act::Download => (&icons::DOWNLOAD, "Download best source", false),
-                Act::Sources => (&icons::LAYERS, "Choose a source", false),
-                Act::Like => (&icons::THUMB_UP, "Like", f.liked > 0),
-                Act::Dislike => (&icons::THUMB_DOWN, "Not for me", f.liked < 0),
+                Act::Download => (&icons::DOWNLOAD, tr!("Download best source"), false),
+                Act::Sources => (&icons::LAYERS, tr!("Choose a source"), false),
+                Act::Like => (&icons::THUMB_UP, tr!("Like"), f.liked > 0),
+                Act::Dislike => (&icons::THUMB_DOWN, tr!("Not for me"), f.liked < 0),
             };
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
             let focused = (spot == Spot::Actions && act == i && !pointer && keys)
@@ -446,9 +437,9 @@ impl App {
             if c == Chan::Episodes && seasons {
                 let s = season.unwrap_or(1);
                 let label = if s <= 0 {
-                    "Specials".to_owned()
+                    tr!("Specials").to_owned()
                 } else {
-                    format!("Season {s}")
+                    tr!("Season {s}")
                 };
                 let i = order.iter().position(|o| Some(*o) == season).unwrap_or(0);
                 let lit = f32::from(u8::from(spot == Spot::Season && keys && !pointer));
@@ -508,7 +499,7 @@ impl App {
             let first = (offset.floor() as usize).saturating_sub(1);
             let clip = Rect::from_min_max(at(LEFT - 60., 0.), screen.max);
             let rp = rp.with_clip_rect(clip);
-            let people = &page.people;
+            let people = &page.faces;
             for i in first..len {
                 let x = LEFT + (i as f32 - offset) * (size.x + GAP);
                 if x > 1920. + 40. {
@@ -538,7 +529,7 @@ impl App {
                     Chan::Episodes => {
                         let ep = list[i];
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, format!("Play {}", ep.label()))
+                            WidgetInfo::labeled(Role::Button, true, tr!("Play {}", ep.label()))
                         });
                         let still_tex = (!ep.thumbnail.is_empty())
                             .then(|| self.art.get(&ctx, &ep.thumbnail, 640))
@@ -555,7 +546,7 @@ impl App {
                         let prog = episode_progress_fraction(ep_map, ep).unwrap_or(fallback);
                         let seen = self.seen.has(&page.key, &ep.id);
                         let title = if ep.title.trim().is_empty() {
-                            format!("Episode {}", ep.number)
+                            tr!("Episode {}", ep.number)
                         } else {
                             ep.title.clone()
                         };
@@ -578,7 +569,7 @@ impl App {
                         let clip = page.clips.get(i);
                         let name = clip_name(&page.clips, i);
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, format!("Play {name}"))
+                            WidgetInfo::labeled(Role::Button, true, tr!("Play {name}"))
                         });
                         let tex = clip
                             .and_then(|c| self.art.get(&ctx, &c.thumbnail(), 480))
@@ -614,7 +605,7 @@ impl App {
                     Chan::Similar => {
                         let s = similar[i].clone();
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, s.name.clone())
+                            WidgetInfo::labeled(Role::Button, true, s.title().into_owned())
                         });
                         self.tv_card(&ctx, &cp, r, &s, false, lift, lamp, u);
                     }
@@ -689,28 +680,20 @@ impl App {
                         Some(Chan::Trailers) => {
                             if page.clips.is_empty() {
                                 if let Some(link) = page.trailer.clone() {
-                                    self.open_video(link, format!("{} · Trailer", f.name));
+                                    self.open_video(link, format!("{} · Trailer", f.title()));
                                 }
                             } else {
-                                self.play_trailer(f.name.clone(), page.clips.clone(), card);
+                                self.play_trailer(f.title().into(), page.clips.clone(), card);
                             }
                         }
                         Some(Chan::Cast) => {
-                            if let Some((name, _, _)) = page.people.get(card) {
-                                let name = name.clone();
-                                let step = self.tv_step(m);
-                                // Going to Search is still the same way on.
-                                let trail = std::mem::take(&mut self.tv.trail);
-                                self.find_person(&name);
-                                self.tv.trail = trail;
-                                self.tv_went_on(step, Some(self.query.clone()));
+                            if let Some((name, _, photo)) = page.faces.get(card) {
+                                self.go_to_person(name, photo.clone());
                             }
                         }
                         Some(Chan::Similar) => {
                             if let Some(s) = similar.get(card) {
-                                let step = self.tv_step(m);
-                                self.open(s.clone());
-                                self.tv_went_on(step, None);
+                                self.go_to_title(s.clone());
                             }
                         }
                         None => {}
@@ -718,51 +701,6 @@ impl App {
                 },
             }
         }
-    }
-    /// This title's page as it stands, to come back to.
-    fn tv_step(&mut self, m: &Film) -> Step {
-        Step {
-            page: self.page,
-            film: m.clone(),
-            nav: std::mem::take(&mut self.tv.title),
-            meta: self.meta.clone(),
-            similar: self.similar.clone(),
-            search: None,
-        }
-    }
-    fn tv_went_on(&mut self, step: Step, search: Option<String>) {
-        if self.tv.trail.len() >= TRAIL {
-            self.tv.trail.remove(0);
-        }
-        self.tv.trail.push(Step { search, ..step });
-    }
-    /// Back to the title page this one (or this person's search) was reached from. `false`
-    /// when it was not reached from one.
-    pub(super) fn tv_step_back(&mut self) -> bool {
-        let here = self.detail.is_some();
-        let from_title = self.tv.trail.last().is_some_and(|s| match &s.search {
-            None => here,
-            // Another search typed since is a place of its own.
-            Some(q) => !here && self.page == Page::Search && *q == self.query,
-        });
-        if !from_title {
-            return false;
-        }
-        let mut trail = std::mem::take(&mut self.tv.trail);
-        let Some(step) = trail.pop() else {
-            return false;
-        };
-        if step.search.is_some() {
-            self.clear_search();
-            self.nav(step.page);
-        }
-        self.open(step.film);
-        // Its facts are here already: the page stands as it was left.
-        self.meta = step.meta;
-        self.similar = step.similar;
-        self.tv.title = step.nav;
-        self.tv.trail = trail;
-        true
     }
     /// Whether every regular episode of a series is marked watched.
     fn series_watched(&self, f: &Film, page: &details::Sections) -> bool {
@@ -785,12 +723,12 @@ impl App {
             Act::Trailer => {
                 if !page.clips.is_empty() {
                     self.play_any_trailer(
-                        f.name.clone(),
+                        f.title().into(),
                         page.clips.clone(),
                         lead_trailer(&page.clips),
                     );
                 } else if let Some(link) = page.trailer.clone() {
-                    self.open_video(link, format!("{} · Trailer", f.name));
+                    self.open_video(link, format!("{} · Trailer", f.title()));
                 }
             }
             Act::Watched if is_episodic(&m.kind) => {
@@ -825,13 +763,13 @@ fn clip_name(clips: &[TrailerClip], i: usize) -> String {
         if c.name.chars().any(char::is_alphabetic) {
             &c.name
         } else if c.kind.is_empty() {
-            "Trailer"
+            tr!("Trailer")
         } else {
             &c.kind
         }
     }
     let Some(name) = clips.get(i).map(called) else {
-        return "Trailer".to_owned();
+        return tr!("Trailer").to_owned();
     };
     let same = |c: &&TrailerClip| called(c) == name;
     if clips.iter().filter(same).count() < 2 {
@@ -840,7 +778,7 @@ fn clip_name(clips: &[TrailerClip], i: usize) -> String {
     format!("{name} {}", clips[..=i].iter().filter(same).count())
 }
 /// A cast card: the portrait (or initials), the name and the part over a shade at its foot.
-fn person_card(
+pub(super) fn person_card(
     p: &Painter,
     r: Rect,
     photo: Option<&egui::TextureHandle>,
@@ -854,31 +792,19 @@ fn person_card(
     shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
     p.rect_filled(r, radius, SEAT);
     match photo {
-        Some(tex) => art::cover(p, r, tex, radius.round() as u8),
+        Some(tex) => art::face(p, r, tex, radius.round() as u8),
         None => {
-            let initials: String = name
-                .split_whitespace()
-                .filter_map(|w| w.chars().next())
-                .take(2)
-                .collect();
             p.text(
                 pos2(r.center().x, r.top() + r.height() * 0.38),
                 Align2::CENTER_CENTER,
-                initials,
+                tv_place::initials(name),
                 head(48. * u),
                 white(0.5),
             );
         }
     }
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
-    let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.45), r.max);
-    art::gradient(
-        &clip,
-        veil,
-        C::from_black_alpha(0),
-        C::from_black_alpha(235),
-        true,
-    );
+    tv_search::foot_shade(&clip, r, 0.45, C::from_black_alpha(235), radius);
     let room = r.width() - 20. * u;
     let n = limited(p, name, strong(21. * u), WHITE, room, 2);
     let role_g = one(p, role, FontId::proportional(20. * u), white(0.7), room);
@@ -951,14 +877,14 @@ impl App {
                     );
                 }
                 if s.pack {
-                    facts.push("Season pack".into());
+                    facts.push(tr!("Season pack").into());
                 }
                 if !s.addon.trim().is_empty() {
                     facts.push(s.addon.trim().to_owned());
                 }
                 // Only the file's name and traits: an add-on's label, URL and headers can
                 // carry secrets and never reach the screen.
-                super::tv_kit::Row::new(if file.is_empty() { "Stream" } else { file })
+                super::tv_kit::Row::new(if file.is_empty() { tr!("Stream") } else { file })
                     .sub(facts.join(" · "))
                     .chips(chips)
             })
@@ -966,19 +892,23 @@ impl App {
         let count = rows.len();
         let waiting = items.is_none();
         let title = match &episode {
-            Some(tag) => format!("{} · {tag}", media.name),
-            None => media.name.clone(),
+            Some(tag) => format!("{} · {tag}", media.title()),
+            None => media.title().into_owned(),
         };
         let note = if waiting {
             String::new()
         } else if count == 0 {
-            "None of your providers has a stream for this title now.".to_owned()
+            tr!("None of your providers has a stream for this title now.").to_owned()
         } else {
-            format!("{count} {}", if count == 1 { "source" } else { "sources" })
+            if count == 1 {
+                tr!("{count} source")
+            } else {
+                tr!("{count} sources")
+            }
         };
         // Nothing found is no dead end.
         if !waiting && count == 0 {
-            rows = ["Try again", "Open Providers"]
+            rows = [tr!("Try again"), tr!("Open Providers")]
                 .map(super::tv_kit::Row::new)
                 .into();
         }

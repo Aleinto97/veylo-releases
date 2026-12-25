@@ -65,11 +65,15 @@ impl App {
     pub(super) fn picks_shelves(&self, pool: &[Film]) -> Vec<Shelf> {
         let mut out: Vec<(String, Vec<Film>, usize)> = Vec::new();
         out.push((
-            "Top picks".into(),
+            word!("Top picks").into(),
             pool.iter().take(30).cloned().collect(),
             1,
         ));
-        out.push(("Your shortlist".into(), self.duel.shortlist.clone(), 1));
+        out.push((
+            word!("Your shortlist").into(),
+            self.duel.shortlist.clone(),
+            1,
+        ));
         for liked in self.library.iter().filter(|f| f.liked > 0).take(3) {
             let mut near: Vec<(usize, Film)> = pool
                 .iter()
@@ -83,7 +87,7 @@ impl App {
             // Stable: the pool's own order among titles as near as each other.
             near.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
             out.push((
-                format!("Because you liked {}", liked.name),
+                tr!("Because you liked {}", liked.name),
                 near.into_iter().map(|(_, m)| m).take(20).collect(),
                 4,
             ));
@@ -91,15 +95,19 @@ impl App {
         let take = |f: &dyn Fn(&Film) -> bool| -> Vec<Film> {
             pool.iter().filter(|m| f(m)).take(30).cloned().collect()
         };
-        out.push(("Under 2 hours".into(), take(&|m| discovery::short(m)), 4));
         out.push((
-            "Before 2000".into(),
+            word!("Under 2 hours").into(),
+            take(&|m| discovery::short(m)),
+            4,
+        ));
+        out.push((
+            word!("Before 2000").into(),
             take(&|m| m.first_year().is_some_and(|y| y < 2000)),
             4,
         ));
         let known = popular(self);
         out.push((
-            "Off the beaten path".into(),
+            word!("Off the beaten path").into(),
             take(&|m| !known.contains(&m.key())),
             4,
         ));
@@ -245,22 +253,22 @@ impl App {
         p.text(
             at_px(LEFT, 112.),
             Align2::LEFT_CENTER,
-            "Rate titles",
+            tr!("Rate titles"),
             head(44. * u),
             WHITE,
         );
         p.text(
             at_px(LEFT, 160.),
             Align2::LEFT_CENTER,
-            "Each one sharpens your picks.",
+            tr!("Each one sharpens your picks."),
             strong(24. * u),
             white(0.72),
         );
         if !films.is_empty() {
             let count = if rated == 0 {
-                format!("{} to rate", films.len())
+                tr!("{} to rate", films.len())
             } else {
-                format!("{rated} rated")
+                tr!("{rated} rated")
             };
             p.text(
                 at_px(1920. - SAFE_X, 112.),
@@ -293,11 +301,14 @@ impl App {
             let y = CARD_TOP + CARD.y / 2.;
             let (title, line) = if films.is_empty() {
                 (
-                    "Nothing to rate right now",
-                    "New picks arrive as your catalogs load.",
+                    tr!("Nothing to rate right now"),
+                    tr!("New picks arrive as your catalogs load."),
                 )
             } else {
-                ("That\u{2019}s all for now", "Your picks have been updated.")
+                (
+                    tr!("That\u{2019}s all for now"),
+                    tr!("Your picks have been updated."),
+                )
             };
             p.text(
                 at_px(centre, y - 30.),
@@ -332,7 +343,7 @@ impl App {
                 self.rate_apply(RateOut::Open, now);
             }
             // The name and facts under it.
-            let name = limited(&p, &m.name, head(36. * u), WHITE, 900. * u, 1);
+            let name = limited(&p, &m.title(), head(36. * u), WHITE, 900. * u, 1);
             let ny = at_px(0., CARD_TOP + CARD.y + 48.).y;
             p.galley(
                 pos2(at_px(centre, 0.).x - name.size().x / 2., ny),
@@ -362,8 +373,8 @@ impl App {
             let side = CARD.x / 2. + 130. + VOTE / 2.;
             let y = CARD_TOP + CARD.y / 2.;
             for (dir, icon, label) in [
-                (-1_i8, &icons::THUMB_DOWN, "Not for me"),
-                (1, &icons::THUMB_UP, "Like"),
+                (-1_i8, &icons::THUMB_DOWN, tr!("Not for me")),
+                (1, &icons::THUMB_UP, tr!("Like")),
             ] {
                 let c = at_px(centre + dir as f32 * side, y);
                 let hit = Rect::from_center_size(c, Vec2::splat(VOTE * u));
@@ -377,13 +388,13 @@ impl App {
         }
         // What the keys do, along the foot.
         let hints: &[(&str, &str)] = if end {
-            &[(UP, "Undo"), ("Back", "Done")]
+            &[(UP, tr!("Undo")), (tr!("Back"), tr!("Done"))]
         } else {
             &[
-                ("OK", "Details"),
-                (DOWN, "Skip"),
-                (UP, "Undo"),
-                ("Back", "Done"),
+                ("OK", tr!("Details")),
+                (DOWN, tr!("Skip")),
+                (UP, tr!("Undo")),
+                (tr!("Back"), tr!("Done")),
             ]
         };
         key_hints(&p, at_px(centre, 1000.), hints, u);

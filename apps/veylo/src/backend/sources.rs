@@ -3711,14 +3711,14 @@ pub(super) const NO_SOURCES: &str = "no-sources";
 /// Why Play could not choose a source (`reason`: `Pick::debrid`).
 pub fn no_source_message(reason: Option<&str>) -> &'static str {
     match reason {
-        Some(NO_PROVIDER) => "No playable source. Add a provider in Settings.",
-        Some(NO_SOURCES) => "Your providers have nothing to play for this title right now. Try again later.",
-        Some("downloading") => "This source is still preparing the file. Try again later or choose another source.",
-        Some("failed") => "This source could not provide the file. Choose another source.",
-        Some("busy") => "Your sources are refusing requests for a moment (too many at once). Try again in a minute.",
-        Some(BELOW_1080P) => "No source is 1080p or better, so Play didn't choose one. Use \"Choose a source\" on its page.",
-        Some(NO_MATCHING_TITLE) => "No source matched this title, so Play didn't start the wrong one. Use \"Choose a source\" on its page.",
-        _ => "No source responded. Try again or choose another source.",
+        Some(NO_PROVIDER) => tr!("No playable source. Add a provider in Settings."),
+        Some(NO_SOURCES) => tr!("Your providers have nothing to play for this title right now. Try again later."),
+        Some("downloading") => tr!("This source is still preparing the file. Try again later or choose another source."),
+        Some("failed") => tr!("This source could not provide the file. Choose another source."),
+        Some("busy") => tr!("Your sources are refusing requests for a moment (too many at once). Try again in a minute."),
+        Some(BELOW_1080P) => tr!("No source is 1080p or better, so Play didn't choose one. Use \"Choose a source\" on its page."),
+        Some(NO_MATCHING_TITLE) => tr!("No source matched this title, so Play didn't start the wrong one. Use \"Choose a source\" on its page."),
+        _ => tr!("No source responded. Try again or choose another source."),
     }
 }
 

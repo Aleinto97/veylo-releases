@@ -3,6 +3,7 @@ mod chrome;
 pub(super) mod collection;
 mod details;
 pub(super) mod discovery;
+mod place;
 mod search;
 mod stage;
 mod tv_confirm;
@@ -12,6 +13,7 @@ mod tv_home;
 mod tv_kit;
 mod tv_library;
 mod tv_picks;
+mod tv_place;
 mod tv_pointer;
 mod tv_search;
 mod tv_settings;
@@ -34,8 +36,6 @@ pub(in crate::app) struct Tv {
     pub back: tv_kit::BackKey,
     /// The place on the open title page.
     pub title: tv_title::TitleNav,
-    /// The title pages Back returns through.
-    pub trail: Vec<tv_title::Step>,
     pub search: tv_search::SearchNav,
     pub settings: tv_settings::SettingsNav,
     /// A card's actions, or the Library's sort and filter, open at the right edge.
@@ -61,6 +61,8 @@ pub(super) use crate::glass::BLACK;
 use crate::glass::*;
 use crate::icons;
 use egui::{emath::GuiRounding as _, Color32 as C};
+pub(super) use tv_home::Shelf;
+pub(super) use tv_title::TitleNav;
 pub(super) fn setup(ctx: &Context) {
     let mut defs = FontDefinitions::default();
     // Static weights cut from the two variable fonts the Flutter client ships
@@ -192,7 +194,8 @@ const SEED: &str = "seed-focus";
 fn btn(ui: &mut Ui, label: &str, on: bool) -> bool {
     action(ui, label, on, MIST, false)
 }
-/// The icon a familiar action carries, so the same word looks the same everywhere.
+/// The icon a familiar action carries (by its English word), so the same word looks the same
+/// everywhere.
 fn emblem(label: &str) -> Option<&'static icons::Icon> {
     Some(match label {
         "Details" => &icons::INFO,
@@ -207,10 +210,11 @@ fn emblem(label: &str) -> Option<&'static icons::Icon> {
         _ => return None,
     })
 }
-/// A pill action. `play` is the screen's one primary action, filled with the film's lamp.
+/// A pill action, named in English (`word!`) and said in the viewer's language. `play` is the
+/// screen's one primary action, filled with the film's lamp.
 fn action(ui: &mut Ui, label: &str, on: bool, lamp: C, play: bool) -> bool {
     let compact = ui.ctx().content_rect().width() < 700.;
-    let mut it = Pill::new(label).on(on);
+    let mut it = Pill::new(say(label)).on(on);
     if play {
         it = it.look(Look::Accent).icon(&icons::PLAY);
         if !compact {
@@ -241,12 +245,23 @@ fn feedback(ui: &mut Ui, action: Change, on: bool, lamp: C) -> bool {
     let (icon, name) = match action {
         Change::Saved => (
             &icons::BOOKMARK,
-            if on { "Remove from saved" } else { "Save" },
+            if on {
+                tr!("Remove from saved")
+            } else {
+                tr!("Save")
+            },
         ),
-        Change::Like => (&icons::THUMB_UP, if on { "Remove like" } else { "Like" }),
+        Change::Like => (
+            &icons::THUMB_UP,
+            if on { tr!("Remove like") } else { tr!("Like") },
+        ),
         _ => (
             &icons::THUMB_DOWN,
-            if on { "Undo dismissal" } else { "Not for me" },
+            if on {
+                tr!("Undo dismissal")
+            } else {
+                tr!("Not for me")
+            },
         ),
     };
     let look = if on { Look::Solid } else { Look::Glass };
@@ -410,7 +425,7 @@ pub(super) fn card_danger_pill(
     let resp = ui
         .interact(r, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Confirm: {label}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Confirm: {label}")));
     if ui.is_rect_visible(r.expand(8.)) {
         let hot = warm(ui, id.with("hot"), resp.hovered() || resp.has_focus());
         let p = ui.painter();
@@ -541,7 +556,7 @@ impl App {
             WidgetInfo::labeled(
                 Role::Button,
                 true,
-                format!("{}, {}", f.name, f.meta_line(true)),
+                format!("{}, {}", f.title(), f.meta_line(true)),
             )
         });
         let is_armed = remove
@@ -570,15 +585,14 @@ impl App {
             10,
         );
         p.rect_filled(r, POSTER_RADIUS, SEAT);
-        if let Some((tex, _)) = self.art.get(
-            ui.ctx(),
-            &f.poster,
-            art::poster_size(ui.ctx().pixels_per_point()),
-        ) {
+        if let Some((tex, _)) =
+            self.art
+                .poster(ui.ctx(), f, art::poster_size(ui.ctx().pixels_per_point()))
+        {
             art::cover(p, r, &tex, POSTER_RADIUS as u8);
         } else {
             // No picture: the film's name, centred, in the display face at 60 % white.
-            let mut job = heading(&f.name, head(18.), white(0.6));
+            let mut job = heading(&f.title(), head(18.), white(0.6));
             job.wrap.max_width = (width - 24.).max(24.);
             job.wrap.max_rows = 4;
             job.halign = Align::Center;
@@ -636,7 +650,7 @@ impl App {
                         pos2(r.right() - 24., r.top() + 24.),
                         cid.with("keep"),
                         &icons::CLOSE,
-                        "Keep",
+                        tr!("Keep"),
                         34.,
                         15.,
                     );

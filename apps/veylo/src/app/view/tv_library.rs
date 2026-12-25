@@ -46,7 +46,7 @@ impl Opts {
         if !keep_order {
             match self.sort {
                 Sort::Newest => {}
-                Sort::Title => v.sort_by_key(|m| m.name.to_lowercase()),
+                Sort::Title => v.sort_by_key(|m| m.title().to_lowercase()),
                 Sort::Year => v.sort_by_key(|m| std::cmp::Reverse(year_of(m))),
             }
         }
@@ -81,15 +81,15 @@ pub(in crate::app) enum Act {
 impl Act {
     fn label(self) -> &'static str {
         match self {
-            Act::Open => "Open",
-            Act::PlayDownload => "Play download",
-            Act::DeleteDownload => "Delete download",
-            Act::Forget => "Remove from Continue watching",
-            Act::Save => "Save",
-            Act::Unsave => "Remove from Saved",
-            Act::Watched => "Mark watched",
-            Act::Unwatched => "Mark unwatched",
-            Act::SortFilter => "Sort and filter",
+            Act::Open => tr!("Open"),
+            Act::PlayDownload => tr!("Play download"),
+            Act::DeleteDownload => tr!("Delete download"),
+            Act::Forget => tr!("Remove from Continue watching"),
+            Act::Save => tr!("Save"),
+            Act::Unsave => tr!("Remove from Saved"),
+            Act::Watched => tr!("Mark watched"),
+            Act::Unwatched => tr!("Mark unwatched"),
+            Act::SortFilter => tr!("Sort and filter"),
         }
     }
     /// What it asks before it acts (in the middle of the screen, Keep focused).
@@ -98,19 +98,19 @@ impl Act {
             Some(
                 tv_confirm::Ask::new(ASKING, title, yes)
                     .note(note)
-                    .no("Keep"),
+                    .no(tr!("Keep")),
             )
         };
         match self {
             Act::DeleteDownload => ask(
-                "Delete this download?",
-                format!("{name} will be removed from this device."),
-                "Delete",
+                tr!("Delete this download?"),
+                tr!("{name} will be removed from this device."),
+                tr!("Delete"),
             ),
             Act::Forget => ask(
-                "Remove from Continue watching?",
-                format!("{name} and where you left it go. Saved and liked titles stay."),
-                "Remove",
+                tr!("Remove from Continue watching?"),
+                tr!("{name} and where you left it go. Saved and liked titles stay."),
+                tr!("Remove"),
             ),
             _ => None,
         }
@@ -164,35 +164,35 @@ fn card_panel(name: &str, acts: &[Act]) -> TvPanel {
     TvPanel::new(name, rows)
 }
 const SORTS: [(Sort, &str); 3] = [
-    (Sort::Newest, "Newest first"),
-    (Sort::Title, "Title A–Z"),
-    (Sort::Year, "Year"),
+    (Sort::Newest, word!("Newest first")),
+    (Sort::Title, word!("Title A–Z")),
+    (Sort::Year, word!("Year")),
 ];
 const KINDS: [(Kind, &str); 3] = [
-    (Kind::All, "Films and series"),
-    (Kind::Films, "Films"),
-    (Kind::Series, "Series"),
+    (Kind::All, word!("Films and series")),
+    (Kind::Films, word!("Films")),
+    (Kind::Series, word!("Series")),
 ];
 fn sort_panel(o: Opts) -> TvPanel {
     let mut rows: Vec<Row> = SORTS
         .iter()
         .map(|(s, name)| {
-            Row::new(*name)
-                .sub("Order")
+            Row::new(say(name))
+                .sub(tr!("Order"))
                 .end(RowEnd::Check(o.sort == *s))
         })
         .collect();
-    rows.extend(
-        KINDS
-            .iter()
-            .map(|(k, name)| Row::new(*name).sub("Show").end(RowEnd::Check(o.kind == *k))),
-    );
-    TvPanel::new("Sort and filter", rows).at_current()
+    rows.extend(KINDS.iter().map(|(k, name)| {
+        Row::new(say(name))
+            .sub(tr!("Show"))
+            .end(RowEnd::Check(o.kind == *k))
+    }));
+    TvPanel::new(tr!("Sort and filter"), rows).at_current()
 }
 impl App {
     /// More (or MENU) on a Channels screen: `film` is the row's card, `shelf` its row.
     pub(super) fn tv_menu_open(&mut self, film: Film, shelf: &str) {
-        let library = self.page == Page::Library;
+        let library = self.on(Page::Library);
         let film = self.known(&film);
         let download = (shelf == DOWNLOADS)
             .then(|| {
@@ -202,7 +202,7 @@ impl App {
             })
             .flatten();
         let acts = acts_for(&film, download.is_some(), library);
-        let panel = card_panel(&film.name, &acts);
+        let panel = card_panel(&film.title(), &acts);
         self.tv.menu = Some(Menu::Card {
             film,
             download,
@@ -226,7 +226,7 @@ impl App {
             };
             self.open_video(d.path.to_string_lossy().into_owned(), title);
         } else {
-            self.notify("That download is no longer on this device.");
+            self.notify(tr!("That download is no longer on this device."));
         }
         true
     }
@@ -262,7 +262,7 @@ impl App {
                     panel.show(ctx, Id::unique("tv-card-menu"), &keys, lamp)
                 {
                     let a = acts[i];
-                    if let Some(ask) = a.ask(&film.name) {
+                    if let Some(ask) = a.ask(&film.title()) {
                         // The panel gives way to the question.
                         tv_confirm::ask(ctx, ask);
                         self.tv.asking = Some((a, film.clone(), download.clone()));
@@ -318,9 +318,9 @@ impl App {
             Act::DeleteDownload => {
                 if let Some(d) = download {
                     if backend::remove_download(&d.key).is_ok() {
-                        self.notify("Download deleted.");
+                        self.notify(tr!("Download deleted."));
                     } else {
-                        self.notify("Couldn’t delete that download.");
+                        self.notify(tr!("Couldn’t delete that download."));
                     }
                     self.tv.channels.rebuild();
                 }
@@ -338,7 +338,7 @@ impl App {
 /// The key a card's confirmation answers under.
 const ASKING: &str = "tv-card-act";
 /// The Library shelf of finished downloads.
-pub(in crate::app) const DOWNLOADS: &str = "Downloads";
+pub(in crate::app) const DOWNLOADS: &str = word!("Downloads");
 
 #[cfg(test)]
 mod tests {
