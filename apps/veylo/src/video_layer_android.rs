@@ -326,7 +326,18 @@ fn probe_dolby_vision_decoders() {
 pub fn decoders() -> Option<veylo_player::decoders::DecodeCaps> {
     let list = take_static_string(CLASS, jni_str!("videoDecoders"))?;
     let emulator = veylo_player::hwdec::mediacodec::is_emulator();
-    veylo_player::decoders::from_android(&list, emulator)
+    let mut caps = veylo_player::decoders::from_android(&list, emulator)?;
+    if linked() && !state().display.known {
+        ask_display();
+    }
+    let screen = display_as_reported();
+    if screen.hdr10 || screen.hdr10_plus || screen.hlg {
+        // A screen that shows HDR has a decoder for it, should its own list forget to say so.
+        for codec in [&mut caps.hevc, &mut caps.av1] {
+            codec.hardware_10bit = codec.hardware_10bit.or(codec.hardware);
+        }
+    }
+    Some(caps)
 }
 
 /// A Dolby Vision decoder takes Profile 5 or 8 (the profiles streams come in).
