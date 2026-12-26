@@ -44,6 +44,17 @@ mod wgpu_path;
 
 #[path = "presenter_cpu.rs"]
 mod cpu_path;
+/// A still of the film as an image for the interface, tone-mapped to an ordinary screen.
+pub fn still_image(
+    frame: &veylo_player::VideoFrame,
+    max_width: u32,
+    settings: &VideoRenderSettings,
+) -> egui::ColorImage {
+    match cpu_path::frame_to_rgba(frame, max_width, settings) {
+        Some((w, h, rgba)) => egui::ColorImage::from_rgba_premultiplied([w, h], &rgba),
+        None => egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
+    }
+}
 
 /// Android: HDR pictures the GPU draws, on the video layer under the interface (10-bit PQ).
 #[cfg(target_os = "android")]

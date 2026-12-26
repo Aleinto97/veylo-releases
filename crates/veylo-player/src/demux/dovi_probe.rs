@@ -91,6 +91,10 @@ impl Demuxer for DoviProbe {
         &self.info
     }
 
+    fn key_index(&self) -> Option<super::keys::KeyIndex> {
+        self.inner.key_index()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         if let Some(packet) = self.buffered.pop_front() {
             return Ok(Some(packet));

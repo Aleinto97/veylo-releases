@@ -51,6 +51,7 @@ use crate::render::deinterlace::{
     deinterlace_in_place, interlace_hint, interlace_hint_in_band, CombMeter, DeinterlaceMode,
     FieldOrder,
 };
+use crate::stills::StillSource;
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
@@ -591,6 +592,10 @@ pub struct EngineState {
     /// Network and cache figures of an HTTP source.
     pub http_stats: Option<HttpStats>,
     pub decoded_frames: u64,
+    /// The seeks whose own picture (not one before it) was handed over so
+    /// far; one that came too late for it counts with the next. While paused
+    /// too: the picture stands there then, though more is still loading.
+    pub seeks_shown: u64,
     /// Late frames plus frames the host did not take in time.
     pub dropped_frames: u64,
     /// The newest frame handed to the host was a DMA-BUF export.
@@ -664,6 +669,7 @@ impl Default for EngineState {
             video_fps: 0.0,
             http_stats: None,
             decoded_frames: 0,
+            seeks_shown: 0,
             dropped_frames: 0,
             zero_copy_active: false,
             buffering: false,
@@ -880,6 +886,7 @@ pub struct PlayerHandle {
     stopped: Arc<AtomicBool>,
     /// The source's cancel token: knows of a read that keeps the worker.
     cancel: CancelToken,
+    stills: Option<StillSource>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -989,6 +996,13 @@ impl PlayerHandle {
     /// (a plain copy: no allocation, no source strings).
     pub fn diagnostics(&self) -> PlaybackDiagnostics {
         *lock_state(&self.diagnostics)
+    }
+
+    /// What it takes to make stills of the film's key pictures beside it
+    /// ([`crate::stills::Stills`]). `None` where that cannot be done: the
+    /// container does not say where they are, or no decoder of ours makes them.
+    pub fn still_source(&self) -> Option<&StillSource> {
+        self.stills.as_ref()
     }
 
     /// A cheap, cloneable reader of the published state for another thread
@@ -1485,6 +1499,7 @@ pub(crate) fn launch_with(
         meta_rev: built.meta_rev,
         stopped: built.stopped,
         cancel: built.cancel,
+        stills: built.stills,
         worker: Some(thread),
     };
     Ok((handle, built.frame_rx, built.state_rx))
@@ -1535,6 +1550,7 @@ struct BuiltWorker {
     meta_rev: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     cancel: CancelToken,
+    stills: Option<StillSource>,
     frame_rx: Receiver<EngineFrame>,
     state_rx: Receiver<EngineState>,
 }
@@ -1594,6 +1610,7 @@ fn build_worker_with(
         }
     };
     let (audio_dec, audio_out, audio_index) = (opened.dec, opened.out, opened.index);
+    let stills = still_source(&config, demuxer.as_ref(), http_stats.as_ref());
     // Remote sources reconnect after a network error mid-stream.
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
     let reopen: Option<Reopen> = remote.then(|| {
@@ -1670,6 +1687,7 @@ fn build_worker_with(
         seek_floor: None,
         seek_preview: None,
         on_screen_pts: None,
+        seeks: 0,
         floor_holdback: None,
         back_step: false,
         eos_flush_stalled_since: None,
@@ -1766,9 +1784,25 @@ fn build_worker_with(
         meta_rev,
         stopped,
         cancel: config.cancel,
+        stills,
         frame_rx,
         state_rx,
     })
+}
+
+/// See [`PlayerHandle::still_source`].
+fn still_source(
+    config: &EngineConfig,
+    demuxer: &dyn Demuxer,
+    http: Option<&HttpStatsHandle>,
+) -> Option<StillSource> {
+    let track = demuxer.info().video.as_ref()?;
+    let path = if is_http(&config.source) {
+        None
+    } else {
+        crate::demux::local_path(&config.source).ok()
+    };
+    StillSource::new(track, demuxer.key_index()?, http, path)
 }
 
 /// Opens a decoder and the device for the first decodable audio track,
@@ -2698,6 +2732,8 @@ struct Worker {
     seek_preview: Option<f64>,
     /// The picture the host got last, which a seek leaves on the screen.
     on_screen_pts: Option<f64>,
+    /// Seeks carried out ([`EngineState::seeks_shown`]).
+    seeks: u64,
     /// Newest frame below the seek floor, shown if nothing reaches it.
     floor_holdback: Option<EngineFrame>,
     /// The seek is a frame step backward: once the floor is reached the
@@ -4202,6 +4238,7 @@ impl Worker {
         if let Some(http) = &self.http_stats {
             http.reads_on();
         }
+        self.seeks += 1;
         self.outage = None;
         self.resume_seek = None;
         self.halted = false;
@@ -5842,6 +5879,11 @@ impl Worker {
         }
         self.last_delivered_pts = Some(frame.pts_secs());
         self.on_screen_pts = self.last_delivered_pts;
+        // (With the floor still up it is one on the way there.)
+        if self.seek_floor.is_none() && self.state.seeks_shown != self.seeks {
+            self.state.seeks_shown = self.seeks;
+            self.dirty = true;
+        }
         match &frame {
             EngineFrame::Cpu(f) => {
                 // Held once ended so a capture there answers at once. Not
@@ -7083,6 +7125,31 @@ mod tests {
         take(&floors);
         w.seek_to(54.0);
         assert_eq!(take(&floors), vec![Some(54.0)]);
+    }
+
+    #[test]
+    fn a_seek_counts_as_shown_with_its_own_picture_also_while_paused() {
+        let (mut b, _) = long_gop_worker();
+        let frames = b.frame_rx.clone();
+        let w = &mut b.worker;
+        w.set_paused(true);
+        w.on_screen_pts = Some(4.0);
+        // The one it comes by on the way is not it.
+        w.seek_to(47.9);
+        while frames.is_empty() {
+            w.read_packet();
+        }
+        assert!(frames.recv().unwrap().pts_secs() < 47.0);
+        assert_eq!(w.state.seeks_shown, 0);
+        for _ in 0..2000 {
+            pump(w);
+            if w.state.seeks_shown == 1 {
+                break;
+            }
+        }
+        assert_eq!(w.state.seeks_shown, 1);
+        assert!((frames.recv().unwrap().pts_secs() - 47.9).abs() < 0.081);
+        assert!(w.paused);
     }
 
     #[test]
@@ -8393,6 +8460,7 @@ mod tests {
             meta_rev: Arc::clone(&b.meta_rev),
             stopped: Arc::new(AtomicBool::new(false)),
             cancel: CancelToken::new(),
+            stills: None,
             worker: None,
         };
         assert!(!handle.state_arc().paused);

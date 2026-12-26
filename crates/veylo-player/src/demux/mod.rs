@@ -31,6 +31,7 @@ pub mod dovi_probe;
 pub mod dual;
 pub mod flv;
 pub mod hls;
+pub mod keys;
 pub mod mkv;
 pub mod mp4;
 mod packed;
@@ -381,18 +382,22 @@ pub fn open_source(source: &str, headers: &[(String, String)]) -> Result<Box<dyn
     if has_scheme(source, "http://") || has_scheme(source, "https://") {
         return open_url(source, headers);
     }
-    if has_scheme(source, "file://") {
-        let path: PathBuf = url::Url::parse(source)
-            .ok()
-            .filter(|u| {
-                u.host_str()
-                    .is_none_or(|h| h.eq_ignore_ascii_case("localhost"))
-            })
-            .and_then(|u| u.to_file_path().ok())
-            .ok_or_else(|| PlayerError::Demux("invalid file:// URL".into()))?;
-        return open_file(&path);
+    open_file(&local_path(source)?)
+}
+
+/// The file a `file://` URL or a plain path names.
+pub(crate) fn local_path(source: &str) -> Result<PathBuf> {
+    if !has_scheme(source, "file://") {
+        return Ok(PathBuf::from(source));
     }
-    open_file(Path::new(source))
+    url::Url::parse(source)
+        .ok()
+        .filter(|u| {
+            u.host_str()
+                .is_none_or(|h| h.eq_ignore_ascii_case("localhost"))
+        })
+        .and_then(|u| u.to_file_path().ok())
+        .ok_or_else(|| PlayerError::Demux("invalid file:// URL".into()))
 }
 
 /// Matrix coefficients code point (H.273) to the colour spaces we render.
