@@ -3,7 +3,7 @@
 use super::choices::SourceChoices;
 use crate::{
     addons,
-    backend::Source,
+    backend::{self, Source},
     playback::{config::track_speaks, OpenTicket},
 };
 use std::time::{Duration, Instant};
@@ -16,6 +16,56 @@ const MOST_OPENS: usize = 4;
 const KEEP_TRYING: Duration = Duration::from_secs(15);
 /// The same when Play could not check any source beforehand: that wait is part of it.
 const KEEP_TRYING_UNCHECKED: Duration = Duration::from_secs(9);
+
+/// How often one source is asked for again while its service is still fetching the file.
+const ASKED_AGAIN: usize = 3;
+
+/// What a debrid service plays in a film's place: that it is still "downloading" the file, or
+/// "failed" to get it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice(pub &'static str);
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the service's own clip: {}", self.0)
+    }
+}
+impl std::error::Error for Notice {}
+
+/// Why a source did not open, where its service said so.
+pub fn reason(failure: &anyhow::Error) -> Option<&'static str> {
+    let notice = failure.downcast_ref::<Notice>()?;
+    Some(backend::no_source_message(Some(notice.0)))
+}
+
+/// Opens the one source the viewer chose with `open`. While its service is still fetching the file
+/// it is asked again after a `pause`, a few times: often the file is there a moment later.
+/// `waiting` is told once.
+pub fn open_when_ready<T>(
+    ticket: &OpenTicket,
+    pause: Duration,
+    mut open: impl FnMut(CancelToken) -> anyhow::Result<T>,
+    waiting: impl FnOnce(),
+) -> anyhow::Result<T> {
+    let mut waiting = Some(waiting);
+    for _ in 0..ASKED_AGAIN {
+        let failure = match ticket.open(&mut open) {
+            Err(e) if e.downcast_ref() == Some(&Notice("downloading")) => e,
+            done => return done,
+        };
+        if let Some(tell) = waiting.take() {
+            tell();
+        }
+        let until = Instant::now() + pause;
+        while Instant::now() < until {
+            if ticket.is_cancelled() {
+                return Err(failure);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    ticket.open(open)
+}
 
 /// How far to go for a source that plays.
 #[derive(Clone, Debug, Default)]
@@ -286,6 +336,44 @@ mod tests {
         assert_eq!(asked, ["a"]);
         let (_, asked, _) = run(&mut choices(&list), &italian(), &[("a", &["und"])]);
         assert_eq!(asked, ["a"]);
+    }
+
+    #[test]
+    fn a_file_still_being_fetched_is_waited_for() {
+        let open = |ready_at: usize, cancel_at: usize, says: &'static str| {
+            let (mut asked, mut told) = (0, 0);
+            let ticket = OpenTicket::default();
+            let opened = open_when_ready(
+                &ticket,
+                Duration::from_millis(5),
+                |cancel| {
+                    assert!(!cancel.is_cancelled());
+                    asked += 1;
+                    if asked == cancel_at {
+                        ticket.cancel();
+                    }
+                    if asked < ready_at {
+                        // (As a player that is closed again does.)
+                        cancel.cancel();
+                        return Err(Notice(says).into());
+                    }
+                    Ok(asked)
+                },
+                || told += 1,
+            );
+            (opened.map_err(|e| reason(&e)), asked, told)
+        };
+        assert_eq!(open(1, 0, "downloading"), (Ok(1), 1, 0));
+        assert_eq!(open(3, 0, "downloading"), (Ok(3), 3, 1));
+        // Not for ever, not once it is called off, and not where there is nothing to wait for.
+        let (gone, asked, told) = open(99, 0, "downloading");
+        assert!(gone.unwrap_err().unwrap().contains("still preparing"));
+        assert_eq!((asked, told), (1 + ASKED_AGAIN, 1));
+        assert_eq!(open(99, 2, "downloading").1, 2);
+        let (gone, asked, told) = open(99, 0, "failed");
+        assert!(gone.unwrap_err().unwrap().contains("could not provide"));
+        assert_eq!((asked, told), (1, 0));
+        assert_eq!(reason(&anyhow::anyhow!("no such host")), None);
     }
 
     #[test]

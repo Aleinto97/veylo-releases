@@ -86,6 +86,8 @@ enum Msg {
     Sources(u64, Vec<backend::Source>),
     /// The source being opened did not play and the title's next one is tried.
     OpeningNext(u64),
+    /// The service behind the source chosen has yet to fetch the file: it is asked again.
+    StillFetching(u64),
     Playing(u64, Result<(Box<Session>, Launch), String>),
     /// The theatre's clip can't be played, which says nothing about the title's other clips.
     ClipUnavailable(u64, String),
@@ -150,8 +152,8 @@ impl Opener {
             let mut launch = launch;
             let mut tried_others = false;
             let held = lineup.held;
-            let session = |l: &Launch, cancel| {
-                Session::open(
+            let session = |l: &Launch, source: Option<&backend::Source>, cancel| {
+                let opened = Session::open(
                     l.url.clone(),
                     l.audio_url.clone(),
                     l.headers.clone(),
@@ -162,13 +164,16 @@ impl Opener {
                     &self.presenter,
                     self.jobs.1.clone(),
                     cancel,
-                )
-                .map(|mut session| {
-                    if held {
-                        session.hold();
-                    }
-                    session
-                })
+                );
+                let mut session = opened?;
+                let notice = source.and_then(|s| session.notice(backend::notice_below(s)));
+                if let Some(notice) = notice {
+                    return Err(notice.into());
+                }
+                if held {
+                    session.hold();
+                }
+                Ok(session)
             };
             let opened = match others.filter(|_| lineup.sources.current().is_some()) {
                 Some(effort) => opening::open_first(
@@ -179,7 +184,7 @@ impl Opener {
                         launch.url = source.url.clone();
                         launch.audio_url = None;
                         launch.headers = source.headers.clone();
-                        session(&launch, cancel)
+                        session(&launch, Some(source), cancel)
                     },
                     Session::audio_tracks,
                     || {
@@ -187,7 +192,16 @@ impl Opener {
                         self.jobs.post(Msg::OpeningNext(id));
                     },
                 ),
-                None => self.ticket.open(|cancel| session(&launch, cancel)),
+                None => {
+                    let source = lineup.sources.current_source();
+                    let source = source.filter(|s| s.url == launch.url);
+                    opening::open_when_ready(
+                        &self.ticket,
+                        backend::FETCHING_PAUSE,
+                        |cancel| session(&launch, source, cancel),
+                        || self.jobs.post(Msg::StillFetching(id)),
+                    )
+                }
             };
             match opened {
                 Ok(mut p) => {
@@ -195,7 +209,7 @@ impl Opener {
                     Ok((Box::new(p), launch))
                 }
                 Err(_) if tried_others => Err(tr!("None of the sources tried could be opened.")),
-                Err(_) => Err(failed),
+                Err(e) => Err(opening::reason(&e).unwrap_or(failed)),
             }
         })
         .await
@@ -2393,7 +2407,15 @@ impl App {
                         l.say(tr!("Trying another source").into());
                     }
                     if let Some(p) = self.player.as_mut() {
-                        p.trying_another();
+                        p.waits_for(tr!("Trying another source…"));
+                    }
+                }
+                Msg::StillFetching(id) if id == self.play_id && self.opening => {
+                    if let Some(l) = self.lights.as_mut() {
+                        l.say(tr!("The source is still preparing the file").into());
+                    }
+                    if let Some(p) = self.player.as_mut() {
+                        p.waits_for(tr!("The source is still preparing the file…"));
                     }
                 }
                 Msg::ClipUnavailable(id, why) if id == self.play_id => self.clip_unavailable(why),

@@ -83,7 +83,9 @@ use super::disk_cache::DiskCache;
 use super::net::{self, parse_content_range, CancelToken, SendError};
 use crate::{PlayerError, Result};
 
+mod line;
 mod side;
+use line::LineMeter;
 pub(crate) use side::{Blocks, SideNotes};
 
 /// Longest run of blocks one bounded request fetches during sequential reads
@@ -236,8 +238,12 @@ pub struct HttpStats {
     pub disk_capacity_bytes: u64,
     pub disk_hits: u64,
     pub total_downloaded_bytes: u64,
-    /// Exponentially smoothed download throughput in bytes/sec.
+    /// Exponentially smoothed download throughput in bytes/sec. (Of what was
+    /// taken in while the stream waited for room too: see `line_bps`.)
     pub throughput_bps: u64,
+    /// Bytes a second the line itself brings, measured while nothing else
+    /// held the loading up; 0 until that is known.
+    pub line_bps: u64,
     pub http_requests: u64,
     /// Failed request attempts that were tried again.
     pub retries: u64,
@@ -1316,6 +1322,7 @@ struct Shared {
     disk_enabled: bool,
     downloaded: AtomicU64,
     throughput_bps: AtomicU64,
+    line_bps: AtomicU64,
     /// Reader waits on the stream, and their total length in µs.
     read_stalls: AtomicU64,
     read_stall_us: AtomicU64,
@@ -1575,6 +1582,15 @@ impl Shared {
         }
     }
 
+    /// The line was measured once more: two parts of what was known, one of this.
+    fn line_brings(&self, per_sec: u64) {
+        let known = match self.line_bps.load(Ordering::Relaxed) {
+            0 => per_sec,
+            old => (old / 3 * 2).saturating_add(per_sec / 3),
+        };
+        self.line_bps.store(known, Ordering::Relaxed);
+    }
+
     fn stats(&self) -> HttpStats {
         // Contiguous buffer after the reader (RAM, pending disk writes and
         // the disk look-ahead): tracked incrementally, not walked per call.
@@ -1599,6 +1615,7 @@ impl Shared {
             disk_hits,
             total_downloaded_bytes: self.downloaded.load(Ordering::Relaxed),
             throughput_bps: self.throughput_bps.load(Ordering::Relaxed),
+            line_bps: self.line_bps.load(Ordering::Relaxed),
             http_requests: self.fetcher.requests.load(Ordering::Relaxed),
             retries: self.fetcher.retries.load(Ordering::Relaxed),
             connection_resets: self.fetcher.client_resets.load(Ordering::Relaxed),
@@ -1759,6 +1776,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 st = shared.wait(st);
             }
         }
+        let mut line = LineMeter::new();
         log::debug!("http: {} streaming from block {blk}", fetcher.label);
         let (mut resp, span) = match fetcher.send_range(blk * shared.block_size, None) {
             Ok(r) => r,
@@ -1818,6 +1836,10 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 continue 'open;
             }
             meter.add(size, t.elapsed());
+            let loaded = shared.downloaded.load(Ordering::Relaxed);
+            if let Some(per_sec) = line.came(Instant::now(), size, loaded) {
+                shared.line_brings(per_sec);
+            }
             delivered += 1;
             retry.succeeded();
             let mut st = shared.lock();
@@ -1858,6 +1880,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
             }
             // Backpressure: stop reading the socket until the reader nears.
             while blk > st.consumer + shared.reach(&st) {
+                line.rested();
                 st = shared.wait(st);
                 if st.cancelled(generation) {
                     return;
@@ -2131,6 +2154,11 @@ impl HttpStatsHandle {
     /// Length of the resource in bytes.
     pub fn content_length(&self) -> u64 {
         self.shared.len
+    }
+
+    /// Where the requests go now (the final URL after redirects); never log it.
+    pub(crate) fn led_to(&self) -> Url {
+        self.shared.fetcher.url()
     }
 
     /// Says that the reader reads on from where it is now (the demuxer's seek is done or the
@@ -2497,6 +2525,7 @@ impl HttpRangeReader {
             disk_enabled,
             downloaded: AtomicU64::new(0),
             throughput_bps: AtomicU64::new(0),
+            line_bps: AtomicU64::new(0),
             read_stalls: AtomicU64::new(0),
             read_stall_us: AtomicU64::new(0),
             reads_on: AtomicBool::new(false),
@@ -4075,6 +4104,7 @@ mod tests {
         assert!(s.disk_hits >= 1, "{s:?}");
         assert!(s.total_downloaded_bytes >= data.len() as u64, "{s:?}");
         assert!(s.throughput_bps > 0, "{s:?}");
+        assert_eq!(s.line_bps, 0, "too little to tell");
         assert_eq!(s.http_requests, r.http_requests());
         assert_eq!(
             s.http_requests as usize,
@@ -4798,6 +4828,13 @@ mod tests {
             .all(|q| q.method == "GET" && q.headers.contains_key("referer")));
         // Later requests go straight to the remembered CDN URL.
         assert_eq!(origin.state.seen().len(), 1);
+        let film = crate::io::FilmFile::new(Some(&r.stats_handle()), None).unwrap();
+        let (at, bytes) = film.led_to().unwrap();
+        assert_eq!((at.path(), bytes), ("/file.bin", 20_000));
+        assert_eq!(
+            crate::io::FilmFile::local("/film.mkv".into()).led_to(),
+            None
+        );
     }
 
     #[test]

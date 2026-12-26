@@ -27,6 +27,7 @@ use layer_webos as video_link;
 #[cfg(feature = "webos")]
 pub use layer_webos::active as webos_layer_active;
 mod controls;
+mod fetch;
 pub mod moments;
 mod online;
 pub mod opening;
@@ -552,6 +553,8 @@ pub struct Session {
     sent: Option<u64>,
     /// What a film left paused turns into.
     quiet: quiet::Quiet,
+    /// The line's speed noted last.
+    line: u64,
 }
 
 impl Session {
@@ -703,6 +706,7 @@ impl Session {
             held: false,
             sent: None,
             quiet: Default::default(),
+            line: 0,
             starting: Some(Box::new(Starting {
                 frames,
                 settings,
@@ -950,11 +954,20 @@ impl Session {
         self.next_gate.failed();
     }
 
-    /// The source asked for did not open and the next one is tried.
-    pub fn trying_another(&mut self) {
+    /// What the wait for another source or episode is about by now.
+    pub fn waits_for(&mut self, what: &'static str) {
         if self.busy.is_some() {
-            self.busy = Some(tr!("Trying another source…"));
+            self.busy = Some(what);
         }
+    }
+
+    /// What opened is not the film but what a debrid service shows in its place, as such or
+    /// because it is smaller than `least` bytes.
+    pub fn notice(&self, least: u64) -> Option<opening::Notice> {
+        let (at, bytes) = self.handle.as_ref()?.file()?.led_to()?;
+        let small = (bytes < least).then_some("downloading");
+        let clip = rustmedia_media_proxy::debrid_status_clip(&at);
+        clip.or(small).map(opening::Notice)
     }
 
     /// The audio tracks of the file (known as soon as it opened).
@@ -1111,6 +1124,16 @@ impl Session {
             self.moments.take(&media, &place, source);
         }
     }
+    /// How fast the line is, as the film that loads shows it, for what Play chooses next.
+    fn note_line(&mut self) {
+        let source = self.lineup.sources.current_source();
+        let state = self.handle.as_ref().map(|h| h.state_arc());
+        let line = state.and_then(|s| s.http_stats).map_or(0, |h| h.line_bps);
+        if let Some(source) = source.filter(|_| line != self.line) {
+            self.line = line;
+            backend::note_line(&source.url, line);
+        }
+    }
     /// Each frame: who is there, and the pictures the film leaves behind while it plays.
     fn note_moments(&mut self, ctx: &egui::Context) {
         if self.held {
@@ -1140,6 +1163,7 @@ impl Session {
             ui.style_mut().animation_time = 0.;
         }
         if self.last_save.elapsed().as_secs() >= 10 {
+            self.note_line();
             self.save(false, false);
         }
         if !self.segments_asked {
@@ -1220,10 +1244,18 @@ impl Session {
         if let Some(prev) = self.previous_position.replace(s.position_secs) {
             self.watched += played_delta(prev, s.position_secs);
         }
+        let now_said = said::Now {
+            s,
+            spoken: handle.spoken(),
+            shown: self.pending_seek.map_or(s.position_secs, |p| p.0),
+            reads: self.subtitle_language.as_deref(),
+            hears: self.audio_language.as_deref(),
+            again: self.say_again,
+            forced_file: self.online.holds_forced(),
+        };
         // Settings' audio and automatic subtitle rules, once the tracks are known.
         if !self.languages_applied && s.loaded && !s.audio_tracks.is_empty() {
             self.languages_applied = true;
-            self.online.for_film(self.lineup.subtitles_for(handle));
             if let Some(tid) = self.audio_language.as_deref().and_then(|l| {
                 playback::config::preferred_audio_track(&s.audio_tracks, s.selected_audio_id, l)
             }) {
@@ -1266,6 +1298,9 @@ impl Session {
                     }
                     playback::config::SubtitlePlan::Download => {
                         if let (Some((media, video)), Some(lang)) = (&self.source, target_lang) {
+                            let film = self.lineup.subtitles_for(handle);
+                            let said = self.said.lines(&now_said).starts();
+                            self.online.for_film(film, said);
                             self.online.auto_download(
                                 &media.kind,
                                 video,
@@ -1283,6 +1318,8 @@ impl Session {
                             let _ = handle.send(Cmd::SelectSubtitle(None));
                         }
                         if let (Some((media, video)), Some(lang)) = (&self.source, target_lang) {
+                            let film = self.lineup.subtitles_for(handle);
+                            self.online.for_film(film, Default::default());
                             self.online.auto_download(
                                 &media.kind,
                                 video,
@@ -1414,15 +1451,6 @@ impl Session {
             && !fatal_error(s.error.as_deref());
         // The end was reached with an episode to go on to: OK and Play take that one.
         let go_next = s.ended && next_episode.is_some() && !self.up_next_dismissed;
-        let now_said = said::Now {
-            s,
-            spoken: handle.spoken(),
-            shown: self.pending_seek.map_or(s.position_secs, |p| p.0),
-            reads: self.subtitle_language.as_deref(),
-            hears: self.audio_language.as_deref(),
-            again: self.say_again,
-            forced_file: self.online.holds_forced(),
-        };
         let mut tv_outs = vec![];
         if tv_live {
             let presses = ctx.input_mut(|i| tv::take_presses(&mut i.events));
@@ -2769,10 +2797,12 @@ impl Session {
                         }
                         Act::Search => {
                             if let Some((media, video)) = &self.source {
-                                self.online.for_film(backend::SubtitlesFor {
+                                let film = backend::SubtitlesFor {
                                     asked: true,
                                     ..self.lineup.subtitles_for(handle)
-                                });
+                                };
+                                let said = self.said.lines(&now_said).starts();
+                                self.online.for_film(film, said);
                                 self.online.search(&media.kind, video, &ctx);
                             }
                         }

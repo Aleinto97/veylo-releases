@@ -100,13 +100,17 @@ pub struct AutoplayContext {
     /// IMDb id to look the title up by in `preferred_language`, when that isn't English: releases
     /// in that language carry its title ("Il Padrino"), which must not read as another film.
     pub localized_lookup: Option<String>,
-    /// The film itself, while `expected_seconds` is unknown: Play then looks its length up.
+    /// The title itself, while `expected_seconds` is unknown: Play then looks its length up.
     pub length_lookup: Option<Media>,
+    /// The line's measurement, the same one for everything a press of Play checks.
+    pub(super) line: Option<std::sync::Arc<LineCheck>>,
 }
 
 /// How long after Play is pressed the title's name in your language may still be waited for. The
 /// add-ons are asked at the same time and usually take longer.
 const LOCALIZED_TITLE_WAIT: Duration = Duration::from_millis(3500);
+/// And how much longer once there is a release to play without it.
+const LOCALIZED_TITLE_MOMENT: Duration = Duration::from_millis(600);
 
 impl AutoplayContext {
     /// Adds the titles a release in the preferred language may be named by.
@@ -138,14 +142,21 @@ impl AutoplayContext {
     }
 }
 
-static_re!(qual_4k, r"(?i)(?:\b|_)(?:2160p|4k|uhd)(?:\b|_)");
+static_re!(qual_2160, r"(?i)(?:\b|_)(?:2160p|4k)(?:\b|_)");
+static_re!(qual_uhd, r"(?i)(?:\b|_)uhd(?:\b|_)");
 static_re!(qual_1440, r"(?i)(?:\b|_)1440p(?:\b|_)");
 static_re!(qual_1080, r"(?i)(?:\b|_)(?:1080p|fhd)(?:\b|_)");
 static_re!(qual_720, r"(?i)(?:\b|_)720p(?:\b|_)");
 static_re!(qual_sd, r"(?i)(?:\b|_)(?:576p|480p|360p|240p)(?:\b|_)");
 
 pub(super) fn find_quality(text: &str) -> Option<&'static str> {
-    if qual_4k().is_match(text) {
+    // "1080p.UHD.BluRay" is made from the 4K disc and is no 4K itself.
+    let smaller = || {
+        [qual_1440(), qual_1080(), qual_720()]
+            .iter()
+            .any(|q| q.is_match(text))
+    };
+    if qual_2160().is_match(text) || qual_uhd().is_match(text) && !smaller() {
         Some("4K")
     } else if qual_1440().is_match(text) {
         Some("1440p")
@@ -262,11 +273,15 @@ static_re!(
 // Release tags used by Torrentio, AIOStreams and their upstream scrapers.
 static_re!(
     stereo_video,
-    r"(?i)\b(?:3[ .-]?D|(?:H(?:ALF)?|F(?:ULL)?)[ .-]?(?:SBS|OU|TAB)|SBS|TAB|SIDE[ .-]BY[ .-]SIDE|TOP[ .-](?:AND[ .-])?BOTTOM|OVER[ .-]UNDER|STEREOSCOPIC)\b"
+    r"(?i)\b(?:3[ .-]?D|(?:H(?:ALF)?|F(?:ULL)?)[ .-]?(?:SBS|OU|TAB)|SIDE[ .-]BY[ .-]SIDE|TOP[ .-](?:AND[ .-])?BOTTOM|OVER[ .-]UNDER|STEREOSCOPIC)\b"
 );
+static_re!(stereo_tag, r"(?i)\b(?:SBS|TAB)\b");
 
 pub(super) fn is_3d(label: &str) -> bool {
-    stereo_video().is_match(&label.replace('_', "."))
+    let label = label.replace('_', ".");
+    // (On an episode SBS is the channel it was on.)
+    stereo_video().is_match(&label)
+        || stereo_tag().is_match(&label) && !episode_mark().is_match(&label)
 }
 
 static_re!(size_label, r"(?i)(?:💾\s*)?(\d[\d.,]*)\s*([KMGT]i?B)\b");
@@ -745,15 +760,16 @@ pub(super) async fn ask_addons(
     Ok((out, failed, complete))
 }
 
-/// Size of the one file that plays: a season pack's size is split per episode. Some add-ons
-/// (AIOStreams) declare the whole torrent's size as the file's; a declared size that matches
-/// the labelled pack size (or has no label to compare with) is split too, a different one is
-/// the file's own.
+/// Size of the one file that plays. Of a season pack some add-ons (AIOStreams) give the whole
+/// torrent's size as the file's, others (Torrentio) the episode's own: it is split among the
+/// season's episodes only where one alone cannot be as large. A declared size that is not the
+/// labelled one is the file's own. `None` too where the season's length is not known.
 pub fn episode_size(src: &Source, pack_episodes: Option<usize>) -> Option<u64> {
     let size = src.size_bytes?;
-    let Some(n) = pack_episodes.filter(|n| src.pack && *n > 1) else {
+    if !src.pack || size <= largest_episode(src) {
         return Some(size);
-    };
+    }
+    let n = pack_episodes.filter(|n| *n > 1);
     if src.declared_size {
         if let Some(label) = src.labelled_bytes.filter(|l| *l > 0) {
             if (size as f64 - label as f64).abs() / label as f64 > 0.1 {
@@ -761,7 +777,19 @@ pub fn episode_size(src: &Source, pack_episodes: Option<usize>) -> Option<u64> {
             }
         }
     }
-    Some(size / n as u64)
+    n.map(|n| size / n as u64)
+}
+
+/// More bytes than an episode of an hour has in the best release of its kind.
+fn largest_episode(src: &Source) -> u64 {
+    let remux = source_tier(&src.label) == Some(4);
+    let gb = match (src.quality, remux) {
+        (Some("4K"), true) => 50,
+        (Some("4K"), false) => 18,
+        (_, true) => 20,
+        _ => 7,
+    };
+    gb * 1_000_000_000
 }
 
 /// Play order: 2D direct sources of 1080p or more only (unlabelled ones after every labelled one);
@@ -1427,7 +1455,9 @@ pub(super) fn unified_key(
 }
 
 /// Optimistic lower-bound key for an unprobed source (assuming its audio turns out to match your
-/// language, while respecting its declared size, resolution, HDR, and connection budget).
+/// language where its label leaves that open, while respecting its declared size, resolution, HDR,
+/// and connection budget). One that says nothing of its audio is English, or has several languages
+/// and says that.
 pub(super) fn optimistic_key(
     s: &Source,
     size: u64,
@@ -1437,11 +1467,9 @@ pub(super) fn optimistic_key(
     dolby_vision_screen: bool,
 ) -> UnifiedKey {
     let optimistic_audio = lang.and_then(|l| {
-        if other_language_only(&s.label, l.key) {
-            None
-        } else {
-            Some((true, true))
-        }
+        let open = l.key == "english" && !other_language_only(&s.label, l.key);
+        let may_have_it = open || l.matches(&s.label) || multi_audio().is_match(&s.label);
+        may_have_it.then_some((true, true))
     });
     unified_key(
         s,
@@ -1501,39 +1529,33 @@ pub(super) const PROBE_GRACE_SAME: Duration = Duration::from_millis(700);
 pub(super) const PROBE_PATIENCE: Duration = Duration::from_millis(1500);
 /// Maximum mirrors tried sequentially inside a single wave task when mirror #1 fails.
 pub(super) const MAX_MIRRORS_PER_GROUP: usize = 3;
-/// Cap for the one-time cold-start CDN throughput burst on the already-open header response.
+/// A debrid service that is "still fetching" a file often has it a moment later (of 11 such files 5
+/// worked within six seconds): the best of them are asked again after this pause, so many times.
+pub const FETCHING_PAUSE: Duration = Duration::from_millis(1500);
+const FETCHING_ASKS: u8 = 2;
+const FETCHING_FIRST: usize = 8;
+/// While nothing in your language works for this long, the best two others are checked as well.
+const PROBE_ASIDE_AFTER: Duration = Duration::from_millis(2500);
+/// What a check reads at most to measure the line, for how long, and how much longer where a
+/// connection has a long way and is still getting up to speed.
 pub(super) const SPEED_BURST_BYTES: usize = 1536 * 1024;
-pub(super) const SPEED_BURST_MAX_TIME: Duration = Duration::from_millis(360);
-
-/// Play's automatic choice for one video (simple signature kept for compatibility).
-pub async fn autoplay(
-    kind: &str,
-    video_id: &str,
-    pack_episodes: Option<usize>,
-    title: &str,
-    year: Option<i32>,
-) -> Pick {
-    autoplay_for(
-        kind,
-        video_id,
-        AutoplayContext::simple(title, year, pack_episodes),
-    )
-    .await
-}
+pub(super) const SPEED_BURST_TIME: Duration = Duration::from_millis(360);
+pub(super) const SPEED_BURST_MAX_TIME: Duration = Duration::from_millis(720);
 
 /// Play's automatic choice with full metadata context (localized titles, runtime, original
 /// language, audio language, episode validation, and connection-aware bitrate fitting).
 pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) -> Pick {
     let started = std::time::Instant::now();
     dev_log("autoplay: start");
+    ctx.line = Some(line_check());
     let localized = ctx
         .localized_lookup
         .clone()
         .zip(ctx.preferred_language.clone())
         .zip(RUNTIME.get())
         .map(|((imdb, lang), rt)| rt.spawn(async move { localized_titles(&imdb, &lang).await }));
-    // Played straight from a card the film's length isn't known yet, and `confirmed_same_film`
-    // needs it.
+    // Played straight from a card the title's length isn't known yet. It tells an extra from the
+    // film or episode, and `confirmed_same_film` needs it.
     let length = ctx
         .length_lookup
         .clone()
@@ -1541,8 +1563,9 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         .map(|(film, rt)| {
             rt.spawn(async move { parse_runtime_seconds(&title_meta(&film).await.ok()?.runtime) })
         });
-    // While slower add-ons answer, gently pre-warm only the top 3 exact-title files (never a
-    // full burst) so their probes are already cached when the final list arrives.
+    // While slower add-ons answer, only the top 3 exact-title releases are checked ahead, so that
+    // what they are is known when the final list arrives, and that a debrid service has begun to
+    // fetch what it lacks.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
     let settled = std::sync::Arc::new(tokio::sync::Notify::new());
     let tell = Early {
@@ -1552,42 +1575,67 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     let early_ctx = ctx.clone();
     let early = async move {
         let mut warmed: HashSet<String> = HashSet::new();
+        let mut checks = tokio::task::JoinSet::new();
         while let Some(mut batch) = rx.recv().await {
             classify_sources(&mut batch, &early_ctx);
-            let order = play_order_with_ctx(&batch, &early_ctx);
-            let top: Vec<Source> = order
+            let mut order = play_order_with_ctx(&batch, &early_ctx);
+            order.retain(|s| !s.off_title);
+            let top: Vec<Source> = group_releases(&order, early_ctx.pack_episodes)
                 .into_iter()
-                .filter(|s| !s.off_title && warmed.insert(s.url.clone()))
+                .filter(|g| !g.mirrors.iter().any(|m| warmed.contains(&m.url)))
                 .take(3)
+                .map(|g| g.mirrors[0].clone())
                 .collect();
+            warmed.extend(top.iter().map(|s| s.url.clone()));
             if !top.is_empty() {
                 dev_log(&format!("autoplay: pre-warming {} top sources", top.len()));
-                let mut set = tokio::task::JoinSet::new();
                 for s in top {
                     let (ctx, settled) = (early_ctx.clone(), settled.clone());
-                    set.spawn(async move {
-                        let found = probe_one(s.clone(), false).await;
+                    checks.spawn(async move {
+                        let found = probe_one(s.clone(), ctx.line.clone()).await;
                         if found.is_some_and(|f| settles_the_search(s, &f, &ctx)) {
                             settled.notify_one();
                         }
                     });
                 }
-                while set.join_next().await.is_some() {}
             }
         }
+        // (Not before: one link that says nothing would keep the other add-ons' unchecked.)
+        while checks.join_next().await.is_some() {}
     };
     let fetch = play_sources(kind, video_id, Some(tell));
     tokio::pin!(fetch, early);
-    let mut list =
+    let (mut list, answered) =
         tokio::select! { biased; res = &mut fetch => res, _ = &mut early => fetch.await };
+    // What is still looked up is waited for only where it can change something: the title in your
+    // language while no release that is recognised is marked with it, and the film's length to tell
+    // the film among those that are marked but not recognised.
+    let known = |ctx: &AutoplayContext| {
+        let mut list = list.clone();
+        classify_sources(&mut list, ctx);
+        list
+    };
+    let latest = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
+    let now = tokio::time::Instant::now();
     if let Some(lookup) = localized {
-        let until = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
+        // (Others may be better, under that title: a moment is worth it.)
+        let marked = |s: &Source| !s.off_title && playable(s) && label_in_language(s, &ctx);
+        let until = if known(&ctx).iter().any(marked) {
+            latest.min(now + LOCALIZED_TITLE_MOMENT)
+        } else {
+            latest
+        };
         if let Ok(Ok(Some(found))) = tokio::time::timeout_at(until, lookup).await {
             ctx.add_titles(found);
         }
     }
     if let Some(lookup) = length {
-        let until = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
+        let (_, unnamed): (Vec<_>, Vec<_>) = known(&ctx).into_iter().partition(|s| !s.off_title);
+        let until = if same_film_candidates(&unnamed, &ctx).is_empty() {
+            now
+        } else {
+            latest
+        };
         if let Ok(Ok(found)) = tokio::time::timeout_at(until, lookup).await {
             ctx.expected_seconds = found;
         }
@@ -1599,10 +1647,10 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         .iter()
         .any(|s| s.kind == SourceKind::Direct && !is_3d(&s.label))
     {
-        let reason = if has_stream_addon(kind, video_id).await {
-            NO_SOURCES
-        } else {
-            NO_PROVIDER
+        let reason = match has_stream_addon(kind, video_id).await {
+            true if answered => NO_SOURCES,
+            true => NO_ANSWER,
+            false => NO_PROVIDER,
         };
         dev_log(&format!("autoplay: nothing to play ({reason})"));
         return Pick {
@@ -1635,7 +1683,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     if !unnamed.is_empty() && !exact.iter().any(|s| label_in_language(s, &ctx)) {
         dubbed = confirmed_same_film(std::mem::take(&mut unnamed), &ctx).await;
     }
-    if let Some(best) = dubbed {
+    if let Some((best, mut others)) = dubbed {
+        others.extend(exact.iter().cloned());
         dev_log(&format!(
             "autoplay: {} sources, {} matched; chose {} by its audio and length after {} ms",
             list.len(),
@@ -1645,7 +1694,7 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         ));
         return Pick {
             best: Some(best),
-            rest: exact,
+            rest: others,
             in_language: true,
             ..Default::default()
         };
@@ -1666,10 +1715,9 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     let exact_len = exact.len();
     let mut pick = pick_source_with(exact, &ctx).await;
     if !pick.in_language && !unnamed.is_empty() {
-        if let Some(best) = confirmed_same_film(unnamed, &ctx).await {
-            if let Some(other) = pick.best.replace(best) {
-                pick.rest.insert(0, other);
-            }
+        if let Some((best, others)) = confirmed_same_film(unnamed, &ctx).await {
+            let other = pick.best.replace(best);
+            pick.rest.splice(0..0, others.into_iter().chain(other));
             pick.debrid = None;
             pick.in_language = true;
         }
@@ -1701,9 +1749,7 @@ fn settles_the_search(src: Source, found: &ProbeOutcome, ctx: &AutoplayContext) 
     let Some(picture) = found.picture.filter(|_| found.ok) else {
         return false;
     };
-    if is_stand_in(&src, found.bytes)
-        || !duration_plausible(&picture, ctx.expected_seconds, ctx.episode_code.is_some())
-    {
+    if !duration_plausible(&picture, ctx.expected_seconds, ctx.episode_code.is_some()) {
         return false;
     }
     let speaks = ctx.preferred_language.as_deref().is_none_or(|l| {
@@ -1778,8 +1824,12 @@ pub(super) fn is_same_film(file: &VerifiedSource, expected_seconds: Option<f64>)
             .is_some_and(|(got, want)| (got - want).abs() <= want * SAME_FILM_LENGTH)
 }
 
-/// Opens the best few of `same_film_candidates` and returns the best one that `is_same_film`.
-async fn confirmed_same_film(candidates: Vec<Source>, ctx: &AutoplayContext) -> Option<Source> {
+/// Opens the best few of `same_film_candidates` and returns those that are (`is_same_film`), the
+/// best first, and behind them what could not be told in time.
+async fn confirmed_same_film(
+    candidates: Vec<Source>,
+    ctx: &AutoplayContext,
+) -> Option<(Source, Vec<Source>)> {
     let lang = ctx
         .preferred_language
         .as_deref()
@@ -1788,36 +1838,45 @@ async fn confirmed_same_film(candidates: Vec<Source>, ctx: &AutoplayContext) -> 
     let mut wave = group_releases(&candidates, ctx.pack_episodes);
     wave.truncate(PROBE_FIRST);
     let dv_screen = screen_supports_dv();
-    let mut found = probe_wave(
+    let found = probe_wave(
         wave,
         PROBE_FIRST,
         Some(lang),
         ctx.original_language.as_deref(),
         ctx,
         Some(tokio::time::Instant::now() + PROBE_BUDGET),
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ctx.line.clone().unwrap_or_else(line_check),
         dv_screen,
+        None,
+        // (Not so: a wrong copy that answers first would end the search.)
+        is_same_film,
     )
-    .await
-    .working;
-    found.retain(|f| is_same_film(f, ctx.expected_seconds));
-    let mut best = rank_verified(
-        found,
+    .await;
+    let ranked = rank_verified(
+        found.working,
         Some(lang),
         ctx.pack_episodes,
         ctx.expected_seconds,
         BandwidthBudget::current(),
         dv_screen,
-    )
-    .into_iter()
-    .next()?
-    .source;
-    best.off_title = false;
-    Some(best)
+    );
+    let mut same = ranked.into_iter().map(|f| Source {
+        off_title: false,
+        ..f.source
+    });
+    let best = same.next()?;
+    let untold = candidates
+        .into_iter()
+        .filter(|c| !found.settled.contains(&probe_key(c)));
+    Some((best, same.chain(untold).collect()))
 }
 
 /// Apply title matching, episode matching, and extra-clip filtering in place.
 pub(super) fn classify_sources(list: &mut Vec<Source>, ctx: &AutoplayContext) {
+    if ctx.episode_code.is_none() && ctx.pack_episodes.is_none() {
+        // A film is no season, whatever its name says ("A Complete Unknown").
+        list.iter_mut().for_each(|s| s.pack = false);
+    }
     if !ctx.titles.is_empty() {
         list.retain(|s| !is_extra_clip_for(s, &ctx.titles, ctx.episode_title.as_deref()));
     }
@@ -2058,10 +2117,15 @@ pub fn forget_sources() {
     }
 }
 
-pub(super) async fn play_sources(kind: &str, video_id: &str, early: Option<Early>) -> Vec<Source> {
+/// And whether every add-on answered.
+pub(super) async fn play_sources(
+    kind: &str,
+    video_id: &str,
+    early: Option<Early>,
+) -> (Vec<Source>, bool) {
     let cell = {
         let Ok(mut map) = AHEAD.get_or_init(Default::default).lock() else {
-            return Vec::new();
+            return Default::default();
         };
         // Expired lists, and fetches that found nothing (an add-on may have been down), are asked again.
         map.retain(|_, (at, cell)| {
@@ -2081,11 +2145,10 @@ pub(super) async fn play_sources(kind: &str, video_id: &str, early: Option<Early
     cell.get_or_init(|| async move {
         sources_within(&kind, &id, Some(ADDON_GRACE), early)
             .await
-            .map(|r| (r.0, r.2))
+            .map(|(list, failed, complete)| (list, complete && failed.is_empty()))
             .unwrap_or_default()
     })
     .await
-    .0
     .clone()
 }
 
@@ -2100,33 +2163,6 @@ pub fn prefetch_sources(kind: &str, video_id: &str) {
         runtime.spawn(async move {
             play_sources(&kind, &id, None).await;
         });
-    }
-}
-
-/// Developer option: Play's automatic choice for each "kind/id/title/year" line, one after the
-/// other, nothing played: cold (sources asked for then), then again with the sources fetched
-/// ahead as a title page does. Times and picks go to the developer log.
-pub async fn dev_autoplay(list: String) {
-    for pass in ["cold", "ahead"] {
-        for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let parts: Vec<&str> = line.splitn(4, '/').collect();
-            let [kind, id, ..] = parts[..] else { continue };
-            let (name, year) = (
-                parts.get(2).copied().unwrap_or(""),
-                parts.get(3).and_then(|y| y.parse().ok()),
-            );
-            dev_log(&format!("bench {pass} {name}"));
-            let t = std::time::Instant::now();
-            let pick = autoplay(kind, id, (kind == "series").then_some(10), name, year).await;
-            dev_log(&format!(
-                "bench {pass} {name}: {} ms -> {}",
-                t.elapsed().as_millis(),
-                pick.best
-                    .as_ref()
-                    .map(source_summary)
-                    .unwrap_or_else(|| "nothing".into())
-            ));
-        }
     }
 }
 
@@ -2201,6 +2237,25 @@ pub(super) fn probe_key(src: &Source) -> String {
         h.update(v.as_bytes());
     }
     crate::hex(&h.finalize())
+}
+
+/// The same file at the same debrid service, offered by two add-ons (or by one twice): what the
+/// service says of one holds for the other, without exception in 23 releases tried.
+fn same_file(a: &Source, b: &Source) -> bool {
+    static_re!(service_tag, r"\[(?:RD|AD|PM|TB|DL|OC|ED|PKP|SN|ST)\b");
+    let exact = |s: &Source| s.size_bytes.filter(|_| s.declared_size);
+    let service = |s: &Source| service_tag().find(&s.name).map(|m| m.as_str().to_owned());
+    exact(a).is_some()
+        && exact(a) == exact(b)
+        && service(a).is_some()
+        && service(a) == service(b)
+        && normalized_release_stem(a) == normalized_release_stem(b)
+}
+
+/// Whether this very link was asked lately, or is being asked.
+fn is_asked(s: &Source) -> bool {
+    let known = PROBED.get_or_init(Default::default).lock();
+    known.is_ok_and(|known| known.contains_key(&probe_key(s)))
 }
 
 pub(super) fn group_releases(
@@ -2342,6 +2397,11 @@ impl ProbeStats {
     }
 }
 
+/// The line is measured once a press of Play, when nothing has in the last minutes and it matters.
+fn line_check() -> std::sync::Arc<LineCheck> {
+    LineCheck::new(max_bitrate_mbps().is_none() && measured_mbps().is_none())
+}
+
 /// Wave-probing source picker with in-wave mirror failover, live CDN bandwidth measurement,
 /// MP4 tail-moov parsing, duration sanity checks, and unified post-probe ranking.
 pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) -> Pick {
@@ -2361,10 +2421,35 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     let mut stats = ProbeStats::default();
     let dv_screen = screen_supports_dv();
     let mut last_budget = BandwidthBudget::current();
-    // Allow at most ONE cold-start speed burst per autoplay when Auto bandwidth has no fresh sample.
-    let speed_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-        max_bitrate_mbps().is_none() && connection_mbps().is_none(),
-    ));
+    let line = ctx.line.clone().unwrap_or_else(line_check);
+    // Those in your language come first, however many they are. When none of them is ready another
+    // one is better than nothing.
+    let others = best_of_other_languages(&groups, lang, orig_lang);
+    let any = !others.is_empty();
+    let mut aside = std::pin::pin!(async {
+        tokio::time::sleep(PROBE_ASIDE_AFTER).await;
+        // (A little earlier than the last of the others, not to be missed at the end.)
+        let cap = started + PROBE_EMPTY_BUDGET - Duration::from_millis(200);
+        let (width, line) = (others.len(), line.clone());
+        let cap = Some(tokio::time::Instant::from_std(cap));
+        probe_wave(
+            others,
+            width,
+            lang,
+            orig_lang,
+            ctx,
+            cap,
+            line,
+            dv_screen,
+            None,
+            |_, _| true,
+        )
+        .await
+    });
+    let mut found_aside: Option<Wave> = None;
+    // The best that works, and how many of the next groups may still be better.
+    let mut in_hand: Option<UnifiedKey> = None;
+    let mut hopes = usize::MAX;
     loop {
         let take = if probed_groups == 0 {
             PROBE_FIRST
@@ -2376,7 +2461,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             break;
         }
         // `take` of them at once; the ones behind take the place of those that fail.
-        let end = (cursor + PROBE_MAX - probed_groups).min(groups.len());
+        let end = (cursor + hopes.min(PROBE_MAX - probed_groups)).min(groups.len());
         let cap = if !working.is_empty() {
             Some(tokio::time::Instant::from_std(
                 (started + PROBE_BUDGET).min(std::time::Instant::now() + PROBE_GRACE_HIGH),
@@ -2384,17 +2469,25 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         } else {
             Some(tokio::time::Instant::from_std(started + PROBE_EMPTY_BUDGET))
         };
-        let wave = probe_wave(
+        let mut round = std::pin::pin!(probe_wave(
             groups[cursor..end].to_vec(),
             take,
             lang,
             orig_lang,
             ctx,
             cap,
-            speed_token.clone(),
+            line.clone(),
             dv_screen,
-        )
-        .await;
+            in_hand,
+            |_, _| true,
+        ));
+        let wave = loop {
+            tokio::select! {
+                biased;
+                wave = &mut round => break wave,
+                found = &mut aside, if any && found_aside.is_none() => found_aside = Some(found),
+            }
+        };
         cursor += wave.started;
         probed_groups += wave.started;
         settled.extend(wave.settled);
@@ -2403,8 +2496,17 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             debrid = wave.debrid;
         }
         working.extend(wave.working);
-        // If Wave 1's cold-start burst measured a real connection speed, re-rank remaining unprobed
-        // groups under the new BandwidthBudget so fitting encodes move ahead of OverBudget remuxes.
+        // Everything that answered was known already, and nothing measured the line: the file that
+        // asks most of it does.
+        if line.is_wanted() {
+            let heaviest = working.iter().max_by_key(|w| w.source.size_bytes);
+            if let Some(src) = heaviest.map(|w| w.source.clone()) {
+                let read = file_header(src, None, None, Some(line.clone()));
+                let _ = tokio::time::timeout(AUDIO_TIMEOUT, read).await;
+            }
+        }
+        // Now that the line is known, the groups nobody checked yet are put in order again: what
+        // fits it goes before what does not.
         let budget = BandwidthBudget::current();
         if budget != last_budget && cursor < groups.len() {
             last_budget = budget;
@@ -2447,25 +2549,34 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             })
             .min()
             .expect("non-empty");
-        // Stop immediately if no remaining unprobed group can optimistically beat our best working
-        // file (and no remux rival is still wanted).
-        let could_win = groups[cursor..].iter().take(PROBE_MAX).any(|g| {
+        in_hand = Some(best_key);
+        // Another round is only for the groups that can optimistically beat our best working file
+        // (and, early on, for remux rivals still wanted): they come first now.
+        let rival = Some(PROBE_GRACE_HIGH)
+            .filter(|early| started.elapsed() < *early)
+            .and_then(|_| rivals_wanted_verified(&working, lang, ctx.pack_episodes, dv_screen));
+        let may_win = |g: &ReleaseGroup| {
             let c = &g.mirrors[0];
             let sz = episode_size(c, ctx.pack_episodes).unwrap_or(0);
             optimistic_key(c, sz, lang, ctx.expected_seconds, budget, dv_screen) < best_key
-        }) || (started.elapsed() < PROBE_GRACE_HIGH
-            && rivals_wanted_verified(&working, lang, ctx.pack_episodes, dv_screen).is_some_and(
-                |class| {
-                    groups[cursor..].iter().take(PROBE_NEXT * 2).any(|g| {
-                        g.mirrors
-                            .first()
-                            .is_some_and(|c| remux_class(c) == Some(class))
-                    })
-                },
-            ));
-        if !could_win || probed_groups >= PROBE_MAX || started.elapsed() >= PROBE_BUDGET {
+                || rival.is_some() && remux_class(c) == rival
+        };
+        let near = (cursor + PROBE_MAX).min(groups.len());
+        groups[cursor..near].sort_by_cached_key(|g| !may_win(g));
+        hopes = groups[cursor..near].partition_point(may_win);
+        if hopes == 0 || probed_groups >= PROBE_MAX || started.elapsed() >= PROBE_BUDGET {
             break;
         }
+    }
+    if working.is_empty() && any && found_aside.is_none() {
+        let left =
+            (started + PROBE_EMPTY_BUDGET).saturating_duration_since(std::time::Instant::now());
+        found_aside = tokio::time::timeout(left, &mut aside).await.ok();
+    }
+    if let Some(found) = found_aside {
+        settled.extend(found.settled);
+        stats.add(found.stats);
+        working.extend(found.working);
     }
     if working.is_empty() {
         dev_log(&format!(
@@ -2531,11 +2642,16 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             (tier, w.source)
         })
         .collect();
+    // (One that says nothing of its language is no better than one that was found to work with the
+    // film's own: only a label with yours goes before that.)
     rest.extend(
         candidates
             .into_iter()
             .filter(|c| !settled.contains(&probe_key(c)))
-            .map(|c| (lang_tier(lang, None, false, &c.label), c)),
+            .map(|c| match lang_tier(lang, None, false, &c.label) {
+                1 => (2, c),
+                tier => (tier, c),
+            }),
     );
     rest.sort_by_key(|(tier, _)| *tier);
     Pick {
@@ -2544,6 +2660,27 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         debrid: None,
         in_language,
     }
+}
+
+/// The best two releases not marked with your language that may have the film's own, when the ones
+/// that are fill the whole first round of checks.
+fn best_of_other_languages(
+    groups: &[ReleaseGroup],
+    lang: Option<&crate::addons::Language>,
+    original: Option<&str>,
+) -> Vec<ReleaseGroup> {
+    let original = original.and_then(crate::addons::language);
+    let tier = |g: &ReleaseGroup| lang_tier(lang, None, false, &g.mirrors[0].label);
+    if groups.iter().take(PROBE_FIRST).any(|g| tier(g) > 0) {
+        return Vec::new();
+    }
+    let may_do = |g: &&ReleaseGroup| match tier(g) {
+        0 => false,
+        1 => true,
+        _ => original.is_some_and(|o| o.matches(&g.mirrors[0].label)),
+    };
+    let rest = groups.iter().skip(PROBE_FIRST);
+    rest.filter(may_do).take(2).cloned().collect()
 }
 
 /// What a file's tracks say about the Audio-language setting: (it has that language, its main
@@ -2696,9 +2833,10 @@ pub(super) struct ProbeOutcome {
     resolved: Option<String>,
 }
 
-/// Checks by link, for a while: working links stay cached for 5 min; hard failures (debrid status
-/// clips, 404/410, non-video files) stay cached for 45 s so waves never re-hit dead clips;
-/// transient timeouts and 429s stay retryable.
+/// Checks by link, for a while: working links stay cached for 5 min; hard failures (404/410,
+/// non-video files, a debrid service's refusal) stay cached for 45 s so waves never re-hit dead
+/// clips; a file being fetched is worth asking for again after `FETCHING_PAUSE`; transient
+/// timeouts and 429s stay retryable.
 pub(super) type Probed = std::sync::Arc<tokio::sync::OnceCell<ProbeOutcome>>;
 pub(super) static PROBED: OnceLock<Mutex<HashMap<String, (std::time::Instant, Probed)>>> =
     OnceLock::new();
@@ -2732,12 +2870,16 @@ fn header_http() -> &'static reqwest::Client {
 
 /// The relay's one-byte check of a link, then (when it works) its header for audio tracks,
 /// picture, video codec, and optional zero-extra-request CDN speed burst.
-pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<ProbeOutcome> {
+pub(super) async fn probe_one(
+    src: Source,
+    line: Option<std::sync::Arc<LineCheck>>,
+) -> Option<ProbeOutcome> {
     let key = probe_key(&src);
     let cell = {
         let mut map = PROBED.get_or_init(Default::default).lock().ok()?;
         map.retain(|_, (at, cell)| {
             let ttl = match cell.get() {
+                Some(o) if o.debrid.as_deref() == Some("downloading") => FETCHING_PAUSE,
                 Some(o) if !o.ok => NEG_PROBED_TTL,
                 _ => PROBED_TTL,
             };
@@ -2822,10 +2964,13 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
                     .map_err(|_| None)?
                     .map_err(|_| None)?;
             }
-            let ok = probe["ok"] == true;
             let status = probe["status"].as_u64().unwrap_or(0);
             let bytes = probe["bytes"].as_u64();
-            let debrid = probe["debrid_status"].as_str().map(str::to_owned);
+            let stand_in = is_stand_in(&src, bytes);
+            let ok = probe["ok"] == true && !stand_in;
+            let notice = stand_in.then_some("downloading");
+            let debrid = probe["debrid_status"].as_str().or(notice);
+            let debrid = debrid.map(str::to_owned);
             let playlist = probe["playlist"] == true;
             let probe_resolved = probe["resolved_url"]
                 .as_str()
@@ -2836,7 +2981,7 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
             let (tracks, picture, video_codec, header_resolved) = if ok && !playlist {
                 match tokio::time::timeout(
                     AUDIO_TIMEOUT,
-                    file_header(src, probe_resolved.clone(), bytes, allow_speed_burst),
+                    file_header(src, probe_resolved.clone(), bytes, line),
                 )
                 .await
                 {
@@ -2903,30 +3048,21 @@ fn same_origin(a: &str, b: &str) -> bool {
 }
 
 /// Read container header (MKV/MP4 head, plus fast MP4 tail-moov fallback for non-fast-start files),
-/// optionally continuing on the exact same open HTTP stream for up to 360 ms / 1.5 MiB to seed
-/// the live CDN bandwidth estimator with zero extra round-trips.
+/// going on with the same answer for a moment where the `line` is to be measured and this one
+/// answers first.
 pub(super) async fn file_header(
     src: Source,
     probe_resolved: Option<String>,
     total_bytes: Option<u64>,
-    measure_speed: bool,
+    line: Option<std::sync::Arc<LineCheck>>,
 ) -> (
     Option<Vec<crate::tracks::AudioTrack>>,
     Option<crate::tracks::Picture>,
     Option<&'static str>,
     Option<String>,
 ) {
-    let (tracks, pic, codec, resolved, speed_sample) = file_header_with_client_full(
-        header_http(),
-        src,
-        probe_resolved,
-        total_bytes,
-        measure_speed,
-    )
-    .await;
-    if let Some((bytes, elapsed)) = speed_sample {
-        backend().proxy.record_bandwidth_sample(bytes, elapsed);
-    }
+    let (tracks, pic, codec, resolved, _) =
+        file_header_with_client_full(header_http(), src, probe_resolved, total_bytes, line).await;
     (tracks, pic, codec, resolved)
 }
 
@@ -2941,7 +3077,7 @@ pub(super) async fn file_header_with_client(
     Option<String>,
 ) {
     let (tracks, pic, _, resolved, _) =
-        file_header_with_client_full(http, src, probe_resolved, None, false).await;
+        file_header_with_client_full(http, src, probe_resolved, None, None).await;
     (tracks, pic, resolved)
 }
 
@@ -2950,7 +3086,7 @@ pub(super) async fn file_header_with_client_full(
     src: Source,
     probe_resolved: Option<String>,
     total_bytes: Option<u64>,
-    measure_speed: bool,
+    line: Option<std::sync::Arc<LineCheck>>,
 ) -> (
     Option<Vec<crate::tracks::AudioTrack>>,
     Option<crate::tracks::Picture>,
@@ -2959,7 +3095,7 @@ pub(super) async fn file_header_with_client_full(
     Option<(u64, Duration)>,
 ) {
     let target = probe_resolved.as_deref().unwrap_or(&src.url);
-    let range_end = if measure_speed {
+    let range_end = if line.as_ref().is_some_and(|l| l.is_wanted()) {
         SPEED_BURST_BYTES - 1
     } else {
         crate::tracks::HEAD_BYTES - 1
@@ -2979,13 +3115,11 @@ pub(super) async fn file_header_with_client_full(
     let resolved = Some(response.url().to_string())
         .filter(|u| keeps_scheme(&src.url, u) && *u != src.url)
         .or(probe_resolved);
+    // Whoever answers first measures the line.
+    let measuring = line.as_ref().and_then(|l| l.begin());
     let read_started = std::time::Instant::now();
-    // Skip the first 128 KiB (TCP slow-start ramp) when timing throughput so fast connections
-    // aren't underestimated by 2-3x on a fresh TLS socket.
-    let mut post_warmup_at: Option<std::time::Instant> = None;
-    let mut post_warmup_bytes = 0u64;
+    let mut burst = Burst::default();
     let mut head = Vec::with_capacity(65536);
-    let mut total_read = 0u64;
     let mut next_parse = 16 * 1024;
     let mut parsed: Option<(
         Vec<crate::tracks::AudioTrack>,
@@ -2993,30 +3127,11 @@ pub(super) async fn file_header_with_client_full(
         Option<&'static str>,
     )> = None;
 
-    fn account_chunk(
-        n: u64,
-        total_read: &mut u64,
-        post_warmup_at: &mut Option<std::time::Instant>,
-        post_warmup_bytes: &mut u64,
-    ) {
-        *total_read += n;
-        if post_warmup_at.is_some() {
-            *post_warmup_bytes += n;
-        } else if *total_read >= 128 * 1024 {
-            *post_warmup_at = Some(std::time::Instant::now());
-        }
-    }
-
     while head.len() < crate::tracks::HEAD_BYTES {
         let Ok(Some(chunk)) = response.chunk().await else {
             break;
         };
-        account_chunk(
-            chunk.len() as u64,
-            &mut total_read,
-            &mut post_warmup_at,
-            &mut post_warmup_bytes,
-        );
+        burst.add(read_started.elapsed(), chunk.len() as u64);
         let take = chunk.len().min(crate::tracks::HEAD_BYTES - head.len());
         head.extend_from_slice(&chunk[..take]);
         if head.len() >= next_parse {
@@ -3048,42 +3163,32 @@ pub(super) async fn file_header_with_client_full(
         }
     }
 
-    // Zero-extra-request CDN speed burst: if requested (cold start) and we haven't read enough yet,
-    // keep draining the same open response up to 1.5 MiB or 360 ms max (enough to measure slower
-    // 5-15 Mbps links accurately so Auto bitrate fitting caps huge 4K remuxes).
-    let mut speed_sample = None;
-    if measure_speed {
-        while (total_read as usize) < SPEED_BURST_BYTES
-            && read_started.elapsed() < SPEED_BURST_MAX_TIME
-        {
-            let remain = SPEED_BURST_MAX_TIME.saturating_sub(read_started.elapsed());
-            match tokio::time::timeout(remain, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => account_chunk(
-                    chunk.len() as u64,
-                    &mut total_read,
-                    &mut post_warmup_at,
-                    &mut post_warmup_bytes,
-                ),
-                _ => break,
-            }
+    // The same answer is read on until it says how fast the line is, or a little longer than that
+    // usually takes: over a long way a connection needs its time to get up to it.
+    while measuring.is_some() && burst.bytes() < SPEED_BURST_BYTES as u64 {
+        let so_far = read_started.elapsed();
+        let known = so_far >= SPEED_BURST_TIME && burst.line(so_far).is_some();
+        let Some(left) = SPEED_BURST_MAX_TIME.checked_sub(so_far).filter(|_| !known) else {
+            break;
+        };
+        // (Between two rounds nothing comes.)
+        let wait = left.min(Duration::from_millis(60));
+        match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => burst.add(read_started.elapsed(), chunk.len() as u64),
+            Ok(_) => break,
+            Err(_) => {}
         }
     }
-    if let Some(since) = post_warmup_at {
-        let elapsed = since.elapsed();
-        if (post_warmup_bytes >= 256 * 1024 && elapsed >= Duration::from_millis(5))
-            || (measure_speed
-                && post_warmup_bytes >= 64 * 1024
-                && elapsed >= Duration::from_millis(180))
-        {
-            speed_sample = Some((post_warmup_bytes, elapsed));
-        }
-    } else if measure_speed
-        && total_read >= 64 * 1024
-        && read_started.elapsed() >= Duration::from_millis(180)
-    {
-        speed_sample = Some((total_read, read_started.elapsed()));
-    }
+    let speed_sample = burst.line(read_started.elapsed());
     drop(response);
+    // Known from here on: what is still to be read of this file takes a while.
+    if let Some((bytes, elapsed)) = speed_sample {
+        backend().proxy.record_bandwidth_sample(bytes, elapsed);
+        if let Some(line) = &line {
+            line.done();
+        }
+    }
+    drop(measuring);
 
     if let Some((tracks, pic, codec)) = parsed {
         return (Some(tracks), pic, codec, resolved, speed_sample);
@@ -3347,13 +3452,29 @@ pub(super) fn picture_summary(s: &Source) -> String {
 }
 
 /// The link answers with a clip of a few MB where its label promised a film: the notice a debrid
-/// service plays while it is still fetching the file. Whole packs prove nothing (their size isn't
-/// the file's).
+/// service plays while it is still fetching the file.
 fn is_stand_in(s: &Source, bytes: Option<u64>) -> bool {
+    bytes.is_some_and(|b| b > 0 && b < notice_below(s))
+}
+
+/// A file smaller than this many bytes is such a notice, not what the source promised (0: any may
+/// be it). The size of a whole season is not the file's, but an episode has its part of it, and
+/// none in 1080p or more is as small as that.
+pub fn notice_below(s: &Source) -> u64 {
+    /// Few seasons have more episodes.
+    const LONG_SEASON: u64 = 30;
+    const LARGEST_NOTICE: u64 = 40_000_000;
     let promised = s.labelled_bytes.max(s.size_bytes).unwrap_or(0);
-    !s.pack
-        && promised >= 200_000_000
-        && bytes.is_some_and(|b| b > 0 && b < 40_000_000 && b < promised / 10)
+    let least = if s.pack && quality_rank(s.quality) <= quality_rank(Some("1080p")) {
+        LARGEST_NOTICE
+    } else if s.pack {
+        promised / LONG_SEASON / 10
+    } else if promised >= 200_000_000 {
+        promised / 10
+    } else {
+        0
+    };
+    least.min(LARGEST_NOTICE)
 }
 
 /// Reject hidden trailers, bumpers, or broken short clips when the container reports a real duration.
@@ -3396,6 +3517,7 @@ pub(super) struct Wave {
 /// the next group starts as soon as one fails, and a few more when nobody answers for a while, so
 /// a silent link never keeps good ones behind it unchecked. Stops as soon as no pending group's
 /// optimistic key can beat the best verified working candidate, or on a tier-aware grace deadline.
+/// `in_hand`: what an earlier round found.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_wave(
     wave: Vec<ReleaseGroup>,
@@ -3404,8 +3526,10 @@ pub(super) async fn probe_wave(
     orig_lang: Option<&str>,
     ctx: &AutoplayContext,
     cap: Option<tokio::time::Instant>,
-    speed_token: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    line: std::sync::Arc<LineCheck>,
     dv_screen: bool,
+    in_hand: Option<UnifiedKey>,
+    wanted_film: fn(&VerifiedSource, Option<f64>) -> bool,
 ) -> Wave {
     let pack_episodes = ctx.pack_episodes;
     let expected_seconds = ctx.expected_seconds;
@@ -3414,32 +3538,38 @@ pub(super) async fn probe_wave(
     on_source_runtime(async move {
         let mut jobs = tokio::task::JoinSet::new();
         let settled = std::sync::Arc::new(Mutex::new(HashSet::<String>::new()));
-        let start = |jobs: &mut tokio::task::JoinSet<_>, i: usize| {
+        let start = |jobs: &mut tokio::task::JoinSet<_>, i: usize, again: bool| {
             let settled = settled.clone();
-            let mirrors: Vec<Source> = wave[i]
-                .mirrors
-                .iter()
-                .take(MAX_MIRRORS_PER_GROUP)
-                .cloned()
-                .collect();
+            let mut mirrors = wave[i].mirrors.clone();
             let orig_key = orig_key.clone();
-            let speed_token = speed_token.clone();
+            let line = line.clone();
             jobs.spawn(async move {
+                if again {
+                    tokio::time::sleep(FETCHING_PAUSE).await;
+                }
                 let mut last_status: Option<String> = None;
                 let mut last_http_429 = false;
                 let mut st = ProbeStats::default();
+                // The link that was checked ahead, if one was, has its answer first.
+                mirrors.sort_by_cached_key(|m| !is_asked(m));
+                let mut fetching: Vec<Source> = Vec::new();
                 for mirror in mirrors {
+                    if fetching.iter().any(|f| same_file(f, &mirror)) {
+                        if let Ok(mut s) = settled.lock() {
+                            s.insert(probe_key(&mirror));
+                        }
+                        continue;
+                    }
+                    if st.probed == MAX_MIRRORS_PER_GROUP {
+                        break;
+                    }
                     st.probed += 1;
-                    let wants_burst = mirror.size_bytes.is_none_or(|b| b >= 3_000_000_000)
-                        && speed_token.swap(false, std::sync::atomic::Ordering::Relaxed);
-                    // Hands the token back if this probe doesn't measure a speed: also when the
-                    // wave aborts (deadline) and drops this task mid-probe.
-                    let burst = wants_burst.then(|| BurstToken(speed_token.clone()));
+                    // A small file may come from a server that is no measure.
+                    let big = mirror.size_bytes.is_none_or(|b| b >= 3_000_000_000);
                     let asked = std::time::Instant::now();
-                    let outcome = probe_one(mirror.clone(), wants_burst).await;
+                    let outcome = probe_one(mirror.clone(), big.then(|| line.clone())).await;
                     // Silent to the end is no answer, whichever limit was reached first.
                     let silent = outcome.is_none() && asked.elapsed() >= PROBE_TIMEOUT;
-                    drop(burst);
                     // "Too many requests" says nothing about the file.
                     if !silent && outcome.as_ref().is_none_or(|r| r.ok || r.status != 429) {
                         if let Ok(mut s) = settled.lock() {
@@ -3453,6 +3583,9 @@ pub(super) async fn probe_wave(
                     if !result.ok {
                         if result.debrid.is_some() {
                             st.debrid += 1;
+                            if result.debrid.as_deref() == Some("downloading") {
+                                fetching.push(mirror);
+                            }
                             last_status = result.debrid;
                         } else if result.status == 429 {
                             st.http_429 += 1;
@@ -3466,11 +3599,6 @@ pub(super) async fn probe_wave(
                         } else {
                             st.timeout += 1;
                         }
-                        continue;
-                    }
-                    if is_stand_in(&mirror, result.bytes) {
-                        st.debrid += 1;
-                        last_status = Some("downloading".into());
                         continue;
                     }
                     if let Some(pic) = &result.picture {
@@ -3541,9 +3669,10 @@ pub(super) async fn probe_wave(
         };
         let mut next_group = width.min(wave.len());
         for i in 0..next_group {
-            start(&mut jobs, i);
+            start(&mut jobs, i, false);
         }
         let mut pending: HashSet<usize> = (0..next_group).collect();
+        let mut asked_again = vec![0u8; wave.len()];
         let mut widen_at = tokio::time::Instant::now() + PROBE_PATIENCE;
         let mut working: Vec<VerifiedSource> = Vec::new();
         let mut debrid = None;
@@ -3562,7 +3691,7 @@ pub(super) async fn probe_wave(
                     Err(_) if widen == until && widen != deadline => {
                         let end = (next_group + PROBE_NEXT).min(wave.len());
                         for i in next_group..end {
-                            start(&mut jobs, i);
+                            start(&mut jobs, i, false);
                             pending.insert(i);
                         }
                         next_group = end;
@@ -3600,72 +3729,81 @@ pub(super) async fn probe_wave(
                     started.elapsed().as_millis()
                 ));
             }
-            match found {
-                Some(verified) => working.push(verified),
-                None => {
-                    if status.is_some() {
-                        debrid = status;
-                    } else if hit_429 && debrid.is_none() {
-                        debrid = Some("busy".into());
-                    }
-                    if working.is_empty() && next_group < wave.len() {
-                        start(&mut jobs, next_group);
-                        pending.insert(next_group);
-                        next_group += 1;
-                    }
-                    continue;
+            let fetching = status.as_deref() == Some("downloading")
+                && i < FETCHING_FIRST
+                && asked_again[i] < FETCHING_ASKS;
+            if let Some(verified) = found.filter(|f| wanted_film(f, expected_seconds)) {
+                working.push(verified);
+            } else if status.is_some() {
+                debrid = status;
+            } else if hit_429 && debrid.is_none() {
+                debrid = Some("busy".into());
+            }
+            if working.is_empty() && next_group < wave.len() {
+                start(&mut jobs, next_group, false);
+                pending.insert(next_group);
+                next_group += 1;
+            }
+            let budget = BandwidthBudget::current();
+            let keys = working.iter().map(|w| {
+                unified_key(
+                    &w.source,
+                    episode_size(&w.source, pack_episodes).unwrap_or(0),
+                    w.audio,
+                    w.has_original_lang,
+                    lang,
+                    expected_seconds,
+                    budget,
+                    dv_screen,
+                    None,
+                )
+            });
+            let Some(best_key) = keys.chain(in_hand).min() else {
+                if fetching {
+                    asked_again[i] += 1;
+                    start(&mut jobs, i, true);
+                    pending.insert(i);
                 }
+                continue;
+            };
+            let wanted = rivals_wanted_verified(&working, lang, pack_episodes, dv_screen);
+            // Whether a group can optimistically beat our best verified source, and if so whether
+            // by a strictly higher tier (better language, decodable, better budget fit, or better
+            // HDR/resolution class).
+            let could_beat = |g: usize| {
+                let rep = &wave[g].mirrors[0];
+                let sz = episode_size(rep, pack_episodes).unwrap_or(0);
+                let opt = optimistic_key(rep, sz, lang, expected_seconds, budget, dv_screen);
+                if opt >= best_key && (wanted.is_none() || remux_class(rep) != wanted) {
+                    return None;
+                }
+                let higher_quality = match (opt.8, best_key.8) {
+                    (QualityOrder::Fit(a, _, _, _), QualityOrder::Fit(b, _, _, _)) => {
+                        (a.0 .0, a.0 .1) > (b.0 .0, b.0 .1)
+                    }
+                    (QualityOrder::Fit(..), QualityOrder::OverBudget(..)) => true,
+                    _ => false,
+                };
+                let higher =
+                    (opt.0, opt.1, opt.2, opt.3) < (best_key.0, best_key.1, best_key.2, best_key.3);
+                Some(higher || higher_quality)
+            };
+            // What is being fetched is waited for only where it is better by a whole tier.
+            if fetching && could_beat(i) == Some(true) {
+                asked_again[i] += 1;
+                start(&mut jobs, i, true);
+                pending.insert(i);
+            }
+            if working.is_empty() {
+                continue;
             }
             let now = tokio::time::Instant::now();
             let first = *first_working_at.get_or_insert(now);
-            let budget = BandwidthBudget::current();
-            let best_key = working
-                .iter()
-                .map(|w| {
-                    unified_key(
-                        &w.source,
-                        episode_size(&w.source, pack_episodes).unwrap_or(0),
-                        w.audio,
-                        w.has_original_lang,
-                        lang,
-                        expected_seconds,
-                        budget,
-                        dv_screen,
-                        None,
-                    )
-                })
-                .min()
-                .expect("one works");
-            let wanted = rivals_wanted_verified(&working, lang, pack_episodes, dv_screen);
-            // Check if any still-pending group can optimistically beat our best verified source.
-            let mut better_tier_pending = false;
-            let mut any_can_beat = false;
-            for &p in &pending {
-                let rep = &wave[p].mirrors[0];
-                let sz = episode_size(rep, pack_episodes).unwrap_or(0);
-                let opt = optimistic_key(rep, sz, lang, expected_seconds, budget, dv_screen);
-                if opt < best_key || (wanted.is_some() && remux_class(rep) == wanted) {
-                    any_can_beat = true;
-                    // Strictly higher tier (better language, decodable, better budget fit, or better HDR/resolution class).
-                    let higher_quality = match (opt.8, best_key.8) {
-                        (QualityOrder::Fit(a, _, _, _), QualityOrder::Fit(b, _, _, _)) => {
-                            (a.0 .0, a.0 .1) > (b.0 .0, b.0 .1)
-                        }
-                        (QualityOrder::Fit(..), QualityOrder::OverBudget(..)) => true,
-                        _ => false,
-                    };
-                    if (opt.0, opt.1, opt.2, opt.3)
-                        < (best_key.0, best_key.1, best_key.2, best_key.3)
-                        || higher_quality
-                    {
-                        better_tier_pending = true;
-                    }
-                }
-            }
-            if !any_can_beat {
+            let hopes: Vec<bool> = pending.iter().filter_map(|&p| could_beat(p)).collect();
+            if hopes.is_empty() {
                 break;
             }
-            let grace = if better_tier_pending {
+            let grace = if hopes.contains(&true) {
                 PROBE_GRACE_HIGH
             } else {
                 PROBE_GRACE_SAME
@@ -3673,7 +3811,27 @@ pub(super) async fn probe_wave(
             let target = first + grace;
             deadline = Some(cap.map_or(target, |c| c.min(target)));
         }
-        drop(jobs);
+        // Which of them fits is a matter of the line: while it is being measured that is waited
+        // for.
+        let until = tokio::time::Instant::now() + SPEED_BURST_MAX_TIME;
+        while line.is_under_way() && !working.is_empty() {
+            match tokio::time::timeout_at(until, jobs.join_next()).await {
+                Ok(Some(Ok((_, found, _, _, st)))) => {
+                    wave_stats.add(st);
+                    working.extend(found.filter(|f| wanted_film(f, expected_seconds)));
+                }
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        // The others are called off. Whoever has its answer already gives it: it counts as checked.
+        jobs.abort_all();
+        while let Some(done) = jobs.join_next().await {
+            if let Ok((_, found, _, _, st)) = done {
+                wave_stats.add(st);
+                working.extend(found.filter(|f| wanted_film(f, expected_seconds)));
+            }
+        }
         let settled = settled.lock().map(|s| s.clone()).unwrap_or_default();
         Wave {
             working,
@@ -3687,18 +3845,6 @@ pub(super) async fn probe_wave(
     .unwrap_or_default()
 }
 
-/// The cold-start speed-burst token while one probe holds it: returned on drop unless a speed
-/// was measured (a pre-warmed cache hit, a failed probe, or a wave cancelled mid-probe), so the
-/// next uncached mirror can still seed `connection_mbps()`.
-struct BurstToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
-impl Drop for BurstToken {
-    fn drop(&mut self) {
-        if connection_mbps().is_none() {
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
-
 /// `Pick::debrid` when the only direct links are under 1080p (Play never chooses those).
 pub(super) const BELOW_1080P: &str = "below-1080p";
 /// `Pick::debrid` when no playable source matched the requested title (strict title safety).
@@ -3707,12 +3853,15 @@ pub(super) const NO_MATCHING_TITLE: &str = "no-matching-title";
 pub(super) const NO_PROVIDER: &str = "no-provider";
 /// `Pick::debrid` when the add-ons answered with nothing that can be opened.
 pub(super) const NO_SOURCES: &str = "no-sources";
+/// `Pick::debrid` when there is nothing to open and an add-on did not answer.
+pub(super) const NO_ANSWER: &str = "no-answer";
 
 /// Why Play could not choose a source (`reason`: `Pick::debrid`).
 pub fn no_source_message(reason: Option<&str>) -> &'static str {
     match reason {
         Some(NO_PROVIDER) => tr!("No playable source. Add a provider in Settings."),
         Some(NO_SOURCES) => tr!("Your providers have nothing to play for this title right now. Try again later."),
+        Some(NO_ANSWER) => tr!("Your providers did not answer. Check your connection, or try again in a moment."),
         Some("downloading") => tr!("This source is still preparing the file. Try again later or choose another source."),
         Some("failed") => tr!("This source could not provide the file. Choose another source."),
         Some("busy") => tr!("Your sources are refusing requests for a moment (too many at once). Try again in a minute."),
@@ -5027,6 +5176,10 @@ mod audit {
     }
 }
 
+#[cfg(test)]
+#[path = "sources_choice_tests.rs"]
+mod choice_tests;
+
 /// Play's choice against a loopback server that fails the ways real links do.
 #[cfg(test)]
 mod play_tests {
@@ -5216,8 +5369,20 @@ mod play_tests {
         let groups = group_releases(&[silent.clone(), dead.clone()], None);
         let wave = run(async move {
             let ctx = AutoplayContext::default();
-            let burst = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            probe_wave(groups, 2, None, None, &ctx, None, burst, false).await
+            let line = LineCheck::new(false);
+            probe_wave(
+                groups,
+                2,
+                None,
+                None,
+                &ctx,
+                None,
+                line,
+                false,
+                None,
+                |_, _| true,
+            )
+            .await
         });
         assert_eq!(wave.stats.timeout, 1);
         assert!(!wave.settled.contains(&probe_key(&silent)));
@@ -5493,7 +5658,7 @@ mod play_tests {
         let settles = |lang: &str, name: &str| {
             let src = film(port, &format!("/0/{lang}/{name}"), name, 20);
             run(async {
-                let found = probe_one(src.clone(), false).await.unwrap();
+                let found = probe_one(src.clone(), None).await.unwrap();
                 settles_the_search(src, &found, &in_italian())
             })
         };
@@ -5623,7 +5788,7 @@ mod play_tests {
                 let client = veylo_http::client().build().unwrap();
                 let total = Some(file.len() as u64);
                 let (tracks, picture, codec, ..) =
-                    file_header_with_client_full(&client, src, None, total, false).await;
+                    file_header_with_client_full(&client, src, None, total, None).await;
                 server.abort();
                 let langs: Vec<String> = tracks.unwrap().into_iter().map(|t| t.lang).collect();
                 assert_eq!(langs, ["eng", "ita"]);

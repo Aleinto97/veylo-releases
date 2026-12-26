@@ -23,7 +23,7 @@ pub enum Lines {
     Track(u32),
     /// The file [`EngineCommand::LoadExternalSubtitle`] loaded.
     Loaded,
-    File(PathBuf),
+    File(SubtitleFile),
 }
 
 /// The last line is shown this much longer at most.
@@ -71,7 +71,7 @@ impl Worker {
                 Some(subs) => (None, subs),
                 None => return,
             },
-            Lines::File(path) => match load_subtitle_file(path) {
+            Lines::File(file) => match load_subtitle_file(file) {
                 Ok(subs) => (None, subs),
                 // (Nobody asked for this file by name: nothing is said about it.)
                 Err(message) => return log::warn!("{message}"),

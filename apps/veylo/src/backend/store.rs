@@ -166,11 +166,6 @@ pub(super) fn set_max_bitrate_mbps(cap: Option<u32>) {
     );
 }
 
-/// Live measured CDN download speed in Mbps from recent playback or autoplay probes, if fresh.
-pub fn connection_mbps() -> Option<f64> {
-    BACKEND.get().and_then(|b| b.proxy.estimated_mbps())
-}
-
 /// The audio language when none was chosen, or the saved one is unknown.
 pub const DEFAULT_LANGUAGE: &str = "english";
 

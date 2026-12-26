@@ -52,7 +52,7 @@ use crate::render::deinterlace::{
     FieldOrder,
 };
 use crate::stills::StillSource;
-use crate::subs::SubtitleEngine;
+use crate::subs::{pace::Pace, SubtitleEngine};
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
     AudioTrackInfo, ChapterInfo, ColorSpace, Demuxer, MediaInfo, Packet, PixelFormat, PlayerError,
@@ -498,11 +498,30 @@ fn redact_url(url: &url::Url) -> String {
     out
 }
 
+/// A subtitle file beside the film.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SubtitleFile {
+    pub path: PathBuf,
+    /// How its times become the film's ([`crate::subs::pace`]).
+    pub pace: Pace,
+}
+
+impl From<PathBuf> for SubtitleFile {
+    /// One whose times are the film's.
+    fn from(path: PathBuf) -> Self {
+        let pace = Pace::default();
+        Self { path, pace }
+    }
+}
+
 /// Reads and parses an external subtitle file; the error is the
 /// `warning` text (the path shortened to its file name).
-fn load_subtitle_file(path: &Path) -> std::result::Result<SubtitleEngine, String> {
-    SubtitleEngine::load_file(path)
-        .map_err(|e| format!("loading subtitles {}: {e}", redact_path(path)))
+fn load_subtitle_file(file: &SubtitleFile) -> std::result::Result<SubtitleEngine, String> {
+    let path = &file.path;
+    let mut subs = SubtitleEngine::load_file(path)
+        .map_err(|e| format!("loading subtitles {}: {e}", redact_path(path)))?;
+    subs.keep_pace(file.pace);
+    Ok(subs)
 }
 
 fn redact_path(path: &Path) -> String {
@@ -724,7 +743,7 @@ pub enum EngineCommand {
     /// Show subtitles this many seconds later (negative: earlier).
     SetSubtitleDelay(f64),
     /// Load an external subtitle file and show it.
-    LoadExternalSubtitle(PathBuf),
+    LoadExternalSubtitle(SubtitleFile),
     /// Go back a little and show the lines from there though subtitles are off, to where the film
     /// was. The chosen subtitles stay chosen; choosing others, or a seek elsewhere, ends it.
     Again(Again),
@@ -3197,7 +3216,7 @@ impl Worker {
         self.apply_audio_effects();
 
         if let Some(path) = &config.external_sub {
-            self.load_external(path);
+            self.load_external(&path.clone().into());
         }
         if self.subtitle_source == SubtitleSource::Off && !self.subtitle_tracks.is_empty() {
             self.set_subtitle_source(SubtitleSource::Track(0), false);
@@ -3584,7 +3603,7 @@ impl Worker {
                     }
                 }
             }
-            EngineCommand::LoadExternalSubtitle(path) => self.load_external_async(path),
+            EngineCommand::LoadExternalSubtitle(file) => self.load_external_async(file),
             EngineCommand::Again(again) => {
                 self.say_again(&again);
                 if let Some(from) = again.from.filter(|t| t.is_finite()) {
@@ -4572,16 +4591,16 @@ impl Worker {
     }
 
     /// Reads an external subtitle file on this thread (at open time).
-    fn load_external(&mut self, path: &Path) {
-        self.apply_external(load_subtitle_file(path));
+    fn load_external(&mut self, file: &SubtitleFile) {
+        self.apply_external(load_subtitle_file(file));
     }
 
     /// `LoadExternalSubtitle`: a big file takes a while to read and parse,
     /// so a helper thread does it and [`Worker::poll_external_load`] takes
     /// the result. A newer load replaces one still under way.
-    fn load_external_async(&mut self, path: PathBuf) {
+    fn load_external_async(&mut self, file: SubtitleFile) {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let job = path.clone();
+        let job = file.clone();
         let spawned = thread::Builder::new()
             .name("veylo-subload".into())
             .spawn(move || {
@@ -4592,7 +4611,7 @@ impl Worker {
             Err(e) => {
                 log::warn!("subtitle loader thread: {e}; loading here");
                 self.external_load = None;
-                self.load_external(&path);
+                self.load_external(&file);
             }
         }
     }
@@ -8110,20 +8129,31 @@ mod tests {
         ask(&mut b, EngineCommand::SeekAbsolute(1.0));
         assert_eq!(said_at(&mut b.worker, 1.2), None);
         take(&seeks);
-        ask(&mut b, again(None, Lines::File(file.clone())));
-        let said = said_at(&mut b.worker, 2.5);
+        // (Made for a copy that begins half a second later.)
+        let pace = Pace {
+            rate: 1.0,
+            shift: 0.5,
+        };
+        let path = file.clone();
+        ask(
+            &mut b,
+            again(None, Lines::File(SubtitleFile { path, pace })),
+        );
+        assert_eq!(said_at(&mut b.worker, 2.3), None);
+        let said = said_at(&mut b.worker, 3.3);
         assert_eq!(said.as_deref(), Some("From a file"));
         assert_eq!(said_at(&mut b.worker, 4.7), None);
         assert!(!b.worker.state.saying_again);
         assert!(!b.worker.state.has_external_subtitle, "for this once");
         assert!(take(&seeks).is_empty() && take(&besides).is_empty());
         // One that cannot be read costs nothing but its lines.
-        let missing = Lines::File("no such.srt".into());
+        let missing = Lines::File(PathBuf::from("no such.srt").into());
         ask(&mut b, again(Some(1.9), missing));
         assert_eq!(take(&seeks), [1.9]);
         assert_eq!(said_at(&mut b.worker, 2.5), None);
         // The file loaded before, though it is off.
-        ask(&mut b, EngineCommand::LoadExternalSubtitle(file.clone()));
+        let loaded = EngineCommand::LoadExternalSubtitle(file.clone().into());
+        ask(&mut b, loaded);
         while b.worker.external_load.is_some() {
             b.worker.poll_external_load();
         }
@@ -9810,7 +9840,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         // A bad file is reported, never fatal, and keeps the current one.
         let missing = sub.with_file_name("engine-missing.srt");
         handle
-            .send(EngineCommand::LoadExternalSubtitle(missing))
+            .send(EngineCommand::LoadExternalSubtitle(missing.into()))
             .expect("load");
         let st = wait_for(&handle, "load warning", |s| s.warning.is_some());
         assert!(st
@@ -10331,10 +10361,11 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(got[0].pts_secs() < 0.2, "first pts {}", got[0].pts_secs());
         assert_increasing(&got);
         assert!(got.iter().all(|f| (f.width(), f.height()) == (320, 240)));
+        // (A state from before the last of them were counted may still be the newest.)
         let st = wait_for(&handle, "embedded subtitle", |s| {
             s.subtitle_text.as_deref() == Some("Embedded line")
+                && s.decoded_frames >= got.len() as u64
         });
-        assert!(st.decoded_frames >= got.len() as u64);
         assert_eq!(st.pixel_format, "nv12");
 
         // Pause freezes the clock and the frames.
@@ -10367,7 +10398,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(f.pts_secs() < 2.5, "pts {}", f.pts_secs());
 
         handle
-            .send(EngineCommand::LoadExternalSubtitle(ext.clone()))
+            .send(EngineCommand::LoadExternalSubtitle(ext.clone().into()))
             .expect("external");
         wait_for(&handle, "external subtitle", |s| {
             s.has_external_subtitle

@@ -42,6 +42,7 @@ mod answers;
 mod aside;
 mod downloads;
 mod home_snapshot;
+mod line;
 mod local;
 mod metadata;
 mod open;
@@ -57,6 +58,7 @@ pub use account::*;
 pub use aside::*;
 pub use downloads::*;
 pub use home_snapshot::*;
+pub use line::*;
 pub(crate) use local::*;
 pub use metadata::*;
 pub use open::*;
@@ -1781,8 +1783,15 @@ pub fn autoplay_context_for_media(
         .map(|e| e.title.clone())
         .filter(|t| !t.trim().is_empty());
 
-    let length_lookup =
-        (expected_seconds.is_none() && media.kind == "movie").then(|| media.clone());
+    // How many there are of a season, for the size of one of them.
+    let pack_episodes = pack_episodes.or_else(|| {
+        let (season, _) = episode_code?;
+        let all = &meta.as_ref()?.episodes;
+        let count = all.iter().filter(|e| e.season == season).count();
+        (count > 1).then_some(count)
+    });
+
+    let length_lookup = expected_seconds.is_none().then(|| media.clone());
     let mut ctx = AutoplayContext {
         titles,
         // A film's year, a show's first-air year: both tell same-named titles apart.
@@ -1796,6 +1805,7 @@ pub fn autoplay_context_for_media(
         strict_title: true,
         localized_lookup,
         length_lookup,
+        line: None,
     };
     if let Some((imdb, lang)) = ctx
         .localized_lookup
@@ -3667,7 +3677,13 @@ mod tests {
             "Over-Under",
             "Stereoscopic",
         ] {
-            assert!(is_3d(&format!("Show.S04E07.{tag}.2160p.mkv")), "{tag}");
+            // (On an episode these two alone are a channel's name.)
+            let name = if matches!(tag, "SBS" | "TAB") {
+                "Film.2010"
+            } else {
+                "Show.S04E07"
+            };
+            assert!(is_3d(&format!("{name}.{tag}.2160p.mkv")), "{tag}");
         }
         for title in [
             "Three Days 2160p",
@@ -3877,7 +3893,22 @@ mod autoplay_bench {
         .flatten()
     }
 
-    /// The app's developer benchmark (`dev_autoplay`) on BENCH_LIST: every title cold, then fetched ahead.
+    /// Play's choice as the app makes it from a title's page.
+    async fn autoplay(kind: &str, video_id: &str, title: &str, year: &str) -> Pick {
+        let id = video_id.split(':').next().unwrap_or(video_id);
+        let media = Media::from_json(
+            &json!({"id": id, "type": kind, "name": title, "releaseInfo": year}),
+            "bench",
+        )
+        .expect("a title");
+        let _ = title_meta(&media).await;
+        let ctx = autoplay_context_for_media(&media, video_id, None);
+        autoplay_for(kind, video_id, ctx).await
+    }
+
+    /// Play's choice for each "kind/id/title/year" line of BENCH_LIST, one after the other, nothing
+    /// played: with the sources asked for then, and once more with them fetched ahead as a title's
+    /// page does. Links are never printed.
     #[test]
     #[ignore]
     fn dev_autoplay_list() {
@@ -3886,11 +3917,27 @@ mod autoplay_bench {
             std::env::var("BENCH_LIST").expect("BENCH_LIST: a file of kind/id/title/year lines"),
         )
         .unwrap();
-        tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
-            .block_on(dev_autoplay(list));
+            .unwrap();
+        for pass in ["cold", "ahead"] {
+            for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let parts: Vec<&str> = line.splitn(4, '/').collect();
+                let [kind, id, name, year] = parts[..] else {
+                    panic!("kind/id/title/year: {line}")
+                };
+                dev_log(&format!("bench {pass} {name}"));
+                let t = Instant::now();
+                let pick = rt.block_on(autoplay(kind, id, name, year));
+                let best = pick.best.as_ref().map(source_summary);
+                dev_log(&format!(
+                    "bench {pass} {name}: {} ms -> {}",
+                    t.elapsed().as_millis(),
+                    best.unwrap_or_else(|| format!("nothing ({:?})", pick.debrid))
+                ));
+            }
+        }
     }
 
     #[test]
@@ -3906,7 +3953,7 @@ mod autoplay_bench {
                 .unwrap_or_else(|_| TITLES.iter().map(|t| t.to_string()).collect());
             for entry in &picked {
                 let parts: Vec<&str> = entry.splitn(4, '/').collect();
-                let (kind, id, name, year) = (parts[0], parts[1], parts.get(2).copied().unwrap_or(""), parts.get(3).and_then(|y| y.parse().ok()));
+                let (kind, id, name, year) = (parts[0], parts[1], parts.get(2).copied().unwrap_or(""), parts.get(3).copied().unwrap_or(""));
                 println!("\n=== {kind} {id} {name}");
                 let targets = exec(json!({"op":"streams_targets","type":kind,"id":id})).await.unwrap();
                 for t in targets["targets"].as_array().unwrap().iter().filter(|_| std::env::var_os("BENCH_QUICK").is_none()) {
@@ -3928,7 +3975,7 @@ mod autoplay_bench {
                     continue;
                 }
                 let t0 = Instant::now();
-                let pick = autoplay(kind, id, pack, name, year).await;
+                let pick = autoplay(kind, id, name, year).await;
                 let took = t0.elapsed().as_millis();
                 let rate = match &pick.best { Some(b) => first_bytes(b, 16 << 20).await.map(|(ttfb, mbps)| format!("ttfb {ttfb} ms, {mbps:.0} Mbit/s")).unwrap_or_else(|| "no data".into()), None => String::new() };
                 println!("  AUTOPLAY {took} ms -> {} | {rate}", pick.best.as_ref().map(|b| format!("{} [lang {}] {} {:?}", source_summary(b), if claims_language(b) { "claimed" } else if other_language_only(&b.label, "english") { "OTHER" } else { "untagged" }, b.filename.chars().take(70).collect::<String>(), b.description.lines().last().unwrap_or(""))).unwrap_or_else(|| format!("nothing {:?}", pick.debrid)));
