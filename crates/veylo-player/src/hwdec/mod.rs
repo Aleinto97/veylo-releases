@@ -63,6 +63,7 @@ pub use vaapi_hevc::VaapiHevcDecoder;
 #[cfg(target_os = "linux")]
 pub use vaapi_vp9::VaapiVp9Decoder;
 
+use crate::decoders::DecodeCaps;
 #[cfg(target_os = "linux")]
 use crate::{DmaBufExport, PixelFormat};
 use crate::{PlayerError, Result, VideoCodec, VideoDecoder, VideoTrackInfo};
@@ -137,6 +138,35 @@ pub fn probe() -> Result<HwProbe> {
     {
         Err(PlayerError::HwDec(
             "no hardware decoder backend on this OS".into(),
+        ))
+    }
+}
+
+/// What [`create_video_decoder`] has a hardware decoder for on this machine,
+/// and up to which size; the processor's part stays empty. An error where the
+/// system has no decoders to ask for.
+pub fn decodes() -> Result<DecodeCaps> {
+    #[cfg(feature = "webos")]
+    if let Some(caps) = starfish::decodes() {
+        return Ok(caps);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vaapi::decodes()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(videotoolbox::decodes())
+    }
+    #[cfg(windows)]
+    {
+        mf::decodes()
+    }
+    // Android's list comes from the host: `decoders::from_android`.
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Err(PlayerError::HwDec(
+            "this system's decoders are not asked for here".into(),
         ))
     }
 }

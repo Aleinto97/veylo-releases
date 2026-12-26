@@ -97,6 +97,14 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
     codecs
 }
 
+/// Whether the codecs of old discs and files (VC-1, MPEG-2) decode here: only
+/// libavcodec has them.
+pub fn decodes_older() -> bool {
+    ["vc1", "mpeg2"]
+        .iter()
+        .all(|id| libavcodec::supports(&VideoCodec::Unknown((*id).into())))
+}
+
 type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
 
 fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

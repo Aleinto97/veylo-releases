@@ -19,6 +19,7 @@ use cpal as _;
 
 pub mod audio;
 pub mod bitstream;
+pub mod decoders;
 pub mod demux;
 pub mod diag;
 pub mod engine;
