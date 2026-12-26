@@ -969,6 +969,8 @@ struct RenderState {
     /// Gain applied at the end of the last callback; the next one ramps
     /// from here to the target so volume changes never click.
     applied_gain: f32,
+    /// The sound is coming up from silence: seconds heard of it, and how long it takes.
+    fade: Option<(f64, f64)>,
     /// Smart Night Mode, at the device rate in the callback, and whether
     /// it was last told to be on.
     night: NightMode,
@@ -1174,6 +1176,9 @@ struct Inner {
     /// Linear output volume as `f64` bits (`1.0` = 100%).
     volume: AtomicU64,
     muted: AtomicBool,
+    /// Seconds (`f64` bits) the sound is to come up from silence in, from its next sample on; 0
+    /// once the callback took it.
+    fade_in: AtomicU64,
     /// Audio delay in seconds as `f64` bits (positive = audio later).
     delay: AtomicU64,
     /// Last measured master clock minus audible audio, seconds as `f64` bits.
@@ -1292,6 +1297,7 @@ impl Inner {
                 needs_sync: true,
                 gen: 0,
                 applied_gain: 1.0,
+                fade: None,
                 night: NightMode::new(device_rate),
                 night_on: false,
                 last_callback: None,
@@ -1331,6 +1337,7 @@ impl Inner {
             paused: AtomicBool::new(false),
             volume: AtomicU64::new(1.0f64.to_bits()),
             muted: AtomicBool::new(false),
+            fade_in: AtomicU64::new(0),
             delay: AtomicU64::new(0.0f64.to_bits()),
             sync_offset: AtomicU64::new(0.0f64.to_bits()),
             clock,
@@ -1669,6 +1676,15 @@ impl Inner {
         self.muted.load(Ordering::Acquire)
     }
 
+    fn fade_in(&self, secs: f64) {
+        let secs = if secs.is_finite() {
+            secs.clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
+        self.fade_in.store(secs.to_bits(), Ordering::Release);
+    }
+
     /// The gain the device output should reach: 0 when muted.
     fn target_gain(&self) -> f32 {
         if self.is_muted() {
@@ -1946,9 +1962,23 @@ impl Inner {
         // soft-limit what a gain above unity (or resampler overshoot) pushed
         // towards full scale. Muted output
         // still consumes the queue, so the clock keeps running.
-        let target = self.target_gain();
-        let start = rs.applied_gain;
+        let mut target = self.target_gain();
         let frames = out.len() / ch;
+        let asked = f64::from_bits(self.fade_in.swap(0, Ordering::AcqRel));
+        if asked > 0.0 {
+            rs.fade = Some((0.0, asked));
+            rs.applied_gain = 0.0;
+        }
+        if let Some((heard, all)) = &mut rs.fade {
+            *heard += frames as f64 / device_rate;
+            let part = (*heard / *all).min(1.0) as f32;
+            // The ear goes by ratios: a square comes up evenly.
+            target *= part * part;
+            if part >= 1.0 {
+                rs.fade = None;
+            }
+        }
+        let start = rs.applied_gain;
         let block = &mut *out;
         if start == target {
             if target == 1.0 {
@@ -2930,6 +2960,12 @@ impl AudioOutput {
         self.inner.volume()
     }
 
+    /// Has the sound come up from silence over `secs`, from the next sample heard on. The volume
+    /// stays what it is. What a device plays undecoded starts as it is in the file.
+    pub fn fade_in(&self, secs: f64) {
+        self.inner.fade_in(secs);
+    }
+
     /// Silences the output without pausing: the queue keeps draining and
     /// the clock keeps running. The volume is kept for unmuting.
     pub fn set_muted(&self, muted: bool) {
@@ -3779,6 +3815,47 @@ mod tests {
             render_block(&inner).iter().all(|s| *s < 1.0 && *s > 0.999),
             "soft-limited"
         );
+    }
+
+    #[test]
+    fn the_sound_comes_up_from_silence_when_asked() {
+        let clock = paused_clock();
+        clock.set_time(0.0);
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        inner.push(&frame(0.0, 48_000, 2, 48_000, 0.5)).unwrap();
+        inner.set_volume(0.8);
+        inner.fade_in(0.2);
+        // Twenty callbacks of 10 ms: never a step down, never a jump, then the volume.
+        let mut last = 0.0;
+        for i in 0..20 {
+            let block = render_block(&inner);
+            assert!(
+                block.windows(2).all(|w| w[1] >= w[0] - 1e-6),
+                "callback {i}"
+            );
+            assert!(
+                block[0] - last < 0.002,
+                "callback {i}: {} after {last}",
+                block[0]
+            );
+            last = block[block.len() - 1];
+        }
+        assert!((last - 0.4).abs() < 1e-6, "{last}");
+        assert!(render_block(&inner).iter().all(|s| (*s - 0.4).abs() < 1e-6));
+        assert_eq!(inner.volume(), 0.8);
+        // Half way it has a quarter of its strength.
+        inner.fade_in(0.2);
+        for _ in 0..10 {
+            last = *render_block(&inner).last().unwrap();
+        }
+        assert!((last - 0.1).abs() < 1e-3, "{last}");
+        // No number, no fade.
+        for _ in 0..12 {
+            render_block(&inner);
+        }
+        inner.fade_in(f64::NAN);
+        assert!(render_block(&inner).iter().all(|s| (*s - 0.4).abs() < 1e-6));
     }
 
     #[test]

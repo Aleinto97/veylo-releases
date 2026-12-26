@@ -702,6 +702,9 @@ pub enum EngineCommand {
     SetVolume(f64),
     SetMuted(bool),
     ToggleMute,
+    /// The sound comes up from silence over this many seconds, from where it is heard next; the
+    /// volume stays what it is. What the device plays undecoded starts as it is in the file.
+    FadeIn(f64),
     /// Audio track by [`AudioTrackInfo::track_id`].
     SelectAudio(u32),
     NextAudioTrack,
@@ -3490,6 +3493,11 @@ impl Worker {
             EngineCommand::ToggleMute => {
                 self.muted = !self.muted;
                 self.apply_volume();
+            }
+            EngineCommand::FadeIn(secs) => {
+                if let Some(out) = &self.audio_out {
+                    out.fade_in(secs);
+                }
             }
             EngineCommand::SelectAudio(id) => {
                 match self.audio_tracks.iter().position(|t| t.track_id == id) {

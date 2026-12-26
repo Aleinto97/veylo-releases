@@ -42,12 +42,17 @@ pub(crate) struct SideReader {
 }
 
 impl HttpStatsHandle {
-    /// Another reader of the resource, for a thread of its own.
-    pub(crate) fn side_reader(&self) -> (SideReader, Arc<SideNotes>) {
+    /// Another reader of the resource, for a thread of its own. It stops with the film, unless it
+    /// is to `outlive` it.
+    pub(crate) fn side_reader(&self, outlive: bool) -> (SideReader, Arc<SideNotes>) {
         let notes = Arc::new(SideNotes::default());
+        let mut fetcher = self.shared.fetcher.beside();
+        if outlive {
+            fetcher.cancel = Some(crate::io::CancelToken::new());
+        }
         let reader = SideReader {
             shared: self.shared.clone(),
-            fetcher: self.shared.fetcher.beside(),
+            fetcher,
             notes: notes.clone(),
             pos: 0,
             run: Vec::new(),
