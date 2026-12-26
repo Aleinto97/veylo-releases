@@ -18,7 +18,7 @@ use crate::{
     ColorRange, ColorSpace, PlayerError, Result, TransferFunction, VideoCodec, VideoFrame,
     VideoTrackInfo,
 };
-pub use shelf::{step_back, StillSource, Stills, Wish};
+pub use shelf::{step_back, Pack, Soon, StillSource, Stills, Wish};
 
 /// More samples than any film has (8192 x 4352), and no side longer than this.
 const MOST: u32 = 8192 * 4352;

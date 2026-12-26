@@ -175,6 +175,13 @@ const RIPPLE: Duration = Duration::from_millis(650);
 const LEVEL_PILL: Duration = Duration::from_millis(900);
 /// Seconds the film has ahead of itself before the line also brings its stills while it plays.
 const SPARE: f64 = 8.;
+/// Whether the line has room for them: the film has enough ahead of itself, or as much as is kept.
+fn spares(s: &EngineState) -> bool {
+    let full = |h: &veylo_player::io::HttpStats| {
+        h.ram_capacity_bytes > 0 && h.prefetch_ahead_bytes >= h.ram_capacity_bytes / 2
+    };
+    s.paused || s.buffered_ahead_secs >= SPARE || s.http_stats.as_ref().is_some_and(full)
+}
 /// How close to the end the next episode's stream is warmed up (without a credits segment).
 const PREWARM_LEAD: f64 = 90.;
 
@@ -1253,6 +1260,14 @@ impl Session {
             again: self.say_again,
             forced_file: self.online.holds_forced(),
         };
+        // The frames somebody may want next are made while the film plays.
+        if self.seen && !s.buffering && !s.ended && !self.in_pip {
+            let at = self.remote.scrub.map_or(now_said.shown, |c| c.target);
+            let state = (at, s.paused, spares(s));
+            let lines = || self.said.lines(&now_said);
+            self.frames
+                .prepare(handle.still_source(), ui.ctx(), state, lines);
+        }
         // Settings' audio and automatic subtitle rules, once the tracks are known.
         if !self.languages_applied && s.loaded && !s.audio_tracks.is_empty() {
             self.languages_applied = true;
@@ -2165,7 +2180,7 @@ impl Session {
                 chapters: &s.chapters,
                 aspect: s.width.max(1) as f32 / s.height.max(1) as f32,
                 stills: handle.still_source(),
-                spare: s.paused || s.buffered_ahead_secs >= SPARE,
+                spare: spares(s),
                 shade,
             };
             if self.remote.orbs.len() != tv::orbs(&avail).len()
@@ -2335,7 +2350,7 @@ impl Session {
                 match item {
                     Item::Seek => {
                         let aspect = s.width.max(1) as f32 / s.height.max(1) as f32;
-                        let spare = s.paused || s.buffered_ahead_secs >= SPARE;
+                        let spare = spares(s);
                         let mut peek = |secs| {
                             let source = handle.still_source();
                             self.frames.peek(source, &ctx, secs, spare, aspect)
@@ -2887,7 +2902,7 @@ impl Session {
         }
         if let Some((to, delta)) = self.scrub_preview {
             let aspect = s.width.max(1) as f32 / s.height.max(1) as f32;
-            let spare = s.paused || s.buffered_ahead_secs >= SPARE;
+            let spare = spares(s);
             let source = handle.still_source();
             let peek = self.frames.peek(source, &ctx, to, spare, aspect);
             paint_scrub(ui.painter(), rect, to, delta, long, peek, &hud);

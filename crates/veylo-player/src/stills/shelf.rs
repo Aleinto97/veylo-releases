@@ -1,5 +1,10 @@
 //! The stills a host shows beside the film: made on threads of their own, those wanted most first.
+//!
+//! One takes a television more than a second, and nobody waits that long to choose a place. So
+//! while nothing is wanted they are made ahead ([`Stills::prepare`]): one at a time, with rests in
+//! between, of what the film has loaded anyway. They are kept packed and are there in a moment.
 
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +38,17 @@ const HOPELESS: u32 = 3;
 const UNREADABLE: u32 = 6;
 /// The stills whose bytes are kept, for the film to go on from.
 const BYTES_KEPT: usize = 4;
+/// After one made ahead a thread rests so many times as long as that took, after the first few of
+/// them hardly.
+const REST_AFTER: f32 = 1.5;
+const FIRST: usize = 10;
+const REST_AFTER_FIRST: f32 = 0.25;
+/// What may be loaded for stills made ahead, but for the most useful ones: this part of the film,
+/// within these bounds.
+const NEAREST: usize = 6;
+const PART_LOADED: u64 = 250;
+const LEAST_LOADED: u64 = 24 << 20;
+const MOST_LOADED: u64 = 96 << 20;
 
 /// The film as a maker of stills needs it; see [`crate::engine::PlayerHandle::still_source`].
 #[derive(Clone)]
@@ -138,8 +154,17 @@ enum Made<T> {
     Unread(Instant),
 }
 
+/// One to be made before anybody asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Soon {
+    pub still: usize,
+    /// It is worth loading by itself. Else it is made once the film has loaded what it is made of.
+    pub load: bool,
+}
+type Packed = Arc<[u8]>;
+
 struct State<T> {
-    /// The one looked at.
+    /// The one looked at, or where the film is.
     middle: usize,
     /// The most wanted first.
     wanted: Vec<usize>,
@@ -150,13 +175,74 @@ struct State<T> {
     /// The last one used last.
     made: Vec<(usize, Made<T>)>,
     bytes: Vec<(usize, Blocks)>,
+    /// Those to be made ahead, the most useful first, and those of them passed over for now.
+    soon: Vec<Soon>,
+    passed: Vec<usize>,
+    /// Those nobody can make.
+    never: Vec<usize>,
+    /// One is being made ahead, and the next one not before then.
+    ahead: bool,
+    not_before: Option<Instant>,
+    /// The film stands, and minds nothing.
+    calm: bool,
+    /// What was made, small, the bytes it takes and may take; what was loaded for those made
+    /// ahead.
+    packed: BTreeMap<usize, Packed>,
+    weighs: usize,
+    most: usize,
+    loaded: u64,
     threads: usize,
     here: u32,
     refused: u32,
     unread: u32,
     gone: bool,
 }
+enum Job {
+    Wanted(usize),
+    /// And its rank among those to be made ahead.
+    Ahead(Soon, usize),
+}
 impl<T> State<T> {
+    /// The next one to be made ahead: nobody looks at any now, and there is room for it.
+    fn next_ahead(&self) -> Option<(Soon, usize)> {
+        if self.ahead || !self.wanted.is_empty() {
+            return None;
+        }
+        let open = |s: &Soon| {
+            let i = s.still;
+            let settled = [&self.passed, &self.never, &self.doing];
+            !(self.packed.contains_key(&i) || settled.iter().any(|v| v.contains(&i)))
+        };
+        let mut ranked = self.soon.iter().copied().zip(0..);
+        let next = ranked.find(|(s, _)| open(s))?;
+        let one = self.weighs / self.packed.len().max(1);
+        let room = self.weighs + one <= self.most;
+        let less_use = || {
+            self.least_useful()
+                .is_some_and(|i| self.use_of(i).0 > next.1)
+        };
+        (room || less_use()).then_some(next)
+    }
+    /// The less, the greater: its rank among those to be made ahead, and after all of these how
+    /// far away it is.
+    fn use_of(&self, i: usize) -> (usize, usize) {
+        let rank = self.soon.iter().position(|s| s.still == i);
+        (rank.unwrap_or(usize::MAX), i.abs_diff(self.middle))
+    }
+    fn least_useful(&self) -> Option<usize> {
+        self.packed.keys().copied().max_by_key(|i| self.use_of(*i))
+    }
+    fn put_away(&mut self, i: usize, packed: Packed) {
+        self.weighs += packed.len();
+        let old = self.packed.insert(i, packed);
+        self.weighs -= old.map_or(0, |o| o.len());
+        while self.weighs > self.most {
+            let Some(least) = self.least_useful() else {
+                break;
+            };
+            self.weighs -= self.packed.remove(&least).map_or(0, |g| g.len());
+        }
+    }
     fn next(&self) -> Option<usize> {
         let free = |i: &usize| {
             let settled = self
@@ -182,6 +268,7 @@ struct Shared<T> {
     width: usize,
     /// Stills kept.
     keep: usize,
+    pack: Option<Pack<T>>,
     state: Mutex<State<T>>,
     work: Condvar,
 }
@@ -201,6 +288,17 @@ pub struct Wish<T> {
     pub make: Make<T>,
     /// Another one is here (or will never be).
     pub ready: Box<dyn Fn() + Send + Sync>,
+    /// How they are kept that are made ahead; without it none is.
+    pub pack: Option<Pack<T>>,
+}
+type Fold<T> = Box<dyn Fn(&T) -> Option<Vec<u8>> + Send + Sync>;
+type Unfold<T> = Box<dyn Fn(&[u8]) -> Option<T> + Send + Sync>;
+/// How a still is kept until somebody looks at it.
+pub struct Pack<T> {
+    pub pack: Fold<T>,
+    pub unpack: Unfold<T>,
+    /// Bytes they may take together.
+    pub most: usize,
 }
 
 /// The stills of a film, as `T`. Dropping it lets its threads go.
@@ -222,12 +320,23 @@ impl<T: Send + Sync + 'static> Stills<T> {
                 making: 0,
                 made: Vec::new(),
                 bytes: Vec::new(),
+                soon: Vec::new(),
+                passed: Vec::new(),
+                never: Vec::new(),
+                ahead: false,
+                not_before: None,
+                calm: false,
+                packed: BTreeMap::new(),
+                weighs: 0,
+                most: wish.pack.as_ref().map_or(0, |p| p.most),
+                loaded: 0,
                 threads: 0,
                 here: 0,
                 refused: 0,
                 unread: 0,
                 gone: false,
             }),
+            pack: wish.pack,
             work: Condvar::new(),
         }))
     }
@@ -254,18 +363,45 @@ impl<T: Send + Sync + 'static> Stills<T> {
         };
         let stale = st.doing.iter().filter(|i| !st.wanted.contains(i)).count();
         let most = (self.0.film.reads().min(open) + stale).min(THREADS);
-        while st.threads < most {
-            let shared = self.0.clone();
-            let thread = std::thread::Builder::new()
-                .name("veylo-stills".into())
-                .spawn(move || work(&shared));
-            if thread.is_err() {
-                break;
-            }
-            st.threads += 1;
+        self.0.staff(&mut st, most);
+        drop(st);
+        self.0.work.notify_all();
+    }
+
+    /// Those worth having before anybody asks, the most useful first; `middle`: where the film is.
+    /// They are made one at a time while nothing is wanted, with rests in between unless the film
+    /// is `calm`: it stands. To be told again every second or two, as the film goes on.
+    pub fn prepare(&self, middle: usize, soon: Vec<Soon>, calm: bool) {
+        if self.0.pack.is_none() {
+            return;
+        }
+        let mut st = self.0.lock();
+        if st.wanted.is_empty() {
+            st.middle = middle;
+        }
+        st.soon = soon;
+        st.passed.clear();
+        st.calm = calm;
+        if calm {
+            st.not_before = None;
+        }
+        if st.next_ahead().is_some() {
+            let one = st.threads.max(1);
+            self.0.staff(&mut st, one);
         }
         drop(st);
         self.0.work.notify_all();
+    }
+
+    /// The still no further than `secs` from `i` that is there in a moment, `i` itself if it is.
+    pub fn at_hand(&self, i: usize, secs: f64) -> Option<usize> {
+        let st = self.0.lock();
+        let of = |k: usize| (self.times()[k] - self.times()[i]).abs();
+        let before = st.packed.range(..=i).next_back();
+        let after = st.packed.range(i..).next();
+        let near = [before, after].into_iter().flatten().map(|(k, _)| *k);
+        near.min_by(|a, b| of(*a).total_cmp(&of(*b)))
+            .filter(|k| of(*k) <= secs)
     }
 
     /// Still `i`, once it is here.
@@ -329,7 +465,43 @@ impl<T: Send + Sync + 'static> Drop for Stills<T> {
     }
 }
 
+impl<T: Send + Sync + 'static> Shared<T> {
+    /// Sees to it that `most` threads are there.
+    fn staff(self: &Arc<Self>, st: &mut State<T>, most: usize) {
+        while st.threads < most {
+            let shared = self.clone();
+            let thread = std::thread::Builder::new()
+                .name("veylo-stills".into())
+                .spawn(move || work(&shared));
+            if thread.is_err() {
+                break;
+            }
+            st.threads += 1;
+        }
+    }
+}
+
 impl Film {
+    /// Whether the film has loaded what picture `i` is made of, as far as can be told.
+    fn has_loaded(&self, i: usize) -> bool {
+        let Place::Http(http) = &self.file else {
+            return true;
+        };
+        let (most, exactly) = self.keys.bytes(i);
+        let usual = self.usual.load(Ordering::Relaxed);
+        let bytes = if exactly { most } else { most.min(usual) };
+        let from = self.keys.place(i);
+        http.at_hand(from..from + bytes.max(1))
+    }
+    /// What may be loaded for those made ahead, in all.
+    fn allowance(&self) -> u64 {
+        match &self.file {
+            Place::Http(http) => {
+                (http.content_length() / PART_LOADED).clamp(LEAST_LOADED, MOST_LOADED)
+            }
+            Place::Local(_) => u64::MAX,
+        }
+    }
     /// Stills to read at once: over a slow line fewer, or none would arrive for long.
     fn reads(&self) -> usize {
         match &self.file {
@@ -351,20 +523,37 @@ fn makers() -> usize {
     }
 }
 
-/// The calling thread goes behind the film's own, where the system lets a thread step back by
-/// itself.
+/// The calling thread goes behind the film's own.
 pub fn step_back() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: a plain call without pointers; 0 stands for the calling thread.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
+    #[cfg(target_os = "macos")]
+    // SAFETY: a plain call without pointers, for the calling thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading as t;
+        // SAFETY: the calling thread's own handle, which nobody closes.
+        let _ = unsafe { t::SetThreadPriority(t::GetCurrentThread(), t::THREAD_PRIORITY_LOWEST) };
+    }
 }
 
 fn work<T: Send + Sync + 'static>(shared: &Shared<T>) {
     step_back();
     let mut maker = None;
-    while let Some(i) = next(shared) {
+    while let Some(job) = next(shared) {
+        let i = match job {
+            Job::Wanted(i) => i,
+            Job::Ahead(soon, rank) => {
+                make_ahead(shared, &mut maker, soon, rank);
+                continue;
+            }
+        };
         // A picture so broken that a decoder of ours fails on it is one that cannot be made.
         let made = AssertUnwindSafe(|| one(shared, &mut maker, i));
         let still = std::panic::catch_unwind(made).unwrap_or_else(|_| {
@@ -374,10 +563,14 @@ fn work<T: Send + Sync + 'static>(shared: &Shared<T>) {
         let mut st = shared.lock();
         st.doing.retain(|d| *d != i);
         st.made.retain(|m| m.0 != i);
+        let mut fresh = None;
         match still {
             Some((made, blocks)) => {
                 match &made {
-                    Made::Here(_) => st.here += 1,
+                    Made::Here(still) => {
+                        st.here += 1;
+                        fresh = (!st.packed.contains_key(&i)).then(|| still.clone());
+                    }
                     Made::Refused => st.refused += 1,
                     Made::Unread(_) => st.unread += 1,
                 }
@@ -404,27 +597,128 @@ fn work<T: Send + Sync + 'static>(shared: &Shared<T>) {
         }
         drop(st);
         (shared.ready)();
+        // Whoever comes back to it has it at once.
+        if let (Some(still), Some(pack)) = (fresh, &shared.pack) {
+            if let Some(packed) = (pack.pack)(&still) {
+                shared.lock().put_away(i, packed.into());
+            }
+        }
     }
 }
 
 /// The next still to make; `None` when the thread is no longer needed.
-fn next<T>(shared: &Shared<T>) -> Option<usize> {
+fn next<T>(shared: &Shared<T>) -> Option<Job> {
     let mut st = shared.lock();
     let since = Instant::now();
     loop {
-        let next = st.next().filter(|_| !st.gone);
-        if let Some(i) = next {
+        if let Some(i) = st.next().filter(|_| !st.gone) {
             st.doing.push(i);
-            return Some(i);
+            return Some(Job::Wanted(i));
         }
-        let left = REST.saturating_sub(since.elapsed());
+        let mut left = REST.saturating_sub(since.elapsed());
         if st.gone || left.is_zero() {
             st.threads -= 1;
             return None;
         }
+        if let Some((soon, rank)) = st.next_ahead() {
+            let rest = st
+                .not_before
+                .map(|t| t.saturating_duration_since(Instant::now()));
+            match rest.filter(|r| !r.is_zero()) {
+                Some(rest) => left = left.min(rest),
+                None => {
+                    st.ahead = true;
+                    st.doing.push(soon.still);
+                    return Some(Job::Ahead(soon, rank));
+                }
+            }
+        }
         let waited = shared.work.wait_timeout(st, left);
         st = waited.unwrap_or_else(|e| e.into_inner()).0;
     }
+}
+
+/// What became of one that was to be made ahead.
+enum Early {
+    Made(Packed),
+    /// The film has not loaded it yet, or it could not be read now.
+    NotYet,
+    Unread,
+    /// No decoder of ours makes it.
+    Never,
+}
+
+/// Makes one before anybody asks for it.
+fn early<T>(shared: &Shared<T>, maker: &mut Option<Maker>, i: usize, load: bool) -> Early {
+    let Some(pack) = shared.pack.as_ref().filter(|_| load) else {
+        return Early::NotYet;
+    };
+    if maker.is_none() {
+        *maker = Maker::new(&shared.film, false).ok();
+    }
+    let Some(maker) = maker.as_mut() else {
+        return Early::Unread;
+    };
+    let Ok((packet, _)) = maker.read(i) else {
+        return Early::Unread;
+    };
+    let made = maker.pictures.small(&packet, shared.width);
+    let packed = made.ok().and_then(|f| (pack.pack)(&(shared.make)(&f)));
+    packed.map_or(Early::Never, |p| Early::Made(p.into()))
+}
+
+/// The thread's part of it: it is put away, and the thread rests.
+fn make_ahead<T>(shared: &Shared<T>, maker: &mut Option<Maker>, soon: Soon, rank: usize) {
+    let i = soon.still;
+    let here = shared.film.has_loaded(i);
+    let within = rank < NEAREST || shared.lock().loaded < shared.film.allowance();
+    let load = here || soon.load && within;
+    let began = Instant::now();
+    let made = std::panic::catch_unwind(AssertUnwindSafe(|| early(shared, maker, i, load)));
+    let made = made.unwrap_or_else(|_| {
+        *maker = None;
+        Early::Never
+    });
+    let took = began.elapsed();
+    let mut st = shared.lock();
+    st.doing.retain(|d| *d != i);
+    st.ahead = false;
+    let rest = match made {
+        Early::Made(packed) => {
+            log::debug!(
+                "still {i} ahead: {} KB in {} ms",
+                packed.len() / 1024,
+                took.as_millis()
+            );
+            st.here += 1;
+            if !here {
+                st.loaded += shared.film.usual.load(Ordering::Relaxed);
+            }
+            st.put_away(i, packed);
+            took.mul_f32(if rank < FIRST {
+                REST_AFTER_FIRST
+            } else {
+                REST_AFTER
+            })
+        }
+        Early::NotYet => {
+            st.passed.push(i);
+            Duration::ZERO
+        }
+        Early::Unread => {
+            st.passed.push(i);
+            RETRY
+        }
+        Early::Never => {
+            log::debug!("still {i} cannot be made");
+            st.refused += 1;
+            st.never.push(i);
+            took
+        }
+    };
+    st.not_before = (!st.calm).then(|| Instant::now() + rest);
+    drop(st);
+    shared.work.notify_all();
 }
 
 /// While it lives a still is being made.
@@ -442,13 +736,15 @@ fn turn<T>(shared: &Shared<T>, i: usize) -> Option<Turn<'_, T>> {
     st.read.push(i);
     loop {
         let first = st.wanted.iter().find(|w| st.read.contains(w)).copied();
-        let lost = st.gone || !st.wanted.contains(&i);
-        let ours = first == Some(i) && st.making < makers();
-        if lost || ours {
+        if st.gone || !st.wanted.contains(&i) {
             st.read.retain(|r| *r != i);
-            st.making += usize::from(!lost);
-            drop(st);
-            return (!lost).then_some(Turn(shared));
+            return None;
+        }
+        if first == Some(i) && st.making < makers() {
+            st.read.retain(|r| *r != i);
+            st.making += 1;
+            // (Nowhere else: it gives back, when it goes, what was taken here.)
+            return Some(Turn(shared));
         }
         st = shared.work.wait(st).unwrap_or_else(|e| e.into_inner());
     }
@@ -456,6 +752,14 @@ fn turn<T>(shared: &Shared<T>, i: usize) -> Option<Turn<'_, T>> {
 
 /// Reads and makes one. `None`: it was no longer wanted once it had been read.
 fn one<T>(shared: &Shared<T>, maker: &mut Option<Maker>, i: usize) -> Option<(Made<T>, Blocks)> {
+    let packed = shared.lock().packed.get(&i).cloned();
+    if let (Some(packed), Some(pack)) = (packed, &shared.pack) {
+        if let Some(still) = (pack.unpack)(&packed) {
+            return Some((Made::Here(Arc::new(still)), Vec::new()));
+        }
+        let mut st = shared.lock();
+        st.weighs -= st.packed.remove(&i).map_or(0, |p| p.len());
+    }
     let unread = |e| {
         log::debug!("still {i} not read: {e}");
         Some((Made::Unread(Instant::now()), Vec::new()))
@@ -496,7 +800,7 @@ fn one<T>(shared: &Shared<T>, maker: &mut Option<Maker>, i: usize) -> Option<(Ma
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demux::test_util::ffmpeg_sample;
+    use crate::demux::test_util::{ffmpeg_sample, remove};
     use crate::io::test_server::{ServerOptions, TestServer};
     use crate::io::HttpConfig;
     use crate::TrackKind;
@@ -524,6 +828,7 @@ mod tests {
                 keep,
                 make,
                 ready,
+                pack: None,
             },
         )
     }
@@ -592,6 +897,246 @@ mod tests {
         }
     }
 
+    fn soon(which: &[usize], load: bool) -> Vec<Soon> {
+        let one = |still: &usize| Soon {
+            still: *still,
+            load,
+        };
+        which.iter().map(one).collect()
+    }
+    /// Stills that are kept, `most` bytes of them at eight each, and how many were made. The one
+    /// of picture `slow` is made while `open` says so.
+    fn kept(source: &StillSource, most: usize, slow: usize) -> (Stills<(u32, u32)>, Arc<Kept>) {
+        let kept = Arc::new(Kept::default());
+        let k = kept.clone();
+        let make = move |f: &VideoFrame| {
+            k.made.fetch_add(1, Ordering::Relaxed);
+            let of = light(f).abs_diff(40 + 16 * slow as u32) <= 1;
+            while of && !k.open.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (f.width, light(f))
+        };
+        let pack = |s: &(u32, u32)| Some([s.0.to_le_bytes(), s.1.to_le_bytes()].concat());
+        let unpack = |b: &[u8]| {
+            let of = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+            Some((of(0)?, of(4)?))
+        };
+        let wish = Wish {
+            width: 160,
+            keep: 8,
+            make: Box::new(make),
+            ready: Box::new(|| {}),
+            pack: Some(Pack {
+                pack: Box::new(pack),
+                unpack: Box::new(unpack),
+                most,
+            }),
+        };
+        (Stills::new(source, wish), kept)
+    }
+    #[derive(Default)]
+    struct Kept {
+        made: std::sync::atomic::AtomicUsize,
+        open: std::sync::atomic::AtomicBool,
+    }
+    fn until(what: &str, met: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !met() {
+            assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn local(name: &str) -> Option<(StillSource, PathBuf)> {
+        let video = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "18"];
+        let path = steps(name, &video)?;
+        let film = crate::demux::open_source(path.to_str().unwrap(), &[]).unwrap();
+        let track = film.info().video.clone().unwrap();
+        let keys = film.key_index().unwrap();
+        let source = StillSource::new(&track, keys, None, Some(path.clone())).unwrap();
+        Some((source, path))
+    }
+
+    #[test]
+    fn those_made_ahead_are_there_at_once_and_made_only_once() {
+        let Some((source, path)) = local("ahead.mkv") else {
+            return;
+        };
+        let (stills, kept) = kept(&source, 1 << 20, 7);
+        assert_eq!(stills.at_hand(4, 100.), None);
+        stills.prepare(3, soon(&[3, 4, 2, 5], false), true);
+        until("all four", || stills.0.lock().packed.len() == 4);
+        assert_eq!(kept.made.load(Ordering::Relaxed), 4);
+        // The nearest within so many seconds.
+        assert_eq!(stills.at_hand(4, 0.), Some(4));
+        assert_eq!(
+            (stills.at_hand(9, 3.), stills.at_hand(9, 4.1)),
+            (None, Some(5))
+        );
+        stills.want(4, &[4, 5, 3]);
+        for i in [4, 5, 3] {
+            near(wait(&stills, i), i);
+        }
+        // They stay when nobody looks any more, and those made when wanted do as well.
+        stills.want(8, &[8]);
+        near(wait(&stills, 8), 8);
+        stills.rest();
+        until("the wanted one too", || stills.at_hand(8, 0.) == Some(8));
+        stills.want(5, &[5, 8]);
+        near(wait(&stills, 5), 5);
+        near(wait(&stills, 8), 8);
+        assert_eq!(kept.made.load(Ordering::Relaxed), 5);
+        remove(&path);
+    }
+
+    #[test]
+    fn whoever_looks_comes_before_those_made_ahead() {
+        let Some((source, path)) = local("first.mkv") else {
+            return;
+        };
+        let (stills, kept) = kept(&source, 1 << 20, 3);
+        stills.prepare(2, soon(&[3, 4, 5, 6], false), true);
+        until("one is under way", || {
+            kept.made.load(Ordering::Relaxed) == 1
+        });
+        // It takes its time, and nobody waits for it.
+        stills.want(8, &[8, 7]);
+        near(wait(&stills, 8), 8);
+        near(wait(&stills, 7), 7);
+        assert!(stills.0.lock().ahead);
+        stills.want(3, &[3]);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(stills.get(3).is_none());
+        kept.open.store(true, Ordering::Relaxed);
+        near(wait(&stills, 3), 3);
+        assert_eq!(kept.made.load(Ordering::Relaxed), 3, "not a second time");
+        // The rest follow once nothing is wanted.
+        assert_eq!(stills.at_hand(5, 0.), None);
+        stills.want(3, &[]);
+        until("the others", || {
+            (3..9).all(|i| stills.at_hand(i, 0.) == Some(i))
+        });
+        remove(&path);
+    }
+
+    #[test]
+    fn only_as_many_are_kept_as_there_is_room_for() {
+        let Some((source, path)) = local("room.mkv") else {
+            return;
+        };
+        let (stills, kept) = kept(&source, 4 * 8, 99);
+        let there = |which: &[usize]| {
+            let st = stills.0.lock();
+            let rests = !st.ahead && st.next_ahead().is_none();
+            st.weighs == 32 && rests && st.packed.keys().eq(which)
+        };
+        // The most useful ones, and then no more.
+        stills.prepare(5, soon(&[0, 9, 5, 6, 4, 7], false), true);
+        until("four of them", || there(&[0, 5, 6, 9]));
+        // Those of no use any more make room, the farthest first.
+        stills.prepare(6, soon(&[5, 6, 7], false), true);
+        until("one goes", || there(&[5, 6, 7, 9]));
+        stills.prepare(6, soon(&[6, 5, 7, 8, 4], false), true);
+        until("another one", || there(&[5, 6, 7, 8]));
+        assert_eq!(kept.made.load(Ordering::Relaxed), 6);
+        remove(&path);
+    }
+
+    #[test]
+    fn nothing_is_loaded_for_them_that_is_not_worth_it() {
+        let noise = "color=gray:s=320x240:r=24:d=10,noise=alls=50:allf=t";
+        let mut args = vec!["-f", "lavfi", "-i", noise, "-g", "24", "-qp", "14"];
+        args.extend(["-c:v", "libx264", "-preset", "ultrafast"]);
+        args.extend(["-pix_fmt", "yuv420p"]);
+        let Some(path) = ffmpeg_sample("worth.mkv", &args) else {
+            return;
+        };
+        let file = std::fs::read(&path).unwrap();
+        remove(&path);
+        let server = TestServer::start(vec![("/film.mkv", file)], ServerOptions::default());
+        let config = HttpConfig {
+            block_size: 16 << 10,
+            max_cached_blocks: 24,
+            ..HttpConfig::default()
+        };
+        let (film, http) = crate::demux::open_http(&server.url("/film.mkv"), config).unwrap();
+        let http = http.unwrap();
+        let track = film.info().video.clone().unwrap();
+        let source =
+            StillSource::new(&track, film.key_index().unwrap(), Some(&http), None).unwrap();
+        let (stills, kept) = kept(&source, 1 << 20, 99);
+        std::thread::sleep(Duration::from_millis(200));
+        let asked = server.state.seen().len();
+        stills.prepare(0, soon(&[8, 7, 9], false), true);
+        until("looked at", || stills.0.lock().passed.len() == 3);
+        assert_eq!(
+            server.state.seen().len(),
+            asked,
+            "the film has not come there"
+        );
+        assert_eq!(kept.made.load(Ordering::Relaxed), 0);
+        stills.prepare(0, soon(&[8], true), true);
+        until("loaded for itself", || stills.at_hand(8, 0.) == Some(8));
+        assert!(server.state.seen().len() > asked);
+        assert!(stills.0.lock().loaded > 0);
+    }
+
+    /// Found on a television: whoever moved on before a still was ready got none ever after.
+    #[test]
+    fn those_nobody_waits_for_any_more_take_no_ones_turn() {
+        let video = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "18"];
+        let Some(path) = steps("turns.mkv", &video) else {
+            return;
+        };
+        let film = crate::demux::open_source(path.to_str().unwrap(), &[]).unwrap();
+        let track = film.info().video.clone().unwrap();
+        let keys = film.key_index().unwrap();
+        let source = StillSource::new(&track, keys, None, Some(path.clone())).unwrap();
+        // The makers are held at their work.
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = open.clone();
+        let make = move |f: &VideoFrame| {
+            while !gate.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (f.width, light(f))
+        };
+        let stills = Stills::new(
+            &source,
+            Wish {
+                width: 160,
+                keep: 8,
+                make: Box::new(make),
+                ready: Box::new(|| {}),
+                pack: None,
+            },
+        );
+        type Met<'a> = &'a dyn Fn(&State<(u32, u32)>) -> bool;
+        let until = |what: &str, met: Met| {
+            let since = Instant::now();
+            while !met(&stills.0.lock()) {
+                assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        stills.want(1, &[0, 1, 2]);
+        until("all makers at work", &|st| st.making == makers());
+        // Others are read and wait for their turn; then the viewer is somewhere else.
+        stills.want(6, &[5, 6, 7]);
+        until("some wait", &|st| st.read.iter().any(|i| *i > 4));
+        stills.want(9, &[9]);
+        until("they go", &|st| !st.read.iter().any(|i| (5..8).contains(i)));
+        open.store(true, Ordering::Relaxed);
+        near(wait(&stills, 9), 9);
+        stills.want(4, &[4, 5, 3, 6]);
+        for i in [4, 5, 3, 6] {
+            near(wait(&stills, i), i);
+        }
+        until("every turn given back", &|st| st.making == 0);
+        assert_eq!(stills.0.lock().refused, 0);
+        remove(&path);
+    }
+
     #[test]
     fn stills_leave_the_films_stream_alone_and_the_film_goes_on_from_their_bytes() {
         // Noise, for a file larger than what the reader has at hand.
@@ -608,12 +1153,14 @@ mod tests {
         let Some(path) = ffmpeg_sample("noise.mkv", &args) else {
             return;
         };
-        let file = std::fs::read(path).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        remove(&path);
         assert!(file.len() > 24 << 20, "{}", file.len());
         let server = TestServer::start(vec![("/film.mkv", file)], ServerOptions::default());
         let config = HttpConfig {
             block_size: 64 << 10,
-            max_cached_blocks: 40,
+            // What is ahead of the film leaves room for a still's bytes.
+            max_cached_blocks: 64,
             ..HttpConfig::default()
         };
         let (mut film, http) = crate::demux::open_http(&server.url("/film.mkv"), config).unwrap();
@@ -630,11 +1177,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(ahead() <= 9, "{}", ahead());
         stills.rest();
-        let since = Instant::now();
-        while ahead() < 28 {
-            assert!(since.elapsed() < Duration::from_secs(10), "{}", ahead());
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("the film loads on", || ahead() >= 28);
         let before = server.state.ranges().len();
         stills.want(9, &[9, 8]);
         wait(&stills, 9);

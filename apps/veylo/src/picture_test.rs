@@ -22,6 +22,9 @@
 //! with the reason), also when no picture was drawn within `VEYLO_PICTURE_TEST_TIMEOUT` seconds
 //! (default 60).
 //!
+//! A failure counts once the next pictures, a second apart, show the same: a runner without a
+//! graphics card draws two frames a second, and the controls may still be on their way out.
+//!
 //! macOS: a picture on the system video layer under the UI is not in the renderer's frame, so
 //! the screen itself is captured then (`picture_test_macos.rs`), also with
 //! `VEYLO_PICTURE_TEST_SCREEN=1` for the GPU path's picture behind the see-through surface, and
@@ -40,9 +43,12 @@ use std::time::{Duration, Instant};
 /// How long pictures are drawn before the screenshot: the HUD hides after 3 s idle.
 const SETTLE: Duration = Duration::from_millis(4500);
 
-/// macOS: screen captures before a failure counts, one a second. The window server can show the
-/// system video layer dimmed for a while after the first picture (CI saw the bars at a third of
-/// their level 4.5 s in, and at full level later in the same build's launch check).
+/// Screenshots before a failure counts, one a second: Windows runners showed the bars a tenth
+/// too dark under controls that were fading out at two frames a second.
+const TRIES: u32 = 4;
+/// The same for macOS' screen captures. The window server can show the system video layer dimmed
+/// for a while after the first picture (CI saw the bars at a third of their level 4.5 s in, and
+/// at full level later in the same build's launch check).
 #[cfg(target_os = "macos")]
 const SCREEN_TRIES: u32 = 10;
 
@@ -59,7 +65,7 @@ pub fn wrap(app: crate::app::App) -> Box<dyn eframe::App> {
             first_picture: None,
             requested: false,
             shot: Default::default(),
-            screen_tries: 0,
+            tries: 0,
             next_capture: None,
             timeout: Duration::from_secs(env_u64("VEYLO_PICTURE_TEST_TIMEOUT", 60)),
             tolerance: env_u64("VEYLO_PICTURE_TEST_TOLERANCE", 12).min(255) as u8,
@@ -95,11 +101,8 @@ struct PictureTest {
     requested: bool,
     /// The window's screenshot, once the renderer has read it back.
     shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
-    /// macOS screen captures taken so far (a failed one is retried, see `SCREEN_TRIES`).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    screen_tries: u32,
-    /// When the next of those captures is due.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Pictures taken so far, and when the next one is due after one that failed.
+    tries: u32,
     next_capture: Option<Instant>,
     timeout: Duration,
     tolerance: u8,
@@ -116,6 +119,10 @@ impl eframe::App for PictureTest {
         let shot = self.shot.lock().unwrap().take();
         if let Some(image) = shot {
             let code = self.finish(&image);
+            if self.looks_again(code, TRIES, ctx) {
+                self.requested = false;
+                return;
+            }
             RESULT.store(code, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -135,7 +142,6 @@ impl eframe::App for PictureTest {
             None => now.saturating_duration_since(self.started) >= self.timeout,
         };
         if due {
-            #[cfg(target_os = "macos")]
             if let Some(at) = self.next_capture.filter(|&at| now < at) {
                 ctx.request_repaint_after(at - now);
                 return;
@@ -147,11 +153,7 @@ impl eframe::App for PictureTest {
                 let window = ctx.content_rect().size() * ctx.pixels_per_point();
                 let fit = screen::fitted((window.x, window.y));
                 let code = self.report(screen::capture(&self.path), Some(fit));
-                self.screen_tries += 1;
-                if code != 0 && self.screen_tries < SCREEN_TRIES {
-                    // Look again in a second (`due` stays true).
-                    self.next_capture = Some(now + Duration::from_secs(1));
-                    ctx.request_repaint_after(Duration::from_secs(1));
+                if self.looks_again(code, SCREEN_TRIES, ctx) {
                     return;
                 }
                 RESULT.store(code, Ordering::Relaxed);
@@ -185,6 +187,18 @@ impl eframe::App for PictureTest {
 }
 
 impl PictureTest {
+    /// One more picture is taken in a second, unless this one passed or was the last of `tries`.
+    fn looks_again(&mut self, code: i32, tries: u32, ctx: &egui::Context) -> bool {
+        self.tries += 1;
+        let again = code != 0 && self.tries < tries;
+        if again {
+            let soon = Duration::from_secs(1);
+            self.next_capture = Some(Instant::now() + soon);
+            ctx.request_repaint_after(soon);
+        }
+        again
+    }
+
     /// Saves and checks the screenshot; prints the result line; returns the exit status.
     fn finish(&self, image: &egui::ColorImage) -> i32 {
         let [w, h] = image.resolution();
