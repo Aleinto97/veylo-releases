@@ -833,11 +833,12 @@ pub fn progress_fraction(m: &Media) -> f64 {
 /// "23 min left", "1 h 12 min left": how much is left to watch, in words. None when that is
 /// unknown or under half a minute.
 pub fn remaining_label(m: &Media) -> Option<String> {
-    let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 {
-        return None;
-    }
-    let minutes = (left + 30_000) / 60_000;
+    let known = m.duration_ms > 0;
+    known.then(|| minutes_left((m.duration_ms - m.position_ms) as f64 / 1000.))?
+}
+/// The same for so many seconds.
+pub fn minutes_left(secs: f64) -> Option<String> {
+    let minutes = ((secs + 30.) / 60.) as i64;
     if minutes <= 0 {
         return None;
     }

@@ -1,6 +1,6 @@
 # Veylo Privacy Policy
 
-Last updated: 2026-12-26 (applies to Veylo 0.22.0 and later)
+Last updated: 2026-12-26 (applies to Veylo 0.23.0 and later)
 
 Veylo is a local-first media app for Android, Android TV, Windows, macOS and Linux. You can use it
 without an account, and nothing is sent to the Veylo maintainer unless you turn on diagnostics or
@@ -112,7 +112,11 @@ players); never your account, history or settings.
   nothing called what you typed, ElfHosted's TMDB add-on is asked for it too. Opening a person's
   page asks Wikidata and Wikipedia about that person.
 - **During playback:** the stream addresses your add-ons return; subtitles from the OpenSubtitles
-  add-on (`opensubtitles-v3.strem.io`); intro/credits markers from IntroDB (`api.introdb.app`),
+  add-on (`opensubtitles-v3.strem.io`), when you open their list, when the film lacks those your
+  settings ask for, and when you step back in a film that has none (**Settings → Playback**,
+  "Subtitles when you step back"). It and your add-ons with subtitles are told the name of the file
+  you play and, where known, its size and a fingerprint, so that the subtitles fit it;
+  intro/credits markers from IntroDB (`api.introdb.app`),
   AniSkip (`api.aniskip.com`) and Kitsu (`kitsu.app`).
 - **YouTube:** title pages show trailer thumbnails from `i.ytimg.com`. When you choose to watch a
   trailer or clip it plays inside Veylo: Veylo asks `www.youtube.com` for the video and streams it

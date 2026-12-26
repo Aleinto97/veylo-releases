@@ -31,6 +31,8 @@ pub mod moments;
 mod online;
 pub mod opening;
 mod profile;
+mod quiet;
+mod said;
 mod sheets;
 mod stats_hud;
 mod tv;
@@ -52,6 +54,7 @@ use choices::{
 use controls::*;
 use egui::{self, Align2, Color32 as C, Key};
 use profile::*;
+use said::Jump;
 use sheets::*;
 use stats_hud::StatsHud;
 // HUD tokens, type and drawing come from the shared glass look.
@@ -135,6 +138,18 @@ pub struct Lineup {
     pub held: bool,
     /// The viewer may have slept through some of it: going back is offered.
     pub slept: bool,
+}
+impl Lineup {
+    /// The file that plays, for subtitles in step with it.
+    fn subtitles_for(&self, handle: &PlayerHandle) -> backend::SubtitlesFor {
+        let source = self.sources.current_source();
+        backend::SubtitlesFor {
+            name: source.map(|s| s.filename.clone()),
+            fps: handle.state_arc().video_fps,
+            file: handle.file().cloned(),
+            asked: false,
+        }
+    }
 }
 
 /// The resume prompt only offers itself for progress past this and short of [`RESUME_MAX`].
@@ -496,6 +511,10 @@ pub struct Session {
     remote: tv::Remote,
     /// The film's frames, to choose where it goes on.
     frames: frames::Frames,
+    /// When its lines are said, and the last ones once more.
+    said: said::Said,
+    /// A step back shows the lines from there to where the film was (Settings).
+    say_again: bool,
     /// The touch drag under way.
     drag: Option<DragState>,
     /// A horizontal drag's preview: target and offset in seconds.
@@ -531,6 +550,8 @@ pub struct Session {
     held: bool,
     /// The jumps shown when it was sent elsewhere from there: one more, and it stands there.
     sent: Option<u64>,
+    /// What a film left paused turns into.
+    quiet: quiet::Quiet,
 }
 
 impl Session {
@@ -659,6 +680,8 @@ impl Session {
             tap_hidden: false,
             remote: Default::default(),
             frames: Default::default(),
+            said: Default::default(),
+            say_again: settings.say_again,
             drag: None,
             scrub_preview: None,
             brightness: saved_brightness(),
@@ -679,6 +702,7 @@ impl Session {
             moments: moments::Moments::begin(resume.max(0.)),
             held: false,
             sent: None,
+            quiet: Default::default(),
             starting: Some(Box::new(Starting {
                 frames,
                 settings,
@@ -1199,6 +1223,7 @@ impl Session {
         // Settings' audio and automatic subtitle rules, once the tracks are known.
         if !self.languages_applied && s.loaded && !s.audio_tracks.is_empty() {
             self.languages_applied = true;
+            self.online.for_film(self.lineup.subtitles_for(handle));
             if let Some(tid) = self.audio_language.as_deref().and_then(|l| {
                 playback::config::preferred_audio_track(&s.audio_tracks, s.selected_audio_id, l)
             }) {
@@ -1291,7 +1316,7 @@ impl Session {
         // macOS: tell the video layer how the picture is fitted; with subtitles on, pictures
         // keep waking the UI (they change with the pictures).
         #[cfg(target_os = "macos")]
-        if presenter.set_under_layer_view(self.fit, s.subtitle_enabled) {
+        if presenter.set_under_layer_view(self.fit, s.subtitle_enabled || s.saying_again) {
             ctx.request_repaint();
         }
         // A platform layer under the UI shows the picture (Windows: a Direct3D 11 swap chain,
@@ -1389,6 +1414,15 @@ impl Session {
             && !fatal_error(s.error.as_deref());
         // The end was reached with an episode to go on to: OK and Play take that one.
         let go_next = s.ended && next_episode.is_some() && !self.up_next_dismissed;
+        let now_said = said::Now {
+            s,
+            spoken: handle.spoken(),
+            shown: self.pending_seek.map_or(s.position_secs, |p| p.0),
+            reads: self.subtitle_language.as_deref(),
+            hears: self.audio_language.as_deref(),
+            again: self.say_again,
+            forced_file: self.online.holds_forced(),
+        };
         let mut tv_outs = vec![];
         if tv_live {
             let presses = ctx.input_mut(|i| tv::take_presses(&mut i.events));
@@ -1396,7 +1430,12 @@ impl Session {
             let position = self.pending_seek.map_or(s.position_secs, |p| p.0);
             let playing = (!s.paused || self.frames.will_play()) && !s.ended;
             if presses.iter().any(tv::Press::scrubs) && self.remote.may_scrub(self.visible) {
-                self.frames.lay(handle.still_source(), &ctx, position);
+                if presses.iter().any(|p| matches!(p, tv::Press::Left { .. })) {
+                    self.said.expect(&now_said);
+                }
+                let lines = self.said.lines(&now_said);
+                self.frames
+                    .lay(handle.still_source(), &ctx, position, lines);
             }
             let now = tv::Now {
                 visible: self.visible,
@@ -1432,6 +1471,7 @@ impl Session {
         // Seeks of this frame: relative steps add up, absolute targets win.
         let mut nudge = 0.;
         let mut seek_abs: Option<f64> = None;
+        let mut jump = Jump::There;
         // Space, K and a click on the picture play again from the start once the film ended.
         let toggle = |seek_abs: &mut Option<f64>| match toggle_or_replay(s.ended) {
             Some(v) => {
@@ -1469,10 +1509,10 @@ impl Session {
                 }
                 tv::Out::Hide => self.tap_hidden = true,
                 tv::Out::Toggle => toggle(&mut seek_abs),
-                tv::Out::Seek(v) => seek_abs = Some(v),
+                tv::Out::Seek(v) => (seek_abs, jump) = (Some(v), Jump::Step),
                 tv::Out::Land(place, v) => {
                     go_on &= !self.frames.land(&ctx, place, go_on, s.seeks_shown);
-                    seek_abs = Some(v);
+                    (seek_abs, jump) = (Some(v), Jump::Frame);
                 }
                 tv::Out::Hold => send(Cmd::Pause),
                 tv::Out::Go => {}
@@ -1696,7 +1736,7 @@ impl Session {
                                         gestures::scrub_target(d.from, amount, s.duration_secs);
                                     self.scrub_preview = (!done).then_some((to, to - d.from));
                                     if done && (to - d.from).abs() >= 0.5 {
-                                        seek_abs = Some(to);
+                                        (seek_abs, jump) = (Some(to), Jump::About);
                                     }
                                 }
                                 DragKind::Volume => {
@@ -1772,7 +1812,12 @@ impl Session {
             || self.menu.is_some()
             || self.remote.scrub.is_some();
         let idle = if tv { tv::IDLE } else { HUD_IDLE };
+        // Paused and left alone, it is no player any more.
+        let stands = s.paused && self.seen && !s.ended && !self.held && !self.veiled;
+        let alone = self.last_input.elapsed() >= quiet::after(tv);
+        let rests = stands && alone && !forced && !self.in_pip && !self.frames.on_screen();
         let mut controls = !self.in_pip
+            && !rests
             && (forced
                 || (!self.tap_hidden && (s.paused || s.ended || self.last_input.elapsed() < idle)));
         let esc = key(Key::Escape);
@@ -1947,8 +1992,9 @@ impl Session {
         if let Some(p) = plan.as_mut() {
             p.ease(t, &hud);
         }
+        let shade = Shade::take(ui.painter());
         // What is said where the film was is not said in the frames to choose from.
-        let captions = s.subtitle_enabled && !self.frames.on_screen();
+        let captions = (s.subtitle_enabled || s.saying_again) && !self.frames.on_screen();
         // Disabled subtitles hide picture cues too, and the last cue's texture
         // is released instead of lingering on screen.
         let bitmap = (captions && s.subtitle_bitmap_id != 0)
@@ -2018,6 +2064,17 @@ impl Session {
                 );
             }
         }
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        let quiet_due = self.quiet.step(rests, dt, reduce_motion);
+        if self.quiet.is_up() {
+            let left = quiet::Left {
+                position: shown_pos,
+                duration: s.duration_secs,
+                speed: s.speed,
+            };
+            self.quiet.paint(ui, rect, &left);
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
         if let Some(n) = &notice {
             match n.show(ui, egui::pos2(safe.center().x, notice_y), &hud, hid) {
                 Some(NoticeButton::Retry) => {
@@ -2081,6 +2138,7 @@ impl Session {
                 aspect: s.width.max(1) as f32 / s.height.max(1) as f32,
                 stills: handle.still_source(),
                 spare: s.paused || s.buffered_ahead_secs >= SPARE,
+                shade,
             };
             if self.remote.orbs.len() != tv::orbs(&avail).len()
                 || self
@@ -2100,13 +2158,13 @@ impl Session {
                     .map(|i| i.min(self.remote.orbs.len().saturating_sub(1)));
             }
             match tv::paint(ui, rect, &mut self.remote, &mut self.frames, &shown) {
-                Some(tv::Click::Seek(v)) => seek_abs = Some(v),
+                Some(tv::Click::Seek(v)) => (seek_abs, jump) = (Some(v), Jump::About),
                 Some(tv::Click::Frame(place)) => {
                     let time = self.frames.places().map(|p| p.times[place]);
                     self.remote.stand_on(place, time.unwrap_or(shown_pos));
                     // As OK on it does.
                     go_on = !self.frames.land(&ctx, place, true, s.seeks_shown);
-                    seek_abs = time;
+                    (seek_abs, jump) = (time, Jump::Frame);
                     self.remote.cancel();
                     self.tap_hidden = true;
                 }
@@ -2128,27 +2186,12 @@ impl Session {
             let poked = |item: Item, r: egui::Rect| {
                 takes_wake_click(item) && woke.is_some_and(|p| r.contains(p))
             };
-            // Scrims: one soft band behind each bar and nothing between them.
+            // One soft band behind each bar and nothing between them.
             let band = 152. * u;
-            scrim(
-                ui.painter(),
-                egui::Rect::from_min_size(
-                    rect.left_top(),
-                    egui::vec2(rect.width(), band + bars_in.top),
-                ),
-                true,
-                0.58 * t,
-            );
             let low = band.max(rect.bottom() - plan.top + 96. * u);
-            scrim(
-                ui.painter(),
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), rect.bottom() - low),
-                    rect.right_bottom(),
-                ),
-                false,
-                0.7 * t,
-            );
+            let top = rect.with_max_y(rect.top() + band + bars_in.top);
+            let bottom = rect.with_min_y(rect.bottom() - low);
+            shade.paint(ui.painter(), (top, 0.58 * t), (bottom, 0.7 * t));
 
             // Top: Back and the title lead to the film's page; the orbs on the
             // right open the chapter, speed, sleep, shortcut and detail sheets.
@@ -2284,7 +2327,7 @@ impl Session {
                             &mut peek,
                         );
                         if let Some(v) = out.commit {
-                            seek_abs = Some(v);
+                            (seek_abs, jump) = (Some(v), Jump::About);
                         }
                         nudge += out.relative;
                         let shown = out.shown.unwrap_or(shown_pos);
@@ -2726,6 +2769,10 @@ impl Session {
                         }
                         Act::Search => {
                             if let Some((media, video)) = &self.source {
+                                self.online.for_film(backend::SubtitlesFor {
+                                    asked: true,
+                                    ..self.lineup.subtitles_for(handle)
+                                });
                                 self.online.search(&media.kind, video, &ctx);
                             }
                         }
@@ -3132,16 +3179,30 @@ impl Session {
             }
         }
         if nudge != 0. {
-            match seek_target(seek_abs.unwrap_or(shown_pos), nudge, s.duration_secs) {
-                Some(v) => seek_abs = Some(v),
+            let from = seek_abs.unwrap_or_else(|| self.said.meant(shown_pos));
+            match seek_target(from, nudge, s.duration_secs) {
+                Some(v) => (seek_abs, jump) = (Some(v), Jump::Step),
                 None => send(Cmd::SeekRelative(nudge)),
             }
         }
         if let Some(v) = seek_abs {
             // Absolute targets let repeated steps add up and hold the bar.
-            send(Cmd::SeekAbsolute(v));
-            self.pending_seek = Some((v, Instant::now()));
+            let (cmd, at) = self.said.go(v, jump, &now_said);
+            send(cmd);
+            self.pending_seek = Some((at, Instant::now()));
             ctx.request_repaint();
+        }
+        let film = || {
+            let (media, id) = self.source.as_ref()?;
+            Some((
+                media.kind.clone(),
+                id.clone(),
+                self.lineup.subtitles_for(handle),
+            ))
+        };
+        let moving = self.pending_seek.is_some();
+        if let Some(cmd) = self.said.follow(film, moving, &now_said, &ctx) {
+            send(cmd);
         }
         if go_on {
             send(Cmd::Play);
@@ -3246,11 +3307,15 @@ impl Session {
             self.ripple.map(|r| r.at + RIPPLE),
             self.level_pill.map(|(_, _, at)| at),
             self.stats.next_deadline(),
+            (stands && !rests).then(|| self.last_input + quiet::after(tv)),
         ]
         .into_iter()
         .flatten()
         {
             wait = wait.min(until(at));
+        }
+        if let Some(due) = quiet_due {
+            wait = wait.min(due.as_millis() as u64);
         }
         if self.up_next.is_some() && plays_on && !s.paused && !s.ended {
             wait = wait.min(250);

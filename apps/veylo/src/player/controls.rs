@@ -479,8 +479,23 @@ pub(super) fn paint_figures(
     size
 }
 
+/// Where the shade behind the controls is painted: it was taken before the subtitles were, so that
+/// they stay as bright as they are without it.
+#[derive(Clone, Copy)]
+pub(super) struct Shade([egui::layers::ShapeIdx; 2]);
+impl Shade {
+    pub fn take(p: &egui::Painter) -> Self {
+        Self([p.add(egui::Shape::Noop), p.add(egui::Shape::Noop)])
+    }
+    /// One soft band at the top edge and one at the bottom, each with how dark it is there.
+    pub fn paint(self, p: &egui::Painter, top: (egui::Rect, f32), bottom: (egui::Rect, f32)) {
+        p.set(self.0[0], scrim(top.0, true, top.1));
+        p.set(self.0[1], scrim(bottom.0, false, bottom.1));
+    }
+}
+
 /// Black edge gradient: `peak` on the screen edge, clear where it meets the picture.
-pub(super) fn scrim(p: &egui::Painter, r: egui::Rect, top_edge: bool, peak: f32) {
+fn scrim(r: egui::Rect, top_edge: bool, peak: f32) -> egui::Shape {
     const N: usize = 10;
     let mut m = egui::epaint::Mesh::default();
     for i in 0..=N {
@@ -498,7 +513,7 @@ pub(super) fn scrim(p: &egui::Painter, r: egui::Rect, top_edge: bool, peak: f32)
             m.add_triangle(b - 1, b + 1, b);
         }
     }
-    p.add(egui::Shape::mesh(m));
+    egui::Shape::mesh(m)
 }
 
 /// `glass::rim` faded by the HUD's `t`.
@@ -833,9 +848,9 @@ pub(super) struct SeekOut {
     /// Position under the finger/pointer while scrubbing, or the target the
     /// bar already shows on the frame a seek is committed.
     pub(super) shown: Option<f64>,
-    /// Absolute position to seek to: when a press ends, or per arrow press.
+    /// Absolute position to seek to, when a press ends.
     pub(super) commit: Option<f64>,
-    /// Arrow steps in seconds when the duration is unknown.
+    /// Arrow steps in seconds.
     pub(super) relative: f64,
 }
 
@@ -923,13 +938,10 @@ pub(super) fn seek_bar(
         lock_arrows(ui, id, false);
         let steps = arrow_steps(ui);
         if steps != 0 && !down && commit.is_none() {
-            let d = f64::from(steps) * KEY_SEEK;
-            match seek_target(pos, d, dur) {
-                Some(v) => commit = Some(v),
-                None => relative = d,
-            }
+            relative = f64::from(steps) * KEY_SEEK;
         }
     }
+    let gone = commit.or_else(|| (relative != 0.).then(|| seek_target(pos, relative, dur))?);
     let scrub = scrub.filter(|_| known);
     let base = if known {
         (pos / dur).clamp(0., 1.) as f32
@@ -939,7 +951,7 @@ pub(super) fn seek_bar(
     let base = if base.is_finite() { base } else { 0. };
     // The frame that commits already draws the target, so the bar never
     // flicks back to the old position while the seek is sent.
-    let target = commit
+    let target = gone
         .filter(|_| known)
         .map(|v| (v / dur).clamp(0., 1.) as f32);
     let buffered = buffered.max(0.) as f32;
@@ -1019,7 +1031,7 @@ pub(super) fn seek_bar(
         if let Some(h) = hover_f.or(scrub).or(focus.then_some(f)) {
             let hx = x0 + span * h;
             let secs = if hover_f.is_none() && scrub.is_none() {
-                commit.unwrap_or(pos)
+                gone.unwrap_or(pos)
             } else {
                 f64::from(h) * dur
             };
@@ -1089,7 +1101,7 @@ pub(super) fn seek_bar(
         }
     }
     SeekOut {
-        shown: scrub.map(|f| f64::from(f) * dur).or(commit),
+        shown: scrub.map(|f| f64::from(f) * dur).or(gone),
         commit,
         relative,
     }

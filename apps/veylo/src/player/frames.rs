@@ -4,6 +4,7 @@
 //! seconds apart: OK goes on from the one in the middle, Down lays them closer together. With a
 //! pointer or a finger on the bar the picture there stands over it. The chosen one grows until it
 //! is the whole picture, and covers the wait until the film itself is there.
+use super::said::Lines;
 use super::*;
 use veylo_player::render::VideoRenderSettings;
 use veylo_player::stills::{StillSource, Stills, Wish};
@@ -15,6 +16,8 @@ const STEP: f64 = 10.;
 const LEAST: f64 = 5.;
 /// The same once they are laid closer.
 const CLOSE: f64 = 0.4;
+/// A frame that cuts nobody short may stand this much further from its place.
+const UNCUT: f64 = 4.;
 /// Columns of a still.
 const WIDTH: usize = 640;
 /// Stills kept, and those of them that stay on the graphics card.
@@ -105,19 +108,34 @@ impl Places {
         }
     }
 }
-/// The places on both sides of `from`: about [`STEP`] apart, or every one there is (`closer`).
-fn places(keys: &[f64], from: f64, closer: bool) -> Places {
+/// The places on both sides of `from`: about [`STEP`] apart, rather where none of `lines` is being
+/// said, or every one there is (`closer`).
+fn places(keys: &[f64], from: f64, closer: bool, lines: &Lines) -> Places {
+    let (step, least, about) = if closer {
+        (CLOSE, CLOSE, 0.)
+    } else {
+        (STEP, LEAST, UNCUT)
+    };
     let next = |at: f64, dir: f64| -> Option<usize> {
-        let (step, least) = if closer {
-            (CLOSE, CLOSE)
-        } else {
-            (STEP, LEAST)
-        };
         let goal = at + dir * step;
-        let after = keys.partition_point(|k| *k < goal);
-        let near = [after.checked_sub(1), Some(after)].into_iter().flatten();
-        near.filter(|i| keys.get(*i).is_some_and(|k| (k - at) * dir >= least))
-            .min_by(|a, b| (keys[*a] - goal).abs().total_cmp(&(keys[*b] - goal).abs()))
+        // The nearest on each side, and those not much further.
+        let first = keys.partition_point(|k| *k < goal - about);
+        let first = first.min(keys.partition_point(|k| *k < goal).saturating_sub(1));
+        let near = keys.iter().enumerate().skip(first);
+        let mut best: Option<(f64, usize)> = None;
+        for (i, k) in near {
+            let off = (k - goal).abs();
+            if (k - at) * dir >= least {
+                let off = off + if lines.cut_at(*k) { about } else { 0. };
+                if best.is_none_or(|b| off < b.0) {
+                    best = Some((off, i));
+                }
+            }
+            if *k > goal + about {
+                break;
+            }
+        }
+        best.map(|b| b.1)
     };
     let walk = |dir: f64| {
         let mut at = from;
@@ -148,6 +166,7 @@ fn places(keys: &[f64], from: f64, closer: bool) -> Places {
 /// The frames laid over a television's bar.
 struct Row {
     places: Places,
+    lines: Arc<Lines>,
     closer: bool,
     /// What stands in the middle, on its way to `goal`.
     at: f32,
@@ -224,19 +243,26 @@ impl Frames {
         self.stills.as_ref().is_some_and(|s| !s.hopeless())
     }
 
-    /// Lays the frames out around `from`, if the film has any to show.
-    pub fn lay(&mut self, source: Option<&StillSource>, ctx: &egui::Context, from: f64) {
+    /// Lays the frames out around `from`, if the film has any to show. `lines`: what is said in it.
+    pub fn lay(
+        &mut self,
+        source: Option<&StillSource>,
+        ctx: &egui::Context,
+        from: f64,
+        lines: Arc<Lines>,
+    ) {
         (self.row, self.landing) = (None, None);
         if !self.stills(source, ctx) {
             return;
         }
         let Some(stills) = &self.stills else { return };
         stills.film_waits(true);
-        let places = places(stills.times(), from, false);
+        let places = places(stills.times(), from, false, &lines);
         self.row = Some(Row {
             at: places.home as f32,
             goal: places.home,
             places,
+            lines,
             closer: false,
             open: 0.,
             drawn: ctx.input(|i| i.time),
@@ -262,7 +288,7 @@ impl Frames {
     pub fn closer(&mut self, closer: bool, target: f64) -> Option<(usize, f64)> {
         let row = self.row.as_mut().filter(|r| r.closer != closer)?;
         let from = row.places.times[row.places.home];
-        let mut new = places(self.stills.as_ref()?.times(), from, closer);
+        let mut new = places(self.stills.as_ref()?.times(), from, closer, &row.lines);
         let near = |times: &[f64]| {
             let of = |i: &usize| (times[*i] - target).abs();
             (0..times.len()).min_by(|a, b| of(a).total_cmp(&of(b)))
@@ -827,7 +853,8 @@ mod tests {
     }
     #[test]
     fn frames_lie_some_ten_seconds_apart_with_the_film_among_them() {
-        let p = places(&keys(2.), 101., false);
+        let quiet = Lines::default();
+        let p = places(&keys(2.), 101., false, &quiet);
         assert_eq!(p.times[p.home], 101.);
         assert_eq!(p.frames[p.home], 50);
         assert_eq!(
@@ -840,21 +867,35 @@ mod tests {
             (true, true)
         );
         // Few key pictures: each is a place, none twice.
-        let p = places(&keys(12.), 100., false);
+        let p = places(&keys(12.), 100., false, &quiet);
         assert_eq!(p.times[p.home - 1..=p.home + 2], [84., 100., 108., 120.]);
         // Closer: every one of them.
-        let p = places(&keys(2.), 101., true);
+        let p = places(&keys(2.), 101., true, &quiet);
         assert_eq!(p.times[p.home - 1..=p.home + 1], [100., 101., 102.]);
         assert_eq!(p.times.len(), 502);
     }
     #[test]
     fn a_long_gap_is_stepped_over() {
         let keys = [0., 5., 9., 90., 91., 200.];
-        let p = places(&keys, 6., false);
+        let quiet = Lines::default();
+        let p = places(&keys, 6., false, &quiet);
         assert_eq!(p.times, [0., 6., 90., 200.]);
         // At the ends there is nothing more.
-        assert_eq!(places(&keys, 0., false).home, 0);
-        assert_eq!(places(&keys, 200., false).times.last(), Some(&200.));
+        assert_eq!(places(&keys, 0., false, &quiet).home, 0);
+        let p = places(&keys, 200., false, &quiet);
+        assert_eq!(p.times.last(), Some(&200.));
+    }
+    #[test]
+    fn frames_cut_nobody_short_where_another_is_near() {
+        // Somebody speaks from 88 to 91 s and from 109 to 121 s but for a breath at 113.
+        let lines = [(88., 91.), (109., 112.9), (113.1, 117.), (117., 121.)];
+        let lines = Lines::told(&lines);
+        let p = places(&keys(1.), 100., false, &lines);
+        assert_eq!(p.times[p.home - 1..=p.home + 1], [91., 100., 109.]);
+        assert!(p.times[1..].windows(2).all(|w| w[1] - w[0] >= LEAST));
+        // Every frame is there when they are laid closer.
+        let p = places(&keys(1.), 100., true, &lines);
+        assert_eq!(p.times[p.home - 1..=p.home + 1], [99., 100., 101.]);
     }
     #[test]
     fn a_picture_throws_its_own_light() {

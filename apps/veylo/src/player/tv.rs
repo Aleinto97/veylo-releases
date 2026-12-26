@@ -519,7 +519,16 @@ pub(super) fn clock_at(at: i64) -> Option<(u32, u32)> {
         let ok = unsafe { !libc::localtime_r(&at, &mut tm).is_null() };
         ok.then_some((tm.tm_hour as u32, tm.tm_min as u32))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // SAFETY: a plain system call.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let now = [(t.wHour, 3600), (t.wMinute, 60), (t.wSecond, 1)];
+        let now: i64 = now.map(|(n, secs)| i64::from(n) * secs).iter().sum();
+        let then = (now + at - backend::now_secs()).rem_euclid(86_400);
+        Some(((then / 3600) as u32, (then / 60 % 60) as u32))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = at;
         None
@@ -561,6 +570,7 @@ pub(super) struct Show<'a> {
     /// What the film's frames are made of, and whether its line has room for them while it plays.
     pub stills: Option<&'a StillSource>,
     pub spare: bool,
+    pub shade: Shade,
 }
 /// Where the bottom block of [`paint`] begins: the bar, with what stands on it while scrubbing.
 pub(super) fn bar_top(rect: egui::Rect) -> f32 {
@@ -581,19 +591,10 @@ pub(super) fn paint(
     let p = ui.painter();
     let t = v.t;
     let mut click = None;
-    // Scrims behind the title and the bottom block.
-    scrim(
-        p,
-        egui::Rect::from_min_max(rect.left_top(), at(1920., 220.)),
-        true,
-        0.62 * t,
-    );
-    scrim(
-        p,
-        egui::Rect::from_min_max(at(0., 700.), rect.right_bottom()),
-        false,
-        0.78 * t,
-    );
+    // Behind the title and the bottom block.
+    let top = egui::Rect::from_min_max(rect.left_top(), at(1920., 220.));
+    let bottom = egui::Rect::from_min_max(at(0., 700.), rect.right_bottom());
+    v.shade.paint(p, (top, 0.62 * t), (bottom, 0.78 * t));
     let choosing = r.scrub.filter(|s| s.cell.is_some());
     if let Some(i) = frames.paint_row(ui, rect, choosing.as_ref(), v) {
         click = Some(Click::Frame(i));

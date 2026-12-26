@@ -686,6 +686,10 @@ Skip intros automatically
 = Salta le sigle da solo
 Skips intros and recaps the first time they play; a button lets you undo.
 = Salta sigle e riassunti la prima volta che partono; un pulsante permette di tornare indietro.
+Subtitles when you step back
+= Sottotitoli quando torni indietro
+Go back a few seconds and the lines you missed play again with subtitles, which then go by themselves.
+= Torna indietro di qualche secondo e le battute perse si ripetono con i sottotitoli, che poi spariscono da soli.
 Scenes to come back to
 = Scene a cui tornare
 Keeps a few small frames of what you watch on this device: Continue watching shows the one you stopped at, and after some days away the last scenes come back while the film opens.
@@ -1708,6 +1712,8 @@ Subtitles: {label} (forced, downloaded)
 = Sottotitoli: {label} (forzati, scaricati)
 Subtitles: {label} (downloaded)
 = Sottotitoli: {label} (scaricati)
+{language} · made for this file
+= {language} · fatto per questo file
 Subtitles: {language}
 = Sottotitoli: {language}
 Contrast

@@ -2,6 +2,7 @@
 //! so movies and episodes play smoothly on flights or trains without network access.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
+use veylo_player::io::FilmFile;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownloadEntry {
@@ -809,9 +810,14 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
             let _ = std::fs::remove_file(part_meta_path(&part));
         }
         if res.is_ok() {
-            let fname = spec.filename.as_deref();
-            if let Ok(subs) = online_subtitles(&spec.media.kind, &spec.video_id, fname, None).await
-            {
+            let film = SubtitlesFor {
+                name: spec.filename.clone(),
+                file: Some(FilmFile::local(
+                    dir.join(safe_filename(&spec.key, &spec.url)),
+                )),
+                ..Default::default()
+            };
+            if let Ok(subs) = online_subtitles(&spec.media.kind, &spec.video_id, &film).await {
                 if let Some(best) = subs.first() {
                     let _ = fetch_subtitle(&best.url).await;
                 }

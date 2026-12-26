@@ -1771,6 +1771,17 @@ impl App {
             }
         }
         rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "say-again",
+            tr!("Subtitles when you step back"),
+            tr!("Go back a few seconds and the lines you missed play again with subtitles, which then go by themselves."),
+            cfg.say_again,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.say_again = on);
+        }
+        rule(ui);
         let hw_labels: Vec<&str> = HWDEC_MODES.iter().map(|(_, n)| *n).collect();
         let hw_idx = HWDEC_MODES
             .iter()

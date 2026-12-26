@@ -1,4 +1,5 @@
-//! LG's screen saver, turned down while a film plays.
+//! LG's screen saver, turned down while a film plays, and while one left paused is a quiet screen of
+//! our own (`player/quiet.rs`), which spares the panel as well.
 //!
 //! Two or three minutes after the last key it covers whatever is on the screen; only LG's own
 //! full-screen video keeps it away, not an app's. But the television asks first: those who
@@ -8,13 +9,27 @@
 
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
+use std::time::Instant;
 
 use super::log_line;
 
 /// The films that play.
 static FILMS: AtomicUsize = AtomicUsize::new(0);
+/// Until when the quiet screen is up, in the app's own milliseconds. It says so with each of its
+/// pictures: an app that is left paints none, and speaks for nobody.
+static QUIET: AtomicU64 = AtomicU64::new(0);
+const PICTURE: u64 = 2000;
+
+fn clock() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+/// The quiet screen is up.
+pub fn quiet() {
+    QUIET.store(clock() + PICTURE, Ordering::Release);
+}
 
 const REGISTER: &CStr = c"luna://com.webos.service.tvpower/power/registerScreenSaverRequest";
 const ANSWER: &CStr = c"luna://com.webos.service.tvpower/power/responseScreenSaverRequest";
@@ -139,11 +154,11 @@ unsafe extern "C" fn on_request(_: *mut c_void, message: *mut c_void, _: *mut c_
             request["errorText"]
         ));
     }
-    let film = FILMS.load(Ordering::Acquire) > 0;
+    let film = FILMS.load(Ordering::Acquire) > 0 || QUIET.load(Ordering::Acquire) > clock();
     if let Some(words) = answer(&request, film, &client()) {
         let sent = send(ANSWER, &words, on_answered, false);
         log_line(if film {
-            "the screen saver may not start: a film plays"
+            "the screen saver may not start: a film is on"
         } else {
             "the screen saver may start"
         });
