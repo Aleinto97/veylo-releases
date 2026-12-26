@@ -547,7 +547,7 @@ impl Sections {
 pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
     let mut facts = vec![];
     if backend::is_undecodable(s) {
-        facts.push(tr!("May not play on this device").to_owned());
+        facts.push(tr!("May not play here").to_owned());
     }
     if let Some(v) = s.size_bytes {
         facts.push(format!("{:.1} GB", v as f64 / 1e9));
@@ -1821,13 +1821,12 @@ impl App {
                     Some((tag, _)) => format!("{}  ·  {tag}", media.title()),
                     None => media.title().into_owned(),
                 };
-                let found = items.as_ref().filter(|list| !list.is_empty()).map(|list| {
-                    format!(
-                        "{} {}",
-                        list.len(),
-                        if list.len() == 1 { "source" } else { "sources" }
-                    )
-                });
+                let count = items.as_ref().map_or(0, |list| list.len());
+                let found = match count {
+                    0 => None,
+                    1 => Some(tr!("{count} source")),
+                    _ => Some(tr!("{count} sources")),
+                };
                 let note = [
                     episode
                         .as_ref()
