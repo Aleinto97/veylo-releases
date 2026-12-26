@@ -236,7 +236,7 @@ fn a_season_counts_as_what_one_of_its_episodes_is() {
     assert_eq!(gb(&season, None), None, "how many there are is not known");
     // Torrentio: the episode's own.
     let own = of(json!({"url": "https://x.invalid/t",
-        "title": "Show.S01.2160p.WEB-DL.HDR.H265-GRP\nShow.S01E01.2160p.WEB-DL.HDR.H265-GRP.mkv\n👤 12 💾 8 GB ⚙️ ThePirateBay",
+        "title": "Show.S01.2160p.WEB-DL.HDR.H265-GRP\nShow.S01E01.2160p.WEB-DL.HDR.H265-GRP.mkv\n👤 12 💾 8 GB ⚙ ThePirateBay",
         "behaviorHints": {"filename": "Show.S01E01.2160p.WEB-DL.HDR.H265-GRP.mkv"}}));
     assert!(own.pack);
     assert_eq!(gb(&own, Some(10)), Some(80));
