@@ -197,6 +197,7 @@ mod tests {
             season,
             number,
             title: String::new(),
+            original_title: String::new(),
             thumbnail: format!("https://pictures.example/{season}/{number}.jpg"),
             overview: String::new(),
             released: released.into(),

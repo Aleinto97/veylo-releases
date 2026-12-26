@@ -14,12 +14,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// (file under src/, characters, why they are never drawn).
-const NOT_DRAWN: &[(&str, &str, &str)] = &[(
-    "tracks.rs",
-    "コメンタリー音声解説副音声코멘터리음성해설评论音轨評論音軌导评導評口述影像",
-    "keywords that recognise commentary and audio-description tracks by the names providers
-     give them; matched against track titles, never drawn",
-)];
+const NOT_DRAWN: &[(&str, &str, &str)] = &[
+    (
+        "tracks.rs",
+        "コメンタリー音声解説副音声코멘터리음성해설评论音轨評論音軌导评導評口述影像",
+        "keywords that recognise commentary and audio-description tracks by the names providers
+         give them; matched against track titles, never drawn",
+    ),
+    (
+        "backend/release.rs",
+        "【】〔〕",
+        "brackets around a site's name in front of a release's, looked for and never drawn",
+    ),
+];
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

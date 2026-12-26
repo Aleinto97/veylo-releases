@@ -906,31 +906,10 @@ impl App {
                 if s.label.contains("Atmos") {
                     chips.push("Atmos".into());
                 }
-                let mut facts = vec![];
-                if let Some(v) = s.size_bytes {
-                    facts.push(format!("{:.1} GB", v as f64 / 1e9));
-                }
-                if let Some(codec) = s.video_codec {
-                    facts.push(
-                        match codec {
-                            "avc" => "H.264",
-                            "hevc" => "HEVC",
-                            "av1" => "AV1",
-                            other => other,
-                        }
-                        .to_owned(),
-                    );
-                }
-                if s.pack {
-                    facts.push(tr!("Season pack").into());
-                }
-                if !s.addon.trim().is_empty() {
-                    facts.push(s.addon.trim().to_owned());
-                }
                 // Only the file's name and traits: an add-on's label, URL and headers can
                 // carry secrets and never reach the screen.
                 super::tv_kit::Row::new(if file.is_empty() { tr!("Stream") } else { file })
-                    .sub(facts.join(" · "))
+                    .sub(super::details::source_facts(s).join(" · "))
                     .chips(chips)
             })
             .collect();

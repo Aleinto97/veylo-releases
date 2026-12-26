@@ -503,6 +503,7 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
     set_telemetry_enabled(settings.telemetry_enabled);
     set_prefetch_sources_enabled(settings.prefetch_sources);
     set_max_bitrate_mbps(settings.max_bitrate_mbps);
+    set_hardware_decoding(settings.hwdec_mode != "no");
     set_stream_language(settings.stream_language.clone());
     crate::lang::set(settings.app_language.as_deref());
     // Only a change to what shapes source lists (language, bitrate cap, add-ons' prefetch, keys)

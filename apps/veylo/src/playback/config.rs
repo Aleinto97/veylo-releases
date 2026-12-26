@@ -440,7 +440,7 @@ fn unknown_audio_language(lang_tag: &str, title: &str) -> bool {
     if !tag_unknown {
         return false;
     }
-    !crate::addons::LANGUAGES.iter().any(|l| l.matches(title))
+    crate::addons::languages_in(title) == 0
 }
 
 /// The embedded subtitle track to switch to so the captions already on screen are in the

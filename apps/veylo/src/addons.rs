@@ -29,66 +29,134 @@ impl Language {
     /// Whether a source's label says it has this audio (flag, name or release tag). Subtitle
     /// languages and commentary / audio-description tags do not count (e.g. "Sub ITA", "ENG Commentary").
     pub fn matches(&self, label: &str) -> bool {
-        const SKIP_BEFORE: &[&str] = &[
-            "sub",
-            "subs",
-            "subbed",
-            "subtitles",
-            "commentary",
-            "commento",
-            "comentario",
-            "commentaire",
-            "kommentar",
-            "descriptive",
-            "audiodescription",
-            "audiodescrizione",
-        ];
-        const SKIP_AFTER: &[&str] = &[
-            "commentary",
-            "commento",
-            "comentario",
-            "commentaire",
-            "kommentar",
-            "descriptive",
-            "ad",
-            "dvs",
-        ];
-        const SKIP_ROLE: &[&str] = &["director", "directors", "cast", "crew", "audio"];
-        const SKIP_NOUN: &[&str] = &[
-            "commentary",
-            "commento",
-            "comentario",
-            "commentaire",
-            "kommentar",
-            "description",
-            "descriptive",
-        ];
-        let matches_any = |arr: &[&str], w: &str| arr.iter().any(|s| w.eq_ignore_ascii_case(s));
-        label.lines().any(|line| {
-            let audio = line.find("Subs").map_or(line, |i| &line[..i]);
-            if audio.contains(self.flag) {
-                return true;
-            }
-            let words: Vec<&str> = audio
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .collect();
-            words.iter().enumerate().any(|(i, w)| {
-                self.tags.iter().any(|t| w.eq_ignore_ascii_case(t))
-                    && !(i > 0 && matches_any(SKIP_BEFORE, words[i - 1]))
-                    && !words.get(i + 1).is_some_and(|n| matches_any(SKIP_AFTER, n))
-                    && !(words.get(i + 1).is_some_and(|r| matches_any(SKIP_ROLE, r))
-                        && words.get(i + 2).is_some_and(|n| matches_any(SKIP_NOUN, n)))
-            })
-        })
+        self.is_among(languages_in(label))
     }
+    /// Whether it is one of what [`languages_in`] found.
+    pub fn is_among(&self, found: u64) -> bool {
+        let place = LANGUAGES.iter().position(|l| l.key == self.key);
+        place.is_some_and(|i| found >> i & 1 == 1)
+    }
+}
+
+/// The languages by what releases call them, in small letters, and by their flags: a bit for each,
+/// at its place in [`LANGUAGES`].
+fn language_names() -> &'static HashMap<String, u64> {
+    static NAMES: std::sync::OnceLock<HashMap<String, u64>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        // Flags that add-ons use besides a language's own.
+        const MORE: [(&str, &str); 5] = [
+            ("english", "🇺🇸"),
+            ("latino", "💃"),
+            ("portuguese", "🇧🇷"),
+            ("chinese", "🇹🇼"),
+            ("chinese", "🇭🇰"),
+        ];
+        let mut names = HashMap::new();
+        for (i, l) in LANGUAGES.iter().enumerate() {
+            let more = MORE.iter().filter(|(key, _)| *key == l.key).map(|m| m.1);
+            for name in l.tags.iter().copied().chain([l.flag]).chain(more) {
+                *names.entry(name.to_ascii_lowercase()).or_insert(0) |= 1 << i;
+            }
+        }
+        names
+    })
+}
+
+/// Every audio language a source's label names: see [`Language::matches`] and
+/// [`Language::is_among`].
+pub fn languages_in(label: &str) -> u64 {
+    const SKIP_BEFORE: &[&str] = &[
+        "sub",
+        "subs",
+        "subbed",
+        "subtitles",
+        "commentary",
+        "commento",
+        "comentario",
+        "commentaire",
+        "kommentar",
+        "descriptive",
+        "audiodescription",
+        "audiodescrizione",
+    ];
+    const SKIP_AFTER: &[&str] = &[
+        "commentary",
+        "commento",
+        "comentario",
+        "commentaire",
+        "kommentar",
+        "descriptive",
+        "ad",
+        "dvs",
+    ];
+    const SKIP_ROLE: &[&str] = &["director", "directors", "cast", "crew", "audio"];
+    const SKIP_NOUN: &[&str] = &[
+        "commentary",
+        "commento",
+        "comentario",
+        "commentaire",
+        "kommentar",
+        "description",
+        "descriptive",
+    ];
+    // (No tag and no flag is longer.)
+    const LONGEST: usize = 12;
+    let names = language_names();
+    let is_any = |arr: &[&str], w: &str| arr.iter().any(|s| w.eq_ignore_ascii_case(s));
+    let mut found = 0;
+    for line in label.lines() {
+        let audio = line.find("Subs").map_or(line, |i| &line[..i]);
+        // A flag is two letters of its own kind.
+        let mut chars = audio.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let letter = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+            let end = match chars.peek() {
+                Some((next, n)) if letter(c) && letter(*n) => next + n.len_utf8(),
+                _ if c == '💃' => at + c.len_utf8(),
+                _ => continue,
+            };
+            found |= names.get(&audio[at..end]).copied().unwrap_or(0);
+            if letter(c) {
+                chars.next();
+            }
+        }
+        let mut words = (audio.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| !w.is_empty())
+            .peekable();
+        let mut before = "";
+        while let Some(word) = words.next() {
+            let mut small = [0u8; LONGEST];
+            let name = (small.get_mut(..word.len())).and_then(|small| {
+                small.copy_from_slice(word.as_bytes());
+                small.make_ascii_lowercase();
+                names.get(std::str::from_utf8(small).ok()?).copied()
+            });
+            if let Some(bits) = name.filter(|_| !is_any(SKIP_BEFORE, before)) {
+                let mut after = words.clone();
+                let (next, next_but_one) = (after.next(), after.next());
+                let skipped = next.is_some_and(|n| is_any(SKIP_AFTER, n))
+                    || next.is_some_and(|n| is_any(SKIP_ROLE, n))
+                        && next_but_one.is_some_and(|n| is_any(SKIP_NOUN, n));
+                if !skipped {
+                    found |= bits;
+                }
+            }
+            before = word;
+        }
+    }
+    found
 }
 
 /// Whether a word of a release name is a language tag ("ITA", "iTALiAN"), whatever the language.
 pub fn is_language_word(word: &str) -> bool {
-    LANGUAGES
-        .iter()
-        .any(|l| l.tags.iter().any(|t| word.eq_ignore_ascii_case(t)))
+    let is_name = |w: &str| language_names().contains_key(w);
+    is_name(word) || is_name(&word.to_ascii_lowercase())
+}
+
+/// The key of the language releases call so ("ita", "pl"), in small letters.
+pub fn language_called(word: &str) -> Option<&'static str> {
+    let place = language_names().get(word)?.trailing_zeros();
+    LANGUAGES.get(place as usize).map(|l| l.key)
 }
 
 macro_rules! lang { ($key:expr, $label:expr, $flag:expr, [$($tag:expr),*], [$($code:expr),*]) => {

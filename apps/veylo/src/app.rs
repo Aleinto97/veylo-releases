@@ -756,6 +756,7 @@ impl App {
             a.local(path);
         }
         backend::resume_downloads();
+        backend::learn_decoders();
         a.refresh();
         // The search index is made ready once Home has had the processor to itself.
         if let Ok(runtime) = backend::runtime() {

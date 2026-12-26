@@ -196,6 +196,7 @@ mod tests {
             declared_size: false,
             labelled_bytes: None,
             pack: false,
+            spread: None,
             quality: None,
             hdr: None,
             headers: vec![],

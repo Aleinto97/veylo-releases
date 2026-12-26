@@ -344,7 +344,10 @@ extern "system" fn save_now(_env: *mut std::ffi::c_void, _class: *mut std::ffi::
 }
 
 /// Call `static String name()` on one of the app's classes, None when it returns null or fails.
-fn take_static_string(class: &str, name: &'static jni::strings::JNIStr) -> Option<String> {
+pub(crate) fn take_static_string(
+    class: &str,
+    name: &'static jni::strings::JNIStr,
+) -> Option<String> {
     with_activity(|env, activity| {
         let cls = load_app_class(env, activity, class)?;
         let obj = env

@@ -984,6 +984,7 @@ mod tests {
             season,
             number,
             title: format!("Ep {number}"),
+            original_title: String::new(),
             thumbnail: String::new(),
             overview: String::new(),
             released: "2024-01-01".into(),

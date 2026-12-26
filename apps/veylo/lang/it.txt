@@ -284,6 +284,8 @@ Play {name}
 = Riproduci {name}
 Season pack
 = Stagione intera
+May not play on this device
+= Potrebbe non funzionare su questo dispositivo
 Stream
 = Stream
 None of your providers has a stream for this title now.

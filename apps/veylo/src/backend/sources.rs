@@ -1,7 +1,9 @@
 //! Sources: what the add-ons offer for a video, the Play order (quality, HDR, size, your audio
 //! language), the probe that checks the best candidates, and the lists fetched ahead of Play.
+use super::release::{Asked, Names};
 use super::*;
-use rustmedia_media_proxy::is_public_header;
+use rustmedia_media_proxy::{is_public_header, is_request_header};
+use veylo_player::decoders::{CodecDecode, DecodeCaps, DecodePath};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SourceKind {
@@ -26,12 +28,14 @@ pub struct Source {
     /// The torrent is a season pack (its name is a season, not an episode), even when the
     /// file name is the one episode that plays.
     pub pack: bool,
+    /// For how many episodes the size of the whole counts, where the release tells (`read_names`).
+    pub spread: Option<u32>,
     pub quality: Option<&'static str>,
     pub hdr: Option<&'static str>,
     pub kind: SourceKind,
     pub headers: Vec<(String, String)>,
     /// name, title, description and filename together: what the play order reads.
-    pub label: String,
+    pub label: Label,
     /// No line of the release names the title being played (an add-on's loose match: "Call Me by
     /// Your Name" for "Your Name"): such sources go after every one that does.
     pub off_title: bool,
@@ -42,7 +46,7 @@ pub struct Source {
     pub audio_tracks_count: Option<u8>,
     /// 0-based container audio track indices flagged as commentary / audio description during probing.
     pub extra_audio_tracks: Vec<usize>,
-    /// Video codec read from the container header ("av1", "hevc", "avc"), when available.
+    /// Video codec read from the container header (`tracks::video_codec`), when available.
     pub video_codec: Option<&'static str>,
     /// Whether the file's own tracks have the audio language asked for; None while they are
     /// unread or untagged (its label is then all there is to go by).
@@ -72,6 +76,90 @@ impl std::fmt::Debug for Source {
     }
 }
 
+/// All an add-on says of a source, and the tags in it. Two thousand of them are put in order, and
+/// compared again whenever a link has answered: the tags are looked for once.
+#[derive(Clone, Default)]
+pub struct Label {
+    text: String,
+    tags: OnceLock<Tags>,
+}
+/// The tags of a [`Label`]: what a release says of its languages, its picture and where it is from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tags {
+    /// A bit for each of `addons::LANGUAGES`, and whether it says it has several.
+    languages: u64,
+    multi_audio: bool,
+    source_tier: Option<u8>,
+    hdr_tier: u8,
+    codec: Option<Codec>,
+    ten_bit: bool,
+    upscaled: bool,
+    trial: bool,
+    episode: bool,
+    is_3d: bool,
+    cinema_copy: bool,
+    low_source: bool,
+    sample: bool,
+}
+impl Label {
+    pub(super) fn tags(&self) -> &Tags {
+        self.tags.get_or_init(|| {
+            let text = &self.text;
+            Tags {
+                languages: crate::addons::languages_in(text),
+                multi_audio: multi_audio().is_match(text),
+                source_tier: source_tier(text),
+                hdr_tier: hdr_tier(text),
+                codec: codec_in(text),
+                ten_bit: dolby_vision().is_match(text) || ten_bit_tag().is_match(text),
+                upscaled: upscaled().is_match(text),
+                trial: text.to_uppercase().contains("FREE TRIAL"),
+                episode: episode_mark().is_match(text),
+                is_3d: is_3d(text),
+                cinema_copy: is_cinema_copy(text),
+                low_source: is_low_source(text),
+                sample: sample_clip().is_match(text),
+            }
+        })
+    }
+    /// It names this language (flag, name or release tag).
+    fn speaks(&self, language: &crate::addons::Language) -> bool {
+        language.is_among(self.tags().languages)
+    }
+    /// It names another language than this one, and not that it has several.
+    fn speaks_only_others(&self, language: &crate::addons::Language) -> bool {
+        let tags = self.tags();
+        let own = crate::addons::LANGUAGES
+            .iter()
+            .position(|l| l.key == language.key);
+        !tags.multi_audio && tags.languages & !own.map_or(0, |i| 1 << i) != 0
+    }
+}
+impl std::ops::Deref for Label {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+impl From<String> for Label {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            tags: OnceLock::new(),
+        }
+    }
+}
+impl From<&str> for Label {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+impl PartialEq for Label {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
 /// Full metadata and playback context passed to Autoplay so it can match localized titles,
 /// pick the right language (with the original language as fallback), reject
 /// hidden trailers/extras by runtime, and fit the stream bitrate to the current connection.
@@ -79,10 +167,25 @@ impl std::fmt::Debug for Source {
 pub struct AutoplayContext {
     /// Display title plus original/localized alternate titles (free metadata prioritized).
     pub titles: Vec<String>,
+    /// Those of `titles` that another film or series goes by as well: they count with the year.
+    pub shared_titles: Vec<String>,
+    /// Its IMDb id. By it the title is looked up in `preferred_language`, when that isn't English:
+    /// releases in that language carry its name there ("Il Padrino"), which must not read as
+    /// another film.
+    pub imdb: Option<String>,
     /// Release year for movies, first-air year for series (None when unknown).
     pub year: Option<i32>,
+    /// The years other catalogues have: Cinemeta's is the American one (1990 for "Nuovo Cinema
+    /// Paradiso"), and releases go by the first anywhere (1988), or by either.
+    pub other_years: Vec<i32>,
     /// Episodes in the season for season-pack size splitting.
     pub pack_episodes: Option<usize>,
+    /// How many episodes each season has, without the specials.
+    pub seasons: Vec<(i64, usize)>,
+    /// When the season asked for was on the air: its first year and its last.
+    pub aired: Option<(i32, i32)>,
+    /// Where it is from, as the catalogue says: the American "The Office" is another show.
+    pub country: String,
     /// Expected duration in seconds (free metadata / Cinemeta / TVmaze / TMDB) for pre-probe
     /// bitrate estimation and hidden trailer/clip rejection.
     pub expected_seconds: Option<f64>,
@@ -92,16 +195,18 @@ pub struct AutoplayContext {
     pub original_language: Option<String>,
     /// Requested `(season, episode)` for series streams.
     pub episode_code: Option<(i64, i64)>,
-    /// The requested episode's own title, when known: an episode called "Behind the Scenes" is
-    /// still the episode, not an extra.
-    pub episode_title: Option<String>,
+    /// The requested episode's own names, when known, in the interface's language and in the
+    /// catalogue's: an episode called "Behind the Scenes" is still the episode, not an extra.
+    pub episode_titles: Vec<String>,
+    /// The names of all the others: a file with one of them is not the episode asked for.
+    pub other_episodes: Vec<String>,
+    /// The title is of an anime catalogue, which has an entry of its own for every season.
+    pub anime: bool,
     /// When true, autoplay never silently plays an off-title source (only exact title matches).
     pub strict_title: bool,
-    /// IMDb id to look the title up by in `preferred_language`, when that isn't English: releases
-    /// in that language carry its title ("Il Padrino"), which must not read as another film.
-    pub localized_lookup: Option<String>,
-    /// The title itself, while `expected_seconds` is unknown: Play then looks its length up.
-    pub length_lookup: Option<Media>,
+    /// The title itself, while its details are not known (it is played straight from a card): Play
+    /// then looks them up, for its length, its first year and its other names.
+    pub details_lookup: Option<Media>,
     /// The line's measurement, the same one for everything a press of Play checks.
     pub(super) line: Option<std::sync::Arc<LineCheck>>,
 }
@@ -113,15 +218,67 @@ const LOCALIZED_TITLE_WAIT: Duration = Duration::from_millis(3500);
 const LOCALIZED_TITLE_MOMENT: Duration = Duration::from_millis(600);
 
 impl AutoplayContext {
-    /// Adds the titles a release in the preferred language may be named by.
-    pub(super) fn add_titles(&mut self, found: Vec<String>) {
+    /// Adds the titles a release in the preferred language may be named by. Whether any was new.
+    pub(super) fn add_titles(&mut self, found: Vec<String>) -> bool {
+        let known = self.titles.len();
         // Without a display title nothing is matched by name: keep it so.
-        if self.titles.is_empty() {
-            return;
+        for t in found.into_iter().filter(|_| known > 0) {
+            let t = t.trim();
+            if !t.is_empty() && !self.titles.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                self.titles.push(t.to_owned());
+            }
         }
-        for t in found {
-            if !self.titles.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
-                self.titles.push(t);
+        // (Without its number this one is not told from the others.)
+        if let Some(imdb) = &self.imdb {
+            let series = self.episode_code.is_some();
+            self.shared_titles = crate::atlas::names_of_others(&self.titles, imdb, series);
+        }
+        self.titles.len() > known
+    }
+    /// Adds the year another catalogue has.
+    pub(super) fn add_year(&mut self, year: Option<i32>) {
+        let new = year.filter(|y| self.year != Some(*y) && !self.other_years.contains(y));
+        self.other_years.extend(new);
+    }
+    /// Adds what a title's details tell of it and was not known. Whether that can change how the
+    /// names of its releases are read.
+    pub(super) fn add_details(&mut self, title: &TitleMeta) -> bool {
+        let known = |c: &Self| (c.other_years.len(), c.seasons.len(), c.country.len());
+        let before = known(self);
+        let length = || parse_runtime_seconds(&title.runtime);
+        self.expected_seconds = self.expected_seconds.or_else(length);
+        self.add_year(title.first_year());
+        if self.original_language.is_none() {
+            self.original_language = title.original_language().map(str::to_owned);
+        }
+        if self.country.is_empty() {
+            self.country = title.country.clone();
+        }
+        if let Some(want) = self.episode_code {
+            self.add_episodes(&title.episodes, want);
+        }
+        let named = self.add_titles(title.alt_titles.clone());
+        named || before != known(self)
+    }
+    /// What the list of a series' episodes tells of the one asked for and of the others.
+    pub(super) fn add_episodes(&mut self, all: &[Episode], want: (i64, i64)) {
+        let of_season = || all.iter().filter(|e| e.season == want.0);
+        // (One says nothing: the list may only just begin.)
+        let several = Some(of_season().count()).filter(|n| *n > 1);
+        self.pack_episodes = self.pack_episodes.or(several);
+        let mut seasons: std::collections::BTreeMap<i64, usize> = Default::default();
+        for e in all.iter().filter(|e| e.season > 0) {
+            *seasons.entry(e.season).or_default() += 1;
+        }
+        self.seasons = seasons.into_iter().collect();
+        let years = || of_season().filter_map(|e| super::release::year_of(e.released.get(..4)?));
+        self.aired = years().min().zip(years().max());
+        for e in all {
+            let names = e.names().map(str::to_owned);
+            if (e.season, e.number) != want {
+                self.other_episodes.extend(names);
+            } else if self.episode_titles.is_empty() {
+                self.episode_titles.extend(names);
             }
         }
     }
@@ -230,14 +387,6 @@ static_re!(
     extra_clip,
     r"(?i)\b(?:TRAILER|TEASER|FEATURETTE|DELETED[ ._-]?SCENES?|BEHIND[ ._-]?THE[ ._-]?SCENES|MAKING[ ._-]?OF|BONUS[ ._-]?FEATURES?|NCOP|NCED)\b"
 );
-static_re!(
-    season_ep_tag,
-    r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,3})(?:(?:[ ._-]?[-–][ ._-]?E?|[ ._-]?E)(\d{1,3}))?\b"
-);
-static_re!(
-    anime_ep_tag,
-    r"(?i)(?:[ _-]-[ _-]|_)(\d{2,3})(?:v\d)?(?:[ _\-\[\(]|$)"
-);
 static_re!(av1, r"(?i)\bAV1\b");
 // Resolution or HDR made up after the fact: AI upscales and SDR regraded to HDR.
 static_re!(
@@ -246,6 +395,8 @@ static_re!(
 );
 static_re!(hevc, r"(?i)\b(?:HEVC|[HX][ ._-]?265)\b");
 static_re!(avc, r"(?i)\b(?:AVC|[HX][ ._-]?264)\b");
+static_re!(vp9, r"(?i)\bVP9\b");
+static_re!(older_codec, r"(?i)\b(?:VC-?1|MPEG-?[24]|XVID|DIVX|WMV)\b");
 static_re!(
     episode_mark,
     r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\bEP?[ ._-]?\d{2,3}\b"
@@ -258,11 +409,6 @@ static_re!(
 static_re!(
     complete_edition,
     r"(?i)\bCOMPLETE[ ._-]+(?:EDITION|CUT|VERSION|REMASTER(?:ED)?|UNCUT|DIRECTORS?|EXTENDED|THEATRICAL|MOVIE|FILM)\b"
-);
-// A date-stamped daily show ("Show.2024.05.12") is an episode without SxxEyy.
-static_re!(
-    air_date,
-    r"\b(?:19|20)\d{2}[ ._-](?:0[1-9]|1[0-2])[ ._-](?:0[1-9]|[12]\d|3[01])\b"
 );
 static_re!(release_year, r"\b(?:19|20)\d{2}\b");
 static_re!(html_tag, "<[^>]+>");
@@ -325,24 +471,46 @@ pub(super) fn without_video_ext(label: &str) -> std::borrow::Cow<'_, str> {
 pub(super) fn is_low_source(label: &str) -> bool {
     low_source().is_match(&without_video_ext(label))
 }
-pub(super) fn codec_tier(text: &str) -> u8 {
-    if av1().is_match(text) {
-        3
-    } else if hevc().is_match(text) {
-        2
-    } else if avc().is_match(text) {
-        1
-    } else {
-        0
+/// The video codecs Play tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Codec {
+    Av1,
+    Hevc,
+    H264,
+    Vp9,
+    /// VC-1 and MPEG-2, which many discs of the first years have, and what came before them.
+    Older,
+}
+pub(super) fn codec_in(text: &str) -> Option<Codec> {
+    [
+        (av1(), Codec::Av1),
+        (hevc(), Codec::Hevc),
+        (avc(), Codec::H264),
+        (vp9(), Codec::Vp9),
+        (older_codec(), Codec::Older),
+    ]
+    .into_iter()
+    .find_map(|(tag, codec)| tag.is_match(text).then_some(codec))
+}
+
+/// The file's codec: its header's where Play's check read one, else its label's.
+pub(super) fn codec_of(s: &Source) -> Option<Codec> {
+    match s.video_codec {
+        Some("av1") => Some(Codec::Av1),
+        Some("hevc") => Some(Codec::Hevc),
+        Some("avc") => Some(Codec::H264),
+        Some("vp9") => Some(Codec::Vp9),
+        Some(_) => Some(Codec::Older),
+        None => s.label.tags().codec,
     }
 }
 
 pub(super) fn effective_codec_tier(s: &Source) -> u8 {
-    match s.video_codec {
-        Some("av1") => 3,
-        Some("hevc") => 2,
-        Some("avc") => 1,
-        _ => codec_tier(&s.label),
+    match codec_of(s) {
+        Some(Codec::Av1) => 3,
+        Some(Codec::Hevc) => 2,
+        Some(Codec::H264) => 1,
+        _ => 0,
     }
 }
 
@@ -354,74 +522,14 @@ pub(super) fn is_cinema_copy(label: &str) -> bool {
 /// and the requested title itself doesn't contain that word.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn is_extra_clip(s: &Source, titles: &[String]) -> bool {
-    is_extra_clip_for(s, titles, None)
+    is_extra_clip_for(s, titles, &[])
 }
 
 /// `is_extra_clip`, also exempting the requested episode's own title ("Behind the Scenes" the
 /// episode is not a bonus feature).
-pub(super) fn is_extra_clip_for(
-    s: &Source,
-    titles: &[String],
-    episode_title: Option<&str>,
-) -> bool {
+pub(super) fn is_extra_clip_for(s: &Source, titles: &[String], episode_titles: &[String]) -> bool {
     extra_clip().is_match(&s.label)
-        && !titles.iter().any(|t| extra_clip().is_match(t))
-        && !episode_title.is_some_and(|t| extra_clip().is_match(t))
-}
-
-/// True when a stream explicitly names a different episode than `(want_s, want_e)`.
-/// For season packs, still validates `s.filename` when present so a mis-mapped episode file is caught.
-pub(super) fn wrong_episode(s: &Source, want: (i64, i64)) -> bool {
-    if s.pack && s.filename.is_empty() {
-        return false;
-    }
-    let hay = if !s.filename.is_empty() {
-        s.filename.as_str()
-    } else {
-        s.description.lines().next().unwrap_or("")
-    };
-    let mut found_any = false;
-    for cap in season_ep_tag().captures_iter(hay) {
-        let Ok(season) = cap[1].parse::<i64>() else {
-            continue;
-        };
-        let Ok(ep_start) = cap[2].parse::<i64>() else {
-            continue;
-        };
-        let ep_end = cap
-            .get(3)
-            .and_then(|m| m.as_str().parse::<i64>().ok())
-            .filter(|&e| e >= ep_start)
-            .unwrap_or(ep_start);
-        found_any = true;
-        if season == want.0 && (ep_start..=ep_end).contains(&want.1) {
-            return false;
-        }
-    }
-    if found_any {
-        return true;
-    }
-    // Anime bare episode numbers like `[Group] Show - 06 (1080p).mkv` or `Show_06_[2160p].mp4`.
-    if want.0 == 1 {
-        let stripped = video_ext_suffix().replace_all(hay, "");
-        let mut found_ep = false;
-        for cap in anime_ep_tag().captures_iter(&stripped) {
-            let Ok(ep) = cap[1].parse::<i64>() else {
-                continue;
-            };
-            if !(1..=500).contains(&ep) || matches!(ep, 264 | 265 | 480) {
-                continue;
-            }
-            found_ep = true;
-            if ep == want.1 {
-                return false;
-            }
-        }
-        if found_ep {
-            return true;
-        }
-    }
-    false
+        && !(titles.iter().chain(episode_titles)).any(|t| extra_clip().is_match(t))
 }
 
 /// The size in the add-on's label ("💾 45.3 GB" preferred): text as written, and bytes.
@@ -461,7 +569,8 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
             .unwrap_or_default(),
     );
     let filename = s(hints, "filename");
-    let url = s(v, "url");
+    // (Some write a file's name into it as it is.)
+    let url = s(v, "url").trim().replace(' ', "%20");
     let kind = if !s(v, "infoHash").is_empty() {
         SourceKind::Torrent
     } else if url.starts_with("https://") || url.starts_with("http://") {
@@ -516,6 +625,7 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         declared_size: declared.is_some(),
         labelled_bytes: labelled.as_ref().map(|l| l.1),
         pack,
+        spread: None,
         quality: find_quality(&label),
         hdr: find_hdr(&label),
         kind,
@@ -525,7 +635,7 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         } else {
             String::new()
         },
-        label,
+        label: label.into(),
         off_title: false,
         picture: None,
         audio_tracks_count: None,
@@ -762,14 +872,18 @@ pub(super) async fn ask_addons(
 
 /// Size of the one file that plays. Of a season pack some add-ons (AIOStreams) give the whole
 /// torrent's size as the file's, others (Torrentio) the episode's own: it is split among the
-/// season's episodes only where one alone cannot be as large. A declared size that is not the
-/// labelled one is the file's own. `None` too where the season's length is not known.
+/// episodes it has (`Source::spread`, else the season's) only where one alone cannot be as large. A
+/// declared size that is not the labelled one is the file's own. `None` too where it is not known
+/// how many there are, or where even so it is no size for one of them.
 pub fn episode_size(src: &Source, pack_episodes: Option<usize>) -> Option<u64> {
     let size = src.size_bytes?;
-    if !src.pack || size <= largest_episode(src) {
+    if !src.pack {
+        return Some(size).filter(|size| *size <= LARGEST_FILM);
+    }
+    let largest = largest_episode(src);
+    if size <= largest {
         return Some(size);
     }
-    let n = pack_episodes.filter(|n| *n > 1);
     if src.declared_size {
         if let Some(label) = src.labelled_bytes.filter(|l| *l > 0) {
             if (size as f64 - label as f64).abs() / label as f64 > 0.1 {
@@ -777,12 +891,18 @@ pub fn episode_size(src: &Source, pack_episodes: Option<usize>) -> Option<u64> {
             }
         }
     }
-    n.map(|n| size / n as u64)
+    let episodes = src.spread.map(|n| n as usize).or(pack_episodes);
+    let episodes = episodes.filter(|n| *n > 1);
+    let one = episodes.map(|n| size / n as u64);
+    one.filter(|one| *one <= largest * 3 / 2)
 }
+
+/// No film is as large (the longest take 130 GB on disc): it is the size of a collection.
+const LARGEST_FILM: u64 = 160_000_000_000;
 
 /// More bytes than an episode of an hour has in the best release of its kind.
 fn largest_episode(src: &Source) -> u64 {
-    let remux = source_tier(&src.label) == Some(4);
+    let remux = src.label.tags().source_tier == Some(4);
     let gb = match (src.quality, remux) {
         (Some("4K"), true) => 50,
         (Some("4K"), false) => 18,
@@ -893,15 +1013,14 @@ fn non_video_filename(name: &str) -> bool {
 pub(super) fn playable(s: &Source) -> bool {
     let low = match s.quality {
         Some(q) => quality_rank(Some(q)) > 2,
-        None => is_low_source(&s.label),
+        None => s.label.tags().low_source,
     };
     let bad_file = !s.filename.is_empty() && non_video_filename(&s.filename);
-    let tiny_sample =
-        sample_clip().is_match(&s.label) && s.size_bytes.is_some_and(|b| b < 200_000_000);
+    let tiny_sample = s.label.tags().sample && s.size_bytes.is_some_and(|b| b < 200_000_000);
     s.kind == SourceKind::Direct
-        && !is_3d(&s.label)
+        && !s.label.tags().is_3d
         && !low
-        && !is_cinema_copy(&s.label)
+        && !s.label.tags().cinema_copy
         && !bad_file
         && !tiny_sample
 }
@@ -916,15 +1035,15 @@ pub(super) fn lang_tier(
     lang: Option<&crate::addons::Language>,
     audio: AudioVerdict,
     has_original_lang: bool,
-    label: &str,
+    label: &Label,
 ) -> u8 {
     match (lang, audio) {
         (None, _) => 0,
         (Some(_), Some((true, _))) => 0,
         (Some(l), None) => {
-            if l.matches(label) {
+            if label.speaks(l) {
                 0
-            } else if other_language_only(label, l.key) {
+            } else if label.speaks_only_others(l) {
                 2
             } else {
                 u8::from(l.key != "english")
@@ -942,8 +1061,8 @@ pub(super) fn lang_tier(
 
 pub(super) type OrderKey = (
     bool,
-    u8,
     bool,
+    u8,
     u8,
     bool,
     bool,
@@ -997,7 +1116,7 @@ pub fn estimated_avg_mbps(s: &Source, size: u64, expected_seconds: Option<f64>) 
     if size == 0 {
         return None;
     }
-    let episode = s.pack || episode_mark().is_match(&s.label);
+    let episode = s.pack || s.label.tags().episode;
     let secs = s
         .picture
         .and_then(|p| p.seconds)
@@ -1013,7 +1132,7 @@ pub(super) fn exceeds_budget(
     expected_seconds: Option<f64>,
     budget: BandwidthBudget,
 ) -> bool {
-    let cap = if source_tier(&s.label) == Some(4) {
+    let cap = if s.label.tags().source_tier == Some(4) {
         budget.max_remux_mbps
     } else {
         budget.max_encode_mbps
@@ -1029,7 +1148,7 @@ pub(super) fn effective_size(s: &Source, size: u64) -> u64 {
     if size == 0 {
         return 0;
     }
-    if source_tier(&s.label) == Some(4) {
+    if s.label.tags().source_tier == Some(4) {
         return size.saturating_mul(115) / 100;
     }
     let extra_tracks = s.audio_tracks_count.unwrap_or(1).saturating_sub(1) as u64;
@@ -1046,7 +1165,7 @@ pub(super) fn effective_size(s: &Source, size: u64) -> u64 {
 /// The HDR scale Play ranks a file by: its header's where Play's check read one that says,
 /// else its label's. HDR10+ lives in the frames, so a label's HDR10+ stands over a header's HDR.
 pub(super) fn verified_hdr_tier(s: &Source) -> u8 {
-    let label = hdr_tier(&s.label);
+    let label = s.label.tags().hdr_tier;
     match s.picture.and_then(|p| p.hdr_tier()) {
         Some(2) if label == 3 => 3,
         Some(t) => t,
@@ -1075,7 +1194,7 @@ pub(super) fn picture_class(s: &Source, size: u64) -> u8 {
             class
         };
     }
-    let episode = s.pack || episode_mark().is_match(&s.label);
+    let episode = s.pack || s.label.tags().episode;
     let floor: u64 = match (s.quality, episode) {
         (Some("4K"), false) => 3_000_000_000,
         (Some("4K"), true) => 1_000_000_000,
@@ -1102,165 +1221,17 @@ fn screen_supports_dv() -> bool {
     }
 }
 
-/// The largest picture a decoder takes, either way round (0: no known limit).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MaxPicture {
-    pub width: u32,
-    pub height: u32,
-}
-
-// Built by `set_decode_caps`' caller, which this app does not have yet: Play ranks as if every
-// codec decoded in hardware.
-#[allow(dead_code)]
-impl MaxPicture {
-    pub const ANY: Self = Self {
-        width: 0,
-        height: 0,
-    };
-
-    pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height }
-    }
-
-    /// Whether a `w` x `h` picture fits (an unknown size on either side fits).
-    pub fn fits(self, w: u32, h: u32) -> bool {
-        if self.width == 0 || self.height == 0 || w == 0 || h == 0 {
-            return true;
-        }
-        (w <= self.width && h <= self.height) || (w <= self.height && h <= self.width)
-    }
-
-    /// The larger of two limits (no limit beats any).
-    pub fn larger(a: Option<Self>, b: Option<Self>) -> Option<Self> {
-        match (a, b) {
-            (Some(a), Some(b)) if a == Self::ANY || b == Self::ANY => Some(Self::ANY),
-            (Some(a), Some(b)) => Some(
-                if u64::from(b.width) * u64::from(b.height)
-                    > u64::from(a.width) * u64::from(a.height)
-                {
-                    b
-                } else {
-                    a
-                },
-            ),
-            (a, b) => a.or(b),
-        }
-    }
-}
-
-/// How this device's native player decodes one video codec: through a hardware decoder or a
-/// software one, for 8-bit and 10-bit pictures, up to which size. None: it can't. A 10-bit
-/// decoder decodes 8-bit pictures too.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CodecDecode {
-    pub hardware: Option<MaxPicture>,
-    pub hardware_10bit: Option<MaxPicture>,
-    pub software: Option<MaxPicture>,
-    pub software_10bit: Option<MaxPicture>,
-}
-
-#[allow(dead_code)]
-impl CodecDecode {
-    /// A hardware decoder for every picture.
-    pub const HARDWARE: Self = Self {
-        hardware: Some(MaxPicture::ANY),
-        hardware_10bit: Some(MaxPicture::ANY),
-        software: None,
-        software_10bit: None,
-    };
-
-    fn takes(
-        limit_8bit: Option<MaxPicture>,
-        limit_10bit: Option<MaxPicture>,
-        ten_bit: bool,
-        w: u32,
-        h: u32,
-    ) -> bool {
-        limit_10bit.is_some_and(|l| l.fits(w, h))
-            || (!ten_bit && limit_8bit.is_some_and(|l| l.fits(w, h)))
-    }
-}
-
-/// What this device's native player decodes (set from a decoder probe through `set_decode_caps`;
-/// VP9 and other codecs are not ranked by it).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DecodeCaps {
-    pub h264: CodecDecode,
-    pub hevc: CodecDecode,
-    pub av1: CodecDecode,
-}
-
-#[allow(dead_code)]
-impl DecodeCaps {
-    /// Every codec in hardware: ranks exactly like unknown capabilities.
-    pub const ALL_HARDWARE: Self = Self {
-        h264: CodecDecode::HARDWARE,
-        hevc: CodecDecode::HARDWARE,
-        av1: CodecDecode::HARDWARE,
-    };
-
-    /// The same decoders with hardware decoding switched off (the player's hwdec setting).
-    pub fn software_only(self) -> Self {
-        let sw = |c: CodecDecode| CodecDecode {
-            hardware: None,
-            hardware_10bit: None,
-            ..c
-        };
-        Self {
-            h264: sw(self.h264),
-            hevc: sw(self.hevc),
-            av1: sw(self.av1),
-        }
-    }
-}
-
-/// How a source's video would be decoded here; Play ranks hardware before software and
-/// anything the native player can't decode after every source it can.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DecodePath {
-    Hardware,
-    Software,
-    Unsupported,
-}
-
-#[allow(dead_code)]
-static DECODE_CAPS: std::sync::RwLock<Option<DecodeCaps>> = std::sync::RwLock::new(None);
-
-#[cfg(test)]
-thread_local! {
-    static TEST_DECODE_CAPS: std::cell::Cell<Option<DecodeCaps>> = const { std::cell::Cell::new(None) };
-}
-
-/// What the native player decodes on this device; None (unknown, or no native player) keeps
-/// Play's order as if every codec decoded in hardware.
-#[allow(dead_code)] // not called yet: nothing probes the decoders for Play's ranking
-pub fn set_decode_caps(caps: Option<DecodeCaps>) {
-    *DECODE_CAPS.write().unwrap_or_else(|e| e.into_inner()) = caps;
-}
-
-/// The decode capabilities Play ranks by (tests: this thread's own, so they never race).
-pub fn decode_caps() -> Option<DecodeCaps> {
-    #[cfg(test)]
-    {
-        TEST_DECODE_CAPS.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        *DECODE_CAPS.read().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
 static_re!(
     ten_bit_tag,
     r"(?i)(?:\b|_)(?:10[ ._-]?BITS?|HI10P?|MAIN[ ._-]?10)(?:\b|_)"
 );
 
-/// Whether a source's video is 10-bit: any HDR or Dolby Vision picture is, and so is a release
-/// tagged 10bit / Hi10P. Untagged SDR counts as 8-bit.
+/// Whether a source's video is 10-bit: as its header says, where Play's check read one that does.
+/// Else any HDR or Dolby Vision picture is, and so is a release tagged 10bit / Hi10P; untagged SDR
+/// counts as 8-bit.
 pub(super) fn is_ten_bit(s: &Source) -> bool {
-    verified_hdr_tier(s) >= 1
-        || dolby_vision().is_match(&s.label)
-        || ten_bit_tag().is_match(&s.label)
+    let told = s.picture.and_then(|p| p.ten_bit);
+    told.unwrap_or_else(|| verified_hdr_tier(s) >= 1 || s.label.tags().ten_bit)
 }
 
 /// A source's picture size: its header's, else its label's resolution (0 x 0: unknown).
@@ -1281,24 +1252,23 @@ fn picture_size(s: &Source) -> (u32, u32) {
 /// How `caps` would decode a source's video: an unknown codec or unknown capabilities count as
 /// hardware, so they never move a source.
 pub fn decode_path(s: &Source, caps: Option<&DecodeCaps>) -> DecodePath {
-    let Some(caps) = caps else {
+    let Some((caps, codec)) = caps.zip(codec_of(s)) else {
         return DecodePath::Hardware;
     };
-    let codec = match effective_codec_tier(s) {
-        3 => caps.av1,
-        2 => caps.hevc,
-        1 => caps.h264,
-        _ => return DecodePath::Hardware,
+    let by: &CodecDecode = match codec {
+        Codec::Av1 => &caps.av1,
+        Codec::Hevc => &caps.hevc,
+        Codec::H264 => &caps.h264,
+        Codec::Vp9 => &caps.vp9,
+        Codec::Older => &caps.older,
     };
-    let ten_bit = is_ten_bit(s);
     let (w, h) = picture_size(s);
-    if CodecDecode::takes(codec.hardware, codec.hardware_10bit, ten_bit, w, h) {
-        DecodePath::Hardware
-    } else if CodecDecode::takes(codec.software, codec.software_10bit, ten_bit, w, h) {
-        DecodePath::Software
-    } else {
-        DecodePath::Unsupported
-    }
+    by.path(is_ten_bit(s), w, h)
+}
+
+/// Nothing on this device can show the source's picture: it is no choice while there is any other.
+pub fn is_undecodable(s: &Source) -> bool {
+    decode_path(s, decode_caps().as_ref()) == DecodePath::Unsupported
 }
 
 /// The Play-order sort key of one source whose file is `size` bytes: smaller plays first.
@@ -1314,7 +1284,7 @@ pub(super) fn order_key_for(
     dolby_vision_screen: bool,
 ) -> OrderKey {
     let tier = lang_tier(lang, None, false, &s.label);
-    let provider = u8::from(s.label.to_uppercase().contains("FREE TRIAL"));
+    let tags = s.label.tags();
     let hdr = verified_hdr_tier(s);
     // Dolby Vision alone (typically profile 5) ranks below SDR on screens without native DV,
     // because without a DV decoder its colours are wrong; on a native DV panel it ranks with HDR.
@@ -1326,24 +1296,24 @@ pub(super) fn order_key_for(
         0 => 1,
         t => t,
     };
-    // A file the native player can't decode goes after every one it can; within one picture
-    // class a hardware-decoded file beats a software-decoded one.
+    // A file nothing here decodes goes after every one that plays; within one picture class a
+    // hardware-decoded file beats a software-decoded one.
     let decode = decode_path(s, decode_caps().as_ref());
     // An upscale or regrade goes after every native file: its 4K and HDR are made up, its size padding.
     (
         s.off_title,
-        tier,
         decode == DecodePath::Unsupported,
-        provider,
+        tier,
+        u8::from(tags.trial),
         dv_penalty,
-        upscaled().is_match(&s.label),
+        tags.upscaled,
         s.quality.is_none(),
         std::cmp::Reverse((
             is_hdr,
             picture_class(s, size),
             decode == DecodePath::Hardware,
             effective_size(s, size),
-            source_tier(&s.label).map_or(-1, i16::from),
+            tags.source_tier.map_or(-1, i16::from),
             hdr_rank,
             effective_codec_tier(s),
         )),
@@ -1368,12 +1338,12 @@ pub(super) enum QualityOrder {
 
 /// One unified total order used for pre-probe optimism, wave early-stop, and final post-probe
 /// selection. `off_title` and connection fit can never be overridden by size.
-/// (off_title, language tier, undecodable, over budget, trial, DV-only, upscaled, unlabelled,
-/// quality). The language tier comes before the budget: an estimate of burst bitrate (VBR peaks,
-/// an assumed runtime) must never put a wrong-language file ahead of one in your language; within
-/// one language tier a file the native player can decode beats one it can't, and a file that fits
-/// the connection still beats one that doesn't.
-pub(super) type UnifiedKey = (bool, u8, bool, bool, u8, bool, bool, bool, QualityOrder);
+/// (off_title, undecodable, language tier, over budget, trial, DV-only, upscaled, unlabelled,
+/// quality). A file this device cannot decode is no better for its language: it shows nothing. The
+/// language tier comes before the budget: an estimate of burst bitrate (VBR peaks, an assumed
+/// runtime) must never put a wrong-language file ahead of one in your language; within one
+/// language tier a file that fits the connection still beats one that doesn't.
+pub(super) type UnifiedKey = (bool, bool, u8, bool, u8, bool, bool, bool, QualityOrder);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unified_key(
@@ -1389,7 +1359,7 @@ pub(super) fn unified_key(
 ) -> UnifiedKey {
     let over = exceeds_budget(s, size, expected_seconds, budget);
     let lang_tier = lang_tier(lang, audio, has_original_lang, &s.label);
-    let provider = u8::from(s.label.to_uppercase().contains("FREE TRIAL"));
+    let tags = s.label.tags();
     let hdr = verified_hdr_tier(s);
     let dv_penalty = hdr == 1 && !dolby_vision_screen;
     let is_hdr = hdr >= 2 || (hdr == 1 && dolby_vision_screen);
@@ -1435,7 +1405,7 @@ pub(super) fn unified_key(
             unverified,
             std::cmp::Reverse((
                 eff,
-                source_tier(&s.label).map_or(-1, i16::from),
+                tags.source_tier.map_or(-1, i16::from),
                 hdr_rank,
                 effective_codec_tier(s),
             )),
@@ -1443,12 +1413,12 @@ pub(super) fn unified_key(
     };
     (
         s.off_title,
-        lang_tier,
         decode == DecodePath::Unsupported,
+        lang_tier,
         over,
-        provider,
+        u8::from(tags.trial),
         dv_penalty,
-        upscaled().is_match(&s.label),
+        tags.upscaled,
         s.quality.is_none(),
         quality,
     )
@@ -1467,8 +1437,8 @@ pub(super) fn optimistic_key(
     dolby_vision_screen: bool,
 ) -> UnifiedKey {
     let optimistic_audio = lang.and_then(|l| {
-        let open = l.key == "english" && !other_language_only(&s.label, l.key);
-        let may_have_it = open || l.matches(&s.label) || multi_audio().is_match(&s.label);
+        let open = l.key == "english" && !s.label.speaks_only_others(l);
+        let may_have_it = open || s.label.speaks(l) || s.label.tags().multi_audio;
         may_have_it.then_some((true, true))
     });
     unified_key(
@@ -1488,15 +1458,7 @@ pub(super) fn optimistic_key(
 pub fn claims_language(s: &Source) -> bool {
     stream_language()
         .and_then(|l| crate::addons::language(&l))
-        .is_some_and(|l| l.matches(&s.label))
-}
-
-/// A label tagged with some language other than `key`, and not as a multi-language release.
-pub(super) fn other_language_only(label: &str, key: &str) -> bool {
-    !multi_audio().is_match(label)
-        && crate::addons::LANGUAGES
-            .iter()
-            .any(|l| l.key != key && l.matches(label))
+        .is_some_and(|l| s.label.speaks(l))
 }
 
 /// The automatic choice: the source that plays, the others to try next ("Another source"),
@@ -1548,21 +1510,21 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     let started = std::time::Instant::now();
     dev_log("autoplay: start");
     ctx.line = Some(line_check());
-    let localized = ctx
-        .localized_lookup
-        .clone()
-        .zip(ctx.preferred_language.clone())
+    // English releases carry the display title already.
+    let language = (ctx.preferred_language.clone()).filter(|l| l != "english");
+    let localized = (ctx.imdb.clone().zip(language))
         .zip(RUNTIME.get())
         .map(|((imdb, lang), rt)| rt.spawn(async move { localized_titles(&imdb, &lang).await }));
-    // Played straight from a card the title's length isn't known yet. It tells an extra from the
-    // film or episode, and `confirmed_same_film` needs it.
-    let length = ctx
-        .length_lookup
+    // Played straight from a card, the title's length isn't known yet, nor the year it first came
+    // out and what else it is called. The length tells an extra from the film or episode, and
+    // `confirmed_same_film` needs it.
+    let details = ctx
+        .details_lookup
         .clone()
         .zip(RUNTIME.get())
-        .map(|(film, rt)| {
-            rt.spawn(async move { parse_runtime_seconds(&title_meta(&film).await.ok()?.runtime) })
-        });
+        .map(|(title, rt)| rt.spawn(async move { title_meta(&title).await.ok() }));
+    // And what this device decodes, should nobody have asked yet.
+    learn_decoders();
     // While slower add-ons answer, only the top 3 exact-title releases are checked ahead, so that
     // what they are is known when the final list arrives, and that a debrid service has begun to
     // fetch what it lacks.
@@ -1607,45 +1569,52 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     tokio::pin!(fetch, early);
     let (mut list, answered) =
         tokio::select! { biased; res = &mut fetch => res, _ = &mut early => fetch.await };
+    decoders_known().await;
     // What is still looked up is waited for only where it can change something: the title in your
-    // language while no release that is recognised is marked with it, and the film's length to tell
-    // the film among those that are marked but not recognised.
-    let known = |ctx: &AutoplayContext| {
-        let mut list = list.clone();
-        classify_sources(&mut list, ctx);
-        list
-    };
+    // language while no release that is recognised is marked with it; the film's details where
+    // releases are refused, maybe for a name or a year that is not known, and its length to tell the
+    // film among those that are marked but not recognised.
+    let whole = list.clone();
+    classify_sources(&mut list, &ctx);
     let latest = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
     let now = tokio::time::Instant::now();
+    let mut learned = false;
     if let Some(lookup) = localized {
         // (Others may be better, under that title: a moment is worth it.)
         let marked = |s: &Source| !s.off_title && playable(s) && label_in_language(s, &ctx);
-        let until = if known(&ctx).iter().any(marked) {
+        let until = if list.iter().any(marked) {
             latest.min(now + LOCALIZED_TITLE_MOMENT)
         } else {
             latest
         };
         if let Ok(Ok(Some(found))) = tokio::time::timeout_at(until, lookup).await {
-            ctx.add_titles(found);
+            learned |= ctx.add_titles(found);
         }
     }
-    if let Some(lookup) = length {
-        let (_, unnamed): (Vec<_>, Vec<_>) = known(&ctx).into_iter().partition(|s| !s.off_title);
-        let until = if same_film_candidates(&unnamed, &ctx).is_empty() {
+    if let Some(lookup) = details {
+        let refused = list.iter().filter(|s| s.off_title && playable(s));
+        let refused: Vec<Source> = refused.cloned().collect();
+        let until = if refused.is_empty() {
             now
-        } else {
+        } else if refused.len() * 2 > list.len() || !same_film_candidates(&refused, &ctx).is_empty()
+        {
             latest
+        } else {
+            latest.min(now + LOCALIZED_TITLE_MOMENT)
         };
-        if let Ok(Ok(found)) = tokio::time::timeout_at(until, lookup).await {
-            ctx.expected_seconds = found;
+        if let Ok(Ok(Some(found))) = tokio::time::timeout_at(until, lookup).await {
+            learned |= ctx.add_details(&found);
         }
     }
-    classify_sources(&mut list, &ctx);
+    if learned {
+        list = whole;
+        classify_sources(&mut list, &ctx);
+    }
     let order = play_order_with_ctx(&list, &ctx);
     let listed = started.elapsed().as_millis();
     if !list
         .iter()
-        .any(|s| s.kind == SourceKind::Direct && !is_3d(&s.label))
+        .any(|s| s.kind == SourceKind::Direct && !s.label.tags().is_3d)
     {
         let reason = match has_stream_addon(kind, video_id).await {
             true if answered => NO_SOURCES,
@@ -1766,7 +1735,8 @@ fn settles_the_search(src: Source, found: &ProbeOutcome, ctx: &AutoplayContext) 
     speaks
         && picture_class(&src, size) == 5 - quality_rank(Some("4K"))
         && verified_hdr_tier(&src) >= 2
-        && !upscaled().is_match(&src.label)
+        && !src.label.tags().upscaled
+        && !is_undecodable(&src)
         && !exceeds_budget(&src, size, ctx.expected_seconds, BandwidthBudget::current())
 }
 
@@ -1782,32 +1752,37 @@ fn label_in_language(s: &Source, ctx: &AutoplayContext) -> bool {
     ctx.preferred_language
         .as_deref()
         .and_then(crate::addons::language)
-        .is_some_and(|l| l.matches(&s.label))
+        .is_some_and(|l| s.label.speaks(l))
 }
 
 /// Films only: the `off_title` releases that may still be the film under its name in the language
 /// asked for ("Meet the Robinsons - I Robinson - Una Famiglia Spaziale (2007) … Ita"). The add-on
 /// offered them for this film, they are marked with the language, and they name the film's exact
-/// year and no other. `confirmed_same_film` then decides by the file itself. English releases carry
-/// the display title, so English never needs this.
+/// year and no other, or its title without the year that tells it from its namesake ("Dune [BluRay
+/// 1080p][Castellano]"). `confirmed_same_film` then decides by the file itself. English releases
+/// carry the display title, so English never needs this.
 fn same_film_candidates(off_title: &[Source], ctx: &AutoplayContext) -> Vec<Source> {
     let Some(want) = ctx.year.filter(|_| {
         ctx.episode_code.is_none() && ctx.preferred_language.as_deref() != Some("english")
     }) else {
         return Vec::new();
     };
-    off_title
-        .iter()
-        .filter(|s| label_in_language(s, ctx) && !wrong_episode_or_kind(s, ctx))
-        .filter(|s| {
-            let mut years = release_year()
-                .find_iter(release_name(s))
-                .filter_map(|y| y.as_str().parse::<i32>().ok())
-                .peekable();
-            years.peek().is_some() && years.all(|y| y == want)
-        })
-        .cloned()
-        .collect()
+    let asked = Asked::new(ctx);
+    let may_be = |s: &&Source| {
+        let names = Names::of(s);
+        let mut years = release_year()
+            .find_iter(release_name(s))
+            .filter_map(|y| y.as_str().parse::<i32>().ok())
+            .peekable();
+        let its_year = |y: i32| y == want || ctx.other_years.contains(&y);
+        !names.is_episode()
+            && match years.peek() {
+                Some(_) => years.all(its_year),
+                None => asked.lacks_its_year(&names),
+            }
+    };
+    let marked = off_title.iter().filter(|s| label_in_language(s, ctx));
+    marked.filter(may_be).cloned().collect()
 }
 
 /// How far a release's length may be from the film's: catalogues round to minutes, and European
@@ -1824,8 +1799,17 @@ pub(super) fn is_same_film(file: &VerifiedSource, expected_seconds: Option<f64>)
             .is_some_and(|(got, want)| (got - want).abs() <= want * SAME_FILM_LENGTH)
 }
 
-/// Opens the best few of `same_film_candidates` and returns those that are (`is_same_film`), the
-/// best first, and behind them what could not be told in time.
+/// The text a release is named by: the file name, else the first line of the add-on's text.
+fn release_name(s: &Source) -> &str {
+    if !s.filename.is_empty() {
+        s.filename.rsplit(['/', '\\']).next().unwrap_or(&s.filename)
+    } else {
+        s.description.lines().next().unwrap_or("")
+    }
+}
+
+/// Opens the best few of `same_film_candidates` and returns those that are (`is_same_film`) and
+/// play here, the best first, and behind them what could not be told in time.
 async fn confirmed_same_film(
     candidates: Vec<Source>,
     ctx: &AutoplayContext,
@@ -1864,7 +1848,7 @@ async fn confirmed_same_film(
         off_title: false,
         ..f.source
     });
-    let best = same.next()?;
+    let best = same.next().filter(|best| !is_undecodable(best))?;
     let untold = candidates
         .into_iter()
         .filter(|c| !found.settled.contains(&probe_key(c)));
@@ -1873,183 +1857,92 @@ async fn confirmed_same_film(
 
 /// Apply title matching, episode matching, and extra-clip filtering in place.
 pub(super) fn classify_sources(list: &mut Vec<Source>, ctx: &AutoplayContext) {
-    if ctx.episode_code.is_none() && ctx.pack_episodes.is_none() {
-        // A film is no season, whatever its name says ("A Complete Unknown").
-        list.iter_mut().for_each(|s| s.pack = false);
-    }
     if !ctx.titles.is_empty() {
-        list.retain(|s| !is_extra_clip_for(s, &ctx.titles, ctx.episode_title.as_deref()));
+        list.retain(|s| !is_extra_clip_for(s, &ctx.titles, &ctx.episode_titles));
     }
-    take_titles_out(list, ctx);
+    let asked = Asked::new(ctx);
     for s in list.iter_mut() {
-        s.off_title = !fits_request(s, ctx);
+        read_names(s, &asked, ctx);
     }
 }
 
-/// Takes the title's own words out of the labels: what is left are the release's tags, so "The
+/// Reads the names of a source once for all they tell: whether it is what was asked for (an
+/// `S01E01` file offered for a film is not, nor a bare film release for an episode, nor another
+/// episode or what came along with it), for how many episodes its size is, and which tags are left
+/// when the title is taken out of its label.
+fn read_names(s: &mut Source, asked: &Asked, ctx: &AutoplayContext) {
+    let told = asked.read(&Names::of(s), s.pack);
+    without_titles(s, asked);
+    s.off_title = told.refused.is_some();
+    if ctx.episode_code.is_some() {
+        // One episode is not as large: it is the size of all there are.
+        s.pack |= told.several || s.size_bytes.is_some_and(|b| b > largest_episode(s));
+        s.spread = told.episodes.map(|n| n as u32);
+    } else {
+        // A film is no season, whatever its name says ("A Complete Unknown").
+        s.pack &= ctx.pack_episodes.is_some();
+    }
+}
+
+#[cfg(test)]
+fn fits_request(s: &Source, ctx: &AutoplayContext) -> bool {
+    let mut s = s.clone();
+    read_names(&mut s, &Asked::new(ctx), ctx);
+    !s.off_title
+}
+#[cfg(test)]
+pub(super) fn wrong_episode(s: &Source, want: (i64, i64)) -> bool {
+    let ctx = AutoplayContext {
+        episode_code: Some(want),
+        ..Default::default()
+    };
+    let told = Asked::new(&ctx).read(&Names::of(s), s.pack);
+    told.refused == Some(super::release::Refused::Episode)
+}
+
+/// Takes the title's own words out of the label: what is left are the release's tags, so "The
 /// Italian Job" is not Italian for its name, "Cam" no camera copy and "Jackass 3D" not in 3D.
 /// The rows shown to the viewer use the name, description and file name, which stay whole.
-fn take_titles_out(list: &mut [Source], ctx: &AutoplayContext) {
-    let mut titles: Vec<Vec<String>> = ctx
-        .titles
-        .iter()
-        .chain(&ctx.episode_title)
-        .map(|t| label_words(t).into_iter().map(|(w, _)| w).collect())
-        .map(|mut t: Vec<String>| {
-            // A release may leave the article out.
-            if t.len() > 1 && t[0] == "the" {
-                t.remove(0);
-            }
-            t
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-    titles.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    for s in list {
-        for title in &titles {
-            s.label = without_title(s, title);
-        }
-    }
-}
-
-/// The words of `text` as titles are compared (no case, accents or apostrophes, "&" is "and"),
-/// each with where it stands in `text`.
-fn label_words(text: &str) -> Vec<(String, std::ops::Range<usize>)> {
-    let mut out: Vec<(String, std::ops::Range<usize>)> = Vec::new();
-    let mut joined = false;
-    for (at, c) in text.char_indices() {
-        let range = at..at + c.len_utf8();
-        if c == '&' {
-            out.push(("and".into(), range));
-            joined = false;
-        } else if c.is_alphanumeric() || (joined && is_combining_mark(c)) {
-            let folded = c
-                .to_lowercase()
-                .flat_map(|l| l.to_string().nfd().collect::<Vec<char>>())
-                .filter(|l| !is_combining_mark(*l));
-            match out.last_mut().filter(|_| joined) {
-                Some((word, r)) => {
-                    word.extend(folded);
-                    r.end = range.end;
-                }
-                None => out.push((folded.collect(), range)),
-            }
-            joined = true;
-        } else if !matches!(c, '\'' | '\u{2019}' | '`') {
-            joined = false;
-        }
-    }
-    out
-}
-
-/// `s.label` without `title`. A title of several words goes wherever it stands; a single word
-/// ("Cam") only where a name starts, so the same word among the release tags still counts.
-fn without_title(s: &Source, title: &[String]) -> String {
-    let label = &s.label;
-    let words = label_words(label);
+fn without_titles(s: &mut Source, asked: &Asked) {
     // Where `source_of` put the add-on's title or description, and the file name.
-    let file_at = label.len().saturating_sub(s.filename.len());
-    let parts = [
+    let file_at = s.label.len().saturating_sub(s.filename.len());
+    let starts = [
         s.name.len() + 1,
         s.name.len() + 2,
         file_at.saturating_sub(1 + s.description.len()),
         file_at,
     ];
-    let starts_part = |i: usize| {
-        let at = words[i].1.start;
-        let before = &label[if i == 0 { 0 } else { words[i - 1].1.end }..at];
-        i == 0
-            || parts.contains(&at)
-            || before.contains(['\n', '/', '\\', ']'])
-            || before.contains(" - ")
-            // An emoji or another mark in front of the name.
-            || before.chars().any(|c| !c.is_ascii() && !c.is_alphanumeric())
-    };
-    let starts_name = |i: usize| starts_part(i) || (words[i - 1].0 == "the" && starts_part(i - 1));
-    let mut out = String::with_capacity(label.len());
+    let titles = asked.titles_in(&s.label, &starts);
+    if titles.is_empty() {
+        return;
+    }
+    let mut left = String::with_capacity(s.label.len());
     let mut kept = 0;
-    let mut i = 0;
-    while i + title.len() <= words.len() {
-        let here = words[i..i + title.len()]
-            .iter()
-            .zip(title)
-            .all(|((w, _), t)| w == t);
-        if here && (title.len() > 1 || starts_name(i)) {
-            out.push_str(&label[kept..words[i].1.start]);
-            kept = words[i + title.len() - 1].1.end;
-            i += title.len();
-        } else {
-            i += 1;
-        }
+    for title in titles {
+        left.push_str(&s.label[kept..title.start]);
+        kept = title.end;
     }
-    out.push_str(&label[kept..]);
-    out
-}
-
-/// Whether a source is the requested title and, for a series, the requested episode.
-fn fits_request(s: &Source, ctx: &AutoplayContext) -> bool {
-    let title_ok = ctx.titles.is_empty()
-        || names_title_any_for(s, &ctx.titles, ctx.year, ctx.episode_code.is_some());
-    title_ok && !wrong_episode_or_kind(s, ctx)
-}
-
-/// A release that is plainly the other kind of title, or another episode: an `S01E01` file
-/// offered for a film ("Fargo.S01E01" under the 1996 film), a bare film release ("Hannibal.2001.
-/// 1080p.BluRay") offered for a series episode, or a named different episode.
-pub(super) fn wrong_episode_or_kind(s: &Source, ctx: &AutoplayContext) -> bool {
-    match ctx.episode_code {
-        Some(ep) => wrong_episode(s, ep) || looks_like_film(s),
-        None => carries_episode_tag(s),
-    }
-}
-
-/// The text a release is named by: the file name, else the first line of the add-on's text.
-fn release_name(s: &Source) -> &str {
-    if !s.filename.is_empty() {
-        s.filename.rsplit(['/', '\\']).next().unwrap_or(&s.filename)
-    } else {
-        s.description.lines().next().unwrap_or("")
-    }
-}
-
-/// The release is named as an episode (`S01E02`, `1x02`) or a whole season: not a film.
-fn carries_episode_tag(s: &Source) -> bool {
-    let name = release_name(s);
-    let title_line = s.description.lines().next().unwrap_or("");
-    [name, title_line]
-        .iter()
-        .any(|text| season_ep_tag().is_match(text) || nxnn_tag().is_match(text))
-}
-static_re!(nxnn_tag, r"(?i)\b\d{1,2}x\d{2,3}\b");
-
-/// Obviously a film for a series request: no season/episode marker anywhere in its text, not a
-/// pack, no air date, no bare anime episode number, and a release year in its file name.
-fn looks_like_film(s: &Source) -> bool {
-    if s.pack || episode_mark().is_match(&s.label) || season_pack().is_match(&s.label) {
-        return false;
-    }
-    let name = release_name(s);
-    let stripped = without_video_ext(name);
-    if air_date().is_match(&stripped) || anime_ep_tag().is_match(&stripped) {
-        return false;
-    }
-    release_year().is_match(&stripped)
+    left.push_str(&s.label[kept..]);
+    s.label = left.into();
 }
 
 /// Classify and sort sources for the manual Source Chooser using `ctx`: on-title direct sources
 /// always come first, while loose add-on matches for another film (e.g. "Judy" returned under
 /// "Digger") are flagged `off_title` and pushed to the bottom.
 pub(super) fn classify_manual_sources_with(list: &mut Vec<Source>, ctx: &AutoplayContext) {
-    take_titles_out(list, ctx);
-    // No screen here shows 3D.
-    list.retain(|s| !is_3d(&s.label));
+    let asked = Asked::new(ctx);
     for s in list.iter_mut() {
-        s.off_title = !fits_request(s, ctx);
+        read_names(s, &asked, ctx);
+        // (Play takes no "Dune [1080p]" for one of the two, the viewer may.)
+        s.off_title &= !asked.lacks_its_year(&Names::of(s));
     }
-    list.sort_by_key(|x| {
+    // No screen here shows 3D.
+    list.retain(|s| !s.label.tags().is_3d);
+    list.sort_by_cached_key(|x| {
         (
             x.off_title,
             x.kind != SourceKind::Direct,
+            is_undecodable(x),
             quality_rank(x.quality),
         )
     });
@@ -2631,15 +2524,17 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     ));
     let in_language = lang.is_none_or(|l| match ranked[0].audio {
         Some((has, _)) => has,
-        None => l.matches(&ranked[0].source.label),
+        None => ranked[0].source.label.speaks(l),
     });
     let mut ranked = ranked.into_iter();
     let best = ranked.next().map(|w| w.source);
-    // The files that work, then everything not known to fail; your language before the others.
-    let mut rest: Vec<(u8, Source)> = ranked
+    // The files that work, then everything not known to fail; your language before the others, and
+    // last what nothing here decodes.
+    let place = |tier: u8, s: Source| ((is_undecodable(&s), tier), s);
+    let mut rest: Vec<((bool, u8), Source)> = ranked
         .map(|w| {
             let tier = lang_tier(lang, w.audio, w.has_original_lang, &w.source.label);
-            (tier, w.source)
+            place(tier, w.source)
         })
         .collect();
     // (One that says nothing of its language is no better than one that was found to work with the
@@ -2649,11 +2544,11 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             .into_iter()
             .filter(|c| !settled.contains(&probe_key(c)))
             .map(|c| match lang_tier(lang, None, false, &c.label) {
-                1 => (2, c),
-                tier => (tier, c),
+                1 => place(2, c),
+                tier => place(tier, c),
             }),
     );
-    rest.sort_by_key(|(tier, _)| *tier);
+    rest.sort_by_key(|(place, _)| *place);
     Pick {
         best,
         rest: rest.into_iter().map(|(_, s)| s).collect(),
@@ -2677,7 +2572,7 @@ fn best_of_other_languages(
     let may_do = |g: &&ReleaseGroup| match tier(g) {
         0 => false,
         1 => true,
-        _ => original.is_some_and(|o| o.matches(&g.mirrors[0].label)),
+        _ => original.is_some_and(|o| g.mirrors[0].label.speaks(o)),
     };
     let rest = groups.iter().skip(PROBE_FIRST);
     rest.filter(may_do).take(2).cloned().collect()
@@ -2766,8 +2661,8 @@ pub(super) fn rank_by_audio(
 pub(super) type RemuxClass = (Option<&'static str>, bool, bool, bool);
 pub(super) fn remux_class(s: &Source) -> Option<RemuxClass> {
     let hdr = verified_hdr_tier(s);
-    (source_tier(&s.label) == Some(4))
-        .then(|| (s.quality, hdr >= 2, hdr == 1, upscaled().is_match(&s.label)))
+    let tags = s.label.tags();
+    (tags.source_tier == Some(4)).then_some((s.quality, hdr >= 2, hdr == 1, tags.upscaled))
 }
 
 /// Working remuxes of the best one's class wanted before probing stops, so their audio can decide.
@@ -3034,7 +2929,7 @@ fn headers_for<'a>(src: &'a Source, target: &str) -> impl Iterator<Item = (&'a s
     let all = same_origin(&src.url, target);
     src.headers
         .iter()
-        .filter(move |(k, _)| all || is_public_header(k))
+        .filter(move |(k, _)| !is_request_header(k) && (all || is_public_header(k)))
         .map(|(k, v)| (k.as_str(), v.as_str()))
 }
 
@@ -3316,9 +3211,18 @@ pub(super) async fn file_header_with_client_full(
     // A long film's index is larger than either read, nearly all of it sample tables.
     if let Some((index, _)) = crate::tracks::mp4_index(&head) {
         let target = resolved.as_deref().unwrap_or(&src.url);
-        if let Some(moov) = walk_mp4_index(http, &src, target, &head, index).await {
+        if let Some((moov, whole)) = walk_mp4_index(http, &src, target, &head, index).await {
+            let mut tracks = crate::tracks::audio_tracks(&moov);
+            if let Some(tracks) = tracks.as_mut().filter(|_| !whole) {
+                // (Another language may be in what was not read.)
+                tracks.push(crate::tracks::AudioTrack {
+                    lang: String::new(),
+                    name: String::new(),
+                    commentary: false,
+                });
+            }
             return (
-                crate::tracks::audio_tracks(&moov),
+                tracks,
                 crate::tracks::picture(&moov),
                 crate::tracks::video_codec(&moov),
                 resolved,
@@ -3331,24 +3235,29 @@ pub(super) async fn file_header_with_client_full(
 }
 
 /// Reads the MP4 index at `at` box by box, skipping its sample tables: a small MP4 with the same
-/// tracks, or None when it cannot be read to its end.
+/// tracks, and whether those are all. None when nothing can be read.
 async fn walk_mp4_index(
     http: &reqwest::Client,
     src: &Source,
     target: &str,
     head: &[u8],
     at: u64,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, bool)> {
     /// A track's own description comes first and is a few KB.
     const PART: u64 = 16 * 1024;
-    /// Requests for one index: a film has a handful of tracks.
-    const MOST_READS: usize = 12;
+    /// Subtitles have small tables, and a film may have forty of them: once there, many are read at
+    /// a time.
+    const SMALL_TRACK: u64 = 96 * 1024;
+    const MANY_TRACKS: u64 = 256 * 1024;
+    /// Requests for one index: the picture's, one for each audio track, and the subtitles'.
+    const MOST_READS: usize = 14;
     let mut reads = 0;
     // The bytes at hand and where they start.
     let mut window = (0u64, head.to_vec());
     let mut out = crate::tracks::IndexParts::default();
     let mut at = at;
     let mut end = at + 8;
+    let mut len = PART;
     while at < end {
         let have = window
             .0
@@ -3362,10 +3271,13 @@ async fn walk_mp4_index(
             .unwrap_or_default();
         if !out.enough(&part, PART as usize) {
             reads += 1;
-            if reads > MOST_READS {
-                return None;
-            }
-            let bytes = read_range(http, src, target, at, PART).await?;
+            let bytes = match reads <= MOST_READS {
+                true => read_range(http, src, target, at, len).await,
+                false => None,
+            };
+            let Some(bytes) = bytes else {
+                return out.has_tracks().then(|| (out.finish(), false));
+            };
             window = (at, bytes);
             part = from(&window)?;
         }
@@ -3373,9 +3285,11 @@ async fn walk_mp4_index(
         if let Some(index_end) = step.index_size {
             end = at.checked_add(index_end)?;
         }
+        let small = (PART / 8..SMALL_TRACK).contains(&step.skip);
+        len = if small { MANY_TRACKS } else { PART };
         at = at.checked_add(step.skip)?;
     }
-    Some(out.finish())
+    Some((out.finish(), true))
 }
 
 /// `len` bytes of a file from `start` (fewer at its end); None when the server does not send them.
@@ -3650,7 +3564,7 @@ pub(super) async fn probe_wave(
                         src.size = Some(binary_size(bytes as f64));
                         src.declared_size = true;
                         src.labelled_bytes = None;
-                        src.pack = false;
+                        (src.pack, src.spread) = (false, None);
                     }
                     return (
                         i,
@@ -3875,13 +3789,8 @@ pub fn no_source_message(reason: Option<&str>) -> &'static str {
 mod unit_tests {
     use super::*;
 
-    /// Runs `f` with this thread's Play ranking seeing `caps` as the device's decoders.
-    fn with_decode_caps<T>(caps: Option<DecodeCaps>, f: impl FnOnce() -> T) -> T {
-        TEST_DECODE_CAPS.with(|c| c.set(caps));
-        let out = f();
-        TEST_DECODE_CAPS.with(|c| c.set(None));
-        out
-    }
+    use super::super::decodes::tests::with_decode_caps;
+    use veylo_player::decoders::MaxPicture;
 
     fn named(title: &str) -> Source {
         source_of(
@@ -4010,7 +3919,9 @@ mod unit_tests {
             DecodeCaps {
                 h264: sized,
                 hevc: sized,
+                vp9: sized,
                 av1: sized,
+                older: sized,
             },
         ] {
             let after = with_decode_caps(Some(caps), || {
@@ -4035,7 +3946,9 @@ mod unit_tests {
         let sw = DecodeCaps {
             h264: every_sw,
             hevc: every_sw,
+            vp9: every_sw,
             av1: every_sw,
+            older: every_sw,
         };
         assert_eq!(
             with_decode_caps(Some(sw), || (
@@ -4214,6 +4127,7 @@ mod unit_tests {
                 transfer: Transfer::Pq,
                 dolby_vision: None,
                 seconds: Some(7200.0),
+                ten_bit: None,
             },
         );
         let labeled_hdr = source_of(
@@ -4713,6 +4627,7 @@ mod unit_tests {
             transfer: Transfer::Sdr,
             dolby_vision: None,
             seconds: Some(150.0),
+            ten_bit: None,
         };
         let feature_pic = Picture {
             width: 3840,
@@ -4720,6 +4635,7 @@ mod unit_tests {
             transfer: Transfer::Pq,
             dolby_vision: None,
             seconds: Some(6200.0),
+            ten_bit: None,
         };
         assert!(!duration_plausible(&trailer_pic, Some(6600.0), false));
         assert!(duration_plausible(&feature_pic, Some(6600.0), false));
@@ -5085,11 +5001,11 @@ mod match_tests {
             .pack
         );
         let bts = mk("Show.S01E03.Behind.the.Scenes.1080p.WEB.mkv", 1_000_000_000);
-        assert!(is_extra_clip_for(&bts, &["Show".into()], None));
+        assert!(is_extra_clip_for(&bts, &["Show".into()], &[]));
         assert!(!is_extra_clip_for(
             &bts,
             &["Show".into()],
-            Some("Behind the Scenes")
+            &["Behind the Scenes".into()]
         ));
     }
 
@@ -5477,7 +5393,8 @@ mod play_tests {
         let ctx = titled("Shang-Chi and the Legend of the Ten Rings", 2021);
         let mut list = vec![named(film, 9)];
         classify_sources(&mut list, &ctx);
-        assert!(!other_language_only(&list[0].label, "italian"));
+        let italian = crate::addons::language("italian").unwrap();
+        assert!(!list[0].label.speaks_only_others(italian));
         assert_eq!(list[0].filename, film, "what the viewer reads is whole");
     }
 
@@ -5699,8 +5616,9 @@ mod play_tests {
         assert_eq!(said.len(), 7, "each reason has its own words");
     }
 
-    /// A two-hour film's MP4: an index far larger than the head, or after the media data.
-    fn long_mp4(index_first: bool) -> Vec<u8> {
+    /// A two-hour film's MP4: an index far larger than the head, or after the media data; and with so
+    /// many dubs and subtitles.
+    fn long_mp4(index_first: bool, dubs: usize, subtitles: usize) -> Vec<u8> {
         fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
             let mut v = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
             v.extend(kind);
@@ -5733,7 +5651,13 @@ mod play_tests {
         let mut moov = atom(b"mvhd", &mvhd);
         moov.extend(track(b"vide", b"und", &atom(b"hvc1", &picture), 1_400_000));
         moov.extend(track(b"soun", b"eng", &atom(b"mp4a", &[0; 28]), 700_000));
+        for _ in 0..dubs {
+            moov.extend(track(b"soun", b"fra", &atom(b"mp4a", &[0; 28]), 700_000));
+        }
         moov.extend(track(b"soun", b"ita", &atom(b"mp4a", &[0; 28]), 700_000));
+        for _ in 0..subtitles {
+            moov.extend(track(b"text", b"eng", &atom(b"tx3g", &[0; 28]), 24_000));
+        }
         let mut file = atom(b"ftyp", b"isom0000");
         let media = atom(b"mdat", &[0; 3_000_000]);
         let moov = atom(b"moov", &moov);
@@ -5751,8 +5675,15 @@ mod play_tests {
     fn the_language_of_a_long_mp4_is_read() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         run(async {
-            for index_first in [true, false] {
-                let file = std::sync::Arc::new(long_mp4(index_first));
+            let films = [
+                (true, 0, 0),
+                (false, 0, 0),
+                (true, 0, 40),
+                (false, 0, 40),
+                (true, 15, 9),
+            ];
+            for (index_first, dubs, subtitles) in films {
+                let file = std::sync::Arc::new(long_mp4(index_first, dubs, subtitles));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let served = file.clone();
@@ -5790,8 +5721,15 @@ mod play_tests {
                 let (tracks, picture, codec, ..) =
                     file_header_with_client_full(&client, src, None, total, None).await;
                 server.abort();
-                let langs: Vec<String> = tracks.unwrap().into_iter().map(|t| t.lang).collect();
-                assert_eq!(langs, ["eng", "ita"]);
+                let tracks = tracks.unwrap();
+                if dubs == 0 {
+                    let langs: Vec<&str> = tracks.iter().map(|t| t.lang.as_str()).collect();
+                    assert_eq!(langs, ["eng", "ita"], "{subtitles} subtitles");
+                } else {
+                    // Too many to read them all: what was found counts, what was not is not known.
+                    assert_eq!(crate::tracks::in_language(&tracks, "english"), Some(true));
+                    assert_eq!(crate::tracks::in_language(&tracks, "italian"), None);
+                }
                 let picture = picture.unwrap();
                 assert_eq!((picture.width, picture.height), (3840, 2160));
                 assert_eq!(picture.seconds, Some(7200.0));

@@ -5,9 +5,10 @@
 //! Nothing here logs addon URLs, request bodies or credentials.
 //!
 //! This file holds core access, catalogues, the title page, Picks, Search and viewing history;
-//! `sources` (Play's choice), `subtitles` (online subtitles, skip times), `metadata` (posters,
-//! BetterPosters, TMDB, TVmaze) and `store` (settings, search history) hold the
-//! rest, all re-exported here as `crate::backend::*`.
+//! `sources` (Play's choice; `release` reads the names of what is offered, `decodes` knows what the
+//! device plays), `subtitles` (online subtitles, skip times), `metadata` (posters, BetterPosters,
+//! TMDB, TVmaze) and `store` (settings, search history) hold the rest, all re-exported here as
+//! `crate::backend::*`.
 
 use crate::{lang::say, picks_rules::Style};
 use anyhow::{anyhow, Context, Result};
@@ -24,8 +25,11 @@ use std::{
 use tokio::runtime::Runtime;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
+/// A pattern whose word boundaries are those of plain letters. With the ones of every alphabet a
+/// label with an emoji in it (nearly all have a flag) takes thirty times as long, and "国语1080p" has
+/// none in front of its resolution.
 fn re(pattern: &str) -> regex::Regex {
-    regex::Regex::new(pattern).expect("static pattern")
+    regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("static pattern")
 }
 macro_rules! static_re {
     ($name:ident, $pat:expr) => {
@@ -40,6 +44,7 @@ use answers::Answer;
 mod account;
 mod answers;
 mod aside;
+mod decodes;
 mod downloads;
 mod home_snapshot;
 mod line;
@@ -48,6 +53,7 @@ mod metadata;
 mod open;
 mod people;
 mod ratings;
+mod release;
 mod releases;
 mod sources;
 mod store;
@@ -56,6 +62,7 @@ mod telemetry;
 mod trail;
 pub use account::*;
 pub use aside::*;
+pub use decodes::*;
 pub use downloads::*;
 pub use home_snapshot::*;
 pub use line::*;
@@ -229,6 +236,7 @@ pub fn init() -> Result<()> {
     set_telemetry_enabled(saved["telemetry_enabled"].as_bool().unwrap_or(false));
     set_prefetch_sources_enabled(saved["prefetch_sources"].as_bool().unwrap_or(false));
     set_max_bitrate_mbps(parse_max_bitrate(&saved));
+    set_hardware_decoding(saved["hwdec_mode"] != "no");
     set_stream_language(Some(audio_language(&saved)));
     crate::lang::set(app_language(&saved["app_language"]).as_deref());
     RUNTIME
@@ -1036,9 +1044,18 @@ pub struct Episode {
     pub season: i64,
     pub number: i64,
     pub title: String,
+    /// Its name in the catalogue, where `title` is that in the interface's language (else empty).
+    pub original_title: String,
     pub thumbnail: String,
     pub overview: String,
     pub released: String,
+}
+impl Episode {
+    /// The names its files go by.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        let names = [&self.title, &self.original_title].map(|t| t.trim());
+        names.into_iter().filter(|t| !t.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -1068,6 +1085,60 @@ pub struct TitleMeta {
     pub description: String,
     /// Original and alternate titles when provided by the add-on or BetterPosters.
     pub alt_titles: Vec<String>,
+}
+
+impl TitleMeta {
+    /// The year it first came out anywhere.
+    pub(crate) fn first_year(&self) -> Option<i32> {
+        let mut words = self.released.split(|c: char| !c.is_ascii_digit());
+        let year = words.find(|w| w.len() == 4)?.parse().ok()?;
+        (1870..2200).contains(&year).then_some(year)
+    }
+    /// What is spoken in it (a key of `addons::LANGUAGES`): as the catalogue says, else as where
+    /// it is from.
+    pub(crate) fn original_language(&self) -> Option<&'static str> {
+        language_key_of(&self.language).or_else(|| spoken_in(&self.country))
+    }
+}
+/// The language of the first of these countries.
+fn spoken_in(countries: &str) -> Option<&'static str> {
+    Some(match countries.split([',', '/']).next()?.trim() {
+        "United States"
+        | "United States of America"
+        | "USA"
+        | "United Kingdom"
+        | "UK"
+        | "Canada"
+        | "Australia"
+        | "New Zealand"
+        | "Ireland" => "english",
+        "Italy" => "italian",
+        "Spain" => "spanish",
+        "Mexico" | "Argentina" | "Chile" | "Colombia" | "Peru" | "Uruguay" => "latino",
+        "France" => "french",
+        "Germany" | "West Germany" | "Austria" => "german",
+        "Portugal" | "Brazil" => "portuguese",
+        "Netherlands" => "dutch",
+        "Poland" => "polish",
+        "Russia" | "Soviet Union" => "russian",
+        "Ukraine" => "ukrainian",
+        "Turkey" | "Türkiye" => "turkish",
+        "Greece" => "greek",
+        "Sweden" => "swedish",
+        "Denmark" => "danish",
+        "Norway" => "norwegian",
+        "Finland" => "finnish",
+        "Czech Republic" | "Czechia" => "czech",
+        "Hungary" => "hungarian",
+        "Romania" => "romanian",
+        "Egypt" | "Lebanon" | "Saudi Arabia" => "arabic",
+        "Israel" => "hebrew",
+        "India" => "hindi",
+        "Japan" => "japanese",
+        "South Korea" | "Korea" => "korean",
+        "China" | "Hong Kong" | "Hong Kong SAR China" | "Taiwan" => "chinese",
+        _ => return None,
+    })
 }
 
 fn names(meta: &Value, field: &str, link_category: &str) -> Vec<String> {
@@ -1128,6 +1199,7 @@ fn episodes_from_meta(meta: &Value) -> Vec<Episode> {
                 title: Some(s(e, "title"))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| s(e, "name")),
+                original_title: s(e, "original_title"),
                 thumbnail: s(e, "thumbnail"),
                 overview: Some(s(e, "overview"))
                     .filter(|t| !t.is_empty())
@@ -1682,32 +1754,20 @@ pub fn language_key_of(raw: &str) -> Option<&'static str> {
         .map(|l| l.key)
 }
 
-/// True when `s` names ANY of `titles` (display title, original title, or localized alias).
-/// Secondary/alternate titles (`titles[1..]`) on movies with a known `year` require an explicit
-/// matching year (±1) right after the title so a working title or short alias (e.g. "Judy" for
-/// Digger 2026) can never match a year-less release of an older film (`Judy.BDRemux.1080p.pk.mkv`).
-#[cfg_attr(not(test), allow(dead_code))]
+/// True when `s` names ANY of `titles` (display title, original title, or localized alias): see
+/// `release::Asked`.
+#[cfg(test)]
 pub fn names_title_any(s: &Source, titles: &[String], year: Option<i32>) -> bool {
-    names_title_any_for(s, titles, year, false)
+    let ctx = AutoplayContext {
+        titles: titles.to_vec(),
+        year,
+        ..Default::default()
+    };
+    release::Asked::new(&ctx).is_named_in(&release::Names::of(s))
 }
-
-/// `names_title_any`, for a film (`series` false) or a series: a series' `year` is its first-air
-/// year, and a release naming an earlier year is another show ("Hannibal.2001" for Hannibal 2013);
-/// later years are just a season's. A series' alternate titles don't need a year in the release.
-pub(super) fn names_title_any_for(
-    s: &Source,
-    titles: &[String],
-    year: Option<i32>,
-    series: bool,
-) -> bool {
-    if titles.is_empty() {
-        return true;
-    }
-    titles
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !t.trim().is_empty())
-        .any(|(idx, t)| names_title_inner(s, t, year, idx > 0 && year.is_some() && !series, series))
+#[cfg(test)]
+pub fn names_title(s: &Source, title: &str, year: Option<i32>) -> bool {
+    names_title_any(s, &[title.to_owned()], year)
 }
 
 /// Build an `AutoplayContext` synchronously from everything already cached in memory for `media`
@@ -1720,26 +1780,12 @@ pub fn autoplay_context_for_media(
 ) -> AutoplayContext {
     let meta = cached_title_meta(media);
     let art = cached_title_artwork(media).or_else(|| cached_artwork(media));
-    let mut titles = vec![media.name.clone()];
-    let mut push_title = |t: &str| {
-        let t = t.trim();
-        if !t.is_empty() && !titles.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-            titles.push(t.to_owned());
-        }
-    };
-    for field in ["original_title", "original_name"] {
-        push_title(&s(&media.raw, field));
-    }
-    if let Some(m) = &meta {
-        for t in &m.alt_titles {
-            push_title(t);
-        }
-    }
-    if let Some(a) = &art {
-        for t in &a.alt_titles {
-            push_title(t);
-        }
-    }
+    let mut names = vec![
+        s(&media.raw, "original_title"),
+        s(&media.raw, "original_name"),
+    ];
+    names.extend(meta.iter().flat_map(|m| m.alt_titles.clone()));
+    names.extend(art.iter().flat_map(|a| a.alt_titles.clone()));
 
     // Always prioritize free metadata (TitleMeta from BetterPosters/Cinemeta, Media.raw, TVmaze/Wikidata)
     // before falling back to optional TMDB fields.
@@ -1765,35 +1811,31 @@ pub fn autoplay_context_for_media(
                 .and_then(|a| a.original_language.as_deref())
                 .and_then(language_key_of)
         })
+        .or_else(|| meta.as_ref().and_then(TitleMeta::original_language))
         .map(str::to_owned);
 
     // Settings' language, as in the player. Older versions remembered an audio language per title;
     // nothing can change those any more, so they must not outrank the setting.
     let preferred_language = stream_language();
-    // English releases carry the display title already.
-    let localized_lookup = preferred_language
-        .as_deref()
-        .filter(|l| *l != "english")
-        .and_then(|_| imdb_of(media));
+    let imdb = imdb_of(media);
+    if let Some(imdb) = &imdb {
+        let localized = |language| cached_localized_titles(imdb, language);
+        names.extend(
+            preferred_language
+                .as_deref()
+                .map_or_else(Vec::new, localized),
+        );
+        // And what the index inside the app has, which nobody has to be asked for.
+        names.extend(crate::atlas::names(imdb).into_iter().map(str::to_owned));
+    }
 
     let episode_code = parse_video_episode(video_id);
-    let episode_title = meta
-        .as_ref()
-        .and_then(|m| m.episodes.iter().find(|e| e.id == video_id))
-        .map(|e| e.title.clone())
-        .filter(|t| !t.trim().is_empty());
+    let episode = (meta.as_ref()).and_then(|m| m.episodes.iter().find(|e| e.id == video_id));
+    let episode_titles = episode.map_or_else(Vec::new, |e| e.names().map(str::to_owned).collect());
 
-    // How many there are of a season, for the size of one of them.
-    let pack_episodes = pack_episodes.or_else(|| {
-        let (season, _) = episode_code?;
-        let all = &meta.as_ref()?.episodes;
-        let count = all.iter().filter(|e| e.season == season).count();
-        (count > 1).then_some(count)
-    });
-
-    let length_lookup = expected_seconds.is_none().then(|| media.clone());
     let mut ctx = AutoplayContext {
-        titles,
+        titles: vec![media.name.clone()],
+        imdb,
         // A film's year, a show's first-air year: both tell same-named titles apart.
         year: media.first_year(),
         pack_episodes,
@@ -1801,20 +1843,22 @@ pub fn autoplay_context_for_media(
         preferred_language,
         original_language,
         episode_code,
-        episode_title,
+        episode_titles,
+        country: meta
+            .as_ref()
+            .map_or_else(String::new, |m| m.country.clone()),
+        anime: is_anime_id(video_id),
         strict_title: true,
-        localized_lookup,
-        length_lookup,
-        line: None,
+        // (Known without its length, it has none to be looked up.)
+        details_lookup: meta.is_none().then(|| media.clone()),
+        ..Default::default()
     };
-    if let Some((imdb, lang)) = ctx
-        .localized_lookup
-        .as_ref()
-        .zip(ctx.preferred_language.as_ref())
-    {
-        let known = cached_localized_titles(imdb, lang);
-        ctx.add_titles(known);
+    if let Some((meta, want)) = meta.as_ref().zip(episode_code) {
+        ctx.add_episodes(&meta.episodes, want);
     }
+    ctx.add_year(meta.as_ref().and_then(TitleMeta::first_year));
+    ctx.add_year(ctx.imdb.as_deref().and_then(crate::atlas::first_year));
+    ctx.add_titles(names);
     ctx
 }
 
@@ -1825,18 +1869,19 @@ pub async fn learn_localized_titles(media: &Media) {
     }
 }
 
+fn is_anime_id(video_id: &str) -> bool {
+    let catalogue = video_id.split(':').next().unwrap_or("");
+    ["kitsu", "mal", "anilist", "anidb"]
+        .iter()
+        .any(|a| catalogue.eq_ignore_ascii_case(a))
+}
+
 /// Extract `(season, episode)` from a Stremio series video id such as `"tt0903747:1:2"`.
 /// Anime catalogs (`kitsu:123:5`, `mal:123:5`) number episodes absolutely in a one-season series
 /// whose first part is the show's id: that is season 1, episode 5.
 pub fn parse_video_episode(video_id: &str) -> Option<(i64, i64)> {
     let parts: Vec<&str> = video_id.split(':').collect();
-    let anime = parts.first().is_some_and(|p| {
-        matches!(
-            p.to_ascii_lowercase().as_str(),
-            "kitsu" | "mal" | "anilist" | "anidb"
-        )
-    });
-    if anime {
+    if is_anime_id(video_id) {
         let e: i64 = parts.get(2)?.parse().ok()?;
         return (e > 0).then_some((1, e));
     }
@@ -1849,198 +1894,6 @@ pub fn parse_video_episode(video_id: &str) -> Option<(i64, i64)> {
     }
     None
 }
-
-/// Whether a release names this title: its file name, or a line of its torrent name, starts with
-/// the title's words (leading "[site]" and "www.site - " tags and a first "The" aside) and has
-/// more after them; for a film, a year right after the title is within one of `year`. A line
-/// that is only the title — or only `Title (Year)` with no release tags — says nothing (add-ons
-/// often print the requested title and year as a header line). A translated title may come first:
-/// "Kód 3 - Code 3 (2024)", "Код 3 / Code 3 (2025)".
-#[cfg(test)]
-pub fn names_title(s: &Source, title: &str, year: Option<i32>) -> bool {
-    names_title_inner(s, title, year, false, false)
-}
-
-fn names_title_inner(
-    s: &Source,
-    title: &str,
-    year: Option<i32>,
-    require_year: bool,
-    series: bool,
-) -> bool {
-    fn words(text: &str) -> Vec<String> {
-        let mut t = text.trim();
-        loop {
-            if let Some(rest) = t
-                .strip_prefix('[')
-                .and_then(|r| r.split_once(']'))
-                .map(|(_, r)| r.trim_start())
-            {
-                t = rest;
-                continue;
-            }
-            if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
-                if let Some((_, rest)) = t.split_once(" - ") {
-                    t = rest.trim_start();
-                    continue;
-                }
-            }
-            break;
-        }
-        // "Schindler's" and "Schindlers", "Fast & Furious" and "Fast and Furious" are the same words.
-        let t = t.replace(['\'', '\u{2019}', '`'], "").replace('&', " and ");
-        let mut w = search_words(&t);
-        if w.first().is_some_and(|f| f == "the") {
-            w.remove(0);
-        }
-        w
-    }
-    fn year_fits(want: i32, got: i32, series: bool) -> bool {
-        if series {
-            got + 1 >= want
-        } else {
-            (want - got).abs() <= 1
-        }
-    }
-    fn line_matches(
-        line: &str,
-        wanted: &[String],
-        year: Option<i32>,
-        require_year: bool,
-        series: bool,
-    ) -> bool {
-        let w = words(line);
-        if w.len() <= wanted.len() || w[..wanted.len()] != wanted[..] {
-            return false;
-        }
-        // What follows the title must not make it another one ("The Dark Knight Rises"): a year
-        // (the film's, give or take one, with release info after it so a bare "Title (2026)"
-        // add-on header line is rejected), a season or episode, or a release tag.
-        let next = w[wanted.len()].as_str();
-        match next
-            .parse::<i32>()
-            .ok()
-            .filter(|y| (1900..2100).contains(y))
-        {
-            Some(got) => {
-                w.len() > wanted.len() + 1 && year.is_none_or(|want| year_fits(want, got, series))
-            }
-            None => {
-                !require_year
-                    && (release_word().is_match(next)
-                        || language_then_release(&w[wanted.len()..], year, series))
-            }
-        }
-    }
-    /// "iTALiAN.1080p": a language straight after the title belongs to the release only when
-    /// release info follows ("The Italian Job" is not a film called "The").
-    fn language_then_release(after: &[String], year: Option<i32>, series: bool) -> bool {
-        static_re!(
-            audio_or_file_word,
-            r"^(?:ac3|eac3|aac|dts|dtshd|ddp?\d*|truehd|atmos|dvdrip|hdrip|hdtvrip|md|ld|sub|subs|mkv|mp4|m4v|avi|ts)$"
-        );
-        let mut rest = after
-            .iter()
-            .skip_while(|t| crate::addons::is_language_word(t));
-        crate::addons::is_language_word(&after[0])
-            && rest.next().is_none_or(|t| {
-                match t.parse::<i32>().ok().filter(|y| (1900..2100).contains(y)) {
-                    Some(got) => year.is_none_or(|want| year_fits(want, got, series)),
-                    None => release_word().is_match(t) || audio_or_file_word().is_match(t),
-                }
-            })
-    }
-    fn segment_matches(
-        line: &str,
-        wanted: &[String],
-        year: Option<i32>,
-        require_year: bool,
-        series: bool,
-    ) -> bool {
-        std::iter::once(line)
-            .chain(
-                [" - ", " / "]
-                    .into_iter()
-                    .filter_map(|sep| line.split_once(sep).map(|(_, rest)| rest)),
-            )
-            .any(|seg| line_matches(seg, wanted, year, require_year, series))
-    }
-    let wanted = words(title);
-    if wanted.is_empty() {
-        return true;
-    }
-    let file = s.filename.rsplit(['/', '\\']).next().unwrap_or("");
-    if !file.is_empty() && segment_matches(file, &wanted, year, require_year, series) {
-        return true;
-    }
-    // For a movie with an explicit filename, never let a description header rescue a file that
-    // plainly names a different year or a completely different movie (e.g. `Judy.BDRemux.1080p.pk.mkv`
-    // under a `Digger (2026)` add-on header). Bilingual releases whose description line names both
-    // the file's leading title word and the wanted title (e.g. "Kód 3 - Code 3 (2024)") still pass.
-    let mut file_title_lead: Option<String> = None;
-    if !file.is_empty() {
-        let fw = words(file);
-        if let Some(want) = year {
-            // Years before the first season/episode tag only: an episode's own title may be a year.
-            let file_years: Vec<i32> = fw
-                .iter()
-                .skip(1)
-                .take_while(|t| !is_episode_word(t))
-                .filter_map(|t| t.parse::<i32>().ok().filter(|y| (1900..2100).contains(y)))
-                .collect();
-            if !file_years.is_empty() && !file_years.iter().any(|&y| year_fits(want, y, series)) {
-                return false;
-            }
-            // Detect a named movie file (non-generic leading word followed by a year or release tag).
-            let first = fw.first().map(String::as_str).unwrap_or("");
-            let generic = first.is_empty()
-                || first.chars().all(|c| c.is_ascii_digit())
-                || matches!(
-                    first,
-                    "video"
-                        | "movie"
-                        | "film"
-                        | "stream"
-                        | "index"
-                        | "master"
-                        | "playlist"
-                        | "play"
-                        | "media"
-                )
-                || release_word().is_match(first);
-            let looks_like_release = !generic
-                && fw.iter().skip(1).any(|t| {
-                    t.parse::<i32>()
-                        .ok()
-                        .is_some_and(|y| (1900..2100).contains(&y))
-                        || release_word().is_match(t)
-                });
-            if looks_like_release {
-                file_title_lead = Some(first.to_owned());
-            }
-        }
-    }
-    s.description.lines().any(|line| {
-        if !segment_matches(line, &wanted, year, require_year, series) {
-            return false;
-        }
-        match &file_title_lead {
-            Some(lead) => words(line).iter().any(|w| w == lead),
-            None => true,
-        }
-    })
-}
-fn is_episode_word(word: &str) -> bool {
-    static_re!(
-        episode_word,
-        r"^(?:s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|\d{1,2}x\d{2,3})$"
-    );
-    episode_word().is_match(word)
-}
-static_re!(
-    release_word,
-    r"^(?:s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|\d{1,2}x\d{2,3}|season|stagione|stagioni|series|complete|\d{3,4}p|4k|8k|uhd|fhd|hd|sdr|hdr\d*|hdr10plus|dv|dovi|bluray|blu|bdrip|brrip|bdremux|remux|web|webdl|webrip|dl|hdtv|imax|extended|unrated|uncut|remastered|theatrical|directors|criterion|proper|repack|hybrid|multi|dual|x264|x265|h264|h265|hevc|avc|av1|10bit|ita|eng|fre|french|ger|german|spa|spanish|latino|rus|jpn|kor|us|uk)$"
-);
 
 fn search_words(text: &str) -> Vec<String> {
     let folded: String = text
@@ -2867,13 +2720,14 @@ mod tests {
 
     #[test]
     fn better_posters_metadata_over_the_addons() {
-        let addon = json!({"runtime": "1 min", "description": "Cinemeta's", "cast": ["A"], "trailers": [{"source": "x", "type": "Trailer"}],
+        let addon = json!({"runtime": "1 min", "description": "Cinemeta's", "country": "Italy, France", "cast": ["A"], "trailers": [{"source": "x", "type": "Trailer"}],
             "videos": [{"id": "tt1:1:1", "season": 1, "episode": 1, "name": "Pilot", "thumbnail": ""}, {"id": "tt1:1:2", "season": 1, "episode": 2, "name": "Two"}]});
-        let bp = json!({"runtime": "44 min", "description": "", "imdbRating": "8.2", "trailers": [{"source": "y", "type": "Trailer"}],
+        let bp = json!({"runtime": "44 min", "description": "", "country": "France", "imdbRating": "8.2", "trailers": [{"source": "y", "type": "Trailer"}],
             "videos": [{"id": "tt1:1:1", "title": "Pilot (BP)", "thumbnail": "https://image.tmdb.org/s.jpg"}, {"id": "tt1:9:9", "title": "Not in the add-on"}]});
         let m = merge_meta(addon.clone(), Some(&bp));
         assert_eq!(m["runtime"], "44 min");
         assert_eq!(m["imdbRating"], "8.2");
+        assert_eq!(m["country"], "Italy, France", "the film's own first");
         assert_eq!(
             m["description"], "Cinemeta's",
             "empty BetterPosters fields never erase the add-on's"
@@ -3522,6 +3376,7 @@ mod tests {
             transfer,
             dolby_vision: dv,
             seconds,
+            ten_bit: None,
         };
         let fake = with_picture(
             src("Film 2025 2160p HDR WEB-DL 30 GB"),
@@ -3968,7 +3823,7 @@ mod autoplay_bench {
                     let (list, _) = sources(kind, id).await.unwrap();
                     for s in play_order_for(&list, pack, Some(&lang)).iter().take(14) {
                         let l = crate::addons::language(&lang).unwrap();
-                        let tier = if l.matches(&s.label) { 0 } else if other_language_only(&s.label, l.key) { 2 } else { 1 };
+                        let tier = lang_tier(Some(l), None, false, &s.label);
                         println!("  [tier {tier}] {} {} {} | {}", s.quality.unwrap_or("?"), s.hdr.unwrap_or("SDR"), s.size.as_deref().unwrap_or("?"),
                             format!("{:?} // {:?}", s.name, s.description).chars().take(260).collect::<String>());
                     }
@@ -3978,7 +3833,7 @@ mod autoplay_bench {
                 let pick = autoplay(kind, id, name, year).await;
                 let took = t0.elapsed().as_millis();
                 let rate = match &pick.best { Some(b) => first_bytes(b, 16 << 20).await.map(|(ttfb, mbps)| format!("ttfb {ttfb} ms, {mbps:.0} Mbit/s")).unwrap_or_else(|| "no data".into()), None => String::new() };
-                println!("  AUTOPLAY {took} ms -> {} | {rate}", pick.best.as_ref().map(|b| format!("{} [lang {}] {} {:?}", source_summary(b), if claims_language(b) { "claimed" } else if other_language_only(&b.label, "english") { "OTHER" } else { "untagged" }, b.filename.chars().take(70).collect::<String>(), b.description.lines().last().unwrap_or(""))).unwrap_or_else(|| format!("nothing {:?}", pick.debrid)));
+                println!("  AUTOPLAY {took} ms -> {} | {rate}", pick.best.as_ref().map(|b| format!("{} [lang {}] {} {:?}", source_summary(b), if claims_language(b) { "claimed" } else if lang_tier(crate::addons::language("english"), None, false, &b.label) == 2 { "OTHER" } else { "untagged" }, b.filename.chars().take(70).collect::<String>(), b.description.lines().last().unwrap_or(""))).unwrap_or_else(|| format!("nothing {:?}", pick.debrid)));
                 for r in pick.rest.iter().take(if std::env::var_os("BENCH_NAMES").is_some() { 4 } else { 0 }) {
                     println!("     next: {} {}", source_summary(r), r.filename.chars().take(70).collect::<String>());
                 }

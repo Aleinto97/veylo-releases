@@ -18,6 +18,7 @@ pub(crate) use who::{person_named, Role};
 use crate::backend::{imdb_number, Media};
 use serde_json::json;
 use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization;
 
 static DATA: &[u8] = include_bytes!("../assets/atlas.bin");
 static ATLAS: LazyLock<Atlas> = LazyLock::new(|| Atlas::read(DATA).unwrap_or_default());
@@ -335,6 +336,63 @@ pub(crate) fn italian_name(imdb: &str) -> Option<&'static str> {
             .text(atlas.name_it.u32(t.0.into()))
             .unwrap_or_else(|| atlas.english(t)),
     )
+}
+/// What the files of a title may be called: every name the index has for it, in English, in Italian,
+/// in its own language, and what else it goes by ("Kimi no Na wa" for Your Name).
+pub(crate) fn names(imdb: &str) -> Vec<&'static str> {
+    let a = atlas();
+    let Some(t) = imdb_number(imdb).and_then(|number| a.by_imdb(number)) else {
+        return vec![];
+    };
+    let own = [a.name, a.name_it, a.name_own].map(|column| column.u32(t.0.into()));
+    let others = (0..a.akas).filter(|i| a.aka_of.u16(*i) == t.0);
+    let names = own.into_iter().chain(others.map(|i| a.aka.u32(i)));
+    names.filter_map(|at| a.text(at)).collect()
+}
+/// The year a title first came out anywhere, when the index has it.
+pub(crate) fn first_year(imdb: &str) -> Option<i32> {
+    let a = atlas();
+    let year = a.year_of(a.by_imdb(imdb_number(imdb)?)?);
+    (year > 0).then_some(year.into())
+}
+/// Which of a title's names another film (or series, as it is one) goes by that is about as well
+/// known, or better: "The Lion King" is two, and "Fast and Furious", as Italians call the first of
+/// them, is the fourth.
+pub(crate) fn names_of_others(names: &[String], imdb: &str, series: bool) -> Vec<String> {
+    let a = atlas();
+    let itself = imdb_number(imdb).and_then(|n| a.by_imdb(n));
+    let fame = |t: Title| {
+        let of = |column: Column| column.u16(t.0.into());
+        f32::from(of(a.fame).max(of(a.fame_it)))
+    };
+    let known = itself.map_or(0., fame) * 0.8;
+    let plain = |name: &str| {
+        let name = fold(&name.replace('&', " and "));
+        name.strip_prefix("the ")
+            .map_or(name.clone(), str::to_owned)
+    };
+    // (To fold thirty thousand names takes a television a while: only those that begin alike.)
+    let first = |name: &str| {
+        let name = name.strip_prefix("The ").unwrap_or(name);
+        let letter = name.chars().find(|c| c.is_alphanumeric())?;
+        letter.nfd().next().map(|c| c.to_ascii_lowercase())
+    };
+    let mut wanted: Vec<_> = (names.iter())
+        .map(|name| (first(name), plain(name), name, false))
+        .collect();
+    let another = |t: &Title| Some(*t) != itself && a.is(*t, SERIES) == series;
+    for t in a.all().filter(|t| another(t) && fame(*t) >= known) {
+        for name in [a.name, a.name_it].map(|column| a.text(column.u32(t.0.into()))) {
+            let Some(name) = name else { continue };
+            let begins = first(name);
+            for (letter, wanted, _, found) in &mut wanted {
+                let near = *letter == begins && name.len().abs_diff(wanted.len()) < 12;
+                *found |= !*found && near && plain(name) == *wanted;
+            }
+        }
+    }
+    let found = wanted.into_iter().filter(|(.., found)| *found);
+    found.map(|(_, _, name, _)| name.clone()).collect()
 }
 /// The index's own entry for a title, when it has it.
 pub(crate) fn entry(imdb: &str) -> Option<Media> {
