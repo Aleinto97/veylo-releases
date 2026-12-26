@@ -1544,6 +1544,8 @@ impl Session {
         }
         // The film held for a choice goes on, once it was sent where it goes on from.
         let mut go_on = tv_outs.contains(&tv::Out::Go);
+        // The button for the next episode, or clip, was pressed.
+        let mut next_pressed = false;
         for o in tv_outs {
             match o {
                 tv::Out::Show => {
@@ -1565,14 +1567,16 @@ impl Session {
                         self.remote.stand_on(place, v);
                     }
                 }
-                tv::Out::Open(i) => {
-                    if let Some((m, r)) = self.remote.orbs.get(i).copied() {
+                tv::Out::Take(i) => match self.remote.orbs.get(i).copied() {
+                    Some((tv::Orb::Next(_), _)) => next_pressed = true,
+                    Some((tv::Orb::Panel(m), r)) => {
                         self.menu = Some(m);
                         self.menu_anchor = r;
                         self.menu_keyboard = true;
                         self.menu_focus_row = true;
                     }
-                }
+                    None => {}
+                },
                 tv::Out::Prompt(p) => tv_prompt = Some(p),
             }
         }
@@ -2167,9 +2171,14 @@ impl Session {
         }
         // A television has its own controls: a big bar, the times and a row of orbs.
         if tv && plan.is_some() {
+            let line = |e: &EpisodeChoice| e.line();
+            let playing = self.lineup.episodes.current_episode();
+            let clip = || next_clip.as_ref().map(|c| c.label.clone());
+            let next = next_episode.as_ref().map(line).or_else(clip);
             let shown = tv::Show {
                 title: &self.title,
-                meta: "",
+                meta: &playing.as_ref().map(line).unwrap_or_default(),
+                next: &next.unwrap_or_default(),
                 position: shown_pos,
                 duration: s.duration_secs,
                 speed: s.speed,
@@ -2183,23 +2192,7 @@ impl Session {
                 spare: spares(s),
                 shade,
             };
-            if self.remote.orbs.len() != tv::orbs(&avail).len()
-                || self
-                    .remote
-                    .orbs
-                    .iter()
-                    .zip(tv::orbs(&avail))
-                    .any(|(a, b)| a.0 != b)
-            {
-                self.remote.orbs = tv::orbs(&avail)
-                    .into_iter()
-                    .map(|m| (m, egui::Rect::NOTHING))
-                    .collect();
-                self.remote.orb = self
-                    .remote
-                    .orb
-                    .map(|i| i.min(self.remote.orbs.len().saturating_sub(1)));
-            }
+            self.remote.show_orbs(tv::orbs(&avail));
             match tv::paint(ui, rect, &mut self.remote, &mut self.frames, &shown) {
                 Some(tv::Click::Seek(v)) => (seek_abs, jump) = (Some(v), Jump::About),
                 Some(tv::Click::Frame(place)) => {
@@ -2211,14 +2204,16 @@ impl Session {
                     self.remote.cancel();
                     self.tap_hidden = true;
                 }
-                Some(tv::Click::Open(i)) => {
-                    if let Some((m, r)) = self.remote.orbs.get(i).copied() {
+                Some(tv::Click::Take(i)) => match self.remote.orbs.get(i).copied() {
+                    Some((tv::Orb::Next(_), _)) => next_pressed = true,
+                    Some((tv::Orb::Panel(m), r)) => {
                         self.remote.orb = Some(i);
                         self.menu = Some(m);
                         self.menu_anchor = r;
                         self.menu_keyboard = false;
                     }
-                }
+                    None => {}
+                },
                 None => {}
             }
         }
@@ -2467,7 +2462,7 @@ impl Session {
                                 || poked(item, r);
                     }
                     Item::Next => {
-                        let label = avail.next.map_or(tr!("Next"), NextKind::label);
+                        let label = avail.next.map_or("", |next| next.label(safe.width()));
                         let resp =
                             pill_button_alpha(ui, id("next"), r, label, false, false, &hud, t);
                         let tip = if next_episode.is_some() {
@@ -2476,19 +2471,7 @@ impl Session {
                             tr!("Play the next clip (N)")
                         };
                         crate::glass::orb_tip(ui, &resp, r, tip);
-                        if resp.clicked() {
-                            if let Some(ep) = next_episode.clone() {
-                                action = Some((
-                                    PlayerAction::PlayEpisode(ep),
-                                    tr!("Opening the next episode…"),
-                                ));
-                            } else if let Some(clip) = next_clip.clone() {
-                                action = Some((
-                                    PlayerAction::PlayClip(clip),
-                                    tr!("Opening the next clip…"),
-                                ));
-                            }
-                        }
+                        next_pressed |= resp.clicked();
                     }
                     Item::Pip => {
                         let resp = icon_button(
@@ -3050,11 +3033,7 @@ impl Session {
             };
             job.append(&eyebrow, 0., f);
             let eyebrow = ui.painter().layout_job(job);
-            let name = if c.choice.title.is_empty() {
-                c.choice.tag.clone()
-            } else {
-                format!("{} · {}", c.choice.tag, c.choice.title)
-            };
+            let name = c.choice.line();
             let mut job =
                 egui::text::LayoutJob::simple(name, head(16. * u), PEARL, card_w - 2. * pad_x);
             job.wrap.max_rows = 2;
@@ -3188,7 +3167,8 @@ impl Session {
         if self.remote.offer(prompts, s.ended) {
             ctx.request_repaint();
         }
-        if live && gate.letters && key(Key::N) {
+        next_pressed |= live && gate.letters && key(Key::N);
+        if next_pressed && action.is_none() {
             if let Some(ep) = next_episode.clone() {
                 action = Some((
                     PlayerAction::PlayEpisode(ep),
@@ -4108,9 +4088,9 @@ mod tests {
         assert!(!tv.session.visible);
         tv.press(&[crate::MEDIA_PLAY]);
         tv.until("paused", |t| t.state().paused);
-        // A button is lit.
+        // A button is lit, the first that opens a panel.
         tv.press(&[Key::ArrowDown]);
-        assert_eq!(tv.session.remote.orb, Some(0));
+        assert_eq!(tv.session.remote.orb, Some(1));
         tv.press(&[crate::MEDIA_PLAY]);
         tv.until("playing", |t| !t.state().paused);
         assert!(tv.session.menu.is_none());
@@ -4121,6 +4101,33 @@ mod tests {
         assert!(tv.press(&[crate::MEDIA_PLAY]).is_none());
         tv.until("paused under the panel", |t| t.state().paused);
         assert_eq!(tv.session.menu, Some(Menu::Episodes));
+    }
+
+    /// The row under the bar has the next episode, in front of its panels.
+    #[test]
+    fn a_television_goes_on_to_the_next_episode_when_asked() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(10.);
+        tv.session.last_input = Instant::now();
+        tv.press(&[]);
+        assert!(tv.session.visible);
+        tv.press(&[Key::ArrowDown]);
+        assert!(tv.press(&[Key::ArrowLeft]).is_none());
+        let on = tv.session.remote.orb.map(|i| tv.session.remote.orbs[i].0);
+        assert_eq!(on, Some(tv::Orb::Next(NextKind::Episode)));
+        let asked = tv.press(&[Key::Enter]);
+        assert!(matches!(asked, Some(PlayerAction::PlayEpisode(e)) if e.video_id == "e3"));
+        assert!(tv.session.menu.is_none());
+        // The last one has none after it.
+        tv.session.lineup.episodes.mark_current("e3");
+        tv.session.next_episode = None;
+        (tv.session.busy, tv.session.last_input) = (None, Instant::now());
+        tv.press(&[]);
+        let panels = |o: &(tv::Orb, egui::Rect)| matches!(o.0, tv::Orb::Panel(_));
+        assert!(tv.session.remote.orbs.iter().all(panels));
     }
 
     /// Left and Right hold the film and lay its frames out; OK goes on from the one chosen, Back

@@ -3,11 +3,12 @@
 //! With the controls down one press is enough: OK pauses, Left and Right scrub at once, and
 //! each brings the controls up; Up and Down only show them. They hide after [`IDLE`]. Then the
 //! seek bar has the remote: Left/Right scrub (the steps grow while a key is held), OK plays or
-//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Speed, Picture) that each open
-//! their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next, Start
-//! over) or, with none, hides the controls. With the controls down OK takes the prompt and Back
-//! puts Up Next away. Play/Pause works at any time. Back hides the panel, then the controls, then
-//! leaves (see `Session::show`).
+//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Episodes, Speed, Picture) that
+//! each open their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next,
+//! Start over) or, with none, hides the controls. A series has the next episode in front of the
+//! orbs, one press to the left of where Down lands. With the controls down OK takes the prompt and
+//! Back puts Up Next away. Play/Pause works at any time. Back hides the panel, then the controls,
+//! then leaves (see `Session::show`).
 //!
 //! A scrub holds the film and goes along its frames (`frames`): one press lands by itself, with
 //! more the viewer is choosing and OK lands, Down and Up lay the frames closer or apart, and Back
@@ -72,8 +73,8 @@ pub(super) enum Out {
     Go,
     /// Lay the frames closer together, or apart again.
     Closer(bool),
-    /// Open the panel of orb `n`.
-    Open(usize),
+    /// Press button `n` of the row ([`Orb`]).
+    Take(usize),
     /// Take this prompt.
     Prompt(Prompt),
 }
@@ -124,7 +125,7 @@ pub(super) struct Remote {
     pub orb: Option<usize>,
     pub scrub: Option<Scrub>,
     /// The orbs drawn last frame, and where.
-    pub orbs: Vec<(Menu, egui::Rect)>,
+    pub orbs: Vec<(Orb, egui::Rect)>,
     /// The prompts' buttons on screen last frame, first the one OK takes.
     pub prompts: Vec<Prompt>,
     /// The prompt's button with the remote (`orb` is `None` then).
@@ -164,28 +165,47 @@ fn clamp(v: f64, duration: f64) -> f64 {
         v.max(0.)
     }
 }
+/// A button of the row under the bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Orb {
+    /// The next episode (or clip), at once.
+    Next(NextKind),
+    /// Its panel opens.
+    Panel(Menu),
+}
 /// The orbs a television shows, in their order, for what this stream has.
-pub(super) fn orbs(a: &Avail) -> Vec<Menu> {
-    let mut v = vec![];
-    if a.audio {
-        v.push(Menu::Audio);
-    }
-    if a.subtitles {
-        v.push(Menu::Subtitles);
-    }
-    if a.sources {
-        v.push(Menu::Sources);
-    }
-    if a.episodes {
-        v.push(Menu::Episodes);
-    }
-    v.push(Menu::Speed);
-    if a.picture {
-        v.push(Menu::Picture);
-    }
-    v
+pub(super) fn orbs(a: &Avail) -> Vec<Orb> {
+    let panels = [
+        (a.audio, Menu::Audio),
+        (a.subtitles, Menu::Subtitles),
+        (a.sources, Menu::Sources),
+        (a.episodes, Menu::Episodes),
+        (true, Menu::Speed),
+        (a.picture, Menu::Picture),
+    ];
+    let panels = panels.into_iter().filter(|(has, _)| *has);
+    let next = a.next.map(Orb::Next).into_iter();
+    next.chain(panels.map(|(_, m)| Orb::Panel(m))).collect()
 }
 impl Remote {
+    /// The row is these buttons now. The remote stays on the one it was on.
+    pub fn show_orbs(&mut self, orbs: Vec<Orb>) {
+        if self.orbs.iter().map(|o| o.0).eq(orbs.iter().copied()) {
+            return;
+        }
+        let on = self.orb.and_then(|i| self.orbs.get(i)).map(|o| o.0);
+        let last = orbs.len().saturating_sub(1);
+        let place = orbs.iter().position(|o| Some(*o) == on);
+        self.orb = self.orb.map(|i| place.unwrap_or(i.min(last)));
+        let nowhere = |o| (o, egui::Rect::NOTHING);
+        self.orbs = orbs.into_iter().map(nowhere).collect();
+    }
+    /// Where Down lands in the row. Not on the next episode: an OK meant for a panel would leave
+    /// this one.
+    fn first_panel(&self) -> Option<usize> {
+        let panel = |(orb, _): &(Orb, _)| matches!(orb, Orb::Panel(_));
+        self.orbs.iter().position(panel)
+    }
     /// Whether Left and Right would begin a scrub now.
     pub fn may_scrub(&self, visible: bool) -> bool {
         self.scrub.is_none() && (!visible || self.orb.is_none() && self.lit.is_none())
@@ -264,9 +284,7 @@ impl Remote {
             },
             (None, Press::Down) => {
                 let mut out = self.land();
-                if count > 0 {
-                    self.orb = Some(0);
-                }
+                self.orb = self.first_panel();
                 out.push(Out::Show);
                 out
             }
@@ -292,7 +310,7 @@ impl Remote {
                 self.orb = None;
                 vec![Out::Show]
             }
-            (Some(i), Press::Ok) if i < count => vec![Out::Open(i), Out::Show],
+            (Some(i), Press::Ok) if i < count => vec![Out::Take(i), Out::Show],
             _ => vec![Out::Show],
         }
     }
@@ -547,14 +565,17 @@ pub(super) fn ends_at(position: f64, duration: f64, speed: f64) -> Option<String
 pub(super) enum Click {
     /// Seek to this place on the bar.
     Seek(f64),
-    Open(usize),
+    /// This button of the row.
+    Take(usize),
     /// This one of the frames.
     Frame(usize),
 }
 /// Everything the controls show.
 pub(super) struct Show<'a> {
     pub title: &'a str,
+    /// Which episode this is, and which one is next.
     pub meta: &'a str,
+    pub next: &'a str,
     pub position: f64,
     pub duration: f64,
     pub speed: f64,
@@ -739,37 +760,50 @@ pub(super) fn paint(
     // ---- The orbs, and the name of the one with the remote.
     const ORB: f32 = 76.;
     let cy = at(0., 970.).y;
-    let mut x = x0 + ORB / 2. * k;
-    let menus: Vec<Menu> = r.orbs.iter().map(|o| o.0).collect();
-    r.orbs.clear();
-    for (i, m) in menus.iter().enumerate() {
-        let lit = v.keys && r.orb == Some(i);
-        let c = egui::pos2(x, cy);
-        let orb = egui::Rect::from_center_size(c, egui::Vec2::splat(ORB * k));
+    let mut x = x0;
+    for i in 0..r.orbs.len() {
+        // The next episode is a word: of all of them it alone leaves this one.
+        let word = match r.orbs[i].0 {
+            Orb::Next(next) => Some(next.label(rect.width())),
+            Orb::Panel(_) => None,
+        };
+        let word = word.map(|w| p.layout_no_wrap(w.to_owned(), strong(28. * k), C::WHITE));
+        let wide = (word.as_ref()).map_or(ORB * k, |g| g.size().x + 2. * 36. * k);
+        let orb =
+            egui::Rect::from_min_size(egui::pos2(x, cy - ORB / 2. * k), egui::vec2(wide, ORB * k));
         let resp = ui.interact(orb, ui.scope_id().with(("tv-orb", i)), egui::Sense::click());
-        let hot = lit || resp.hovered();
-        let rad = ORB / 2. * k * if hot { 1.08 } else { 1. };
-        p.circle_filled(c, rad, tone(if hot { PEARL } else { white(0.16) }, t));
+        let hot = v.keys && r.orb == Some(i) || resp.hovered();
+        let shape = orb.expand(if hot { 3. * k } else { 0. });
+        let round = shape.height() / 2.;
+        p.rect_filled(shape, round, tone(if hot { PEARL } else { white(0.16) }, t));
         if !hot {
-            p.circle_stroke(c, rad, egui::Stroke::new(1.5 * k, tone(white(0.3), t)));
+            let rim = egui::Stroke::new(1.5 * k, tone(white(0.3), t));
+            p.rect_stroke(shape, round, rim, egui::StrokeKind::Middle);
         }
-        icons::paint(
-            p,
-            egui::Rect::from_center_size(c, egui::Vec2::splat(36. * k)),
-            m.icon(),
-            tone(if hot { C::BLACK } else { PEARL }, t),
-            false,
-        );
+        let ink = tone(if hot { C::BLACK } else { PEARL }, t);
+        let c = orb.center();
+        match (r.orbs[i].0, word) {
+            (Orb::Panel(m), _) => {
+                let icon = egui::Rect::from_center_size(c, egui::Vec2::splat(36. * k));
+                icons::paint(p, icon, m.icon(), ink, false);
+            }
+            (_, Some(g)) => p.galley_with_override_text_color(c - g.size() / 2., g, ink),
+            _ => {}
+        }
         if resp.clicked_by(egui::PointerButton::Primary) {
-            click = Some(Click::Open(i));
+            click = Some(Click::Take(i));
         }
-        r.orbs.push((*m, orb));
-        x += (ORB + 24.) * k;
+        r.orbs[i].1 = orb;
+        x = orb.right() + 24. * k;
     }
-    if let Some((m, orb)) = r.orb.and_then(|i| r.orbs.get(i)).filter(|_| v.keys) {
-        let g = clipped(ui, m.title(), strong(28. * k), ink, 600. * k, 0.);
-        let last = r.orbs.last().map_or(orb.right(), |o| o.1.right());
-        p.galley(egui::pos2(last + 28. * k, cy - g.size().y / 2.), g, ink);
+    if let Some((orb, _)) = r.orb.and_then(|i| r.orbs.get(i)).filter(|_| v.keys) {
+        let name = match orb {
+            Orb::Next(_) => v.next,
+            Orb::Panel(m) => m.title(),
+        };
+        let from = x + 4. * k;
+        let g = clipped(ui, name, strong(28. * k), ink, x1 - from, 0.);
+        p.galley(egui::pos2(from, cy - g.size().y / 2.), g, ink);
     }
     click
 }
@@ -791,7 +825,7 @@ mod tests {
     fn remote(orbs: usize) -> Remote {
         Remote {
             orbs: (0..orbs)
-                .map(|_| (Menu::Speed, egui::Rect::NOTHING))
+                .map(|_| (Orb::Panel(Menu::Speed), egui::Rect::NOTHING))
                 .collect(),
             ..Default::default()
         }
@@ -933,7 +967,7 @@ mod tests {
         r.press(Press::Right { repeat: false }, now(true, 0.));
         r.press(Press::Right { repeat: false }, now(true, 0.));
         assert_eq!(r.orb, Some(2));
-        assert_eq!(r.press(Press::Ok, now(true, 0.))[0], Out::Open(2));
+        assert_eq!(r.press(Press::Ok, now(true, 0.))[0], Out::Take(2));
         r.press(Press::Up, now(true, 0.));
         assert_eq!(r.orb, None);
         assert_eq!(r.press(Press::Up, now(true, 0.)), vec![Out::Hide]);
@@ -1022,9 +1056,51 @@ mod tests {
             pip: false,
             next: None,
         };
-        assert_eq!(
-            orbs(&a),
-            vec![Menu::Subtitles, Menu::Sources, Menu::Speed, Menu::Picture]
-        );
+        let panels = [Menu::Subtitles, Menu::Sources, Menu::Speed, Menu::Picture];
+        assert_eq!(orbs(&a), panels.map(Orb::Panel));
+        // A series has the next episode in front of them.
+        let series = Avail {
+            episodes: true,
+            next: Some(NextKind::Episode),
+            ..a
+        };
+        let row = orbs(&series);
+        assert_eq!(row[0], Orb::Next(NextKind::Episode));
+        assert_eq!(row.len(), panels.len() + 2);
+    }
+    #[test]
+    fn the_next_episode_is_one_press_before_the_panels() {
+        let series = Avail {
+            subtitles: true,
+            episodes: true,
+            next: Some(NextKind::Episode),
+            ..Default::default()
+        };
+        let mut r = Remote::default();
+        r.show_orbs(orbs(&series));
+        // An OK right after Down opens a panel, as it does with a film.
+        r.press(Press::Down, now(true, 0.));
+        assert_eq!(r.press(Press::Ok, now(true, 0.))[0], Out::Take(1));
+        r.press(Press::Left { repeat: false }, now(true, 0.));
+        assert_eq!(r.press(Press::Ok, now(true, 0.))[0], Out::Take(0));
+        assert!(matches!(r.orbs[0].0, Orb::Next(_)));
+        // The list of episodes may come late, and the last one has none after it: the remote
+        // stays where it is.
+        r.orb = Some(2);
+        let film = Avail {
+            next: None,
+            ..series
+        };
+        r.show_orbs(orbs(&film));
+        assert_eq!((r.orb, r.orbs[1].0), (Some(1), Orb::Panel(Menu::Episodes)));
+        r.show_orbs(orbs(&series));
+        assert_eq!(r.orb, Some(2));
+        r.orb = Some(0);
+        r.show_orbs(orbs(&film));
+        assert_eq!(r.orb, Some(0), "where the next episode was");
+        // Without a panel or a next one there is nothing to go down to.
+        let mut r = remote(0);
+        r.press(Press::Down, now(true, 0.));
+        assert_eq!(r.orb, None);
     }
 }
