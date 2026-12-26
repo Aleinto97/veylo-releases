@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{
@@ -39,9 +40,9 @@ use super::{
     hvcc_nal_length_size, make_aac_config, reduce_ratio,
 };
 use crate::{
-    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, MediaInfo, Packet,
-    PcmFormat, PlayerError, ReadSeek, Result, SubtitleCodec, SubtitleTrackInfo, TrackKind,
-    VideoCodec, VideoTrackInfo,
+    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, Line, MediaInfo,
+    Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec, SubtitleTrackInfo,
+    TrackKind, VideoCodec, VideoTrackInfo,
 };
 
 // Element IDs (with their length marker bits, as written in the file).
@@ -121,6 +122,7 @@ const CUE_TIME: u32 = 0xB3;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
+const CUE_DURATION: u32 = 0xB2;
 const CHAPTERS: u32 = 0x1043_A770;
 const EDITION_ENTRY: u32 = 0x45B9;
 const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
@@ -863,9 +865,11 @@ fn parse_track_entry(b: &[u8]) -> TrackEntry {
 struct CueEntry {
     /// Timestamp in TimestampScale ticks.
     time: u64,
-    track: u64,
+    track: u32,
     /// Absolute file offset of the cluster.
     cluster: u64,
+    /// How long what is there is shown, in the same ticks (0: not said). Only of subtitles.
+    lasts: u32,
 }
 
 /// The track's language: LanguageBCP47 when set, else the legacy Language.
@@ -935,7 +939,7 @@ fn parse_chapters(b: &[u8]) -> Vec<ChapterInfo> {
 fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
     let mut cues = Vec::new();
     // Reused by every cue point.
-    let mut positions: Vec<(u64, u64)> = Vec::new();
+    let mut positions: Vec<(u32, u64, u32)> = Vec::new();
     for (id, point) in element_iter(b) {
         if id != CUE_POINT {
             continue;
@@ -948,25 +952,28 @@ fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
                 CUE_TRACK_POSITIONS => {
                     let mut track = 0;
                     let mut cluster = None;
+                    let mut lasts = 0;
                     for (id, body) in element_iter(body) {
                         match id {
-                            CUE_TRACK => track = read_uint(body),
+                            CUE_TRACK => track = u32::try_from(read_uint(body)).unwrap_or(0),
                             CUE_CLUSTER_POSITION => cluster = Some(read_uint(body)),
+                            CUE_DURATION => lasts = u32::try_from(read_uint(body)).unwrap_or(0),
                             _ => {}
                         }
                     }
                     if let Some(c) = cluster {
-                        positions.push((track, segment_start.saturating_add(c)));
+                        positions.push((track, segment_start.saturating_add(c), lasts));
                     }
                 }
                 _ => {}
             }
         }
         if let Some(time) = time {
-            cues.extend(positions.iter().map(|&(track, cluster)| CueEntry {
+            cues.extend(positions.iter().map(|&(track, cluster, lasts)| CueEntry {
                 time,
                 track,
                 cluster,
+                lasts,
             }));
         }
     }
@@ -1148,11 +1155,13 @@ pub struct MkvDemuxer {
     video: Option<Selected>,
     audio: Option<Selected>,
     subtitle: Option<Selected>,
+    /// A second subtitle track, see [`Demuxer::subtitles_beside`].
+    beside: Option<Selected>,
     /// Every audio track, in `info.audio_tracks` order.
     audio_choices: Vec<Selected>,
     /// Every text subtitle track, in `info.subtitle_tracks` order.
     subtitle_choices: Vec<Selected>,
-    cues: Vec<CueEntry>,
+    cues: Arc<Vec<CueEntry>>,
     scan: Option<ScanIndex>,
     /// Size above which an uncued file is bisected rather than indexed.
     exact_scan_max: u64,
@@ -1444,6 +1453,7 @@ impl MkvDemuxer {
         let cues = cues_body
             .map(|b| parse_cues(&b, segment_start))
             .unwrap_or_default();
+        let cues = Arc::new(cues);
         let first_cluster = first_cluster.unwrap_or(segment_end);
         Ok(Self {
             rd,
@@ -1455,6 +1465,7 @@ impl MkvDemuxer {
             video,
             audio,
             subtitle: None,
+            beside: None,
             audio_choices,
             subtitle_choices,
             cues,
@@ -1488,9 +1499,10 @@ impl MkvDemuxer {
             video: Some(keys.video.clone()),
             audio: None,
             subtitle: None,
+            beside: None,
             audio_choices: Vec::new(),
             subtitle_choices: Vec::new(),
-            cues: keys.cues.clone(),
+            cues: Arc::new(keys.cues.clone()),
             scan: None,
             exact_scan_max: 0,
             pos: keys.first_cluster,
@@ -1531,7 +1543,8 @@ impl MkvDemuxer {
     }
 
     fn selected(&self, track: u64) -> Option<&Selected> {
-        Self::pick(&self.video, &self.audio, &self.subtitle, track)
+        let subtitles = [&self.subtitle, &self.beside];
+        Self::pick(&self.video, &self.audio, subtitles, track)
     }
 
     /// [`MkvDemuxer::selected`] on the fields themselves, so the result can
@@ -1539,13 +1552,18 @@ impl MkvDemuxer {
     fn pick<'a>(
         video: &'a Option<Selected>,
         audio: &'a Option<Selected>,
-        subtitle: &'a Option<Selected>,
+        [subtitle, beside]: [&'a Option<Selected>; 2],
         track: u64,
     ) -> Option<&'a Selected> {
-        [video.as_ref(), audio.as_ref(), subtitle.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|s| s.number == track)
+        ([video, audio, subtitle, beside].into_iter().flatten()).find(|s| s.number == track)
+    }
+
+    /// The subtitle track with this id, to be emitted.
+    fn subtitle_choice(&self, track_id: Option<u32>) -> Result<Option<Selected>> {
+        let Some(id) = track_id else { return Ok(None) };
+        let found = (self.subtitle_choices.iter()).find(|s| s.number == u64::from(id));
+        let found = found.ok_or_else(|| err(format!("no subtitle track with id {id}")))?;
+        Ok(Some(found.clone()))
     }
 
     fn ticks_to_secs(&self, ticks: i64) -> f64 {
@@ -1593,7 +1611,8 @@ impl MkvDemuxer {
     /// Turns a raw block into packets on the pending queue.
     fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) {
         let start = self.ticks_to_secs(self.cluster_ts.saturating_add(i64::from(block.rel_ts)));
-        let Some(sel) = Self::pick(&self.video, &self.audio, &self.subtitle, block.track) else {
+        let subtitles = [&self.subtitle, &self.beside];
+        let Some(sel) = Self::pick(&self.video, &self.audio, subtitles, block.track) else {
             return;
         };
         let start = start - sel.delay_secs;
@@ -2054,7 +2073,7 @@ impl MkvDemuxer {
             .video
             .as_ref()
             .or(self.audio.as_ref())
-            .map(|s| s.number);
+            .and_then(|s| u32::try_from(s.number).ok());
         let has_video = self.video.is_some();
         if !self.cues.is_empty() {
             let any_for_track = self.cues.iter().any(|c| Some(c.track) == seek_track);
@@ -2138,7 +2157,8 @@ impl Demuxer for MkvDemuxer {
 
     fn key_index(&self) -> Option<KeyIndex> {
         let video = self.video.clone()?;
-        let ours = |c: &&CueEntry| c.track == video.number && i64::try_from(c.time).is_ok();
+        let ours =
+            |c: &&CueEntry| u64::from(c.track) == video.number && i64::try_from(c.time).is_ok();
         let mut cues: Vec<CueEntry> = self.cues.iter().filter(ours).copied().collect();
         cues.dedup_by_key(|c| c.time);
         let times = cues.iter().map(|c| self.ticks_to_secs(c.time as i64));
@@ -2153,6 +2173,23 @@ impl Demuxer for MkvDemuxer {
                 cues,
             })),
         })
+    }
+
+    fn spoken(&self) -> Option<Spoken> {
+        let known = |t: &SubtitleTrackInfo| self.cues.iter().any(|c| c.track == t.track_id);
+        if !self.info.subtitle_tracks.iter().any(known) {
+            return None;
+        }
+        let (cues, scale) = (Arc::clone(&self.cues), self.scale);
+        let secs = move |t: u64| Self::ticks_to_secs_with(scale, i64::try_from(t).unwrap_or(0));
+        Some(Arc::new(move |track| {
+            let ours = cues.iter().filter(|c| c.track == track);
+            let line = |c: &CueEntry| Line {
+                from: secs(c.time),
+                to: secs(c.time.saturating_add(c.lasts.into())),
+            };
+            ours.map(line).collect()
+        }))
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
@@ -2214,20 +2251,16 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
-        let sel = match track_id {
-            None => None,
-            Some(id) => Some(
-                self.subtitle_choices
-                    .iter()
-                    .find(|s| s.number == u64::from(id))
-                    .cloned()
-                    .ok_or_else(|| err(format!("no subtitle track with id {id}")))?,
-            ),
-        };
+        let sel = self.subtitle_choice(track_id)?;
         if sel.as_ref().map(|s| s.number) != self.subtitle.as_ref().map(|s| s.number) {
             self.pending.retain(|p| p.kind != TrackKind::Subtitle);
             self.subtitle = sel;
         }
+        Ok(())
+    }
+
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        self.beside = self.subtitle_choice(track_id)?;
         Ok(())
     }
 }
@@ -3131,7 +3164,7 @@ mod tests {
             return;
         };
         let mut demux = MkvDemuxer::open(&path).expect("open mkv");
-        demux.cues.clear();
+        demux.cues = Arc::default();
         check_h264_aac(&mut demux);
         let scan = demux.scan.as_ref().expect("scan index used");
         assert!(scan.clusters.len() > 1, "multiple clusters");
@@ -3150,7 +3183,7 @@ mod tests {
             return;
         };
         let mut demux = MkvDemuxer::open(&path).expect("open mkv");
-        demux.cues.clear();
+        demux.cues = Arc::default();
         demux.exact_scan_max = 0;
         check_h264_aac(&mut demux);
         assert!(demux.scan.is_none(), "no full index for a large file");

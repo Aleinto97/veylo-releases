@@ -276,6 +276,19 @@ pub struct SubtitleTrackInfo {
     pub extra_data: Vec<u8>,
 }
 
+/// When a line of a subtitle track is shown, in seconds. Where only its start is known both are
+/// the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line {
+    pub from: f64,
+    pub to: f64,
+}
+
+/// Says when the lines of a subtitle track are shown, by its id, in their order: as the container
+/// lists them, without the file being read through. Of picture subtitles it lists what clears the
+/// screen too.
+pub type Spoken = std::sync::Arc<dyn Fn(u32) -> Vec<Line> + Send + Sync>;
+
 /// One container chapter (Matroska Chapters, MP4 Nero `chpl`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterInfo {
@@ -625,6 +638,10 @@ pub trait Demuxer: Send {
     fn key_index(&self) -> Option<demux::keys::KeyIndex> {
         None
     }
+    /// When the lines of its subtitle tracks are shown, where the container says so.
+    fn spoken(&self) -> Option<Spoken> {
+        None
+    }
     /// A live stream still going on: opened again, its times start anew.
     fn is_live(&self) -> bool {
         false
@@ -638,6 +655,14 @@ pub trait Demuxer: Send {
     /// Default: no-op.
     fn select_subtitle_track(&mut self, _track_id: Option<u32>) -> Result<()> {
         Ok(())
+    }
+    /// Emit the packets of this subtitle track beside those of the selected one, or no longer.
+    /// Default: only a container that holds its tracks side by side can.
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        match track_id {
+            Some(_) => Err(PlayerError::Demux("one subtitle track at a time".into())),
+            None => Ok(()),
+        }
     }
 }
 

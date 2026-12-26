@@ -759,7 +759,74 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
+    use super::test_util::{ffmpeg_sample, remove, write_temp};
     use super::*;
+    use crate::{Line, TrackKind};
+
+    /// Two languages in one file: which lines come, and when they are shown.
+    #[test]
+    fn two_subtitle_tracks_come_side_by_side_and_their_times_are_known() {
+        let line = |n: u8, from: &str, to: &str, text: &str| {
+            format!("{n}\n00:00:0{from} --> 00:00:0{to}\n{text}\n\n")
+        };
+        let ita = line(1, "0,400", "0,900", "Ciao") + &line(2, "1,200", "1,600", "Addio");
+        let eng = line(1, "0,500", "1,000", "Hello");
+        let (Some(ita), Some(eng)) = (write_temp("ita.srt", &ita), write_temp("eng.srt", &eng))
+        else {
+            return;
+        };
+        let (ita_at, eng_at) = (ita.to_string_lossy(), eng.to_string_lossy());
+        for (name, codec) in [("two_subs.mkv", "srt"), ("two_subs.mp4", "mov_text")] {
+            let video = [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=2",
+            ];
+            let texts = [
+                "-i", &ita_at, "-i", &eng_at, "-map", "0", "-map", "1", "-map", "2",
+            ];
+            let how = [
+                "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p", "-c:s", codec,
+            ];
+            let Some(path) = ffmpeg_sample(name, &[&video[..], &texts, &how].concat()) else {
+                return;
+            };
+            let mut d = open_file(&path).unwrap();
+            let ids: Vec<u32> = (d.info().subtitle_tracks.iter().map(|t| t.track_id)).collect();
+            let lines = d.spoken().expect("the file lists them");
+            let near = |lines: &[Line], want: &[(f64, f64)]| {
+                assert_eq!(lines.len(), want.len(), "{name}: {lines:?}");
+                for (l, w) in lines.iter().zip(want) {
+                    let off = (l.from - w.0).abs().max((l.to - w.1).abs());
+                    assert!(off < 0.002, "{name}: {lines:?}");
+                }
+            };
+            near(&lines(ids[0]), &[(0.4, 0.9), (1.2, 1.6)]);
+            near(&lines(ids[1]), &[(0.5, 1.0)]);
+            assert!(lines(99).is_empty());
+
+            let read = |d: &mut Box<dyn Demuxer>| -> Vec<u32> {
+                d.seek(0.0).unwrap();
+                let all = std::iter::from_fn(|| d.next_packet().unwrap());
+                let subs = all.filter(|p| p.kind == TrackKind::Subtitle);
+                subs.map(|p| p.track_id).collect()
+            };
+            assert!(read(&mut d).is_empty(), "{name}");
+            d.subtitles_beside(Some(ids[1])).unwrap();
+            assert_eq!(read(&mut d), [ids[1]], "{name}: with none chosen");
+            d.select_subtitle_track(Some(ids[0])).unwrap();
+            assert_eq!(read(&mut d), [ids[0], ids[1], ids[0]], "{name}");
+            d.subtitles_beside(Some(ids[0])).unwrap();
+            assert_eq!(read(&mut d), [ids[0]; 2], "{name}: the same one, once");
+            d.subtitles_beside(None).unwrap();
+            assert_eq!(read(&mut d), [ids[0]; 2], "{name}: the chosen one stays");
+            assert!(d.subtitles_beside(Some(99)).is_err());
+            remove(&path);
+        }
+        remove(&ita);
+        remove(&eng);
+    }
 
     #[test]
     fn dolby_vision_codec_strings() {

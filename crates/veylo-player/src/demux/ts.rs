@@ -1338,8 +1338,9 @@ pub struct TsDemuxer {
     audio: Option<usize>,
     /// Subtitle (PGS) PIDs, in PMT order.
     subtitle_streams: Vec<u16>,
-    /// PID of the active subtitle track.
+    /// PID of the active subtitle track, and of one beside it ([`Demuxer::subtitles_beside`]).
     subtitle: Option<u16>,
+    beside: Option<u16>,
     assembler: PesAssembler,
     splitter: AudioSplitter,
     queue: VecDeque<Packet>,
@@ -1511,6 +1512,7 @@ impl TsDemuxer {
             audio_streams,
             subtitle_streams: subtitle_tracks.iter().map(|t| t.track_id as u16).collect(),
             subtitle: None,
+            beside: None,
             assembler: PesAssembler::default(),
             splitter: AudioSplitter::default(),
             queue: VecDeque::new(),
@@ -1700,6 +1702,14 @@ impl TsDemuxer {
         self.clock.secs(raw)
     }
 
+    /// The PID of the subtitle track with this id.
+    fn subtitle_pid(&self, track_id: Option<u32>) -> Result<Option<u16>> {
+        let Some(id) = track_id else { return Ok(None) };
+        let pid = (self.subtitle_streams.iter().copied()).find(|&p| u32::from(p) == id);
+        let pid = pid.ok_or_else(|| err(format!("no subtitle track with id {id}")))?;
+        Ok(Some(pid))
+    }
+
     fn audio_pid(&self) -> Option<u16> {
         self.audio.map(|i| self.audio_streams[i].pid)
     }
@@ -1707,7 +1717,7 @@ impl TsDemuxer {
     fn selected(&self, pid: u16) -> bool {
         self.video.as_ref().is_some_and(|(v, _)| *v == pid)
             || self.audio_pid() == Some(pid)
-            || self.subtitle == Some(pid)
+            || [self.subtitle, self.beside].contains(&Some(pid))
     }
 
     /// Reads PES packets of every supported stream from the start until the
@@ -1949,7 +1959,7 @@ impl TsDemuxer {
         }
         if self.audio_pid() == Some(pid) {
             self.emit_audio(pid, &h, payload);
-        } else if self.subtitle == Some(pid) {
+        } else if [self.subtitle, self.beside].contains(&Some(pid)) {
             let Some(pts) = h.pts.map(|p| self.ts_secs(p)) else {
                 return;
             };
@@ -2514,22 +2524,22 @@ impl Demuxer for TsDemuxer {
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
-        let pid = match track_id {
-            None => None,
-            Some(id) => Some(
-                self.subtitle_streams
-                    .iter()
-                    .copied()
-                    .find(|&p| u32::from(p) == id)
-                    .ok_or_else(|| err(format!("no subtitle track with id {id}")))?,
-            ),
-        };
+        let pid = self.subtitle_pid(track_id)?;
         if pid != self.subtitle {
-            if let Some(old) = self.subtitle {
+            if let Some(old) = self.subtitle.filter(|old| self.beside != Some(*old)) {
                 self.assembler.remove(old);
             }
             self.queue.retain(|p| p.kind != TrackKind::Subtitle);
             self.subtitle = pid;
+        }
+        Ok(())
+    }
+
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        let pid = self.subtitle_pid(track_id)?;
+        let old = std::mem::replace(&mut self.beside, pid);
+        if let Some(old) = old.filter(|old| !self.selected(*old)) {
+            self.assembler.remove(old);
         }
         Ok(())
     }
@@ -3040,6 +3050,19 @@ mod tests {
         assert!((sub[0].pts_secs - 0.1).abs() < 1e-6, "{}", sub[0].pts_secs);
         assert!(d.select_subtitle_track(Some(7)).is_err());
         d.select_subtitle_track(None).unwrap();
+
+        // Beside the chosen one, which is none.
+        let read = |d: &mut TsDemuxer| {
+            d.seek(0.0).unwrap();
+            let subs = collect(d);
+            subs.iter().filter(|p| p.data == segment).count()
+        };
+        assert_eq!(read(&mut d), 0);
+        d.subtitles_beside(Some(u32::from(PGS_PID))).unwrap();
+        assert_eq!(read(&mut d), 1);
+        d.subtitles_beside(None).unwrap();
+        assert_eq!(read(&mut d), 0);
+        assert!(d.subtitles_beside(Some(7)).is_err());
     }
 
     #[test]

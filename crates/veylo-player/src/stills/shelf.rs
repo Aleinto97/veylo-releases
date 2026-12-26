@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::KeyPictures;
 use crate::demux::keys::{KeyIndex, KeyReader};
+use crate::io::film::Place;
 use crate::io::http::{Blocks, SideNotes};
 use crate::io::HttpStatsHandle;
 use crate::{Result, VideoFrame, VideoTrackInfo};
@@ -39,13 +40,9 @@ pub struct StillSource(Arc<Film>);
 struct Film {
     track: VideoTrackInfo,
     keys: Arc<KeyIndex>,
-    file: File,
+    file: Place,
     /// What a key picture of it takes, as far as seen.
     usual: AtomicU64,
-}
-enum File {
-    Http(HttpStatsHandle),
-    Local(PathBuf),
 }
 
 impl StillSource {
@@ -66,8 +63,8 @@ impl StillSource {
             return None;
         }
         let (file, len) = match http {
-            Some(http) => (File::Http(http.clone()), http.content_length()),
-            None => (File::Local(path?), 0),
+            Some(http) => (Place::Http(http.clone()), http.content_length()),
+            None => (Place::Local(path?), 0),
         };
         // What a tenth of a second takes, to begin with: some three average pictures.
         let per_sec = len as f64 / track.duration_secs.max(60.0);
@@ -109,13 +106,7 @@ struct Maker {
 impl Maker {
     /// `alone`: it goes on when the film is closed.
     fn new(film: &Arc<Film>, alone: bool) -> Result<Self> {
-        let (reader, notes): (Box<dyn crate::ReadSeek>, _) = match &film.file {
-            File::Http(http) => {
-                let (reader, notes) = http.side_reader(alone);
-                (Box::new(reader), Some(notes))
-            }
-            File::Local(path) => (Box::new(std::fs::File::open(path)?), None),
-        };
+        let (reader, notes) = film.file.open(alone)?;
         Ok(Self {
             film: film.clone(),
             reader: KeyReader::open(film.keys.clone(), reader)?,
@@ -299,7 +290,7 @@ impl<T: Send + Sync + 'static> Stills<T> {
     /// The film stands still while they are looked at (`on`): its own loading gives way to theirs,
     /// until [`Self::go_to`] or [`Self::rest`].
     pub fn film_waits(&self, on: bool) {
-        if let File::Http(http) = &self.0.film.file {
+        if let Place::Http(http) = &self.0.film.file {
             http.give_way(on);
         }
     }
@@ -311,7 +302,7 @@ impl<T: Send + Sync + 'static> Stills<T> {
         let bytes = std::mem::take(&mut st.bytes);
         drop(st);
         let read = bytes.into_iter().find(|b| b.0 == i);
-        if let (File::Http(http), Some((_, blocks))) = (&self.0.film.file, read) {
+        if let (Place::Http(http), Some((_, blocks))) = (&self.0.film.file, read) {
             http.hand_over(blocks);
         }
         self.rest();
@@ -342,8 +333,8 @@ impl Film {
     /// Stills to read at once: over a slow line fewer, or none would arrive for long.
     fn reads(&self) -> usize {
         match &self.file {
-            File::Local(_) => makers(),
-            File::Http(http) => match http.stats().throughput_bps {
+            Place::Local(_) => makers(),
+            Place::Http(http) => match http.stats().throughput_bps {
                 0 => 3,
                 per_sec => usize::try_from(per_sec / PER_READ).map_or(READS, |n| n.clamp(2, READS)),
             },

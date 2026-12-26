@@ -304,6 +304,10 @@ impl Demuxer for ReadAhead {
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
         self.with_source(|source| source.select_subtitle_track(track_id))
     }
+
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        self.with_source(|source| source.subtitles_beside(track_id))
+    }
 }
 
 impl Drop for ReadAhead {
