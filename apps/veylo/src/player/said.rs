@@ -7,12 +7,12 @@
 //! lines are shown though subtitles are off, and then they are gone by themselves
 //! ([`veylo_player::engine::Again`]). For a film that brings none they come from the web, the
 //! first time they are missed.
-use super::online::{validated_path, Job, Taken};
+use super::online::{Job, Taken};
 use super::*;
 use crate::addons::LANGUAGES;
 use crate::playback::config::{extra_audio, is_forced_name, is_image_subtitle, track_speaks};
-use std::{cmp::Reverse, path::PathBuf};
-use veylo_player::engine::{Again, EngineState, Lines as Source};
+use std::cmp::Reverse;
+use veylo_player::engine::{Again, EngineState, Lines as Source, SubtitleFile};
 use veylo_player::{Line, Spoken, SubtitleTrackInfo};
 
 /// A line is gone to this long before its first word.
@@ -81,14 +81,18 @@ impl Lines {
         Self(lines.iter().map(|&(from, to)| Line { from, to }).collect())
     }
     /// Those of a subtitle file.
-    fn in_file(file: &std::path::Path) -> Self {
-        let subs = veylo_player::subs::SubtitleEngine::load_file(file);
+    fn in_file(file: &SubtitleFile) -> Self {
+        let subs = veylo_player::subs::SubtitleEngine::load_file(&file.path);
         let line = |c: &veylo_player::SubtitleCue| Line {
-            from: c.start_secs,
-            to: c.end_secs,
+            from: file.pace.at(c.start_secs),
+            to: file.pace.at(c.end_secs),
         };
         let lines = subs.map(|s| s.cues().iter().map(line).collect());
         Self::of(lines.unwrap_or_default(), false)
+    }
+    /// When each of them begins.
+    pub fn starts(&self) -> Arc<[f64]> {
+        self.0.iter().map(|l| l.from).collect()
     }
     /// The line being said at `at`.
     fn during(&self, at: f64) -> Option<usize> {
@@ -223,8 +227,8 @@ enum Web {
     Unasked,
     /// They were missed.
     Missed,
-    Coming(Job<Option<PathBuf>>),
-    Here(PathBuf),
+    Coming(Job<Option<SubtitleFile>>),
+    Here(SubtitleFile),
     Nowhere,
 }
 
@@ -318,7 +322,8 @@ impl Said {
         }
         match &self.web {
             Web::Missed => {
-                let coming = film().and_then(|film| look_up(film, now.languages(), ctx));
+                let said = self.lines(now).starts();
+                let coming = film().and_then(|film| look_up(film, now.languages(), said, ctx));
                 self.web = coming.map_or(Web::Nowhere, Web::Coming);
                 None
             }
@@ -342,17 +347,18 @@ impl Said {
     }
 }
 
-/// Looks on the web for a film's lines in the first of `languages` there are any in.
+/// Looks on the web for a film's lines in the first of `languages` there are any in. `said`: when
+/// the film's own lines begin.
 fn look_up(
     (kind, id, file): (String, String, backend::SubtitlesFor),
     languages: Vec<&'static str>,
+    said: Arc<[f64]>,
     ctx: &egui::Context,
-) -> Option<Job<Option<PathBuf>>> {
+) -> Option<Job<Option<SubtitleFile>>> {
     Job::spawn(0, ctx, async move {
         let list = backend::online_subtitles(&kind, &id, &file).await.ok()?;
-        let sub = online::first_of(&list, &languages)?;
-        let file = backend::fetch_subtitle_for_lang(&sub.url, Some(&sub.code)).await;
-        validated_path(&file.ok()?)
+        let offers = online::offers(&list, &languages);
+        Some(fetch::best(offers, said).await?.file)
     })
 }
 
@@ -576,13 +582,14 @@ mod tests {
         assert_eq!(went, (Cmd::SeekAbsolute(90.), 90.));
         assert!(matches!(said.web, Web::Missed) && said.asked == Some(100.));
         // They are there the next time.
-        said.web = Web::Here("lines.vtt".into());
-        let file = Source::File("lines.vtt".into());
+        let lines = SubtitleFile::from(std::path::PathBuf::from("lines.vtt"));
+        said.web = Web::Here(lines.clone());
+        let file = Source::File(lines);
         assert_eq!(said.go(85., Jump::Step, &now(&s, None)), again(85., file));
         // And say when to jump to, as those of the film would.
         let file = std::env::temp_dir().join(format!("veylo-said-{}.srt", std::process::id()));
         std::fs::write(&file, "1\n00:00:50,000 --> 00:00:52,000\nHello\n").unwrap();
-        (said.web, said.lines) = (Web::Here(file.clone()), None);
+        (said.web, said.lines) = (Web::Here(file.clone().into()), None);
         assert_eq!(said.go(51., Jump::About, &now(&s, None)).1, 49.75);
         let _ = std::fs::remove_file(file);
         said.go(85., Jump::Step, &now(&s, None));

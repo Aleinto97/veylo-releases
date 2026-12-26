@@ -1714,6 +1714,8 @@ Subtitles: {label} (downloaded)
 = Sottotitoli: {label} (scaricati)
 {language} · made for this file
 = {language} · fatto per questo file
+Subtitles: {language}, in step with the film
+= Sottotitoli: {language}, a tempo con il film
 Subtitles: {language}
 = Sottotitoli: {language}
 Contrast

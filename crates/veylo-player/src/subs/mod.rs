@@ -5,6 +5,7 @@
 
 pub mod ass;
 mod charset;
+pub mod pace;
 pub mod pgs;
 pub mod srt;
 pub mod vobsub;
@@ -572,6 +573,19 @@ impl SubtitleEngine {
             return Err(PlayerError::Subtitle("no subtitle cues found".into()));
         }
         Ok(Self::from_styled_cues(cues))
+    }
+
+    /// Moves the lines of a file made for another copy of the film to where this one says them.
+    /// (Of a file with pictures nothing is known; it stays as it is.)
+    pub fn keep_pace(&mut self, pace: pace::Pace) {
+        if pace == pace::Pace::default() {
+            return;
+        }
+        for cue in &mut self.cues {
+            cue.start_secs = pace.at(cue.start_secs);
+            cue.end_secs = pace.at(cue.end_secs);
+        }
+        self.rebuild_index();
     }
 
     /// Whether this timeline shows pictures (an external `.sup` or

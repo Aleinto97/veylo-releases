@@ -1,6 +1,7 @@
 //! Online subtitles for the player's subtitle sheet: one search per video
 //! through the add-ons (and OpenSubtitles), a language filter, and a download
-//! that core validates before the engine is handed a local file.
+//! (see `fetch`) that core validates and that is put in step with the film
+//! before the engine is handed a local file.
 //!
 //! Network work runs on the backend runtime and never blocks a frame; each
 //! finished job asks egui for a repaint. A newer request (another video or
@@ -11,17 +12,18 @@
 //! since the engine keeps an earlier "subtitles off" across loads.
 //!
 //! Privacy: subtitle URLs stay inside this module and are only passed to
-//! `fetch_subtitle_for_lang`; errors are reduced to fixed English statuses and
+//! `fetch`; errors are reduced to fixed English statuses and
 //! never logged or shown. Engine errors are kept only as an in-memory hash
 //! (to notice a new one), never as text.
 
+use super::fetch::{self, Fetched, Offer};
 use crate::backend::{self, OnlineSubtitle};
 use std::{
     collections::hash_map::DefaultHasher,
     future::Future,
     hash::{Hash, Hasher},
-    path::{Path, PathBuf},
-    sync::mpsc,
+    path::Path,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 use veylo_player::engine::{EngineCommand as Cmd, PlayerHandle};
@@ -132,6 +134,8 @@ impl ErrorMark {
 /// A file handed to the engine, waiting for its state to show it.
 struct Confirm {
     index: usize,
+    /// It was put in step with the film, or is.
+    in_step: bool,
     sent_rev: u64,
     error_before: Option<ErrorMark>,
     had_external: bool,
@@ -170,9 +174,9 @@ pub(super) struct Online {
     search_generation: u64,
     fetch_generation: u64,
     search_job: Option<Job<Result<Vec<OnlineSubtitle>, ()>>>,
-    fetch_job: Option<(usize, Job<Result<String, ()>>)>,
+    fetch_job: Option<(usize, Job<Option<Fetched>>)>,
     /// A validated local file to hand to the engine on the next poll.
-    ready: Option<(usize, PathBuf)>,
+    ready: Option<Fetched>,
     confirm: Option<Confirm>,
     /// The row whose file the engine holds as its external subtitle.
     active: Option<usize>,
@@ -186,8 +190,9 @@ pub(super) struct Online {
     flash: Option<String>,
     note: Option<String>,
     ctx: Option<egui::Context>,
-    /// The file that plays, for subtitles in step with it.
+    /// The file that plays, and when its own lines begin, for subtitles in step with it.
     film: backend::SubtitlesFor,
+    said: Arc<[f64]>,
 }
 
 /// The subtitle-language setting's file in the app data directory (written by Settings).
@@ -227,9 +232,9 @@ impl Online {
         }
     }
 
-    /// Which file they are for from now on.
-    pub(super) fn for_film(&mut self, film: backend::SubtitlesFor) {
-        self.film = film;
+    /// Which file they are for from now on, and when its own lines begin.
+    pub(super) fn for_film(&mut self, film: backend::SubtitlesFor, said: Arc<[f64]>) {
+        (self.film, self.said) = (film, said);
     }
 
     /// Collects finished jobs, hands a downloaded file to the engine and
@@ -257,9 +262,9 @@ impl Online {
             // A file the engine could not read is a recoverable `warning`.
             error: state.warning.as_deref(),
         };
-        if let Some((index, path)) = self.ready.take() {
-            if handle.send(Cmd::LoadExternalSubtitle(path)).is_ok() {
-                self.sent(index, view, Instant::now());
+        if let Some(it) = self.ready.take() {
+            if handle.send(Cmd::LoadExternalSubtitle(it.file)).is_ok() {
+                self.sent(it.row, it.fits.is_some(), view, Instant::now());
             } else {
                 self.auto_label = None;
                 self.note = Some(LOAD_FAILED.into());
@@ -370,22 +375,25 @@ impl Online {
     pub(super) fn select(&mut self, index: usize, ctx: &egui::Context) {
         self.auto_pick = None;
         self.auto_label = None;
-        self.select_row(index, ctx);
+        self.fetch_best(vec![index], ctx);
     }
 
-    fn select_row(&mut self, index: usize, ctx: &egui::Context) {
+    /// Fetches the one of these rows (the best guess first) that fits the film best.
+    fn fetch_best(&mut self, rows: Vec<usize>, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
-        let Some((generation, url, lang)) = self.begin_fetch(index) else {
+        let Some(index) = rows.first().copied() else {
             return;
         };
-        let work = async move {
-            backend::fetch_subtitle_for_lang(&url, lang.as_deref())
-                .await
-                .map_err(|_| ())
+        let Some(generation) = self.begin_fetch(index) else {
+            return;
         };
+        let offers = rows
+            .into_iter()
+            .filter_map(|row| offer(row, self.list.get(row)?));
+        let work = fetch::best(offers.collect(), self.said.clone());
         match Job::spawn(generation, ctx, work) {
             Some(job) => self.fetch_job = Some((index, job)),
-            None => self.finish_fetch(generation, index, Err(())),
+            None => self.finish_fetch(generation, index, None),
         }
     }
 
@@ -393,28 +401,16 @@ impl Online {
         let Some(pick) = self.auto_pick.take() else {
             return;
         };
-        let Some(index) = self.first_in_language(&pick.lang_key, pick.forced_only) else {
-            return;
-        };
-        self.auto_label = Some((pick.lang_label, pick.forced_only));
-        self.select_row(index, ctx);
-    }
-
-    fn first_in_language(&self, lang_key: &str, forced_only: bool) -> Option<usize> {
-        let speaks = |sub: &OnlineSubtitle| {
-            !sub.url.trim().is_empty()
-                && crate::playback::config::track_speaks(&sub.code, &sub.language, lang_key)
-        };
-        if forced_only {
-            self.list
-                .iter()
-                .position(|sub| speaks(sub) && is_online_forced(sub))
-        } else {
-            self.list
-                .iter()
-                .position(|sub| speaks(sub) && !is_online_forced(sub))
-                .or_else(|| self.list.iter().position(speaks))
+        let mut rows = in_language(&self.list, &pick.lang_key, pick.forced_only);
+        if pick.forced_only {
+            // Their few lines do not tell whether they fit.
+            rows.truncate(1);
         }
+        if rows.is_empty() {
+            return;
+        }
+        self.auto_label = Some((pick.lang_label, pick.forced_only));
+        self.fetch_best(rows, ctx);
     }
 
     /// Languages offered, most subtitles first; empty when there is only one.
@@ -488,7 +484,7 @@ impl Online {
             match job.take() {
                 Taken::Pending => {}
                 Taken::Done(result) => self.finish_fetch(generation, index, result),
-                Taken::Lost => self.finish_fetch(generation, index, Err(())),
+                Taken::Lost => self.finish_fetch(generation, index, None),
             }
         }
     }
@@ -549,47 +545,38 @@ impl Online {
     }
 
     /// Starts a download unless that row is loading or shown already;
-    /// returns its generation, URL and language hint.
-    fn begin_fetch(&mut self, index: usize) -> Option<(u64, String, Option<String>)> {
+    /// returns its generation.
+    fn begin_fetch(&mut self, index: usize) -> Option<u64> {
         if self.phase != Phase::Ready {
             return None;
         }
-        let sub = self.list.get(index)?;
-        let url = sub.url.trim();
-        if url.is_empty() {
+        if offer(index, self.list.get(index)?).is_none() {
             self.note = Some(LOAD_FAILED.into());
             return None;
         }
         let loading = self.fetch_job.as_ref().map(|(i, _)| *i) == Some(index)
-            || self.ready.as_ref().map(|(i, _)| *i) == Some(index)
+            || self.ready.as_ref().map(|f| f.row) == Some(index)
             || self.confirm.as_ref().map(|c| c.index) == Some(index);
         let shown = self.showing_external && self.active == Some(index);
         if loading || shown {
             return None;
         }
-        let lang = [sub.code.trim(), sub.language.trim()]
-            .into_iter()
-            .find(|l| !l.is_empty())
-            .map(str::to_owned);
-        let url = url.to_owned();
         self.cancel_fetch();
         self.note = None;
-        Some((self.fetch_generation, url, lang))
+        Some(self.fetch_generation)
     }
 
-    fn finish_fetch(&mut self, generation: u64, index: usize, result: Result<String, ()>) {
+    fn finish_fetch(&mut self, generation: u64, index: usize, result: Option<Fetched>) {
         let current = self.fetch_job.as_ref().map(|(i, job)| (*i, job.generation));
         let pending_here = current.is_none_or(|c| c == (index, generation));
         if generation != self.fetch_generation || !pending_here {
             return;
         }
         self.fetch_job = None;
-        match result.ok().and_then(|p| validated_path(&p)) {
-            Some(path) => self.ready = Some((index, path)),
-            None => {
-                self.auto_label = None;
-                self.note = Some(LOAD_FAILED.into());
-            }
+        self.ready = result;
+        if self.ready.is_none() {
+            self.auto_label = None;
+            self.note = Some(LOAD_FAILED.into());
         }
     }
 
@@ -602,9 +589,10 @@ impl Online {
         self.confirm = None;
     }
 
-    fn sent(&mut self, index: usize, view: View, now: Instant) {
+    fn sent(&mut self, index: usize, in_step: bool, view: View, now: Instant) {
         self.confirm = Some(Confirm {
             index,
+            in_step,
             sent_rev: view.rev,
             error_before: view.error.map(ErrorMark::of),
             had_external: view.has_external,
@@ -636,7 +624,7 @@ impl Online {
         let blind = confirm.was_using && confirm.error_before.is_some_and(|m| m.load);
         let settled = waited >= CONFIRM_SETTLE && view.rev > confirm.sent_rev;
         let weak = using && !blind && settled;
-        let index = confirm.index;
+        let (index, in_step) = (confirm.index, confirm.in_step);
         let mut enable = false;
         if failed {
             self.confirm = None;
@@ -644,7 +632,7 @@ impl Online {
             self.note = Some(LOAD_FAILED.into());
         } else if strong || weak {
             self.confirm = None;
-            self.loaded(index);
+            self.loaded(index, in_step);
             enable = !view.subtitles_enabled;
         } else if blind && using && settled {
             self.confirm = None;
@@ -657,7 +645,7 @@ impl Online {
             self.confirm = None;
             if view.has_external && !had_external {
                 // Loaded, but subtitles were turned off meanwhile.
-                self.loaded(index);
+                self.loaded(index, in_step);
             } else {
                 self.auto_label = None;
                 self.note = Some(LOAD_FAILED.into());
@@ -669,7 +657,7 @@ impl Online {
         enable
     }
 
-    fn loaded(&mut self, index: usize) {
+    fn loaded(&mut self, index: usize, in_step: bool) {
         self.active = Some(index);
         let language = self
             .list
@@ -683,7 +671,11 @@ impl Online {
                 tr!("Subtitles: {label} (downloaded)")
             });
         }
-        self.note = Some(tr!("Subtitles: {language}"));
+        self.note = Some(if in_step {
+            tr!("Subtitles: {language}, in step with the film")
+        } else {
+            tr!("Subtitles: {language}")
+        });
     }
 
     fn matches(&self) -> impl Iterator<Item = (usize, &OnlineSubtitle)> + '_ {
@@ -705,18 +697,46 @@ impl Online {
     }
 }
 
-/// The first row with every line in the first of `languages` (keys of `addons::LANGUAGES`) there
-/// is one in.
-pub(super) fn first_of<'a>(
-    list: &'a [OnlineSubtitle],
-    languages: &[&str],
-) -> Option<&'a OnlineSubtitle> {
-    let speaks = |sub: &OnlineSubtitle, key: &str| {
-        crate::playback::config::track_speaks(&sub.code, &sub.language, key)
+/// Where a row's file is, and the language to read it in.
+fn offer(row: usize, sub: &OnlineSubtitle) -> Option<Offer> {
+    let words = [sub.code.trim(), sub.language.trim()];
+    let lang = words.into_iter().find(|l| !l.is_empty());
+    let url = sub.url.trim();
+    (!url.is_empty()).then(|| Offer {
+        row,
+        url: url.to_owned(),
+        lang: lang.map(str::to_owned),
+    })
+}
+
+/// The rows in a language (a key of `addons::LANGUAGES`): those with every line, or any where
+/// there is none of those; with `forced` those with the foreign parts only.
+fn in_language(list: &[OnlineSubtitle], key: &str, forced: bool) -> Vec<usize> {
+    let speaks = |sub: &OnlineSubtitle| {
+        !sub.url.trim().is_empty()
+            && crate::playback::config::track_speaks(&sub.code, &sub.language, key)
     };
-    let full = |sub: &&OnlineSubtitle| !sub.url.trim().is_empty() && !is_online_forced(sub);
-    let in_language = |key: &&str| list.iter().filter(full).find(|sub| speaks(sub, key));
-    languages.iter().find_map(in_language)
+    let all: Vec<usize> = (0..list.len()).filter(|i| speaks(&list[*i])).collect();
+    let (parts, full): (Vec<_>, Vec<_>) = (all.iter()).partition(|i| is_online_forced(&list[**i]));
+    if forced {
+        parts
+    } else if full.is_empty() {
+        all
+    } else {
+        full
+    }
+}
+
+/// Those with every line in the first of `languages` (keys of `addons::LANGUAGES`) there are any in.
+pub(super) fn offers(list: &[OnlineSubtitle], languages: &[&str]) -> Vec<Offer> {
+    let full = |key: &&str| -> Vec<Offer> {
+        (in_language(list, key, false).into_iter())
+            .filter(|i| !is_online_forced(&list[*i]))
+            .filter_map(|i| offer(i, &list[i]))
+            .collect()
+    };
+    let mut found = languages.iter().map(full);
+    found.find(|offers| !offers.is_empty()).unwrap_or_default()
 }
 
 /// Whether an online subtitle row advertises itself as forced / foreign-parts only.
@@ -786,17 +806,6 @@ fn looks_like_link(text: &str) -> bool {
         || lower.starts_with("data:")
 }
 
-/// Only an existing local file that core wrote is handed to the engine,
-/// never a remote address.
-pub(super) fn validated_path(path: &str) -> Option<PathBuf> {
-    let path = path.trim();
-    if path.is_empty() || path.contains("://") {
-        return None;
-    }
-    let path = Path::new(path);
-    path.is_file().then(|| path.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +867,14 @@ mod tests {
             .filter(|r| r.2)
             .map(|r| r.0)
             .collect()
+    }
+
+    fn came(row: usize, file: &tempfile::NamedTempFile) -> Option<Fetched> {
+        Some(Fetched {
+            row,
+            file: file.path().to_path_buf().into(),
+            fits: None,
+        })
     }
 
     fn local_file() -> tempfile::NamedTempFile {
@@ -959,19 +976,19 @@ mod tests {
     fn stale_downloads_are_dropped_and_duplicates_skipped() {
         let mut online = ready(sample());
         let file = local_file();
-        let path = file.path().to_string_lossy().into_owned();
-        let (first, url, lang) = online.begin_fetch(0).unwrap();
-        assert!(url.starts_with("https://"));
-        assert_eq!(lang.as_deref(), Some("ita"));
-        let (second, _, _) = online.begin_fetch(2).unwrap();
+        let first = online.begin_fetch(0).unwrap();
+        let of = offer(0, &online.list[0]).unwrap();
+        assert!(of.url.starts_with("https://"));
+        assert_eq!(of.lang.as_deref(), Some("ita"));
+        let second = online.begin_fetch(2).unwrap();
         assert_ne!(first, second);
-        online.finish_fetch(first, 0, Ok(path.clone()));
+        online.finish_fetch(first, 0, came(0, &file));
         assert!(
             online.ready.is_none(),
             "the replaced download's file is not used"
         );
-        online.finish_fetch(second, 2, Ok(path.clone()));
-        assert_eq!(online.ready.as_ref().map(|r| r.0), Some(2));
+        online.finish_fetch(second, 2, came(2, &file));
+        assert_eq!(online.ready.as_ref().map(|f| f.row), Some(2));
         assert_eq!(online.status(), Some(LOADING));
         assert!(
             online.begin_fetch(2).is_none(),
@@ -983,10 +1000,9 @@ mod tests {
     #[test]
     fn a_new_video_cancels_its_downloads() {
         let mut online = ready(sample());
-        let (generation, _, _) = online.begin_fetch(1).unwrap();
+        let generation = online.begin_fetch(1).unwrap();
         online.begin_search("movie", "tt0000002").unwrap();
-        let file = local_file();
-        online.finish_fetch(generation, 1, Ok(file.path().to_string_lossy().into()));
+        online.finish_fetch(generation, 1, came(1, &local_file()));
         assert!(online.ready.is_none());
         assert!(online.confirm.is_none());
     }
@@ -995,7 +1011,7 @@ mod tests {
     fn selection_follows_engine_state() {
         let mut online = ready(sample());
         let now = Instant::now();
-        online.sent(2, view(10, false, false, None), now);
+        online.sent(2, false, view(10, false, false, None), now);
         online.observe(view(11, false, false, None), now);
         assert_eq!(online.status(), Some(LOADING));
         assert!(online.results().iter().all(|r| !r.2));
@@ -1013,9 +1029,14 @@ mod tests {
         online.observe(view(13, true, false, None), now);
         assert!(online.results().iter().all(|r| !r.2));
         assert!(online.begin_fetch(2).is_some());
+        // One that was put in step with the film says so.
+        online.sent(2, true, view(14, true, false, None), now);
+        online.observe(view(15, true, true, None), now);
+        let said = "Subtitles: Italian, in step with the film";
+        assert_eq!(online.status(), Some(said));
         // A new engine without the file forgets it.
         let mut online = ready(sample());
-        online.sent(1, view(1, false, false, None), now);
+        online.sent(1, false, view(1, false, false, None), now);
         online.observe(view(2, true, true, None), now);
         online.observe(view(3, false, false, None), now);
         assert_eq!(online.active, None);
@@ -1025,10 +1046,10 @@ mod tests {
     fn a_rejected_file_keeps_the_previous_selection() {
         let mut online = ready(sample());
         let now = Instant::now();
-        online.sent(0, view(1, false, false, None), now);
+        online.sent(0, false, view(1, false, false, None), now);
         online.observe(view(2, true, true, None), now);
         assert_eq!(online.active, Some(0));
-        online.sent(4, view(5, true, true, Some("old")), now);
+        online.sent(4, false, view(5, true, true, Some("old")), now);
         online.observe(view(5, true, true, Some("old")), now);
         assert!(online.confirm.is_some(), "the switch is not done yet");
         online.observe(
@@ -1039,13 +1060,13 @@ mod tests {
         assert_eq!(online.active, Some(0));
         // Replacing a shown file without an error settles after a moment,
         // once the engine published a newer state.
-        online.sent(4, view(7, true, true, None), now);
+        online.sent(4, false, view(7, true, true, None), now);
         online.observe(view(7, true, true, None), now + CONFIRM_SETTLE);
         assert!(online.confirm.is_some(), "nothing published since the send");
         online.observe(view(8, true, true, None), now + CONFIRM_SETTLE);
         assert_eq!(online.active, Some(4));
         // Nothing reported at all: give up.
-        online.sent(1, view(9, false, false, None), now);
+        online.sent(1, false, view(9, false, false, None), now);
         online.active = None;
         online.observe(view(9, false, false, None), now + CONFIRM_TIMEOUT);
         assert_eq!(online.status(), Some(LOAD_FAILED));
@@ -1056,7 +1077,7 @@ mod tests {
     fn a_confirmed_file_turns_subtitles_on() {
         let mut online = ready(sample());
         let now = Instant::now();
-        online.sent(1, view_off(1, false, false, None), now);
+        online.sent(1, false, view_off(1, false, false, None), now);
         assert!(!online.observe(view_off(1, false, false, None), now));
         // Loaded, but the engine kept the earlier "off": ask to turn it on.
         assert!(online.observe(view_off(2, true, true, None), now));
@@ -1069,7 +1090,7 @@ mod tests {
         assert_eq!(selected(&online), [1]);
         // Already on: nothing to send.
         let mut online = ready(sample());
-        online.sent(1, view(1, false, false, None), now);
+        online.sent(1, false, view(1, false, false, None), now);
         assert!(!online.observe(view(2, true, true, None), now));
     }
 
@@ -1077,7 +1098,7 @@ mod tests {
     fn disabled_subtitles_clear_the_check_mark() {
         let mut online = ready(sample());
         let now = Instant::now();
-        online.sent(0, view(1, false, false, None), now);
+        online.sent(0, false, view(1, false, false, None), now);
         online.observe(view(2, true, true, None), now);
         assert_eq!(selected(&online), [0]);
         assert!(!online.observe(view_off(3, true, true, None), now));
@@ -1092,23 +1113,22 @@ mod tests {
     #[test]
     fn cancel_selection_drops_late_downloads_and_loads() {
         let file = local_file();
-        let path = file.path().to_string_lossy().into_owned();
         let now = Instant::now();
         // A download still running.
         let mut online = ready(sample());
-        let (generation, _, _) = online.begin_fetch(1).unwrap();
+        let generation = online.begin_fetch(1).unwrap();
         online.cancel_selection();
-        online.finish_fetch(generation, 1, Ok(path.clone()));
+        online.finish_fetch(generation, 1, came(1, &file));
         assert!(online.ready.is_none() && online.confirm.is_none());
         assert_eq!(online.status(), None);
         // A file waiting to be sent.
-        let (generation, _, _) = online.begin_fetch(2).unwrap();
-        online.finish_fetch(generation, 2, Ok(path));
+        let generation = online.begin_fetch(2).unwrap();
+        online.finish_fetch(generation, 2, came(2, &file));
         assert!(online.ready.is_some());
         online.cancel_selection();
         assert!(online.ready.is_none());
         // A load the engine has not confirmed yet: no switch, no "on".
-        online.sent(0, view(1, true, true, None), now);
+        online.sent(0, false, view(1, true, true, None), now);
         online.active = Some(4);
         online.cancel_selection();
         assert!(!online.observe(view_off(2, true, false, None), now + CONFIRM_SETTLE));
@@ -1123,7 +1143,7 @@ mod tests {
         let now = Instant::now();
         let stale = "loading subtitles …/online.srt: bad";
         online.active = Some(0);
-        online.sent(4, view(5, true, true, Some(stale)), now);
+        online.sent(4, false, view(5, true, true, Some(stale)), now);
         // Early rev bumps are no proof either.
         online.observe(view(9, true, true, Some(stale)), now);
         assert!(online.confirm.is_some());
@@ -1133,14 +1153,14 @@ mod tests {
         assert_eq!(online.active, None);
         assert!(selected(&online).is_empty());
         // A different load error is still a plain failure.
-        online.sent(3, view(11, true, true, Some(stale)), now);
+        online.sent(3, false, view(11, true, true, Some(stale)), now);
         online.observe(
             view(12, true, true, Some("loading subtitles …/other.srt: bad")),
             now,
         );
         assert_eq!(online.status(), Some(LOAD_FAILED));
         // Not using the old file before: using it now is proof enough.
-        online.sent(2, view(13, true, false, Some(stale)), now);
+        online.sent(2, false, view(13, true, false, Some(stale)), now);
         online.observe(view(14, true, true, Some(stale)), now);
         assert_eq!(online.active, Some(2));
         assert_eq!(online.status(), Some("Subtitles: Italian"));
@@ -1150,7 +1170,7 @@ mod tests {
     fn engine_errors_are_kept_only_as_a_mark() {
         let mut online = ready(sample());
         let raw = "loading subtitles …/secret-name.srt: token=abc";
-        online.sent(0, view(1, true, true, Some(raw)), Instant::now());
+        online.sent(0, false, view(1, true, true, Some(raw)), Instant::now());
         let mark = online
             .confirm
             .as_ref()
@@ -1185,7 +1205,7 @@ mod tests {
         assert_eq!(rows[2].1, "English");
         assert_eq!(rows[3].1, "Subtitle · Movie.2024");
         assert_eq!(rows[4].1, "Subtitle · Movie 2024");
-        online.sent(3, view(1, false, false, None), Instant::now());
+        online.sent(3, false, view(1, false, false, None), Instant::now());
         online.observe(view(2, true, true, None), Instant::now());
         assert_eq!(online.status(), Some("Subtitles: Subtitle"));
     }
@@ -1203,13 +1223,9 @@ mod tests {
         for (_, label, _) in online.results() {
             assert!(!label.contains("://") && !label.contains("secret") && !label.contains('\n'));
         }
-        let (generation, _, _) = online.begin_fetch(5).unwrap();
-        online.finish_fetch(
-            generation,
-            5,
-            Ok("https://cdn.example.invalid/a.srt".into()),
-        );
-        assert!(online.ready.is_none(), "a remote address is never played");
+        let generation = online.begin_fetch(5).unwrap();
+        online.finish_fetch(generation, 5, None);
+        assert!(online.ready.is_none());
         assert_eq!(online.status(), Some(LOAD_FAILED));
         let mut failed = Online::default();
         let generation = failed.begin_search("movie", "tt0000001").unwrap();
@@ -1217,19 +1233,6 @@ mod tests {
         for status in [failed.status(), online.status()].into_iter().flatten() {
             assert!(!status.contains("://") && !status.contains("token"));
         }
-    }
-
-    #[test]
-    fn only_existing_local_files_are_valid() {
-        let file = local_file();
-        let path = file.path().to_string_lossy().into_owned();
-        assert_eq!(validated_path(&path).as_deref(), Some(file.path()));
-        assert!(validated_path("").is_none());
-        assert!(validated_path("https://subs.example.invalid/a.srt").is_none());
-        assert!(validated_path("file:///etc/hostname").is_none());
-        let dir = tempfile::tempdir().unwrap();
-        assert!(validated_path(&dir.path().to_string_lossy()).is_none());
-        assert!(validated_path(&dir.path().join("missing.vtt").to_string_lossy()).is_none());
     }
 
     #[test]
@@ -1337,12 +1340,22 @@ mod tests {
         let generation = online.begin_search("movie", "tt0000001").unwrap();
         online.finish_search(generation, Ok(list));
         // Full search picks non-forced rows first.
-        assert_eq!(online.first_in_language("italian", false), Some(0));
-        assert_eq!(online.first_in_language("english", false), Some(1));
-        assert_eq!(online.first_in_language("japanese", false), None);
+        let rows = |key: &str, forced: bool| in_language(&online.list, key, forced);
+        assert_eq!(rows("italian", false), [0, 2]);
+        assert_eq!(rows("english", false), [1]);
+        assert!(rows("japanese", false).is_empty());
         // Forced-only search picks only rows marked forced and never falls back to full subs.
-        assert_eq!(online.first_in_language("english", true), Some(5));
-        assert_eq!(online.first_in_language("italian", true), None);
+        assert_eq!(rows("english", true), [5]);
+        assert!(rows("italian", true).is_empty());
+        // The last lines again are read in the first language there are full ones in.
+        let offered = |languages: &[&str]| -> Vec<usize> {
+            offers(&online.list, languages)
+                .iter()
+                .map(|o| o.row)
+                .collect()
+        };
+        assert_eq!(offered(&["japanese", "italian", "english"]), [0, 2]);
+        assert!(offered(&["japanese"]).is_empty());
         online.auto_pick = Some(AutoPick {
             lang_key: "italian".into(),
             lang_label: "Italian".into(),
