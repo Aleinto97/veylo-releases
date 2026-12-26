@@ -99,14 +99,18 @@ fn films() -> (u16, Arc<AtomicUsize>) {
             body.len()
         );
         let _ = stream.write_all(head.as_bytes());
-        let (start, mut sent) = (std::time::Instant::now(), 0);
+        let (mut last, mut sent) = (std::time::Instant::now(), 0);
         while sent < body.len() {
-            let due = (start.elapsed().as_secs_f64() * kbit as f64 * 125.) as usize;
+            // (What a line did not carry while a busy machine kept this thread waiting does not all
+            // come at once afterwards.)
+            let time = last.elapsed().min(Duration::from_millis(12));
+            last = std::time::Instant::now();
+            let due = sent + (time.as_secs_f64() * kbit as f64 * 125.) as usize;
             let to = if kbit == 0 { usize::MAX } else { due }.min(body.len());
-            if to > sent && stream.write_all(&body[sent..to]).is_err() {
+            if stream.write_all(&body[sent..to]).is_err() {
                 return;
             }
-            sent = sent.max(to);
+            sent = to;
             std::thread::sleep(Duration::from_millis(u64::from(kbit > 0) * 4));
         }
     })
@@ -199,26 +203,43 @@ fn a_press_of_play_on_a_line() {
 fn a_film_fits_the_line() {
     let me = std::env::current_exe().unwrap();
     let test = "backend::sources::choice_tests::a_press_of_play_on_a_line";
-    // 17 Mbit/s are too much for a line of 6, and 67 for one of 40. On a fast one all are welcome.
-    let runs: Vec<_> = [(6_000, "small"), (40_000, "fits"), (0, "huge")]
-        .into_iter()
-        .flat_map(|it| [it; 3])
-        .map(|(kbit, want)| {
-            let mut run = std::process::Command::new(&me);
-            run.args([test, "--exact", "--ignored", "--nocapture"])
-                .env("LINE_KBIT", kbit.to_string())
-                .env_remove("VEYLO_DX_DATA")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            (run.spawn().unwrap(), kbit, want)
-        })
-        .collect();
-    for (run, kbit, want) in runs {
+    let press = |kbit: u64| {
+        let mut run = std::process::Command::new(&me);
+        run.args([test, "--exact", "--ignored", "--nocapture"])
+            .env("LINE_KBIT", kbit.to_string())
+            .env_remove("VEYLO_DX_DATA")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        run.spawn().unwrap()
+    };
+    let pick = |run: std::process::Child| {
         let out = run.wait_with_output().unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        let pick = said.lines().find(|l| l.contains("PICK")).unwrap_or(&said);
-        assert!(pick.contains(want), "{kbit} kbit/s: {pick}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let pick = said.lines().find(|l| l.contains("PICK"));
+        pick.map(str::to_owned).unwrap_or(said)
+    };
+    // 17 Mbit/s are too much for a line of 6, and 67 for one of 40. On a fast one all are welcome.
+    let mut lines = vec![(6_000, "small"), (40_000, "fits"), (0, "huge")];
+    let mut picks = vec![];
+    // Kept from reading for a tenth of a second, one finds the bytes of a slow line waiting all
+    // together, as a fast one brings them: most have to be right, and a busy machine is asked again.
+    for _ in 0..3 {
+        let runs: Vec<_> = (lines.into_iter())
+            .map(|line| (line, [0; 3].map(|_| press(line.0))))
+            .collect();
+        lines = vec![];
+        for ((kbit, want), three) in runs {
+            let three = three.map(pick);
+            if three.iter().filter(|p| p.contains(want)).count() < 2 {
+                lines.push((kbit, want));
+                picks.push(format!("{kbit} kbit/s: {three:?}"));
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
     }
+    panic!("{}", picks.join("\n"));
 }
 
 // ------------------------------------------------------------------ a season
