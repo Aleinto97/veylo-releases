@@ -184,7 +184,7 @@ fn a_press_of_play_on_a_line() {
     let list = vec![
         film("huge", 60, 20 + late),
         film("large", 40, 60),
-        film("fits", 15, 100 - late / 2),
+        film("fits", 8, 100 - late / 2),
         film("small", 4, 30),
     ];
     let ctx = AutoplayContext {
@@ -218,7 +218,9 @@ fn a_film_fits_the_line() {
         let pick = said.lines().find(|l| l.contains("PICK"));
         pick.map(str::to_owned).unwrap_or(said)
     };
-    // 17 Mbit/s are too much for a line of 6, and 67 for one of 40. On a fast one all are welcome.
+    // 9 Mbit/s are too much for a line of 6, and 44 for one of 40; taken for half or twice as fast,
+    // as a busy machine or a Mac's coarse timers may have it, they still are. On a fast one all are
+    // welcome.
     let mut lines = vec![(6_000, "small"), (40_000, "fits"), (0, "huge")];
     let mut picks = vec![];
     // Kept from reading for a tenth of a second, one finds the bytes of a slow line waiting all

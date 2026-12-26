@@ -234,17 +234,23 @@ fn file_name(s: &Source) -> Option<String> {
 
 const VIDEO_EXT: [&str; 6] = [".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v"];
 
-/// One line of provider text fit to show: control characters dropped, cut to `max` letters.
-/// Anything that reads like a link, a query or a token is refused instead of shown.
-fn safe_text(raw: &str, max: usize) -> Option<String> {
-    let line: String = raw
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+/// The first line of a text: control characters dropped, cut to `max` letters.
+fn one_line(raw: &str, max: usize) -> Option<String> {
+    let first = raw.lines().next().unwrap_or_default();
+    let line: String = first.chars().filter(|c| !c.is_control()).collect();
     let line = line.trim();
+    if line.chars().count() <= max {
+        return (!line.is_empty()).then(|| line.to_owned());
+    }
+    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// One line of provider text fit to show (see [`one_line`]). Anything that reads like a link, a
+/// query or a token is refused instead of shown. (Not for the name of an episode, which comes from
+/// the catalogue: "Ti fidi di me?", "Rock & Roll".)
+fn safe_text(raw: &str, max: usize) -> Option<String> {
+    let line = one_line(raw, usize::MAX)?;
     let lower = line.to_ascii_lowercase();
     let linkish = lower.contains("://")
         || lower.contains("www.")
@@ -252,14 +258,10 @@ fn safe_text(raw: &str, max: usize) -> Option<String> {
         || lower.contains("token")
         || lower.contains("apikey")
         || lower.contains("api_key");
-    if line.is_empty() || linkish || has_token_run(line) {
+    if linkish || has_token_run(&line) {
         return None;
     }
-    if line.chars().count() <= max {
-        return Some(line.to_owned());
-    }
-    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
-    Some(format!("{}…", cut.trim_end()))
+    one_line(&line, max)
 }
 
 /// A long unbroken run of letters and digits mixed: how keys and debrid tokens look, never a
@@ -386,7 +388,7 @@ impl EpisodeChoices {
             season: e.season,
             number: e.number,
             tag: episode_tag(e),
-            title: safe_text(&e.title, 80).unwrap_or_default(),
+            title: one_line(&e.title, 80).unwrap_or_default(),
         })
     }
 
@@ -437,7 +439,7 @@ fn episode_tag(e: &Episode) -> String {
 
 /// "S1 E3 · Pilot", or the tag alone when the add-on gave no title.
 fn episode_line(e: &Episode) -> String {
-    match safe_text(&e.title, 80) {
+    match one_line(&e.title, 80) {
         Some(title) => format!("{} · {title}", episode_tag(e)),
         None => episode_tag(e),
     }
@@ -785,6 +787,26 @@ mod tests {
         assert_eq!(safe_text("a\nb", 10).as_deref(), Some("a"));
         assert_eq!(safe_text("abcdefghij", 5).as_deref(), Some("abcd…"));
         assert!(safe_text("file.mkv?sig=1", 40).is_none());
+    }
+
+    /// Regression: a title with a question mark read as a link, and the player said "S1 E2" alone.
+    #[test]
+    fn an_episode_keeps_the_marks_in_its_name() {
+        let called = |n: i64, title: String| Episode {
+            title,
+            ..ep(&format!("s1e{n}"), 1, n, "")
+        };
+        let names = ["Ti fidi di me?", "Crime & Punishment", "Token", "2 + 2 = 5"];
+        let list = [1, 2, 3, 4].map(|n| called(n, names[n as usize - 1].to_owned()));
+        let choices = EpisodeChoices::new(&list, "s1e1");
+        for (i, name) in names.iter().enumerate() {
+            let line = format!("S1 E{} · {name}", i + 1);
+            assert_eq!(choices.choose(i).unwrap().line(), line);
+            assert_eq!(choices.rows()[i].label, line);
+        }
+        let long = EpisodeChoices::new(&[called(1, "word ".repeat(40))], "s1e1");
+        let title = long.choose(0).unwrap().title;
+        assert!(title.ends_with('…') && title.chars().count() <= 80);
     }
 
     #[test]
