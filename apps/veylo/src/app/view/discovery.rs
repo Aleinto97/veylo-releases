@@ -226,12 +226,7 @@ impl App {
             // Tonight's four lead the page; every catalog follows as a shelf of its own. A
             // television shows them as a shelf, which has room for more.
             pool.truncate(if crate::is_tv() { 24 } else { TONIGHT });
-            resume = self
-                .library
-                .iter()
-                .filter(|m| m.liked >= 0 && backend::in_progress(m))
-                .cloned()
-                .collect();
+            resume = self.going();
             let mut rows: Vec<_> = self.rows.iter().collect();
             rows.sort_by_key(|(id, (name, _))| {
                 let place = match name.as_str() {
@@ -641,7 +636,14 @@ impl App {
                     } else {
                         f.backdrop()
                     };
-                    if let Some((tex, _)) = self.art.get(ui.ctx(), picture, 640) {
+                    let status = self.known(f);
+                    let next = self.next_up(&status).map(|n| n.picture.clone());
+                    let next = next.and_then(|n| self.art.get(ui.ctx(), &n, 640));
+                    if let Some(left) = self.left_at(ui.ctx(), &status, 640) {
+                        left.paint(p, r, 14);
+                    } else if let Some((tex, _)) =
+                        next.or_else(|| self.art.get(ui.ctx(), picture, 640))
+                    {
                         art::cover(p, r, &tex, 14);
                     }
                     // Bottom scrim so the title and play line stay legible.
@@ -664,9 +666,14 @@ impl App {
                         },
                         C::from_black_alpha(230),
                     );
-                    let status = self.known(f);
-                    let fraction = backend::progress_fraction(&status) as f32;
-                    let sub_line = continue_subtitle(&status);
+                    // Another episode, or a film to go back in, has no progress of its own.
+                    let going = backend::in_progress(&status);
+                    let fraction = if going {
+                        backend::progress_fraction(&status) as f32
+                    } else {
+                        0.
+                    };
+                    let sub_line = self.goes_on(&status);
                     let name = limited(p, &f.title(), head(19.), WHITE, r.width() - 28., 1);
                     let sub_y = r.bottom() - 18.;
                     let name_y = sub_y - 19. - name.size().y;
@@ -775,7 +782,7 @@ impl App {
             }
         });
         if let Some(f) = forget {
-            self.forget_title(&f);
+            self.not_going_on(&f);
         } else if let Some(f) = open_detail {
             self.open(f);
         } else if let Some(f) = resume_film {
@@ -785,7 +792,7 @@ impl App {
 }
 
 /// Subtitle line for a Continue Watching card: `"S2 E5 · 23 min left"`, `"23 min left"`, or `"Continue"`.
-pub(super) fn continue_subtitle(m: &Media) -> String {
+pub(in crate::app) fn continue_subtitle(m: &Media) -> String {
     let ep = if is_episodic(&m.kind) {
         m.last_video_id.as_deref().and_then(backend::episode_label)
     } else {

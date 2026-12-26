@@ -1,6 +1,6 @@
 # Veylo Privacy Policy
 
-Last updated: 2026-12-25 (applies to Veylo 0.19.0 and later)
+Last updated: 2026-12-26 (applies to Veylo 0.22.0 and later)
 
 Veylo is a local-first media app for Android, Android TV, Windows, macOS and Linux. You can use it
 without an account, and nothing is sent to the Veylo maintainer unless you turn on diagnostics or
@@ -22,8 +22,10 @@ it.
 
 Your library, watch progress and history, likes, search history, settings, Picks taste profile,
 downloads (with the links of unfinished ones) and installed add-on links are stored only in Veylo's
-app data folder (on Unix with owner-only permissions; user-only ACLs on Windows). Picks
-recommendations are computed on your device by a small bundled AI model (ONNX Runtime); your
+app data folder (on Unix with owner-only permissions; user-only ACLs on Windows). So are a few small
+frames of what you watch, at most seventeen a title and forty titles, for Continue watching and for
+when you come back to a film; they are never synced, and turning **Settings → Scenes to come back
+to** off deletes them. Picks recommendations are computed on your device by a small bundled AI model (ONNX Runtime); your
 history and taste are never sent anywhere for them. Add-on links and credentials are masked in the
 interface and removed from logs and diagnostics.
 

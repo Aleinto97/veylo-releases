@@ -36,6 +36,9 @@ pub struct Settings {
     /// Automatically count down to the next episode at credits or end of episode.
     pub auto_next: bool,
     pub auto_skip_intro: bool,
+    /// Small frames of what is watched stay on this device (`trail`): for Continue watching, and
+    /// for who comes back to a film after some days.
+    pub scenes: bool,
     /// Streaming bitrate cap for autoplay: None = Auto (match connection speed),
     /// Some(0) = Unlimited (always highest quality), Some(n) = cap at n Mbps.
     pub max_bitrate_mbps: Option<u32>,
@@ -194,6 +197,7 @@ impl Default for Settings {
             hwdec_mode: "auto".into(),
             auto_next: true,
             auto_skip_intro: true,
+            scenes: true,
             max_bitrate_mbps: None,
             telemetry_enabled: false,
             prefetch_sources: false,
@@ -277,6 +281,7 @@ fn parse_settings(v: &Value) -> Settings {
         .to_owned(),
         auto_next: v["auto_next"].as_bool().unwrap_or(true),
         auto_skip_intro: v["auto_skip_intro"].as_bool().unwrap_or(true),
+        scenes: v["scenes"].as_bool().unwrap_or(true),
         max_bitrate_mbps: parse_max_bitrate(v),
         telemetry_enabled: v["telemetry_enabled"].as_bool().unwrap_or(false),
         prefetch_sources: v["prefetch_sources"].as_bool().unwrap_or(false),
@@ -459,6 +464,7 @@ fn settings_json(settings: &Settings) -> Value {
         "hwdec_mode": settings.hwdec_mode,
         "auto_next": settings.auto_next,
         "auto_skip_intro": settings.auto_skip_intro,
+        "scenes": settings.scenes,
         "max_bitrate_mbps": settings.max_bitrate_mbps,
         "telemetry_enabled": settings.telemetry_enabled,
         "prefetch_sources": settings.prefetch_sources,
@@ -1703,6 +1709,7 @@ mod tests {
             rust_contrast_recovery: 0.75,
             rust_perceptual_gamut: false,
             rust_output_gamut: "p3".into(),
+            scenes: false,
             ..Settings::default()
         };
         let text = settings_json(&custom).to_string();

@@ -72,6 +72,8 @@ pub(in crate::app) enum Act {
     PlayDownload,
     DeleteDownload,
     Forget,
+    /// A series seen to the end of its last episode: nothing of it is lost.
+    Aside,
     Save,
     Unsave,
     Watched,
@@ -84,7 +86,7 @@ impl Act {
             Act::Open => tr!("Open"),
             Act::PlayDownload => tr!("Play download"),
             Act::DeleteDownload => tr!("Delete download"),
-            Act::Forget => tr!("Remove from Continue watching"),
+            Act::Forget | Act::Aside => tr!("Remove from Continue watching"),
             Act::Save => tr!("Save"),
             Act::Unsave => tr!("Remove from Saved"),
             Act::Watched => tr!("Mark watched"),
@@ -117,13 +119,15 @@ impl Act {
     }
 }
 /// The actions a card offers, in the panel's order.
-fn acts_for(m: &Media, download: bool, library: bool) -> Vec<Act> {
+fn acts_for(m: &Media, download: bool, library: bool, goes_on: bool) -> Vec<Act> {
     let mut v = vec![Act::Open];
     if download {
         v.extend([Act::PlayDownload, Act::DeleteDownload]);
     }
     if backend::in_progress(m) {
         v.push(Act::Forget);
+    } else if goes_on {
+        v.push(Act::Aside);
     }
     v.push(if m.saved { Act::Unsave } else { Act::Save });
     if m.kind == "movie" {
@@ -191,7 +195,8 @@ impl App {
                     .find(|d| d.media.key() == film.key())
             })
             .flatten();
-        let acts = acts_for(&film, download.is_some(), library);
+        let goes_on = self.going().iter().any(|m| same(m, &film));
+        let acts = acts_for(&film, download.is_some(), library, goes_on);
         let panel = card_panel(&film.title(), &acts);
         self.tv.menu = Some(Menu::Card {
             film,
@@ -315,7 +320,7 @@ impl App {
                     self.tv.channels.rebuild();
                 }
             }
-            Act::Forget => self.forget_title(&film),
+            Act::Forget | Act::Aside => self.not_going_on(&film),
             Act::Save | Act::Unsave => self.change(&film, Change::Saved),
             Act::Watched | Act::Unwatched => self.change(&film, Change::Watched),
             Act::SortFilter => {
@@ -380,8 +385,11 @@ mod tests {
     #[test]
     fn removing_asks_first_and_the_votes_are_never_offered() {
         let m = film("movie", "x", 2000);
-        let acts = acts_for(&m, true, true);
+        let acts = acts_for(&m, true, true, false);
         assert_eq!(acts[0], Act::Open);
+        // A series that goes on is put aside, which takes nothing away.
+        let aside = acts_for(&film("series", "y", 2000), false, false, true);
+        assert!(aside.contains(&Act::Aside) && Act::Aside.ask("y").is_none());
         assert!(acts.contains(&Act::DeleteDownload));
         // Deleting and forgetting ask first, Keep the safe answer; nothing else asks.
         for a in [Act::DeleteDownload, Act::Forget] {

@@ -27,6 +27,7 @@ use layer_webos as video_link;
 #[cfg(feature = "webos")]
 pub use layer_webos::active as webos_layer_active;
 mod controls;
+pub mod moments;
 mod online;
 pub mod opening;
 mod profile;
@@ -117,6 +118,8 @@ pub enum PlayerAction {
     PlayClip(ClipChoice),
     /// Open the same source again, at this position.
     Retry { at: f64 },
+    /// Ask what the viewer remembers of the film, and go on from there.
+    Remember,
 }
 
 /// What the app knows around the video being played: the title's other sources, the series'
@@ -128,6 +131,10 @@ pub struct Lineup {
     pub clips: ClipChoices,
     /// Saved progress (seconds) the session started from, for the resume prompt.
     pub resumed_from: Option<f64>,
+    /// The film stands at its first picture until [`Session::begin`].
+    pub held: bool,
+    /// The viewer may have slept through some of it: going back is offered.
+    pub slept: bool,
 }
 
 /// The resume prompt only offers itself for progress past this and short of [`RESUME_MAX`].
@@ -189,6 +196,11 @@ pub fn resumable(position: f64, duration: f64) -> bool {
     position.is_finite()
         && position > RESUME_MIN
         && (!(duration.is_finite() && duration > 0.) || position < duration * RESUME_MAX)
+}
+
+/// The hour it was here at a moment (unix seconds), where the platform can tell.
+pub fn hour_at(at: i64) -> Option<u32> {
+    tv::clock_at(at).map(|(hour, _)| hour)
 }
 
 /// Where Play starts (seconds) a video whose saved place is `position` of `duration`, in ms. One
@@ -513,6 +525,12 @@ pub struct Session {
     was_paused: bool,
     /// This session asked the engine for zero-copy pictures.
     dmabuf: bool,
+    /// What the film leaves behind for the next time.
+    moments: moments::Moments,
+    /// It stands at its first picture, for what the dark room tells before it goes on.
+    held: bool,
+    /// The jumps shown when it was sent elsewhere from there: one more, and it stands there.
+    sent: Option<u64>,
 }
 
 impl Session {
@@ -658,6 +676,9 @@ impl Session {
             languages_applied: false,
             was_paused: false,
             dmabuf,
+            moments: moments::Moments::begin(resume.max(0.)),
+            held: false,
+            sent: None,
             starting: Some(Box::new(Starting {
                 frames,
                 settings,
@@ -773,6 +794,50 @@ impl Session {
         });
         self.seen && (!still || self.seen_at.is_none_or(|t| t.elapsed() > STANDS))
     }
+    /// It stands at its first picture and is not heard, nor does it note anything, until it is
+    /// told to [`begin`](Self::begin).
+    pub fn hold(&mut self) {
+        self.held = true;
+        if let Some(h) = &self.handle {
+            let _ = h.send(Cmd::Pause);
+        }
+    }
+    pub fn held(&self) -> bool {
+        self.held
+    }
+    /// The film goes on, and its sound comes up from silence.
+    pub fn begin(&mut self) {
+        /// Seconds its sound takes.
+        const RISES: f64 = 1.8;
+        if let Some(h) = self.handle.as_ref().filter(|_| self.held) {
+            let _ = h.send(Cmd::FadeIn(RISES));
+            let _ = h.send(Cmd::Play);
+        }
+        self.held = false;
+    }
+    /// It goes on from here instead, while it is held.
+    pub fn go_to(&mut self, secs: f64) {
+        if let Some(h) = &self.handle {
+            // The way to its beginning counts as a jump too, whose picture may still come.
+            let shown = h.state_arc().seeks_shown;
+            self.sent = Some(shown.max(u64::from(self.start > 0.)));
+            let _ = h.send(Cmd::SeekAbsolute(secs));
+            self.pending_seek = Some((secs, Instant::now()));
+            self.start = secs;
+            self.moments = moments::Moments::begin(secs);
+        }
+    }
+    /// Where its picture is on the screen, once it stands where it goes on.
+    pub fn stands(&self, ctx: &egui::Context) -> Option<egui::Rect> {
+        let s = self.handle.as_ref()?.state_arc();
+        #[cfg(feature = "webos")]
+        let shows = layer_webos::settled();
+        #[cfg(not(feature = "webos"))]
+        let shows = true;
+        let there = self.sent.is_none_or(|n| s.seeks_shown > n);
+        let shape = s.width as f32 / s.height.max(1) as f32;
+        (self.seen && shows && there).then(|| fitted_rect(ctx.content_rect(), shape, self.fit))
+    }
     /// That picture may still come: nothing says that this source does not play.
     pub fn waits(&self) -> bool {
         !self.seen && !self.notice_shown
@@ -828,10 +893,13 @@ impl Session {
         if same_title {
             self.fit = old.fit;
         }
-        let (Some(new), Some(old)) = (&self.handle, &old.handle) else {
+        let (Some(new), Some(old_handle)) = (&self.handle, &old.handle) else {
             return;
         };
-        let was = old.state_arc();
+        let was = old_handle.state_arc();
+        if old.next_gate.fired {
+            self.moments.follow(&old.moments, was.position_secs);
+        }
         let _ = new.send(Cmd::SetVolume(was.volume));
         let _ = new.send(Cmd::SetMuted(was.muted));
         if same_title {
@@ -946,6 +1014,13 @@ impl Session {
     /// handing over): that one and the first carry the title's metadata, the ones between only
     /// merge, as `record_progress` asks. `sync` when your other devices should know at once.
     fn save(&mut self, last: bool, sync: bool) {
+        if self.held {
+            // Nothing of it was seen.
+            return;
+        }
+        if last || sync {
+            self.leave_mark();
+        }
         if let (Some((media, id)), Some(handle)) = (&self.source, &self.handle) {
             let s = handle.state_arc();
             if let Some((at, synced)) = self.reported {
@@ -976,6 +1051,60 @@ impl Session {
         self.watched = 0.;
     }
 
+    /// Where the film stands, for what it leaves behind.
+    fn place(&self, s: &EngineState) -> Option<(Arc<Media>, backend::Place)> {
+        let (media, video) = self.source.as_ref()?;
+        let known = s.position_secs > 0. && s.duration_secs > 0.;
+        let ms = |secs: f64| (secs * 1000.) as i64;
+        known.then(|| {
+            let place = backend::Place {
+                video: video.clone(),
+                at: ms(s.position_secs),
+                of: ms(s.duration_secs),
+                alone: ms(self.moments.alone.secs(s.position_secs)),
+            };
+            (media.clone(), place)
+        })
+    }
+    /// The film is left here, or stands: noted, with its picture.
+    fn leave_mark(&mut self) {
+        let Some(s) = self.handle.as_ref().map(PlayerHandle::state_arc) else {
+            return;
+        };
+        let Some((media, place)) = self.place(&s) else {
+            return;
+        };
+        if !backend::load_settings().scenes {
+            return;
+        }
+        if self.moments.is_news(s.position_secs) {
+            backend::trail_left(&media, &place, self.moments.asleep());
+        }
+        // Held to choose where it goes on, it is not left here.
+        let chooses = self.remote.scrub.is_some() || self.frames.on_screen();
+        let source = self.handle.as_ref().and_then(PlayerHandle::still_source);
+        if let Some(source) = source.filter(|_| !chooses && self.moments.missing(s.position_secs)) {
+            self.moments.take(&media, &place, source);
+        }
+    }
+    /// Each frame: who is there, and the pictures the film leaves behind while it plays.
+    fn note_moments(&mut self, ctx: &egui::Context) {
+        if self.held {
+            return;
+        }
+        let Some(s) = self.handle.as_ref().map(PlayerHandle::state_arc) else {
+            return;
+        };
+        if !self.seen {
+            return;
+        }
+        let gone = self.moments.watch(ctx, s.position_secs, s.ended);
+        let plays = !s.paused && !s.buffering && !s.ended;
+        if gone || plays && self.moments.due(s.position_secs) {
+            self.leave_mark();
+        }
+    }
+
     /// Draws the player for one frame. Returns what the viewer asked the app to do, if anything.
     pub fn show(
         &mut self,
@@ -996,8 +1125,10 @@ impl Session {
                 .map_or(0., |h| h.state_arc().duration_secs);
             self.ask_segments(dur, ui.ctx());
         }
+        self.note_moments(ui.ctx());
         // Pausing writes progress at once: an app killed while paused keeps its place.
-        let paused_now = self.seen && self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
+        let paused = self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
+        let paused_now = self.seen && !self.held && paused;
         if pause_flush(self.was_paused, paused_now) {
             self.reported = None;
             self.save(false, true);
@@ -1025,12 +1156,14 @@ impl Session {
             // One that runs out while the next session opens is left for that one to act on.
             Some(SleepTimer::Until(at, _)) if self.busy.is_none() && Instant::now() >= at => {
                 self.sleep = None;
+                self.moments.dozed(s.position_secs);
                 if !s.paused {
                     let _ = handle.send(Cmd::Pause);
                 }
             }
             Some(SleepTimer::EndOfVideo) if s.ended => {
                 self.sleep = None;
+                self.moments.dozed(s.position_secs);
                 // The timer is gone from here on: this is what keeps the next episode from
                 // playing by itself.
                 self.up_next_dismissed = true;
@@ -2692,6 +2825,7 @@ impl Session {
         let now = Instant::now();
         let live = !self.in_pip
             && self.seen
+            && !self.held
             && !dead
             && self.busy.is_none()
             && action.is_none()
@@ -2706,6 +2840,7 @@ impl Session {
             ..hud
         };
         let mut prompts = vec![];
+        let mut remember = false;
         let look = |p: tv::Prompt| if lit == Some(p) { &lit_hud } else { &hud };
         let asked = |p: tv::Prompt| tv_prompt == Some(p);
         let right = safe.right() - if hud.compact { 12. } else { 24. * u };
@@ -2765,6 +2900,8 @@ impl Session {
         // Up Next: the next episode, counted down only while playing. Suppressed when
         // "End of current video" sleep timer is active so playback stops cleanly.
         let sleep_end = matches!(self.sleep, Some(SleepTimer::EndOfVideo));
+        let tired = self.moments.tired(shown_pos);
+        let plays_on = self.next_gate.auto(self.auto_next) && !tired;
         match next_episode
             .clone()
             .filter(|_| live && !self.up_next_dismissed && !sleep_end)
@@ -2785,7 +2922,7 @@ impl Session {
                             !s.paused && !s.buffering,
                             // Paused and moved to the end, the film did not play out.
                             s.ended && !s.paused,
-                            self.next_gate.auto(self.auto_next),
+                            plays_on,
                         );
                         c.last = now;
                     }
@@ -2811,9 +2948,11 @@ impl Session {
             let mut job = egui::text::LayoutJob::default();
             let mut f = egui::TextFormat::simple(strong(12. * u), hud.light);
             f.extra_letter_spacing = 0.7 * u;
-            let auto = self.next_gate.auto(self.auto_next);
+            let auto = plays_on;
             let eyebrow = if auto {
                 tr!("UP NEXT · {secs}S")
+            } else if tired {
+                tr!("STILL WATCHING?").to_owned()
             } else {
                 tr!("UP NEXT").to_owned()
             };
@@ -2902,42 +3041,55 @@ impl Session {
                     tr!("Opening the next episode…"),
                 ));
             }
-        } else if live && !self.resume_done && self.lineup.resumed_from.is_some() {
-            // Resume: playback already picked up where it stopped; this offers the start.
+        } else if live
+            && !self.resume_done
+            && (self.lineup.resumed_from.is_some() || self.lineup.slept)
+        {
+            // Resume: playback already picked up where it stopped; this offers the start, and to
+            // who may have slept what they remember.
             let until = self.resume_until.get_or_insert(now + RESUME_PROMPT);
-            if lit == Some(tv::Prompt::StartOver) {
+            let offers = [
+                self.lineup.slept.then_some(tv::Prompt::Asleep),
+                self.lineup.resumed_from.and(Some(tv::Prompt::StartOver)),
+            ];
+            let offers: Vec<tv::Prompt> = offers.into_iter().flatten().collect();
+            if lit.is_some_and(|l| offers.contains(&l)) {
                 // It does not go from under the remote.
                 *until = (*until).max(now + Duration::from_secs(1));
             }
             if now >= *until {
                 self.resume_done = true;
             } else {
-                let sw = pill_width(ui, tr!("Start over"), &hud);
-                let pad = 10. * u;
+                let label = |p: tv::Prompt| match p {
+                    tv::Prompt::Asleep => tr!("Fell asleep?"),
+                    _ => tr!("Start over"),
+                };
+                let (pad, gap, high) = (10. * u, 8. * u, 36. * u);
+                let wide: Vec<f32> =
+                    (offers.iter().map(|p| pill_width(ui, label(*p), &hud))).collect();
+                let all = wide.iter().sum::<f32>() + gap * (wide.len() - 1) as f32 + 2. * pad;
                 let card = egui::Rect::from_min_max(
-                    egui::pos2(right - (sw + 2. * pad), bottom - 36. * u - 2. * pad),
+                    egui::pos2(right - all, bottom - high - 2. * pad),
                     egui::pos2(right, bottom),
                 );
                 panel(ui.painter(), card, card.height() / 2.);
-                let sr = egui::Rect::from_min_size(
-                    card.min + egui::vec2(pad, pad),
-                    egui::vec2(sw, 36. * u),
-                );
-                prompts.push(tv::Prompt::StartOver);
-                if pill_button(
-                    ui,
-                    id("start-over"),
-                    sr,
-                    tr!("Start over"),
-                    lit == Some(tv::Prompt::StartOver),
-                    false,
-                    look(tv::Prompt::StartOver),
-                )
-                .clicked()
-                    || asked(tv::Prompt::StartOver)
-                {
+                let mut x = card.left() + pad;
+                for (offer, w) in offers.into_iter().zip(wide) {
+                    let at = egui::pos2(x, card.top() + pad);
+                    let r = egui::Rect::from_min_size(at, egui::vec2(w, high));
+                    x += w + gap;
+                    prompts.push(offer);
+                    let (on, name) = (lit == Some(offer), id(label(offer)));
+                    let pressed = pill_button(ui, name, r, label(offer), on, false, look(offer));
+                    if !(pressed.clicked() || asked(offer)) {
+                        continue;
+                    }
                     self.resume_done = true;
-                    seek_abs = Some(0.);
+                    if offer == tv::Prompt::StartOver {
+                        seek_abs = Some(0.);
+                    } else {
+                        remember = true;
+                    }
                 }
             }
         }
@@ -3100,12 +3252,15 @@ impl Session {
         {
             wait = wait.min(until(at));
         }
-        if self.up_next.is_some() && self.next_gate.auto(self.auto_next) && !s.paused && !s.ended {
+        if self.up_next.is_some() && plays_on && !s.paused && !s.ended {
             wait = wait.min(250);
         }
         ctx.request_repaint_after(Duration::from_millis(wait));
         if close {
             return Some(PlayerAction::Close);
+        }
+        if remember {
+            return Some(PlayerAction::Remember);
         }
         let (action, busy) = action?;
         self.hand_over(action, busy)
@@ -3895,6 +4050,62 @@ mod tests {
         // One press lands by itself.
         tv.press(&[Key::ArrowRight]);
         tv.until("it hops", |t| playing(t) && t.state().position_secs >= 70.);
+    }
+
+    /// What the dark room tells has the film wait at its first picture, and may send it elsewhere.
+    #[test]
+    fn a_held_film_stands_until_it_begins() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(41.);
+        let ctx = tv.ctx.clone();
+        tv.session.hold();
+        tv.until("it stands", |t| {
+            t.state().paused && t.session.stands(&ctx).is_some()
+        });
+        // Nothing of it was seen: nothing is noted, and no controls come up for a pause.
+        tv.session.last_save = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        tv.press(&[]);
+        assert!(tv.session.reported.is_none() && !tv.session.was_paused);
+        tv.session.go_to(60.);
+        assert!(tv.session.stands(&ctx).is_none(), "it is on its way");
+        tv.until("it stands there", |t| t.session.stands(&ctx).is_some());
+        assert!(tv.state().paused && (tv.state().position_secs - 60.).abs() < 0.1);
+        tv.session.begin();
+        tv.until("it plays", |t| {
+            !t.state().paused && t.state().position_secs > 60.2
+        });
+        assert!(!tv.session.held());
+    }
+
+    #[test]
+    fn a_film_leaves_a_picture_where_it_is_paused() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(41.);
+        let film = serde_json::json!({"id": "tt-moment", "type": "series", "video_id": "e2"});
+        let film = Arc::new(Media::from_json(&film, "x").unwrap());
+        tv.session.source = Some((film.clone(), "e2".into()));
+        tv.until("it plays", |t| t.state().position_secs > 45.);
+        let _ = tv.session.handle.as_ref().unwrap().send(Cmd::Pause);
+        let left = || backend::trail_of(&film).filter(|t| !t.prints.is_empty());
+        tv.until("its picture is there", |_| left().is_some());
+        let trail = left().unwrap();
+        // The last of its key pictures, which are ten seconds apart.
+        assert_eq!((trail.video.as_str(), trail.prints[0].at), ("e2", 40_000));
+        assert!((45_000..50_000).contains(&trail.at) && !trail.asleep);
+        let shown = Media {
+            position_ms: trail.at,
+            ..(*film).clone()
+        };
+        let file = backend::trail_file(&backend::trail_frame(&shown).unwrap()).unwrap();
+        assert!(std::fs::read(&file).unwrap().starts_with(&[0xff, 0xd8]));
+        backend::trail_forget(&film);
+        assert!(!file.exists() && backend::trail_frame(&shown).is_none());
     }
 
     /// Regression: an LG remote's pointer left on the seek bar kept the controls up for good,

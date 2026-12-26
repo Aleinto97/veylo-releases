@@ -318,7 +318,8 @@ impl Cache {
         self.bytes
     }
     pub fn get(&mut self, ctx: &Context, url: &str, size: u32) -> Option<Art> {
-        if !url.starts_with("https://") && !url.starts_with("http://") {
+        let ours = || backend::trail_file(url).is_some();
+        if !url.starts_with("https://") && !url.starts_with("http://") && !ours() {
             return None;
         }
         // The common case, a picture already asked for, builds no key.
@@ -500,6 +501,13 @@ async fn fetch(
     size: u32,
     max_side: u32,
 ) -> Option<(Decoded, Option<Due>)> {
+    if let Some(file) = backend::trail_file(url) {
+        // A film's own, which is nowhere else.
+        let _turn = from.decodes.acquire().await.ok()?;
+        let read = move || decode(&std::fs::read(file).ok()?, size, max_side);
+        let picture = tokio::task::spawn_blocking(read).await.ok().flatten();
+        return Some((picture?, None));
+    }
     let name = kept_as(url, size);
     if let Some(kept) = from.disk.clone() {
         let _turn = from.decodes.acquire().await.ok()?;

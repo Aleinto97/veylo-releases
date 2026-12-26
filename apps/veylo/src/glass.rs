@@ -137,6 +137,31 @@ pub(crate) fn shadow(p: &Painter, r: Rect, radius: f32, colour: C, blur: u8, dro
     };
     p.add(s.as_shape(r, radius));
 }
+/// A round light: `colour` in its middle, nothing left of it `reach` from there.
+pub(crate) fn halo(p: &Painter, middle: Pos2, reach: Vec2, colour: C) {
+    const RINGS: u32 = 7;
+    const SPOKES: u32 = 36;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(middle, colour);
+    for ring in 1..=RINGS {
+        let far = ring as f32 / RINGS as f32;
+        let ink = colour.gamma_multiply((1. - far * far).powi(2));
+        for spoke in 0..SPOKES {
+            let (y, x) = (spoke as f32 / SPOKES as f32 * std::f32::consts::TAU).sin_cos();
+            mesh.colored_vertex(middle + vec2(x, y) * reach * far, ink);
+            let (a, b) = (spoke, (spoke + 1) % SPOKES);
+            let outer = 1 + (ring - 1) * SPOKES;
+            if ring == 1 {
+                mesh.add_triangle(0, outer + a, outer + b);
+            } else {
+                let inner = outer - SPOKES;
+                mesh.add_triangle(inner + a, outer + a, outer + b);
+                mesh.add_triangle(inner + a, outer + b, inner + b);
+            }
+        }
+    }
+    p.add(mesh);
+}
 /// Keyboard and remote focus: a pearl ring standing just off the control.
 pub(crate) fn ring(p: &Painter, r: Rect, radius: f32) {
     let w: f32 = if crate::is_tv() { 3. } else { 2. };

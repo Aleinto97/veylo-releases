@@ -73,6 +73,10 @@ pub(in crate::app) fn series_primary_cta(
             return (tr!("Play {}", first.label()), Some(first.id.clone()));
         }
     }
+    if f.video_watched {
+        // Whichever follows: Play finds out.
+        return (tr!("Next episode").to_owned(), None);
+    }
     (tr!("Play").to_owned(), f.last_video_id.clone())
 }
 
