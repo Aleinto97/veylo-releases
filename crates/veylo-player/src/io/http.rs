@@ -73,9 +73,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
-};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 use url::Url;
 
@@ -345,21 +343,6 @@ fn retryable_failure(resp: &Response) -> Failure {
 
 fn header_str(resp: &Response, name: HeaderName) -> Option<&str> {
     resp.headers().get(name)?.to_str().ok()
-}
-
-fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
-    let mut map = HeaderMap::new();
-    for (name, value) in pairs {
-        let name = HeaderName::from_bytes(name.trim().as_bytes())
-            .map_err(|_| PlayerError::Network("invalid HTTP header name".into()))?;
-        let mut value = HeaderValue::from_str(value.trim())
-            .map_err(|_| PlayerError::Network(format!("invalid value for HTTP header {name}")))?;
-        // Keeps the value out of reqwest/hyper debug output.
-        value.set_sensitive(true);
-        map.append(name, value);
-    }
-    map.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    Ok(map)
 }
 
 fn backoff(tries: u32) -> Duration {
@@ -2204,7 +2187,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
     let label = host_label(&parsed);
     let spec = ClientSpec {
         timeout: config.timeout,
-        headers: build_headers(&config.headers)?,
+        headers: net::build_headers(&config.headers)?,
         loopback: is_loopback(&parsed),
     };
     // Surfaces a client that cannot be built at open time.
@@ -3704,10 +3687,19 @@ mod tests {
         );
 
         let cfg = HttpConfig {
-            headers: vec![("X-Veylo-Key".into(), "s3cret".into())],
+            headers: vec![
+                ("X-Veylo-Key".into(), "s3cret".into()),
+                // (Copied from a browser, with the rest of its request.)
+                ("range".into(), "bytes=0-".into()),
+                ("Connection".into(), "close".into()),
+            ],
             ..small_blocks()
         };
         let mut r = HttpRangeReader::open(&url, cfg).unwrap();
+        for request in server.state.seen() {
+            let range = request.headers.get("range").map_or("", String::as_str);
+            assert!(range != "bytes=0-" && !request.headers.contains_key("connection"));
+        }
         assert_eq!(r.content_length(), 10_000);
         let requests = r.http_requests();
         let mut head = [0u8; 100];

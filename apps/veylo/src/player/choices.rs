@@ -302,6 +302,16 @@ pub struct EpisodeChoice {
     pub tag: String,
     pub title: String,
 }
+impl EpisodeChoice {
+    /// "S1 E4 · The title", or the tag alone where the title is not known.
+    pub fn line(&self) -> String {
+        if self.title.is_empty() {
+            self.tag.clone()
+        } else {
+            format!("{} · {}", self.tag, self.title)
+        }
+    }
+}
 
 /// A series' episodes in watching order (seasons ascending, specials last) and the one playing.
 #[derive(Clone, Debug, Default)]
@@ -349,11 +359,7 @@ impl EpisodeChoices {
     /// "S1 E4 · The title" of the episode with this id.
     pub fn line_of(&self, video_id: &str) -> Option<String> {
         let e = self.choose(find_episode_index(&self.list, video_id)?)?;
-        Some(if e.title.is_empty() {
-            e.tag
-        } else {
-            format!("{} · {}", e.tag, e.title)
-        })
+        Some(e.line())
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -619,11 +625,12 @@ mod tests {
             declared_size: false,
             labelled_bytes: None,
             pack: false,
+            spread: None,
             quality: Some("1080p"),
             hdr: None,
             kind: SourceKind::Direct,
             headers: vec![],
-            label: String::new(),
+            label: Default::default(),
             off_title: false,
             picture: None,
             audio_tracks_count: None,
@@ -639,6 +646,7 @@ mod tests {
             season,
             number,
             title: format!("Title {id}"),
+            original_title: String::new(),
             thumbnail: String::new(),
             overview: String::new(),
             released: released.into(),

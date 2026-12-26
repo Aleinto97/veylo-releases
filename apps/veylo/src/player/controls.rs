@@ -332,9 +332,11 @@ pub(super) enum NextKind {
 }
 
 impl NextKind {
-    pub(super) fn label(self) -> &'static str {
+    /// What its button says on a screen so wide: a phone held upright has room for one word.
+    pub(super) fn label(self, width: f32) -> &'static str {
         match self {
-            NextKind::Episode => tr!("Next"),
+            NextKind::Episode if width < 640. => tr!("Next"),
+            NextKind::Episode => tr!("Next episode"),
             NextKind::Clip => tr!("Next clip"),
         }
     }
@@ -1332,6 +1334,8 @@ pub(super) fn hud_plan(
             || (hud.touch && rect.width() >= 720. && rect.width() >= rect.height()));
     let mut x = rect.right() - hud.m;
     let mut place = |item: Item, w: f32| {
+        // (The narrowest phones have less room than the row asks for: its last button gives way.)
+        let w = w.min(x - rect.left() - hud.m);
         x -= w;
         (
             item,
@@ -1352,7 +1356,7 @@ pub(super) fn hud_plan(
     // The Next pill leads the row: the slider at its end keeps Left/Right, so
     // anything after it would be out of the arrow keys' reach.
     if let Some(next) = avail.next {
-        let w = pill_width(ui, next.label(), hud);
+        let w = pill_width(ui, next.label(rect.width()), hud);
         let (item, mut r) = place(Item::Next, w + 8. * u);
         r.max.x -= 8. * u;
         r = r.shrink2(egui::vec2(0., 4. * u));
@@ -1770,13 +1774,7 @@ pub(super) fn build_top_meta(
     diag: &PlaybackDiagnostics,
     lineup: &Lineup,
 ) -> TopMeta {
-    let subtitle = lineup.episodes.current_episode().map(|ep| {
-        if ep.title.is_empty() {
-            ep.tag
-        } else {
-            format!("{} · {}", ep.tag, ep.title)
-        }
-    });
+    let subtitle = lineup.episodes.current_episode().map(|ep| ep.line());
     let current_src = lineup.sources.current_source();
     let res = resolution_class(i64::from(s.width), i64::from(s.height));
     let quality = current_src

@@ -53,6 +53,56 @@ fn titles_are_known_by_their_italian_names() {
 }
 
 #[test]
+fn a_title_is_known_by_every_name_its_files_may_have() {
+    for (imdb, name) in [
+        ("tt5311514", "Kimi no Na wa"),
+        ("tt0047478", "Shichinin no samurai"),
+        ("tt6751668", "Gisaengchung"),
+        ("tt0096283", "Tonari no Totoro"),
+        // Its own names come first.
+        ("tt0068646", "The Godfather"),
+        ("tt0068646", "Il padrino"),
+    ] {
+        let names = super::names(imdb);
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    assert!(super::names("tt9999999999").is_empty());
+    // The first year anywhere, not the American one.
+    assert_eq!(first_year("tt5311514"), Some(2016));
+    assert_eq!(first_year("tt0068646"), Some(1972));
+    assert_eq!(first_year("tt9999999999"), None);
+}
+
+#[test]
+fn a_name_may_be_another_titles_too() {
+    let of = |imdb: &str, names: &[&str], series: bool| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        names_of_others(&names, imdb, series)
+    };
+    // The first is called in Italy as the fourth is everywhere.
+    let fast = ["Fast and Furious", "The Fast & Furious"];
+    assert_eq!(of("tt0232500", &fast, false), fast);
+    assert_eq!(of("tt1013752", &fast, false), fast);
+    // A remake is another film, and an Italian name counts as well.
+    let lions = ["The Lion King", "Il re leone"];
+    assert_eq!(of("tt6105098", &lions, false), lions);
+    assert_eq!(of("tt0110357", &lions, false), lions);
+    // One that few know of takes nothing from Benigni's.
+    assert_eq!(
+        of(
+            "tt0118799",
+            &["Life Is Beautiful", "La vita è bella"],
+            false
+        ),
+        [""; 0]
+    );
+    // Films and series do not take each other's.
+    assert_eq!(of("tt14915608", &["Castlevania"], true), ["Castlevania"]);
+    assert_eq!(of("tt14915608", &["Castlevania"], false), [""; 0]);
+    assert_eq!(of("tt0903747", &["Breaking Bad", "BrBa"], true), [""; 0]);
+}
+
+#[test]
 fn a_few_letters_find_the_film_everyone_means() {
     for (typed, wanted) in [
         ("god", "The Godfather"),

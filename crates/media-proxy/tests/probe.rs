@@ -212,6 +212,38 @@ async fn a_checked_link_keeps_its_referer_but_no_secret_on_another_host() {
 }
 
 #[tokio::test]
+async fn a_browsers_own_headers_are_left_out() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let heard = seen.clone();
+    let site = fixture(move |r| {
+        *heard.lock().unwrap() = r.to_ascii_lowercase();
+        reply(
+            "206 Partial Content",
+            "Content-Type: video/mp4\r\nContent-Range: bytes 0-0/104857600\r\n",
+            "x",
+        )
+    })
+    .await;
+    let headers = json!({
+        "Host": "evil.example",
+        "Connection": "keep-alive",
+        "Accept-Encoding": "gzip, br",
+        "Range": "bytes=0-",
+        "Referer": "https://site.example/",
+    });
+    let v = MediaProxy::new()
+        .probe(&format!("{}/film", site.base), &headers, false)
+        .await
+        .unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.contains("referer: https://site.example/") && seen.contains("range: bytes=0-0\r"));
+    for other in ["evil", "gzip", "keep-alive", "bytes=0-\r"] {
+        assert!(!seen.contains(other), "{other}: {seen}");
+    }
+}
+
+#[tokio::test]
 async fn unusable_links_and_headers_are_refused_before_any_request() {
     let p = MediaProxy::new();
     for url in [
@@ -233,7 +265,6 @@ async fn unusable_links_and_headers_are_refused_before_any_request() {
         json!({"Authorization":"a\r\nInjected: yes"}),
         json!({"X-Bad\n":"x"}),
         json!({"X-Test":"a\tb"}),
-        json!({"Host":"evil"}),
         json!({"X-Test":3}),
         json!([]),
     ] {

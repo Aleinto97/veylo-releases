@@ -12,7 +12,8 @@ inside the app (bge-small, which Picks uses), run once here over the plots of th
         cargo test --release -p veylo --lib stories_side -- --ignored --nocapture   # a quarter of an hour
     tools/atlas/build.py ~/.cache/veylo-atlas        # a few minutes
 
-Prints what went in; `--show "The Godfather"` prints what a title is like without writing."""
+Prints what went in; `--show "The Godfather"` prints what a title is like without writing. `--names`
+gives the titles of the index as it is their other names anew (`also_called`), a matter of seconds."""
 import collections
 import json
 import math
@@ -27,6 +28,8 @@ OUT = APP / "assets/atlas.bin"
 VERSION = 2
 TITLES, SERIES_TITLES, PEOPLE = 24000, 6600, 17000
 CAST, LIKE = 12, 14
+# From how well known on a title is looked for by its other names.
+KNOWN = 0.3
 NONE = 0xFFFFFFFF
 SERIES, HIDDEN = 1, 2
 ACTS, DIRECTS, WOMAN = 1, 2, 4
@@ -727,7 +730,9 @@ def spelled(name):
 
 def also_called(names, others, most):
     """Of what else something is called, what its own names do not answer to already."""
-    have = [spelled(n) for n in names if n]
+    # A name in another alphabet leaves nothing to compare, and nothing is part of everything: with it
+    # "Kimi no Na wa" and every other title spoken in Japanese, Korean or Chinese lost these.
+    have = [s for s in (spelled(n) for n in names if n) if s]
     out = []
     for other in others:
         if not 2 < len(other) <= 60 or re.search(r"[^\u0000-\u024F\u2010-\u2026]", other):
@@ -782,7 +787,7 @@ def write(titles, people, like, path):
     akas = [
         (i, names.put(n))
         for i, t in enumerate(order)
-        if max(t["fame"], t["fame_it"]) >= 0.3 and not t["hidden"]
+        if max(t["fame"], t["fame_it"]) >= KNOWN and not t["hidden"]
         for n in also_called([t["en"], t["it"], t["own"]], t["aka"], 3)
     ]
     who_akas = [
@@ -835,8 +840,53 @@ def write(titles, people, like, path):
           f"{len(names.data) / 1e6:.2f} MB of names")
 
 
+def rename(raw, path):
+    """What else its titles are called, made anew in the index as it is: the rest takes the model."""
+    data = path.read_bytes()
+    head = list(struct.unpack("<10I", data[4:44]))
+    version, n, who, cast, like, facets, countries, _, akas, who_akas = head
+    assert version == VERSION, version
+    # The columns of `write`, one after the other: the titles' ...
+    at, columns = 44, {}
+    for column, width in [("imdb", 4), ("year", 2), ("until", 2), ("minutes", 2), ("flags", 1), ("fame", 2),
+                          ("fame_it", 2), ("mask", 8), ("share", 8), ("country", 2), ("en", 4), ("it", 4), ("own", 4)]:
+        columns[column] = struct.unpack_from(f"<{n * width // max(1, min(width, 4))}{ {1: 'B', 2: 'H'}.get(width, 'I')}", data, at)
+        at += n * width
+    # ... their casts and what they are like, the people, and then these names.
+    at += 4 * (n + 1) + 2 * n + 4 * (n + 1) + 19 * who + 2 * cast + 2 * like
+    after = at + 6 * akas
+    texts = after + 6 * who_akas + 4 * facets + 4 * countries
+    names, i = Names(), 0
+    names.data = bytearray(data[texts:])
+    while i < len(names.data):
+        end = i + 1 + names.data[i]
+        names.at.setdefault(names.data[i + 1 : end].decode(), i)
+        i = end
+    called = {offset: text for text, offset in names.at.items()}
+    # The better covered of two items with one number, as in `main`.
+    items = {}
+    for kind in ("film", "tv"):
+        others = [raw.texts(f"{kind}_aka_{lang}") for lang in ("it", "en")]
+        for q, x, links in raw.rows(f"{kind}_id"):
+            m, q = re.fullmatch(r'"tt(\d{5,9})"', x), q.strip("<>")
+            if m and int(links) > items.get(int(m.group(1)), (-1,))[0]:
+                items[int(m.group(1))] = (int(links), [t for table in others for t in table.get(q, [])])
+    found = []
+    for i in range(n):
+        known = max(columns["fame"][i], columns["fame_it"][i]) / 65535 >= KNOWN
+        if known and not columns["flags"][i] & HIDDEN:
+            own = [called.get(columns[c][i], "") for c in ("en", "it", "own")]
+            found += [(i, names.put(name)) for name in also_called(own, items.get(columns["imdb"][i], (0, []))[1], 3)]
+    head[7], head[8] = len(names.data), len(found)
+    body = struct.pack(f"<{len(found)}H", *(i for i, _ in found)) + struct.pack(f"<{len(found)}I", *(o for _, o in found))
+    path.write_bytes(b"VATL" + struct.pack("<10I", *head) + data[44:at] + body + data[after:texts] + bytes(names.data))
+    print(f"{path}: {akas} other names of titles before, {len(found)} now")
+
+
 def main():
     raw = Raw(sys.argv[1])
+    if "--names" in sys.argv:
+        return rename(raw, OUT)
     titles = load_titles(raw, "film")
     print("films", len(titles))
     shows = load_titles(raw, "tv")

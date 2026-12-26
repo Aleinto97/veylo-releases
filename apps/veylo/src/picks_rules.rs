@@ -551,6 +551,7 @@ mod tests {
             season,
             number,
             title: String::new(),
+            original_title: String::new(),
             thumbnail: String::new(),
             overview: String::new(),
             released: released.into(),

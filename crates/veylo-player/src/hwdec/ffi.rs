@@ -143,6 +143,10 @@ pub const VASliceParameterBufferType: VABufferType = 4;
 pub const VASliceDataBufferType: VABufferType = 5;
 
 pub const VAConfigAttribRTFormat: VAConfigAttribType = 0;
+pub const VAConfigAttribMaxPictureWidth: VAConfigAttribType = 18;
+pub const VAConfigAttribMaxPictureHeight: VAConfigAttribType = 19;
+/// The value of an attribute the driver does not tell.
+pub const VA_ATTRIB_NOT_SUPPORTED: u32 = 0x8000_0000;
 pub const VA_RT_FORMAT_YUV420: c_uint = 0x0000_0001;
 pub const VA_RT_FORMAT_YUV420_10: c_uint = 0x0000_0100;
 pub const VA_PROGRESSIVE: c_int = 0x1;
@@ -1099,6 +1103,13 @@ pub struct VaApi {
         unsafe extern "C" fn(VADisplay, *mut VAProfile, *mut c_int) -> VAStatus,
     pub vaQueryConfigEntrypoints:
         unsafe extern "C" fn(VADisplay, VAProfile, *mut VAEntrypoint, *mut c_int) -> VAStatus,
+    pub vaGetConfigAttributes: unsafe extern "C" fn(
+        VADisplay,
+        VAProfile,
+        VAEntrypoint,
+        *mut VAConfigAttrib,
+        c_int,
+    ) -> VAStatus,
     pub vaCreateConfig: unsafe extern "C" fn(
         VADisplay,
         VAProfile,
@@ -1197,6 +1208,7 @@ impl VaApi {
             vaMaxNumEntrypoints: sym!(libva, "vaMaxNumEntrypoints"),
             vaQueryConfigProfiles: sym!(libva, "vaQueryConfigProfiles"),
             vaQueryConfigEntrypoints: sym!(libva, "vaQueryConfigEntrypoints"),
+            vaGetConfigAttributes: sym!(libva, "vaGetConfigAttributes"),
             vaCreateConfig: sym!(libva, "vaCreateConfig"),
             vaDestroyConfig: sym!(libva, "vaDestroyConfig"),
             vaCreateSurfaces: sym!(libva, "vaCreateSurfaces"),

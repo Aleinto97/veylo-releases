@@ -14,7 +14,7 @@
 //! [`display_epoch`] to bring the picture back after the Surface was replaced or to let the
 //! stream choose its output again when the display changed.
 
-use crate::android::{load_app_class, with_activity};
+use crate::android::{load_app_class, take_static_string, with_activity};
 use jni::{jni_sig, jni_str, objects::JObject, Env};
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -307,23 +307,7 @@ fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32) {
 fn probe_dolby_vision_decoders() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        let list = with_activity(|env, activity| {
-            let cls = load_app_class(env, activity, CLASS)?;
-            let s = env
-                .call_static_method(
-                    &cls,
-                    jni_str!("dolbyVisionDecoders"),
-                    jni_sig!("()Ljava/lang/String;"),
-                    &[],
-                )?
-                .l()?;
-            if s.is_null() {
-                return Ok(String::new());
-            }
-            let s = env.cast_local::<jni::objects::JString>(s)?;
-            s.try_to_string(env)
-        })
-        .unwrap_or_default();
+        let list = take_static_string(CLASS, jni_str!("dolbyVisionDecoders")).unwrap_or_default();
         let decoders = crate::video_layer::parse_dv_decoders(&list);
         eprintln!(
             "veylo: {} Dolby Vision decoder(s){}",
@@ -335,6 +319,25 @@ fn probe_dolby_vision_decoders() {
         );
         policy::set_dolby_vision_decoders(decoders);
     });
+}
+
+/// What this device's video decoders take, for Play's choice of a source: `None` when they could
+/// not be asked (there is no activity yet).
+pub fn decoders() -> Option<veylo_player::decoders::DecodeCaps> {
+    let list = take_static_string(CLASS, jni_str!("videoDecoders"))?;
+    let emulator = veylo_player::hwdec::mediacodec::is_emulator();
+    let mut caps = veylo_player::decoders::from_android(&list, emulator)?;
+    if linked() && !state().display.known {
+        ask_display();
+    }
+    let screen = display_as_reported();
+    if screen.hdr10 || screen.hdr10_plus || screen.hlg {
+        // A screen that shows HDR has a decoder for it, should its own list forget to say so.
+        for codec in [&mut caps.hevc, &mut caps.av1] {
+            codec.hardware_10bit = codec.hardware_10bit.or(codec.hardware);
+        }
+    }
+    Some(caps)
 }
 
 /// A Dolby Vision decoder takes Profile 5 or 8 (the profiles streams come in).

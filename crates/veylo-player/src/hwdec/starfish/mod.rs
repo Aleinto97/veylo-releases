@@ -41,6 +41,7 @@ use self::sim::Player;
 use self::timeline::{Reorder, Timeline};
 use crate::bitstream::dovi_rpu::{self, SingleLayer};
 use crate::bitstream::{self, hevc::HvccConfig, AvccConfig};
+use crate::decoders::{CodecDecode, DecodeCaps};
 use crate::hwdec::direct_output::{self as policy, DirectSignal};
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
@@ -1059,6 +1060,22 @@ impl std::fmt::Debug for StarfishDecoder {
 
 fn would_block() -> PlayerError {
     PlayerError::Io(std::io::ErrorKind::WouldBlock.into())
+}
+
+/// What [`create_video_decoder`] takes on a television with this pipeline
+/// (`payload::codec_name`, less what [`refuse_ten_bit_h264`] leaves out), or
+/// `None` off one. LG's sets have AV1 since 2020 (webOS 5), and nothing older
+/// is known to run this.
+pub fn decodes() -> Option<DecodeCaps> {
+    api::available().ok()?;
+    Some(DecodeCaps {
+        h264: CodecDecode {
+            hardware_10bit: None,
+            ..CodecDecode::HARDWARE
+        },
+        older: CodecDecode::default(),
+        ..DecodeCaps::ALL_HARDWARE
+    })
 }
 
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

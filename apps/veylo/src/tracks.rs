@@ -190,6 +190,8 @@ pub struct Picture {
     pub dolby_vision: Option<u8>,
     /// Its length, when the header gives a plausible one.
     pub seconds: Option<f64>,
+    /// Whether it needs more than an 8-bit decoder, where the codec's own record says.
+    pub ten_bit: Option<bool>,
 }
 
 impl Picture {
@@ -225,6 +227,21 @@ fn plausible(seconds: f64) -> Option<f64> {
 /// A Dolby Vision configuration record's profile.
 fn dv_profile(record: &[u8]) -> Option<u8> {
     record.get(2).map(|b| b >> 1)
+}
+
+/// Whether a stream has more than 8 bits (or, in H.264, colours finer than decoders take), from its
+/// configuration record: `avcC`, `hvcC`, `av1C` or `vpcC`, which Matroska keeps without a box.
+fn ten_bit(codec: &str, record: &[u8]) -> Option<bool> {
+    let byte = |i: usize| record.get(i).copied();
+    match codec {
+        // Its profile: High 10, High 4:2:2, High 4:4:4.
+        "avc" => (byte(0)? == 1).then(|| Some(matches!(byte(1)?, 110 | 122 | 244)))?,
+        // Main 10, or the depth of its brightness.
+        "hevc" => (record.len() > 21).then(|| Some(byte(1)? & 0x1f == 2 || byte(17)? & 7 > 0))?,
+        "av1" => (byte(0)? == 0x81).then(|| Some(byte(2)? & 0x40 != 0))?,
+        "vp9" => Some(byte(6)? >> 4 > 8),
+        _ => None,
+    }
 }
 
 /// How many bytes from the start of a file are read for its header.
@@ -336,6 +353,11 @@ impl IndexParts {
         })
     }
 
+    /// Whether a track is among the parts.
+    pub fn has_tracks(&self) -> bool {
+        self.moov.windows(4).any(|kind| kind == b"trak")
+    }
+
     /// The parts as a small MP4 file.
     pub fn finish(self) -> Vec<u8> {
         let mut out = b"\0\0\0\x08ftyp".to_vec();
@@ -392,7 +414,8 @@ pub fn parse_mp4_tail(
     (None, None, None)
 }
 
-/// Video codec declared in the container header ("av1", "hevc", "avc"), when readable.
+/// Video codec declared in the container header, when readable: "av1", "hevc", "avc", "vp9", or
+/// one of the older ones ("vc1", "mpeg2", "mpeg4", "vp8").
 pub fn video_codec(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska_video_codec(head)
@@ -423,26 +446,41 @@ fn matroska_video_codec(head: &[u8]) -> Option<&'static str> {
         for (_, s, e, _) in elements(tracks).filter(|e| e.0 == 0xAE && e.3) {
             let entry = &tracks[s..e];
             let mut video = false;
-            let mut codec_id = None;
+            let (mut codec_id, mut private) = (None, &[][..]);
             for (id, s, e, _) in elements(entry) {
                 match id {
                     0x83 => video = uint(&entry[s..e]) == 1,
                     0x86 => codec_id = Some(text(&entry[s..e])),
+                    0x63A2 => private = &entry[s..e],
                     _ => {}
                 }
             }
             if video {
-                return match codec_id.as_deref() {
-                    Some(c) if c.contains("AV1") => Some("av1"),
-                    Some(c) if c.contains("HEVC") => Some("hevc"),
-                    Some(c) if c.contains("AVC") => Some("avc"),
-                    _ => None,
-                };
+                return matroska_codec(&codec_id?, private);
             }
         }
         return None;
     }
     None
+}
+
+/// A codec by Matroska's name for it. Old ones may be under Windows' name in the `private` part.
+fn matroska_codec(id: &str, private: &[u8]) -> Option<&'static str> {
+    Some(match id {
+        c if c.contains("AV1") => "av1",
+        c if c.contains("HEVC") => "hevc",
+        c if c.contains("AVC") => "avc",
+        "V_VP9" => "vp9",
+        "V_VP8" => "vp8",
+        "V_MPEG1" | "V_MPEG2" => "mpeg2",
+        c if c.starts_with("V_MPEG4/") => "mpeg4",
+        "V_MS/VFW/FOURCC" => match &private.get(16..20)?.to_ascii_uppercase()[..] {
+            b"WVC1" | b"WMV3" | b"WMV2" | b"WMV1" => "vc1",
+            b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"DIV3" => "mpeg4",
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 fn mp4_video_codec(head: &[u8]) -> Option<&'static str> {
@@ -476,13 +514,20 @@ fn mp4_video_codec(head: &[u8]) -> Option<&'static str> {
             let (ss, se) = child(stbl, b"stsd")?;
             let entries = stbl[ss..se].get(8..)?;
             let (fourcc, _, _, _) = *boxes(entries).first()?;
-            match &fourcc {
-                b"av01" => Some("av1"),
-                b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Some("hevc"),
-                b"avc1" | b"avc3" => Some("avc"),
-                _ => None,
-            }
+            mp4_codec(&fourcc)
         })
+}
+fn mp4_codec(fourcc: &[u8; 4]) -> Option<&'static str> {
+    Some(match fourcc {
+        b"av01" => "av1",
+        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => "hevc",
+        b"avc1" | b"avc3" | b"dva1" | b"dvav" => "avc",
+        b"vp09" => "vp9",
+        b"vp08" => "vp8",
+        b"vc-1" => "vc1",
+        b"mp4v" => "mpeg4",
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------- Matroska
@@ -552,19 +597,10 @@ fn elements(b: &[u8]) -> EbmlIter<'_> {
 }
 
 fn infer_lang_from_name(name: &str) -> Option<&'static str> {
-    if name.trim().is_empty() {
-        return None;
-    }
-    let mut found: Option<&'static str> = None;
-    for l in crate::addons::LANGUAGES {
-        if l.matches(name) {
-            if found.is_some() {
-                return None;
-            } // Ambiguous multi-language title
-            found = l.codes.first().copied();
-        }
-    }
-    found
+    // (Of several, which one it is cannot be told.)
+    let found = crate::addons::languages_in(name);
+    let one = (found.count_ones() == 1).then(|| found.trailing_zeros() as usize)?;
+    crate::addons::LANGUAGES[one].codes.first().copied()
 }
 
 fn parse_tracks_entries(tracks_payload: &[u8]) -> Vec<AudioTrack> {
@@ -732,12 +768,13 @@ pub fn parse_matroska_slice(
                         seconds,
                         ..Picture::default()
                     };
-                    let mut codec_id = None;
+                    let (mut codec_id, mut private) = (None, &[][..]);
                     for (tid, ts, te, _) in elements(entry) {
                         let v = &entry[ts..te];
                         match tid {
                             0x83 => video = uint(v) == 1,
                             0x86 => codec_id = Some(text(v)),
+                            0x63A2 => private = v,
                             0xE0 => {
                                 for (vid, vs, ve, _) in elements(v) {
                                     match vid {
@@ -772,15 +809,11 @@ pub fn parse_matroska_slice(
                         }
                     }
                     if video {
+                        codec = codec_id.and_then(|c| matroska_codec(&c, private));
+                        picture.ten_bit = codec.and_then(|c| ten_bit(c, private));
                         if picture.width > 0 && picture.height > 0 {
                             pic = Some(picture);
                         }
-                        codec = match codec_id.as_deref() {
-                            Some(c) if c.contains("AV1") => Some("av1"),
-                            Some(c) if c.contains("HEVC") => Some("hevc"),
-                            Some(c) if c.contains("AVC") => Some("avc"),
-                            _ => None,
-                        };
                         break;
                     }
                 }
@@ -856,10 +889,13 @@ fn matroska_picture(head: &[u8]) -> Option<Picture> {
                 ..Picture::default()
             };
             let mut video = false;
+            let (mut codec_id, mut private) = (String::new(), &[][..]);
             for (id, s, e, _) in elements(entry) {
                 let v = &entry[s..e];
                 match id {
                     0x83 => video = uint(v) == 1,
+                    0x86 => codec_id = text(v),
+                    0x63A2 => private = v,
                     0xE0 => {
                         for (id, s, e, _) in elements(v) {
                             match id {
@@ -895,6 +931,8 @@ fn matroska_picture(head: &[u8]) -> Option<Picture> {
                 }
             }
             if video {
+                let codec = matroska_codec(&codec_id, private);
+                picture.ten_bit = codec.and_then(|c| ten_bit(c, private));
                 found = Some(picture);
                 break;
             }
@@ -1091,7 +1129,7 @@ fn mp4_picture(head: &[u8]) -> Option<Picture> {
             let (ss, se) = child(stbl, b"stsd")?;
             // stsd: version and flags, entry count, then the sample entries.
             let entries = stbl[ss..se].get(8..)?;
-            let (_, es, ee, _) = *boxes(entries).first()?;
+            let (fourcc, es, ee, _) = *boxes(entries).first()?;
             let entry = &entries[es..ee];
             let mut picture = Picture {
                 seconds,
@@ -1107,6 +1145,9 @@ fn mp4_picture(head: &[u8]) -> Option<Picture> {
                         picture.transfer = Transfer::of(uint(v.get(6..8).unwrap_or_default()))
                     }
                     b"dvcC" | b"dvvC" => picture.dolby_vision = dv_profile(v),
+                    b"avcC" | b"hvcC" | b"av1C" | b"vpcC" => {
+                        picture.ten_bit = mp4_codec(&fourcc).and_then(|c| ten_bit(c, v));
+                    }
                     _ => {}
                 }
             }
@@ -1239,6 +1280,66 @@ mod tests {
                 commentary: false
             }]
         );
+    }
+
+    /// A Matroska file with one picture in it: its codec by Matroska's name, and its record.
+    fn film(codec: &str, record: &[u8]) -> Vec<u8> {
+        let mut size = el(&[0xB0], &[0x07, 0x80]);
+        size.extend(el(&[0xBA], &[0x04, 0x38]));
+        let mut entry = el(&[0x83], &[1]);
+        entry.extend(el(&[0x86], codec.as_bytes()));
+        entry.extend(el(&[0x63, 0xA2], record));
+        entry.extend(el(&[0xE0], &size));
+        let mut file = el(&[0x1A, 0x45, 0xDF, 0xA3], b"header");
+        let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry));
+        file.extend(el(&[0x18, 0x53, 0x80, 0x67], &tracks));
+        file
+    }
+
+    #[test]
+    fn a_header_tells_the_codec_and_its_bits() {
+        let of = |codec: &str, record: &[u8]| {
+            let file = film(codec, record);
+            let by_slice = parse_matroska_slice(&file[file.len() - tracks_len(&file)..]);
+            let picture = picture(&file).unwrap();
+            assert_eq!(by_slice.1, Some(picture), "{codec}");
+            assert_eq!(by_slice.2, video_codec(&file), "{codec}");
+            (video_codec(&file), picture.ten_bit)
+        };
+        fn tracks_len(file: &[u8]) -> usize {
+            let at = file.windows(4).position(|w| w == [0x16, 0x54, 0xAE, 0x6B]);
+            file.len() - at.unwrap()
+        }
+        // The profile of an H.264 stream: High, and High 10 (an anime's "Hi10P").
+        let avc = "V_MPEG4/ISO/AVC";
+        assert_eq!(of(avc, &[1, 100, 0, 41, 0xFF]), (Some("avc"), Some(false)));
+        assert_eq!(of(avc, &[1, 110, 0, 41, 0xFF]), (Some("avc"), Some(true)));
+        assert_eq!(of(avc, &[]), (Some("avc"), None));
+        let mut hevc = [0u8; 23];
+        (hevc[0], hevc[1]) = (1, 0x21);
+        assert_eq!(of("V_MPEGH/ISO/HEVC", &hevc), (Some("hevc"), Some(false)));
+        (hevc[1], hevc[17]) = (0x22, 0xFA);
+        assert_eq!(of("V_MPEGH/ISO/HEVC", &hevc), (Some("hevc"), Some(true)));
+        assert_eq!(
+            of("V_AV1", &[0x81, 0x0C, 0x4C, 0]),
+            (Some("av1"), Some(true))
+        );
+        assert_eq!(
+            of("V_AV1", &[0x81, 0x0C, 0x0C, 0]),
+            (Some("av1"), Some(false))
+        );
+        // Discs of the first years.
+        let mut windows = vec![0u8; 40];
+        windows[16..20].copy_from_slice(b"WVC1");
+        assert_eq!(of("V_MS/VFW/FOURCC", &windows), (Some("vc1"), None));
+        assert_eq!(of("V_MPEG2", &[]), (Some("mpeg2"), None));
+        assert_eq!(of("V_UNCOMPRESSED", &[]), (None, None));
+        // As the app's own clips have it, in MP4.
+        let clip = include_bytes!("../assets/selftest.mp4");
+        assert_eq!(picture(clip).unwrap().ten_bit, Some(false));
+        let hdr = include_bytes!("../assets/selftest-hdr.mp4");
+        assert_eq!(video_codec(hdr), Some("avc"));
+        assert_eq!(picture(hdr).unwrap().ten_bit, Some(true));
     }
 
     fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {

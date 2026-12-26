@@ -160,6 +160,9 @@ pub(super) fn with_words(mut meta: Value, words: &Value) -> Value {
         };
         // TMDB answers "Episodio 3" for one whose name it only has in English.
         if let Some(name) = Some(s(it, "name")).filter(|n| !n.is_empty() && !numbered(n)) {
+            // (Its files go by either.)
+            let first = Some(s(e, "title")).filter(|t| !t.is_empty());
+            e["original_title"] = json!(first.unwrap_or_else(|| s(e, "name")));
             e["title"] = json!(name);
         }
         if let Some(text) = it.get("overview").filter(|v| filled(v)) {

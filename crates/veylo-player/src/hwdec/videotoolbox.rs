@@ -41,7 +41,7 @@ use crate::bitstream::{self, av1, h264, hevc, vp9, ColorSignal, PictureColor};
 use crate::{ColorRange, ColorSpace, HdrMetadata, PixelFormat, TransferFunction, VideoTrackInfo};
 
 #[cfg(target_os = "macos")]
-pub use imp::{create_video_decoder, probe, VideoToolboxDecoder};
+pub use imp::{create_video_decoder, decodes, probe, VideoToolboxDecoder};
 
 // ---------------------------------------------------------------------------
 // Four-character codes
@@ -1250,6 +1250,7 @@ pub(super) mod imp {
 
     use super::ffi::*;
     use super::*;
+    use crate::decoders::{CodecDecode, DecodeCaps};
     use crate::hwdec::pixel_buffer_macos::{CopiedPicture, PixelBufferImage};
     use crate::hwdec::{HwProbe, DRM_FORMAT_NV12, DRM_FORMAT_P010};
     use crate::{
@@ -1321,6 +1322,26 @@ pub(super) mod imp {
             // Decoded pixel buffers leave as they are (`decode_dmabuf`).
             zero_copy: true,
         })
+    }
+
+    /// What [`create_video_decoder`] takes on this Mac. H.264 and HEVC always
+    /// decode, by VideoToolbox's own software where the Mac is too old. (It is
+    /// not known which Macs take 10-bit H.264: it counts as decoded.)
+    pub fn decodes() -> DecodeCaps {
+        let where_supported = |code: u32| {
+            if hardware_decode_supported(code) {
+                CodecDecode::HARDWARE
+            } else {
+                CodecDecode::default()
+            }
+        };
+        DecodeCaps {
+            h264: CodecDecode::HARDWARE,
+            hevc: CodecDecode::HARDWARE,
+            vp9: where_supported(FOURCC_VP09),
+            av1: where_supported(FOURCC_AV01),
+            older: CodecDecode::default(),
+        }
     }
 
     /// A VideoToolbox decoder for `track`.

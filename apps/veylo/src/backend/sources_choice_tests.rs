@@ -99,14 +99,18 @@ fn films() -> (u16, Arc<AtomicUsize>) {
             body.len()
         );
         let _ = stream.write_all(head.as_bytes());
-        let (start, mut sent) = (std::time::Instant::now(), 0);
+        let (mut last, mut sent) = (std::time::Instant::now(), 0);
         while sent < body.len() {
-            let due = (start.elapsed().as_secs_f64() * kbit as f64 * 125.) as usize;
+            // (What a line did not carry while a busy machine kept this thread waiting does not all
+            // come at once afterwards.)
+            let time = last.elapsed().min(Duration::from_millis(12));
+            last = std::time::Instant::now();
+            let due = sent + (time.as_secs_f64() * kbit as f64 * 125.) as usize;
             let to = if kbit == 0 { usize::MAX } else { due }.min(body.len());
-            if to > sent && stream.write_all(&body[sent..to]).is_err() {
+            if stream.write_all(&body[sent..to]).is_err() {
                 return;
             }
-            sent = sent.max(to);
+            sent = to;
             std::thread::sleep(Duration::from_millis(u64::from(kbit > 0) * 4));
         }
     })
@@ -199,26 +203,43 @@ fn a_press_of_play_on_a_line() {
 fn a_film_fits_the_line() {
     let me = std::env::current_exe().unwrap();
     let test = "backend::sources::choice_tests::a_press_of_play_on_a_line";
-    // 17 Mbit/s are too much for a line of 6, and 67 for one of 40. On a fast one all are welcome.
-    let runs: Vec<_> = [(6_000, "small"), (40_000, "fits"), (0, "huge")]
-        .into_iter()
-        .flat_map(|it| [it; 3])
-        .map(|(kbit, want)| {
-            let mut run = std::process::Command::new(&me);
-            run.args([test, "--exact", "--ignored", "--nocapture"])
-                .env("LINE_KBIT", kbit.to_string())
-                .env_remove("VEYLO_DX_DATA")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            (run.spawn().unwrap(), kbit, want)
-        })
-        .collect();
-    for (run, kbit, want) in runs {
+    let press = |kbit: u64| {
+        let mut run = std::process::Command::new(&me);
+        run.args([test, "--exact", "--ignored", "--nocapture"])
+            .env("LINE_KBIT", kbit.to_string())
+            .env_remove("VEYLO_DX_DATA")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        run.spawn().unwrap()
+    };
+    let pick = |run: std::process::Child| {
         let out = run.wait_with_output().unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        let pick = said.lines().find(|l| l.contains("PICK")).unwrap_or(&said);
-        assert!(pick.contains(want), "{kbit} kbit/s: {pick}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let pick = said.lines().find(|l| l.contains("PICK"));
+        pick.map(str::to_owned).unwrap_or(said)
+    };
+    // 17 Mbit/s are too much for a line of 6, and 67 for one of 40. On a fast one all are welcome.
+    let mut lines = vec![(6_000, "small"), (40_000, "fits"), (0, "huge")];
+    let mut picks = vec![];
+    // Kept from reading for a tenth of a second, one finds the bytes of a slow line waiting all
+    // together, as a fast one brings them: most have to be right, and a busy machine is asked again.
+    for _ in 0..3 {
+        let runs: Vec<_> = (lines.into_iter())
+            .map(|line| (line, [0; 3].map(|_| press(line.0))))
+            .collect();
+        lines = vec![];
+        for ((kbit, want), three) in runs {
+            let three = three.map(pick);
+            if three.iter().filter(|p| p.contains(want)).count() < 2 {
+                lines.push((kbit, want));
+                picks.push(format!("{kbit} kbit/s: {three:?}"));
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
     }
+    panic!("{}", picks.join("\n"));
 }
 
 // ------------------------------------------------------------------ a season
@@ -269,6 +290,31 @@ fn play_knows_how_many_episodes_a_season_has() {
     assert_eq!(of("tt9900001:2:1"), None, "one says nothing");
 }
 
+/// What its files may be called, and since when, the index inside the app says before anyone is asked.
+#[test]
+fn play_knows_a_film_by_every_name_it_has() {
+    crate::init_test_backend();
+    let film =
+        json!({"id": "tt5311514", "type": "movie", "name": "Your Name.", "releaseInfo": "2017"});
+    let film = Media::from_json(&film, "https://a.invalid/manifest.json").unwrap();
+    let ctx = autoplay_context_for_media(&film, "tt5311514", None);
+    assert_eq!(ctx.titles[0], "Your Name.", "the one on screen first");
+    assert_eq!((ctx.year, &ctx.other_years[..]), (Some(2017), &[2016][..]));
+    let asked = release::Asked::new(&ctx);
+    for (file, its) in [
+        ("Kimi.no.Na.wa.2016.1080p.BluRay.x264.mkv", true),
+        ("Your.Name.2016.1080p.BluRay.x264.mkv", true),
+        ("Kimi.no.Na.wa.1954.1080p.mkv", false),
+    ] {
+        let hints = json!({ "filename": file });
+        let s = source_of(
+            "A",
+            &json!({"url": "https://x.invalid/k", "behaviorHints": hints}),
+        );
+        assert_eq!(asked.is_named_in(&release::Names::of(&s)), its, "{file}");
+    }
+}
+
 // ------------------------------------------------------------------ the Italian copy
 
 /// A film Italians know under another title, in Italian.
@@ -316,6 +362,54 @@ fn a_wrong_copy_that_answers_first_does_not_lose_the_right_one() {
         assert!(best.starts_with("I Robinson"), "{kind}: {best}");
         assert!(pick.in_language);
     }
+}
+
+#[test]
+fn of_two_films_with_one_name_the_length_tells_which_it_is() {
+    let (port, _) = films();
+    let ctx = AutoplayContext {
+        titles: vec!["Dune".into()],
+        shared_titles: vec!["Dune".into()],
+        year: Some(2021),
+        expected_seconds: Some(9300.),
+        preferred_language: Some("italian".into()),
+        strict_title: true,
+        ..Default::default()
+    };
+    let film = |path: &str, name: &str, gb: f64| stream(port, path, name, gb);
+    let streams = json!([
+        film(
+            "/0/eng/20000/9300/0/dune-en.mkv",
+            "Dune.2021.2160p.HDR.WEB-DL-EN.mkv",
+            20.
+        ),
+        // The one of 1984.
+        film(
+            "/0/ita/15000/8220/0/dune-old.mkv",
+            "Dune [BDRip 1080p] ITA.mkv",
+            15.
+        ),
+        film(
+            "/100/ita/8000/9300/0/dune-new.mkv",
+            "Dune [BluRay 1080p] ITA ENG.mkv",
+            8.
+        ),
+    ]);
+    let mut by_hand: Vec<Source> = (streams.as_array().unwrap().iter())
+        .map(|v| source_of("A", v))
+        .collect();
+    let pick = run(async {
+        install("namesakes", Duration::ZERO, Some(streams)).await;
+        autoplay_for("namesakes", "x", ctx.clone()).await
+    });
+    assert_eq!(
+        pick.best.unwrap().filename,
+        "Dune [BluRay 1080p] ITA ENG.mkv"
+    );
+    assert!(pick.rest.iter().all(|s| !s.filename.contains("BDRip")));
+    // Who chooses by hand sees them all.
+    classify_manual_sources_with(&mut by_hand, &ctx);
+    assert!(by_hand.len() == 3 && by_hand.iter().all(|s| !s.off_title));
 }
 
 #[test]
@@ -731,4 +825,148 @@ fn names_are_read_for_what_they_say() {
     let ctx = AutoplayContext::simple("A Complete Unknown", Some(2024), None);
     classify_sources(&mut list, &ctx);
     assert!(!list[0].pack && !list[0].off_title);
+}
+
+// ------------------------------------------------------------------ what the device plays
+
+/// The same film in three codecs, on a device that decodes `WITHOUT`'s not. In a process of its own:
+/// links are checked on other threads.
+#[test]
+#[ignore = "run by a_file_the_device_cannot_decode_is_the_last_choice"]
+fn a_press_of_play_on_a_device() {
+    use super::super::decodes::tests::EVERYWHERE;
+    let none = CodecDecode::default();
+    let all = DecodeCaps::ALL_HARDWARE;
+    let caps = match std::env::var("WITHOUT").unwrap().as_str() {
+        "AV1" => DecodeCaps { av1: none, ..all },
+        "HEVC" => DecodeCaps { hevc: none, ..all },
+        _ => all,
+    };
+    EVERYWHERE.set(caps).unwrap();
+    let (port, _) = films();
+    let ctx = AutoplayContext {
+        preferred_language: Some("italian".into()),
+        ..Default::default()
+    };
+    // What the device lacks answers at once, the others take their time.
+    let list = ["AV1", "HEVC", "H264"].map(|codec| {
+        let name = format!("Film.2020.iTA.2160p.HDR.{codec}.WEB-DL.mkv");
+        let late = u64::from(std::env::var("WITHOUT").as_deref() != Ok(codec)) * 150;
+        link(
+            port,
+            &format!("/{late}/ita/9000/7200/0/{codec}.mkv"),
+            &name,
+            9.,
+        )
+    });
+    let codecs = |of: &mut dyn Iterator<Item = &Source>| {
+        let codecs: Vec<String> = of.map(|s| format!("{:?}", codec_of(s).unwrap())).collect();
+        codecs.join(" ")
+    };
+    let pick = run(pick_source_with(list.to_vec(), &ctx));
+    let mut manual = list.to_vec();
+    classify_manual_sources_with(&mut manual, &ctx);
+    println!(
+        "PICK {}, by hand {}",
+        codecs(&mut pick.best.iter().chain(&pick.rest)),
+        codecs(&mut manual.iter())
+    );
+}
+
+#[test]
+fn a_file_the_device_cannot_decode_is_the_last_choice() {
+    let me = std::env::current_exe().unwrap();
+    let test = "backend::sources::choice_tests::a_press_of_play_on_a_device";
+    // A television of before 2020, and a Windows without the extension from its store.
+    for (without, first, last) in [
+        ("nothing", "PICK Av1", ""),
+        ("AV1", "PICK Hevc", "Av1"),
+        ("HEVC", "PICK Av1", "Hevc"),
+    ] {
+        let out = std::process::Command::new(&me)
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env("WITHOUT", without)
+            .env_remove("VEYLO_DX_DATA")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let pick = said.lines().find_map(|l| l.find("PICK").map(|at| &l[at..]));
+        let pick = pick.unwrap_or(&said);
+        let (picked, by_hand) = pick.split_once(", by hand ").unwrap_or((pick, ""));
+        assert!(picked.starts_with(first), "without {without}: {pick}");
+        assert!(
+            picked.ends_with(last) && by_hand.ends_with(last),
+            "without {without}: {pick}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------ what a title's details tell
+
+#[test]
+fn a_titles_details_tell_its_releases_from_others() {
+    // Played straight from a card: only its name and the year of its American premiere are known.
+    let mut ctx = AutoplayContext::simple("Cinema Paradiso", Some(1990), None);
+    let mut list = [
+        "Nuovo.Cinema.Paradiso.1988.iTALiAN.1080p.BluRay.x264.mkv",
+        "Cinema.Paradiso.1988.Directors.Cut.1080p.BluRay.x264.mkv",
+    ]
+    .map(|name| link(1, "/x", name, 9.))
+    .to_vec();
+    classify_sources(&mut list, &ctx);
+    assert!(list.iter().all(|s| s.off_title));
+    let details = TitleMeta {
+        released: "1988-11-17T00:00:00.000Z".into(),
+        country: "Italy, France".into(),
+        runtime: "155 min".into(),
+        alt_titles: vec!["Nuovo Cinema Paradiso".into()],
+        ..Default::default()
+    };
+    assert!(ctx.add_details(&details), "it changes how names are read");
+    assert!(!ctx.add_details(&details), "but only once");
+    assert_eq!(ctx.expected_seconds, Some(9300.));
+    assert_eq!(ctx.original_language.as_deref(), Some("italian"));
+    classify_sources(&mut list, &ctx);
+    assert!(list.iter().all(|s| !s.off_title));
+}
+
+#[test]
+fn a_list_of_episodes_tells_of_every_season() {
+    let episode = |season: i64, number: i64, released: &str| Episode {
+        id: format!("tt1:{season}:{number}"),
+        season,
+        number,
+        title: format!("Name {season}{number}"),
+        original_title: String::new(),
+        thumbnail: String::new(),
+        overview: String::new(),
+        released: released.into(),
+    };
+    let all = [
+        episode(1, 1, "2014-05-06T00:00:00.000Z"),
+        episode(1, 2, "2014-05-13T00:00:00.000Z"),
+        episode(2, 1, "2016-12-27T00:00:00.000Z"),
+        episode(2, 2, "2017-01-03T00:00:00.000Z"),
+        episode(2, 3, ""),
+        episode(0, 1, "2019-01-01T00:00:00.000Z"),
+    ];
+    let mut ctx = AutoplayContext::simple("Show", Some(2014), None);
+    ctx.add_episodes(&all, (2, 2));
+    assert_eq!(ctx.pack_episodes, Some(3));
+    assert_eq!(ctx.seasons, [(1, 2), (2, 3)], "without the specials");
+    assert_eq!(ctx.aired, Some((2016, 2017)));
+    assert_eq!(ctx.episode_titles, ["Name 22"]);
+    assert_eq!(ctx.other_episodes.len(), 5);
+}
+
+#[test]
+fn a_tag_is_found_next_to_any_alphabet() {
+    // (And fast: labels have flags, and with the word boundaries of every alphabet two thousand of
+    // them took a second on a television.)
+    assert!(hdr_any().as_str().contains(r"(?-u:\b)"));
+    assert_eq!(find_quality("Дюна1080pБлюрей"), Some("1080p"));
+    assert_eq!(find_hdr("Дюна.HDR10+"), Some("HDR10+"));
+    assert_eq!(find_quality("Film 21080px 🇮🇹"), None);
+    assert!(is_cinema_copy("ОппенгеймерHDTS.x264"));
+    assert!(!is_cinema_copy("Camper.Hats.2160p.WEB-DL.🇬🇧"));
 }

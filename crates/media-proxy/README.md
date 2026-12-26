@@ -14,7 +14,8 @@ The rules every link and every redirect is held to:
 - No user name or password in the link, and no spelling that hides one.
 - At most eight redirects. On another host only headers without a credential are sent
   (`is_public_header`: `Referer`, `User-Agent` and the like).
-- Configured headers must be well formed; `Host` and the connection's own headers are refused.
+- Configured headers must be well formed; `Host`, `Range` and the connection's own are left out
+  (`is_request_header`).
 - An error never carries the link: it may hold an account token.
 
 `record_bandwidth_sample` and `estimated_mbps` keep a rolling estimate of the connection's speed.

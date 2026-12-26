@@ -541,6 +541,45 @@ impl Sections {
             && same_arc(self.art.as_ref(), art)
     }
 }
+
+/// What the source lists say of a stream under its file's name: whether this device plays it, its
+/// size and codec, whether it is out of a whole season, and who has it.
+pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
+    let mut facts = vec![];
+    if backend::is_undecodable(s) {
+        facts.push(tr!("May not play here").to_owned());
+    }
+    if let Some(v) = s.size_bytes {
+        facts.push(format!("{:.1} GB", v as f64 / 1e9));
+    }
+    if let Some(codec) = s.video_codec {
+        let name = match codec {
+            "avc" => "H.264",
+            "hevc" => "HEVC",
+            "av1" => "AV1",
+            "vp9" => "VP9",
+            "vp8" => "VP8",
+            "vc1" => "VC-1",
+            "mpeg2" => "MPEG-2",
+            "mpeg4" => "MPEG-4",
+            other => other,
+        };
+        facts.push(name.to_owned());
+    }
+    if s.pack {
+        facts.push(tr!("Season pack").into());
+    }
+    match s.kind {
+        backend::SourceKind::Direct => {}
+        backend::SourceKind::Torrent => facts.push(tr!("Torrent").into()),
+        backend::SourceKind::External => facts.push(tr!("External").into()),
+    }
+    if !s.addon.trim().is_empty() {
+        facts.push(s.addon.trim().to_owned());
+    }
+    facts
+}
+
 /// Lets the last film page's sections go once no film page is on screen.
 pub(super) fn forget_sections(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<Arc<Sections>>(Id::unique(SECTIONS)));
@@ -1782,13 +1821,12 @@ impl App {
                     Some((tag, _)) => format!("{}  ·  {tag}", media.title()),
                     None => media.title().into_owned(),
                 };
-                let found = items.as_ref().filter(|list| !list.is_empty()).map(|list| {
-                    format!(
-                        "{} {}",
-                        list.len(),
-                        if list.len() == 1 { "source" } else { "sources" }
-                    )
-                });
+                let count = items.as_ref().map_or(0, |list| list.len());
+                let found = match count {
+                    0 => None,
+                    1 => Some(tr!("{count} source")),
+                    _ => Some(tr!("{count} sources")),
+                };
                 let note = [
                     episode
                         .as_ref()
@@ -1998,39 +2036,13 @@ impl App {
                                 .unwrap_or_default()
                                 .trim();
                             let name = if file.is_empty() { tr!("Stream") } else { file };
-                            let mut facts = vec![];
-                            if let Some(v) = item.size_bytes {
-                                facts.push(format!("{:.1} GB", v as f64 / 1e9));
-                            }
-                            if let Some(codec) = item.video_codec {
-                                facts.push(
-                                    match codec {
-                                        "avc" => "H.264",
-                                        "hevc" => "HEVC",
-                                        "av1" => "AV1",
-                                        other => other,
-                                    }
-                                    .to_owned(),
-                                );
-                            }
-                            if item.pack {
-                                facts.push(tr!("Season pack").into());
-                            }
-                            match item.kind {
-                                backend::SourceKind::Direct => {}
-                                backend::SourceKind::Torrent => facts.push(tr!("Torrent").into()),
-                                backend::SourceKind::External => facts.push(tr!("External").into()),
-                            }
-                            if !item.addon.trim().is_empty() {
-                                facts.push(item.addon.trim().to_owned());
-                            }
                             let left = column.right() + 12.;
                             let play_w = pill_width(ui, tr!("Play"), false, Size::Small);
                             let room = (row.right() - 66. - play_w - left).max(60.);
                             let title = one(&p, name, strong(15.), WHITE, room);
                             let meta = one(
                                 &p,
-                                &facts.join(" · "),
+                                &source_facts(item).join(" · "),
                                 FontId::proportional(13.),
                                 GREY,
                                 room,
@@ -2109,6 +2121,7 @@ mod tests {
             season,
             number,
             title: String::new(),
+            original_title: String::new(),
             thumbnail: String::new(),
             overview: String::new(),
             released: String::new(),

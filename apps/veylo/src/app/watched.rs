@@ -240,6 +240,7 @@ mod tests {
             season,
             number: 1,
             title: String::new(),
+            original_title: String::new(),
             thumbnail: String::new(),
             overview: String::new(),
             released: released.into(),

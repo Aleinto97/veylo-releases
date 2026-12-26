@@ -21,6 +21,7 @@ use crate::bitstream::h264::{
 };
 use crate::bitstream::h264_dpb::{CurrentPicture, Dpb, DpbPicture, Reference, NON_EXISTING};
 use crate::bitstream::{self, AvccConfig, ColorSignal, PictureColor};
+use crate::decoders::{CodecDecode, DecodeCaps, MaxPicture};
 use crate::{
     ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
     VideoFrame, VideoTrackInfo, ZeroCopyFrame,
@@ -402,6 +403,37 @@ impl Display {
         }
     }
 
+    /// What decoding `profile` takes: the largest picture, and whether its
+    /// surfaces can have 10 bits.
+    fn decoding(&self, profile: VAProfile) -> Result<(MaxPicture, bool)> {
+        let mut asked = [
+            VAConfigAttribMaxPictureWidth,
+            VAConfigAttribMaxPictureHeight,
+            VAConfigAttribRTFormat,
+        ]
+        .map(|type_| VAConfigAttrib {
+            type_,
+            value: VA_ATTRIB_NOT_SUPPORTED,
+        });
+        // SAFETY: a live display; the list holds as many attributes as told.
+        let status = unsafe {
+            (self.api.vaGetConfigAttributes)(
+                self.dpy,
+                profile,
+                VAEntrypointVLD,
+                asked.as_mut_ptr(),
+                asked.len() as c_int,
+            )
+        };
+        self.check(status, "vaGetConfigAttributes")?;
+        let told = |a: &VAConfigAttrib| Some(a.value).filter(|v| *v != VA_ATTRIB_NOT_SUPPORTED);
+        let [width, height, formats] = &asked;
+        Ok((
+            MaxPicture::new(told(width).unwrap_or(0), told(height).unwrap_or(0)),
+            told(formats).is_none_or(|f| f & VA_RT_FORMAT_YUV420_10 != 0),
+        ))
+    }
+
     fn nv12_format(&self) -> VAImageFormat {
         self.image_format(VA_FOURCC_NV12, 12)
     }
@@ -443,6 +475,37 @@ pub(crate) fn probe() -> Result<super::VaapiProbeInfo> {
         major_version: d.major,
         minor_version: d.minor,
         profiles: profiles.into_iter().map(profile_name).collect(),
+    })
+}
+
+/// What the decoders of this module and its neighbours take on this machine
+/// (`choose_profile` in each): see [`crate::decoders`].
+pub(crate) fn decodes() -> Result<DecodeCaps> {
+    let d = Display::open()?;
+    let offered = d.profiles()?;
+    let decoding = |profile: VAProfile| {
+        let entry = || d.entrypoints(profile).ok();
+        (offered.contains(&profile) && entry()?.contains(&VAEntrypointVLD))
+            .then(|| d.decoding(profile).unwrap_or((MaxPicture::ANY, true)))
+    };
+    let limit = |profile| decoding(profile).map(|(limit, _)| limit);
+    let av1 = decoding(VAProfileAV1Profile0);
+    let hardware = |eight, ten| CodecDecode {
+        hardware: eight,
+        hardware_10bit: ten,
+        ..CodecDecode::default()
+    };
+    Ok(DecodeCaps {
+        // Films are in the High profile. High 10 is not decoded here.
+        h264: hardware(limit(VAProfileH264High), None),
+        hevc: hardware(limit(VAProfileHEVCMain), limit(VAProfileHEVCMain10)),
+        vp9: hardware(limit(VAProfileVP9Profile0), limit(VAProfileVP9Profile2)),
+        // One profile for both depths.
+        av1: hardware(
+            av1.map(|(limit, _)| limit),
+            av1.filter(|(_, ten_bit)| *ten_bit).map(|(limit, _)| limit),
+        ),
+        older: CodecDecode::default(),
     })
 }
 

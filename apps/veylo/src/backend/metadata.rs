@@ -142,8 +142,10 @@ pub(super) fn merge_meta(mut meta: Value, bp: Option<&Value>) -> Value {
         "cast",
         "writer",
     ] {
-        // Each has the rating right for some titles (see `ratings`).
-        let told = key == "imdbRating" && filled(&meta[key]) && !new;
+        // Each has the rating right for some titles (see `ratings`). The add-on's countries begin
+        // with the title's own; BetterPosters has one, which may be any ("Mexico" for the American
+        // True Detective).
+        let told = filled(&meta[key]) && (key == "country" || key == "imdbRating" && !new);
         if let Some(v) = bp.get(key).filter(|v| filled(v) && !told) {
             meta[key] = v.clone();
         }

@@ -336,6 +336,25 @@ fn validate_target_url(url: &Url, allow_http: bool, allow_loopback: bool) -> Res
     );
     Ok(())
 }
+/// A header that a request for a part of a file sets itself. Some add-ons copy a browser's whole
+/// request: its own ones are left out, and the link is as good.
+pub fn is_request_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "transfer-encoding"
+            | "content-length"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "accept-encoding"
+            | "range"
+    )
+}
 fn scoped_headers(value: &Value) -> Result<HeaderMap> {
     if value.is_null() {
         return Ok(HeaderMap::new());
@@ -354,22 +373,9 @@ fn scoped_headers(value: &Value) -> Result<HeaderMap> {
             "header control character"
         );
         let name = HeaderName::from_bytes(key.as_bytes())?;
-        ensure!(
-            !matches!(
-                name.as_str(),
-                "host"
-                    | "connection"
-                    | "proxy-connection"
-                    | "proxy-authorization"
-                    | "transfer-encoding"
-                    | "content-length"
-                    | "te"
-                    | "trailer"
-                    | "upgrade"
-                    | "accept-encoding"
-            ),
-            "reserved header"
-        );
+        if is_request_header(name.as_str()) {
+            continue;
+        }
         total += key.len() + value.len() + 4;
         ensure!(total <= HEADER_LIMIT, "upstream headers too large");
         ensure!(!out.contains_key(&name), "duplicate configured header");

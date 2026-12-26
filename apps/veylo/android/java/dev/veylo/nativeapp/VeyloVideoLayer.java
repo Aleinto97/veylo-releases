@@ -20,6 +20,7 @@ import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import java.lang.ref.WeakReference;
+import java.util.Locale;
 
 /**
  * The video layer under the interface (src/video_layer_android.rs drives it).
@@ -338,6 +339,105 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
             // No list: no Dolby Vision decoding (HDR10 / the GPU instead).
         }
         return out.toString();
+    }
+
+    /**
+     * The device's video decoders, one per line and type: the codec name, the type, 1 when it is
+     * hardware, 1 when it takes 10-bit pictures, and the widest and tallest picture it takes (0
+     * when it does not say). Play chooses a source by them. Any thread.
+     */
+    public static String videoDecoders() {
+        StringBuilder out = new StringBuilder();
+        try {
+            for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (info.isEncoder() || info.getName() == null) {
+                    continue;
+                }
+                for (String type : info.getSupportedTypes()) {
+                    if (!type.toLowerCase(Locale.ROOT).startsWith("video/")) {
+                        continue;
+                    }
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(type);
+                        MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                        int width = video == null ? 0 : video.getSupportedWidths().getUpper();
+                        int height = video == null ? 0 : video.getSupportedHeights().getUpper();
+                        out.append(info.getName().replace(' ', '_')).append(' ').append(type)
+                                .append(isHardware(info) ? " 1" : " 0")
+                                .append(takesTenBits(type, caps.profileLevels) ? " 1 " : " 0 ")
+                                .append(width).append(' ').append(height).append('\n');
+                    } catch (RuntimeException e) {
+                        // One that does not answer is left out.
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            // No list: nothing is known, and every source counts as playable.
+        }
+        return out.toString();
+    }
+
+    /** Before Android 10 only a decoder's name tells it (the rule of Android's own ExoPlayer). */
+    private static boolean isHardware(MediaCodecInfo info) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            return info.isHardwareAccelerated() && !info.isSoftwareOnly();
+        }
+        String name = info.getName().toLowerCase(Locale.ROOT);
+        boolean software = name.startsWith("omx.google.")
+                || name.startsWith("omx.ffmpeg.")
+                || name.startsWith("omx.sec.") && name.contains(".sw.")
+                || name.equals("omx.qcom.video.decoder.hevcswvdec")
+                || name.startsWith("c2.android.")
+                || name.startsWith("c2.google.")
+                || !name.startsWith("omx.") && !name.startsWith("c2.") && !name.startsWith("arc.");
+        return !software;
+    }
+
+    /** Whether one of a decoder's profiles has 10 bits. One that lists none is taken at its best. */
+    private static boolean takesTenBits(String type, MediaCodecInfo.CodecProfileLevel[] listed) {
+        int[] ten;
+        switch (type.toLowerCase(Locale.ROOT)) {
+            case "video/hevc":
+                ten = new int[] {
+                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus,
+                };
+                break;
+            case "video/x-vnd.on2.vp9":
+                ten = new int[] {
+                    MediaCodecInfo.CodecProfileLevel.VP9Profile2,
+                    MediaCodecInfo.CodecProfileLevel.VP9Profile3,
+                    MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR,
+                    MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR,
+                    MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus,
+                    MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR10Plus,
+                };
+                break;
+            case "video/av01":
+                ten = new int[] {
+                    MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10,
+                    MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10,
+                    MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus,
+                };
+                break;
+            case "video/avc":
+                ten = new int[] {MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10};
+                break;
+            default:
+                return false;
+        }
+        if (listed == null || listed.length == 0) {
+            return !"video/avc".equalsIgnoreCase(type);
+        }
+        for (MediaCodecInfo.CodecProfileLevel one : listed) {
+            for (int profile : ten) {
+                if (one.profile == profile) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @SuppressWarnings("deprecation")

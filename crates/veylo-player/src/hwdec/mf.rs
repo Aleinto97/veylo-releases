@@ -69,6 +69,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHR
 use crate::bitstream::{
     self, av1::Av1Config, hevc::HvccConfig, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate,
 };
+use crate::decoders::{CodecDecode, DecodeCaps};
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
     TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
@@ -370,6 +371,33 @@ pub fn probe() -> Result<HwProbe> {
         // Decoder textures reach the screen without a copy on a GPU (see
         // `d3d11_windows`); a software adapter keeps the copy path.
         zero_copy: primary_adapter_is_hardware(),
+    })
+}
+
+/// What [`create_video_decoder`] takes on this machine: the codecs Windows has
+/// a decoder for. HEVC and AV1 come with an extension from its store, which
+/// many do not have.
+pub fn decodes() -> Result<DecodeCaps> {
+    let api = MfApi::get()?;
+    ensure_com();
+    let [h264, hevc, vp9, av1] = CODECS.map(|(_, subtype)| {
+        let decoders = api.decoders(&subtype).unwrap_or_default();
+        if decoders.is_empty() {
+            CodecDecode::default()
+        } else {
+            CodecDecode::HARDWARE
+        }
+    });
+    Ok(DecodeCaps {
+        // Baseline, Main and High, says its documentation.
+        h264: CodecDecode {
+            hardware_10bit: None,
+            ..h264
+        },
+        hevc,
+        vp9,
+        av1,
+        older: CodecDecode::default(),
     })
 }
 
