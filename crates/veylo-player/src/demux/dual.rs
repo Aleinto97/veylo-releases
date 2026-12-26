@@ -205,6 +205,10 @@ impl Demuxer for DualSourceDemuxer {
         &self.info
     }
 
+    fn key_index(&self) -> Option<super::keys::KeyIndex> {
+        self.video.demuxer.key_index()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         self.fill()?;
         let take_audio = match (&self.video.peeked, &self.audio.peeked) {

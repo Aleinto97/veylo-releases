@@ -494,6 +494,32 @@ mod whole {
         });
     }
 
+    /// As when its frame is chosen: held, sent there, and told to go on once that one shows.
+    #[test]
+    fn a_held_film_shows_the_picture_it_is_sent_to_and_goes_on_from_it() {
+        let _tv = sim::television(Plan::default());
+        let mut p = Film::new(40.0, None, 0.0..40.0).play();
+        p.until("it plays", |_| shown(1).len() > 12);
+        p.handle.send(EngineCommand::Pause).unwrap();
+        p.until("it is held", |s| s.paused);
+        let there = 24.0 * 20.0 / FPS;
+        p.handle.send(EngineCommand::SeekAbsolute(there)).unwrap();
+        // It comes up on that picture although it is held.
+        p.until("it is there", |s| {
+            let near = (s.position_secs - there).abs() < 0.1;
+            near && s.seeks_shown == 1 && showing().is_some_and(|on| on.visible)
+        });
+        p.for_secs(0.3);
+        assert!(p.handle.state().paused && shown(2).is_empty());
+        p.handle.send(EngineCommand::Play).unwrap();
+        p.until("it goes on", |s| !s.paused && shown(2).len() > 40);
+        // (The pipeline that starts there counts from the keyframe.)
+        assert!(shown(2)[0].time < 0.06, "{}", shown(2)[0].time);
+        assert_even(&shown(2));
+        assert!(p.asked.is_empty());
+        sim::report(|r| assert_eq!((r.loads.len(), r.holes), (2, 0)));
+    }
+
     #[test]
     fn a_film_plays_where_it_has_no_sound() {
         // A track that begins late, one that ended before the place sought.

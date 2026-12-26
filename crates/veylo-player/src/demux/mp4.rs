@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::keys::{KeyFile, KeyIndex};
 use super::{
     aac_config_rate_channels, avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo,
     h273_matrix, h273_transfer, hvcc_nal_length_size, reduce_ratio,
@@ -2683,9 +2684,44 @@ fn sidx_total_secs(b: &[u8]) -> Option<f64> {
     (timescale > 0).then(|| total as f64 / f64::from(timescale))
 }
 
+/// The sample at `place` of a file, for [`super::keys::KeyReader`].
+pub(super) fn read_key(
+    reader: &mut Box<dyn ReadSeek>,
+    place: Option<&(u64, u32)>,
+) -> Result<Vec<u8>> {
+    let &(at, size) = place.ok_or_else(|| err("no such key picture"))?;
+    if size > MAX_SAMPLE {
+        return Err(err("sample too large"));
+    }
+    reader.seek(SeekFrom::Start(at))?;
+    let mut data = Vec::with_capacity(size as usize);
+    reader.take(u64::from(size)).read_to_end(&mut data)?;
+    if data.len() != size as usize {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(data)
+}
+
 impl Demuxer for Mp4Demuxer {
     fn info(&self) -> &MediaInfo {
         &self.info
+    }
+
+    fn key_index(&self) -> Option<KeyIndex> {
+        if self.frag.is_some() {
+            return None;
+        }
+        let track = &self.tracks[self.video?];
+        let keys = track.samples.iter().filter(|s| s.keyframe());
+        let mut keys: Vec<(f64, (u64, u32))> = keys
+            .map(|s| (track.pts_secs(s), (s.offset(), s.size())))
+            .collect();
+        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (times, places) = keys.into_iter().unzip();
+        Some(KeyIndex {
+            times,
+            file: KeyFile::Mp4(places),
+        })
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {

@@ -4,14 +4,19 @@
 //! precision (10-bit P010 included). PQ and HLG follow the GLES shader's `to_display` step for
 //! step: linear nits, the BT.2390 EETF on luminance (any curve mode; passthrough clips at the
 //! target), the shaders' highlight desaturation, BT.2020 primaries to BT.709 and the
-//! desaturating gamut clip, then sRGB. SDR BT.2020 gets its primaries converted the same way.
+//! desaturating gamut clip, then sRGB. SDR BT.2020 gets its primaries converted the same way, and
+//! Dolby Vision 5 its reshaping and its matrices.
 //! Not here: dynamic peak, contrast recovery, the Oklab gamut search and bicubic scaling.
 //! Pictures wider than the caller's limit are subsampled, which the presenter logs.
 
-use veylo_player::render::{unmeasured_peak_nits, HdrToneMapMode, VideoRenderSettings};
-use veylo_player::{ColorRange, ColorSpace, PixelFormat, TransferFunction, VideoFrame};
+use veylo_player::render::{gamut, tone_mapping_metadata, unmeasured_peak_nits};
+use veylo_player::render::{HdrToneMapMode, VideoRenderSettings};
+use veylo_player::{
+    ColorRange, ColorSpace, DoviReshape, PixelFormat, TransferFunction, VideoFrame,
+};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Converts a CPU picture to opaque RGBA8 rows, subsampled to at most `max_width` columns (rows
 /// by the same step). `None` when its planes are shorter than its size says.
@@ -83,6 +88,8 @@ pub(super) struct Converter {
     y_span: f32,
     c_zero: f32,
     c_span: f32,
+    /// The highest code.
+    top: f32,
     kr: f32,
     kb: f32,
     wide: Option<Wide>,
@@ -91,6 +98,8 @@ pub(super) struct Converter {
 /// The linear-light part: HDR, or SDR in BT.2020 primaries.
 struct Wide {
     signal: Signal,
+    /// The picture's own reshaping ([`Signal::DolbyVision`]).
+    dovi: Option<Arc<DoviReshape>>,
     /// Luma weights of the source primaries: the luminance of its linear RGB.
     weights: [f32; 3],
     /// BT.2020 to BT.709 on linear light.
@@ -109,6 +118,8 @@ enum Signal {
     Hlg,
     /// SDR BT.2020: BT.1886 (gamma 2.4) linear light, re-encoded with gamma 2.4 as the shaders do.
     Sdr,
+    /// Dolby Vision 5: intensity and two colour axes in PQ, no Y'CbCr.
+    DolbyVision,
 }
 
 /// Steps of the signal and linear-light tables.
@@ -132,7 +143,7 @@ impl Converter {
         let (kr, kb) = match frame.color_space {
             ColorSpace::Bt601 => (0.299, 0.114),
             ColorSpace::Bt709 => (0.2126, 0.0722),
-            // Dolby Vision IPT has no Y'CbCr matrix; BT.2020 is the closest guess here.
+            // Dolby Vision's has no such matrix: these are the light of its BT.2020 colours.
             ColorSpace::Bt2020 | ColorSpace::DolbyVisionIpt => (0.2627, 0.0593),
         };
         let transfer = veylo_player::render::effective_transfer(frame.color_space, frame.transfer);
@@ -141,16 +152,20 @@ impl Converter {
             ColorSpace::Bt2020 | ColorSpace::DolbyVisionIpt
         );
         let signal = match transfer {
+            _ if frame.color_space == ColorSpace::DolbyVisionIpt => Some(Signal::DolbyVision),
             TransferFunction::Pq => Some(Signal::Pq),
             TransferFunction::Hlg => Some(Signal::Hlg),
             TransferFunction::Sdr => bt2020.then_some(Signal::Sdr),
         };
         let wide = signal.map(|signal| {
             let target = settings.clamped().hdr_target_nits;
-            let peak = unmeasured_peak_nits(transfer, &frame.hdr_metadata, None).max(target);
+            let dovi = frame.dovi.as_deref();
+            let metadata = tone_mapping_metadata(frame.color_space, &frame.hdr_metadata, dovi);
+            let peak = unmeasured_peak_nits(transfer, &metadata, None).max(target);
             let mode = settings.hdr_tone_map;
             Wide {
                 signal,
+                dovi: frame.dovi.clone(),
                 weights: [kr, 1.0 - kr - kb, kb],
                 to_709: bt2020,
                 target,
@@ -167,6 +182,7 @@ impl Converter {
             y_span,
             c_zero,
             c_span,
+            top: max,
             kr,
             kb,
             wide,
@@ -193,15 +209,30 @@ impl Converter {
             let t = gamma_table();
             [t[idx(r)], t[idx(g)], t[idx(b)]]
         } else {
-            let nits = if wide.signal == Signal::Hlg {
-                // BT.2100 OOTF on a 1000-nit display: 1000 Ys^0.2 times the scene light.
-                let t = hlg_table();
-                let e = [t[idx(r)], t[idx(g)], t[idx(b)]];
-                let k = hlg_ootf_table()[idx(luminance(e).max(0.0).sqrt())];
-                e.map(|c| c * k)
-            } else {
-                let t = pq_table();
-                [t[idx(r)], t[idx(g)], t[idx(b)]]
+            let nits = match wide.signal {
+                Signal::Hlg => {
+                    // BT.2100 OOTF on a 1000-nit display: 1000 Ys^0.2 times the scene light.
+                    let t = hlg_table();
+                    let e = [t[idx(r)], t[idx(g)], t[idx(b)]];
+                    let k = hlg_ootf_table()[idx(luminance(e).max(0.0).sqrt())];
+                    e.map(|c| c * k)
+                }
+                Signal::DolbyVision => {
+                    let ipt = match &wide.dovi {
+                        Some(own) => {
+                            let v = own.apply([y, cb, cr].map(|v| f32::from(v) / self.top));
+                            std::array::from_fn(|c| v[c] - own.nonlinear_offset[c])
+                        }
+                        None => [yn, cbn, crn],
+                    };
+                    let t = pq_table();
+                    let lms = turn(&gamut::DV_IPT_TO_LMS, ipt).map(|v| t[idx(v)]);
+                    turn(&gamut::DV_LMS_TO_BT2020, lms)
+                }
+                _ => {
+                    let t = pq_table();
+                    [t[idx(r)], t[idx(g)], t[idx(b)]]
+                }
             };
             // The shaders' `tone_map`: the curve on luminance, the colour scaled with it, and
             // highlights above the target white faded toward grey.
@@ -230,6 +261,11 @@ impl Converter {
         let o = oetf_table();
         rgb.map(|c| o[((c * (OETF_LUT - 1) as f32) + 0.5) as usize])
     }
+}
+
+/// `m` times the column `c`.
+fn turn(m: &[[f64; 3]; 3], c: [f32; 3]) -> [f32; 3] {
+    m.map(|row| row[0] as f32 * c[0] + row[1] as f32 * c[1] + row[2] as f32 * c[2])
 }
 
 /// The shaders' `gamut_clip`: pulls linear BT.709 `rgb` toward its luminance just enough to land
@@ -612,6 +648,24 @@ mod tests {
             "{px:?} vs {}",
             graded(203.0, 1000.0)
         );
+    }
+
+    #[test]
+    fn dolby_vision_5_is_no_ycbcr() {
+        // A grey of its own: intensity alone, in the full range.
+        let mut f = p010(4, 2, 0, 512, 512, TransferFunction::Pq);
+        f.color_space = ColorSpace::DolbyVisionIpt;
+        f.color_range = ColorRange::Full;
+        let code = (pq_inverse(100.0) * 1023.0).round() as u16;
+        f.y_plane = (code << 6).to_le_bytes().repeat(8);
+        let want = graded(100.0, 1000.0);
+        assert!(near(one(&f), want), "{:?} vs {want}", one(&f));
+        // One of its colour axes up: red, where Y'CbCr would turn blue.
+        f.uv_plane = [(700u16 << 6).to_le_bytes(), (512u16 << 6).to_le_bytes()]
+            .concat()
+            .repeat(2);
+        let [r, g, b] = one(&f);
+        assert!(r > g && r > b, "{r} {g} {b}");
     }
 
     #[test]

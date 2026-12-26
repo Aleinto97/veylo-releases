@@ -29,6 +29,7 @@ pub mod pool;
 pub mod render;
 #[cfg(test)]
 mod robust;
+pub mod stills;
 pub mod subs;
 pub mod swdec;
 pub mod sync;
@@ -620,6 +621,10 @@ pub trait Demuxer: Send {
     }
     /// Seek to the keyframe at or before `time_secs`.
     fn seek(&mut self, time_secs: f64) -> Result<()>;
+    /// Where the key pictures are, when the container says so for all of them.
+    fn key_index(&self) -> Option<demux::keys::KeyIndex> {
+        None
+    }
     /// A live stream still going on: opened again, its times start anew.
     fn is_live(&self) -> bool {
         false

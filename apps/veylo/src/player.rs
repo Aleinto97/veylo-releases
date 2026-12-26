@@ -12,6 +12,7 @@ pub fn resolution_class(width: i64, height: i64) -> &'static str {
 
 pub mod appearance;
 pub mod choices;
+mod frames;
 mod gestures;
 #[cfg(target_os = "android")]
 mod layer_android;
@@ -149,6 +150,8 @@ const OSD: Duration = Duration::from_millis(1400);
 const RIPPLE: Duration = Duration::from_millis(650);
 /// How long the volume / brightness pill stays after a drag.
 const LEVEL_PILL: Duration = Duration::from_millis(900);
+/// Seconds the film has ahead of itself before the line also brings its stills while it plays.
+const SPARE: f64 = 8.;
 /// How close to the end the next episode's stream is warmed up (without a credits segment).
 const PREWARM_LEAD: f64 = 90.;
 
@@ -479,6 +482,8 @@ pub struct Session {
     tap_hidden: bool,
     /// A television's remote among the player's own TV controls.
     remote: tv::Remote,
+    /// The film's frames, to choose where it goes on.
+    frames: frames::Frames,
     /// The touch drag under way.
     drag: Option<DragState>,
     /// A horizontal drag's preview: target and offset in seconds.
@@ -635,6 +640,7 @@ impl Session {
             hud_before_tap: None,
             tap_hidden: false,
             remote: Default::default(),
+            frames: Default::default(),
             drag: None,
             scrub_preview: None,
             brightness: saved_brightness(),
@@ -1254,24 +1260,29 @@ impl Session {
         if tv_live {
             let presses = ctx.input_mut(|i| tv::take_presses(&mut i.events));
             let time = ctx.input(|i| i.time);
+            let position = self.pending_seek.map_or(s.position_secs, |p| p.0);
+            let playing = (!s.paused || self.frames.will_play()) && !s.ended;
+            if presses.iter().any(tv::Press::scrubs) && self.remote.may_scrub(self.visible) {
+                self.frames.lay(handle.still_source(), &ctx, position);
+            }
             let now = tv::Now {
                 visible: self.visible,
-                position: self.pending_seek.map_or(s.position_secs, |p| p.0),
+                playing,
+                position,
                 duration: s.duration_secs,
+                places: self.frames.places(),
                 time,
                 next: go_next,
             };
             for p in presses {
                 tv_outs.extend(self.remote.press(p, now));
             }
-            if let Some(v) = self.remote.settle(time) {
-                tv_outs.push(tv::Out::Seek(v));
-            }
+            tv_outs.extend(self.remote.settle(time));
             if self.remote.scrub.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
-        } else if !tv || self.menu.is_none() {
-            self.remote.cancel();
+        } else if (!tv || self.menu.is_none()) && self.remote.cancel() {
+            let _ = handle.send(Cmd::Play);
         }
         let (plain, pressed) = ctx.input(|i| {
             let m = i.modifiers;
@@ -1315,6 +1326,8 @@ impl Session {
                 toggle(&mut seek_abs);
             }
         }
+        // The film held for a choice goes on, once it was sent where it goes on from.
+        let mut go_on = tv_outs.contains(&tv::Out::Go);
         for o in tv_outs {
             match o {
                 tv::Out::Show => {
@@ -1324,6 +1337,18 @@ impl Session {
                 tv::Out::Hide => self.tap_hidden = true,
                 tv::Out::Toggle => toggle(&mut seek_abs),
                 tv::Out::Seek(v) => seek_abs = Some(v),
+                tv::Out::Land(place, v) => {
+                    go_on &= !self.frames.land(&ctx, place, go_on, s.seeks_shown);
+                    seek_abs = Some(v);
+                }
+                tv::Out::Hold => send(Cmd::Pause),
+                tv::Out::Go => {}
+                tv::Out::Closer(closer) => {
+                    let at = self.remote.scrub.map_or(0., |s| s.target);
+                    if let Some((place, v)) = self.frames.closer(closer, at) {
+                        self.remote.stand_on(place, v);
+                    }
+                }
                 tv::Out::Open(i) => {
                     if let Some((m, r)) = self.remote.orbs.get(i).copied() {
                         self.menu = Some(m);
@@ -1333,6 +1358,18 @@ impl Session {
                     }
                 }
                 tv::Out::Prompt(p) => tv_prompt = Some(p),
+            }
+        }
+        // The frame chosen to go on from, maybe just now, covers the picture until the film is there.
+        if self.frames.landing() {
+            let picture = fitted_rect(rect, s.width as f32 / s.height.max(1) as f32, self.fit);
+            #[cfg(feature = "webos")]
+            let shows = layer_webos::settled();
+            #[cfg(not(feature = "webos"))]
+            let shows = true;
+            let there = shows.then_some(s.seeks_shown);
+            if self.frames.paint_landing(ui, picture, there) {
+                let _ = handle.send(Cmd::Play);
             }
         }
         if gate.seek {
@@ -1610,6 +1647,7 @@ impl Session {
         // A television's Back puts the controls and Up Next away before it leaves.
         if tv_live && close {
             let back = self.remote.back(controls, s.ended);
+            go_on |= back.go;
             close = back == tv::Back::default();
             if back.hide {
                 self.tap_hidden = true;
@@ -1776,9 +1814,11 @@ impl Session {
         if let Some(p) = plan.as_mut() {
             p.ease(t, &hud);
         }
+        // What is said where the film was is not said in the frames to choose from.
+        let captions = s.subtitle_enabled && !self.frames.on_screen();
         // Disabled subtitles hide picture cues too, and the last cue's texture
         // is released instead of lingering on screen.
-        let bitmap = (s.subtitle_enabled && s.subtitle_bitmap_id != 0)
+        let bitmap = (captions && s.subtitle_bitmap_id != 0)
             .then(|| handle.subtitle_bitmap_arc())
             .flatten()
             .filter(|b| b.width > 0 && b.height > 0 && b.video_width > 0 && b.video_height > 0);
@@ -1823,7 +1863,7 @@ impl Session {
                 );
             }
         }
-        if s.subtitle_enabled {
+        if captions {
             // Every region where it asked to be: a sign at the top beside
             // dialogue at the bottom, a left- or right-anchored line, an
             // explicit position. The picture the positions refer to is the
@@ -1870,7 +1910,7 @@ impl Session {
                 Some(NoticeButton::Close) => close = true,
                 None => {}
             }
-        } else if waiting && !self.veiled {
+        } else if waiting && !self.veiled && !self.frames.covers(&ctx) {
             let c = egui::pos2(safe.center().x, centre_y);
             spinner(ui.painter(), c, ctx.input(|i| i.time), &hud);
             let refill = s.refill.map(|part| {
@@ -1888,6 +1928,10 @@ impl Session {
                 note(ui.painter(), c + egui::vec2(0., 72. * hud.u), text, &hud);
             }
         }
+        if plan.is_none() && self.remote.scrub.is_none() {
+            // They went with the controls, however far they had folded.
+            self.frames.put_away();
+        }
         // A television has its own controls: a big bar, the times and a row of orbs.
         if tv && plan.is_some() {
             let shown = tv::Show {
@@ -1900,6 +1944,10 @@ impl Session {
                 t,
                 lamp: hud.light,
                 keys: self.menu.is_none(),
+                chapters: &s.chapters,
+                aspect: s.width.max(1) as f32 / s.height.max(1) as f32,
+                stills: handle.still_source(),
+                spare: s.paused || s.buffered_ahead_secs >= SPARE,
             };
             if self.remote.orbs.len() != tv::orbs(&avail).len()
                 || self
@@ -1918,8 +1966,17 @@ impl Session {
                     .orb
                     .map(|i| i.min(self.remote.orbs.len().saturating_sub(1)));
             }
-            match tv::paint(ui, rect, &mut self.remote, &shown) {
+            match tv::paint(ui, rect, &mut self.remote, &mut self.frames, &shown) {
                 Some(tv::Click::Seek(v)) => seek_abs = Some(v),
+                Some(tv::Click::Frame(place)) => {
+                    let time = self.frames.places().map(|p| p.times[place]);
+                    self.remote.stand_on(place, time.unwrap_or(shown_pos));
+                    // As OK on it does.
+                    go_on = !self.frames.land(&ctx, place, true, s.seeks_shown);
+                    seek_abs = time;
+                    self.remote.cancel();
+                    self.tap_hidden = true;
+                }
                 Some(tv::Click::Open(i)) => {
                     if let Some((m, r)) = self.remote.orbs.get(i).copied() {
                         self.remote.orb = Some(i);
@@ -2073,6 +2130,12 @@ impl Session {
                 let (item, r) = (*item, *r);
                 match item {
                     Item::Seek => {
+                        let aspect = s.width.max(1) as f32 / s.height.max(1) as f32;
+                        let spare = s.paused || s.buffered_ahead_secs >= SPARE;
+                        let mut peek = |secs| {
+                            let source = handle.still_source();
+                            self.frames.peek(source, &ctx, secs, spare, aspect)
+                        };
                         let out = seek_bar(
                             ui,
                             id("seek"),
@@ -2085,6 +2148,7 @@ impl Session {
                             long,
                             &hud,
                             t,
+                            &mut peek,
                         );
                         if let Some(v) = out.commit {
                             seek_abs = Some(v);
@@ -2612,7 +2676,11 @@ impl Session {
             }
         }
         if let Some((to, delta)) = self.scrub_preview {
-            paint_scrub(ui.painter(), rect, to, delta, long, &hud);
+            let aspect = s.width.max(1) as f32 / s.height.max(1) as f32;
+            let spare = s.paused || s.buffered_ahead_secs >= SPARE;
+            let source = handle.still_source();
+            let peek = self.frames.peek(source, &ctx, to, spare, aspect);
+            paint_scrub(ui.painter(), rect, to, delta, long, peek, &hud);
         }
         self.level_pill = self.level_pill.filter(|(_, _, until)| gesture_now < *until);
         if let Some((kind, value, _)) = self.level_pill {
@@ -2622,7 +2690,12 @@ impl Session {
         // bottom block while the HUD shows and near the edge while it is hidden.
         let u = hud.u;
         let now = Instant::now();
-        let live = !self.in_pip && self.seen && !dead && self.busy.is_none() && action.is_none();
+        let live = !self.in_pip
+            && self.seen
+            && !dead
+            && self.busy.is_none()
+            && action.is_none()
+            && !self.frames.on_screen();
         let unfocused = focused.is_none() && plain && !blind;
         let enter = unfocused && self.menu.is_none() && key(Key::Enter);
         // On a television the prompts belong to the remote (see `tv`): the button OK would
@@ -2917,6 +2990,9 @@ impl Session {
             send(Cmd::SeekAbsolute(v));
             self.pending_seek = Some((v, Instant::now()));
             ctx.request_repaint();
+        }
+        if go_on {
+            send(Cmd::Play);
         }
         if self.stats.visible && !self.in_pip {
             let host = playback::HostCounters {
@@ -3373,17 +3449,41 @@ fn paint_ripple(
 }
 
 /// The horizontal drag's preview: the target clock and how far it moves.
-fn paint_scrub(p: &egui::Painter, rect: egui::Rect, to: f64, delta: f64, long: bool, hud: &Hud) {
+fn paint_scrub(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    to: f64,
+    delta: f64,
+    long: bool,
+    peek: Option<frames::Peek>,
+    hud: &Hud,
+) {
     let u = hud.u;
     let big = p.layout_no_wrap(clock(to, long), head(28. * u), PEARL);
     let small = p.layout_no_wrap(gestures::signed_clock(delta), strong(14. * u), hud.light);
     let (bs, ss) = (big.size(), small.size());
-    let card = egui::Rect::from_center_size(
-        rect.center(),
-        egui::vec2(bs.x.max(ss.x) + 40. * u, bs.y + ss.y + 28. * u),
+    // The picture there over its time, where the film has one to show.
+    let pad = 6. * u;
+    let picture = peek.as_ref().map_or(egui::Vec2::ZERO, |it| {
+        let w = (rect.width() * 0.42).min(320. * u);
+        egui::vec2(w, w / it.aspect.max(0.4))
+    });
+    let words = egui::vec2(bs.x.max(ss.x) + 40. * u, bs.y + ss.y + 28. * u);
+    let size = egui::vec2(
+        words.x.max(picture.x + 2. * pad),
+        words.y + if picture.y > 0. { picture.y + pad } else { 0. },
     );
+    let card = egui::Rect::from_center_size(rect.center(), size);
     panel(p, card, 18. * u);
-    let top = card.top() + 12. * u;
+    if let Some(it) = peek {
+        let min = egui::pos2(card.center().x - picture.x / 2., card.top() + pad);
+        let at = egui::Rect::from_min_size(min, picture);
+        match it.still {
+            Some((id, ink)) => p.add(frames::textured(id, at, 13. * u, ink)),
+            None => p.add(egui::Shape::rect_filled(at, 13. * u, white(0.06))),
+        };
+    }
+    let top = card.bottom() - words.y + 12. * u;
     p.galley(egui::pos2(card.center().x - bs.x / 2., top), big, PEARL);
     p.galley(
         egui::pos2(card.center().x - ss.x / 2., top + bs.y + 4. * u),
@@ -3755,6 +3855,46 @@ mod tests {
         assert!(tv.press(&[crate::MEDIA_PLAY]).is_none());
         tv.until("paused under the panel", |t| t.state().paused);
         assert_eq!(tv.session.menu, Some(Menu::Episodes));
+    }
+
+    /// Left and Right hold the film and lay its frames out; OK goes on from the one chosen, Back
+    /// from where the film was.
+    #[test]
+    fn a_frame_is_chosen_and_the_film_goes_on_from_it() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        // Its key pictures are ten seconds apart.
+        let mut tv = Sofa::new(41.);
+        let playing = |t: &Sofa| !t.state().paused && !t.state().buffering;
+        tv.until("it plays", playing);
+        tv.press(&[Key::ArrowRight]);
+        tv.press(&[Key::ArrowRight]);
+        let scrub = tv.session.remote.scrub.expect("the frames are out");
+        assert!(scrub.cell.is_some() && scrub.target == 60., "{scrub:?}");
+        tv.until("the film is held", |t| t.state().paused);
+        tv.until("the frame is there", |t| t.session.frames.shows_middle());
+        // However long that takes, the choice is the viewer's.
+        assert!(tv.session.remote.scrub.is_some() && tv.session.visible);
+        assert!(tv.press(&[Key::Enter]).is_none());
+        assert!(tv.session.frames.landing() && !tv.session.visible);
+        tv.until("it plays on from there", |t| {
+            playing(t) && t.state().position_secs >= 60. && !t.session.frames.on_screen()
+        });
+        assert!(tv.state().position_secs < 65.);
+        // Back leaves the film where it was, not the player.
+        let at = tv.state().position_secs;
+        tv.press(&[Key::ArrowLeft]);
+        tv.press(&[Key::ArrowLeft]);
+        tv.until("the film is held", |t| t.state().paused);
+        assert!(tv.press(&[Key::Escape]).is_none());
+        tv.until("it plays on", playing);
+        assert!((at..at + 5.).contains(&tv.state().position_secs));
+        assert!(tv.session.remote.scrub.is_none() && !tv.session.visible);
+        // One press lands by itself.
+        tv.press(&[Key::ArrowRight]);
+        tv.until("it hops", |t| playing(t) && t.state().position_secs >= 70.);
     }
 
     /// Regression: an LG remote's pointer left on the seek bar kept the controls up for good,

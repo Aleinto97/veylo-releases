@@ -24,6 +24,12 @@ pub fn active() -> bool {
         && starfish::showing().is_some_and(|s| s.visible)
 }
 
+/// The television shows what it was sent, if it is the one to show it: after a jump its layer
+/// comes up again a moment after the player stands there.
+pub(super) fn settled() -> bool {
+    !ON_LAYER.load(Ordering::Relaxed) || active()
+}
+
 /// The decoder is asked for pictures of its own even where the GPU cannot import any: the
 /// television's never come here.
 pub(super) fn direct_only(presenter: &VideoPresenter) -> bool {

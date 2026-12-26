@@ -33,6 +33,7 @@ use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::keys::{KeyFile, KeyIndex};
 use super::{
     avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
     hvcc_nal_length_size, make_aac_config, reduce_ratio,
@@ -1167,6 +1168,28 @@ pub struct MkvDemuxer {
     inflater: Inflater,
 }
 
+/// What it takes to read the key pictures of a file whose header was read already.
+pub(super) struct Keys {
+    video: Selected,
+    scale: u64,
+    segment_start: u64,
+    segment_end: u64,
+    first_cluster: u64,
+    cues: Vec<CueEntry>,
+}
+
+impl Keys {
+    /// How far picture `i` can reach from the start of its cluster: to the cluster of the next.
+    pub fn reach(&self, i: usize) -> u64 {
+        let Some(cue) = self.cues.get(i) else {
+            return 0;
+        };
+        let next = self.cues[i..].iter().find(|c| c.cluster > cue.cluster);
+        next.map_or(self.segment_end, |c| c.cluster)
+            .saturating_sub(cue.cluster)
+    }
+}
+
 /// A raw block before lacing and timestamp resolution.
 struct RawBlock {
     track: u64,
@@ -1444,6 +1467,67 @@ impl MkvDemuxer {
             gate: None,
             inflater: Inflater::new(),
         })
+    }
+
+    /// Reads the pictures of [`Keys`] alone, its header left unread.
+    pub(super) fn of_keys(keys: &Keys, mut reader: Box<dyn ReadSeek>) -> Result<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(Self {
+            rd: Reader {
+                r: BufReader::with_capacity(READ_BUFFER, reader),
+                pos: 0,
+                len,
+                scratch: Vec::new(),
+            },
+            info: MediaInfo::default(),
+            scale: keys.scale,
+            segment_start: keys.segment_start,
+            segment_end: keys.segment_end,
+            first_cluster: keys.first_cluster,
+            video: Some(keys.video.clone()),
+            audio: None,
+            subtitle: None,
+            audio_choices: Vec::new(),
+            subtitle_choices: Vec::new(),
+            cues: keys.cues.clone(),
+            scan: None,
+            exact_scan_max: 0,
+            pos: keys.first_cluster,
+            cluster_ts: 0,
+            parent_end: keys.segment_end,
+            pending: VecDeque::new(),
+            gate: None,
+            inflater: Inflater::new(),
+        })
+    }
+
+    /// The packet of the key picture cue `i` stands for.
+    pub(super) fn key_packet(&mut self, i: usize) -> Result<Vec<u8>> {
+        let missing = || err("no key picture where the index says");
+        let cue = *self.cues.get(i).ok_or_else(missing)?;
+        let next = self.cues[i..].iter().find(|c| c.cluster > cue.cluster);
+        let end = next.map_or(self.segment_end, |c| c.cluster);
+        self.pending.clear();
+        self.pos = cue.cluster;
+        self.cluster_ts = 0;
+        self.parent_end = self.segment_end;
+        // Pictures before it are skipped unread.
+        self.gate = Some(Gate {
+            floor: 0.0,
+            video_open: false,
+            audio_open: true,
+        });
+        let time = self.ticks_to_secs(cue.time as i64) - EPS;
+        while self.pos < end && self.step()? {
+            while let Some(p) = self.pending.pop_front() {
+                let ours = p.kind == TrackKind::Video && p.is_keyframe;
+                if ours && p.pts_secs >= time {
+                    return Ok(p.data);
+                }
+            }
+        }
+        Err(missing())
     }
 
     fn selected(&self, track: u64) -> Option<&Selected> {
@@ -2052,6 +2136,25 @@ impl Demuxer for MkvDemuxer {
         &self.info
     }
 
+    fn key_index(&self) -> Option<KeyIndex> {
+        let video = self.video.clone()?;
+        let ours = |c: &&CueEntry| c.track == video.number && i64::try_from(c.time).is_ok();
+        let mut cues: Vec<CueEntry> = self.cues.iter().filter(ours).copied().collect();
+        cues.dedup_by_key(|c| c.time);
+        let times = cues.iter().map(|c| self.ticks_to_secs(c.time as i64));
+        Some(KeyIndex {
+            times: times.collect(),
+            file: KeyFile::Matroska(Box::new(Keys {
+                video,
+                scale: self.scale,
+                segment_start: self.segment_start,
+                segment_end: self.segment_end,
+                first_cluster: self.first_cluster,
+                cues,
+            })),
+        })
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(p) = self.pending.pop_front() {
@@ -2072,7 +2175,8 @@ impl Demuxer for MkvDemuxer {
         } else {
             0.0
         };
-        let target = (target_secs * 1e9 / self.scale as f64).floor() as i64;
+        // A time made of whole ticks comes back as those, never as the one before.
+        let target = (target_secs * 1e9 / self.scale as f64 + 1e-3).floor() as i64;
         let (cluster, floor) = self.seek_point(target, target_secs)?;
         let cluster = if (self.segment_start..self.segment_end).contains(&cluster) {
             cluster

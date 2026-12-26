@@ -83,6 +83,9 @@ use super::disk_cache::DiskCache;
 use super::net::{self, parse_content_range, CancelToken, SendError};
 use crate::{PlayerError, Result};
 
+mod side;
+pub(crate) use side::{Blocks, SideNotes};
+
 /// Longest run of blocks one bounded request fetches during sequential reads
 /// when the background stream is off (caches of fewer than four blocks).
 pub const MAX_READAHEAD_BLOCKS: u64 = 8;
@@ -116,6 +119,9 @@ const REOPEN_AFTER_SECS: f64 = 1.0;
 const PROBE_BYTES: u64 = 512 * 1024;
 /// Most blocks the stream runs past the RAM window onto the disk cache.
 const MAX_DISK_AHEAD_BLOCKS: u64 = 256;
+/// Blocks the stream still keeps ahead of the reader while it gives way to
+/// something else on the same line ([`State::gives_way`]).
+const GIVING_WAY_AHEAD: u64 = 8;
 /// Blocks read inside a stream window before reads count as playback (and
 /// a seek miss moves the stream at once instead of a bounded probe fetch).
 const PLAYING_AFTER_BLOCKS: u64 = 4;
@@ -378,6 +384,7 @@ enum ProbeReply {
 /// What one source sends with every request: its headers (values marked
 /// sensitive), plus the timeout and URL kind that pick its pooled [`Client`],
 /// which is process-wide (see [`shared_client`]).
+#[derive(Clone)]
 struct ClientSpec {
     timeout: Duration,
     headers: HeaderMap,
@@ -1021,6 +1028,9 @@ struct State {
     disk: Option<Arc<DiskCache>>,
     /// Blocks in the resource (bounds the look-ahead tracking below).
     block_count: u64,
+    /// The film stands still and something beside it is wanted sooner: the
+    /// stream loads no further than it must.
+    gives_way: bool,
     /// Whether `ahead_end` is current. Look-ahead tracking: while valid,
     /// every block in `reader_block + 1..ahead_end` is cached (RAM, pending
     /// disk write or disk) and `ahead_end` is the first one that is not, so
@@ -1055,6 +1065,7 @@ impl State {
             pool_block: 0,
             disk: None,
             block_count: 0,
+            gives_way: false,
             ahead_valid: false,
             ahead_end: 0,
         }
@@ -1408,10 +1419,15 @@ impl Shared {
     /// Blocks the stream may run ahead of the reader now: without a disk
     /// that takes them, only what fits in RAM.
     fn reach(&self, st: &State) -> u64 {
-        if st.spill.is_some() {
+        let reach = if st.spill.is_some() {
             self.stream_ahead
         } else {
             self.ahead
+        };
+        if st.gives_way {
+            reach.min(GIVING_WAY_AHEAD)
+        } else {
+            reach
         }
     }
 
@@ -1875,7 +1891,8 @@ fn fail_stream(shared: &Shared, generation: u64, e: PlayerError) {
 fn claim_chunk(shared: &Shared, st: &mut State) -> Option<Claim> {
     st.target?;
     let count = shared.block_count();
-    if count == 0 || st.next.saturating_sub(st.consumer) >= (shared.ahead / 4).max(1) {
+    let starved = st.next.saturating_sub(st.consumer) < (shared.ahead / 4).max(1);
+    if count == 0 || !starved || st.gives_way {
         return None;
     }
     let chunk = shared.helper_chunk;
