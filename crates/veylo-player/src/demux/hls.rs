@@ -2982,7 +2982,7 @@ impl Demuxer for HlsDemuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demux::test_util::h264_aac_args;
+    use crate::demux::test_util::{h264_aac_args, sample_root};
     use crate::io::test_server::{ServerOptions, TestServer};
     use crate::{AudioCodec, TrackKind, VideoCodec};
     use std::process::Command;
@@ -3402,9 +3402,7 @@ mod tests {
 
     /// The per-test directory for `name`.
     fn sample_dir(name: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("veylo-demux-test-{}", std::process::id()))
-            .join(name)
+        sample_root().join(name)
     }
 
     /// Like [`hls_sample_named`], with each standard input argument mapped

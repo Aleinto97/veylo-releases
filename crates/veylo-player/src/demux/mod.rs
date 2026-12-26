@@ -670,13 +670,38 @@ pub(crate) mod test_util {
         assert!(failed > 10, "{failed} reads failed");
     }
 
-    /// Creates `name` (unique per test) in a per-process temp directory with
-    /// ffmpeg, or returns `None` when ffmpeg (or the needed encoder) is
-    /// unavailable.
+    /// This test run's own temp directory. Those of runs that are over go first:
+    /// what the tests make adds up to gigabytes.
+    pub fn sample_root() -> PathBuf {
+        const NAME: &str = "veylo-demux-test-";
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let make = || {
+            let temp = std::env::temp_dir();
+            let running = Path::new("/proc");
+            // (Only Linux tells here whether a process is still there.)
+            let known = running.join(std::process::id().to_string()).exists();
+            let entries = std::fs::read_dir(&temp).into_iter().flatten().flatten();
+            for entry in entries.filter(|_| known) {
+                let name = entry.file_name();
+                let of = name.to_str().and_then(|n| n.strip_prefix(NAME));
+                let over = of
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|pid| !running.join(pid.to_string()).exists());
+                if over {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            let own = temp.join(format!("{NAME}{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&own);
+            own
+        };
+        ROOT.get_or_init(make).clone()
+    }
+
+    /// Creates `name` (unique per test) in [`sample_root`] with ffmpeg, or
+    /// returns `None` when ffmpeg (or the needed encoder) is unavailable.
     pub fn ffmpeg_sample(name: &str, args: &[&str]) -> Option<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("veylo-demux-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
-        let out = dir.join(name);
+        let out = sample_root().join(name);
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(args)
@@ -747,11 +772,9 @@ pub(crate) mod test_util {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Writes `contents` to `name` in the per-process temp directory.
+    /// Writes `contents` to `name` in [`sample_root`].
     pub fn write_temp(name: &str, contents: &str) -> Option<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("veylo-demux-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
-        let out = dir.join(name);
+        let out = sample_root().join(name);
         std::fs::write(&out, contents).ok()?;
         Some(out)
     }
