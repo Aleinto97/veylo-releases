@@ -4,16 +4,20 @@
 //! seconds apart: OK goes on from the one in the middle, Down lays them closer together. With a
 //! pointer or a finger on the bar the picture there stands over it. The chosen one grows until it
 //! is the whole picture, and covers the wait until the film itself is there.
+//!
+//! They are there at once because they are made while the film plays ([`Frames::prepare`]): the
+//! places are the same wherever the film is.
 use super::said::Lines;
 use super::*;
 use veylo_player::render::VideoRenderSettings;
-use veylo_player::stills::{StillSource, Stills, Wish};
+use veylo_player::stills::{Pack, Soon, StillSource, Stills, Wish};
 use veylo_player::VideoFrame;
 
 /// Seconds from one frame to the next.
 const STEP: f64 = 10.;
-/// Nearer than this two frames are the same place.
+/// Nearer than this two frames are the same place; a step back goes a little further.
 const LEAST: f64 = 5.;
+const LEAST_BACK: f64 = 6.5;
 /// The same once they are laid closer.
 const CLOSE: f64 = 0.4;
 /// A frame that cuts nobody short may stand this much further from its place.
@@ -23,6 +27,20 @@ const WIDTH: usize = 640;
 /// Stills kept, and those of them that stay on the graphics card.
 const KEPT: usize = 8;
 const SHOWN: usize = 16;
+/// Bytes of those made ahead, some 35 KB each: more than a film's worth.
+const PACKED: usize = 32 << 20;
+const PACKED_TV: usize = 12 << 20;
+/// Places after and before the film whose frames are made as soon as it has loaded them, and those
+/// of them that are worth loading by themselves: two minutes on, half a minute back.
+const AFTER: usize = 18;
+const BEFORE: usize = 6;
+const WORTH: usize = 12;
+const WORTH_BACK: usize = 3;
+/// Every third place this far ahead, and about so many along the whole film, for long ways.
+const ONWARD: usize = 60;
+const ALONG: usize = 100;
+/// What is to be made is looked at again so often.
+const LOOK: f64 = 1.5;
 /// Frames looked for on each side of the middle one.
 const BESIDE: usize = 3;
 /// The remote has rested: what the keys do is said.
@@ -49,6 +67,32 @@ struct Still {
     aspect: f32,
 }
 impl Still {
+    /// As it is kept until somebody looks at it: its shape, its light, and a JPEG.
+    fn pack(&self) -> Option<Vec<u8>> {
+        let [w, h] = self.image.resolution();
+        let bytes = self.image.pixels().iter();
+        let rgb: Vec<u8> = bytes.flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+        let mut out = Vec::with_capacity(48 << 10);
+        out.extend(self.aspect.to_le_bytes());
+        out.extend(&self.light.to_array()[..3]);
+        let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+        let kind = image::ExtendedColorType::Rgb8;
+        jpeg.encode(&rgb, w as u32, h as u32, kind).ok()?;
+        Some(out)
+    }
+    fn unpack(kept: &[u8]) -> Option<Self> {
+        let (aspect, rest) = kept.split_first_chunk::<4>()?;
+        let ([r, g, b], jpeg) = rest.split_first_chunk::<3>()?;
+        let kind = image::ImageFormat::Jpeg;
+        let image = image::load_from_memory_with_format(jpeg, kind).ok()?;
+        let image = image.into_rgb8();
+        let size = [image.width() as usize, image.height() as usize];
+        Some(Self {
+            image: Arc::new(egui::ColorImage::from_rgb(size, image.as_raw())),
+            light: C::from_rgb(*r, *g, *b),
+            aspect: f32::from_le_bytes(*aspect),
+        })
+    }
     fn of(frame: &VideoFrame) -> Self {
         let settings = VideoRenderSettings::default();
         let image = crate::presenter::still_image(frame, WIDTH as u32 * 2, &settings);
@@ -108,65 +152,91 @@ impl Places {
         }
     }
 }
-/// The places on both sides of `from`: about [`STEP`] apart, rather where none of `lines` is being
-/// said, or every one there is (`closer`).
-fn places(keys: &[f64], from: f64, closer: bool, lines: &Lines) -> Places {
-    let (step, least, about) = if closer {
-        (CLOSE, CLOSE, 0.)
-    } else {
-        (STEP, LEAST, UNCUT)
-    };
-    let next = |at: f64, dir: f64| -> Option<usize> {
-        let goal = at + dir * step;
-        // The nearest on each side, and those not much further.
-        let first = keys.partition_point(|k| *k < goal - about);
-        let first = first.min(keys.partition_point(|k| *k < goal).saturating_sub(1));
-        let near = keys.iter().enumerate().skip(first);
-        let mut best: Option<(f64, usize)> = None;
-        for (i, k) in near {
-            let off = (k - goal).abs();
-            if (k - at) * dir >= least {
-                let off = off + if lines.cut_at(*k) { about } else { 0. };
-                if best.is_none_or(|b| off < b.0) {
-                    best = Some((off, i));
-                }
-            }
-            if *k > goal + about {
-                break;
-            }
-        }
-        best.map(|b| b.1)
-    };
-    let walk = |dir: f64| {
-        let mut at = from;
-        std::iter::from_fn(move || {
-            let i = next(at, dir)?;
-            at = keys[i];
-            Some(i)
-        })
-    };
-    let mut frames: Vec<usize> = walk(-1.).collect();
-    frames.reverse();
-    let home = frames.len();
-    let here = keys.partition_point(|k| *k <= from + 0.001);
-    let mut times: Vec<f64> = frames.iter().map(|i| keys[*i]).collect();
-    times.push(from);
-    frames.push(here.saturating_sub(1));
-    for i in walk(1.) {
-        times.push(keys[i]);
-        frames.push(i);
+/// The places to stop at all along a film: the key picture nearest to every tenth second, rather
+/// one where none of `lines` is being said.
+fn stops(keys: &[f64], lines: &Lines) -> Vec<usize> {
+    let turn = |t: f64| (t / STEP).round();
+    let mut stops: Vec<usize> = Vec::with_capacity(keys.len().min(1024));
+    let mut from = 0;
+    while let Some(t) = keys.get(from) {
+        let n = turn(*t);
+        let to = from + keys[from..].partition_point(|t| turn(*t) <= n);
+        let last = stops.last().map_or(f64::NEG_INFINITY, |i| keys[*i]);
+        let off = |i: &usize| {
+            let cuts = lines.cut_at(keys[*i]);
+            (keys[*i] - n * STEP).abs() + if cuts { UNCUT } else { 0. }
+        };
+        let far = (from..to).filter(|i| keys[*i] - last >= LEAST);
+        stops.extend(far.min_by(|a, b| off(a).total_cmp(&off(b))));
+        from = to;
     }
+    stops
+}
+/// Every key picture there is, but for those that follow at once.
+fn all(keys: &[f64]) -> Vec<usize> {
+    let mut last = f64::NEG_INFINITY;
+    let far = |(i, t): (usize, &f64)| {
+        let far = *t - last >= CLOSE;
+        last = if far { *t } else { last };
+        far.then_some(i)
+    };
+    keys.iter().enumerate().filter_map(far).collect()
+}
+/// The film at `from` among the `stops`, none of them nearer to it than `back` and `on` seconds.
+fn places(keys: &[f64], stops: &[usize], from: f64, back: f64, on: f64) -> Places {
+    let here = keys.partition_point(|k| *k <= from + 0.001);
+    let before = stops.partition_point(|i| keys[*i] <= from - back);
+    // The beginning is never too near.
+    let begin = stops.first().is_some_and(|i| keys[*i] <= from - 1.);
+    let before = before.max(usize::from(begin));
+    let after = stops.partition_point(|i| keys[*i] < from + on);
+    let mut frames = stops[..before].to_vec();
+    let mut times: Vec<f64> = frames.iter().map(|i| keys[*i]).collect();
+    // The film itself is shown by a stop that is too near to be one, whose picture is there.
+    let near = |i: &&usize| (keys[**i] - from).abs();
+    let own = stops[before..after.max(before)].iter();
+    let own = own.min_by(|a, b| near(a).total_cmp(&near(b))).copied();
+    times.push(from);
+    frames.push(own.unwrap_or(here.saturating_sub(1)));
+    times.extend(stops[after..].iter().map(|i| keys[*i]));
+    frames.extend(&stops[after..]);
     Places {
         times,
         frames,
-        home,
+        home: before,
     }
+}
+/// The frames worth making before anybody asks, the film being before the `next` of the `stops`:
+/// those around it, and with `spare` room on the line some further on and a few everywhere.
+fn worth(stops: &[usize], next: usize, spare: bool) -> Vec<Soon> {
+    let mut soon: Vec<Soon> = Vec::new();
+    let mut add = |place: Option<usize>, load: bool| {
+        let still = place.and_then(|p| stops.get(p)).copied();
+        if let Some(still) = still.filter(|i| !soon.iter().any(|s| s.still == *i)) {
+            soon.push(Soon { still, load });
+        }
+    };
+    for d in 0..AFTER {
+        add(Some(next + d), spare && d < WORTH);
+        if d < BEFORE {
+            add(next.checked_sub(d + 1), spare && d < WORTH_BACK);
+        }
+    }
+    if spare {
+        (0..ONWARD)
+            .step_by(3)
+            .for_each(|d| add(Some(next + d), true));
+        let step = (stops.len() / ALONG).max(6);
+        (0..stops.len())
+            .step_by(step)
+            .for_each(|p| add(Some(p), true));
+    }
+    soon
 }
 
 /// The frames laid over a television's bar.
 struct Row {
     places: Places,
-    lines: Arc<Lines>,
     closer: bool,
     /// What stands in the middle, on its way to `goal`.
     at: f32,
@@ -207,6 +277,11 @@ pub(super) struct Frames {
     stills: Option<Stills<Still>>,
     /// Whether the film has any was looked at.
     asked: bool,
+    /// The places to stop at, and the lines they mind.
+    stops: Vec<usize>,
+    minds: Option<Arc<Lines>>,
+    /// When what is to be made was looked at last.
+    looked: f64,
     shown: Vec<Shown>,
     row: Option<Row>,
     cards: Vec<Card>,
@@ -236,11 +311,49 @@ impl Frames {
                     keep: KEPT,
                     make: Box::new(Still::of),
                     ready: Box::new(move || ctx.request_repaint()),
+                    pack: Some(Pack {
+                        pack: Box::new(Still::pack),
+                        unpack: Box::new(Still::unpack),
+                        most: if crate::is_tv() { PACKED_TV } else { PACKED },
+                    }),
                 };
                 Stills::new(source, wish)
             });
         }
         self.stills.as_ref().is_some_and(|s| !s.hopeless())
+    }
+
+    /// Finds the places to stop at, once for the same `lines`.
+    fn find_stops(&mut self, lines: Arc<Lines>) {
+        let known = self.minds.as_ref().is_some_and(|l| Arc::ptr_eq(l, &lines));
+        if let Some(stills) = self.stills.as_ref().filter(|_| !known) {
+            self.stops = stops(stills.times(), &lines);
+            self.minds = Some(lines);
+        }
+    }
+
+    /// Sees to it that the frames somebody may want next are there before they ask: the film, or
+    /// the choice being made, is at `at`. `spare`: the line has room for them. To be called with
+    /// every picture drawn. Not on a phone: it runs on a battery, and often on a dear line.
+    pub fn prepare(
+        &mut self,
+        source: Option<&StillSource>,
+        ctx: &egui::Context,
+        (at, stands, spare): (f64, bool, bool),
+        lines: impl FnOnce() -> Arc<Lines>,
+    ) {
+        let now = ctx.input(|i| i.time);
+        let phone = cfg!(target_os = "android") && !crate::is_tv();
+        if phone || now - self.looked < LOOK || !self.stills(source, ctx) {
+            return;
+        }
+        self.looked = now;
+        self.find_stops(lines());
+        let Some(stills) = &self.stills else { return };
+        let keys = stills.times();
+        let next = self.stops.partition_point(|i| keys[*i] <= at);
+        let middle = keys.partition_point(|k| *k <= at).saturating_sub(1);
+        stills.prepare(middle, worth(&self.stops, next, spare), stands);
     }
 
     /// Lays the frames out around `from`, if the film has any to show. `lines`: what is said in it.
@@ -255,14 +368,14 @@ impl Frames {
         if !self.stills(source, ctx) {
             return;
         }
+        self.find_stops(lines);
         let Some(stills) = &self.stills else { return };
         stills.film_waits(true);
-        let places = places(stills.times(), from, false, &lines);
+        let places = places(stills.times(), &self.stops, from, LEAST_BACK, LEAST);
         self.row = Some(Row {
             at: places.home as f32,
             goal: places.home,
             places,
-            lines,
             closer: false,
             open: 0.,
             drawn: ctx.input(|i| i.time),
@@ -288,7 +401,12 @@ impl Frames {
     pub fn closer(&mut self, closer: bool, target: f64) -> Option<(usize, f64)> {
         let row = self.row.as_mut().filter(|r| r.closer != closer)?;
         let from = row.places.times[row.places.home];
-        let mut new = places(self.stills.as_ref()?.times(), from, closer, &row.lines);
+        let keys = self.stills.as_ref()?.times();
+        let mut new = if closer {
+            places(keys, &all(keys), from, CLOSE, CLOSE)
+        } else {
+            places(keys, &self.stops, from, LEAST_BACK, LEAST)
+        };
         let near = |times: &[f64]| {
             let of = |i: &usize| (times[*i] - target).abs();
             (0..times.len()).min_by(|a, b| of(a).total_cmp(&of(b)))
@@ -472,9 +590,12 @@ impl Frames {
             since,
             last: now,
         });
-        if now - since >= POINTED {
-            self.renew(ctx, &[frame]);
-        } else {
+        // One that is at hand at once, its own once the pointer rests.
+        let near = self.stills.as_ref().and_then(|s| s.at_hand(frame, ABOUT));
+        let rests = now - since >= POINTED;
+        let wanted: Vec<usize> = near.into_iter().chain(rests.then_some(frame)).collect();
+        self.renew(ctx, &wanted);
+        if !rests {
             ctx.request_repaint_after(Duration::from_secs_f64(POINTED));
         }
         let own = self.shown.iter().find(|s| s.frame == frame).cloned();
@@ -626,12 +747,17 @@ impl Frames {
             }
         }
         let runs = scrub.map_or(0., |s| s.runs(now));
+        // In the middle one that is at hand stands in for its own until that is there.
+        let middle = wanted.first().copied();
+        let stands_in = middle.and_then(|i| self.stills.as_ref()?.at_hand(i, ABOUT));
         if runs > 0. {
-            if let Some(stills) = &self.stills {
-                stills.want(0, &[]);
-            }
+            wanted.clear();
             ctx.request_repaint_after(Duration::from_secs_f64(runs));
-        } else if !wanted.is_empty() {
+        }
+        if let Some(i) = stands_in.filter(|i| Some(*i) != wanted.first().copied()) {
+            wanted.insert(0, i);
+        }
+        if goal.is_some() {
             self.renew(&ctx, &wanted);
         }
         let row = self.row.as_ref()?;
@@ -675,7 +801,13 @@ impl Frames {
                 shade,
             });
             let round = 14. * k;
-            let shown = self.shown.iter().find(|s| s.frame == row.places.frames[i]);
+            let own = |frame: usize| self.shown.iter().find(|s| s.frame == frame);
+            let shown = own(row.places.frames[i]);
+            let about = stands_in.filter(|_| i == row.goal && shown.is_none());
+            let (shown, shade) = match about.and_then(own) {
+                Some(s) => (Some(s), shade * 0.7),
+                None => (shown, shade),
+            };
             // A still comes up as a print does in its bath.
             let came = shown.map_or(0., |s| {
                 if still {
@@ -851,11 +983,20 @@ mod tests {
             .map(|i| i as f64 * gap)
             .collect()
     }
+    /// The row around `from`, as it is laid.
+    fn row(keys: &[f64], from: f64, closer: bool, lines: &Lines) -> Places {
+        if closer {
+            places(keys, &all(keys), from, CLOSE, CLOSE)
+        } else {
+            places(keys, &stops(keys, lines), from, LEAST_BACK, LEAST)
+        }
+    }
     #[test]
     fn frames_lie_some_ten_seconds_apart_with_the_film_among_them() {
         let quiet = Lines::default();
-        let p = places(&keys(2.), 101., false, &quiet);
+        let p = row(&keys(2.), 101., false, &quiet);
         assert_eq!(p.times[p.home], 101.);
+        // (That of 100 s: one of those that are made.)
         assert_eq!(p.frames[p.home], 50);
         assert_eq!(
             p.times[p.home - 2..=p.home + 2],
@@ -867,10 +1008,10 @@ mod tests {
             (true, true)
         );
         // Few key pictures: each is a place, none twice.
-        let p = places(&keys(12.), 100., false, &quiet);
+        let p = row(&keys(12.), 100., false, &quiet);
         assert_eq!(p.times[p.home - 1..=p.home + 2], [84., 100., 108., 120.]);
         // Closer: every one of them.
-        let p = places(&keys(2.), 101., true, &quiet);
+        let p = row(&keys(2.), 101., true, &quiet);
         assert_eq!(p.times[p.home - 1..=p.home + 1], [100., 101., 102.]);
         assert_eq!(p.times.len(), 502);
     }
@@ -878,11 +1019,11 @@ mod tests {
     fn a_long_gap_is_stepped_over() {
         let keys = [0., 5., 9., 90., 91., 200.];
         let quiet = Lines::default();
-        let p = places(&keys, 6., false, &quiet);
+        let p = row(&keys, 6., false, &quiet);
         assert_eq!(p.times, [0., 6., 90., 200.]);
         // At the ends there is nothing more.
-        assert_eq!(places(&keys, 0., false, &quiet).home, 0);
-        let p = places(&keys, 200., false, &quiet);
+        assert_eq!(row(&keys, 0., false, &quiet).home, 0);
+        let p = row(&keys, 200., false, &quiet);
         assert_eq!(p.times.last(), Some(&200.));
     }
     #[test]
@@ -890,12 +1031,67 @@ mod tests {
         // Somebody speaks from 88 to 91 s and from 109 to 121 s but for a breath at 113.
         let lines = [(88., 91.), (109., 112.9), (113.1, 117.), (117., 121.)];
         let lines = Lines::told(&lines);
-        let p = places(&keys(1.), 100., false, &lines);
+        let p = row(&keys(1.), 100., false, &lines);
         assert_eq!(p.times[p.home - 1..=p.home + 1], [91., 100., 109.]);
         assert!(p.times[1..].windows(2).all(|w| w[1] - w[0] >= LEAST));
         // Every frame is there when they are laid closer.
-        let p = places(&keys(1.), 100., true, &lines);
+        let p = row(&keys(1.), 100., true, &lines);
         assert_eq!(p.times[p.home - 1..=p.home + 1], [99., 100., 101.]);
+    }
+    /// Or nothing could be made before somebody asks.
+    #[test]
+    fn the_places_are_the_same_wherever_the_film_is() {
+        let quiet = Lines::default();
+        let keys = keys(1.6);
+        let stops = stops(&keys, &quiet);
+        for from in [37., 41.3, 44.9, 400.2] {
+            let p = row(&keys, from, false, &quiet);
+            assert!(p.frames.iter().all(|f| stops.contains(f)), "{from}");
+            assert!(p.frames.windows(2).all(|w| w[0] < w[1]), "{from}");
+            assert!(p.frames.len() >= stops.len() - 1, "{from}");
+        }
+    }
+    #[test]
+    fn those_nearest_are_made_first_and_only_a_few_are_loaded_for_themselves() {
+        let stops: Vec<usize> = (0..720).map(|i| i * 5).collect();
+        let first = |s: &[Soon], n: usize| s[..n].iter().map(|s| s.still / 5).collect::<Vec<_>>();
+        // The line has no room: only what the film loads anyway.
+        let soon = worth(&stops, 100, false);
+        assert_eq!(first(&soon, 6), [100, 99, 101, 98, 102, 97]);
+        assert_eq!(soon.len(), AFTER + BEFORE);
+        assert!(soon.iter().all(|s| !s.load));
+        let soon = worth(&stops, 100, true);
+        let loaded = |s: &[Soon]| s.iter().filter(|s| s.load).count();
+        assert_eq!(loaded(&soon[..AFTER + BEFORE]), WORTH + WORTH_BACK);
+        assert!((90..=140).contains(&loaded(&soon)), "{}", loaded(&soon));
+        // Each once, some of the last hour too.
+        let mut all: Vec<usize> = soon.iter().map(|s| s.still).collect();
+        all.sort_unstable();
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+        assert!(*all.last().unwrap() / 5 > 700);
+        // At the ends there is less around it.
+        assert_eq!(first(&worth(&stops, 0, false), 3), [0, 1, 2]);
+        assert_eq!(first(&worth(&stops, 720, false), 2), [719, 718]);
+    }
+    #[test]
+    fn a_still_comes_out_as_it_was_put_away() {
+        let ramp = |i: usize| C::from_rgb((i % 64 * 3) as u8, (i / 64 * 6) as u8, 90);
+        let pixels = (0..64 * 36).map(ramp).collect();
+        let still = Still {
+            image: Arc::new(egui::ColorImage::new([64, 36], pixels)),
+            light: C::from_rgb(200, 90, 30),
+            aspect: 2.39,
+        };
+        let packed = still.pack().unwrap();
+        assert!(packed.len() < 3000, "{}", packed.len());
+        let out = Still::unpack(&packed).unwrap();
+        assert_eq!((out.light, out.aspect), (still.light, still.aspect));
+        assert_eq!(out.image.resolution(), [64, 36]);
+        let off = |a: C, b: C| a.r().abs_diff(b.r()).max(a.g().abs_diff(b.g()));
+        let pairs = out.image.pixels().iter().zip(still.image.pixels());
+        assert!(pairs.clone().map(|(a, b)| off(*a, *b)).max().unwrap() < 24);
+        assert!(Still::unpack(&packed[..5]).is_none());
+        assert!(Still::unpack(b"0123456789").is_none());
     }
     #[test]
     fn a_picture_throws_its_own_light() {

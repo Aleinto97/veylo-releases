@@ -26,6 +26,14 @@ impl KeyIndex {
             KeyFile::Matroska(keys) => (keys.reach(i), false),
         }
     }
+
+    /// Where picture `i` begins (in Matroska the cluster it is in).
+    pub fn place(&self, i: usize) -> u64 {
+        match &self.file {
+            KeyFile::Mp4(places) => places.get(i).map_or(0, |p| p.0),
+            KeyFile::Matroska(keys) => keys.place(i),
+        }
+    }
 }
 
 /// Reads key pictures through a byte source of its own.

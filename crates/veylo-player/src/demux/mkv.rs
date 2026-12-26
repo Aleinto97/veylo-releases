@@ -1197,6 +1197,11 @@ impl Keys {
         next.map_or(self.segment_end, |c| c.cluster)
             .saturating_sub(cue.cluster)
     }
+
+    /// Where the cluster of picture `i` begins.
+    pub fn place(&self, i: usize) -> u64 {
+        self.cues.get(i).map_or(self.segment_end, |c| c.cluster)
+    }
 }
 
 /// A raw block before lacing and timestamp resolution.
