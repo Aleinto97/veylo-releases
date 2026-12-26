@@ -46,7 +46,7 @@ use crate::diag::{
     format_diag_line, FallbackReason, Median16, PlaybackDiagnostics, RebufferCause, TraceKind,
     TraceSink,
 };
-use crate::io::{CancelToken, DiskCache, HttpConfig, HttpStats, HttpStatsHandle};
+use crate::io::{CancelToken, DiskCache, FilmFile, HttpConfig, HttpStats, HttpStatsHandle};
 use crate::render::deinterlace::{
     deinterlace_in_place, interlace_hint, interlace_hint_in_band, CombMeter, DeinterlaceMode,
     FieldOrder,
@@ -56,9 +56,13 @@ use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
     AudioTrackInfo, ChapterInfo, ColorSpace, Demuxer, MediaInfo, Packet, PixelFormat, PlayerError,
-    Result, StyledSubtitle, SubtitleBitmap, SubtitleTrackInfo, TrackKind, TransferFunction,
+    Result, Spoken, StyledSubtitle, SubtitleBitmap, SubtitleTrackInfo, TrackKind, TransferFunction,
     VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
+
+mod again;
+use again::Saying;
+pub use again::{Again, Lines};
 
 /// Stop reading ahead once this much audio is queued for the device. The
 /// worker reads the demuxer on its own thread, so this is how long a slow
@@ -563,6 +567,8 @@ pub struct EngineState {
     /// The external file is the subtitle source.
     pub using_external_subtitle: bool,
     pub subtitle_enabled: bool,
+    /// Lines are shown for a while, whatever the fields above say ([`EngineCommand::Again`]).
+    pub saying_again: bool,
     pub subtitle_delay_secs: f64,
     /// Subtitle text on screen now (`None` when hidden or between cues).
     pub subtitle_text: Option<String>,
@@ -657,6 +663,7 @@ impl Default for EngineState {
             has_external_subtitle: false,
             using_external_subtitle: false,
             subtitle_enabled: true,
+            saying_again: false,
             subtitle_delay_secs: 0.0,
             subtitle_text: None,
             subtitle_styled: None,
@@ -718,6 +725,9 @@ pub enum EngineCommand {
     SetSubtitleDelay(f64),
     /// Load an external subtitle file and show it.
     LoadExternalSubtitle(PathBuf),
+    /// Go back a little and show the lines from there though subtitles are off, to where the film
+    /// was. The chosen subtitles stay chosen; choosing others, or a seek elsewhere, ends it.
+    Again(Again),
     /// Play audio this many seconds later than the video (negative:
     /// earlier), clamped to +-[`MAX_AUDIO_DELAY_SECS`](crate::audio::MAX_AUDIO_DELAY_SECS);
     /// NaN is ignored.
@@ -890,6 +900,8 @@ pub struct PlayerHandle {
     /// The source's cancel token: knows of a read that keeps the worker.
     cancel: CancelToken,
     stills: Option<StillSource>,
+    spoken: Option<Spoken>,
+    file: Option<FilmFile>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -939,6 +951,7 @@ impl PlayerHandle {
                 | EngineCommand::NextAudioTrack
                 | EngineCommand::SelectSubtitle(_)
                 | EngineCommand::NextSubtitleTrack
+                | EngineCommand::Again(Again { from: Some(_), .. })
                 | EngineCommand::StepFrame
                 | EngineCommand::StepFrameBackward
         );
@@ -1006,6 +1019,16 @@ impl PlayerHandle {
     /// container does not say where they are, or no decoder of ours makes them.
     pub fn still_source(&self) -> Option<&StillSource> {
         self.stills.as_ref()
+    }
+
+    /// When the lines of its subtitle tracks are shown, where the container says so.
+    pub fn spoken(&self) -> Option<&Spoken> {
+        self.spoken.as_ref()
+    }
+
+    /// The file it plays; none of a playlist, or of a server that does not say how long it is.
+    pub fn file(&self) -> Option<&FilmFile> {
+        self.file.as_ref()
     }
 
     /// A cheap, cloneable reader of the published state for another thread
@@ -1503,6 +1526,8 @@ pub(crate) fn launch_with(
         stopped: built.stopped,
         cancel: built.cancel,
         stills: built.stills,
+        spoken: built.spoken,
+        file: built.file,
         worker: Some(thread),
     };
     Ok((handle, built.frame_rx, built.state_rx))
@@ -1554,6 +1579,8 @@ struct BuiltWorker {
     stopped: Arc<AtomicBool>,
     cancel: CancelToken,
     stills: Option<StillSource>,
+    spoken: Option<Spoken>,
+    file: Option<FilmFile>,
     frame_rx: Receiver<EngineFrame>,
     state_rx: Receiver<EngineState>,
 }
@@ -1614,6 +1641,8 @@ fn build_worker_with(
     };
     let (audio_dec, audio_out, audio_index) = (opened.dec, opened.out, opened.index);
     let stills = still_source(&config, demuxer.as_ref(), http_stats.as_ref());
+    let spoken = demuxer.spoken();
+    let file = FilmFile::new(http_stats.as_ref(), local_source(&config));
     // Remote sources reconnect after a network error mid-stream.
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
     let reopen: Option<Reopen> = remote.then(|| {
@@ -1702,6 +1731,8 @@ fn build_worker_with(
         subtitle_source: SubtitleSource::Off,
         subtitle_enabled: true,
         subtitle_delay: 0.0,
+        again: None,
+        beside: false,
         subtitle_text_window: None,
         dirty: true,
         next_publish: Instant::now(),
@@ -1788,6 +1819,8 @@ fn build_worker_with(
         stopped,
         cancel: config.cancel,
         stills,
+        spoken,
+        file,
         frame_rx,
         state_rx,
     })
@@ -1800,12 +1833,13 @@ fn still_source(
     http: Option<&HttpStatsHandle>,
 ) -> Option<StillSource> {
     let track = demuxer.info().video.as_ref()?;
-    let path = if is_http(&config.source) {
-        None
-    } else {
-        crate::demux::local_path(&config.source).ok()
-    };
-    StillSource::new(track, demuxer.key_index()?, http, path)
+    StillSource::new(track, demuxer.key_index()?, http, local_source(config))
+}
+
+/// Where the source is on this device, if it is.
+fn local_source(config: &EngineConfig) -> Option<PathBuf> {
+    let here = (!is_http(&config.source)).then(|| crate::demux::local_path(&config.source));
+    here?.ok()
 }
 
 /// Opens a decoder and the device for the first decodable audio track,
@@ -2758,6 +2792,10 @@ struct Worker {
     subtitle_source: SubtitleSource,
     subtitle_enabled: bool,
     subtitle_delay: f64,
+    /// Lines shown for a while in place of those of the source.
+    again: Option<Saying>,
+    /// The demuxer still delivers their track.
+    beside: bool,
     /// The playback window `[from, until)` over which the text cues
     /// [`refresh_subtitles`](Self::refresh_subtitles) found last still
     /// hold (`until`: the next cue start or end,
@@ -3417,6 +3455,11 @@ impl Worker {
                         pending_seek = Some(self.clamp_seek(base + delta));
                     }
                 }
+                EngineCommand::Again(again) => {
+                    self.say_again(&again);
+                    let from = again.from.filter(|t| t.is_finite());
+                    pending_seek = from.map(|t| self.clamp_seek(t)).or(pending_seek);
+                }
                 cmd => {
                     // Track switches re-seek to the current position, so the
                     // folded seek must land first. Everything else commutes
@@ -3542,6 +3585,12 @@ impl Worker {
                 }
             }
             EngineCommand::LoadExternalSubtitle(path) => self.load_external_async(path),
+            EngineCommand::Again(again) => {
+                self.say_again(&again);
+                if let Some(from) = again.from.filter(|t| t.is_finite()) {
+                    self.seek_to(from);
+                }
+            }
             EngineCommand::SetAudioDelay(delay) => {
                 if let Some(delay) = clamp_audio_delay(delay) {
                     self.audio_delay = delay;
@@ -4190,6 +4239,7 @@ impl Worker {
         if let Err(e) = self.demuxer.select_subtitle_track(subtitle_id) {
             self.record_warning(format!("selecting subtitles after reconnect: {e}"));
         }
+        self.read_lines_again();
     }
 
     // -- seeking and track selection ------------------------------------------
@@ -4217,6 +4267,7 @@ impl Worker {
         log::debug!("seek to {target:.3} s");
         self.packet_awaited = false;
         self.demuxer.hold();
+        self.seek_within_lines(target);
         self.cancel.begin_read(self.cmd_rx.is_empty());
         let sought = self.demuxer.seek(target);
         if self.cancel.end_read() {
@@ -4294,6 +4345,7 @@ impl Worker {
         // Streamed cues are re-read from the new position; the external
         // file's cues stay.
         self.streamed_subs.clear();
+        self.forget_lines();
         self.invalidate_subtitle_text();
         self.queue.clear();
         self.pending_video.clear();
@@ -4475,6 +4527,7 @@ impl Worker {
     /// Switch the subtitle source. `reseek` re-reads from the current
     /// position so an embedded track shows cues that were already demuxed.
     fn set_subtitle_source(&mut self, source: SubtitleSource, reseek: bool) {
+        self.stop_saying();
         if matches!(source, SubtitleSource::Track(_)) && source == self.subtitle_source {
             // Already on: the lines read so far stay.
             return;
@@ -4509,6 +4562,7 @@ impl Worker {
     }
 
     fn set_subtitle_enabled(&mut self, enabled: bool) {
+        self.stop_saying();
         self.subtitle_enabled = enabled;
         self.invalidate_subtitle_text();
         self.streamed_subs.set_enabled(enabled);
@@ -4590,12 +4644,7 @@ impl Worker {
         Vec<StyledSubtitle>,
         Option<f64>,
     ) {
-        let engine = match self.subtitle_source {
-            SubtitleSource::Off => None,
-            SubtitleSource::External => self.external_subs.as_ref(),
-            SubtitleSource::Track(_) => Some(&self.streamed_subs),
-        };
-        match engine {
+        match self.shown_subs() {
             Some(engine) => {
                 let (text, styled, regions) = engine.active_all_at(time_secs);
                 (text, styled, regions, engine.next_change_after(time_secs))
@@ -4607,26 +4656,12 @@ impl Worker {
     /// The PGS picture of the selected embedded track or external `.sup`
     /// file at `time_secs`.
     fn active_subtitle_bitmap(&self, time_secs: f64) -> Option<&SubtitleBitmap> {
-        match self.subtitle_source {
-            SubtitleSource::Track(_) => self.streamed_subs.active_bitmap_at(time_secs),
-            SubtitleSource::External => self
-                .external_subs
-                .as_ref()
-                .and_then(|engine| engine.active_bitmap_at(time_secs)),
-            SubtitleSource::Off => None,
-        }
+        self.shown_subs()?.active_bitmap_at(time_secs)
     }
 
     /// [`Self::active_subtitle_bitmap`] as a shared handle (no pixel copy).
     fn active_subtitle_bitmap_arc(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
-        match self.subtitle_source {
-            SubtitleSource::Track(_) => self.streamed_subs.active_bitmap_arc_at(time_secs),
-            SubtitleSource::External => self
-                .external_subs
-                .as_ref()
-                .and_then(|engine| engine.active_bitmap_arc_at(time_secs)),
-            SubtitleSource::Off => None,
-        }
+        self.shown_subs()?.active_bitmap_arc_at(time_secs)
     }
 
     // -- decoding -------------------------------------------------------------
@@ -4792,6 +4827,7 @@ impl Worker {
             }
             TrackKind::Audio => self.play_audio_packet(&packet),
             TrackKind::Subtitle => {
+                self.take_line(&packet);
                 if let SubtitleSource::Track(i) = self.subtitle_source {
                     if let Some(track) = self
                         .subtitle_tracks
@@ -6061,6 +6097,7 @@ impl Worker {
     fn refresh_subtitles(&mut self, position: f64) {
         self.subtitle_tick = false;
         self.next_subtitle_check = Instant::now() + SUBTITLE_REFRESH_INTERVAL;
+        self.say_until(position);
         if let Some(ext) = &mut self.external_subs {
             ext.trim_bitmap_cache(position);
         }
@@ -6105,7 +6142,8 @@ impl Worker {
     /// cue read since they were last checked, or, while the clock runs,
     /// [`SUBTITLE_REFRESH_INTERVAL`] passed.
     fn subtitles_due(&self, now: Instant) -> bool {
-        let shown = self.subtitle_enabled && self.subtitle_source != SubtitleSource::Off;
+        let chosen = self.subtitle_enabled && self.subtitle_source != SubtitleSource::Off;
+        let shown = chosen || self.again.is_some();
         let on_screen = self.state.subtitle_text.is_some()
             || !self.state.subtitle_regions.is_empty()
             || self.state.subtitle_bitmap_id != 0;
@@ -6154,6 +6192,7 @@ impl Worker {
         st.has_external_subtitle = self.external_subs.is_some();
         st.using_external_subtitle = self.subtitle_source == SubtitleSource::External;
         st.subtitle_enabled = self.subtitle_enabled;
+        st.saying_again = self.again.is_some();
         st.subtitle_delay_secs = self.subtitle_delay;
         if st.buffering != self.buffering {
             st.buffering = self.buffering;
@@ -6540,6 +6579,8 @@ mod tests {
         packets: Vec<Packet>,
         pos: usize,
         subtitle: Option<u32>,
+        /// The second subtitle track each time one was asked for, the last one delivered.
+        besides: Arc<Mutex<Vec<Option<u32>>>>,
         audio_selects: Arc<AtomicUsize>,
         /// Every seek target, in order.
         seeks: Arc<Mutex<Vec<f64>>>,
@@ -6650,6 +6691,7 @@ mod tests {
                 packets,
                 pos: 0,
                 subtitle: None,
+                besides: Arc::default(),
                 audio_selects,
                 seeks: Arc::default(),
                 audio: 2,
@@ -6709,7 +6751,10 @@ mod tests {
             }
             while let Some(p) = self.packets.get(self.pos) {
                 self.pos += 1;
-                if p.kind == TrackKind::Subtitle && self.subtitle != Some(p.track_id) {
+                let beside = self.besides.lock().unwrap().last().copied().flatten();
+                if p.kind == TrackKind::Subtitle
+                    && ![self.subtitle, beside].contains(&Some(p.track_id))
+                {
                     continue;
                 }
                 if p.kind == TrackKind::Audio {
@@ -6769,6 +6814,11 @@ mod tests {
 
         fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
             self.subtitle = track_id;
+            Ok(())
+        }
+
+        fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+            self.besides.lock().unwrap().push(track_id);
             Ok(())
         }
     }
@@ -7879,6 +7929,225 @@ mod tests {
         assert!(take(&seeks).is_empty());
     }
 
+    const TALK_TRACK: u32 = 8;
+
+    /// The fake clip, in which somebody speaks: at 2, 4, 5.5 and 9 s.
+    fn talking_clip() -> FakeDemuxer {
+        let mut clip = FakeDemuxer::new(20.0, Arc::default());
+        let track = sub_track(TALK_TRACK, SubtitleCodec::Srt, &[]);
+        clip.info.subtitle_tracks.push(track);
+        for (id, from, lasts, text) in [
+            (TALK_TRACK, 2.0, 1.0, "First"),
+            (SUB_TRACK, 3.2, 0.6, "Chosen"),
+            (TALK_TRACK, 4.0, 1.0, "Second"),
+            (SUB_TRACK, 5.1, 0.3, "Chosen too"),
+            (TALK_TRACK, 5.5, 2.0, "Third"),
+            (TALK_TRACK, 9.0, 1.0, "Fourth"),
+        ] {
+            let at = clip.packets.partition_point(|p| p.pts_secs < from);
+            let line = sub_packet(id, from, lasts, text.into());
+            clip.packets.insert(at, line);
+        }
+        clip
+    }
+
+    /// A worker on it that has come to 4.6 s, with no subtitles or the other track `chosen`.
+    fn talking_worker(chosen: bool) -> (BuiltWorker, Seeks, Arc<Mutex<Vec<Option<u32>>>>) {
+        talking_worker_on(talking_clip(), chosen)
+    }
+
+    fn talking_worker_on(
+        clip: FakeDemuxer,
+        chosen: bool,
+    ) -> (BuiltWorker, Seeks, Arc<Mutex<Vec<Option<u32>>>>) {
+        let (seeks, besides) = (Arc::clone(&clip.seeks), Arc::clone(&clip.besides));
+        let decoder = Box::new(FakeDecoder {
+            dmabuf: false,
+            fail: None,
+            fail_msg: "",
+            decodes: Arc::default(),
+            floors: Arc::default(),
+        });
+        let config = Fake::new(20.0).config;
+        let mut b = build_worker(config, Box::new(clip), Some(decoder), None).expect("build");
+        if !chosen {
+            b.worker.set_subtitle_source(SubtitleSource::Off, false);
+        }
+        let line = chosen.then(|| "Embedded line".to_owned());
+        assert_eq!(said_at(&mut b.worker, 4.6), line);
+        take(&seeks);
+        (b, seeks, besides)
+    }
+
+    /// What is on screen once the film has come to `at`.
+    fn said_at(w: &mut Worker, at: f64) -> Option<String> {
+        pump_until(w, "the start", |w| !w.buffering);
+        w.clock.set_time(at);
+        pump_until(w, "the pictures there", |w| {
+            w.last_video_read_pts.is_some_and(|p| p >= at)
+        });
+        w.refresh_state();
+        w.state.subtitle_text.clone()
+    }
+
+    fn ask(b: &mut BuiltWorker, cmd: EngineCommand) {
+        b.cmd_tx.send(cmd).unwrap();
+        assert!(matches!(b.worker.poll_commands(), Flow::Continue));
+    }
+
+    fn again(from: Option<f64>, lines: Lines) -> EngineCommand {
+        EngineCommand::Again(Again {
+            from,
+            until: 4.6,
+            lines,
+        })
+    }
+
+    #[test]
+    fn what_was_said_is_said_again_with_its_lines_and_then_they_are_gone() {
+        let (mut b, seeks, _) = talking_worker(false);
+        ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
+        assert_eq!(take(&seeks), [1.9]);
+        let w = &mut b.worker;
+        assert_eq!(said_at(w, 2.5).as_deref(), Some("First"));
+        assert!(w.state.saying_again);
+        assert_eq!(w.state.selected_subtitle_id, None, "nobody chose them");
+        assert_eq!(said_at(w, 3.5), None);
+        assert!(w.state.saying_again);
+        let last = said_at(w, 4.8);
+        assert_eq!(last.as_deref(), Some("Second"), "to the end of the line");
+        assert_eq!(said_at(w, 5.2), None);
+        assert!(!w.state.saying_again);
+        assert_eq!(said_at(w, 6.0), None);
+        assert!(take(&seeks).is_empty(), "the film was not read again");
+    }
+
+    /// Blu-ray subtitles: one packet shows a line, another takes it away.
+    #[test]
+    fn lines_that_are_pictures_are_said_again_too() {
+        use crate::subs::pgs::tests::{clear_display_set, white_display_set};
+        const PICTURES: u32 = 9;
+        let mut clip = talking_clip();
+        let track = sub_track(PICTURES, SubtitleCodec::Pgs, &[]);
+        clip.info.subtitle_tracks.push(track);
+        for (at, set) in [
+            (2.0, white_display_set()),
+            (3.0, clear_display_set()),
+            (4.0, white_display_set()),
+            (5.0, clear_display_set()),
+            (5.5, white_display_set()),
+        ] {
+            let i = clip.packets.partition_point(|p| p.pts_secs < at);
+            clip.packets.insert(i, sub_packet(PICTURES, at, 0.0, set));
+        }
+        let (mut b, seeks, _) = talking_worker_on(clip, false);
+        ask(&mut b, again(Some(1.9), Lines::Track(PICTURES)));
+        let mut shown = |at| {
+            said_at(&mut b.worker, at);
+            let s = &b.worker.state;
+            (s.subtitle_bitmap_id != 0, s.saying_again)
+        };
+        assert_eq!(shown(2.5), (true, true));
+        assert_eq!(shown(3.5), (false, true));
+        assert_eq!(shown(4.8), (true, true), "to the end of the line");
+        assert_eq!(shown(5.2), (false, false));
+        assert_eq!(shown(6.0), (false, false));
+        assert_eq!(take(&seeks), [1.9]);
+    }
+
+    #[test]
+    fn the_subtitles_that_were_on_are_there_again_after_the_last_lines() {
+        let (mut b, seeks, _) = talking_worker(true);
+        ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
+        let w = &mut b.worker;
+        assert_eq!(said_at(w, 2.5).as_deref(), Some("First"));
+        assert_eq!(w.state.selected_subtitle_id, Some(SUB_TRACK));
+        assert_eq!(said_at(w, 3.5), None, "one or the other");
+        assert_eq!(said_at(w, 5.2).as_deref(), Some("Chosen too"));
+        assert_eq!(take(&seeks), [1.9]);
+    }
+
+    #[test]
+    fn the_last_lines_stay_for_a_step_and_go_with_a_jump() {
+        let (mut b, seeks, besides) = talking_worker(false);
+        ask(&mut b, again(Some(3.9), Lines::Track(TALK_TRACK)));
+        // Further back once more: the same end.
+        ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
+        assert_eq!(said_at(&mut b.worker, 2.5).as_deref(), Some("First"));
+        // Within them, and the lines are read from there.
+        ask(&mut b, EngineCommand::SeekAbsolute(3.8));
+        assert_eq!(said_at(&mut b.worker, 4.2).as_deref(), Some("Second"));
+        assert_eq!(take(&besides), [Some(TALK_TRACK); 2]);
+        ask(&mut b, EngineCommand::SeekAbsolute(5.4));
+        assert_eq!(said_at(&mut b.worker, 6.0), None);
+        assert!(!b.worker.state.saying_again);
+        assert_eq!(take(&besides), [None], "nobody reads them any more");
+        assert_eq!(take(&seeks), [3.9, 1.9, 3.8, 5.4]);
+    }
+
+    #[test]
+    fn choosing_subtitles_ends_the_last_lines() {
+        let (mut b, _, _) = talking_worker(false);
+        for choice in [
+            EngineCommand::SelectSubtitle(None),
+            EngineCommand::SetSubtitleEnabled(true),
+            EngineCommand::ToggleSubtitles,
+        ] {
+            ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
+            assert_eq!(said_at(&mut b.worker, 2.5).as_deref(), Some("First"));
+            ask(&mut b, choice.clone());
+            assert_eq!(said_at(&mut b.worker, 2.6), None, "{choice:?}");
+            assert!(!b.worker.state.saying_again);
+        }
+    }
+
+    #[test]
+    fn lines_that_came_late_are_shown_from_where_the_film_is() {
+        let name = format!("veylo-lines-{}.srt", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, "1\n00:00:02,000 --> 00:00:03,000\nFrom a file\n").unwrap();
+        let (mut b, seeks, besides) = talking_worker(false);
+        ask(&mut b, EngineCommand::SeekAbsolute(1.0));
+        assert_eq!(said_at(&mut b.worker, 1.2), None);
+        take(&seeks);
+        ask(&mut b, again(None, Lines::File(file.clone())));
+        let said = said_at(&mut b.worker, 2.5);
+        assert_eq!(said.as_deref(), Some("From a file"));
+        assert_eq!(said_at(&mut b.worker, 4.7), None);
+        assert!(!b.worker.state.saying_again);
+        assert!(!b.worker.state.has_external_subtitle, "for this once");
+        assert!(take(&seeks).is_empty() && take(&besides).is_empty());
+        // One that cannot be read costs nothing but its lines.
+        let missing = Lines::File("no such.srt".into());
+        ask(&mut b, again(Some(1.9), missing));
+        assert_eq!(take(&seeks), [1.9]);
+        assert_eq!(said_at(&mut b.worker, 2.5), None);
+        // The file loaded before, though it is off.
+        ask(&mut b, EngineCommand::LoadExternalSubtitle(file.clone()));
+        while b.worker.external_load.is_some() {
+            b.worker.poll_external_load();
+        }
+        ask(&mut b, EngineCommand::SetSubtitleEnabled(false));
+        ask(&mut b, again(Some(1.9), Lines::Loaded));
+        let said = said_at(&mut b.worker, 2.5);
+        assert_eq!(said.as_deref(), Some("From a file"));
+        assert!(!b.worker.state.subtitle_enabled);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn the_last_lines_outlive_a_lost_connection() {
+        let (mut b, _, _) = talking_worker(false);
+        ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
+        assert_eq!(said_at(&mut b.worker, 2.5).as_deref(), Some("First"));
+        let w = &mut b.worker;
+        w.reopen = Some(Box::new(|| Ok((Box::new(talking_clip()) as _, None))));
+        w.connection_lost(&PlayerError::Network("connection reset".into()));
+        w.reconnect.as_mut().expect("reconnecting").next_at = Instant::now();
+        assert!(w.try_reconnect());
+        assert_eq!(said_at(w, 4.3).as_deref(), Some("Second"));
+    }
+
     /// The fake clip with each packet's bytes read from a server first, the
     /// way a container demuxer does.
     struct NetDemuxer {
@@ -8469,6 +8738,8 @@ mod tests {
             stopped: Arc::new(AtomicBool::new(false)),
             cancel: CancelToken::new(),
             stills: None,
+            spoken: None,
+            file: None,
             worker: None,
         };
         assert!(!handle.state_arc().paused);

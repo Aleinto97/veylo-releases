@@ -64,7 +64,9 @@ pub(crate) fn paint(
 ) -> Vec2 {
     let ctx = p.ctx();
     let lay = |s: &str| p.layout_no_wrap(s.to_owned(), font.clone(), ink);
-    let cell = lay("0").size();
+    // The display face is set tight, its digits too.
+    let display = font.family == egui::FontFamily::Name("Display".into());
+    let cell = lay("0").size() * vec2(if display { 0.92 } else { 1. }, 1.);
     let is_digit = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_digit();
     let pieces: Vec<_> = parts(text)
         .into_iter()

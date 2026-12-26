@@ -60,6 +60,13 @@ impl HttpStatsHandle {
         (reader, notes)
     }
 
+    /// Whether these bytes are here already, without the server being asked.
+    pub(crate) fn at_hand(&self, bytes: std::ops::Range<u64>) -> bool {
+        let block = |byte: u64| byte / self.shared.block_size;
+        let st = self.shared.lock();
+        (block(bytes.start)..=block(bytes.end.saturating_sub(1))).all(|b| st.have(b))
+    }
+
     /// The film stands still, and what is read beside it is wanted sooner than what follows there:
     /// its stream loads no more for now. Until it is told that this is over.
     pub(crate) fn give_way(&self, on: bool) {

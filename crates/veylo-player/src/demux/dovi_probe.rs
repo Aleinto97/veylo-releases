@@ -95,6 +95,10 @@ impl Demuxer for DoviProbe {
         self.inner.key_index()
     }
 
+    fn spoken(&self) -> Option<crate::Spoken> {
+        self.inner.spoken()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         if let Some(packet) = self.buffered.pop_front() {
             return Ok(Some(packet));
@@ -128,6 +132,10 @@ impl Demuxer for DoviProbe {
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
         self.inner.select_subtitle_track(track_id)
+    }
+
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        self.inner.subtitles_beside(track_id)
     }
 }
 

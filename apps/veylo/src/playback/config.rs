@@ -426,7 +426,7 @@ fn is_subsetted_ass_track(t: &veylo_player::SubtitleTrackInfo) -> bool {
     veylo_player::subs::ass::header_uses_subsetted_fonts(&header)
 }
 
-fn is_image_subtitle(codec: &veylo_player::SubtitleCodec) -> bool {
+pub fn is_image_subtitle(codec: &veylo_player::SubtitleCodec) -> bool {
     matches!(
         codec,
         veylo_player::SubtitleCodec::Pgs | veylo_player::SubtitleCodec::VobSub
@@ -467,7 +467,7 @@ pub fn preferred_subtitle_track(
 }
 
 /// A commentary or audio-description track: never picked by language alone.
-fn extra_audio(title: &str) -> bool {
+pub fn extra_audio(title: &str) -> bool {
     let t = title.to_ascii_lowercase();
     [
         "commentary",

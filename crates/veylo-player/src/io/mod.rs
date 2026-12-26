@@ -8,6 +8,7 @@
 //! cache figures after the reader has been handed to a demuxer.
 
 pub mod disk_cache;
+pub mod film;
 pub mod http;
 pub mod net;
 
@@ -15,5 +16,6 @@ pub mod net;
 pub(crate) mod test_server;
 
 pub use disk_cache::{cache_root, set_cache_root, DiskCache};
+pub use film::{FilmFile, Mark};
 pub use http::{prewarm_head, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};
 pub use net::CancelToken;

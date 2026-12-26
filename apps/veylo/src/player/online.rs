@@ -50,7 +50,7 @@ const LOAD_FAILED: &str = word!("Could not load subtitle");
 const NOT_CONFIRMED: &str = word!("Could not confirm the subtitle");
 
 /// A job on the backend runtime. Dropping it cancels the work.
-struct Job<T> {
+pub(super) struct Job<T> {
     generation: u64,
     rx: mpsc::Receiver<T>,
     task: tokio::task::JoinHandle<()>,
@@ -62,7 +62,7 @@ impl<T> Drop for Job<T> {
     }
 }
 
-enum Taken<T> {
+pub(super) enum Taken<T> {
     Pending,
     Done(T),
     /// The task ended without an answer (cancelled or panicked).
@@ -70,7 +70,7 @@ enum Taken<T> {
 }
 
 impl<T: Send + 'static> Job<T> {
-    fn spawn(
+    pub(super) fn spawn(
         generation: u64,
         ctx: &egui::Context,
         work: impl Future<Output = T> + Send + 'static,
@@ -91,7 +91,7 @@ impl<T: Send + 'static> Job<T> {
         })
     }
 
-    fn take(&self) -> Taken<T> {
+    pub(super) fn take(&self) -> Taken<T> {
         match self.rx.try_recv() {
             Ok(value) => Taken::Done(value),
             Err(mpsc::TryRecvError::Empty) => Taken::Pending,
@@ -186,6 +186,8 @@ pub(super) struct Online {
     flash: Option<String>,
     note: Option<String>,
     ctx: Option<egui::Context>,
+    /// The file that plays, for subtitles in step with it.
+    film: backend::SubtitlesFor,
 }
 
 /// The subtitle-language setting's file in the app data directory (written by Settings).
@@ -223,6 +225,11 @@ impl Online {
                 .filter(|p| !p.is_empty()),
             ..Self::default()
         }
+    }
+
+    /// Which file they are for from now on.
+    pub(super) fn for_film(&mut self, film: backend::SubtitlesFor) {
+        self.film = film;
     }
 
     /// Collects finished jobs, hands a downloaded file to the engine and
@@ -309,10 +316,10 @@ impl Online {
             return;
         };
         let (kind, video) = (kind.trim().to_owned(), video.trim().to_owned());
+        let film = self.film.clone();
         let work = async move {
-            backend::online_subtitles(&kind, &video, None, None)
-                .await
-                .map_err(|_| ())
+            let found = backend::online_subtitles(&kind, &video, &film).await;
+            found.map_err(|_| ())
         };
         match Job::spawn(generation, ctx, work) {
             Some(job) => self.search_job = Some(job),
@@ -437,6 +444,12 @@ impl Online {
         self.language = language
             .map(|l| l.trim().to_owned())
             .filter(|l| !l.is_empty());
+    }
+
+    /// The file the engine holds has the foreign parts only.
+    pub(super) fn holds_forced(&self) -> bool {
+        let row = self.active.and_then(|i| self.list.get(i));
+        row.is_some_and(is_online_forced)
     }
 
     /// The language filter in use.
@@ -692,6 +705,20 @@ impl Online {
     }
 }
 
+/// The first row with every line in the first of `languages` (keys of `addons::LANGUAGES`) there
+/// is one in.
+pub(super) fn first_of<'a>(
+    list: &'a [OnlineSubtitle],
+    languages: &[&str],
+) -> Option<&'a OnlineSubtitle> {
+    let speaks = |sub: &OnlineSubtitle, key: &str| {
+        crate::playback::config::track_speaks(&sub.code, &sub.language, key)
+    };
+    let full = |sub: &&OnlineSubtitle| !sub.url.trim().is_empty() && !is_online_forced(sub);
+    let in_language = |key: &&str| list.iter().filter(full).find(|sub| speaks(sub, key));
+    languages.iter().find_map(in_language)
+}
+
 /// Whether an online subtitle row advertises itself as forced / foreign-parts only.
 fn is_online_forced(sub: &OnlineSubtitle) -> bool {
     crate::playback::config::is_forced_name(&sub.language)
@@ -707,9 +734,12 @@ fn named(sub: &OnlineSubtitle, query: &str) -> bool {
 }
 
 /// "Italian · Movie.2024.1080p.WEB-DL", the release left out when it is
-/// missing or looks like a link.
+/// missing or looks like a link, or when it is certain that they fit.
 fn label(sub: &OnlineSubtitle) -> String {
     let language = language_label(&sub.language);
+    if sub.exact {
+        return tr!("{language} · made for this file");
+    }
     match sub.release.as_deref().and_then(safe_text) {
         Some(release) => format!("{language} · {release}"),
         None => language,
@@ -758,7 +788,7 @@ fn looks_like_link(text: &str) -> bool {
 
 /// Only an existing local file that core wrote is handed to the engine,
 /// never a remote address.
-fn validated_path(path: &str) -> Option<PathBuf> {
+pub(super) fn validated_path(path: &str) -> Option<PathBuf> {
     let path = path.trim();
     if path.is_empty() || path.contains("://") {
         return None;
@@ -782,6 +812,7 @@ mod tests {
             code: code.into(),
             language: language.into(),
             release: release.map(str::to_owned),
+            ..Default::default()
         }
     }
 
@@ -1300,6 +1331,7 @@ mod tests {
             code: "eng".into(),
             language: "English".into(),
             release: Some("Film.2024.1080p.Forced".into()),
+            ..Default::default()
         });
         let mut online = Online::default();
         let generation = online.begin_search("movie", "tt0000001").unwrap();

@@ -1,5 +1,6 @@
 //! Online subtitles (the add-ons', then OpenSubtitles) and intro/recap/credits times (IntroDB, AniSkip).
 use super::*;
+use veylo_player::io::FilmFile;
 
 // ---------------------------------------------------------------- subtitles
 
@@ -217,7 +218,7 @@ pub fn aniskip_segments(v: &Value, duration: f64) -> Vec<crate::engine::Segment>
 }
 
 /// A subtitle file an add-on offers for the playing video.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OnlineSubtitle {
     pub id: String,
     pub url: String,
@@ -227,23 +228,62 @@ pub struct OnlineSubtitle {
     pub language: String,
     /// The file or release it was made for, as the add-on names it (helps pick one in sync).
     pub release: Option<String>,
+    /// It was made for the very file that plays.
+    pub exact: bool,
+    /// The pictures a second of the film it was made for.
+    pub fps: Option<f64>,
+}
+
+/// The file subtitles are wanted for, so that they are in step with it.
+#[derive(Clone, Default)]
+pub struct SubtitlesFor {
+    /// Its name, as the add-on that offers it says.
+    pub name: Option<String>,
+    /// Its pictures a second; 0 where nobody knows.
+    pub fps: f64,
+    /// The file itself, to tell it from any other.
+    pub file: Option<FilmFile>,
+    /// Somebody waits for the list: what tells the file from others may be read for it, and not
+    /// only be known already. (Few files have subtitles that are known to be theirs.)
+    pub asked: bool,
+}
+impl SubtitlesFor {
+    /// What an add-on is told of it. A server that takes long to say what file it has is not
+    /// waited for: the name does then.
+    async fn extra(&self) -> serde_json::Map<String, Value> {
+        const PATIENCE: Duration = Duration::from_secs(2);
+        let mut extra = serde_json::Map::new();
+        if let Some(file) = self.file.clone() {
+            let at_hand = !self.asked;
+            let read = tokio::task::spawn_blocking(move || file.mark(at_hand));
+            let read = tokio::time::timeout(PATIENCE, read).await;
+            if let Ok(Ok(Some(mark))) = read {
+                extra.insert("videoHash".into(), json!(format!("{:016x}", mark.sum)));
+                extra.insert("videoSize".into(), json!(mark.bytes.to_string()));
+            }
+        }
+        let name = self.name.as_deref().map(str::trim);
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            extra.insert("filename".into(), json!(name));
+        }
+        extra
+    }
+    /// Subtitles made for so many pictures a second run away from it: a film sped up for European
+    /// television is four minutes shorter than it was.
+    fn runs_away(&self, fps: Option<f64>) -> bool {
+        let european = |f: f64| (f - 25.).abs() < 0.3 || (f - 50.).abs() < 0.6;
+        fps.is_some_and(|f| f > 1. && self.fps > 1. && european(f) != european(self.fps))
+    }
 }
 
 /// Every subtitle the add-ons offer for one video: the preferred language first, then English,
-/// then the rest by name; within a language, releases matching the playing file rank first.
+/// then the rest by name; within a language, those in step with the playing file first.
 pub async fn online_subtitles(
     kind: &str,
     video_id: &str,
-    filename: Option<&str>,
-    file_size: Option<u64>,
+    film: &SubtitlesFor,
 ) -> Result<Vec<OnlineSubtitle>> {
-    let mut extra = serde_json::Map::new();
-    if let Some(f) = filename.map(str::trim).filter(|f| !f.is_empty()) {
-        extra.insert("filename".into(), json!(f));
-    }
-    if let Some(sz) = file_size.filter(|&s| s > 0) {
-        extra.insert("videoSize".into(), json!(sz.to_string()));
-    }
+    let extra = film.extra().await;
     let req = if extra.is_empty() {
         json!({"op":"subtitles","type":kind,"id":video_id})
     } else {
@@ -254,7 +294,7 @@ pub async fn online_subtitles(
     let imdb = valid_imdb(video_id.split(':').next().unwrap_or(""));
     let (v, os_list) = tokio::join!(exec(req), async {
         if imdb {
-            opensubtitles(kind, video_id).await.ok()
+            opensubtitles(kind, video_id, &extra).await.ok()
         } else {
             None
         }
@@ -282,8 +322,7 @@ pub async fn online_subtitles(
         anyhow::bail!("Subtitle providers could not be reached");
     }
     let preferred = preferred_subtitle_language(kind, video_id);
-    let parsed = rank_subtitles_for(list, preferred.as_deref(), filename);
-    Ok(parsed)
+    Ok(rank_subtitles_for(list, preferred.as_deref(), film))
 }
 
 /// The subtitle language to rank first for a video: the one remembered for this title (what the
@@ -323,11 +362,12 @@ fn same_language(label: &str, wanted: &str) -> bool {
     !wanted.contains('(') && language_base(label) == language_base(wanted)
 }
 
-pub(super) async fn opensubtitles(kind: &str, video_id: &str) -> Result<Vec<Value>> {
-    let mut url = url::Url::parse(OPENSUBTITLES)?;
-    url.path_segments_mut()
-        .map_err(|_| anyhow!("Invalid subtitle add-on"))?
-        .extend(["subtitles", kind, &format!("{video_id}.json")]);
+async fn opensubtitles(
+    kind: &str,
+    video_id: &str,
+    extra: &serde_json::Map<String, Value>,
+) -> Result<Vec<Value>> {
+    let url = opensubtitles_url(kind, video_id, extra)?;
     let body: Value = on_runtime(async move {
         backend_http()
             .get(url)
@@ -340,6 +380,27 @@ pub(super) async fn opensubtitles(kind: &str, video_id: &str) -> Result<Vec<Valu
     .await?
     .context("Subtitle add-on unavailable")?;
     Ok(body["subtitles"].as_array().cloned().unwrap_or_default())
+}
+
+fn opensubtitles_url(
+    kind: &str,
+    video_id: &str,
+    extra: &serde_json::Map<String, Value>,
+) -> Result<url::Url> {
+    let mut url = url::Url::parse(OPENSUBTITLES)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("Invalid subtitle add-on"))?
+        .extend(["subtitles", kind, video_id]);
+    let said = extra.iter().filter_map(|(k, v)| Some((k, v.as_str()?)));
+    let said = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(said)
+        .finish();
+    let path = match said.as_str() {
+        "" => format!("{}.json", url.path()),
+        said => format!("{}/{said}.json", url.path()),
+    };
+    url.set_path(&path);
+    Ok(url)
 }
 
 /// The subtitle-list name of an audio-language setting (`crate::addons::LANGUAGES` key): the two
@@ -382,12 +443,14 @@ pub(super) fn subtitle_of(v: &Value) -> Option<OnlineSubtitle> {
         code,
         language,
         release,
+        exact: v["m"].as_str() == Some("h"),
+        fps: v["fpsMilli"].as_f64().map(|f| f / 1000.),
     })
 }
 
 #[cfg(test)]
 pub fn rank_subtitles(list: Vec<OnlineSubtitle>, preferred: Option<&str>) -> Vec<OnlineSubtitle> {
-    rank_subtitles_for(list, preferred, None)
+    rank_subtitles_for(list, preferred, &SubtitlesFor::default())
 }
 
 /// File extensions a release name may end with (never part of the tags).
@@ -456,18 +519,23 @@ pub fn release_match_score(sub_release: Option<&str>, playing_filename: Option<&
 pub fn rank_subtitles_for(
     mut list: Vec<OnlineSubtitle>,
     preferred: Option<&str>,
-    playing_filename: Option<&str>,
+    film: &SubtitlesFor,
 ) -> Vec<OnlineSubtitle> {
     let mut seen = HashSet::new();
     list.retain(|s| seen.insert(s.url.clone()));
-    // A stable sort keeps the add-on's order for equal language and release-match scores.
-    list.sort_by_key(|s| {
+    // A stable sort keeps the add-on's order for those that fit equally well.
+    list.sort_by_cached_key(|s| {
         (
             !preferred.is_some_and(|p| same_language(&s.language, p)),
             !same_language(&s.language, "English"),
             s.language == "Unknown",
             s.language.clone(),
-            std::cmp::Reverse(release_match_score(s.release.as_deref(), playing_filename)),
+            !s.exact,
+            film.runs_away(s.fps),
+            std::cmp::Reverse(release_match_score(
+                s.release.as_deref(),
+                film.name.as_deref(),
+            )),
         )
     });
     list
@@ -630,6 +698,7 @@ mod release_sync_tests {
                 code: "eng".into(),
                 language: "English".into(),
                 release: Some("Movie.2024.HDTV.x264-OTHER".into()),
+                ..Default::default()
             },
             OnlineSubtitle {
                 id: "2".into(),
@@ -637,14 +706,81 @@ mod release_sync_tests {
                 code: "eng".into(),
                 language: "English".into(),
                 release: Some("Movie.2024.2160p.WEB-DL.DDP5.1-NTb".into()),
+                ..Default::default()
             },
         ];
         let ranked = rank_subtitles_for(
             subs,
             Some("English"),
-            Some("Movie.2024.2160p.WEB-DL.H265-NTb.mkv"),
+            &SubtitlesFor {
+                name: Some("Movie.2024.2160p.WEB-DL.H265-NTb.mkv".into()),
+                ..Default::default()
+            },
         );
         assert_eq!(ranked[0].id, "2");
+    }
+
+    /// Rows as the keyless OpenSubtitles add-on answers them (2026-12-26).
+    #[test]
+    fn subtitles_made_for_this_very_file_come_first_and_those_that_run_away_last() {
+        let row = |id: &str, by: &str, fps: u32, release: &str| {
+            let it = json!({"id": id, "url": format!("https://subs.example/{id}"), "lang": "ita",
+                "m": by, "g": "1", "movieReleaseName": release, "fpsMilli": fps});
+            subtitle_of(&it).unwrap()
+        };
+        let mut unsaid = row("5", "i", 0, "Film.2019.DVDRip-OLD");
+        unsaid.fps = None;
+        let rows = vec![
+            row("1", "i", 25_000, "Film.2019.1080p.BluRay.x265-GRP"),
+            row("2", "i", 23_976, "Film.2019.HDTV-ELSE"),
+            row("3", "i", 24_000, "Film.2019.1080p.BluRay.x264-GRP"),
+            row("4", "h", 25_000, "Film.2019.SOMETHING"),
+            unsaid,
+        ];
+        assert_eq!((rows[3].exact, rows[1].fps), (true, Some(23.976)));
+        let ids = |film: &SubtitlesFor| -> Vec<String> {
+            let ranked = rank_subtitles_for(rows.clone(), Some("Italian"), film);
+            ranked.into_iter().map(|s| s.id).collect()
+        };
+        let mut film = SubtitlesFor {
+            name: Some("Film.2019.1080p.BluRay.x265-GRP.mkv".into()),
+            fps: 23.976,
+            ..Default::default()
+        };
+        assert_eq!(ids(&film), ["4", "3", "2", "5", "1"]);
+        // Its own pace is the European one.
+        film.fps = 25.;
+        assert_eq!(ids(&film), ["4", "1", "5", "3", "2"]);
+        film.fps = 0.;
+        assert_eq!(ids(&film)[..3], ["4", "1", "3"]);
+    }
+
+    #[test]
+    fn an_add_on_is_told_which_file_plays() {
+        let path = std::env::temp_dir().join(format!("veylo-subs-for-{}", std::process::id()));
+        std::fs::write(&path, vec![0; 200_000]).unwrap();
+        let film = SubtitlesFor {
+            name: Some(" Film & Co. 100%.mkv ".into()),
+            file: Some(FilmFile::local(path.clone())),
+            ..Default::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let extra = runtime.block_on(film.extra());
+        let _ = std::fs::remove_file(path);
+        let url = opensubtitles_url("series", "tt1:2:3", &extra).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://opensubtitles-v3.strem.io/subtitles/series/tt1:2:3/\
+             filename=Film+%26+Co.+100%25.mkv&videoHash=0000000000030d40&videoSize=200000.json"
+        );
+        let none = runtime.block_on(SubtitlesFor::default().extra());
+        assert_eq!(
+            opensubtitles_url("movie", "tt1", &none).unwrap().as_str(),
+            "https://opensubtitles-v3.strem.io/subtitles/movie/tt1.json"
+        );
     }
 
     #[test]
@@ -679,7 +815,7 @@ mod release_sync_tests {
             url: format!("https://a/{id}.srt"),
             code: "x".into(),
             language: lang.into(),
-            release: None,
+            ..Default::default()
         };
         assert!(same_language("Portuguese (Brazil)", "Portuguese"));
         assert!(same_language("Portuguese", "Portuguese"));
@@ -692,7 +828,7 @@ mod release_sync_tests {
                 sub("3", "French"),
             ],
             Some("Portuguese"),
-            None,
+            &SubtitlesFor::default(),
         );
         assert_eq!(ranked[0].id, "2");
         assert_eq!(ranked[1].id, "1");

@@ -766,6 +766,14 @@ impl SubtitleEngine {
         )
     }
 
+    /// Whether something on screen at `then` is still there at `now`.
+    pub fn stays(&self, then: f64, now: f64) -> bool {
+        let before = self.active_indices(then);
+        let picture = |t| self.active_bitmap_at(t).map(|b| b.id);
+        self.active_indices(now).iter().any(|i| before.contains(i))
+            || picture(then).is_some_and(|id| picture(now) == Some(id))
+    }
+
     /// The first playback time after `time_secs` at which the text lookups
     /// can change (a cue starting or ending, delay included); `None` when
     /// disabled, `time_secs` is not finite, or nothing changes any more.

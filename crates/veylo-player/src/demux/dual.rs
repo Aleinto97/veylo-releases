@@ -209,6 +209,10 @@ impl Demuxer for DualSourceDemuxer {
         self.video.demuxer.key_index()
     }
 
+    fn spoken(&self) -> Option<crate::Spoken> {
+        self.video.demuxer.spoken()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         self.fill()?;
         let take_audio = match (&self.video.peeked, &self.audio.peeked) {
@@ -311,6 +315,10 @@ impl Demuxer for DualSourceDemuxer {
             self.video.peeked = None;
         }
         self.video.demuxer.select_subtitle_track(track_id)
+    }
+
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        self.video.demuxer.subtitles_beside(track_id)
     }
 }
 

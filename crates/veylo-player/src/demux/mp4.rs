@@ -26,6 +26,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{
@@ -33,9 +34,9 @@ use super::{
     h273_matrix, h273_transfer, hvcc_nal_length_size, reduce_ratio,
 };
 use crate::{
-    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, ColorSpace, Demuxer, HdrMetadata,
-    MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, SubtitleCodec, SubtitleTrackInfo,
-    TrackKind, TransferFunction, VideoCodec, VideoTrackInfo,
+    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, ColorSpace, Demuxer, HdrMetadata, Line,
+    MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec,
+    SubtitleTrackInfo, TrackKind, TransferFunction, VideoCodec, VideoTrackInfo,
 };
 
 /// Largest `moov` we are willing to load.
@@ -1428,6 +1429,28 @@ impl Track {
             pcm_format: a.pcm_format,
         }
     }
+    /// When its lines are shown: samples too small for a text only clear the screen.
+    fn spoken(&self) -> Option<(u32, Vec<Line>)> {
+        let nothing = match self.subtitle.as_ref()?.codec {
+            SubtitleCodec::Tx3g => 2,
+            SubtitleCodec::WebVtt => 8,
+            _ => 0,
+        };
+        let built;
+        let samples = match &self.tables {
+            Some(tables) => {
+                built = build_samples(tables).ok()?;
+                &built
+            }
+            None => &self.samples,
+        };
+        let line = |s: &Sample| Line {
+            from: self.pts_secs(s),
+            to: self.pts_secs(s) + f64::from(s.duration) / f64::from(self.timescale),
+        };
+        let texts = samples.iter().filter(|s| s.size() > nothing);
+        Some((self.id, texts.map(line).collect()))
+    }
     fn subtitle_info(&self) -> Option<SubtitleTrackInfo> {
         let s = self.subtitle.clone()?;
         Some(SubtitleTrackInfo {
@@ -2056,6 +2079,8 @@ pub struct Mp4Demuxer {
     video: Option<usize>,
     audio: Option<usize>,
     subtitle: Option<usize>,
+    /// A second subtitle track, see [`Demuxer::subtitles_beside`].
+    beside: Option<usize>,
     /// Next sample to deliver, per track.
     next: Vec<usize>,
     /// DTS of the last delivered packet (or the seek point); `None` before
@@ -2205,6 +2230,7 @@ impl Mp4Demuxer {
             video,
             audio,
             subtitle: None,
+            beside: None,
             next,
             position: None,
             frag: None,
@@ -2428,10 +2454,7 @@ impl Mp4Demuxer {
         while self.frag.as_ref().is_some_and(|f| !f.done) {
             let mut waiting = false;
             let mut next_dts = f64::INFINITY;
-            for slot in [self.video, self.audio, self.subtitle]
-                .into_iter()
-                .flatten()
-            {
+            for slot in self.active().into_iter().flatten() {
                 let t = &self.tracks[slot];
                 match t.samples.get(self.next[slot]) {
                     Some(s) => next_dts = next_dts.min(t.dts_secs(s)),
@@ -2602,6 +2625,7 @@ impl Mp4Demuxer {
     /// tracks are cut at the same time: a seek back that still finds its
     /// picture loaded must find the sound there too.
     fn trim_consumed(&mut self) {
+        let active = self.active();
         let (Some(position), Some(f)) = (self.position, self.frag.as_mut()) else {
             return;
         };
@@ -2612,7 +2636,6 @@ impl Mp4Demuxer {
             return;
         }
         let cutoff = position - FRAG_KEEP_BEHIND_SECS;
-        let active = [self.video, self.audio, self.subtitle];
         let next = &self.next;
         let old_samples = |slot: usize, t: &Track| {
             // Samples from a `moov` that also has fragments stay (a restart
@@ -2640,14 +2663,16 @@ impl Mp4Demuxer {
         }
     }
 
+    /// The tracks being delivered.
+    fn active(&self) -> [Option<usize>; 4] {
+        [self.video, self.audio, self.subtitle, self.beside]
+    }
+
     /// The active track whose next sample has the smallest DTS (ties go to
     /// video, then audio, then subtitles).
     fn next_slot(&self) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
-        for slot in [self.video, self.audio, self.subtitle]
-            .into_iter()
-            .flatten()
-        {
+        for slot in self.active().into_iter().flatten() {
             let t = &self.tracks[slot];
             if let Some(s) = t.samples.get(self.next[slot]) {
                 let d = t.dts_secs(s);
@@ -2657,6 +2682,21 @@ impl Mp4Demuxer {
             }
         }
         best.map(|(slot, _)| slot)
+    }
+
+    /// The subtitle track with this id, ready to be delivered from where the others are.
+    fn subtitle_slot(&mut self, track_id: Option<u32>) -> Result<Option<usize>> {
+        let Some(id) = track_id else { return Ok(None) };
+        let slot = self
+            .slot_of(TrackKind::Subtitle, id)
+            .ok_or_else(|| err(format!("no subtitle track with id {id}")))?;
+        if self.subtitle != Some(slot) && self.beside != Some(slot) {
+            self.tracks[slot].ensure_samples()?;
+            self.next[slot] = self
+                .position
+                .map_or(0, |p| self.tracks[slot].first_ending_after(p));
+        }
+        Ok(Some(slot))
     }
 
     fn slot_of(&self, kind: TrackKind, track_id: u32) -> Option<usize> {
@@ -2721,6 +2761,19 @@ impl Demuxer for Mp4Demuxer {
         Some(KeyIndex {
             times,
             file: KeyFile::Mp4(places),
+        })
+    }
+
+    fn spoken(&self) -> Option<Spoken> {
+        if self.frag.is_some() {
+            return None;
+        }
+        let tracks: Vec<(u32, Vec<Line>)> = self.tracks.iter().filter_map(Track::spoken).collect();
+        (!tracks.is_empty()).then(|| {
+            Arc::new(move |id| {
+                let it = tracks.iter().find(|t| t.0 == id);
+                it.map_or_else(Vec::new, |t| t.1.clone())
+            }) as Spoken
         })
     }
 
@@ -2815,7 +2868,7 @@ impl Demuxer for Mp4Demuxer {
         if let Some(a) = self.audio.filter(|&a| a != slot) {
             self.next[a] = self.tracks[a].first_at(start);
         }
-        if let Some(s) = self.subtitle {
+        for s in [self.subtitle, self.beside].into_iter().flatten() {
             self.next[s] = self.tracks[s].first_ending_after(start);
         }
         self.position = Some(start);
@@ -2837,21 +2890,12 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
-        let Some(id) = track_id else {
-            self.subtitle = None;
-            return Ok(());
-        };
-        let slot = self
-            .slot_of(TrackKind::Subtitle, id)
-            .ok_or_else(|| err(format!("no subtitle track with id {id}")))?;
-        if self.subtitle == Some(slot) {
-            return Ok(());
-        }
-        self.tracks[slot].ensure_samples()?;
-        self.next[slot] = self
-            .position
-            .map_or(0, |p| self.tracks[slot].first_ending_after(p));
-        self.subtitle = Some(slot);
+        self.subtitle = self.subtitle_slot(track_id)?;
+        Ok(())
+    }
+
+    fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
+        self.beside = self.subtitle_slot(track_id)?;
         Ok(())
     }
 }
