@@ -57,6 +57,14 @@ impl FilmFile {
     pub fn local(path: PathBuf) -> Self {
         Self(Place::Local(path))
     }
+    /// Where its link led in the end, and how long the file there is; none for one on this device.
+    /// An address may carry credentials: never to be shown or logged.
+    pub fn led_to(&self) -> Option<(url::Url, u64)> {
+        match &self.0 {
+            Place::Http(http) => Some((http.led_to(), http.content_length())),
+            Place::Local(_) => None,
+        }
+    }
     /// Reads what tells it from any other file, on the caller's thread, which waits for it. With
     /// `at_hand` only if the film's own reader has it already, so that nothing is asked of a
     /// server. `None` too for a file that cannot be read now, or is too small to be a film.

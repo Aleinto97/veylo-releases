@@ -1872,8 +1872,14 @@ Could not install this provider.
 = Non è stato possibile installare questo provider.
 No playable source. Add a provider in Settings.
 = Nessuna fonte da riprodurre. Aggiungi un provider nelle Impostazioni.
+Your providers did not answer. Check your connection, or try again in a moment.
+= I tuoi provider non hanno risposto. Controlla la connessione o riprova tra poco.
 Your providers have nothing to play for this title right now. Try again later.
 = I tuoi provider non hanno nulla per questo titolo, adesso. Riprova più tardi.
+The source is still preparing the file
+= La fonte sta ancora preparando il file
+The source is still preparing the file…
+= La fonte sta ancora preparando il file…
 This source is still preparing the file. Try again later or choose another source.
 = Questa fonte sta ancora preparando il file. Riprova più tardi o scegli un’altra fonte.
 This source could not provide the file. Choose another source.

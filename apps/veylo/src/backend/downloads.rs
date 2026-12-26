@@ -997,7 +997,7 @@ static DOWNLOAD_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 /// Loopback, unspecified, private, link-local or unique-local: a host on this device or its LAN.
-fn dl_local_host(url: &url::Url) -> bool {
+pub(super) fn is_local_host(url: &url::Url) -> bool {
     use std::net::IpAddr;
     let local_ip = |ip: IpAddr| match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -1043,7 +1043,7 @@ fn check_download_redirect(origin: &url::Url, next: &url::Url) -> Result<()> {
             tr!("Download redirect left HTTPS")
         );
         anyhow::ensure!(
-            dl_local_host(origin) || !dl_local_host(next),
+            is_local_host(origin) || !is_local_host(next),
             tr!("Download redirected to a local address")
         );
     }
@@ -1085,6 +1085,13 @@ async fn send_download_request(
             {
                 let next = current.join(loc).context(tr!("Invalid redirect URL"))?;
                 check_download_redirect(&origin, &next)?;
+                // A debrid service's clip in the film's place: while it is still fetching the file
+                // it is asked again, like a host that does not answer.
+                if let Some(notice) = rustmedia_media_proxy::debrid_status_clip(&next) {
+                    let why = no_source_message(Some(notice));
+                    anyhow::ensure!(notice == "downloading", why);
+                    return Err(Stop::Interrupted(why.into()).into());
+                }
                 current = next;
                 continue;
             }
@@ -1494,6 +1501,32 @@ mod tests {
         // Nobody answers any more: the last wait passes and the reason is given.
         let e = quick(dir.path(), &mut spec, &soon).unwrap_err();
         assert_eq!(e.to_string(), "Could not reach the download source");
+    }
+
+    /// A debrid service that has yet to fetch the file leads to a clip of its own.
+    #[test]
+    fn a_notice_is_never_kept_as_the_film() {
+        let film: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+        let to = |clip: &str| {
+            let to = format!("HTTP/1.1 302 Found\r\nLocation: /videos/{clip}.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            Box::new(move |_: &str| to.clone().into_bytes()) as Answer
+        };
+        let (a, b) = (film.clone(), film.clone());
+        let (addr, server) = serve(vec![
+            Box::new(move |r| film_answer(&a, r, 20_000)),
+            to("downloading_v2"),
+            Box::new(move |r| film_answer(&b, r, usize::MAX)),
+            to("failed_access_v2"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
+        let soon = [Duration::from_millis(5); 2];
+        let list = quick(dir.path(), &mut spec, &soon).unwrap();
+        assert_eq!(std::fs::read(&list[0].path).unwrap(), film);
+        let e = quick(dir.path(), &mut spec, &soon).unwrap_err().to_string();
+        assert!(e.contains("could not provide the file"), "{e}");
+        let asked = server.join().unwrap();
+        assert!(asked[2].contains("range: bytes=20000-"), "{}", asked[2]);
     }
 
     #[test]

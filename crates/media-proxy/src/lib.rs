@@ -27,21 +27,27 @@ const PROBE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// error videos are well under 2 MiB; the old 50 MiB floor also rejected short legitimate files.
 const PROBE_MIN_BYTES: u64 = 2 * 1024 * 1024;
 /// Minimum sample size and active read time for a valid throughput reading.
-const BANDWIDTH_MIN_BYTES: u64 = 256 * 1024;
+/// (Over a slow line fewer bytes will do, if they took a while.)
+const BANDWIDTH_MIN_BYTES: u64 = 64 * 1024;
+const BANDWIDTH_MIN_TIME: Duration = Duration::from_millis(100);
 const BANDWIDTH_MIN_ELAPSED: Duration = Duration::from_millis(5);
 /// How long a CDN throughput reading stays fresh before decaying out.
 const BANDWIDTH_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Rolling EWMA of sustained upstream CDN download throughput (Mbps).
 /// Fed by the header reads that check a source before it plays.
+/// A film that plays knows better and has the last word ([`Self::settle`]).
 #[derive(Default)]
 struct BandwidthTracker {
     state: Mutex<Option<(f64, Instant)>>,
+    /// The line of the last evenings, until it is measured.
+    before: Mutex<Option<f64>>,
 }
 
 impl BandwidthTracker {
     fn record(&self, bytes: u64, elapsed: Duration) {
-        if bytes < BANDWIDTH_MIN_BYTES || elapsed < BANDWIDTH_MIN_ELAPSED {
+        let brief = bytes < BANDWIDTH_MIN_BYTES && elapsed < BANDWIDTH_MIN_TIME;
+        if bytes == 0 || brief || elapsed < BANDWIDTH_MIN_ELAPSED {
             return;
         }
         let secs = elapsed.as_secs_f64();
@@ -50,6 +56,7 @@ impl BandwidthTracker {
         }
         let sample = (bytes as f64 * 8.0 / secs / 1e6).clamp(0.5, 2000.0);
         let now = Instant::now();
+        let before = self.before.lock().ok().and_then(|b| *b);
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
@@ -59,9 +66,30 @@ impl BandwidthTracker {
                 let alpha = if sample < prev * 0.7 { 0.55 } else { 0.35 };
                 prev * (1.0 - alpha) + sample * alpha
             }
-            _ => sample,
+            // A check is short and often a little low: about what the line usually is, it is that.
+            _ => match before.filter(|b| (0.5..1.5).contains(&(sample / b))) {
+                Some(before) => (before + sample) / 2.0,
+                None => sample,
+            },
         };
         *guard = Some((next, now));
+    }
+
+    fn settle(&self, mbps: f64) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = Some((mbps.clamp(0.5, 2000.0), Instant::now()));
+        }
+    }
+
+    fn recall(&self, mbps: f64) {
+        if let Ok(mut before) = self.before.lock() {
+            *before = Some(mbps.clamp(0.5, 2000.0));
+        }
+    }
+
+    fn usual_mbps(&self) -> Option<f64> {
+        let before = || self.before.lock().ok().and_then(|b| *b);
+        self.estimated_mbps().or_else(before)
     }
 
     fn estimated_mbps(&self) -> Option<f64> {
@@ -114,6 +142,18 @@ impl MediaProxy {
     /// fresh reading exists.
     pub fn estimated_mbps(&self) -> Option<f64> {
         self.bandwidth.estimated_mbps()
+    }
+    /// [`Self::estimated_mbps`], else what the line was the last evenings, if that is known.
+    pub fn usual_mbps(&self) -> Option<f64> {
+        self.bandwidth.usual_mbps()
+    }
+    /// What a film that plays sees of the line: takes the place of what the checks measured.
+    pub fn settle_bandwidth(&self, mbps: f64) {
+        self.bandwidth.settle(mbps);
+    }
+    /// The line as it was the last evenings, for as long as nothing is measured.
+    pub fn recall_bandwidth(&self, mbps: f64) {
+        self.bandwidth.recall(mbps);
     }
     /// Feed a throughput measurement (e.g. from an autoplay header burst) into
     /// the rolling CDN estimator.
@@ -426,11 +466,17 @@ fn safe_response_headers(headers: &HeaderMap) -> bool {
 }
 /// Debrid add-ons (Torrentio, MediaFusion, Comet…) redirect to a status video
 /// such as /videos/downloading_v2.mp4 or /videos/failed_access_v2.mp4 when a
-/// torrent is not cached, was cancelled or hit a limit.
-fn debrid_status_clip(url: &Url) -> Option<&'static str> {
+/// torrent is not cached, was cancelled or hit a limit: "downloading" or
+/// "failed", for a link that led to such an address.
+pub fn debrid_status_clip(url: &Url) -> Option<&'static str> {
     let path = url.path().to_ascii_lowercase();
     let (folder, file) = path.rsplit_once('/')?;
     let stem = file.strip_suffix(".mp4")?;
+    // MediaFusion draws its own, /cache/<hash>/slate.mp4, which say why only
+    // in the picture: most often that it waits for the file.
+    if stem == "slate" && folder.contains("/cache/") {
+        return Some("downloading");
+    }
     if !(folder.ends_with("/videos") || folder.contains("/static") || folder.contains("exceptions"))
     {
         return None;
@@ -519,6 +565,25 @@ mod tests {
         tracker.record(2 * 1024 * 1024, Duration::from_millis(1000));
         let after_drop = tracker.estimated_mbps().expect("updated");
         assert!(after_drop < 60.0 && after_drop > 45.0, "got {after_drop}");
+        // A film that plays knows better.
+        tracker.settle(23.0);
+        assert_eq!(tracker.usual_mbps(), Some(23.0));
+    }
+    #[test]
+    fn a_line_is_what_it_was_until_it_is_measured() {
+        let tracker = BandwidthTracker::default();
+        assert_eq!(tracker.usual_mbps(), None);
+        tracker.recall(50.0);
+        assert_eq!(tracker.usual_mbps(), Some(50.0));
+        assert_eq!(tracker.estimated_mbps(), None, "not measured");
+        // 40 Mbps in a short check: about what it was.
+        tracker.record(500_000, Duration::from_millis(100));
+        assert_eq!(tracker.usual_mbps(), Some(45.0));
+        // 2 Mbps: the line is not what it was.
+        let slow = BandwidthTracker::default();
+        slow.recall(50.0);
+        slow.record(75_000, Duration::from_millis(300));
+        assert_eq!(slow.usual_mbps(), Some(2.0));
     }
     #[test]
     fn debrid_status_clips_are_recognised() {
@@ -539,6 +604,11 @@ mod tests {
             status("https://mediafusion.example/static/exceptions/torrent_cancelled.mp4"),
             Some("failed")
         );
+        assert_eq!(
+            status("https://mediafusion.example/x/cache/0123456789abcdef/slate.mp4"),
+            Some("downloading")
+        );
+        assert_eq!(status("https://cdn.example/dl/slate.mp4"), None);
         assert_eq!(status("https://cdn.example/dl/Film.2160p.REMUX.mkv"), None);
         assert_eq!(
             status("https://cdn.example/videos/My.Download.Story.2024.mkv"),
