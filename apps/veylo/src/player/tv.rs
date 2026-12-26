@@ -2,22 +2,29 @@
 //!
 //! With the controls down one press is enough: OK pauses, Left and Right scrub at once, and
 //! each brings the controls up; Up and Down only show them. They hide after [`IDLE`]. Then the
-//! seek bar has the remote: Left/Right scrub (the steps grow while a key is held, and the
-//! bar previews the place until the remote rests), OK plays or pauses, Down goes to a row of
-//! orbs (Audio, Subtitles, Sources, Speed, Picture) that each open their panel at the right,
-//! and Up goes to a prompt over the bar (Skip intro, Up Next, Start over) or, with none,
-//! hides the controls. With the controls down OK takes the prompt and Back puts Up Next away.
-//! Play/Pause works at any time. Back hides the panel, then the controls, then leaves (see
-//! `Session::show`).
+//! seek bar has the remote: Left/Right scrub (the steps grow while a key is held), OK plays or
+//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Speed, Picture) that each open
+//! their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next, Start
+//! over) or, with none, hides the controls. With the controls down OK takes the prompt and Back
+//! puts Up Next away. Play/Pause works at any time. Back hides the panel, then the controls, then
+//! leaves (see `Session::show`).
+//!
+//! A scrub holds the film and goes along its frames (`frames`): one press lands by itself, with
+//! more the viewer is choosing and OK lands, Down and Up lay the frames closer or apart, and Back
+//! leaves the film where it was. Where a film has no frames to show, the bar previews the place
+//! and every scrub lands by itself.
+use super::frames::{Frames, Places};
 use super::*;
 use std::time::Duration;
+use veylo_player::stills::StillSource;
 
 /// How long the controls stay up after the last press.
 pub(super) const IDLE: Duration = Duration::from_secs(5);
 /// How long a moving pointer leaves the controls down once Back put them away.
 pub(super) const PUT_AWAY: Duration = Duration::from_secs(3);
-/// A scrub lands this long after its last step.
+/// A scrub lands this long after its last step, one along the frames only after a single one.
 const SETTLE: f64 = 0.9;
+const HOP: f64 = 1.3;
 /// Held-key repeats step at most this often.
 const REPEAT: f64 = 0.12;
 
@@ -31,6 +38,24 @@ pub(super) enum Press {
     Ok,
     Play,
 }
+/// Keys that follow each other faster than this run past the frames.
+const RUN: f64 = 0.15;
+impl Scrub {
+    /// How long until its frames are worth looking for, 0 once they are.
+    pub fn runs(&self, time: f64) -> f64 {
+        if self.hop {
+            0.
+        } else {
+            (self.last + RUN - time).max(0.)
+        }
+    }
+}
+impl Press {
+    /// Whether it moves along the film, on the bar.
+    pub fn scrubs(&self) -> bool {
+        matches!(self, Self::Left { .. } | Self::Right { .. })
+    }
+}
 /// What a press asks of the player.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Out {
@@ -40,6 +65,13 @@ pub(super) enum Out {
     Toggle,
     /// Seek here.
     Seek(f64),
+    /// Seek to this frame, the one of [`Now::places`] at that time.
+    Land(usize, f64),
+    /// Hold the film while its frame is chosen, and let it go on.
+    Hold,
+    Go,
+    /// Lay the frames closer together, or apart again.
+    Closer(bool),
     /// Open the panel of orb `n`.
     Open(usize),
     /// Take this prompt.
@@ -64,6 +96,8 @@ pub(super) struct Back {
     pub hide: bool,
     /// Put Up Next away: the next episode does not play by itself.
     pub dismiss: bool,
+    /// Let the film go on that was held for a choice.
+    pub go: bool,
 }
 /// A scrub on its way: the place the bar previews.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,7 +107,13 @@ pub(super) struct Scrub {
     pub from: f64,
     dir: f64,
     since: f64,
-    last: f64,
+    pub last: f64,
+    /// The one of the film's places it stands on, where there are any ([`Now::places`]).
+    pub cell: Option<usize>,
+    /// Only one step so far.
+    hop: bool,
+    /// The film was playing.
+    playing: bool,
 }
 /// The remote's place among the player's controls.
 #[derive(Default)]
@@ -92,10 +132,13 @@ pub(super) struct Remote {
 }
 /// What the player was doing when a press came.
 #[derive(Clone, Copy)]
-pub(super) struct Now {
+pub(super) struct Now<'a> {
     pub visible: bool,
+    pub playing: bool,
     pub position: f64,
     pub duration: f64,
+    /// The film's frames to choose from.
+    pub places: Option<&'a Places>,
     /// Seconds (egui's clock).
     pub time: f64,
     /// The film ended and the episode after it is on offer: OK and Play go on to it, never
@@ -141,6 +184,10 @@ pub(super) fn orbs(a: &Avail) -> Vec<Menu> {
     v
 }
 impl Remote {
+    /// Whether Left and Right would begin a scrub now.
+    pub fn may_scrub(&self, visible: bool) -> bool {
+        self.scrub.is_none() && (!visible || self.orb.is_none() && self.lit.is_none())
+    }
     /// One press. Pure: the caller applies what comes out.
     pub fn press(&mut self, p: Press, n: Now) -> Vec<Out> {
         let go_on = if n.next {
@@ -148,6 +195,9 @@ impl Remote {
         } else {
             Out::Toggle
         };
+        if self.scrub.is_some_and(|s| s.cell.is_some()) {
+            return self.choose(p, n);
+        }
         if p == Press::Play {
             return vec![go_on, Out::Show];
         }
@@ -164,8 +214,7 @@ impl Remote {
                 Press::Left { repeat } | Press::Right { repeat } => {
                     let right = matches!(p, Press::Right { .. });
                     self.lit = None;
-                    self.scrub_step(if right { 1. } else { -1. }, repeat, n);
-                    return vec![Out::Show];
+                    return self.scrub_step(if right { 1. } else { -1. }, repeat, n);
                 }
                 _ => {}
             }
@@ -205,8 +254,7 @@ impl Remote {
                 } else {
                     -1.
                 };
-                self.scrub_step(dir, repeat, n);
-                vec![Out::Show]
+                self.scrub_step(dir, repeat, n)
             }
             (None, Press::Ok) => match self.scrub.take() {
                 Some(s) => vec![Out::Seek(s.target), Out::Show],
@@ -246,11 +294,82 @@ impl Remote {
             _ => vec![Out::Show],
         }
     }
-    fn scrub_step(&mut self, dir: f64, repeat: bool, n: Now) {
+    /// A press while the viewer looks along the film's frames.
+    fn choose(&mut self, p: Press, n: Now) -> Vec<Out> {
+        match p {
+            Press::Left { repeat } => self.scrub_step(-1., repeat, n),
+            Press::Right { repeat } => self.scrub_step(1., repeat, n),
+            Press::Up | Press::Down => {
+                if let Some(s) = &mut self.scrub {
+                    (s.hop, s.last) = (false, n.time);
+                }
+                vec![Out::Closer(p == Press::Down), Out::Show]
+            }
+            Press::Ok | Press::Play => self.land_on_frame(true),
+        }
+    }
+    /// The frame in the middle is where the film goes on (`play`: also one that was paused).
+    fn land_on_frame(&mut self, play: bool) -> Vec<Out> {
+        let Some(s) = self.scrub.take() else {
+            return vec![];
+        };
+        let mut out = vec![];
+        if let Some(cell) = s.cell.filter(|_| (s.target - s.from).abs() > 0.01) {
+            out.push(Out::Land(cell, s.target));
+        }
+        // One that stays paused keeps its controls.
+        if s.playing || play {
+            out.extend([Out::Go, Out::Hide]);
+        } else {
+            out.push(Out::Show);
+        }
+        out
+    }
+    /// The first step along the frames holds the film.
+    fn frame_step(&mut self, dir: f64, repeat: bool, n: Now, places: &Places) -> Vec<Out> {
+        let first = self.scrub.is_none();
+        let s = self.scrub.get_or_insert(Scrub {
+            target: n.position,
+            from: n.position,
+            dir,
+            since: n.time,
+            last: f64::NEG_INFINITY,
+            cell: Some(places.home),
+            hop: true,
+            playing: n.playing,
+        });
+        if repeat && s.dir == dir && n.time - s.last < REPEAT {
+            return vec![Out::Show];
+        }
+        // A fresh press after a rest starts slow again.
+        if s.dir != dir || (!repeat && n.time - s.last > 0.6) {
+            (s.dir, s.since) = (dir, n.time);
+        }
+        let count = (step_secs(n.time - s.since) / 10.) as usize;
+        let at = s.cell.unwrap_or(places.home);
+        let to = if dir > 0. {
+            (at + count).min(places.times.len() - 1)
+        } else {
+            at.saturating_sub(count)
+        };
+        s.cell = Some(to);
+        s.target = places.times[to];
+        s.last = n.time;
+        s.hop = first;
+        if first && n.playing {
+            vec![Out::Hold, Out::Show]
+        } else {
+            vec![Out::Show]
+        }
+    }
+    fn scrub_step(&mut self, dir: f64, repeat: bool, n: Now) -> Vec<Out> {
+        if let Some(places) = n.places {
+            return self.frame_step(dir, repeat, n, places);
+        }
         match &mut self.scrub {
             Some(s) if s.dir == dir => {
                 if repeat && n.time - s.last < REPEAT {
-                    return;
+                    return vec![Out::Show];
                 }
                 // A fresh press after a rest starts slow again.
                 if !repeat && n.time - s.last > 0.6 {
@@ -268,9 +387,13 @@ impl Remote {
                     dir,
                     since: n.time,
                     last: n.time,
+                    cell: None,
+                    hop: false,
+                    playing: n.playing,
                 });
             }
         }
+        vec![Out::Show]
     }
     /// A scrub in progress lands now.
     fn land(&mut self) -> Vec<Out> {
@@ -280,18 +403,28 @@ impl Remote {
             .into_iter()
             .collect()
     }
-    /// A scrub the remote has rested on lands by itself.
-    pub fn settle(&mut self, time: f64) -> Option<f64> {
-        if self.scrub.is_some_and(|s| time - s.last >= SETTLE) {
-            return self.scrub.take().map(|s| s.target);
+    /// A scrub the remote has rested on lands by itself, unless its frame is being chosen.
+    pub fn settle(&mut self, time: f64) -> Vec<Out> {
+        match self.scrub {
+            Some(s) if s.cell.is_some() && s.hop && time - s.last >= HOP => {
+                self.land_on_frame(false)
+            }
+            Some(s) if s.cell.is_none() && time - s.last >= SETTLE => self.land(),
+            _ => vec![],
         }
-        None
     }
-    /// Back while scrubbing drops the scrub.
-    pub fn cancel(&mut self) {
-        self.scrub = None;
+    /// The frames were laid out anew: the scrub stands on this one of them.
+    pub fn stand_on(&mut self, cell: usize, target: f64) {
+        if let Some(s) = &mut self.scrub {
+            (s.cell, s.target) = (Some(cell), target);
+        }
+    }
+    /// Back while scrubbing drops the scrub. Returns whether a film held for it is to go on.
+    pub fn cancel(&mut self) -> bool {
         self.orb = None;
         self.lit = None;
+        let scrub = self.scrub.take();
+        scrub.is_some_and(|s| s.cell.is_some() && s.playing)
     }
     /// The prompt OK takes now: the lit one, or with the controls down the first. Start over is
     /// only taken lit: an OK meant for the controls would lose the viewer's place.
@@ -323,13 +456,14 @@ impl Remote {
     /// Back, with no panel open.
     pub fn back(&mut self, visible: bool, ended: bool) -> Back {
         let next = self.prompts.contains(&Prompt::Dismiss);
-        let back = Back {
+        let mut back = Back {
             hide: visible,
             // At the end there is nothing left to watch under the card: one press for both.
             dismiss: next && (!visible || ended),
+            go: false,
         };
         if visible {
-            self.cancel();
+            back.go = self.cancel();
         }
         back
     }
@@ -399,6 +533,8 @@ pub(super) enum Click {
     /// Seek to this place on the bar.
     Seek(f64),
     Open(usize),
+    /// This one of the frames.
+    Frame(usize),
 }
 /// Everything the controls show.
 pub(super) struct Show<'a> {
@@ -413,14 +549,27 @@ pub(super) struct Show<'a> {
     pub lamp: C,
     /// The remote is on the page (not on a panel).
     pub keys: bool,
+    pub chapters: &'a [ChapterInfo],
+    /// The shape of the picture.
+    pub aspect: f32,
+    /// What the film's frames are made of, and whether its line has room for them while it plays.
+    pub stills: Option<&'a StillSource>,
+    pub spare: bool,
 }
 /// Where the bottom block of [`paint`] begins: the bar, with what stands on it while scrubbing.
 pub(super) fn bar_top(rect: egui::Rect) -> f32 {
     rect.top() + rect.height() * 800. / 1080.
 }
 /// The television's controls over `rect`: the title at the top left, a big seek bar, the
-/// times, and the row of orbs. Sizes are 1080p pixels.
-pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -> Option<Click> {
+/// times, and the row of orbs; while a frame is chosen those frames instead. Sizes are 1080p
+/// pixels.
+pub(super) fn paint(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    r: &mut Remote,
+    frames: &mut Frames,
+    v: &Show,
+) -> Option<Click> {
     let k = rect.height() / 1080.;
     let at = |x: f32, y: f32| egui::pos2(rect.left() + x * k, rect.top() + y * k);
     let p = ui.painter();
@@ -439,6 +588,12 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         false,
         0.78 * t,
     );
+    let choosing = r.scrub.filter(|s| s.cell.is_some());
+    if let Some(i) = frames.paint_row(ui, rect, choosing.as_ref(), v) {
+        click = Some(Click::Frame(i));
+    }
+    // What only the frames need goes with them.
+    let quiet = choosing.is_some() || frames.landing();
     let ink = tone(PEARL, t);
     let soft = tone(white(0.78), t);
     // ---- The title, top left.
@@ -497,7 +652,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
     let long = v.duration >= 3600.;
     let times_y = at(0., 832.).y;
     let shown = r.scrub.map_or(v.position, |s| s.target);
-    let bubble = r.scrub.map(|s| {
+    let bubble = r.scrub.filter(|s| s.cell.is_none()).map(|s| {
         let d = s.target - s.from;
         let sign = if d < 0. { "−" } else { "+" };
         let text = format!(
@@ -533,7 +688,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
     if v.duration > 0. && v.keys {
         let rest = format!("−{}", clock((v.duration - shown).max(0.), long));
         // Paused is said in a word: the still picture says the rest.
-        let paused = v.paused.then(|| tr!("Paused").to_owned());
+        let paused = (v.paused && !quiet).then(|| tr!("Paused").to_owned());
         let line = [paused, Some(rest), ends_at(shown, v.duration, v.speed)];
         let line = line.into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
         let g = clipped(ui, &line, strong(28. * k), soft, 900. * k, 0.);
@@ -565,6 +720,14 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
             let f = ((pos.x - x0) / (x1 - x0)).clamp(0., 1.) as f64;
             click = Some(Click::Seek(f * v.duration));
         }
+    }
+    let pointed = resp.hover_pos().filter(|_| !quiet && v.keys);
+    if let Some(pos) = pointed.filter(|_| v.duration > 0.) {
+        let f = f64::from(((pos.x - x0) / (x1 - x0)).clamp(0., 1.));
+        frames.paint_pointed(ui, track, pos.x, f * v.duration, v);
+    }
+    if quiet {
+        return click;
     }
     // ---- The orbs, and the name of the one with the remote.
     const ORB: f32 = 76.;
@@ -607,11 +770,13 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn now(visible: bool, time: f64) -> Now {
+    fn now(visible: bool, time: f64) -> Now<'static> {
         Now {
             visible,
+            playing: true,
             position: 100.,
             duration: 1000.,
+            places: None,
             time,
             next: false,
         }
@@ -637,7 +802,7 @@ mod tests {
         }
         let back = Press::Left { repeat: false };
         assert_eq!(r.press(back, now(false, 0.)), vec![Out::Show]);
-        assert_eq!(r.settle(2.), Some(90.));
+        assert_eq!(r.settle(2.), vec![Out::Seek(90.)]);
         // A prompt on screen takes the OK instead.
         r.offer(vec![Prompt::Skip], false);
         let skip = vec![Out::Prompt(Prompt::Skip)];
@@ -654,8 +819,81 @@ mod tests {
         assert_eq!(r.scrub.unwrap().target, 120.);
         assert_eq!(r.press(Press::Ok, now(true, 0.4))[0], Out::Seek(120.));
         r.press(Press::Left { repeat: false }, now(true, 1.));
-        assert_eq!(r.settle(1.5), None);
-        assert_eq!(r.settle(2.), Some(90.));
+        assert_eq!(r.settle(1.5), vec![]);
+        assert_eq!(r.settle(2.), vec![Out::Seek(90.)]);
+    }
+    /// A film's frames around 100 s: 0, 12, ... with the film itself at `home`.
+    fn frames() -> Places {
+        Places::of((0..80).map(|i| f64::from(i) * 12. + 4.).collect(), 8)
+    }
+    #[test]
+    fn one_press_hops_and_more_choose_until_ok() {
+        let places = frames();
+        let at = |time| Now {
+            places: Some(&places),
+            ..now(true, time)
+        };
+        let right = Press::Right { repeat: false };
+        // One press holds the film and lands by itself, playing on.
+        let mut r = remote(3);
+        assert_eq!(r.press(right, at(0.)), vec![Out::Hold, Out::Show]);
+        assert_eq!(r.scrub.unwrap().target, 112.);
+        assert_eq!(r.settle(1.), vec![]);
+        let landed = vec![Out::Land(9, 112.), Out::Go, Out::Hide];
+        assert_eq!(r.settle(1.4), landed);
+        // With a second one the viewer is choosing: only OK lands.
+        r.press(right, at(5.));
+        assert_eq!(r.press(right, at(5.4)), vec![Out::Show]);
+        assert_eq!(r.settle(60.), vec![]);
+        let landed = vec![Out::Land(10, 124.), Out::Go, Out::Hide];
+        assert_eq!(r.press(Press::Ok, at(61.)), landed);
+        // Back lets the film go on where it was, and the frame it was held on needs no seek.
+        r.press(right, at(70.));
+        let back = r.back(true, false);
+        assert!(back.go && back.hide && r.scrub.is_none());
+        r.press(right, at(80.));
+        r.press(Press::Left { repeat: false }, at(80.5));
+        assert_eq!(r.press(Press::Play, at(81.)), vec![Out::Go, Out::Hide]);
+        // A film that was paused stays so when it only hops, and Back leaves it paused.
+        let paused = |time| Now {
+            playing: false,
+            ..at(time)
+        };
+        assert_eq!(r.press(right, paused(90.)), vec![Out::Show]);
+        assert_eq!(r.settle(92.), vec![Out::Land(9, 112.), Out::Show]);
+        r.press(right, paused(93.));
+        assert!(!r.back(true, false).go);
+    }
+    #[test]
+    fn held_keys_run_along_the_frames_and_down_lays_them_closer() {
+        let places = frames();
+        let at = |time| Now {
+            places: Some(&places),
+            ..now(true, time)
+        };
+        let mut r = remote(3);
+        r.press(Press::Right { repeat: false }, at(0.));
+        for i in 1..20 {
+            r.press(Press::Right { repeat: true }, at(f64::from(i) * 0.1));
+        }
+        let cell = r.scrub.unwrap().cell.unwrap();
+        assert!((16..40).contains(&cell), "{cell}");
+        // The frames it runs past are not looked for, those where it stops are.
+        let s = r.scrub.unwrap();
+        assert!(s.runs(s.last + 0.1) > 0. && s.runs(s.last + 0.2) == 0.);
+        for i in 1..60 {
+            r.press(Press::Right { repeat: true }, at(2. + f64::from(i) * 0.2));
+        }
+        assert_eq!(r.scrub.unwrap().cell, Some(79));
+        // Down after a single press: from now on the viewer chooses.
+        let mut r = remote(3);
+        r.press(Press::Left { repeat: false }, at(0.));
+        let closer = vec![Out::Closer(true), Out::Show];
+        assert_eq!(r.press(Press::Down, at(0.5)), closer);
+        assert_eq!(r.settle(30.), vec![]);
+        r.stand_on(3, 97.);
+        assert_eq!(r.press(Press::Up, at(31.))[0], Out::Closer(false));
+        assert_eq!(r.press(Press::Ok, at(32.))[0], Out::Land(3, 97.));
     }
     #[test]
     fn a_held_key_scrubs_faster_and_stays_in_the_film() {
@@ -752,7 +990,11 @@ mod tests {
         let mut r = remote(3);
         r.offer(vec![Prompt::Next, Prompt::Dismiss], false);
         let (hide, dismiss) = (true, true);
-        let only = |hide, dismiss| Back { hide, dismiss };
+        let only = |hide, dismiss| Back {
+            hide,
+            dismiss,
+            go: false,
+        };
         assert_eq!(r.back(true, false), only(hide, false));
         assert_eq!(r.back(false, false), only(false, dismiss));
         assert_eq!(r.back(true, true), only(hide, dismiss));

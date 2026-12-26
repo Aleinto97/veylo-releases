@@ -862,7 +862,8 @@ pub(super) fn arrow_steps(ui: &egui::Ui) -> i32 {
 /// Custom seek bar: hover preview with a time label, press/drag scrubbing,
 /// one seek when the press ends. The hit area is the whole row (44 px on touch).
 /// Focused (keyboard or TV remote), Left/Right step by [`KEY_SEEK`].
-/// Chapter starts are marked on the line and named in the time bubble.
+/// Chapter starts are marked on the line and named in the time bubble, under the picture there
+/// (`peek`) where the film has one to show.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seek_bar(
     ui: &egui::Ui,
@@ -876,6 +877,7 @@ pub(super) fn seek_bar(
     long: bool,
     hud: &Hud,
     t: f32,
+    peek: &mut dyn FnMut(f64) -> Option<super::frames::Peek>,
 ) -> SeekOut {
     let resp = ui
         .interact(r, id, egui::Sense::click_and_drag())
@@ -1032,9 +1034,23 @@ pub(super) fn seek_bar(
                 .map(|n| clipped(ui, n, font.clone(), tone(PEARL, t), 180. * u, 0.));
             let name_h = name.as_ref().map_or(0., |g| g.size().y + 2. * u);
             let inner = name.as_ref().map_or(size.x, |g| g.size().x.max(size.x));
-            let (bw, bh) = (inner + 20. * u, size.y + name_h + 8. * u);
+            // The picture there, where a pointer or a finger points; the keys go by the time.
+            let pointed = hover_f.is_some() || scrub.is_some();
+            let still = pointed.then(|| peek(secs)).flatten().map(|it| {
+                let w = 236. * u * (it.aspect / 1.778).clamp(0.6, 1.15).sqrt();
+                (it.still, egui::vec2(w, w / it.aspect))
+            });
+            let pad = 5. * u;
+            let picture = still.as_ref().map_or(egui::Vec2::ZERO, |s| s.1);
+            let (bw, bh) = (
+                (inner + 20. * u).max(picture.x + 2. * pad),
+                size.y + name_h + 8. * u + if picture.y > 0. { picture.y + pad } else { 0. },
+            );
             let lift = (if hud.touch { 30. } else { 14. }) * u;
-            let cx = hx.clamp(r.left() + bw / 2., r.right() - bw / 2.);
+            // Over the bar as far as it is wide enough, on a phone over the whole screen.
+            let room = if bw <= r.width() { r } else { ui.max_rect() };
+            let (least, most) = (room.left() + bw / 2., room.right() - bw / 2.);
+            let cx = hx.min(most).max(least);
             let b = egui::Rect::from_min_size(
                 egui::pos2(cx - bw / 2., cy - lift - bh),
                 egui::vec2(bw, bh),
@@ -1046,12 +1062,21 @@ pub(super) fn seek_bar(
                 egui::Stroke::new(1.0_f32, tone(PEARL, 0.18 * t)),
                 egui::StrokeKind::Inside,
             );
+            if let Some((still, size)) = still {
+                let min = egui::pos2(b.center().x - size.x / 2., b.top() + pad);
+                let at = egui::Rect::from_min_size(min, size);
+                match still {
+                    Some((id, ink)) => {
+                        p.add(super::frames::textured(id, at, 6. * u, tone(ink, t)));
+                    }
+                    None => {
+                        p.rect_filled(at, 6. * u, tone(white(0.06), t));
+                    }
+                }
+            }
+            let words = b.bottom() - 4. * u - size.y - name_h;
             if let Some(g) = name {
-                p.galley(
-                    egui::pos2(b.center().x - g.size().x / 2., b.top() + 4. * u),
-                    g,
-                    PEARL,
-                );
+                p.galley(egui::pos2(b.center().x - g.size().x / 2., words), g, PEARL);
             }
             paint_figures(
                 p,

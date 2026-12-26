@@ -1646,6 +1646,12 @@ Could not switch the subtitles
 = Non è stato possibile cambiare i sottotitoli
 Ends at {h:02}:{m:02}
 = Finisce alle {h:02}:{m:02}
+OK plays from here
+= OK riprende da qui
+Down: closer frames
+= Giù: fotogrammi più vicini
+Up: further apart
+= Su: più distanti
 Searching online subtitles…
 = Cerco i sottotitoli online…
 Loading subtitle…
