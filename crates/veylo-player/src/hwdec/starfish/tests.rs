@@ -259,15 +259,21 @@ mod whole {
         }
 
         fn play_with(self, audio_dsp: AudioDspSettings) -> Playing {
+            self.open(EngineConfig {
+                audio_dsp,
+                ..EngineConfig::default()
+            })
+        }
+
+        fn open(self, config: EngineConfig) -> Playing {
             // (Everything else in the tests finds no such television.)
             let decoder = StarfishDecoder::new(self.info.video.as_ref().unwrap()).unwrap();
             let line = Arc::clone(&self.line);
             let cancel = self.cancel.clone();
             let config = EngineConfig {
                 prefer_dmabuf: true,
-                audio_dsp,
                 cancel: cancel.clone(),
-                ..EngineConfig::default()
+                ..config
             };
             let source = ReadAhead::around(Box::new(self), cancel);
             let (handle, frames, _) =
@@ -518,6 +524,34 @@ mod whole {
         assert_even(&shown(2));
         assert!(p.asked.is_empty());
         sim::report(|r| assert_eq!((r.loads.len(), r.holes), (2, 0)));
+    }
+
+    #[test]
+    fn a_film_held_as_it_opens_comes_up_and_waits_there() {
+        for from in [0.0, 24.0 * 20.0 / FPS] {
+            let _tv = sim::television(Plan::default());
+            let film = Film::new(40.0, None, 0.0..40.0);
+            let mut p = film.open(EngineConfig {
+                start_secs: from,
+                ..EngineConfig::default()
+            });
+            p.handle.send(EngineCommand::Pause).unwrap();
+            p.until("its first picture is there", |s| {
+                s.paused && showing().is_some_and(|on| on.visible)
+            });
+            p.for_secs(0.8);
+            let s = p.handle.state();
+            assert!(s.paused && (s.position_secs - from).abs() < 0.1, "{s:?}");
+            assert!(shown(1).len() <= 1, "{:?}", shown(1));
+            // The sound is Dolby as it is in the file: there is nothing to bring up slowly.
+            p.handle.send(EngineCommand::FadeIn(1.8)).unwrap();
+            p.handle.send(EngineCommand::Play).unwrap();
+            p.until("it goes on", |s| !s.paused && shown(1).len() > 60);
+            assert!(shown(1)[0].time < 0.06, "{}", shown(1)[0].time);
+            assert_even(&shown(1));
+            assert!(p.asked.is_empty());
+            sim::report(|r| assert_eq!((r.loads.len(), r.holes), (1, 0)));
+        }
     }
 
     #[test]

@@ -457,11 +457,7 @@ impl App {
             .filter(|s| seen.insert(s.media.key()))
             .map(|s| self.known(&Arc::new(s.media.clone())))
             .collect();
-        let going: Films = history
-            .iter()
-            .filter(|m| m.liked >= 0 && backend::in_progress(m))
-            .cloned()
-            .collect();
+        let going = self.going();
         let saved: Films = self.library.iter().filter(|m| m.saved).cloned().collect();
         let liked: Films = self
             .library
@@ -554,6 +550,13 @@ impl App {
                 .position(|m| card_id(shelf, m) == f)
             {
                 zone = Zone::Cards;
+                // A remote nobody touched yet is on the first one, whatever came before the one
+                // it was on (the series that go on are known a moment after the films).
+                let i = if self.tv.channels.moved.contains(&page) {
+                    i
+                } else {
+                    0
+                };
                 if i != card {
                     // The shelf changed under the remote (one that arrived later took a film
                     // this one listed too): the row stands where its film is, without a slide.
@@ -708,7 +711,10 @@ impl App {
         }
         y += 28. * u;
         if person.is_none() {
-            let (label, episode) = stage::series_primary_cta(&stage, &f, None);
+            let (label, episode) = match self.next_up(&f) {
+                Some(next) => (tr!("Play {}", next.tag), None),
+                None => stage::series_primary_cta(&stage, &f, None),
+            };
             let name = format!("{label} {}", stage.key());
             self.motion.stay(&p, name, pos2(at(left, 0.).x, y));
             let wide = tv_pill_width(&p, &label, u);
@@ -1331,21 +1337,35 @@ impl App {
     ) -> Drawn {
         let r = grown(r, 1. + (FOCUS_SCALE - 1.) * ease_out(lift));
         let radius = 14. * u;
-        let art = if wide && !m.backdrop().is_empty() {
-            let shown = r.width() * ctx.pixels_per_point();
-            let size = if shown <= 520. { 500 } else { 780 };
+        let status = self.known(m);
+        let shown = r.width() * ctx.pixels_per_point();
+        let size = if shown <= 520. { 500 } else { 780 };
+        // Where the viewer left it, before any picture of anybody else's.
+        let left = wide.then(|| self.left_at(ctx, &status, size)).flatten();
+        let next = self.next_up(&status).filter(|_| wide);
+        let next = next.map(|n| n.picture.clone());
+        let next = next.and_then(|n| self.art.get(ctx, &n, size));
+        let art = if left.is_some() {
+            None
+        } else if next.is_some() {
+            next
+        } else if wide && !m.backdrop().is_empty() {
             self.art.get(ctx, m.backdrop(), size)
         } else {
             let size = art::poster_size(ctx.pixels_per_point());
             self.art.poster(ctx, m, size)
         };
-        let glow = art
-            .as_ref()
-            .and_then(|(t, _)| self.art.scene(t).lamp)
-            .unwrap_or(lamp);
+        let glow = match (&left, &art) {
+            (Some(left), _) => left.light,
+            (_, Some((t, _))) => self.art.scene(t).lamp,
+            _ => None,
+        };
+        let glow = glow.unwrap_or(lamp);
         shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
         p.rect_filled(r, radius, SEAT);
-        if let Some((tex, _)) = &art {
+        if let Some(left) = &left {
+            left.paint(p, r, radius.round() as u8);
+        } else if let Some((tex, _)) = &art {
             art::cover(p, r, tex, radius.round() as u8);
         } else {
             let mut job = heading(&m.title(), head(24. * u), white(0.6));
@@ -1359,7 +1379,6 @@ impl App {
                 white(0.6),
             );
         }
-        let status = self.known(m);
         if wide {
             // The name and how much is left, over a shade at the foot of the picture.
             let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.38), r.max);
@@ -1371,7 +1390,7 @@ impl App {
                 true,
             );
             let name = limited(p, &m.title(), head(30. * u), WHITE, r.width() - 40. * u, 1);
-            let sub = discovery::continue_subtitle(&status);
+            let sub = self.goes_on(&status);
             let line = limited(
                 p,
                 &sub,
@@ -1413,7 +1432,7 @@ impl App {
             pane: Pane {
                 rect: r,
                 radius,
-                picture: art.map(|(t, _)| t),
+                picture: left.map(|l| l.picture).or(art.map(|(t, _)| t)),
                 keep: Vec2::splat(0.5),
                 soft: false,
             },

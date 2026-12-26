@@ -1757,6 +1757,20 @@ impl App {
             backend::update_settings(|s| s.auto_skip_intro = on);
         }
         rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "scenes",
+            tr!("Scenes to come back to"),
+            tr!("Keeps a few small frames of what you watch on this device: Continue watching shows the one you stopped at, and after some days away the last scenes come back while the film opens."),
+            cfg.scenes,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.scenes = on);
+            if !on {
+                backend::trail_clear();
+            }
+        }
+        rule(ui);
         let hw_labels: Vec<&str> = HWDEC_MODES.iter().map(|(_, n)| *n).collect();
         let hw_idx = HWDEC_MODES
             .iter()

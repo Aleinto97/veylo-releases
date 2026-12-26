@@ -22,7 +22,9 @@ use std::{
 type Film = Arc<Media>;
 type Films = Vec<Film>;
 mod finder;
+mod going;
 mod places;
+mod recall;
 mod revised;
 pub(crate) mod view;
 mod watched;
@@ -44,6 +46,8 @@ enum Change {
     Watched,
 }
 enum Msg {
+    /// The episodes the series one follows go on with, for this look at the library.
+    NextUp(u64, std::collections::HashMap<String, going::NextUp>),
     Row(u64, usize, String, Films),
     /// The shelves the last launch saved, shown until the live ones arrive.
     SavedRows(u64, Vec<(usize, String, Films)>),
@@ -145,6 +149,7 @@ impl Opener {
         let opened = tokio::task::spawn_blocking(move || {
             let mut launch = launch;
             let mut tried_others = false;
+            let held = lineup.held;
             let session = |l: &Launch, cancel| {
                 Session::open(
                     l.url.clone(),
@@ -158,6 +163,12 @@ impl Opener {
                     self.jobs.1.clone(),
                     cancel,
                 )
+                .map(|mut session| {
+                    if held {
+                        session.hold();
+                    }
+                    session
+                })
             };
             let opened = match others.filter(|_| lineup.sources.current().is_some()) {
                 Some(effort) => opening::open_first(
@@ -494,6 +505,13 @@ pub struct App {
     motion: view::Motion,
     /// The dark room, from Play until the film's first picture.
     lights: Option<view::Lights>,
+    /// The episodes the series one follows go on with, by series, and the last look for them.
+    next_up: std::collections::HashMap<String, going::NextUp>,
+    follows: u64,
+    /// What the viewer may have slept through of the film on screen.
+    slept: Option<recall::Recall>,
+    /// The frames on the cards of Continue watching, by title.
+    left_at: std::collections::HashMap<String, view::LeftAt>,
     /// The details of the title on a television's stage (see [`App::stage_meta`]).
     staged: (String, Option<Arc<TitleMeta>>),
     /// Shared with the film page's frame (see `view::details`), never copied per frame.
@@ -645,6 +663,10 @@ impl App {
             trail: vec![],
             motion: Default::default(),
             lights: None,
+            next_up: Default::default(),
+            follows: 0,
+            slept: None,
+            left_at: std::collections::HashMap::new(),
             staged: Default::default(),
             similar: Default::default(),
             detail: None,
@@ -1703,14 +1725,25 @@ impl App {
         selected: Option<backend::Source>,
         episodes: Option<EpisodeChoices>,
     ) {
+        self.play_at(m, episode, selected, episodes, None);
+    }
+    /// Plays `m`; `at` (ms): from there, whatever was saved.
+    fn play_at(
+        &mut self,
+        m: &Film,
+        episode: Option<String>,
+        selected: Option<backend::Source>,
+        episodes: Option<EpisodeChoices>,
+        mut at: Option<i64>,
+    ) {
         let m = self.known(m);
         let episodic = is_episodic(&m.kind);
-        let advance_next = episodic && episode.is_none() && m.video_watched;
+        let mut advance_next = episodic && episode.is_none() && m.video_watched;
         if episodic && episode.is_none() && m.last_video_id.is_none() {
             self.open(m);
             return;
         }
-        let video = episode
+        let mut video = episode
             .or_else(|| m.last_video_id.clone())
             .unwrap_or_else(|| m.id.clone());
         // The manual chooser's list, when the source came from it.
@@ -1727,6 +1760,28 @@ impl App {
             (on_page && !meta.episodes.is_empty())
                 .then(|| EpisodeChoices::new(&meta.episodes, &video))
         });
+        let recalled = match at {
+            None => self.recalled(&m, &video, advance_next, known_episodes.as_ref()),
+            Some(_) => None,
+        };
+        // A source picked by hand is one of this video's: it goes on with no other.
+        let same = |r: &recall::Recall| r.prints.last().is_some_and(|p| p.video == video);
+        let recalled = recalled.filter(|r| selected.is_none() || r.before || same(r));
+        // What may have been slept through waits until it is asked for, in the film.
+        let (slept, recalled) = match recalled {
+            Some(r) if r.how == recall::How::Offer => (Some(r), None),
+            told => (None, told),
+        };
+        let offers = slept.is_some();
+        self.slept = slept;
+        // Told, or chosen among what was: the film waits until that is over.
+        let held = at.is_some() || recalled.is_some();
+        if let Some(last) = recalled.as_ref().filter(|r| !r.before) {
+            // Its last moment told is where it goes on: that one becomes the film.
+            if let Some(last) = last.prints.last() {
+                (video, at, advance_next) = (last.video.clone(), Some(last.at), false);
+            }
+        }
         self.cancel_open();
         let id = self.play_id;
         let opener = self.opener();
@@ -1737,11 +1792,16 @@ impl App {
             .or_else(|| backend::episode_label(&video).filter(|_| episodic))
             .filter(|_| !advance_next)
             .unwrap_or_else(|| tr!("Finding the best source").to_owned());
-        self.lights = Some(view::Lights::new(
-            Some(m.clone()),
-            m.title().into_owned(),
-            line,
-        ));
+        let line = recalled.as_ref().map_or(line, recall::Recall::line);
+        let mut lights = view::Lights::new(Some(m.clone()), m.title().into_owned(), line);
+        if !advance_next {
+            // (Else it is another one, not known yet.)
+            lights.opens = (video.clone(), at.unwrap_or(0));
+        }
+        if let Some(recalled) = recalled {
+            lights.tell(view::Prints::new(recalled, &m));
+        }
+        self.lights = Some(lights);
         let jobs = self.jobs.clone();
         self.begin_open(async move {
             let mut episodes = match known_episodes {
@@ -1805,10 +1865,10 @@ impl App {
             } else {
                 (m.position_ms, m.duration_ms, m.watched)
             };
-            let start = if watched && !episodic {
-                0.
-            } else {
-                crate::player::start_position(resume, duration, watched)
+            let start = match at {
+                Some(at) => at as f64 / 1000.,
+                None if watched && !episodic => 0.,
+                None => crate::player::start_position(resume, duration, watched),
             };
             let episodes = match episodes {
                 Some(mut e) => {
@@ -1827,6 +1887,8 @@ impl App {
                 clips: ClipChoices::default(),
                 resumed_from: crate::player::resumable(start, duration as f64 / 1000.)
                     .then_some(start),
+                held,
+                slept: offers,
             };
             let launch = Launch {
                 url: path,
@@ -1846,6 +1908,70 @@ impl App {
                 .await
         });
     }
+    /// What the film left behind that is told before it goes on with `video`; `after`: with the
+    /// episode after that one (see `recall`).
+    fn recalled(
+        &self,
+        m: &Film,
+        video: &str,
+        after: bool,
+        episodes: Option<&EpisodeChoices>,
+    ) -> Option<recall::Recall> {
+        if self.player.is_some() || !backend::load_settings().scenes {
+            return None;
+        }
+        let trail = backend::trail_of(m)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        // Chosen in the list, it may still be the one that follows.
+        let follows = || {
+            let mut list = episodes?.clone();
+            list.mark_current(&trail.video)?;
+            list.next(now).filter(|e| e.video_id == video)
+        };
+        let next = if after {
+            recall::Next::After(video)
+        } else if video != trail.video && follows().is_some() {
+            recall::Next::After(&trail.video)
+        } else {
+            let at = crate::player::start_position(m.position_ms, m.duration_ms, m.watched);
+            let last = m.last_video_id.as_deref().unwrap_or(&m.id) == video;
+            // Under way, or slept through to its end.
+            if !(last && backend::in_progress(m) && at > 0. || trail.asleep) {
+                return None;
+            }
+            recall::Next::Here(video, m.position_ms)
+        };
+        recall::recall(&trail, next, now, crate::player::hour_at(trail.seen))
+    }
+    /// The film goes on from this moment of it, of whichever episode that is.
+    fn play_moment(&mut self, m: &Film, print: &backend::Print) {
+        // One that was held for another moment was never heard of.
+        if self.player.as_ref().is_some_and(|p| p.held()) {
+            self.player = None;
+            self.launch = None;
+        }
+        self.play_at(m, Some(print.video.clone()), None, None, Some(print.at));
+    }
+    /// These videos of `m` were played to nobody: they are not watched after all.
+    fn unwatched(&mut self, m: &Film, videos: Vec<String>) {
+        if videos.is_empty() {
+            return;
+        }
+        let m = self.known(m);
+        if let Ok(runtime) = backend::runtime() {
+            runtime.spawn(async move {
+                let _ = if is_episodic(&m.kind) {
+                    backend::set_episodes_watched(&m, videos, false).await
+                } else if m.watched {
+                    backend::set_watched(&m, false).await
+                } else {
+                    Ok(())
+                };
+            });
+        }
+    }
     /// Carries out what the viewer asked for inside the player.
     fn player_action(&mut self, action: PlayerAction) {
         match action {
@@ -1862,12 +1988,31 @@ impl App {
                 // What was played is written by now (the player flushed it): show it.
                 self.load_seen();
             }
+            PlayerAction::Remember => {
+                let film = self.player.as_ref().and_then(|p| p.source.clone());
+                let (Some(p), Some((film, video)), Some(slept)) =
+                    (self.player.as_mut(), film, self.slept.take())
+                else {
+                    return;
+                };
+                p.hold();
+                let asked = recall::Recall {
+                    how: recall::How::Ask,
+                    ..slept
+                };
+                let title = film.title().into_owned();
+                let mut lights = view::Lights::new(Some(film.clone()), title, asked.line());
+                lights.over(view::Prints::new(asked, &film), video);
+                self.lights = Some(lights);
+            }
             PlayerAction::Retry { at } => {
                 let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
                     return;
                 };
                 let lineup = Lineup {
                     resumed_from: None,
+                    slept: false,
+                    held: p.held(),
                     ..p.lineup().clone()
                 };
                 self.start_session(
@@ -1884,6 +2029,8 @@ impl App {
                 };
                 let mut lineup = Lineup {
                     resumed_from: None,
+                    slept: false,
+                    held: p.held(),
                     ..p.lineup().clone()
                 };
                 lineup.sources.mark_current(&choice.source.url);
@@ -1934,6 +2081,8 @@ impl App {
                 };
                 let mut lineup = Lineup {
                     resumed_from: None,
+                    slept: false,
+                    held: false,
                     ..p.lineup().clone()
                 };
                 lineup.clips.mark_current(&clip.url);
@@ -2057,6 +2206,14 @@ impl App {
                     }
                     self.library = list.into();
                     self.rank_at = Some(Instant::now());
+                    self.follow();
+                }
+                Msg::NextUp(id, next) if id == self.follows => {
+                    if next != self.next_up {
+                        self.next_up = next;
+                        self.programme = None;
+                        self.tv.channels.rebuild();
+                    }
                 }
                 Msg::Note(text) => self.notify(say(text)),
                 Msg::Forgotten(ok) => {
@@ -2589,6 +2746,11 @@ impl eframe::App for App {
         }) {
             self.motion.hurry();
         }
+        // The moments told have the keys and the pointer, whatever is under them.
+        let told = self.lights.as_mut().filter(|l| l.tells());
+        if let Some(prints) = told.and_then(view::Lights::prints) {
+            prints.hook(&mut raw_input.events);
+        }
         let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
         if self.player.is_none() && dark {
             // Only Back means something while a film opens.
@@ -2756,6 +2918,7 @@ impl eframe::App for App {
         #[cfg(any(windows, target_os = "linux"))]
         crate::instance::close();
         self.player = None;
+        crate::player::moments::settle(Duration::from_millis(1500));
         // The GL renderer goes while eframe's context is still current.
         self.presenter.destroy_gl();
         backend::runtime()

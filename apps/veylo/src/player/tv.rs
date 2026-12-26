@@ -88,6 +88,8 @@ pub(super) enum Prompt {
     Dismiss,
     /// Resume's Start over.
     StartOver,
+    /// Go back to what is remembered of the film.
+    Asleep,
 }
 /// What Back does while no panel is open; it leaves the player when neither is set.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -426,14 +428,14 @@ impl Remote {
         let scrub = self.scrub.take();
         scrub.is_some_and(|s| s.cell.is_some() && s.playing)
     }
-    /// The prompt OK takes now: the lit one, or with the controls down the first. Start over is
-    /// only taken lit: an OK meant for the controls would lose the viewer's place.
+    /// The prompt OK takes now: the lit one, or with the controls down the first. Those of a film
+    /// just resumed are only taken lit: an OK meant for the controls would lose its place.
     pub fn ok_takes(&self, visible: bool) -> Option<Prompt> {
         if visible {
             self.lit
         } else {
             let first = self.prompts.first().copied();
-            first.filter(|q| *q != Prompt::StartOver)
+            first.filter(|q| !matches!(q, Prompt::StartOver | Prompt::Asleep))
         }
     }
     /// The prompts drawn this frame. A film that ends with Up Next up puts the remote on it.
@@ -501,13 +503,17 @@ pub(super) fn take_presses(events: &mut Vec<egui::Event>) -> Vec<Press> {
 
 /// The wall clock's hour and minute `secs_from_now` from now, where the platform can tell.
 fn clock_after(secs_from_now: f64) -> Option<(u32, u32)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    clock_at((now + secs_from_now.max(0.)) as i64)
+}
+/// The same at a moment given in unix seconds.
+pub(super) fn clock_at(at: i64) -> Option<(u32, u32)> {
     #[cfg(unix)]
     {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs_f64();
-        let at = (now + secs_from_now.max(0.)) as libc::time_t;
+        let at = at as libc::time_t;
         // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         let ok = unsafe { !libc::localtime_r(&at, &mut tm).is_null() };
@@ -515,7 +521,7 @@ fn clock_after(secs_from_now: f64) -> Option<(u32, u32)> {
     }
     #[cfg(not(unix))]
     {
-        let _ = secs_from_now;
+        let _ = at;
         None
     }
 }

@@ -39,6 +39,7 @@ macro_rules! static_re {
 use answers::Answer;
 mod account;
 mod answers;
+mod aside;
 mod downloads;
 mod home_snapshot;
 mod local;
@@ -51,7 +52,9 @@ mod sources;
 mod store;
 mod subtitles;
 mod telemetry;
+mod trail;
 pub use account::*;
+pub use aside::*;
 pub use downloads::*;
 pub use home_snapshot::*;
 pub(crate) use local::*;
@@ -63,6 +66,7 @@ pub use sources::*;
 pub use store::*;
 pub use subtitles::*;
 pub use telemetry::*;
+pub use trail::*;
 
 pub(crate) const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 /// Kitsu stays installed only so anime already in your Library keeps opening (its titles have
@@ -959,6 +963,7 @@ pub async fn set_episodes_watched(
 pub async fn forget(media: &Media) -> Result<()> {
     // Wait for any in-flight playback progress write so it cannot recreate the row right after DELETE.
     flush_progress().await;
+    trail_forget(media);
     let done =
         exec(json!({"op":"forget","type":media.kind,"id":media.id,"addon_url":media.addon_url}))
             .await?;
@@ -1140,6 +1145,11 @@ fn title_episodes(kind: &str, id: &str, meta: &Value) -> Vec<Episode> {
         [only] if kind == "movie" && only.id == id => Vec::new(),
         _ => episodes,
     }
+}
+
+/// The episodes of a series as the store has them, from when it was last watched.
+pub fn known_episodes(m: &Media) -> Vec<Episode> {
+    title_episodes(&m.kind, &m.id, &m.raw)
 }
 
 /// Title details kept this long: a catalog's metadata (ratings, new episodes) moves on.

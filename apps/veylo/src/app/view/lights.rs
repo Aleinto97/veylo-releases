@@ -2,6 +2,7 @@
 //! fills with light as the film comes, then the dark opens on the picture. The same on every
 //! screen, from Play until the film moves, and nothing in it makes the film wait.
 use super::motion::{between, fade, smooth, swift};
+use super::prints::{Prints, Stand, Told};
 use super::*;
 use egui::{epaint::ClippedShape, TextureHandle};
 
@@ -39,6 +40,8 @@ const BARS: f32 = 0.13;
 const EDGE: f32 = 0.1;
 /// Seconds before it is said how to go back.
 const PATIENCE: f32 = 5.;
+/// Seconds a film that is open may stand there with nothing to show before it plays all the same.
+const BLANK: f32 = 7.;
 /// Seconds a line stays at least: one nobody can read is only noise.
 const READ: f32 = 0.9;
 
@@ -47,6 +50,8 @@ const READ: f32 = 0.9;
 pub(in crate::app) enum Out {
     /// Give the film up.
     Cancel,
+    /// What the moments told ask for (see `prints`).
+    Told(Told),
     /// It is over: nothing is left of it on screen.
     Gone,
 }
@@ -71,6 +76,15 @@ pub(in crate::app) struct Lights {
     line: (String, f32),
     before: String,
     next: Option<String>,
+    /// Moments of the film, told before it goes on; its title stands above them.
+    prints: Option<Prints>,
+    aloft: bool,
+    /// Where the film is being opened, in which video and at what time (ms), and the other place
+    /// in it (seconds) it is to go to once it is there.
+    pub opens: (String, i64),
+    pub sent: Option<f64>,
+    /// How long it has been open without showing anything.
+    blank: f32,
 }
 impl Lights {
     pub fn new(film: Option<Film>, name: String, line: String) -> Self {
@@ -89,7 +103,32 @@ impl Lights {
             line: (line, 0.),
             before: String::new(),
             next: None,
+            prints: None,
+            aloft: false,
+            opens: Default::default(),
+            sent: None,
+            blank: 0.,
         }
+    }
+    /// Moments of the film are told before it goes on.
+    pub fn tell(&mut self, prints: Prints) {
+        self.prints = Some(prints);
+        self.aloft = true;
+    }
+    /// The same over `video`, which was playing.
+    pub fn over(&mut self, mut prints: Prints, video: String) {
+        prints.over = true;
+        self.tell(prints);
+        (self.step, self.lit) = (Step::Shown, 1.);
+        // Wherever it is by now: each of them is another place.
+        self.opens = (video, i64::MIN);
+    }
+    pub fn prints(&mut self) -> Option<&mut Prints> {
+        self.prints.as_mut()
+    }
+    /// The film waits for what is still told.
+    pub fn tells(&self) -> bool {
+        self.prints.is_some() && self.covers()
     }
     pub fn film(&self) -> Option<&Film> {
         self.film.as_ref()
@@ -119,7 +158,9 @@ impl Lights {
     }
     /// The next line takes its place once the one there was read.
     fn turn(&mut self) {
-        if self.line.1 < READ && !self.line.0.is_empty() {
+        // Under the title stands when the moments told were, or what is asked of them.
+        let told = self.prints.as_ref().is_some_and(|p| !p.chosen());
+        if told || self.line.1 < READ && !self.line.0.is_empty() {
             return;
         }
         if let Some(line) = self.next.take().filter(|l| *l != self.line.0) {
@@ -139,7 +180,7 @@ impl Lights {
                 self.at(Step::Shown);
                 // A line that only just came stays: what the film is says more than a wish.
                 self.next = None;
-                if self.line.1 >= READ {
+                if self.line.1 >= READ && !self.aloft {
                     self.say(tr!("Enjoy the film").into());
                 }
             }
@@ -147,7 +188,13 @@ impl Lights {
     }
     /// The film's title stands here once the room is dark.
     fn place(&self, screen: Rect, tv: bool) -> Rect {
-        let room = if tv {
+        let room = if self.aloft {
+            let wide = screen.width() * if tv { 0.34 } else { 0.62 };
+            vec2(
+                wide.min(if tv { f32::MAX } else { 460. }),
+                screen.height() * 0.115,
+            )
+        } else if tv {
             vec2(screen.width() * 0.47, screen.height() * 0.235)
         } else {
             vec2(
@@ -159,10 +206,12 @@ impl Lights {
             Some(tex) => tex.resolution_vec2() * (room / tex.resolution_vec2()).min_elem(),
             None => room,
         };
-        let middle = pos2(screen.center().x, screen.top() + screen.height() * 0.46);
+        let high = if self.aloft { 0.13 } else { 0.46 };
+        let middle = pos2(screen.center().x, screen.top() + screen.height() * high);
         Rect::from_center_size(middle, size)
     }
-    /// One frame of it. `bars` is the black the film itself has above and below.
+    /// One frame of it. `bars` is the black the film itself has above and below, `film` where it
+    /// is.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -171,7 +220,8 @@ impl Lights {
         wash: Option<[[u8; 3]; 24]>,
         bars: f32,
         tv: bool,
-    ) -> Option<Out> {
+        film: Stand,
+    ) -> Vec<Out> {
         let calm = still(ctx);
         let now = ctx.input(|i| i.time);
         let dt = (now - self.clock).clamp(0., 0.05) as f32;
@@ -190,7 +240,7 @@ impl Lights {
         if let Some((film, t)) = &mut self.going {
             *t += dt / if *film { OPEN } else { UP };
             if *t >= 1. || calm {
-                return Some(Out::Gone);
+                return vec![Out::Gone];
             }
             if *film {
                 on_film = *t;
@@ -201,10 +251,18 @@ impl Lights {
                 left = 1. - smooth(*t / 0.6);
             }
         }
+        // One of the moments told becomes the film: of the room nothing is left.
+        let room = self.prints.as_ref().map_or(1., Prints::room);
+        left *= room;
         let screen = ctx.content_rect();
         let u = if tv { screen.height() / 1080. } else { 0.62 };
         let layer = LayerId::new(Order::Foreground, Id::unique("lights"));
         let p = ctx.layer_painter(layer).with_clip_rect(screen);
+        if let Some(prints) = self.prints.as_mut().filter(|p| p.gives_way()) {
+            let told = prints.show(ctx, &p, screen, 0.3, u, tv, dt, film, 1.);
+            ctx.request_repaint();
+            return told.into_iter().map(Out::Told).collect();
+        }
         // ---- The page goes dark (or the episode before this one, which plays on under it), and
         // the film's own colours stay in the room.
         if self.covers() && self.dark < 1. && !self.page.is_empty() {
@@ -222,7 +280,7 @@ impl Lights {
             self.page = vec![];
             p.rect_filled(screen, 0, C::from_black_alpha((255. * cover) as u8));
         }
-        let glow = cover * smooth((self.dark - 0.4) / 0.6);
+        let glow = cover * smooth((self.dark - 0.4) / 0.6) * room;
         if glow > 0.01 {
             let mut mesh = super::chrome::dusk(screen, lamp, wash);
             for v in &mut mesh.vertices {
@@ -236,14 +294,14 @@ impl Lights {
         } else {
             egui::lerp(BARS..=bars.clamp(0., 0.4), swift(on_film)) * smooth(self.dark)
         };
-        if high > 0. && self.going.is_none_or(|g| g.0) {
+        if high > 0. && !self.aloft && self.going.is_none_or(|g| g.0) {
             let h = high * screen.height();
             let top = screen.with_max_y(screen.top() + h);
             let foot = screen.with_min_y(screen.bottom() - h);
             p.rect_filled(top, 0, C::BLACK);
             p.rect_filled(foot, 0, C::BLACK);
         }
-        let mut out = None;
+        let mut out = vec![];
         // ---- The title, unlit and then lit from the left.
         let place = self.place(screen, tv);
         let travel = if calm { 1. } else { swift(self.age / 0.7) };
@@ -272,9 +330,10 @@ impl Lights {
             let breath = 0.88 + 0.12 * (self.age * 2.1).sin();
             let at = pos2(egui::lerp(r.x_range(), edge.clamp(0., 1.)), r.center().y);
             let h = r.height().max(60. * u);
-            let bulb = Rect::from_center_size(at, vec2(h * 1.1, h * 0.5));
-            let ink = lamp.gamma_multiply(0.3 * on * seen * breath);
-            shadow(&p, bulb, h * 0.25, ink, (h * 1.3).clamp(20., 255.) as u8, 0);
+            // Once all of it is lit the lamp has nothing left to do.
+            let done = 1. - smooth((self.lit - 0.985) / 0.015);
+            let ink = lamp.gamma_multiply(0.27 * on * seen * breath * done);
+            crate::glass::halo(&p, at, vec2(h * 1.6, h * 1.15), ink);
         }
         match &self.mark {
             Some(tex) => {
@@ -315,8 +374,8 @@ impl Lights {
             }
         }
         // ---- What is known, under it.
-        let font = strong(28. * u);
-        let y = place.bottom() + 74. * u;
+        let font = strong(if self.aloft { 34. } else { 28. } * u);
+        let y = place.bottom() + if self.aloft { 48. } else { 74. } * u;
         let after = up((self.age - 0.45) / 0.3) * left;
         let words = |text: &str, a: f32, dy: f32| {
             if a > 0.01 && !text.is_empty() {
@@ -330,8 +389,40 @@ impl Lights {
         let (old, new) = (come / 0.36, (come - 0.36) / 0.64);
         words(&self.before, (1. - smooth(old)) * after, -10. * swift(old));
         words(&self.line.0, smooth(new) * after, 12. * (1. - swift(new)));
+        // ---- The moments told, and at their feet what is known of the film if it takes long.
+        let mut slow = false;
+        if let Some(prints) = &mut self.prints {
+            let under = (y + 30. * u - screen.top()) / screen.height();
+            let told = prints.show(
+                ctx,
+                &p,
+                screen,
+                under,
+                u,
+                tv,
+                dt,
+                film,
+                left / room.max(0.01),
+            );
+            slow = prints.waits_for_it(film);
+            out.extend(told.into_iter().map(Out::Told));
+        }
+        if slow {
+            let words = self
+                .next
+                .as_deref()
+                .unwrap_or(tr!("Finding the best source"));
+            let at = pos2(screen.center().x, screen.bottom() - 56. * u);
+            p.text(
+                at,
+                Align2::CENTER_CENTER,
+                words,
+                strong(24. * u),
+                white(0.5 * left),
+            );
+        }
         // ---- How to go back, once it has taken a while.
-        if self.covers() {
+        if self.covers() && self.prints.is_none() {
             let a = smooth((self.age - if tv { PATIENCE } else { 1.2 }) / 0.6);
             let at = pos2(screen.center().x, screen.bottom() - 56. * u);
             let text = if tv {
@@ -351,13 +442,14 @@ impl Lights {
                 if hot {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     if ctx.input(|i| i.pointer.primary_clicked()) {
-                        out = Some(Out::Cancel);
+                        out.push(Out::Cancel);
                     }
                 }
             }
         }
         // Quick while something travels, then as slow as the light itself.
-        if self.age < 1.2 || self.going.is_some() || self.line.1 < 0.4 {
+        let told = self.prints.as_ref().is_some_and(Prints::moves);
+        if self.age < 1.2 || self.going.is_some() || self.line.1 < 0.4 || told {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -384,28 +476,64 @@ fn name_in(p: &Painter, name: &str, room: Vec2, ink: C) -> Arc<egui::Galley> {
 impl App {
     /// Each frame, over the page or the player: where the film on its way is.
     pub(in crate::app) fn lights(&mut self, ctx: &Context) {
-        let Some(mut lights) = self.lights.take() else {
-            return;
-        };
+        if let Some(lights) = self.lights.take() {
+            self.lights = self.lit(ctx, lights);
+        }
+        let tells = self.lights.as_ref().is_some_and(Lights::tells);
+        if let Some(p) = self.player.as_mut() {
+            p.veil(self.lights.as_ref().is_some_and(Lights::covers));
+            if p.held() && !tells {
+                // Nothing is told of it any more.
+                p.begin();
+            }
+        }
+    }
+    /// One frame of `lights`; gives back what is left of them.
+    fn lit(&mut self, ctx: &Context, mut lights: Lights) -> Option<Lights> {
         if lights.mark.is_none() && lights.age < 1. {
             if let Some(m) = lights.film.clone() {
                 let meta = self.meta.clone();
                 lights.mark = self.title_mark(ctx, &m, meta.as_deref()).0;
             }
         }
-        if lights.covers() {
-            // Not the film before, still on screen when the next one could not be opened.
-            let player = self.player.as_ref().filter(|_| lights.step >= Step::Open);
-            if !self.opening {
-                match player {
-                    Some(p) if p.plays() => lights.open(true),
-                    // Its first picture is there and does not move yet.
-                    Some(p) if p.shown() => lights.at(Step::Shown),
-                    Some(p) if p.waits() => {}
-                    _ => lights.open(false),
+        if let Some(prints) = lights.prints() {
+            for (i, url) in prints.missing() {
+                if let Some((tex, _)) = self.art.get(ctx, &url, 640) {
+                    let light = self.art.scene(&tex).lamp;
+                    prints.here(i, tex, light);
                 }
             }
         }
+        // Not the film before, still on screen when the next one could not be opened.
+        let opened = !self.opening && lights.step >= Step::Open;
+        if let Some(p) = self.player.as_mut().filter(|_| opened) {
+            if let Some(at) = lights.sent.take() {
+                p.go_to(at);
+            }
+            if p.held() && !p.shown() {
+                lights.blank += ctx.input(|i| i.stable_dt).min(0.1);
+                if lights.blank > BLANK {
+                    // It shows nothing while it stands: better heard than not seen.
+                    p.begin();
+                }
+            }
+        }
+        let player = self.player.as_ref().filter(|_| opened);
+        if lights.covers() && !self.opening {
+            match player {
+                Some(p) if p.shown() && lights.tells() => lights.at(Step::Shown),
+                Some(p) if p.plays() => lights.open(true),
+                // Its first picture is there and does not move yet.
+                Some(p) if p.shown() => lights.at(Step::Shown),
+                Some(p) if p.waits() => {}
+                _ => lights.open(false),
+            }
+        }
+        if let Some(prints) = lights.prints.as_mut() {
+            prints.near = player.is_some_and(|p| p.shown());
+        }
+        let stands = player.and_then(|p| p.stands(ctx));
+        let stand = stands.map_or(Stand::Coming, Stand::Here);
         // The remote's Back (the player answers it itself once it has the screen).
         let back = self.player.is_none()
             && lights.covers()
@@ -421,20 +549,58 @@ impl App {
             self.accent = stage::ease(ctx, s.lamp.unwrap_or(MIST));
         }
         let bars = self.player.as_ref().map_or(0., |p| p.bars(ctx));
-        let out = lights.show(ctx, self.accent, wash, bars, crate::is_tv());
-        if back || out == Some(Out::Cancel) {
+        let out = lights.show(ctx, self.accent, wash, bars, crate::is_tv(), stand);
+        if back || out.contains(&Out::Cancel) {
             self.cancel_open();
             if let Some(p) = self.player.as_mut() {
                 p.open_cancelled();
             }
             lights.open(false);
         }
-        if out != Some(Out::Gone) {
-            self.lights = Some(lights);
+        for told in &out {
+            match told {
+                Out::Told(Told::From(i)) => {
+                    if let Some(other) = self.go_on_from(ctx, &mut lights, *i) {
+                        return Some(other);
+                    }
+                }
+                Out::Told(Told::Play) => {
+                    if let Some(p) = self.player.as_mut() {
+                        p.begin();
+                    }
+                }
+                Out::Told(Told::Over) => {
+                    if lights.prints.take().is_some_and(|p| p.grows()) {
+                        // The film stands under it already.
+                        return None;
+                    }
+                }
+                Out::Gone => return None,
+                Out::Cancel => {}
+            }
         }
-        if let Some(p) = self.player.as_mut() {
-            p.veil(self.lights.as_ref().is_some_and(Lights::covers));
+        Some(lights)
+    }
+    /// The film goes on from moment `i` of those told. Returns another room when it is one of
+    /// another episode.
+    fn go_on_from(&mut self, ctx: &Context, lights: &mut Lights, i: usize) -> Option<Lights> {
+        let film = lights.film.clone()?;
+        let prints = lights.prints.as_ref()?;
+        let print = prints.print(i)?.clone();
+        self.unwatched(&film, prints.slept_through(i));
+        if print.video == lights.opens.0 {
+            let far = print.at.abs_diff(lights.opens.1) > 50;
+            lights.sent = far.then_some(print.at as f64 / 1000.);
+            return None;
         }
+        self.play_moment(&film, &print);
+        let mut other = self.lights.take()?;
+        // The title stays where it is, to be lit again, and the moment chosen waits under it.
+        other.from = Some(lights.place(ctx.content_rect(), crate::is_tv()));
+        other.mark = lights.mark.take();
+        other.prints = lights.prints.take();
+        (other.aloft, other.dark, other.clock) = (true, 1., lights.clock);
+        Some(other)
     }
 }
 
@@ -466,7 +632,9 @@ mod tests {
                 at += 1. / 60.;
                 let input = frame(at);
                 crate::run_headless(&ctx, input, |ui| {
-                    out = l.show(ui.ctx(), MIST, None, 0.12, true);
+                    out = l
+                        .show(ui.ctx(), MIST, None, 0.12, true, Stand::Coming)
+                        .pop();
                 });
                 assert!(l.lit >= lit && l.lit <= 1.);
                 lit = l.lit;
@@ -520,7 +688,7 @@ mod tests {
         for i in 0..60 {
             let input = frame(f64::from(i) / 60.);
             crate::run_headless(&ctx, input, |ui| {
-                out = out.or(l.show(ui.ctx(), MIST, None, 0., false));
+                out = out.or(l.show(ui.ctx(), MIST, None, 0., false, Stand::Coming).pop());
             });
         }
         assert_eq!(out, Some(Out::Gone));

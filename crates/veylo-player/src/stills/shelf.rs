@@ -83,6 +83,20 @@ impl StillSource {
     pub fn times(&self) -> &[f64] {
         &self.0.keys.times
     }
+    /// The last key picture no later than `secs`, by its number.
+    pub fn before(&self, secs: f64) -> usize {
+        let after = self.times().partition_point(|t| *t <= secs + 0.001);
+        after.saturating_sub(1)
+    }
+    /// Makes one still by itself, `width` columns or so, on the caller's thread, which waits for
+    /// it. The film may be closed by then: what it still has at hand is used, the rest is read.
+    pub fn make(&self, i: usize, width: usize) -> Result<VideoFrame> {
+        let mut maker = Maker::new(&self.0, true)?;
+        let (packet, _) = maker.read(i)?;
+        let made = AssertUnwindSafe(|| maker.pictures.small(&packet, width));
+        std::panic::catch_unwind(made)
+            .unwrap_or_else(|_| Err(crate::PlayerError::Bitstream("a broken key picture".into())))
+    }
 }
 
 /// Reads and makes the stills of one thread.
@@ -93,10 +107,11 @@ struct Maker {
     pictures: KeyPictures,
 }
 impl Maker {
-    fn new(film: &Arc<Film>) -> Result<Self> {
+    /// `alone`: it goes on when the film is closed.
+    fn new(film: &Arc<Film>, alone: bool) -> Result<Self> {
         let (reader, notes): (Box<dyn crate::ReadSeek>, _) = match &film.file {
             File::Http(http) => {
-                let (reader, notes) = http.side_reader();
+                let (reader, notes) = http.side_reader(alone);
                 (Box::new(reader), Some(notes))
             }
             File::Local(path) => (Box::new(std::fs::File::open(path)?), None),
@@ -345,8 +360,9 @@ fn makers() -> usize {
     }
 }
 
-/// Behind the film's own threads, where the system lets a thread step back by itself.
-fn step_back() {
+/// The calling thread goes behind the film's own, where the system lets a thread step back by
+/// itself.
+pub fn step_back() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: a plain call without pointers; 0 stands for the calling thread.
     unsafe {
@@ -454,7 +470,7 @@ fn one<T>(shared: &Shared<T>, maker: &mut Option<Maker>, i: usize) -> Option<(Ma
         Some((Made::Unread(Instant::now()), Vec::new()))
     };
     if maker.is_none() {
-        match Maker::new(&shared.film) {
+        match Maker::new(&shared.film, false) {
             Ok(m) => *maker = Some(m),
             Err(e) => return unread(e),
         }
@@ -658,6 +674,37 @@ mod tests {
                 from(&range) > place + picture.data.len() as u64 / 2,
                 "{range}"
             );
+        }
+    }
+
+    #[test]
+    fn one_still_can_be_made_once_the_film_is_closed() {
+        let Some(path) = steps("steps-closed.mkv", &["-c:v", "libx264"]) else {
+            return;
+        };
+        let file = std::fs::read(&path).unwrap();
+        let server = TestServer::start(vec![("/film.mkv", file)], ServerOptions::default());
+        let cancel = crate::io::CancelToken::new();
+        let config = HttpConfig {
+            cancel: Some(cancel.clone()),
+            ..HttpConfig::default()
+        };
+        let (film, http) = crate::demux::open_http(&server.url("/film.mkv"), config).unwrap();
+        let track = film.info().video.clone().unwrap();
+        let source = StillSource::new(&track, film.key_index().unwrap(), http.as_ref(), None);
+        let source = source.unwrap();
+        let at = |secs: f64| {
+            let i = source.before(secs);
+            let still = source.make(i, 160).unwrap();
+            (source.times()[i], (still.width, light(&still)))
+        };
+        near(at(3.5).1, 3);
+        cancel.cancel();
+        drop((film, http));
+        for (secs, step) in [(7.9, 7), (0., 0), (6., 6), (99., 9)] {
+            let (time, still) = at(secs);
+            assert!(time <= secs + 0.001, "{time} for {secs}");
+            near(still, step);
         }
     }
 
