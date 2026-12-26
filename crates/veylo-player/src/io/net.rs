@@ -23,7 +23,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, LOCATION, RANGE, RETRY_AFTER,
+    TRANSFER_ENCODING,
+};
 use reqwest::{Method, StatusCode};
 use url::Url;
 
@@ -507,12 +510,18 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 /// Configured headers as a map whose values are marked sensitive (kept out
-/// of debug output), plus `Accept-Encoding: identity`.
+/// of debug output), plus `Accept-Encoding: identity`. An add-on that copies a
+/// browser's whole request configures some that every request sets itself (two
+/// `Range` headers get no range): those are left out.
 pub(crate) fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
+    const OF_THE_REQUEST: [HeaderName; 4] = [RANGE, CONTENT_LENGTH, CONNECTION, TRANSFER_ENCODING];
     let mut map = HeaderMap::new();
     for (name, value) in pairs {
         let name = HeaderName::from_bytes(name.trim().as_bytes())
             .map_err(|_| PlayerError::Network("invalid HTTP header name".into()))?;
+        if OF_THE_REQUEST.contains(&name) {
+            continue;
+        }
         let mut value = HeaderValue::from_str(value.trim())
             .map_err(|_| PlayerError::Network(format!("invalid value for HTTP header {name}")))?;
         value.set_sensitive(true);
