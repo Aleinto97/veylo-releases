@@ -398,6 +398,7 @@ pub fn decodes() -> Result<DecodeCaps> {
         vp9,
         av1,
         older: CodecDecode::default(),
+        vc1: CodecDecode::default(),
     })
 }
 

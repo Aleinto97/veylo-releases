@@ -8,14 +8,12 @@
 #![allow(non_upper_case_globals)]
 
 use std::collections::HashMap;
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use super::ffi::{self, *};
-use super::vaapi::{
-    copy_plane, hw_err, Display, Readback, ReadbackTrial, SeekFloor, SLICE_HEADER_PREFIX,
-};
+use super::readback::{Picture, Reader};
+use super::vaapi::{hw_err, Display, SeekFloor, SEEK_EMIT_MARGIN_SECS, SLICE_HEADER_PREFIX};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::hevc::{
     is_slice, is_sub_layer_non_ref, HevcNalHeader, ParsedNal, Pps, SliceSegmentHeader, Sps, Vps,
@@ -24,7 +22,7 @@ use crate::bitstream::hevc::{
 use crate::bitstream::hevc_dpb::{CurrentPicture, HevcDpb, HevcPicture, Reference, RpsCurr};
 use crate::bitstream::{packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits};
 use crate::{
-    ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
+    ColorSpace, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
     VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
 
@@ -137,14 +135,6 @@ struct Session {
 }
 
 impl Session {
-    fn bytes_per_sample(&self) -> usize {
-        if self.fourcc == VA_FOURCC_P010 {
-            2
-        } else {
-            1
-        }
-    }
-
     fn pixel_format(&self) -> PixelFormat {
         if self.fourcc == VA_FOURCC_P010 {
             PixelFormat::P010
@@ -206,18 +196,7 @@ struct PendingPicture {
 /// Hardware HEVC decoder over VA-API (Main and Main10).
 pub struct VaapiHevcDecoder {
     session: Option<Session>,
-    /// The session's image for `vaGetImage`, created on first use and
-    /// reused for every frame until the session changes.
-    image: Option<VAImage>,
-    /// The CPU readback path in use (the one decided, or tried last).
-    readback: Readback,
-    /// Picks between the paths on each session's first frames read back.
-    trial: ReadbackTrial,
-    /// `vaDeriveImage` read a frame back in this session, so it can take
-    /// over if `vaGetImage` fails.
-    derive_works: bool,
-    /// `vaGetImage` was forced (test hook): kept across sessions.
-    forced_copy: bool,
+    reader: Reader,
     name: String,
     /// 0 = Annex B input, otherwise the `hvcC` length-prefix size.
     nal_length_size: u8,
@@ -243,9 +222,9 @@ pub struct VaapiHevcDecoder {
     track_signal: ColorSignal,
     /// What the SEI messages said so far.
     light: StreamLight,
-    /// [`Self::light`] when the picture in each surface was decoded: it
-    /// is output later, when the next scene's peak may be in force.
-    picture_hdr: HashMap<VASurfaceID, HdrMetadata>,
+    /// The colours of the picture on each surface: it is output later, when
+    /// another sequence's (the next scene's peak) may be in force.
+    colors: HashMap<VASurfaceID, PictureColor>,
     /// Dolby Vision Profile 5: every picture is IPT-PQ-c2.
     dolby_vision_ipt: bool,
     /// Apple AVD: pictures over [`AVD_MAX_HEVC_SLICE_BYTES`] are refused.
@@ -297,11 +276,7 @@ impl VaapiHevcDecoder {
         let name = format!("vaapi-hevc ({}, {vendor})", display.device_path);
         let mut dec = Self {
             session: None,
-            image: None,
-            readback: Readback::Derive,
-            trial: ReadbackTrial::default(),
-            derive_works: false,
-            forced_copy: false,
+            reader: Reader::default(),
             name,
             nal_length_size: units.nal_length_size,
             vps: HashMap::new(),
@@ -317,7 +292,7 @@ impl VaapiHevcDecoder {
             track_signal: ColorSignal::from_track(track),
             dolby_vision_ipt: track.dolby_vision_ipt(),
             light: StreamLight::default(),
-            picture_hdr: HashMap::new(),
+            colors: HashMap::new(),
             is_apple_avd,
             buffer_scratch: Vec::new(),
             zc,
@@ -450,12 +425,10 @@ impl VaapiHevcDecoder {
     }
 
     fn destroy_session(&mut self) {
+        self.reader.end_session(&self.display);
         let api = self.display.api.clone();
         let dpy = self.dpy();
         unsafe {
-            if let Some(img) = self.image.take() {
-                (api.vaDestroyImage)(dpy, img.image_id);
-            }
             if let Some(mut s) = self.session.take() {
                 (api.vaDestroyContext)(dpy, s.context);
                 (api.vaDestroySurfaces)(dpy, s.surfaces.as_mut_ptr(), s.surfaces.len() as c_int);
@@ -465,13 +438,7 @@ impl VaapiHevcDecoder {
         // Exported dma-bufs keep their own storage; nothing to hold back.
         self.zc.release_all();
         self.seek_held = None;
-        // A new session (size, bit depth, fourcc) can favour the other
-        // path: time both again on its first frames.
-        self.derive_works = false;
-        if !self.forced_copy {
-            self.trial = ReadbackTrial::default();
-            self.readback = Readback::Derive;
-        }
+        self.colors.clear();
     }
 
     /// Make sure VA config/context/surfaces match `sps`. A configuration
@@ -715,7 +682,10 @@ impl VaapiHevcDecoder {
             self.seek_held = None;
         }
         self.submit(&pic, &cur, surface)?;
-        self.picture_hdr.insert(surface, self.light.metadata);
+        if let Some(s) = self.session.as_ref() {
+            let color = self.picture_color(s);
+            self.colors.insert(surface, color);
+        }
         let out = self.dpb.end_picture(cur, surface, pic.pts_secs);
         for p in out {
             self.output(p, frames)?;
@@ -1080,266 +1050,45 @@ impl VaapiHevcDecoder {
         result
     }
 
-    /// Sync `pic`'s surface and copy it out as an NV12 / P010 [`VideoFrame`].
     /// Output `pic` as a DMA-BUF (during `decode_dmabuf`) or a CPU copy.
     /// Exports carry the cropped size and the window's top-left corner.
     fn emit(&mut self, pic: &HevcPicture) -> Result<Decoded> {
+        let s = self
+            .session
+            .as_ref()
+            .ok_or_else(|| hw_err("no VA session"))?;
+        let color = self.colors.get(&pic.id).copied();
+        let color = color.unwrap_or_else(|| self.picture_color(s));
         if self.zc.active {
-            let s = self
-                .session
-                .as_ref()
-                .ok_or_else(|| hw_err("no VA session"))?;
             let info = ExportInfo {
                 display_width: s.width,
                 display_height: s.height,
                 pts_secs: pic.pts_secs,
                 format: s.pixel_format(),
-                color: self.picture_color(s, pic.id),
+                color,
                 crop_origin: (s.crop_left, s.crop_top),
                 chroma_location: crate::ChromaLocation::default(),
             };
-            return Ok(Decoded::DmaBuf(self.zc.export(
-                &self.display,
-                pic.id,
-                info,
-            )?));
+            let frame = self.zc.export(&self.display, pic.id, info)?;
+            return Ok(Decoded::DmaBuf(frame));
         }
-        self.read_frame(pic).map(Decoded::Frame)
-    }
-
-    /// Sync `pic`'s surface and copy it out as an NV12 / P010 [`VideoFrame`],
-    /// timing the readback paths on the session's first frames (see
-    /// [`ReadbackTrial`]). Some drivers back the derived mapping with
-    /// uncached or tiled memory that CPU reads crawl through, while
-    /// `vaGetImage` has the GPU write a linear, cacheable image.
-    fn read_frame(&mut self, pic: &HevcPicture) -> Result<VideoFrame> {
-        let surface = pic.id;
-        unsafe {
-            let status = (self.api().vaSyncSurface)(self.dpy(), surface);
-            self.display.check(status, "vaSyncSurface")?;
-        }
-        let trial = self.trial.next();
-        let path = trial.unwrap_or(self.readback);
-        if path == Readback::GetImage && trial.is_some() {
-            // Creating the image is a one-time setup cost, not the path's.
-            if let Err(e) = self.ensure_image() {
-                log::info!("vaCreateImage failed ({e}), keeping vaDeriveImage");
-                self.trial.stop();
-                self.readback = Readback::Derive;
-                return self.read_derived_or_copied(surface, pic.pts_secs);
-            }
-        }
-        let started = Instant::now();
-        let frame = match path {
-            Readback::Derive => match self.derive_frame(surface, pic.pts_secs) {
-                Some(frame) => frame,
-                None => {
-                    self.trial.stop();
-                    self.readback = Readback::GetImage;
-                    return self.get_image_frame(surface, pic.pts_secs);
-                }
-            },
-            Readback::GetImage => match self.get_image_frame(surface, pic.pts_secs) {
-                Ok(frame) => frame,
-                // Derive already read this session's frames: keep it.
-                Err(e) if self.derive_works && !self.forced_copy => {
-                    log::info!("vaGetImage failed ({e}), keeping vaDeriveImage");
-                    self.trial.stop();
-                    self.readback = Readback::Derive;
-                    return self.read_derived_or_copied(surface, pic.pts_secs);
-                }
-                Err(e) => return Err(e),
-            },
+        let picture = Picture {
+            surface: pic.id,
+            fourcc: s.fourcc,
+            coded: (s.coded_width, s.coded_height),
+            origin: (s.crop_left, s.crop_top),
+            size: (s.width, s.height),
+            pts_secs: pic.pts_secs,
+            color,
         };
-        let took = started.elapsed();
-        self.readback = path;
-        if let Some(keep) = self.trial.record(path, took) {
-            let (derive, get_image) = self.trial.medians();
-            log::info!(
-                "VA HEVC readback: vaDeriveImage {:.2} ms, vaGetImage {:.2} ms per frame: keeping {}",
-                derive.as_secs_f64() * 1e3,
-                get_image.as_secs_f64() * 1e3,
-                readback_name(keep)
-            );
-            if std::env::var_os("VEYLO_PROFILE").is_some() {
-                let p010 = self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.fourcc == VA_FOURCC_P010);
-                let bits = if p010 { 10 } else { 8 };
-                eprintln!("{}", readback_profile_line(bits, derive, get_image, keep));
-            }
-            self.readback = keep;
-        }
-        Ok(frame)
+        self.reader.read(&self.display, &picture).map(Decoded::Frame)
     }
 
-    /// Read back through `vaDeriveImage`, or `vaGetImage` for good if the
-    /// driver cannot derive an image of the session's format.
-    fn read_derived_or_copied(
-        &mut self,
-        surface: VASurfaceID,
-        pts_secs: f64,
-    ) -> Result<VideoFrame> {
-        if let Some(frame) = self.derive_frame(surface, pts_secs) {
-            return Ok(frame);
-        }
-        self.readback = Readback::GetImage;
-        self.get_image_frame(surface, pts_secs)
-    }
-
-    /// Map `surface` with `vaDeriveImage` and copy it out; `None` (logged)
-    /// when the driver cannot derive an image of the session's fourcc or
-    /// the copy fails: the caller then reads this frame with `vaGetImage`.
-    fn derive_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Option<VideoFrame> {
-        let fourcc = self.session.as_ref()?.fourcc;
-        let dpy = self.dpy();
-        let mut image = VAImage::default();
-        let status = unsafe { (self.api().vaDeriveImage)(dpy, surface, &mut image) };
-        if status != VA_STATUS_SUCCESS {
-            log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
-            return None;
-        }
-        let frame = if image.format.fourcc == fourcc {
-            match self.copy_image(&image, surface, pts_secs) {
-                Ok(frame) => Some(frame),
-                Err(e) => {
-                    log::info!("vaDeriveImage readback failed ({e}), using vaGetImage");
-                    None
-                }
-            }
-        } else {
-            log::info!(
-                "vaDeriveImage gave fourcc {:#x} (wanted {fourcc:#x}), using vaGetImage",
-                image.format.fourcc
-            );
-            None
-        };
-        unsafe {
-            (self.api().vaDestroyImage)(dpy, image.image_id);
-        }
-        self.derive_works |= frame.is_some();
-        frame
-    }
-
-    /// The session's NV12 / P010 image for `vaGetImage`, created on first use.
-    fn ensure_image(&mut self) -> Result<VAImage> {
-        if let Some(img) = self.image {
-            return Ok(img);
-        }
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| hw_err("no VA session"))?;
-        let (fourcc, w, h) = (session.fourcc, session.coded_width, session.coded_height);
-        let dpy = self.dpy();
-        let mut format = self
-            .display
-            .image_format(fourcc, image_bits_per_pixel(fourcc));
-        let mut image = VAImage::default();
-        unsafe {
-            let status =
-                (self.api().vaCreateImage)(dpy, &mut format, w as c_int, h as c_int, &mut image);
-            self.display.check(status, "vaCreateImage")?;
-        }
-        self.image = Some(image);
-        Ok(image)
-    }
-
-    /// Copy `surface` into the session image with `vaGetImage`, then out.
-    fn get_image_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<VideoFrame> {
-        let image = self.ensure_image()?;
-        let dpy = self.dpy();
-        unsafe {
-            let status = (self.api().vaGetImage)(
-                dpy,
-                surface,
-                0,
-                0,
-                image.width as c_uint,
-                image.height as c_uint,
-                image.image_id,
-            );
-            self.display.check(status, "vaGetImage")?;
-        }
-        self.copy_image(&image, surface, pts_secs)
-    }
-
-    fn copy_image(
-        &self,
-        image: &VAImage,
-        surface: VASurfaceID,
-        pts_secs: f64,
-    ) -> Result<VideoFrame> {
-        let s = self
-            .session
-            .as_ref()
-            .ok_or_else(|| hw_err("no VA session"))?;
-        if image.num_planes < 2 {
-            return Err(hw_err(format!(
-                "{:#x} image has {} planes",
-                image.format.fourcc, image.num_planes
-            )));
-        }
-        let bps = s.bytes_per_sample();
-        let (w, h) = (s.width as usize, s.height as usize);
-        let (cl, ct) = ((s.crop_left as usize & !1) * bps, s.crop_top as usize & !1);
-        let (yp, uvp) = (image.pitches[0] as usize, image.pitches[1] as usize);
-        let (yo, uvo) = (image.offsets[0] as usize, image.offsets[1] as usize);
-        let y_row = w * bps;
-        let uv_row = w.div_ceil(2) * 2 * bps;
-        let uv_h = h.div_ceil(2);
-        let size = image.data_size as usize;
-        let y_end = yo + (ct + h - 1) * yp + cl + y_row;
-        let uv_end = uvo + (ct / 2 + uv_h - 1) * uvp + cl + uv_row;
-        if (cl + y_row) > yp || (cl + uv_row) > uvp || y_end > size || uv_end > size {
-            return Err(hw_err(format!(
-                "VA image layout too small: pitches {yp}/{uvp}, offsets {yo}/{uvo}, size {size} for {w}x{h}"
-            )));
-        }
-        let api = self.api();
-        let dpy = self.dpy();
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            self.display
-                .check((api.vaMapBuffer)(dpy, image.buf, &mut ptr), "vaMapBuffer")?;
-        }
-        if ptr.is_null() {
-            unsafe {
-                (api.vaUnmapBuffer)(dpy, image.buf);
-            }
-            return Err(hw_err("vaMapBuffer returned a null pointer"));
-        }
-        // SAFETY: the driver mapped `data_size` bytes at `ptr` until unmap;
-        // every row read below was bounds-checked against data_size.
-        let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        let y_plane = copy_plane(&data[yo + ct * yp + cl..], yp, h, y_row);
-        let uv_plane = copy_plane(&data[uvo + ct / 2 * uvp + cl..], uvp, uv_h, uv_row);
-        unsafe {
-            (api.vaUnmapBuffer)(dpy, image.buf);
-        }
-        Ok(zerocopy::video_frame(
-            s.width,
-            s.height,
-            pts_secs,
-            s.pixel_format(),
-            &self.picture_color(s, surface),
-            y_plane,
-            y_row as u32,
-            uv_plane,
-            uv_row as u32,
-        ))
-    }
-
-    /// Colour description of the picture decoded into `surface` in session
-    /// `s`: the SPS's VUI and SEI HDR metadata over the track's values.
-    fn picture_color(&self, s: &Session, surface: VASurfaceID) -> PictureColor {
+    /// Colour description of a picture decoded now in session `s`: the
+    /// SPS's VUI and SEI HDR metadata over the track's values.
+    fn picture_color(&self, s: &Session) -> PictureColor {
         let color = ColorSignal {
-            hdr_metadata: self
-                .picture_hdr
-                .get(&surface)
-                .copied()
-                .unwrap_or(self.light.metadata),
+            hdr_metadata: self.light.metadata,
             ..s.signal
         }
         .or(&self.track_signal)
@@ -1366,21 +1115,17 @@ impl VaapiHevcDecoder {
         }
     }
 
-    /// Whether frames are read back with `vaDeriveImage` (false once the
-    /// driver forced the `vaCreateImage` + `vaGetImage` copy path, or the
-    /// first frames found that copy faster; during that trial, the path
-    /// the last frame used).
+    /// Whether frames are read back with `vaDeriveImage`
+    /// (see [`super::readback`]).
     pub fn uses_derive_image(&self) -> bool {
-        self.readback == Readback::Derive
+        self.reader.derives()
     }
 
     /// Always read back through `vaGetImage`, in this and later sessions
     /// (test hook for the fallback).
     #[cfg(test)]
     pub(crate) fn force_get_image(&mut self) {
-        self.forced_copy = true;
-        self.trial.stop();
-        self.readback = Readback::GetImage;
+        self.reader.force_get_image();
     }
 
     /// The VA profile in use, once the first SPS configured a session.
@@ -1416,41 +1161,6 @@ impl VaapiHevcDecoder {
 /// clause 3, "sub-layer non-reference picture"). Skipping one leaves the
 /// DPB consistent: such pictures never update `prev_tid0_poc` (8.3.1), and
 /// the next picture's RPS re-derives the reference marking (8.3.2).
-/// `vaCreateImage` bits per pixel of a 4:2:0 image in `fourcc`.
-fn image_bits_per_pixel(fourcc: u32) -> u32 {
-    if fourcc == VA_FOURCC_P010 {
-        24
-    } else {
-        12
-    }
-}
-
-pub(super) fn readback_name(path: Readback) -> &'static str {
-    match path {
-        Readback::Derive => "vaDeriveImage",
-        Readback::GetImage => "vaGetImage",
-    }
-}
-
-/// The `VEYLO_PROFILE` line for a decided readback trial: numbers and
-/// fixed words only.
-fn readback_profile_line(
-    bits: u32,
-    derive: Duration,
-    get_image: Duration,
-    keep: Readback,
-) -> String {
-    format!(
-        "vaapi-hevc readback {bits}-bit median us: derive {} getimage {} keep {}",
-        derive.as_micros(),
-        get_image.as_micros(),
-        match keep {
-            Readback::Derive => "derive",
-            Readback::GetImage => "getimage",
-        }
-    )
-}
-
 fn is_discardable(sps: &Sps, sh: &SliceSegmentHeader) -> bool {
     is_non_ref_hevc(sh.nal_unit_type) && sh.temporal_id >= sps.sps_max_sub_layers_minus1
 }
@@ -1484,6 +1194,10 @@ impl VideoDecoder for VaapiHevcDecoder {
         self.seek.set(None);
         self.seek_held = None;
         Ok(())
+    }
+
+    fn seek_floor_margin(&self) -> f64 {
+        SEEK_EMIT_MARGIN_SECS
     }
 
     /// Its pictures are shown like any other.
@@ -1589,61 +1303,6 @@ impl Drop for VaapiHevcDecoder {
 mod tests {
     use super::super::vaapi::seek_tests::check_seek_floor;
     use super::*;
-
-    #[test]
-    fn copy_plane_fast_unpadded_and_padded() {
-        // Unpadded plane: rows are contiguous.
-        let unpadded: Vec<u8> = (0..12u8).collect();
-        assert_eq!(copy_plane(&unpadded, 4, 3, 4), unpadded);
-
-        // Padded plane: sentinel bytes between rows must be skipped.
-        let padded = [
-            1, 2, 3, 4, 0xAA, 0xBB, // row 0 (pitch 6, row_bytes 4)
-            5, 6, 7, 8, 0xCC, 0xDD, // row 1
-            9, 10, 11, 12, // row 2 (exact end: no trailing padding required)
-        ];
-        assert_eq!(
-            copy_plane(&padded, 6, 3, 4),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        );
-
-        // Empty dimensions return an empty buffer without touching `src`.
-        assert!(copy_plane(&[], 0, 0, 4).is_empty());
-        assert!(copy_plane(&[], 0, 4, 0).is_empty());
-    }
-
-    #[test]
-    #[should_panic(expected = "VA plane pitch smaller than row width")]
-    fn copy_plane_fast_rejects_narrow_pitch() {
-        let _ = copy_plane(&[0; 16], 3, 2, 4);
-    }
-
-    #[test]
-    #[should_panic(expected = "source plane shorter than expected")]
-    fn copy_plane_fast_rejects_short_source() {
-        let _ = copy_plane(&[0; 10], 6, 3, 4);
-    }
-
-    #[test]
-    fn readback_image_formats() {
-        assert_eq!(image_bits_per_pixel(VA_FOURCC_NV12), 12);
-        assert_eq!(image_bits_per_pixel(VA_FOURCC_P010), 24);
-        assert_eq!(readback_name(Readback::Derive), "vaDeriveImage");
-        assert_eq!(readback_name(Readback::GetImage), "vaGetImage");
-    }
-
-    #[test]
-    fn readback_profile_line_is_numeric() {
-        let us = Duration::from_micros;
-        assert_eq!(
-            readback_profile_line(10, us(129_400), us(8_250), Readback::GetImage),
-            "vaapi-hevc readback 10-bit median us: derive 129400 getimage 8250 keep getimage"
-        );
-        assert_eq!(
-            readback_profile_line(8, us(3_000), us(3_100), Readback::Derive),
-            "vaapi-hevc readback 8-bit median us: derive 3000 getimage 3100 keep derive"
-        );
-    }
 
     #[test]
     fn non_reference_nal_types() {

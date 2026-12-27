@@ -1162,6 +1162,7 @@ pub fn decodes() -> Option<DecodeCaps> {
             ..CodecDecode::HARDWARE
         },
         older: CodecDecode::default(),
+        vc1: CodecDecode::default(),
         ..DecodeCaps::ALL_HARDWARE
     })
 }
@@ -1572,6 +1573,8 @@ impl StarfishDecoder {
                 modifier: 0,
                 #[cfg(target_os = "linux")]
                 fd: self.null.try_clone()?.into(),
+                #[cfg(target_os = "linux")]
+                second: None,
                 planes: Vec::new(),
             },
             display_width: t.width,

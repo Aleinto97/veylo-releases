@@ -570,6 +570,8 @@ pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
             "vc1" => "VC-1",
             "mpeg2" => "MPEG-2",
             "mpeg4" => "MPEG-4",
+            "msmpeg4" => "MS MPEG-4",
+            "wmv" => "WMV",
             other => other,
         };
         facts.push(name.to_owned());

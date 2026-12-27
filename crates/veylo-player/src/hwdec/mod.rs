@@ -17,6 +17,8 @@ mod dmabuf;
 #[cfg(target_os = "linux")]
 mod ffi;
 #[cfg(target_os = "linux")]
+mod readback;
+#[cfg(target_os = "linux")]
 mod vaapi;
 #[cfg(target_os = "linux")]
 mod vaapi_av1;

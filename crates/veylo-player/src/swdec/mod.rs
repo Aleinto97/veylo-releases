@@ -92,10 +92,10 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
     codecs
 }
 
-/// Whether the codecs of old discs and files (VC-1, MPEG-2) decode here: only
-/// libavcodec has them.
-pub fn decodes_older() -> bool {
-    ["vc1", "mpeg2"]
+/// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
+/// here: only libavcodec has them, and some systems leave out a few.
+pub fn decodes_all(names: &[&str]) -> bool {
+    names
         .iter()
         .all(|id| libavcodec::supports(&VideoCodec::Unknown((*id).into())))
 }
@@ -2795,6 +2795,141 @@ mod tests {
             "sw-hevc (libavcodec)",
             PixelFormat::Nv12,
         );
+    }
+
+    /// OpenH264 takes every stream and says nothing where it can do nothing
+    /// with one: it is not opened for those.
+    #[test]
+    fn openh264_is_not_opened_for_what_it_cannot_decode() {
+        if !openh264::available() {
+            skip("libopenh264 is not installed");
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        for (args, pix_fmt, fine) in [
+            (&["-c:v", "libx264"][..], "yuv420p", true),
+            (&["-c:v", "libx264"], "yuv420p10le", false),
+            (&["-c:v", "libx264"], "yuv422p", false),
+            (&["-c:v", "libx264", "-x264-params", "interlaced=1"], "yuv420p", false),
+        ] {
+            let Some(clip) = make_clip(args, pix_fmt, 0.2, &mut files) else {
+                skip("this libx264 does not encode it");
+                continue;
+            };
+            let opened = open_openh264(&clip.track);
+            assert_eq!(opened.is_ok(), fine, "{pix_fmt} {args:?}");
+            // Without a record the first keyframe tells.
+            let mut track = clip.track.clone();
+            let sets = bitstream::TrackUnits::of(&track).unwrap().annexb(|_| true);
+            track.extra_data.clear();
+            let mut first = clip.packets[0].clone();
+            first.data = [sets, bitstream::avcc_to_annexb(&first.data, 4).unwrap()].concat();
+            let decoded = open_openh264(&track).unwrap().decode(&first);
+            let refused = matches!(decoded, Err(PlayerError::UnsupportedCodec(_)));
+            assert_eq!(refused, !fine, "in band: {pix_fmt} {args:?}");
+        }
+    }
+
+    /// MPEG-2 says its shape in the stream, and a transport stream nowhere
+    /// else: 16:9 on 720x576 must not come out thin.
+    #[test]
+    fn the_shape_of_mpeg2_pictures_comes_with_them() {
+        if !lavc(VideoCodec::Unknown("mpeg2".into()), "mpeg2video") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        for (size, aspect, want) in [("720x576", "16:9", (64, 45)), ("720x576", "4:3", (16, 15))] {
+            let ts = temp_path(&mut files, "ts");
+            assert!(run(Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc=size={size}:rate=25"))
+                .args(["-t", "0.4", "-c:v", "mpeg2video", "-aspect", aspect])
+                .arg(&ts)));
+            let (packets, track) = demux_video(&ts);
+            let mut dec = open_software(&track).expect("open MPEG-2");
+            let frames = decode_all(dec.as_mut(), &packets);
+            assert!(!frames.is_empty());
+            assert!(frames.iter().all(|f| f.sar == want), "{aspect}: {:?}", frames[0].sar);
+        }
+    }
+
+    /// The headers of a VC-1 stream, which its decoder wants when it opens.
+    const VC1_HEADERS: [u8; 41] = [
+        0, 0, 1, 0x0f, 0xdb, 0xfe, 0x3b, 0xf2, 0x1b, 0xca, 0x3b, 0xf8, 0x86, 0xf1, 0x80, 0xca, 0x02,
+        0x02, 0x03, 0x09, 0xa5, 0xb8, 0xd7, 0x07, 0xfc, 0, 0, 1, 0x0e, 0x5a, 0xc7, 0xfc, 0xef, 0xc8,
+        0x6c, 0x40, 0, 0, 1, 0x0d, 0x11,
+    ];
+
+    #[test]
+    fn vc1_opens_with_the_headers_of_its_container_or_first_packet() {
+        let codec = VideoCodec::Unknown("vc1".into());
+        if !libavcodec::supports(&codec) {
+            skip("this libavcodec has no VC-1");
+            return;
+        }
+        let headers = &VC1_HEADERS[..36];
+        // Matroska (after its reader took the BITMAPINFOHEADER off), MP4
+        // (seven bytes of the box before them), a transport stream (none).
+        for extra in [headers.to_vec(), [&[0xc0, 0, 0, 0, 0, 0, 0][..], headers].concat(), vec![]] {
+            let mut track = test_track(codec.clone());
+            track.extra_data = extra;
+            let mut dec = open_software(&track).unwrap();
+            assert_eq!(dec.name(), "sw-vc1 (libavcodec)");
+            assert!(dec.flush().unwrap().is_empty());
+            dec.reset().unwrap();
+        }
+        // Headers no decoder can use are an error when it opens.
+        let mut track = test_track(codec);
+        track.extra_data = [&[0, 0, 1, 0x0f][..], &[0; 8], &[0, 0, 1, 0x0e, 0]].concat();
+        assert!(open_software(&track).is_err());
+    }
+
+    /// `VEYLO_VC1_SAMPLES`: a folder with VC-1 streams (FFmpeg's test suite
+    /// has some). Each is put into Matroska and a transport stream and must
+    /// come out as FFmpeg decodes it.
+    #[test]
+    #[ignore = "needs VC-1 samples"]
+    fn vc1_samples_decode_like_ffmpeg() {
+        let folder = std::env::var("VEYLO_VC1_SAMPLES").expect("VEYLO_VC1_SAMPLES");
+        for sample in std::fs::read_dir(folder).unwrap().flatten() {
+            let mut files = TempFiles(Vec::new());
+            let ffmpeg = || {
+                let mut c = Command::new("ffmpeg");
+                c.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]);
+                c
+            };
+            for container in ["mkv", "ts"] {
+                let (film, raw) = (temp_path(&mut files, container), temp_path(&mut files, "yuv"));
+                assert!(run(ffmpeg().arg(sample.path()).args(["-c", "copy"]).arg(&film)));
+                assert!(run(ffmpeg()
+                    .arg(&film)
+                    .args(["-fps_mode", "passthrough", "-pix_fmt", "nv12", "-f", "rawvideo"])
+                    .arg(&raw)));
+                let (packets, track) = demux_video(&film);
+                assert_eq!(track.codec, VideoCodec::Unknown("vc1".into()));
+                let mut dec = open_software(&track).expect("open VC-1");
+                let mut frames = Vec::new();
+                for p in &packets {
+                    frames.extend(dec.decode(p).unwrap_or_default());
+                }
+                frames.extend(dec.flush().unwrap());
+                let (w, h) = (frames[0].width as usize, frames[0].height as usize);
+                let reference = std::fs::read(&raw).unwrap();
+                let want: Vec<&[u8]> = reference.chunks_exact(w * h * 3 / 2).collect();
+                let same = frames
+                    .iter()
+                    .zip(&want)
+                    .filter(|(f, r)| f.y_plane == r[..w * h] && f.uv_plane == r[w * h..])
+                    .count();
+                eprintln!(
+                    "{:?} in {container}: {} pictures of {}, {same} the same",
+                    sample.file_name(),
+                    frames.len(),
+                    want.len()
+                );
+                assert_eq!((frames.len(), same), (want.len(), want.len()));
+            }
+        }
     }
 
     /// Some Matroska files have Annex B parameter sets where the `avcC` or

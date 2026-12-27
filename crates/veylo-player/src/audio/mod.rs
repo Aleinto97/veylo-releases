@@ -5753,23 +5753,34 @@ mod tests {
     /// Regression: the sound set later put the clock forward at every start.
     #[test]
     fn a_later_sound_begins_with_silence() {
-        for from in [100.0, 0.0] {
+        let begin = |from: f64| {
             let clock = running_clock();
-            clock.set_time(from);
             let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+            let sound = wave(from, 1.0, 2, |_| 0.5);
             inner.set_delay(0.3);
+            let began = Instant::now();
+            clock.set_time(from);
             inner.begin_at(from, from);
-            inner.push(&wave(from, 1.0, 2, |_| 0.5)).unwrap();
-            let mut out = vec![9.0f32; 480 * 2];
-            for _ in 0..29 {
-                inner.render(&mut out, 0.0);
+            inner.push(&sound).unwrap();
+            let blocks: Vec<_> = (0..31)
+                .map(|_| {
+                    let mut out = vec![9.0f32; 480 * 2];
+                    inner.render(&mut out, 0.0);
+                    (out, clock.current_time())
+                })
+                .collect();
+            // The clock runs on while the machine does something else, and
+            // what is late by then is left out: such a run tells nothing.
+            (began.elapsed() < Duration::from_millis(9)).then_some(blocks)
+        };
+        for from in [100.0, 0.0] {
+            let blocks = (0..500).find_map(|_| begin(from)).expect("a quiet moment");
+            for (out, time) in &blocks[..29] {
                 assert!(out.iter().all(|&s| s == 0.0));
                 // (Blocks come at once here; the clock is told each time.)
-                assert!(clock.current_time() < from + 0.31);
+                assert!(*time < from + 0.31);
             }
-            inner.render(&mut out, 0.0);
-            inner.render(&mut out, 0.0);
-            assert!(out.iter().all(|&s| s == 0.5));
+            assert!(blocks[30].0.iter().all(|&s| s == 0.5));
         }
     }
 

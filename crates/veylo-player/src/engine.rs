@@ -134,6 +134,10 @@ const SUBTITLE_REFRESH_INTERVAL: Duration = Duration::from_millis(40);
 const CATCH_UP_DROP_STREAK: u32 = 2;
 /// The catch-up skip floor sits this far ahead of the clock.
 const CATCH_UP_FLOOR_LEAD_SECS: f64 = 0.015;
+/// While catching up, pictures later than this are not worth taking out of
+/// the decoder: less than the lateness from which on they are dropped
+/// ([`crate::sync::LATE_THRESHOLD_SECS`]), or it would never catch up.
+const CATCH_UP_SHOWN_LATE_SECS: f64 = 0.060;
 /// Audio packets this far before a seek floor are skipped undecoded; the
 /// margin warms the decoder up (MDCT overlap, priming) for the floor.
 const PRE_FLOOR_AUDIO_SKIP_SECS: f64 = 0.1;
@@ -5996,11 +6000,17 @@ impl Worker {
         self.seek_preview = None;
         self.sound_floor = None;
         // A seek past the last picture: show the last one there is.
-        if self.seek_floor.take().is_some() {
+        if let Some(floor) = self.seek_floor.take() {
             self.back_step = false;
             self.clear_decoder_seek_floor();
+            let last = self.last_video_read_pts.filter(|_| self.video_dec.is_some());
             if let Some(frame) = self.floor_holdback.take() {
                 self.queue.push_back(frame);
+            } else if let Some(last) = last.filter(|t| t + SEEK_FLOOR_TOLERANCE_SECS < floor) {
+                // The decoder gave out nothing from before the target: once
+                // more, to that picture.
+                self.seek_to(last);
+                return;
             }
         }
         if self.queue.is_empty() {
@@ -6371,9 +6381,13 @@ impl Worker {
             return;
         }
         let floor = self.clock.current_time() + CATCH_UP_FLOOR_LEAD_SECS;
+        let late = CATCH_UP_SHOWN_LATE_SECS * self.clock.speed().max(1.0);
         if let Some(dec) = self.video_dec.as_mut() {
             if floor.is_finite() {
-                dec.set_seek_floor(Some(floor));
+                // (A decoder that keeps pictures from before a seek's target
+                // must not do so here.)
+                let margin = (dec.seek_floor_margin() - late).max(0.0);
+                dec.set_seek_floor(Some(floor + margin));
                 self.catch_up_floor = true;
             }
         }
@@ -7148,6 +7162,8 @@ mod tests {
                 modifier: 0,
                 #[cfg(target_os = "linux")]
                 fd,
+                #[cfg(target_os = "linux")]
+                second: None,
                 #[cfg(target_os = "android")]
                 hardware_buffer: None,
                 #[cfg(target_os = "android")]
@@ -7160,10 +7176,12 @@ mod tests {
                     DmaBufPlane {
                         offset: 0,
                         pitch: 128,
+                        object: 0,
                     },
                     DmaBufPlane {
                         offset: 4096,
                         pitch: 128,
+                        object: 0,
                     },
                 ],
             },
@@ -7687,6 +7705,91 @@ mod tests {
         assert_eq!(w.seek_floor, None);
         assert_eq!(take(&floors), vec![None]);
         assert!((w.queue[0].pts_secs() - 1.96).abs() < 1e-9);
+    }
+
+    /// A decoder that gives out nothing from before a seek's target, or keeps
+    /// the last `margin` seconds before it.
+    struct StrictDecoder {
+        of: FakeDecoder,
+        floor: Option<f64>,
+        margin: f64,
+    }
+
+    impl VideoDecoder for StrictDecoder {
+        fn name(&self) -> &str {
+            "strict"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            let mut out = self.of.decode(packet)?;
+            out.retain(|f| self.floor.is_none_or(|floor| f.pts_secs + self.margin >= floor));
+            Ok(out)
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
+            self.floor = floor_secs;
+            self.of.set_seek_floor(floor_secs);
+        }
+        fn seek_floor_margin(&self) -> f64 {
+            self.margin
+        }
+    }
+
+    /// [`manual_worker`] with such a decoder, and its floors.
+    fn strict_worker(secs: f64, margin: f64) -> (BuiltWorker, Floors) {
+        let (mut b, ..) = manual_worker(secs);
+        let floors: Floors = Arc::default();
+        b.worker.video_dec = Some(Box::new(StrictDecoder {
+            of: FakeDecoder {
+                dmabuf: false,
+                fail: None,
+                fail_msg: "",
+                decodes: Arc::default(),
+                floors: Arc::clone(&floors),
+            },
+            floor: None,
+            margin,
+        }));
+        (b, floors)
+    }
+
+    #[test]
+    fn a_seek_past_the_last_picture_finds_it_with_every_decoder() {
+        let (mut b, floors) = strict_worker(2.0, 0.0);
+        let w = &mut b.worker;
+        w.seek_to(5.0);
+        let started = Instant::now();
+        while w.queue.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "no picture");
+            w.read_packet();
+            w.decode_pending_video();
+        }
+        assert!((w.queue[0].pts_secs() - 1.96).abs() < 1e-9);
+        assert_eq!(take(&floors), vec![Some(2.0), None, Some(1.96), None]);
+        assert_eq!(w.seek_floor, None);
+    }
+
+    /// While catching up nothing comes out that would be dropped as late all
+    /// the same, whatever the decoder keeps from before a seek's target.
+    #[test]
+    fn catching_up_leaves_out_what_is_late_already() {
+        for (margin, more) in [(0.0, 0.0), (0.15, 0.09)] {
+            let (mut b, floors) = strict_worker(2.0, margin);
+            let w = &mut b.worker;
+            w.clock.set_paused(true);
+            w.clock.set_time(1.0);
+            w.seek_floor = None;
+            w.note_late_drop();
+            assert!(take(&floors).is_empty(), "one is no streak");
+            w.note_late_drop();
+            let told = take(&floors)[0].unwrap();
+            let want = 1.0 + CATCH_UP_FLOOR_LEAD_SECS + more;
+            assert!((told - want).abs() < 1e-3, "{told} for {margin}");
+        }
     }
 
     /// A decoder whose pictures may be shown on the way to a seek's target.

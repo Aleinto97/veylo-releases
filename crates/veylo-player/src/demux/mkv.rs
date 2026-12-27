@@ -993,19 +993,55 @@ fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
     cues
 }
 
-fn video_codec(id: &str) -> VideoCodec {
-    match id {
-        "V_MPEG4/ISO/AVC" => VideoCodec::H264,
-        "V_MPEGH/ISO/HEVC" => VideoCodec::Hevc,
-        "V_AV1" => VideoCodec::Av1,
-        "V_VP9" => VideoCodec::Vp9,
-        "V_MPEG2" => VideoCodec::Unknown("mpeg2".into()),
-        "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => {
-            VideoCodec::Unknown("mpeg4".into())
-        }
-        "V_VP8" => VideoCodec::Unknown("vp8".into()),
-        other => VideoCodec::Unknown(other.to_string()),
-    }
+/// A film's codec by Matroska's name for it: "avc", "hevc", "vp9", "av1", or
+/// one of the old ones, as [`VideoCodec::Unknown`] names them ("vp8", "mpeg2",
+/// "mpeg4", "vc1"). A film that was an AVI has Windows' name for it, in the
+/// BITMAPINFOHEADER of its `private` data: "wmv" and "msmpeg4" are decoded by
+/// nothing here.
+pub fn codec_name(id: &str, private: &[u8]) -> Option<&'static str> {
+    Some(match id {
+        "V_MPEG4/ISO/AVC" => "avc",
+        "V_MPEGH/ISO/HEVC" => "hevc",
+        "V_VP9" => "vp9",
+        "V_AV1" => "av1",
+        "V_VP8" => "vp8",
+        // (The decoder of the later one takes both.)
+        "V_MPEG1" | "V_MPEG2" => "mpeg2",
+        "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => "mpeg4",
+        "V_MPEG4/MS/V3" => "msmpeg4",
+        VFW => match &private.get(16..20)?.to_ascii_uppercase()[..] {
+            b"WVC1" => "vc1",
+            b"WMV1" | b"WMV2" | b"WMV3" | b"WMVA" => "wmv",
+            b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" => "mpeg4",
+            b"DIV3" | b"DIV4" | b"MP43" | b"MP42" => "msmpeg4",
+            b"H264" | b"AVC1" | b"X264" => "avc",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// "Video for Windows": the codec is told by a FourCC.
+const VFW: &str = "V_MS/VFW/FOURCC";
+/// The bytes of the BITMAPINFOHEADER in front of such a track's own data.
+const VFW_HEADER: usize = 40;
+
+/// The codec of a track, and what its decoder is told before the first packet.
+fn video_codec(id: &str, private: &[u8]) -> (VideoCodec, Vec<u8>) {
+    let codec = match codec_name(id, private) {
+        Some("avc") => VideoCodec::H264,
+        Some("hevc") => VideoCodec::Hevc,
+        Some("vp9") => VideoCodec::Vp9,
+        Some("av1") => VideoCodec::Av1,
+        Some(old) => VideoCodec::Unknown(old.into()),
+        None => VideoCodec::Unknown(id.to_owned()),
+    };
+    let own = if id == VFW {
+        private.get(VFW_HEADER..).unwrap_or_default()
+    } else {
+        private
+    };
+    (codec, own.to_vec())
 }
 
 fn audio_codec(id: &str) -> AudioCodec {
@@ -1500,17 +1536,10 @@ impl MkvDemuxer {
         };
         let mut video = None;
         if let Some(t) = video_entry {
-            let codec = match t.codec_id.as_str() {
-                "V_MS/VFW/FOURCC"
-                    if t.private.len() >= 20 && t.private[16..20].eq_ignore_ascii_case(b"WVC1") =>
-                {
-                    VideoCodec::Unknown("vc1".into())
-                }
-                id => video_codec(id),
-            };
+            let (codec, extra_data) = video_codec(&t.codec_id, &t.private);
             let nal_length_size = match codec {
-                VideoCodec::H264 => avcc_nal_length_size(&t.private),
-                VideoCodec::Hevc => hvcc_nal_length_size(&t.private),
+                VideoCodec::H264 => avcc_nal_length_size(&extra_data),
+                VideoCodec::Hevc => hvcc_nal_length_size(&extra_data),
                 _ => 0,
             };
             let frame_secs = t.default_duration_ns as f64 / 1e9;
@@ -1527,7 +1556,7 @@ impl MkvDemuxer {
                 },
                 timescale: (1_000_000_000 / scale).max(1) as u32,
                 duration_secs,
-                extra_data: t.private.clone(),
+                extra_data,
                 nal_length_size,
                 color_space: colour.matrix.and_then(h273_matrix),
                 color_range: match colour.range {
@@ -3851,5 +3880,34 @@ pub(crate) mod tests {
                 std::io::Cursor::new(bytes),
             ))?))
         });
+    }
+
+    /// The check before Play reads the same names, so the two agree.
+    #[test]
+    fn films_that_were_avis_are_named_by_their_fourcc() {
+        let private = |fourcc: &[u8; 4]| {
+            let mut p = vec![0u8; 40];
+            p[16..20].copy_from_slice(fourcc);
+            p.extend([0, 0, 1, 0x20, 7]);
+            p
+        };
+        for (fourcc, name) in [
+            (b"XVID", "mpeg4"),
+            (b"divx", "mpeg4"),
+            (b"DX50", "mpeg4"),
+            (b"WVC1", "vc1"),
+            (b"WMV3", "wmv"),
+            (b"DIV3", "msmpeg4"),
+        ] {
+            let (codec, own) = video_codec(VFW, &private(fourcc));
+            assert_eq!(codec, VideoCodec::Unknown(name.into()));
+            assert_eq!(own, [0, 0, 1, 0x20, 7], "{name}: the header is not its own");
+        }
+        assert_eq!(codec_name(VFW, &private(b"MJPG")), None);
+        assert_eq!(codec_name(VFW, &[0; 10]), None);
+        assert_eq!(video_codec("V_MPEG1", &[]).0, VideoCodec::Unknown("mpeg2".into()));
+        assert_eq!(video_codec("V_MPEG4/ISO/AVC", &[1, 100]), (VideoCodec::H264, vec![1, 100]));
+        let (codec, _) = video_codec("V_THEORA", &[]);
+        assert_eq!(codec, VideoCodec::Unknown("V_THEORA".into()));
     }
 }

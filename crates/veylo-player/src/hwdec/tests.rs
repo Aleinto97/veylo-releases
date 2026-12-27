@@ -611,6 +611,58 @@ fn starts_where_a_stream_refreshes_itself() {
     }
 }
 
+/// A channel goes from one sequence to another of the same size: the pictures
+/// still held back for their turn keep the colours they were made with.
+#[test]
+fn pictures_keep_their_colours_across_a_new_sequence() {
+    let (w, h) = (320, 240);
+    let of = |matrix: &str, transfer: &str| format!("colormatrix={matrix}:transfer={transfer}");
+    let halves = [of("bt709", "bt709"), of("bt2020nc", "smpte2084")];
+    let check = |label: &str, first: usize, got: Vec<VideoFrame>| {
+        assert!(first > 4 && got.len() > first + 4, "{label}: {first} of {}", got.len());
+        for (i, frame) in got.iter().enumerate() {
+            let want = if i < first {
+                (ColorSpace::Bt709, TransferFunction::Sdr)
+            } else {
+                (ColorSpace::Bt2020, TransferFunction::Pq)
+            };
+            assert_eq!((frame.color_space, frame.transfer), want, "{label}: picture {i}");
+        }
+    };
+    if ready() {
+        let mut files = TempFiles(Vec::new());
+        let clips = halves.each_ref().map(|colors| {
+            let x264 = format!("aud=1:bframes=3:b-pyramid=none:scenecut=0:{colors}");
+            make_clip(w, h, 0.4, &["-profile:v", "high", "-x264-params", &x264], &mut files)
+        });
+        let aus: Vec<_> = clips.iter().map(|(stream, _)| access_units(stream)).collect();
+        let packets: Vec<Packet> = aus
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, au)| packet(bitstream::avcc_to_annexb_from(au), i, is_idr(au)))
+            .collect();
+        if let Some(mut dec) = open_decoder(&track(w, h, Vec::new(), 0)) {
+            check("h264", clips[0].1.len(), decode_all(dec.as_mut(), &packets));
+        }
+    }
+    if hevc_ready() {
+        let mut files = TempFiles(Vec::new());
+        let clips = halves.each_ref().map(|colors| {
+            let x265 = format!("bframes=3:keyint=60:scenecut=0:repeat-headers=1:{colors}");
+            make_hevc_clip(w, h, 0.4, false, &x265, None, &mut files)
+        });
+        let aus: Vec<_> = clips
+            .iter()
+            .flat_map(|(stream, _)| hevc_access_units(stream))
+            .collect();
+        if let Some(mut dec) = open_decoder(&hevc_track(w, h, Vec::new(), 0)) {
+            let got = decode_all(dec.as_mut(), &annexb_packets(&aus));
+            check("hevc", clips[0].1.len(), got);
+        }
+    }
+}
+
 /// Both readback paths (vaDeriveImage and vaCreateImage + vaGetImage)
 /// produce identical, correct frames.
 #[test]

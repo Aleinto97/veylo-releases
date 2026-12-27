@@ -118,9 +118,11 @@ pub struct DecodeCaps {
     pub hevc: CodecDecode,
     pub vp9: CodecDecode,
     pub av1: CodecDecode,
-    /// VC-1 and MPEG-2 (discs of the first years), MPEG-4 and VP8. No hardware
-    /// path here takes them.
+    /// MPEG-2 (discs of the first years), MPEG-4 and VP8. No hardware path
+    /// here takes them.
     pub older: CodecDecode,
+    /// VC-1, likewise: Fedora's libavcodec has the others and not this.
+    pub vc1: CodecDecode,
 }
 
 impl DecodeCaps {
@@ -131,6 +133,7 @@ impl DecodeCaps {
         vp9: CodecDecode::HARDWARE,
         av1: CodecDecode::HARDWARE,
         older: CodecDecode::HARDWARE,
+        vc1: CodecDecode::HARDWARE,
     };
 
     /// The same machine with its hardware decoders switched off.
@@ -146,16 +149,18 @@ impl DecodeCaps {
             vp9: sw(self.vp9),
             av1: sw(self.av1),
             older: sw(self.older),
+            vc1: sw(self.vc1),
         }
     }
 
-    fn by_name(&self) -> [(&'static str, CodecDecode); 5] {
+    fn by_name(&self) -> [(&'static str, CodecDecode); 6] {
         [
             ("H.264", self.h264),
             ("HEVC", self.hevc),
             ("VP9", self.vp9),
             ("AV1", self.av1),
-            ("VC-1/MPEG-2", self.older),
+            ("MPEG-2", self.older),
+            ("VC-1", self.vc1),
         ]
     }
 }
@@ -233,7 +238,9 @@ pub fn probe() -> DecodeCaps {
         codec.software_10bit = ten.contains(&name).then_some(limit);
     }
     // These have no 10-bit pictures.
-    caps.older.software = crate::swdec::decodes_older().then_some(limit);
+    let takes = |names: &[&str]| crate::swdec::decodes_all(names).then_some(limit);
+    caps.older.software = takes(&["mpeg2", "mpeg4", "vp8"]);
+    caps.vc1.software = takes(&["vc1"]);
     caps
 }
 
@@ -413,7 +420,7 @@ a line of something else";
         assert_eq!(
             caps.to_string(),
             "H.264 hardware 4096x2304, 10-bit software; HEVC hardware; VP9 none; AV1 none; \
-             VC-1/MPEG-2 none"
+             MPEG-2 none; VC-1 none"
         );
     }
 
@@ -424,7 +431,7 @@ a line of something else";
         println!("{caps}");
         for (name, codec) in caps.by_name() {
             let hw = codec.hardware.or(codec.hardware_10bit);
-            assert!(name != "VC-1/MPEG-2" || hw.is_none(), "{caps}");
+            assert!(!matches!(name, "VC-1" | "MPEG-2") || hw.is_none(), "{caps}");
         }
     }
 }

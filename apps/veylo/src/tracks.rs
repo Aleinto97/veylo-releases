@@ -4,6 +4,8 @@
 //! length) to rank files by what they are, as labels written by add-ons and scrapers are often
 //! wrong.
 
+use veylo_player::demux::mkv::codec_name;
+
 /// One audio track: its language tag as the file has it ("eng", "it", "" when untagged or "und"),
 /// its name ("English commentary"), and whether the container flagged it as commentary.
 #[derive(Clone, Debug, PartialEq)]
@@ -421,7 +423,8 @@ pub fn parse_mp4_tail(
 }
 
 /// Video codec declared in the container header, when readable: "av1", "hevc", "avc", "vp9", or
-/// one of the older ones ("vc1", "mpeg2", "mpeg4", "vp8").
+/// one of the older ones ("vc1", "mpeg2", "mpeg4", "vp8", and "wmv" and "msmpeg4", which nothing
+/// here decodes).
 pub fn video_codec(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska_video_codec(head)
@@ -462,31 +465,12 @@ fn matroska_video_codec(head: &[u8]) -> Option<&'static str> {
                 }
             }
             if video {
-                return matroska_codec(&codec_id?, private);
+                return codec_name(&codec_id?, private);
             }
         }
         return None;
     }
     None
-}
-
-/// A codec by Matroska's name for it. Old ones may be under Windows' name in the `private` part.
-fn matroska_codec(id: &str, private: &[u8]) -> Option<&'static str> {
-    Some(match id {
-        c if c.contains("AV1") => "av1",
-        c if c.contains("HEVC") => "hevc",
-        c if c.contains("AVC") => "avc",
-        "V_VP9" => "vp9",
-        "V_VP8" => "vp8",
-        "V_MPEG1" | "V_MPEG2" => "mpeg2",
-        c if c.starts_with("V_MPEG4/") => "mpeg4",
-        "V_MS/VFW/FOURCC" => match &private.get(16..20)?.to_ascii_uppercase()[..] {
-            b"WVC1" | b"WMV3" | b"WMV2" | b"WMV1" => "vc1",
-            b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"DIV3" => "mpeg4",
-            _ => return None,
-        },
-        _ => return None,
-    })
 }
 
 fn mp4_video_codec(head: &[u8]) -> Option<&'static str> {
@@ -815,7 +799,7 @@ pub fn parse_matroska_slice(
                         }
                     }
                     if video {
-                        codec = codec_id.and_then(|c| matroska_codec(&c, private));
+                        codec = codec_id.and_then(|c| codec_name(&c, private));
                         picture.ten_bit = codec.and_then(|c| ten_bit(c, private));
                         if picture.width > 0 && picture.height > 0 {
                             pic = Some(picture);
@@ -937,7 +921,7 @@ fn matroska_picture(head: &[u8]) -> Option<Picture> {
                 }
             }
             if video {
-                let codec = matroska_codec(&codec_id, private);
+                let codec = codec_name(&codec_id, private);
                 picture.ten_bit = codec.and_then(|c| ten_bit(c, private));
                 found = Some(picture);
                 break;

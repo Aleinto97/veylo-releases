@@ -3992,6 +3992,7 @@ impl FrameLayout {
             let none = DmaBufPlane {
                 offset: 0,
                 pitch: 0,
+                object: 0,
             };
             return Ok(Self {
                 format,
@@ -7855,7 +7856,7 @@ impl EglDmaBufRenderer {
     }
 
     /// `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` over `planes` of the
-    /// frame's buffer. EGL takes its own reference to the dma-buf.
+    /// frame's buffers. EGL takes its own reference to each dma-buf.
     fn create_image(
         &mut self,
         frame: &ZeroCopyFrame,
@@ -7884,19 +7885,24 @@ impl EglDmaBufRenderer {
         let create = egl
             .create_image_khr
             .ok_or_else(|| render_err("no eglCreateImageKHR"))?;
-        let modifier = frame.dmabuf.modifier;
-        let explicit_modifier = modifier != DRM_FORMAT_MOD_INVALID;
-        if explicit_modifier && modifier != DRM_FORMAT_MOD_LINEAR && !self.info.has_dmabuf_modifiers
-        {
+        #[cfg(target_os = "linux")]
+        let buffer_of = |plane: &DmaBufPlane| match &frame.dmabuf.second {
+            Some(second) if plane.object == 1 => (second.fd.as_raw_fd(), second.modifier),
+            _ => (frame.dmabuf.fd.as_raw_fd(), frame.dmabuf.modifier),
+        };
+        // Unreachable off Linux: `import` stops at `dmabuf_import_gap`.
+        #[cfg(not(target_os = "linux"))]
+        let buffer_of = |_: &DmaBufPlane| (-1 as EglInt, frame.dmabuf.modifier);
+        let explicit = |modifier: u64| modifier != DRM_FORMAT_MOD_INVALID;
+        let tiled = planes
+            .iter()
+            .map(|plane| buffer_of(plane).1)
+            .find(|&m| explicit(m) && m != DRM_FORMAT_MOD_LINEAR);
+        if let Some(modifier) = tiled.filter(|_| !self.info.has_dmabuf_modifiers) {
             return Err(render_err(format!(
                 "modifier {modifier:#x} needs EGL_EXT_image_dma_buf_import_modifiers"
             )));
         }
-        #[cfg(target_os = "linux")]
-        let fd = frame.dmabuf.fd.as_raw_fd();
-        // Unreachable off Linux: `import` stops at `dmabuf_import_gap`.
-        #[cfg(not(target_os = "linux"))]
-        let fd: EglInt = -1;
         let mut attribs = vec![
             EGL_WIDTH,
             width as EglInt,
@@ -7906,6 +7912,7 @@ impl EglDmaBufRenderer {
             fourcc as EglInt,
         ];
         for (plane, names) in planes.iter().zip(PLANE_ATTRS) {
+            let (fd, modifier) = buffer_of(plane);
             attribs.extend([
                 names[0],
                 fd,
@@ -7914,7 +7921,7 @@ impl EglDmaBufRenderer {
                 names[2],
                 plane.pitch as EglInt,
             ]);
-            if explicit_modifier && self.info.has_dmabuf_modifiers {
+            if explicit(modifier) && self.info.has_dmabuf_modifiers {
                 attribs.extend([
                     names[3],
                     (modifier & 0xffff_ffff) as u32 as EglInt,
@@ -12917,11 +12924,17 @@ mod tests {
             fourcc: DRM_FORMAT_P010,
             modifier: 0,
             fd: unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) },
+            second: None,
             planes: vec![
-                crate::DmaBufPlane { offset: 0, pitch },
+                crate::DmaBufPlane {
+                    offset: 0,
+                    pitch,
+                    object: 0,
+                },
                 crate::DmaBufPlane {
                     offset: pitch * h,
                     pitch,
+                    object: 0,
                 },
             ],
         };
@@ -14693,6 +14706,7 @@ mod tests {
                 fourcc: frame.dmabuf.fourcc,
                 modifier: frame.dmabuf.modifier,
                 fd: frame.dmabuf.fd.try_clone().expect("dup"),
+                second: None,
                 planes: frame.dmabuf.planes.clone(),
             },
             display,

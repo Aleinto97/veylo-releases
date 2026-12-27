@@ -730,6 +730,17 @@ pub struct DmaBufPlane {
     pub offset: u32,
     /// Row pitch in bytes.
     pub pitch: u32,
+    /// Which buffer it lies in: 0 the export's own, 1 its second one.
+    pub object: u8,
+}
+
+/// The second buffer of an export whose planes do not lie in one.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DmaBufObject {
+    pub fd: std::os::fd::OwnedFd,
+    /// DRM format modifier.
+    pub modifier: u64,
 }
 
 /// A decoded surface exported as a DMA-BUF (e.g. via
@@ -749,6 +760,9 @@ pub struct DmaBufExport {
     pub modifier: u64,
     #[cfg(target_os = "linux")]
     pub fd: std::os::fd::OwnedFd,
+    /// Where chroma has a buffer of its own (NVIDIA's driver).
+    #[cfg(target_os = "linux")]
+    pub second: Option<DmaBufObject>,
     pub planes: Vec<DmaBufPlane>,
     /// Android: the picture is this `AHardwareBuffer` (MediaCodec rendering
     /// into an `AImageReader`) instead of a DMA-BUF; `planes` is empty and
@@ -883,7 +897,6 @@ impl SurfaceLease {
 
     /// When the frame was delivered, as a number that only grows from one
     /// delivery to the next (0: not yet).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn watch_turn(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         std::sync::Arc::clone(&self.0.turn)
     }
@@ -944,6 +957,11 @@ pub trait VideoDecoder: Send {
     /// for a seek and will not be displayed. Backends may skip non-reference
     /// pictures and skip syncing/exporting pre-floor surfaces.
     fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+    /// How long before that floor its pictures still come out: a backend that
+    /// keeps the last ones before a seek's target.
+    fn seek_floor_margin(&self) -> f64 {
+        0.0
+    }
     /// Whether the first picture after a seek may be shown while the ones up
     /// to the target are decoded: it then comes out like any other, the
     /// floor being set only after it. Not for a backend that shows its

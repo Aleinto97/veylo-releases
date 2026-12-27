@@ -194,7 +194,7 @@ impl OpenH264Decoder {
         dec.nal_length_size = units.nal_length_size;
         dec.pre_roll.observe_config(units.units());
         for nal in &units.nals {
-            dec.inspect_nal(nal);
+            dec.inspect_nal(nal)?;
         }
         dec.config = units.annexb(|_| true);
         dec.config_pending = !dec.config.is_empty();
@@ -259,14 +259,26 @@ impl OpenH264Decoder {
         }
     }
 
-    fn inspect_nal(&mut self, nal: &[u8]) {
-        if nal.first().is_some_and(|b| b & 0x1f == NAL_SPS) {
-            if let Ok(parsed) = ParsedNal::new(nal) {
-                if let Ok(sps) = Sps::parse(&parsed.rbsp) {
-                    self.signal = sps.color_signal();
-                }
-            }
+    /// Colours from a parameter set, and whether its pictures are ones this
+    /// library decodes: it takes in every other kind and gives out nothing.
+    fn inspect_nal(&mut self, nal: &[u8]) -> Result<()> {
+        if nal.first().is_none_or(|b| b & 0x1f != NAL_SPS) {
+            return Ok(());
         }
+        let sps = ParsedNal::new(nal).and_then(|parsed| Sps::parse(&parsed.rbsp));
+        let Ok(sps) = sps else { return Ok(()) };
+        let depth = 8 + sps.bit_depth_luma_minus8.max(sps.bit_depth_chroma_minus8);
+        let what = if depth > 8 {
+            format!("{depth}-bit H.264")
+        } else if sps.chroma_format_idc > 1 {
+            "H.264 with more chroma than 4:2:0".to_owned()
+        } else if !sps.frame_mbs_only_flag {
+            "interlaced H.264".to_owned()
+        } else {
+            self.signal = sps.color_signal();
+            return Ok(());
+        };
+        Err(PlayerError::UnsupportedCodec(format!("OpenH264 decodes no {what}")))
     }
 
     /// Whether a seek pre-roll may drop this access unit undecoded.
@@ -383,10 +395,14 @@ impl VideoDecoder for OpenH264Decoder {
             return Ok(Vec::new());
         }
         let mut scan = AuScan::default();
+        let mut taken = Ok(());
         unit.for_each(|nal| {
-            self.inspect_nal(nal);
+            if let Err(e) = self.inspect_nal(nal) {
+                taken = Err(e);
+            }
             self.pre_roll.scan(&mut scan, nal);
         });
+        taken?;
         if self.pre_roll_skips(&scan, packet.pts_secs) {
             self.skipped_decodes += 1;
             return Ok(Vec::new());

@@ -39,7 +39,9 @@
 //! with start codes and the `avcC` / `hvcC` parameter sets go in front of
 //! the first packet (and again after a reset), like the OpenH264 backend,
 //! so no `extradata` field has to be written. Colour comes from the SPS,
-//! HEVC HDR metadata from SEI. VP9 and AV1 packets pass through unchanged.
+//! HDR metadata from SEI. VP9 and AV1 packets pass through unchanged. VC-1
+//! alone wants its headers when it opens: they go in through an
+//! `AVCodecParameters`, out of the container or the first packet with them.
 //! The PTS goes in as integer microseconds in `AVPacket.pts` and comes
 //! back, reordered, in `AVFrame.pts`.
 
@@ -138,6 +140,17 @@ struct FrameHead {
     format: c_int,
 }
 
+/// The leading `AVCodecParameters` fields (`libavcodec/codec_par.h`), the
+/// same in every supported major.
+#[repr(C)]
+struct ParametersHead {
+    codec_type: c_int,
+    codec_id: c_int,
+    codec_tag: u32,
+    extradata: *mut u8,
+    extradata_size: c_int,
+}
+
 /// `AVFrame` up to `pkt_dts` while it still had `int key_frame`.
 #[repr(C)]
 struct FrameWithKeyFrame {
@@ -170,6 +183,8 @@ struct Api {
     avutil_major: u32,
     /// Byte offset of `AVFrame.pts`, confirmed at load.
     frame_pts_offset: usize,
+    /// Byte offset of `AVFrame.sample_aspect_ratio`, where it was found.
+    frame_sar_offset: Option<usize>,
 
     find_decoder_by_name: unsafe extern "C" fn(*const c_char) -> *const AvCodec,
     alloc_context3: unsafe extern "C" fn(*const AvCodec) -> *mut AvCodecContext,
@@ -185,6 +200,11 @@ struct Api {
     frame_alloc: unsafe extern "C" fn() -> *mut AvFrame,
     frame_unref: unsafe extern "C" fn(*mut AvFrame),
     frame_free: unsafe extern "C" fn(*mut *mut AvFrame),
+    parameters_alloc: unsafe extern "C" fn() -> *mut c_void,
+    parameters_free: unsafe extern "C" fn(*mut *mut c_void),
+    parameters_from_context: unsafe extern "C" fn(*mut c_void, *const AvCodecContext) -> c_int,
+    parameters_to_context: unsafe extern "C" fn(*mut AvCodecContext, *const c_void) -> c_int,
+    mallocz: unsafe extern "C" fn(usize) -> *mut c_void,
     opt_set_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int,
     opt_get_int: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int,
     pix_fmt_name: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -282,6 +302,7 @@ impl Api {
                 avcodec_major,
                 avutil_major,
                 frame_pts_offset: 0,
+                frame_sar_offset: None,
                 find_decoder_by_name: symbol_in(&libs, "avcodec_find_decoder_by_name")?,
                 alloc_context3: symbol_in(&libs, "avcodec_alloc_context3")?,
                 free_context: symbol_in(&libs, "avcodec_free_context")?,
@@ -296,6 +317,11 @@ impl Api {
                 frame_alloc: symbol_in(&libs, "av_frame_alloc")?,
                 frame_unref: symbol_in(&libs, "av_frame_unref")?,
                 frame_free: symbol_in(&libs, "av_frame_free")?,
+                parameters_alloc: symbol_in(&libs, "avcodec_parameters_alloc")?,
+                parameters_free: symbol_in(&libs, "avcodec_parameters_free")?,
+                parameters_from_context: symbol_in(&libs, "avcodec_parameters_from_context")?,
+                parameters_to_context: symbol_in(&libs, "avcodec_parameters_to_context")?,
+                mallocz: symbol_in(&libs, "av_mallocz")?,
                 opt_set_int: symbol_in(&libs, "av_opt_set_int")?,
                 opt_get_int: symbol_in(&libs, "av_opt_get_int")?,
                 pix_fmt_name: symbol_in(&libs, "av_get_pix_fmt_name")?,
@@ -304,7 +330,7 @@ impl Api {
                 _avutil: avutil,
             };
             api.check_packet_layout()?;
-            api.frame_pts_offset = api.check_frame_layout()?;
+            (api.frame_pts_offset, api.frame_sar_offset) = api.check_frame_layout()?;
             // FFmpeg logs to stderr; keep only real errors.
             log_set_level(AV_LOG_ERROR);
             Ok(api)
@@ -350,8 +376,10 @@ impl Api {
     }
 
     /// Confirm the `AVFrame` prefix against `av_frame_alloc` defaults and
-    /// return the offset of `pts`.
-    fn check_frame_layout(&self) -> std::result::Result<usize, String> {
+    /// return the offsets of `pts` and of `sample_aspect_ratio`, whose
+    /// default is 0:1 (on 64 bits `pts` alone does not tell the two layouts
+    /// apart).
+    fn check_frame_layout(&self) -> std::result::Result<(usize, Option<usize>), String> {
         // SAFETY: plain allocator; the frame is freed below.
         let mut frame = unsafe { (self.frame_alloc)() };
         if frame.is_null() {
@@ -382,8 +410,15 @@ impl Api {
             let found = candidates
                 .into_iter()
                 .find(|&off| read(off) == AV_NOPTS_VALUE && read(off + 8) == AV_NOPTS_VALUE);
+            let ratio = |off: usize| frame.cast::<u8>().add(off).cast::<[c_int; 2]>().read_unaligned();
+            let sar = [
+                offset_of!(FrameWithoutKeyFrame, sample_aspect_ratio),
+                offset_of!(FrameWithKeyFrame, sample_aspect_ratio),
+            ]
+            .into_iter()
+            .find(|&off| ratio(off) == [0, 1]);
             (self.frame_free)(&mut frame);
-            found.filter(|_| head_ok)
+            found.filter(|_| head_ok).map(|pts| (pts, sar))
         };
         found.ok_or_else(|| {
             format!(
@@ -411,6 +446,47 @@ impl Api {
             let codec = unsafe { (self.find_decoder_by_name)(name.as_ptr()) };
             (!codec.is_null()).then(|| (codec, name.to_str().unwrap_or("?")))
         })
+    }
+
+    /// Gives `ctx`, not opened yet, the stream's headers.
+    fn give_headers(&self, ctx: *mut AvCodecContext, headers: &[u8]) -> Result<()> {
+        /// `AV_INPUT_BUFFER_PADDING_SIZE`: zeros a decoder may read past the end.
+        const PADDING: usize = 64;
+        let len = c_int::try_from(headers.len()).map_err(|_| decode_error("headers too large"))?;
+        // SAFETY: a plain allocator; freed below on every path.
+        let mut params = unsafe { (self.parameters_alloc)() };
+        if params.is_null() {
+            return Err(decode_error("avcodec_parameters_alloc failed"));
+        }
+        // SAFETY: live parameters and context; the head is used only if a
+        // fresh one of this context looks as it should. `extradata` is the
+        // library's own memory, `len` bytes and the padding, and goes with
+        // the parameters.
+        let given = unsafe {
+            let head = params as *mut ParametersHead;
+            let mut r = (self.parameters_from_context)(params, ctx);
+            if r >= 0
+                && (*head).codec_type == 0
+                && (*head).extradata.is_null()
+                && (*head).extradata_size == 0
+            {
+                let copy = (self.mallocz)(headers.len() + PADDING).cast::<u8>();
+                if !copy.is_null() {
+                    std::ptr::copy_nonoverlapping(headers.as_ptr(), copy, headers.len());
+                    (*head).extradata = copy;
+                    (*head).extradata_size = len;
+                    r = (self.parameters_to_context)(ctx, params);
+                }
+            } else {
+                r = r.min(-1);
+            }
+            (self.parameters_free)(&mut params);
+            r
+        };
+        if given < 0 {
+            return Err(decode_error("libavcodec takes no headers"));
+        }
+        Ok(())
     }
 
     /// Read an integer option of a codec context by name.
@@ -545,6 +621,31 @@ fn pix_layout(name: &str) -> Option<(PixLayout, bool)> {
     })
 }
 
+fn no_decoder(kind: Kind) -> PlayerError {
+    PlayerError::UnsupportedCodec(format!("this libavcodec has no software {kind:?} decoder"))
+}
+
+/// The sequence header and the entry point of a VC-1 (Advanced Profile)
+/// stream, up to its first picture: behind a BITMAPINFOHEADER in Matroska, in
+/// the `dvc1` box of an MP4, in front of a keyframe in a transport stream.
+fn vc1_headers(data: &[u8]) -> Option<Vec<u8>> {
+    const SEQUENCE: u8 = 0x0f;
+    const ENTRY_POINT: u8 = 0x0e;
+    const PICTURE: std::ops::RangeInclusive<u8> = 0x0b..=0x0d;
+    let codes = data.windows(4).enumerate();
+    let mut codes = codes.filter(|(_, w)| w[..3] == [0, 0, 1]).map(|(at, w)| (at, w[3]));
+    let (from, _) = codes.find(|(_, code)| *code == SEQUENCE)?;
+    let (mut entry, mut to) = (false, data.len());
+    for (at, code) in codes {
+        entry |= code == ENTRY_POINT;
+        if PICTURE.contains(&code) {
+            to = at;
+            break;
+        }
+    }
+    entry.then(|| data[from..to].to_vec())
+}
+
 // ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
@@ -553,6 +654,7 @@ fn pix_layout(name: &str) -> Option<(PixLayout, bool)> {
 pub struct LibavcodecDecoder {
     api: &'static Api,
     kind: Kind,
+    /// Null until a VC-1 stream has said its headers.
     ctx: *mut AvCodecContext,
     pkt: *mut AvPacket,
     frame: *mut AvFrame,
@@ -560,7 +662,8 @@ pub struct LibavcodecDecoder {
     /// NAL length prefix of H.264 / HEVC packets (0: Annex B).
     nal_length_size: u8,
     /// Annex B parameter sets (and HEVC SEI) of the configuration record,
-    /// put in front of the first packet and again after every reset.
+    /// put in front of the first packet and again after every reset; VC-1's
+    /// headers.
     config: Vec<u8>,
     config_pending: bool,
     /// Colour description of the latest SPS (H.264 / HEVC).
@@ -608,11 +711,6 @@ impl LibavcodecDecoder {
         let kind = Kind::of(&track.codec).ok_or_else(|| {
             PlayerError::UnsupportedCodec(format!("libavcodec: no decoder for {:?}", track.codec))
         })?;
-        let (codec, codec_name) = api.find_decoder(kind).ok_or_else(|| {
-            PlayerError::UnsupportedCodec(format!(
-                "this libavcodec has no software {kind:?} decoder"
-            ))
-        })?;
         let mut dec = Self {
             api,
             kind,
@@ -643,7 +741,11 @@ impl LibavcodecDecoder {
             ctx_signal_refresh: 0,
         };
         dec.read_config(track)?;
-        dec.open(codec, codec_name)?;
+        if dec.kind != Kind::Vc1 || !dec.config.is_empty() {
+            dec.open()?;
+        } else if api.find_decoder(kind).is_none() {
+            return Err(no_decoder(kind));
+        }
         Ok(dec)
     }
 
@@ -663,23 +765,8 @@ impl LibavcodecDecoder {
             self.config_pending = true;
             return Ok(());
         }
-        if self.kind == Kind::Vc1 && !track.extra_data.is_empty() {
-            let seq = if track.extra_data.starts_with(&[0, 0, 1]) {
-                Some(track.extra_data.as_slice())
-            } else if track.extra_data.len() > 40
-                && track.extra_data[16..20].eq_ignore_ascii_case(b"WVC1")
-            {
-                track.extra_data[40..]
-                    .windows(3)
-                    .position(|w| w == [0, 0, 1])
-                    .map(|p| &track.extra_data[40 + p..])
-            } else {
-                None
-            };
-            if let Some(seq) = seq {
-                self.config = seq.to_vec();
-                self.config_pending = true;
-            }
+        if self.kind == Kind::Vc1 {
+            self.config = vc1_headers(&track.extra_data).unwrap_or_default();
             return Ok(());
         }
         if !self.kind.is_nal_based() {
@@ -698,8 +785,11 @@ impl LibavcodecDecoder {
         Ok(())
     }
 
-    fn open(&mut self, codec: *const AvCodec, codec_name: &str) -> Result<()> {
+    fn open(&mut self) -> Result<()> {
         let api = self.api;
+        let (codec, codec_name) = api
+            .find_decoder(self.kind)
+            .ok_or_else(|| no_decoder(self.kind))?;
         // SAFETY: `codec` came from avcodec_find_decoder_by_name.
         self.ctx = unsafe { (api.alloc_context3)(codec) };
         if self.ctx.is_null() {
@@ -729,6 +819,9 @@ impl LibavcodecDecoder {
                     api.error_text(r)
                 );
             }
+        }
+        if self.kind == Kind::Vc1 {
+            api.give_headers(self.ctx, &self.config)?;
         }
         // SAFETY: valid context and codec; no options dictionary.
         let r = unsafe { (api.open2)(self.ctx, codec, std::ptr::null_mut()) };
@@ -1061,6 +1154,9 @@ impl LibavcodecDecoder {
             }
         };
         signal.hdr_metadata = sent.hdr_metadata;
+        if !self.kind.is_nal_based() {
+            signal.sar = self.frame_sar();
+        }
         if full_range && signal.color_range.is_none() {
             signal.color_range = Some(ColorRange::Full);
         }
@@ -1072,6 +1168,20 @@ impl LibavcodecDecoder {
             pts,
             color,
         )))
+    }
+
+    /// The shape of the samples of the picture in `self.frame`, as the
+    /// stream says it (MPEG-2, MPEG-4, VC-1).
+    fn frame_sar(&self) -> Option<(u32, u32)> {
+        let at = self.api.frame_sar_offset?;
+        // SAFETY: `frame` holds a decoded picture; the offset was confirmed
+        // at load.
+        let [num, den] = unsafe {
+            let ratio = self.frame.cast::<u8>().add(at).cast::<[c_int; 2]>();
+            ratio.read_unaligned()
+        };
+        let (num, den) = (u32::try_from(num).ok()?, u32::try_from(den).ok()?);
+        (num > 0 && den > 0).then_some((num, den))
     }
 
     /// Layout of FFmpeg pixel format `format`, looked up by name.
@@ -1112,6 +1222,12 @@ impl LibavcodecDecoder {
         }
     }
 
+    /// Whether the headers go in front of the first packet: VC-1's were
+    /// given when it opened.
+    fn prefixes_config(&self) -> bool {
+        !self.config.is_empty() && self.kind != Kind::Vc1
+    }
+
     fn note_skipped_decode(&mut self) {
         self.skipped_decodes += 1;
     }
@@ -1146,11 +1262,19 @@ impl VideoDecoder for LibavcodecDecoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+        if self.ctx.is_null() {
+            // VC-1 whose container has no headers: the first keyframe does.
+            let Some(headers) = vc1_headers(&packet.data) else {
+                return Ok(Vec::new());
+            };
+            self.config = headers;
+            self.open()?;
+        }
         if self.draining {
             // SAFETY: valid context; leaves the end-of-stream state.
             unsafe { (self.api.flush_buffers)(self.ctx) };
             self.draining = false;
-            self.config_pending = !self.config.is_empty();
+            self.config_pending = self.prefixes_config();
             self.keyframe_seen = false;
         }
         let pts_us = pts_to_us(packet.pts_secs);
@@ -1211,6 +1335,9 @@ impl VideoDecoder for LibavcodecDecoder {
 
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
         let mut out = Vec::new();
+        if self.ctx.is_null() {
+            return Ok(out);
+        }
         if !self.draining {
             self.draining = true;
             self.send(None, &mut out)?;
@@ -1220,10 +1347,12 @@ impl VideoDecoder for LibavcodecDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
-        // SAFETY: valid context.
-        unsafe { (self.api.flush_buffers)(self.ctx) };
+        if !self.ctx.is_null() {
+            // SAFETY: valid context.
+            unsafe { (self.api.flush_buffers)(self.ctx) };
+        }
         self.draining = false;
-        self.config_pending = !self.config.is_empty();
+        self.config_pending = self.prefixes_config();
         self.seek_floor = None;
         self.last_pts = None;
         self.signals.clear();

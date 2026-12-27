@@ -450,7 +450,9 @@ static_re!(
 static_re!(hevc, r"(?i)\b(?:HEVC|[HX][ ._-]?265)\b");
 static_re!(avc, r"(?i)\b(?:AVC|[HX][ ._-]?264)\b");
 static_re!(vp9, r"(?i)\bVP9\b");
-static_re!(older_codec, r"(?i)\b(?:VC-?1|MPEG-?[24]|XVID|DIVX|WMV)\b");
+static_re!(vc1, r"(?i)\bVC-?1\b");
+static_re!(older_codec, r"(?i)\b(?:MPEG-?[24]|XVID|DIVX)\b");
+static_re!(unplayable_codec, r"(?i)\bWMV\b");
 static_re!(
     episode_mark,
     r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\bEP?[ ._-]?\d{2,3}\b"
@@ -536,7 +538,10 @@ pub(super) enum Codec {
     H264,
     Vp9,
     /// VC-1 and MPEG-2, which many discs of the first years have, and what came before them.
+    Vc1,
     Older,
+    /// One that nothing here decodes (Windows Media, Microsoft's MPEG-4).
+    Lost,
 }
 pub(super) fn codec_in(text: &str) -> Option<Codec> {
     let text = &*spaced(text);
@@ -545,7 +550,9 @@ pub(super) fn codec_in(text: &str) -> Option<Codec> {
         (hevc(), Codec::Hevc),
         (avc(), Codec::H264),
         (vp9(), Codec::Vp9),
+        (vc1(), Codec::Vc1),
         (older_codec(), Codec::Older),
+        (unplayable_codec(), Codec::Lost),
     ]
     .into_iter()
     .find_map(|(tag, codec)| tag.is_match(text).then_some(codec))
@@ -558,7 +565,9 @@ pub(super) fn codec_of(s: &Source) -> Option<Codec> {
         Some("hevc") => Some(Codec::Hevc),
         Some("avc") => Some(Codec::H264),
         Some("vp9") => Some(Codec::Vp9),
-        Some(_) => Some(Codec::Older),
+        Some("vc1") => Some(Codec::Vc1),
+        Some("mpeg2" | "mpeg4" | "vp8") => Some(Codec::Older),
+        Some(_) => Some(Codec::Lost),
         None => s.label.tags().codec,
     }
 }
@@ -1381,6 +1390,8 @@ pub fn decode_path(s: &Source, caps: Option<&DecodeCaps>) -> DecodePath {
         Codec::H264 => &caps.h264,
         Codec::Vp9 => &caps.vp9,
         Codec::Older => &caps.older,
+        Codec::Vc1 => &caps.vc1,
+        Codec::Lost => return DecodePath::Unsupported,
     };
     let (w, h) = picture_size(s);
     by.path(is_ten_bit(s), w, h)
@@ -4010,6 +4021,7 @@ mod unit_tests {
                 vp9: sized,
                 av1: sized,
                 older: sized,
+                vc1: sized,
             },
         ] {
             let after = with_decode_caps(Some(caps), || {
@@ -4037,6 +4049,7 @@ mod unit_tests {
             vp9: every_sw,
             av1: every_sw,
             older: every_sw,
+            vc1: every_sw,
         };
         assert_eq!(
             with_decode_caps(Some(sw), || (

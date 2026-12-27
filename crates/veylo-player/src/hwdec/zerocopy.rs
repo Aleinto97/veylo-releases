@@ -12,8 +12,8 @@ use super::ffi::VASurfaceID;
 use super::vaapi::Display;
 use crate::bitstream::PictureColor;
 use crate::{
-    DmaBufExport, LeaseNotify, PixelFormat, Result, SurfaceLease, SurfaceLeaseInner, VideoFrame,
-    ZeroCopyFrame,
+    DmaBufExport, DmaBufObject, LeaseNotify, PixelFormat, Result, SurfaceLease, SurfaceLeaseInner,
+    VideoFrame, ZeroCopyFrame,
 };
 
 /// Spare surfaces every decoder's pool gets on top of its DPB, for
@@ -105,7 +105,7 @@ pub(super) fn video_frame(
     }
 }
 
-/// The same buffer under a new fd (`F_DUPFD_CLOEXEC`).
+/// The same buffers under new fds (`F_DUPFD_CLOEXEC`).
 fn duplicate_export(export: &DmaBufExport) -> std::io::Result<DmaBufExport> {
     Ok(DmaBufExport {
         width: export.width,
@@ -113,6 +113,13 @@ fn duplicate_export(export: &DmaBufExport) -> std::io::Result<DmaBufExport> {
         fourcc: export.fourcc,
         modifier: export.modifier,
         fd: export.fd.try_clone()?,
+        second: match &export.second {
+            Some(second) => Some(DmaBufObject {
+                fd: second.fd.try_clone()?,
+                modifier: second.modifier,
+            }),
+            None => None,
+        },
         planes: export.planes.clone(),
     })
 }
@@ -275,19 +282,14 @@ impl ZeroCopy {
             .map(|(_, surface)| surface)
     }
 
-    /// Wait for `surface` and export it as one DMA-BUF.
+    /// Wait for `surface` and export it as a DMA-BUF.
     pub fn export(
         &mut self,
         display: &Display,
         surface: VASurfaceID,
         info: ExportInfo,
     ) -> Result<ZeroCopyFrame> {
-        unsafe {
-            display.check(
-                (display.api.vaSyncSurface)(display.dpy, surface),
-                "vaSyncSurface",
-            )?;
-        }
+        display.sync(surface)?;
         let dmabuf = match self.export_cached(display, surface) {
             Ok(d) => d,
             Err(e) => {
