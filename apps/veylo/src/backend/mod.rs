@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::runtime::Runtime;
@@ -196,6 +196,8 @@ pub fn init() -> Result<()> {
     }
     // The log that versions until 0.25 left here.
     let _ = std::fs::remove_file(dir.join("dev-log.txt"));
+    #[cfg(target_os = "android")]
+    std::thread::spawn(crate::android::remove_old_models);
     // Some Android builds (Huawei) hide app logs: keep the last panic in the app's own folder.
     let panic_file = dir.join("last-panic.txt");
     // The panic message and backtrace can carry anything a failed call printed (a `reqwest::Error`
@@ -390,16 +392,10 @@ impl Media {
             background: s(v, "background"),
             description: s(v, "description"),
             year: s(v, "releaseInfo"),
-            genres: v
-                .get("genres")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // (`raw` keeps them as they came.)
+            genres: crate::picks_rules::tidy_genres(
+                v["genres"].as_array().into_iter().flatten().filter_map(Value::as_str),
+            ),
             reason: s(v, "reason"),
             liked: v.get("liked").and_then(Value::as_i64).unwrap_or(0),
             watched: v.get("watched").and_then(Value::as_bool).unwrap_or(false),
@@ -1649,7 +1645,7 @@ pub fn disliked_among<'a>(library: impl IntoIterator<Item = &'a Media>) -> HashS
 
 /// On-device semantic / "Vibe" search using `bge-small-en-v1.5` query embeddings against the
 /// local catalog, library, and Picks pools (zero cloud calls).
-pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
+pub async fn semantic_search(query: String) -> Result<Vec<Arc<Media>>> {
     if crate::picks_ai::failed() {
         anyhow::bail!("Local AI model is unavailable on this device");
     }
@@ -1664,23 +1660,12 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
         .chain(picks_res.map(|p| p.items).unwrap_or_default())
         .chain(seeds)
     {
-        if m.liked < 0 {
-            continue;
-        }
-        if seen.insert(m.key()) {
-            pool.push(m);
+        if m.liked >= 0 && seen.insert(m.key()) {
+            pool.push(Arc::new(m));
         }
     }
     // Embed up to 48 unembedded titles from the pool quickly so cold caches still return great matches.
-    let missing: Vec<Media> = pool
-        .iter()
-        .filter(|m| crate::picks_ai::embedding(m).is_none() && !m.description.is_empty())
-        .take(48)
-        .cloned()
-        .collect();
-    for m in missing {
-        let _ = crate::picks_ai::embed(&m).await;
-    }
+    crate::picks_ai::embed_now(pool.clone(), 48).await;
     let ranked = on_runtime(async move {
         tokio::task::spawn_blocking(move || {
             rank_vibe(pool, &q_emb, crate::brain::load(0), &library)
@@ -1695,13 +1680,13 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
 /// The titles whose synopsis fits the words `q_emb` stands for, best first, leaning a little to
 /// the viewer's lasting taste (their library's likes, dislikes and finishes with it).
 fn rank_vibe(
-    pool: Vec<Media>,
+    pool: Vec<Arc<Media>>,
     q_emb: &[f32],
     mut taste: crate::brain::Brain,
     library: &[Media],
-) -> Vec<Media> {
+) -> Vec<Arc<Media>> {
     taste.set_facts(crate::brain::facts(library));
-    let mut scored: Vec<(f64, Media)> = pool
+    let mut scored: Vec<(f64, Arc<Media>)> = pool
         .into_iter()
         .filter_map(|m| {
             let emb = crate::picks_ai::embedding(&m)?;
@@ -2507,15 +2492,15 @@ mod tests {
                 "description": format!("A synopsis long enough to be embedded, of {name}.")});
             Media::from_json(&raw, "fixture").unwrap()
         };
-        let list = vec![film("Near a", "Horror"), film("Near b", "Comedy")];
+        let list = [film("Near a", "Horror"), film("Near b", "Comedy")].map(Arc::new);
         let mut embedding = vec![0f32; crate::picks_ai::DIM];
         embedding[0] = 1.;
         for m in &list {
             crate::picks_ai::cache_test_embedding(m, embedding.clone());
         }
-        let names = |v: Vec<Media>| v.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let names = |v: Vec<Arc<Media>>| v.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
         let taste = crate::brain::Brain::default;
-        let vibe = |lib: &[Media]| names(rank_vibe(list.clone(), &embedding, taste(), lib));
+        let vibe = |lib: &[Media]| names(rank_vibe(list.to_vec(), &embedding, taste(), lib));
         assert_eq!(vibe(&[]), ["Near a", "Near b"]);
         let mut disliked = film("Disliked", "Horror");
         disliked.liked = -1;

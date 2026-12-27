@@ -87,7 +87,7 @@ impl App {
             // Stable: the pool's own order among titles as near as each other.
             near.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
             out.push((
-                tr!("Because you liked {}", liked.name),
+                tr!("Because you liked {}", liked.title()),
                 near.into_iter().map(|(_, m)| m).take(20).collect(),
                 4,
             ));

@@ -821,7 +821,7 @@ impl App {
         let gap = ui.spacing().item_spacing.x;
         let spelled = play(&label) + gap + details + 2. * after <= bar.width();
         if action(ui, &label, false, accent, true) {
-            self.play(&f, target_ep, false);
+            self.play_here(&f, target_ep);
         }
         if detail {
             if feedback(ui, &f, Change::Saved, f.saved, accent) {

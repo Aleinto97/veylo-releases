@@ -511,17 +511,23 @@ pub(super) fn card_danger_pill(
 
 /// Fewest films a shelf keeps once the ones an earlier shelf showed are taken out.
 const SHELF_MIN: usize = 4;
-/// The shelves in order with each film shown once: the first shelf to list a film keeps it,
-/// and a shelf left with fewer than `min` films is dropped (its films stay free for the
-/// shelves after it).
+/// The shelves in order with each film shown once, whichever add-on lists it: the first shelf to
+/// list a film keeps it, and a shelf left with fewer than `min` films is dropped (its films stay
+/// free for the shelves after it). A Top 10 is the ten it says it is: it stays whole, and takes
+/// nothing from the others.
 fn one_of_each(shelves: Vec<(String, Films)>, min: usize) -> Vec<(String, Films)> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let same_film = |m: &Media| (m.kind == "movie", brain::id(m));
+    let mut seen: HashSet<(bool, String)> = HashSet::new();
     let mut out = Vec::with_capacity(shelves.len());
     for (name, films) in shelves {
-        let mut here: HashSet<String> = HashSet::new();
+        if backend::is_top_ten(&name) {
+            out.push((name, films));
+            continue;
+        }
+        let mut here: HashSet<(bool, String)> = HashSet::new();
         let fresh: Films = films
             .into_iter()
-            .filter(|m| !seen.contains(&m.key()) && here.insert(m.key()))
+            .filter(|m| !seen.contains(&same_film(m)) && here.insert(same_film(m)))
             .collect();
         if fresh.len() >= min {
             seen.extend(here);
@@ -917,6 +923,27 @@ mod poster_tests {
                 ),
             ]
         );
+    }
+    /// Regression: a second add-on's shelves repeated the films of the first one's, and "Top 10
+    /// today" stood there without those an earlier shelf had.
+    #[test]
+    fn a_film_is_one_whichever_add_on_lists_it_and_a_top_ten_stays_whole() {
+        let from = |addon: &str, names: &[u32]| -> Films {
+            let film = |n: &u32| {
+                let v = serde_json::json!({"id": format!("tt000000{n}"), "type": "movie", "name": n.to_string()});
+                Arc::new(Media::from_json(&v, addon).unwrap())
+            };
+            names.iter().map(film).collect()
+        };
+        let shelves = vec![
+            ("Popular movies".to_string(), from("a", &[1, 2, 3, 4])),
+            ("Top 10 movies today".to_string(), from("a", &[2, 5, 1, 6])),
+            ("Theirs".to_string(), from("b", &[1, 2, 5, 6, 7, 8])),
+        ];
+        let out = one_of_each(shelves, 4);
+        let ids = |films: &Films| films.iter().map(|m| m.name.clone()).collect::<String>();
+        let out: Vec<_> = out.iter().map(|(_, films)| ids(films)).collect();
+        assert_eq!(out, ["1234", "2516", "5678"]);
     }
     #[test]
     fn a_shelf_left_with_fewer_than_four_is_dropped_and_frees_its_films() {

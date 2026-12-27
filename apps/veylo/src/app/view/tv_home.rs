@@ -713,7 +713,7 @@ impl App {
             );
             if play.clicked() || ok && zone == Zone::Play {
                 zone = Zone::Play;
-                self.play(&f, episode.clone(), false);
+                self.play_here(&f, episode.clone());
             }
             self.motion.mark(&p, Part::Words(1));
             let mut row_end = play_rect.right();
@@ -976,7 +976,7 @@ impl App {
             // (Which episode of a series: Play finds out.)
             (Some(TvKey::Play), _) => {
                 let shown = if zone == Zone::Cards { focused } else { stage };
-                self.play(&under.unwrap_or(shown), None, false);
+                self.play_here(&under.unwrap_or(shown), None);
             }
             (Some(TvKey::Menu), _) => {
                 self.tv_menu_open(under.unwrap_or(focused), &shelves[shelf].name);

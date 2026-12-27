@@ -2286,6 +2286,11 @@ fn keys_here() -> Value {
     json!({"stream_language": s.stream_language})
 }
 
+/// A merge brought settings or add-ons this device did not have.
+static BROUGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn take_keys_brought() -> bool {
+    BROUGHT.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
 /// The device your synced settings just came from (once).
 pub fn take_keys_arrived() -> Option<String> {
     ARRIVED.lock().ok()?.take()
@@ -2771,6 +2776,9 @@ async fn sync_keys(pass: &Pass, st: &mut State) -> Result<()> {
                         push_keys(&token, &doc_path, sync_key, &merged, remote_updated).await?;
                     st.keys_synced(&merged, updated);
                     library_changed();
+                    if keys_digest(&merged) != local_hash {
+                        BROUGHT.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     dev_log("keys: merged with the account's newer settings");
                 }
             }

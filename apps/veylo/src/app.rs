@@ -60,10 +60,13 @@ enum Msg {
     /// A library reload: which one, the library, the history and the last title played. None: the
     /// store could not be read, and what is on screen stays.
     Library(u64, Option<(Films, Vec<backend::Seen>, Option<Film>)>),
-    Picks(u64, Films, Box<brain::Brain>),
+    /// The films ranked, and the taste that did it; none when it could not.
+    Picks(u64, Option<Box<(Films, brain::Brain)>>),
+    /// The model has read titles that count since: a ranking now says more.
+    PicksRead(u64),
     /// A projection fitted to the titles embedded since that ranking.
     PicksSpace(u64, Box<brain::Space>),
-    MoodApplied(String, Option<Vec<f32>>),
+    MoodApplied(String, Option<crate::picks_ai::Vector>),
     /// What the catalogs found so far for a search that goes on.
     SoFar(u64, Films),
     /// The catalogs' answer to a search; `true` when TMDB is asked too.
@@ -90,6 +93,7 @@ enum Msg {
     Detail(String, Option<Box<TitleMeta>>),
     /// Pictures for the episodes the catalogue has none for, by their ids.
     Stills(String, std::collections::HashMap<String, String>),
+    Scores(String, backend::Scores),
     /// A title's artwork, and whether everybody who has some of it answered.
     Extra(String, Box<Option<backend::Artwork>>, bool),
     Depth(String, Box<Depth>),
@@ -458,6 +462,10 @@ pub(crate) struct Depth {
 /// Everything the free sources know about one film beyond its catalog entry.
 #[derive(Default)]
 pub(crate) struct Extra {
+    /// The critics' scores, and whether they were asked for (a card in Picks shows only these of
+    /// all that `depth` holds).
+    pub scores: Option<backend::Scores>,
+    scored: bool,
     /// Logo, tagline, cast portraits, crew, certificate, trailers, stills. `None` until it
     /// arrives; `Some(None)` when no source knows the title.
     /// Shared, so a frame that draws the film page borrows it instead of copying it.
@@ -504,6 +512,43 @@ fn film_key<'a>(buf: &'a mut String, m: &Media) -> &'a str {
 }
 /// Home's place for the "From the archive" shelf, after the catalogues' (at most 16).
 const ARCHIVE_ROW: usize = 90;
+/// One ranking of `rec` (what the store suggests) and `pool` (what the shelves show) by the taste:
+/// the one in use, else as it was written down. No model runs here.
+async fn ranked_picks(
+    library: Films,
+    rec: Films,
+    pool: Films,
+    taste: Option<brain::Brain>,
+    session: u64,
+) -> Option<(Films, brain::Brain)> {
+    let taste = tokio::task::spawn_blocking(move || {
+        let mut taste = taste.unwrap_or_else(|| brain::load(session));
+        taste.refresh_anchors();
+        taste
+    });
+    let mut taste = taste.await.ok()?;
+    if let Some(space) = brain::refresh_space(taste.space.clone(), taste.titles()).await {
+        taste.set_space(Some(space));
+    }
+    let ranked = tokio::task::spawn_blocking(move || {
+        let all = library.iter().chain(&rec).chain(&pool);
+        taste.refresh_items(all.map(|m| &**m));
+        taste.set_facts(brain::facts(library.iter().map(|m| &**m)));
+        let done = library.iter().filter(|m| m.liked != 0 || m.watched);
+        let mut seen: HashSet<String> = done.map(|m| brain::id(m)).collect();
+        let fresh = rec.iter().chain(&pool).filter(|m| m.liked >= 0);
+        let fresh: Films = fresh.filter(|m| seen.insert(brain::id(m))).cloned().collect();
+        let mut ranked = taste.ranked(&fresh);
+        ranked.truncate(90);
+        for m in &mut ranked {
+            if let Some(reason) = taste.home_reason(m) {
+                Arc::make_mut(m).reason = reason;
+            }
+        }
+        (ranked, taste)
+    });
+    ranked.await.ok()
+}
 fn films(items: Vec<Media>) -> Films {
     items.into_iter().map(Arc::new).collect()
 }
@@ -760,7 +805,11 @@ pub struct App {
     directory_entries: Vec<addons::DirectoryEntry>,
     path: String,
     history: backend::History,
+    /// The ranking under way, and whether another was asked for meanwhile.
     ranking: Option<tokio::task::JoinHandle<()>>,
+    rank_again: bool,
+    /// What the last one still does behind the screen (see `rank`).
+    warming: Option<tokio::task::JoinHandle<()>>,
     /// The titles a change of which is being stored, and what else was asked of them meanwhile.
     pending: std::collections::HashMap<String, std::collections::VecDeque<Change>>,
     filter: usize,
@@ -922,6 +971,8 @@ impl App {
             path: String::new(),
             history: backend::load_history(),
             ranking: None,
+            rank_again: false,
+            warming: None,
             pending: Default::default(),
             filter: 0,
             channel: None,
@@ -1039,14 +1090,9 @@ impl App {
         self.programme = None;
         self.selection = None;
         self.picks.clear();
-        // The same night: the moods stay on (the taste reloaded below keeps them too).
-        self.duel.restart();
+        // (The same night: what was said and kept in Picks stays.)
         self.feature = 0;
-        self.rank_id += 1;
-        if let Some(task) = self.ranking.take() {
-            task.abort();
-        }
-        self.rank_at = None;
+        self.drop_ranking();
         self.load_shelves();
         self.reload_library();
     }
@@ -1201,99 +1247,67 @@ impl App {
         self.jobs
             .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
     }
+    /// The ranking under way, and what the last one still does, are of use to nobody any more.
+    fn drop_ranking(&mut self) {
+        self.rank_id += 1;
+        for task in [self.ranking.take(), self.warming.take()].into_iter().flatten() {
+            task.abort();
+        }
+        self.rank_at = None;
+        self.rank_again = false;
+    }
+    /// Ranks Picks anew. One ranking at a time: what is asked for meanwhile comes right after it,
+    /// for a ranking under way cannot be stopped, only left to work for nobody.
     fn rank(&mut self) {
+        if self.ranking.is_some() {
+            self.rank_again = true;
+            return;
+        }
+        if let Some(task) = self.warming.take() {
+            task.abort();
+        }
         self.rank_id += 1;
         let id = self.rank_id;
-        let library = self.library.clone();
+        let library: Films = self.library.iter().cloned().collect();
         let pool: Films = self
             .rows
             .values()
             .flat_map(|(_, list)| list.iter().take(32).cloned())
             .collect();
-        if let Some(old) = self.ranking.take() {
-            old.abort();
-        }
-        let session = self.picks_session;
+        let (session, taste) = (self.picks_session, self.brain.clone());
         let jobs = self.jobs.clone();
         self.ranking = Some(backend::runtime().unwrap().spawn(async move {
             let rec = films(backend::picks().await.map(|p| p.items).unwrap_or_default());
-            // Warm a bounded portion of the recommendation pool. Reuse cached
-            // vectors, and never run model inference on the event loop. The rest of the pool
-            // follows below, once this ranking is on screen.
-            let has_taste = library.iter().any(|m| m.liked != 0 || m.watched);
-            if has_taste {
-                for m in library
-                    .iter()
-                    .filter(|m| m.liked != 0 || m.watched)
-                    .take(16)
-                    .chain(pool.iter().take(32))
-                {
-                    if crate::picks_ai::failed() {
-                        break;
-                    }
-                    let _ = crate::picks_ai::embed(m).await;
-                }
-            }
-            let anchors = if crate::picks_ai::failed() {
-                Vec::new()
-            } else {
-                brain::anchors().await
-            };
-            let Ok(mut taste) = tokio::task::spawn_blocking(move || brain::load(session)).await
-            else {
+            let made = ranked_picks(library.clone(), rec.clone(), pool.clone(), taste, session).await;
+            let known = made.as_ref().map(|(_, taste)| (taste.space.clone(), taste.titles()));
+            jobs.post(Msg::Picks(id, made.map(Box::new)));
+            // The model reads behind the screen (see `picks_ai::warm`), first what the taste is
+            // made of and the top of each shelf: with those read the ranking is worth making
+            // again. A title without an embedding follows no mood; what else is read counts from
+            // the next vote, mood or ranking on, and the films on screen stay where they are.
+            let tv = crate::is_tv();
+            let says = |m: &&Film| brain::says(m);
+            if tv && !library.iter().any(|m| brain::says(m)) {
                 return;
-            };
-            if !anchors.is_empty() {
-                taste.set_anchors(anchors);
             }
-            if let Some(space) =
-                brain::refresh_space(taste.space.clone(), taste.item_embeddings()).await
-            {
-                taste.set_space(Some(space));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let first = library.iter().filter(says).take(16);
+            let first: Films = first.chain(pool.iter().take(32)).cloned().collect();
+            if crate::picks_ai::warm(first, 48).await > 0 {
+                jobs.post(Msg::PicksRead(id));
+                return;
             }
-            let kept = library
-                .iter()
-                .filter(|m| m.liked != 0 || m.watched || m.saved);
+            // (A television has no moods to tap.)
+            if !tv {
+                crate::picks_ai::warm_moods().await;
+            }
+            let kept = library.iter().filter(says);
             let rest: Films = kept.chain(&rec).chain(&pool).cloned().collect();
-            let Ok((ranked, taste)) = tokio::task::spawn_blocking(move || {
-                let lib: Vec<_> = library.iter().map(|m| (**m).clone()).collect();
-                taste.refresh_items(lib.iter().chain(rec.iter().chain(&pool).map(|m| &**m)));
-                taste.set_facts(brain::facts(&lib));
-                let mut seen: HashSet<_> = lib
-                    .iter()
-                    .filter(|m| m.liked != 0 || m.watched)
-                    .map(|m| (m.kind.clone(), m.id.clone()))
-                    .collect();
-                let candidates: Vec<_> = rec
-                    .iter()
-                    .chain(&pool)
-                    .map(|m| (**m).clone())
-                    .filter(|m| m.liked >= 0 && seen.insert((m.kind.clone(), m.id.clone())))
-                    .collect();
-                let mut ranked = taste.ranked(&candidates);
-                ranked.truncate(90);
-                for m in &mut ranked {
-                    if let Some(reason) = taste.home_reason(m) {
-                        m.reason = reason;
-                    }
-                }
-                (films(ranked), taste)
-            })
-            .await
-            else {
-                return;
-            };
-            let space = taste.space.clone();
-            jobs.post(Msg::Picks(id, ranked, Box::new(taste)));
-            // A title without an embedding follows no mood. What is embedded here counts from
-            // the next vote, mood or ranking on; the films on screen stay where they are.
-            if has_taste || !crate::is_tv() {
-                crate::picks_ai::warm(rest).await;
-            }
-            // Moods need a projection fitted to all that: at once where there are moods to tap
-            // (a television has none), else at the next ranking.
-            if !crate::is_tv() {
-                if let Some(space) = brain::refresh_space(space, Vec::new()).await {
+            crate::picks_ai::warm(rest, if tv { 32 } else { 240 }).await;
+            // Moods need a projection fitted to all that: at once where there are moods to tap,
+            // else at the next ranking.
+            if let Some((space, titles)) = known.filter(|_| !tv) {
+                if let Some(space) = brain::refresh_space(space, titles).await {
                     jobs.post(Msg::PicksSpace(id, Box::new(space)));
                 }
             }
@@ -1305,7 +1319,7 @@ impl App {
         match self.brain.as_mut() {
             Some(b) => {
                 let event = b.take(&lesson);
-                brain::persist(b, Some(&event));
+                brain::persist(b, &event);
             }
             None => self.untaught.push((self.picks_session, lesson)),
         }
@@ -1427,7 +1441,7 @@ impl App {
                 // The model on this device reads English: a prompt of ours goes to it in English.
                 backend::semantic_search(crate::lang::english(&query).to_owned())
                     .await
-                    .map(|list| (films(list), Vec::new()))
+                    .map(|list| (list, Vec::new()))
             } else {
                 let beyond = match beyond {
                     Some(known) => known,
@@ -1656,6 +1670,20 @@ impl App {
             }
         }
         entry.depth.clone()
+    }
+    /// The critics' scores alone: one question, where a title's page asks five services.
+    fn scores(&mut self, m: &Film) -> Option<backend::Scores> {
+        self.extra_shared(m);
+        let entry = self.extras.get_mut(film_key(&mut self.key_buf, m))?;
+        if let Some(depth) = &entry.depth {
+            return Some(depth.scores);
+        }
+        if !std::mem::replace(&mut entry.scored, true) {
+            let (key, m) = (m.key(), m.clone());
+            self.jobs
+                .run(async move { Msg::Scores(key, backend::review_scores(&m).await) });
+        }
+        entry.scores
     }
     /// The library's copy of a title, if it holds one.
     fn kept(&self, kind: &str, id: &str) -> Option<&Film> {
@@ -2009,6 +2037,14 @@ impl App {
     fn play(&mut self, m: &Film, episode: Option<String>, download: bool) {
         self.play_source(m, episode, download, None);
     }
+    /// Plays what the page on show offers. Chosen from Picks, or on the page of a title opened
+    /// there, it is the strongest yes there is; said once a night for each title.
+    fn play_here(&mut self, m: &Film, episode: Option<String>) {
+        if self.page == Page::Picks && self.duel.plays(m) {
+            self.teach(brain::Lesson::Play(m.clone()));
+        }
+        self.play(m, episode, false);
+    }
     fn play_source(
         &mut self,
         m: &Film,
@@ -2329,6 +2365,8 @@ impl App {
     /// Nothing learned about the viewer is held any more (its files are gone, or another's).
     pub(in crate::app) fn forget_taste(&mut self) {
         self.brain = None;
+        // (One that is being made has what was learned in it.)
+        self.drop_ranking();
         self.untaught.clear();
         self.duel.reset();
         self.programme = None;
@@ -2601,7 +2639,14 @@ impl App {
                 {
                     self.episode_progress = (k, map);
                 }
-                Msg::Picks(id, list, taste) if id == self.rank_id => {
+                Msg::Picks(id, made) if id == self.rank_id => {
+                    self.warming = self.ranking.take();
+                    if std::mem::take(&mut self.rank_again) {
+                        self.rank_at = Some(Instant::now());
+                    }
+                    let Some((list, mut taste)) = made.map(|made| *made) else {
+                        continue;
+                    };
                     if self.page == Page::Picks
                         && self.feature == 0
                         && self.anchor.is_none()
@@ -2609,7 +2654,6 @@ impl App {
                     {
                         self.selection = None;
                     }
-                    let mut taste = *taste;
                     // What was said while it was being made.
                     if let Some(old) = self.brain.take() {
                         taste.carry_on(old);
@@ -2617,12 +2661,15 @@ impl App {
                     for (night, lesson) in std::mem::take(&mut self.untaught) {
                         taste.set_session(night);
                         let event = taste.take(&lesson);
-                        brain::persist(&mut taste, Some(&event));
+                        brain::persist(&mut taste, &event);
                     }
                     taste.set_session(self.picks_session);
                     self.brain = Some(taste);
                     self.programme = None;
                     self.picks = list;
+                }
+                Msg::PicksRead(id) if id == self.rank_id => {
+                    self.rank_at = Some(Instant::now());
                 }
                 Msg::PicksSpace(id, space) if id == self.rank_id => {
                     if let Some(b) = self.brain.as_mut() {
@@ -2632,6 +2679,8 @@ impl App {
                 // Not for a mood turned off (or a night cleared) while its words were embedded:
                 // the taste would rank by a mood no chip shows.
                 Msg::MoodApplied(label, emb) if self.duel.mood_at(&label).is_some() => {
+                    // The films for that mood, not the pair it found.
+                    self.duel.deal();
                     match emb {
                         Some(_) => self.teach(brain::Lesson::Mood(label, emb)),
                         // Words that could not be embedded steer by the words alone
@@ -2717,6 +2766,11 @@ impl App {
                     let entry = self.extras.entry(k).or_default();
                     entry.take(*art);
                     entry.part = (!whole).then(Instant::now);
+                }
+                Msg::Scores(k, scores) => {
+                    if let Some(entry) = self.extras.get_mut(&k) {
+                        entry.scores = Some(scores);
+                    }
                 }
                 Msg::Depth(k, mut depth) => {
                     // The film's entry was dropped while this was on its way (the cache was
@@ -2912,9 +2966,12 @@ impl App {
                             .insert(m.id.clone(), m.clone());
                         self.programme = None;
                         self.library.insert(0, m.clone());
-                        if m.liked < 0 && self.detail.is_none() {
-                            self.selection = None;
-                            self.feature = 0;
+                        if m.liked < 0 {
+                            self.duel.drop_title(&m);
+                            if self.detail.is_none() {
+                                self.selection = None;
+                                self.feature = 0;
+                            }
                         }
                         self.rank_at = Some(Instant::now());
                     } else {
@@ -3083,8 +3140,10 @@ impl App {
             }
         }
         if let Some(at) = self.rank_at {
-            // Not beside a film: what it would show is on no screen until that one is over.
-            let busy = self.player.is_some() || self.opening;
+            // Not beside a film, nor while titles are rated one after the other: what it would
+            // show is on no screen until that is over.
+            let rating = self.tv.rate.is_some() && self.on(Page::Picks);
+            let busy = self.player.is_some() || self.opening || rating;
             match rank_wait(at.elapsed(), self.rows_done, busy) {
                 Some(Duration::ZERO) => {
                     self.rank_at = None;

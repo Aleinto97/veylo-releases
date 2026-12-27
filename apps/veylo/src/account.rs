@@ -548,6 +548,10 @@ impl AccountState {
             update.config = true;
             update.library = true;
         }
+        if backend::take_keys_brought() {
+            // (Home shows the shelves of an add-on another device installed.)
+            (update.config, update.library) = (true, true);
+        }
         update
     }
 

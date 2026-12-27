@@ -839,7 +839,7 @@ impl App {
                     match k {
                         Key::P => {
                             let (_, target_ep) = self.play_of(&m, &f);
-                            self.play(&f, target_ep, false);
+                            self.play_here(&f, target_ep);
                         }
                         Key::L => self.change(&f, Change::Like),
                         Key::D => self.change(&f, Change::Dislike),

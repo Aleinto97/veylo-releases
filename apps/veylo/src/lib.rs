@@ -9,7 +9,6 @@ mod addons;
 mod awake;
 #[allow(dead_code)]
 mod backend;
-#[allow(dead_code)]
 mod brain;
 mod engine;
 /// The shared look: tokens, glass controls, focus and motion (also for the player).
@@ -21,11 +20,8 @@ pub(crate) mod glass;
 mod gpu;
 #[cfg(windows)]
 mod gpu_windows;
-#[allow(dead_code)]
 mod picks_ai;
-#[allow(dead_code)]
 mod picks_metadata;
-#[allow(dead_code)]
 mod picks_rules;
 /// `VEYLO_PICTURE_TEST`: the CI colour-bar check of what the renderer drew.
 #[cfg_attr(feature = "webos", allow(dead_code))]

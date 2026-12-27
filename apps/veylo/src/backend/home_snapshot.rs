@@ -100,13 +100,9 @@ fn from_json(v: &Value) -> Option<Media> {
         background: text("background").unwrap_or_default(),
         description: text("description").unwrap_or_default(),
         year: text("year").unwrap_or_default(),
-        genres: v["genres"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        genres: crate::picks_rules::tidy_genres(
+            v["genres"].as_array().into_iter().flatten().filter_map(Value::as_str),
+        ),
         reason: text("reason").unwrap_or_default(),
         liked: v["liked"].as_i64().unwrap_or(0),
         watched: v["watched"].as_bool().unwrap_or(false),

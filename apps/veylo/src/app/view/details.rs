@@ -1239,7 +1239,7 @@ impl App {
         } else if sources {
             self.choose_source(m.clone(), ep.id.clone());
         } else if play {
-            self.play(m, Some(ep.id.clone()), false);
+            self.play_here(m, Some(ep.id.clone()));
         }
     }
     /// A series' seasons as a strip of posters, and the chosen season's episodes as a grid.

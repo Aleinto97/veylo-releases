@@ -1024,16 +1024,21 @@ pub fn account_result() -> Option<String> {
     .ok()
     .flatten()
 }
+/// The model's copies of other versions go, also when nothing needs the model now: a set that is
+/// already full of them cannot take an update.
+pub fn remove_old_models() {
+    if let Ok(root) = files_dir() {
+        crate::picks_ai::remove_other_folders(&root, &crate::picks_ai::folder_name());
+    }
+}
 pub fn picks_ai_paths() -> Result<(PathBuf, PathBuf)> {
-    let dir = files_dir()?.join(format!("picks-ai-{}", env!("CARGO_PKG_VERSION")));
-    std::fs::create_dir_all(&dir)?;
     #[cfg(target_arch = "aarch64")]
     let runtime = include_bytes!("../picks-ai/android-arm64/libonnxruntime.so").as_slice();
     #[cfg(target_arch = "arm")]
     let runtime = include_bytes!("../picks-ai/android-armv7/libonnxruntime.so").as_slice();
     #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     let runtime = include_bytes!("../picks-ai/android-x86_64/libonnxruntime.so").as_slice();
-    for (name, data) in [
+    let files = [
         (
             "model.onnx",
             include_bytes!("../picks-ai/model/model.onnx").as_slice(),
@@ -1043,13 +1048,8 @@ pub fn picks_ai_paths() -> Result<(PathBuf, PathBuf)> {
             include_bytes!("../picks-ai/model/tokenizer.json").as_slice(),
         ),
         ("libonnxruntime.so", runtime),
-    ] {
-        let path = dir.join(name);
-        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) {
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-            std::io::Write::write_all(&mut tmp, data)?;
-            tmp.persist(&path)?;
-        }
-    }
+    ];
+    let name = crate::picks_ai::folder_name();
+    let dir = crate::picks_ai::unpack_files(&files_dir()?, &name, &files)?;
     Ok((dir.clone(), dir.join("libonnxruntime.so")))
 }

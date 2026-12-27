@@ -830,7 +830,7 @@ impl App {
                 // The remote's Play plays the card in the light, else the title.
                 Ask::Play => match lit {
                     Some((Chan::Similar, i)) if i < similar.len() => {
-                        self.play(&similar[i], None, false);
+                        self.play_here(&similar[i], None);
                     }
                     Some((Chan::Trailers, i)) if i < page.clips.len() => {
                         self.play_trailer(f.title().into(), page.clips.clone(), i);
@@ -839,7 +839,7 @@ impl App {
                         let ep = lit.filter(|(c, _)| *c == Chan::Episodes);
                         let ep = ep.and_then(|(_, i)| list.get(i)).map(|e| e.id.clone());
                         self.tv.title.browsed = false;
-                        self.play(&f, ep.or(cta_episode.clone()), false);
+                        self.play_here(&f, ep.or(cta_episode.clone()));
                     }
                 },
                 Ask::Activate => match self.tv.title.spot {
@@ -865,7 +865,7 @@ impl App {
                             if let Some(ep) = list.get(card) {
                                 // Back from it, the row goes on to the one that comes next then.
                                 self.tv.title.browsed = false;
-                                self.play(m, Some(ep.id.clone()), false);
+                                self.play_here(m, Some(ep.id.clone()));
                             }
                         }
                         Some(Chan::Trailers) => {
@@ -911,7 +911,7 @@ impl App {
         match a {
             Act::Play => {
                 self.tv.title.browsed = false;
-                self.play(f, episode, false);
+                self.play_here(f, episode);
             }
             Act::Save => self.change(f, Change::Saved),
             Act::Trailer => {

@@ -2,7 +2,10 @@
 //! kids' titles left out, animation as a style beside the type, series judged by the years they
 //! aired, and one entry per title however many sources list it.
 use crate::backend::Media;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// Live action, animation, or both: the Style switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,28 +15,13 @@ pub enum Style {
     Both,
 }
 
-impl Style {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Style::Live => "live",
-            Style::Animation => "animation",
-            Style::Both => "both",
-        }
-    }
-    pub fn parse(s: &str) -> Style {
-        match s {
-            "animation" => Style::Animation,
-            "both" => Style::Both,
-            _ => Style::Live,
-        }
-    }
-}
-
 /// The app's name for a genre, whichever source spelled it. A TMDB pair ("Sci-Fi & Fantasy")
-/// stays a pair: which half applies is not known, so neither is claimed.
+/// stays a pair: which half applies is not known, so neither is claimed. One the app has no name
+/// of its own for keeps its spelling, unless it is all in small letters or all in capitals.
 pub fn canonical_genre(g: &str) -> String {
     let one = |g: &str| -> String {
-        match g.trim().to_lowercase().as_str() {
+        let g = g.trim();
+        match g.to_lowercase().as_str() {
             "science fiction" | "science-fiction" | "sci-fi" | "scifi" | "sci fi" => {
                 "Sci-Fi".into()
             }
@@ -44,6 +32,9 @@ pub fn canonical_genre(g: &str) -> String {
             "tv movie" => "TV Movie".into(),
             "musical" => "Musical".into(),
             "war & politics" => "War & Politics".into(),
+            _ if g.chars().any(char::is_lowercase) && g.chars().any(char::is_uppercase) => {
+                g.to_owned()
+            }
             other => {
                 let mut c = other.chars();
                 c.next()
@@ -73,24 +64,25 @@ const FORMATS: [&str; 5] = ["Reality", "Talk", "News", "Soap", "Game Show"];
 /// Style, not genre: handled by the Style switch.
 const STYLES: [&str; 2] = ["Animation", "Anime"];
 
-pub fn is_format(m: &Media) -> bool {
+fn is_format(m: &Media) -> bool {
     m.genres.iter().any(|g| FORMATS.contains(&g.as_str()))
 }
-pub fn is_kids(m: &Media) -> bool {
+fn is_kids(m: &Media) -> bool {
     m.genres.iter().any(|g| g == "Kids")
 }
-/// Set once TMDB has said whether a title is animated: catalogues sometimes tag live-action
-/// films "Animation" (Cinemeta lists The Last Viking, 2025, so), and TMDB's answer then wins.
-const SETTLED: &str = "animated";
 
 pub fn is_animated(m: &Media) -> bool {
-    if let Some(settled) = m.raw[SETTLED].as_bool() {
-        return settled;
+    if m.kind == "anime" {
+        return true;
     }
-    m.kind == "anime"
-        || m.genres
-            .iter()
-            .any(|g| STYLES.iter().any(|s| g.eq_ignore_ascii_case(s)))
+    // Catalogues sometimes tag a live-action film "Animation" (Cinemeta lists The Last Viking,
+    // 2025, so): where the index inside the app knows the title, its word counts.
+    if let Some(known) = crate::atlas::title_of(m).and_then(crate::atlas::Title::animated) {
+        return known;
+    }
+    m.genres
+        .iter()
+        .any(|g| STYLES.iter().any(|s| g.eq_ignore_ascii_case(s)))
         || (m.raw["tmdb_id"].as_i64().is_some()
             && m.raw["genre_ids"]
                 .as_array()
@@ -157,16 +149,15 @@ pub fn title_key(m: &Media) -> String {
     format!("{name}|{}", m.first_year().unwrap_or(0))
 }
 
-/// Genres in the app's names, ready for Picks.
-pub fn tidy(mut m: Media) -> Media {
-    let mut seen = HashSet::new();
-    m.genres = m
-        .genres
-        .iter()
-        .map(|g| canonical_genre(g))
-        .filter(|g| !g.is_empty() && seen.insert(g.clone()))
-        .collect();
-    m
+/// A title's genres in the app's names, each once: as every title that enters the app has them.
+pub fn tidy_genres<'a>(genres: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in genres.into_iter().map(canonical_genre) {
+        if !g.is_empty() && !out.contains(&g) {
+            out.push(g);
+        }
+    }
+    out
 }
 
 /// A title's IMDb id, whichever source listed it.
@@ -177,29 +168,19 @@ pub fn imdb(m: &Media) -> Option<String> {
         .map(|i| i.split(':').next().unwrap_or(i).to_owned())
 }
 
-/// Record TMDB's word on whether a title is animated, and make its genres agree.
-pub fn settle_style(m: &mut Media, animated: bool) {
-    let style = |g: &String| STYLES.iter().any(|s| g.eq_ignore_ascii_case(s));
-    if !animated {
-        m.genres.retain(|g| !style(g));
-    } else if !m.genres.iter().any(style) {
-        m.genres.push("Animation".into());
+/// Fill what a title is still missing from another source's listing of it: a synopsis, artwork,
+/// ratings and genres. Anything already present is kept as it is, and a title that lacks nothing is
+/// not copied.
+fn fill_missing(existing: &mut Arc<Media>, later: &Media) {
+    let lacks = |ours: &str, theirs: &str| ours.trim().is_empty() && !theirs.trim().is_empty();
+    if lacks(&existing.description, &later.description) {
+        Arc::make_mut(existing).description = later.description.clone();
     }
-    m.raw[SETTLED] = serde_json::json!(animated);
-    m.raw["genres"] = serde_json::json!(m.genres);
-}
-
-/// Fill what a title is still missing from another source's listing of it: a synopsis, artwork
-/// and ratings. Anything already present is kept as it is.
-fn fill_missing(existing: &mut Media, later: &Media) {
-    if existing.description.trim().is_empty() && !later.description.trim().is_empty() {
-        existing.description = later.description.clone();
+    if lacks(&existing.poster, &later.poster) {
+        Arc::make_mut(existing).poster = later.poster.clone();
     }
-    if existing.poster.is_empty() && !later.poster.is_empty() {
-        existing.poster = later.poster.clone();
-    }
-    if existing.background.is_empty() && !later.background.is_empty() {
-        existing.background = later.background.clone();
+    if lacks(&existing.background, &later.background) {
+        Arc::make_mut(existing).background = later.background.clone();
     }
     for k in RATINGS {
         let present = |m: &Media| {
@@ -208,7 +189,12 @@ fn fill_missing(existing: &mut Media, later: &Media) {
                 .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
         };
         if !present(existing) && present(later) {
-            existing.raw[k] = later.raw[k].clone();
+            Arc::make_mut(existing).raw[k] = later.raw[k].clone();
+        }
+    }
+    for genre in &later.genres {
+        if !existing.genres.contains(genre) {
+            Arc::make_mut(existing).genres.push(genre.clone());
         }
     }
 }
@@ -219,13 +205,13 @@ pub(crate) const RATINGS: [&str; 2] = ["imdbRating", "tvmazeRating"];
 /// Add titles to the pool once each: same entry, same IMDb id or same title+kind from another source.
 /// Lookups go through indexes built once, so a big pool is not rescanned (and its titles not
 /// re-normalised) for every title added.
-pub fn merge(pool: &mut Vec<Media>, more: Vec<Media>) {
+pub fn merge(pool: &mut Vec<Arc<Media>>, more: impl IntoIterator<Item = Arc<Media>>) {
     let is_movie = |m: &Media| m.kind == "movie";
     let mut by_key: HashMap<String, usize> = HashMap::new();
     let mut by_imdb: HashMap<String, usize> = HashMap::new();
     // Titles by (movie or not, name and year): every entry, in pool order.
     let mut by_title: HashMap<(bool, String), Vec<usize>> = HashMap::new();
-    let mut imdbs: Vec<Option<String>> = Vec::with_capacity(pool.len() + more.len());
+    let mut imdbs: Vec<Option<String>> = Vec::with_capacity(pool.len());
     for (i, old) in pool.iter().enumerate() {
         by_key.entry(old.key()).or_insert(i);
         let id = imdb(old);
@@ -238,7 +224,7 @@ pub fn merge(pool: &mut Vec<Media>, more: Vec<Media>) {
             .push(i);
         imdbs.push(id);
     }
-    for m in more.into_iter().map(tidy) {
+    for m in more {
         let title = (is_movie(&m), title_key(&m));
         let id = imdb(&m);
         // The first pool entry that matches, whichever way: same entry; both with an IMDb id and
@@ -268,25 +254,7 @@ pub fn merge(pool: &mut Vec<Media>, more: Vec<Media>) {
             pool.push(m);
             continue;
         };
-        let existing = &mut pool[i];
-        // A later source can supply a missing style. Deduplication must not throw it away,
-        // unless TMDB already settled it (then only TMDB's word counts).
-        let settled = m.raw[SETTLED]
-            .as_bool()
-            .or_else(|| existing.raw[SETTLED].as_bool());
-        if settled.is_none() && is_animated(&m) && !is_animated(existing) {
-            existing.genres.push("Animation".into());
-        }
-        fill_missing(existing, &m);
-        for genre in &m.genres {
-            if !existing.genres.contains(genre) {
-                existing.genres.push(genre.clone());
-            }
-        }
-        existing.raw["genres"] = serde_json::json!(existing.genres);
-        if let Some(animated) = settled {
-            settle_style(existing, animated);
-        }
+        fill_missing(&mut pool[i], &m);
         // An entry without an IMDb id gains the one a later source knows.
         if imdbs[i].is_none() {
             if let Some(id) = id {
@@ -300,14 +268,14 @@ pub fn merge(pool: &mut Vec<Media>, more: Vec<Media>) {
 /// Narrow the pool to what the filters ask for ([`matches_filters`]), without reordering it.
 /// Formats never pass; kids' titles only when Kids is among the chosen genres.
 pub fn filter_picks(
-    items: &[Media],
+    items: &[Arc<Media>],
     kind: Option<&str>,
     style: Style,
     genres: &[String],
     from: Option<i32>,
     to: Option<i32>,
     this_year: i32,
-) -> Vec<Media> {
+) -> Vec<Arc<Media>> {
     let wants_kids = genres.iter().any(|g| canonical_genre(g) == "Kids");
     items
         .iter()
@@ -477,16 +445,14 @@ mod tests {
     use serde_json::json;
 
     fn media(id: &str, kind: &str, year: &str, genres: &[&str]) -> Media {
-        tidy(
-            Media::from_json(
-                &json!({"id": id, "type": kind, "name": id, "releaseInfo": year, "genres": genres}),
-                "a",
-            )
-            .unwrap(),
-        )
+        let v = json!({"id": id, "type": kind, "name": id, "releaseInfo": year, "genres": genres});
+        Media::from_json(&v, "a").unwrap()
     }
-    fn ids(v: Vec<Media>) -> Vec<String> {
-        v.into_iter().map(|m| m.id).collect()
+    fn title(id: &str, kind: &str, year: &str, genres: &[&str]) -> Arc<Media> {
+        Arc::new(media(id, kind, year, genres))
+    }
+    fn ids(v: Vec<Arc<Media>>) -> Vec<String> {
+        v.into_iter().map(|m| m.id.clone()).collect()
     }
 
     /// What is saved is wanted: "Saved only" asks for the chosen filters alone, while the pool of
@@ -495,60 +461,32 @@ mod tests {
     fn a_saved_kids_title_passes_the_filters_it_matches() {
         let v = serde_json::json!({"id": "tt1", "type": "movie", "name": "Little Ones",
             "releaseInfo": "2019", "genres": ["Kids", "Comedy"]});
-        let m = Media::from_json(&v, "https://catalog.invalid").unwrap();
+        let m = Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap());
         let comedy = ["Comedy".to_owned()];
         let one = std::slice::from_ref(&m);
         assert!(filter_picks(one, None, Style::Both, &comedy, None, None, 2026).is_empty());
         let fits = |kind| matches_filters(&m, kind, Style::Both, &comedy, Some(2018), None, 2026);
         assert!(fits(None) && fits(Some("movie")) && !fits(Some("series")));
     }
+    /// Cinemeta lists live-action films as Animation now and then: the index knows better.
     #[test]
-    fn tmdb_settles_a_catalogue_s_wrong_animation_tag() {
-        // Cinemeta lists this live-action film as Animation, Comedy, Crime.
-        let mut viking = media(
-            "tt27817389",
-            "movie",
-            "2025",
-            &["Animation", "Comedy", "Crime"],
-        );
-        assert!(is_animated(&viking));
-        settle_style(&mut viking, false);
-        assert!(!is_animated(&viking) && viking.genres == ["Comedy", "Crime"]);
-        assert!(filter_picks(
-            std::slice::from_ref(&viking),
-            Some("movie"),
-            Style::Animation,
-            &[],
-            None,
-            None,
-            2026
-        )
-        .is_empty());
-        // The same title from the catalogue again cannot bring the style back.
-        let mut pool = vec![viking.clone()];
-        merge(
-            &mut pool,
-            vec![media(
-                "tt27817389",
-                "movie",
-                "2025",
-                &["Animation", "Comedy"],
-            )],
-        );
-        assert!(!is_animated(&pool[0]) && !pool[0].genres.iter().any(|g| g == "Animation"));
-        // A settled entry arriving later corrects the one already in the pool.
-        let mut pool = vec![media(
-            "tt27817389",
-            "movie",
-            "2025",
-            &["Animation", "Comedy"],
-        )];
-        merge(&mut pool, vec![viking]);
-        assert!(!is_animated(&pool[0]));
-        // TMDB can also confirm animation a catalogue left out.
-        let mut film = media("tt0000001", "movie", "2020", &["Comedy"]);
-        settle_style(&mut film, true);
-        assert!(is_animated(&film) && style_matches(&film, Style::Animation));
+    fn the_index_corrects_a_wrong_animation_tag() {
+        let inception = media("tt1375666", "movie", "2010", &["Animation", "Action"]);
+        assert!(!is_animated(&inception) && style_matches(&inception, Style::Live));
+        let spirited_away = media("tt0245429", "movie", "2001", &["Adventure"]);
+        assert!(is_animated(&spirited_away));
+        // One it does not know is what its catalogue says.
+        assert!(is_animated(&media("x", "movie", "2025", &["Animation"])));
+    }
+    /// Regression: the genres came to Picks as each catalogue spells them. The chip "Science
+    /// Fiction" matched none of its own films, and talk shows stood in the duel.
+    #[test]
+    fn genres_have_the_apps_names_from_the_start() {
+        let m = media("x", "movie", "2020", &["Science Fiction", "sci-fi", "Reality-TV", "Film-Noir"]);
+        assert_eq!(m.genres, ["Sci-Fi", "Reality", "Film-Noir"]);
+        assert!(has_genre(&m, &genre_choices(&m)[0]) && is_format(&m));
+        assert_eq!(canonical_genre("COMEDY"), "Comedy");
+        assert_eq!(canonical_genre("martial arts"), "Martial arts");
     }
 
     fn episode(season: i64, number: i64, released: &str) -> crate::backend::Episode {
@@ -648,11 +586,11 @@ mod tests {
 
     #[test]
     fn duplicate_metadata_preserves_animation_and_live_action_excludes_it() {
-        let sparse = media("simpsons", "series", "1989", &["Comedy", "Family"]);
-        let mut detailed = sparse.clone();
+        let sparse = title("simpsons", "series", "1989", &["Comedy", "Family"]);
+        let mut detailed = (*sparse).clone();
         detailed.genres.push("Animation".into());
         let mut pool = vec![sparse];
-        merge(&mut pool, vec![detailed]);
+        merge(&mut pool, [Arc::new(detailed)]);
         assert_eq!(pool.len(), 1);
         assert!(is_animated(&pool[0]));
         assert!(filter_picks(&pool, None, Style::Live, &[], None, None, 2026).is_empty());
@@ -671,12 +609,12 @@ mod tests {
     #[test]
     fn type_and_style_combine_and_formats_and_kids_stay_out() {
         let c = [
-            media("film", "movie", "2000", &["Drama"]),
-            media("toon", "movie", "2010", &["Animation"]),
-            media("show", "series", "2015", &["Drama"]),
-            media("anime", "anime", "2020", &[]),
-            media("reality", "series", "2018", &["Reality-TV"]),
-            media("kids", "series", "2016", &["Children"]),
+            title("film", "movie", "2000", &["Drama"]),
+            title("toon", "movie", "2010", &["Animation"]),
+            title("show", "series", "2015", &["Drama"]),
+            title("anime", "anime", "2020", &[]),
+            title("reality", "series", "2018", &["Reality-TV"]),
+            title("kids", "series", "2016", &["Children"]),
         ];
         assert_eq!(
             ids(filter_picks(&c, None, Style::Live, &[], None, None, 2026)),
@@ -727,10 +665,10 @@ mod tests {
     #[test]
     fn multiple_genres_combine_with_and() {
         let c = [
-            media("both", "movie", "2020", &["Sci-Fi", "Thriller"]),
-            media("only-scifi", "movie", "2020", &["Sci-Fi", "Drama"]),
-            media("pair", "series", "2021", &["Sci-Fi & Fantasy", "Thriller"]),
-            media("kids-comedy", "series", "2022", &["Kids", "Comedy"]),
+            title("both", "movie", "2020", &["Sci-Fi", "Thriller"]),
+            title("only-scifi", "movie", "2020", &["Sci-Fi", "Drama"]),
+            title("pair", "series", "2021", &["Sci-Fi & Fantasy", "Thriller"]),
+            title("kids-comedy", "series", "2022", &["Kids", "Comedy"]),
         ];
         assert_eq!(
             ids(filter_picks(
@@ -761,10 +699,10 @@ mod tests {
     #[test]
     fn series_match_any_year_they_aired_and_unknown_years_never_match_a_bound() {
         let c = [
-            media("a", "movie", "2000", &["Drama"]),
-            media("b", "series", "2010–2017", &["Drama"]),
-            media("c", "series", "2016–", &["Drama"]),
-            media("d", "movie", "", &["Drama"]),
+            title("a", "movie", "2000", &["Drama"]),
+            title("b", "series", "2010–2017", &["Drama"]),
+            title("c", "series", "2016–", &["Drama"]),
+            title("d", "movie", "", &["Drama"]),
         ];
         assert_eq!(
             ids(filter_picks(
@@ -805,40 +743,23 @@ mod tests {
         assert!(filter_picks(&c, None, Style::Both, &[], Some(2021), Some(2000), 2026).is_empty());
     }
 
+    fn listed(id: &str, kind: &str, name: &str, year: &str) -> Arc<Media> {
+        let v = json!({"id": id, "type": kind, "name": name, "releaseInfo": year});
+        Arc::new(Media::from_json(&v, "a").unwrap())
+    }
     #[test]
     fn merge_keeps_conflicting_imdb_ids_and_different_kinds_separate() {
-        let m1 = Media::from_json(
-            &json!({"id": "tt0000001", "type": "movie", "name": "Crash", "releaseInfo": "2004"}),
-            "a",
-        )
-        .unwrap();
-        let m2 = Media::from_json(
-            &json!({"id": "tt0000002", "type": "movie", "name": "Crash", "releaseInfo": "2004"}),
-            "b",
-        )
-        .unwrap();
-        let mut pool = vec![m1];
-        merge(&mut pool, vec![m2]);
+        let mut pool = vec![listed("tt0000001", "movie", "Crash", "2004")];
+        merge(&mut pool, [listed("tt0000002", "movie", "Crash", "2004")]);
         assert_eq!(
             pool.len(),
             2,
             "different IMDb ids must never merge even with equal title/year"
         );
-
-        let film = Media::from_json(
-            &json!({"id": "tmdb:100", "type": "movie", "name": "Fargo", "releaseInfo": "2014"}),
-            "a",
-        )
-        .unwrap();
-        let show = Media::from_json(
-            &json!({"id": "tvmaze:100", "type": "series", "name": "Fargo", "releaseInfo": "2014"}),
-            "b",
-        )
-        .unwrap();
-        let mut pool2 = vec![film];
-        merge(&mut pool2, vec![show]);
+        let mut pool = vec![listed("tmdb:100", "movie", "Fargo", "2014")];
+        merge(&mut pool, [listed("tvmaze:100", "series", "Fargo", "2014")]);
         assert_eq!(
-            pool2.len(),
+            pool.len(),
             2,
             "movie and series must not merge by title_key alone"
         );
@@ -846,20 +767,18 @@ mod tests {
 
     #[test]
     fn the_same_title_from_two_sources_is_kept_once() {
-        let mut pool = vec![media("kitsu:1", "anime", "2023", &[])];
-        merge(
-            &mut pool,
-            vec![
-                media("tt1", "series", "2023", &["Animation"]),
-                media("tt2", "series", "2023", &[]),
-            ],
-        );
+        let mut pool = vec![title("kitsu:1", "anime", "2023", &[])];
+        let more = [
+            title("tt1", "series", "2023", &["Animation"]),
+            title("tt2", "series", "2023", &[]),
+        ];
+        merge(&mut pool, more);
         // Same names would merge; these differ by name ("kitsu:1" vs "tt1").
         assert_eq!(pool.len(), 3);
-        let a = Media::from_json(&json!({"id": "kitsu:9", "type": "anime", "name": "Frieren: Beyond Journey's End", "releaseInfo": "2023"}), "k").unwrap();
-        let b = Media::from_json(&json!({"id": "tt22248376", "type": "series", "name": "Frieren: Beyond Journey’s End", "releaseInfo": "2023–"}), "c").unwrap();
-        let mut pool = vec![a];
-        merge(&mut pool, vec![b]);
+        let name = "Frieren: Beyond Journey's End";
+        let mut pool = vec![listed("kitsu:9", "anime", name, "2023")];
+        let other = listed("tt22248376", "series", &name.replace('\'', "\u{2019}"), "2023–");
+        merge(&mut pool, [other]);
         assert_eq!(pool.len(), 1);
     }
 
@@ -890,8 +809,8 @@ mod tests {
         detailed.raw["imdbRating"] = json!("1.0");
         detailed.raw["tvmazeRating"] = json!(8.1);
         detailed.raw["tmdbRating"] = json!(7.9);
-        let mut pool = vec![sparse];
-        merge(&mut pool, vec![detailed.clone()]);
+        let mut pool = vec![Arc::new(sparse)];
+        merge(&mut pool, [Arc::new(detailed.clone())]);
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].description, "A full synopsis.");
         assert_eq!(pool[0].poster, "poster.jpg");
@@ -902,36 +821,30 @@ mod tests {
         );
         assert_eq!(pool[0].raw["tvmazeRating"], json!(8.1));
         assert!(pool[0].raw["tmdbRating"].is_null(), "TMDB's stays out");
-        // Once present, a different later synopsis does not replace it.
+        // Once present, a different later synopsis does not replace it, and nothing is copied.
+        let before = pool[0].clone();
         let mut other = detailed;
         other.description = "Another synopsis.".into();
-        merge(&mut pool, vec![other]);
-        assert_eq!(pool[0].description, "A full synopsis.");
+        merge(&mut pool, [Arc::new(other)]);
+        assert!(Arc::ptr_eq(&pool[0], &before));
     }
 
     #[test]
     fn merging_many_titles_matches_one_at_a_time_and_prefers_the_first_match() {
-        let a = media("tt1", "movie", "2001", &["Drama"]);
-        let b = media("tt2", "movie", "2002", &["Drama"]);
+        let a = title("tt1", "movie", "2001", &["Drama"]);
+        let b = title("tt2", "movie", "2002", &["Drama"]);
         // Same title and year as `a`, but another source without an IMDb id.
-        let mut a_other = Media::from_json(&json!({"id": "tmdb:5", "type": "movie", "name": "tt1", "releaseInfo": "2001", "genres": ["Comedy"]}), "b").unwrap();
-        a_other = tidy(a_other);
+        let v = json!({"id": "tmdb:5", "type": "movie", "name": "tt1", "releaseInfo": "2001", "genres": ["Comedy"]});
+        let a_other = Arc::new(Media::from_json(&v, "b").unwrap());
+        let more = [a_other, b.clone(), a.clone(), title("tt3", "series", "2003", &[])];
         let mut pool = vec![a.clone(), b.clone()];
-        merge(
-            &mut pool,
-            vec![
-                a_other.clone(),
-                b.clone(),
-                a.clone(),
-                media("tt3", "series", "2003", &[]),
-            ],
-        );
+        merge(&mut pool, more.clone());
         assert_eq!(ids(pool.clone()), ["tt1", "tt2", "tt3"]);
         assert!(pool[0].genres.iter().any(|g| g == "Comedy"));
         // The same batch merged one title at a time gives the same pool.
-        let mut single = vec![a.clone(), b.clone()];
-        for m in [a_other, b, a, media("tt3", "series", "2003", &[])] {
-            merge(&mut single, vec![m]);
+        let mut single = vec![a, b];
+        for m in more {
+            merge(&mut single, [m]);
         }
         assert_eq!(ids(single), ["tt1", "tt2", "tt3"]);
     }

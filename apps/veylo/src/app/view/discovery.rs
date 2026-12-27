@@ -53,6 +53,16 @@ pub(in crate::app) struct Programme {
 }
 /// The number the next programme gets (see `Programme::build`).
 static PROGRAMME_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Tonight's films: the first of `pool`, and among them the one that is on the stage, in the place
+/// it stands. The ranking arrives seconds after the page, and again whenever the taste learns
+/// something: the film the viewer looks at does not go because of that.
+fn tonight(pool: &mut Films, on_stage: Option<(usize, Film)>) {
+    if let Some((at, film)) = on_stage {
+        pool.retain(|m| !same(m, &film));
+        pool.insert(at.min(TONIGHT - 1).min(pool.len()), film);
+    }
+    pool.truncate(TONIGHT);
+}
 fn current_calendar_year() -> i32 {
     let secs = backend::now_secs();
     1970 + (secs / 31_557_600) as i32
@@ -64,34 +74,19 @@ impl App {
         let hide_watched = backend::shared_settings().picks_hide_watched;
         let mut available_genres = vec![];
         let mut pool = if picks {
-            let raw_pool: Vec<Media> = if self.picks_saved_only {
-                self.library
-                    .iter()
-                    .filter(|m| m.saved && m.liked >= 0)
-                    .filter(|m| !(hide_watched && m.watched))
-                    .map(|m| (**m).clone())
-                    .collect()
+            let wanted = |m: &Film| m.liked >= 0 && !(hide_watched && m.watched);
+            let raw_pool: Films = if self.picks_saved_only {
+                let saved = self.library.iter().filter(|m| m.saved && wanted(m));
+                saved.cloned().collect()
             } else {
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut combined: Vec<Media> = Vec::new();
-                for m in self
-                    .picks
-                    .iter()
-                    .chain(self.rows.values().flat_map(|(_, row)| row.iter().take(28)))
-                    .chain(self.library.iter().filter(|m| m.saved || m.liked > 0))
-                {
-                    let f = self.known(m);
-                    if f.liked < 0 {
-                        continue;
-                    }
-                    if hide_watched && f.watched {
-                        continue;
-                    }
-                    let key = format!("{}|{}", f.kind, f.id);
-                    if seen.insert(key) {
-                        combined.push((*f).clone());
-                    }
-                }
+                let shelves = self.rows.values().flat_map(|(_, row)| row.iter().take(28));
+                let kept = self.library.iter().filter(|m| m.saved || m.liked > 0);
+                let all = self.picks.iter().chain(shelves).chain(kept);
+                let all = all.map(|m| self.known(m)).filter(wanted);
+                let mut combined = Films::new();
+                crate::picks_rules::merge(&mut combined, all);
+                // A card is its picture: a title without one has nothing to be chosen by.
+                combined.retain(|m| !(m.poster.is_empty() && m.backdrop().is_empty()));
                 combined
             };
             // Collect genre frequencies before applying genre filter so the popover always lists choices.
@@ -132,12 +127,10 @@ impl App {
                     current_calendar_year(),
                 )
             };
-            let ordered = if let Some(b) = self.brain.as_ref() {
-                b.ranked(&filtered)
-            } else {
-                filtered
+            let mut out: Films = match self.brain.as_ref() {
+                Some(b) => b.ranked(&filtered),
+                None => filtered,
             };
-            let mut out: Films = ordered.into_iter().map(Arc::new).collect();
             // Lightweight lexical boost for the moods the taste cannot rank by: it is not
             // loaded, embeddings aren't yet warmed, or the mood's words could not be embedded.
             let unread = self.duel.moods_unread(self.brain.as_ref());
@@ -227,7 +220,13 @@ impl App {
         } else {
             // Tonight's four lead the page; every catalog follows as a shelf of its own. A
             // television shows them as a shelf, which has room for more.
-            pool.truncate(if crate::is_tv() { 24 } else { TONIGHT });
+            if crate::is_tv() {
+                pool.truncate(24);
+            } else {
+                let on = self.selection.as_ref().filter(|_| self.on(Page::Home));
+                let on = on.map(|m| self.known(m)).filter(|m| !m.watched && m.liked >= 0);
+                tonight(&mut pool, on.map(|m| (self.feature, m)));
+            }
             resume = self.going();
             let mut rows: Vec<_> = self.rows.iter().collect();
             rows.sort_by_key(|(id, (name, _))| {
@@ -254,7 +253,7 @@ impl App {
             // A film sits on one shelf; tonight's four and Continue watching are not touched.
             shelves = one_of_each(shelves, SHELF_MIN);
         }
-        let has_taste = self.library.iter().any(|m| m.liked != 0 || m.watched);
+        let has_taste = self.library.iter().any(|m| brain::says(m));
         Programme {
             pool,
             available_genres,
@@ -297,7 +296,7 @@ impl App {
         if picks && !self.duel.browse {
             self.reading
                 .refresh(*build, self.brain.as_ref(), &self.duel, pool);
-            if let Some(pair) = self.duel_pair(pool) {
+            if let Some(pair) = self.duel.on_show(*build, pool) {
                 self.duel_view(ui, pair, available_genres);
                 return;
             }
@@ -852,7 +851,17 @@ pub(super) fn year_validation_error(from: &str, to: &str) -> Option<&'static str
 
 /// Tonight's duel on Picks: two titles side by side, keep the one you would rather watch,
 /// plus Mood & Filters popovers, 5-bar lamp meter, leaning tags, and rich Shortlist.
+///
+/// A film is known here by [`brain::id`]: which add-on's entry stands for it can change from one
+/// ranking to the next.
 pub(in crate::app) struct Duel {
+    /// The two on show. They stay until they are voted on or passed over, however often the pool is
+    /// ranked again: a vote must not land on a film that has just appeared.
+    shown: Option<[String; 2]>,
+    /// The same two, as the programme of this number has them.
+    dealt: Option<(u64, (Film, Film))>,
+    /// Played tonight from Picks.
+    played: HashSet<String>,
     /// Leave the duel for the plain list of picks.
     pub browse: bool,
     /// Passed over for the night: the loser of a vote, or both after Neither.
@@ -892,6 +901,9 @@ impl Duel {
     }
     fn new() -> Self {
         Self {
+            shown: None,
+            dealt: None,
+            played: Default::default(),
             browse: false,
             seen: Default::default(),
             later: vec![],
@@ -964,67 +976,104 @@ impl Duel {
         self.from_year.clear();
         self.to_year.clear();
     }
-    pub fn remove_from_shortlist(&mut self, key: &str) {
-        self.shortlist.retain(|m| m.key() != key);
+    pub fn remove_from_shortlist(&mut self, m: &Film) {
+        let id = brain::id(m);
+        self.shortlist.retain(|x| brain::id(x) != id);
     }
     /// Drop a disliked title from tonight's duel and shortlist.
     pub fn drop_title(&mut self, m: &Film) {
-        let k = m.key();
-        self.seen.insert(k.clone());
+        let k = brain::id(m);
         self.later.retain(|x| *x != k);
-        self.shortlist.retain(|x| !same(x, m));
-        if self.champion.as_deref() == Some(k.as_str()) {
+        self.remove_from_shortlist(m);
+        if self.champion.as_ref() == Some(&k) {
             self.champion = None;
         }
+        self.seen.insert(k);
+        self.dealt = None;
     }
-    /// The next two films: the champion first, then fresh ones, then skipped ones.
-    /// `None` when fewer than two are left.
-    pub fn pair(&self, pool: &[Film]) -> Option<(Film, Film)> {
-        let mut order: Vec<&Film> = pool
-            .iter()
-            .filter(|m| {
-                let k = m.key();
-                !self.seen.contains(&k) && !self.later.contains(&k)
-            })
-            .collect();
-        order.extend(self.later.iter().filter_map(|k| {
-            pool.iter()
-                .find(|m| m.key() == *k && !self.seen.contains(k))
-        }));
-        if let Some(c) = &self.champion {
-            if let Some(i) = order.iter().position(|m| m.key() == *c) {
-                let m = order.remove(i);
-                order.insert(0, m);
+    /// Whether playing `m` from Picks says something new tonight.
+    pub fn plays(&mut self, m: &Film) -> bool {
+        self.played.insert(brain::id(m))
+    }
+    /// Another pair, as the viewer asked for: by the pool as it is ranked and filtered now.
+    pub fn deal(&mut self) {
+        (self.shown, self.dealt) = (None, None);
+    }
+    /// [`Duel::pair`], worked out once for each programme and not on every frame.
+    pub fn on_show(&mut self, build: u64, pool: &[Film]) -> Option<(Film, Film)> {
+        if let Some((_, pair)) = self.dealt.as_ref().filter(|(of, _)| *of == build) {
+            return Some(pair.clone());
+        }
+        self.dealt = self.pair(pool).map(|pair| (build, pair));
+        self.dealt.as_ref().map(|(_, pair)| pair.clone())
+    }
+    /// The two films on show, or the next two (see [`Duel::next`]); where only one of them is
+    /// still there, another stands at its side.
+    pub fn pair(&mut self, pool: &[Film]) -> Option<(Film, Film)> {
+        let pair = self.next(pool);
+        self.shown = pair.as_ref().map(|(a, b)| [a, b].map(|m| brain::id(m)));
+        pair
+    }
+    /// The champion first, then fresh films, then skipped ones; `None` when fewer than two are
+    /// left.
+    fn next(&self, pool: &[Film]) -> Option<(Film, Film)> {
+        let of: Vec<(String, &Film)> = pool.iter().map(|m| (brain::id(m), m)).collect();
+        let find = |id: &String| of.iter().find(|(k, _)| k == id && !self.seen.contains(id));
+        if let Some([a, b]) = &self.shown {
+            match (find(a), find(b)) {
+                (Some(a), Some(b)) => return Some((a.1.clone(), b.1.clone())),
+                (None, None) => {}
+                (left, right) => {
+                    let there = left.or(right).map(|(k, _)| k);
+                    let other = self.order(&of).find(|(k, _)| Some(k) != there);
+                    let side = |m: Option<&(String, &Film)>| Some(m.or(other)?.1.clone());
+                    return Some((side(left)?, side(right)?));
+                }
             }
         }
-        let mut it = order.into_iter();
-        Some((it.next()?.clone(), it.next()?.clone()))
+        let mut order = self.order(&of);
+        Some((order.next()?.1.clone(), order.next()?.1.clone()))
+    }
+    /// The films still in tonight's duel, by their ids, in the order they come up.
+    fn order<'a, 'b>(
+        &'a self,
+        of: &'a [(String, &'b Film)],
+    ) -> impl Iterator<Item = &'a (String, &'b Film)> {
+        let champion = move |k: &String| self.champion.as_ref() == Some(k);
+        let first = of.iter().filter(move |(k, _)| champion(k));
+        let fresh = of.iter().filter(move |(k, _)| !self.later.contains(k) && !champion(k));
+        let again = self.later.iter().filter(move |k| !champion(k));
+        let again = again.filter_map(move |k| of.iter().find(|(id, _)| id == k));
+        first.chain(fresh).chain(again).filter(|(k, _)| !self.seen.contains(k))
     }
     /// Whether a night with no pair left is one that played out, rather than filters that leave
     /// too little to choose from: the pool has a pair, but every title in it had its turn (or
     /// titles left it since the votes).
     pub fn is_over(&self, pool: &[Film]) -> bool {
-        self.pair(pool).is_none()
+        self.next(pool).is_none()
             && (pool.len() >= 2 || (self.votes > 0 && !self.has_active_filters()))
     }
     /// The winner stays and joins the shortlist; the loser is out for tonight.
     pub fn keep(&mut self, winner: &Film, loser: &Film) {
+        let (won, lost) = (brain::id(winner), brain::id(loser));
         self.votes += 1;
         self.vote_spin = self.vote_spin.wrapping_add(1);
-        self.seen.insert(loser.key());
-        self.later.retain(|k| *k != loser.key());
-        *self.wins.entry(winner.key()).or_default() += 1;
-        if !self.shortlist.iter().any(|m| same(m, winner)) {
+        self.later.retain(|k| *k != lost);
+        self.seen.insert(lost);
+        *self.wins.entry(won.clone()).or_default() += 1;
+        if !self.shortlist.iter().any(|m| brain::id(m) == won) {
             self.shortlist.push(winner.clone());
         }
-        self.champion = Some(winner.key());
+        self.champion = Some(won);
         self.phone_side = 0;
+        self.deal();
     }
     /// Skip sends both to the back of the line; Neither drops both for the night.
     pub fn pass(&mut self, a: &Film, b: &Film, neither: bool) {
         self.vote_spin = self.vote_spin.wrapping_add(1);
         self.champion = None;
-        for k in [a.key(), b.key()] {
+        self.deal();
+        for k in [a, b].map(|m| brain::id(m)) {
             self.later.retain(|x| *x != k);
             if neither {
                 self.seen.insert(k);
@@ -1035,7 +1084,7 @@ impl Duel {
         self.phone_side = 0;
     }
     pub fn wins(&self, m: &Film) -> u32 {
-        self.wins.get(&m.key()).copied().unwrap_or(0)
+        self.wins.get(&brain::id(m)).copied().unwrap_or(0)
     }
     /// Where the mood `label` stands among tonight's, if it is on (case aside, as the chips).
     pub fn mood_at(&self, label: &str) -> Option<usize> {
@@ -1049,13 +1098,6 @@ impl Duel {
             .iter()
             .filter(|(l, _)| taste.is_none_or(|b| b.space.is_none() || !b.has_mood(l)))
             .collect()
-    }
-    /// Fresh pairs from a pool that changed (a reload), the same night: the votes go, the
-    /// moods stay on, as they do in the taste the pool is ranked by.
-    pub fn restart(&mut self) {
-        let moods = std::mem::take(&mut self.moods);
-        self.reset();
-        self.moods = moods;
     }
     /// A new night: forget every vote, shortlist and active moods, keeping filters & view choice.
     pub fn reset(&mut self) {
@@ -1526,10 +1568,10 @@ impl Reading {
         {
             self.made += 1;
         }
-        let pool_media: Vec<Media> = pool.iter().take(80).map(|m| (**m).clone()).collect();
-        self.reference = taste.map(|b| b.reference(&pool_media)).unwrap_or_default();
+        let typical = &pool[..pool.len().min(80)];
+        self.reference = taste.map(|b| b.reference(typical)).unwrap_or_default();
         self.lamps = if let Some(b) = taste {
-            let learned = (b.learning(&pool_media, &self.reference) * 5.0).round() as usize;
+            let learned = (b.learning(typical, &self.reference) * 5.0).round() as usize;
             learned.max(duel.votes as usize).min(5)
         } else {
             (duel.votes as usize).min(5)
@@ -1588,8 +1630,7 @@ impl Reading {
                 .take(2)
                 .collect();
         }
-        let kept: Vec<Media> = duel.shortlist.iter().map(|k| (**k).clone()).collect();
-        let why = if let Some(w) = taste.and_then(|b| b.why(m, &kept)) {
+        let why = if let Some(w) = taste.and_then(|b| b.why(m, &duel.shortlist)) {
             why_text(w)
         } else if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
             crate::lang::reason(&m.reason)
@@ -1601,16 +1642,10 @@ impl Reading {
     }
 }
 impl App {
-    /// Whether the duel is what Picks shows now, and with which two films.
-    fn duel_pair(&self, pool: &[Film]) -> Option<(Film, Film)> {
-        if self.page != Page::Picks || self.duel.browse {
-            return None;
-        }
-        self.duel.pair(pool)
-    }
     fn toggle_picks_mood(&mut self, label: String, phrase: String) {
         if let Some(i) = self.duel.mood_at(&label) {
             self.duel.moods.remove(i);
+            self.duel.deal();
             self.teach(brain::Lesson::Mood(label, None));
         } else {
             // The films follow once the words are embedded (`Msg::MoodApplied`).
@@ -1627,9 +1662,10 @@ impl App {
     }
     fn clear_picks_moods(&mut self) {
         let moods = std::mem::take(&mut self.duel.moods);
+        self.duel.deal();
         if let Some(b) = self.brain.as_mut() {
             for ev in b.clear_moods() {
-                brain::persist(b, Some(&ev));
+                brain::persist(b, &ev);
             }
         } else {
             for (label, _) in moods {
@@ -1730,7 +1766,7 @@ impl App {
                             ui.label(hint);
                         }
                         for (label, _) in &moods {
-                            let p_chip = Pill::new(label)
+                            let p_chip = Pill::new(say(label))
                                 .icon(&icons::SPARKLES)
                                 .size(Size::Small)
                                 .look(Look::Solid);
@@ -1876,6 +1912,7 @@ impl App {
         }
         if clear_saved {
             self.picks_saved_only = false;
+            self.duel.deal();
             self.programme = None;
         }
         if do_new_night {
@@ -1949,7 +1986,7 @@ impl App {
                                             .moods
                                             .iter()
                                             .any(|(l, _)| l.eq_ignore_ascii_case(label));
-                                        if tab(ui, label, on) {
+                                        if tab(ui, say(label), on) {
                                             toggle_mood = Some((label.to_owned(), phrase.to_owned()));
                                         }
                                     }
@@ -2196,6 +2233,7 @@ impl App {
             filters_changed = true;
         }
         if filters_changed {
+            self.duel.deal();
             self.programme = None;
         }
     }
@@ -2407,14 +2445,15 @@ impl App {
             && !self.shortcuts_open
             && !(egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()))
         {
+            // One press, one vote: a key held down does not go on voting.
             ui.input_mut(|i| {
-                if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                if pressed_once(i, Key::ArrowLeft) {
                     verdict = Some((0, Verdict::Keep));
-                } else if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                } else if pressed_once(i, Key::ArrowRight) {
                     verdict = Some((1, Verdict::Keep));
-                } else if i.consume_key(Modifiers::NONE, Key::S) {
+                } else if pressed_once(i, Key::S) {
                     pass = Some(false);
-                } else if i.consume_key(Modifiers::NONE, Key::N) {
+                } else if pressed_once(i, Key::N) {
                     pass = Some(true);
                 }
             });
@@ -2428,8 +2467,7 @@ impl App {
             }
             (Some((side, Verdict::Play)), _) => {
                 let m = if side == 0 { a } else { b };
-                self.teach(brain::Lesson::Play(m.clone()));
-                self.play(&m, None, false);
+                self.play_here(&m, None);
             }
             (Some((side, Verdict::Details)), _) => self.open(if side == 0 { a } else { b }),
             (Some((side, Verdict::Trailer)), _) => {
@@ -2485,7 +2523,7 @@ impl App {
         let lamp = self.accent;
         let mut open: Option<Film> = None;
         let mut play: Option<Film> = None;
-        let mut remove: Option<String> = None;
+        let mut remove: Option<Film> = None;
         scroller(ui, ScrollArea::horizontal())
             .id_salt("duel-shortlist-rich")
             .show(ui, |ui| {
@@ -2502,7 +2540,7 @@ impl App {
                             play = Some(m.clone());
                         }
                         if rm_m {
-                            remove = Some(m.key());
+                            remove = Some(m.clone());
                         }
                     }
                 });
@@ -2510,10 +2548,9 @@ impl App {
         if let Some(m) = open {
             self.open(m);
         } else if let Some(m) = play {
-            self.teach(brain::Lesson::Play(m.clone()));
-            self.play(&m, None, false);
-        } else if let Some(key) = remove {
-            self.duel.remove_from_shortlist(&key);
+            self.play_here(&m, None);
+        } else if let Some(m) = remove {
+            self.duel.remove_from_shortlist(&m);
         }
     }
     /// One rich Shortlist card: 84×48 landscape thumbnail + 3px lamp match bar, title, Play & Remove orbs.
@@ -2671,7 +2708,7 @@ impl App {
             ui.style().animation_time,
         );
         let extra = self.extra_shared(m);
-        let depth = self.depth_shared(m);
+        let scores = self.scores(m).unwrap_or_default();
         let known = self.extra_shared(m).and_then(|a| a.rating.clone());
         let backdrop = extra
             .as_ref()
@@ -2737,7 +2774,7 @@ impl App {
         {
             let pct_str = format!("{match_pct}%");
             let g_pct = p.layout_no_wrap(pct_str, strong(15.5), WHITE);
-            let g_lbl = p.layout_no_wrap("match".into(), strong(12.), GREY);
+            let g_lbl = p.layout_no_wrap(tr!("match").into(), strong(12.), GREY);
             let pill_w = 13. + g_pct.size().x + 5. + g_lbl.size().x + 13.;
             let pill_r = Rect::from_min_size(pos2(top_x, top_y), vec2(pill_w, 34.));
             p.rect_filled(pill_r, 17., glass(card_lamp, 0.));
@@ -2962,8 +2999,7 @@ impl App {
             .or_else(|| m.raw.get("imdbRating").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty());
         let runtime = m.raw["runtime"].as_str().filter(|s| !s.is_empty());
-        let rt_score = depth.as_ref().and_then(|d| d.scores.tomatometer);
-        let mc_score = depth.as_ref().and_then(|d| d.scores.metascore);
+        let (rt_score, mc_score) = (scores.tomatometer, scores.metascore);
         let year_str = m.first_year().map(|yr| yr.to_string());
         let genres_str = fit_genres_label(ui, &m.genres, inner.width());
 
@@ -3171,20 +3207,67 @@ mod tests {
         assert_eq!(h(352., 100.), 316.8);
         assert_eq!(h(200., 50.), 300.);
     }
-    /// Regression: a reload (an add-on installed, an account sync) took the mood chips away
-    /// while the taste kept ranking by the moods; a mood turned off before its embedding
-    /// answered came back on in the taste.
     #[test]
-    fn a_reload_keeps_tonights_moods_and_a_new_night_drops_them() {
-        let pool: Films = (1..=3).map(film).collect();
+    fn a_new_night_drops_the_moods() {
         let mut duel = Duel::default();
         duel.moods.push(("Cozy".into(), "warm and gentle".into()));
-        duel.keep(&pool[0], &pool[1]);
-        duel.restart();
-        assert_eq!(duel.votes, 0);
         assert_eq!(duel.mood_at("cozy"), Some(0));
         duel.reset();
         assert_eq!(duel.mood_at("Cozy"), None);
+    }
+    /// Regression: each new ranking changed the two films on show, and a vote pressed just then
+    /// was for one that had only appeared.
+    #[test]
+    fn the_pair_on_show_stays_however_the_pool_is_ranked() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(film);
+        let of = |v: &[&Film]| v.iter().map(|m| (*m).clone()).collect::<Films>();
+        let mut duel = Duel::default();
+        assert_eq!(names(duel.pair(&of(&[&a, &b, &c]))), pair("Film 1", "Film 2"));
+        assert_eq!(names(duel.pair(&of(&[&c, &b, &a]))), pair("Film 1", "Film 2"));
+        // One of them is gone: another stands at its side, the other stays where it is.
+        assert_eq!(names(duel.pair(&of(&[&d, &c, &b]))), pair("Film 4", "Film 2"));
+        // A filter or a mood was chosen: the films it asks for.
+        duel.deal();
+        assert_eq!(names(duel.pair(&of(&[&c, &d, &b]))), pair("Film 3", "Film 4"));
+        duel.keep(&d, &c);
+        assert_eq!(names(duel.pair(&of(&[&c, &a, &d]))), pair("Film 4", "Film 1"));
+        // Asked for on every frame, and worked out once.
+        assert_eq!(names(duel.on_show(1, &of(&[&a, &b]))), pair("Film 2", "Film 1"));
+        assert_eq!(names(duel.on_show(1, &[])), pair("Film 2", "Film 1"));
+        duel.drop_title(&a);
+        assert_eq!(names(duel.on_show(1, &of(&[&a, &b, &d]))), pair("Film 2", "Film 4"));
+    }
+    /// Regression: the entry of another add-on brought a film back that had been voted out, and
+    /// one listed under two ids stood on both sides.
+    #[test]
+    fn a_film_is_the_same_whichever_add_on_lists_it() {
+        let [a, b, c] = [1, 2, 3].map(film);
+        let mut other = (*b).clone();
+        other.addon_url = "https://other.invalid".into();
+        let mut duel = Duel::default();
+        duel.keep(&a, &b);
+        let pool = [a.clone(), Arc::new(other), c];
+        assert_eq!(names(duel.pair(&pool)), pair("Film 1", "Film 3"));
+        let listed = |id: &str| {
+            let v = serde_json::json!({"id": id, "type": "movie", "name": "Dune", "releaseInfo": "2021"});
+            Arc::new(Media::from_json(&v, "x").unwrap())
+        };
+        let mut pool = vec![];
+        crate::picks_rules::merge(&mut pool, [listed("tt1160419"), listed("tmdb:438631")]);
+        assert_eq!(pool.len(), 1);
+        assert!(duel.plays(&pool[0]) && !duel.plays(&listed("tt1160419")));
+    }
+    /// Regression: the ranking arrived and the film being looked at on Home was another.
+    #[test]
+    fn the_film_on_the_stage_stays_when_the_ranking_arrives() {
+        let stage = |on: Option<(usize, Film)>| {
+            let mut pool: Films = (11..=16).map(film).collect();
+            tonight(&mut pool, on);
+            pool.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(stage(None), ["Film 11", "Film 12", "Film 13", "Film 14"]);
+        assert_eq!(stage(Some((1, film(2)))), ["Film 11", "Film 2", "Film 12", "Film 13"]);
+        assert_eq!(stage(Some((0, film(12)))), ["Film 12", "Film 11", "Film 13", "Film 14"]);
     }
     /// Regression: with a fitted taste a mood whose words could not be embedded did nothing at
     /// all, while its chip stayed lit.
@@ -3199,7 +3282,7 @@ mod tests {
         };
         assert_eq!(unread(None), ["Cosy", "Dark"]);
         let mut taste = brain::Brain::default();
-        taste.set_mood("dark", Some(vec![0.; crate::picks_ai::DIM]));
+        taste.set_mood("dark", Some(vec![0.; crate::picks_ai::DIM].into()));
         assert_eq!(unread(Some(&taste)), ["Cosy", "Dark"], "nothing fitted yet");
         taste.space = Some(brain::Space::default());
         assert_eq!(unread(Some(&taste)), ["Cosy"]);
@@ -3226,14 +3309,14 @@ mod tests {
         duel.keep(&pool[0], &pool[1]);
         assert_eq!(frame(1, &duel), 2 * once);
         assert_eq!(frame(2, &duel), 3 * once);
-        duel.remove_from_shortlist(&pool[0].key());
+        duel.remove_from_shortlist(&pool[0]);
         assert_eq!(frame(2, &duel), 4 * once);
         assert_eq!(frame(2, &duel), 4 * once);
     }
     #[test]
     fn duel_pairs_the_first_two_and_needs_two() {
         let pool: Films = (1..=3).map(film).collect();
-        let duel = Duel::default();
+        let mut duel = Duel::default();
         assert_eq!(names(duel.pair(&pool)), pair("Film 1", "Film 2"));
         assert!(duel.pair(&pool[..1]).is_none());
         assert!(duel.pair(&[]).is_none());
@@ -3350,7 +3433,7 @@ mod tests {
         let mut d = Duel::default();
         d.keep(&pool[0], &pool[1]);
         assert_eq!(d.shortlist.len(), 1);
-        d.remove_from_shortlist(&pool[0].key());
+        d.remove_from_shortlist(&pool[0]);
         assert!(d.shortlist.is_empty());
         d.keep(&pool[0], &pool[2]);
         d.drop_title(&pool[0]);

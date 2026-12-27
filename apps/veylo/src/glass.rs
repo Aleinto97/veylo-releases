@@ -1007,6 +1007,24 @@ pub(crate) fn keys_taken(ctx: &Context, events: &[egui::Event]) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Keys));
     }
 }
+/// Whether `key` was pressed, taking it: for what a key held down must not do again and again.
+pub(crate) fn pressed_once(i: &mut egui::InputState, key: Key) -> bool {
+    let mut fresh = false;
+    i.events.retain(|e| match e {
+        egui::Event::Key {
+            key: k,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if *k == key && modifiers.is_none() => {
+            fresh |= !repeat;
+            false
+        }
+        _ => true,
+    });
+    fresh
+}
 /// An arrow or Tab press, without a touch in the same frame (a touch scroller's keys are not
 /// a remote).
 fn arrow_pressed(events: &[egui::Event]) -> bool {

@@ -599,7 +599,7 @@ pub(super) fn tvmaze_media(s: &Value) -> Option<Media> {
         "spare_poster": own.unwrap_or_default(),
         "genres": tvmaze_genres(s), "tvmazeRating": s["rating"]["average"].as_f64().filter(|&v| v > 0.0).map(|v| format!("{v:.1}")).unwrap_or_default(),
     });
-    Media::from_json(&meta, CINEMETA).map(crate::picks_rules::tidy)
+    Media::from_json(&meta, CINEMETA)
 }
 
 /// "YYYY-MM-DD" for a day counted from 1970-01-01 (UTC).
@@ -1053,7 +1053,7 @@ pub(super) fn parse_wikidata_collection(rows: &Value, today: &str) -> Option<Col
                 "id": imdb, "type": "movie", "name": name, "releaseInfo": year,
                 "poster": format!("https://images.metahub.space/poster/medium/{imdb}/img"),
             });
-            Media::from_json(&meta, CINEMETA).map(crate::picks_rules::tidy)
+            Media::from_json(&meta, CINEMETA)
         })
         .collect();
     if parts.len() < 2 {
@@ -1426,7 +1426,6 @@ pub(super) async fn cinemeta_candidates(
     answers
         .iter()
         .flat_map(|v| metas(v, CINEMETA))
-        .map(crate::picks_rules::tidy)
         .filter(|m| {
             let animated = m.genres.iter().any(|g| g == "Animation" || g == "Anime");
             let style_ok = match style {

@@ -2490,3 +2490,5 @@ Stop
 = Interrompi
 On this device
 = Su questo dispositivo
+match
+= affine

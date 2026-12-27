@@ -84,7 +84,10 @@ pub fn recall(trail: &Trail, next: Next, now: i64, hour: Option<u32>) -> Option<
         }
     }
     match next {
-        Next::Here(video, at) if away >= DAYS => told(How::Tell, last(&trail.prints, video, at), 2),
+        // (Slept through to its end, and nobody asks any more: it starts over.)
+        Next::Here(video, at) if away >= DAYS && !starts_over(&trail.prints, video, at) => {
+            told(How::Tell, last(&trail.prints, video, at), 2)
+        }
         Next::After(video) if away >= BETWEEN => {
             told(How::Tell, last(&trail.prints, video, i64::MAX), 3)
         }
@@ -92,6 +95,11 @@ pub fn recall(trail: &Trail, next: Next, now: i64, hour: Option<u32>) -> Option<
     }
 }
 
+/// Whether Play begins `video` anew when it was left at `at`.
+fn starts_over(prints: &[Print], video: &str, at: i64) -> bool {
+    let of = prints.iter().rev().find(|p| p.video == video && p.of > 0);
+    of.is_some_and(|p| at > 0 && crate::player::start_position(at, p.of, false) == 0.)
+}
 /// The last moments of `video` before `at`.
 fn last(prints: &[Print], video: &str, at: i64) -> Vec<Print> {
     let of = |p: &&Print| p.video == video && p.at <= at.saturating_add(2000) && !credits(p);
@@ -279,6 +287,25 @@ mod tests {
         assert_eq!(recall(&t, next, NOW, Some(0)), None, "they were there");
     }
 
+    /// Regression: a film slept through to its end, played again after two weeks, was told by its
+    /// last scenes, which nobody had seen, and went on from there.
+    #[test]
+    fn a_film_slept_through_to_its_end_starts_over_once_nobody_asks() {
+        let prints = (100..=112).step_by(2).map(|m| Print {
+            of: 120 * MINUTE,
+            ..print("tt1", m, m - 90)
+        });
+        let mut t = trail(prints.collect(), 20 * DAY);
+        t.asleep = true;
+        assert_eq!(recall(&t, Next::Here("tt1", 120 * MINUTE), NOW, None), None);
+        // Asked in time, it is; and one left in the middle is told as ever.
+        t.seen = NOW - DAY;
+        let asked = recall(&t, Next::Here("tt1", 120 * MINUTE), NOW, None).unwrap();
+        assert_eq!(asked.how, How::Ask);
+        (t.seen, t.at) = (NOW - 20 * DAY, 60 * MINUTE);
+        t.prints = (50..=60).step_by(2).map(|m| print("tt1", m, 0)).collect();
+        assert!(recall(&t, Next::Here("tt1", 60 * MINUTE), NOW, None).is_some());
+    }
     #[test]
     fn time_gone_by_is_said_as_one_says_it() {
         let said = |hours: i64| ago(hours * HOUR);

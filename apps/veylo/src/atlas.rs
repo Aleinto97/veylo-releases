@@ -459,6 +459,11 @@ impl Title {
         }
         out
     }
+    /// Whether it is animated; not where the index does not know what kind of title it is.
+    pub(crate) fn animated(self) -> Option<bool> {
+        let genres = atlas().genres_of(self);
+        (genres != 0).then(|| genres & atlas().mask(&["Animation"]) != 0)
+    }
     /// The titles like it, nearest first.
     pub(crate) fn like(self) -> Vec<Title> {
         atlas().like(self).collect()

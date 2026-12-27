@@ -31,6 +31,10 @@ pub(super) const BP_CHARTS: [(&str, &str, &str); 7] = [
 pub(super) fn bp_ranked(id: &str) -> bool {
     id.starts_with("tmdb-today")
 }
+/// Whether the shelf of this name is one of the Top 10 ones.
+pub fn is_top_ten(name: &str) -> bool {
+    BP_CHARTS.iter().any(|(_, id, title)| *title == name && bp_ranked(id))
+}
 
 pub fn better_posters_on() -> bool {
     BETTER_POSTERS.load(std::sync::atomic::Ordering::Relaxed)

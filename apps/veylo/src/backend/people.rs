@@ -303,7 +303,6 @@ pub async fn popular_in(genre: &str) -> (Vec<Media>, Vec<Media>) {
         v.map(|v| metas(&v, CINEMETA))
             .unwrap_or_default()
             .into_iter()
-            .map(crate::picks_rules::tidy)
             .filter(|m| !imdb_number(&m.id).is_some_and(crate::atlas::left_out))
             .take(40)
             .collect()
