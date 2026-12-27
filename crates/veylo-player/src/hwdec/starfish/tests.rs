@@ -421,7 +421,7 @@ mod whole {
                 cancel: cancel.clone(),
                 ..config
             };
-            let source = ReadAhead::around(Box::new(self), cancel);
+            let source = ReadAhead::around(Box::new(self), cancel, crate::demux::ahead::Most::NETWORK);
             let (handle, frames, _) =
                 launch_with(config, source, Some(Box::new(decoder)), true, None).expect("plays");
             Playing {

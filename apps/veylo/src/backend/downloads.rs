@@ -2,7 +2,7 @@
 //! so movies and episodes play smoothly on flights or trains without network access.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-use veylo_player::io::FilmFile;
+use veylo_player::io::{free_space, FilmFile, KEEP_FREE};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownloadEntry {
@@ -373,9 +373,6 @@ pub fn streams_only(url: &str) -> bool {
     path.ends_with(".m3u8") || path.ends_with(".mpd")
 }
 
-/// Left free on the disk by a download: a full disk stops settings and history from being saved.
-const KEEP_FREE: u64 = 500 * 1024 * 1024;
-
 /// Whether `needs` more bytes fit in `free` (`None`: the system did not say) and leave [`KEEP_FREE`].
 fn check_space(needs: u64, free: Option<u64>) -> Result<()> {
     let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
@@ -395,41 +392,6 @@ const ASK_SPACE: u64 = 64 * 1024 * 1024;
 /// one is not always known before, and others write to the disk too.)
 fn runs_out(free: Option<u64>) -> bool {
     free.is_some_and(|free| free < KEEP_FREE)
-}
-
-/// Bytes this user can still write to the disk `dir` is on.
-#[cfg(unix)]
-#[allow(clippy::unnecessary_cast)] // The fields are 32 bits wide on some targets.
-fn free_space(dir: &std::path::Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: a valid NUL-terminated path and a buffer of the right type, read only once the call
-    // says it filled it.
-    let info = unsafe {
-        if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
-            return None;
-        }
-        info.assume_init()
-    };
-    Some((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
-}
-#[cfg(windows)]
-fn free_space(dir: &std::path::Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: a NUL-terminated UTF-16 path and one u64 to fill, both alive for the call.
-    unsafe {
-        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            windows::core::PCWSTR(path.as_ptr()),
-            Some(&mut free),
-            None,
-            None,
-        )
-    }
-    .ok()?;
-    Some(free)
 }
 
 /// What the other downloads under way still have to write.

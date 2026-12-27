@@ -11,6 +11,7 @@ mod cookies;
 pub mod disk_cache;
 pub mod film;
 pub mod http;
+mod space;
 pub mod net;
 
 #[cfg(test)]
@@ -21,3 +22,4 @@ pub use disk_cache::{cache_root, set_cache_root, DiskCache};
 pub use film::{FilmFile, Mark};
 pub use http::{prewarm_head, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};
 pub use net::CancelToken;
+pub use space::{free_space, KEEP_FREE};

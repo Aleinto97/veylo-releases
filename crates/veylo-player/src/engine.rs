@@ -41,7 +41,7 @@ use crate::audio::{
     clamp_audio_delay, clamp_volume, AudioCounters, AudioDecoder, AudioDspSettings, AudioOutput,
     AudioOutputConfig,
 };
-use crate::demux::ahead::ReadAhead;
+use crate::demux::ahead::{Most, ReadAhead};
 use crate::demux::{Reserve, StreamHints};
 use crate::diag::{
     format_diag_line, FallbackReason, Median16, PlaybackDiagnostics, RebufferCause, TraceKind,
@@ -1757,20 +1757,29 @@ fn build_worker_with(
     let line_index = demuxer.line_index();
     // Remote sources reconnect after a network error mid-stream.
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
-    let reopen: Option<Reopen> = remote.then(|| {
+    let most = if remote { Most::NETWORK } else { Most::FILE };
+    let open_again: Reopen = {
         let config = config.clone();
         Arc::new(move |at: f64, quality: Option<u64>| {
             // (A stream loads what is there first, in the quality it had.)
             let mut config = config.clone();
             (config.start_secs, config.stream.quality) = (at, quality);
             let (demuxer, stats) = open_source(&config)?;
-            Ok((ReadAhead::around(demuxer, config.cancel.clone()), stats))
-        }) as Reopen
+            Ok((ReadAhead::around(demuxer, config.cancel.clone(), most), stats))
+        })
+    };
+    let reopen = remote.then(|| Arc::clone(&open_again));
+    let on_disk = local_source(&config).filter(|path| !remote && path.is_file());
+    let growing = on_disk.map(|path| Growing {
+        len: file_len(&path),
+        path,
+        reopen: open_again,
     });
     let reserves = demuxer.reserves();
-    // What the network keeps waiting must not keep the pictures waiting.
-    let demuxer = if remote {
-        ReadAhead::around(demuxer, config.cancel.clone())
+    // What the network or a drive keeps waiting must not keep the pictures
+    // waiting.
+    let demuxer = if remote || growing.is_some() {
+        ReadAhead::around(demuxer, config.cancel.clone(), most)
     } else {
         demuxer
     };
@@ -1899,6 +1908,7 @@ fn build_worker_with(
         stalls: 0,
         last_stall: None,
         reopen,
+        growing,
         reopening: None,
         reconnect: None,
         outage: None,
@@ -3036,6 +3046,8 @@ struct Worker {
     last_stall: Option<Instant>,
     /// Opens the source again (remote sources only).
     reopen: Option<Reopen>,
+    /// The film is a file here.
+    growing: Option<Growing>,
     /// An attempt at it on its own thread, and since when.
     reopening: Option<(Receiver<Reopened>, Instant)>,
     /// A reconnect after a network error is under way.
@@ -3290,6 +3302,22 @@ struct Outage {
     attempts: usize,
     /// Newest media time read when it was lost.
     read_to: f64,
+}
+
+/// A film on a disk, which another program may still be writing: a download
+/// that is watched meanwhile.
+struct Growing {
+    path: PathBuf,
+    /// As long as it was when it was opened.
+    len: u64,
+    reopen: Reopen,
+}
+/// By less than this it is not worth to be opened again: whoever writes it is
+/// no faster than who watches it.
+const GROWN_BY: u64 = 4 << 20;
+
+fn file_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
 }
 
 /// Whether a demuxer error may be a dropped connection worth reconnecting.
@@ -5334,6 +5362,33 @@ impl Worker {
         false
     }
 
+    /// A file that another program still writes ends where it ended when it
+    /// was opened: whether there is enough more of it by now to go on with.
+    fn read_what_came(&mut self) -> bool {
+        let Some(file) = &mut self.growing else {
+            return false;
+        };
+        let len = file_len(&file.path);
+        if len < file.len + GROWN_BY {
+            return false;
+        }
+        log::info!("the file grew from {} to {len} bytes; reading on", file.len);
+        file.len = len;
+        let reopen = Arc::clone(&file.reopen);
+        let answer = reopen(self.place(), None);
+        if let Err(e) = &answer {
+            log::warn!("opening the file again: {e}");
+            return false;
+        }
+        let first = Reconnect {
+            attempts: 0,
+            next_at: Instant::now(),
+            offline_since: None,
+        };
+        self.reopened(first, answer);
+        true
+    }
+
     /// The source may find out on the way how long the film is: a second
     /// recording behind the first.
     fn learn_length(&mut self) {
@@ -5380,6 +5435,9 @@ impl Worker {
                 packet
             }
             Ok(Poll::Ready(None)) => {
+                if self.read_what_came() {
+                    return true;
+                }
                 log::debug!("end of stream");
                 self.demux_eos = true;
                 return true;
@@ -5387,6 +5445,9 @@ impl Worker {
             Err(e) => {
                 if self.reopen.is_some() && is_network_error(&e) {
                     self.connection_lost(&e);
+                    return true;
+                }
+                if self.read_what_came() {
                     return true;
                 }
                 self.record_error(format!("demux: {e}"));
@@ -9200,7 +9261,7 @@ mod tests {
         let w = &mut b.worker;
         let mut clip = FakeDemuxer::new(2.0, Arc::default());
         clip.slow_read = Some(Duration::from_millis(80));
-        w.demuxer = ReadAhead::around(Box::new(clip), CancelToken::new());
+        w.demuxer = ReadAhead::around(Box::new(clip), CancelToken::new(), Most::NETWORK);
         let began = Instant::now();
         assert!(!w.read_packet(), "none ready");
         assert!(w.packet_awaited && w.pending_video.is_empty());

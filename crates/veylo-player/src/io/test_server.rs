@@ -83,6 +83,10 @@ pub(crate) struct ServerState {
     pub files: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
     /// Every request, in order.
     pub seen: Mutex<Vec<SeenRequest>>,
+    /// Connections so far, and how many of them, the first ones, bring
+    /// nothing any more.
+    pub connections: AtomicUsize,
+    pub dead_before: AtomicUsize,
 }
 
 impl ServerState {
@@ -123,8 +127,9 @@ impl TestServer {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let shared = shared.clone();
+                let number = shared.state.connections.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let _ = serve(stream, &shared);
+                    let _ = serve(stream, &shared, number);
                 });
             }
         });
@@ -157,7 +162,7 @@ impl TestServer {
     }
 }
 
-fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
+fn serve(stream: TcpStream, shared: &Shared, number: usize) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -182,6 +187,10 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             if let Some((k, v)) = h.split_once(':') {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
+        }
+        if number < shared.state.dead_before.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(30));
+            return Ok(());
         }
         let close = headers
             .get("connection")

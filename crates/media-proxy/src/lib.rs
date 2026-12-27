@@ -101,9 +101,11 @@ impl BandwidthTracker {
     }
 }
 
-/// The link checker: one client whose connections are reused, and the speed measured so far.
+/// The link checker: its client, whose connections are reused, and the speed measured so far.
 pub struct MediaProxy {
     client: Client,
+    /// For what is on this device: that is never asked through a proxy.
+    here: Client,
     bandwidth: BandwidthTracker,
 }
 /// One link being checked.
@@ -120,25 +122,34 @@ impl Default for MediaProxy {
 
 impl MediaProxy {
     pub fn new() -> Self {
-        let client = veylo_http::client()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            // Explicit even if another workspace dependency enables these features.
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .http1_only()
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .expect("rustls client initialization");
+        let client = || {
+            veylo_http::client()
+                .redirect(reqwest::redirect::Policy::none())
+                // Explicit even if another workspace dependency enables these features.
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .http1_only()
+                .pool_max_idle_per_host(8)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .connect_timeout(CONNECT_TIMEOUT)
+        };
+        let built = |b: reqwest::ClientBuilder| b.build().expect("rustls client initialization");
         Self {
-            client,
+            client: built(client()),
+            here: built(client().no_proxy()),
             bandwidth: BandwidthTracker::default(),
         }
     }
+    fn client_for(&self, url: &Url) -> &Client {
+        if veylo_http::is_here(url) {
+            &self.here
+        } else {
+            &self.client
+        }
+    }
+
     /// Estimated sustained upstream CDN throughput in Mbps from recent checks; None when no
     /// fresh reading exists.
     pub fn estimated_mbps(&self) -> Option<f64> {
@@ -174,7 +185,7 @@ impl MediaProxy {
         let check = Check {
             original: original.clone(),
             headers: scoped_headers(headers)?,
-            client: &self.client,
+            client: self.client_for(&original),
         };
         let (response, final_url) = check.first_byte().await?;
         let headers = response.headers();

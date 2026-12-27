@@ -863,6 +863,11 @@ impl HttpGetter {
         }
     }
 
+    /// Whether what fails is asked for again, or there is another place to ask.
+    pub(crate) fn be_patient(&mut self, patient: bool) {
+        self.budget = if patient { RETRY_BUDGET } else { Duration::ZERO };
+    }
+
     /// The presentation's origin, unless the first download already set it.
     pub(crate) fn set_origin(&mut self, url: &Url) {
         self.origin.get_or_insert_with(|| url.clone());

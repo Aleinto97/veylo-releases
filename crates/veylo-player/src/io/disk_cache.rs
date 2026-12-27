@@ -61,6 +61,16 @@ fn clear_cache_root() {
     *CACHE_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Less than this is not worth a file.
+const LEAST: u64 = 64 << 20;
+
+/// What of `wanted` bytes a disk with `free` ones left can spare: a full disk
+/// stops everything else from being saved, where a film was left too.
+fn to_spare(wanted: u64, free: Option<u64>) -> Option<u64> {
+    let room = free.map_or(wanted, |f| f.saturating_sub(super::KEEP_FREE).min(wanted));
+    (room >= wanted.min(LEAST)).then_some(room)
+}
+
 /// Distinguishes cache files created by one process in the same instant.
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -197,10 +207,13 @@ impl DiskCache {
     pub fn in_default_dir(block_size: usize, max_bytes: u64) -> io::Result<Self> {
         let mut last = None;
         for dir in Self::default_dirs() {
-            match Self::new(&dir, block_size, max_bytes) {
+            match Self::fitting(&dir, block_size, max_bytes) {
                 Ok(c) => return Ok(c),
-                // Bad sizes fail the same way everywhere.
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
+                // Bad sizes fail the same way everywhere. (And where the disk
+                // is full the next directory may be memory.)
+                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::StorageFull) => {
+                    return Err(e)
+                }
                 Err(e) => {
                     log::debug!(
                         "disk cache: directory unusable ({}), trying the next",
@@ -211,6 +224,14 @@ impl DiskCache {
             }
         }
         Err(last.unwrap_or_else(|| io::Error::other("no disk cache directory")))
+    }
+
+    /// [`DiskCache::new`] with what the disk can spare of `max_bytes`; fails
+    /// where that is too little to be worth it.
+    pub fn fitting(dir: &Path, block_size: usize, max_bytes: u64) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let bytes = to_spare(max_bytes, super::free_space(dir)).ok_or(io::ErrorKind::StorageFull)?;
+        Self::new(dir, block_size, bytes)
     }
 
     /// Creates a cache of `max_bytes / block_size` slots in a new file inside
@@ -927,5 +948,18 @@ pub(crate) mod tests {
             DiskCache::new(&dir.0, 128, 64).is_err(),
             "less than one slot"
         );
+    }
+
+    #[test]
+    fn a_full_disk_is_left_alone() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(to_spare(256 * MB, None), Some(256 * MB));
+        assert_eq!(to_spare(256 * MB, Some(900 * MB)), Some(256 * MB));
+        assert_eq!(to_spare(256 * MB, Some(600 * MB)), Some(100 * MB));
+        assert_eq!(to_spare(256 * MB, Some(540 * MB)), None, "40 MB are not worth it");
+        assert_eq!(to_spare(256 * MB, Some(100 * MB)), None);
+        let free = crate::io::free_space(&std::env::temp_dir());
+        assert!(free.is_some_and(|f| f > 0), "{free:?}");
+        assert_eq!(crate::io::free_space(Path::new("/nowhere/at/all")), None);
     }
 }

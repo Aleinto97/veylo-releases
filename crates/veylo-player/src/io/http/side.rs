@@ -118,6 +118,7 @@ impl Fetcher {
             unanswered: net::Unanswered::default(),
             cookies: self.cookies.clone(),
             given_up: AtomicBool::new(false),
+            len: AtomicU64::new(self.len.load(Ordering::Relaxed)),
             requests: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             failed_requests: AtomicU64::new(0),
@@ -183,9 +184,15 @@ impl SideReader {
         let end = ((last + 1) * bs).min(self.shared.len) - 1;
         let fetcher = &self.fetcher;
         let began = Instant::now();
+        // (Each comes over the line that the film's own loading is measured
+        // on: it counts there, block by block.)
+        let counted = |size: usize| {
+            self.shared.downloaded.fetch_add(size as u64, Ordering::Relaxed);
+            vec![0; size]
+        };
         let blocks = fetcher
             .with_retries("GET", &mut |d| fetcher.sleep(d), |f| {
-                f.try_blocks(idx * bs, end, bs, &|size| vec![0; size])
+                f.try_blocks(idx * bs, end, bs, &counted)
             })
             .map_err(io::Error::other)?;
         log::debug!(

@@ -31,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,8 @@ use super::quality::{self, Abr, Choice, Quality, StreamHints};
 use super::ts::{TsClock, TsDemuxer};
 use crate::io::net::{Download, HttpGetter};
 use crate::io::CancelToken;
+use crate::subs::ttml;
+use crate::subs::vtt::VttCue;
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, Result, SubtitleCodec,
     SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
@@ -406,6 +409,8 @@ pub(super) struct Fetcher {
     kind: &'static str,
     /// Retries the last download needed (a sign of a bad line).
     last_retries: u32,
+    /// Which of the places a manifest gives answered last.
+    place: Arc<AtomicUsize>,
 }
 
 impl Fetcher {
@@ -418,6 +423,7 @@ impl Fetcher {
             http: HttpGetter::new(headers, REQUEST_TIMEOUT, cancel),
             kind,
             last_retries: 0,
+            place: Arc::default(),
         }
     }
 
@@ -464,7 +470,9 @@ impl Fetcher {
         }
     }
 
-    /// The first of `loc` and its `mirrors` that has it.
+    /// `loc`, from there or one of its `mirrors`: the place that answered
+    /// last is asked first, and one that fails is asked no more than once
+    /// while there are others.
     pub fn fetch_any(
         &mut self,
         loc: &Location,
@@ -474,14 +482,27 @@ impl Fetcher {
         limit: u64,
         job: Option<&Arc<Download>>,
     ) -> Result<Vec<u8>> {
+        let places: Vec<&Location> = std::iter::once(loc).chain(mirrors).collect();
+        let first = self.place.load(Ordering::Relaxed) % places.len();
+        let order = (0..places.len()).map(|n| (first + n) % places.len());
         let mut last = None;
-        for (i, from) in std::iter::once(loc).chain(mirrors).enumerate() {
-            match self.fetch(from, range, what, limit, job) {
-                Ok((bytes, _)) => return Ok(bytes),
+        for (n, i) in order.enumerate() {
+            let others = n + 1 < places.len();
+            self.http.be_patient(!others);
+            let answer = self.fetch(places[i], range, what, limit, job);
+            self.http.be_patient(true);
+            match answer {
+                Ok((bytes, _)) => {
+                    if places.len() > 1 {
+                        self.place.store(i, Ordering::Relaxed);
+                    }
+                    return Ok(bytes);
+                }
                 Err(e) if self.stopped() || job.is_some_and(|j| j.is_stopped()) => return Err(e),
                 Err(e) => {
-                    if i < mirrors.len() {
-                        log::warn!("{what} from {} failed ({e}); trying the next place", from.label());
+                    if others {
+                        let host = places[i].label();
+                        log::warn!("{what} from {host} failed ({e}); trying the next place");
                     }
                     last = Some(e);
                 }
@@ -2023,7 +2044,7 @@ impl Texts {
     fn add(&mut self, seg: &Segment, loaded: &Loaded, clocks: &Clocks) {
         let mut lines = match &loaded.init {
             Some(init) => mp4_lines(init, &loaded.bytes, seg, clocks),
-            None => vtt_lines(&loaded.bytes, seg, clocks),
+            None => text_lines(&loaded.bytes, seg, clocks),
         };
         for line in &mut lines {
             line.track_id = self.track_id;
@@ -2047,11 +2068,40 @@ impl Texts {
     }
 }
 
-/// The lines of a WebVTT segment. Its times are mapped by its
-/// `X-TIMESTAMP-MAP` onto the clock of the picture; without one they are the
-/// film's.
-fn vtt_lines(bytes: &[u8], seg: &Segment, clocks: &Clocks) -> Vec<Packet> {
+/// Lines as the packets of a track, `shift` seconds further on.
+fn as_packets(cues: Vec<VttCue>, shift: f64) -> impl Iterator<Item = Packet> {
+    cues.into_iter().map(move |c| Packet {
+        track_id: 0,
+        kind: TrackKind::Subtitle,
+        pts_secs: c.start_secs + shift,
+        dts_secs: c.start_secs + shift,
+        duration_secs: c.end_secs - c.start_secs,
+        is_keyframe: true,
+        data: crate::subs::wvtt_cue(c.settings.as_bytes(), c.text.as_bytes()),
+    })
+}
+
+/// The lines of a TTML document. Their times are the film's, but for the
+/// `shift` a manifest tells.
+fn ttml_lines(text: &str, seg: &Segment, shift: f64) -> Vec<Packet> {
+    match ttml::read_cues(text) {
+        Ok(cues) => as_packets(cues, shift).collect(),
+        Err(e) => {
+            log::warn!("subtitle segment {}: {e}", seg.sequence);
+            Vec::new()
+        }
+    }
+}
+
+/// The lines of a segment that is a text file: TTML, or WebVTT. The times of
+/// that are mapped by its `X-TIMESTAMP-MAP` onto the clock of the picture;
+/// without one they are the film's.
+fn text_lines(bytes: &[u8], seg: &Segment, clocks: &Clocks) -> Vec<Packet> {
     let text = String::from_utf8_lossy(bytes);
+    let told = seg.offset.unwrap_or(0.0);
+    if ttml::is_ttml(&text) {
+        return ttml_lines(&text, seg, told);
+    }
     let vtt = match crate::subs::vtt::read_cues(&text) {
         Ok(vtt) => vtt,
         Err(e) => {
@@ -2059,7 +2109,7 @@ fn vtt_lines(bytes: &[u8], seg: &Segment, clocks: &Clocks) -> Vec<Packet> {
             return Vec::new();
         }
     };
-    let shift = vtt.map.map_or(0.0, |(local, mpegts)| {
+    let shift = vtt.map.map_or(told, |(local, mpegts)| {
         let run = seg.discontinuity;
         let film = match (clocks.ts.get(&run), clocks.mp4.get(&run)) {
             (Some(clock), _) => {
@@ -2073,16 +2123,7 @@ fn vtt_lines(bytes: &[u8], seg: &Segment, clocks: &Clocks) -> Vec<Packet> {
         };
         film - local
     });
-    let line = |c: crate::subs::vtt::VttCue| Packet {
-        track_id: 0,
-        kind: TrackKind::Subtitle,
-        pts_secs: c.start_secs + shift,
-        dts_secs: c.start_secs + shift,
-        duration_secs: c.end_secs - c.start_secs,
-        is_keyframe: true,
-        data: crate::subs::wvtt_cue(c.settings.as_bytes(), c.text.as_bytes()),
-    };
-    vtt.cues.into_iter().map(line).collect()
+    as_packets(vtt.cues, shift).collect()
 }
 
 /// The lines of an fMP4 subtitle segment.
@@ -2098,6 +2139,12 @@ fn mp4_lines(
         let offset = seg.offset.or(offset).unwrap_or(0.0);
         let mut lines = Vec::new();
         while let Some(mut p) = mp4.next_packet()? {
+            if p.data.first() == Some(&b'<') {
+                // (A document in each sample, on the same clock.)
+                let text = String::from_utf8_lossy(&p.data);
+                lines.extend(ttml_lines(&text, seg, offset));
+                continue;
+            }
             p.pts_secs += offset;
             p.dts_secs += offset;
             lines.push(p);

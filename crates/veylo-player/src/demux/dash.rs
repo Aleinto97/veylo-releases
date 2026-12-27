@@ -9,9 +9,13 @@
 //!   `dva1`/`dvav`) plays through its base layer; the profile the manifest
 //!   names (codecs, `supplementalCodecs` or a property) fills in the video
 //!   track's when the init segment carries none.
-//! - Audio `AdaptationSet`s are sounds to choose from. Without any, the sound
-//!   in the video segments is.
-//! - Periods play one after another, each with its own representations.
+//! - Audio `AdaptationSet`s are sounds to choose from, named by their `Label`
+//!   and what they are for. Without any, the sound in the video segments is.
+//! - Text `AdaptationSet`s are subtitles: WebVTT and TTML, in files of their
+//!   own or in fMP4 segments.
+//! - What there is in WebM too is taken from MP4.
+//! - Periods play one after another, each with the representations that go on
+//!   with those before them.
 //! - Strict size bounds hold (MPD 4 MiB, init 16 MiB, segment 256 MiB), and
 //!   malformed, empty or truncated manifests are errors.
 //!
@@ -211,6 +215,81 @@ fn is_audio_adaptation(adaptation: &DashAdaptationSet) -> bool {
     })
 }
 
+fn is_text_adaptation(adaptation: &DashAdaptationSet) -> bool {
+    let is = |kind: &Option<String>, names: &[&str]| {
+        let kind = kind.as_deref().unwrap_or("").to_ascii_lowercase();
+        names.iter().any(|n| kind.starts_with(n))
+    };
+    let texts = ["text/vtt", "application/ttml+xml", "application/x-mp4-vtt"];
+    let rep = adaptation.representations.first();
+    let codecs = |c: &Option<String>| is(c, &["wvtt", "stpp"]);
+    is(&adaptation.mime_type, &texts)
+        || codecs(&adaptation.codecs)
+        || rep.is_some_and(|r| is(&r.mime_type, &texts) || codecs(&r.codecs))
+}
+
+/// What a set of sound or subtitles is for, beside the film's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// It says so itself.
+    Main,
+    Plain,
+    HearingImpaired,
+    Described,
+    Commentary,
+    Forced,
+}
+
+impl Purpose {
+    fn of(adaptation: &DashAdaptationSet) -> Self {
+        let mut purpose = Self::Plain;
+        for (scheme, value) in &adaptation.roles {
+            purpose = match (&*value.to_ascii_lowercase(), scheme.contains("AudioPurposeCS")) {
+                ("1", true) | ("description", _) => Self::Described,
+                ("commentary", _) => Self::Commentary,
+                ("2", true) | ("enhanced-audio-intelligibility" | "caption", _) => {
+                    Self::HearingImpaired
+                }
+                ("forced-subtitle" | "forced_subtitle", _) => Self::Forced,
+                ("main", _) if purpose == Self::Plain => Self::Main,
+                _ => purpose,
+            };
+        }
+        purpose
+    }
+
+    /// (In words the app knows.)
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Main | Self::Plain | Self::Forced => None,
+            Self::HearingImpaired => Some("Hearing impaired"),
+            Self::Described => Some("Audio description"),
+            Self::Commentary => Some("Commentary"),
+        }
+    }
+}
+
+/// The name of a set: what it is called, and what it is for unless the name
+/// says so.
+fn title_of(adaptation: &DashAdaptationSet) -> String {
+    let label = adaptation.label.clone().unwrap_or_default();
+    let Some(purpose) = Purpose::of(adaptation).name() else {
+        return label;
+    };
+    let low = label.to_ascii_lowercase();
+    let told = ["descri", "comment", "hearing"].iter().any(|word| low.contains(word));
+    match label.is_empty() {
+        true => purpose.to_string(),
+        false if told => label,
+        false => format!("{label} ({purpose})"),
+    }
+}
+
+/// Whether it is in WebM.
+fn is_webm(adaptation: &DashAdaptationSet, rep: &DashRepresentation) -> bool {
+    effective_mime(adaptation, rep).to_ascii_lowercase().ends_with("/webm")
+}
+
 fn audio_codec_hint(codecs: &str) -> AudioCodec {
     for c in codecs.split(',') {
         let c = c.trim().to_ascii_lowercase();
@@ -240,7 +319,9 @@ fn video_representations(
     let sets = period.adaptation_sets.iter();
     let sets = sets.filter(move |a| is_video_adaptation(a) && !trick(a));
     let all = sets.flat_map(|a| a.representations.iter().map(move |r| (a, r)));
-    all.filter(|(a, r)| quality_of(a, r).is_playable())
+    let all = all.filter(|(a, r)| quality_of(a, r).is_playable());
+    let mp4 = all.clone().any(|(a, r)| !is_webm(a, r));
+    all.filter(move |(a, r)| !(mp4 && is_webm(a, r)))
 }
 
 fn quality_of(ad: &DashAdaptationSet, rep: &DashRepresentation) -> Quality {
@@ -262,7 +343,43 @@ fn select_audio_representation(adaptation: &DashAdaptationSet) -> Option<&DashRe
         .representations
         .iter()
         .rev()
-        .max_by_key(|r| r.bandwidth)
+        .max_by_key(|r| (!is_webm(adaptation, r), r.bandwidth))
+}
+
+/// The sets of `period` that `is` picks: those in WebM only where there is
+/// nothing else.
+fn sets_of(period: &DashPeriod, is: fn(&DashAdaptationSet) -> bool) -> Vec<&DashAdaptationSet> {
+    let webm = |a: &DashAdaptationSet| a.representations.iter().all(|r| is_webm(a, r));
+    let mut sets: Vec<&DashAdaptationSet> =
+        period.adaptation_sets.iter().filter(|a| is(a) && !a.representations.is_empty()).collect();
+    if sets.iter().any(|a| !webm(a)) {
+        sets.retain(|a| !webm(a));
+    }
+    sets
+}
+
+/// The one of `sets` that goes on with `ad` in a later period: of the same
+/// language, codec and purpose, or as much of that as there is, else the one
+/// at the same place.
+fn goes_on<'a>(
+    sets: &[&'a DashAdaptationSet],
+    ad: &DashAdaptationSet,
+    place: usize,
+) -> Option<&'a DashAdaptationSet> {
+    let codec = |a: &DashAdaptationSet| {
+        let rep = select_audio_representation(a)?;
+        Some(audio_codec_hint(effective_codecs(a, rep)))
+    };
+    let of = |a: &DashAdaptationSet| (codec(a), Purpose::of(a));
+    let ours = of(ad);
+    let same = |a: &&&DashAdaptationSet| a.lang.is_some() && a.lang == ad.lang;
+    let score = |a: &&&DashAdaptationSet| {
+        let (codec, purpose) = of(a);
+        (codec == ours.0, purpose == ours.1)
+    };
+    // (Of equal ones the first.)
+    let best = sets.iter().rev().filter(same).max_by_key(score);
+    best.or_else(|| sets.get(place)).copied()
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +447,25 @@ fn resolve_segments(
         let base = rep.segment_base.as_ref().or(adaptation.segment_base.as_ref());
         return match base {
             Some(sb) => index_segments(fetcher, &bases, sb, start, first),
+            // Subtitles are often one file.
+            None if is_text_adaptation(adaptation) => {
+                let (location, mirrors) = places(&bases, "")?;
+                let length = period.duration.or(manifest.media_presentation_duration);
+                Ok(vec![Segment {
+                    location,
+                    mirrors,
+                    duration: length.unwrap_or(f64::from(u32::MAX)),
+                    start,
+                    sequence: first,
+                    discontinuity: 0,
+                    byte_range: None,
+                    init: None,
+                    key: None,
+                    gap: false,
+                    offset: Some(start),
+                    variant: 0,
+                }])
+            }
             None => Ok(Vec::new()),
         };
     }
@@ -339,12 +475,11 @@ fn resolve_segments(
     let mut segments = Vec::with_capacity(expanded.len());
     for (n, seg) in expanded.into_iter().enumerate() {
         let (location, mirrors) = places(&bases, &seg.url)?;
-        let url = seg.init_url.ok_or_else(|| err("DASH segment without an init section"))?;
         let init_range = range(seg.init_range);
-        let same = init.as_ref().filter(|(u, r, _)| *u == url && *r == init_range);
-        let section = match same {
-            Some((.., section)) => Arc::clone(section),
-            None => {
+        let same = init.as_ref().filter(|(u, r, _)| Some(u) == seg.init_url.as_ref() && *r == init_range);
+        let section = match (same, seg.init_url) {
+            (Some((.., section)), _) => Some(Arc::clone(section)),
+            (None, Some(url)) => {
                 let (location, mirrors) = places(&bases, &url)?;
                 let section = Arc::new(InitSection {
                     location,
@@ -353,8 +488,11 @@ fn resolve_segments(
                     key: None,
                 });
                 init = Some((url, init_range, Arc::clone(&section)));
-                section
+                Some(section)
             }
+            // (Text in files of its own needs none.)
+            (None, None) if is_text_adaptation(adaptation) => None,
+            (None, None) => return Err(err("DASH segment without an init section")),
         };
         segments.push(Segment {
             location,
@@ -364,7 +502,7 @@ fn resolve_segments(
             sequence: first + n as u64,
             discontinuity: 0,
             byte_range: range(seg.media_range),
-            init: Some(section),
+            init: section,
             key: None,
             gap: false,
             offset: Some(start - seg.presentation_time_offset_secs),
@@ -635,45 +773,63 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
     let first = (0..manifest.periods.len())
         .find(|&p| video_representations(&manifest.periods[p]).next().is_some())
         .ok_or_else(|| err("DASH manifest has no playable video AdaptationSet"))?;
-    let audio_sets = |p: usize| -> Vec<&DashAdaptationSet> {
-        let sets = manifest.periods[p].adaptation_sets.iter();
-        sets.filter(|a| is_audio_adaptation(a)).collect()
-    };
-    let mut sounds = Vec::new();
-    for (pos, ad) in audio_sets(first).into_iter().enumerate() {
-        let Some(rep) = select_audio_representation(ad) else {
-            continue;
-        };
-        let mut picks: Vec<Pick> = place(first, ad, rep).into_iter().collect();
-        for later in first + 1..manifest.periods.len() {
-            // The set of the same language, else at the same place.
-            let sets = audio_sets(later);
-            let same = sets.iter().find(|a| a.lang.is_some() && a.lang == ad.lang);
-            let ad = same.or_else(|| sets.get(pos)).copied();
-            let rep = ad.and_then(|a| select_audio_representation(a).map(|r| (a, r)));
-            picks.extend(rep.and_then(|(a, r)| place(later, a, r)));
+    // Sounds and subtitles, each with what goes on with it later.
+    let renditions = |is: fn(&DashAdaptationSet) -> bool| -> Vec<(Purpose, Rendition)> {
+        let mut all = Vec::new();
+        for (pos, ad) in sets_of(&manifest.periods[first], is).into_iter().enumerate() {
+            let Some(rep) = select_audio_representation(ad) else {
+                continue;
+            };
+            let mut picks: Vec<Pick> = place(first, ad, rep).into_iter().collect();
+            for later in first + 1..manifest.periods.len() {
+                let ad = goes_on(&sets_of(&manifest.periods[later], is), ad, pos);
+                let rep = ad.and_then(|a| select_audio_representation(a).map(|r| (a, r)));
+                picks.extend(rep.and_then(|(a, r)| place(later, a, r)));
+            }
+            let language = ad.lang.clone().unwrap_or_default();
+            let mut name = title_of(ad);
+            if name.is_empty() && language.is_empty() {
+                // (A language is a name already.)
+                name = ad.id.clone().unwrap_or_default();
+            }
+            let purpose = Purpose::of(ad);
+            all.push((purpose, Rendition {
+                name,
+                language,
+                default: false,
+                autoselect: matches!(purpose, Purpose::Main | Purpose::Plain),
+                forced: purpose == Purpose::Forced,
+                channels: None,
+                codec: Some(audio_codec_hint(effective_codecs(ad, rep))),
+                listing: Some(listing(&manifest, root, picks)),
+            }));
         }
-        let language = ad.lang.clone().unwrap_or_default();
-        // (A language is a name already.)
-        let id = ad.id.clone().filter(|i| language.is_empty() && !i.is_empty());
-        sounds.push(Rendition {
-            name: id.unwrap_or_default(),
-            language,
-            default: sounds.is_empty(),
-            autoselect: true,
-            forced: false,
-            channels: None,
-            codec: Some(audio_codec_hint(effective_codecs(ad, rep))),
-            listing: Some(listing(&manifest, root, picks)),
-        });
+        all
+    };
+    let mut sounds = renditions(is_audio_adaptation);
+    // The one that calls itself the main one, or the first for everybody.
+    let main = [Purpose::Main, Purpose::Plain].iter().find_map(|p| {
+        sounds.iter().position(|(purpose, _)| purpose == p)
+    });
+    if let Some((_, sound)) = sounds.get_mut(main.unwrap_or(0)) {
+        sound.default = true;
     }
+    let sounds: Vec<Rendition> = sounds.into_iter().map(|(_, r)| r).collect();
+    let texts = renditions(is_text_adaptation).into_iter().map(|(_, r)| r).collect();
     let mut rungs: Vec<Rung> = Vec::new();
     for (ad, rep) in video_representations(&manifest.periods[first]) {
         let mut picks: Vec<Pick> = place(first, ad, rep).into_iter().collect();
         for later in first + 1..manifest.periods.len() {
             let period = &manifest.periods[later];
-            let near = |(_, r): &(&DashAdaptationSet, &DashRepresentation)| {
-                (r.id != rep.id, r.bandwidth.abs_diff(rep.bandwidth))
+            // (The decoder goes on: the codec counts before the name.)
+            let codec = quality_of(ad, rep).video;
+            let pixels = |r: &DashRepresentation| {
+                u64::from(r.width.unwrap_or(0)) * u64::from(r.height.unwrap_or(0))
+            };
+            let near = |(a, r): &(&DashAdaptationSet, &DashRepresentation)| {
+                let other = quality_of(a, r).video != codec;
+                let size = pixels(r).abs_diff(pixels(rep));
+                (other, r.id != rep.id, size, r.bandwidth.abs_diff(rep.bandwidth))
             };
             let best = video_representations(period).min_by_key(near);
             picks.extend(best.and_then(|(a, r)| place(later, a, r)));
@@ -692,7 +848,7 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
         label: root.label(),
         rungs,
         sounds: HashMap::from([(String::new(), sounds)]),
-        texts: Vec::new(),
+        texts,
         duration: duration.filter(|d| d.is_finite() && *d > 0.0),
     })
 }
@@ -1710,5 +1866,205 @@ mod tests {
         // A jump back goes to the first quality again, and on.
         d.seek(0.5).unwrap();
         assert_eq!(collect_packets(&mut d).len(), 300);
+    }
+
+    fn described(xml: &str) -> Presentation {
+        let root = Location::Url(Url::parse("https://cdn.example/f/m.mpd").unwrap());
+        let mut fetcher = Fetcher::new("DASH", &[], None);
+        film(&root, &mut fetcher, xml).unwrap()
+    }
+
+    /// Regression: sound for the blind, listed first, was the film's own, and
+    /// both had the same name; subtitles were left out without a word.
+    #[test]
+    fn sounds_and_subtitles_say_what_they_are() {
+        let template = r#"<SegmentTemplate media="$Number$.m4s" initialization="i.mp4" duration="2"/>"#;
+        let sound = |attrs: &str, inner: &str| {
+            format!(
+                r#"<AdaptationSet contentType="audio" mimeType="audio/mp4" lang="it" {attrs}>{inner}
+                {template}<Representation id="a" bandwidth="1" codecs="mp4a.40.2"/></AdaptationSet>"#
+            )
+        };
+        let role = |v: &str| format!(r#"<Role schemeIdUri="urn:mpeg:dash:role:2011" value="{v}"/>"#);
+        let blind = r#"<Accessibility schemeIdUri="urn:tva:metadata:cs:AudioPurposeCS:2007" value="1"/>"#;
+        let text = |mime: &str, codecs: &str, inner: &str| {
+            format!(
+                r#"<AdaptationSet mimeType="{mime}" codecs="{codecs}" lang="en">{inner}
+                <Representation id="t" bandwidth="1"><BaseURL>en.vtt</BaseURL></Representation></AdaptationSet>"#
+            )
+        };
+        let xml = [
+            r#"<MPD mediaPresentationDuration="PT4S"><Period>"#.to_string(),
+            format!(
+                r#"<AdaptationSet contentType="video">{template}
+                <Representation id="v" bandwidth="1" codecs="avc1.640028"/></AdaptationSet>"#
+            ),
+            sound("", &format!("{}{blind}", role("main"))),
+            sound("", &format!("{}<Label>Regista</Label>", role("commentary"))),
+            sound("", ""),
+            sound("", &format!("{}<Label>Audio descrizione</Label>", role("description"))),
+            text("text/vtt", "", "<Label>English</Label>"),
+            text("application/mp4", "stpp.ttml.im1t", &role("forced-subtitle")),
+            text("image/jpeg", "", ""),
+            "</Period></MPD>".to_string(),
+        ]
+        .concat();
+        let film = described(&xml);
+        let sounds = &film.sounds[""];
+        let told: Vec<(&str, bool)> = sounds.iter().map(|s| (&*s.name, s.default)).collect();
+        assert_eq!(
+            told,
+            [
+                ("Audio description", false),
+                ("Regista (Commentary)", false),
+                ("", true),
+                ("Audio descrizione", false),
+            ]
+        );
+        let texts: Vec<_> = film.texts.iter().map(|t| (&*t.name, t.forced)).collect();
+        assert_eq!(texts, [("English", false), ("", true)]);
+        // The whole file is the one segment.
+        let list = match film.texts[0].listing.as_ref().unwrap() {
+            Listing::Asked(ask) => ask(&mut Fetcher::new("DASH", &[], None)).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(list.segments.len(), 1);
+        assert_eq!((list.segments[0].duration, list.segments[0].init.is_none()), (4.0, true));
+        let at = Url::parse("https://cdn.example/f/en.vtt").unwrap();
+        assert_eq!(list.segments[0].location, Location::Url(at));
+    }
+
+    /// Regression: VP9 in WebM has the higher rate, and was given to the MP4
+    /// reader; and a later period went on with another codec.
+    #[test]
+    fn what_goes_together_is_taken_together() {
+        let video = |id: &str, mime: &str, codecs: &str, rate: u32, height: u32| {
+            format!(
+                r#"<Representation id="{id}" mimeType="{mime}" codecs="{codecs}" bandwidth="{rate}"
+                width="{}" height="{height}"/>"#,
+                height * 16 / 9
+            )
+        };
+        let sound = |id: &str, mime: &str, codecs: &str| {
+            format!(
+                r#"<AdaptationSet mimeType="{mime}" lang="it"><SegmentTemplate media="{id}-$Number$"
+                initialization="{id}-i" duration="2"/><Representation id="{id}" bandwidth="9"
+                codecs="{codecs}"/></AdaptationSet>"#
+            )
+        };
+        let period = |videos: &[String], sounds: &[String]| {
+            format!(
+                r#"<Period duration="PT2S"><AdaptationSet><SegmentTemplate
+                media="$RepresentationID$-$Number$" initialization="$RepresentationID$-i" duration="2"/>{}
+                </AdaptationSet>{}</Period>"#,
+                videos.concat(),
+                sounds.concat()
+            )
+        };
+        let xml = format!(
+            "<MPD>{}{}</MPD>",
+            period(
+                &[
+                    video("a", "video/mp4", "avc1.640028", 5, 1080),
+                    video("w", "video/webm", "vp09.00.40.08", 12, 2160),
+                ],
+                &[
+                    sound("o", "audio/webm", "opus"),
+                    sound("m", "audio/mp4", "mp4a.40.2"),
+                    sound("e", "audio/mp4", "ec-3"),
+                ],
+            ),
+            period(
+                &[
+                    video("h", "video/mp4", "hvc1.1.6.L120.90", 5, 1080),
+                    video("b", "video/mp4", "avc1.640020", 2, 720),
+                    video("c", "video/mp4", "avc1.640028", 9, 1080),
+                ],
+                &[sound("e2", "audio/mp4", "ec-3"), sound("m2", "audio/mp4", "mp4a.40.2")],
+            ),
+        );
+        let film = described(&xml);
+        let files = |listing: &Listing| -> Vec<String> {
+            let Listing::Asked(ask) = listing else { panic!("{listing:?}") };
+            let list = ask(&mut Fetcher::new("DASH", &[], None)).unwrap();
+            let name = |s: &Segment| match &s.location {
+                Location::Url(u) => u.path().rsplit('/').next().unwrap().to_string(),
+                Location::Path(_) => panic!(),
+            };
+            list.segments.iter().map(name).collect()
+        };
+        let videos: Vec<_> = film.rungs.iter().map(|r| files(&r.listing)).collect();
+        assert_eq!(videos, [["a-1", "c-1"]]);
+        let sounds = &film.sounds[""];
+        let sounds: Vec<_> = sounds.iter().map(|s| files(s.listing.as_ref().unwrap())).collect();
+        assert_eq!(sounds, [["m-1", "m2-1"], ["e-1", "e2-1"]]);
+    }
+
+    /// Regression: with the first server of a manifest down, each segment
+    /// waited all its retries there before the second was asked.
+    #[test]
+    fn the_server_that_works_is_asked_first() {
+        let files: Vec<(String, Vec<u8>)> = (0..6).map(|n| (format!("/b/{n}"), vec![n; 9])).collect();
+        let files = files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+        let server = TestServer::start(files, ServerOptions::default());
+        let mut fetcher = Fetcher::new("DASH", &[], None);
+        let began = Instant::now();
+        for n in 0..6u8 {
+            // Nobody listens there; and one that has nothing.
+            let at = |base: &str| Location::Url(Url::parse(&format!("{base}{n}")).unwrap());
+            let mirrors = [at(&server.url("/a/")), at(&server.url("/b/"))];
+            let from = at("http://127.0.0.1:9/");
+            let got = fetcher.fetch_any(&from, &mirrors, None, "x", 99, None).unwrap();
+            assert_eq!(got, [n; 9]);
+        }
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        assert_eq!(server.asked("/a/0"), 1);
+        assert_eq!((1..6).map(|n| server.asked(&format!("/a/{n}"))).sum::<usize>(), 0);
+    }
+
+    /// Subtitles in one file for all of the film, and in TTML.
+    #[test]
+    fn subtitles_in_one_file_play() {
+        let Some(dir) = TempDir::new("texts") else {
+            return;
+        };
+        if make_dash_fixture(dir.path()).is_none() {
+            return;
+        }
+        let vtt = "WEBVTT\n\n00:00.500 --> 00:01.000\none\n\n00:03.000 --> 00:03.500\ntwo\n";
+        std::fs::write(dir.path().join("en.vtt"), vtt).unwrap();
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+            <p begin="1s" end="2s">uno</p></div></body></tt>"#;
+        std::fs::write(dir.path().join("it.ttml"), ttml).unwrap();
+        let mpd = dir.path().join("manifest.mpd");
+        let xml = std::fs::read_to_string(&mpd).unwrap();
+        let set = |mime: &str, lang: &str, file: &str| {
+            format!(
+                r#"<AdaptationSet mimeType="{mime}" lang="{lang}"><Representation id="{lang}" bandwidth="1">
+                <BaseURL>{file}</BaseURL></Representation></AdaptationSet></Period>"#
+            )
+        };
+        let xml = xml.replace("</Period>", &set("text/vtt", "en", "en.vtt"));
+        let xml = xml.replace("</Period>", &set("application/ttml+xml", "it", "it.ttml"));
+        std::fs::write(&mpd, xml).unwrap();
+        let mut d = open_file(&mpd).unwrap();
+        let tracks = d.info().subtitle_tracks.clone();
+        assert_eq!(tracks.iter().map(|t| &*t.lang).collect::<Vec<_>>(), ["en", "it"]);
+        for (track, want) in [(0, vec![(0.5, "one"), (3.0, "two")]), (1, vec![(1.0, "uno")])] {
+            d.select_subtitle_track(Some(tracks[track].track_id)).unwrap();
+            d.seek(0.0).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let lines: Vec<(f64, String)> = collect_packets(&mut d)
+                .iter()
+                .filter(|p| p.kind == TrackKind::Subtitle)
+                .map(|p| {
+                    let codec = &crate::SubtitleCodec::WebVtt;
+                    let cue = crate::subs::decode_packet_styled(codec, p, None).unwrap();
+                    (p.pts_secs, cue.cue.text)
+                })
+                .collect();
+            let want: Vec<_> = want.into_iter().map(|(t, s)| (t, s.to_string())).collect();
+            assert_eq!(lines, want);
+        }
     }
 }

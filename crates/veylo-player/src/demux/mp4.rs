@@ -1166,9 +1166,18 @@ fn parse_subtitle_entry(typ: &[u8; 4], body: &[u8]) -> Option<SubtitleEntry> {
             codec: SubtitleCodec::WebVtt,
             extra: find(rest, b"vttC").unwrap_or_default().to_vec(),
         }),
+        // XMLSubtitleSampleEntry.
+        b"stpp" => Some(SubtitleEntry {
+            codec: SubtitleCodec::Unknown(TTML.into()),
+            extra: Vec::new(),
+        }),
         _ => None,
     }
 }
+
+/// How the track of a TTML segment is called: each sample is a document,
+/// which [`super::segmented`] reads. (In a whole file it is not listed.)
+const TTML: &str = "ttml";
 
 /// Whether a subtitle sample only clears the screen (tx3g with empty text,
 /// wvtt with only a `vtte` box); such samples are not emitted.
@@ -2409,6 +2418,10 @@ impl Mp4Demuxer {
                 }
             };
             if track.sample_count() == 0 && !top.fragmented {
+                continue;
+            }
+            let document = SubtitleCodec::Unknown(TTML.into());
+            if !segment && track.subtitle.as_ref().is_some_and(|s| s.codec == document) {
                 continue;
             }
             track.trex = trex.get(&track.id).copied().unwrap_or_default();

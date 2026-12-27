@@ -814,3 +814,59 @@ fn a_cut_moves_the_place_not_the_clock() {
     let _ = w.handle_command(EngineCommand::SeekRelative(-3.0));
     assert_eq!(seeks.lock().unwrap().last().copied(), Some(298.5));
 }
+
+/// A film that is watched while another program still loads it ended where the file ended when it
+/// was opened.
+#[test]
+fn a_file_that_grew_meanwhile_goes_on() {
+    let path = std::env::temp_dir().join(format!("veylo-grows-{}.mkv", std::process::id()));
+    std::fs::write(&path, b"short").unwrap();
+    let (mut b, _, _, _) = manual_worker(1.0);
+    let w = &mut b.worker;
+    let opened = Arc::<Mutex<Vec<f64>>>::default();
+    let places = Arc::clone(&opened);
+    w.growing = Some(Growing {
+        path: path.clone(),
+        len: 5,
+        reopen: Arc::new(move |at, _| {
+            places.lock().unwrap().push(at);
+            Ok((Box::new(FakeDemuxer::new(3.0, Arc::default())) as Box<dyn Demuxer>, None))
+        }),
+    });
+    std::fs::write(&path, vec![0u8; GROWN_BY as usize + 5]).unwrap();
+    pump_until(w, "more of the film", |w| w.duration == 3.0 && !w.buffering);
+    assert!(!w.ended && w.state.error.is_none());
+    pump_until(w, "its end", |w| w.demux_eos);
+    assert!(w.last_video_read_pts.is_some_and(|t| t > 2.5));
+    let opened = opened.lock().unwrap().clone();
+    assert!(opened.len() == 1 && opened[0] <= 1.0, "{opened:?}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Regression: a film on a drive was read by the thread that hands the pictures over, so all stood
+/// still while the drive woke up.
+#[test]
+fn a_file_is_read_on_a_thread_of_its_own() {
+    let path = std::env::temp_dir().join(format!("veylo-sleeps-{}.mkv", std::process::id()));
+    std::fs::write(&path, b"a film").unwrap();
+    let mut demuxer = FakeDemuxer::new(5.0, Arc::default());
+    demuxer.slow_read = Some(Duration::from_millis(800));
+    let decoder = Box::new(FakeDecoder {
+        dmabuf: false,
+        fail: None,
+        fail_msg: "",
+        decodes: Arc::default(),
+        floors: Arc::default(),
+    });
+    let config = EngineConfig {
+        enable_audio_output: false,
+        ..EngineConfig::new(path.to_string_lossy())
+    };
+    let mut b = build_worker(config, Box::new(demuxer), Some(decoder), None).unwrap();
+    let w = &mut b.worker;
+    let began = Instant::now();
+    assert!(!w.read_packet(), "none is there yet");
+    assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+    play_until(w, "playback", |w| !w.buffering);
+    std::fs::remove_file(&path).unwrap();
+}

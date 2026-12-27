@@ -123,6 +123,8 @@ const REOPEN_AFTER_SECS: f64 = 1.0;
 const PROBE_BYTES: u64 = 512 * 1024;
 /// Most blocks the stream runs past the RAM window onto the disk cache.
 const MAX_DISK_AHEAD_BLOCKS: u64 = 256;
+/// Blocks kept in RAM where there is a disk cache (16 MiB of 256 KiB ones).
+const RAM_BESIDE_DISK: usize = 64;
 /// Blocks the stream still keeps ahead of the reader while it gives way to
 /// something else on the same line ([`State::gives_way`]).
 const GIVING_WAY_AHEAD: u64 = 8;
@@ -465,27 +467,45 @@ pub(crate) fn shared_client(
 /// source already did since the caller got generation `seen`. Requests in
 /// flight keep their old client. Returns whether a fresh pool is in place.
 pub(crate) fn reset_shared_client(loopback: bool, timeout: Duration, seen: u64) -> bool {
-    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(slot) = clients
-        .iter_mut()
-        .find(|c| c.loopback == loopback && c.timeout == timeout)
-    else {
-        return false;
+    let old = {
+        let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = clients
+            .iter_mut()
+            .find(|c| c.loopback == loopback && c.timeout == timeout)
+        else {
+            return false;
+        };
+        if slot.generation != seen {
+            // Somebody else already dropped the pool after our failure.
+            return true;
+        }
+        match build_shared_client(loopback, timeout) {
+            Ok(c) => {
+                slot.generation = slot.generation.wrapping_add(1);
+                std::mem::replace(&mut slot.client, c)
+            }
+            Err(e) => {
+                log::debug!("http: client rebuild failed: {}", describe(e).1);
+                return false;
+            }
+        }
     };
-    if slot.generation != seen {
-        // Somebody else already dropped the pool after our failure.
-        return true;
-    }
-    match build_shared_client(loopback, timeout) {
-        Ok(c) => {
-            slot.client = c;
-            slot.generation = slot.generation.wrapping_add(1);
-            true
-        }
-        Err(e) => {
-            log::debug!("http: client rebuild failed: {}", describe(e).1);
-            false
-        }
+    let_go(old);
+    true
+}
+
+/// Drops a client. The last of its kind waits for its own thread, and that
+/// for name lookups that nobody answers: not here, where others wait too.
+fn let_go(client: Client) {
+    let slot = Arc::new(Mutex::new(Some(client)));
+    let theirs = Arc::clone(&slot);
+    let thread = std::thread::Builder::new().name("veylo-http-let-go".into());
+    let taken = thread.spawn(move || {
+        drop(theirs.lock().unwrap_or_else(|e| e.into_inner()).take());
+    });
+    if taken.is_err() {
+        // (Without a thread to spare it stays: a few connections.)
+        std::mem::forget(slot);
     }
 }
 
@@ -514,6 +534,8 @@ struct Fetcher {
     cookies: Cookies,
     /// The open gave up on a silent server: no more tries.
     given_up: AtomicBool,
+    /// The length of the file it opened (0: not known yet).
+    len: AtomicU64,
     requests: AtomicU64,
     /// Failed attempts tried again (diagnostics).
     retries: AtomicU64,
@@ -722,6 +744,16 @@ impl Fetcher {
                         "server returned range {a}-{b} for {}",
                         describe_range()
                     )));
+                }
+                let len = self.len.load(Ordering::Relaxed);
+                if len > 0 && total.is_some_and(|t| t != len) {
+                    // A link that ran out leads to a notice, or to another
+                    // release: its bytes do not go with those of this one.
+                    let msg = "another file is there now".to_string();
+                    return Err(match redirected {
+                        true => Failure::Stale(msg),
+                        false => Failure::Fatal(msg),
+                    });
                 }
                 Ok((
                     resp,
@@ -1010,6 +1042,60 @@ struct Claim {
     last: u64,
 }
 
+/// How many helper connections are worth having. Where it is the line that
+/// holds the film up they only take from each other: each one has to show
+/// that more comes with it than without.
+#[derive(Debug, Default)]
+struct Boost {
+    /// Helpers that may load.
+    allowed: usize,
+    /// No more are tried: the last one brought nothing, or all are there.
+    settled: bool,
+    /// Since when it is measured, and what had been loaded by then.
+    since: Option<(Instant, u64)>,
+    /// Bytes a second before the last one joined.
+    before: f64,
+}
+
+/// What the stream brings alone before a helper joins it.
+const HELP_AFTER: u64 = 2 << 20;
+/// How long a number of connections is measured for.
+const HELP_MEASURE: Duration = Duration::from_millis(1000);
+/// One more has to bring this many times as much.
+const HELP_GAIN: f64 = 1.2;
+
+impl Boost {
+    /// The stream needs help, and `loaded` bytes have come in all by now:
+    /// how many helpers may give it.
+    fn helpers(&mut self, now: Instant, loaded: u64, most: usize) -> usize {
+        let (since, before) = *self.since.get_or_insert((now, loaded));
+        let (time, came) = (now - since, loaded.saturating_sub(before));
+        let known = match self.allowed {
+            0 => came >= HELP_AFTER,
+            _ => time >= HELP_MEASURE,
+        };
+        if !known || self.settled || most == 0 {
+            return self.allowed.min(most);
+        }
+        let brings = came as f64 / time.as_secs_f64().max(1e-3);
+        if self.allowed > 0 && brings < self.before * HELP_GAIN {
+            self.allowed -= 1;
+            self.settled = true;
+        } else if self.allowed < most {
+            self.allowed += 1;
+        } else {
+            self.settled = true;
+        }
+        (self.before, self.since) = (brings, Some((now, loaded)));
+        self.allowed.min(most)
+    }
+
+    /// It needs none for now: what comes says nothing.
+    fn rest(&mut self) {
+        self.since = None;
+    }
+}
+
 /// LRU block cache plus the reader <-> prefetch thread protocol.
 struct State {
     blocks: HashMap<u64, Block>,
@@ -1038,6 +1124,7 @@ struct State {
     reader_block: u64,
     /// Chunks helper connections are fetching.
     claims: Vec<Claim>,
+    boost: Boost,
     /// A failure that ended the stream of the given generation.
     failed: Option<(u64, String)>,
     shutdown: bool,
@@ -1085,6 +1172,7 @@ impl State {
             consumer: 0,
             reader_block: 0,
             claims: Vec::new(),
+            boost: Boost::default(),
             failed: None,
             shutdown: false,
             worker: 0,
@@ -1228,14 +1316,15 @@ impl State {
         self.lru.push_back(idx);
         while self.lru.len() > self.max_cached {
             // Already-played blocks behind the reader go first, so prefetched
-            // blocks ahead of it survive; otherwise plain LRU order.
+            // blocks ahead of it survive; with none of those the one that is
+            // needed last.
             let consumer = self.consumer;
-            let victim = self
-                .lru
-                .iter()
-                .position(|&b| b < consumer && b != idx)
-                .unwrap_or(0);
-            if let Some(old) = self.lru.remove(victim) {
+            let played = self.lru.iter().position(|&b| b < consumer && b != idx);
+            let victim = played.or_else(|| {
+                let others = self.lru.iter().enumerate().filter(|(_, &b)| b != idx);
+                others.max_by_key(|(_, &b)| b).map(|(i, _)| i)
+            });
+            if let Some(old) = self.lru.remove(victim.unwrap_or(0)) {
                 if let Some(b) = self.blocks.remove(&old) {
                     self.ram_bytes -= b.len() as u64;
                     let reader = self.reader_block;
@@ -1318,9 +1407,13 @@ struct Shared {
     fetcher: Arc<Fetcher>,
     block_size: u64,
     len: u64,
+    /// Blocks kept in RAM without a disk tier.
+    max_cached: usize,
     /// Blocks the stream keeps ahead of the reader in RAM; 0 disables
     /// streaming.
     ahead: u64,
+    /// The same once there is no disk tier (any more).
+    ahead_alone: u64,
     /// Blocks the stream may run ahead of the reader in all: `ahead` plus
     /// the disk look-ahead (blocks past `ahead` go straight to disk).
     stream_ahead: u64,
@@ -1356,6 +1449,8 @@ struct Shared {
     /// and when that brought something last (ms since `born`).
     listening: AtomicU64,
     heard_ms: AtomicU64,
+    /// It waits for an answer to its request, not for more of a body.
+    asking: AtomicBool,
     born: Instant,
 }
 
@@ -1364,9 +1459,11 @@ impl Shared {
         u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// The stream of `generation` reads from its connection from now on.
-    fn listen(&self, generation: u64) {
+    /// The stream of `generation` reads from its connection from now on, or
+    /// (`asking`) waits for the answer to its request.
+    fn listen(&self, generation: u64, asking: bool) {
         self.heard_ms.store(self.since_born(), Ordering::Release);
+        self.asking.store(asking, Ordering::Release);
         self.listening.store(generation, Ordering::Release);
     }
 
@@ -1453,7 +1550,7 @@ impl Shared {
         let reach = if st.spill.is_some() {
             self.stream_ahead
         } else {
-            self.ahead
+            self.ahead_alone
         };
         if st.gives_way {
             reach.min(GIVING_WAY_AHEAD)
@@ -1539,12 +1636,19 @@ impl Shared {
         }
         if failed && st.spill.is_some() {
             // Storage full, say: blocks sent past the RAM window would be
-            // lost and downloaded again. No more go to disk and the stream
-            // stays inside RAM; what was written is still read.
+            // lost and downloaded again. The stream stays inside RAM, and
+            // the storage is given back at once: others need it more (where
+            // the film was left is written there too).
             log::warn!("http: disk cache cannot write; buffering in memory only");
             st.spill = None;
             st.spill_taken = 0;
+            st.disk = None;
+            st.max_cached = self.max_cached;
             st.ahead_valid = false;
+            drop(st);
+            self.close_disk();
+            self.wake_all();
+            return;
         }
         // What is neither in RAM nor on disk now (the disk declined it or
         // evicted it) leaves the reader's look-ahead.
@@ -1802,7 +1906,10 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
         }
         let mut line = LineMeter::new();
         log::debug!("http: {} streaming from block {blk}", fetcher.label);
-        let (mut resp, span) = match fetcher.send_range(blk * shared.block_size, None) {
+        shared.listen(generation, true);
+        let answer = fetcher.send_range(blk * shared.block_size, None);
+        shared.rest(generation);
+        let (mut resp, span) = match answer {
             Ok(r) => r,
             Err(f) => {
                 match fetcher.retry_decision("GET", f, &mut retry) {
@@ -1839,7 +1946,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
             }
             let mut buf = shared.take_buf(size as usize);
             let t = Instant::now();
-            shared.listen(generation);
+            shared.listen(generation, false);
             let read = read_full(&mut resp, &mut buf, || shared.heard(generation));
             shared.rest(generation);
             if let Err(f) = read {
@@ -1940,6 +2047,11 @@ fn claim_chunk(shared: &Shared, st: &mut State) -> Option<Claim> {
     let count = shared.block_count();
     let starved = st.next.saturating_sub(st.consumer) < (shared.ahead / 4).max(1);
     if count == 0 || !starved || st.gives_way {
+        st.boost.rest();
+        return None;
+    }
+    let loaded = shared.downloaded.load(Ordering::Relaxed);
+    if st.claims.len() >= st.boost.helpers(Instant::now(), loaded, shared.helpers) {
         return None;
     }
     let chunk = shared.helper_chunk;
@@ -2260,6 +2372,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         unanswered: net::Unanswered::default(),
         cookies: Cookies::default(),
         given_up: AtomicBool::new(false),
+        len: AtomicU64::new(0),
         requests: AtomicU64::new(0),
         retries: AtomicU64::new(0),
         failed_requests: AtomicU64::new(0),
@@ -2270,14 +2383,21 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
 #[derive(Debug, Clone)]
 struct Prewarmed {
     /// Resource length from `Content-Range`.
-    total_len: Option<u64>,
-    /// Bytes `0..data.len()` of the resource.
-    data: Vec<u8>,
+    total_len: u64,
+    /// The resource from its byte 0 on, in blocks that a reader takes over
+    /// as they are.
+    blocks: Vec<Vec<u8>>,
     /// Where the redirects ended (see [`HttpRangeReader::final_url`]); never logged.
     final_url: Url,
     /// What was set on the way there.
     cookies: Cookies,
     stored_at: Instant,
+}
+
+impl Prewarmed {
+    fn bytes(&self) -> usize {
+        self.blocks.iter().map(Vec::len).sum()
+    }
 }
 
 /// (URL, hash of the normalised headers): a head is only reused for the
@@ -2314,7 +2434,7 @@ impl PrewarmCache {
     }
 
     fn bytes(&self) -> usize {
-        self.entries.iter().map(|(_, e)| e.data.len()).sum()
+        self.entries.iter().map(|(_, e)| e.bytes()).sum()
     }
 
     /// Drops entries older than the TTL.
@@ -2329,7 +2449,7 @@ impl PrewarmCache {
     fn insert(&mut self, key: PrewarmKey, entry: Prewarmed, now: Instant) {
         self.purge(now);
         self.entries.retain(|(k, _)| *k != key);
-        if entry.data.is_empty() || entry.data.len() > self.max_bytes || self.max_entries == 0 {
+        if entry.bytes() == 0 || entry.bytes() > self.max_bytes || self.max_entries == 0 {
             return;
         }
         self.entries.push_back((key, entry));
@@ -2358,39 +2478,51 @@ fn prewarm_cache() -> MutexGuard<'static, PrewarmCache> {
 
 /// Downloads the first `bytes` bytes of `url` (fewer if it is shorter) with
 /// one bounded request, e.g. to warm the next episode's connection and CDN
-/// edge before it plays. The head is also kept in memory for a while (see
-/// [`PREWARM_TTL`]), and an [`HttpRangeReader::open`] of the same URL with
-/// the same headers starts from it without the open probe. Same privacy
-/// rules as [`HttpRangeReader`].
-pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8>> {
+/// edge before it plays, and says how many came. The head is kept in memory
+/// for a while (see [`PREWARM_TTL`]), and an [`HttpRangeReader::open`] of the
+/// same URL with the same headers starts from it without the open probe. Same
+/// privacy rules as [`HttpRangeReader`].
+pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<u64> {
     let fetcher = new_fetcher(url, config)?;
     if bytes == 0 {
-        return Ok(Vec::new());
+        return Ok(0);
     }
+    let block = config.block_size.max(MIN_BLOCK_SIZE) as u64;
     let mut sleep = |d: Duration| fetcher.sleep(d);
-    let (data, total, ranged) = fetcher.with_retries("GET", &mut sleep, |f| {
+    let (blocks, total, ranged) = fetcher.with_retries("GET", &mut sleep, |f| {
         let (mut resp, span) = f.send_range(0, Some(bytes - 1))?;
-        let want = span.end.min(bytes - 1).saturating_add(1);
-        let body = read_body(&mut resp, want)?;
-        Ok((body, span.total, !span.whole))
-    })?;
-    // Only a ranged reply with a stated total can stand in for the probe.
-    if let (true, Some(total)) = (ranged, total) {
-        if data.len() as u64 <= total {
-            prewarm_cache().insert(
-                prewarm_key(url, &config.headers),
-                Prewarmed {
-                    total_len: Some(total),
-                    data: data.clone(),
-                    final_url: fetcher.url(),
-                    cookies: fetcher.cookies.clone(),
-                    stored_at: Instant::now(),
-                },
-                Instant::now(),
-            );
+        let mut left = span.end.min(bytes - 1).saturating_add(1);
+        let mut blocks = Vec::new();
+        while left > 0 {
+            let size = left.min(block);
+            blocks.push(read_body(&mut resp, size)?);
+            left -= size;
         }
+        Ok((blocks, span.total, !span.whole))
+    })?;
+    let came = blocks.iter().map(|b| b.len() as u64).sum();
+    // Only a ranged reply with a stated total can stand in for the probe.
+    if let Some(total_len) = total.filter(|t| ranged && came <= *t) {
+        let head = Prewarmed {
+            total_len,
+            blocks,
+            final_url: fetcher.url(),
+            cookies: fetcher.cookies.clone(),
+            stored_at: Instant::now(),
+        };
+        prewarm_cache().insert(prewarm_key(url, &config.headers), head, Instant::now());
+        forget_later();
     }
-    Ok(data)
+    Ok(came)
+}
+
+/// Sees to it that a head nobody opens goes once its time is up.
+fn forget_later() {
+    let thread = std::thread::Builder::new().name("veylo-http-forget".into());
+    let _ = thread.spawn(|| {
+        std::thread::sleep(PREWARM_TTL + Duration::from_secs(1));
+        prewarm_cache().purge(Instant::now());
+    });
 }
 
 /// An opened HTTP source: ranged when the server supports byte ranges,
@@ -2437,9 +2569,8 @@ impl HttpRangeReader {
 
     fn open_inner(url: &str, config: HttpConfig) -> Result<Opened> {
         let mut fetcher = new_fetcher(url, &config)?;
-        let prewarmed = prewarm_cache()
-            .take(&prewarm_key(url, &config.headers), Instant::now())
-            .filter(|p| p.total_len.is_some());
+        let key = prewarm_key(url, &config.headers);
+        let prewarmed = prewarm_cache().take(&key, Instant::now());
         if let Some(p) = &prewarmed {
             fetcher.cookies = p.cookies.clone();
         }
@@ -2448,16 +2579,25 @@ impl HttpRangeReader {
         let block_size = config.block_size.max(MIN_BLOCK_SIZE) as u64;
         let max_cached = config.max_cached_blocks.max(2);
         let probe_blocks = (PROBE_BYTES / block_size).clamp(1, 2);
-        let prewarmed = prewarmed.and_then(|p| Some((p.total_len?, p.data, p.final_url)));
         let from_prewarm = prewarmed.is_some();
         let mut prewarmed_from = None;
         let probe_started = Instant::now();
         let (len, first) = match prewarmed {
-            Some((total, mut data, final_url)) => {
-                prewarmed_from = Some(final_url);
+            Some(p) => {
+                prewarmed_from = Some(p.final_url);
                 log::debug!("http: {label} opening from a prewarmed head");
-                data.truncate(usize::try_from(total).unwrap_or(usize::MAX));
-                (total, data)
+                let same = |b: &Vec<u8>| b.len() as u64 == block_size;
+                let blocks = match p.blocks.split_last() {
+                    Some((last, all)) if all.iter().all(same) && last.len() as u64 <= block_size => {
+                        p.blocks
+                    }
+                    // (Loaded for a reader of other blocks.)
+                    _ => {
+                        let whole = p.blocks.concat();
+                        whole.chunks(block_size as usize).map(<[u8]>::to_vec).collect()
+                    }
+                };
+                (p.total_len, blocks)
             }
             None => {
                 let probe_fetcher = Arc::clone(&fetcher);
@@ -2470,7 +2610,10 @@ impl HttpRangeReader {
                 let probed =
                     net::interruptible_until(config.cancel.as_ref(), &label, give_up, job)?;
                 match probed {
-                    Probed::Ranged(len, first) => (len, first),
+                    Probed::Ranged(len, first) => {
+                        let blocks = first.chunks(block_size as usize).map(<[u8]>::to_vec);
+                        (len, blocks.collect())
+                    }
                     Probed::NoRanges(resp) => {
                         log::info!("http: {label} has no byte ranges; reading it front to back");
                         let memory = max_cached.saturating_mul(block_size as usize);
@@ -2493,7 +2636,7 @@ impl HttpRangeReader {
             // An explicit directory is used as given (tests pass isolated
             // ones); the default tries the on-disk user cache first.
             let opened = match &config.disk_cache_dir {
-                Some(dir) => DiskCache::new(dir, block_size as usize, config.disk_cache_bytes),
+                Some(dir) => DiskCache::fitting(dir, block_size as usize, config.disk_cache_bytes),
                 None => DiskCache::in_default_dir(block_size as usize, config.disk_cache_bytes),
             };
             match opened {
@@ -2517,52 +2660,66 @@ impl HttpRangeReader {
         let disk_enabled = disk.is_some();
         // Stream past the RAM window onto disk: half the ring (the other half
         // keeps played media for seeking back), at most 64 MiB of 256 KiB
-        // blocks, and never so much that blocks ahead of the reader (the
-        // look-ahead plus RAM-window blocks promoted from disk) fill the ring.
+        // blocks more than memory alone would hold, and never so much that
+        // blocks ahead of the reader (the look-ahead plus RAM-window blocks
+        // promoted from disk) fill the ring.
+        let in_memory = ahead;
+        let (in_ram, ahead) = match &disk {
+            // (With a ring, memory is but the way to it: what lies further on
+            // goes there at once, and what was played is there too.)
+            Some(_) if max_cached > RAM_BESIDE_DISK => {
+                (RAM_BESIDE_DISK, ahead.min(RAM_BESIDE_DISK as u64 * 3 / 4))
+            }
+            _ => (max_cached, ahead),
+        };
         let disk_ahead = match &disk {
             Some(d) if ahead > 0 => {
                 let slots = d.slots() as u64;
                 (slots / 2)
                     .min(slots.saturating_sub(ahead))
-                    .min(MAX_DISK_AHEAD_BLOCKS)
+                    .min(MAX_DISK_AHEAD_BLOCKS + in_memory - ahead)
             }
             _ => 0,
         };
-        let mut state = State::new(max_cached, disk_enabled);
+        let mut state = State::new(in_ram, disk_enabled);
         state.pool_block = block_size as usize;
         state.disk = disk.clone();
         state.block_count = len.div_ceil(block_size);
         let mut next_sequential = None;
-        let first_len = first.len() as u64;
+        let first_len = first.iter().map(|b| b.len() as u64).sum::<u64>();
         // Cache every whole block of the probe (a short last block only at
         // the end of the resource).
-        // A prewarmed head may be long: seed at most half the RAM cache.
-        let seed_limit = if from_prewarm {
-            (max_cached as u64 / 2).max(probe_blocks)
-        } else {
-            u64::MAX
+        // A prewarmed head may be long: what memory has no room for goes to
+        // the disk, and without one half of memory is all of it.
+        let seed_limit = match from_prewarm && disk.is_none() {
+            true => (max_cached as u64 / 2).max(probe_blocks),
+            false => u64::MAX,
         };
         let mut cached = 0u64;
-        for (i, chunk) in first.chunks(block_size as usize).enumerate() {
-            let idx = i as u64;
-            if idx >= seed_limit {
-                break;
-            }
+        for (idx, block) in (0u64..).zip(first) {
             let want = block_size.min(len.saturating_sub(idx * block_size));
-            if chunk.len() as u64 != want {
+            if idx >= seed_limit || block.len() as u64 != want {
                 break;
             }
-            state.insert(idx, chunk.to_vec());
+            if disk.is_some() && idx >= ahead.max(probe_blocks) {
+                state.push_spill(idx, Arc::new(block), 0);
+            } else {
+                state.insert(idx, block);
+            }
             cached += 1;
         }
+        let spilled = state.take_spill();
         if cached > 0 {
             next_sequential = Some(cached);
         }
+        fetcher.len.store(len, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             fetcher,
             block_size,
             len,
+            max_cached,
             ahead,
+            ahead_alone: in_memory,
             stream_ahead: ahead + disk_ahead,
             helpers,
             helper_chunk: (ahead / 4).clamp(1, MAX_HELPER_CHUNK),
@@ -2580,8 +2737,10 @@ impl HttpRangeReader {
             reads_on: AtomicBool::new(false),
             listening: AtomicU64::new(0),
             heard_ms: AtomicU64::new(0),
+            asking: AtomicBool::new(false),
             born: Instant::now(),
         });
+        shared.spill(spilled);
         // Prewarmed bytes were downloaded earlier, by another request.
         if first_len > 0 && !from_prewarm {
             shared.downloaded.fetch_add(first_len, Ordering::Relaxed);
@@ -2591,7 +2750,7 @@ impl HttpRangeReader {
             shared,
             label,
             pos: 0,
-            current: CurrentSlots::new(max_cached / 2),
+            current: CurrentSlots::new(in_ram / 2),
             last_block: None,
             next_sequential,
             readahead: 1,
@@ -2714,12 +2873,15 @@ impl HttpRangeReader {
                 // already brings what follows.
                 st.window_start = idx;
             }
-            let in_window = st.in_window(idx, ahead) && !(landing && self.long_wait(&st, idx));
+            // (What the stream brings much later is asked for by itself.)
+            let long = self.long_wait(&st, idx);
+            let in_window = st.in_window(idx, ahead) && !long;
             // Still to come from the stream or a helper connection.
             let upcoming = idx >= st.next || st.claimed(idx);
             let cached = st.get_or_unspill(idx);
-            let far = idx.abs_diff(st.consumer) > ahead;
-            if in_window && (upcoming || !far || cached.is_some()) {
+            let here = cached.is_some() || st.have(idx);
+            let far = long || idx.abs_diff(st.consumer) > ahead;
+            if in_window && (upcoming || !far || here) {
                 if st.consumer != idx {
                     // The reader moved inside the stream: let it run ahead
                     // (if it is parked waiting for room).
@@ -2734,7 +2896,7 @@ impl HttpRangeReader {
                 self.far_probe = 0;
             } else if landing {
                 self.far_probe = 0;
-            } else if self.playing && far && cached.is_none() {
+            } else if self.playing && far && !here {
                 // A miss far beyond the stream's reach: a container probe or
                 // a seek. Serve it with bounded requests first, and move the
                 // stream only once the reads turn out to be sequential
@@ -2831,11 +2993,16 @@ impl HttpRangeReader {
     /// is faster ([`REOPEN_AFTER_SECS`]).
     fn long_wait(&self, st: &State, idx: u64) -> bool {
         let before = idx.saturating_sub(st.next);
-        let per_sec = self.shared.throughput_bps.load(Ordering::Relaxed) as f64;
-        before > REOPEN_SKIP_BLOCKS
-            && !st.claimed(idx)
-            && !st.blocks.contains_key(&idx)
-            && (before * self.shared.block_size) as f64 > per_sec * REOPEN_AFTER_SECS
+        if before <= REOPEN_SKIP_BLOCKS || st.target.is_none() || st.claimed(idx) || st.have(idx) {
+            return false;
+        }
+        // (How fast what the system took in meanwhile is read says nothing
+        // of the line: that counts only until the line is known.)
+        let per_sec = match self.shared.line_bps.load(Ordering::Relaxed) {
+            0 => self.shared.throughput_bps.load(Ordering::Relaxed),
+            line => line,
+        };
+        (before * self.shared.block_size) as f64 > per_sec as f64 * REOPEN_AFTER_SECS
     }
 
     /// Whether block `idx` can be served right now without waiting for the
@@ -2898,6 +3065,7 @@ impl HttpRangeReader {
         st.consumer = consumer;
         st.failed = None;
         st.claims.clear();
+        st.boost = Boost::default();
         drop(st);
         // A new generation: the stream and the helpers start over.
         self.shared.cond.notify_all();
@@ -2915,7 +3083,9 @@ impl HttpRangeReader {
         } else {
             0
         };
-        silent >= self.silent_after * (1 << vain)
+        // (A server may think for a while before it answers.)
+        let asking = u32::from(self.shared.asking.load(Ordering::Acquire));
+        silent >= self.silent_after * (1 << (vain + asking))
     }
 
     /// Goes on with the stream on another connection and another thread; the
@@ -2943,6 +3113,8 @@ impl HttpRangeReader {
         );
         self.shared.listening.store(0, Ordering::Release);
         self.shared.fetcher.retries.fetch_add(1, Ordering::Relaxed);
+        // The others of the pool are as dead as this one.
+        self.shared.fetcher.reset_client();
         self.worker = None;
         self.start_stream(next, consumer);
     }
@@ -2994,6 +3166,12 @@ impl HttpRangeReader {
             let since = *stall.since.get_or_insert_with(Instant::now);
             if let Some(e) = self.gives_way(since) {
                 return Err(io::Error::other(e));
+            }
+            if since.elapsed() >= self.silent_after && st.claimed(idx) {
+                // The connection of its helper is silent: no more waiting
+                // for that one.
+                st.claims.retain(|c| !(c.first..=c.last).contains(&idx));
+                continue;
             }
             st = if self.shared.fetcher.cancel.is_some() {
                 // Wakes up now and then to look at the cancel token.
@@ -3396,9 +3574,8 @@ pub(super) mod tests {
             assert_eq!(&b[..], &data[at as usize..at as usize + 4]);
         }
         assert!(r.cached_blocks() <= 2);
-        // Probe (blocks 0-1) + 3 block fetches: block 0 was evicted before
-        // the last read.
-        assert_eq!(r.http_requests(), 4);
+        // Probe (blocks 0-1) + 2 block fetches: the furthest went for each.
+        assert_eq!(r.http_requests(), 3);
         assert_eq!(server.state.heads.load(Ordering::SeqCst), 0);
     }
 
@@ -3418,17 +3595,17 @@ pub(super) mod tests {
         st.insert(13, vec![0; 8]);
         assert!(!st.blocks.contains_key(&3), "played block evicted first");
         assert!((10..=13).all(|b| st.blocks.contains_key(&b)));
-        // Nothing behind the reader: plain LRU (oldest ahead block goes).
+        // Nothing behind the reader: the one it needs last goes.
         st.insert(14, vec![0; 8]);
-        assert!(!st.blocks.contains_key(&10));
-        assert!((11..=14).all(|b| st.blocks.contains_key(&b)));
+        assert!(!st.blocks.contains_key(&13));
+        assert!([10, 11, 12, 14].iter().all(|b| st.blocks.contains_key(b)));
         assert_eq!(st.lru.len(), 4);
         assert_eq!(st.blocks.len(), 4);
         // The block just inserted is never its own victim.
         st.consumer = 20;
         st.insert(5, vec![0; 8]);
         assert!(st.blocks.contains_key(&5));
-        assert!(!st.blocks.contains_key(&11));
+        assert!(!st.blocks.contains_key(&10));
     }
 
     #[test]
@@ -3972,6 +4149,11 @@ pub(super) mod tests {
             st.window_start = 1;
             st.next = 1;
             st.consumer = 1;
+            st.boost = Boost {
+                allowed: 2,
+                settled: true,
+                ..Boost::default()
+            };
         }
         // Spawn helpers without the primary thread.
         let mut handles = Vec::new();
@@ -4015,13 +4197,10 @@ pub(super) mod tests {
         let data = pattern(50_000);
         let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
         let url = server.url("/b?token=SECRET");
-        let head = prewarm_head(&url, &HttpConfig::default(), 10_000).unwrap();
-        assert!(head == data[..10_000]);
-        let all = prewarm_head(&url, &HttpConfig::default(), 1 << 20).unwrap();
-        assert!(all == data, "shorter resource: all of it");
-        assert!(prewarm_head(&url, &HttpConfig::default(), 0)
-            .unwrap()
-            .is_empty());
+        let came = |bytes| prewarm_head(&url, &HttpConfig::default(), bytes).unwrap();
+        assert_eq!(came(10_000), 10_000);
+        assert_eq!(came(1 << 20), data.len() as u64, "shorter resource: all of it");
+        assert_eq!(came(0), 0);
         assert_eq!(
             server.state.ranges(),
             vec!["bytes=0-9999".to_string(), "bytes=0-1048575".to_string()]
@@ -4230,7 +4409,7 @@ pub(super) mod tests {
         let server = TestServer::start(vec![("/b", pattern(200 * 4096))], ServerOptions::default());
         let r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 16)).unwrap();
         let mut st = r.shared.lock();
-        st.next = 10;
+        (st.target, st.next) = (Some(10), 10);
         let speed = |blocks: u64| {
             let bps = blocks * 4096;
             r.shared.throughput_bps.store(bps, Ordering::Relaxed);
@@ -4401,8 +4580,8 @@ pub(super) mod tests {
         let data = pattern(100 * 4096);
         let server = TestServer::start(vec![("/pw", data.clone())], ServerOptions::default());
         let url = server.url("/pw?token=PREWARMSECRET");
-        let head = prewarm_head(&url, &HttpConfig::default(), 3 * 4096 + 100).unwrap();
-        assert!(head == data[..3 * 4096 + 100]);
+        let came = prewarm_head(&url, &HttpConfig::default(), 3 * 4096 + 100).unwrap();
+        assert_eq!(came, 3 * 4096 + 100);
         assert_eq!(server.state.gets.load(Ordering::SeqCst), 1);
 
         let mut r = HttpRangeReader::open(&url, blocks(4096, 16)).unwrap();
@@ -4452,8 +4631,8 @@ pub(super) mod tests {
 
     fn warm(len: usize, at: Instant) -> Prewarmed {
         Prewarmed {
-            total_len: Some(1 << 20),
-            data: vec![7; len],
+            total_len: 1 << 20,
+            blocks: vec![vec![7; len]],
             final_url: Url::parse("http://127.0.0.1/v").unwrap(),
             cookies: Cookies::default(),
             stored_at: at,
@@ -4475,8 +4654,7 @@ pub(super) mod tests {
         assert_eq!(
             c.take(&key(1), t0 + Duration::from_secs(9))
                 .unwrap()
-                .data
-                .len(),
+                .bytes(),
             10
         );
         assert!(c.take(&key(1), t0).is_none(), "consumed");
@@ -4741,6 +4919,12 @@ pub(super) mod tests {
         side.read_exact(&mut some).unwrap();
         assert_eq!(some, data[..100]);
         assert_eq!(server.state.gets.load(Ordering::SeqCst), gets, "it was here");
+        // What it loads itself comes over the same line, and is counted there.
+        let before = film.stats().total_downloaded_bytes;
+        side.seek(SeekFrom::Start(30_000)).unwrap();
+        side.read_exact(&mut some).unwrap();
+        assert_eq!(some, data[30_000..30_100]);
+        assert!(film.stats().total_downloaded_bytes >= before + 100);
     }
 
     #[test]
@@ -4955,5 +5139,191 @@ pub(super) mod tests {
             .expect("unreachable");
         assert!(matches!(e, PlayerError::Network(_)), "{e}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Regression: after a jump into what the disk held, nothing more was
+    /// loaded until all of that was used up.
+    #[test]
+    fn a_jump_into_the_disk_cache_loads_on() {
+        let dir = TestDir::new("http-jump");
+        let data = pattern(200 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), with_disk(&dir, 4096, 8, 64)).unwrap();
+        let mut b = vec![0u8; 4 * 4096];
+        r.read_exact(&mut b[..2 * 4096]).unwrap();
+        r.read_exact(&mut b[..4096]).unwrap();
+        assert!(eventually(|| r.shared.lock().next >= 38));
+        let gets = server.state.gets.load(Ordering::SeqCst);
+        r.stats_handle().reads_on();
+        r.seek(SeekFrom::Start(20 * 4096)).unwrap();
+        r.read_exact(&mut b).unwrap();
+        assert!(b == data[20 * 4096..24 * 4096]);
+        assert!(eventually(|| r.shared.lock().next >= 50), "{}", r.shared.lock().next);
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets, "the same connection");
+    }
+
+    /// Regression: how far away a place is was told by how fast memory gave
+    /// what the system had taken in, a hundred times the line.
+    #[test]
+    fn a_place_the_line_brings_late_is_asked_for() {
+        let data = pattern(300 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 64)).unwrap();
+        let mut b = vec![0u8; 4096];
+        for _ in 0..8 {
+            r.read_exact(&mut b).unwrap();
+        }
+        assert!(eventually(|| r.shared.lock().next >= 50));
+        r.shared.throughput_bps.store(1 << 40, Ordering::Relaxed);
+        r.shared.line_bps.store(10 * 4096, Ordering::Relaxed);
+        let next = r.shared.lock().next;
+        let at = next + 30;
+        r.stats_handle().reads_on();
+        r.seek(SeekFrom::Start(at * 4096)).unwrap();
+        r.read_exact(&mut b).unwrap();
+        assert!(b == data[at as usize * 4096..][..4096]);
+        let asked = format!("bytes={}-", at * 4096);
+        assert!(server.state.ranges().contains(&asked), "{:?}", server.state.ranges());
+        // Not only after a jump the engine tells of.
+        r.shared.line_bps.store(10 * 4096, Ordering::Relaxed);
+        let st = r.shared.lock();
+        assert!(r.long_wait(&st, st.next + 11) && !r.long_wait(&st, st.next + 9));
+    }
+
+    /// Regression: with nothing played in memory the block used longest ago
+    /// went: the one that is needed next.
+    #[test]
+    fn with_nothing_behind_the_furthest_block_goes() {
+        let mut st = bare_state(4);
+        st.consumer = 10;
+        for idx in 10..14 {
+            st.insert(idx, vec![1]);
+        }
+        st.insert(9, vec![1]);
+        let mut left: Vec<u64> = st.blocks.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [9, 10, 11, 12]);
+        st.insert(40, vec![1]);
+        assert!(st.blocks.contains_key(&40) && !st.blocks.contains_key(&9));
+    }
+
+    /// Regression: the connection that took the place of a silent one was
+    /// another dead one, and nobody noticed until its request ran out.
+    #[test]
+    fn a_dead_connection_is_not_replaced_by_another() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cfg = HttpConfig {
+            cancel: Some(CancelToken::new()),
+            // (A client of its own: others reset theirs.)
+            timeout: Duration::from_millis(20_017),
+            silent_after: Duration::from_millis(700),
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        let mut b = vec![0u8; 4096];
+        r.read_exact(&mut b).unwrap();
+        // The stream's connection falls silent, and a second one is idle.
+        server.state.stall_secs.store(60, Ordering::SeqCst);
+        server.state.stall_after.store(10 * 4096 + 100, Ordering::SeqCst);
+        r.read_exact(&mut b).unwrap();
+        assert!(eventually(|| r.shared.lock().next >= 12));
+        server.state.stall_after.store(0, Ordering::SeqCst);
+        assert!(r.shared.fetcher.try_blocks(0, 4095, 4096, &|n| vec![0; n]).is_ok());
+        let connections = server.state.connections.load(Ordering::SeqCst);
+        assert!(connections >= 2);
+        server.state.dead_before.store(connections, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(read_all(&mut r, 4096) == data[2 * 4096..]);
+        assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    }
+
+    /// Regression: when the disk was full its file stayed as large as it was
+    /// for the rest of the film.
+    #[test]
+    fn a_disk_that_takes_no_more_gets_its_room_back() {
+        let dir = TestDir::new("http-full");
+        let data = pattern(200 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), with_disk(&dir, 4096, 8, 64)).unwrap();
+        let mut b = vec![0u8; 20 * 4096];
+        r.read_exact(&mut b).unwrap();
+        assert!(r.stats().disk_capacity_bytes > 0);
+        let failing = DiskCache::new(&dir.0, 4096, 64 * 4096).unwrap().refusing_writes();
+        *r.shared.disk.write().unwrap() = Some(Arc::new(failing));
+        let rest = read_all(&mut r, 4096);
+        assert!(rest == data[20 * 4096..], "played on from memory");
+        assert_eq!(r.stats().disk_capacity_bytes, 0);
+        assert!(r.shared.lock().disk.is_none());
+    }
+
+    /// Regression: helpers shared the line with the stream from its first
+    /// byte on, so each start and each jump took four times as long.
+    #[test]
+    fn helpers_stay_only_where_they_bring_more() {
+        const MB: u64 = 1 << 20;
+        let run = |rate: &dyn Fn(usize) -> u64| {
+            let start = Instant::now();
+            let (mut boost, mut loaded, mut most) = (Boost::default(), 0, 0);
+            let mut at_first = None;
+            for tenth in 0..100u32 {
+                let now = start + Duration::from_millis(100) * tenth;
+                let helpers = boost.helpers(now, loaded, 3);
+                if helpers > 0 {
+                    at_first.get_or_insert(loaded);
+                }
+                most = most.max(helpers);
+                loaded += rate(helpers) / 10;
+            }
+            (boost.helpers(start + Duration::from_secs(10), loaded, 3), most, at_first)
+        };
+        // The line is what holds it up: one is tried, and stops.
+        assert_eq!(run(&|_| 4 * MB), (0, 1, Some(2 * MB + (4 * MB / 10 * 6 - 2 * MB))));
+        // The server gives each connection so much.
+        assert_eq!(run(&|n| (n as u64 + 1) * 2 * MB).0, 3);
+        // Two of them fill the line.
+        assert_eq!(run(&|n| ((n as u64 + 1) * 2 * MB).min(6 * MB)).0, 2);
+        assert_eq!(Boost::default().helpers(Instant::now(), 0, 0), 0);
+    }
+
+    /// Regression: a link that led to a notice after a while gave its bytes
+    /// for those of the film.
+    #[test]
+    fn another_file_in_its_place_is_an_error() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 16)).unwrap();
+        let mut b = vec![0u8; 3 * 4096];
+        r.read_exact(&mut b).unwrap();
+        server.put("/b", Some(vec![7; 80 * 4096]));
+        r.seek(SeekFrom::Start(60 * 4096)).unwrap();
+        let e = r.read_exact(&mut b).unwrap_err();
+        assert!(e.to_string().contains("another file"), "{e}");
+        // The film's own, once it is there again.
+        server.put("/b", Some(data.clone()));
+        r.seek(SeekFrom::Start(70 * 4096)).unwrap();
+        r.read_exact(&mut b).unwrap();
+        assert!(b == data[70 * 4096..73 * 4096]);
+    }
+
+    /// With a disk cache memory is but the way there; without one it is all.
+    #[test]
+    fn memory_beside_a_disk_cache_is_small() {
+        let dir = TestDir::new("http-small");
+        let data = pattern(700 * 1024);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let config = |disk: u64| HttpConfig {
+            disk_cache_bytes: disk,
+            disk_cache_dir: Some(dir.0.clone()),
+            ..blocks(1024, 256)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), config(1024 * 1024)).unwrap();
+        assert_eq!(r.stats().ram_capacity_bytes, 64 * 1024);
+        assert_eq!(r.stats_handle().stream_lead_capacity_bytes(), (192 + 256) * 1024);
+        assert!(read_all(&mut r, 5000) == data);
+        assert!(r.cached_blocks() <= 64);
+        let r = HttpRangeReader::open(&server.url("/b"), config(0)).unwrap();
+        assert_eq!(r.stats().ram_capacity_bytes, 256 * 1024);
+        assert_eq!(r.stats_handle().stream_lead_capacity_bytes(), 192 * 1024);
     }
 }

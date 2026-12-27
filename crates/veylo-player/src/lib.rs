@@ -35,6 +35,7 @@ pub mod subs;
 pub mod swdec;
 pub mod sync;
 pub mod time;
+mod xml;
 
 pub use bitstream::dovi_rpu::DoviReshape;
 

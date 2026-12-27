@@ -36,7 +36,7 @@ pub fn prewarm_blocking(
     start_at: Option<String>,
     headers: Vec<(String, String)>,
     bytes: u64,
-) -> Result<usize, String> {
+) -> Result<u64, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("No stream was given to prewarm.".into());
@@ -47,7 +47,6 @@ pub fn prewarm_blocking(
         ..HttpConfig::default()
     };
     veylo_player::io::prewarm_head(url, &config, bytes.min(PREWARM_BYTES))
-        .map(|data| data.len())
         .map_err(|e| redact_message(&e.to_string()))
 }
 

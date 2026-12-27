@@ -8,6 +8,7 @@ mod charset;
 pub mod pace;
 pub mod pgs;
 pub mod srt;
+pub(crate) mod ttml;
 pub mod vobsub;
 pub mod vtt;
 
