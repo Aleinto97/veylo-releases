@@ -6,6 +6,8 @@ import android.content.ComponentCallbacks2;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Process;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import android.widget.Toast;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -67,8 +69,27 @@ public class VeyloActivity extends NativeActivity {
     @Override
     protected void onStart() {
         super.onStart();
-        VeyloSession.onScreen(this, true);
+        VeyloPlayback.back(this);
         VeyloUpdate.onScreen(this, true);
+    }
+
+    /** What the interface is drawn into (null while there is none). */
+    private static volatile Surface window;
+
+    static Surface window() {
+        return window;
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        window = holder.getSurface();
+        super.surfaceCreated(holder);
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        window = null;
+        super.surfaceDestroyed(holder);
     }
 
     /** Off the screen (Home, another app, the screen switched off): a film does not go on unseen. */

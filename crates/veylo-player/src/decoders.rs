@@ -237,31 +237,77 @@ pub fn probe() -> DecodeCaps {
     caps
 }
 
-/// What the video decoders of an Android device take. `list`: one of them per
-/// line, `<name> <type> <hardware: 0|1> <10-bit: 0|1> <width> <height>`, the
-/// last two the largest it says it takes (0: it does not say). `None` for a
-/// list without a decoder the player knows, which says nothing.
-pub fn from_android(list: &str, emulator: bool) -> Option<DecodeCaps> {
-    let mut caps = DecodeCaps::default();
-    for line in list.lines() {
+/// One video decoder of an Android device's `MediaCodecList`, as the app
+/// asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidDecoder {
+    /// Codec name (`c2.qti.hevc.decoder`).
+    pub name: String,
+    /// MIME type it decodes (`video/hevc`).
+    pub mime: String,
+    /// Hardware accelerated (vendor) rather than a software codec.
+    pub hardware: bool,
+    /// Advertises a 10-bit profile for this MIME type (HEVC Main10,
+    /// VP9 profile 2, AV1 Main 10).
+    pub supports_10bit: bool,
+    /// Largest picture it says it decodes (0: it does not say).
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+/// The decoders in `list`: one per line, `<name> <type> <hardware: 0|1>
+/// <10-bit: 0|1> <width> <height>`.
+pub fn android_decoders(list: &str) -> Vec<AndroidDecoder> {
+    let one = |line: &str| {
         let words: Vec<&str> = line.split_ascii_whitespace().collect();
-        let [name, kind, hardware, ten_bit, width, height] = words[..] else {
-            continue;
+        let [name, mime, hardware, ten_bit, width, height] = words[..] else {
+            return None;
         };
-        let name = name.to_ascii_lowercase();
+        Some(AndroidDecoder {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            hardware: hardware == "1",
+            supports_10bit: ten_bit == "1",
+            max_width: width.parse().unwrap_or(0),
+            max_height: height.parse().unwrap_or(0),
+        })
+    };
+    list.lines().filter_map(one).collect()
+}
+
+/// A display that shows HDR has a decoder for it, should the device's own
+/// list forget to say so: hardware decoders of the codecs HDR comes in, where
+/// none says that it takes 10 bits, do.
+pub fn hdr_display_decodes_10bit(decoders: &mut [AndroidDecoder]) {
+    for mime in ["video/hevc", "video/av01"] {
+        let ours = |d: &AndroidDecoder| d.hardware && d.mime.eq_ignore_ascii_case(mime);
+        if !decoders.iter().any(|d| ours(d) && d.supports_10bit) {
+            for d in decoders.iter_mut().filter(|d| ours(d)) {
+                d.supports_10bit = true;
+            }
+        }
+    }
+}
+
+/// What the video decoders of an Android device take. `None` for a list
+/// without a decoder the player knows, which says nothing.
+pub fn from_android(decoders: &[AndroidDecoder], emulator: bool) -> Option<DecodeCaps> {
+    let mut caps = DecodeCaps::default();
+    for d in decoders {
+        let name = d.name.to_ascii_lowercase();
         // (An emulator's hardware decoders are no use to anybody.)
-        let hardware = hardware == "1";
+        let hardware = d.hardware;
         if name.ends_with(".secure") || name.contains("goldfish") || hardware && emulator {
             continue;
         }
-        let codec = match kind.to_ascii_lowercase().as_str() {
+        let codec = match d.mime.to_ascii_lowercase().as_str() {
             "video/avc" => &mut caps.h264,
             "video/hevc" => &mut caps.hevc,
             "video/x-vnd.on2.vp9" => &mut caps.vp9,
             "video/av01" => &mut caps.av1,
             _ => continue,
         };
-        let limit = MaxPicture::new(width.parse().unwrap_or(0), height.parse().unwrap_or(0));
+        let limit = MaxPicture::new(d.max_width, d.max_height);
         let (eight, ten, limit) = if hardware {
             (&mut codec.hardware, &mut codec.hardware_10bit, limit)
         } else {
@@ -269,7 +315,7 @@ pub fn from_android(list: &str, emulator: bool) -> Option<DecodeCaps> {
             (&mut codec.software, &mut codec.software_10bit, limit)
         };
         *eight = MaxPicture::larger(*eight, Some(limit));
-        if ten_bit == "1" {
+        if d.supports_10bit {
             *ten = MaxPicture::larger(*ten, Some(limit));
         }
     }
@@ -333,7 +379,8 @@ c2.android.avc.decoder video/avc 0 0 4096 4096
 c2.android.av1.decoder video/av01 0 1 2048 2048
 OMX.realtek.video.decoder video/mpeg2 1 0 1920 1088
 a line of something else";
-        let caps = from_android(list, false).unwrap();
+        let list = android_decoders(list);
+        let caps = from_android(&list, false).unwrap();
         assert_eq!(caps.hevc.path(true, UHD.0, UHD.1), DecodePath::Hardware);
         assert_eq!(caps.h264.path(false, UHD.0, UHD.1), DecodePath::Hardware);
         assert_eq!(caps.h264.path(true, HD.0, HD.1), DecodePath::Unsupported);
@@ -343,11 +390,13 @@ a line of something else";
         // The player has no path to its MPEG-2 decoder.
         assert_eq!(caps.older.path(false, HD.0, HD.1), DecodePath::Unsupported);
         // An emulator plays with the software ones alone.
-        let caps = from_android(list, true).unwrap();
+        let caps = from_android(&list, true).unwrap();
         assert_eq!(caps.hevc.path(false, HD.0, HD.1), DecodePath::Unsupported);
         assert_eq!(caps.h264.path(false, HD.0, HD.1), DecodePath::Software);
-        assert_eq!(from_android("", false), None);
-        assert_eq!(from_android("x video/mpeg2 1 0 1920 1088", false), None);
+        assert_eq!(from_android(&[], false), None);
+        let other = android_decoders("x video/mpeg2 1 0 1920 1088\nnot a decoder");
+        assert_eq!(other.len(), 1);
+        assert_eq!(from_android(&other, false), None);
     }
 
     #[test]

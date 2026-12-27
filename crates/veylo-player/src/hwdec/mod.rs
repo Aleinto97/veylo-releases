@@ -36,6 +36,10 @@ pub mod d3d11_windows;
 pub mod direct_output;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
+/// Bookkeeping and rules of MediaCodec's zero-copy output, no FFI (tested on every host).
+#[cfg(any(target_os = "android", test))]
+#[path = "mediacodec/surface_out.rs"]
+pub(crate) mod surface_out;
 #[cfg(windows)]
 pub mod mf;
 /// Decoded `CVPixelBuffer`s handed on without a copy (macOS).

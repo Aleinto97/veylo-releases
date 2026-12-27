@@ -21,15 +21,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    candidate_names, guess_color_space, hwdec, operating_rate, surface_out, surface_refused_for,
-    system_property, visible_rect, AMediaCodec, AMediaCodecBufferInfo, Api, Codec,
-    MediaCodecDecoder, OperatingRateRefused, Out, AMEDIA_OK, API_ALLOW_FRAME_DROP,
-    BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, CATALOG, COLOR_FORMAT_SURFACE,
+    guess_color_space, hwdec, others_open, surface_out, surface_refused_for, system_property,
+    visible_rect, AMediaCodec, AMediaCodecBufferInfo, Api, Codec, MediaCodecDecoder,
+    OperatingRateRefused, Out, AMEDIA_OK, API_ALLOW_FRAME_DROP, BUFFER_FLAG_CODEC_CONFIG,
+    BUFFER_FLAG_END_OF_STREAM, COLOR_FORMAT_SURFACE,
 };
 use crate::bitstream::dovi_rpu::SingleLayer;
 use crate::hwdec::direct_output::{
-    self as policy, Decision, DirectFailure, DirectInputs, DirectSignal, DisplaySurface, DvTarget,
-    LeaseBook, TakenWindow, VideoOutputPref,
+    self as policy, Decision, DirectInputs, DirectSignal, DisplaySurface, DvTarget, LeaseBook,
+    TakenWindow, VideoOutputPref,
 };
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction,
@@ -57,23 +57,29 @@ fn release_at_fn() -> Option<ReleaseAtFn> {
 }
 
 /// Codecs (per picture-size class) whose direct output failed: they are
-/// not asked again in this process.
+/// not asked again for a while.
 static DIRECT_REFUSALS: Mutex<surface_out::Refusals> = Mutex::new(surface_out::Refusals::new());
 
 fn direct_refused_for(codec: &str, uhd: bool) -> bool {
     DIRECT_REFUSALS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .refused(codec, uhd)
+        .refused(codec, uhd, Instant::now())
 }
 
+/// (Not while another film of ours holds a decoder, which may be all that
+/// was wrong.)
 fn refuse_direct(codec: &str, uhd: bool) {
+    if others_open() {
+        return;
+    }
+    let now = Instant::now();
     let news = DIRECT_REFUSALS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .refuse(codec, uhd);
+        .refuse(codec, uhd, Some(now + surface_out::REFUSED_FOR), now);
     if news {
-        log::info!("mediacodec: {codec} gets no direct output from now on");
+        log::info!("mediacodec: {codec} gets no direct output for a while");
     }
 }
 
@@ -233,17 +239,19 @@ pub(super) struct DirectState {
     decision: Option<Decision>,
     /// Direct output failed for this stream.
     refused: bool,
+    /// The Dolby Vision decoder failed for this stream.
+    dv_refused: bool,
+    /// The codec open now is the Dolby Vision decoder.
+    pub(super) dolby_vision: bool,
     /// The keyframe the codec opens at carries Dolby Vision metadata.
     pub(super) rpu: bool,
     /// The codec takes one layer of a stream that has two.
     pub(super) single_layer: Option<SingleLayer>,
     /// The host took its window back: packets are turned away until one is
     /// attached again, then the codec reopens at a keyframe.
-    window_lost: bool,
+    pub(super) window_lost: bool,
     /// The window went away while a codec was being opened on it.
     window_died: bool,
-    /// When the codec was opened again after failing in mid-stream.
-    reopens: Vec<Instant>,
     /// [`policy::policy_epoch`] when `decision` was made.
     epoch: u64,
     /// The last attempt failed for want of a window, not of a decoder.
@@ -286,18 +294,7 @@ impl MediaCodecDecoder {
     /// The first decoder this stream would open (the platform's choice
     /// without a catalog).
     fn first_candidate(&self) -> Option<String> {
-        let catalog = CATALOG.read().unwrap_or_else(|e| e.into_inner());
-        let c = catalog.as_ref()?;
-        candidate_names(
-            &c.codecs,
-            c.emulator,
-            self.kind,
-            self.ten_bit,
-            self.track.width,
-            self.track.height,
-        )
-        .into_iter()
-        .next()
+        self.candidates().into_iter().next().flatten()
     }
 
     /// The stream's transfer as far as it is known before a codec opened:
@@ -321,7 +318,7 @@ impl MediaCodecDecoder {
     /// output" on) and a decoder takes its profile at its level that has
     /// not failed before.
     pub(super) fn dv_target(&self) -> Option<DvTarget> {
-        if self.kind != super::Kind::Hevc {
+        if self.kind != super::Kind::Hevc || self.direct.dv_refused {
             return None;
         }
         let profile = self.track.dolby_vision_profile?;
@@ -346,6 +343,7 @@ impl MediaCodecDecoder {
             pref: effective_pref(),
             window_available: policy::display_surface().is_some_and(|p| p.available()),
             uhd: self.uhd,
+            television: policy::television(),
             memory_limited: policy::this_device_memory_limited(low_ram),
             zero_copy_refused: self.surface_refused || surface_refused_for(key, self.uhd),
             gpu_import: super::android_image::gpu_import_allowed(),
@@ -368,7 +366,8 @@ impl MediaCodecDecoder {
         let key = self
             .first_candidate()
             .unwrap_or_else(|| self.kind.mime().to_owned());
-        if direct_refused_for(&key, self.uhd) {
+        // (A Dolby Vision decoder is another one.)
+        if self.dv_target().is_none() && direct_refused_for(&key, self.uhd) {
             Decision {
                 direct: false,
                 reason: "direct output failed before on this decoder",
@@ -445,25 +444,26 @@ impl MediaCodecDecoder {
         );
         // Leases close, the codec goes (before the reader it may render
         // into), a taken window is handed back.
-        self.codec = None;
-        self.reader = None;
+        self.close_codec();
+        self.pictures_shown = false;
         self.direct.window_lost = false;
         self.direct.decision = Some(new);
         policy::note_decision(new);
     }
 
     /// Direct output failed (`e`) for this stream: GPU paths from now on.
-    /// A decoder that refused the window is not asked again in this
-    /// process; a window that was not there to take says nothing about the
-    /// decoder.
+    /// A decoder that refused the window is not asked again for a while; a
+    /// window that was not there to take says nothing about the decoder, and
+    /// the stream may choose again once there is one.
     pub(super) fn direct_refused(&mut self, e: &PlayerError) {
         log::warn!("mediacodec: direct-to-display output refused: {e}");
-        self.direct.refused = true;
         self.direct.window_lost = false;
         if std::mem::take(&mut self.direct.no_window) {
-            policy::note_direct_lost("the display window was not handed over");
+            self.direct.decision = Some(Decision::NO_WINDOW);
+            policy::note_decision(Decision::NO_WINDOW);
             return;
         }
+        self.direct.refused = true;
         if std::mem::take(&mut self.direct.dv_failed) {
             policy::note_direct_lost("the Dolby Vision decoder failed");
             return;
@@ -522,13 +522,8 @@ impl MediaCodecDecoder {
             if target.is_none() && direct_refused_for(name.unwrap_or(mime), self.uhd) {
                 continue;
             }
-            self.use_operating_rate = true;
-            let mut opened = self.try_open_direct(name, grant.taken.window, target);
-            if opened.as_ref().is_err_and(OperatingRateRefused::is) {
-                self.use_operating_rate = false;
-                opened = self.try_open_direct(name, grant.taken.window, target);
-            }
-            match opened {
+            let window = grant.taken.window;
+            match self.open_one(true, |dec| dec.try_open_direct(name, window, target)) {
                 Ok(mut codec) => {
                     log::info!(
                         "mediacodec: {} decoding {}{} {}x{}{} straight to the display",
@@ -564,6 +559,7 @@ impl MediaCodecDecoder {
                     self.direct.single_layer = target
                         .is_some_and(|t| t.single_layer)
                         .then(SingleLayer::default);
+                    self.direct.dolby_vision = target.is_some();
                     self.name = format!("mediacodec ({}, direct to display)", codec.name);
                     self.codec = Some(codec);
                     self.opened();
@@ -580,9 +576,10 @@ impl MediaCodecDecoder {
                         return Err(e);
                     }
                     if let Some(t) = target {
-                        // Not asked again in this process (`dv_target`).
+                        // Not asked again for this stream (`dv_target`).
                         log::warn!("mediacodec: Dolby Vision decoder refused: {e}");
                         refuse_direct(&t.name, self.uhd);
+                        self.direct.dv_refused = true;
                         dv_failed = true;
                     } else {
                         log::debug!("mediacodec: {e}");
@@ -624,12 +621,7 @@ impl MediaCodecDecoder {
                 name.unwrap_or(self.kind.mime())
             )));
         }
-        let codec = Codec {
-            api,
-            ptr,
-            name: name.unwrap_or(self.kind.mime()).to_owned(),
-            direct: None,
-        };
+        let codec = Codec::new(api, ptr, name.unwrap_or(self.kind.mime()));
         let format = self.input_format(COLOR_FORMAT_SURFACE)?;
         if let Some(t) = dv {
             format.set_str(c"mime", c"video/dolby-vision");
@@ -654,10 +646,7 @@ impl MediaCodecDecoder {
         let status =
             unsafe { (api.configure)(codec.ptr, format.ptr, window, std::ptr::null_mut(), 0) };
         drop(format);
-        if status != AMEDIA_OK
-            && self.use_operating_rate
-            && operating_rate(self.track.width, self.track.height, self.track.fps).is_some()
-        {
+        if status != AMEDIA_OK && self.use_operating_rate && self.rate().is_some() {
             return Err(OperatingRateRefused.into_error(&codec.name, COLOR_FORMAT_SURFACE, status));
         }
         if status != AMEDIA_OK {
@@ -687,18 +676,9 @@ impl MediaCodecDecoder {
         info: &AMediaCodecBufferInfo,
     ) -> Option<Out> {
         let pts = info.presentation_time_us as f64 / 1_000_000.0;
-        let mut picture = info.flags & BUFFER_FLAG_CODEC_CONFIG == 0
+        let picture = info.flags & BUFFER_FLAG_CODEC_CONFIG == 0
             && !(info.size <= 0 && info.flags & BUFFER_FLAG_END_OF_STREAM != 0)
-            && !self.seek_floor.is_some_and(|f| pts < f - 0.001);
-        if picture {
-            if let Some(floor) = self.replay_floor {
-                if pts < floor - 0.001 {
-                    picture = false;
-                } else {
-                    self.replay_floor = None;
-                }
-            }
-        }
+            && self.is_to_show(pts);
         let shared = self.direct_binding().map(|b| Arc::clone(&b.shared));
         let Some(shared) = shared.filter(|_| picture) else {
             // SAFETY: `idx` was just dequeued from `codec` and is released once.
@@ -774,20 +754,6 @@ impl MediaCodecDecoder {
         }))
     }
 
-    /// Closes the direct codec: its leases close and the window is handed
-    /// back. The next one opens with the next packet and starts at a
-    /// keyframe.
-    fn close_direct_codec(&mut self) {
-        self.codec = None;
-        self.ready.clear();
-        self.clear_surface_output();
-        self.free_input = None;
-        self.input_stall.clear();
-        self.need_keyframe = true;
-        self.resend_csd = true;
-        self.surface_errors = 0;
-    }
-
     /// Whether opening the codec just failed because its window went away:
     /// the stream then waits for the window ([`Self::direct_window_gone`]).
     pub(super) fn window_died_while_opening(&mut self) -> bool {
@@ -797,34 +763,6 @@ impl MediaCodecDecoder {
         log::info!("mediacodec: the display window went away while the decoder opened");
         self.direct.window_lost = true;
         true
-    }
-
-    /// Direct output is on and has failed: the codec is opened again when
-    /// it worked before and did not fail too often lately
-    /// ([`policy::after_direct_failure`]). `false`: the caller leaves
-    /// direct output.
-    pub(super) fn reopen_direct(&mut self, reason: &str) -> bool {
-        if !self.direct_active() {
-            return false;
-        }
-        let now = Instant::now();
-        self.direct
-            .reopens
-            .retain(|&at| now.saturating_duration_since(at) < policy::REOPEN_WINDOW);
-        let next = policy::after_direct_failure(self.pictures_shown, self.direct.reopens.len());
-        if next != DirectFailure::Reopen {
-            return false;
-        }
-        log::warn!("mediacodec: direct output failed ({reason}); opening the decoder again");
-        self.direct.reopens.push(now);
-        self.close_direct_codec();
-        true
-    }
-
-    /// The codec now open replaced one that failed in mid-stream, and is
-    /// still to prove itself.
-    pub(super) fn direct_reopened(&self) -> bool {
-        self.direct_active() && !self.direct.reopens.is_empty()
     }
 
     /// Direct output waits for a window: how soon to ask again.
@@ -840,7 +778,7 @@ impl MediaCodecDecoder {
     pub(super) fn direct_window_gone(&mut self) -> bool {
         if self.direct_binding().is_some_and(|b| !b.window_valid()) {
             log::info!("mediacodec: the display window went away; direct output waits for it");
-            self.close_direct_codec();
+            self.close_codec();
             self.direct.window_lost = true;
         }
         if !self.direct.window_lost {
@@ -854,85 +792,38 @@ impl MediaCodecDecoder {
         true
     }
 
-    /// Zero-copy output failed before its first picture: when the stream
-    /// may go direct instead ([`policy::decide`] with the refusal known),
-    /// reopens it so and decodes `replay` again (pictures before the replay
-    /// floor are not shown). `Ok(false)`: not tried, or direct failed too
-    /// (the caller goes on to system memory with the same `replay`, handed
-    /// back).
-    pub(super) fn rescue_into_direct(
-        &mut self,
-        replay: &mut Vec<crate::Packet>,
-        frames: &mut Vec<Out>,
-    ) -> Result<bool> {
-        if self.direct.refused || self.direct_active() || self.csd.is_none() {
-            return Ok(false);
+    /// Chooses anew after an output failed, with what is known now. Whether
+    /// the stream goes to the display's window.
+    pub(super) fn redecide(&mut self) -> bool {
+        if self.direct.refused {
+            return false;
         }
-        let inputs = DirectInputs {
-            zero_copy_refused: true,
-            ..self.direct_inputs()
-        };
-        let decision = policy::decide(&inputs);
-        if !decision.direct {
-            return Ok(false);
-        }
-        log::info!(
-            "mediacodec: trying direct-to-display output instead ({})",
-            decision.reason
-        );
-        // The zero-copy codec goes before its reader.
-        self.codec = None;
-        self.reader = None;
-        self.clear_surface_output();
-        self.free_input = None;
-        self.input_stall.clear();
-        self.need_keyframe = true;
-        self.resend_csd = true;
-        self.surface_mode = true;
+        let decision = self.decide_now();
         self.direct.decision = Some(decision);
         self.direct.epoch = policy::policy_epoch();
         policy::note_decision(decision);
-        if let Err(e) = self.open_codec() {
-            // A window that went away meanwhile is not the decoder's fault.
-            self.direct.no_window |= self.direct.window_lost;
-            self.direct_refused(&e);
-            return Ok(false);
-        }
-        if !self.direct_active() {
-            // open_codec fell back past direct output.
-            return Ok(false);
-        }
-        let packets = std::mem::take(replay);
-        if !packets.is_empty() {
-            let pts: Vec<f64> = packets.iter().map(|p| p.pts_secs).collect();
-            self.replay_floor = surface_out::replay_floor(&pts, super::REPLAY_SHOWN);
-            log::info!(
-                "mediacodec: decoding {} packets again for the display",
-                packets.len()
-            );
-            let _blocking = super::BlockingInput::new();
-            for packet in &packets {
-                self.decode_into(packet, frames)?;
-            }
-        }
-        Ok(true)
+        decision.direct
     }
 
-    /// Direct output failed for this stream. Before its first picture the
-    /// codec (by name) is not asked for direct output again at this size.
-    /// `true` when it was direct output that failed.
-    pub(super) fn note_direct_failure(&mut self) -> bool {
-        if !self.direct_active() {
-            return false;
-        }
-        let key = self.codec_key().to_owned();
-        self.direct.refused = true;
-        if self.pictures_shown {
-            policy::note_direct_lost("direct output kept failing");
+    /// Direct output failed for this stream, the decoder `key` having opened
+    /// (as the Dolby Vision one, or as the stream's own): that one is not
+    /// asked again for it, and where it never gave a picture
+    /// (`before_first`), not for other streams of this size either, for a
+    /// while.
+    pub(super) fn direct_failed(&mut self, key: &str, dolby_vision: bool, before_first: bool) {
+        self.direct.window_lost = false;
+        policy::note_direct_lost(match (dolby_vision, before_first) {
+            (true, _) => "the Dolby Vision decoder failed",
+            (false, true) => "direct output gave no picture",
+            (false, false) => "direct output kept failing",
+        });
+        if dolby_vision {
+            self.direct.dv_refused = true;
         } else {
-            policy::note_direct_lost("direct output gave no picture");
-            refuse_direct(&key, self.uhd);
+            self.direct.refused = true;
         }
-        true
+        if before_first {
+            refuse_direct(key, self.uhd);
+        }
     }
 }

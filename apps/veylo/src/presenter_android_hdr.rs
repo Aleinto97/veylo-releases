@@ -10,7 +10,8 @@
 //! it does for direct output (`video_layer_android::showing`).
 //!
 //! Pictures arrive on the session's frame thread and are drawn and presented there, so the
-//! interface does not repaint for them. The layer's window is taken through the same hand-over
+//! interface neither repaints for them nor waits for them: making the output takes a few hundred
+//! milliseconds, and showing a picture up to a refresh. The layer's window is taken through the same hand-over
 //! as a direct decoder's (`DisplaySurface`): a decoder that goes direct later takes it back, and
 //! the layer lets go at the next picture or interface frame. Anything that fails hands the
 //! pictures back to the interface's renderer (SDR) for the rest of the session, with one log
@@ -55,15 +56,36 @@ fn turned_off() -> bool {
 }
 
 /// `EglWindowOutput` is not `Send` only because GL contexts belong to one thread at a time;
-/// it is only used under [`HdrLayer`]'s lock, and binds its context around every call.
+/// it is only used by whoever has it in hand, and binds its context around every call.
 struct Output(EglWindowOutput);
 // SAFETY: see the type's documentation.
 unsafe impl Send for Output {}
 
+/// The output and the window it draws into: they come and go together.
+struct Stage {
+    output: Output,
+    window: TakenWindow,
+}
+// SAFETY: `window` is a pointer with its own reference, only handed to the output and back to the
+// provider; the output, see `Output`.
+unsafe impl Send for Stage {}
+
+impl Stage {
+    /// Destroys the output and gives the window back, in this order.
+    fn strike(self) {
+        drop(self.output);
+        if let Some(p) = policy::display_surface() {
+            p.give_back(self.window.token, self.window.window);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Core {
-    output: Option<Output>,
-    taken: Option<TakenWindow>,
+    /// (Not here while the frame thread draws: see `drawing`.)
+    stage: Option<Stage>,
+    /// The frame thread has the stage in hand.
+    drawing: bool,
     /// The picture on the layer (kept for redraws).
     frame: Option<EngineFrame>,
     settings: VideoRenderSettings,
@@ -84,10 +106,6 @@ struct Core {
 /// are no hiccup.
 const HEAVY_MS: f32 = 25.0;
 const HEAVY_PICTURES: u32 = 12;
-
-// SAFETY: `taken` holds a window pointer with its own reference, only handed to the output and
-// back to the provider; `frame` is `Send`.
-unsafe impl Send for Core {}
 
 /// What became of a picture handed to the layer.
 #[allow(clippy::large_enum_variant)] // the picture comes back as it was handed over
@@ -118,88 +136,78 @@ impl HdrLayer {
         if !current() {
             return Shown::Refused(frame);
         }
-        let Some(signal) = wanted.filter(|_| !core.failed && d.known && !turned_off()) else {
-            let old = release(&mut core);
-            drop(core);
-            drop(old);
+        let signal = wanted.filter(|_| !core.failed && d.known && !turned_off());
+        let provider = policy::display_surface().filter(|p| p.available());
+        let (Some(signal), Some(provider)) = (signal, provider) else {
+            leave(core);
             return Shown::Refused(frame);
         };
-        let Some(provider) = policy::display_surface().filter(|p| p.available()) else {
-            let old = release(&mut core);
-            drop(core);
-            drop(old);
-            return Shown::Refused(frame);
-        };
-        // The window went back to a decoder or the Surface was replaced; or the stream's
-        // signal changed: a new output.
-        let stale = core
-            .taken
-            .as_ref()
-            .is_some_and(|t| !provider.valid(t.token))
-            || core.output.as_ref().is_some_and(|o| o.0.signal() != signal);
-        let old = if stale { release(&mut core) } else { None };
-        if core.output.is_none() {
-            // `take` waits for the Surface and for an older decoder to let go of it, seconds at
-            // worst: without the lock, which the interface takes every frame.
-            let session = core.session;
-            drop(core);
-            drop(old);
-            let (w, h) = display_size(&frame);
-            let Some(taken) = provider.take(w, h) else {
-                // No Surface (yet): the interface draws, and the next picture asks again.
-                return Shown::Refused(frame);
-            };
+        let session = core.session;
+        let mut stage = core.stage.take();
+        // The window went back to a decoder or the Surface was replaced; or the stream's signal
+        // changed: a new output.
+        let stale = stage.as_ref().is_some_and(|s| {
+            !provider.valid(s.window.token) || s.output.0.signal() != signal
+        });
+        if stale {
+            core.stage = stage.take();
+            leave(core);
             core = self.core();
-            if core.session != session || core.output.is_some() {
-                drop(core);
-                provider.give_back(taken.token, taken.window);
+        }
+        core.drawing = stage.is_some();
+        let settings = core.settings;
+        core.dirty = false;
+        drop(core);
+        // From here on without the lock, which the interface takes with every frame of its own.
+        let stage = match stage {
+            Some(stage) => Ok(stage),
+            None => {
+                let size = display_size(&frame);
+                // (Waits for the Surface and for an older decoder to let go of it, seconds at
+                // worst.)
+                let Some(window) = provider.take(size.0, size.1) else {
+                    // No Surface (yet): the interface draws, and the next picture asks again.
+                    return Shown::Refused(frame);
+                };
+                set_up(window, signal, size, d.panel, settings)
+            }
+        };
+        let mut stage = match stage {
+            Ok(stage) => stage,
+            Err(e) => {
+                eprintln!("veylo: the video layer cannot show HDR from the GPU: {e}");
+                self.core().failed = true;
                 return Shown::Refused(frame);
             }
-            // SAFETY: the window `take` acquired for us; nothing else renders into it until it
-            // is given back (the provider's hand-over).
-            let buffers = crate::video_layer::buffers_for((w, h), d.panel);
-            match unsafe { EglWindowOutput::new(taken.window, signal, buffers) } {
-                Ok(mut out) => {
-                    out.set_settings(core.settings);
-                    eprintln!(
-                        "veylo: HDR picture drawn on the video layer ({}, {}-bit, {}x{})",
-                        signal.label(),
-                        out.bits(),
-                        buffers.0,
-                        buffers.1
-                    );
-                    core.heavy = 0;
-                    core.output = Some(Output(out));
-                    core.taken = Some(taken);
-                }
-                Err(e) => {
-                    eprintln!("veylo: the video layer cannot show HDR from the GPU: {e}");
-                    provider.give_back(taken.token, taken.window);
-                    core.failed = true;
-                    return Shown::Refused(frame);
-                }
-            }
-        }
-        let zero_copy = matches!(frame, EngineFrame::ZeroCopy(_));
-        let drawn = match core.output.as_mut() {
-            Some(out) => out.0.draw(&frame).map(|()| out.0.draw_info()),
-            None => return Shown::Refused(frame),
         };
+        let zero_copy = matches!(frame, EngineFrame::ZeroCopy(_));
+        let out = &mut stage.output.0;
+        let drawn = out.draw(&frame).map(|()| out.draw_info());
+        let mut core = self.core();
+        core.drawing = false;
+        if core.session != session || !current() {
+            // Its film ended meanwhile.
+            drop(core);
+            stage.strike();
+            return Shown::Refused(frame);
+        }
         match drawn {
             Ok(info) => {
                 core.info = info;
-                core.dirty = false;
                 // A television's graphics may be too slow for its own panel's pixels.
                 core.heavy = match info.gpu_ms.is_some_and(|ms| ms > HEAVY_MS) {
                     true => core.heavy + 1,
                     false => 0,
                 };
                 if core.heavy == HEAVY_PICTURES {
-                    if let Some(out) = core.output.as_mut() {
-                        out.0.halve();
-                        eprintln!("veylo: too much for the GPU: HDR is drawn at half the size");
-                    }
+                    stage.output.0.halve();
+                    eprintln!("veylo: too much for the GPU: HDR is drawn at half the size");
                 }
+                if core.dirty {
+                    // They changed while it was drawn: the interface's next frame draws it again.
+                    stage.output.0.set_settings(core.settings);
+                }
+                core.stage = Some(stage);
                 let first = !std::mem::replace(&mut core.shown, true);
                 layer::presented(veylo_player::time::host_clock_ns());
                 set_signal(Some(signal));
@@ -212,9 +220,8 @@ impl HdrLayer {
             Err(e) => {
                 eprintln!("veylo: drawing HDR on the video layer failed: {e}");
                 core.failed = true;
-                let gone = release(&mut core);
-                drop(core);
-                drop(gone);
+                core.stage = Some(stage);
+                leave(core);
                 Shown::Refused(frame)
             }
         }
@@ -222,24 +229,23 @@ impl HdrLayer {
 
     /// Once per interface frame: lets the window go as soon as a decoder or Android wants it
     /// back, and draws the held picture again when the settings changed (paused). Returns whether
-    /// a picture went with the window.
+    /// a picture went with the window. (Nothing of it while a picture is being drawn: the next
+    /// frame's turn, or the picture's own.)
     pub fn tick(&self) -> bool {
         let mut core = self.core();
-        let revoked = core
-            .taken
-            .as_ref()
-            .is_some_and(|t| policy::display_surface().is_none_or(|p| !p.valid(t.token)));
+        let revoked = core.stage.as_ref().is_some_and(|s| {
+            policy::display_surface().is_none_or(|p| !p.valid(s.window.token))
+        });
         if revoked {
-            let old = release(&mut core);
-            drop(core);
-            return old.is_some();
+            return leave(core);
         }
-        if core.dirty {
+        if core.dirty && core.stage.is_some() {
             core.dirty = false;
             let core = &mut *core;
-            if let (Some(out), Some(frame)) = (core.output.as_mut(), core.frame.as_ref()) {
-                match out.0.draw(frame) {
-                    Ok(()) => core.info = out.0.draw_info(),
+            if let (Some(stage), Some(frame)) = (core.stage.as_mut(), core.frame.as_ref()) {
+                let out = &mut stage.output.0;
+                match out.draw(frame) {
+                    Ok(()) => core.info = out.draw_info(),
                     Err(e) => eprintln!("veylo: redrawing HDR on the video layer failed: {e}"),
                 }
             }
@@ -251,46 +257,79 @@ impl HdrLayer {
         let mut core = self.core();
         core.settings = settings;
         core.dirty = true;
-        if let Some(out) = core.output.as_mut() {
-            out.0.set_settings(settings);
+        if let Some(stage) = core.stage.as_mut() {
+            stage.output.0.set_settings(settings);
         }
     }
 
     /// The session ended: the picture, the output and the window go.
     pub fn end_session(&self) {
         let mut core = self.core();
-        let old = release(&mut core);
         core.failed = false;
+        // (An output in hand on the frame thread goes there, by this.)
         core.session += 1;
-        drop(core);
-        drop(old);
+        leave(core);
     }
 
     /// The layer holds a picture of this session.
     pub fn holds_picture(&self) -> bool {
         let core = self.core();
-        core.output.is_some() && core.frame.is_some()
+        (core.stage.is_some() || core.drawing) && core.frame.is_some()
     }
 
     pub fn draw_info(&self) -> Option<DrawInfo> {
         let core = self.core();
-        core.output.as_ref().map(|_| core.info)
+        (core.stage.is_some() || core.drawing).then_some(core.info)
     }
 }
 
-/// Destroys the output and gives the window back; returns the held picture, to be dropped
-/// outside the lock.
-fn release(core: &mut Core) -> Option<EngineFrame> {
-    // The surface goes before the window is handed on.
-    core.output = None;
-    core.shown = false;
-    if let Some(t) = core.taken.take() {
-        if let Some(p) = policy::display_surface() {
-            p.give_back(t.token, t.window);
+/// Makes the output for a window just taken, which goes back when that fails.
+fn set_up(
+    window: TakenWindow,
+    signal: WindowSignal,
+    size: (u32, u32),
+    panel: (u32, u32),
+    settings: VideoRenderSettings,
+) -> Result<Stage, String> {
+    let buffers = crate::video_layer::buffers_for(size, panel);
+    // SAFETY: the window was acquired for us; nothing else renders into it until it is given back
+    // (the provider's hand-over).
+    match unsafe { EglWindowOutput::new(window.window, signal, buffers) } {
+        Ok(mut out) => {
+            out.set_settings(settings);
+            eprintln!(
+                "veylo: HDR picture drawn on the video layer ({}, {}-bit, {}x{})",
+                signal.label(),
+                out.bits(),
+                buffers.0,
+                buffers.1
+            );
+            Ok(Stage {
+                output: Output(out),
+                window,
+            })
+        }
+        Err(e) => {
+            if let Some(p) = policy::display_surface() {
+                p.give_back(window.token, window.window);
+            }
+            Err(e.to_string())
         }
     }
+}
+
+/// Leaves the layer: the output, its window and the picture go, without the lock. Returns whether
+/// there was a picture.
+fn leave(mut core: MutexGuard<'_, Core>) -> bool {
+    let (stage, frame) = (core.stage.take(), core.frame.take());
+    core.shown = false;
+    core.heavy = 0;
     set_signal(None);
-    core.frame.take()
+    drop(core);
+    if let Some(stage) = stage {
+        stage.strike();
+    }
+    frame.is_some()
 }
 
 /// The picture's display size in square pixels, turned as it is shown (for the layer's

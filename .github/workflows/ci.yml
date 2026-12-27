@@ -803,6 +803,23 @@ jobs:
             --out apk-out/veylo-ci-test.apk "dist/${{ matrix.asset }}"
           apksigner verify --print-certs apk-out/veylo-ci-test.apk | sed -n 's/.*SHA-256 digest: //p' | head -1 > apk-out/signer.txt
           test -s apk-out/signer.txt
+      # The tests of the Android decoder compile for Android alone: the emulator runs them.
+      - name: The player's tests for the emulator
+        if: matrix.abi == 'x86_64-test'
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_x86_64_linux_android="$bin/x86_64-linux-android26-clang" AR_x86_64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          tests=$(cargo test --locked --no-run --target x86_64-linux-android -p veylo-player --no-default-features --lib \
+            --message-format=json | python3 -c '
+          import json, sys
+          for line in sys.stdin:
+              told = json.loads(line)
+              if told.get("reason") == "compiler-artifact" and told["profile"]["test"] and told.get("executable"):
+                  print(told["executable"])
+          ')
+          "$bin/llvm-strip" -o apk-out/player-tests "$tests"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.abi == 'x86_64-test'
         with:

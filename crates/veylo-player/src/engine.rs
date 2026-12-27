@@ -369,6 +369,11 @@ pub struct EngineConfig {
     /// could otherwise have started, and capped at what the stream can hold
     /// ahead. `0.0`: start as soon as the first picture is ready (default).
     pub start_lead_secs: f64,
+    /// Begin at rest (see [`EngineCommand::Rest`]): the source opens and what
+    /// it holds is known, but nothing is decoded, shown or heard yet. For a
+    /// host that still shows another film, and where a decoder takes the
+    /// display, or the only decoder there is, from that one.
+    pub at_rest: bool,
     /// Stops the source's network waits; [`PlayerEngine::start`] gives
     /// every playback a fresh token, which [`PlayerHandle::stop`] cancels
     /// (it is the engine's stop flag), so a stop or drop never waits out a
@@ -408,6 +413,7 @@ impl Default for EngineConfig {
             prefer_hwdec: true,
             cache_dir: None,
             start_lead_secs: 0.0,
+            at_rest: false,
             cancel: CancelToken::new(),
         }
     }
@@ -822,6 +828,12 @@ pub enum EngineCommand {
     /// Set the CPU spatial deinterlacing mode (`Off` has zero cost; zero-copy
     /// frames are left untouched).
     SetDeinterlace(DeinterlaceMode),
+    /// `true`: nobody sees the film for a while (the app is behind another
+    /// one). It pauses, and the hardware decoder and all pictures go back to
+    /// the system, for whatever is on the screen now; `Play` waits for it to
+    /// be over. `false`: it is on the screen, and shows its picture from
+    /// where it is, still paused.
+    Rest(bool),
     /// Stop playback and end the worker thread.
     Stop,
 }
@@ -991,9 +1003,10 @@ impl PlayerHandle {
             return Ok(());
         }
         let pausing = match cmd {
-            EngineCommand::Pause | EngineCommand::StepFrame | EngineCommand::StepFrameBackward => {
-                true
-            }
+            EngineCommand::Pause
+            | EngineCommand::StepFrame
+            | EngineCommand::StepFrameBackward
+            | EngineCommand::Rest(true) => true,
             // Toggling from playing is the pause.
             EngineCommand::TogglePause => !self.state_arc().paused,
             _ => false,
@@ -1022,6 +1035,7 @@ impl PlayerHandle {
                 | EngineCommand::Again(Again { from: Some(_), .. })
                 | EngineCommand::StepFrame
                 | EngineCommand::StepFrameBackward
+                | EngineCommand::Rest(_)
         );
         self.cmd_tx.send(cmd).map_err(|_| stopped_error())?;
         if urgent {
@@ -1248,6 +1262,16 @@ impl StateWatch {
             EngineCommand::Play
         };
         if self.cmd_tx.send(command).is_ok() {
+            self.cancel.interrupt();
+        }
+    }
+
+    /// [`EngineCommand::Rest`], for when the interface is not there.
+    pub fn rest(&self, on: bool) {
+        if on {
+            self.clock.set_paused(true);
+        }
+        if self.cmd_tx.send(EngineCommand::Rest(on)).is_ok() {
             self.cancel.interrupt();
         }
     }
@@ -1798,6 +1822,8 @@ fn build_worker_with(
         eos_flush_stalled_since: None,
         eos_flush_given_up: false,
         preview_pending: false,
+        resting: false,
+        let_go: false,
         streamed_subs: SubtitleEngine::new(),
         line_index,
         film: file.clone(),
@@ -2721,15 +2747,6 @@ struct ReadInputs {
     waiting_for_video: bool,
 }
 
-/// Whether to read another packet from the demuxer (before end of stream).
-///
-/// Video packets that arrive while the picture queue is full wait in
-/// `pending_video`, so a starving audio output is fed regardless of the
-/// queue: with a one-picture queue (4K P010 zero-copy) the head picture may
-/// wait on a clock that only audio moves, and gating audio on queue room
-/// livelocks playback.
-/// Whether an audio packet at `pts_secs` lies so far before the seek floor
-/// that decoding it is wasted work.
 /// Whether a picture at `pts` is a timestamp jump: far from both the
 /// picture before it (`last`) and the clock (`now`). Backwards that is
 /// always one; forwards a long still picture looks the same, so only past
@@ -2750,10 +2767,19 @@ fn pts_jumped(pts: f64, last: f64, now: f64, duration: f64) -> bool {
     }
 }
 
+/// Whether an audio packet at `pts_secs` lies so far before the seek floor
+/// that decoding it is wasted work.
 fn skip_pre_floor_audio(pts_secs: f64, floor: Option<f64>) -> bool {
     floor.is_some_and(|f| pts_secs + PRE_FLOOR_AUDIO_SKIP_SECS < f)
 }
 
+/// Whether to read another packet from the demuxer (before end of stream).
+///
+/// Video packets that arrive while the picture queue is full wait in
+/// `pending_video`, so a starving audio output is fed regardless of the
+/// queue: with a one-picture queue (4K P010 zero-copy) the head picture may
+/// wait on a clock that only audio moves, and gating audio on queue room
+/// livelocks playback.
 fn read_decision(i: &ReadInputs) -> bool {
     if i.paused {
         // Only decode far enough to show the frame at a paused seek.
@@ -2868,6 +2894,10 @@ struct Worker {
     eos_flush_given_up: bool,
     /// Paused seek: show the first frame at the new position anyway.
     preview_pending: bool,
+    /// Nobody sees the film ([`EngineCommand::Rest`]): nothing is decoded.
+    resting: bool,
+    /// The decoder was let go for it: the film's place is sought afterwards.
+    let_go: bool,
     /// Cues of the selected embedded track, fed from demuxed packets.
     streamed_subs: SubtitleEngine,
     /// Where the lines of the film's own tracks are, and its file to read some of them from (see
@@ -3407,6 +3437,10 @@ impl Worker {
             log::info!("resume position unreachable; playing from the start");
         }
         self.buffering = true;
+        if config.at_rest {
+            self.resting = true;
+            self.set_paused(true);
+        }
         self.apply_clock();
         self.refresh_state();
         self.publish(Instant::now());
@@ -3695,9 +3729,11 @@ impl Worker {
 
     fn handle_command(&mut self, cmd: EngineCommand) -> Flow {
         match cmd {
+            EngineCommand::Play if self.resting => {}
             EngineCommand::Play => self.set_paused(false),
             EngineCommand::Pause => self.set_paused(true),
-            EngineCommand::TogglePause => self.set_paused(!self.paused),
+            EngineCommand::TogglePause => self.set_paused(self.resting || !self.paused),
+            EngineCommand::Rest(on) => self.set_resting(on),
             EngineCommand::SeekAbsolute(target) => {
                 if target.is_finite() {
                     self.seek_to(target);
@@ -3921,6 +3957,35 @@ impl Worker {
         self.apply_clock();
         if let Some(position) = resync {
             self.seek_to(position);
+        }
+    }
+
+    /// See [`EngineCommand::Rest`].
+    fn set_resting(&mut self, on: bool) {
+        if on == self.resting {
+            return;
+        }
+        if on {
+            self.set_paused(true);
+            self.resting = true;
+            self.let_go = true;
+            self.preview_pending = false;
+            self.step_pending = false;
+            self.queue.clear();
+            self.pending_video.clear();
+            self.video_input_retry_at = None;
+            self.video_held = false;
+            self.floor_holdback = None;
+            // What the host has not taken yet belongs to the decoder too.
+            while self.frame_drain.try_recv().is_ok() {}
+            if let Some(dec) = self.video_dec.as_mut() {
+                dec.rest();
+            }
+            return;
+        }
+        self.resting = false;
+        if std::mem::take(&mut self.let_go) {
+            self.seek_to(self.position());
         }
     }
 
@@ -5079,6 +5144,9 @@ impl Worker {
         if self.video_dec.is_none() {
             self.pending_video.clear();
         }
+        if self.resting {
+            return false;
+        }
         let may_decode = !self.paused
             || (self.preview_pending && self.queue.is_empty())
             || self.video_coming_up();
@@ -5195,7 +5263,8 @@ impl Worker {
                 if self.video_dec.is_none() {
                     return true;
                 }
-                if self.pending_video.is_empty()
+                if !self.resting
+                    && self.pending_video.is_empty()
                     && self.queue.len() < self.max_video_queue()
                     && !self.video_input_waiting()
                 {
@@ -5483,6 +5552,15 @@ impl Worker {
                 self.enqueue(frames);
                 if cpu_pictures > 0 {
                     self.note_hw_cpu_decode(decode_ms, cpu_pictures, watching);
+                }
+                let anew = self.video_dec.as_mut().is_some_and(|d| d.restarted());
+                if anew && !self.demuxer.is_live() {
+                    // A keyframe may be ten seconds away: back to the one
+                    // before the picture that is on the screen.
+                    let at = self.position();
+                    log::info!("the decoder was opened again: going on from {at:.3} s");
+                    self.seek_to(at);
+                    return false;
                 }
             }
             Err(e) => {
@@ -12041,6 +12119,140 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             assert!(!w.video_held && !w.buffering);
             assert!(w.position() > at);
         }
+    }
+
+    /// A codec the system takes back, or that is let go: what became of it.
+    #[derive(Default)]
+    struct Fate {
+        decoded: Mutex<Vec<f64>>,
+        rests: AtomicUsize,
+        /// The next packet finds the codec gone, and a new one opened.
+        taken_back: AtomicBool,
+    }
+
+    struct FatedDecoder {
+        fate: Arc<Fate>,
+        restarted: bool,
+        /// Nothing comes before a keyframe (the fake film has one a second).
+        lost: bool,
+    }
+
+    impl VideoDecoder for FatedDecoder {
+        fn name(&self) -> &str {
+            "fated"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            if self.fate.taken_back.swap(false, Ordering::SeqCst) {
+                (self.restarted, self.lost) = (true, true);
+                return Ok(Vec::new());
+            }
+            self.lost &= !packet.is_keyframe;
+            if self.lost {
+                return Ok(Vec::new());
+            }
+            self.fate.decoded.lock().unwrap().push(packet.pts_secs);
+            Ok(vec![cpu_frame(packet.pts_secs)])
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn restarted(&mut self) -> bool {
+            std::mem::take(&mut self.restarted)
+        }
+        fn rest(&mut self) {
+            self.fate.rests.fetch_add(1, Ordering::SeqCst);
+            self.lost = true;
+        }
+    }
+
+    fn fated(at_rest: bool) -> (BuiltWorker, Arc<Fate>) {
+        let fate = Arc::new(Fate::default());
+        let decoder = Box::new(FatedDecoder {
+            fate: Arc::clone(&fate),
+            restarted: false,
+            lost: false,
+        });
+        let config = EngineConfig {
+            at_rest,
+            ..plain_config()
+        };
+        let demuxer = FakeDemuxer::new(20.0, Arc::default());
+        let b = build_worker_with(config, Box::new(demuxer), Some(decoder), true, None);
+        (b.expect("build"), fate)
+    }
+
+    /// The pictures that reach the host in the next `ms`.
+    fn seen_in(w: &mut Worker, ms: u64) -> Vec<f64> {
+        let mut seen = Vec::new();
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            pump(w);
+            seen.extend(w.frame_drain.try_iter().map(|f| f.pts_secs()));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        seen
+    }
+
+    #[test]
+    fn a_film_nobody_sees_lets_its_decoder_go() {
+        let (mut b, fate) = fated(false);
+        let w = &mut b.worker;
+        assert!(seen_in(w, 500).len() > 3);
+        w.handle_command(EngineCommand::Rest(true));
+        let at = w.position();
+        assert_eq!(fate.rests.load(Ordering::SeqCst), 1);
+        assert!(w.paused && w.queue.is_empty());
+        // Nothing is decoded behind another app, whatever is asked for.
+        fate.decoded.lock().unwrap().clear();
+        w.handle_command(EngineCommand::Play);
+        w.handle_command(EngineCommand::TogglePause);
+        assert!(w.paused);
+        assert!(seen_in(w, 200).is_empty());
+        assert!(fate.decoded.lock().unwrap().is_empty());
+        w.handle_command(EngineCommand::Rest(true));
+        assert_eq!(fate.rests.load(Ordering::SeqCst), 1, "once");
+        // Back: its picture, where it was, and it waits to be played.
+        w.handle_command(EngineCommand::Rest(false));
+        let seen = seen_in(w, 200);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!((seen[0] - at).abs() < 0.1, "{} for {at}", seen[0]);
+        assert!(w.paused);
+        w.handle_command(EngineCommand::Play);
+        assert!(seen_in(w, 300).len() > 3);
+        assert!(w.position() > at);
+    }
+
+    #[test]
+    fn a_film_that_begins_at_rest_touches_no_decoder_before_its_turn() {
+        let (mut b, fate) = fated(true);
+        let w = &mut b.worker;
+        assert!(w.state.paused, "and says so");
+        assert!(seen_in(w, 200).is_empty());
+        assert!(fate.decoded.lock().unwrap().is_empty());
+        assert!(w.position() < 0.01);
+        // Its turn: the first picture, then the film.
+        w.handle_command(EngineCommand::Rest(false));
+        assert_eq!(seen_in(w, 200), [0.0]);
+        assert_eq!(fate.rests.load(Ordering::SeqCst), 0);
+        w.handle_command(EngineCommand::Play);
+        assert!(seen_in(w, 300).len() > 3);
+    }
+
+    #[test]
+    fn a_decoder_opened_again_goes_on_where_the_film_is() {
+        let (mut b, fate) = fated(false);
+        let w = &mut b.worker;
+        seen_in(w, 400);
+        let at = w.position();
+        fate.taken_back.store(true, Ordering::SeqCst);
+        let seen = seen_in(w, 400);
+        // Not from the next keyframe, up to a second away.
+        assert!(seen[0] < at + 0.3, "{seen:?} after {at}");
+        assert!(seen.windows(2).all(|p| p[1] - p[0] < 0.1), "{seen:?}");
+        assert_eq!(w.diag.snap.drops.decode_error, 0);
     }
 
     /// Lends out at most three pictures and has six input slots: a codec

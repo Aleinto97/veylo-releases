@@ -945,6 +945,16 @@ pub trait VideoDecoder: Send {
     fn input_retry(&self) -> Option<std::time::Duration> {
         None
     }
+    /// The decoder was opened again in mid-film and knows nothing of what
+    /// came before: the stream is to start over from where the film is. Asked
+    /// after every packet, true once.
+    fn restarted(&mut self) -> bool {
+        false
+    }
+    /// Nobody sees the film for a while: what the system has few of (a
+    /// hardware decoder, its buffers) goes back to it. A jump follows before
+    /// the next packet.
+    fn rest(&mut self) {}
     /// The stream's frame rate, which its headers did not say.
     fn set_frame_rate(&mut self, _fps: f64) {}
     /// The most pictures worth queueing when this backend lends out only a

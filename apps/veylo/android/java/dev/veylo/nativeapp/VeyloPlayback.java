@@ -35,6 +35,8 @@ public final class VeyloPlayback {
     static final int FORWARD = 6;
     static final int BACK = 7;
     static final int SEEK = 8;
+    static final int LEFT = 9;
+    static final int CAME_BACK = 10;
 
     private static AudioFocusRequest focus;
     private static BroadcastReceiver headphones;
@@ -78,13 +80,21 @@ public final class VeyloPlayback {
         });
     }
 
+    /** The activity is on the screen again: the film shows its picture, still paused. */
+    static void back(Activity activity) {
+        VeyloSession.onScreen(activity, true);
+        ask(CAME_BACK);
+    }
+
     /**
-     * The activity is not on the screen any more, not even as a small window. A film a call had
-     * paused does not go on by itself now either: it would be heard from nowhere.
+     * The activity is not on the screen any more, not even as a small window. The film pauses and
+     * lets the decoder go: a television has one, and whoever is on the screen now may need it. A
+     * film a call had paused does not go on by itself now either: it would be heard from nowhere.
      */
     static void left(Activity activity) {
         VeyloSession.onScreen(activity, false);
         interrupted = false;
+        ask(LEFT);
         if (plays) {
             ask(PAUSE);
             return;

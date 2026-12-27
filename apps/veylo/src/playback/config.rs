@@ -127,6 +127,8 @@ pub struct PlaybackConfig {
     pub headers: Vec<(String, String)>,
     /// Where the source's link led when it was checked. Never logged.
     pub start_at: Option<String>,
+    /// It decodes nothing before it has the screen ([`EngineConfig::at_rest`]).
+    pub at_rest: bool,
     /// Where to start, in seconds.
     pub start_secs: f64,
 }
@@ -146,6 +148,7 @@ impl Default for PlaybackConfig {
             external_sub: None,
             headers: Vec::new(),
             start_at: None,
+            at_rest: false,
             start_secs: 0.0,
         }
     }
@@ -184,6 +187,7 @@ pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfi
     let mut config = EngineConfig::new(source.trim());
     config.headers = opts.headers.clone();
     config.start_at = opts.start_at.clone();
+    config.at_rest = opts.at_rest;
     config.start_secs = if opts.start_secs.is_finite() && opts.start_secs > 0.0 {
         opts.start_secs
     } else {

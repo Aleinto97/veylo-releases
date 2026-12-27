@@ -216,11 +216,17 @@ pub(crate) fn uhd_class(width: u32, height: u32) -> bool {
     u64::from(width) * u64::from(height) > UHD_PIXELS_ABOVE
 }
 
-/// Codecs whose zero-copy output failed, per picture-size class
-/// ([`uhd_class`]): they decode to system memory there from then on.
+/// How long a codec that failed is not asked again for the same output. Most
+/// failures pass (the codec service restarts, memory is short, the set's own
+/// tuner holds the decoder), and on a television the process lives for days.
+pub(crate) const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Codecs whose output failed, per picture-size class ([`uhd_class`]): they
+/// are not asked for it again for a while, or for good.
 #[derive(Debug, Default)]
 pub(crate) struct Refusals {
-    entries: Vec<(String, bool)>,
+    /// The codec, the class, and until when (`None`: for good).
+    entries: Vec<(String, bool, Option<Instant>)>,
 }
 
 impl Refusals {
@@ -230,18 +236,103 @@ impl Refusals {
         }
     }
 
-    /// Notes that `codec` failed zero-copy output for the `uhd` class.
-    /// `true` when this is news.
-    pub(crate) fn refuse(&mut self, codec: &str, uhd: bool) -> bool {
-        if self.refused(codec, uhd) {
+    /// Notes that `codec` failed for the `uhd` class, and does not count as
+    /// able to before `until`. `true` when this is news.
+    pub(crate) fn refuse(
+        &mut self,
+        codec: &str,
+        uhd: bool,
+        until: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if self.refused(codec, uhd, now) {
             return false;
         }
-        self.entries.push((codec.to_owned(), uhd));
+        self.entries.retain(|(c, u, _)| c != codec || *u != uhd);
+        self.entries.push((codec.to_owned(), uhd, until));
         true
     }
 
-    pub(crate) fn refused(&self, codec: &str, uhd: bool) -> bool {
-        self.entries.iter().any(|(c, u)| c == codec && *u == uhd)
+    pub(crate) fn refused(&self, codec: &str, uhd: bool, now: Instant) -> bool {
+        self.entries
+            .iter()
+            .any(|(c, u, until)| c == codec && *u == uhd && until.is_none_or(|t| now < t))
+    }
+}
+
+/// No codec has so many buffers: what a dequeue call answers above this is
+/// no index. From Android 12 on, "out of memory" (1100) and "the system took
+/// the codec back" (1101) come as positive numbers.
+const NO_INDEX: isize = 1000;
+const INSUFFICIENT_RESOURCE: i64 = 1100;
+const RECLAIMED: i64 = 1101;
+
+/// The buffer a dequeue call answered with, if it is one.
+pub(crate) fn buffer_index(answer: isize) -> Option<usize> {
+    (0..NO_INDEX).contains(&answer).then_some(answer as usize)
+}
+
+/// Whether a call's answer says that the codec is gone for good: nothing it
+/// is asked from now on will do.
+pub(crate) fn codec_is_gone(answer: i64) -> bool {
+    matches!(answer, INSUFFICIENT_RESOURCE | RECLAIMED)
+}
+
+/// The errors of a codec since its last picture. Packets left out in between
+/// (up to the next keyframe, after an error) say nothing of how it is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Faults {
+    errors: u32,
+    gone: bool,
+}
+
+impl Faults {
+    /// An answer that means the end of the codec ([`codec_is_gone`]).
+    pub(crate) fn note_answer(&mut self, answer: i64) {
+        self.gone |= codec_is_gone(answer);
+    }
+
+    /// One more error. `true`: the codec is to be replaced.
+    pub(crate) fn note(&mut self, pictures_shown: bool) -> bool {
+        self.errors += 1;
+        self.gone || surface_error_is_fatal(pictures_shown, self.errors)
+    }
+
+    /// A picture came out, or another codec is open.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+}
+
+/// What a stream's pictures go into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    /// The display's own window, from the Dolby Vision decoder or from the
+    /// stream's own.
+    Display { dolby_vision: bool },
+    /// An image reader, for the GPU.
+    Reader,
+    /// System memory: every picture is copied, twice.
+    Memory,
+}
+
+/// What comes after `failed`. `display`: the stream may go to the display's
+/// window, asked anew, what failed left out; `reader`: the GPU can take its
+/// pictures, and that did not fail.
+pub(crate) fn next_output(failed: Output, display: bool, reader: bool) -> Output {
+    match failed {
+        // The base layer, with the stream's own decoder: HDR10 rather than
+        // nothing.
+        Output::Display { dolby_vision: true } if display => Output::Display {
+            dolby_vision: false,
+        },
+        Output::Display { .. } if reader => Output::Reader,
+        // At 4K a copy is far too slow on the devices whose reader fails.
+        Output::Reader if display => Output::Display {
+            dolby_vision: false,
+        },
+        _ => Output::Memory,
     }
 }
 
@@ -527,13 +618,32 @@ mod tests {
     #[test]
     fn refusals_are_per_codec_and_class() {
         let mut r = Refusals::new();
-        assert!(!r.refused("OMX.realtek.video.decoder", true));
-        assert!(r.refuse("OMX.realtek.video.decoder", true));
-        assert!(!r.refuse("OMX.realtek.video.decoder", true), "noted once");
-        assert!(r.refused("OMX.realtek.video.decoder", true));
+        let now = Instant::now();
+        let later = Some(now + REFUSED_FOR);
+        assert!(!r.refused("OMX.realtek.video.decoder", true, now));
+        assert!(r.refuse("OMX.realtek.video.decoder", true, later, now));
+        assert!(
+            !r.refuse("OMX.realtek.video.decoder", true, later, now),
+            "noted once"
+        );
+        assert!(r.refused("OMX.realtek.video.decoder", true, now));
         // 1080p on the same codec keeps zero-copy.
-        assert!(!r.refused("OMX.realtek.video.decoder", false));
-        assert!(!r.refused("c2.other.hevc.decoder", true));
+        assert!(!r.refused("OMX.realtek.video.decoder", false, now));
+        assert!(!r.refused("c2.other.hevc.decoder", true, now));
+        // It is asked again after a while, and remembered again when it fails again.
+        let then = now + REFUSED_FOR;
+        assert!(!r.refused("OMX.realtek.video.decoder", true, then));
+        assert!(r.refuse(
+            "OMX.realtek.video.decoder",
+            true,
+            Some(then + REFUSED_FOR),
+            then
+        ));
+        assert!(r.refused("OMX.realtek.video.decoder", true, then));
+        // What is so by its nature stays.
+        assert!(r.refuse("c2.android.av1.decoder", true, None, now));
+        let days = now + Duration::from_secs(3 * 24 * 3600);
+        assert!(r.refused("c2.android.av1.decoder", true, days));
     }
 
     #[test]
@@ -593,5 +703,50 @@ mod tests {
         assert!(!surface_silent(SILENT_INPUTS - 1, SILENT_FOR, false));
         assert!(!surface_silent(SILENT_INPUTS, SILENT_FOR / 2, false));
         assert!(surface_silent(SILENT_INPUTS, SILENT_FOR, false));
+    }
+
+    #[test]
+    fn a_code_is_never_taken_for_a_buffer() {
+        assert_eq!(buffer_index(0), Some(0));
+        assert_eq!(buffer_index(63), Some(63));
+        // Try again, a new format, the errors up to Android 11, and since.
+        for code in [-1, -2, -3, -10_000, 1100, 1101] {
+            assert_eq!(buffer_index(code), None, "{code}");
+        }
+        assert!(codec_is_gone(1101) && codec_is_gone(1100));
+        assert!(!codec_is_gone(-10_000) && !codec_is_gone(-1));
+    }
+
+    #[test]
+    fn packets_left_out_do_not_hide_a_codec_that_fails() {
+        // An error per keyframe, and nothing but packets left out in between.
+        let mut faults = Faults::default();
+        assert!(!faults.note(true), "one may be a bad packet");
+        assert!(faults.note(true));
+        // A picture in between: it works.
+        let mut faults = Faults::default();
+        assert!(!faults.note(true));
+        faults.clear();
+        assert!(!faults.note(true));
+        // One the system took back is replaced at once, and before the first
+        // picture so is every one.
+        faults.clear();
+        faults.note_answer(1101);
+        assert!(faults.note(true));
+        assert!(Faults::default().note(false));
+    }
+
+    #[test]
+    fn copies_come_last() {
+        let display = |dolby_vision| Output::Display { dolby_vision };
+        // The Dolby Vision decoder only claimed to: the stream's own one.
+        assert_eq!(next_output(display(true), true, true), display(false));
+        // (Profile 5 has no picture of its own for a display: the GPU.)
+        assert_eq!(next_output(display(true), false, true), Output::Reader);
+        assert_eq!(next_output(display(false), true, true), Output::Reader);
+        assert_eq!(next_output(Output::Reader, true, false), display(false));
+        assert_eq!(next_output(display(false), false, false), Output::Memory);
+        assert_eq!(next_output(Output::Reader, false, false), Output::Memory);
+        assert_eq!(next_output(Output::Memory, true, true), Output::Memory);
     }
 }

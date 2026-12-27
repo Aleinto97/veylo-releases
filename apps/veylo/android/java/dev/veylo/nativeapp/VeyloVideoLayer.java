@@ -10,6 +10,7 @@ import android.media.MediaCodecList;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
@@ -58,7 +59,11 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
     private final LayerView view;
     private final DisplayManager displays;
     private float frameRate;
+    /** The film's pictures come to this layer; else the GPU draws them into the interface's window. */
+    private boolean onLayer = true;
     private boolean tv;
+    /** There is a Surface, and {@link #refresh} runs. */
+    private boolean sampling;
     /** The rectangle {@link #place} last asked for, in window pixels (no size: the whole window). */
     private int left, top, width, height;
 
@@ -97,13 +102,15 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
     }
 
     /**
-     * Shows or hides the layer. Showing creates it on first use (and makes the window
-     * translucent); hiding destroys its Surface, after the decoder let go of it.
+     * Shows or hides the layer, whichever is right when this runs: what one film's end and the next
+     * one's beginning ask for may arrive in either order. Showing creates it on first use (and makes
+     * the window translucent); hiding destroys its Surface, after the decoder let go of it.
      */
-    public static void show(final Activity activity, final boolean on) {
+    public static void update(final Activity activity) {
         MAIN.post(new Runnable() {
             @Override
             public void run() {
+                boolean on = linked && nativeWanted();
                 VeyloVideoLayer layer = on ? obtain(activity) : existing(activity);
                 if (layer == null) {
                     return;
@@ -176,14 +183,18 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
         }
     }
 
-    /** The film's frame rate (0 clears it), so the display can pick a matching refresh rate. */
-    public static void frameRate(final Activity activity, final float fps) {
+    /**
+     * How many pictures of the film come in a second (0 clears it), so the display can pick a
+     * matching refresh rate; {@code onLayer}: to this layer.
+     */
+    public static void frameRate(final Activity activity, final float fps, final boolean onLayer) {
         MAIN.post(new Runnable() {
             @Override
             public void run() {
                 VeyloVideoLayer layer = existing(activity);
                 if (layer != null) {
                     layer.frameRate = fps > 0f && !Float.isNaN(fps) && !Float.isInfinite(fps) ? fps : 0f;
+                    layer.onLayer = onLayer;
                     layer.applyFrameRate();
                 }
             }
@@ -249,11 +260,28 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
             return;
         }
         applyFrameRate();
+        if (!sampling) {
+            sampling = true;
+            Choreographer.getInstance().postFrameCallback(refresh);
+        }
         nativeSurface(surface, width, height);
     }
 
+    /** Tells one of the display's refreshes twice a second: pictures are handed over by them. */
+    private final Choreographer.FrameCallback refresh = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long at) {
+            if (sampling) {
+                nativeRefresh(at);
+                Choreographer.getInstance().postFrameCallbackDelayed(this, 500);
+            }
+        }
+    };
+
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        sampling = false;
+        Choreographer.getInstance().removeFrameCallback(refresh);
         // Returns once the decoder has let go of the Surface (bounded on the Rust side).
         nativeSurfaceGone();
     }
@@ -519,8 +547,15 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
         if (Build.VERSION.SDK_INT < 30) {
             return;
         }
-        Surface surface = view.getHolder().getSurface();
-        if (surface == null || !surface.isValid()) {
+        vote(view.getHolder().getSurface(), onLayer ? frameRate : 0f);
+        if (tv) {
+            // (A tablet's interface keeps the pace of the finger.)
+            vote(VeyloActivity.window(), onLayer ? 0f : frameRate);
+        }
+    }
+
+    private void vote(Surface surface, float frameRate) {
+        if (Build.VERSION.SDK_INT < 30 || surface == null || !surface.isValid()) {
             return;
         }
         try {
@@ -540,6 +575,12 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
 
     /** The layer's Surface is about to go: returns when nothing renders into it any more. */
     private static native void nativeSurfaceGone();
+
+    /** Whether a film wants the layer, or a decoder still renders into it. */
+    private static native boolean nativeWanted();
+
+    /** The display refreshed at this time (System.nanoTime's clock). */
+    private static native void nativeRefresh(long at);
 
     /**
      * {@code hdrTypes}: HDR10 | HLG | HDR10_PLUS | DOLBY_VISION; refresh rate in Hz; peak in nits

@@ -987,6 +987,8 @@ pub mod film {
     static TOLD: AtomicU32 = AtomicU32::new(0);
     /// 0: nothing; 1: pause; 2: go on.
     static WISH: AtomicU32 = AtomicU32::new(0);
+    /// Veylo is behind another app.
+    static AWAY: AtomicBool = AtomicBool::new(false);
     /// What else is asked for, which the player's screen does as if a key had been pressed.
     static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
     /// Which episode it is, and whether there is one to go on to: the player's screen knows.
@@ -1109,6 +1111,11 @@ pub mod film {
         }
     }
 
+    /// Whether nobody sees the film: Veylo is not on the screen, not even as a small window.
+    pub fn away() -> bool {
+        AWAY.load(Ordering::Acquire)
+    }
+
     /// What else was asked of the film since the last call.
     pub fn asked() -> Vec<Asked> {
         std::mem::take(&mut *ASKED.lock().unwrap_or_else(|p| p.into_inner()))
@@ -1149,6 +1156,12 @@ pub mod film {
             6 => Asked::Forward,
             7 => Asked::Back,
             8 => Asked::Seek(at as f64 / 1000.),
+            9 => return AWAY.store(true, Ordering::Release),
+            10 => {
+                // (Before the film asks for it.)
+                crate::video_layer_android::expect_surface();
+                return AWAY.store(false, Ordering::Release);
+            }
             _ => return,
         };
         ASKED

@@ -704,6 +704,7 @@ impl Session {
                 audio_dsp: playback::config::audio_dsp(&settings),
                 headers: link.headers,
                 start_at: link.address,
+                at_rest: cfg!(any(target_os = "android", feature = "webos")),
                 audio_url: link.audio_url,
                 start_secs: resume,
                 ..Default::default()
@@ -880,11 +881,26 @@ impl Session {
                 .spawn(move || {
                     let mut film = crate::awake::Film::default();
                     let mut captions = CaptionWake::default();
+                    #[cfg(target_os = "android")]
+                    let mut rests = false;
                     loop {
                         let state = watch.state_arc();
                         film.plays(plays(&state));
                         #[cfg(target_os = "android")]
                         film.is_at(&title, &state);
+                        #[cfg(target_os = "android")]
+                        if crate::android::film::away() != rests {
+                            rests = !rests;
+                            println!(
+                                "{}",
+                                if rests {
+                                    "the film rests: Veylo is not on the screen"
+                                } else {
+                                    "the film is on the screen again"
+                                }
+                            );
+                            watch.rest(rests);
+                        }
                         // The headphones are gone, a call came, the app was left; or the call is
                         // over. (Not in `show`: a hidden interface draws nothing.)
                         #[cfg(target_os = "android")]
@@ -929,6 +945,8 @@ impl Session {
                     }
                 })?,
         );
+        // (It began at rest where its decoder takes the display from the film that was on.)
+        let _ = handle.send(Cmd::Rest(false));
         if !self.held {
             let _ = handle.send(Cmd::Play);
         }

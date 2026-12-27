@@ -17,6 +17,7 @@
 use crate::android::{load_app_class, take_static_string, with_activity};
 use jni::{jni_sig, jni_str, objects::JObject, Env};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use veylo_player::hwdec::direct_output::{self as policy, DisplaySurface, TakenWindow};
@@ -95,7 +96,7 @@ struct State {
     display_epoch: u64,
     /// The layer's rectangle and frame rate as last sent to Java.
     placed: Option<[i32; 4]>,
-    frame_rate: f32,
+    frame_rate: (f32, bool),
     ctx: Option<egui::Context>,
 }
 
@@ -130,7 +131,7 @@ static LAYER: (Mutex<State>, Condvar) = (
         },
         display_epoch: 0,
         placed: None,
-        frame_rate: 0.0,
+        frame_rate: (0.0, false),
         ctx: None,
     }),
     Condvar::new(),
@@ -159,13 +160,15 @@ fn java(
     });
 }
 
-fn java_show(on: bool) {
+/// Has Java show or hide the layer: which of the two, it asks on its own thread ([`native_wanted`]).
+/// Told from here, "hide" for the film that ended could come after "show" for the next one.
+fn java_update() {
     java(|env, activity, cls| {
         env.call_static_method(
             cls,
-            jni_str!("show"),
-            jni_sig!("(Landroid/app/Activity;Z)V"),
-            &[activity.into(), on.into()],
+            jni_str!("update"),
+            jni_sig!("(Landroid/app/Activity;)V"),
+            &[activity.into()],
         )?;
         Ok(())
     });
@@ -203,6 +206,16 @@ fn linked() -> bool {
                         jni_str!("nativeDisplay"),
                         jni_str!("(IFFII)V"),
                         native_display as *mut c_void,
+                    ),
+                    jni::NativeMethod::from_raw_parts(
+                        jni_str!("nativeWanted"),
+                        jni_str!("()Z"),
+                        native_wanted as *mut c_void,
+                    ),
+                    jni::NativeMethod::from_raw_parts(
+                        jni_str!("nativeRefresh"),
+                        jni_str!("(J)V"),
+                        native_refresh as *mut c_void,
                     ),
                 ]
             };
@@ -329,21 +342,21 @@ fn probe_dolby_vision_decoders() {
 }
 
 /// What this device's video decoders take, for Play's choice of a source: `None` when they could
-/// not be asked (there is no activity yet).
+/// not be asked (there is no activity yet). The player chooses among the same ones from then on.
 pub fn decoders() -> Option<veylo_player::decoders::DecodeCaps> {
+    use veylo_player::{decoders, hwdec::mediacodec};
     let list = take_static_string(CLASS, jni_str!("videoDecoders"))?;
-    let emulator = veylo_player::hwdec::mediacodec::is_emulator();
-    let mut caps = veylo_player::decoders::from_android(&list, emulator)?;
+    let mut list = decoders::android_decoders(&list);
     if linked() && !state().display.known {
         ask_display();
     }
     let screen = display_as_reported();
     if screen.hdr10 || screen.hdr10_plus || screen.hlg {
-        // A screen that shows HDR has a decoder for it, should its own list forget to say so.
-        for codec in [&mut caps.hevc, &mut caps.av1] {
-            codec.hardware_10bit = codec.hardware_10bit.or(codec.hardware);
-        }
+        decoders::hdr_display_decodes_10bit(&mut list);
     }
+    let emulator = mediacodec::is_emulator();
+    let caps = decoders::from_android(&list, emulator)?;
+    mediacodec::register_device_codecs(list, emulator);
     Some(caps)
 }
 
@@ -469,6 +482,47 @@ fn retire_window<'a>(
     (st, old)
 }
 
+/// `VeyloVideoLayer.nativeWanted`: whether a film wants the layer up, or a decoder still renders
+/// into it, at this moment.
+extern "system" fn native_wanted(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) -> jni::sys::jboolean {
+    let st = state();
+    st.holds > 0 || st.holder.is_some()
+}
+
+/// One of the display's refreshes (`CLOCK_MONOTONIC` ns), told twice a second while the layer is up.
+static REFRESH_NS: AtomicI64 = AtomicI64::new(0);
+
+/// `VeyloVideoLayer.nativeRefresh`.
+extern "system" fn native_refresh(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+    at_ns: jni::sys::jlong,
+) {
+    REFRESH_NS.store(at_ns, Ordering::Relaxed);
+}
+
+/// When the display refreshes, once that is known.
+pub fn refreshes() -> Option<policy::Refreshes> {
+    let one_ns = REFRESH_NS.load(Ordering::Relaxed);
+    let hz = f64::from(display().refresh_hz);
+    (one_ns > 0 && hz > 0.0).then(|| policy::Refreshes {
+        one_ns,
+        period_ns: (1e9 / hz) as i64,
+    })
+}
+
+/// Veylo comes back to the screen: the layer's Surface is on its way again.
+pub fn expect_surface() {
+    let mut st = state();
+    if st.holds > 0 && st.window == 0 {
+        st.expecting = Some(Instant::now() + EXPECT);
+        st.unavailable = false;
+    }
+}
+
 /// `VeyloVideoLayer.nativeDisplay`: what the display shows changed (or was first read).
 extern "system" fn native_display(
     _env: *mut jni::sys::JNIEnv,
@@ -577,7 +631,7 @@ impl DisplaySurface for Layer {
         cond.notify_all();
         if hide {
             // The last session left while its decoder still rendered: the layer goes now.
-            java_show(false);
+            java_update();
         }
         wake_ui(ctx);
     }
@@ -590,6 +644,7 @@ impl DisplaySurface for Layer {
 /// The window's egui context, for repaints when the Surface or the display changes.
 pub fn init(ctx: &egui::Context) {
     state().ctx = Some(ctx.clone());
+    policy::set_television(crate::is_tv());
     // The display's formats and the Dolby Vision decoders, asked off the UI thread (listing the
     // decoders takes a moment); Settings, Play's ranking and the first stream find them known.
     let _ = std::thread::Builder::new()
@@ -625,7 +680,7 @@ impl Hold {
                 st.holds == 1
             };
             if first {
-                java_show(true);
+                java_update();
             }
         }
         Self(())
@@ -645,7 +700,7 @@ impl Drop for Hold {
             } else {
                 st.expecting = None;
                 st.placed = None;
-                st.frame_rate = 0.0;
+                st.frame_rate = (0.0, false);
                 // A decoder still rendering is told to stop; the layer goes when it has
                 // (`give_back`), so its codec never renders into a destroyed Surface.
                 match st.holder.as_mut() {
@@ -659,7 +714,7 @@ impl Drop for Hold {
             }
         };
         if hide {
-            java_show(false);
+            java_update();
         }
     }
 }
@@ -757,8 +812,10 @@ pub fn place(rect: Option<[i32; 4]>) {
     });
 }
 
-/// The film's frame rate for the display's refresh rate choice (0: none). Cheap when unchanged.
-pub fn set_frame_rate(fps: f32) {
+/// How many pictures of the film come in a second, for the display's choice of a refresh rate (0:
+/// not known). `on_layer`: they are on the layer, else the GPU draws them into the interface's own
+/// window. Cheap when unchanged.
+pub fn set_frame_rate(fps: f32, on_layer: bool) {
     let fps = if fps.is_finite() && (1.0..=480.0).contains(&fps) {
         fps
     } else {
@@ -766,17 +823,18 @@ pub fn set_frame_rate(fps: f32) {
     };
     {
         let mut st = state();
-        if st.holds == 0 || (st.frame_rate - fps).abs() < 0.001 {
+        let (was, there) = st.frame_rate;
+        if st.holds == 0 || (was - fps).abs() < 0.001 && there == on_layer {
             return;
         }
-        st.frame_rate = fps;
+        st.frame_rate = (fps, on_layer);
     }
     java(|env, activity, cls| {
         env.call_static_method(
             cls,
             jni_str!("frameRate"),
-            jni_sig!("(Landroid/app/Activity;F)V"),
-            &[activity.into(), fps.into()],
+            jni_sig!("(Landroid/app/Activity;FZ)V"),
+            &[activity.into(), fps.into(), on_layer.into()],
         )?;
         Ok(())
     });

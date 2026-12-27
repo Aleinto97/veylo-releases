@@ -16,13 +16,18 @@
 //! the reader can hand out one more image; the others stay dequeued in
 //! [`MediaCodecDecoder::held`] (backpressure: a reader whose BufferQueue
 //! drops un-acquired pictures loses none). The codec opens on the first
-//! decode, in the mode the engine asks for. When zero-copy output fails
-//! (e.g. a TV whose decoder cannot get enough 4K GPU buffers), the same
-//! hardware decoder carries on in system memory, decoding the packets
-//! since the last keyframe again, and keeps doing so for that picture
-//! size for the rest of the process. Otherwise, or when the engine
-//! asks for CPU frames ([`VideoDecoder::decode`]), the codec is (re)opened
-//! without a Surface:
+//! decode, in the mode the engine asks for.
+//!
+//! A codec that worked and then fails (a damaged stretch, a restarted media
+//! server, the system took it back for another app) is opened again as it
+//! was. One that never gave a picture, or fails again and again, gives way
+//! to the next kind of output ([`surface_out::next_output`]: the display's
+//! own window, the image reader, system memory last), which decodes the
+//! packets since the last keyframe again, and is not asked for the same
+//! output at that picture size for a while.
+//!
+//! In system memory, or when the engine asks for CPU frames
+//! ([`VideoDecoder::decode`]), the codec is (re)opened without a Surface:
 //!
 //! Decoding is synchronous and CPU-side: compressed access units go in as
 //! Annex B (H.264 / HEVC) or raw (VP9 / AV1) input buffers, decoded
@@ -41,32 +46,32 @@
 //! caller decodes it again shortly). End of stream still drains fully.
 //!
 //! Which codec opens is deterministic: the app registers the device's
-//! decoder catalog once ([`register_device_codecs`], from Kotlin's
+//! decoder catalog once ([`register_device_codecs`], from Android's
 //! `MediaCodecList`); hardware decoders come first on real devices (10-bit
 //! capable ones for 10-bit / HDR / Dolby Vision Profile 5 streams, never
-//! `.secure` or emulator `goldfish` ones), then Android's software
-//! decoders (`c2.android.*`, then `OMX.google.*`). Without a catalog
-//! (standalone tools, tests) the platform picks through
+//! `.secure` or emulator `goldfish` ones), then, up to 1440p, Android's
+//! software decoders (`c2.android.*`, then `OMX.google.*`). Without a
+//! catalog (standalone tools, tests) the platform picks through
 //! `AMediaCodec_createDecoderByType`.
 
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::android_image::{self, Acquired, HardwareBufferImage, ImageReader};
 use super::HwProbe;
-use surface_out::{BufferFormat, RateLimited, Refusals, Rendered, Replay};
+use super::{direct_output as policy, surface_out};
+use surface_out::{BufferFormat, Faults, Output, RateLimited, Refusals, Rendered, Replay};
 
 /// Direct-to-display output (the codec renders into the display's window).
 pub mod direct;
-/// Zero-copy output bookkeeping (no FFI; tested on every host).
-pub(crate) mod surface_out;
 use crate::bitstream::av1::Av1Config;
 use crate::bitstream::dovi_rpu;
 use crate::bitstream::hevc::HvccConfig;
+use crate::decoders::AndroidDecoder;
 use crate::bitstream::{self, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
@@ -77,26 +82,8 @@ use crate::{
 // Device codec catalog
 // ---------------------------------------------------------------------------
 
-/// One video decoder from the device's `MediaCodecList`, as the app
-/// registers it ([`register_device_codecs`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AndroidCodecDescriptor {
-    /// Codec name for `AMediaCodec_createCodecByName` (`c2.qti.hevc.decoder`).
-    pub name: String,
-    /// MIME type it decodes (`video/hevc`).
-    pub mime: String,
-    /// Hardware accelerated (vendor) rather than a software codec.
-    pub hardware: bool,
-    /// Advertises a 10-bit profile for this MIME type (HEVC Main10,
-    /// VP9 profile 2, AV1 Main 10).
-    pub supports_10bit: bool,
-    /// Largest picture it decodes (0: unknown).
-    pub max_width: u32,
-    pub max_height: u32,
-}
-
 struct Catalog {
-    codecs: Vec<AndroidCodecDescriptor>,
+    codecs: Vec<AndroidDecoder>,
     emulator: bool,
 }
 
@@ -202,7 +189,7 @@ fn operating_rate(width: u32, height: u32, fps: f64) -> Option<i32> {
 /// Registers the device's video decoders (once per process is enough;
 /// a later call replaces the list). `is_emulator`: an Android emulator,
 /// whose virtual hardware decoders are skipped for the software ones.
-pub fn register_device_codecs(codecs: Vec<AndroidCodecDescriptor>, is_emulator: bool) {
+pub fn register_device_codecs(codecs: Vec<AndroidDecoder>, is_emulator: bool) {
     let hardware = codecs.iter().filter(|c| c.hardware).count();
     log::info!(
         "mediacodec: {} video decoders registered ({hardware} hardware){}",
@@ -218,7 +205,7 @@ pub fn register_device_codecs(codecs: Vec<AndroidCodecDescriptor>, is_emulator: 
 
 /// The decoder catalog the app registered ([`register_device_codecs`]) and
 /// whether it is an emulator's; None until it is registered.
-pub fn registered_codecs() -> Option<(Vec<AndroidCodecDescriptor>, bool)> {
+pub fn registered_codecs() -> Option<(Vec<AndroidDecoder>, bool)> {
     CATALOG
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -340,7 +327,7 @@ fn is_android_software(name: &str) -> bool {
 
 /// Whether a `max_w` x `max_h` decoder takes a `w` x `h` picture (either
 /// orientation; 0 is unknown and fits).
-fn fits(c: &AndroidCodecDescriptor, w: u32, h: u32) -> bool {
+fn fits(c: &AndroidDecoder, w: u32, h: u32) -> bool {
     if c.max_width == 0 || c.max_height == 0 || w == 0 || h == 0 {
         return true;
     }
@@ -350,22 +337,22 @@ fn fits(c: &AndroidCodecDescriptor, w: u32, h: u32) -> bool {
 /// Codec names to try, in order, for one stream: matching hardware
 /// decoders (10-bit capable when `ten_bit`; none on an emulator), then
 /// software ones (`c2.android.*` before `OMX.google.*` before others),
-/// then Android's standard software names, then (10-bit only) hardware
-/// decoders that do not advertise 10-bit. Never `.secure` or `goldfish`.
+/// then Android's standard software names, then the hardware decoders that
+/// do not say they take such a picture (its size, 10 bits). Pictures of the
+/// 4K class are far too much for software: where the device has hardware for
+/// the codec there is only that. Never `.secure` or `goldfish`.
 fn candidate_names(
-    codecs: &[AndroidCodecDescriptor],
+    codecs: &[AndroidDecoder],
     emulator: bool,
     kind: Kind,
     ten_bit: bool,
     width: u32,
     height: u32,
 ) -> Vec<String> {
-    let usable = |c: &&AndroidCodecDescriptor| {
-        c.mime.eq_ignore_ascii_case(kind.mime())
-            && !is_secure(&c.name)
-            && !is_goldfish(&c.name)
-            && fits(c, width, height)
+    let ours = |c: &&AndroidDecoder| {
+        c.mime.eq_ignore_ascii_case(kind.mime()) && !is_secure(&c.name) && !is_goldfish(&c.name)
     };
+    let usable = |c: &&AndroidDecoder| ours(c) && fits(c, width, height);
     fn push(names: &mut Vec<String>, name: &str) {
         if !names.iter().any(|n| n == name) {
             names.push(name.to_owned());
@@ -381,10 +368,13 @@ fn candidate_names(
             push(&mut names, &c.name);
         }
     }
-    let mut software: Vec<&AndroidCodecDescriptor> = codecs
+    let too_much = surface_out::uhd_class(width, height)
+        && !emulator
+        && codecs.iter().filter(ours).any(|c| c.hardware);
+    let mut software: Vec<&AndroidDecoder> = codecs
         .iter()
         .filter(usable)
-        .filter(|c| !c.hardware)
+        .filter(|c| !c.hardware && !too_much)
         .collect();
     // Stable: catalog order inside each group.
     software.sort_by_key(|c| {
@@ -399,19 +389,24 @@ fn candidate_names(
     for c in software {
         push(&mut names, &c.name);
     }
-    for name in kind.software_names() {
-        push(&mut names, name);
+    if !too_much {
+        for name in kind.software_names() {
+            push(&mut names, name);
+        }
     }
-    if !emulator && ten_bit {
-        for c in codecs
-            .iter()
-            .filter(usable)
-            .filter(|c| c.hardware && !c.supports_10bit)
-        {
+    if !emulator {
+        for c in codecs.iter().filter(ours).filter(|c| c.hardware) {
             push(&mut names, &c.name);
         }
     }
     names
+}
+
+/// `names` in runs of hardware and software decoders: a decoder of the one
+/// kind gets every kind of output before one of the other is asked.
+fn runs(names: &[Option<String>]) -> impl Iterator<Item = &[Option<String>]> {
+    let software = |n: &Option<String>| n.as_deref().is_some_and(is_android_software);
+    names.chunk_by(move |a, b| software(a) == software(b))
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +507,7 @@ type FormatSetInt32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i
 type FormatSetStringFn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char);
 type FormatSetBufferFn =
     unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_void, usize);
+type SetParametersFn = unsafe extern "C" fn(*mut AMediaCodec, *const AMediaFormat) -> i32;
 
 /// The resolved entry points; the library stays loaded for the process.
 struct Api {
@@ -538,6 +534,8 @@ struct Api {
     format_set_int32: FormatSetInt32Fn,
     format_set_string: FormatSetStringFn,
     format_set_buffer: FormatSetBufferFn,
+    /// API 26+.
+    set_parameters: Option<SetParametersFn>,
     _lib: libloading::Library,
 }
 
@@ -555,6 +553,10 @@ impl Api {
             }
             let format_get_rect = lib
                 .get::<FormatGetRectFn>(b"AMediaFormat_getRect\0")
+                .ok()
+                .map(|s| *s);
+            let set_parameters = lib
+                .get::<SetParametersFn>(b"AMediaCodec_setParameters\0")
                 .ok()
                 .map(|s| *s);
             Ok(Self {
@@ -580,6 +582,7 @@ impl Api {
                 format_set_int32: sym!("AMediaFormat_setInt32"),
                 format_set_string: sym!("AMediaFormat_setString"),
                 format_set_buffer: sym!("AMediaFormat_setBuffer"),
+                set_parameters,
                 _lib: lib,
             })
         }
@@ -667,6 +670,36 @@ impl Drop for Format {
     }
 }
 
+/// The decoders of this process that are open. A box has one or two at 4K,
+/// and a film that is being closed may still hold the one the next needs.
+static OPEN: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// How long such a film is waited for.
+const OTHERS_LEAVE: Duration = Duration::from_millis(1500);
+
+fn others_open() -> bool {
+    *OPEN.0.lock().unwrap_or_else(|e| e.into_inner()) > 0
+}
+
+/// Waits for the decoders of this process to be closed, a moment at most.
+/// `true`: there was one, and it has gone.
+fn others_left() -> bool {
+    let mut open = OPEN.0.lock().unwrap_or_else(|e| e.into_inner());
+    let before = *open;
+    let deadline = Instant::now() + OTHERS_LEAVE;
+    while *open > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        open = OPEN
+            .1
+            .wait_timeout(open, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    *open < before
+}
+
 /// A started `AMediaCodec`, stopped and deleted on drop (TVs often have a
 /// single hardware decoder instance: it must never leak).
 struct Codec {
@@ -682,6 +715,19 @@ struct Codec {
 // the decoder only touches it through `&mut self`.
 unsafe impl Send for Codec {}
 
+impl Codec {
+    /// Takes over a codec just created (not null).
+    fn new(api: &'static Api, ptr: *mut AMediaCodec, name: &str) -> Self {
+        *OPEN.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Self {
+            api,
+            ptr,
+            name: name.to_owned(),
+            direct: None,
+        }
+    }
+}
+
 impl Drop for Codec {
     fn drop(&mut self) {
         // No lease may touch the codec from here on.
@@ -694,6 +740,8 @@ impl Drop for Codec {
             (self.api.stop)(self.ptr);
             (self.api.delete)(self.ptr);
         }
+        *OPEN.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        OPEN.1.notify_all();
     }
 }
 
@@ -1492,7 +1540,7 @@ pub fn probe() -> Result<HwProbe> {
     let vendor = match catalog.as_ref() {
         Some(cat) => {
             for kind in Kind::ALL {
-                let usable: Vec<&AndroidCodecDescriptor> = cat
+                let usable: Vec<&AndroidDecoder> = cat
                     .codecs
                     .iter()
                     .filter(|c| {
@@ -1601,30 +1649,39 @@ fn device_api_level() -> u32 {
 
 /// Codecs (by name, or MIME type for the platform's choice) whose
 /// zero-copy output failed for a picture-size class (too few 4K GPU
-/// buffers, an error before the first picture, RGB buffers): they decode
-/// to system memory there for the rest of the process, so later titles do
-/// not pay for the failed attempt again.
+/// buffers, an error before the first picture, RGB buffers): they get no
+/// image reader there for a while, so the next titles do not pay for the
+/// failed attempt again.
 static SURFACE_REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 
 fn surface_refused_for(codec: &str, uhd: bool) -> bool {
     SURFACE_REFUSALS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .refused(codec, uhd)
+        .refused(codec, uhd, Instant::now())
 }
 
-fn refuse_surface(codec: &str, uhd: bool) {
+/// `lasting`: it is so by its nature. Else it counts for a while, and not at
+/// all while another film of ours holds a decoder, which may be all that was
+/// wrong.
+fn refuse_surface(codec: &str, uhd: bool, lasting: bool) {
+    if !lasting && others_open() {
+        return;
+    }
+    let now = Instant::now();
+    let until = (!lasting).then(|| now + surface_out::REFUSED_FOR);
     let mut refusals = SURFACE_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
-    if refusals.refuse(codec, uhd) {
+    if refusals.refuse(codec, uhd, until, now) {
         log::info!(
-            "mediacodec: {codec} decodes {} pictures to system memory from now on",
-            if uhd { "4K-class" } else { "sub-4K" }
+            "mediacodec: {codec} gets no image reader for {} pictures {}",
+            if uhd { "4K-class" } else { "sub-4K" },
+            if lasting { "any more" } else { "for a while" }
         );
     }
 }
 
-/// Zero-copy start-up: packets kept for decoding again in system memory
-/// if zero-copy output fails before its first picture.
+/// Zero-copy start-up: packets kept for decoding again with the next kind
+/// of output if this one fails before its first picture.
 const REPLAY_MAX_PACKETS: usize = 96;
 const REPLAY_MAX_BYTES: usize = 24 << 20;
 /// Pictures of such a replay that are shown (the latest ones); the
@@ -1689,6 +1746,10 @@ fn nonblocking_input() -> bool {
 
 fn would_block() -> PlayerError {
     PlayerError::Io(std::io::ErrorKind::WouldBlock.into())
+}
+
+fn is_would_block(e: &PlayerError) -> bool {
+    matches!(e, PlayerError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// When a codec that keeps turning input away has stalled: attempts made
@@ -1817,8 +1878,8 @@ struct MediaCodecDecoder {
     surface_mode: bool,
     /// The first decode chose the output mode (the codec opens then).
     mode_chosen: bool,
-    /// Zero-copy output failed for this stream (no reader, no codec took
-    /// the Surface, or its buffers are not YUV): system memory from now.
+    /// The image reader failed for this stream (no reader, no codec took
+    /// the Surface, or its buffers are not YUV).
     surface_refused: bool,
     /// Input was queued since the codec opened (a mode switch then waits
     /// for the next keyframe).
@@ -1847,11 +1908,21 @@ struct MediaCodecDecoder {
     logged_buffer: bool,
     /// The stream's pictures are in the 4K class ([`surface_out::uhd_class`]).
     uhd: bool,
-    /// Zero-copy output showed a picture in this stream: from then on a
-    /// zero-copy error is no longer taken as zero-copy not working.
+    /// This kind of output showed a picture in this stream: from then on an
+    /// error is no longer taken as the decoder not being able to.
     pictures_shown: bool,
-    /// Zero-copy decode errors in a row.
-    surface_errors: u32,
+    /// Errors since the last picture.
+    faults: Faults,
+    /// When the codec was opened again after failing in mid-stream.
+    reopens: Vec<Instant>,
+    /// It was just now, and knows nothing of the film
+    /// ([`VideoDecoder::restarted`]).
+    restarted: bool,
+    /// The film's speed, for the codec's clock.
+    speed: f64,
+    /// The device's own decoders took the stream and could not decode it:
+    /// Android's.
+    software_only: bool,
     /// Packets since the last keyframe before the first zero-copy picture.
     replay: Replay<Packet>,
     /// Pictures before this time (s) of a replay are not shown.
@@ -1929,7 +2000,11 @@ impl MediaCodecDecoder {
             logged_buffer: false,
             uhd: surface_out::uhd_class(track.width, track.height),
             pictures_shown: false,
-            surface_errors: 0,
+            faults: Faults::default(),
+            reopens: Vec::new(),
+            restarted: false,
+            speed: 1.0,
+            software_only: false,
             replay: Replay::new(REPLAY_MAX_PACKETS, REPLAY_MAX_BYTES),
             replay_floor: None,
             direct: direct::DirectState::default(),
@@ -1967,7 +2042,7 @@ impl MediaCodecDecoder {
             f.set_i32(c"allow-frame-drop", 0);
         }
         if self.use_operating_rate {
-            if let Some(rate) = operating_rate(w, h, self.track.fps) {
+            if let Some(rate) = self.rate() {
                 f.set_i32(c"operating-rate", rate);
             }
         }
@@ -1992,6 +2067,36 @@ impl MediaCodecDecoder {
         Ok(f)
     }
 
+    /// `operating-rate` for this film at its speed.
+    fn rate(&self) -> Option<i32> {
+        let (w, h) = (self.track.width, self.track.height);
+        operating_rate(w, h, self.track.fps * self.speed)
+    }
+
+    /// Opens one codec with `open`: asking for the film's rate (if `rate`),
+    /// without where it refuses that; and once more when a film that is being
+    /// closed held a decoder until now.
+    fn open_one(&mut self, rate: bool, open: impl Fn(&Self) -> Result<Codec>) -> Result<Codec> {
+        let once = |dec: &mut Self| {
+            dec.use_operating_rate = rate;
+            let opened = open(dec);
+            if rate && opened.as_ref().is_err_and(OperatingRateRefused::is) {
+                // Some codecs refuse a configuration carrying
+                // `operating-rate`: the same codec once more without it.
+                dec.use_operating_rate = false;
+                return open(dec);
+            }
+            opened
+        };
+        match once(self) {
+            Err(e) if others_left() => {
+                log::info!("mediacodec: {e}; asking again now that the film before let go");
+                once(self)
+            }
+            done => done,
+        }
+    }
+
     /// Create, configure and start one codec (`name`, or the platform's
     /// choice for the MIME type).
     fn try_open(&self, name: Option<&str>, color_format: i32) -> Result<Codec> {
@@ -2012,12 +2117,7 @@ impl MediaCodecDecoder {
             )));
         }
         // From here the codec is stopped and deleted on every error path.
-        let codec = Codec {
-            api,
-            ptr,
-            name: name.unwrap_or(self.kind.mime()).to_owned(),
-            direct: None,
-        };
+        let codec = Codec::new(api, ptr, name.unwrap_or(self.kind.mime()));
         let format = self.input_format(color_format)?;
         let window = if color_format == COLOR_FORMAT_SURFACE {
             self.reader
@@ -2033,10 +2133,7 @@ impl MediaCodecDecoder {
         let status =
             unsafe { (api.configure)(codec.ptr, format.ptr, window, std::ptr::null_mut(), 0) };
         drop(format);
-        if status != AMEDIA_OK
-            && self.use_operating_rate
-            && operating_rate(self.track.width, self.track.height, self.track.fps).is_some()
-        {
+        if status != AMEDIA_OK && self.use_operating_rate && self.rate().is_some() {
             return Err(OperatingRateRefused.into_error(&codec.name, color_format, status));
         }
         if status != AMEDIA_OK {
@@ -2056,42 +2153,76 @@ impl MediaCodecDecoder {
         Ok(codec)
     }
 
+    /// The decoders to try for this stream, in order (`None`: the platform's
+    /// choice, which is all there is without a catalog).
+    fn candidates(&self) -> Vec<Option<String>> {
+        let catalog = CATALOG.read().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = catalog.as_ref() else {
+            return vec![None];
+        };
+        let (w, h) = (self.track.width, self.track.height);
+        candidate_names(&c.codecs, c.emulator, self.kind, self.ten_bit, w, h)
+            .into_iter()
+            .filter(|n| !self.software_only || is_android_software(n))
+            .map(Some)
+            .collect()
+    }
+
+    /// The device's decoder took the stream and gives errors instead of
+    /// pictures: Android's own, if one takes pictures of this size.
+    fn go_on_in_software(&mut self, reason: &str) -> bool {
+        let software = |n: &Option<String>| n.as_deref().is_some_and(is_android_software);
+        if self.pictures_shown || self.software_only || !self.candidates().iter().any(software) {
+            return false;
+        }
+        log::warn!("{} cannot decode this ({reason}); Android's own", self.name);
+        self.software_only = true;
+        self.restarted = true;
+        self.close_codec();
+        true
+    }
+
+    /// Opens the codec for the stream, in the output mode chosen or the next
+    /// one that can be had.
     fn open_codec(&mut self) -> Result<()> {
-        let names = {
-            let catalog = CATALOG.read().unwrap_or_else(|e| e.into_inner());
-            catalog.as_ref().map(|c| {
-                candidate_names(
-                    &c.codecs,
-                    c.emulator,
-                    self.kind,
-                    self.ten_bit,
-                    self.track.width,
-                    self.track.height,
-                )
-            })
-        };
-        let names: Vec<Option<String>> = match names {
-            Some(names) => names.into_iter().map(Some).collect(),
-            None => vec![None],
-        };
-        if self.surface_mode && self.wants_direct() {
-            match self.open_direct_codec(&names) {
+        self.direct.single_layer = None;
+        let names = self.candidates();
+        let surface = self.surface_mode;
+        let mut last = hwdec(format!("no MediaCodec decoder for {}", self.kind.mime()));
+        for (i, names) in runs(&names).enumerate() {
+            // (What only software can decode needs no window of its own.)
+            self.surface_mode = surface && (i == 0 || self.reader_possible());
+            match self.open_first_of(names, i == 0) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_would_block(&e) => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Opens the first of `names` that opens at all: on the display's window
+    /// (`display`, and the stream is to go there), into an image reader, in
+    /// system memory.
+    fn open_first_of(&mut self, names: &[Option<String>], display: bool) -> Result<()> {
+        if self.surface_mode && display && self.wants_direct() {
+            match self.open_direct_codec(names) {
                 Ok(()) => return Ok(()),
                 Err(_) if self.window_died_while_opening() => return Err(would_block()),
                 Err(e) => self.direct_refused(&e),
             }
         }
-        if self.surface_mode {
-            match self.open_surface_codec(&names) {
+        if self.surface_mode && self.reader_possible() {
+            match self.open_surface_codec(names) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     log::warn!("mediacodec: zero-copy refused: {e}; using system-memory output");
-                    self.surface_mode = false;
                     self.surface_refused = true;
-                    self.reader = None;
                 }
             }
         }
+        self.surface_mode = false;
+        self.reader = None;
         let color_formats: &[i32] = if self.ten_bit {
             &[COLOR_FORMAT_YUVP010, COLOR_FORMAT_YUV420_FLEXIBLE]
         } else {
@@ -2099,7 +2230,7 @@ impl MediaCodecDecoder {
         };
         let mime = self.kind.mime();
         let remembered = remembered_choice(mime, self.ten_bit);
-        let attempts = ordered_attempts(&names, color_formats, remembered.as_ref());
+        let attempts = ordered_attempts(names, color_formats, remembered.as_ref());
         let mut last = hwdec(format!("no MediaCodec decoder for {mime}"));
         for (name, cf) in &attempts {
             let (name, cf) = (name.as_deref(), *cf);
@@ -2109,15 +2240,8 @@ impl MediaCodecDecoder {
                 .as_ref()
                 .filter(|r| r.name.as_deref() == name && r.color_format == cf)
                 .map(|r| r.operating_rate);
-            self.use_operating_rate = remembered_rate.unwrap_or(true);
-            let mut opened = self.try_open(name, cf);
-            if self.use_operating_rate && opened.as_ref().is_err_and(OperatingRateRefused::is) {
-                // Some codecs refuse a configuration carrying
-                // `operating-rate`: the same codec once more without it.
-                self.use_operating_rate = false;
-                opened = self.try_open(name, cf);
-            }
-            match opened {
+            let rate = remembered_rate.unwrap_or(true);
+            match self.open_one(rate, |dec| dec.try_open(name, cf)) {
                 Ok(codec) => {
                     remember_choice(
                         mime,
@@ -2162,7 +2286,22 @@ impl MediaCodecDecoder {
         self.outputs_seen = false;
         self.silent_inputs = 0;
         self.silent_since = None;
+        self.faults.clear();
         self.clear_surface_output();
+    }
+
+    /// Closes the codec, and the reader it renders into after it. The next
+    /// one opens with a later packet and starts at a keyframe.
+    fn close_codec(&mut self) {
+        self.codec = None;
+        self.reader = None;
+        self.ready.clear();
+        self.clear_surface_output();
+        self.free_input = None;
+        self.input_stall.clear();
+        self.need_keyframe = true;
+        self.resend_csd = true;
+        self.faults.clear();
     }
 
     /// Forgets the zero-copy output state of a codec that was flushed or
@@ -2199,13 +2338,7 @@ impl MediaCodecDecoder {
         let mut last = hwdec(format!("no MediaCodec decoder for {}", self.kind.mime()));
         for name in names {
             let name = name.as_deref();
-            self.use_operating_rate = true;
-            let mut opened = self.try_open(name, COLOR_FORMAT_SURFACE);
-            if opened.as_ref().is_err_and(OperatingRateRefused::is) {
-                self.use_operating_rate = false;
-                opened = self.try_open(name, COLOR_FORMAT_SURFACE);
-            }
-            match opened {
+            match self.open_one(true, |dec| dec.try_open(name, COLOR_FORMAT_SURFACE)) {
                 Ok(codec) => {
                     log::info!(
                         "mediacodec: {} decoding {} {}x{}{} into hardware buffers",
@@ -2225,7 +2358,7 @@ impl MediaCodecDecoder {
                 }
                 Err(e) => {
                     log::debug!("mediacodec: {e}");
-                    refuse_surface(name.unwrap_or(mime), self.uhd);
+                    refuse_surface(name.unwrap_or(mime), self.uhd, false);
                     last = e;
                 }
             }
@@ -2259,18 +2392,9 @@ impl MediaCodecDecoder {
                 "system-memory"
             }
         );
-        // The codec goes before the reader it renders into.
-        self.codec = None;
+        self.close_codec();
+        self.pictures_shown = false;
         self.surface_mode = surface;
-        if !surface {
-            self.reader = None;
-        }
-        self.ready.clear();
-        self.clear_surface_output();
-        self.free_input = None;
-        self.input_stall.clear();
-        self.need_keyframe = true;
-        self.resend_csd = true;
         if self.csd.is_some() {
             self.open_codec()?;
         }
@@ -2282,6 +2406,48 @@ impl MediaCodecDecoder {
     fn note_csd(&mut self) {
         if let (Some(gate), Some(csd)) = (self.pre_roll.as_mut(), self.csd.as_ref()) {
             gate.observe_config(bitstream::split_annexb_nals(&csd.prefix));
+        }
+    }
+
+    /// Reads what a packet says about its stream before a decoder is chosen
+    /// for it. `false`: nothing can begin with it, and it is left out.
+    fn begins_with(&mut self, packet: &Packet) -> bool {
+        if !self.kind.uses_nals() {
+            return true;
+        }
+        let Ok(nals) = packet_nals(&packet.data, self.nal_length_size) else {
+            // (What is wrong with it is said where it is decoded.)
+            return true;
+        };
+        if !packet.is_keyframe && !has_random_access(self.kind, &nals) {
+            return false;
+        }
+        self.note_keyframe(&nals);
+        true
+    }
+
+    /// The HDR10, HDR10+ and Dolby Vision metadata that a keyframe carries.
+    fn note_keyframe(&mut self, nals: &[&[u8]]) {
+        if self.kind != Kind::Hevc {
+            return;
+        }
+        if self.codec.is_none() {
+            self.direct.rpu = dovi_rpu::has_rpu(nals);
+        }
+        for nal in nals {
+            if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
+                self.sei_hdr = h.merge_fallback(&self.sei_hdr);
+            }
+            if !self.hdr10_plus
+                && matches!(
+                    bitstream::hevc::sei_dynamic_hdr_metadata(nal),
+                    Some(bitstream::DynamicHdrMetadata::Hdr10Plus(_))
+                )
+            {
+                // In-band ST 2094-40 SEI: a decoder that knows HDR10+
+                // passes it on with its pictures (direct output).
+                self.hdr10_plus = true;
+            }
         }
     }
 
@@ -2333,22 +2499,8 @@ impl MediaCodecDecoder {
                 return Ok(None);
             }
         }
-        if self.kind == Kind::Hevc && keyframe {
-            for nal in &nals {
-                if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
-                    self.sei_hdr = h.merge_fallback(&self.sei_hdr);
-                }
-                if !self.hdr10_plus
-                    && matches!(
-                        bitstream::hevc::sei_dynamic_hdr_metadata(nal),
-                        Some(bitstream::DynamicHdrMetadata::Hdr10Plus(_))
-                    )
-                {
-                    // In-band ST 2094-40 SEI: a decoder that knows HDR10+
-                    // passes it on with its pictures (direct output).
-                    self.hdr10_plus = true;
-                }
-            }
+        if keyframe {
+            self.note_keyframe(&nals);
         }
         if self.codec.is_none() {
             if self.csd.is_none() {
@@ -2371,8 +2523,6 @@ impl MediaCodecDecoder {
                     }
                 }
             }
-            self.direct.rpu = self.kind == Kind::Hevc && dovi_rpu::has_rpu(&nals);
-            self.direct.single_layer = None;
             self.open_codec()?;
         }
         let single = self.direct.single_layer.as_mut();
@@ -2453,8 +2603,7 @@ impl MediaCodecDecoder {
                 // SAFETY: live codec.
                 None => unsafe { (api.dequeue_input)(codec, timeout) },
             };
-            if idx >= 0 {
-                let idx = idx as usize;
+            if let Some(idx) = surface_out::buffer_index(idx) {
                 let mut cap = 0usize;
                 // SAFETY: `idx` was just dequeued; the buffer is valid for
                 // `cap` bytes until queued.
@@ -2484,6 +2633,7 @@ impl MediaCodecDecoder {
                     (api.queue_input)(codec, idx, 0 as libc::off_t, len, pts_us as u64, flags)
                 };
                 if status != AMEDIA_OK {
+                    self.faults.note_answer(status.into());
                     return Err(hwdec(format!(
                         "AMediaCodec_queueInputBuffer: status {status}"
                     )));
@@ -2492,6 +2642,7 @@ impl MediaCodecDecoder {
                 return Ok(());
             }
             if idx != INFO_TRY_AGAIN_LATER {
+                self.faults.note_answer(idx as i64);
                 return Err(hwdec(format!("AMediaCodec_dequeueInputBuffer: {idx}")));
             }
             // No free input: take pictures out so the codec can move on.
@@ -2513,11 +2664,12 @@ impl MediaCodecDecoder {
             let codec = self.codec_ptr()?;
             // SAFETY: live codec.
             let idx = unsafe { (api.dequeue_input)(codec, 0) };
-            if idx >= 0 {
+            if let Some(idx) = surface_out::buffer_index(idx) {
                 self.input_stall.clear();
-                return Ok(Some(idx as usize));
+                return Ok(Some(idx));
             }
             if idx != INFO_TRY_AGAIN_LATER {
+                self.faults.note_answer(idx as i64);
                 return Err(hwdec(format!("AMediaCodec_dequeueInputBuffer: {idx}")));
             }
             if attempt == 0 {
@@ -2593,31 +2745,35 @@ impl MediaCodecDecoder {
             // SAFETY: live codec, valid info pointer.
             let idx = unsafe { (api.dequeue_output)(codec, &mut info, timeout) };
             timeout = 0;
-            match idx {
-                i if i >= 0 => {
-                    let idx = i as usize;
-                    let eos = info.flags & BUFFER_FLAG_END_OF_STREAM != 0;
-                    self.outputs_seen = true;
-                    if self.direct_active() {
-                        frames.extend(self.direct_output(codec, idx, &info));
-                    } else if self.surface_mode {
-                        self.hold_output(codec, idx, &info);
-                    } else {
-                        let before = frames.len();
-                        let res = self.take_output(codec, idx, &info, frames);
-                        // SAFETY: `idx` was dequeued above and is released once.
-                        unsafe { (api.release_output)(codec, idx, false) };
-                        res?;
-                        unpacked += frames.len() - before;
-                    }
-                    if eos {
-                        break Ok(true);
+            let Some(idx) = surface_out::buffer_index(idx) else {
+                match idx {
+                    INFO_TRY_AGAIN_LATER => break Ok(false),
+                    INFO_OUTPUT_FORMAT_CHANGED => self.read_output_format()?,
+                    INFO_OUTPUT_BUFFERS_CHANGED => {}
+                    other => {
+                        self.faults.note_answer(other as i64);
+                        return Err(hwdec(format!("AMediaCodec_dequeueOutputBuffer: {other}")));
                     }
                 }
-                INFO_TRY_AGAIN_LATER => break Ok(false),
-                INFO_OUTPUT_FORMAT_CHANGED => self.read_output_format()?,
-                INFO_OUTPUT_BUFFERS_CHANGED => {}
-                other => return Err(hwdec(format!("AMediaCodec_dequeueOutputBuffer: {other}"))),
+                continue;
+            };
+            let eos = info.flags & BUFFER_FLAG_END_OF_STREAM != 0;
+            self.outputs_seen = true;
+            self.faults.clear();
+            if self.direct_active() {
+                frames.extend(self.direct_output(codec, idx, &info));
+            } else if self.surface_mode {
+                self.hold_output(codec, idx, &info);
+            } else {
+                let before = frames.len();
+                let res = self.take_output(codec, idx, &info, frames);
+                // SAFETY: `idx` was dequeued above and is released once.
+                unsafe { (api.release_output)(codec, idx, false) };
+                res?;
+                unpacked += frames.len() - before;
+            }
+            if eos {
+                break Ok(true);
             }
         };
         if self.surface_mode {
@@ -2634,7 +2790,7 @@ impl MediaCodecDecoder {
         let pts = info.presentation_time_us as f64 / 1_000_000.0;
         let picture = info.flags & BUFFER_FLAG_CODEC_CONFIG == 0
             && !(info.size <= 0 && info.flags & BUFFER_FLAG_END_OF_STREAM != 0)
-            && !self.seek_floor.is_some_and(|f| pts < f - 0.001);
+            && self.is_to_show(pts);
         if !picture {
             // SAFETY: `idx` was just dequeued and is released once.
             unsafe { (self.api.release_output)(codec, idx, false) };
@@ -2647,6 +2803,19 @@ impl MediaCodecDecoder {
             ts_ns: info.presentation_time_us.saturating_mul(1000),
             pts,
         });
+    }
+
+    /// Whether a picture that came out is one to show: not before a jump's
+    /// target, nor one of a replay's first ([`Self::replay_floor`]).
+    fn is_to_show(&mut self, pts: f64) -> bool {
+        if self.seek_floor.is_some_and(|f| pts < f - 0.001) {
+            return false;
+        }
+        if self.replay_floor.is_some_and(|f| pts < f - 0.001) {
+            return false;
+        }
+        self.replay_floor = None;
+        true
     }
 
     /// Zero-copy: the reader can hand out the image of one more rendered
@@ -2766,12 +2935,13 @@ impl MediaCodecDecoder {
             }
             let key = self.codec_key().to_owned();
             log::warn!(
-                "mediacodec: zero-copy refused: {key} renders buffer format {:#x}, not YUV; using system-memory output",
+                "mediacodec: zero-copy refused: {key} renders buffer format {:#x}, not YUV",
                 image.format()
             );
             // Whatever the picture size.
-            refuse_surface(&key, true);
-            refuse_surface(&key, false);
+            refuse_surface(&key, true, true);
+            refuse_surface(&key, false, true);
+            // (`decode_dmabuf` goes on with another output.)
             self.surface_refused = true;
             return None;
         }
@@ -2909,14 +3079,8 @@ impl MediaCodecDecoder {
             return Ok(());
         }
         let pts = info.presentation_time_us as f64 / 1_000_000.0;
-        if self.seek_floor.is_some_and(|f| pts < f - 0.001) {
+        if !self.is_to_show(pts) {
             return Ok(());
-        }
-        if let Some(floor) = self.replay_floor {
-            if pts < floor - 0.001 {
-                return Ok(());
-            }
-            self.replay_floor = None;
         }
         if self.planes.is_none() {
             self.read_output_format()?;
@@ -2967,6 +3131,7 @@ impl MediaCodecDecoder {
             chroma_location: crate::ChromaLocation::default(),
             dovi: None,
         }));
+        self.pictures_shown = true;
         Ok(())
     }
 
@@ -2999,7 +3164,7 @@ impl MediaCodecDecoder {
         self.clear_surface_output();
         self.replay.clear();
         self.replay_floor = None;
-        self.surface_errors = 0;
+        self.faults.clear();
         self.silent_inputs = 0;
         self.silent_since = None;
         // Pictures rendered before the flush belong to the old position.
@@ -3124,86 +3289,118 @@ impl MediaCodecDecoder {
             .map_or(self.kind.mime(), |c| c.name.as_str())
     }
 
-    /// Zero-copy output failed (`reason`): the stream goes on in system
-    /// memory with a new codec (same track, parameter sets re-sent). Before
-    /// the first zero-copy picture the packets since the last keyframe are
-    /// decoded again ([`Self::replay`]), so nothing waits for the next
-    /// keyframe, and the codec keeps system-memory output for this picture
-    /// size for the rest of the process. Returns zero-copy pictures still
-    /// waiting to go out; the system-memory ones come out of the next
-    /// [`VideoDecoder::decode`].
-    fn fall_back_to_system_memory(&mut self, reason: &str) -> Result<Vec<ZeroCopyFrame>> {
-        let before_first = !self.pictures_shown;
-        let direct_failed = self.note_direct_failure();
-        log::warn!(
-            "mediacodec: {} refused: {reason}; using system-memory output",
-            if direct_failed {
-                "direct-to-display output"
-            } else {
-                "zero-copy"
+    /// What this stream's pictures go into now.
+    fn output(&self) -> Output {
+        if self.direct_active() {
+            Output::Display {
+                dolby_vision: self.direct.dolby_vision,
             }
-        );
-        if before_first && !direct_failed {
-            let key = self.codec_key().to_owned();
-            refuse_surface(&key, self.uhd);
-        }
-        self.surface_refused = true;
-        let mut replay = if before_first {
-            self.replay.take()
+        } else if self.surface_mode {
+            Output::Reader
         } else {
-            self.replay.clear();
-            Vec::new()
-        };
+            Output::Memory
+        }
+    }
+
+    /// The codec failed (`reason`): the same again where it worked before,
+    /// else the next kind of output. Returns zero-copy pictures still waiting
+    /// to go out; the new codec's come with the next packet.
+    fn replace_codec(&mut self, reason: &str) -> Result<Vec<ZeroCopyFrame>> {
+        if self.reopen(reason) {
+            return Ok(Vec::new());
+        }
+        self.change_output(reason)
+    }
+
+    /// Closes a codec that worked and then failed, to be opened again as it
+    /// was, unless that was done too often lately ([`policy::after_failure`]).
+    fn reopen(&mut self, reason: &str) -> bool {
+        let now = Instant::now();
+        self.reopens
+            .retain(|&at| now.saturating_duration_since(at) < policy::REOPEN_WINDOW);
+        let next = policy::after_failure(self.pictures_shown, self.reopens.len());
+        if next != policy::CodecFailure::Reopen {
+            return false;
+        }
+        log::warn!("{} failed ({reason}); opening it again", self.name);
+        // From where the film is; where that did not help, it is something in
+        // the film there, and it goes on from the next keyframe.
+        self.restarted = self.reopens.is_empty();
+        self.reopens.push(now);
+        self.close_codec();
+        true
+    }
+
+    /// This kind of output failed (`reason`): the stream goes on with the
+    /// next one ([`surface_out::next_output`]) and a new codec (same track,
+    /// parameter sets sent again). Before the first picture the packets since
+    /// the last keyframe are decoded again ([`Self::replay`]), so nothing
+    /// waits for the next one, and the codec is not asked for this output at
+    /// this picture size for a while.
+    fn change_output(&mut self, reason: &str) -> Result<Vec<ZeroCopyFrame>> {
+        let failed = self.output();
+        let before_first = !self.pictures_shown;
+        let key = self.codec_key().to_owned();
+        log::warn!("mediacodec: {key} fails with {failed:?}: {reason}");
+        let replay = self.replay.take();
+        let replay = if before_first { replay } else { Vec::new() };
         let gpu = gpu_frames(std::mem::take(&mut self.ready));
-        if before_first && !direct_failed {
-            // At 4K a CPU copy is far too slow on the devices whose
-            // zero-copy fails: the display's own window, if the stream may.
-            let mut frames = Vec::new();
-            match self.rescue_into_direct(&mut replay, &mut frames) {
-                Ok(true) => {
-                    self.ready = frames;
-                    return Ok(gpu);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.ready = frames;
-                    return Err(e);
+        // The codec goes first, with its reader or its window: the next one
+        // may need what it had.
+        self.close_codec();
+        match failed {
+            Output::Display { dolby_vision } => {
+                self.direct_failed(&key, dolby_vision, before_first);
+            }
+            Output::Reader => {
+                self.surface_refused = true;
+                if before_first {
+                    refuse_surface(&key, self.uhd, false);
                 }
             }
+            Output::Memory => {}
         }
-        // Closes the zero-copy codec and its reader; the new codec waits
-        // for a keyframe and gets the parameter sets again.
-        self.set_surface_mode(false)?;
-        let mut frames = Vec::new();
+        let next = surface_out::next_output(failed, self.redecide(), self.reader_possible());
+        log::info!("mediacodec: going on with {next:?}");
+        self.pictures_shown = false;
+        self.mode_chosen = true;
+        self.surface_mode = next != Output::Memory;
+        if self.csd.is_none() {
+            // Its parameter sets come with a keyframe, and the codec then.
+            return Ok(gpu);
+        }
+        self.open_codec()?;
         if !replay.is_empty() {
             let pts: Vec<f64> = replay.iter().map(|p| p.pts_secs).collect();
             self.replay_floor = surface_out::replay_floor(&pts, REPLAY_SHOWN);
-            log::info!(
-                "mediacodec: decoding {} packets again in system memory",
-                replay.len()
-            );
+            log::info!("mediacodec: decoding {} packets again", replay.len());
+            let mut frames = Vec::new();
             let _blocking = BlockingInput::new();
-            for packet in &replay {
-                if let Err(e) = self.decode_into(packet, &mut frames) {
+            for packet in replay {
+                let done = self.decode_into(&packet, &mut frames);
+                if self.surface_mode && !self.pictures_shown {
+                    // This one may fail as well.
+                    let size = packet.data.len();
+                    let keyframe = packet.is_keyframe;
+                    self.replay.push(packet, size, keyframe);
+                }
+                if let Err(e) = done {
                     self.ready = frames;
                     return Err(e);
                 }
             }
+            self.ready = frames;
         }
-        self.ready = frames;
         Ok(gpu)
     }
 
     /// Zero-copy start-up bookkeeping after `packet` was decoded: keeps it
-    /// for a replay, and says when the codec stayed silent too long
+    /// for a replay, and says when a codec just opened stayed silent too long
     /// ([`surface_out::surface_silent`]).
     fn note_surface_packet(&mut self, packet: &Packet) -> bool {
         if self.pictures_shown {
             if self.replay.len() > 0 {
                 self.replay.clear();
-            }
-            if !self.direct_reopened() {
-                return false;
             }
         } else {
             self.replay
@@ -3217,16 +3414,19 @@ impl MediaCodecDecoder {
         surface_out::surface_silent(self.silent_inputs, since.elapsed(), self.outputs_seen)
     }
 
-    /// Whether zero-copy output is wanted and still possible: the renderer
-    /// imports hardware buffers (and samples them as raw Y'CbCr, for Dolby
-    /// Vision Profile 5), zero-copy did not fail for this stream, and a
-    /// switch would not cut into a stream already being decoded to system
-    /// memory.
-    fn wants_surface(&self) -> bool {
+    /// Whether the GPU can take this stream's pictures: the renderer imports
+    /// hardware buffers (and samples them as raw Y'CbCr, for Dolby Vision
+    /// Profile 5), and the image reader did not fail for this stream.
+    fn reader_possible(&self) -> bool {
         android_image::gpu_import_allowed()
             && !self.surface_refused
             && (self.track.dolby_vision_profile != Some(5) || android_image::yuv_target_supported())
-            && (self.surface_mode || !self.queued_any)
+    }
+
+    /// Whether zero-copy output is wanted and still possible, and a switch
+    /// would not cut into a stream already being decoded to system memory.
+    fn wants_surface(&self) -> bool {
+        self.reader_possible() && (self.surface_mode || !self.queued_any)
     }
 }
 
@@ -3237,7 +3437,17 @@ impl VideoDecoder for MediaCodecDecoder {
 
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
         self.set_surface_mode(false)?;
-        self.decode_out(packet).map(cpu_frames)
+        match self.decode_out(packet) {
+            Err(PlayerError::HwDec(reason)) => {
+                if self.faults.note(self.pictures_shown)
+                    && (self.reopen(&reason) || self.go_on_in_software(&reason))
+                {
+                    return Ok(Vec::new());
+                }
+                Err(PlayerError::HwDec(reason))
+            }
+            out => out.map(cpu_frames),
+        }
     }
 
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
@@ -3250,6 +3460,11 @@ impl VideoDecoder for MediaCodecDecoder {
             // Direct output without a display window: nothing to show, and
             // nothing to read on for.
             return Err(would_block());
+        }
+        if self.codec.is_none() && !self.begins_with(packet) {
+            // Nothing is chosen, and nothing opened, before a keyframe says
+            // what the stream is.
+            return Ok(Some(Vec::new()));
         }
         let surface = self.wants_surface() || self.wants_direct();
         self.set_surface_mode(surface)?;
@@ -3273,21 +3488,14 @@ impl VideoDecoder for MediaCodecDecoder {
                 return Err(would_block());
             }
             Err(e) => {
-                // Any zero-copy failure before the first picture (and
-                // repeated ones after it) continues in system memory with
-                // the same hardware decoder, never in software.
-                self.surface_errors += 1;
-                if !surface_out::surface_error_is_fatal(self.pictures_shown, self.surface_errors) {
+                if !self.surface_mode || !self.faults.note(self.pictures_shown) {
                     return Err(e);
-                }
-                if self.reopen_direct(&e.to_string()) {
-                    return Ok(Some(Vec::new()));
                 }
                 if !self.pictures_shown {
                     self.replay
                         .push(packet.clone(), packet.data.len(), packet.is_keyframe);
                 }
-                return self.fall_back_to_system_memory(&e.to_string()).map(Some);
+                return self.replace_codec(&e.to_string()).map(Some);
             }
         };
         if !self.surface_mode {
@@ -3296,15 +3504,19 @@ impl VideoDecoder for MediaCodecDecoder {
             self.ready = out;
             return Ok(Some(Vec::new()));
         }
-        self.surface_errors = 0;
-        if self.note_surface_packet(packet) {
+        let silent = self.note_surface_packet(packet);
+        if self.surface_refused && !self.direct_active() {
+            self.ready = out;
+            return self.change_output("its buffers are not YUV").map(Some);
+        }
+        if silent {
             self.ready = out;
             let reason = format!(
                 "no output after {} packets in {:?}",
                 self.silent_inputs,
                 self.silent_since.map(|t| t.elapsed()).unwrap_or_default()
             );
-            return self.fall_back_to_system_memory(&reason).map(Some);
+            return self.replace_codec(&reason).map(Some);
         }
         Ok(Some(gpu_frames(out)))
     }
@@ -3328,6 +3540,32 @@ impl VideoDecoder for MediaCodecDecoder {
 
     fn has_pending_output(&self) -> bool {
         self.surface_pending()
+    }
+
+    fn restarted(&mut self) -> bool {
+        std::mem::take(&mut self.restarted)
+    }
+
+    fn rest(&mut self) {
+        if self.codec.is_some() {
+            log::info!("mediacodec: nobody sees the film: the decoder is let go");
+        }
+        self.close_codec();
+        self.direct.window_lost = false;
+    }
+
+    fn set_speed(&mut self, speed: f64) -> bool {
+        self.speed = speed;
+        let rate = self.rate().filter(|_| self.use_operating_rate);
+        if let (Some(codec), Some(set), Some(rate)) = (&self.codec, self.api.set_parameters, rate) {
+            if let Ok(format) = Format::new(self.api) {
+                format.set_i32(c"operating-rate", rate);
+                // SAFETY: live codec and format, which the call copies. A
+                // codec that does not take it says so, and stays as it was.
+                unsafe { set(codec.ptr, format.ptr) };
+            }
+        }
+        false
     }
 
     fn held_retry(&self) -> Option<Duration> {
@@ -3365,8 +3603,8 @@ mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};
 
-    fn desc(name: &str, mime: &str, hardware: bool, ten: bool) -> AndroidCodecDescriptor {
-        AndroidCodecDescriptor {
+    fn desc(name: &str, mime: &str, hardware: bool, ten: bool) -> AndroidDecoder {
+        AndroidDecoder {
             name: name.into(),
             mime: mime.into(),
             hardware,
@@ -3902,7 +4140,7 @@ mod tests {
                 "OMX.google.hevc.decoder"
             ]
         );
-        let names = candidate_names(&codecs, false, Kind::Hevc, true, 3840, 2160);
+        let names = candidate_names(&codecs, false, Kind::Hevc, true, 1920, 1080);
         assert_eq!(
             names,
             [
@@ -3912,6 +4150,14 @@ mod tests {
                 "c2.mtk.hevc.decoder.8bit"
             ]
         );
+        // The hardware first with every kind of output, then the software.
+        let names: Vec<_> = names.into_iter().map(Some).collect();
+        let runs: Vec<_> = runs(&names).map(<[_]>::len).collect();
+        assert_eq!(runs, [1, 2, 1]);
+        assert_eq!(super::runs(&[None]).count(), 1);
+        // 4K is for hardware alone.
+        let names = candidate_names(&codecs, false, Kind::Hevc, true, 3840, 2160);
+        assert_eq!(names, ["c2.qti.hevc.decoder", "c2.mtk.hevc.decoder.8bit"]);
         // Emulator: software only, never goldfish.
         let mut emu = codecs.clone();
         emu.push(desc("c2.goldfish.hevc.decoder", "video/hevc", true, false));
@@ -3920,11 +4166,21 @@ mod tests {
             names,
             ["c2.android.hevc.decoder", "OMX.google.hevc.decoder"]
         );
-        // Too large for the hardware decoder: software.
+        // Larger than any says it takes: they may all the same.
         let names = candidate_names(&codecs, false, Kind::Hevc, false, 7680, 4320);
+        assert_eq!(names, ["c2.qti.hevc.decoder", "c2.mtk.hevc.decoder.8bit"]);
+        let mut small = codecs.clone();
+        small.retain(|c| c.name != "c2.mtk.hevc.decoder.8bit");
+        small[1].max_width = 1280;
+        small[1].max_height = 720;
+        let names = candidate_names(&small, false, Kind::Hevc, false, 1920, 1080);
         assert_eq!(
             names,
-            ["c2.android.hevc.decoder", "OMX.google.hevc.decoder"]
+            [
+                "c2.android.hevc.decoder",
+                "OMX.google.hevc.decoder",
+                "c2.qti.hevc.decoder"
+            ]
         );
         // Nothing registered for AV1: Android's software names.
         let names = candidate_names(&codecs, false, Kind::Av1, false, 1920, 1080);

@@ -136,6 +136,17 @@ pub fn present_lead_secs(refresh_ms: f64, interval: f64) -> f64 {
     (refresh_ms * 1.5e-3 + 0.008).min(interval * 2.0).min(0.045)
 }
 
+/// How many pictures of a film the display gets in a second at this `speed` (0: not known), for its
+/// choice of a refresh rate.
+pub fn pictures_a_second(fps: f64, speed: f64) -> f32 {
+    let rate = fps * speed;
+    if rate.is_finite() && rate > 0.0 {
+        rate as f32
+    } else {
+        0.0
+    }
+}
+
 /// The size of the buffers a `picture` (as displayed) is drawn into for a `panel` of so many
 /// pixels: the picture's own, as far as the panel shows them. (The view has the interface's size,
 /// which on most televisions is a quarter of the panel's.)
@@ -537,5 +548,14 @@ mod tests {
         assert_eq!(buffers_for((3840, 2160), (1080, 2400)), (1920, 1080));
         assert_eq!(buffers_for((2160, 3840), (1080, 2400)), (1080, 1920));
         assert_eq!(buffers_for((3840, 2160), (0, 0)), (1920, 1080), "not known");
+    }
+
+    #[test]
+    fn a_film_played_faster_asks_for_a_faster_display() {
+        assert_eq!(pictures_a_second(24.0, 1.0), 24.0);
+        assert_eq!(pictures_a_second(24.0, 2.0), 48.0);
+        for unknown in [(0.0, 1.0), (f64::NAN, 1.0), (24.0, 0.0), (-1.0, 1.0)] {
+            assert_eq!(pictures_a_second(unknown.0, unknown.1), 0.0);
+        }
     }
 }
