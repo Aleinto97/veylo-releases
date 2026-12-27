@@ -1300,7 +1300,7 @@ fn export_json(media: &[Value], playback: &[Value], now: i64) -> Value {
 }
 
 /// Export your history as a portable JSON backup (zero keys or add-on secrets): saved, liked and
-/// watched titles, where you are in them, and the episodes seen.
+/// watched titles, where you are in them, and the episodes seen. Where the file is.
 pub async fn export_watch_history() -> Result<String> {
     let (mut media, mut playback) = (Vec::new(), Vec::new());
     let mut req = json!({"op": "sync_changes", "since": 0});
@@ -1327,12 +1327,17 @@ pub async fn export_watch_history() -> Result<String> {
             break;
         }
     }
-    let text = serde_json::to_string_pretty(&export_json(&media, &playback, now_secs()))?;
-    let _ = write_private_file(
-        &backend().data_dir.join("veylo-history-export.json"),
-        text.as_bytes(),
-    );
-    Ok(text)
+    let now = now_secs();
+    let text = export_json(&media, &playback, now).to_string();
+    let (y, m, d, _) = civil(now + local_offset(now));
+    let name = format!("veylo-history-{y:04}-{m:02}-{d:02}.json");
+    let save = move || save_for_viewer(&name, "application/json", text.as_bytes());
+    tokio::task::spawn_blocking(save).await?
+}
+/// [`import_watch_history`] of a file.
+pub async fn import_history_file(path: PathBuf) -> Result<usize> {
+    let text = tokio::task::spawn_blocking(move || read_text(&path)).await??;
+    import_watch_history(&text).await
 }
 
 /// Import titles from Trakt JSON, Veylo JSON, or IMDb CSV into the local library & Picks taste.

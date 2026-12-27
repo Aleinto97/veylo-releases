@@ -433,6 +433,8 @@ pub(in crate::app) struct LibraryLists {
     week: Vec<backend::Seen>,
     months: Vec<(String, Films)>,
 }
+/// A pasted text longer than this is not shown, only counted.
+const LONG_PASTE: usize = 50_000;
 impl LibraryLists {
     fn build(
         key: ListsKey,
@@ -2189,7 +2191,7 @@ impl App {
             ui,
             "watch-history-portability",
             tr!("Watch history export & import"),
-            tr!("Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV."),
+            tr!("Save your history as a file, or bring one in: Veylo\u{2019}s own JSON, Trakt\u{2019}s, or IMDb\u{2019}s CSV."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 if activate(pill(ui, MIST, small(tr!("Export"), &icons::UPLOAD))) {
@@ -2212,40 +2214,55 @@ impl App {
         );
         if hist_open {
             drawer(ui, |ui| {
-                ui.label(
-                    RichText::new(tr!(
-                        "Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:"
-                    ))
-                    .size(13.)
-                    .color(GREY),
-                );
+                let how = if cfg!(target_os = "android") {
+                    tr!("Choose the file, or paste what is in it:")
+                } else {
+                    tr!("Drop the file on this window, or paste its path or what is in it:")
+                };
+                ui.label(RichText::new(how).size(13.).color(GREY));
                 ui.add_space(8.);
+                let field = Id::unique("veylo-hist-import-box");
                 let mut text = shared
                     .lock()
                     .ok()
-                    .map(|w| w.hist_import.clone())
+                    .map(|mut w| std::mem::take(&mut w.hist_import))
                     .unwrap_or_default();
-                let resp = ui.add(
-                    TextEdit::multiline(&mut text)
-                        .id(Id::unique("veylo-hist-import-box"))
-                        .desired_rows(4)
-                        .desired_width(ui.available_width())
-                        .hint_text(tr!("Paste JSON or CSV here…")),
-                );
-                if resp.changed() {
-                    if let Ok(mut w) = shared.lock() {
-                        w.hist_import = text.clone();
+                // Laid out, a few megabytes of text would take hundreds in memory: of a long one
+                // only its size stands here.
+                if ui.memory(|m| m.has_focus(field)) {
+                    let long = |e: &Event| matches!(e, Event::Paste(t) if t.len() > LONG_PASTE);
+                    let pasted = ui.input_mut(|i| {
+                        let at = i.events.iter().position(long)?;
+                        Some(i.events.remove(at))
+                    });
+                    if let Some(Event::Paste(pasted)) = pasted {
+                        text = pasted;
                     }
+                }
+                if text.len() > LONG_PASTE {
+                    let size = size_label(text.len() as u64);
+                    line13(ui, &tr!("{size} of text pasted."), WHITE);
+                } else {
+                    ui.add(
+                        TextEdit::multiline(&mut text)
+                            .id(field)
+                            .desired_rows(4)
+                            .desired_width(ui.available_width())
+                            .hint_text(tr!("Paste JSON or CSV here…")),
+                    );
                 }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8., 8.);
                     #[cfg(target_os = "android")]
+                    if activate(pill(ui, MIST, small(tr!("Choose a file"), &icons::STACK)))
+                        && !crate::android::pick_file()
+                    {
+                        self.notify(tr!("Android has no file picker here."));
+                    }
+                    #[cfg(target_os = "android")]
                     if activate(pill(ui, MIST, small(tr!("Paste"), &icons::COPY))) {
                         if let Some(clip_text) = crate::account::paste_from_clipboard() {
-                            if let Ok(mut w) = shared.lock() {
-                                w.hist_import = clip_text.clone();
-                            }
                             text = clip_text;
                         } else {
                             self.notify(tr!("Clipboard is empty."));
@@ -2258,23 +2275,29 @@ impl App {
                         MIST,
                         small(tr!("Import history"), &icons::CHECK).look(Look::Accent),
                     ) {
-                        let raw = text.clone();
-                        if let Ok(mut w) = shared.lock() {
-                            w.hist_import.clear();
-                        }
+                        let raw = std::mem::take(&mut text);
                         hist_open = false;
-                        self.jobs.run(async move {
-                            Msg::HistoryImported(
-                                backend::import_watch_history(&raw)
-                                    .await
-                                    .map_err(|e| backend::redact_diagnostic(&e.to_string())),
-                            )
-                        });
+                        // What a file manager copies of a file is where it is.
+                        let path = std::path::PathBuf::from(raw.trim().trim_matches('"'));
+                        if raw.len() < 4096 && path.is_absolute() && path.is_file() {
+                            self.import_history(path);
+                        } else {
+                            self.jobs.run(async move {
+                                Msg::HistoryImported(
+                                    backend::import_watch_history(&raw)
+                                        .await
+                                        .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+                                )
+                            });
+                        }
                     }
                     if activate(pill(ui, MIST, small(tr!("Close"), &icons::CLOSE))) {
                         hist_open = false;
                     }
                 });
+                if let Ok(mut w) = shared.lock() {
+                    w.hist_import = text;
+                }
             });
         }
         ui.data_mut(|d| d.insert_temp(hist_open_id, hist_open));

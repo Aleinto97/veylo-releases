@@ -768,6 +768,8 @@ pub struct App {
     shortcuts_open: bool,
     /// Words opened in full over the page.
     in_full: Option<view::InFull>,
+    /// How much of the window the on-screen keyboard covered last frame.
+    keyboard: f32,
     /// A text field had the focus in the frame before.
     typed: bool,
     /// The number of this visit of a title's page: each has its own place on it.
@@ -944,6 +946,7 @@ impl App {
             search_failed_addons: vec![],
             shortcuts_open: false,
             in_full: None,
+            keyboard: 0.,
             typed: false,
             visit: 0,
             rested: false,
@@ -1337,8 +1340,9 @@ impl App {
     fn has_app_update(&self) -> bool {
         self.update.is_some()
     }
-    /// Android hands two things over through the activity: an add-on link that reaches the
-    /// running app, and an installer that refused an update after the hand-off. Asked when the
+    /// Android hands three things over through the activity: an add-on link that reaches the
+    /// running app, a file that was picked, and an installer that refused an update after the
+    /// hand-off. Asked when the
     /// window regains focus (back from the installer or a browser) and every few seconds of frames.
     #[cfg(target_os = "android")]
     fn poll_android(&mut self, ctx: &Context) {
@@ -1356,6 +1360,9 @@ impl App {
         *last = Some(Instant::now());
         drop(last);
         self.take_link();
+        if let Some(path) = crate::android::picked_file() {
+            self.import_history(path);
+        }
         // Test builds only: `veylo://debug-play?url=...` opens one stream in the player.
         if let Some(target) = crate::video_layer_android::take_debug_play() {
             self.open_video(target, "Test clip".into());
@@ -1974,12 +1981,23 @@ impl App {
         });
     }
     fn local(&mut self, path: &std::path::Path) {
+        if backend::is_history(path) && path.is_file() {
+            return self.import_history(path.to_owned());
+        }
         let Some(address) = local_address(path).filter(|_| path.is_file()) else {
             self.notify(tr!("Choose an existing video file."));
             return;
         };
         let title = path.file_stem().unwrap_or_default();
         self.open_video(address, title.to_string_lossy().into_owned());
+    }
+    /// Reads a history in from a file: one this app wrote, Trakt's or IMDb's.
+    fn import_history(&mut self, path: std::path::PathBuf) {
+        self.notify(tr!("Reading your history\u{2026}"));
+        self.jobs.run(async move {
+            let done = backend::import_history_file(path).await;
+            Msg::HistoryImported(done.map_err(|e| backend::redact_diagnostic(&e.to_string())))
+        });
     }
     fn open_video(&mut self, path: String, title: String) {
         // A trailer of the film on the page brings its other clips along.
@@ -3053,17 +3071,7 @@ impl App {
                     Err(e) => self.notify(e),
                 },
                 Msg::HistoryExported(res) => match res {
-                    Ok(text) => {
-                        if crate::account::copy_to_clipboard(
-                            &self.jobs.1,
-                            "Veylo watch history",
-                            &text,
-                        ) {
-                            self.notify(tr!("Watch history copied to clipboard."));
-                        } else {
-                            self.notify(tr!("Could not copy watch history to clipboard."));
-                        }
-                    }
+                    Ok(place) => self.notify(tr!("Your history is saved in {place}")),
                     Err(e) => self.notify(e),
                 },
                 Msg::HistoryImported(res) => match res {
@@ -3350,10 +3358,14 @@ impl eframe::App for App {
         }
     }
     /// Also called while the window is hidden, unlike `ui`.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(not(target_os = "android"))]
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        crate::links_macos::wakes(ctx);
+        #[cfg(any(windows, target_os = "linux"))]
         use crate::instance::{self, Request};
         // Veylo was started again: this copy opens what that one was given, in front.
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(request) = instance::take(ctx) {
             match request {
                 Request::Show => {}

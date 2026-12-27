@@ -794,14 +794,10 @@ View
 = Vedi
 Watch history export & import
 = Esporta e importa la cronologia
-Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.
-= Esporta la cronologia in JSON, o importala da JSON di Veylo, JSON di Trakt o CSV di IMDb.
 Export
 = Esporta
 Import
 = Importa
-Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:
-= Incolla un’esportazione JSON di Veylo, il JSON dei visti di Trakt o il CSV dei voti di IMDb:
 Paste JSON or CSV here…
 = Incolla qui JSON o CSV…
 Paste
@@ -1844,10 +1840,6 @@ Loaded {n} add-on from directory.
 = {n} add-on caricato dall’elenco.
 Loaded {n} add-ons from directory.
 = {n} add-on caricati dall’elenco.
-Watch history copied to clipboard.
-= Cronologia copiata negli appunti.
-Could not copy watch history to clipboard.
-= Non è stato possibile copiare la cronologia negli appunti.
 Nothing new to import: your history already has it all.
 = Niente di nuovo da importare: la cronologia ha già tutto.
 Imported {n} title into your history.
@@ -2492,3 +2484,25 @@ On this device
 = Su questo dispositivo
 match
 = affine
+Couldn't write the file
+= Non si riesce a scrivere il file
+Couldn't read the file
+= Non si riesce a leggere il file
+That file is too large.
+= Quel file è troppo grande.
+Reading your history…
+= Leggo la cronologia…
+Your history is saved in {place}
+= La cronologia è salvata in {place}
+Save your history as a file, or bring one in: Veylo’s own JSON, Trakt’s, or IMDb’s CSV.
+= Salva la cronologia in un file, o portane una qui: il JSON di Veylo o di Trakt, o il CSV di IMDb.
+Choose the file, or paste what is in it:
+= Scegli il file, o incolla quello che contiene:
+Drop the file on this window, or paste its path or what is in it:
+= Trascina il file in questa finestra, o incolla il suo percorso o quello che contiene:
+{size} of text pasted.
+= {size} di testo incollati.
+Choose a file
+= Scegli un file
+Android has no file picker here.
+= Qui Android non ha un selettore di file.

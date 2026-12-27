@@ -1922,7 +1922,9 @@ impl App {
     }
     fn picks_popovers(&mut self, ctx: &Context, anchor_bottom: f32, available_genres: &[String]) {
         let Some(slot) = self.duel.slot else { return };
-        let screen = ctx.content_rect();
+        let mut screen = ctx.content_rect();
+        // (Above the keyboard: a mood can be typed in it.)
+        screen.max.y -= system_insets(ctx).keyboard;
         let lamp = self.accent;
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut toggle_mood: Option<(String, String)> = None;

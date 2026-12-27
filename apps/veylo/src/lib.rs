@@ -20,6 +20,8 @@ pub(crate) mod glass;
 mod gpu;
 #[cfg(windows)]
 mod gpu_windows;
+#[cfg(target_os = "macos")]
+mod links_macos;
 mod picks_ai;
 mod picks_metadata;
 mod picks_rules;
@@ -218,6 +220,8 @@ pub fn run() {
         let _ = std::fs::create_dir_all(&dir);
         instance::listen(&dir);
     }
+    #[cfg(target_os = "macos")]
+    links_macos::listen();
     launch(Default::default());
 }
 #[cfg(not(target_os = "android"))]

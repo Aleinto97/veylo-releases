@@ -19,6 +19,9 @@ pub(crate) struct SystemInsets {
     pub bottom: f32,
     pub left: f32,
     pub right: f32,
+    /// What the on-screen keyboard covers of the window from below, the bar under it included; 0
+    /// while it is away.
+    pub keyboard: f32,
 }
 impl SystemInsets {
     pub const ZERO: Self = Self {
@@ -26,6 +29,7 @@ impl SystemInsets {
         bottom: 0.,
         left: 0.,
         right: 0.,
+        keyboard: 0.,
     };
     /// `r` with every edge moved in by its inset.
     pub fn shrink(self, r: Rect) -> Rect {
@@ -62,6 +66,8 @@ pub(crate) struct Probe {
     pub content: (i32, i32, i32, i32),
     /// The window's system bar and cutout insets (`WindowInsets`), when they could be read.
     pub reported: Option<PxInsets>,
+    /// The on-screen keyboard's own inset from below, where the window tells it (Android 11 on).
+    pub keyboard: Option<i32>,
     /// The framework's `status_bar_height` and `navigation_bar_height`.
     pub bars: (i32, i32),
     /// `Build.VERSION.SDK_INT`, 0 when unknown.
@@ -70,6 +76,16 @@ pub(crate) struct Probe {
 
 /// The first Android release that lays every window out edge to edge.
 pub(crate) const EDGE_TO_EDGE_SDK: i32 = 35;
+
+/// How much of the window the on-screen keyboard covers from below, in pixels. Before Android 11
+/// only the content rect tells: what it lost at the bottom is more than any bar takes.
+pub(crate) fn keyboard(p: &Probe) -> i32 {
+    let (w, h) = p.window;
+    let (l, t, r, b) = p.content;
+    let known = l >= 0 && t >= 0 && r > l && b > t && r <= w && b <= h;
+    let lost = if known && h - b > h / 6 { h - b } else { 0 };
+    p.keyboard.unwrap_or(lost).clamp(0, (h * 4 / 5).max(0))
+}
 
 /// The insets to keep clear of, and whether they are certain (read from the window)
 /// rather than estimated. Each edge is the largest of what the content rect and the
@@ -84,7 +100,8 @@ pub(crate) fn resolve(p: &Probe) -> (PxInsets, bool) {
     let content = if l >= 0 && t >= 0 && r > l && b > t && r <= w && b <= h {
         PxInsets {
             top: t,
-            bottom: h - b,
+            // (Less a sixth of the window at the most: more is the keyboard's.)
+            bottom: if h - b > h / 6 { 0 } else { h - b },
             left: l,
             right: w - r,
         }
@@ -132,6 +149,7 @@ pub(crate) fn to_points(px: PxInsets, pixels_per_point: f32) -> SystemInsets {
         bottom: pt(px.bottom),
         left: pt(px.left),
         right: pt(px.right),
+        keyboard: 0.,
     }
 }
 
@@ -151,8 +169,9 @@ struct Cached {
 }
 
 /// The insets of the window in points. Zero on desktop (unless a test set them). On
-/// Android they are asked of the window once per size, density or content-rect change,
-/// and again at most twice a second while only estimated; nothing here asks for frames.
+/// Android they are asked of the window once per size, density or content-rect change and each
+/// time it says that they changed (`android::insets_epoch`), and again at most four times a second
+/// while only estimated; nothing here asks for frames.
 pub(crate) fn system_insets(ctx: &Context) -> SystemInsets {
     let id = Id::unique(KEY);
     #[cfg(target_os = "android")]
@@ -167,7 +186,7 @@ pub(crate) fn system_insets(ctx: &Context) -> SystemInsets {
         let mut reprobe_until = cached.map_or(0.0, |c| c.reprobe_until);
         if let Some(c) = cached {
             if c.epoch != epoch {
-                // Immersive bar hide/show settles asynchronously on the UI thread.
+                // The bars hide and show, the keyboard slides: that settles a moment later.
                 reprobe_until = now + 1.0;
             } else if c.window == window
                 && c.ppp == ppp
@@ -179,7 +198,10 @@ pub(crate) fn system_insets(ctx: &Context) -> SystemInsets {
         }
         let probe = crate::android::probe(window, content);
         let (px, exact) = resolve(&probe);
-        let insets = to_points(px, ppp);
+        let insets = SystemInsets {
+            keyboard: (keyboard(&probe) as f32 / ppp).ceil(),
+            ..to_points(px, ppp)
+        };
         ctx.data_mut(|d| {
             d.insert_temp(
                 id,
@@ -219,6 +241,7 @@ mod tests {
             window: (1600, 2560),
             content: (0, 0, 1600, 2560),
             reported: None,
+            keyboard: None,
             bars: (96, 72),
             sdk: 37,
         }
@@ -317,6 +340,34 @@ mod tests {
         );
     }
 
+    /// Regression: the keyboard covered the field typed in on Android 15 (the window goes under
+    /// it), and nobody knew when it was put away.
+    #[test]
+    fn the_keyboard_is_told_from_the_bars() {
+        let p = Probe {
+            reported: Some(PxInsets {
+                bottom: 60,
+                ..Default::default()
+            }),
+            keyboard: Some(980),
+            ..probe()
+        };
+        assert_eq!((resolve(&p).0.bottom, keyboard(&p)), (60, 980));
+        let away = Probe {
+            keyboard: Some(0),
+            ..p
+        };
+        assert_eq!(keyboard(&away), 0);
+        // Android 8 to 10 take it off the content rect.
+        let old = Probe {
+            content: (0, 60, 1600, 1600),
+            sdk: 28,
+            ..probe()
+        };
+        assert_eq!((resolve(&old).0.bottom, keyboard(&old)), (0, 960));
+        assert_eq!(keyboard(&probe()), 0);
+    }
+
     #[test]
     fn insets_are_clamped_and_converted_to_points() {
         let p = Probe {
@@ -357,8 +408,8 @@ mod tests {
             SystemInsets {
                 top: 40.,
                 bottom: 24.,
-                left: 0.,
-                right: 2.
+                right: 2.,
+                ..SystemInsets::ZERO
             }
         );
         assert_eq!(
@@ -389,6 +440,7 @@ mod tests {
             bottom: 24.,
             left: 10.,
             right: 6.,
+            keyboard: 0.,
         };
         assert_eq!(
             i.shrink(r),
@@ -398,7 +450,7 @@ mod tests {
             top: 900.,
             bottom: 0.,
             left: 500.,
-            right: 0.,
+            ..SystemInsets::ZERO
         };
         let s = huge.shrink(r);
         assert!(s.width() >= 0. && s.height() >= 0.);
@@ -411,8 +463,7 @@ mod tests {
         let i = SystemInsets {
             top: 32.,
             bottom: 20.,
-            left: 0.,
-            right: 0.,
+            ..SystemInsets::ZERO
         };
         let _ = crate::run_headless(&ctx, Default::default(), |_| {});
         let screen = ctx.content_rect();

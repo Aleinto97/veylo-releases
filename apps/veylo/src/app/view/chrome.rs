@@ -857,7 +857,13 @@ impl App {
             }
         }
         let phone = screen.width() < 600. && !crate::is_tv();
-        let keyboard_up = cfg!(target_os = "android") && ctx.egui_wants_keyboard_input();
+        let keyboard_up = bars.keyboard > 0.;
+        // With the keyboard put away nobody types any more: Android takes that Back for itself, and
+        // the field would keep the arrows, and the phone's bar away.
+        let was_up = std::mem::replace(&mut self.keyboard, bars.keyboard);
+        if was_up > 0. && !keyboard_up && ctx.text_edit_focused() {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         let narrow = phone;
         let nav = Rect::from_min_size(
             screen.min + vec2(bars.left, bars.top),
@@ -884,9 +890,16 @@ impl App {
         body.max.x -= bars.right;
         if let Some(bar) = dock {
             body.set_bottom(bar.top());
+        } else if keyboard_up {
+            // The page ends above the keyboard, and its last fields can be brought there.
+            body.set_bottom(body.bottom().min(screen.bottom() - bars.keyboard));
         }
         // What the last page row keeps clear of under the gesture bar when there is no dock.
-        let foot = if dock.is_some() { 0. } else { bars.bottom };
+        let foot = if dock.is_some() || keyboard_up {
+            0.
+        } else {
+            bars.bottom
+        };
         // Pages with a picture start under the bar; the others start below it. Either way
         // the page scrolls beneath the bar, which floats over the room.
         let picture = self.detail.is_some() || self.on(Page::Home) || self.on(Page::Picks);
@@ -1008,6 +1021,10 @@ impl App {
                 }
             }
         });
+        // The keyboard comes up over the field: that is brought into what is left of the page.
+        if let Some(field) = focused.filter(|_| bars.keyboard > was_up && ctx.text_edit_focused()) {
+            ctx.data_mut(|d| d.insert_temp(Id::unique(MOVED), field));
+        }
         // Opening a film by key lands on Play; coming back returns to where it was opened.
         let view = (
             Id::unique((

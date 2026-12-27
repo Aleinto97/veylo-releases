@@ -1188,7 +1188,7 @@ pub(crate) fn safe(ctx: &Context) -> Rect {
     let bars = system_insets(ctx);
     Rect::from_min_max(
         screen.min + vec2(0., 92. + bars.top),
-        screen.max - vec2(0., 76. + bars.bottom),
+        screen.max - vec2(0., 76. + bars.bottom.max(bars.keyboard)),
     )
 }
 /// Keyboard and remote focus never leaves the screen: a widget focused outside the

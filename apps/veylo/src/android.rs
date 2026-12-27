@@ -14,7 +14,8 @@ static FILES: OnceLock<PathBuf> = OnceLock::new();
 /// The activity, kept for questions about its window (see `probe`) and JNI calls. There is one for
 /// the life of the process: VeyloActivity ends the process when it is destroyed.
 static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
-/// Bumped whenever immersive mode changes so cached window insets re-probe.
+/// Bumped whenever immersive mode changes, or the window says that what the system draws over it
+/// did (the keyboard, the bars, the camera's side): cached window insets are asked again.
 static INSETS_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 fn android_main(app: AndroidApp) {
@@ -287,11 +288,17 @@ pub fn link_arrived() -> bool {
 
 /// Lets a link that reaches the running app wake the UI. An idle app draws no frames, and the
 /// link is only taken on a frame (app.rs `poll_android`), so until something else moved it sat
-/// unread. VeyloActivity calls its `linkArrived` once it keeps a link; this registers it, and
-/// `saveNow` (see `save_now`) with it.
+/// unread. VeyloActivity calls its `linkArrived` once it keeps a link (or a picked file); this
+/// registers it, and `saveNow` (see `save_now`) and `insetsChanged` with it.
 pub fn wake_on_links(ctx: &egui::Context) {
     extern "system" fn wake(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
         LINK_ARRIVED.store(true, Ordering::Release);
+        if let Some(ctx) = LINK_WAKE.get() {
+            ctx.request_repaint();
+        }
+    }
+    extern "system" fn insets_changed(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+        INSETS_EPOCH.fetch_add(1, Ordering::Relaxed);
         if let Some(ctx) = LINK_WAKE.get() {
             ctx.request_repaint();
         }
@@ -301,7 +308,7 @@ pub fn wake_on_links(ctx: &egui::Context) {
     }
     let registered = with_activity(|env, activity| {
         let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloActivity")?;
-        // SAFETY: both are a static native method's function, `()V`: they take the JNIEnv and
+        // SAFETY: each is a static native method's function, `()V`: they take the JNIEnv and
         // the class and return nothing.
         let methods = unsafe {
             [
@@ -314,6 +321,11 @@ pub fn wake_on_links(ctx: &egui::Context) {
                     jni_str!("saveNow"),
                     jni_str!("()V"),
                     save_now as *mut std::ffi::c_void,
+                ),
+                jni::NativeMethod::from_raw_parts(
+                    jni_str!("insetsChanged"),
+                    jni_str!("()V"),
+                    insets_changed as *mut std::ffi::c_void,
                 ),
             ]
         };
@@ -413,7 +425,8 @@ pub fn probe(window: (i32, i32), content: (i32, i32, i32, i32)) -> crate::insets
             std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(env, activity.cast()) });
         let activity = env.new_local_ref(&*global)?;
         probe.bars = bar_dimensions(env, &activity);
-        probe.reported = window_insets(env, &activity, probe.sdk).ok().flatten();
+        let told = window_insets(env, &activity, probe.sdk).ok().flatten();
+        (probe.reported, probe.keyboard) = told.map_or((None, None), |(bars, keys)| (Some(bars), keys));
         Ok(())
     });
     probe
@@ -457,13 +470,14 @@ fn bar_dimensions(env: &mut Env, activity: &JObject) -> (i32, i32) {
     (status, nav)
 }
 /// The decor view's root insets for the system bars and the display cutout: relative to
-/// the window's own frame, so a window laid out inside the bars reports zero. `None`
-/// while the view is not attached.
+/// the window's own frame, so a window laid out inside the bars reports zero. With them what the
+/// on-screen keyboard covers, where that is told apart (Android 11 on). `None` while the view is
+/// not attached.
 fn window_insets(
     env: &mut Env,
     activity: &JObject,
     sdk: i32,
-) -> jni::errors::Result<Option<crate::insets::PxInsets>> {
+) -> jni::errors::Result<Option<(crate::insets::PxInsets, Option<i32>)>> {
     let window = env
         .call_method(
             activity,
@@ -508,37 +522,53 @@ fn window_insets(
             )?
             .i()
         };
-        let types = ty(env, jni_str!("systemBars"))? | ty(env, jni_str!("displayCutout"))?;
-        let box_ = env
-            .call_method(
-                &insets,
-                jni_str!("getInsets"),
-                jni_sig!("(I)Landroid/graphics/Insets;"),
-                &[types.into()],
-            )?
-            .l()?;
-        if box_.is_null() {
-            return Ok(None);
-        }
-        let mut edge = |name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
-            env.get_field(&box_, name, jni_sig!("I"))?.i()
+        let bars = ty(env, jni_str!("systemBars"))? | ty(env, jni_str!("displayCutout"))?;
+        let keyboard = ty(env, jni_str!("ime"))?;
+        let mut of = |types: i32| -> jni::errors::Result<Option<crate::insets::PxInsets>> {
+            let box_ = env
+                .call_method(
+                    &insets,
+                    jni_str!("getInsets"),
+                    jni_sig!("(I)Landroid/graphics/Insets;"),
+                    &[types.into()],
+                )?
+                .l()?;
+            if box_.is_null() {
+                return Ok(None);
+            }
+            let mut edge = |name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
+                env.get_field(&box_, name, jni_sig!("I"))?.i()
+            };
+            Ok(Some(crate::insets::PxInsets {
+                top: edge(jni_str!("top"))?,
+                bottom: edge(jni_str!("bottom"))?,
+                left: edge(jni_str!("left"))?,
+                right: edge(jni_str!("right"))?,
+            }))
         };
-        Ok(Some(crate::insets::PxInsets {
-            top: edge(jni_str!("top"))?,
-            bottom: edge(jni_str!("bottom"))?,
-            left: edge(jni_str!("left"))?,
-            right: edge(jni_str!("right"))?,
-        }))
+        // (Nothing of a keyboard that is away.)
+        let (bars, keyboard) = (of(bars)?, of(keyboard)?.map(|k| k.bottom));
+        Ok(bars.map(|bars| (bars, keyboard)))
     } else {
         let mut edge = |name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
             env.call_method(&insets, name, jni_sig!("()I"), &[])?.i()
         };
-        Ok(Some(crate::insets::PxInsets {
-            top: edge(jni_str!("getSystemWindowInsetTop"))?,
-            bottom: edge(jni_str!("getSystemWindowInsetBottom"))?,
-            left: edge(jni_str!("getSystemWindowInsetLeft"))?,
-            right: edge(jni_str!("getSystemWindowInsetRight"))?,
-        }))
+        let (top, bottom) = (
+            edge(jni_str!("getSystemWindowInsetTop"))?,
+            // (The keyboard is in the other one while it is up.)
+            edge(jni_str!("getStableInsetBottom"))?,
+        );
+        let (left, right) = (
+            edge(jni_str!("getSystemWindowInsetLeft"))?,
+            edge(jni_str!("getSystemWindowInsetRight"))?,
+        );
+        let bars = crate::insets::PxInsets {
+            top,
+            bottom,
+            left,
+            right,
+        };
+        Ok(Some((bars, None)))
     }
 }
 /// Opens `url` in the system browser: `Intent(ACTION_VIEW, Uri.parse(url))` in a task of its
@@ -625,7 +655,52 @@ pub(crate) fn with_activity<T>(
     .map_err(|_| anyhow::anyhow!("Android system call failed"))
 }
 
-/// Copy plain text to Android's system clipboard via `ClipboardManager`.
+/// Writes a file into Downloads, where the viewer finds it. Where it is there.
+pub fn save_to_downloads(name: &str, kind: &str, data: &[u8]) -> Result<String> {
+    let place = with_activity(|env, activity| {
+        let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloFiles")?;
+        let (name, kind) = (env.new_string(name)?, env.new_string(kind)?);
+        let data = env.byte_array_from_slice(data)?;
+        let place = env
+            .call_static_method(
+                &class,
+                jni_str!("saveToDownloads"),
+                jni_sig!(
+                    "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;"
+                ),
+                &[activity.into(), (&name).into(), (&kind).into(), (&data).into()],
+            )?
+            .l()?;
+        if place.is_null() {
+            return Ok(None);
+        }
+        let place = env.cast_local::<jni::objects::JString>(place)?;
+        Ok(Some(place.try_to_string(env)?))
+    })?;
+    place.context(tr!("Couldn't write the file"))
+}
+/// Opens Android's file picker; false where there is none. What was picked comes as
+/// [`picked_file`].
+pub fn pick_file() -> bool {
+    with_activity(|env, activity| {
+        let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloFiles")?;
+        env.call_static_method(
+            &class,
+            jni_str!("pick"),
+            jni_sig!("(Landroid/app/Activity;)Z"),
+            &[activity.into()],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+/// Veylo's copy of the file picked last, once.
+pub fn picked_file() -> Option<PathBuf> {
+    take_static_string("dev.veylo.nativeapp.VeyloFiles", jni_str!("takePicked")).map(Into::into)
+}
+
+/// Copy plain text to Android's system clipboard via `ClipboardManager`. Marked as sensitive:
+/// Recovery Keys and add-on links pass through here, and Android would show them in a preview.
 pub fn copy_text(label: &str, text: &str) -> Result<()> {
     with_activity(|env, activity| {
         let service = env
@@ -658,6 +733,29 @@ pub fn copy_text(label: &str, text: &str) -> Result<()> {
                 &[(&jlabel).into(), (&jtext).into()],
             )?
             .l()?;
+        let about = env
+            .call_method(
+                &clip,
+                jni_str!("getDescription"),
+                jni_sig!("()Landroid/content/ClipDescription;"),
+                &[],
+            )?
+            .l()?;
+        let marks = env.new_object(jni_str!("android/os/PersistableBundle"), jni_sig!("()V"), &[])?;
+        // (`ClipDescription.EXTRA_IS_SENSITIVE`, by its value: the name is Android 13's.)
+        let sensitive = env.new_string("android.content.extra.IS_SENSITIVE")?;
+        env.call_method(
+            &marks,
+            jni_str!("putBoolean"),
+            jni_sig!("(Ljava/lang/String;Z)V"),
+            &[(&sensitive).into(), true.into()],
+        )?;
+        env.call_method(
+            &about,
+            jni_str!("setExtras"),
+            jni_sig!("(Landroid/os/PersistableBundle;)V"),
+            &[(&marks).into()],
+        )?;
         env.call_method(
             &clipboard,
             jni_str!("setPrimaryClip"),
@@ -999,9 +1097,6 @@ pub fn google_id_token(web_client: &str) -> Result<()> {
         )?;
         Ok(())
     })
-}
-pub fn scan_code() -> Result<()> {
-    anyhow::bail!("QR scanning is unavailable in NativeActivity")
 }
 /// Take the pending result from `VeyloAccount` (`token:...`, `cancel:`, `fallback:...`, `error:...`).
 pub fn account_result() -> Option<String> {

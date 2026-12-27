@@ -26,6 +26,32 @@ public class VeyloActivity extends NativeActivity {
             keep(getIntent());
         }
         super.onCreate(savedInstanceState);
+        // The keyboard, the system's bars and, the phone turned upside down, the camera's side: each
+        // time what lies over the window changes, the page is laid out again.
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
+            try {
+                insetsChanged();
+            } catch (UnsatisfiedLinkError e) {
+                // Not registered yet: the first frames ask for them by themselves.
+            }
+            return view.onApplyWindowInsets(insets);
+        });
+    }
+
+    /** The file chosen in Android's picker (VeyloFiles.pick) comes back here. */
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        VeyloFiles.picked(this, request, result, data, VeyloActivity::wake);
+    }
+
+    /** Has the UI look at what waits for it here: a link, a picked file. */
+    private static void wake() {
+        try {
+            linkArrived();
+        } catch (UnsatisfiedLinkError e) {
+            // Not registered yet (the app is starting): its first frames look by themselves.
+        }
     }
 
     @Override
@@ -75,16 +101,15 @@ public class VeyloActivity extends NativeActivity {
         }
         if (scheme.equalsIgnoreCase("stremio") || scheme.equalsIgnoreCase("veylo")) {
             LINK.set(link);
-            try {
-                linkArrived();
-            } catch (UnsatisfiedLinkError e) {
-                // Not registered yet (the app is starting): its first frames take the link.
-            }
+            wake();
         }
     }
 
     /** Wakes the UI so an idle app takes the link now (android.rs wake_on_links registers it). */
     private static native void linkArrived();
+
+    /** What the system draws over the window changed (android.rs insets_epoch). */
+    private static native void insetsChanged();
 
     /** Writes what Rust still holds in memory, waiting a moment at most (android.rs save_now). */
     private static native void saveNow();
