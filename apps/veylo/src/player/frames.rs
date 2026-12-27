@@ -223,9 +223,9 @@ fn worth(stops: &[usize], next: usize, spare: bool) -> Vec<Soon> {
         }
     }
     if spare {
-        (0..ONWARD)
-            .step_by(3)
-            .for_each(|d| add(Some(next + d), true));
+        // (Always the same places, wherever the film is.)
+        let onward = (next..next + ONWARD).filter(|p| p % 3 == 0);
+        onward.for_each(|p| add(Some(p), true));
         let step = (stops.len() / ALONG).max(6);
         (0..stops.len())
             .step_by(step)
@@ -333,7 +333,7 @@ impl Frames {
     }
 
     /// Sees to it that the frames somebody may want next are there before they ask: the film, or
-    /// the choice being made, is at `at`. `spare`: the line has room for them. To be called with
+    /// the choice being made, is at `at`. `spare`: the line has room for more than the film. To be called with
     /// every picture drawn. Not on a phone: it runs on a battery, and often on a dear line.
     pub fn prepare(
         &mut self,
@@ -368,7 +368,9 @@ impl Frames {
         from: f64,
         lines: Arc<Lines>,
     ) {
-        (self.row, self.landing) = (None, None);
+        // (The film's stream was held back for a row that is there.)
+        self.put_away();
+        self.landing = None;
         if !self.stills(source, ctx) {
             return;
         }
@@ -1087,6 +1089,13 @@ mod tests {
         all.sort_unstable();
         assert!(all.windows(2).all(|w| w[0] < w[1]));
         assert!(*all.last().unwrap() / 5 > 700);
+        // Regression: with every step of the film other places were loaded further on.
+        let onward = |next: usize| -> Vec<usize> {
+            let far = worth(&stops, next, true).into_iter().filter(|s| s.load);
+            let places = far.map(|s| s.still / 5).filter(|p| (125..160).contains(p));
+            places.filter(|p| p % 7 != 0).collect()
+        };
+        assert_eq!((onward(100), onward(101)), (onward(102), onward(103)));
         // At the ends there is less around it.
         assert_eq!(first(&worth(&stops, 0, false), 3), [0, 1, 2]);
         assert_eq!(first(&worth(&stops, 720, false), 2), [719, 718]);

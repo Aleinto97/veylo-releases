@@ -183,8 +183,10 @@ struct State<T> {
     /// Those to be made ahead, the most useful first, and those of them passed over for now.
     soon: Vec<Soon>,
     passed: Vec<usize>,
-    /// Those nobody can make.
+    /// Those nobody can make, and those that found no place once they were
+    /// made: not before the film has moved on.
     never: Vec<usize>,
+    no_place: Vec<usize>,
     /// One is being made ahead, and the next one not before then.
     ahead: bool,
     not_before: Option<Instant>,
@@ -217,7 +219,7 @@ impl<T> State<T> {
         }
         let open = |s: &Soon| {
             let i = s.still;
-            let settled = [&self.passed, &self.never, &self.doing];
+            let settled = [&self.passed, &self.never, &self.no_place, &self.doing];
             !(self.packed.contains_key(&i) || settled.iter().any(|v| v.contains(&i)))
         };
         let mut ranked = self.soon.iter().copied().zip(0..);
@@ -248,6 +250,9 @@ impl<T> State<T> {
                 break;
             };
             self.weighs -= self.packed.remove(&least).map_or(0, |g| g.len());
+            if least == i {
+                self.no_place.push(i);
+            }
         }
     }
     fn next(&self) -> Option<usize> {
@@ -330,6 +335,7 @@ impl<T: Send + Sync + 'static> Stills<T> {
                 soon: Vec::new(),
                 passed: Vec::new(),
                 never: Vec::new(),
+                no_place: Vec::new(),
                 ahead: false,
                 not_before: None,
                 calm: false,
@@ -384,8 +390,9 @@ impl<T: Send + Sync + 'static> Stills<T> {
             return;
         }
         let mut st = self.0.lock();
-        if st.wanted.is_empty() {
+        if st.wanted.is_empty() && st.middle != middle {
             st.middle = middle;
+            st.no_place.clear();
         }
         st.soon = soon;
         st.passed.clear();
@@ -692,9 +699,12 @@ fn make_ahead<T>(shared: &Shared<T>, maker: &mut Option<Maker>, soon: Soon, rank
         Early::Never
     });
     let took = began.elapsed();
+    let notes = maker.as_ref().and_then(|m| m.notes.as_ref());
+    let loaded = notes.map_or(0, |n| n.take_loaded());
     let mut st = shared.lock();
     st.doing.retain(|d| *d != i);
     st.ahead = false;
+    st.loaded += loaded;
     let rest = match made {
         Early::Made(packed) => {
             log::debug!(
@@ -705,7 +715,6 @@ fn make_ahead<T>(shared: &Shared<T>, maker: &mut Option<Maker>, soon: Soon, rank
             st.here += 1;
             if !here {
                 st.unread_ahead = 0;
-                st.loaded += shared.film.usual.load(Ordering::Relaxed);
             }
             st.put_away(i, packed);
             took.mul_f32(if rank < FIRST {
@@ -1096,7 +1105,15 @@ mod tests {
         stills.prepare(0, soon(&[8], true), true);
         until("loaded for itself", || stills.at_hand(8, 0.) == Some(8));
         assert!(server.state.seen().len() > asked);
-        assert!(stills.0.lock().loaded > 0);
+        // What came is counted, in whole blocks.
+        let ranges = server.state.ranges();
+        let bytes = |r: &String| {
+            let (from, to) = r.strip_prefix("bytes=")?.split_once('-')?;
+            Some(to.parse::<u64>().ok()? + 1 - from.parse::<u64>().ok()?)
+        };
+        let own: u64 = ranges[asked..].iter().filter_map(bytes).sum();
+        assert!(own > 0);
+        assert_eq!(stills.0.lock().loaded, own);
     }
 
     /// Found on a television: whoever moved on before a still was ready got none ever after.
@@ -1337,5 +1354,46 @@ mod tests {
         assert!(all <= 4 * NOT_AHEAD as usize, "{all}");
         assert!(last > RETRY * 8, "longer each time: {last:?}");
         assert!(stills.0.lock().unread_ahead >= NOT_AHEAD);
+    }
+
+    /// Regression: one that weighed more than there was room for was put away, thrown out and made
+    /// again, for as long as the film stood.
+    #[test]
+    fn one_without_a_place_is_not_made_again_and_again() {
+        let Some((source, path)) = local("no-place.mkv") else {
+            return;
+        };
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = made.clone();
+        let light = move |f: &VideoFrame| {
+            count.fetch_add(1, Ordering::Relaxed);
+            light(f)
+        };
+        // The fifth weighs more than the others.
+        let heavy = 40 + 16 * 5;
+        let pack = move |light: &u32| Some(vec![0; if light.abs_diff(heavy) <= 1 { 12 } else { 8 }]);
+        let wish = Wish {
+            width: 160,
+            keep: 8,
+            make: Box::new(light),
+            ready: Box::new(|| {}),
+            pack: Some(Pack {
+                pack: Box::new(pack),
+                unpack: Box::new(|_| None),
+                most: 41,
+            }),
+        };
+        let stills = Stills::new(&source, wish);
+        for _ in 0..20 {
+            stills.prepare(1, soon(&[1, 2, 3, 4, 5], false), true);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        until("all are made", || made.load(Ordering::Relaxed) >= 5);
+        assert_eq!(made.load(Ordering::Relaxed), 5);
+        assert_eq!(stills.0.lock().no_place, [5]);
+        // Once the film has moved on it is tried again.
+        stills.prepare(2, soon(&[1, 2, 3, 4, 5], false), true);
+        until("one more", || made.load(Ordering::Relaxed) == 6);
+        remove(&path);
     }
 }

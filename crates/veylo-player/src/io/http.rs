@@ -536,6 +536,10 @@ struct Fetcher {
     given_up: AtomicBool,
     /// The length of the file it opened (0: not known yet).
     len: AtomicU64,
+    /// It may replace the client that all share. Not one beside a film: the
+    /// thread of a client has the priority of the one that made it, and those
+    /// that read beside a film have a low one.
+    resets: bool,
     requests: AtomicU64,
     /// Failed attempts tried again (diagnostics).
     retries: AtomicU64,
@@ -640,11 +644,8 @@ impl Fetcher {
     /// Drops the connection pool: later requests open fresh connections.
     /// Requests in flight keep their (old) client.
     fn reset_client(&self) {
-        if reset_shared_client(
-            self.spec.loopback,
-            self.spec.timeout,
-            self.client_gen.load(Ordering::Relaxed),
-        ) {
+        let seen = self.client_gen.load(Ordering::Relaxed);
+        if self.resets && reset_shared_client(self.spec.loopback, self.spec.timeout, seen) {
             self.client_resets.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2373,6 +2374,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         cookies: Cookies::default(),
         given_up: AtomicBool::new(false),
         len: AtomicU64::new(0),
+        resets: true,
         requests: AtomicU64::new(0),
         retries: AtomicU64::new(0),
         failed_requests: AtomicU64::new(0),

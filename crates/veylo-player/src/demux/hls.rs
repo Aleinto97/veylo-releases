@@ -186,6 +186,8 @@ fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 enum KeyTag {
     None,
     Aes128 { uri: Location, iv: Option<[u8; 16]> },
+    /// For the players of somebody else.
+    Foreign,
 }
 
 /// Parses an `IV=0x...` attribute (up to 32 hex digits, big-endian).
@@ -209,7 +211,8 @@ fn sequence_iv(sequence: u64) -> [u8; 16] {
 }
 
 /// Interprets `#EXT-X-KEY` attributes: `METHOD=NONE` or AES-128 with the
-/// `identity` key format; SAMPLE-AES and DRM key systems are rejected.
+/// `identity` key format. SAMPLE-AES and DRM key systems are not for this
+/// player; the same segments may have a key that is, in a tag beside it.
 fn parse_key(attrs: &[(String, String)], base: &Location) -> Result<KeyTag> {
     let method = attr(attrs, "METHOD").unwrap_or("NONE");
     if method.eq_ignore_ascii_case("NONE") {
@@ -217,9 +220,7 @@ fn parse_key(attrs: &[(String, String)], base: &Location) -> Result<KeyTag> {
     }
     let identity = attr(attrs, "KEYFORMAT").is_none_or(|f| f.eq_ignore_ascii_case("identity"));
     if !method.eq_ignore_ascii_case("AES-128") || !identity {
-        return Err(err(
-            "SAMPLE-AES / DRM-encrypted HLS streams are not supported",
-        ));
+        return Ok(KeyTag::Foreign);
     }
     let uri = attr(attrs, "URI").ok_or_else(|| err("#EXT-X-KEY AES-128 without URI"))?;
     Ok(KeyTag::Aes128 {
@@ -228,10 +229,9 @@ fn parse_key(attrs: &[(String, String)], base: &Location) -> Result<KeyTag> {
     })
 }
 
-/// `#EXT-X-SESSION-KEY` only previews keys: AES-128 and NONE pass,
-/// anything else means the stream needs DRM.
-fn check_session_key(attrs: &[(String, String)], base: &Location) -> Result<()> {
-    parse_key(attrs, base).map(|_| ())
+/// What is said of a stream with nothing but [`KeyTag::Foreign`] keys.
+fn needs_drm() -> PlayerError {
+    err("SAMPLE-AES / DRM-encrypted HLS streams are not supported")
 }
 
 /// Parses a master or media playlist; URIs are resolved against `base`.
@@ -264,6 +264,10 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
     // The key as the segments share it (explicit IV only: an implicit IV
     // is the sequence number, which differs per segment).
     let mut key_shared: Option<Arc<SegmentKey>> = None;
+    // There is a key for somebody else, too; and whether any of those that a
+    // master names is one for us.
+    let mut foreign = false;
+    let mut session: Option<bool> = None;
 
     for line in lines {
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -328,10 +332,11 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
             let at = attr(&attrs, "TIME-OFFSET").and_then(|t| t.parse::<f64>().ok());
             start_offset = at.filter(|t| t.is_finite());
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
-            key = match parse_key(&parse_attributes(rest), base)? {
-                KeyTag::None => None,
-                KeyTag::Aes128 { uri, iv } => Some((uri, iv)),
-            };
+            match parse_key(&parse_attributes(rest), base)? {
+                KeyTag::None => (key, foreign) = (None, false),
+                KeyTag::Aes128 { uri, iv } => key = Some((uri, iv)),
+                KeyTag::Foreign => foreign = true,
+            }
             key_shared = key.as_ref().and_then(|(uri, iv)| {
                 iv.map(|iv| {
                     Arc::new(SegmentKey {
@@ -341,7 +346,9 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 })
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
-            check_session_key(&parse_attributes(rest), base)?;
+            // (They only tell beforehand which keys there will be.)
+            let usable = !matches!(parse_key(&parse_attributes(rest), base)?, KeyTag::Foreign);
+            session = Some(session.unwrap_or(false) || usable);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = parse_attributes(rest);
             let uri = attr(&attrs, "URI").ok_or_else(|| err("#EXT-X-MAP without URI"))?;
@@ -415,6 +422,9 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 text_group: attr(&attrs, "SUBTITLES").map(str::to_string),
             });
         } else {
+            if foreign && key.is_none() {
+                return Err(needs_drm());
+            }
             let location = base.resolve(line)?;
             if pending_disc {
                 discontinuity += 1;
@@ -467,6 +477,9 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
             });
             start += d;
         }
+    }
+    if session == Some(false) {
+        return Err(needs_drm());
     }
     if !master.variants.is_empty() {
         return Ok(Playlist::Master(master));
@@ -796,6 +809,16 @@ mod tests {
                 "demux error: SAMPLE-AES / DRM-encrypted HLS streams are not supported"
             );
         }
+        // Regression: a key for other players beside the plain one made the
+        // whole list unplayable.
+        let both = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x1\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"pr\",KEYFORMAT=\"com.microsoft.playready\"\n\
+            #EXTINF:2,\na.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\nb.ts\n";
+        let Playlist::Media(list) = parse_playlist(both, &url("https://h/v.m3u8")).unwrap() else {
+            panic!()
+        };
+        let keys: Vec<_> = list.segments.iter().map(|s| s.key.as_ref().map(|k| &k.uri)).collect();
+        assert_eq!(keys, [Some(&url("https://h/k")), None]);
         let master = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n";
         assert!(parse_playlist(master, &url("https://h/m.m3u8")).is_err());
         let session = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"k\"\n\

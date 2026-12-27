@@ -187,9 +187,19 @@ const RIPPLE: Duration = Duration::from_millis(650);
 const LEVEL_PILL: Duration = Duration::from_millis(900);
 /// Seconds the film has ahead of itself before the line also brings its stills while it plays.
 const SPARE: f64 = 8.;
-/// Whether the line has room for them: the film has enough ahead of itself, or as much as is kept.
+/// Whether the line has room for one that somebody points at: the film has enough ahead of itself,
+/// or as much as is kept, or it is a file here and needs no line.
 fn spares(s: &EngineState) -> bool {
-    s.paused || s.buffered_ahead_secs >= SPARE || is_full(s)
+    s.paused || s.http_stats.is_none() || s.buffered_ahead_secs >= SPARE || is_full(s)
+}
+/// Whether it has room for those nobody asked for: on one that brings little more than the film
+/// takes, its reserve grows first.
+fn spares_much(s: &EngineState) -> bool {
+    let Some(h) = &s.http_stats else { return true };
+    let left = s.duration_secs - s.position_secs;
+    let film = h.remaining_bytes as f64 / left.max(1.);
+    let fast = left > 0. && h.line_bps as f64 >= 2. * film;
+    s.paused || is_full(s) || s.buffered_ahead_secs >= SPARE && fast
 }
 /// Whether as much of the stream is kept ahead as there is room for.
 fn is_full(s: &EngineState) -> bool {
@@ -1709,7 +1719,7 @@ impl Session {
         // The frames somebody may want next are made while the film plays.
         if self.seen && !s.buffering && !s.ended && !self.in_pip {
             let at = self.remote.scrub.map_or(now_said.shown, |c| c.target);
-            let state = (at, s.paused, spares(s));
+            let state = (at, s.paused, spares_much(s));
             let lines = || self.said.lines(&now_said);
             self.frames
                 .prepare(handle.still_source(), ui.ctx(), state, lines);
@@ -6849,6 +6859,38 @@ mod tests {
         assert!(wake.changed(&s));
         s.subtitle_text = None;
         assert!(wake.changed(&s));
+    }
+
+    /// Regression: a film from the disk never had "room on the line" for a picture over the bar,
+    /// and on a line that just carries a film the pictures nobody asked for kept its reserve low.
+    #[test]
+    fn pictures_take_the_line_only_where_there_is_more_than_the_film_needs() {
+        use super::*;
+        let mut s = EngineState {
+            loaded: true,
+            duration_secs: 3700.,
+            position_secs: 100.,
+            buffered_ahead_secs: 0.16,
+            ..Default::default()
+        };
+        assert!(spares(&s) && spares_much(&s), "it is a file");
+        let mut line = |secs: f64, times: f64, ahead: u64| {
+            s.buffered_ahead_secs = secs;
+            s.http_stats = Some(veylo_player::io::HttpStats {
+                remaining_bytes: 3600 * 1_000_000,
+                line_bps: (times * 1e6) as u64,
+                ram_capacity_bytes: 64 << 20,
+                prefetch_ahead_bytes: ahead,
+                ..Default::default()
+            });
+            (spares(&s), spares_much(&s))
+        };
+        assert_eq!(line(3., 5., 0), (false, false));
+        assert_eq!(line(8., 1.15, 4 << 20), (true, false), "the reserve grows first");
+        assert_eq!(line(8., 2.1, 4 << 20), (true, true));
+        assert_eq!(line(8., 1.15, 40 << 20), (true, true), "until it is full");
+        s.paused = true;
+        assert!(spares(&s) && spares_much(&s));
     }
 
     /// Regression: downloads and the next episode took the line from a film that had little ahead.

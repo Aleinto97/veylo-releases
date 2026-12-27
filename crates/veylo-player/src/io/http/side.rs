@@ -15,6 +15,8 @@ pub(crate) type Blocks = Vec<(u64, Block)>;
 pub(crate) struct SideNotes {
     /// Bytes to be read from where it goes next, as far as known.
     expected: AtomicU64,
+    /// Bytes its requests brought since that was asked last.
+    loaded: AtomicU64,
     used: Mutex<Blocks>,
 }
 impl SideNotes {
@@ -22,6 +24,10 @@ impl SideNotes {
     pub fn expect(&self, bytes: u64) {
         self.expected.store(bytes, Ordering::Relaxed);
         self.blocks().clear();
+    }
+    /// What was loaded, in whole blocks, since this was asked last.
+    pub fn take_loaded(&self) -> u64 {
+        self.loaded.swap(0, Ordering::Relaxed)
     }
     /// The blocks read since.
     pub fn take_used(&self) -> Blocks {
@@ -119,6 +125,7 @@ impl Fetcher {
             cookies: self.cookies.clone(),
             given_up: AtomicBool::new(false),
             len: AtomicU64::new(self.len.load(Ordering::Relaxed)),
+            resets: false,
             requests: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             failed_requests: AtomicU64::new(0),
@@ -188,6 +195,7 @@ impl SideReader {
         // on: it counts there, block by block.)
         let counted = |size: usize| {
             self.shared.downloaded.fetch_add(size as u64, Ordering::Relaxed);
+            self.notes.loaded.fetch_add(size as u64, Ordering::Relaxed);
             vec![0; size]
         };
         let blocks = fetcher

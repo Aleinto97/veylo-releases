@@ -136,20 +136,21 @@ impl Trails {
             self.forget(&oldest);
         }
     }
-    /// The number of a title's next file. No number comes twice, not even for a title that was
-    /// forgotten: its last pictures may still be on screen.
-    fn next(&mut self, name: &str) -> u32 {
-        let t = self.all.entry(name.to_owned()).or_default();
+    /// The number of a title's next file, if the title is here. No number comes twice, not even for
+    /// one that was forgotten: its last pictures may still be on screen.
+    fn next(&mut self, name: &str) -> Option<u32> {
+        let t = self.all.get_mut(name)?;
         if t.next == 0 {
             t.next = u32::try_from(now()).unwrap_or(1);
         }
         t.next += 1;
-        t.next - 1
+        Some(t.next - 1)
     }
     /// The picture in `file` joins the title's; returns those that go for it. A title that was
     /// forgotten meanwhile stays so.
     fn add(&mut self, name: &str, place: &Place, bars: f32, file: u32) -> Vec<u32> {
-        let Some(t) = self.all.get_mut(name) else {
+        // (One that came back since counts on from another number.)
+        let Some(t) = self.all.get_mut(name).filter(|t| file < t.next) else {
             return vec![file];
         };
         t.take(Print {
@@ -257,11 +258,17 @@ pub fn trail_left(m: &Media, place: &Place, asleep: bool) {
         t.save();
     }
 }
-/// One more picture of the film, as it was at `place`. Blocking: call off the UI thread, which is
-/// not held up by the writing.
-pub fn trail_print(m: &Media, place: &Place, bars: f32, jpeg: &[u8]) {
+/// The number of the film's next picture, asked for when that is ordered: it takes a moment until
+/// it is made, and a title that is removed meanwhile keeps none. `None`: it left nothing.
+pub fn trail_order(m: &Media) -> Option<u32> {
+    trails()?.next(&name(m))
+}
+/// The picture ordered as number `file`, of the film as it was at `place`. Blocking: call off the
+/// UI thread, which is not held up by the writing.
+pub fn trail_print(m: &Media, place: &Place, bars: f32, jpeg: &[u8], file: u32) {
     let name = name(m);
-    let Some((dir, file)) = trails().map(|mut t| (t.dir.clone(), t.next(&name))) else {
+    let known = trails().map(|t| (t.dir.clone(), t.all.contains_key(&name)));
+    let Some((dir, true)) = known else {
         return;
     };
     let path = |file| dir.join(file_name(&name, file));
@@ -349,7 +356,8 @@ mod tests {
     impl Trails {
         /// As [`trail_print`] does it.
         fn print(&mut self, name: &str, place: Place, bars: f32) {
-            let file = self.next(name);
+            self.all.entry(name.to_owned()).or_default();
+            let file = self.next(name).unwrap();
             write_private_file(&self.dir.join(file_name(name, file)), b"jpeg").unwrap();
             let gone = self.add(name, &place, bars, file);
             self.drop_files(name, &gone);
@@ -385,9 +393,11 @@ mod tests {
         assert_eq!(again.all["a"].frame("tt1", 40 * MINUTE), None);
         assert_eq!(again.all["a"].frame("tt2", 15 * MINUTE), None);
         // Forgotten while one more was being written: it stays forgotten.
-        let late = t.next("a");
+        let late = t.next("a").unwrap();
         t.forget("a");
         assert_eq!(t.add("a", &place("tt1", 17, 0), 0., late), [late]);
+        // (Its number was asked for when it was still there; now there is none.)
+        assert_eq!(t.next("a"), None);
         assert!(t.all.is_empty());
         let left: Vec<_> = std::fs::read_dir(&t.dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "{left:?}");

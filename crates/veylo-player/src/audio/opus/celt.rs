@@ -750,9 +750,8 @@ impl CeltDecoder {
     }
 
     /// Pitch-based concealment for voiced lost frames: repeats the last
-    /// detected pitch cycle with a Princen-Bradley overlap crossfade at the
-    /// frame start, a smooth per-sample amplitude fade, and a windowed tail
-    /// for seamless recovery on the next frame.
+    /// detected pitch cycle with a smooth per-sample amplitude fade. It joins
+    /// the frame before and the next one the way two inverse MDCTs do.
     fn decode_lost_pitch(&mut self, n: usize, lm: usize, out_off: usize, period: usize) {
         let c = self.channels;
         let start = self.start;
@@ -773,40 +772,38 @@ impl CeltDecoder {
         // consecutive lost frames, so ramp by the relative gain ratio.
         let g_rel = if g_start > 1e-6 { g_end / g_start } else { 0.0 };
         let inv_n = 1.0 / n as f32;
-        let overlap = OVERLAP.min(n);
+        debug_assert!(n >= OVERLAP);
 
         for ch in 0..c {
             let mem = &mut self.decode_mem[ch * BUF_LEN..(ch + 1) * BUF_LEN];
             // Copy one pitch cycle into pre-allocated scratch (`self.freq`).
             let cycle = &mut self.freq[..period];
             cycle.copy_from_slice(&mem[out_off - period..out_off]);
-
-            let mut phase = 0usize;
-            for i in 0..overlap {
-                let g = 1.0 + (g_rel - 1.0) * (i as f32 * inv_n);
-                let w_fwd = WINDOW120[i];
-                let w_rev = WINDOW120[OVERLAP - 1 - i];
-                let p = g * cycle[phase];
-                mem[out_off + i] = mem[out_off + i] * w_rev + p * (w_fwd * w_fwd);
-                phase += 1;
-                if phase == period {
-                    phase = 0;
-                }
+            // How the sound goes on.
+            let goes_on = |i: usize| {
+                let g = 1.0 + (g_rel - 1.0) * (i.min(n) as f32 * inv_n);
+                g * cycle[i % period]
+            };
+            // The end of the frame before lies there folded in half, as an
+            // inverse MDCT leaves it: it only adds up with what goes on when
+            // that is folded too.
+            for i in 0..OVERLAP / 2 {
+                let j = OVERLAP - 1 - i;
+                let (w1, w2) = (WINDOW120[i], WINDOW120[j]);
+                let before = mem[out_off + i];
+                let now = w2 * goes_on(j) - w1 * goes_on(i);
+                mem[out_off + i] = before * w2 - now * w1;
+                mem[out_off + j] = before * w1 + now * w2;
             }
-            for i in overlap..n {
-                let g = 1.0 + (g_rel - 1.0) * (i as f32 * inv_n);
-                mem[out_off + i] = g * cycle[phase];
-                phase += 1;
-                if phase == period {
-                    phase = 0;
-                }
+            for i in OVERLAP..n {
+                mem[out_off + i] = goes_on(i);
             }
-            for i in 0..OVERLAP {
-                mem[out_off + n + i] = g_rel * cycle[phase] * WINDOW120[OVERLAP - 1 - i];
-                phase += 1;
-                if phase == period {
-                    phase = 0;
-                }
+            // The same for the frame that comes next.
+            for i in 0..OVERLAP / 2 {
+                let j = OVERLAP - 1 - i;
+                let (w1, w2) = (WINDOW120[i], WINDOW120[j]);
+                mem[out_off + n + i] = w2 * goes_on(n + i) + w1 * goes_on(n + j);
+                mem[out_off + n + j] = 0.0;
             }
         }
 
@@ -1537,11 +1534,16 @@ mod plc_tests {
                 mem[i] = s - PREEMPH * prev;
                 prev = s;
             }
-            for i in 0..OVERLAP {
+            // The overlap, folded as the inverse MDCT leaves it.
+            let mut next = [0.0f32; OVERLAP];
+            for (i, pre) in next.iter_mut().enumerate() {
                 let s = amp * (omega * (DECODE_BUFFER_SIZE + i) as f32).sin();
-                let pre = s - PREEMPH * prev;
-                mem[DECODE_BUFFER_SIZE + i] = pre * WINDOW120[OVERLAP - 1 - i];
+                *pre = s - PREEMPH * prev;
                 prev = s;
+            }
+            for i in 0..OVERLAP / 2 {
+                let j = OVERLAP - 1 - i;
+                mem[DECODE_BUFFER_SIZE + i] = WINDOW120[j] * next[i] + WINDOW120[i] * next[j];
             }
             if ch == 0 {
                 prev_s = amp * (omega * (DECODE_BUFFER_SIZE - 1) as f32).sin();
@@ -1583,6 +1585,13 @@ mod plc_tests {
             boundary_delta < max_step,
             "boundary discontinuity {boundary_delta} >= {max_step}"
         );
+
+        // Regression: the join was a click, up to half the level off.
+        let tone = |i: usize| (amp / 32_768.0) * (omega * (DECODE_BUFFER_SIZE + i) as f32).sin();
+        for (i, v) in pcm.iter().enumerate().take(240) {
+            let off = (v - tone(i)).abs() / (amp / 32_768.0);
+            assert!(off < 0.05, "sample {i}: {off}");
+        }
 
         // High correlation with the expected sine continuation.
         let mut num = 0.0f32;

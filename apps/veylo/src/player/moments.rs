@@ -204,6 +204,10 @@ impl Moments {
             return;
         }
         self.last = at;
+        let Some(file) = backend::trail_order(media) else {
+            self.busy.store(false, Relaxed);
+            return;
+        };
         let (source, busy, ctx) = (source.clone(), self.busy.clone(), self.ctx.clone());
         let (media, place) = (media.clone(), place.clone());
         MAKING.fetch_add(1, Relaxed);
@@ -211,7 +215,7 @@ impl Moments {
             .name("veylo-moment".into())
             .spawn(move || {
                 let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    make(&media, place, &source)
+                    make(&media, place, &source, file)
                 }));
                 busy.store(false, Relaxed);
                 MAKING.fetch_sub(1, Relaxed);
@@ -244,7 +248,7 @@ fn touched(ctx: &egui::Context) -> bool {
 
 /// Makes and keeps the last key picture before `place`, or one a little earlier when that one
 /// shows nothing.
-fn make(media: &Media, place: backend::Place, source: &StillSource) -> bool {
+fn make(media: &Media, place: backend::Place, source: &StillSource, file: u32) -> bool {
     step_back();
     let mut i = source.before(place.at as f64 / 1000.);
     for _ in 0..4 {
@@ -265,7 +269,7 @@ fn make(media: &Media, place: backend::Place, source: &StillSource) -> bool {
             at: (source.times()[i] * 1000.).ceil() as i64,
             ..place
         };
-        backend::trail_print(media, &place, seen.bars, &jpeg);
+        backend::trail_print(media, &place, seen.bars, &jpeg, file);
         return true;
     }
     false
