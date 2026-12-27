@@ -148,6 +148,7 @@ impl VaapiVp9Decoder {
                 display.vendor()
             )));
         }
+        let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-vp9 ({}, {})", display.device_path, display.vendor());
         Ok(Self {
             session: None,
@@ -163,7 +164,7 @@ impl VaapiVp9Decoder {
             seek_floor: None,
             available_profiles,
             track_signal: ColorSignal::from_track(track),
-            zc: ZeroCopy::new(),
+            zc,
             display,
         })
     }

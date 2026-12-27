@@ -76,7 +76,14 @@ struct Core {
     /// Counts sessions: a window that arrives for one that ended meanwhile goes back.
     session: u64,
     info: DrawInfo,
+    /// Pictures in a row that took the GPU too long.
+    heavy: u32,
 }
+
+/// Longer than this for one picture (ms) the GPU cannot keep up with a film, and so many in a row
+/// are no hiccup.
+const HEAVY_MS: f32 = 25.0;
+const HEAVY_PICTURES: u32 = 12;
 
 // SAFETY: `taken` holds a window pointer with its own reference, only handed to the output and
 // back to the provider; `frame` is `Send`.
@@ -102,11 +109,15 @@ impl HdrLayer {
         self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The layer's turn with a new picture (the session's frame thread).
-    pub fn submit(&self, frame: EngineFrame) -> Shown {
+    /// The layer's turn with a new picture (the session's frame thread). `current`: whether its
+    /// film is still on, asked with the layer in hand.
+    pub fn submit(&self, frame: EngineFrame, current: &dyn Fn() -> bool) -> Shown {
         let d = layer::display();
         let wanted = WindowSignal::of_frame(&frame, d.hdr10 || d.hdr10_plus, d.hlg);
         let mut core = self.core();
+        if !current() {
+            return Shown::Refused(frame);
+        }
         let Some(signal) = wanted.filter(|_| !core.failed && d.known && !turned_off()) else {
             let old = release(&mut core);
             drop(core);
@@ -146,14 +157,18 @@ impl HdrLayer {
             }
             // SAFETY: the window `take` acquired for us; nothing else renders into it until it
             // is given back (the provider's hand-over).
-            match unsafe { EglWindowOutput::new(taken.window, signal) } {
+            let buffers = crate::video_layer::buffers_for((w, h), d.panel);
+            match unsafe { EglWindowOutput::new(taken.window, signal, buffers) } {
                 Ok(mut out) => {
                     out.set_settings(core.settings);
                     eprintln!(
-                        "veylo: HDR picture drawn on the video layer ({}, {}-bit)",
+                        "veylo: HDR picture drawn on the video layer ({}, {}-bit, {}x{})",
                         signal.label(),
-                        out.bits()
+                        out.bits(),
+                        buffers.0,
+                        buffers.1
                     );
+                    core.heavy = 0;
                     core.output = Some(Output(out));
                     core.taken = Some(taken);
                 }
@@ -174,6 +189,17 @@ impl HdrLayer {
             Ok(info) => {
                 core.info = info;
                 core.dirty = false;
+                // A television's graphics may be too slow for its own panel's pixels.
+                core.heavy = match info.gpu_ms.is_some_and(|ms| ms > HEAVY_MS) {
+                    true => core.heavy + 1,
+                    false => 0,
+                };
+                if core.heavy == HEAVY_PICTURES {
+                    if let Some(out) = core.output.as_mut() {
+                        out.0.halve();
+                        eprintln!("veylo: too much for the GPU: HDR is drawn at half the size");
+                    }
+                }
                 let first = !std::mem::replace(&mut core.shown, true);
                 layer::presented(veylo_player::time::host_clock_ns());
                 set_signal(Some(signal));

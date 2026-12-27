@@ -441,6 +441,7 @@ impl VaapiAv1Decoder {
                 display.vendor()
             )));
         }
+        let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-av1 ({}, {})", display.device_path, display.vendor());
         let mut dec = Self {
             session: None,
@@ -460,7 +461,7 @@ impl VaapiAv1Decoder {
             available_profiles,
             track_signal: ColorSignal::from_track(track),
             obu_hdr: HdrMetadata::default(),
-            zc: ZeroCopy::new(),
+            zc,
             display,
         };
         // av1C (MP4 / Matroska): its configOBUs carry the sequence header

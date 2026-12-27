@@ -164,6 +164,17 @@ pub(super) struct ZeroCopy {
 }
 
 impl ZeroCopy {
+    /// For surfaces decoded by the card with this DRM node. Another card cannot show them where
+    /// they are (its driver takes no other maker's buffers): they are copied, as without it.
+    pub fn on(card: &str) -> Self {
+        let mut zc = Self::new();
+        if super::drawing_card().is_some_and(|drawing| drawing != card) {
+            log::info!("hwdec: {card} decodes, another card draws: pictures are copied");
+            zc.support = ExportSupport::Unsupported;
+        }
+        zc
+    }
+
     pub fn new() -> Self {
         Self {
             active: false,

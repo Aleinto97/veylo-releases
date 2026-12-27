@@ -639,6 +639,14 @@ pub fn parse_deep_link(raw: &str) -> Option<Link> {
         .map(Link::Addon)
 }
 
+/// The link to a title's page, as [`parse_deep_link`] takes it.
+#[cfg(not(target_os = "android"))]
+pub fn title_link(kind: &str, id: &str) -> Option<String> {
+    let mut page = url::Url::parse("https://page.invalid").ok()?;
+    page.path_segments_mut().ok()?.extend(["detail", kind, id]);
+    Some(format!("stremio://{}", page.path()))
+}
+
 /// Stremio's documented links into its own pages; those Veylo has no page for are left alone.
 fn stremio_page(page: &str) -> Option<Link> {
     let url = url::Url::parse(&format!("https://page.invalid/{page}")).ok()?;
@@ -1426,6 +1434,11 @@ mod tests {
             Some("https://addons.example/cfg/manifest.json")
         );
         assert_eq!(parse_deep_link("https://example.com/not-a-deep-link"), None);
+        for id in ["tt0111161", "kitsu:1/2", "a b+c?d#e"] {
+            let link = title_link("series", id).unwrap();
+            let same = Link::Title("series".into(), id.into());
+            assert_eq!(parse_deep_link(&link), Some(same), "{link}");
+        }
         assert_eq!(
             parse_deep_link("veylo://install?url=http%3A%2F%2F127.0.0.1%3A7000%2Fmanifest.json"),
             None

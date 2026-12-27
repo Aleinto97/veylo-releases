@@ -2163,6 +2163,11 @@ impl D3d11Renderer {
         let _ = unsafe { WaitForSingleObjectEx(handle, LATENCY_WAIT_MS, false) };
     }
 
+    /// The last draw was skipped because nothing of the window is to be seen.
+    pub fn is_occluded(&self) -> bool {
+        matches!(&self.target, Target::Window(window) if window.occluded)
+    }
+
     /// While the window is occluded, `true`: skip this frame's upload and
     /// draw (and its present). A `DXGI_PRESENT_TEST` present probes at most
     /// every [`OCCLUSION_PROBE_INTERVAL`]; once the window shows again (or

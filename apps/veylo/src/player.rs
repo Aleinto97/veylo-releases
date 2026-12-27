@@ -472,6 +472,8 @@ pub struct Session {
     seen: bool,
     /// When its first picture came.
     seen_at: Option<Instant>,
+    /// The first frame of the interface with a picture in it is over.
+    shown: bool,
     /// When the interface drew it last: a hidden window draws nothing.
     drawn: Instant,
     /// Seconds of film played in all.
@@ -710,6 +712,7 @@ impl Session {
             profile: crate::profile_enabled().then(Profile::default),
             seen: false,
             seen_at: None,
+            shown: false,
             drawn: Instant::now(),
             played: 0.,
             unreached: false,
@@ -816,7 +819,7 @@ impl Session {
         } = *starting;
         let presenter = &self.presenter;
         self.id = SESSION.fetch_add(1, Relaxed) + 1;
-        presenter.reset_for_new_session();
+        let number = presenter.reset_for_new_session();
         // Settings' HDR curve and target, gamut, sharpening and debanding.
         presenter.set_settings(playback::config::render_settings(
             presenter.settings(),
@@ -875,7 +878,7 @@ impl Session {
                                     }
                                     video_link::Pumped::Gpu(frame) => frame,
                                 };
-                                let first = target.submit_frame(frame);
+                                let first = target.submit_frame(frame, number);
                                 if captions.changed(&watch.state_arc()) || first {
                                     // Not `request_repaint()`: egui runs two passes for each of
                                     // those, which would draw every picture twice.
@@ -1322,11 +1325,14 @@ impl Session {
         if self.seen {
             return;
         }
-        let drawn = self.presenter.counters().uploaded > 0 || self.presenter.has_frame();
+        let drawn = self.presenter.has_shown();
         let heard = s.loaded && s.codec.is_empty() && !s.buffering;
         if drawn || heard && s.position_secs > self.start + 0.5 {
             self.seen = true;
             self.seen_at = Some(Instant::now());
+        }
+        if drawn && !self.dmabuf {
+            self.presenter.copies_drew();
         }
     }
 
@@ -1710,14 +1716,12 @@ impl Session {
             presenter.warm_up(s.transfer);
         }
         let counters = presenter.counters();
-        if !self.seen
-            && (counters.uploaded > 0
-                || presenter.has_frame()
-                || self.fallback.is_some()
-                || under_layer)
-        {
-            self.seen = true;
-            self.seen_at = Some(Instant::now());
+        if !self.seen {
+            if presenter.has_frame() || self.fallback.is_some() {
+                // It is painted with this frame: the next one knows whether that worked.
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        } else if !std::mem::replace(&mut self.shown, true) {
             // How this stream reaches the screen: zero-copy or copied, HDR or tone-mapped, why.
             #[cfg(windows)]
             eprintln!("{}", presenter.video_path_line(s.transfer));

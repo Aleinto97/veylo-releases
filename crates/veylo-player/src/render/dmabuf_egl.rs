@@ -360,6 +360,7 @@ type PfnGetPlatformDisplayExt =
     unsafe extern "C" fn(EglEnum, *mut c_void, *const EglInt) -> EglDisplay;
 type PfnQueryDevicesExt = unsafe extern "C" fn(EglInt, *mut EglDevice, *mut EglInt) -> EglBoolean;
 type PfnQueryDeviceStringExt = unsafe extern "C" fn(EglDevice, EglInt) -> *const c_char;
+type PfnQueryDisplayAttribExt = unsafe extern "C" fn(EglDisplay, EglInt, *mut isize) -> EglBoolean;
 type PfnChooseConfig = unsafe extern "C" fn(
     EglDisplay,
     *const EglInt,
@@ -406,6 +407,8 @@ struct EglApi {
     get_platform_display_ext: Option<PfnGetPlatformDisplayExt>,
     query_devices_ext: Option<PfnQueryDevicesExt>,
     query_device_string_ext: Option<PfnQueryDeviceStringExt>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    query_display_attrib_ext: Option<PfnQueryDisplayAttribExt>,
     initialize: unsafe extern "C" fn(EglDisplay, *mut EglInt, *mut EglInt) -> EglBoolean,
     terminate: unsafe extern "C" fn(EglDisplay) -> EglBoolean,
     bind_api: unsafe extern "C" fn(EglEnum) -> EglBoolean,
@@ -460,6 +463,7 @@ impl EglApi {
                 get_platform_display_ext: fn_from_ptr(ext("eglGetPlatformDisplayEXT")),
                 query_devices_ext: fn_from_ptr(ext("eglQueryDevicesEXT")),
                 query_device_string_ext: fn_from_ptr(ext("eglQueryDeviceStringEXT")),
+                query_display_attrib_ext: fn_from_ptr(ext("eglQueryDisplayAttribEXT")),
                 initialize: core!("eglInitialize"),
                 terminate: core!("eglTerminate"),
                 bind_api: core!("eglBindAPI"),
@@ -485,6 +489,24 @@ impl EglApi {
                 _lib: lib,
             })
         }
+    }
+
+    /// The DRM render node of the graphics card behind `display`, where EGL says so.
+    #[cfg(target_os = "linux")]
+    fn card_of(&self, display: EglDisplay) -> Option<String> {
+        let (attrib, string) = (self.query_display_attrib_ext?, self.query_device_string_ext?);
+        let mut device: isize = 0;
+        // SAFETY: an initialised display and a valid out pointer; the string is EGL's own.
+        let node = unsafe {
+            if attrib(display, EGL_DEVICE_EXT, &mut device) == EGL_FALSE || device == 0 {
+                (self.get_error)();
+                return None;
+            }
+            cstr_lossy(string(device as EglDevice, EGL_DRM_RENDER_NODE_FILE_EXT))
+        };
+        // A software rasteriser has none, and leaves an error behind.
+        unsafe { (self.get_error)() };
+        (!node.is_empty()).then_some(node)
     }
 
     fn error(&self, what: &str) -> PlayerError {
@@ -4929,6 +4951,8 @@ pub struct EglDmaBufRenderer {
     /// Size and transfer of the last analysed stream: a change resets the
     /// tracker.
     analysis_stream: Option<(u32, u32, TransferFunction)>,
+    /// The picture measured last, and how.
+    analysed: Option<((u64, u64), Readback)>,
     /// Which field of an interlaced zero-copy frame to show now.
     field_clock: FieldClock,
     live_images: usize,
@@ -5029,6 +5053,8 @@ impl EglDmaBufRenderer {
             return Err(render_err("no EGL display"));
         }
         let (info, flavor) = collect_probe(Some(egl), gl, display, "current");
+        #[cfg(target_os = "linux")]
+        crate::hwdec::set_drawing_card(egl.card_of(display));
         let mut renderer = Self::build(Some(egl), gl, display, info, flavor, None)?;
         renderer.attached_context = (egl.get_current_context)();
         Ok(renderer)
@@ -5120,6 +5146,7 @@ impl EglDmaBufRenderer {
             dynamic_peak: None,
             peak_pending: false,
             analysis_stream: None,
+            analysed: None,
             field_clock: FieldClock::default(),
             live_images: 0,
             draw_info: Cell::new(DrawInfo::default()),
@@ -6002,6 +6029,55 @@ impl EglDmaBufRenderer {
         }
     }
 
+    /// The film is over: the decoder's pictures are let go. (EGL's images belong to the display:
+    /// any thread may ask, whatever context is current.)
+    pub fn release_pictures(&mut self) {
+        #[cfg(target_os = "android")]
+        self.release_native_images();
+        #[cfg(target_os = "linux")]
+        self.release_dmabuf_images();
+        self.last_upload = None;
+    }
+
+    /// And what textures and staging buffers still hold of it: a 4K film's are a hundred
+    /// megabytes. With the renderer's context current.
+    pub fn release_textures(&mut self) {
+        self.release_pictures();
+        let Ok(_current) = self.bind_owned() else {
+            return;
+        };
+        let gl = self.gl;
+        gl.drain_errors();
+        let planes = [&mut self.cpu_y, &mut self.cpu_uv].map(std::mem::take);
+        let bound = gl.integer(GL_TEXTURE_BINDING_2D);
+        let unpack = gl.integer(GL_PIXEL_UNPACK_BUFFER_BINDING);
+        unsafe {
+            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+            for plane in planes.iter().filter(|p| p.id != 0) {
+                (gl.delete_textures)(1, &plane.id);
+            }
+            // The last decoder picture is held by the textures it was shown through.
+            for tex in [self.y_tex, self.uv_tex].into_iter().filter(|t| *t != 0) {
+                (gl.bind_texture)(GL_TEXTURE_2D, tex);
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    1,
+                    1,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    std::ptr::null(),
+                );
+            }
+            (gl.bind_texture)(GL_TEXTURE_2D, bound as GLuint);
+            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, unpack as GLuint);
+        }
+        self.upload_ring.delete(gl);
+        gl.drain_errors();
+    }
+
     /// Paints the `vp_width` x `vp_height` area at the origin of the
     /// framebuffer bound now opaque black (before the first frame, after a
     /// stop). Scissor, clear colour and colour mask are restored; a zero
@@ -6113,7 +6189,13 @@ impl EglDmaBufRenderer {
         }
         self.prefetch_programs(Sampler::Planes, &spec)?;
         let timed = self.gpu_begin();
-        spec.analysis = self.analyze(Sampler::Planes, &spec, (frame.width, frame.height));
+        let picture = self.last_upload.map(|(id, ..)| (id.pts_bits, id.sample_hash));
+        spec.analysis = self.analyze(
+            Sampler::Planes,
+            &spec,
+            (frame.width, frame.height),
+            picture,
+        );
         let result = self
             .display_program(Sampler::Planes, &spec)
             .and_then(|program| {
@@ -6488,7 +6570,9 @@ impl EglDmaBufRenderer {
             dovi: frame.dovi.clone(),
         };
         self.prefetch_programs(sampler, &spec)?;
-        spec.analysis = self.analyze(sampler, &spec, (frame.display_width, frame.display_height));
+        let size = (frame.display_width, frame.display_height);
+        let picture = Some((frame.pts_secs.to_bits(), std::ptr::from_ref(frame) as u64));
+        spec.analysis = self.analyze(sampler, &spec, size, picture);
         let program = self.display_program(sampler, &spec)?;
         self.draw_with(&program, &spec, width, height, flip_y, "DMA-BUF draw")
     }
@@ -6687,11 +6771,16 @@ impl EglDmaBufRenderer {
     /// ([`Self::sync_analysis`]) read their own grid synchronously.
     /// `None` (static peak, no contrast recovery) for SDR, RGBA,
     /// passthrough, both features off, or when the driver cannot run it.
+    ///
+    /// `picture`: what tells the frame from any other. Drawn once more (the
+    /// controls fade over it, it is paused) it is not measured again: the peak
+    /// follows the pictures, not the screen's refreshes.
     fn analyze(
         &mut self,
         sampler: Sampler,
         spec: &DrawSpec,
         stream_size: (u32, u32),
+        picture: Option<(u64, u64)>,
     ) -> Option<HdrAnalysis> {
         self.peak_pending = false;
         let settings = self.settings;
@@ -6729,6 +6818,7 @@ impl EglDmaBufRenderer {
             self.peak_tracker.reset();
             self.readback.reset();
             self.analysis_stream = Some(stream);
+            self.analysed = None;
         }
         let mode = if !settings.dynamic_peak {
             // Contrast recovery alone reads the grid on the GPU only.
@@ -6742,11 +6832,23 @@ impl EglDmaBufRenderer {
             // first frame: its grid comes back with a later one.
             Readback::Async
         };
-        let grids = match self.run_analysis(&program, spec, mode) {
-            Ok(grids) => grids,
+        let this = picture.map(|p| (p, mode));
+        let measured = this.is_some() && self.analysed == this;
+        let grids = match mode {
+            // (Its own grid may still be on its way.)
+            Readback::Async if measured => Ok(self.grids_back()),
+            Readback::None if measured => Ok(Vec::new()),
+            _ => self.run_analysis(&program, spec, mode),
+        };
+        let grids = match grids {
+            Ok(grids) => {
+                self.analysed = this;
+                grids
+            }
             Err(e) => {
                 log::debug!("dmabuf_egl: luminance analysis skipped: {e}");
                 self.dynamic_peak = None;
+                self.analysed = None;
                 return None;
             }
         };
@@ -6895,6 +6997,22 @@ impl EglDmaBufRenderer {
             gl.check_routine("luminance analysis")?;
         }
         Ok(grids)
+    }
+
+    /// The grids of pictures measured before whose readback has completed since.
+    fn grids_back(&mut self) -> Vec<Vec<u8>> {
+        let gl = self.gl;
+        let bound = match self.exclusive_context {
+            true => 0,
+            false => gl.integer(GL_PIXEL_PACK_BUFFER_BINDING),
+        };
+        let mut grids = Vec::new();
+        // SAFETY: the renderer's context is current in a draw.
+        unsafe {
+            self.collect_readbacks(&mut grids);
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, bound as GLuint);
+        }
+        grids
     }
 
     /// Maps, copies and frees every queued grid of the current epoch whose
@@ -12604,6 +12722,21 @@ mod tests {
         let restart = live(&mut renderer, 250.0);
         assert!((240.0..=275.0).contains(&restart), "{restart}");
         assert!(gl.check("live readback").is_ok());
+        // Regression: a picture drawn again and again (the controls fade over it) moved the
+        // brightness on with each draw, though nothing in it had changed.
+        let dimmer = split_scene(size, 1500.0);
+        let mut again = || {
+            renderer
+                .render_cpu_to_current_fb(&dimmer, size.0, size.1, FitMode::Stretch)
+                .expect("the same picture");
+            unsafe { finish() };
+            renderer.dynamic_peak_nits().expect("peak")
+        };
+        again();
+        let settled = again();
+        for _ in 0..30 {
+            assert_eq!(again(), settled);
+        }
         // Offscreen captures stay synchronous and exact.
         drop(guard);
         renderer

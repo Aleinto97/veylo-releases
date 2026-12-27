@@ -884,12 +884,15 @@ pub struct App {
     spoken: crate::lang::Lang,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        presenter: crate::presenter::VideoPresenter,
+    ) -> Self {
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::instance::open();
         view::setup(&cc.egui_ctx);
         let (tx, rx) = crossbeam_channel::unbounded();
         let jobs = Jobs(tx, cc.egui_ctx.clone());
-        // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
-        let presenter = crate::presenter::VideoPresenter::init(cc);
         #[cfg(target_os = "android")]
         {
             crate::video_layer_android::init(&cc.egui_ctx);
@@ -3435,6 +3438,10 @@ impl eframe::App for App {
     }
     /// Also called while the window is hidden, unlike `ui`.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_os = "android"))]
+        if crate::gpu::device_lost() {
+            return self.start_anew();
+        }
         #[cfg(target_os = "macos")]
         crate::links_macos::wakes(ctx);
         #[cfg(any(windows, target_os = "linux"))]
@@ -3545,6 +3552,13 @@ impl eframe::App for App {
         if self.player.is_none() {
             self.freshen();
         }
+        // What the last film left in the graphics memory goes, now that it is over.
+        if self.player.is_none() {
+            let corner = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.));
+            if let Some(rest) = self.presenter.rest(corner) {
+                root.painter().add(rest);
+            }
+        }
         // In the dark the page is not there: nothing of it is drawn, and nothing takes a key.
         let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
         // A picture on a layer of its own under the window shows through a transparent panel.
@@ -3593,13 +3607,37 @@ impl eframe::App for App {
         [0., 0., 0., 1.]
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        self.leave();
+        // The GL renderer goes while eframe's context is still current.
+        self.presenter.destroy_gl();
+    }
+}
+impl App {
+    /// The graphics driver was replaced or fell over: Veylo starts anew, on the page of the film
+    /// that was on.
+    #[cfg(not(target_os = "android"))]
+    fn start_anew(&mut self) {
+        let on = self.launch.take().filter(|_| self.player.is_some());
+        let (mut link, mut file) = (None, None);
+        match on {
+            Some(Launch { source: Some((m, _)), .. }) => {
+                link = addons::title_link(&m.kind, &m.id);
+            }
+            Some(other) => {
+                file = Some(std::path::PathBuf::from(other.url)).filter(|path| path.is_file());
+            }
+            None => {}
+        }
+        self.leave();
+        crate::start_anew(link, file);
+    }
+    /// Everything is written that is to be there next time.
+    fn leave(&mut self) {
         let leaves_film = self.player.is_some();
         #[cfg(any(windows, target_os = "linux"))]
         crate::instance::close();
         self.player = None;
         crate::player::moments::settle(Duration::from_millis(1500));
-        // The GL renderer goes while eframe's context is still current.
-        self.presenter.destroy_gl();
         backend::runtime().unwrap().block_on(async {
             backend::flush_progress().await;
             if leaves_film {

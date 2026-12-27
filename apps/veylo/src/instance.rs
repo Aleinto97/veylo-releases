@@ -179,13 +179,16 @@ impl Desk {
             self.changed.notify_all();
         }
     }
+
+    fn open(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            (state.closed, state.window) = (false, None);
+        }
+    }
 }
 
 fn serve(listener: TcpListener, token: &str, desk: &Desk) {
     for socket in listener.incoming() {
-        if desk.state.lock().map_or(true, |s| s.closed) {
-            return;
-        }
         match socket {
             Ok(socket) => {
                 let _ = answer(&socket, token, desk);
@@ -261,6 +264,11 @@ pub fn close() {
     desk().close();
 }
 
+/// This copy has a window (again: it may have been closed and opened on the other renderer).
+pub fn open() {
+    desk().open();
+}
+
 /// Bring the window to the front, as far as the system lets an app do that: a Wayland desktop
 /// decides by itself what a request for attention does.
 pub fn raise(ctx: &egui::Context) {
@@ -325,6 +333,20 @@ mod tests {
         // Closing: the next start opens its own window.
         desk.close();
         assert!(!hand_over(dir.path(), &Request::Show));
+        // Its window was only opened again: it is asked as before.
+        desk.open();
+        let window = std::thread::spawn({
+            let (desk, ctx) = (desk.clone(), egui::Context::default());
+            move || loop {
+                if let Some(request) = desk.take(&ctx) {
+                    return request;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert!(hand_over(dir.path(), &Request::Show));
+        assert_eq!(window.join().unwrap(), Request::Show);
+        desk.close();
         // Another data folder is another Veylo.
         let other = tempfile::tempdir().unwrap();
         assert!(!hand_over(other.path(), &Request::Show));

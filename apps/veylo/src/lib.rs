@@ -221,7 +221,14 @@ pub fn run() {
         instance::listen(&dir);
     }
     #[cfg(target_os = "macos")]
-    links_macos::listen();
+    {
+        let kept = std::env::var(LINK_KEPT).ok();
+        std::env::remove_var(LINK_KEPT);
+        if let Some(link) = kept.and_then(|raw| addons::parse_deep_link(&raw)) {
+            keep_launch_link(link);
+        }
+        links_macos::listen();
+    }
     launch(Default::default());
 }
 #[cfg(not(target_os = "android"))]
@@ -230,9 +237,36 @@ fn keep_launch_link(link: addons::Link) {
         *slot = Some(link);
     }
 }
-/// Where [`start_over_with`] leaves the link.
-#[cfg(any(windows, target_os = "linux"))]
+/// Where [`start_over_with`] and [`start_anew`] leave the link.
+#[cfg(not(target_os = "android"))]
 const LINK_KEPT: &str = "VEYLO_LINK";
+/// Starts Veylo anew in this one's place, with a link or a file to open: the graphics device it
+/// drew with is gone, and no window can be opened again in this process.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn start_anew(link: Option<String>, file: Option<std::path::PathBuf>) {
+    /// So often in a row already.
+    const TIMES: &str = "VEYLO_ANEW";
+    /// One that ran for so long is no failure of the last attempt.
+    const RAN: std::time::Duration = std::time::Duration::from_secs(300);
+    let times = std::env::var(TIMES).ok().and_then(|t| t.parse::<u32>().ok());
+    let times = times.filter(|_| gpu::started().elapsed() < RAN).unwrap_or(0);
+    if times < 2 {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut next = std::process::Command::new(exe);
+            next.env(TIMES, (times + 1).to_string()).args(file);
+            if let Some(link) = link {
+                next.env(LINK_KEPT, link);
+            }
+            if next.spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+    }
+    start_failed(
+        tr!("The graphics driver stopped working. Start Veylo again; should it happen more often, install the latest driver."),
+        None,
+    );
+}
 /// An add-on's link can carry a key, and every user of a computer can read what a program was
 /// started with for as long as it runs: Veylo starts over without it and finds it in its
 /// environment, which is this user's alone. Returns when that did not work.
@@ -318,7 +352,9 @@ fn launch(mut opts: eframe::NativeOptions) {
         opts.viewport = opts.viewport.with_icon(icon);
     }
     #[cfg(feature = "webos")]
-    if let Err(e) = webos::run(|cc| picture_test::wrap(app::App::new(cc))) {
+    if let Err(e) = webos::run(|cc| {
+        picture_test::wrap(app::App::new(cc, presenter::VideoPresenter::init(cc)))
+    }) {
         start_failed(tr!("Veylo could not open its window."), Some(&e));
     }
     #[cfg(not(feature = "webos"))]
@@ -332,7 +368,14 @@ fn launch_eframe(mut opts: eframe::NativeOptions) {
     if let Err(e) = gpu::run_native(
         "Veylo",
         opts,
-        Box::new(|cc| Ok(picture_test::wrap(app::App::new(cc)))),
+        Box::new(|cc| {
+            // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
+            let presenter = presenter::VideoPresenter::init(cc);
+            if gpu::reopens() {
+                return Ok(Box::new(gpu::Nothing));
+            }
+            Ok(picture_test::wrap(app::App::new(cc, presenter)))
+        }),
     ) {
         eprintln!("Could not create the native GPU window");
         start_failed(

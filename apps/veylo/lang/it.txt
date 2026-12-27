@@ -2524,3 +2524,5 @@ This source has only a short clip in the film’s place.
 = Questa fonte ha solo una breve clip al posto del film.
 The file beside the film
 = Il file accanto al film
+The graphics driver stopped working. Start Veylo again; should it happen more often, install the latest driver.
+= Il driver della scheda grafica ha smesso di funzionare. Riavvia Veylo; se succede spesso, installa il driver più recente.

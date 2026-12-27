@@ -136,6 +136,7 @@ type PfnQuerySurface = unsafe extern "C" fn(EglDisplay, EglSurface, EglInt, *mut
 type PfnSurfaceAttrib = unsafe extern "C" fn(EglDisplay, EglSurface, EglInt, EglInt) -> u32;
 type PfnSetBuffersDataSpace = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type PfnWindowRef = unsafe extern "C" fn(*mut c_void);
+type PfnSetBuffersGeometry = unsafe extern "C" fn(*mut c_void, i32, i32, i32) -> i32;
 
 /// The EGL window-surface calls and the `ANativeWindow` ones, loaded once.
 struct WindowApi {
@@ -147,6 +148,7 @@ struct WindowApi {
     surface_attrib: PfnSurfaceAttrib,
     /// `ANativeWindow_setBuffersDataSpace` (API 28).
     set_data_space: Option<PfnSetBuffersDataSpace>,
+    set_geometry: PfnSetBuffersGeometry,
     window_acquire: PfnWindowRef,
     window_release: PfnWindowRef,
     _egl: Library,
@@ -174,6 +176,7 @@ impl WindowApi {
                 query_surface: need!(egl, "eglQuerySurface"),
                 surface_attrib: need!(egl, "eglSurfaceAttrib"),
                 set_data_space: lib_fn(&nw, "ANativeWindow_setBuffersDataSpace"),
+                set_geometry: need!(nw, "ANativeWindow_setBuffersGeometry"),
                 window_acquire: need!(nw, "ANativeWindow_acquire"),
                 window_release: need!(nw, "ANativeWindow_release"),
                 _egl: egl,
@@ -287,12 +290,17 @@ impl std::fmt::Debug for EglWindowOutput {
 
 impl EglWindowOutput {
     /// Takes `window` (one reference is taken here and released on drop) and makes a GLES 3
-    /// context and a `signal` window surface for it.
+    /// context and a `signal` window surface for it, with buffers of `size`: the display
+    /// scales them to the window, whatever size that has or gets.
     ///
     /// # Safety
     /// `window` must be a live `ANativeWindow*` that nothing else renders into while the
     /// output exists (a decoder, another surface).
-    pub unsafe fn new(window: *mut c_void, signal: WindowSignal) -> Result<Self> {
+    pub unsafe fn new(
+        window: *mut c_void,
+        signal: WindowSignal,
+        size: (u32, u32),
+    ) -> Result<Self> {
         if window.is_null() {
             return Err(render_err("no window"));
         }
@@ -324,6 +332,7 @@ impl EglWindowOutput {
             tagged_by_egl: false,
             settings: VideoRenderSettings::default(),
         };
+        out.set_buffers(size);
         // `owned` must outlive the surface: it goes into the renderer below, which is dropped
         // before the surface is destroyed. Until then keep it here.
         let mut owned = Some(owned);
@@ -385,6 +394,25 @@ impl EglWindowOutput {
             }
         );
         Ok(out)
+    }
+
+    /// The size of the next buffers.
+    fn set_buffers(&self, (w, h): (u32, u32)) {
+        // SAFETY: the window acquired above; format 0 leaves that as it is.
+        unsafe { (self.api.set_geometry)(self.window, w as i32, h as i32, 0) };
+    }
+
+    /// Pictures are drawn at half the size from the next one on.
+    pub fn halve(&mut self) {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: live display and surface.
+        unsafe {
+            (self.api.query_surface)(self.display, self.surface, EGL_WIDTH, &mut w);
+            (self.api.query_surface)(self.display, self.surface, EGL_HEIGHT, &mut h);
+        }
+        if w > 2 && h > 2 {
+            self.set_buffers(((w / 2) as u32, (h / 2) as u32));
+        }
     }
 
     pub fn signal(&self) -> WindowSignal {
@@ -519,6 +547,8 @@ impl Drop for EglWindowOutput {
             if !self.surface.is_null() {
                 (self.api.destroy_surface)(self.display, self.surface);
             }
+            // Whoever has the window next chooses for itself.
+            (self.api.set_geometry)(self.window, 0, 0, 0);
             (self.api.window_release)(self.window);
         }
     }

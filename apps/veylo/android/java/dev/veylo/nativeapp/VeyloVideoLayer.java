@@ -108,6 +108,12 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
                 if (layer == null) {
                     return;
                 }
+                if (!on) {
+                    // The next film may not say how fast it runs: the display must not stay at
+                    // the pace of this one.
+                    layer.frameRate = 0f;
+                    layer.applyFrameRate();
+                }
                 layer.view.setVisibility(on ? View.VISIBLE : View.GONE);
                 if (on) {
                     layer.reportDisplay();
@@ -486,13 +492,21 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
 
     private void reportDisplay() {
         float[] d;
+        int wide = 0;
+        int high = 0;
         try {
-            d = describe(display());
+            Display display = display();
+            d = describe(display);
+            Display.Mode mode = display != null ? display.getMode() : null;
+            if (mode != null) {
+                wide = mode.getPhysicalWidth();
+                high = mode.getPhysicalHeight();
+            }
         } catch (RuntimeException e) {
             return;
         }
         if (d != null) {
-            nativeDisplay((int) d[0], d[1], d[2]);
+            nativeDisplay((int) d[0], d[1], d[2], wide, high);
         }
     }
 
@@ -527,6 +541,9 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
     /** The layer's Surface is about to go: returns when nothing renders into it any more. */
     private static native void nativeSurfaceGone();
 
-    /** {@code hdrTypes}: HDR10 | HLG | HDR10_PLUS | DOLBY_VISION; refresh rate in Hz; peak in nits (0 unknown). */
-    private static native void nativeDisplay(int hdrTypes, float refreshHz, float peakNits);
+    /**
+     * {@code hdrTypes}: HDR10 | HLG | HDR10_PLUS | DOLBY_VISION; refresh rate in Hz; peak in nits
+     * (0 unknown); the panel's own pixels (0 unknown).
+     */
+    private static native void nativeDisplay(int hdrTypes, float refreshHz, float peakNits, int width, int height);
 }

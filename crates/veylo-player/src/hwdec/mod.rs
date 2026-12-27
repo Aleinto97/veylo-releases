@@ -99,6 +99,25 @@ pub struct HwProbe {
     pub zero_copy: bool,
 }
 
+/// The DRM render node of the graphics card that draws the interface (Linux).
+#[cfg(target_os = "linux")]
+static DRAWING_CARD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Says which graphics card draws: in a computer with two, films are decoded by the one that can
+/// show what it decoded.
+#[cfg(target_os = "linux")]
+pub fn set_drawing_card(node: Option<String>) {
+    if let Some(node) = &node {
+        log::info!("hwdec: the interface is drawn by {node}");
+    }
+    *DRAWING_CARD.lock().unwrap_or_else(|e| e.into_inner()) = node;
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn drawing_card() -> Option<String> {
+    DRAWING_CARD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Probe this OS's hardware decoder (VA-API, VideoToolbox, Media
 /// Foundation or MediaCodec).
 pub fn probe() -> Result<HwProbe> {

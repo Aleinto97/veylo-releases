@@ -18,9 +18,42 @@ use veylo_player::{
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Converts a CPU picture to opaque RGBA8 rows, subsampled to at most `max_width` columns (rows
-/// by the same step). `None` when its planes are shorter than its size says.
+/// Converts a CPU picture to opaque RGBA8 rows as it is to be seen, subsampled to at most
+/// `max_width` of its columns (rows by the same step). `None` when its planes are shorter than its
+/// size says.
 pub(super) fn frame_to_rgba(
+    frame: &VideoFrame,
+    max_width: u32,
+    settings: &VideoRenderSettings,
+) -> Option<(usize, usize, Vec<u8>)> {
+    let (w, h, rgba) = as_stored(frame, max_width, settings)?;
+    Some(turned(w, h, rgba, frame.rotation_deg))
+}
+
+/// `rgba` turned clockwise by `degrees` (a telephone's film is stored lying down).
+fn turned(w: usize, h: usize, rgba: Vec<u8>, degrees: u16) -> (usize, usize, Vec<u8>) {
+    let quarters = degrees % 360 / 90;
+    if quarters == 0 {
+        return (w, h, rgba);
+    }
+    let (tw, th) = if quarters == 2 { (w, h) } else { (h, w) };
+    let mut out = Vec::with_capacity(rgba.len());
+    for y in 0..th {
+        for x in 0..tw {
+            let (sx, sy) = match quarters {
+                1 => (y, h - 1 - x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (w - 1 - y, x),
+            };
+            let at = (sy * w + sx) * 4;
+            out.extend_from_slice(&rgba[at..at + 4]);
+        }
+    }
+    (tw, th, out)
+}
+
+/// The rows as the frame has them.
+fn as_stored(
     frame: &VideoFrame,
     max_width: u32,
     settings: &VideoRenderSettings,
@@ -729,5 +762,21 @@ mod tests {
             last = out;
         }
         assert!((bt2390(50.0, 1000.0, 203.0) - 50.0).abs() < 0.5);
+    }
+
+    /// Regression: a telephone's film lay on its side where the CPU draws, pressed into a frame
+    /// that stood.
+    #[test]
+    fn a_picture_is_turned_the_way_it_is_to_be_seen() {
+        // Four pixels: 1 2 over 3 4, and a row more: 5 6.
+        let rgba = |v: &[u8]| v.iter().flat_map(|v| [*v, 0, 0, 255]).collect::<Vec<u8>>();
+        let of = |(w, h, out): (usize, usize, Vec<u8>)| {
+            (w, h, out.chunks(4).map(|p| p[0]).collect::<Vec<u8>>())
+        };
+        let stored = || rgba(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(of(turned(2, 3, stored(), 0)), (2, 3, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(of(turned(2, 3, stored(), 90)), (3, 2, vec![5, 3, 1, 6, 4, 2]));
+        assert_eq!(of(turned(2, 3, stored(), 180)), (2, 3, vec![6, 5, 4, 3, 2, 1]));
+        assert_eq!(of(turned(2, 3, stored(), 270)), (3, 2, vec![2, 4, 6, 1, 3, 5]));
     }
 }

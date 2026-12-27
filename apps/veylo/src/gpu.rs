@@ -175,6 +175,9 @@ static FORCED: AtomicBool = AtomicBool::new(false);
 static SWITCH_TO_WGPU: AtomicBool = AtomicBool::new(false);
 /// wgpu was tried in this process (and failed or ran).
 static WGPU_TRIED: AtomicBool = AtomicBool::new(false);
+/// The graphics device of the wgpu window is gone.
+#[cfg(not(target_os = "android"))]
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// The window's egui context, for repaints after a surface error.
 static CONTEXT: Mutex<Option<egui::Context>> = Mutex::new(None);
 
@@ -217,6 +220,31 @@ pub fn gl_presenter_unavailable(ctx: &egui::Context) -> bool {
     true
 }
 
+/// This window closes at once, to be opened again on wgpu.
+pub fn reopens() -> bool {
+    SWITCH_TO_WGPU.load(Ordering::Relaxed)
+}
+
+/// What such a window holds until then: nothing of Veylo is started for it.
+pub struct Nothing;
+impl eframe::App for Nothing {
+    fn ui(&mut self, _: &mut egui::Ui, _: &mut eframe::Frame) {}
+}
+
+/// The driver was replaced or fell over: nothing can be drawn with the device any more, and the
+/// next frame that tried would take the app down. (`App::logic` looks before each.)
+#[cfg(not(target_os = "android"))]
+pub fn note_device_lost() {
+    DEVICE_LOST.store(true, Ordering::Relaxed);
+    if let Some(ctx) = CONTEXT.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        ctx.request_repaint();
+    }
+}
+#[cfg(not(target_os = "android"))]
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
+
 /// The window is not eframe's (`webos.rs`): it draws with OpenGL ES, and nothing else can.
 #[cfg(feature = "webos")]
 pub fn on_gl(ctx: &egui::Context) {
@@ -246,6 +274,16 @@ pub type Creator = Box<
         &eframe::CreationContext<'_>,
     ) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>>,
 >;
+
+/// The OpenGL window cannot draw video on the GPU: wgpu comes next in `queue` (from `i` on), and
+/// should that not start either, OpenGL once more, with the pictures converted on the CPU.
+fn leave_gl(queue: &mut Vec<Backend>, i: usize) {
+    for next in [Backend::Wgpu, Backend::Gl] {
+        if !queue[i..].contains(&next) {
+            queue.push(next);
+        }
+    }
+}
 
 /// `eframe::run_native` on the chosen renderer, then on the other one if the first cannot start
 /// (or, chosen automatically, cannot put the picture on the GPU). The same contract otherwise:
@@ -331,9 +369,7 @@ pub fn run_native(
                 eprintln!(
                     "veylo: the OpenGL window cannot draw video on the GPU here; reopening on wgpu"
                 );
-                if !queue[i..].contains(&Backend::Wgpu) {
-                    queue.insert(i, Backend::Wgpu);
-                }
+                leave_gl(&mut queue, i);
             }
             Ok(()) => {
                 crate::picture_test::exit_if_done();
@@ -694,6 +730,20 @@ mod tests {
             plan(Platform::MacOs, None),
             vec![Backend::Wgpu, Backend::Gl]
         );
+    }
+
+    /// Regression: where neither OpenGL nor Vulkan could draw the video, the window that worked
+    /// was closed for one that did not open, and Veylo did not start.
+    #[test]
+    fn a_window_left_for_wgpu_is_come_back_to() {
+        let mut queue = plan(Platform::LinuxWayland, None);
+        assert_eq!(queue, [Backend::Gl, Backend::Wgpu]);
+        leave_gl(&mut queue, 1);
+        assert_eq!(queue, [Backend::Gl, Backend::Wgpu, Backend::Gl]);
+        // Also where wgpu was the first to fail.
+        let mut queue = vec![Backend::Wgpu, Backend::Gl];
+        leave_gl(&mut queue, 2);
+        assert_eq!(queue[2..], [Backend::Wgpu, Backend::Gl]);
     }
 
     #[test]

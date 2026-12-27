@@ -304,7 +304,9 @@ impl UnderLayer {
         match drawn {
             Ok(()) => {
                 core.draw = renderer.draw_info();
-                core.drawn_view = Some((size, fit));
+                // (Behind an exclusive full-screen window nothing was drawn.)
+                let hidden = core.renderer.as_ref().is_some_and(D3d11Renderer::is_occluded);
+                core.drawn_view = (!hidden).then_some((size, fit));
                 Ok(())
             }
             Err(e) => Err(e.to_string()),
@@ -312,20 +314,28 @@ impl UnderLayer {
     }
 
     /// The newest decoded picture (the session's frame thread): drawn and presented here.
-    pub fn submit(&self, frame: EngineFrame) -> Shown {
+    /// `current`: whether its film is still on, asked with the layer in hand.
+    pub fn submit(&self, frame: EngineFrame, current: &dyn Fn() -> bool) -> Shown {
         if !self.usable() {
             return Shown::Refused(frame);
         }
         let fit = *self.fit.lock().unwrap_or_else(|e| e.into_inner());
         let zero_copy = matches!(frame, EngineFrame::ZeroCopy(_));
         let mut core = self.core();
+        if !current() {
+            drop(core);
+            drop(frame);
+            return Shown::Kept;
+        }
         if let Err(e) = Self::make_renderer(&mut core) {
             drop(core);
             self.fail(&e);
             return Shown::Refused(frame);
         }
         let Some(size) = client_size(core.hwnd) else {
-            // Minimised: kept for the redraw when the window is back.
+            // Minimised: kept for the redraw when the window is back, which has the size and the
+            // fit it had.
+            core.drawn_view = None;
             let old = core.frame.replace(frame);
             drop(core);
             drop(old);
@@ -344,10 +354,11 @@ impl UnderLayer {
                 core.failures = 0;
                 core.texture_failures = 0;
                 let old = core.frame.replace(frame);
+                // (With the lock: a film that ends now takes it back.)
+                let first = !self.showing.swap(true, Ordering::AcqRel);
                 drop(core);
                 // Outside the lock: a decoder texture goes back to its pool here.
                 drop(old);
-                let first = !self.showing.swap(true, Ordering::AcqRel);
                 Shown::Drawn { first, zero_copy }
             }
             Err(e) if zero_copy => {
@@ -482,9 +493,9 @@ impl UnderLayer {
     /// A session closed, or a new one is starting: the held picture goes (and with it its
     /// decoder texture), and the layer itself a little later unless pictures come again.
     pub fn end_session(self: &Arc<Self>) {
-        self.showing.store(false, Ordering::Release);
         let (old, session) = {
             let mut core = self.core();
+            self.showing.store(false, Ordering::Release);
             core.session += 1;
             core.hdr_asked = None;
             core.drawn_view = None;

@@ -307,6 +307,7 @@ impl VaapiHevcDecoder {
                 "Apple AVD: HEVC pictures over {AVD_MAX_HEVC_SLICE_BYTES} B go to software"
             );
         }
+        let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-hevc ({}, {vendor})", display.device_path);
         let mut dec = Self {
             session: None,
@@ -334,7 +335,7 @@ impl VaapiHevcDecoder {
             has_static_max_cll: false,
             is_apple_avd,
             buffer_scratch: Vec::new(),
-            zc: ZeroCopy::new(),
+            zc,
             display,
         };
         let extra = &track.extra_data;

@@ -63,6 +63,13 @@ impl WgpuVideo {
                     );
                 }
             }));
+        rs.device.set_device_lost_callback(|reason, why| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                let why = crate::backend::redact_diagnostic(&why);
+                eprintln!("veylo: the graphics device was lost: {why}");
+                crate::gpu::note_device_lost();
+            }
+        });
         let p010 = if rs
             .device
             .features()

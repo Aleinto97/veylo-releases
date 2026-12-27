@@ -315,8 +315,9 @@ impl Display {
         }
     }
 
-    /// The process's display: `/dev/dri/renderD128`, else the first render
-    /// node that initialises, opened by the first call and shared after.
+    /// The process's display: the card that draws, `/dev/dri/renderD128`, else
+    /// the first render node that initialises, opened by the first call and
+    /// shared after.
     /// A failed open is retried by the next call.
     pub(crate) fn open() -> Result<Self> {
         // Held across the open so concurrent first calls initialise once.
@@ -342,11 +343,11 @@ impl Display {
                     .collect()
             })
             .unwrap_or_default();
-        nodes.sort();
-        if let Some(i) = nodes.iter().position(|n| n == "/dev/dri/renderD128") {
-            let first = nodes.remove(i);
-            nodes.insert(0, first);
-        }
+        let drawing = super::drawing_card();
+        nodes.sort_by_key(|n| {
+            let first = "/dev/dri/renderD128";
+            (Some(n) != drawing.as_ref(), n != first, n.clone())
+        });
         let mut errors = Vec::new();
         for node in &nodes {
             match Self::open_path(&api, node) {
@@ -732,6 +733,7 @@ impl VaapiH264Decoder {
                 display.vendor()
             )));
         }
+        let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-h264 ({}, {})", display.device_path, display.vendor());
         let mut dec = Self {
             session: None,
@@ -752,7 +754,7 @@ impl VaapiH264Decoder {
             available_profiles,
             track_signal: ColorSignal::from_track(track),
             sei_hdr: HdrMetadata::default(),
-            zc: ZeroCopy::new(),
+            zc,
             display,
         };
         if !track.extra_data.is_empty() {

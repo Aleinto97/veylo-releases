@@ -70,6 +70,8 @@ pub struct DisplayInfo {
     pub dolby_vision: bool,
     pub refresh_hz: f32,
     pub peak_nits: f32,
+    /// The panel's own pixels, whatever the interface is drawn with ((0, 0): not known).
+    pub panel: (u32, u32),
 }
 
 #[derive(Default)]
@@ -114,6 +116,7 @@ static LAYER: (Mutex<State>, Condvar) = (
             dolby_vision: false,
             refresh_hz: 0.0,
             peak_nits: 0.0,
+            panel: (0, 0),
         },
         reported: DisplayInfo {
             known: false,
@@ -123,6 +126,7 @@ static LAYER: (Mutex<State>, Condvar) = (
             dolby_vision: false,
             refresh_hz: 0.0,
             peak_nits: 0.0,
+            panel: (0, 0),
         },
         display_epoch: 0,
         placed: None,
@@ -197,7 +201,7 @@ fn linked() -> bool {
                     ),
                     jni::NativeMethod::from_raw_parts(
                         jni_str!("nativeDisplay"),
-                        jni_str!("(IFF)V"),
+                        jni_str!("(IFFII)V"),
                         native_display as *mut c_void,
                     ),
                 ]
@@ -235,7 +239,7 @@ fn ask_display() {
         let types = (packed >> 48) as u32;
         let hz = ((packed >> 24) & 0xFF_FFFF) as f32 / 1000.0;
         let peak = (packed & 0xFF_FFFF) as f32;
-        display_reported(types, hz, peak);
+        display_reported(types, hz, peak, None);
     }
 }
 
@@ -247,8 +251,11 @@ fn hdr_off() -> bool {
         || crate::android::property(c"debug.veylo.hdr").is_some_and(off)
 }
 
-fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32) {
+/// `panel`: its pixels, where the report says so.
+fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32, panel: Option<(u32, u32)>) {
+    let panel = panel.unwrap_or_else(|| state().display.panel);
     let describe = |types: u32| DisplayInfo {
+        panel,
         known: true,
         hdr10: types & HDR10 != 0,
         hlg: types & HLG != 0,
@@ -467,8 +474,11 @@ extern "system" fn native_display(
     hdr_types: jni::sys::jint,
     refresh_hz: jni::sys::jfloat,
     peak_nits: jni::sys::jfloat,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
 ) {
-    display_reported(hdr_types.max(0) as u32, refresh_hz, peak_nits);
+    let panel = (width.max(0) as u32, height.max(0) as u32);
+    display_reported(hdr_types.max(0) as u32, refresh_hz, peak_nits, Some(panel));
 }
 
 // ---------------------------------------------------------------------------
@@ -495,8 +505,16 @@ impl DisplaySurface for Layer {
             }
             // An older stream's decoder (the session being replaced) lets go first.
             if let Some(h) = st.holder.as_mut() {
-                h.revoked = true;
                 h.shown_from_ns = 0;
+                if !std::mem::replace(&mut h.revoked, true) {
+                    // A paused HDR picture is let go by the interface's next frame, which nothing
+                    // else asks for.
+                    let ctx = st.ctx.clone();
+                    drop(st);
+                    wake_ui(ctx);
+                    st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
             } else if st.window != 0 {
                 break;
             }
