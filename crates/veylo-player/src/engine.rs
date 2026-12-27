@@ -1924,6 +1924,7 @@ fn build_worker_with(
         rebase: Rebase::default(),
         shown_at: None,
         drained_since: None,
+        to_the_end: None,
         clock_watch: None,
         audio_stall_drops: 0,
         output_wanted,
@@ -3085,6 +3086,9 @@ struct Worker {
     shown_at: Option<Instant>,
     /// Since when nothing is left but what the sound device still has.
     drained_since: Option<Instant>,
+    /// A jump past the end of everything is on its way to the last picture:
+    /// once that is shown the film is over there, at this place.
+    to_the_end: Option<f64>,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
     ab_loop: Option<(f64, f64)>,
     /// Active deinterlacing mode (CPU filter for CPU pictures, field-rate
@@ -4824,6 +4828,7 @@ impl Worker {
         self.mute_since = None;
         self.shown_at = None;
         self.drained_since = None;
+        self.to_the_end = None;
         self.halted = false;
         if std::mem::take(&mut self.cut_short) {
             // Away from where the stream broke off: it goes on.
@@ -6189,14 +6194,22 @@ impl Worker {
             let last = self
                 .last_video_read_pts
                 .filter(|_| self.video_dec.is_some());
-            if let Some(frame) = self.floor_holdback.take() {
-                self.queue.push_back(frame);
-            } else if let Some(last) = last.filter(|t| t + SEEK_FLOOR_TOLERANCE_SECS < floor) {
-                // The decoder gave out nothing from before the target: once
-                // more, to that picture.
-                self.seek_to(last);
+            let held = self.floor_holdback.take();
+            let before = |t: f64, than: f64| t + SEEK_FLOOR_TOLERANCE_SECS < than;
+            let missed = last.filter(|t| {
+                let held = held.as_ref().map(EngineFrame::pts_secs);
+                before(*t, floor) && held.is_none_or(|h| before(h, *t))
+            });
+            if let Some(last) = missed {
+                // The decoder gave out nothing from before the target (once
+                // it was told of it): once more, to that picture.
+                let over = (self.newest_read()).is_none_or(|t| !before(floor, t));
+                if self.seek_to(last) {
+                    self.to_the_end = over.then_some(floor);
+                }
                 return;
             }
+            self.queue.extend(held);
         }
         if self.queue.is_empty() {
             self.preview_pending = false;
@@ -6819,6 +6832,14 @@ impl Worker {
     }
 
     fn check_ended(&mut self) {
+        // (Paused, nothing is read once there is a picture. Nothing followed
+        // it the first time.)
+        let there = self.paused && !self.preview_pending && self.queue.is_empty();
+        if let Some(end) = self.to_the_end.take_if(|_| there) {
+            self.demux_eos = true;
+            self.eos = true;
+            self.clock.set_time(end);
+        }
         if self.ended || self.halted || !self.eos || !self.queue.is_empty() {
             return;
         }

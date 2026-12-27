@@ -1237,7 +1237,8 @@ mod tests {
             let (from, _) = range.trim_start_matches("bytes=").split_once('-').unwrap();
             from.parse().unwrap()
         };
-        let place = asked.iter().map(|r| from(r)).max().unwrap();
+        // (Its first part: on a busy machine it comes in several.)
+        let place = from(&asked[0]);
         for range in server.state.ranges().split_off(before + asked.len()) {
             assert!(
                 from(&range) > place + picture.data.len() as u64 / 2,

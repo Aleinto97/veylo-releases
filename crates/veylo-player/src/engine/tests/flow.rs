@@ -961,3 +961,64 @@ fn a_stream_with_fields_hands_out_copies() {
         assert!(w.using_hwdec);
     }
 }
+
+/// A decoder that hands its pictures out `depth` packets later, what lies before the seek floor
+/// never, and lets them be shown on the way there: macOS's.
+struct Late {
+    depth: usize,
+    held: std::collections::VecDeque<VideoFrame>,
+    floor: Option<f64>,
+}
+impl Late {
+    fn out(&mut self, keep: usize) -> Vec<VideoFrame> {
+        let count = self.held.len().saturating_sub(keep);
+        let mut out: Vec<_> = self.held.drain(..count).collect();
+        out.retain(|f| self.floor.is_none_or(|floor| f.pts_secs >= floor - 0.001));
+        out
+    }
+}
+impl VideoDecoder for Late {
+    fn name(&self) -> &str {
+        "late"
+    }
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+        self.held.push_back(cpu_frame(packet.pts_secs));
+        Ok(self.out(self.depth))
+    }
+    fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        Ok(self.out(0))
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.held.clear();
+        Ok(())
+    }
+    fn set_seek_floor(&mut self, floor: Option<f64>) {
+        self.floor = floor;
+    }
+    fn previews_seeks(&self) -> bool {
+        true
+    }
+}
+
+/// A paused film moved to its end stands at its last picture and is over, whenever its decoder
+/// hands that out.
+#[test]
+fn a_paused_film_is_over_at_its_end_with_a_late_decoder() {
+    for depth in [0, 1, 4, 16, 40] {
+        let clip = Box::new(FakeDemuxer::new(30.0, Arc::default()));
+        let decoder = Box::new(Late {
+            depth,
+            held: Default::default(),
+            floor: None,
+        });
+        let (handle, frames, _) = launch(plain_config(), clip, Some(decoder), None).unwrap();
+        frame_where(&frames, "the first picture", |_| true);
+        handle.send(EngineCommand::Pause).unwrap();
+        handle.send(EngineCommand::SeekAbsolute(30.0)).unwrap();
+        let st = wait_for(&handle, &format!("the end, {depth} late"), |s| s.ended);
+        assert!(st.paused && st.error.is_none(), "{:?}", st.error);
+        let last = std::iter::from_fn(|| frames.try_recv().ok()).last();
+        let last = last.map_or(0.0, |f| f.pts_secs());
+        assert!(last > 29.9, "{depth} late: {last}");
+    }
+}
