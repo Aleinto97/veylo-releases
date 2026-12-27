@@ -2544,3 +2544,23 @@ Veylo {version} is out: install it from your computer, as you did this one
 = È uscito Veylo {version}: installalo dal computer, come questo
 Veylo {version} did not start on this device: the one before it is back
 = Veylo {version} non si è avviato su questo dispositivo: è tornato quello di prima
+Sign out everywhere else
+= Esci da tutti gli altri dispositivi
+Sign out everywhere else?
+= Uscire da tutti gli altri dispositivi?
+For a television you gave away or a computer you lost: ends this account on every other device. You sign in here once more for it, and your Recovery Key is a new one.
+= Per un televisore che hai dato via o un computer che hai perso: chiude questo account su ogni altro dispositivo. Per farlo accedi qui ancora una volta, e la tua Chiave di recupero cambia.
+Signing out…
+= Uscita…
+Sign out others
+= Esci dagli altri
+Every other device with this account is signed out. You sign in here once more for it.
+= Ogni altro dispositivo con questo account viene disconnesso. Per farlo accedi qui ancora una volta.
+This device was signed out from another one. Your library stays here.
+= Questo dispositivo è stato disconnesso da un altro. La tua libreria resta qui.
+Every other device is signed out. Your Recovery Key is a new one: keep a copy of it.
+= Ogni altro dispositivo è disconnesso. La Chiave di recupero è nuova: tienine una copia.
+That sign-in is another device's. Sign out, then sign in here with Google or your email, and try again.
+= Quell’accesso è di un altro dispositivo. Esci, poi accedi qui con Google o con la tua email e riprova.
+Sign in once more: then every other device is signed out.
+= Accedi ancora una volta: poi ogni altro dispositivo viene disconnesso.

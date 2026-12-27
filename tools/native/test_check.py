@@ -30,6 +30,7 @@ XMLTREE = '''N: android=http://schemas.android.com/apk/res/android (line=2)
         A: http://schemas.android.com/apk/res/android:icon(0x01010002)=@0x7f0d0000
         A: http://schemas.android.com/apk/res/android:banner(0x10103f2)=@0x7f070000
         A: http://schemas.android.com/apk/res/android:allowBackup(0x01010280)=false
+        A: http://schemas.android.com/apk/res/android:dataExtractionRules(0x01010634)=@0x7f100000
         A: http://schemas.android.com/apk/res/android:extractNativeLibs(0x010104ea)=false
         A: http://schemas.android.com/apk/res/android:usesCleartextTraffic(0x010104ec)=true
           E: activity (line=10)
@@ -158,6 +159,11 @@ class CheckTests(unittest.TestCase):
                 check.apk(apk, **self.apk_kwargs(tmp))
         with tempfile.TemporaryDirectory() as tmp:
             apk = self.write_apk(tmp, xmltree=XMLTREE.replace("LEANBACK_LAUNCHER", "HOME"))
+            with self.assertRaises(SystemExit):
+                check.apk(apk, **self.apk_kwargs(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            # Android 12+ would copy the store, keys and all, to the next phone: refused.
+            apk = self.write_apk(tmp, xmltree=XMLTREE.replace("dataExtractionRules", "something"))
             with self.assertRaises(SystemExit):
                 check.apk(apk, **self.apk_kwargs(tmp))
         with tempfile.TemporaryDirectory() as tmp:

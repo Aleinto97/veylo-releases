@@ -277,6 +277,26 @@ fn ensure_sync_key(uid: &str) -> Result<[u8; 32]> {
     ensure_sync_key_in(&backend().data_dir, uid)
 }
 
+/// Tells one key from another without telling anything of it.
+fn key_tag(key: &[u8; 32]) -> String {
+    let mut told = Sha256::new();
+    told.update(b"veylo-sync-key-tag\0");
+    told.update(key);
+    crate::hex(&told.finalize())[..16].to_owned()
+}
+
+/// The key the account goes on with: `old`, or a new one when that is the key of the sign-ins
+/// that were ended (`State::renewing`).
+fn key_to_go_on_with(dir: &Path, uid: &str, old: [u8; 32], renewing: Option<&str>) -> Result<[u8; 32]> {
+    if renewing != Some(key_tag(&old).as_str()) {
+        return Ok(old);
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|_| anyhow!(tr!("Couldn't generate an encryption key")))?;
+    replace_sync_key_in(dir, &key, uid)?;
+    Ok(key)
+}
+
 /// The current device's E2EE Recovery Key (generated on first use when signed in). None while
 /// the account's encrypted data needs another key, and until this one was tried on it: a key made
 /// here that opens nothing would be the wrong one to write down or to hand on.
@@ -883,25 +903,121 @@ pub fn sign_out() {
     forget_session();
 }
 
+/// What an ID token says: when its sign-in was made (`auth_time`), when it was issued and ends.
+fn claims(id_token: &str) -> Option<Value> {
+    let part = id_token.split('.').nth(1)?.trim_end_matches('=');
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .ok()?;
+    serde_json::from_slice(&claims).ok()
+}
+/// When the sign-in behind an ID token was made, by the service's clock.
+pub(super) fn signed_in_at(id_token: &str) -> Option<i64> {
+    claims(id_token)?["auth_time"].as_i64()
+}
+
 /// How long ago (seconds) the sign-in behind an ID token was made, None when it doesn't say.
 /// `expires` is when this device renews the token (a minute before its end). The service's
 /// times and this device's are each compared only with their own, so a wrong clock here is no
 /// matter.
 fn sign_in_age(id_token: &str, expires: i64, now: i64) -> Option<i64> {
-    let part = id_token.split('.').nth(1)?.trim_end_matches('=');
-    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(part)
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let claims = claims(id_token)?;
     let at = |k: &str| claims[k].as_i64();
     let (signed_in, issued, ends) = (at("auth_time")?, at("iat")?, at("exp")?);
     let received = expires + 60 - (ends - issued);
     Some((issued - signed_in) + (now - received).max(0))
 }
+/// When this device renews the session's token.
+fn token_expires() -> i64 {
+    let slot = SESSION.lock().ok();
+    slot.and_then(|s| s.as_ref().map(|x| x.expires))
+        .unwrap_or(0)
+}
 
 /// Firebase deletes an account only within five minutes of a sign-in; clearing the account's
 /// data first takes some of them.
 const DELETE_WITHIN_SECS: i64 = 240;
+
+/// What came of ending the account's other sign-ins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Others {
+    Ended,
+    /// The sign-in here is not of the last minutes: it has to be the newest there is.
+    SignInFirst,
+}
+
+/// Ends every other sign-in of the account, wherever it is: a television that was sold, a
+/// computer that was lost, whoever got hold of a session. The rules refuse sign-ins older than
+/// this device's from then on, and everything in the account is sealed anew with a key none of
+/// them has (its Recovery Key is another one then). They keep what they had.
+pub async fn end_other_sessions() -> Result<Others> {
+    let gen = SESSION_GEN.load(Acquire);
+    let (token, uid) = id_token().await?;
+    let age = sign_in_age(&token, token_expires(), now_secs());
+    if !age.is_some_and(|age| age <= DELETE_WITHIN_SECS) {
+        return Ok(Others::SignInFirst);
+    }
+    // (Signing in began a sync, which may take a while.)
+    let _one = SYNCING.lock().await;
+    still_signed_in(gen)?;
+    // Everything comes here first: what is in the account goes, and is sent again from here.
+    sync_now_locked().await?;
+    still_signed_in(gen)?;
+    let (token, _) = id_token().await?;
+    let signed_in = signed_in_at(&token).context(auth_error(""))?;
+    let base = documents().context(tr!("Accounts aren't set up in this build"))?;
+    commit(&token, vec![access_write(&base, &uid, signed_in)]).await?;
+    // Whatever stops it from here on, the next sync goes on with it.
+    let mut st = state_for(&uid);
+    st.send_all_again();
+    st.renewing = Some(key_tag(&ensure_sync_key(&uid)?));
+    anyhow::ensure!(
+        save_state_checked(&state_path(), gen, &st),
+        tr!("You were signed out.")
+    );
+    sync_now_locked().await?;
+    Ok(Others::Ended)
+}
+
+/// Sign-ins made before `signed_in` are over (`firestore.rules` goes by this document).
+fn access_write(base: &str, uid: &str, signed_in: i64) -> Value {
+    json!({"update": {
+        "name": access_path(base, uid),
+        "fields": {"valid_after": {"integerValue": signed_in.to_string()}},
+    }})
+}
+fn access_path(base: &str, uid: &str) -> String {
+    format!("{base}/users/{uid}/config/access")
+}
+/// Whether that document (its fields) ends a sign-in made at `signed_in`.
+fn ends_sign_in(access: &Value, signed_in: i64) -> bool {
+    let after = access["valid_after"]["integerValue"].as_str();
+    after
+        .and_then(|t| t.parse::<i64>().ok())
+        .is_some_and(|after| signed_in < after)
+}
+
+/// This device's sign-in was ended from another one.
+static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether that happened, told once.
+pub fn take_sign_in_ended() -> bool {
+    ENDED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+/// A sync failed for another reason than the line: another device may have ended this sign-in.
+/// Then it is over here too, and true.
+async fn was_ended() -> bool {
+    let asked = async {
+        let (token, uid) = id_token().await.ok()?;
+        let access = get_doc(&token, access_path(&documents()?, &uid)).await.ok()??;
+        Some(ends_sign_in(&access["fields"], signed_in_at(&token)?))
+    };
+    let ended = asked.await.unwrap_or(false);
+    if ended {
+        forget_session();
+        ENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    ended
+}
 
 /// Delete the account and everything synced to it, then sign out. This device's library stays.
 /// Waits for a sync in progress first, so nothing is written to the account while it is deleted;
@@ -911,13 +1027,9 @@ pub async fn delete_account() -> Result<()> {
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
     // Asked before anything is deleted: refused at the end, the account would stay, emptied.
-    let expires = SESSION
-        .lock()
-        .ok()
-        .and_then(|s| s.as_ref().map(|x| x.expires))
-        .unwrap_or(0);
     anyhow::ensure!(
-        sign_in_age(&token, expires, now_secs()).is_none_or(|age| age <= DELETE_WITHIN_SECS),
+        sign_in_age(&token, token_expires(), now_secs())
+            .is_none_or(|age| age <= DELETE_WITHIN_SECS),
         tr!("For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted.")
     );
     // Whatever stops this half way (no connection, the app closed), the next sync puts this
@@ -929,17 +1041,7 @@ pub async fn delete_account() -> Result<()> {
         tr!("You were signed out.")
     );
     // The synced titles first: a deleted account can't reach them any more.
-    loop {
-        let docs = list_items(&token, &uid, None, None, 300).await?;
-        if docs.is_empty() {
-            break;
-        }
-        let writes: Vec<Value> = docs
-            .iter()
-            .map(|(name, _)| json!({"delete": name}))
-            .collect();
-        commit(&token, writes).await?;
-    }
+    delete_items(&token, &uid).await?;
     if let Some(base) = documents() {
         // Synced keys & add-ons config document (Firestore delete is idempotent if absent).
         commit(
@@ -947,6 +1049,8 @@ pub async fn delete_account() -> Result<()> {
             vec![json!({"delete": format!("{base}/users/{uid}/config/keys")})],
         )
         .await?;
+        // (Not there as a rule, and nothing of anybody's.)
+        let _ = commit(&token, vec![json!({"delete": access_path(&base, &uid)})]).await;
         // Diagnostic reports are the account's too, but clearing them is best effort: whatever
         // is refused or unreachable here must never stop the account itself from being deleted.
         // (The rules know no other collections; the old key hand-off requests are gone.)
@@ -980,6 +1084,18 @@ pub async fn delete_account() -> Result<()> {
         remove_sync_key_in(&backend().data_dir, &uid);
     }
     Ok(())
+}
+
+/// Every synced title and episode of the account goes.
+async fn delete_items(token: &str, uid: &str) -> Result<()> {
+    loop {
+        let docs = list_items(token, uid, None, None, 300).await?;
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let gone = docs.iter().map(|(name, _)| json!({"delete": name}));
+        commit(token, gone.collect()).await?;
+    }
 }
 
 // ---------------------------------------------------------------- Firestore
@@ -1279,6 +1395,9 @@ struct State {
     /// Documents still named as earlier versions did (`ITEM_NAMES`), to be taken down.
     old_names: std::collections::BTreeSet<String>,
     names: i64,
+    /// The other sign-ins were ended while the key of this tag (`key_tag`) was the account's:
+    /// what it holds goes, and comes back sealed with a new one.
+    renewing: Option<String>,
 }
 
 impl State {
@@ -1415,6 +1534,7 @@ fn parse_state(v: &Value, now: i64) -> State {
             .collect(),
         old_names: texts("old_names").into_iter().collect(),
         names: v["names"].as_i64().unwrap_or(0),
+        renewing: v["renewing"].as_str().map(str::to_owned),
     }
 }
 
@@ -1463,6 +1583,7 @@ fn state_json(st: &State, forgotten: &[Value]) -> Value {
         "again": st.again,
         "old_names": st.old_names,
         "names": st.names,
+        "renewing": st.renewing,
     })
 }
 
@@ -1629,7 +1750,13 @@ fn library_changed() {
 /// here, and how many went.
 pub async fn sync_now() -> Result<(usize, usize)> {
     let _one = SYNCING.lock().await;
-    sync_now_locked().await
+    let done = sync_now_locked().await;
+    if let Err(e) = &done {
+        if e.downcast_ref::<Unreached>().is_none() && was_ended().await {
+            anyhow::bail!(auth_error("TOKEN_EXPIRED"));
+        }
+    }
+    done
 }
 
 /// Match SQLite's MAX_REMOTE_SKEW_SECS so clamped remote timestamps stored locally match `st.seen`.
@@ -1868,6 +1995,16 @@ impl Pass {
         Ok(())
     }
 
+    /// What was sealed with the key of the sign-ins that were ended goes; everything is here, and
+    /// sent again (`end_other_sessions`).
+    async fn clear_out(&self, st: &mut State) -> Result<()> {
+        delete_items(&self.token, &self.uid).await?;
+        let keys = format!("{}/users/{}/config/keys", self.base, self.uid);
+        commit(&self.token, vec![json!({"delete": keys})]).await?;
+        st.renewing = None;
+        self.save(st)
+    }
+
     /// Take: every document the server changed since the last time, in pages. How many rows
     /// changed something here.
     async fn take(&self, st: &mut State) -> Result<usize> {
@@ -2071,6 +2208,10 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let sync_key = ensure_sync_key(&uid)?;
     let mut st = state_for(&uid);
+    let sync_key = {
+        let _guard = SYNC_KEY_LOCK.lock();
+        key_to_go_on_with(&backend().data_dir, &uid, sync_key, st.renewing.as_deref())?
+    };
     let pass = Pass {
         gen,
         token,
@@ -2078,6 +2219,9 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
         base,
         sync_key,
     };
+    if st.renewing.is_some() {
+        pass.clear_out(&mut st).await?;
+    }
     if !st.key_verified {
         pass.check_key().await?;
     }
@@ -3484,7 +3628,8 @@ mod tests {
                 "veylo-test-{}@example.com",
                 random_text(6).to_lowercase().replace(['-', '_'], "x")
             );
-            let me = sign_up(email.clone(), random_text(12)).await.unwrap();
+            let password = random_text(12);
+            let me = sign_up(email.clone(), password.clone()).await.unwrap();
             println!("signed up {} ({})", me.email, me.uid.len());
             let film = Media::from_json(
                 &json!({"id":"tt1375666","type":"movie","name":"Inception"}),
@@ -3528,6 +3673,8 @@ mod tests {
             // The QR handshake: a computer asks, the phone (this session) answers, the computer takes it.
             let offer = offer_link().await.unwrap();
             assert!(take_link(&offer).await.unwrap().is_none(), "unanswered yet");
+            // (A passing account's report is named by when it signed up: see telemetry.rs.)
+            assert!(signed_in_at(&offer.token).is_some());
             answer_link(&offer.code).await.unwrap();
             let linked = take_link(&offer).await.unwrap().expect("answered");
             assert_eq!(linked.uid, me.uid);
@@ -3538,6 +3685,23 @@ mod tests {
                 other.is_err(),
                 "an anonymous session must not read an account's items"
             );
+            // Every other sign-in is ended, and the account gets another key.
+            let older = token.clone();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            sign_in(email.clone(), password.clone()).await.unwrap();
+            let before = ensure_sync_key(&uid).unwrap();
+            assert_eq!(end_other_sessions().await.unwrap(), Others::Ended);
+            let after = ensure_sync_key(&uid).unwrap();
+            assert_ne!(before, after);
+            let refused = list_items(&older, &uid, None, None, 5).await;
+            assert!(refused.is_err(), "the older sign-in must be over");
+            let (token, _) = id_token().await.unwrap();
+            let docs = list_items(&token, &uid, None, None, 50).await.unwrap();
+            assert!(docs.len() == 2 && docs.iter().all(|(_, fields)| {
+                matches!(open_item_fields(fields, &after), ItemOpen::Ok(_))
+                    && matches!(open_item_fields(fields, &before), ItemOpen::WrongKey)
+            }));
+            println!("the other sign-ins are over; {} documents sealed anew", docs.len());
             delete_account().await.unwrap();
             assert!(account().is_none());
             println!("deleted");
@@ -4464,6 +4628,53 @@ mod tests {
             "a renewed token still says when you signed in"
         );
         assert_eq!(sign_in_age("not a token", expires, now), None);
+    }
+
+    /// An ID token whose sign-in was made at `at`.
+    fn token_of(at: i64) -> String {
+        let claims = json!({"auth_time": at, "iat": at, "exp": at + 3600}).to_string();
+        let b64 = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+        format!("{}.{}.sig", b64("{}"), b64(&claims))
+    }
+
+    /// Regression: nobody could end a session: a television that was sold stayed signed in.
+    #[test]
+    fn ending_the_other_sign_ins_ends_the_older_ones_only() {
+        let mine = signed_in_at(&token_of(5_000)).unwrap();
+        let write = access_write("projects/p/databases/(default)/documents", "u", mine);
+        let access = &write["update"]["fields"];
+        assert!(ends_sign_in(access, 4_999), "a television from before");
+        assert!(!ends_sign_in(access, 5_000), "this one");
+        assert!(!ends_sign_in(access, 5_001), "one made since");
+        assert!(!ends_sign_in(&json!({}), 1), "nobody ended anything");
+        assert!(write["update"]["name"].as_str().unwrap().ends_with("/users/u/config/access"));
+    }
+
+    /// The account goes on with a key the ended sign-ins do not have, and only once: a sync that
+    /// broke off goes on with the new one.
+    #[test]
+    fn the_account_gets_a_new_key_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = ensure_sync_key_in(dir.path(), "me").unwrap();
+        assert_eq!(key_to_go_on_with(dir.path(), "me", old, None).unwrap(), old);
+        let tag = key_tag(&old);
+        let new = key_to_go_on_with(dir.path(), "me", old, Some(&tag)).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(ensure_sync_key_in(dir.path(), "me").unwrap(), new);
+        let again = key_to_go_on_with(dir.path(), "me", new, Some(&tag)).unwrap();
+        assert_eq!(again, new, "the next sync does not make another");
+        // The old one is kept aside, as whenever a key is replaced.
+        assert!(matches!(
+            read_key_file(&previous_key_path(dir.path())),
+            KeyFile::Found { key, .. } if key == old
+        ));
+        // The note survives a restart.
+        let st = State {
+            renewing: Some(tag.clone()),
+            ..State::default()
+        };
+        assert_eq!(parse_state(&state_json(&st, &[]), 0).renewing, Some(tag));
+        assert_eq!(parse_state(&json!({}), 0).renewing, None);
     }
 
     #[test]

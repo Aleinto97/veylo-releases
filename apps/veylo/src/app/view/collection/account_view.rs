@@ -7,8 +7,9 @@ const OK_FG: C = C::from_rgb(0x86, 0xEF, 0xAC);
 const WARN_BG: C = C::from_rgba_premultiplied(44, 35, 4, 46);
 const PROBLEM_FG: C = C::from_rgb(0xFF, 0xD2, 0xC8);
 
-/// What the account's deletion is armed as.
+/// What the account's deletion, and the end of its other sign-ins, are armed as.
 const DELETE: &str = "delete-account";
+const OTHERS: &str = "sign-out-others";
 
 #[derive(Clone, Copy)]
 enum Tone {
@@ -529,6 +530,47 @@ impl App {
                 }
             });
         }
+        rule(ui);
+        // A device that is gone cannot be signed out on itself.
+        row(
+            ui,
+            "account-others",
+            tr!("Sign out everywhere else"),
+            tr!("For a television you gave away or a computer you lost: ends this account on every other device. You sign in here once more for it, and your Recovery Key is a new one."),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let idle = busy.is_none() && !question && !key_needed;
+                if tv_confirm::take_answer(ui.ctx(), OTHERS) == Some(true) && idle {
+                    a.end_others();
+                }
+                if armed(ui.ctx()).as_deref() == Some(OTHERS) && idle {
+                    if sure(confirm(ui, tr!("Confirm"))) {
+                        arm(ui.ctx(), None);
+                        a.end_others();
+                    }
+                    if activate(orb(ui, MIST, &icons::CLOSE, tr!("Cancel"), Orb { size: 36., ..Default::default() })) {
+                        arm(ui.ctx(), None);
+                    }
+                    return;
+                }
+                let label = if busy == Some(Busy::Others) {
+                    tr!("Signing out\u{2026}")
+                } else {
+                    tr!("Sign out others")
+                };
+                if pill_if(ui, idle, MIST, Pill::new(label).size(Size::Small)) {
+                    if crate::is_tv() {
+                        tv_confirm::ask(
+                            ui.ctx(),
+                            tv_confirm::Ask::new(OTHERS, tr!("Sign out everywhere else?"), tr!("Sign out others"))
+                                .note(tr!("Every other device with this account is signed out. You sign in here once more for it.")),
+                        );
+                    } else {
+                        arm(ui.ctx(), Some(OTHERS.into()));
+                    }
+                }
+            },
+        );
         rule(ui);
         // Leaving: signing out keeps the library; deleting takes the cloud copy too.
         row(

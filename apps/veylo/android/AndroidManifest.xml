@@ -35,7 +35,8 @@
         </intent>
     </queries>
 
-    <!-- allowBackup off: the store holds add-on addresses and account keys. Cleartext: add-ons and
+    <!-- allowBackup off, and the same said for the copy from phone to phone (data_extraction_rules):
+         the store holds add-on addresses and account keys. Cleartext: add-ons and
          media servers on the local network are often plain http. extractNativeLibs off: the 16 KB
          aligned libveylo.so is stored uncompressed and mapped straight from the APK. -->
     <application
@@ -44,6 +45,7 @@
         android:banner="@drawable/tv_banner"
         android:theme="@style/VeyloTheme"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true"
         android:extractNativeLibs="false"
         @DEBUGGABLE@>

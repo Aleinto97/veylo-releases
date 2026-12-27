@@ -1,13 +1,11 @@
 <!doctype html>
-<!-- Veylo browser sign-in (apps/veylo/src/account.rs and apps/veylo/src/backend/account.rs).
-     Two modes:
-     1. Relay mode (#link=<id>&key=<base64url-32B>): works on every platform (desktop, Android,
-        and TV via QR scan) without a local loopback server. The ephemeral AES-256-GCM key stays
-        in the URL fragment (never sent over HTTP), is cleared from the address bar on load, and
-        seals the Firebase session into Firestore /links/<id> over HTTPS. Supports Google and
-        Email/Password sign-in with the browser's native keyboard and password manager.
-     2. Legacy loopback mode (?port=<port>&state=<state>): kept for older desktop clients that
-        wait on 127.0.0.1:<port> for a Google ID token POST.
+<!-- Veylo browser sign-in (apps/veylo/src/account.rs and apps/veylo/src/backend/account.rs),
+     opened as #link=<id>&key=<base64url-32B> by the device that wants to be signed in (desktop,
+     Android, and TV via QR scan). The ephemeral AES-256-GCM key stays in the URL fragment (never
+     sent over HTTP), is cleared from the address bar on load, and seals the Firebase session into
+     Firestore /links/<id> over HTTPS. Supports Google and Email/Password sign-in with the browser's
+     native keyboard and password manager. Whoever made the link gets the session: the page says so,
+     and asks whether that device is in front of the reader, before anything can be entered.
      Published with Firebase Hosting; __WEB_CLIENT_ID__, __FIREBASE_API_KEY__ and
      __FIREBASE_PROJECT__ are filled in at publish time (firebase/README.md). -->
 <html lang="en">
@@ -45,12 +43,14 @@
   #note { display: none; margin-top: 16px; padding: 12px 14px; border-radius: 12px; font-size: 14px; text-align: left; }
   #note.err { display: block; background: rgba(239,68,68,.14); color: #ffd2c8; }
   #note.ok { display: block; background: rgba(134,239,172,.14); color: #d8fbe3; }
+  #confirm { width: 100%; }
   .hidden { display: none !important; }
 </style>
 <main>
   <h1>Sign in to Veylo</h1>
   <div id="badge"></div>
   <p id="say">Loading sign-in…</p>
+  <button id="confirm" type="button" class="primary hidden">My device shows this code</button>
   <div id="auth-box" class="hidden">
     <div id="google-wrap">
       <div id="button"></div>
@@ -75,9 +75,7 @@
   const API_KEY = '__FIREBASE_API_KEY__';
   const CONFIG_PROJECT = '__FIREBASE_PROJECT__';
 
-  const query = new URLSearchParams(location.search);
   const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
-  const port = query.get('port'), state = query.get('state');
   const relayLink = hash.get('link') || '';
   const relayKeyB64 = hash.get('key') || '';
 
@@ -88,6 +86,7 @@
 
   const sayEl = document.getElementById('say');
   const badgeEl = document.getElementById('badge');
+  const confirmBtn = document.getElementById('confirm');
   const authBox = document.getElementById('auth-box');
   const googleWrap = document.getElementById('google-wrap');
   const emailWrap = document.getElementById('email-wrap');
@@ -238,22 +237,6 @@
       showNote('Google sign-in did not return a credential. Try again.', false);
       return;
     }
-    if (mode === 'loopback') {
-      say('Signed in. Going back to Veylo…');
-      const form = document.createElement('form');
-      form.method = 'POST';
-      form.action = 'http://127.0.0.1:' + Number(port) + '/';
-      for (const [name, value] of [['state', state], ['id_token', credential]]) {
-        const input = document.createElement('input');
-        input.type = 'hidden';
-        input.name = name;
-        input.value = value;
-        form.appendChild(input);
-      }
-      document.body.appendChild(form);
-      form.submit();
-      return;
-    }
     if (mode !== 'relay' || busy) return;
     clearNote();
     setBusy(true);
@@ -340,6 +323,17 @@
     google.accounts.id.prompt();
   }
 
+  // The device is in front of the reader: now it can be signed in.
+  confirmBtn.addEventListener('click', () => {
+    mode = 'relay';
+    confirmBtn.classList.add('hidden');
+    say('Sign in with Google or your email to continue in Veylo.');
+    authBox.classList.remove('hidden');
+    emailWrap.classList.remove('hidden');
+    if (!configured(WEB_CLIENT_ID)) googleWrap.classList.add('hidden');
+    initGoogle();
+  });
+
   async function boot() {
     if (window.top !== window.self) {
       say('Open this page directly from Veylo, not inside another page.');
@@ -360,23 +354,11 @@
         return;
       }
       relayKey = decoded;
-      mode = 'relay';
       const code = await verificationCode(relayLink, relayKey);
       badgeEl.textContent = 'Verification code: ' + code;
       badgeEl.style.display = 'inline-block';
-      say('Confirm the code matches Veylo, then sign in with Google or your email.');
-      authBox.classList.remove('hidden');
-      emailWrap.classList.remove('hidden');
-      if (!configured(WEB_CLIENT_ID)) googleWrap.classList.add('hidden');
-      initGoogle();
-      return;
-    }
-    const portNum = /^[1-9]\d{3,4}$/.test(port || '') ? Number(port) : 0;
-    if (portNum >= 1024 && portNum <= 65535 && /^[\w-]{8,64}$/.test(state || '')) {
-      mode = 'loopback';
-      say("Choose your Google account in the box Google shows here. You'll go straight back to Veylo.");
-      authBox.classList.remove('hidden');
-      initGoogle();
+      say('The device that shows this code will be signed in as you. Go on only if it is in front of you.');
+      confirmBtn.classList.remove('hidden');
       return;
     }
     say('Open this page from Veylo: Settings → Account & Sync → Sign in.');
@@ -384,5 +366,5 @@
 
   boot();
 </script>
-<script src="https://accounts.google.com/gsi/client" async onload="initGoogle()" onerror="if (mode === 'loopback') say('Could not load Google sign-in. Check your connection and try again.')"></script>
+<script src="https://accounts.google.com/gsi/client" async onload="initGoogle()"></script>
 </html>

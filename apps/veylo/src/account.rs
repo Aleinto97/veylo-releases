@@ -291,6 +291,7 @@ pub enum Busy {
     Offer,
     Answer,
     Delete,
+    Others,
     Library,
 }
 
@@ -357,6 +358,8 @@ enum Done {
     Waiting(u64, Option<String>),
     Answered(Result<()>),
     Deleted(Result<()>),
+    /// The account's other sign-ins were to be ended.
+    Others(Result<backend::Others>),
     /// The other account's library was put away.
     Apart(Result<()>),
 }
@@ -389,6 +392,8 @@ pub struct AccountState {
     pub show_key: bool,
     pub show_code: bool,
     pub confirm_delete: bool,
+    /// Somebody signs in once more, as this account, to end its other sign-ins.
+    others_next: Option<String>,
     pub checked: Option<PendingLink>,
     pub shown: Option<Shown>,
     recovery: Option<(String, String)>,
@@ -424,6 +429,7 @@ impl Default for AccountState {
             show_key: false,
             show_code: false,
             confirm_delete: false,
+            others_next: None,
             checked: None,
             shown: None,
             recovery: None,
@@ -548,6 +554,12 @@ impl AccountState {
             update.config = true;
             update.library = true;
         }
+        if backend::take_sign_in_ended() {
+            update.library |= self.reread();
+            self.problem = Some(
+                tr!("This device was signed out from another one. Your library stays here.").into(),
+            );
+        }
         if backend::take_keys_brought() {
             // (Home shows the shelves of an add-on another device installed.)
             (update.config, update.library) = (true, true);
@@ -602,6 +614,7 @@ impl AccountState {
                         self.note = Some(how.into());
                         self.panel = Panel::Choices;
                         self.reread();
+                        self.go_on_ending_others();
                         update.library = true;
                         update.config = true;
                     }
@@ -729,6 +742,7 @@ impl AccountState {
                         });
                         self.panel = Panel::Choices;
                         self.reread();
+                        self.go_on_ending_others();
                         update.library = true;
                         update.config = true;
                     }
@@ -759,6 +773,40 @@ impl AccountState {
                     Err(e) => self.problem = Some(words(&e)),
                 }
                 self.reread();
+            }
+            Done::Others(result) => {
+                self.busy = None;
+                let waited = self.others_next.take();
+                match result {
+                    Ok(backend::Others::Ended) => {
+                        self.problem = None;
+                        self.recovery = None;
+                        self.reread();
+                        self.note = Some(
+                            tr!("Every other device is signed out. Your Recovery Key is a new one: keep a copy of it.")
+                                .into(),
+                        );
+                    }
+                    // Signed in once more, but with what another device handed over.
+                    Ok(backend::Others::SignInFirst) if waited.is_some() => {
+                        self.problem = Some(
+                            tr!("That sign-in is another device's. Sign out, then sign in here with Google or your email, and try again.")
+                                .into(),
+                        );
+                    }
+                    Ok(backend::Others::SignInFirst) => {
+                        let me = self.snap.account.as_ref().map(|a| a.uid.clone());
+                        backend::sign_out();
+                        self.reread();
+                        self.account_changed();
+                        self.others_next = me;
+                        self.problem = None;
+                        self.note = Some(
+                            tr!("Sign in once more: then every other device is signed out.").into(),
+                        );
+                    }
+                    Err(e) => self.problem = Some(words(&e)),
+                }
             }
             Done::Deleted(result) => {
                 self.busy = None;
@@ -1020,6 +1068,26 @@ impl AccountState {
         self.account_changed();
         self.problem = None;
         self.note = Some(tr!("Signed out. Your library stays on this device.").into());
+    }
+
+    /// Ends the account's sign-ins on every other device. That takes a sign-in of the last
+    /// minutes: without one this device is signed out first, and it goes on by itself once
+    /// somebody has signed in again.
+    pub fn end_others(&mut self) {
+        if self.idle() && self.signed_in() && !self.snap.library_question {
+            self.spawn(Some(Busy::Others), async {
+                Done::Others(backend::end_other_sessions().await)
+            });
+        }
+    }
+
+    fn go_on_ending_others(&mut self) {
+        let me = self.snap.account.as_ref().map(|a| &a.uid);
+        if self.others_next.is_some() && self.others_next.as_ref() == me {
+            self.end_others();
+        } else {
+            self.others_next = None;
+        }
     }
 
     /// First press arms, second deletes.

@@ -1,6 +1,6 @@
 # Veylo Privacy Policy
 
-Last updated: 2026-12-26 (applies to Veylo 0.23.0 and later)
+Last updated: 2026-12-27 (applies to Veylo 0.26.0 and later)
 
 Veylo is a local-first media app for Android, Android TV, Windows, macOS and Linux. You can use it
 without an account, and nothing is sent to the Veylo maintainer unless you turn on diagnostics or
@@ -29,6 +29,9 @@ to** off deletes them. Picks recommendations are computed on your device by a sm
 history and taste are never sent anywhere for them. Add-on links and credentials are masked in the
 interface and removed from logs and diagnostics.
 
+On Android none of it goes into a cloud backup, or over to a new phone when you copy the old one:
+sign in there, or export your library, to take it along.
+
 **Retention:** until you delete them (Settings, or by removing Veylo's data folder; uninstalling
 the Android app removes it).
 
@@ -54,6 +57,9 @@ Ireland Ltd.):
 - **Legal basis:** performance of the service you asked for (Art. 6(1)(b) GDPR).
 - **Transfers:** Google may process this data in the United States and elsewhere, under the EU-US
   Data Privacy Framework and Google's Standard Contractual Clauses.
+- **Devices you no longer have:** **Settings → Account → Sign out everywhere else** ends the account's
+  sign-ins on all other devices and seals everything again with a new key. When that was asked for is
+  kept with the account; what those devices had already stays on them.
 - **Retention:** until you delete your account under **Settings → Account → Delete account**, which
   deletes the account and every synced document. You can export your history to JSON first.
 
@@ -124,7 +130,9 @@ players); never your account, history or settings.
   your browser instead. Google's privacy policy applies to these requests.
 - **Stream add-ons:** Veylo ships none. The ones you install are asked for streams only when you
   press Play or Download, open a title's Sources, or go on to the next episode (or, if you enable it
-  in Settings, while browsing), and again when a download's link has expired. An add-on that also offers catalogs, details, search or subtitles is
+  in Settings, while browsing), and again when a download's link has expired. While **Up Next
+  countdown** is on they are asked for the next episode some minutes before the end of this one, so
+  that it can begin at once. An add-on that also offers catalogs, details, search or subtitles is
   asked for those as you browse and play. Their own policies apply.
 - **Stremio import:** if you choose to import your add-ons from a Stremio account, the email and
   password you type are sent once to Stremio's API (`api.strem.io`) to fetch your add-on list, then

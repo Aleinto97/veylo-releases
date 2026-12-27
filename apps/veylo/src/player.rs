@@ -3480,9 +3480,10 @@ impl Session {
             _ => self.up_next = None,
         }
         // Warm the next episode's stream once Up Next shows or the end is near, so it opens fast.
+        // Only when it comes by itself: the add-ons are asked for it, which nobody else wished for.
         // Not while the line has enough to do with this one.
         if let Some(next) = next_episode.as_ref().filter(|_| {
-            live && spares(s) && prewarm_due(
+            live && plays_on && spares(s) && prewarm_due(
                 self.up_next.is_some(),
                 &segments,
                 shown_pos,
