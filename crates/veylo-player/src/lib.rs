@@ -290,6 +290,30 @@ pub struct Line {
 /// screen too.
 pub type Spoken = std::sync::Arc<dyn Fn(u32) -> Vec<Line> + Send + Sync>;
 
+/// Which lines of a subtitle track [`LineIndex::read`] is asked for (seconds of the film).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LinesWanted {
+    /// The ones on at `on_at`, and those after it, as far as the film leaves them out when it is
+    /// sought to `sought`: it is read from the key picture before that on.
+    LeftOut { on_at: f64, sought: f64 },
+    /// The ones that begin after `after` and no later than `until`, with those on at `after`
+    /// where these are the `first`.
+    Ahead { after: f64, until: f64, first: bool },
+}
+
+/// Where the lines of a film's own subtitles are, to read some of them beside the film.
+pub trait LineIndex: Send + Sync {
+    /// Whether it lists the lines of this track.
+    fn knows(&self, track_id: u32) -> bool;
+    /// The packets of those lines, in their order, read from `reader`, the film's file.
+    fn read(
+        &self,
+        reader: Box<dyn ReadSeek>,
+        track_id: u32,
+        wanted: LinesWanted,
+    ) -> Result<Vec<Packet>>;
+}
+
 /// One container chapter (Matroska Chapters, MP4 Nero `chpl`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterInfo {
@@ -330,6 +354,9 @@ pub struct SubtitlePlacement {
     /// Explicit `(x, y)` of the anchor point (`\pos`, the start of
     /// `\move`, a WebVTT line and position), as frame fractions.
     pub position: Option<[f32; 2]>,
+    /// How tall the script wants the letters, from the top of the highest to
+    /// the foot of the lowest, of a text it lays on the picture.
+    pub size: Option<f32>,
     /// Left margin from the frame edge.
     pub margin_l: f32,
     /// Right margin from the frame edge.
@@ -351,6 +378,7 @@ impl SubtitlePlacement {
         Self {
             anchor: if (1..=9).contains(&anchor) { anchor } else { 2 },
             position: None,
+            size: None,
             margin_l: 0.0,
             margin_r: 0.0,
             margin_v: 0.0,
@@ -641,6 +669,10 @@ pub trait Demuxer: Send {
     }
     /// When the lines of its subtitle tracks are shown, where the container says so.
     fn spoken(&self) -> Option<Spoken> {
+        None
+    }
+    /// Where those lines are, to read some of them beside the film.
+    fn line_index(&self) -> Option<std::sync::Arc<dyn LineIndex>> {
         None
     }
     /// A live stream still going on: opened again, its times start anew.

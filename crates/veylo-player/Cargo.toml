@@ -48,6 +48,7 @@ thiserror = "2"
 flate2 = "1"
 # Legacy subtitle code pages (Windows-125x, Shift JIS, EUC-KR, GBK, Big5); already in the
 # lock through reqwest.
+chardetng = "1.0"
 encoding_rs = "0.8"
 anyhow = { version = "1", optional = true }
 libc = "0.2"

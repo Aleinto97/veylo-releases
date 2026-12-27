@@ -415,6 +415,15 @@ pub fn on_off(on: bool) -> &'static str {
 const EDGE: f32 = 8.;
 /// The original gap under captions, which position 95 keeps.
 const BASE_GAP: f32 = 35.;
+/// How tall a line of our typeface is, from the highest letter to the lowest, in its size.
+const LINE: f32 = 1.21;
+
+/// How large a caption's letters are, and whether they stand in a dark box (else in an outline).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    size: f32,
+    boxed: bool,
+}
 
 impl Captions {
     /// Font size for a picture `rect`: the original `3.9 %` of its height (17..=40 px) times
@@ -480,7 +489,8 @@ impl Captions {
         lift: f32,
     ) -> egui::Rect {
         let wrap = self.wrap_width(rect, rect.width());
-        self.paint_with(ui, rect, spans, egui::Align::Center, wrap, |size| {
+        let look = self.look(rect);
+        self.paint_with(ui, look, spans, (egui::Align::Center, wrap), |size| {
             // Room for the 5 px box margin on every side.
             self.origin(rect.shrink(5.), size, lift)
         })
@@ -510,9 +520,33 @@ impl Captions {
         };
         let sides = (placement.margin_l + placement.margin_r).clamp(0., 0.5);
         let wrap = self.wrap_width(rect, picture.width() * (1. - sides));
-        self.paint_with(ui, rect, &cue.spans, halign, wrap, |size| {
+        let look = self.look_of(rect, picture, placement);
+        self.paint_with(ui, look, &cue.spans, (halign, wrap), |size| {
             self.placed_origin(rect, picture, size, placement, (lift, head))
         })
+    }
+
+    fn look(&self, rect: egui::Rect) -> Look {
+        Look {
+            size: self.font_size(rect),
+            boxed: self.boxed,
+        }
+    }
+
+    /// A sign is as large as what it is laid on, and hides nothing of it: its script knows how
+    /// large. What is only said there is as the viewer likes it.
+    fn look_of(&self, rect: egui::Rect, picture: egui::Rect, p: &SubtitlePlacement) -> Look {
+        let said = |[x, y]: [f32; 2]| p.horizontal() == 1 && (x - 0.5).abs() < 0.02 && y > 0.8;
+        match p.size {
+            Some(share) if !p.position.is_some_and(said) => {
+                let high = picture.height();
+                Look {
+                    size: (share * high / LINE).clamp(6., (high * 0.25).max(6.)),
+                    boxed: false,
+                }
+            }
+            _ => self.look(rect),
+        }
     }
 
     /// Wrap width for a caption in `rect`, at most `room` wide.
@@ -603,15 +637,14 @@ impl Captions {
     fn paint_with(
         &self,
         ui: &egui::Ui,
-        rect: egui::Rect,
+        look: Look,
         spans: &[SubtitleSpan],
-        halign: egui::Align,
-        wrap: f32,
+        (halign, wrap): (egui::Align, f32),
         origin: impl FnOnce(egui::Vec2) -> egui::Pos2,
     ) -> egui::Rect {
         let painter = ui.painter();
         let color = self.color.color();
-        let mut job = self.job(spans, self.font_size(rect));
+        let mut job = self.job(spans, look.size);
         if job.text.trim().is_empty() {
             return egui::Rect::NOTHING;
         }
@@ -632,10 +665,10 @@ impl Captions {
             egui::Align::Max => 1.,
         };
         let draw_at = egui::pos2(at.x + size.x * share, at.y);
-        if self.boxed {
+        if look.boxed {
             painter.rect_filled(area, 4, C::from_black_alpha(180));
         } else {
-            let o = (self.font_size(rect) / 18.).clamp(1., 2.5);
+            let o = (look.size / 18.).clamp(1., 2.5);
             let shade = C::from_black_alpha(200);
             for d in [
                 egui::vec2(-o, 0.),
@@ -1017,5 +1050,28 @@ mod tests {
         // A sign in the middle of the picture stays, and so does everything without controls.
         assert_eq!(place(5, [0.5, 0.5], (140., 90.)), place(5, [0.5, 0.5], (0., 0.)));
         assert!(place(2, [0.5, 0.95], (0., 0.)) > 940.);
+    }
+
+    /// Regression: every sign of a script came in the size of dialogue, in a box of its own.
+    #[test]
+    fn a_sign_has_the_size_and_the_place_its_script_gives_it() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1920., 1080.));
+        let captions = Captions::default();
+        let sign = |position, size| SubtitlePlacement {
+            position: Some(position),
+            size,
+            ..SubtitlePlacement::from_anchor(5)
+        };
+        let small = captions.look_of(rect, rect, &sign([0.2, 0.2], Some(0.03)));
+        assert!(!small.boxed);
+        assert!((small.size * LINE - 32.4).abs() < 0.1, "{small:?}");
+        // Over the picture in the window, not over the window.
+        let half = egui::Rect::from_center_size(rect.center(), rect.size() / 2.);
+        let there = captions.look_of(rect, half, &sign([0.2, 0.2], Some(0.03)));
+        assert!((there.size * 2. - small.size).abs() < 0.01);
+        // Without a size, or where dialogue stands: as the viewer has it.
+        let usual = captions.look(rect);
+        assert_eq!(captions.look_of(rect, rect, &sign([0.2, 0.2], None)), usual);
+        assert_eq!(captions.look_of(rect, rect, &sign([0.5, 0.95], Some(0.03))), usual);
     }
 }

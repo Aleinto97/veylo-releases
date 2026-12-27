@@ -99,6 +99,10 @@ impl Demuxer for DoviProbe {
         self.inner.spoken()
     }
 
+    fn line_index(&self) -> Option<std::sync::Arc<dyn crate::LineIndex>> {
+        self.inner.line_index()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         if let Some(packet) = self.buffered.pop_front() {
             return Ok(Some(packet));

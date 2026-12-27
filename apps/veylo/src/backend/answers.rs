@@ -373,9 +373,12 @@ mod tests {
     fn who_gives_up_waiting_does_not_stop_the_request() {
         let (url, asked) = service(vec![r#"{"meta":{"name":"Amarcord"}}"#]);
         run(async {
-            let hurried = tokio::time::timeout(Duration::ZERO, answer(url.clone(), TITLE));
-            let (hurried, patient) = tokio::join!(hurried, answer(url.clone(), TITLE));
-            assert!(hurried.is_err());
+            let mut hurried = Box::pin(answer(url.clone(), TITLE));
+            let asks = std::future::poll_fn(|cx| hurried.as_mut().poll(cx).map(|_| ()).into());
+            let asks: std::task::Poll<()> = asks.await;
+            assert!(asks.is_pending());
+            drop(hurried);
+            let patient = answer(url.clone(), TITLE).await;
             assert_eq!(patient.unwrap()["meta"]["name"], "Amarcord");
             assert_eq!(asked.load(Ordering::SeqCst), 1, "one request for both");
         });

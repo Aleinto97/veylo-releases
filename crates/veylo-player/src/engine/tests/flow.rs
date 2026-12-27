@@ -631,3 +631,124 @@ fn what_is_loaded_ahead_is_measured_by_the_whole_file() {
     assert_eq!(need(Some(9e6)), Some(36_000_000));
     assert_eq!(need(None), Some(20_000_000));
 }
+
+/// A worker on a file of [`crate::demux::mkv::tests::talking_file`], with its text track chosen.
+fn talking_film(name: &str, lines: &[(u64, u64, &str)]) -> (BuiltWorker, PathBuf) {
+    let path = std::env::temp_dir().join(format!("veylo-{name}-{}.mkv", std::process::id()));
+    std::fs::write(&path, crate::demux::mkv::tests::talking_file(lines, &[])).unwrap();
+    let demuxer = crate::demux::open_file(&path).unwrap();
+    let config = EngineConfig {
+        source: path.to_string_lossy().into_owned(),
+        ..plain_config()
+    };
+    let decoder = Some(fake_decoder() as Box<dyn VideoDecoder>);
+    let mut b = build_worker(config, demuxer, decoder, None).expect("build");
+    let i = (b.worker.subtitle_tracks.iter()).position(|t| t.track_id == 3).unwrap();
+    b.worker.set_subtitle_source(SubtitleSource::Track(i), true);
+    (b, path)
+}
+
+/// What is said at `at`, once it is there.
+fn said_soon(w: &mut Worker, at: f64) -> Option<String> {
+    for _ in 0..200 {
+        pump(w);
+        if w.coming.is_none() {
+            if let (Some(text), ..) = w.active_subtitle_all(at) {
+                return Some(text);
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+/// Regression: in Matroska the line being said was away after a seek, until the next one began;
+/// also after choosing the subtitles, which seeks to where the film is.
+#[test]
+fn the_line_being_said_is_there_after_a_seek() {
+    let (mut b, path) = talking_film("said", &[(8_500, 3_000, "Being said"), (12_000, 900, "Next")]);
+    let w = &mut b.worker;
+    w.set_paused(true);
+    w.seek_to(10.9);
+    assert_eq!(said_soon(w, 10.9).as_deref(), Some("Being said"));
+    // The film brings the rest.
+    w.set_paused(false);
+    assert_eq!(said_soon(w, 12.5).as_deref(), Some("Next"));
+    // Off and on again in the middle of it.
+    w.set_paused(true);
+    w.seek_to(10.9);
+    w.set_subtitle_source(SubtitleSource::Off, true);
+    assert_eq!(w.active_subtitle_all(10.9).0, None);
+    let i = w.subtitle_tracks.iter().position(|t| t.track_id == 3).unwrap();
+    w.set_subtitle_source(SubtitleSource::Track(i), true);
+    assert_eq!(said_soon(w, 10.9).as_deref(), Some("Being said"));
+    let _ = std::fs::remove_file(path);
+}
+
+/// Regression: subtitles set to come seconds earlier were cut short, or never came: the film was
+/// not read that far yet.
+#[test]
+fn subtitles_set_to_come_much_earlier_are_read_ahead_of_the_film() {
+    let lines: Vec<(u64, u64, String)> = (0..14)
+        .map(|i| (i * 2_000 + 500, 1_000, format!("Line {i}")))
+        .collect();
+    let lines: Vec<_> = lines.iter().map(|l| (l.0, l.1, l.2.as_str())).collect();
+    let (mut b, path) = talking_film("early", &lines);
+    let w = &mut b.worker;
+    pump_until(w, "playback", |w| !w.buffering);
+    w.set_paused(true);
+    w.seek_to(1.0);
+    w.handle_command(EngineCommand::SetSubtitleDelay(-8.0));
+    // Second 9 of the film's lines, long before it is read.
+    assert_eq!(said_soon(w, 1.0).as_deref(), Some("Line 4"));
+    assert!(w.scout.is_some());
+    // Back to their time: they come with the film again, the first of them too.
+    w.handle_command(EngineCommand::SetSubtitleDelay(0.0));
+    assert_eq!(said_soon(w, 1.0).as_deref(), Some("Line 0"));
+    assert!(w.scout.is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+/// A disc shows what is said in a foreign language without subtitles: the few pictures of a track
+/// that are marked so.
+#[test]
+fn pictures_marked_as_forced_are_shown_with_subtitles_off() {
+    use crate::subs::pgs::tests::{clear_display_set, white_display_set};
+    let mut marked = white_display_set();
+    // (The flags of its one object.)
+    marked[3 + 11 + 3] = 0x40;
+    let sets = [
+        (1_000, white_display_set()),
+        (2_000, clear_display_set()),
+        (3_000, marked),
+        (4_000, clear_display_set()),
+    ];
+    let path = std::env::temp_dir().join(format!("veylo-forced-{}.mkv", std::process::id()));
+    std::fs::write(&path, crate::demux::mkv::tests::talking_file(&[], &sets)).unwrap();
+    let demuxer = crate::demux::open_file(&path).unwrap();
+    let decoder = Some(fake_decoder() as Box<dyn VideoDecoder>);
+    let mut b = build_worker(plain_config(), demuxer, decoder, None).expect("build");
+    let w = &mut b.worker;
+    let shown = |w: &mut Worker, at: f64| {
+        w.refresh_subtitles(at);
+        w.state.subtitle_bitmap_id != 0
+    };
+    w.handle_command(EngineCommand::SelectForcedPictures(4));
+    let sets = |w: &Worker| w.pending_video.len() > 8 && w.coming.is_none();
+    play_until(w, "the sets", sets);
+    assert!(!shown(w, 1.5) && shown(w, 3.5) && !shown(w, 4.5));
+    w.refresh_state();
+    assert_eq!(w.state.selected_subtitle_id, None, "as good as off");
+    // All of them once the track is chosen, and none of them after that.
+    w.handle_command(EngineCommand::SelectSubtitle(Some(4)));
+    w.seek_to(0.0);
+    play_until(w, "the sets", sets);
+    assert!(shown(w, 1.5) && shown(w, 3.5));
+    w.refresh_state();
+    assert_eq!(w.state.selected_subtitle_id, Some(4));
+    w.handle_command(EngineCommand::SelectForcedPictures(4));
+    w.handle_command(EngineCommand::SelectSubtitle(None));
+    play_until(w, "the sets", sets);
+    assert!(!shown(w, 3.5));
+    let _ = std::fs::remove_file(path);
+}

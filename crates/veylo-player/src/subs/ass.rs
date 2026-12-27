@@ -30,12 +30,21 @@ pub struct AssStyle {
     pub anchor: u8,
     /// `MarginL`, `MarginR`, `MarginV` of the style, in script pixels.
     pub margins: [u16; 3],
+    /// `Fontsize` in hundredths of a script pixel (0: not said), and `ScaleY` in percent.
+    pub size: u32,
+    pub scale_y: u16,
     /// Style selects a symbol or subsetted/obfuscated embedded font that
     /// remaps ASCII codepoints to arbitrary glyphs (unreadable without libass).
     pub obfuscated_font: bool,
 }
 
 impl AssStyle {
+    /// The size of the letters in script pixels, and how they are stretched, in percent.
+    fn letters(self) -> [f64; 2] {
+        let scale = if self.scale_y == 0 { 100 } else { self.scale_y };
+        [f64::from(self.size) / 100.0, f64::from(scale)]
+    }
+
     fn span_style(self) -> SpanStyle {
         SpanStyle {
             bold: self.bold,
@@ -224,6 +233,10 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
                     .unwrap_or(0)
             };
             let margins = [margin(f.margin_l), margin(f.margin_r), margin(f.margin_v)];
+            let number = |i: Option<usize>| {
+                i.and_then(|i| parts.get(i))
+                    .and_then(|v| parse_bounded_f64(v, 0.0, 1000.0, false))
+            };
             out.styles.insert(
                 name.to_ascii_lowercase(),
                 AssStyle {
@@ -234,6 +247,8 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
                     align,
                     anchor,
                     margins,
+                    size: number(f.size).map_or(0, |v| (v * 100.0) as u32),
+                    scale_y: number(f.scale_y).map_or(100, |v| v as u16),
                     obfuscated_font,
                 },
             );
@@ -270,6 +285,8 @@ struct StyleFormat {
     margin_l: Option<usize>,
     margin_r: Option<usize>,
     margin_v: Option<usize>,
+    size: Option<usize>,
+    scale_y: Option<usize>,
 }
 
 impl StyleFormat {
@@ -287,6 +304,8 @@ impl StyleFormat {
         margin_l: Some(19),
         margin_r: Some(20),
         margin_v: Some(21),
+        size: Some(2),
+        scale_y: Some(12),
     };
     /// `Name, Fontname, Fontsize, PrimaryColour, SecondaryColour,
     /// TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline,
@@ -302,6 +321,8 @@ impl StyleFormat {
         margin_l: Some(13),
         margin_r: Some(14),
         margin_v: Some(15),
+        size: Some(2),
+        scale_y: None,
     };
 
     fn from_spec(spec: &str) -> Self {
@@ -321,6 +342,8 @@ impl StyleFormat {
             margin_l: pos("marginl"),
             margin_r: pos("marginr"),
             margin_v: pos("marginv"),
+            size: pos("fontsize"),
+            scale_y: pos("scaley"),
         }
     }
 }
@@ -366,10 +389,7 @@ pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
                 // plain text.
                 let (styled, text) = styled_ass_event(raw, &styles, styles.get(style));
                 let styled = with_event_margins(styled, margins, &styles);
-                let positioned = raw.contains("\\pos(") || raw.contains("\\move(");
-                if !text.is_empty()
-                    && !is_unreadable_ass_cue(&text, styles.subsetted_fonts || positioned)
-                {
+                if !text.is_empty() && !is_unreadable_ass_cue(&text, styles.subsetted_fonts) {
                     cues.push(styled.into_cue(start, end, text));
                 }
             }
@@ -515,6 +535,9 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
     let mut pos: Option<(f64, f64)> = None;
     let mut drawing = false;
     let mut obfuscated_font = base.obfuscated_font;
+    // The size of the letters, and of the first one there is to see.
+    let mut size = base.letters();
+    let mut first_size = None;
     // No `}` follows the last unclosed `{`: later braces need no search.
     let mut no_close = false;
     let mut rest = raw;
@@ -531,6 +554,7 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
                         pos: &mut pos,
                         drawing: &mut drawing,
                         obfuscated_font: &mut obfuscated_font,
+                        size: &mut size,
                         styles,
                         base,
                     };
@@ -575,6 +599,7 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
             },
             _ => {
                 if !hidden {
+                    first_size.get_or_insert(size);
                     b.push(c);
                 }
             }
@@ -593,6 +618,10 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
     let res_y = f64::from(styles.play_res_y().unwrap_or(288));
     let fraction = |v: f64, res: f64| (v / res).clamp(0.0, 1.0) as f32;
     placement.position = pos.map(|(x, y)| [fraction(x, res_x), fraction(y, res_y)]);
+    // (Dialogue is as large as the viewer likes it, a sign as large as what it lies on.)
+    let [letters, scale] = first_size.unwrap_or(size);
+    let share = letters * scale / 100.0 / res_y;
+    placement.size = (pos.is_some() && share > 0.0).then_some(share.min(1.0) as f32);
     placement.margin_l = fraction(f64::from(base.margins[0]), res_x);
     placement.margin_r = fraction(f64::from(base.margins[1]), res_x);
     placement.margin_v = fraction(f64::from(base.margins[2]), res_y);
@@ -645,6 +674,8 @@ struct OverrideCtx<'a> {
     pos: &'a mut Option<(f64, f64)>,
     drawing: &'a mut bool,
     obfuscated_font: &'a mut bool,
+    /// See [`AssStyle::letters`].
+    size: &'a mut [f64; 2],
     styles: &'a AssStyles,
     base: AssStyle,
 }
@@ -964,6 +995,21 @@ fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
         };
         *ctx.style = style.span_style();
         *ctx.obfuscated_font = style.obfuscated_font;
+        *ctx.size = style.letters();
+    } else if let Some(v) = tag.strip_prefix("fscy") {
+        ctx.size[1] = match v.trim().is_empty() {
+            true => ctx.base.letters()[1],
+            false => parse_bounded_f64(v, 0.0, 1000.0, false).unwrap_or(ctx.size[1]),
+        };
+    } else if let Some(v) = tag.strip_prefix("fs").map(str::trim) {
+        // (`\fsp` and `\fscx` are no sizes. With a sign it is so many tenths more or less.)
+        let more = v.starts_with(['+', '-']);
+        ctx.size[0] = match parse_finite_f64(v) {
+            _ if v.is_empty() => ctx.base.letters()[0],
+            Some(v) if more => (ctx.size[0] * (1.0 + v / 10.0)).clamp(0.0, 1000.0),
+            Some(v) if v > 0.0 && v <= 1000.0 => v,
+            _ => ctx.size[0],
+        };
     }
 }
 
@@ -1053,8 +1099,7 @@ pub fn parse_mkv_ass_packet_styled(
     let styles = styles.unwrap_or(&empty);
     let (styled, text) = styled_ass_event(raw, styles, styles.get(style));
     let styled = with_event_margins(styled, margins, styles);
-    let positioned = raw.contains("\\pos(") || raw.contains("\\move(");
-    if is_unreadable_ass_cue(&text, styles.subsetted_fonts || positioned) {
+    if is_unreadable_ass_cue(&text, styles.subsetted_fonts) {
         return None;
     }
     let cue = packet_cue(pts_secs, duration_secs, text)?;
@@ -1124,7 +1169,7 @@ fn is_unreadable_ass_cue(text: &str, subsetted_header: bool) -> bool {
     if lines.is_empty() {
         return true;
     }
-    if lines.iter().all(|l| is_obfuscated_glyph_line(l)) {
+    if lines.iter().all(|l| is_obfuscated_glyph_line(l, subsetted_header)) {
         return true;
     }
     // Subsetted tracks also emit lone single-letter positioned glyph fragments
@@ -1139,8 +1184,9 @@ fn is_unreadable_ass_cue(text: &str, subsetted_header: bool) -> bool {
 }
 
 /// Detects one spaceless pure-ASCII line of font-subsetted glyph remapping
-/// (e.g. `v:CgCr2:d3T0D!`, `.'XPgDKtGwP.:!`, `NsNr32kkIvNNBo`).
-fn is_obfuscated_glyph_line(line: &str) -> bool {
+/// (e.g. `v:CgCr2:d3T0D!`, `.'XPgDKtGwP.:!`, `NsNr32kkIvNNBo`). `cut`: the
+/// track says that its fonts are.
+fn is_obfuscated_glyph_line(line: &str, cut: bool) -> bool {
     if line.len() < 8 || !line.is_ascii() {
         return false;
     }
@@ -1222,8 +1268,11 @@ fn is_obfuscated_glyph_line(line: &str) -> bool {
     }
 
     let classes = usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit);
-    // 2+ internal weird punctuation marks mixed with upper+lower case, no spaces.
-    if weird_punct >= 2 && has_upper && has_lower {
+    // 2+ internal weird punctuation marks mixed with upper+lower case, no spaces. Real lines have
+    // them too ("No,no,no!", "J.J.Abrams"), but between words.
+    let words = || line.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
+    let odd = || digit_letter_flips >= 2 || line.contains(';') || !words().all(is_spelt);
+    if weird_punct >= 2 && has_upper && has_lower && (cut || odd()) {
         return true;
     }
     // 1+ internal weird punctuation mark mixed with upper+lower+digit and >= 4 flips.
@@ -1239,6 +1288,22 @@ fn is_obfuscated_glyph_line(line: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Whether capitals stand where they do in a word: "no", "No", "NO", "McCoy", "iPhone".
+fn is_spelt(word: &str) -> bool {
+    let caps = word.bytes().filter(u8::is_ascii_uppercase).count();
+    let inner = word.bytes().skip(1).rposition(|b| b.is_ascii_uppercase());
+    match inner {
+        None => true,
+        Some(_) if caps == word.len() => true,
+        // One capital inside, between small letters.
+        Some(i) => {
+            let one = word.bytes().skip(1).filter(u8::is_ascii_uppercase).count() == 1;
+            let after = word.len() - (i + 2);
+            one && after >= 2 && (i > 0 || word.as_bytes()[0].is_ascii_lowercase())
+        }
+    }
 }
 
 /// Field positions of `Dialogue:` lines, from the `[Events]` `Format:` line.
@@ -1811,7 +1876,7 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
             "ix'BItv\"agu\"T!",
             "RgVq03ul1IQZk!",
         ] {
-            assert!(is_obfuscated_glyph_line(bad), "should drop {bad:?}");
+            assert!(is_obfuscated_glyph_line(bad, false), "should drop {bad:?}");
             let pkt = format!("0,0,Default,,0,0,0,,{bad}");
             assert!(
                 parse_mkv_ass_packet_styled(pkt.as_bytes(), 1.0, 2.0, None).is_none(),
@@ -1839,15 +1904,29 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
             "No...Aspetta",
             "Ma...no...Dai!",
             "https://example.com/aB3dE5fG",
+            "No,no,no!",
+            "Yes,yes,yes.",
+            "Ha!Ha!Ha!",
+            "Go!Go!Go!",
+            "Dai,dai,dai!",
+            "J.J.Abrams",
+            "A.T.Field",
+            "U.S.Marshal",
+            "Ph.D.Student",
+            "Vol.3:Ep.12",
+            "McCoy,McCall,DeVito!",
             "Later, the Gojo and Kamo clans proposed removing the Zen'in clan.",
         ] {
-            assert!(!is_obfuscated_glyph_line(ok), "should keep {ok:?}");
+            assert!(!is_obfuscated_glyph_line(ok, false), "should keep {ok:?}");
             let pkt = format!("0,0,Default,,0,0,0,,{ok}");
             assert!(
                 parse_mkv_ass_packet_styled(pkt.as_bytes(), 1.0, 2.0, None).is_some(),
                 "packet should be kept for {ok:?}"
             );
         }
+
+        // Where the track says that its fonts are cut, less is taken for a line.
+        assert!(is_obfuscated_glyph_line("No,no,no!", true));
 
         // Header & style subsetting detection.
         let subset_hdr = "\

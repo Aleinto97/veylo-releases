@@ -40,8 +40,8 @@ use super::{
     hvcc_nal_length_size, make_aac_config, reduce_ratio,
 };
 use crate::{
-    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, Line, MediaInfo,
-    Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec, SubtitleTrackInfo,
+    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, Line, LineIndex,
+    LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec, SubtitleTrackInfo,
     TrackKind, VideoCodec, VideoTrackInfo,
 };
 
@@ -122,6 +122,7 @@ const CUE_TIME: u32 = 0xB3;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_TRACK: u32 = 0xF7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
+const CUE_RELATIVE_POSITION: u32 = 0xF0;
 const CUE_DURATION: u32 = 0xB2;
 const CHAPTERS: u32 = 0x1043_A770;
 const EDITION_ENTRY: u32 = 0x45B9;
@@ -870,6 +871,9 @@ struct CueEntry {
     cluster: u64,
     /// How long what is there is shown, in the same ticks (0: not said). Only of subtitles.
     lasts: u32,
+    /// Where in the cluster its block begins, counted from the first element in there (0: not
+    /// said).
+    within: u32,
 }
 
 /// The track's language: LanguageBCP47 when set, else the legacy Language.
@@ -939,7 +943,7 @@ fn parse_chapters(b: &[u8]) -> Vec<ChapterInfo> {
 fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
     let mut cues = Vec::new();
     // Reused by every cue point.
-    let mut positions: Vec<(u32, u64, u32)> = Vec::new();
+    let mut positions: Vec<(u32, u64, u32, u32)> = Vec::new();
     for (id, point) in element_iter(b) {
         if id != CUE_POINT {
             continue;
@@ -952,28 +956,32 @@ fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
                 CUE_TRACK_POSITIONS => {
                     let mut track = 0;
                     let mut cluster = None;
-                    let mut lasts = 0;
+                    let (mut lasts, mut within) = (0, 0);
                     for (id, body) in element_iter(body) {
                         match id {
                             CUE_TRACK => track = u32::try_from(read_uint(body)).unwrap_or(0),
                             CUE_CLUSTER_POSITION => cluster = Some(read_uint(body)),
                             CUE_DURATION => lasts = u32::try_from(read_uint(body)).unwrap_or(0),
+                            CUE_RELATIVE_POSITION => {
+                                within = u32::try_from(read_uint(body)).unwrap_or(0);
+                            }
                             _ => {}
                         }
                     }
                     if let Some(c) = cluster {
-                        positions.push((track, segment_start.saturating_add(c), lasts));
+                        positions.push((track, segment_start.saturating_add(c), lasts, within));
                     }
                 }
                 _ => {}
             }
         }
         if let Some(time) = time {
-            cues.extend(positions.iter().map(|&(track, cluster, lasts)| CueEntry {
+            cues.extend(positions.iter().map(|&(track, cluster, lasts, within)| CueEntry {
                 time,
                 track,
                 cluster,
                 lasts,
+                within,
             }));
         }
     }
@@ -1201,6 +1209,129 @@ impl Keys {
     /// Where the cluster of picture `i` begins.
     pub fn place(&self, i: usize) -> u64 {
         self.cues.get(i).map_or(self.segment_end, |c| c.cluster)
+    }
+}
+
+/// Where the lines of a file's subtitle tracks are (see [`LineIndex`]).
+struct Lines {
+    tracks: Vec<(Selected, SubtitleCodec)>,
+    /// The track the file is sought by.
+    video: Option<u32>,
+    scale: u64,
+    segment_start: u64,
+    segment_end: u64,
+    first_cluster: u64,
+    cues: Arc<Vec<CueEntry>>,
+}
+
+/// Blu-ray display sets looked at, going back, for the one a place builds on.
+const SETS_BACK: usize = 8;
+/// Clusters with lines left out that are looked into, the nearest first: a sign that has stood for
+/// minutes is not worth the wait.
+const LINE_CLUSTERS: usize = 4;
+
+impl Lines {
+    fn ticks(&self, secs: f64) -> u64 {
+        // (Whole ticks come back as those: see `seek`.)
+        (secs.max(0.0) * 1e9 / self.scale.max(1) as f64 + 1e-3) as u64
+    }
+
+    /// Where a file sought to `ticks` is read from.
+    fn read_from(&self, ticks: u64) -> u64 {
+        let ours = |c: &&CueEntry| Some(c.track) == self.video;
+        let upto = self.cues.partition_point(|c| c.time <= ticks);
+        let key = self.cues[..upto].iter().rev().find(ours);
+        key.map_or(self.first_cluster, |c| c.cluster)
+    }
+
+    /// The lines wanted: pictures that may be on already with the newest first (each may build on
+    /// the ones before), and the others in their order.
+    fn find(&self, track: u32, pictures: bool, wanted: LinesWanted) -> [Vec<CueEntry>; 2] {
+        let (on_at, until, before) = match wanted {
+            LinesWanted::LeftOut { on_at, sought } => {
+                (on_at, u64::MAX, self.read_from(self.ticks(sought)))
+            }
+            LinesWanted::Ahead { after, until, .. } => (after, self.ticks(until), u64::MAX),
+        };
+        let on_at = self.ticks(on_at);
+        let first = !matches!(wanted, LinesWanted::Ahead { first: false, .. });
+        let from = self.cues.partition_point(|c| c.time <= on_at);
+        let to = self.cues.partition_point(|c| c.time <= until).max(from);
+        let ours = |c: &&CueEntry| c.track == track && c.within > 0;
+        let here = |c: &&CueEntry| c.cluster < before;
+        let earlier = self.cues[..from].iter().filter(ours);
+        let mut standing: Vec<CueEntry> = match pictures {
+            _ if !first => Vec::new(),
+            // One the film brings by itself replaces all before it.
+            true => match earlier.clone().next_back() {
+                Some(c) if here(&c) => earlier.rev().take(SETS_BACK).copied().collect(),
+                _ => Vec::new(),
+            },
+            false => {
+                let on = |c: &&CueEntry| c.time.saturating_add(c.lasts.into()) > on_at;
+                earlier.filter(on).filter(here).copied().collect()
+            }
+        };
+        if !pictures {
+            let mut clusters: Vec<u64> = standing.iter().map(|c| c.cluster).collect();
+            clusters.dedup();
+            if let Some(far) = clusters.len().checked_sub(LINE_CLUSTERS) {
+                standing.retain(|c| c.cluster >= clusters[far]);
+            }
+        }
+        let follow = self.cues[from..to].iter().filter(ours).filter(here);
+        [standing, follow.copied().collect()]
+    }
+}
+
+impl LineIndex for Lines {
+    fn knows(&self, track_id: u32) -> bool {
+        self.cues.iter().any(|c| c.track == track_id && c.within > 0)
+    }
+
+    fn read(
+        &self,
+        reader: Box<dyn ReadSeek>,
+        track_id: u32,
+        wanted: LinesWanted,
+    ) -> Result<Vec<Packet>> {
+        let track = (self.tracks.iter()).find(|t| t.0.number == u64::from(track_id));
+        let (track, codec) = track.ok_or_else(|| err(format!("no subtitle track {track_id}")))?;
+        let pictures = matches!(codec, SubtitleCodec::Pgs | SubtitleCodec::VobSub);
+        let [standing, follow] = self.find(track_id, pictures, wanted);
+        if standing.is_empty() && follow.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bounds = (self.segment_start, self.segment_end, self.first_cluster);
+        let mut file = MkvDemuxer::beside(reader, self.scale, bounds, Arc::default())?;
+        file.subtitle = Some(track.clone());
+        let mut lines = Vec::new();
+        for cue in &standing {
+            let packets = file.line_at(cue)?;
+            match codec {
+                // It says itself how long it stays; no other is on with it.
+                SubtitleCodec::VobSub => {
+                    lines = packets;
+                    break;
+                }
+                SubtitleCodec::Pgs => {
+                    let set = packets.first().map(|p| p.data.as_slice());
+                    let builds = set.and_then(crate::subs::pgs::stands_on_earlier);
+                    if builds.is_none() && lines.is_empty() {
+                        break; // Nothing is on.
+                    }
+                    lines.splice(..0, packets);
+                    if builds == Some(false) {
+                        break;
+                    }
+                }
+                _ => lines.extend(packets),
+            }
+        }
+        for cue in &follow {
+            lines.extend(file.line_at(cue)?);
+        }
+        Ok(lines)
     }
 }
 
@@ -1486,7 +1617,22 @@ impl MkvDemuxer {
     }
 
     /// Reads the pictures of [`Keys`] alone, its header left unread.
-    pub(super) fn of_keys(keys: &Keys, mut reader: Box<dyn ReadSeek>) -> Result<Self> {
+    pub(super) fn of_keys(keys: &Keys, reader: Box<dyn ReadSeek>) -> Result<Self> {
+        let bounds = (keys.segment_start, keys.segment_end, keys.first_cluster);
+        let cues = Arc::new(keys.cues.clone());
+        let mut file = Self::beside(reader, keys.scale, bounds, cues)?;
+        file.video = Some(keys.video.clone());
+        Ok(file)
+    }
+
+    /// Reads single blocks of a file whose header was read already (the
+    /// bounds of its segment, and where its first cluster is).
+    fn beside(
+        mut reader: Box<dyn ReadSeek>,
+        scale: u64,
+        (segment_start, segment_end, first_cluster): (u64, u64, u64),
+        cues: Arc<Vec<CueEntry>>,
+    ) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
         Ok(Self {
@@ -1497,22 +1643,22 @@ impl MkvDemuxer {
                 scratch: Vec::new(),
             },
             info: MediaInfo::default(),
-            scale: keys.scale,
-            segment_start: keys.segment_start,
-            segment_end: keys.segment_end,
-            first_cluster: keys.first_cluster,
-            video: Some(keys.video.clone()),
+            scale,
+            segment_start,
+            segment_end,
+            first_cluster,
+            video: None,
             audio: None,
             subtitle: None,
             beside: None,
             audio_choices: Vec::new(),
             subtitle_choices: Vec::new(),
-            cues: Arc::new(keys.cues.clone()),
+            cues,
             scan: None,
             exact_scan_max: 0,
-            pos: keys.first_cluster,
+            pos: first_cluster,
             cluster_ts: 0,
-            parent_end: keys.segment_end,
+            parent_end: segment_end,
             pending: VecDeque::new(),
             gate: None,
             inflater: Inflater::new(),
@@ -1545,6 +1691,38 @@ impl MkvDemuxer {
             }
         }
         Err(missing())
+    }
+
+    /// What the block `cue` points at holds of the selected tracks.
+    fn line_at(&mut self, cue: &CueEntry) -> Result<Vec<Packet>> {
+        let astray = || err("no line where the index says");
+        self.rd.seek(cue.cluster)?;
+        let cluster = self.rd.read_header()?;
+        if cluster.id != CLUSTER {
+            return Err(astray());
+        }
+        // The cluster's time stands before its blocks.
+        let mut pos = cluster.data;
+        loop {
+            self.rd.seek(pos)?;
+            let h = self.rd.read_header()?;
+            let size = h.size.ok_or_else(astray)?;
+            match h.id {
+                CLUSTER_TIMESTAMP if size <= 8 => {
+                    let time = read_uint(&self.rd.read_vec(size)?);
+                    self.cluster_ts = i64::try_from(time).unwrap_or(i64::MAX);
+                    break;
+                }
+                SIMPLE_BLOCK | BLOCK_GROUP => return Err(astray()),
+                _ => pos = h.data.saturating_add(size),
+            }
+        }
+        self.pending.clear();
+        self.gate = None;
+        self.parent_end = self.segment_end;
+        self.pos = cluster.data + u64::from(cue.within);
+        self.step()?;
+        Ok(self.pending.drain(..).collect())
     }
 
     fn selected(&self, track: u64) -> Option<&Selected> {
@@ -2197,6 +2375,25 @@ impl Demuxer for MkvDemuxer {
         }))
     }
 
+    fn line_index(&self) -> Option<Arc<dyn LineIndex>> {
+        let codec = |s: &Selected| {
+            let all = self.info.subtitle_tracks.iter();
+            let info = all.clone().find(|t| u64::from(t.track_id) == s.number)?;
+            Some((s.clone(), info.codec.clone()))
+        };
+        let lines = Lines {
+            tracks: self.subtitle_choices.iter().filter_map(codec).collect(),
+            video: self.video.as_ref().and_then(|v| u32::try_from(v.number).ok()),
+            scale: self.scale,
+            segment_start: self.segment_start,
+            segment_end: self.segment_end,
+            first_cluster: self.first_cluster,
+            cues: Arc::clone(&self.cues),
+        };
+        let known = |t: &SubtitleTrackInfo| lines.knows(t.track_id);
+        (self.info.subtitle_tracks.iter().any(known)).then(|| Arc::new(lines) as Arc<dyn LineIndex>)
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(p) = self.pending.pop_front() {
@@ -2271,7 +2468,7 @@ impl Demuxer for MkvDemuxer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::demux::test_util::{counting_reader, ffmpeg_sample, h264_aac_args, remove};
     use crate::{ColorSpace, TransferFunction};
@@ -3319,6 +3516,144 @@ mod tests {
             }
         }
         assert!(short.is_empty(), "{} of 300: {short:?}", short.len());
+    }
+
+    /// Half a minute of pictures (one a second, a key picture every ten), with a text track (3)
+    /// and a Blu-ray track (4), as mkvmerge writes it: the cues say where each line lies.
+    /// `lines` and `sets`: when they begin (ms), how long they last, what they are.
+    pub(crate) fn talking_file(lines: &[(u64, u64, &str)], sets: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let subtitles = |n: u64, codec: &str| {
+            el(
+                TRACK_ENTRY,
+                &cat(&[
+                    uint(TRACK_NUMBER, n),
+                    uint(TRACK_TYPE, TRACK_TYPE_SUBTITLE),
+                    text(CODEC_ID, codec),
+                ]),
+            )
+        };
+        let length = el(DURATION, &30_000.0f64.to_be_bytes());
+        let info = el(INFO, &cat(&[uint(TIMESTAMP_SCALE, 1_000_000), length]));
+        let tracks = [
+            hdr_video_track(None, None),
+            subtitles(3, "S_TEXT/UTF8"),
+            subtitles(4, "S_HDMV/PGS"),
+        ];
+        let tracks = el(TRACKS, &cat(&tracks));
+        // (time, track, cluster, within, lasts) with each cluster counted from the first.
+        let mut points: Vec<[u64; 5]> = Vec::new();
+        let mut clusters = Vec::new();
+        for sec in 0..30u64 {
+            let (from, here) = (sec * 1000, clusters.len() as u64);
+            let mut c = uint(CLUSTER_TIMESTAMP, from);
+            let mut picture = simple_block(1, 0, &[0x55; 300]);
+            picture[3] = if sec % 10 == 0 { 0x80 } else { 0 };
+            if sec % 10 == 0 {
+                points.push([from, 1, here, 0, 0]);
+            }
+            c.extend(el(SIMPLE_BLOCK, &picture));
+            let said = lines.iter().map(|l| (3, l.0, l.1, l.2.as_bytes().to_vec()));
+            let drawn = sets.iter().map(|s| (4, s.0, 0, s.1.clone()));
+            for (track, at, lasts, data) in said.chain(drawn) {
+                if !(from..from + 1000).contains(&at) {
+                    continue;
+                }
+                points.push([at, track, here, c.len() as u64, lasts]);
+                let block = simple_block(track as u8, (at - from) as i16, &data);
+                let mut group = el(BLOCK, &block);
+                if lasts > 0 {
+                    group.extend(uint(BLOCK_DURATION, lasts));
+                }
+                c.extend(el(BLOCK_GROUP, &group));
+            }
+            clusters.extend(el(CLUSTER, &c));
+        }
+        points.sort();
+        let cues = |first: u64| {
+            let point = |&[time, track, cluster, within, lasts]: &[u64; 5]| {
+                let place = cat(&[
+                    uint(CUE_TRACK, track),
+                    uint(CUE_CLUSTER_POSITION, first + cluster),
+                    uint(CUE_RELATIVE_POSITION, within),
+                    uint(CUE_DURATION, lasts),
+                ]);
+                let place = el(CUE_TRACK_POSITIONS, &place);
+                el(CUE_POINT, &cat(&[uint(CUE_TIME, time), place]))
+            };
+            el(CUES, &cat(&points.iter().map(point).collect::<Vec<_>>()))
+        };
+        let first = (info.len() + tracks.len() + cues(0).len()) as u64;
+        cat(&[
+            el(EBML, &text(DOC_TYPE, "matroska")),
+            el(SEGMENT, &cat(&[info, tracks, cues(first), clusters])),
+        ])
+    }
+
+    /// Regression: after a seek the line being said was not there when it began before the key
+    /// picture: in Matroska it lies in an earlier place of the file.
+    #[test]
+    fn lines_a_seek_leaves_out_are_found_by_the_index() {
+        use crate::subs::pgs::tests::{clear_display_set, white_display_set};
+        let lines = [
+            (1_000, 25_000, "A sign for long"),
+            (8_500, 3_000, "Being said"),
+            (12_000, 1_000, "Later"),
+            (13_500, 400, "Over by then"),
+            (14_200, 3_000, "In the same ten seconds"),
+            (18_000, 1_000, "Ahead"),
+        ];
+        // The second one goes on from the first, the fourth clears the screen.
+        let mut goes_on = white_display_set();
+        goes_on[3 + 7] = 0;
+        let sets = [
+            (2_000, white_display_set()),
+            (8_000, goes_on.clone()),
+            (15_000, white_display_set()),
+            (17_000, clear_display_set()),
+        ];
+        let file = talking_file(&lines, &sets);
+        let demux = open_bytes(file.clone());
+        let index = demux.line_index().expect("the cues say so");
+        assert!(index.knows(3) && index.knows(4) && !index.knows(1) && !index.knows(9));
+        let read = |track: u32, wanted: LinesWanted| -> Vec<(u64, Vec<u8>)> {
+            let reader = Box::new(std::io::Cursor::new(file.clone()));
+            let packets = index.read(reader, track, wanted).unwrap();
+            let time = |p: Packet| ((p.pts_secs * 1000.0).round() as u64, p.data);
+            packets.into_iter().map(time).collect()
+        };
+        let texts = |wanted| -> Vec<String> {
+            let lines = read(3, wanted).into_iter();
+            lines.map(|l| String::from_utf8(l.1).unwrap()).collect()
+        };
+        let sought = |secs: f64| LinesWanted::LeftOut {
+            on_at: secs,
+            sought: secs,
+        };
+        assert_eq!(texts(sought(11.0)), ["A sign for long", "Being said"]);
+        // What lies behind the key picture comes with the film.
+        assert_eq!(texts(sought(14.5)), ["A sign for long"]);
+        assert_eq!(texts(sought(9.0)), Vec::<String>::new());
+        // Subtitles set to come two seconds later: those said since then as well.
+        let late = LinesWanted::LeftOut {
+            on_at: 8.0,
+            sought: 10.5,
+        };
+        assert_eq!(texts(late), ["A sign for long", "Being said"]);
+        let ahead = |after: f64, until: f64, first: bool| LinesWanted::Ahead {
+            after,
+            until,
+            first,
+        };
+        assert_eq!(texts(ahead(14.5, 20.0, true)), ["A sign for long", "In the same ten seconds", "Ahead"]);
+        assert_eq!(texts(ahead(14.5, 20.0, false)), ["Ahead"]);
+        // Pictures: the one on the screen, with what it builds on.
+        assert_eq!(read(4, sought(11.0)), [(2_000, white_display_set()), (8_000, goes_on.clone())]);
+        assert_eq!(read(4, sought(4.0)), []);
+        assert_eq!(read(4, sought(16.0)), [], "the film brings the next one, which is on by then");
+        assert_eq!(read(4, sought(21.0)), [], "nothing is on");
+        let four: Vec<u64> = read(4, ahead(9.0, 20.0, true)).iter().map(|s| s.0).collect();
+        assert_eq!(four, [2_000, 8_000, 15_000, 17_000]);
+        assert!(index.read(Box::new(std::io::Cursor::new(vec![0; 90])), 3, sought(11.0)).is_err());
     }
 
     /// `secs` one-second clusters of a keyframe and a PCM packet, no Cues.

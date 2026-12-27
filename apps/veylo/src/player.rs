@@ -1513,9 +1513,14 @@ impl Session {
                 told = Some(tr!("Subtitles: {label}"));
             }
             SubtitlePlan::Download | SubtitlePlan::DownloadForced => {
+                let forced = plan == SubtitlePlan::DownloadForced;
+                let marked = lang.filter(|_| forced);
+                if let Some(id) = marked.and_then(|l| config::may_mark_forced(&subtitles, l.key)) {
+                    // (Until there is a file with them, if any.)
+                    let _ = handle.send(Cmd::SelectForcedPictures(id));
+                }
                 if let (Some((media, video)), Some(lang)) = (source, lang) {
                     let film = self.lineup.subtitles_for(handle, media);
-                    let forced = plan == SubtitlePlan::DownloadForced;
                     // (The few lines of the foreign parts do not tell whether they fit.)
                     let said = match forced {
                         true => Default::default(),

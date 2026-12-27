@@ -55,12 +55,13 @@ use crate::stills::StillSource;
 use crate::subs::{pace::Pace, SubtitleEngine};
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
-    AudioTrackInfo, ChapterInfo, ColorSpace, Demuxer, MediaInfo, Packet, PixelFormat, PlayerError,
+    AudioTrackInfo, ChapterInfo, ColorSpace, Demuxer, LineIndex, MediaInfo, Packet, PixelFormat, PlayerError,
     Result, Spoken, StyledSubtitle, SubtitleBitmap, SubtitleTrackInfo, TrackKind, TransferFunction,
     VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
 
 mod again;
+mod lines;
 use again::Saying;
 pub use again::{Again, Lines};
 
@@ -236,8 +237,8 @@ const AT_ONCE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2 }
 const NO_ANSWER: Duration = Duration::from_secs(5);
 /// A live stream is joined, and stepped on in, no nearer than this to its newest second.
 const LIVE_EDGE_SECS: f64 = 2.0;
-/// A saved place past this share of the file belongs to a longer cut of it.
-const PAST_THE_END: f64 = 0.98;
+/// A saved place with no more than this (seconds) left to play is from a longer cut of the film.
+const NOTHING_LEFT_SECS: f64 = 0.25;
 /// A file that has so much less than it says (seconds, and a share of all) breaks off.
 const BREAKS_OFF_SECS: f64 = 60.0;
 const BREAKS_OFF_SHARE: f64 = 0.05;
@@ -633,14 +634,11 @@ pub struct EngineState {
     pub subtitle_delay_secs: f64,
     /// Subtitle text on screen now (`None` when hidden or between cues).
     pub subtitle_text: Option<String>,
-    /// The same subtitle with styling (bold/italic/underline/colour runs and
-    /// vertical alignment).
-    pub subtitle_styled: Option<StyledSubtitle>,
     /// The cues on screen now grouped by vertical region (top, middle,
     /// bottom, in that order; empty regions left out), so ASS signs at the
     /// top and dialogue at the bottom can be drawn at the same time. Empty
-    /// when hidden or between cues. `subtitle_text` / `subtitle_styled`
-    /// still carry everything merged into one block.
+    /// when hidden or between cues. `subtitle_text` still carries everything
+    /// merged into one block.
     pub subtitle_regions: Vec<StyledSubtitle>,
     /// [`SubtitleBitmap::id`] of the PGS picture on screen, `0` when none.
     /// Fetch the pixels with [`PlayerHandle::subtitle_bitmap`].
@@ -728,7 +726,6 @@ impl Default for EngineState {
             saying_again: false,
             subtitle_delay_secs: 0.0,
             subtitle_text: None,
-            subtitle_styled: None,
             subtitle_regions: Vec::new(),
             subtitle_bitmap_id: 0,
             audio_delay_secs: 0.0,
@@ -779,6 +776,10 @@ pub enum EngineCommand {
     NextAudioTrack,
     /// Embedded subtitle track by [`SubtitleTrackInfo::track_id`], or off.
     SelectSubtitle(Option<u32>),
+    /// Subtitles are off, but for the pictures of this track that are marked
+    /// as forced: what is said in a foreign language, as a disc player shows
+    /// it.
+    SelectForcedPictures(u32),
     /// Cycle external file -> embedded tracks -> off.
     NextSubtitleTrack,
     SetSubtitleEnabled(bool),
@@ -1012,6 +1013,7 @@ impl PlayerHandle {
                 | EngineCommand::SelectAudio(_)
                 | EngineCommand::NextAudioTrack
                 | EngineCommand::SelectSubtitle(_)
+                | EngineCommand::SelectForcedPictures(_)
                 | EngineCommand::NextSubtitleTrack
                 | EngineCommand::Again(Again { from: Some(_), .. })
                 | EngineCommand::StepFrame
@@ -1708,6 +1710,7 @@ fn build_worker_with(
     let stills = still_source(&config, demuxer.as_ref(), http_stats.as_ref());
     let spoken = demuxer.spoken();
     let file = FilmFile::new(http_stats.as_ref(), local_source(&config));
+    let line_index = demuxer.line_index();
     // Remote sources reconnect after a network error mid-stream.
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
     let reopen: Option<Reopen> = remote.then(|| {
@@ -1791,6 +1794,10 @@ fn build_worker_with(
         eos_flush_given_up: false,
         preview_pending: false,
         streamed_subs: SubtitleEngine::new(),
+        line_index,
+        film: file.clone(),
+        coming: None,
+        scout: None,
         external_subs: None,
         external_load: None,
         subtitle_source: SubtitleSource::Off,
@@ -2858,6 +2865,12 @@ struct Worker {
     preview_pending: bool,
     /// Cues of the selected embedded track, fed from demuxed packets.
     streamed_subs: SubtitleEngine,
+    /// Where the lines of the film's own tracks are, and its file to read some of them from (see
+    /// `lines.rs`), those on their way, and how far ahead of the film they were read.
+    line_index: Option<Arc<dyn LineIndex>>,
+    film: Option<FilmFile>,
+    coming: Option<lines::Coming>,
+    scout: Option<lines::Scout>,
     /// Cues of the external file; kept across seeks and track switches.
     external_subs: Option<SubtitleEngine>,
     /// A `LoadExternalSubtitle` being read on its helper thread.
@@ -3370,7 +3383,7 @@ impl Worker {
             true => 0.0,
             false => config.start_secs,
         };
-        let beyond = self.duration > 0.0 && start >= self.duration * PAST_THE_END;
+        let beyond = self.duration > 0.0 && start >= self.duration - NOTHING_LEFT_SECS;
         if beyond {
             // This file is shorter than the one that place is from.
             let length = self.duration;
@@ -3414,6 +3427,7 @@ impl Worker {
                 break;
             }
             self.poll_external_load();
+            self.poll_lines();
             if let Some(index) = self.resume_track.take() {
                 self.select_audio_index(index);
             }
@@ -3529,7 +3543,7 @@ impl Worker {
         if let Some(reconnect) = self.reconnect.as_ref().filter(|_| self.reopening.is_none()) {
             timeout = timeout.min(until(reconnect.next_at));
         }
-        if self.external_load.is_some() || self.reopening.is_some() {
+        if self.external_load.is_some() || self.coming.is_some() || self.reopening.is_some() {
             // A subtitle file is being read, or the source opened: look for it soon.
             timeout = timeout.min(EXTERNAL_LOAD_POLL);
         }
@@ -3644,6 +3658,7 @@ impl Worker {
                         EngineCommand::SelectAudio(_)
                             | EngineCommand::NextAudioTrack
                             | EngineCommand::SelectSubtitle(_)
+                            | EngineCommand::SelectForcedPictures(_)
                             | EngineCommand::NextSubtitleTrack
                             | EngineCommand::StepFrame
                             | EngineCommand::StepFrameBackward
@@ -3732,10 +3747,20 @@ impl Worker {
             EngineCommand::SelectSubtitle(None) => {
                 // (A file still being read was asked for before this.)
                 self.external_load = None;
+                self.set_forced_only(false);
                 self.set_subtitle_source(SubtitleSource::Off, true);
+            }
+            EngineCommand::SelectForcedPictures(id) => {
+                let track = self.subtitle_tracks.iter().position(|t| t.track_id == id);
+                if let Some(index) = track {
+                    self.external_load = None;
+                    self.set_forced_only(true);
+                    self.set_subtitle_source(SubtitleSource::Track(index), true);
+                }
             }
             EngineCommand::SelectSubtitle(Some(id)) => {
                 self.external_load = None;
+                self.set_forced_only(false);
                 match self.subtitle_tracks.iter().position(|t| t.track_id == id) {
                     Some(index) => self.set_subtitle_source(SubtitleSource::Track(index), true),
                     None => log::warn!("no subtitle track with id {id}"),
@@ -3743,8 +3768,13 @@ impl Worker {
             }
             EngineCommand::NextSubtitleTrack => {
                 self.external_load = None;
+                let now = match self.streamed_subs.forced_only() {
+                    true => SubtitleSource::Off,
+                    false => self.subtitle_source,
+                };
+                self.set_forced_only(false);
                 let next = next_subtitle_source(
-                    self.subtitle_source,
+                    now,
                     self.external_subs.is_some(),
                     self.subtitle_tracks.len(),
                 );
@@ -3760,6 +3790,7 @@ impl Worker {
                     if let Some(external) = &mut self.external_subs {
                         external.set_delay(delay);
                     }
+                    self.lines_moved();
                 }
             }
             EngineCommand::LoadExternalSubtitle(file) => self.load_external_async(file),
@@ -4574,6 +4605,7 @@ impl Worker {
             return false;
         }
         self.land(target, back_step);
+        self.read_lines_left_out(target);
         true
     }
 
@@ -4875,6 +4907,15 @@ impl Worker {
         }
     }
 
+    /// See [`EngineCommand::SelectForcedPictures`].
+    fn set_forced_only(&mut self, only: bool) {
+        if self.streamed_subs.forced_only() != only {
+            self.streamed_subs.set_forced_only(only);
+            self.subtitle_tick = true;
+            self.dirty = true;
+        }
+    }
+
     fn set_subtitle_enabled(&mut self, enabled: bool) {
         self.stop_saying();
         self.subtitle_enabled = enabled;
@@ -4946,7 +4987,7 @@ impl Worker {
         self.subtitle_text_window = None;
     }
 
-    /// The text, styled cue and regions of the subtitle source shown at
+    /// The text and the regions of the subtitle source shown at
     /// `time_secs` from one scan of its timeline, and the next time they
     /// can change (`None`: not before the cues themselves change).
     fn active_subtitle_all(
@@ -4954,16 +4995,15 @@ impl Worker {
         time_secs: f64,
     ) -> (
         Option<String>,
-        Option<StyledSubtitle>,
         Vec<StyledSubtitle>,
         Option<f64>,
     ) {
         match self.shown_subs() {
             Some(engine) => {
-                let (text, styled, regions) = engine.active_all_at(time_secs);
-                (text, styled, regions, engine.next_change_after(time_secs))
+                let (text, regions) = engine.active_all_at(time_secs);
+                (text, regions, engine.next_change_after(time_secs))
             }
-            None => (None, None, Vec::new(), None),
+            None => (None, Vec::new(), None),
         }
     }
 
@@ -5164,21 +5204,7 @@ impl Worker {
                 }
             }
             TrackKind::Audio => self.play_audio_packet(&packet),
-            TrackKind::Subtitle => {
-                self.take_line(&packet);
-                if let SubtitleSource::Track(i) = self.subtitle_source {
-                    if let Some(track) = self
-                        .subtitle_tracks
-                        .get(i)
-                        .filter(|t| t.track_id == packet.track_id)
-                    {
-                        self.streamed_subs.push_packet(&track.codec, &packet);
-                        self.invalidate_subtitle_text();
-                        // A new cue may be due already (a paused seek).
-                        self.subtitle_tick = true;
-                    }
-                }
-            }
+            TrackKind::Subtitle => self.line_read(&packet),
         }
         true
     }
@@ -6520,8 +6546,10 @@ impl Worker {
         self.subtitle_tick = false;
         self.next_subtitle_check = Instant::now() + SUBTITLE_REFRESH_INTERVAL;
         self.say_until(position);
-        if let Some(ext) = &mut self.external_subs {
-            ext.trim_bitmap_cache(position);
+        self.streamed_subs.trim_bitmap_cache(position);
+        let others = [self.external_subs.as_mut(), self.again.as_mut().map(|a| &mut a.subs)];
+        for subs in others.into_iter().flatten() {
+            subs.trim_bitmap_cache(position);
         }
         // Text cues: one scan, and none at all (no allocation either) while
         // the clock stays inside the window the last scan found.
@@ -6529,17 +6557,13 @@ impl Worker {
             .subtitle_text_window
             .is_some_and(|(from, until)| position >= from && position < until);
         if !text_current {
-            let (text, styled, regions, next) = self.active_subtitle_all(position);
+            let (text, regions, next) = self.active_subtitle_all(position);
             self.subtitle_text_window = position
                 .is_finite()
                 .then(|| (position, next.unwrap_or(f64::INFINITY)));
             let st = &mut self.state;
             if st.subtitle_text != text {
                 st.subtitle_text = text;
-                self.dirty = true;
-            }
-            if st.subtitle_styled != styled {
-                st.subtitle_styled = styled;
                 self.dirty = true;
             }
             if st.subtitle_regions != regions {
@@ -6581,6 +6605,7 @@ impl Worker {
             .and_then(|i| self.audio_tracks.get(i))
             .map(|t| t.track_id);
         let selected_subtitle_id = match self.subtitle_source {
+            SubtitleSource::Track(_) if self.streamed_subs.forced_only() => None,
             SubtitleSource::Track(i) => self.subtitle_tracks.get(i).map(|t| t.track_id),
             _ => None,
         };
@@ -7661,6 +7686,7 @@ mod tests {
 
     /// Runs one pass of the worker loop body without waiting.
     fn pump(w: &mut Worker) {
+        w.poll_lines();
         w.update_buffering();
         w.present_due();
         w.check_ended();
@@ -9873,8 +9899,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         let ((handle, frames, _states), _) = fake.start();
         frame_where(&frames, "first frame", |_| true);
         // The first track (plain SRT) has no styling beyond the default.
-        let st = wait_for(&handle, "srt cue", |s| s.subtitle_styled.is_some());
-        let styled = st.subtitle_styled.expect("styled");
+        let st = wait_for(&handle, "srt cue", |s| !s.subtitle_regions.is_empty());
+        let styled = &st.subtitle_regions[0];
         assert_eq!(styled.text, "Embedded line");
         assert_eq!(styled.align, crate::SubtitleAlign::Bottom);
         assert_eq!(st.subtitle_bitmap_id, 0);
@@ -9885,7 +9911,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         let st = wait_for(&handle, "ass cue", |s| {
             s.subtitle_text.as_deref() == Some("Top sign")
         });
-        let styled = st.subtitle_styled.expect("styled");
+        let styled = &st.subtitle_regions[0];
         assert_eq!(styled.align, crate::SubtitleAlign::Top);
         assert_eq!(styled.spans.len(), 1);
         assert!(styled.spans[0].bold, "style from the track header");
@@ -9894,7 +9920,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         handle
             .send(EngineCommand::SelectSubtitle(None))
             .expect("off");
-        wait_for(&handle, "off", |s| s.subtitle_styled.is_none());
+        wait_for(&handle, "off", |s| s.subtitle_regions.is_empty());
     }
 
     #[test]
@@ -11038,7 +11064,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         ));
         let ((handle, frames, _states), _) = fake.start();
         frame_where(&frames, "first frame", |_| true);
-        // The plain SRT track: one bottom region, same as subtitle_styled.
+        // The plain SRT track: one bottom region.
         let st = wait_for(&handle, "srt region", |s| !s.subtitle_regions.is_empty());
         assert_eq!(st.subtitle_regions.len(), 1);
         assert_eq!(st.subtitle_regions[0].align, crate::SubtitleAlign::Bottom);
@@ -11056,14 +11082,12 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(top.spans.iter().all(|s| s.bold), "sign style");
         assert_eq!(bottom.align, crate::SubtitleAlign::Bottom);
         assert_eq!(bottom.text, "Dialogue line");
-        // The merged fields stay as before: both cues in one block.
+        // The merged text has both cues in one block.
         let text = st.subtitle_text.expect("merged text");
         assert!(
             text.contains("Top sign") && text.contains("Dialogue line"),
             "{text}"
         );
-        let styled = st.subtitle_styled.expect("merged styled");
-        assert_eq!(styled.align, crate::SubtitleAlign::Bottom, "mixed: bottom");
 
         handle
             .send(EngineCommand::SetSubtitleEnabled(false))
@@ -11077,7 +11101,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             .send(EngineCommand::SelectSubtitle(None))
             .expect("off");
         let st = wait_for(&handle, "off", |s| s.subtitle_regions.is_empty());
-        assert!(st.subtitle_styled.is_none());
+        assert!(st.subtitle_text.is_none());
     }
 
     #[test]

@@ -34,10 +34,13 @@ pub const SEGMENT_END: u8 = 0x80;
 /// Largest object (and composed bitmap) accepted.
 pub const MAX_OBJECT_WIDTH: u32 = 4096;
 pub const MAX_OBJECT_HEIGHT: u32 = 2160;
-/// How long a display set stays up while no later one is known. A streamed
-/// track's next set is only read a few seconds ahead, so this must outlast
-/// the longest signs and songs.
-pub const FALLBACK_DISPLAY_SECS: f64 = 30.0;
+/// How long a display set stays up while no later one is known, in a track
+/// that is read as it plays: the next set comes a few seconds before its
+/// time, however long the one before it stands, so this is only for one that
+/// never comes.
+pub const FALLBACK_DISPLAY_SECS: f64 = 600.0;
+/// How long the last display set of a file stays up.
+const LAST_DISPLAY_SECS: f64 = 30.0;
 
 /// Display sets ending this long before the newest one are dropped.
 const KEEP_BEHIND_SECS: f64 = 30.0;
@@ -626,6 +629,16 @@ impl PgsDecoder {
         }
     }
 
+    /// Bytes of the pictures held.
+    pub(crate) fn held(&self) -> usize {
+        self.events.iter().map(event_bytes).sum()
+    }
+
+    /// Drops what was over before `time_secs`.
+    pub(crate) fn drop_before(&mut self, time_secs: f64) {
+        self.events.retain(|e| e.end_secs >= time_secs);
+    }
+
     /// The timeline, sorted by start time.
     pub fn events(&self) -> &[PgsEvent] {
         &self.events
@@ -667,8 +680,8 @@ static SUP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub struct SupDisplaySet {
     /// Presentation time of its PCS.
     pub start_secs: f64,
-    /// When the next display set replaces it (or
-    /// [`FALLBACK_DISPLAY_SECS`] later for the last one).
+    /// When the next display set replaces it (or half a minute later for the
+    /// last one).
     pub end_secs: f64,
     /// Whether the PCS places any object (`false`: it clears the screen).
     pub has_objects: bool,
@@ -749,7 +762,7 @@ impl SupTimeline {
                         }
                         let set = SupDisplaySet {
                             start_secs: start,
-                            end_secs: start + FALLBACK_DISPLAY_SECS,
+                            end_secs: start + LAST_DISPLAY_SECS,
                             has_objects,
                             replay_from: epoch_from,
                             replay_to: body + len,
@@ -909,6 +922,18 @@ fn decode_set(
     // handle is unique here, so this does not copy.
     Arc::make_mut(&mut bitmap).id = SUP_ID_TAG | ((serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
     Some(bitmap)
+}
+
+/// What a display set needs: whether it builds on the ones before it, or `None` when it clears the
+/// screen (or is none at all).
+pub(crate) fn stands_on_earlier(data: &[u8]) -> Option<bool> {
+    let inflated = is_zlib(data).then(|| inflate_zlib(data, MAX_INFLATED_BYTES));
+    let data = inflated.as_ref().map_or(Some(data), |d| d.as_deref())?;
+    let at = if data.starts_with(b"PG") { 10 } else { 0 };
+    let head = data.get(at..at + 3)?;
+    let composition = (head[0] == SEGMENT_PCS).then(|| parse_pcs(&data[at + 3..]))??;
+    let shows = !composition.objects.is_empty();
+    shows.then_some(composition.state == CompositionState::Normal)
 }
 
 /// Offset of the next `PG` magic in `data`.

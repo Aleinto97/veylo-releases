@@ -76,8 +76,8 @@ pub(super) use tv_home::Shelf;
 pub(super) use tv_title::TitleNav;
 pub(super) fn setup(ctx: &Context) {
     let mut defs = FontDefinitions::default();
-    // Static weights cut from the two variable fonts the Flutter client ships
-    // (Outfit 800 and 700, Inter 600 and 500): egui cannot set a variable font's weight.
+    // Static weights cut from two variable fonts (see `tools/fonts/cut.py`): egui cannot set a
+    // variable font's weight.
     for (name, data) in [
         (
             "Outfit ExtraBold",
@@ -1001,5 +1001,31 @@ mod poster_tests {
         assert_eq!(caption_facts(&plain), ("2016", Some("7.9")));
         let unrated = media(serde_json::json!({"id": "tt3", "name": "C", "releaseInfo": "2001"}));
         assert_eq!(caption_facts(&unrated), ("2001", None));
+    }
+    /// Regression: in "Miloš" or "Kieślowski" the accented letter came from another typeface,
+    /// thinner than the rest of the word.
+    #[test]
+    fn our_typefaces_have_the_letters_of_every_latin_alphabet() {
+        let letters = "ąćęłńśźżčďěňřšťůžőűğışăâîșțđøåæœßñþð";
+        for font in [
+            include_bytes!("../../assets/Inter-Medium.ttf").as_slice(),
+            include_bytes!("../../assets/Inter-SemiBold.ttf").as_slice(),
+            include_bytes!("../../assets/Outfit-Bold.ttf").as_slice(),
+            include_bytes!("../../assets/Outfit-ExtraBold.ttf").as_slice(),
+        ] {
+            let mut defs = FontDefinitions::empty();
+            let data = Arc::new(FontData::from_static(font));
+            defs.font_data.insert("one".into(), data);
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                defs.families.insert(family, vec!["one".into()]);
+            }
+            let ctx = Context::default();
+            ctx.set_fonts(defs);
+            let _ = crate::run_headless(&ctx, Default::default(), |_| {});
+            let id = FontId::proportional(20.);
+            for letter in letters.chars().flat_map(|c| [c, c.to_uppercase().next().unwrap_or(c)]) {
+                assert!(ctx.fonts_mut(|f| f.has_glyph(&id, letter)), "{letter}");
+            }
+        }
     }
 }

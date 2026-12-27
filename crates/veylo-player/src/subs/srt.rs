@@ -9,8 +9,8 @@ use crate::{Result, SubtitleCue, SubtitlePlacement};
 /// Parses a whole SubRip file.
 ///
 /// Tolerates a UTF-8 BOM, `\r\n`/`\r`/`\n` line endings, missing cue
-/// numbers, missing blank lines between cues, and `,` or `.` before the
-/// milliseconds. Blocks whose timing line cannot be read, whose end is not
+/// numbers, missing blank lines between cues, blank ones inside a cue, and
+/// `,` or `.` before the milliseconds. Blocks whose timing line cannot be read, whose end is not
 /// after their start, or whose text is empty are skipped; cues are returned
 /// sorted by start time.
 pub fn parse_srt(input: &str) -> Result<Vec<SubtitleCue>> {
@@ -35,7 +35,7 @@ pub fn parse_srt_styled(input: &str) -> Result<Vec<StyledCue>> {
         };
         i += 1;
         let body_start = i;
-        while i < lines.len() && !lines[i].trim().is_empty() && !starts_next_cue(&lines, i) {
+        while i < lines.len() && !starts_next_cue(&lines, i) {
             i += 1;
         }
         let raw = lines[body_start..i].join("\n");
@@ -189,14 +189,21 @@ fn block_anchor(block: &str) -> Option<u8> {
     None
 }
 
-/// A cue that follows without a separating blank line: either its timing
-/// line, or its number directly followed by a timing line.
-fn starts_next_cue(lines: &[&str], i: usize) -> bool {
-    parse_timing_line(lines[i]).is_some()
-        || (is_index_line(lines[i])
-            && lines
-                .get(i + 1)
-                .is_some_and(|next| parse_timing_line(next).is_some()))
+/// The next cue begins here: with its timing line, or with its number, which
+/// a timing line follows (after blank lines only where one stands before the
+/// number too: it might be somebody's answer).
+pub(super) fn starts_next_cue(lines: &[&str], i: usize) -> bool {
+    if parse_timing_line(lines[i]).is_some() {
+        return true;
+    }
+    if !is_index_line(lines[i]) {
+        return false;
+    }
+    let blank = |line: &&str| line.trim().is_empty();
+    let after = lines[i + 1..].iter().take_while(|l| blank(l)).count();
+    let apart = i.checked_sub(1).is_some_and(|before| blank(&lines[before]));
+    let next = lines.get(i + 1 + after);
+    (after == 0 || apart) && next.is_some_and(|next| parse_timing_line(next).is_some())
 }
 
 fn is_index_line(line: &str) -> bool {
@@ -226,6 +233,24 @@ fn strip_ass_blocks(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::{SubtitleAlign, SubtitleSpan};
+
+    /// Regression: whatever followed an empty line inside a cue was left out.
+    #[test]
+    fn an_empty_line_does_not_end_a_cue() {
+        let texts = |file: &str| -> Vec<String> {
+            let cues = parse_srt(file).unwrap();
+            cues.into_iter().map(|c| c.text).collect()
+        };
+        let time = "00:00:01,000 --> 00:00:03,000";
+        let next = "00:00:04,000 --> 00:00:05,000";
+        let file = format!("1\n{time}\n- Hello.\n\n- Hi.\n\n2\n{next}\nB\n");
+        assert_eq!(texts(&file), ["- Hello.\n- Hi.", "B"]);
+        // A number before the next cue's time belongs to that, also with a gap between them.
+        assert_eq!(texts(&format!("1\n{time}\nA\n\n2\n\n{next}\nB\n")), ["A", "B"]);
+        // Somebody's answer does not.
+        assert_eq!(texts(&format!("1\n{time}\nHow many?\n3\n\n{next}\nB\n")), ["How many?\n3", "B"]);
+        assert_eq!(texts(&format!("{time}\nA\n{next}\nB")), ["A", "B"]);
+    }
 
     fn span(text: &str) -> SubtitleSpan {
         SubtitleSpan {

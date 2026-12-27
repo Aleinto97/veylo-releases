@@ -508,6 +508,18 @@ pub fn auto_subtitle_plan(
     }
 }
 
+/// Many discs mark the pictures of their subtitles that are to be seen without subtitles too: what
+/// is said in a foreign language. The track in this language they may be in, where it has no track
+/// of its own for them.
+pub fn may_mark_forced(tracks: &[veylo_player::SubtitleTrackInfo], language: &str) -> Option<u32> {
+    let full = |t: &&veylo_player::SubtitleTrackInfo| {
+        is_image_subtitle(&t.codec)
+            && !(t.forced || is_forced_name(&t.title) || is_extra_audio_name(&t.title))
+            && track_speaks(&t.lang, &t.title, language)
+    };
+    tracks.iter().find(full).map(|t| t.track_id)
+}
+
 fn is_subsetted_ass_track(t: &veylo_player::SubtitleTrackInfo) -> bool {
     if t.codec != veylo_player::SubtitleCodec::Ass || t.extra_data.is_empty() {
         return false;

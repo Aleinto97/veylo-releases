@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, ColorSpace, Demuxer, HdrMetadata, Line,
-    MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec,
+    LineIndex, LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec,
     SubtitleTrackInfo, TrackKind, TransferFunction, VideoCodec, VideoTrackInfo,
 };
 
@@ -1429,9 +1429,10 @@ impl Track {
             pcm_format: a.pcm_format,
         }
     }
-    /// When its lines are shown: samples too small for a text only clear the screen.
-    fn spoken(&self) -> Option<(u32, Vec<Line>)> {
-        let nothing = match self.subtitle.as_ref()?.codec {
+    /// Its lines, of a subtitle track: samples too small for a text only clear the screen.
+    fn lines(&self) -> Option<TrackLines> {
+        let codec = self.subtitle.as_ref()?.codec.clone();
+        let nothing = match codec {
             SubtitleCodec::Tx3g => 2,
             SubtitleCodec::WebVtt => 8,
             _ => 0,
@@ -1444,12 +1445,17 @@ impl Track {
             }
             None => &self.samples,
         };
-        let line = |s: &Sample| Line {
-            from: self.pts_secs(s),
-            to: self.pts_secs(s) + f64::from(s.duration) / f64::from(self.timescale),
+        let line = |s: &Sample| {
+            let from = self.pts_secs(s);
+            let to = from + f64::from(s.duration) / f64::from(self.timescale);
+            (Line { from, to }, (s.offset(), s.size()))
         };
         let texts = samples.iter().filter(|s| s.size() > nothing);
-        Some((self.id, texts.map(line).collect()))
+        Some(TrackLines {
+            track: self.id,
+            codec,
+            lines: texts.map(line).collect(),
+        })
     }
     fn subtitle_info(&self) -> Option<SubtitleTrackInfo> {
         let s = self.subtitle.clone()?;
@@ -2724,6 +2730,57 @@ fn sidx_total_secs(b: &[u8]) -> Option<f64> {
     (timescale > 0).then(|| total as f64 / f64::from(timescale))
 }
 
+/// The lines of a subtitle track, and where in the file each is.
+struct TrackLines {
+    track: u32,
+    codec: SubtitleCodec,
+    lines: Vec<(Line, (u64, u32))>,
+}
+
+/// See [`LineIndex`].
+struct FileLines(Vec<TrackLines>);
+
+impl LineIndex for FileLines {
+    fn knows(&self, track_id: u32) -> bool {
+        self.0.iter().any(|t| t.track == track_id)
+    }
+
+    fn read(
+        &self,
+        mut reader: Box<dyn ReadSeek>,
+        track_id: u32,
+        wanted: LinesWanted,
+    ) -> Result<Vec<Packet>> {
+        // (A seek brings the line that is on by itself: the sample tables tell which it is.)
+        let LinesWanted::Ahead { after, until, first } = wanted else {
+            return Ok(Vec::new());
+        };
+        let track = self.0.iter().find(|t| t.track == track_id);
+        let track = track.ok_or_else(|| err(format!("no subtitle track with id {track_id}")))?;
+        let mut packets = Vec::new();
+        for (line, place) in &track.lines {
+            let on = first && line.from <= after && line.to > after;
+            if !on && !(line.from > after && line.from <= until) {
+                continue;
+            }
+            let data = read_key(&mut reader, Some(place))?;
+            if is_empty_subtitle(&track.codec, &data) {
+                continue;
+            }
+            packets.push(Packet {
+                track_id,
+                kind: TrackKind::Subtitle,
+                pts_secs: line.from,
+                dts_secs: line.from,
+                duration_secs: line.to - line.from,
+                is_keyframe: true,
+                data,
+            });
+        }
+        Ok(packets)
+    }
+}
+
 /// The sample at `place` of a file, for [`super::keys::KeyReader`].
 pub(super) fn read_key(
     reader: &mut Box<dyn ReadSeek>,
@@ -2768,13 +2825,21 @@ impl Demuxer for Mp4Demuxer {
         if self.frag.is_some() {
             return None;
         }
-        let tracks: Vec<(u32, Vec<Line>)> = self.tracks.iter().filter_map(Track::spoken).collect();
+        let tracks: Vec<TrackLines> = self.tracks.iter().filter_map(Track::lines).collect();
         (!tracks.is_empty()).then(|| {
             Arc::new(move |id| {
-                let it = tracks.iter().find(|t| t.0 == id);
-                it.map_or_else(Vec::new, |t| t.1.clone())
+                let it = tracks.iter().find(|t| t.track == id);
+                it.map_or_else(Vec::new, |t| t.lines.iter().map(|l| l.0).collect())
             }) as Spoken
         })
+    }
+
+    fn line_index(&self) -> Option<Arc<dyn LineIndex>> {
+        if self.frag.is_some() {
+            return None;
+        }
+        let tracks: Vec<TrackLines> = self.tracks.iter().filter_map(Track::lines).collect();
+        (!tracks.is_empty()).then(|| Arc::new(FileLines(tracks)) as Arc<dyn LineIndex>)
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
