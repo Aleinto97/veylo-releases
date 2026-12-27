@@ -1,19 +1,22 @@
 //! Your Veylo account and the sync between your devices, through Firebase (Authentication and
 //! Firestore, called over REST). Every sign-in happens in the app:
 //! - email and password;
-//! - Google: Android's own account sheet (VeyloAccount.kt) on Android; on a computer, the project's
-//!   sign-in page in the browser (firebase/hosting/sign-in.html), which hands the token back;
-//! - a computer linked from a signed-in phone or tablet: the computer shows a QR code, the phone
-//!   scans it and hands the computer its session, sealed with the key in that code.
+//! - Google: Android's own account sheet on Android;
+//! - the project's sign-in page (firebase/hosting/sign-in.html), in this device's browser or on a
+//!   phone that reads the QR code: it answers a request this device made, sealed with a key that
+//!   only the code holds;
+//! - from another Veylo that is signed in, which answers the same kind of request.
 //!
 //! What syncs: titles with history (saved, watched, rated, progress), each episode's record
-//! (`sync_changes` / `sync_apply`, newest change winning), and your audio language,
-//! preferences and add-ons (`users/{uid}/config/keys`).
+//! (`sync_changes` / `sync_apply`: a title's marks and the place in it each by its own time), and
+//! your languages, preferences and add-ons (`users/{uid}/config/keys`).
 //!
 //! Zero-knowledge E2EE (v3): both watch-history items and `config/keys` are encrypted on-device
 //! with AES-256-GCM using a randomly generated 256-bit Sync Key that never leaves your devices
-//! in plaintext. QR device linking transfers the Sync Key inside its ephemeral encrypted handshake;
-//! email/Google sign-ins on additional devices can enter the Recovery Key once in Settings.
+//! in plaintext, and the items' documents are named by a hash made with that key, so that their
+//! names do not tell the titles either. QR device linking transfers the Sync Key inside its
+//! ephemeral encrypted handshake; email/Google sign-ins on additional devices can enter the
+//! Recovery Key once in Settings. Documents that are not sealed with it are nobody's word.
 //! The session (refresh token) and Sync Key are kept in the app's private folder (`0600` on Unix)
 //! and are never logged. The Sync Key file says which account it belongs to: signing out keeps
 //! it, so the same account signing in again finds its data; another account never uses it (the
@@ -83,6 +86,8 @@ static SESSION_IO: Mutex<()> = Mutex::new(());
 static LOADED: OnceLock<()> = OnceLock::new();
 static LAST_SYNCED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static SYNC_KEY_NEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// This device's key has opened the account's data, or began it.
+static KEY_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 static SYNC_KEY_LOCK: Mutex<()> = Mutex::new(());
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -270,10 +275,11 @@ fn ensure_sync_key(uid: &str) -> Result<[u8; 32]> {
 }
 
 /// The current device's E2EE Recovery Key (generated on first use when signed in). None while
-/// the account's encrypted data needs another key: this device's own would be the wrong one to show.
+/// the account's encrypted data needs another key, and until this one was tried on it: a key made
+/// here that opens nothing would be the wrong one to write down or to hand on.
 pub fn sync_recovery_code() -> Option<String> {
     let uid = account()?.uid;
-    if sync_key_needed() {
+    if sync_key_needed() || !sync_key_verified() {
         return None;
     }
     ensure_sync_key(&uid).ok().map(|k| format_recovery_code(&k))
@@ -282,6 +288,10 @@ pub fn sync_recovery_code() -> Option<String> {
 /// True when the account has v3 encrypted cloud data that this device's current key couldn't open.
 pub fn sync_key_needed() -> bool {
     SYNC_KEY_NEEDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Whether this device's key is known to be the account's.
+pub fn sync_key_verified() -> bool {
+    KEY_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Replace this device's local Sync Key with a Recovery Key from another device and trigger sync.
@@ -293,12 +303,8 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
-    let project = config().map(|c| c.project).unwrap_or_default();
     if let Some(doc) = get_doc(&token, format!("{base}/users/{uid}/config/keys")).await? {
-        if matches!(
-            open_keys_payload(&key, &uid, project, &doc["fields"], true),
-            KeysOpen::WrongKey
-        ) {
+        if matches!(open_keys_payload(&key, &doc["fields"]), KeysOpen::WrongKey) {
             anyhow::bail!(tr!(
                 "That Recovery Key doesn't match this account's encrypted data."
             ));
@@ -329,6 +335,7 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     st.keys_hash.clear();
     st.keys_updated = 0;
     st.keys_addons = None;
+    st.keys_prefs = None;
     st.key_verified = false;
     anyhow::ensure!(
         save_state_checked(&state_path(), gen, &st),
@@ -362,6 +369,7 @@ fn load_session() {
             let st = load_state();
             if st.uid.is_empty() || st.uid == uid {
                 LAST_SYNCED.store(st.last, std::sync::atomic::Ordering::Relaxed);
+                KEY_VERIFIED.store(st.key_verified, std::sync::atomic::Ordering::Relaxed);
             }
         }
     });
@@ -399,6 +407,7 @@ fn set_session(session: Session) -> Account {
         // Anything still running for the earlier session must not touch this one's files.
         SESSION_GEN.fetch_add(1, AcqRel);
         LAST_SYNCED.store(0, std::sync::atomic::Ordering::Relaxed);
+        KEY_VERIFIED.store(false, std::sync::atomic::Ordering::Relaxed);
         save_session(Some(&session));
         if let Ok(mut slot) = SESSION.lock() {
             *slot = Some(session);
@@ -444,20 +453,68 @@ fn auth_error(code: &str) -> String {
     .to_owned()
 }
 
-/// One POST: its status and answer. Only a failure to reach the service is an error here.
+/// The service was not reached, or its answer broke off. `slow`: there was no more time, which a
+/// smaller request may cure.
+#[derive(Debug)]
+struct Unreached {
+    slow: bool,
+}
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&auth_error(""))
+    }
+}
+impl std::error::Error for Unreached {}
+fn unreached(e: &reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(Unreached {
+        slow: e.is_timeout(),
+    })
+}
+fn was_slow(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unreached>().is_some_and(|u| u.slow)
+}
+
+/// The service says what time it is in every answer. A device whose own clock is far off stamps
+/// its changes by that, or they would lose to older ones made elsewhere (or win over newer).
+fn note_clock(headers: &reqwest::header::HeaderMap) {
+    let date = headers.get(reqwest::header::DATE);
+    let date = date.and_then(|d| httpdate::parse_http_date(d.to_str().ok()?).ok());
+    let secs = date.and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok());
+    if let Some(secs) = secs {
+        Core::set_server_time(secs.as_secs() as i64);
+    }
+}
+
+/// A request that must be over within so long, headers and body together.
+const SHORT: Duration = Duration::from_secs(20);
+/// A page of titles, or a batch of them on its way up, on a slow line.
+const LONG: Duration = Duration::from_secs(60);
+
+/// One POST: its status and answer. Failing to reach the service is an error here, and so is an
+/// answer that says it went well and cannot be read: taken for an empty one, a page of titles
+/// that broke off would count as "nothing new".
 async fn post_raw(url: String, body: Value, token: Option<String>) -> Result<(u16, Value)> {
+    post_within(url, body, token, SHORT).await
+}
+async fn post_within(
+    url: String,
+    body: Value,
+    token: Option<String>,
+    limit: Duration,
+) -> Result<(u16, Value)> {
     on_runtime(async move {
-        let mut req = backend()
-            .http
-            .post(url)
-            .json(&body)
-            .timeout(Duration::from_secs(20));
+        let mut req = backend().http.post(url).json(&body).timeout(limit);
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
-        let response = req.send().await.map_err(|_| anyhow!(auth_error("")))?;
-        let status = response.status().as_u16();
-        Ok((status, response.json().await.unwrap_or_default()))
+        let response = req.send().await.map_err(|e| unreached(&e))?;
+        note_clock(response.headers());
+        let status = response.status();
+        match response.json().await {
+            Ok(v) => Ok((status.as_u16(), v)),
+            Err(e) if status.is_success() => Err(unreached(&e)),
+            Err(_) => Ok((status.as_u16(), Value::Null)),
+        }
     })
     .await?
 }
@@ -500,18 +557,24 @@ async fn token_after_401(refused: &str) -> Option<String> {
 }
 
 /// A POST with the session's token: refused with 401, it is made once more with a fresh token.
-async fn post_session_raw(url: String, body: Value, token: &str) -> Result<(u16, Value)> {
-    let (status, v) = post_raw(url.clone(), body.clone(), Some(token.to_owned())).await?;
+async fn post_session_raw(
+    url: String,
+    body: Value,
+    token: &str,
+    limit: Duration,
+) -> Result<(u16, Value)> {
+    let own = Some(token.to_owned());
+    let (status, v) = post_within(url.clone(), body.clone(), own, limit).await?;
     if status == 401 {
         if let Some(fresh) = token_after_401(token).await {
-            return post_raw(url, body, Some(fresh)).await;
+            return post_within(url, body, Some(fresh), limit).await;
         }
     }
     Ok((status, v))
 }
 
-async fn post_session(url: String, body: Value, token: &str) -> Result<Value> {
-    let (status, v) = post_session_raw(url, body, token).await?;
+async fn post_session(url: String, body: Value, token: &str, limit: Duration) -> Result<Value> {
+    let (status, v) = post_session_raw(url, body, token, limit).await?;
     answer(status, v)
 }
 
@@ -594,113 +657,6 @@ pub async fn sign_in_google_token(id_token: String) -> Result<Account> {
     )
     .await?;
     Ok(set_session(session_from(&v, "google")?))
-}
-
-/// Sign in with Google: Android's account sheet, or the browser on a computer.
-pub async fn sign_in_google() -> Result<Account> {
-    let token = google_id_token().await?;
-    sign_in_google_token(token).await
-}
-
-#[cfg(target_os = "android")]
-async fn google_id_token() -> Result<String> {
-    let client = config()
-        .and_then(|c| c.web_client)
-        .context(tr!("Google sign-in isn't set up in this build"))?;
-    crate::android::google_id_token(client)?;
-    for _ in 0..1200 {
-        sleep(250).await;
-        match crate::android::account_result() {
-            Some(r) if r.starts_with("token:") => return Ok(r["token:".len()..].to_owned()),
-            Some(r) if r.starts_with("cancel:") => anyhow::bail!(tr!("Sign-in cancelled.")),
-            Some(r) if r.starts_with("error:") => {
-                let msg = &r["error:".len()..];
-                anyhow::bail!(tr!("Google sign-in didn't work: {msg}"))
-            }
-            _ => {}
-        }
-    }
-    anyhow::bail!(tr!("Sign-in took too long. Try again."))
-}
-
-/// Parse `state` and `id_token` from either a POST form body (preferred: keeps tokens out of
-/// browser history) or a GET query string (fallback for older sign-in pages).
-#[cfg_attr(target_os = "android", allow(dead_code))]
-fn parse_callback_params(request: &str) -> HashMap<String, String> {
-    let first_line = request.lines().next().unwrap_or_default();
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or("/");
-    if method.eq_ignore_ascii_case("POST") {
-        let body = request
-            .split_once("\r\n\r\n")
-            .or_else(|| request.split_once("\n\n"))
-            .map(|(_, b)| b)
-            .unwrap_or_default();
-        return url::form_urlencoded::parse(body.as_bytes())
-            .into_owned()
-            .collect();
-    }
-    url::Url::parse(&format!("http://127.0.0.1{path}"))
-        .ok()
-        .map(|u| u.query_pairs().into_owned().collect())
-        .unwrap_or_default()
-}
-
-/// On a computer: the project's sign-in page (Firebase Hosting, firebase/hosting/sign-in.html) in
-/// the browser, where Google's button gives an ID token for the web client; the page posts it to
-/// a one-off local address (127.0.0.1) with the check value Veylo gave it.
-#[cfg(not(target_os = "android"))]
-async fn google_id_token() -> Result<String> {
-    let c = config().context(tr!("Google sign-in isn't set up in this build"))?;
-    c.web_client
-        .context(tr!("Google sign-in isn't set up in this build"))?;
-    let project = c.project;
-    on_runtime(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let state = random_text(24);
-        crate::open_external(&format!("https://{project}.firebaseapp.com/sign-in.html?port={port}&state={state}"));
-        tokio::time::timeout(Duration::from_secs(300), async {
-            loop {
-                let (mut stream, _) = listener.accept().await?;
-                let mut buf = Vec::with_capacity(4096);
-                let mut chunk = [0u8; 4096];
-                let mut header_end = None;
-                let mut content_len = 0usize;
-                while buf.len() < 65536 {
-                    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await else { break };
-                    if n == 0 { break; }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let head = String::from_utf8_lossy(&buf[..pos]);
-                            content_len = head.lines().find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
-                            }).unwrap_or(0).min(65536);
-                        }
-                    }
-                    if let Some(end) = header_end {
-                        if buf.len() >= end + content_len { break; }
-                    }
-                }
-                let request = String::from_utf8_lossy(&buf);
-                let q = parse_callback_params(&request);
-                if q.get("state") != Some(&state) {
-                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                }
-                let token = q.get("id_token").cloned().filter(|t| !t.is_empty());
-                let page = if token.is_some() { tr!("You're signed in. You can close this tab and go back to Veylo.") } else { tr!("Sign-in was cancelled. You can close this tab.") };
-                let body = format!("<!doctype html><meta charset=utf-8><title>Veylo</title><body style=\"font:18px system-ui;background:#0e0e10;color:#f2efea;display:grid;place-items:center;height:90vh\">{page}</body>");
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-                return token.context(tr!("Sign-in cancelled."));
-            }
-        }).await.map_err(|_| anyhow!(tr!("Sign-in took too long. Try again.")))?
-    }).await?
 }
 
 fn random_text(bytes: usize) -> String {
@@ -837,6 +793,7 @@ fn forget_session_locked() {
     }
     LAST_SYNCED.store(0, std::sync::atomic::Ordering::Relaxed);
     SYNC_KEY_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
+    KEY_VERIFIED.store(false, std::sync::atomic::Ordering::Relaxed);
     save_session(None);
 }
 
@@ -983,39 +940,60 @@ const COMMIT_MAX_WRITES: usize = 200;
 /// (the same rows would then be retried for ever): a row sealing to more than this is left out.
 const MAX_SEALED_BYTES: usize = 240 * 1024;
 
-/// Split writes into batches of at most `COMMIT_MAX_WRITES` writes and about `COMMIT_MAX_BYTES`
-/// bytes, in order. One write bigger than that goes alone.
-fn commit_batches(writes: Vec<Value>) -> Vec<Vec<Value>> {
-    let mut batches: Vec<Vec<Value>> = Vec::new();
-    let (mut current, mut bytes): (Vec<Value>, usize) = (Vec::new(), 0);
-    for w in writes {
-        let size = w.to_string().len();
-        if !current.is_empty()
-            && (current.len() >= COMMIT_MAX_WRITES || bytes + size > COMMIT_MAX_BYTES)
-        {
-            batches.push(std::mem::take(&mut current));
-            bytes = 0;
+/// How many of the writes that are left go in the next batch: at most `most`, and about
+/// `COMMIT_MAX_BYTES * most / COMMIT_MAX_WRITES` bytes. One write bigger than that goes alone.
+fn next_batch<'a>(left: impl Iterator<Item = &'a Value>, most: usize) -> usize {
+    let room = COMMIT_MAX_BYTES * most / COMMIT_MAX_WRITES;
+    let (mut count, mut bytes) = (0, 0);
+    for w in left.take(most) {
+        bytes += w.to_string().len();
+        if count > 0 && bytes > room {
+            break;
         }
-        bytes += size;
-        current.push(w);
+        count += 1;
     }
-    if !current.is_empty() {
-        batches.push(current);
-    }
-    batches
+    count
 }
 
-async fn commit(token: &str, writes: Vec<Value>) -> Result<()> {
+/// Writes that go in one request now: fewer after one took too long, more again after a quick one.
+static BATCH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(COMMIT_MAX_WRITES);
+const BATCH_MIN: usize = 5;
+
+/// Sends `writes` in batches the line can carry, in order. `sent` hears of each batch that is in
+/// the account (so many writes): what comes after an interruption goes on from there.
+async fn commit_each(
+    token: &str,
+    writes: &[Value],
+    mut sent: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
-    for chunk in commit_batches(writes) {
-        post_session(
-            format!("https://firestore.googleapis.com/v1/{base}:commit"),
-            json!({"writes":chunk}),
-            token,
-        )
-        .await?;
+    let url = format!("https://firestore.googleapis.com/v1/{base}:commit");
+    let mut left = writes;
+    while !left.is_empty() {
+        let most = BATCH.load(Relaxed);
+        let (now, later) = left.split_at(next_batch(left.iter(), most));
+        let began = std::time::Instant::now();
+        match post_session(url.clone(), json!({"writes":now}), token, LONG).await {
+            Ok(_) => {}
+            // (What the service took although the answer was late is written again, the same.)
+            Err(e) if was_slow(&e) && now.len() > BATCH_MIN => {
+                BATCH.store((now.len() / 3).max(BATCH_MIN), Relaxed);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        if began.elapsed() < LONG / 10 {
+            BATCH.store((most * 2).min(COMMIT_MAX_WRITES), Relaxed);
+        }
+        sent(now.len())?;
+        left = later;
     }
     Ok(())
+}
+async fn commit(token: &str, writes: Vec<Value>) -> Result<()> {
+    commit_each(token, &writes, |_| Ok(())).await
 }
 
 /// Build the Firestore structuredQuery for paginated item listing using a composite
@@ -1059,6 +1037,7 @@ async fn list_items(
         format!("https://firestore.googleapis.com/v1/{base}/users/{uid}:runQuery"),
         json!({"structuredQuery":query}),
         token,
+        LONG,
     )
     .await?;
     Ok(v.as_array()
@@ -1069,6 +1048,34 @@ async fn list_items(
             Some((doc["name"].as_str()?.to_owned(), doc["fields"].clone()))
         })
         .collect())
+}
+
+/// Documents asked for at once: fewer on a line that did not bring a page in its time.
+static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(PAGE_MAX);
+const PAGE_MAX: usize = 300;
+const PAGE_MIN: usize = 20;
+
+/// The next page after `(since, after_doc)`, as big as the line lets it be; true with the last one.
+async fn next_page(
+    token: &str,
+    uid: &str,
+    since: Option<&str>,
+    after_doc: Option<&str>,
+) -> Result<(Vec<(String, Value)>, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        let size = PAGE.load(Relaxed);
+        match list_items(token, uid, since, after_doc, size).await {
+            Ok(docs) => {
+                let last = docs.len() < size;
+                return Ok((docs, last));
+            }
+            Err(e) if was_slow(&e) && size > PAGE_MIN => {
+                PAGE.store((size / 3).max(PAGE_MIN), Relaxed);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// An already sealed row as a document write, plus the server's timestamp.
@@ -1127,51 +1134,42 @@ fn fitting_item_write(
 #[derive(Debug, PartialEq)]
 enum ItemOpen {
     Ok(Value),
-    /** A plaintext document from before v3 encryption. */
-    Legacy(Value),
     WrongKey,
+    /// Not sealed with the account's key: plain text, or marked with the version before it (0.13,
+    /// November 2026). Whoever holds a session could have put it there: nobody's word.
     Empty,
 }
 
+fn version_of(fields: &Value) -> Option<i64> {
+    fields["v"]["integerValue"].as_str()?.parse().ok()
+}
+
 fn open_item_fields(fields: &Value, sync_key: &[u8; 32]) -> ItemOpen {
-    open_item_fields_with(fields, sync_key, true)
-}
-
-/// `allow_legacy`: still accept documents from before v3 (plaintext, or marked with an older
-/// version). Once this device has verified its key against v3 data they are refused, so that
-/// plaintext cannot be slipped into an account that has moved to end-to-end encryption.
-fn open_item_fields_with(fields: &Value, sync_key: &[u8; 32], allow_legacy: bool) -> ItemOpen {
-    if let Some(sealed) = fields["sealed"]["stringValue"].as_str() {
-        let version = fields["v"]["integerValue"]
-            .as_str()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(3);
-        if version < 3 && !allow_legacy {
-            return ItemOpen::Empty;
-        }
-        return match open_sealed(sync_key, sealed)
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        {
-            Some(v) => ItemOpen::Ok(v),
-            None => ItemOpen::WrongKey,
-        };
-    }
-    if !allow_legacy {
+    let sealed = fields["sealed"]["stringValue"].as_str();
+    let Some(sealed) = sealed.filter(|_| version_of(fields).unwrap_or(3) >= 3) else {
         return ItemOpen::Empty;
-    }
-    // Seamless migration fallback for legacy plaintext item docs.
-    match fields["data"]["stringValue"]
-        .as_str()
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-    {
-        Some(v) => ItemOpen::Legacy(v),
-        None => ItemOpen::Empty,
+    };
+    match open_sealed(sync_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        Some(v) => ItemOpen::Ok(v),
+        None => ItemOpen::WrongKey,
     }
 }
 
-fn doc_id(text: &str) -> String {
-    crate::hex(&Sha256::digest(text.as_bytes()))[..40].to_owned()
+/// The name of a row's document: a hash made with the account's key. Made from the title alone,
+/// as earlier versions did, anybody who sees the names could tell the titles by hashing a public
+/// list of them.
+fn item_name(sync_key: &[u8; 32], row_key: &str) -> String {
+    use ring::hmac::{sign, Key, HMAC_SHA256};
+    // A key of its own, so that the one that seals is used for nothing else.
+    let naming = sign(&Key::new(HMAC_SHA256, sync_key), b"veylo-item-names-v4");
+    let name = sign(
+        &Key::new(HMAC_SHA256, naming.as_ref()),
+        row_key.as_bytes(),
+    );
+    crate::hex(name.as_ref())[..40].to_owned()
 }
+/// How the documents of an account are named: 0 as earlier versions did, 4 as `item_name` does.
+const ITEM_NAMES: i64 = 4;
 
 // ---------------------------------------------------------------- sync
 
@@ -1197,9 +1195,17 @@ struct State {
     /// The add-ons (`addons::link_tag`) in the last keys & add-ons snapshot synced; None when
     /// an earlier version synced it.
     keys_addons: Option<Vec<String>>,
+    /// The languages and preferences in it: what differs from them was changed on this device.
+    keys_prefs: Option<Value>,
     /// Add-ons of the account this device could not install yet.
     addons_pending: Vec<String>,
     key_verified: bool,
+    /// Rows of which this device had something newer than the account when it took them (their
+    /// key, and what names them to the core): what came of the two goes back.
+    again: BTreeMap<String, Value>,
+    /// Documents still named as earlier versions did (`ITEM_NAMES`), to be taken down.
+    old_names: std::collections::BTreeSet<String>,
+    names: i64,
 }
 
 impl State {
@@ -1220,6 +1226,10 @@ impl State {
     fn keys_synced(&mut self, snapshot: &Value, updated: i64) {
         self.keys_hash = keys_digest(snapshot);
         self.keys_updated = updated;
+        self.keys_prefs = Some(json!({
+            "stream_language": snapshot["stream_language"],
+            "prefs": snapshot["prefs"],
+        }));
         self.keys_addons = Some(
             snapshot["addons"]["urls"]
                 .as_array()
@@ -1238,9 +1248,26 @@ impl State {
         self.taken_until = None;
         self.taken_doc = None;
         self.seen.clear();
+        self.again.clear();
+        self.old_names.clear();
         self.keys_hash.clear();
         self.keys_updated = 0;
         self.keys_addons = None;
+        self.keys_prefs = None;
+    }
+
+    /// `row` (as `sync_apply` names it) is to be sent whatever the cursors say.
+    fn send_again(&mut self, row: &Value) {
+        let video = row["video_id"].as_str();
+        let mut name = json!({"type":row["type"],"id":row["id"],"addon_url":row["addon_url"]});
+        let kind = if let Some(video) = video {
+            name["video_id"] = json!(video);
+            "p"
+        } else {
+            "m"
+        };
+        name["t"] = json!(kind);
+        self.again.insert(row_key(&name), name);
     }
 }
 
@@ -1305,16 +1332,23 @@ fn parse_state(v: &Value, now: i64) -> State {
         keys_hash,
         keys_updated: v["keys_updated"].as_i64().unwrap_or(0),
         keys_addons: v["keys_addons"].is_array().then(|| texts("keys_addons")),
+        keys_prefs: Some(&v["keys_prefs"]).filter(|p| p.is_object()).cloned(),
         addons_pending: texts("addons_pending"),
+        again: v["again"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, row)| (k.clone(), row.clone()))
+            .collect(),
+        old_names: texts("old_names").into_iter().collect(),
+        names: v["names"].as_i64().unwrap_or(0),
     }
 }
 
+/// (A file that cannot be read is progress lost, no more: everything is compared again.)
 fn load_state_unlocked() -> State {
-    let v: Value = std::fs::read_to_string(state_path())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    parse_state(&v, now_secs())
+    let v = read_json(&state_path()).ok().flatten().unwrap_or_default();
+    parse_state(&v, Core::now())
 }
 
 fn load_state() -> State {
@@ -1350,10 +1384,20 @@ fn state_json(st: &State, forgotten: &[Value]) -> Value {
         "keys_hash": st.keys_hash,
         "keys_updated": st.keys_updated,
         "keys_addons": st.keys_addons,
+        "keys_prefs": st.keys_prefs,
         "addons_pending": st.addons_pending,
         "key_verified": st.key_verified,
+        "again": st.again,
+        "old_names": st.old_names,
+        "names": st.names,
     })
 }
+
+/// What was last written where, but for the time of the sync, and that time: a sync that changed
+/// nothing else writes nothing (hundreds of kilobytes every two minutes, on a television's
+/// flash), and only now and then the time.
+static STATE_WRITTEN: Mutex<Option<(PathBuf, String, i64)>> = Mutex::new(None);
+const STATE_TIME_SECS: i64 = 3600;
 
 fn write_state_to(path: &Path, st: &State) {
     // Merge any tombstones queued while a sync was in flight so they are never clobbered.
@@ -1366,7 +1410,21 @@ fn write_state_to(path: &Path, st: &State) {
         }
     }
     LAST_SYNCED.store(st.last, std::sync::atomic::Ordering::Relaxed);
-    let _ = write_private_file(path, state_json(st, &forgotten).to_string().as_bytes());
+    KEY_VERIFIED.store(st.key_verified, std::sync::atomic::Ordering::Relaxed);
+    let mut state = state_json(st, &forgotten);
+    state["last"].take();
+    let mark = keys_digest(&state);
+    let mut written = STATE_WRITTEN.lock().unwrap_or_else(|p| p.into_inner());
+    let same = |(p, m, last): &(PathBuf, String, i64)| {
+        p == path && *m == mark && (st.last - last).abs() < STATE_TIME_SECS && path.exists()
+    };
+    if written.as_ref().is_some_and(same) {
+        return;
+    }
+    state["last"] = json!(st.last);
+    if write_private_file(path, state.to_string().as_bytes()).is_ok() {
+        *written = Some((path.to_owned(), mark, st.last));
+    }
 }
 
 fn save_state_unlocked(st: &State) {
@@ -1420,16 +1478,33 @@ fn slim_meta(meta: &Value) -> Value {
             json!(d.chars().take(600).collect::<String>()),
         );
     }
-    // Episodes as labels only: where you are in a series reads "S2 E5".
+    // Episodes as their number and the day they came out: where you are in a series reads
+    // "S2 E5", and one that is still to come is not offered.
     if let Some(videos) = meta["videos"].as_array() {
+        let day = |e: &Value| -> Option<String> { Some(e["released"].as_str()?.get(..10)?.into()) };
         let slim: Vec<Value> = videos
             .iter()
             .take(3000)
-            .map(|e| json!({"id":e["id"],"season":e["season"],"episode":e["episode"]}))
+            .map(|e| json!({"id":e["id"],"season":e["season"],"episode":e["episode"],"released":day(e)}))
             .collect();
         out.insert("videos".into(), json!(slim));
     }
     Value::Object(out)
+}
+
+/// What a row says as one number, to know it again: when it last changed, and in the low bits what
+/// tells apart two states of the same second (its two halves changed at different times).
+fn stamp_of(row: &Value) -> i64 {
+    let updated = row["updated"].as_i64().unwrap_or(0);
+    let half = |k: &str| row[k].as_i64().unwrap_or(updated) as u64;
+    let marks = if row_key(row).starts_with("p|") {
+        half("mark_at")
+    } else {
+        half("marks_at")
+    };
+    let mixed = marks.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ half("place_at").wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    (updated << 20) | (mixed >> 44) as i64
 }
 
 /// A synced row's identity: "m|…" a title, "p|…|video" one episode's (or film's) record. Rows
@@ -1491,51 +1566,112 @@ const MAX_REMOTE_SKEW_SECS: i64 = 300;
 /// so a far-future remote stamp never causes endless re-pushes. False for a row already
 /// exchanged, such as this device's own last upload coming back: it holds nothing new, and what
 /// it says may have been undone here since.
-fn record_pulled_row(
-    key: &str,
-    row: &mut Value,
-    legacy: bool,
-    horizon: i64,
-    st: &mut State,
-) -> bool {
+fn record_pulled_row(key: &str, row: &mut Value, horizon: i64, st: &mut State) -> bool {
     if row["deleted"] == true {
         st.known.remove(key);
     } else {
         st.known.insert(key.to_owned());
     }
-    // A row from a plaintext document is not marked as exchanged: it is sent again,
-    // sealed, when this device sends its own rows.
-    if let Some(t) = row["updated"].as_i64() {
-        let clamped = t.min(horizon);
-        if clamped != t {
-            row["updated"] = json!(clamped);
+    for time in [
+        "updated",
+        "marks_at",
+        "place_at",
+        "mark_at",
+        "watched_at",
+        "deleted_at",
+    ] {
+        if row[time].as_i64().is_some_and(|t| t > horizon) {
+            row[time] = json!(horizon);
         }
-        if !legacy {
-            return st.seen.insert(key.to_owned(), clamped) != Some(clamped);
-        }
+    }
+    if row["updated"].is_i64() {
+        let stamp = stamp_of(row);
+        return st.seen.insert(key.to_owned(), stamp) != Some(stamp);
     }
     true
 }
 
-/// A changed row as it is sent: its key, its time and its content; None when it was exchanged
+/// A page of the account's documents, opened: what is news here, ready for the core.
+#[derive(Default)]
+struct Taken {
+    media: Vec<Value>,
+    playback: Vec<Value>,
+    wrong_key: bool,
+}
+
+/// Opens a page. A document that is named the old way is noted to be taken down, and its row to
+/// be sent under its own name.
+fn open_page(
+    docs: &[(String, Value)],
+    sync_key: &[u8; 32],
+    horizon: i64,
+    st: &mut State,
+) -> Taken {
+    let mut page = Taken::default();
+    for (name, fields) in docs {
+        let mut row = match open_item_fields(fields, sync_key) {
+            ItemOpen::Ok(row) => row,
+            ItemOpen::WrongKey => {
+                page.wrong_key = true;
+                continue;
+            }
+            ItemOpen::Empty => continue,
+        };
+        let key = row_key(&row);
+        let news = record_pulled_row(&key, &mut row, horizon, st);
+        if name.rsplit('/').next() != Some(item_name(sync_key, &key).as_str()) {
+            st.old_names.insert(name.clone());
+            st.seen.remove(&key);
+            if row["deleted"] == true {
+                st.forgotten.push(row.clone());
+            } else {
+                st.send_again(&row);
+            }
+        }
+        if !news {
+            continue;
+        }
+        if key.starts_with("p|") {
+            page.playback.push(row)
+        } else {
+            page.media.push(row)
+        }
+    }
+    page
+}
+
+/// What the core said of a page it took: rows of which this device had something newer.
+fn note_merged(done: &Value, st: &mut State) {
+    for list in ["again_media", "again_playback"] {
+        for row in done[list].as_array().into_iter().flatten() {
+            st.send_again(row);
+        }
+    }
+}
+
+/// A changed row as it is sent: its key, its stamp and its content; None when it was exchanged
 /// already, or when it is a cleared title the account never had.
 fn row_to_send(row: &Value, st: &State) -> Option<(String, i64, Value)> {
     let key = row_key(row);
-    let updated = row["updated"].as_i64().unwrap_or(0);
-    if st.seen.get(&key) == Some(&updated) || (row["history"] == false && !st.known.contains(&key))
-    {
+    let stamp = stamp_of(row);
+    if st.seen.get(&key) == Some(&stamp) || (row["history"] == false && !st.known.contains(&key)) {
         return None;
     }
     let mut data = row.clone();
     if let Some(o) = data.as_object_mut() {
         o.remove("key");
         o.remove("history");
+        for unsaid in ["watched_at", "deleted_at"] {
+            if o.get(unsaid).is_some_and(Value::is_null) {
+                o.remove(unsaid);
+            }
+        }
     }
     data["t"] = json!(if key.starts_with("p|") { "p" } else { "m" });
     if row.get("meta").is_some() {
         data["meta"] = slim_meta(&row["meta"]);
     }
-    Some((key, updated, data))
+    Some((key, stamp, data))
 }
 
 /// Where sending goes on next time. A second's changes may still be coming, so that second is
@@ -1546,6 +1682,296 @@ fn next_cursor(previous: i64, newest: i64, read_at: i64) -> i64 {
     (newest - 1).max(previous).min(read_at - 1)
 }
 
+/// The tombstones of titles removed here, the newest of each, by their row's key.
+fn newest_forgotten(forgotten: &[Value]) -> BTreeMap<String, Value> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    let when = |v: &Value| v["updated"].as_i64().unwrap_or(0);
+    for gone in forgotten {
+        let key = row_key(gone);
+        if out.get(&key).is_none_or(|prev| when(prev) <= when(gone)) {
+            out.insert(key, gone.clone());
+        }
+    }
+    out
+}
+
+/// One row on its way to the account.
+struct Outgoing {
+    key: String,
+    stamp: i64,
+    write: Value,
+    /// It is gone, not there.
+    deleted: bool,
+    /// Where its table has been read to once it is sent; None for a row out of order.
+    until: Option<i64>,
+}
+impl Outgoing {
+    /// It is in the account: known, and never sent again as it is.
+    fn sent(&self, st: &mut State, read_at: i64) {
+        st.seen.insert(self.key.clone(), self.stamp);
+        st.again.remove(&self.key);
+        if self.deleted {
+            st.known.remove(&self.key);
+        } else {
+            st.known.insert(self.key.clone());
+        }
+        if let Some(until) = self.until {
+            let cursor = if self.key.starts_with("p|") {
+                &mut st.playback_sent_until
+            } else {
+                &mut st.media_sent_until
+            };
+            *cursor = next_cursor(*cursor, until, read_at);
+        }
+    }
+}
+
+/// These rows (as `sync_changes` lists them, in its order), sealed. A row too big for the rules to
+/// accept is left out (and said so, without its name), never allowed to fail the whole commit it
+/// would travel in. Rows of a title that was removed after them stay behind, for its tombstone;
+/// one that changed after the removal takes the tombstone's place.
+fn outgoing(
+    rows: &[Value],
+    in_order: bool,
+    place: (&str, &str),
+    sync_key: &[u8; 32],
+    st: &State,
+    gone: &mut BTreeMap<String, Value>,
+) -> Result<Vec<Outgoing>> {
+    let mut out = Vec::new();
+    for row in rows {
+        let updated = row["updated"].as_i64().unwrap_or(0);
+        let key = row_key(row);
+        if let Some(removed) = gone.get(&key) {
+            if row["history"] == true && updated >= removed["updated"].as_i64().unwrap_or(0) {
+                gone.remove(&key);
+            } else {
+                continue;
+            }
+        }
+        let Some((key, stamp, data)) = row_to_send(row, st) else {
+            continue;
+        };
+        let name = item_name(sync_key, &key);
+        let Some(write) = fitting_item_write(place.0, place.1, &name, &data, sync_key)? else {
+            dev_log("sync: a row was too large to sync and was left out");
+            continue;
+        };
+        out.push(Outgoing {
+            key,
+            stamp,
+            write,
+            deleted: false,
+            until: in_order.then_some(updated),
+        });
+    }
+    Ok(out)
+}
+
+/// One session's sync: its token, its account and the key it seals with.
+struct Pass {
+    gen: u64,
+    token: String,
+    uid: String,
+    base: String,
+    sync_key: [u8; 32],
+}
+impl Pass {
+    /// Keep the progress, unless the session ended meanwhile.
+    fn save(&self, st: &State) -> Result<()> {
+        anyhow::ensure!(
+            save_state_checked(&state_path(), self.gen, st),
+            tr!("You were signed out.")
+        );
+        Ok(())
+    }
+
+    /// Whether this device's key opens the account, asked of one document before hundreds are
+    /// read. (A television signed in with the phone waits here for the Recovery Key.)
+    async fn check_key(&self) -> Result<()> {
+        let path = format!("{}/users/{}/config/keys", self.base, self.uid);
+        let Some(doc) = get_doc(&self.token, path).await? else {
+            return Ok(());
+        };
+        if open_keys_payload(&self.sync_key, &doc["fields"]) == KeysOpen::WrongKey {
+            SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!(wrong_key_words());
+        }
+        Ok(())
+    }
+
+    /// Take: every document the server changed since the last time, in pages. How many rows
+    /// changed something here.
+    async fn take(&self, st: &mut State) -> Result<usize> {
+        let mut taken = 0;
+        loop {
+            let (docs, last) = next_page(
+                &self.token,
+                &self.uid,
+                st.taken_until.as_deref(),
+                st.taken_doc.as_deref(),
+            )
+            .await?;
+            if docs.is_empty() {
+                return Ok(taken);
+            }
+            let horizon = Core::now().saturating_add(MAX_REMOTE_SKEW_SECS);
+            let page = open_page(&docs, &self.sync_key, horizon, st);
+            if page.wrong_key {
+                SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
+                anyhow::bail!(wrong_key_words());
+            }
+            still_signed_in(self.gen)?;
+            if !page.media.is_empty() || !page.playback.is_empty() {
+                let op = json!({"op":"sync_apply","media":page.media,"playback":page.playback});
+                let done = exec(op).await?;
+                note_merged(&done, st);
+                let applied = done["applied"].as_u64().unwrap_or(0) as usize;
+                if applied > 0 {
+                    taken += applied;
+                    library_changed();
+                }
+            }
+            if let Some((name, fields)) = docs.last() {
+                if let Some(ts) = fields["synced"]["timestampValue"].as_str() {
+                    st.taken_until = Some(ts.to_owned());
+                    st.taken_doc = Some(name.clone());
+                }
+            }
+            self.save(st)?;
+            if last {
+                return Ok(taken);
+            }
+        }
+    }
+
+    /// Sends these, keeping count of what arrived: an upload that breaks off goes on from there.
+    async fn send(&self, rows: Vec<Outgoing>, st: &mut State, read_at: i64) -> Result<usize> {
+        still_signed_in(self.gen)?;
+        let writes: Vec<Value> = rows.iter().map(|r| r.write.clone()).collect();
+        let mut waiting = rows.iter();
+        commit_each(&self.token, &writes, |count| {
+            for row in waiting.by_ref().take(count) {
+                row.sent(st, read_at);
+            }
+            self.save(st)
+        })
+        .await?;
+        Ok(writes.len())
+    }
+
+    /// Send: the titles removed here, then what changed, oldest first.
+    async fn give(&self, st: &mut State) -> Result<usize> {
+        let place = (self.base.as_str(), self.uid.as_str());
+        // A clock that was ahead must not hold back what changes now.
+        let now = Core::now();
+        st.media_sent_until = st.media_sent_until.min(now);
+        st.playback_sent_until = st.playback_sent_until.min(now);
+        // Persisted tombstones, and those queued since: they stay in the state until they are in
+        // the account.
+        if let Ok(mut queued) = FORGOTTEN.lock() {
+            for item in queued.drain(..) {
+                if !st.forgotten.contains(&item) {
+                    st.forgotten.push(item);
+                }
+            }
+        }
+        let mut gone = newest_forgotten(&st.forgotten);
+        let mut total = 0;
+
+        // The changed rows page by page, media and playback each by its own (updated, key)
+        // cursor, so that a newer playback row never moves past unread media rows.
+        let mut req = json!({
+            "op": "sync_changes",
+            "media_since": st.media_sent_until,
+            "playback_since": st.playback_sent_until,
+        });
+        const DONE: i64 = i64::MAX - 1;
+        loop {
+            let changes = exec(req.clone()).await?;
+            let read_at = changes["now"].as_i64().unwrap_or(now);
+            let rows = |list: &str| changes[list].as_array().cloned().unwrap_or_default();
+            let (media, playback) = (rows("media"), rows("playback"));
+            let mut out = outgoing(&media, true, place, &self.sync_key, st, &mut gone)?;
+            out.extend(outgoing(&playback, true, place, &self.sync_key, st, &mut gone)?);
+            total += self.send(out, st, read_at).await?;
+            // Everything up to the page's last row was looked at, sent or not.
+            for (rows, cursor) in [
+                (&media, &mut st.media_sent_until),
+                (&playback, &mut st.playback_sent_until),
+            ] {
+                let newest = rows.last().and_then(|r| r["updated"].as_i64());
+                *cursor = next_cursor(*cursor, newest.unwrap_or(0), read_at);
+            }
+            req["media_since"] = json!(DONE);
+            req["playback_since"] = json!(DONE);
+            if let Some(last) = media.last().filter(|_| changes["media_more"] == true) {
+                req["media_since"] = last["updated"].clone();
+                req["media_after_key"] = last["key"].clone();
+            }
+            if let Some(last) = playback.last().filter(|_| changes["playback_more"] == true) {
+                req["playback_since"] = last["updated"].clone();
+                req["playback_after_media"] = last["key"].clone();
+                req["playback_after_video"] = last["video_id"].clone();
+            }
+            if req["media_since"] == json!(DONE) && req["playback_since"] == json!(DONE) {
+                break;
+            }
+        }
+
+        // Rows that were merged on the way in, or go under their new name: whenever they changed.
+        while !st.again.is_empty() {
+            let some: Vec<(String, Value)> =
+                (st.again.iter().take(500)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let named = |of_video: bool| -> Vec<&Value> {
+                let rows = some.iter().map(|(_, row)| row);
+                rows.filter(|r| r["video_id"].is_string() == of_video).collect()
+            };
+            let changes = exec(json!({"op":"sync_changes","media_since":DONE,"playback_since":DONE,
+                "also_media":named(false),"also_playback":named(true)}))
+            .await?;
+            let mut out = Vec::new();
+            for list in ["media", "playback"] {
+                let rows = changes[list].as_array().cloned().unwrap_or_default();
+                out.extend(outgoing(&rows, false, place, &self.sync_key, st, &mut gone)?);
+            }
+            total += self.send(out, st, now).await?;
+            for (key, _) in &some {
+                st.again.remove(key);
+            }
+        }
+
+        let mut out = Vec::new();
+        for (key, row) in &gone {
+            let name = item_name(&self.sync_key, key);
+            if let Some(write) = fitting_item_write(place.0, place.1, &name, row, &self.sync_key)? {
+                out.push(Outgoing {
+                    key: key.clone(),
+                    stamp: stamp_of(row),
+                    write,
+                    deleted: true,
+                    until: None,
+                });
+            }
+        }
+        total += self.send(out, st, now).await?;
+        st.forgotten.clear();
+
+        // Everything has its new name now: the old documents go.
+        if !st.old_names.is_empty() {
+            let writes: Vec<Value> =
+                (st.old_names.iter()).map(|n| json!({"delete": n})).collect();
+            commit(&self.token, writes).await?;
+            st.old_names.clear();
+        }
+        Ok(total)
+    }
+}
+
+fn wrong_key_words() -> &'static str {
+    tr!("Your synced data is encrypted with another device's Recovery Key. Enter it under Settings › Account.")
+}
+
 async fn sync_now_locked() -> Result<(usize, usize)> {
     // Everything below is for the session at this moment: if it changes (sign-out, another
     // account), the sync stops and writes nothing more of its own.
@@ -1554,266 +1980,39 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let sync_key = ensure_sync_key(&uid)?;
     let mut st = state_for(&uid);
-    // Keep legacy acceptance stable across the entire sync pass so encountering one v3 doc never
-    // causes older plaintext/v2 docs later on the same or following page to be skipped.
-    let allow_legacy = !st.key_verified;
-    let mut saw_v3 = st.key_verified;
-    let horizon = now_secs().saturating_add(MAX_REMOTE_SKEW_SECS);
-    // Take: every document the server changed since the last time, in pages.
-    let mut taken = 0;
-    let mut wrong_key_seen = false;
-    loop {
-        let docs = list_items(
-            &token,
-            &uid,
-            st.taken_until.as_deref(),
-            st.taken_doc.as_deref(),
-            300,
-        )
-        .await?;
-        if docs.is_empty() {
-            break;
-        }
-        let (mut media, mut playback) = (Vec::new(), Vec::new());
-        for (_, fields) in &docs {
-            let (mut row, legacy) = match open_item_fields_with(fields, &sync_key, allow_legacy) {
-                ItemOpen::Ok(row) => {
-                    let ver = fields["v"]["integerValue"]
-                        .as_str()
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .unwrap_or(3);
-                    if fields["sealed"]["stringValue"].as_str().is_some() && ver >= 3 {
-                        saw_v3 = true;
-                    }
-                    (row, false)
-                }
-                ItemOpen::Legacy(row) => (row, true),
-                ItemOpen::WrongKey => {
-                    wrong_key_seen = true;
-                    continue;
-                }
-                ItemOpen::Empty => continue,
-            };
-            let key = row_key(&row);
-            if !record_pulled_row(&key, &mut row, legacy, horizon, &mut st) {
-                continue;
-            }
-            if key.starts_with("p|") {
-                playback.push(row)
-            } else {
-                media.push(row)
-            }
-        }
-        if wrong_key_seen {
-            SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-            anyhow::bail!(tr!("Your synced data is encrypted with another device's Recovery Key. Enter it under Settings › Account."));
-        }
-        still_signed_in(gen)?;
-        if !media.is_empty() || !playback.is_empty() {
-            let done = exec(json!({"op":"sync_apply","media":media,"playback":playback})).await?;
-            let applied = done["applied"].as_u64().unwrap_or(0) as usize;
-            if applied > 0 {
-                taken += applied;
-                library_changed();
-            }
-        }
-        if let Some((last_name, last_fields)) = docs.last() {
-            if let Some(ts) = last_fields["synced"]["timestampValue"].as_str() {
-                st.taken_until = Some(ts.to_owned());
-                st.taken_doc = Some(last_name.clone());
-            }
-        }
-        anyhow::ensure!(
-            save_state_checked(&state_path(), gen, &st),
-            tr!("You were signed out.")
-        );
-        if docs.len() < 300 {
-            break;
-        }
+    let pass = Pass {
+        gen,
+        token,
+        uid,
+        base,
+        sync_key,
+    };
+    if !st.key_verified {
+        pass.check_key().await?;
     }
+    if st.names < ITEM_NAMES {
+        // Once: every document is looked at again, for those named as earlier versions did.
+        st.taken_until = None;
+        st.taken_doc = None;
+        st.names = ITEM_NAMES;
+    }
+    let taken = pass.take(&mut st).await?;
     still_signed_in(gen)?;
     // Sync encrypted keys & add-ons before pushing so we detect a mismatched key before overwriting.
     // On an unverified local key, abort rather than pushing items encrypted under an unchecked key.
-    let mut keys_synced = false;
-    if let Err(e) = sync_keys(&token, &uid, &base, &sync_key, &mut st, gen, allow_legacy).await {
-        if sync_key_needed() || !saw_v3 {
+    if let Err(e) = sync_keys(&pass, &mut st).await {
+        if sync_key_needed() || !st.key_verified {
             return Err(e);
         }
         dev_log(&format!("keys: {e}"));
     } else {
-        keys_synced = true;
-    }
-    // Send: page media and playback independently with (updated, key) cursors so a newer
-    // playback row can never advance the cursor past unread media rows.
-    let mut total_sent = 0usize;
-    let mut media_cursor = (st.media_sent_until, None::<String>);
-    let mut playback_cursor = (st.playback_sent_until, None::<(String, String)>);
-    let mut media_done = false;
-    let mut playback_done = false;
-    let mut newest_media = st.media_sent_until;
-    let mut newest_playback = st.playback_sent_until;
-    let mut first_page = true;
-    let mut read_at = None;
-    loop {
-        let mut req = json!({
-            "op": "sync_changes",
-            "media_since": if media_done { i64::MAX - 1 } else { media_cursor.0 },
-            "playback_since": if playback_done { i64::MAX - 1 } else { playback_cursor.0 },
-        });
-        if !media_done {
-            if let Some(k) = &media_cursor.1 {
-                req["media_after_key"] = json!(k);
-            }
-        }
-        if !playback_done {
-            if let Some((mk, vk)) = &playback_cursor.1 {
-                req["playback_after_media"] = json!(mk);
-                req["playback_after_video"] = json!(vk);
-            }
-        }
-        let changes = exec(req).await?;
-        read_at = read_at.or(changes["now"].as_i64());
-        let media_rows = changes["media"].as_array().cloned().unwrap_or_default();
-        let playback_rows = changes["playback"].as_array().cloned().unwrap_or_default();
-        let media_more = changes["media_more"].as_bool().unwrap_or(false);
-        let playback_more = changes["playback_more"].as_bool().unwrap_or(false);
-        // Drain both persisted and concurrently queued tombstones on the first page; coalesce
-        // with live media writes by row key so re-saving after forget publishes the newer state
-        // and never emits duplicate document writes in one Firestore commit.
-        let mut pending_forgotten: Vec<Value> = Vec::new();
-        let mut forgotten_by_key: HashMap<String, Value> = HashMap::new();
-        if first_page {
-            pending_forgotten = std::mem::take(&mut st.forgotten);
-            if let Ok(mut queued) = FORGOTTEN.lock() {
-                for item in queued.drain(..) {
-                    if !pending_forgotten.contains(&item) {
-                        pending_forgotten.push(item);
-                    }
-                }
-            }
-            for gone in &pending_forgotten {
-                let key = row_key(gone);
-                let ts = gone["updated"].as_i64().unwrap_or(0);
-                let replace = forgotten_by_key
-                    .get(&key)
-                    .is_none_or(|prev| prev["updated"].as_i64().unwrap_or(0) <= ts);
-                if replace {
-                    forgotten_by_key.insert(key, gone.clone());
-                }
-            }
-        }
-        let mut writes = Vec::new();
-        for row in &media_rows {
-            let key = row_key(row);
-            let updated = row["updated"].as_i64().unwrap_or(0);
-            newest_media = newest_media.max(updated);
-            if let Some(gone) = forgotten_by_key.get(&key) {
-                let del_ts = gone["updated"].as_i64().unwrap_or(0);
-                if row["history"] == true && updated >= del_ts {
-                    // User re-saved or re-watched after forgetting: media wins, drop stale tombstone.
-                    forgotten_by_key.remove(&key);
-                } else {
-                    // Tombstone is newer (or row is metadata-only): keep tombstone, skip media write.
-                    continue;
-                }
-            }
-            let Some((key, updated, data)) = row_to_send(row, &st) else {
-                continue;
-            };
-            // A row too big for the rules to accept is left out (and said so, without its name),
-            // never allowed to fail the whole commit it would travel in.
-            let Some(write) = fitting_item_write(&base, &uid, &doc_id(&key), &data, &sync_key)?
-            else {
-                dev_log("sync: a title was too large to sync and was left out");
-                continue;
-            };
-            writes.push(write);
-            st.seen.insert(key.clone(), updated);
-            st.known.insert(key);
-        }
-        for row in &playback_rows {
-            newest_playback = newest_playback.max(row["updated"].as_i64().unwrap_or(0));
-            let Some((key, updated, data)) = row_to_send(row, &st) else {
-                continue;
-            };
-            let Some(write) = fitting_item_write(&base, &uid, &doc_id(&key), &data, &sync_key)?
-            else {
-                dev_log("sync: an episode record was too large to sync and was left out");
-                continue;
-            };
-            writes.push(write);
-            st.seen.insert(key.clone(), updated);
-            st.known.insert(key);
-        }
-        for (key, gone) in &forgotten_by_key {
-            let del_ts = gone["updated"].as_i64().unwrap_or(0);
-            let Some(write) = fitting_item_write(&base, &uid, &doc_id(key), gone, &sync_key)?
-            else {
-                continue;
-            };
-            writes.push(write);
-            st.seen.insert(key.clone(), del_ts);
-            st.known.remove(key);
-        }
-        first_page = false;
-        let page_sent = writes.len();
-        still_signed_in(gen)?;
-        if let Err(e) = commit(&token, writes).await {
-            if !pending_forgotten.is_empty() {
-                if let Ok(mut queued) = FORGOTTEN.lock() {
-                    for item in pending_forgotten {
-                        if !queued.contains(&item) {
-                            queued.push(item);
-                        }
-                    }
-                }
-            }
-            return Err(e);
-        }
-        total_sent += page_sent;
-        if media_more {
-            if let Some(last) = media_rows.last() {
-                media_cursor = (
-                    last["updated"].as_i64().unwrap_or(media_cursor.0),
-                    last["key"].as_str().map(str::to_owned),
-                );
-            } else {
-                media_done = true;
-            }
-        } else {
-            media_done = true;
-        }
-        if playback_more {
-            if let Some(last) = playback_rows.last() {
-                let pair = last["key"]
-                    .as_str()
-                    .zip(last["video_id"].as_str())
-                    .map(|(m, v)| (m.to_owned(), v.to_owned()));
-                playback_cursor = (last["updated"].as_i64().unwrap_or(playback_cursor.0), pair);
-            } else {
-                playback_done = true;
-            }
-        } else {
-            playback_done = true;
-        }
-        if media_done && playback_done {
-            break;
-        }
-    }
-    let now = now_secs();
-    let read_at = read_at.unwrap_or(now);
-    st.media_sent_until = next_cursor(st.media_sent_until, newest_media, read_at);
-    st.playback_sent_until = next_cursor(st.playback_sent_until, newest_playback, read_at);
-    st.sent_until = st.media_sent_until.min(st.playback_sent_until);
-    st.last = now;
-    if keys_synced || saw_v3 {
         st.key_verified = true;
         SYNC_KEY_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    anyhow::ensure!(
-        save_state_checked(&state_path(), gen, &st),
-        tr!("You were signed out.")
-    );
+    let total_sent = pass.give(&mut st).await?;
+    st.sent_until = st.media_sent_until.min(st.playback_sent_until);
+    st.last = now_secs();
+    pass.save(&st)?;
     Ok((taken, total_sent))
 }
 
@@ -1867,6 +2066,30 @@ fn backoff_secs(failures: u32) -> u64 {
     (30u64 << failures.saturating_sub(1).min(5)).min(900)
 }
 
+/// Whether to sync now, asked every five seconds: something changed here or two minutes went by,
+/// and a failure before this one was waited out. A device that needs the Recovery Key can do
+/// nothing until somebody types it (which syncs at once).
+fn is_due(wanted: bool, idle: u32, rested: bool, key_needed: bool) -> bool {
+    (wanted || idle >= 24) && rested && !key_needed
+}
+
+/// The app is closing, or goes to the background: what changed since the last sync goes now, for
+/// the device it goes on with. Gives up after `limit`; true when it all went.
+pub async fn sync_before_leaving(limit: Duration) -> bool {
+    if account().is_none()
+        || sync_key_needed()
+        || !WANTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    let done = tokio::time::timeout(limit, sync_now()).await;
+    let went = done.is_ok_and(|d| d.is_ok());
+    if !went {
+        sync_soon();
+    }
+    went
+}
+
 /// While signed in: sync at launch, a few seconds after each change here, and every two minutes.
 /// After a failed sync the next try waits longer each time, so an outage or a refusal is not
 /// asked again every few seconds.
@@ -1899,8 +2122,9 @@ pub fn start_sync() {
                 return;
             }
             idle += 1;
-            let due = WANTED.load(std::sync::atomic::Ordering::Relaxed) || idle >= 24;
-            if due && std::time::Instant::now() >= retry_at {
+            let wanted = WANTED.load(std::sync::atomic::Ordering::Relaxed);
+            let rested = std::time::Instant::now() >= retry_at;
+            if is_due(wanted, idle, rested, sync_key_needed()) {
                 WANTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 idle = 0;
                 match sync_now().await {
@@ -2084,124 +2308,128 @@ fn decide_keys_sync(i: &KeysSyncInput<'_>) -> KeysSyncAction {
     KeysSyncAction::Noop
 }
 
-/// What both devices saved, combined: this device's own settings win where both have one;
-/// add-ons and per-title track choices from either are kept.
-/// (`synced_addons`: those in the last snapshot both had, to tell a removed one from a new one.)
-fn merge_keys(local: &Value, remote: &Value, synced_addons: Option<&[String]>) -> Value {
-    let mut out = remote.clone();
-    if !local["stream_language"].is_null() {
-        out["stream_language"] = local["stream_language"].clone();
-    }
-    let overlay = |base: &Value, top: &Value| -> Value {
-        let mut merged = base.as_object().cloned().unwrap_or_default();
-        for (k, v) in top.as_object().into_iter().flatten() {
-            merged.insert(k.clone(), v.clone());
+/// What both devices saved, combined. A language or a preference this device changed since the
+/// last snapshot both had (`last`) is its own; every other one is the account's, and on a first
+/// sync, with no such snapshot, all of them are: what a device that is just signing in has are
+/// mostly defaults, which nobody chose. Add-ons of both are kept, and of each title's tracks the
+/// choice made last. (`synced_addons`: those in the last snapshot, to tell a removed one from a
+/// new one.)
+fn merge_keys(
+    local: &Value,
+    remote: &Value,
+    synced_addons: Option<&[String]>,
+    last: Option<&Value>,
+) -> Value {
+    let pick = |mine: Option<&Value>, theirs: Option<&Value>, last: Option<&Value>| -> Value {
+        match (mine, theirs) {
+            (Some(mine), Some(theirs)) => {
+                let changed = last.is_some_and(|l| l != mine);
+                if changed { mine } else { theirs }.clone()
+            }
+            (one, other) => one.or(other).cloned().unwrap_or_default(),
         }
-        Value::Object(merged)
     };
-    out["prefs"] = overlay(&remote["prefs"], &local["prefs"]);
-    out["track_prefs"] = overlay(&remote["track_prefs"], &local["track_prefs"]);
+    let said = |v: &'_ Value| -> Option<Value> { Some(v.clone()).filter(|v| !v.is_null()) };
+    let mut out = remote.clone();
+    let language = "stream_language";
+    out[language] = pick(
+        said(&local[language]).as_ref(),
+        said(&remote[language]).as_ref(),
+        last.and_then(|l| l.get(language)),
+    );
+    let mut prefs = serde_json::Map::new();
+    let names = [&local["prefs"], &remote["prefs"]];
+    for name in names.iter().filter_map(|p| p.as_object()).flat_map(|p| p.keys()) {
+        let value = pick(
+            local["prefs"].get(name),
+            remote["prefs"].get(name),
+            last.and_then(|l| l["prefs"].get(name)),
+        );
+        prefs.insert(name.clone(), value);
+    }
+    out["prefs"] = Value::Object(prefs);
+    let mut tracks = remote["track_prefs"].as_object().cloned().unwrap_or_default();
+    let chosen = |v: Option<&Value>| v.map_or(-1, |v| v["at"].as_i64().unwrap_or(0));
+    for (title, mine) in local["track_prefs"].as_object().into_iter().flatten() {
+        if chosen(Some(mine)) >= chosen(tracks.get(title)) {
+            tracks.insert(title.clone(), mine.clone());
+        }
+    }
+    out["track_prefs"] = Value::Object(tracks);
     out["addons"] =
         crate::addons::merge_handoffs(&local["addons"], &remote["addons"], synced_addons);
     out
 }
 
-/// Legacy v2 deterministic key derivation, kept READ-ONLY strictly to migrate pre-E2EE documents
-/// into real v3 zero-knowledge encryption on first sync. Never used to encrypt new data.
-fn legacy_v2_envelope_key(uid: &str, project: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"veylo-account-keys-v2\0");
-    h.update(project.as_bytes());
-    h.update(b"\0");
-    h.update(uid.as_bytes());
-    h.finalize().into()
-}
-
-fn seal_keys_payload(sync_key: &[u8; 32], payload: &Value) -> Result<String> {
+/// The settings document's content, sealed. It says itself when it was saved: the time beside the
+/// seal can be written by whoever holds a session, who could else bring an old snapshot back.
+fn seal_keys_payload(sync_key: &[u8; 32], payload: &Value, updated: i64) -> Result<String> {
+    let mut payload = payload.clone();
+    payload["at"] = json!(updated);
     seal(sync_key, payload.to_string().as_bytes())
 }
 
 #[derive(Debug, PartialEq)]
 enum KeysOpen {
     V3(Value),
-    Legacy(Value),
     WrongKey,
+    /// Not sealed with the account's key, or an old snapshot under a new time: nobody's word.
     Empty,
 }
 
-/// `allow_legacy`: still accept a document from before v3 (a plaintext one, or sealed by the
-/// old account-derived key). Refused once this device has verified its key against v3 data.
-fn open_keys_payload(
-    sync_key: &[u8; 32],
-    uid: &str,
-    project: &str,
-    fields: &Value,
-    allow_legacy: bool,
-) -> KeysOpen {
-    let ver = fields["v"]["integerValue"]
-        .as_str()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(1);
-    if let Some(sealed) = fields["sealed"]["stringValue"].as_str() {
-        if ver >= 3 {
-            return match open_sealed(sync_key, sealed)
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            {
-                Some(v) => KeysOpen::V3(v),
-                None => KeysOpen::WrongKey,
-            };
-        }
-        if !allow_legacy {
-            return KeysOpen::Empty;
-        }
-        // Legacy v2 doc: migrate cleanly to v3 E2EE.
-        let legacy_key = legacy_v2_envelope_key(uid, project);
-        if let Some(v) =
-            open_sealed(&legacy_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        {
-            return KeysOpen::Legacy(v);
-        }
+fn open_keys_payload(sync_key: &[u8; 32], fields: &Value) -> KeysOpen {
+    let sealed = fields["sealed"]["stringValue"].as_str();
+    let Some(sealed) = sealed.filter(|_| version_of(fields).unwrap_or(1) >= 3) else {
+        return KeysOpen::Empty;
+    };
+    let opened = open_sealed(sync_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(mut payload) = opened else {
+        return KeysOpen::WrongKey;
+    };
+    let at = payload.as_object_mut().and_then(|o| o.remove("at"));
+    let beside = fields["updated"]["integerValue"].as_str();
+    // (Versions before 0.26 say no time inside.)
+    if at.is_some_and(|at| at.as_i64() != beside.and_then(|t| t.parse().ok())) {
         return KeysOpen::Empty;
     }
-    if !allow_legacy {
-        return KeysOpen::Empty;
-    }
-    // Legacy v1 plaintext doc: migrate cleanly to v3 E2EE.
-    match fields["data"]["stringValue"]
-        .as_str()
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-    {
-        Some(v) => KeysOpen::Legacy(v),
-        None => KeysOpen::Empty,
-    }
+    KeysOpen::V3(payload)
 }
 
-/// This device's settings, add-ons and track choices as they are synced.
-async fn keys_snapshot(pending: &[String]) -> Result<Value> {
-    let addons = crate::addons::for_handoff(pending).await?;
+/// This device's settings, add-ons and track choices as they are synced. (Not the bitrate cap:
+/// that is about a device's line, and one set for a train ride would hold the television back.)
+async fn keys_snapshot(st: &State) -> Result<Value> {
+    let addons = crate::addons::for_handoff(&st.addons_pending).await?;
     let settings = load_settings();
-    let mut snapshot = json!({
+    let last = st.keys_prefs.as_ref();
+    Ok(json!({
         "stream_language": settings.stream_language,
         "addons": addons,
-        "prefs": {
-            "better_posters": settings.better_posters,
-            "picks_hide_watched": settings.picks_hide_watched,
-            "sub_scale": settings.sub_scale,
-            "sub_pos": settings.sub_pos,
-            "sub_bg": settings.sub_bg,
-            "sub_color": settings.sub_color,
-            "audio_night_mode": settings.audio_night_mode,
-            "audio_passthrough": settings.audio_passthrough,
-            "auto_next": settings.auto_next,
-            "max_bitrate_mbps": settings.max_bitrate_mbps,
-        },
+        "prefs": prefs_snapshot(&settings, last.map(|l| &l["prefs"])),
         "track_prefs": export_track_prefs_value(),
+    }))
+}
+
+fn prefs_snapshot(settings: &Settings, last: Option<&Value>) -> Value {
+    let mut prefs = json!({
+        "better_posters": settings.better_posters,
+        "picks_hide_watched": settings.picks_hide_watched,
+        "subtitle_language": settings.subtitle_language,
+        "sub_scale": settings.sub_scale,
+        "sub_pos": settings.sub_pos,
+        "sub_bg": settings.sub_bg,
+        "sub_color": settings.sub_color,
+        "audio_night_mode": settings.audio_night_mode,
+        "audio_passthrough": settings.audio_passthrough,
+        "auto_next": settings.auto_next,
+        "auto_skip_intro": settings.auto_skip_intro,
+        "say_again": settings.say_again,
     });
-    // Only a language someone chose travels: a device that follows its system says nothing.
-    if let Some(l) = settings.app_language {
-        snapshot["prefs"]["app_language"] = json!(l);
+    // Only a language someone chose travels: a device that follows its system says nothing. Once
+    // the account has one, going back to the system's is a choice too.
+    if settings.app_language.is_some() || last.is_some_and(|l| l.get("app_language").is_some()) {
+        prefs["app_language"] = json!(settings.app_language);
     }
-    Ok(snapshot)
+    prefs
 }
 
 fn is_create_precondition_failure(status: u16, v: &Value) -> bool {
@@ -2227,8 +2455,8 @@ async fn try_push_keys(
     remote_updated: i64,
     create_only: bool,
 ) -> Result<Option<i64>> {
-    let updated = now_secs().max(remote_updated + 1);
-    let sealed = seal_keys_payload(sync_key, snapshot)?;
+    let updated = Core::now().max(remote_updated + 1);
+    let sealed = seal_keys_payload(sync_key, snapshot, updated)?;
     let mut write = json!({
         "update": {
             "name": doc_path,
@@ -2249,6 +2477,7 @@ async fn try_push_keys(
         format!("https://firestore.googleapis.com/v1/{base}:commit"),
         json!({"writes": [write]}),
         token,
+        LONG,
     )
     .await?;
     if create_only && is_create_precondition_failure(status, &v) {
@@ -2310,39 +2539,51 @@ async fn retry_pending_addons(st: &mut State) {
     st.addons_pending = left;
 }
 
+/// The ID token made anew. Err, and signed out, when the account is no more: another device
+/// deleted it.
+async fn renewed_token() -> Result<String> {
+    if let Ok(mut slot) = SESSION.lock() {
+        if let Some(session) = slot.as_mut() {
+            session.expires = 0;
+        }
+    }
+    id_token().await.map(|(token, _)| token)
+}
+
 /// Automatically sync audio language, preferences and add-ons through
 /// `users/{uid}/config/keys` using real zero-knowledge v3 AES-256-GCM encryption.
-async fn sync_keys(
-    token: &str,
-    uid: &str,
-    base: &str,
-    sync_key: &[u8; 32],
-    st: &mut State,
-    gen: u64,
-    allow_legacy: bool,
-) -> Result<()> {
-    let project = config().map(|c| c.project).unwrap_or_default();
-    let doc_path = format!("{base}/users/{uid}/config/keys");
+async fn sync_keys(pass: &Pass, st: &mut State) -> Result<()> {
+    let (gen, sync_key) = (pass.gen, &pass.sync_key);
+    let mut token = pass.token.clone();
+    let doc_path = format!("{}/users/{}/config/keys", pass.base, pass.uid);
+    if settings_lost() {
+        // The settings on this device could not be read: what it has are defaults, and they must
+        // not become everybody's.
+        return pass.check_key().await;
+    }
 
     retry_pending_addons(st).await;
     for attempt in 0..2 {
-        let local = keys_snapshot(&st.addons_pending).await?;
+        let local = keys_snapshot(st).await?;
         let local_hash = keys_digest(&local);
         let local_has_keys = has_any_sync_config(&local);
 
-        let remote_doc = get_doc(token, doc_path.clone()).await?;
+        let remote_doc = get_doc(&token, doc_path.clone()).await?;
         still_signed_in(gen)?;
+        if remote_doc.is_none() && !st.keys_hash.is_empty() {
+            // It was there. Either somebody cleared it, or the account was deleted on another
+            // device: then nothing may be written into it again, and this one is signed out.
+            token = renewed_token().await?;
+            still_signed_in(gen)?;
+        }
         let remote_fields = remote_doc.as_ref().map(|d| &d["fields"]);
-        let (remote_data, remote_is_legacy) = match remote_fields
-            .map(|f| open_keys_payload(sync_key, uid, project, f, allow_legacy))
-        {
-            Some(KeysOpen::V3(v)) => (Some(v), false),
-            Some(KeysOpen::Legacy(v)) => (Some(v), true),
+        let remote_data = match remote_fields.map(|f| open_keys_payload(sync_key, f)) {
+            Some(KeysOpen::V3(v)) => Some(v),
             Some(KeysOpen::WrongKey) => {
                 SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
                 anyhow::bail!(tr!("Your synced settings are encrypted with another device's Recovery Key. Enter it under Settings › Account."));
             }
-            Some(KeysOpen::Empty) | None => (None, false),
+            Some(KeysOpen::Empty) | None => None,
         };
         let remote_updated = remote_fields
             .and_then(|f| f["updated"]["integerValue"].as_str())
@@ -2364,24 +2605,11 @@ async fn sync_keys(
             remote_hash: remote_hash.as_deref(),
             remote_updated,
         });
-        // Upgrade legacy v1/v2 documents to true v3 E2EE once local matches.
-        if remote_is_legacy && matches!(action, KeysSyncAction::KeepSynced | KeysSyncAction::Noop) {
+        // A document that says nothing to be believed is written over by one that does; and on
+        // an empty account the key anchor is created, atomically, so that concurrent first syncs
+        // can never seal items under two incompatible keys.
+        if remote_data.is_none() && action == KeysSyncAction::Noop {
             action = KeysSyncAction::Push;
-        }
-        // On an empty account without `config/keys`, atomically create the key anchor so
-        // concurrent first syncs can never seal items under two incompatible keys.
-        if remote_doc.is_none() && action == KeysSyncAction::Noop {
-            let Some(updated) =
-                try_push_keys(token, &doc_path, sync_key, &local, remote_updated, true).await?
-            else {
-                anyhow::ensure!(
-                    attempt == 0,
-                    tr!("Settings changed on another device while syncing; retrying.")
-                );
-                continue;
-            };
-            st.keys_synced(&local, updated);
-            return Ok(());
         }
 
         match action {
@@ -2390,13 +2618,10 @@ async fn sync_keys(
                     let failed = adopt_keys(&remote).await;
                     still_signed_in(gen)?;
                     st.addons_pending = still_pending(&st.addons_pending, failed, &remote);
-                    let adopted = keys_snapshot(&st.addons_pending).await?;
-                    let updated = if remote_is_legacy {
-                        push_keys(token, &doc_path, sync_key, &adopted, remote_updated).await?
-                    } else {
-                        remote_updated
-                    };
-                    st.keys_synced(&adopted, updated);
+                    // (What the account says of the app's language counts from here on.)
+                    st.keys_prefs = Some(json!({"prefs": remote["prefs"]}));
+                    let adopted = keys_snapshot(st).await?;
+                    st.keys_synced(&adopted, remote_updated);
                     if has_any_sync_config(&remote) {
                         if let Ok(mut a) = ARRIVED.lock() {
                             *a = Some(remote_device);
@@ -2407,16 +2632,15 @@ async fn sync_keys(
             }
             KeysSyncAction::Push => {
                 let create_only = remote_doc.is_none();
-                let Some(updated) = try_push_keys(
-                    token,
+                let pushed = try_push_keys(
+                    &token,
                     &doc_path,
                     sync_key,
                     &local,
                     remote_updated,
                     create_only,
-                )
-                .await?
-                else {
+                );
+                let Some(updated) = pushed.await? else {
                     anyhow::ensure!(
                         attempt == 0,
                         tr!("Settings changed on another device while syncing; retrying.")
@@ -2429,13 +2653,16 @@ async fn sync_keys(
             KeysSyncAction::Merge => {
                 if let Some(remote) = remote_data {
                     // Both sides have something the other lacks: nothing of either is thrown away.
-                    let merged = merge_keys(&local, &remote, st.keys_addons.as_deref());
+                    let last = st.keys_prefs.clone();
+                    let merged =
+                        merge_keys(&local, &remote, st.keys_addons.as_deref(), last.as_ref());
                     let failed = adopt_keys(&merged).await;
                     still_signed_in(gen)?;
                     st.addons_pending = still_pending(&st.addons_pending, failed, &merged);
-                    let merged = keys_snapshot(&st.addons_pending).await?;
+                    st.keys_prefs = Some(json!({"prefs": merged["prefs"]}));
+                    let merged = keys_snapshot(st).await?;
                     let updated =
-                        push_keys(token, &doc_path, sync_key, &merged, remote_updated).await?;
+                        push_keys(&token, &doc_path, sync_key, &merged, remote_updated).await?;
                     st.keys_synced(&merged, updated);
                     library_changed();
                     dev_log("keys: merged with the account's newer settings");
@@ -2474,8 +2701,19 @@ async fn adopt_keys(v: &Value) -> Vec<String> {
             s.stream_language = Some(l);
         }
         if let Some(p) = v.get("prefs") {
-            if let Some(l) = app_language(&p["app_language"]) {
+            if p["app_language"].is_null() && p.get("app_language").is_some() {
+                s.app_language = None; // "Automatic", chosen on another device
+            } else if let Some(l) = app_language(&p["app_language"]) {
                 s.app_language = Some(l);
+            }
+            if let Some(l) = p.get("subtitle_language") {
+                s.subtitle_language = spoken(l);
+            }
+            if let Some(b) = p["auto_skip_intro"].as_bool() {
+                s.auto_skip_intro = b;
+            }
+            if let Some(b) = p["say_again"].as_bool() {
+                s.say_again = b;
             }
             if let Some(b) = p["better_posters"].as_bool() {
                 s.better_posters = b;
@@ -2503,9 +2741,6 @@ async fn adopt_keys(v: &Value) -> Vec<String> {
             }
             if let Some(b) = p["auto_next"].as_bool() {
                 s.auto_next = b;
-            }
-            if p.get("max_bitrate_mbps").is_some() {
-                s.max_bitrate_mbps = parse_max_bitrate(p);
             }
         }
     });
@@ -2612,7 +2847,6 @@ fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
 }
 
 /// Validate a scanned Veylo link code and compute its 6-digit visual confirmation code.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn parse_pending_link(code: &str) -> Result<PendingLink> {
     let (link, key) = parse_link_code(code)?;
     Ok(PendingLink {
@@ -2795,6 +3029,10 @@ pub async fn answer_link(code: &str) -> Result<()> {
         !sync_key_needed(),
         tr!("Enter this account's Recovery Key first: this device can't open its encrypted data yet.")
     );
+    if !sync_key_verified() {
+        // Not known yet: the first sync tells.
+        sync_now().await?;
+    }
     let (token, _) = id_token().await?;
     let session = SESSION
         .lock()
@@ -2806,54 +3044,43 @@ pub async fn answer_link(code: &str) -> Result<()> {
     // Your settings, add-ons and E2EE Sync Key travel inside the ephemeral encrypted QR handshake.
     let mut keys = keys_here();
     keys["addons"] = crate::addons::for_handoff(&[]).await?;
-    let plain = json!({
+    let mut plain = json!({
         "uid": a.uid, "email": a.email, "name": a.name, "provider": a.provider,
         "refresh": session.refresh,
         "sync_key": format_recovery_code(&sync_key),
         "keys": keys,
-    })
-    .to_string();
-    let sealed = seal(&key, plain.as_bytes())?;
+    });
+    let mut sealed = seal(&key, plain.to_string().as_bytes())?;
+    if sealed.len() > MAX_LINK_BYTES {
+        // Long add-on links: they come with the first sync instead.
+        plain["keys"] = keys_here();
+        sealed = seal(&key, plain.to_string().as_bytes())?;
+    }
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
-    post_session(
+    // (Not reaching the service says so by itself.)
+    let (status, v) = post_session_raw(
         format!("https://firestore.googleapis.com/v1/{base}:commit"),
         json!({"writes":[{
         "update":{"name":format!("{base}/links/{link}"),"fields":{"sealed":{"stringValue":sealed}}},
         "updateMask":{"fieldPaths":["sealed"]},"currentDocument":{"exists":true}}]}),
         &token,
+        SHORT,
     )
-    .await
-    .map_err(|_| {
-        anyhow!(tr!(
-            "That code has expired. Show a new one on the other device."
-        ))
-    })?;
+    .await?;
+    answer(status, v).map_err(|_| anyhow!(link_refused(status)))?;
     Ok(())
 }
+/// The rules take no longer answer than this.
+const MAX_LINK_BYTES: usize = 65_536;
 
-/// Android: scan a computer's QR code and validate it locally without sending credentials yet;
-/// the caller confirms the 6-digit verification code before calling `answer_link`.
-#[cfg(target_os = "android")]
-pub async fn scan_link_code() -> Result<PendingLink> {
-    crate::android::scan_code()?;
-    let mut found = None;
-    for _ in 0..1200 {
-        sleep(250).await;
-        match crate::android::account_result() {
-            Some(r) if r.starts_with("code:") => {
-                found = Some(r["code:".len()..].to_owned());
-                break;
-            }
-            Some(r) if r.starts_with("cancel:") => anyhow::bail!(tr!("Scan cancelled.")),
-            Some(r) if r.starts_with("error:") => {
-                let msg = &r["error:".len()..];
-                anyhow::bail!(tr!("The scanner didn't open: {msg}"))
-            }
-            _ => {}
-        }
+/// Why the other device's request could not be answered: it is gone or too old, or the service
+/// has its own trouble.
+fn link_refused(status: u16) -> String {
+    match status {
+        400 | 403 | 404 | 409 => tr!("That code has expired. Show a new one on the other device."),
+        _ => tr!("Veylo's accounts are busy. Try again in a moment."),
     }
-    let code = found.context(tr!("Scan took too long. Try again."))?;
-    parse_pending_link(&code)
+    .to_owned()
 }
 
 fn seal(key: &[u8], plain: &[u8]) -> Result<String> {
@@ -2887,22 +3114,6 @@ fn open_sealed(key: &[u8], sealed: &str) -> Option<Vec<u8>> {
         )
         .ok()?;
     Some(plain.to_vec())
-}
-
-/// A QR code as an SVG image for an <img>.
-pub fn qr_svg(text: &str) -> Option<String> {
-    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
-    let svg = code
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(240, 240)
-        .quiet_zone(true)
-        .dark_color(qrcode::render::svg::Color("#000000"))
-        .light_color(qrcode::render::svg::Color("#ffffff"))
-        .build();
-    Some(format!(
-        "data:image/svg+xml;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(svg)
-    ))
 }
 
 #[cfg(test)]
@@ -2992,19 +3203,6 @@ mod tests {
     }
 
     #[test]
-    fn google_callback_accepts_post_body_and_get_fallback() {
-        let post = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 31\r\n\r\nstate=abc123&id_token=tok.en_1";
-        let q = parse_callback_params(post);
-        assert_eq!(q.get("state").map(String::as_str), Some("abc123"));
-        assert_eq!(q.get("id_token").map(String::as_str), Some("tok.en_1"));
-
-        let get = "GET /?state=xyz&id_token=legacy HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-        let q2 = parse_callback_params(get);
-        assert_eq!(q2.get("state").map(String::as_str), Some("xyz"));
-        assert_eq!(q2.get("id_token").map(String::as_str), Some("legacy"));
-    }
-
-    #[test]
     fn a_sealed_session_opens_only_with_its_key() {
         let key = [7u8; 32];
         let sealed = seal(&key, b"{\"refresh\":\"r\"}").unwrap();
@@ -3024,32 +3222,24 @@ mod tests {
 
         // Config/keys v3 E2EE: Firebase operator (knowing uid + project) CANNOT decrypt.
         let payload = json!({"tmdb_key": "TMDB-999", "stream_language": "italian", "addons": {"urls": ["https://a.example/manifest.json"]}});
-        let sealed = seal_keys_payload(&key_a, &payload).unwrap();
+        let sealed = seal_keys_payload(&key_a, &payload, 77).unwrap();
         assert!(
             !sealed.contains("TMDB-999"),
             "sealed blob must not leak keys"
         );
-        let fields = json!({"sealed": {"stringValue": sealed}, "v": {"integerValue": "3"}});
+        let saved_at = |at: &str| json!({"sealed": {"stringValue": sealed}, "v": {"integerValue": "3"}, "updated": {"integerValue": at}});
+        let fields = saved_at("77");
         assert_eq!(
-            open_keys_payload(&key_a, "uid-alice", "veylo-proj", &fields, true),
+            open_keys_payload(&key_a, &fields),
             KeysOpen::V3(payload.clone())
         );
-        assert_eq!(
-            open_keys_payload(&key_b, "uid-alice", "veylo-proj", &fields, true),
-            KeysOpen::WrongKey
-        );
-        let deterministic = legacy_v2_envelope_key("uid-alice", "veylo-proj");
-        assert_eq!(
-            open_keys_payload(&deterministic, "uid-alice", "veylo-proj", &fields, true),
-            KeysOpen::WrongKey
-        );
-
-        // Legacy v1 plaintext documents remain readable once for migration.
-        let legacy = json!({"data": {"stringValue": payload.to_string()}});
-        assert_eq!(
-            open_keys_payload(&key_a, "uid-alice", "veylo-proj", &legacy, true),
-            KeysOpen::Legacy(payload)
-        );
+        assert_eq!(open_keys_payload(&key_b, &fields), KeysOpen::WrongKey);
+        // An old snapshot put back under a new time is not taken for a new one.
+        assert_eq!(open_keys_payload(&key_a, &saved_at("99")), KeysOpen::Empty);
+        // One of a version that says no time inside still is what it is.
+        let before = seal(&key_a, payload.to_string().as_bytes()).unwrap();
+        let before = json!({"sealed": {"stringValue": before}, "v": {"integerValue": "3"}, "updated": {"integerValue": "5"}});
+        assert_eq!(open_keys_payload(&key_a, &before), KeysOpen::V3(payload));
 
         // Watch-history item v3 E2EE: title ID & name never appear in Firestore fields.
         let item = json!({"t": "m", "type": "movie", "id": "tt1375666", "name": "Inception", "watched": true});
@@ -3089,21 +3279,36 @@ mod tests {
             ),
             "p|series|tt2|a|tt2:1:3"
         );
-        assert_ne!(doc_id(&row_key(&film)), doc_id(&row_key(&episode)));
-        assert_eq!(doc_id("x").len(), 40);
+    }
+
+    #[test]
+    fn the_names_of_synced_documents_tell_nothing_without_the_key() {
+        let row = json!({"type":"movie","id":"tt1375666","addon_url":CINEMETA,"history":true});
+        let key = row_key(&row);
+        let name = item_name(&[1; 32], &key);
+        assert_eq!(name.len(), 40);
+        assert_eq!(name, item_name(&[1; 32], &key), "the same on every device");
+        assert_ne!(name, item_name(&[2; 32], &key));
+        // What anybody can work out from a public list of titles.
+        assert_ne!(name, named_the_old_way(&key));
+    }
+    /// How versions before 0.26 named a row's document.
+    fn named_the_old_way(row_key: &str) -> String {
+        crate::hex(&Sha256::digest(row_key.as_bytes()))[..40].to_owned()
     }
 
     #[test]
     fn synced_metadata_keeps_what_the_library_shows() {
         let meta = json!({"name":"Show","poster":"p","description":"d".repeat(900),"cast":["x"],
-            "videos":[{"id":"s:1:1","season":1,"episode":1,"title":"Pilot","overview":"long","thumbnail":"t"}]});
+            "videos":[{"id":"s:1:1","season":1,"episode":1,"title":"Pilot","overview":"long","thumbnail":"t","released":"2099-01-01T00:00:00.000Z"}]});
         let slim = slim_meta(&meta);
         assert_eq!(slim["name"], "Show");
         assert!(slim.get("cast").is_none());
         assert_eq!(slim["description"].as_str().unwrap().len(), 600);
         assert_eq!(
             slim["videos"][0],
-            json!({"id":"s:1:1","season":1,"episode":1})
+            json!({"id":"s:1:1","season":1,"episode":1,"released":"2099-01-01"}),
+            "an episode still to come says so on the other device"
         );
     }
 
@@ -3239,36 +3444,6 @@ mod tests {
         assert!(parse_pending_link("veylo-link:1:bad-id:AAAA").is_err());
         let encoded_key = code.rsplit(':').next().unwrap();
         assert!(parse_pending_link(&format!("veylo-link:1::{encoded_key}")).is_err());
-    }
-
-    /// A computer's Google sign-in through the browser page, with your own account: it signs in,
-    /// takes what your other devices synced, and signs out again (the account stays).
-    /// `VEYLO_DX_DATA=<empty folder> cargo test live_google_desktop -- --ignored --nocapture`
-    #[cfg(not(target_os = "android"))]
-    #[test]
-    #[ignore]
-    fn live_google_desktop() {
-        assert!(google_available(), "built without the Firebase values");
-        assert!(
-            std::env::var_os("VEYLO_DX_DATA").is_some(),
-            "point VEYLO_DX_DATA at an empty folder"
-        );
-        init().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let me = sign_in_google().await.unwrap();
-            println!("signed in with Google ({} provider)", me.provider);
-            let (took, _) = sync_now().await.unwrap();
-            let library = library().await.unwrap();
-            println!(
-                "took {took} synced rows; this computer's library now has {} title(s)",
-                library.len()
-            );
-            sign_out();
-        });
     }
 
     // ------------------------------------------------------------ keys, state and sync safety
@@ -3433,32 +3608,50 @@ mod tests {
 
     #[test]
     fn commits_are_batched_by_count_and_by_bytes() {
+        let batches = |writes: &[Value], most: usize| -> Vec<usize> {
+            let (mut left, mut out) = (writes, vec![]);
+            while !left.is_empty() {
+                let now = next_batch(left.iter(), most);
+                out.push(now);
+                left = &left[now..];
+            }
+            out
+        };
         let small: Vec<Value> = (0..450)
             .map(|i| json!({"delete": format!("d{i}")}))
             .collect();
-        let batches = commit_batches(small);
-        assert_eq!(
-            batches.iter().map(Vec::len).collect::<Vec<_>>(),
-            [200, 200, 50]
-        );
-        // Big writes split on bytes (each about 600 KB here: three would be over the limit).
+        assert_eq!(batches(&small, COMMIT_MAX_WRITES), [200, 200, 50]);
+        // After one that took too long: fewer writes, and fewer bytes with them.
+        assert_eq!(batches(&small[..100], 40), [40, 40, 20]);
+        // Big writes split on bytes (each about 600 KB here: four would be over the limit).
         let big: Vec<Value> = (0..7).map(|i| json!({"update": {"name": format!("n{i}"), "fields": {"sealed": {"stringValue": "x".repeat(600_000)}}}})).collect();
-        let batches = commit_batches(big);
-        assert!(
-            batches.len() >= 3
-                && batches
-                    .iter()
-                    .all(|b| b.iter().map(|w| w.to_string().len()).sum::<usize>()
-                        <= COMMIT_MAX_BYTES)
-        );
-        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 7);
+        assert_eq!(batches(&big, COMMIT_MAX_WRITES), [3, 3, 1]);
+        assert_eq!(batches(&big[..2], 20), [1, 1]);
         // One write over the limit still goes, alone.
-        let huge = commit_batches(vec![
+        let huge = [
             json!({"a": "x".repeat(COMMIT_MAX_BYTES + 10)}),
             json!({"b": 1}),
-        ]);
-        assert_eq!(huge.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
-        assert!(commit_batches(Vec::new()).is_empty());
+        ];
+        assert_eq!(batches(&huge, COMMIT_MAX_WRITES), [1, 1]);
+    }
+
+    /// The first sync of a slow line used to read a page that broke off as "nothing new".
+    #[test]
+    fn an_answer_that_breaks_off_is_an_error() {
+        use std::io::{Read, Write};
+        crate::init_test_backend();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n[{\"document");
+            }
+        });
+        let ask = post_raw(format!("http://127.0.0.1:{port}/x"), json!({}), None);
+        let got = runtime().unwrap().block_on(ask);
+        assert!(got.is_err(), "taken for an answer: {got:?}");
     }
 
     #[test]
@@ -3490,57 +3683,24 @@ mod tests {
         assert!(item_write(base, "u", "d3", &hopeless, &key).is_err());
     }
 
+    /// Whoever holds a session but not the Sync Key can write documents: nothing in them counts.
     #[test]
-    fn legacy_documents_are_refused_once_the_key_has_been_verified() {
+    fn what_is_not_sealed_with_the_accounts_key_is_nobodys_word() {
         let key = [4u8; 32];
-        let plain = json!({"t": "m", "type": "movie", "id": "tt1"});
-        let legacy_item = json!({"data": {"stringValue": plain.to_string()}});
-        assert_eq!(
-            open_item_fields_with(&legacy_item, &key, true),
-            ItemOpen::Legacy(plain.clone())
-        );
-        assert_eq!(
-            open_item_fields_with(&legacy_item, &key, false),
-            ItemOpen::Empty
-        );
-        let sealed = seal(&key, plain.to_string().as_bytes()).unwrap();
-        let v3 = json!({"sealed": {"stringValue": sealed.clone()}, "v": {"integerValue": "3"}});
-        let v2 = json!({"sealed": {"stringValue": sealed}, "v": {"integerValue": "2"}});
-        assert_eq!(
-            open_item_fields_with(&v3, &key, false),
-            ItemOpen::Ok(plain.clone())
-        );
-        assert_eq!(open_item_fields_with(&v2, &key, false), ItemOpen::Empty);
-        // The same for the settings document.
+        let row = json!({"t": "m", "type": "movie", "id": "tt1"});
+        let plain = json!({"data": {"stringValue": row.to_string()}});
+        assert_eq!(open_item_fields(&plain, &key), ItemOpen::Empty);
+        let sealed = seal(&key, row.to_string().as_bytes()).unwrap();
+        let version = |v: &str| json!({"sealed": {"stringValue": sealed}, "v": {"integerValue": v}});
+        assert_eq!(open_item_fields(&version("3"), &key), ItemOpen::Ok(row));
+        assert_eq!(open_item_fields(&version("2"), &key), ItemOpen::Empty);
+        // The same for the settings document, which names add-ons to install.
         let payload = json!({"addons": {"urls": ["https://a.example/manifest.json"]}});
-        let legacy_keys = json!({"data": {"stringValue": payload.to_string()}});
-        assert_eq!(
-            open_keys_payload(&key, "u", "p", &legacy_keys, true),
-            KeysOpen::Legacy(payload.clone())
-        );
-        assert_eq!(
-            open_keys_payload(&key, "u", "p", &legacy_keys, false),
-            KeysOpen::Empty
-        );
-        let sealed_v2 = seal(
-            &legacy_v2_envelope_key("u", "p"),
-            payload.to_string().as_bytes(),
-        )
-        .unwrap();
-        let v2_keys = json!({"sealed": {"stringValue": sealed_v2}, "v": {"integerValue": "2"}});
-        assert_eq!(
-            open_keys_payload(&key, "u", "p", &v2_keys, true),
-            KeysOpen::Legacy(payload.clone())
-        );
-        assert_eq!(
-            open_keys_payload(&key, "u", "p", &v2_keys, false),
-            KeysOpen::Empty
-        );
-        let v3_keys = json!({"sealed": {"stringValue": seal_keys_payload(&key, &payload).unwrap()}, "v": {"integerValue": "3"}});
-        assert_eq!(
-            open_keys_payload(&key, "u", "p", &v3_keys, false),
-            KeysOpen::V3(payload)
-        );
+        let plain = json!({"data": {"stringValue": payload.to_string()}});
+        assert_eq!(open_keys_payload(&key, &plain), KeysOpen::Empty);
+        let old = seal(&[9u8; 32], payload.to_string().as_bytes()).unwrap();
+        let old = json!({"sealed": {"stringValue": old}, "v": {"integerValue": "2"}});
+        assert_eq!(open_keys_payload(&key, &old), KeysOpen::Empty);
     }
 
     #[test]
@@ -3588,7 +3748,9 @@ mod tests {
             "prefs": {"auto_next": false, "sub_scale": 1.2}, "track_prefs": {"tt1": {"audio": "ita"}}});
         let remote = json!({"stream_language": "english", "addons": {"urls": ["https://b.example/m.json", "https://a.example/m.json"]},
             "prefs": {"auto_next": true, "sub_bg": true}, "track_prefs": {"tt2": {"audio": "eng"}}});
-        let merged = merge_keys(&local, &remote, None);
+        // Both were changed on this device since the two last agreed.
+        let last = json!({"stream_language": "english", "prefs": {"auto_next": true, "sub_scale": 1.0}});
+        let merged = merge_keys(&local, &remote, None, Some(&last));
         assert_eq!(merged["stream_language"], "italian");
         assert_eq!(
             merged["addons"]["urls"],
@@ -3602,6 +3764,72 @@ mod tests {
         assert!(
             merged["track_prefs"]["tt1"].is_object() && merged["track_prefs"]["tt2"].is_object()
         );
+        // What only the other device changed is the other device's.
+        let last = json!({"stream_language": "italian", "prefs": {"auto_next": false}});
+        let merged = merge_keys(&local, &remote, None, Some(&last));
+        assert_eq!(merged["stream_language"], "english");
+        assert_eq!(merged["prefs"]["auto_next"], true);
+    }
+
+    #[test]
+    fn a_device_that_signs_in_takes_the_accounts_choices() {
+        let account = json!({"stream_language":"italian","addons":{"urls":["https://a.example/m.json"]},
+            "prefs":{"audio_night_mode":true,"auto_next":false},"track_prefs":{"s|tt1|x":{"audio":"jpn","at":50}}});
+        let tv = json!({"stream_language":"english","addons":{"urls":["https://b.example/m.json"]},
+            "prefs":{"audio_night_mode":false,"auto_next":true,"say_again":false},"track_prefs":{"s|tt1|x":{"audio":"eng","at":9}}});
+        let merged = merge_keys(&tv, &account, None, None);
+        assert_eq!(merged["stream_language"], "italian");
+        assert_eq!(merged["prefs"], json!({"audio_night_mode":true,"auto_next":false,"say_again":false}));
+        assert_eq!(merged["track_prefs"]["s|tt1|x"]["audio"], "jpn", "the later choice");
+        assert_eq!(merged["addons"]["urls"].as_array().unwrap().len(), 2, "add-ons of both");
+    }
+
+    #[test]
+    fn going_back_to_the_systems_language_is_a_choice_too() {
+        let mut settings = Settings::default();
+        assert!(prefs_snapshot(&settings, None).get("app_language").is_none());
+        settings.app_language = Some("english".into());
+        let had = prefs_snapshot(&settings, None);
+        assert_eq!(had["app_language"], "english");
+        settings.app_language = None;
+        let back = prefs_snapshot(&settings, Some(&had));
+        assert!(back.get("app_language").is_some_and(Value::is_null));
+        // And it stays said, or the next push of another device would bring the language back.
+        assert!(prefs_snapshot(&settings, Some(&back)).get("app_language").is_some());
+        assert!(back.get("max_bitrate_mbps").is_none(), "a device's own line");
+    }
+
+    #[test]
+    fn a_device_without_the_key_waits_for_it() {
+        assert!(is_due(true, 0, true, false) && is_due(false, 24, true, false));
+        assert!(!is_due(false, 23, true, false) && !is_due(true, 0, false, false));
+        assert!(!is_due(true, 99, true, true));
+    }
+
+    #[test]
+    fn a_refused_link_says_what_was_wrong() {
+        assert!(link_refused(403).contains("expired") && link_refused(400).contains("expired"));
+        assert!(!link_refused(503).contains("expired"));
+    }
+
+    #[test]
+    fn progress_that_did_not_change_is_not_written_again() {
+        let dir = temp_dir("same");
+        let path = dir.join(STATE_FILE);
+        let mut st = State { uid: "a".into(), last: 1_000, ..State::default() };
+        write_state_to(&path, &st);
+        std::fs::write(&path, "mine").unwrap();
+        st.last = 1_120;
+        write_state_to(&path, &st);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine", "only the time went by");
+        st.last = 1_000 + STATE_TIME_SECS;
+        write_state_to(&path, &st);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("last"));
+        st.media_sent_until = 5;
+        std::fs::write(&path, "mine").unwrap();
+        write_state_to(&path, &st);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("media_sent_until"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3643,19 +3871,14 @@ mod tests {
         let horizon = 2_000_000_300;
         let mut row = json!({"t": "m", "type": "movie", "id": "tt1", "addon_url": "a", "updated": 9_999_999_999i64});
         let key = row_key(&row);
-        record_pulled_row(&key, &mut row, false, horizon, &mut st);
+        assert!(record_pulled_row(&key, &mut row, horizon, &mut st));
         assert_eq!(row["updated"].as_i64(), Some(horizon));
-        assert_eq!(st.seen.get(&key), Some(&horizon));
+        assert_eq!(st.seen.get(&key), Some(&stamp_of(&row)));
         assert!(st.known.contains(&key));
-
-        let mut legacy = json!({"t": "m", "type": "movie", "id": "tt2", "addon_url": "a", "updated": 9_999_999_999i64});
-        let lkey = row_key(&legacy);
-        record_pulled_row(&lkey, &mut legacy, true, horizon, &mut st);
-        assert_eq!(legacy["updated"].as_i64(), Some(horizon));
-        assert!(
-            !st.seen.contains_key(&lkey),
-            "legacy rows stay unmarked so send upgrades them"
-        );
+        assert!(!record_pulled_row(&key, &mut row, horizon, &mut st), "no news");
+        // The same second, but another half of it changed: news.
+        row["marks_at"] = json!(horizon - 5);
+        assert!(record_pulled_row(&key, &mut row, horizon, &mut st));
 
         assert!(is_create_precondition_failure(409, &json!({})));
         assert!(is_create_precondition_failure(
@@ -3695,7 +3918,34 @@ mod tests {
         taken: usize,
     }
     const KEY: [u8; 32] = [7; 32];
-    type Cloud = Vec<Value>;
+    /// The account's documents by name, each with its place in the order they were written in.
+    #[derive(Default)]
+    struct Cloud {
+        docs: BTreeMap<String, (usize, Value)>,
+        writes: usize,
+    }
+    impl Cloud {
+        fn put(&mut self, name: &str, fields: Value) {
+            self.writes += 1;
+            self.docs.insert(name.to_owned(), (self.writes, fields));
+        }
+        fn len(&self) -> usize {
+            self.writes
+        }
+        /// Written after `taken`, oldest first.
+        fn since(&self, taken: usize) -> Vec<(String, Value)> {
+            let mut new: Vec<_> = self.docs.iter().filter(|(_, (at, _))| *at > taken).collect();
+            new.sort_by_key(|(_, (at, _))| *at);
+            new.into_iter().map(|(name, (_, fields))| (name.clone(), fields.clone())).collect()
+        }
+        fn rows_since(&self, taken: usize) -> Vec<Value> {
+            let open = |(_, fields): &(String, Value)| match open_item_fields(fields, &KEY) {
+                ItemOpen::Ok(row) => row,
+                other => panic!("{other:?}"),
+            };
+            self.since(taken).iter().map(open).collect()
+        }
+    }
 
     impl Device {
         fn new(dir: &Path, name: &str) -> Self {
@@ -3715,65 +3965,66 @@ mod tests {
             )
             .await
         }
-        async fn saved(&self) -> bool {
-            let v = self
-                .run(json!({"op":"item","type":"movie","id":"tt1","addon_url":CINEMETA}))
-                .await;
-            v["item"]["library"] == true
+        async fn item(&self) -> Value {
+            self.run(json!({"op":"item","type":"movie","id":"tt1","addon_url":CINEMETA}))
+                .await["item"]
+                .clone()
         }
-        /// As `sync_now` takes and then sends; how many rows changed something here.
+        async fn saved(&self) -> bool {
+            self.item().await["library"] == true
+        }
+        /// As `Pass::take` takes and `Pass::give` then sends; how many rows changed something here.
         async fn sync(&mut self, cloud: &mut Cloud) -> u64 {
-            let horizon = now_secs() + MAX_REMOTE_SKEW_SECS;
-            let (mut media, mut playback) = (Vec::new(), Vec::new());
-            for fields in &cloud[self.taken..] {
-                let ItemOpen::Ok(mut row) = open_item_fields(fields, &KEY) else {
-                    panic!("unreadable")
-                };
-                let key = row_key(&row);
-                if record_pulled_row(&key, &mut row, false, horizon, &mut self.st) {
-                    if key.starts_with("p|") {
-                        playback.push(row)
-                    } else {
-                        media.push(row)
-                    }
-                }
-            }
+            let horizon = Core::now() + MAX_REMOTE_SKEW_SECS;
+            let page = open_page(&cloud.since(self.taken), &KEY, horizon, &mut self.st);
+            assert!(!page.wrong_key);
             self.taken = cloud.len();
             let done = self
-                .run(json!({"op":"sync_apply","media":media,"playback":playback}))
+                .run(json!({"op":"sync_apply","media":page.media,"playback":page.playback}))
                 .await;
+            note_merged(&done, &mut self.st);
             self.send(cloud, || {}).await;
             done["applied"].as_u64().unwrap()
         }
         async fn send(&mut self, cloud: &mut Cloud, meanwhile: impl FnOnce()) {
+            let also = |of_video: bool| -> Vec<Value> {
+                let rows = self.st.again.values();
+                rows.filter(|r| r["video_id"].is_string() == of_video).cloned().collect()
+            };
             let changes = self
                 .run(
                     json!({"op":"sync_changes","media_since":self.st.media_sent_until,
-                    "playback_since":self.st.playback_sent_until}),
+                    "playback_since":self.st.playback_sent_until,
+                    "also_media":also(false),"also_playback":also(true)}),
                 )
                 .await;
             meanwhile();
             let read_at = changes["now"].as_i64().unwrap();
-            for (list, since) in [
-                ("media", &mut self.st.media_sent_until),
-                ("playback", &mut self.st.playback_sent_until),
-            ] {
-                let rows = changes[list].as_array().unwrap();
-                let newest = rows.iter().filter_map(|r| r["updated"].as_i64()).max();
-                *since = next_cursor(*since, newest.unwrap_or(0), read_at);
-            }
+            let mut gone = newest_forgotten(&self.st.forgotten);
             for list in ["media", "playback"] {
-                for row in changes[list].as_array().unwrap() {
-                    let Some((key, updated, data)) = row_to_send(row, &self.st) else {
-                        continue;
-                    };
-                    let write = fitting_item_write("b", "u", &doc_id(&key), &data, &KEY)
-                        .unwrap()
-                        .unwrap();
-                    cloud.push(write["update"]["fields"].clone());
-                    self.st.seen.insert(key.clone(), updated);
-                    self.st.known.insert(key);
+                let rows = changes[list].as_array().unwrap();
+                for out in outgoing(rows, true, ("b", "u"), &KEY, &self.st, &mut gone).unwrap() {
+                    let name = out.write["update"]["name"].as_str().unwrap();
+                    cloud.put(name, out.write["update"]["fields"].clone());
+                    out.sent(&mut self.st, read_at);
                 }
+                let newest = rows.last().and_then(|r| r["updated"].as_i64()).unwrap_or(0);
+                let cursor = if list == "media" {
+                    &mut self.st.media_sent_until
+                } else {
+                    &mut self.st.playback_sent_until
+                };
+                *cursor = next_cursor(*cursor, newest, read_at);
+            }
+            self.st.again.clear();
+            for (key, row) in gone {
+                let name = item_name(&KEY, &key);
+                let write = fitting_item_write("b", "u", &name, &row, &KEY).unwrap().unwrap();
+                cloud.put(&format!("b/users/u/items/{name}"), write["update"]["fields"].clone());
+            }
+            self.st.forgotten.clear();
+            for name in std::mem::take(&mut self.st.old_names) {
+                cloud.docs.remove(&name);
             }
         }
     }
@@ -3786,7 +4037,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let (mut a, mut b) = (Device::new(&dir, "a"), Device::new(&dir, "b"));
-            test(&mut a, &mut b, &mut Vec::new()).await;
+            test(&mut a, &mut b, &mut Cloud::default()).await;
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3822,14 +4073,22 @@ mod tests {
                 json!({"t":"p","type":"series","id":"tt5","addon_url":CINEMETA,"video_id":"tt5:1:1","position_ms":0,"duration_ms":0,
                     "watched_ms":0,"watched":true,"updated":now}),
             ] {
-                let write = fitting_item_write("b", "u", "d", &row, &KEY)
+                let name = named_the_old_way(&row_key(&row));
+                let write = fitting_item_write("b", "u", &name, &row, &KEY)
                     .unwrap()
                     .unwrap();
-                cloud.push(write["update"]["fields"].clone());
+                cloud.put(&format!("b/users/u/items/{name}"), write["update"]["fields"].clone());
             }
             assert_eq!(a.sync(cloud).await, 2);
             assert!(a.saved().await);
-            assert_eq!(cloud.len(), 2, "nothing to send back");
+            // Their names told what they were: they go under new ones, and the old are gone.
+            assert_eq!((cloud.len(), cloud.docs.len()), (4, 2));
+            assert!(cloud.docs.keys().all(|name| {
+                let rows = cloud.rows_since(0);
+                rows.iter().any(|r| name.ends_with(&item_name(&KEY, &row_key(r))))
+            }));
+            a.sync(cloud).await;
+            assert_eq!(cloud.len(), 4, "once");
             // A title marked by episode only: 0.17 reads the fields it knows, and a newer
             // device gets the name with them.
             a.run(
@@ -3843,13 +4102,7 @@ mod tests {
             )
             .await;
             a.sync(cloud).await;
-            let rows: Vec<Value> = cloud[2..]
-                .iter()
-                .map(|f| match open_item_fields(f, &KEY) {
-                    ItemOpen::Ok(v) => v,
-                    other => panic!("{other:?}"),
-                })
-                .collect();
+            let rows = cloud.rows_since(4);
             assert_eq!(rows.len(), 2);
             for field in [
                 "type",
@@ -3891,6 +4144,70 @@ mod tests {
         });
     }
 
+    /// A film is playing on the television; saved on the phone, it stays saved, and the place in
+    /// it goes on moving.
+    #[test]
+    fn a_heart_given_while_a_film_plays_elsewhere_stays() {
+        in_two_stores("sync-halves", async |tv, phone, cloud| {
+            let play = |at: i64| json!({"op":"progress","type":"movie","id":"tt1","addon_url":CINEMETA,
+                "position_ms":at,"duration_ms":9_000_000,"meta":{"name":"Film"}});
+            tv.run(play(600_000)).await;
+            tv.sync(cloud).await;
+            phone.sync(cloud).await;
+            phone.film("set_library", true).await;
+            tv.run(play(1_200_000)).await;
+            phone.sync(cloud).await;
+            tv.sync(cloud).await;
+            tv.run(play(1_800_000)).await;
+            tv.sync(cloud).await;
+            phone.sync(cloud).await;
+            for device in [&*tv, &*phone] {
+                let i = device.item().await;
+                assert_eq!((i["library"].clone(), i["position_ms"].clone()), (json!(true), json!(1_800_000)));
+            }
+            let settled = cloud.len();
+            for _ in 0..3 {
+                tv.sync(cloud).await;
+                phone.sync(cloud).await;
+            }
+            assert_eq!(cloud.len(), settled, "and nothing goes round and round");
+        });
+    }
+
+    /// The computer's own marks of January, the phone's place of February: a first sync keeps both.
+    #[test]
+    fn a_first_sync_keeps_what_each_device_had() {
+        in_two_stores("sync-first", async |computer, phone, cloud| {
+            computer.film("set_library", true).await;
+            computer.run(json!({"op":"feedback","type":"movie","id":"tt1","addon_url":CINEMETA,"value":1})).await;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            phone.film("progress", false).await;
+            phone.sync(cloud).await;
+            computer.sync(cloud).await;
+            phone.sync(cloud).await;
+            for device in [&*computer, &*phone] {
+                let i = device.item().await;
+                assert_eq!((i["library"].clone(), i["liked"].clone(), i["position_ms"].clone()), (json!(true), json!(1), json!(1000)));
+            }
+        });
+    }
+
+    #[test]
+    fn a_removed_title_goes_everywhere_under_its_new_name_too() {
+        in_two_stores("sync-forget", async |a, b, cloud| {
+            a.film("set_library", true).await;
+            a.sync(cloud).await;
+            b.sync(cloud).await;
+            a.film("set_library", false).await;
+            let done = a.run(json!({"op":"forget","type":"movie","id":"tt1","addon_url":CINEMETA})).await;
+            a.st.forgotten.push(json!({"t":"m","type":"movie","id":"tt1","addon_url":CINEMETA,"updated":done["updated"],"deleted":true}));
+            a.sync(cloud).await;
+            assert_eq!(cloud.docs.len(), 1);
+            b.sync(cloud).await;
+            assert!(b.item().await.is_null());
+        });
+    }
+
     #[test]
     fn a_failed_account_deletion_sends_everything_again() {
         in_two_stores("sync-delete", async |a, b, cloud| {
@@ -3898,10 +4215,10 @@ mod tests {
             a.film("progress", true).await;
             a.sync(cloud).await;
             // The account's documents went, and then the connection.
-            cloud.clear();
+            *cloud = Cloud::default();
             a.taken = 0;
             a.sync(cloud).await;
-            assert!(cloud.is_empty(), "nothing would go back by itself");
+            assert!(cloud.docs.is_empty(), "nothing would go back by itself");
             a.st.send_all_again();
             a.sync(cloud).await;
             b.sync(cloud).await;

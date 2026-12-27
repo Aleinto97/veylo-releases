@@ -4702,6 +4702,7 @@ dependencies = [
  "egui_system_font_provider",
  "embed-resource",
  "getrandom 0.4.4",
+ "httpdate",
  "image",
  "jni",
  "libc",

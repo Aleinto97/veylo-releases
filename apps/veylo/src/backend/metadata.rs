@@ -816,6 +816,12 @@ pub async fn artwork(m: &Media) -> Option<Artwork> {
 /// only 90 seconds, so a slow or failed source is asked again soon.
 type ArtEntry = (std::time::Instant, bool, Artwork);
 static TITLE_ART_CACHE: OnceLock<Mutex<HashMap<String, ArtEntry>>> = OnceLock::new();
+/// What was put together with BetterPosters on (or off) is not for the other choice.
+pub(super) fn clear_title_artwork_cache() {
+    if let Some(Ok(mut c)) = TITLE_ART_CACHE.get().map(|c| c.lock()) {
+        c.clear();
+    }
+}
 const TITLE_ART_TTL: Duration = Duration::from_secs(30 * 60);
 const TITLE_ART_DEGRADED_TTL: Duration = Duration::from_secs(90);
 

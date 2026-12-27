@@ -60,6 +60,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 # `convert` reads the pinned tokenizer.json, which is in the format tokenizers 0.x wrote.
 tokenizers = { version = "1", default-features = false, features = ["convert", "normalizers", "wordpiece"] }
 sha2 = "0.11"
+httpdate = "1"
 # Accounts: the link a phone hands a computer is sealed (AES-256-GCM); the computer shows it as a QR code.
 ring = "0.17"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }

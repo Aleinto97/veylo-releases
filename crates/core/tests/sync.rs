@@ -698,15 +698,15 @@ async fn the_halves_of_a_title_are_merged_and_what_the_other_side_lacks_goes_bac
     .unwrap();
     // B had the newer place, A the newer (the only) save: A keeps both, and says so.
     let done = exchange(&b, &a).await;
-    let key = changes(&a, 0).await["media"][0]["key"].clone();
-    assert_eq!(done["again_media"], json!([key]));
+    let name = json!({"type":"movie","id":"tt1","addon_url":CINEMETA});
+    assert_eq!(done["again_media"], json!([name]));
     let i = item(&a, "movie", "tt1").await;
     assert_eq!(
         (i["library"].clone(), i["position_ms"].clone()),
         (json!(true), json!(600_000))
     );
     // It is listed when asked for by name, however old it is.
-    let late = json!({"op":"sync_changes","since":unix_now() + 100,"also_media":[key]});
+    let late = json!({"op":"sync_changes","since":unix_now() + 100,"also_media":[name]});
     assert_eq!(
         a.execute(late).await.unwrap()["media"]
             .as_array()

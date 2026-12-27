@@ -2208,6 +2208,8 @@ This sign-in method isn't turned on for Veylo's accounts yet.
 = Questo tipo di accesso non è ancora attivo per gli account di Veylo.
 Couldn't reach Veylo's accounts. Check your connection and try again.
 = Gli account di Veylo non rispondono. Controlla la connessione e riprova.
+Veylo's accounts are busy. Try again in a moment.
+= Il servizio degli account di Veylo è occupato. Riprova tra un momento.
 Google sign-in isn't set up in this build
 = In questa versione l’accesso con Google non è configurato
 Not signed in

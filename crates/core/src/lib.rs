@@ -179,6 +179,10 @@ impl Core {
     pub fn set_server_time(unix_secs: i64) {
         db::set_server_time(unix_secs);
     }
+    /// The time a change made now is stamped with (unix seconds).
+    pub fn now() -> i64 {
+        db::now()
+    }
     /// Delete the cached responses of one addon: keys are its base path, a resource, then (for
     /// an addon whose manifest URL has a query) that same query. Other addons on the same host,
     /// or the same path with another query, keep theirs.

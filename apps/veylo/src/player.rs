@@ -329,9 +329,7 @@ impl RenderPrefs {
     }
 
     fn persist_and_apply(&self, presenter: &VideoPresenter, appearance: &Appearance) {
-        let mut settings = backend::load_settings();
-        self.write_to_settings(&mut settings);
-        let _ = backend::save_settings(&settings);
+        let settings = backend::update_settings(|s| self.write_to_settings(s));
         let base = playback::config::render_settings(
             presenter.settings(),
             &settings,

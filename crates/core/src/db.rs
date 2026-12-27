@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -822,11 +822,16 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
            COALESCE(m.marks_at,m.updated),COALESCE(m.place_at,m.updated),{rest}
          FROM media m LEFT JOIN cleared_media c ON c.key=m.key WHERE m.key=?1"
     ))?;
-    for key in req["also_media"].as_array().into_iter().flatten() {
-        let key = key.as_str().unwrap_or_default();
-        if media.iter().all(|m| m["key"] != key) {
-            media.extend(one.query_row([key], map_media).optional()?);
-        }
+    let listed = |rows: &[Value]| -> HashSet<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        (rows.iter().map(|r| (text(&r["key"]), text(&r["video_id"])))).collect()
+    };
+    let titles: HashSet<String> = listed(&media).into_iter().map(|(key, _)| key).collect();
+    for named in req["also_media"].as_array().into_iter().flatten() {
+        let Some(key) = named_key(named).filter(|k| !titles.contains(k)) else {
+            continue;
+        };
+        media.extend(one.query_row([key], map_media).optional()?);
     }
 
     let map_playback = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
@@ -865,11 +870,13 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
     let mut one = db.prepare_cached(&format!(
         "{PLAYBACK} WHERE p.media_key=?1 AND p.video_id=?2"
     ))?;
-    for pair in req["also_playback"].as_array().into_iter().flatten() {
-        let (key, video) = (&pair[0], &pair[1]);
-        if (playback.iter()).all(|p: &Value| p["key"] != *key || p["video_id"] != *video) {
-            let named = params![key.as_str(), video.as_str()];
-            playback.extend(one.query_row(named, map_playback).optional()?);
+    let videos = listed(&playback);
+    for named in req["also_playback"].as_array().into_iter().flatten() {
+        let Some(it) = named_key(named).zip(field(named, "video_id")) else {
+            continue;
+        };
+        if !videos.contains(&it) {
+            playback.extend(one.query_row([&it.0, &it.1], map_playback).optional()?);
         }
     }
 
@@ -907,6 +914,12 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
         "playback_more": playback_more,
         "now": now(),
     }))
+}
+
+/// The key here of the title a row names (`type`, `id`, `addon_url`).
+fn named_key(row: &Value) -> Option<String> {
+    let (kind, id) = (field(row, "type")?, field(row, "id")?);
+    Some(identity(&kind, &id, row["addon_url"].as_str()?))
 }
 
 /// Text of a synced row that names something: present, and no longer than any real one.
@@ -986,7 +999,7 @@ fn unknown_details(stored: Option<&Value>, brought: &Value) -> Value {
             }
         } else if k == "videos" {
             // Episodes that came out since: those not in the list yet join it.
-            let known: std::collections::HashSet<&str> = stored[k]
+            let known: HashSet<&str> = stored[k]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -1014,7 +1027,7 @@ fn unknown_details(stored: Option<&Value>, brought: &Value) -> Value {
 /// is not listed again as a change of this device's. Per-title deletion tombstones block older
 /// playback records from resurrecting forgotten titles across page boundaries.
 ///
-/// `again_media` and `again_playback` name the rows where this device had something newer than
+/// `again_media` and `again_playback` name the rows (`type`, `id`, `addon_url`, `video_id`) where this device had something newer than
 /// the other side: what came of it is to be sent back (`also_media` and `also_playback` of
 /// `sync_changes`).
 pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> {
@@ -1038,14 +1051,15 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
             continue;
         };
         let key = identity(&kind, &id, &addon);
+        let name = json!({"type":kind,"id":id,"addon_url":addon});
         if m["deleted"] == true {
             let (history, ours) = title_times(&tx, &key)?;
             if history && ours.marks >= updated && ours.place >= updated {
-                again_media.push(json!(key));
+                again_media.push(name);
                 continue;
             }
             if apply_deletion(&tx, &key, updated)? {
-                again_media.push(json!(key));
+                again_media.push(name);
             }
             applied += 1;
             continue;
@@ -1068,7 +1082,7 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
         let marks = theirs.marks > ours.marks.max(gone);
         let place = theirs.place > ours.place.max(gone);
         if ours.marks > theirs.marks || ours.place > theirs.place {
-            again_media.push(json!(key));
+            again_media.push(name);
         }
         if !(marks || place) {
             continue;
@@ -1131,7 +1145,7 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
         let (our_mark, our_place) = ours.unwrap_or((-1, -1));
         let (mark, place) = (their_mark > our_mark, their_place > our_place);
         if our_mark > their_mark || our_place > their_place {
-            again_playback.push(json!([key, video]));
+            again_playback.push(json!({"type":kind,"id":id,"addon_url":addon,"video_id":video}));
         }
         if !(mark || place) {
             continue;
