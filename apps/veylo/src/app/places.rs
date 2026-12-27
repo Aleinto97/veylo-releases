@@ -167,8 +167,9 @@ impl App {
     }
     /// From the title's page on show to the page of somebody who made it.
     pub(super) fn go_to_person(&mut self, name: &str, photo: Option<String>) {
+        let of = self.detail.clone();
         self.leave_title(true);
-        self.open_person(name, photo);
+        self.open_person(of.as_deref(), name, photo);
     }
     fn leave_title(&mut self, to_place: bool) {
         let Some(film) = self.detail.clone() else {
@@ -211,6 +212,7 @@ impl App {
     }
     /// A genre's page.
     pub(super) fn open_genre(&mut self, genre: Browse) {
+        self.keep_words();
         let shelves = genre_shelves(&genre);
         if shelves.is_empty() {
             return;
@@ -228,10 +230,13 @@ impl App {
     pub(super) fn open_known(&mut self, person: Person) {
         self.open_who(person.name(), None, Some(person));
     }
-    /// The page of a person a title's page names, with the portrait it shows them by.
-    pub(super) fn open_person(&mut self, name: &str, photo: Option<String>) {
+    /// The page of a person the page of the title `of` names, with the portrait it shows them by.
+    fn open_person(&mut self, of: Option<&Media>, name: &str, photo: Option<String>) {
         if let Some(name) = watched::person_query(name) {
-            let person = atlas::person_named(&name);
+            let person = match of {
+                Some(m) => atlas::person_of(m, &name),
+                None => atlas::person_named(&name),
+            };
             self.open_who(&name, photo, person);
         }
     }
@@ -239,7 +244,7 @@ impl App {
         let who = Who {
             name: name.to_owned(),
             // The picture its card showed, so it is there at once.
-            photo: person.and_then(|p| p.portrait(330)).or(photo),
+            photo: photo.or_else(|| person.and_then(|p| p.portrait(330))),
             role: person.map(Person::role),
             born: person.and_then(Person::born),
             woman: person.is_some_and(Person::woman),
@@ -305,7 +310,27 @@ impl App {
         }
     }
 }
+/// Where the films popular now go among a genre's shelves, and where its series.
+fn popular_at(list: &[Shelf]) -> usize {
+    1.min(list.len())
+}
+fn popular_series_at(list: &[Shelf]) -> usize {
+    let after = list.iter().position(|s| s.name == tr!("Series"));
+    after.map_or(list.len(), |i| i + 1)
+}
 impl Place {
+    /// The shelves as the page draws them: while what is popular now is on its way, its places are
+    /// held by shelves with nothing on them yet, so that nothing moves when it is there.
+    pub(super) fn drawn(&self) -> std::borrow::Cow<'_, [Shelf]> {
+        let live = matches!(&self.subject, Subject::Genre(b) if b.live.is_some());
+        if !(self.waiting && live) {
+            return std::borrow::Cow::Borrowed(self.shelves.as_slice());
+        }
+        let mut list = self.shelves.to_vec();
+        list.insert(popular_at(&list), shelf(POPULAR, vec![]));
+        list.insert(popular_series_at(&list), shelf(POPULAR_SERIES, vec![]));
+        std::borrow::Cow::Owned(list)
+    }
     fn add(&mut self, more: More) {
         let role = self.person().and_then(|w| w.role);
         match more {
@@ -313,12 +338,10 @@ impl Place {
                 self.waiting = false;
                 let list = Arc::make_mut(&mut self.shelves);
                 if !films.is_empty() {
-                    list.insert(1.min(list.len()), shelf(POPULAR, films));
+                    list.insert(popular_at(list), shelf(POPULAR, films));
                 }
                 if !series.is_empty() {
-                    let after = list.iter().position(|s| s.name == tr!("Series"));
-                    let at = after.map_or(list.len(), |i| i + 1);
-                    list.insert(at, shelf(POPULAR_SERIES, series));
+                    list.insert(popular_series_at(list), shelf(POPULAR_SERIES, series));
                 }
             }
             More::About(about) => {
@@ -388,7 +411,7 @@ mod tests {
     }
     #[test]
     fn a_genres_popular_titles_take_the_second_shelf() {
-        let genre = atlas::asked("commedia", true).unwrap();
+        let genre = atlas::asked("commedia", true, false).unwrap();
         let mut place = Place {
             id: 1,
             shelves: Arc::new(genre_shelves(&genre)),

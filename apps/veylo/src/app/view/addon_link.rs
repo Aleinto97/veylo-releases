@@ -209,8 +209,9 @@ impl App {
                 let primary = match &link.phase {
                     Phase::Ask => Some((tr!("Inspect add-on"), &icons::SEARCH, Act::Inspect)),
                     // It finds nothing before it was set up: that is where the link to install is.
-                    Phase::Read(info, _) if info.set_up.is_some() => crate::browser_here()
-                        .then(|| (tr!("Open its page"), &icons::GLOBE, Act::SetUp)),
+                    Phase::Read(info, _) if info.set_up.is_some() => {
+                        Some((tr!("Open its page"), &icons::GLOBE, Act::SetUp))
+                    }
                     Phase::Read(..) => Some((tr!("Install"), &icons::PLUS, Act::Install)),
                     Phase::Installing(_) => {
                         Some((tr!("Installing\u{2026}"), &icons::PLUS, Act::Install))
@@ -256,10 +257,14 @@ impl App {
             Some(Act::Cancel) => self.addon_link = None,
             Some(Act::Inspect) => self.inspect_link(),
             Some(Act::SetUp) => {
-                if let Phase::Read(info, _) = &link.phase {
-                    crate::open_external(info.set_up.as_deref().unwrap_or_default());
-                }
+                let page = match &link.phase {
+                    Phase::Read(info, _) => info.set_up.clone().map(|url| (info.name.clone(), url)),
+                    _ => None,
+                };
                 self.addon_link = None;
+                if let Some((name, url)) = page {
+                    self.open_page(&name, &url);
+                }
             }
             Some(Act::Install) => {
                 if let Phase::Read(info, _) = &link.phase {

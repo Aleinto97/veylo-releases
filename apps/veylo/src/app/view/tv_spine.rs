@@ -268,11 +268,7 @@ impl App {
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
-                let wide = ui.ctx().animate_bool_with_time(
-                    Id::unique("tv-spine-open"),
-                    open || hover,
-                    0.18,
-                );
+                let wide = come_up(ui.ctx(), Id::unique("tv-spine-open"), open || hover, 0.18);
                 // On a title's page the closed rail goes, and comes back with the page under it.
                 let rail = match still(ui.ctx()) {
                     true => f32::from(u8::from(!quiet)),

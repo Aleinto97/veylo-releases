@@ -99,19 +99,18 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 fn browser_here() -> bool {
     !cfg!(feature = "webos") && !is_tv()
 }
-/// Open an https page in the system browser (Android: an ACTION_VIEW intent).
-fn open_external(url: &str) {
-    #[cfg(not(feature = "webos"))]
+/// Open an https page in the system browser (Android: an ACTION_VIEW intent); whether one took it.
+/// (`App::open_page` shows it for a phone to open where there is none.)
+fn open_external(url: &str) -> bool {
     if !url.starts_with("https://") {
-        return;
+        return false;
     }
-    #[cfg(feature = "webos")]
-    let _ = url;
     #[cfg(target_os = "android")]
-    let _ = android::open_url(url);
-    // webOS: links are shown to be opened on a phone; the television's browser is a poor place.
+    return android::open_url(url).is_ok();
+    #[cfg(feature = "webos")]
+    return false;
     #[cfg(not(any(target_os = "android", feature = "webos")))]
-    let _ = open::that_detached(url);
+    open::that_detached(url).is_ok()
 }
 /// What a `stremio://` or `veylo://` link opened Veylo for, once: from the command line on Windows
 /// and Linux (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo runs,

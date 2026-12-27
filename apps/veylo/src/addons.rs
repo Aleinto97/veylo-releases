@@ -461,12 +461,6 @@ impl Row {
         derive_configure_url(&self.url)
     }
 
-    /// Open this add-on's `/configure` page in the system browser on explicit user tap.
-    pub fn open_configure(&self) {
-        if let Some(url) = self.configure_url() {
-            crate::open_external(&url);
-        }
-    }
 }
 
 /// Derive a Stremio add-on's `/configure` URL from its manifest URL, preserving query parameters.

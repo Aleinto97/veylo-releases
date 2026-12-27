@@ -590,10 +590,13 @@ pub(super) fn tvmaze_media(s: &Value) -> Option<Media> {
     let summary = html_tag()
         .replace_all(s["summary"].as_str().unwrap_or_default(), "")
         .to_string();
+    let own = s["image"]["original"].as_str().or(s["image"]["medium"].as_str());
     let meta = json!({
         "id": imdb, "type": "series", "name": s["name"], "description": summary,
         "releaseInfo": match (year, ended) { (0, _) => String::new(), (y, Some(e)) if e != y => format!("{y}–{e}"), (y, Some(_)) => y.to_string(), (y, None) => format!("{y}–") },
-        "poster": s["image"]["original"].as_str().or(s["image"]["medium"].as_str()).unwrap_or_default(),
+        // (TVmaze's own is as large as it was sent to them, whatever that is.)
+        "poster": format!("https://images.metahub.space/poster/medium/{imdb}/img"),
+        "spare_poster": own.unwrap_or_default(),
         "genres": tvmaze_genres(s), "tvmazeRating": s["rating"]["average"].as_f64().filter(|&v| v > 0.0).map(|v| format!("{v:.1}")).unwrap_or_default(),
     });
     Media::from_json(&meta, CINEMETA).map(crate::picks_rules::tidy)
@@ -612,7 +615,32 @@ fn day_label(days: i64) -> String {
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
-static SCHEDULES: OnceLock<Mutex<Shared>> = OnceLock::new();
+/// The shows of one answer that Home may list, without the rest of it: a day's schedule of all
+/// streaming series is a large file, and is kept on disk already.
+fn followed(schedule: &Value) -> Vec<Value> {
+    const FORMATS: [&str; 7] = [
+        "Talk Show",
+        "News",
+        "Game Show",
+        "Reality",
+        "Sports",
+        "Award Show",
+        "Variety",
+    ];
+    let shows = schedule.as_array().into_iter().flatten().map(|e| {
+        let show = &e["show"];
+        if show.is_object() {
+            show
+        } else {
+            &e["_embedded"]["show"]
+        }
+    });
+    shows
+        .filter(|s| s["weight"].as_i64().unwrap_or(0) >= 85)
+        .filter(|s| !FORMATS.contains(&s["type"].as_str().unwrap_or_default()))
+        .cloned()
+        .collect()
+}
 
 /// Home's "New episodes": the most followed series with an episode out in the last three days,
 /// on US television or streaming (TVmaze's schedules). Formats (talk, news, game shows, reality,
@@ -620,7 +648,7 @@ static SCHEDULES: OnceLock<Mutex<Shared>> = OnceLock::new();
 pub async fn new_episodes() -> Vec<Media> {
     let today = now_secs().div_euclid(86_400);
     let days = [today, today - 1, today - 2].map(day_label);
-    let lists: Vec<Value> = on_runtime(async move {
+    let mut shows: Vec<Value> = on_runtime(async move {
         let mut set = tokio::task::JoinSet::new();
         for day in days {
             for (url, country) in [
@@ -633,50 +661,24 @@ pub async fn new_episodes() -> Vec<Media> {
                     if let Some(c) = country {
                         query.push(("country", c.to_owned()));
                     }
-                    let key = format!("{url}|{day}");
                     let rule = if day == day_label(today) {
                         answers::LIST
                     } else {
                         answers::PAST
                     };
-                    let ask = get_json_ruled(url.into(), query, rule, in_turn);
-                    once(&SCHEDULES, key, ask).await
+                    let said = get_json_ruled(url.into(), query, rule, in_turn).await;
+                    said.map(|v| followed(&v)).unwrap_or_default()
                 });
             }
         }
         let mut out = Vec::new();
         while let Some(res) = set.join_next().await {
-            if let Ok(Some(list)) = res {
-                out.push(list);
-            }
+            out.extend(res.unwrap_or_default());
         }
         out
     })
     .await
     .unwrap_or_default();
-    let mut shows: Vec<Value> = Vec::new();
-    for list in lists {
-        shows.extend(list.as_array().into_iter().flatten().map(|e| {
-            if e["show"].is_object() {
-                e["show"].clone()
-            } else {
-                e["_embedded"]["show"].clone()
-            }
-        }));
-    }
-    let formats = [
-        "Talk Show",
-        "News",
-        "Game Show",
-        "Reality",
-        "Sports",
-        "Award Show",
-        "Variety",
-    ];
-    shows.retain(|s| {
-        s["weight"].as_i64().unwrap_or(0) >= 85
-            && !formats.contains(&s["type"].as_str().unwrap_or_default())
-    });
     shows.sort_by_key(|s| std::cmp::Reverse(s["weight"].as_i64().unwrap_or(0)));
     let mut seen = HashSet::new();
     shows

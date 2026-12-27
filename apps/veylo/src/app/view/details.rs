@@ -443,7 +443,7 @@ impl Sections {
             if !crate::atlas::ready() {
                 return None;
             }
-            crate::atlas::person_named(name)?.portrait(330)
+            crate::atlas::person_of(m, name)?.portrait(330)
         };
         for (name, _, photo) in &mut people {
             if photo.is_none() {
@@ -1222,6 +1222,7 @@ impl App {
                 self.in_full = Some(InFull {
                     title: format!("{} \u{b7} {name}", ep.label()),
                     words: ep.overview.trim().to_owned(),
+                    code: None,
                 });
             }
         }

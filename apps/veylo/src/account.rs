@@ -198,7 +198,8 @@ fn open_in_browser(url: &str) -> Result<()> {
     }
 }
 
-/// Copy `text` to the system clipboard on both desktop and Android.
+/// Copy `text` to the system clipboard on both desktop and Android. False where that did not work,
+/// or there is none (an LG).
 pub(crate) fn copy_to_clipboard(ctx: &egui::Context, label: &str, text: &str) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -209,7 +210,7 @@ pub(crate) fn copy_to_clipboard(ctx: &egui::Context, label: &str, text: &str) ->
     {
         let _ = label;
         ctx.copy_text(text.to_owned());
-        true
+        !cfg!(feature = "webos")
     }
 }
 

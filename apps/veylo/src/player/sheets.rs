@@ -17,7 +17,8 @@ pub(super) enum RenderAction {
     ParallelHttp(bool),
 }
 
-pub(super) const TONE_MAPS: [(&str, &str); 4] = [
+/// HDR tone-mapping curves (`backend::Settings::rust_hdr_tone_map`).
+pub(crate) const TONE_MAPS: [(&str, &str); 4] = [
     ("spline", word!("Spline")),
     ("bt2390", word!("BT.2390")),
     ("hable", word!("Hable")),
@@ -27,8 +28,8 @@ pub(super) const TONE_MAPS: [(&str, &str); 4] = [
 pub(super) const TARGET_NITS_STEPS: [f32; 10] =
     [100., 150., 203., 250., 300., 400., 500., 600., 800., 1000.];
 
-pub(super) const OUTPUT_GAMUTS: [(&str, &str); 3] = [
-    ("auto", word!("Auto")),
+/// SDR output gamuts (`backend::Settings::rust_output_gamut`; the first one is `auto` too).
+pub(crate) const OUTPUT_GAMUTS: [(&str, &str); 2] = [
     ("bt709", word!("Rec.709")),
     ("p3", word!("Display P3")),
 ];
@@ -44,7 +45,7 @@ pub(super) fn output_gamut_display(key: &str) -> &'static str {
     OUTPUT_GAMUTS
         .iter()
         .find(|(k, _)| *k == key.trim())
-        .map_or(tr!("Auto"), |(_, l)| *l)
+        .map_or(tr!("Rec.709"), |(_, l)| *l)
 }
 
 pub(super) fn percent_label(v: f32) -> String {

@@ -344,6 +344,7 @@ impl App {
             || self.tv.confirm.is_some()
             || self.theatre.is_some()
             || self.shortcuts_open
+            || self.in_full.is_some()
             || self.addon_link.is_some()
     }
     /// Back on a television once nothing is open over the page: a section goes Home; Home

@@ -46,7 +46,7 @@ impl Opts {
         if !keep_order {
             match self.sort {
                 Sort::Newest => {}
-                Sort::Title => v.sort_by_key(|m| m.title().to_lowercase()),
+                Sort::Title => v.sort_by_cached_key(|m| crate::atlas::fold(&m.title())),
                 Sort::Year => v.sort_by_key(|m| std::cmp::Reverse(year_of(m))),
             }
         }

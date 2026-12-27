@@ -1320,12 +1320,15 @@ impl PlayerEngine {
 }
 
 /// Opens a decoder for `track`: the OS's hardware decoder first when
-/// `prefer_hwdec` (falling back to software when it cannot open), else
-/// software only. Also says
+/// `prefer_hwdec`, else a software one; whichever it is, the other kind when
+/// it cannot open (most systems bring no software decoder at all). Also says
 /// whether the decoder is the hardware one.
 fn open_video(track: &VideoTrackInfo, prefer_hwdec: bool) -> Result<(Box<dyn VideoDecoder>, bool)> {
     if !prefer_hwdec {
-        return Ok((crate::swdec::open_software(track)?, false));
+        match crate::swdec::open_software(track) {
+            Ok(dec) => return Ok((dec, false)),
+            Err(e) => log::info!("no software decoder ({e}); using the hardware one"),
+        }
     }
     match crate::hwdec::create_video_decoder(track) {
         Ok(dec) => Ok((dec, true)),

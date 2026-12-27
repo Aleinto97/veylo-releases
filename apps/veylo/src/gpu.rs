@@ -49,6 +49,22 @@ pub enum Backend {
     Wgpu,
 }
 
+/// Which picture settings do something here; the player's sheet and Settings show only those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// The picture is drawn by us at all: an LG shows it itself, with settings of its own.
+    pub any: bool,
+    /// Sharpening, debanding, measured peaks and contrast recovery, which only the GLES shader has.
+    pub shader: bool,
+}
+pub fn picture() -> Picture {
+    let any = !cfg!(feature = "webos");
+    Picture {
+        any,
+        shader: any && running() != Some(Backend::Wgpu),
+    }
+}
+
 impl Backend {
     pub fn name(self) -> &'static str {
         match self {

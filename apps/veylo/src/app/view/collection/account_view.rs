@@ -182,10 +182,13 @@ fn google_button(ui: &mut Ui, label: &str) -> Response {
 fn qr_tile(ui: &mut Ui, qr: &QrMatrix, side: f32) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, tr!("Sign-in QR code")));
-    let p = ui.painter();
+    qr_code(ui.painter(), r, qr);
+}
+/// The code on its white tile, every module a whole number of pixels.
+pub(in crate::app::view) fn qr_code(p: &Painter, r: Rect, qr: &QrMatrix) {
     p.rect_filled(r, 16., C::WHITE);
     let inner = r.shrink(8.);
-    let ppp = ui.ctx().pixels_per_point();
+    let ppp = p.ctx().pixels_per_point();
     // Two light modules of quiet zone inside the tile's own white margin.
     let total = (qr.width + 4) as f32;
     let px = ((inner.width() * ppp) / total).floor().max(1.);
@@ -370,7 +373,9 @@ impl App {
                     if activate(pill(ui, MIST, small(label, &icons::LOCK))) {
                         a.show_key = !a.show_key;
                     }
-                    if activate(pill(ui, MIST, small(tr!("Copy"), &icons::COPY))) {
+                    // (Of a television's clipboard nothing comes out again.)
+                    let copies = !crate::is_tv();
+                    if copies && activate(pill(ui, MIST, small(tr!("Copy"), &icons::COPY))) {
                         if let Some(code) = a.recovery_code() {
                             if copy_to_clipboard(ui.ctx(), "Veylo Recovery Key", &code) {
                                 a.note = Some(
@@ -424,7 +429,7 @@ impl App {
                         MIST,
                         small(label, &icons::UNLOCK).look(Look::Accent),
                     );
-                    if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    if hit || (ready && entered(ui, &f)) {
                         a.apply_recovery();
                     }
                 });
@@ -479,7 +484,7 @@ impl App {
                         MIST,
                         small(tr!("Check code"), &icons::CHECK),
                     );
-                    if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    if hit || (ready && entered(ui, &f)) {
                         a.check_code();
                     }
                 });
@@ -785,7 +790,7 @@ impl App {
                         None,
                         None,
                     );
-                    let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let enter = entered(ui, &pw);
                     let ready =
                         busy.is_none() && !a.email.trim().is_empty() && !a.password.is_empty();
                     ui.end_row();

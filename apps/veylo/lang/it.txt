@@ -696,10 +696,6 @@ Keeps a few small frames of what you watch on this device: Continue watching sho
 = Conserva su questo dispositivo alcuni piccoli fotogrammi di ciò che guardi: in Continua a guardare vedi quello a cui ti sei fermato e, dopo qualche giorno, le ultime scene tornano mentre il film si apre.
 Hardware video decoding
 = Decodifica video hardware
-Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding.
-= Auto usa la GPU senza copie; Copia riporta i fotogrammi in memoria; No decodifica via software.
-Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.
-= Auto usa la GPU senza copie; Copia riporta i fotogrammi in memoria; No decodifica via software. Premi I durante la riproduzione per controllare.
 SSD ring cache
 = Cache su disco
 Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking.
@@ -758,8 +754,6 @@ Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping.
 = Porta i colori HDR fuori gamma in Oklab, seguendo la percezione, invece di tagliarli.
 SDR colour gamut
 = Gamma dei colori SDR
-Auto uses Display P3 on a wide-gamut screen.
-= Auto usa Display P3 su uno schermo ad ampia gamma.
 CAS sharpness
 = Nitidezza CAS
 Contrast Adaptive Sharpening filter during video playback.
@@ -2446,3 +2440,35 @@ The details of this title could not be loaded.
 = Non è stato possibile caricare i dettagli di questo titolo.
 {names} did not answer.
 = {names}: nessuna risposta.
+Now: {now}.
+= Ora: {now}.
+Off decodes films on the processor, for a graphics driver that shows them wrong. It takes a fast computer.
+= Spento, i film li decodifica il processore: serve quando il driver grafico li mostra male. Ci vuole un computer veloce.
+Rec.709 suits most screens. Display P3 is for a wide-gamut screen that nothing else manages the colours of.
+= Rec.709 va bene per quasi tutti gli schermi. Display P3 è per uno schermo ad ampio gamut di cui nessun altro gestisce i colori.
+Waiting for its turn
+= In attesa del suo turno
+Point your phone’s camera at the code to open this page there.
+= Inquadra il codice con la fotocamera del telefono per aprire questa pagina lì.
+{count} link
+= {count} link
+{count} links
+= {count} link
+HDR videos are tone-mapped to SDR: the display was not found.
+= I video HDR vengono convertiti in SDR: lo schermo non è stato trovato.
+HDR videos are tone-mapped to SDR. Turn on Use HDR in the Windows display settings to play them in HDR10.
+= I video HDR vengono convertiti in SDR. Attiva «Usa HDR» nelle impostazioni dello schermo di Windows per vederli in HDR10.
+HDR videos play in HDR10 (display peak {:.0} nits).
+= I video HDR vengono mostrati in HDR10 (picco dello schermo {:.0} nit).
+HDR videos play in HDR10.
+= I video HDR vengono mostrati in HDR10.
+HDR videos are tone-mapped to SDR: {why}.
+= I video HDR vengono convertiti in SDR: {why}.
+HDR videos play in HDR, up to {:.1}x SDR white on this screen.
+= I video HDR vengono mostrati in HDR, fino a {:.1} volte il bianco SDR su questo schermo.
+the OpenGL renderer draws the picture itself
+= è il motore OpenGL a disegnare l’immagine
+the window's surface is not see-through
+= la superficie della finestra non è trasparente
+the system video layer could not be made
+= non è stato possibile creare il livello video del sistema

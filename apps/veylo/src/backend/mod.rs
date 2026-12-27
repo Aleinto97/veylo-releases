@@ -194,6 +194,8 @@ pub fn init() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
+    // The log that versions until 0.25 left here.
+    let _ = std::fs::remove_file(dir.join("dev-log.txt"));
     // Some Android builds (Huawei) hide app logs: keep the last panic in the app's own folder.
     let panic_file = dir.join("last-panic.txt");
     // The panic message and backtrace can carry anything a failed call printed (a `reqwest::Error`
@@ -2058,7 +2060,7 @@ pub fn rank_search_results(query: &str, mut results: Vec<(String, Media)>) -> Ve
 /// One title you watched or started, and when you last did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
-    pub media: Media,
+    pub media: std::sync::Arc<Media>,
     pub at: i64,
     /// When something of it was last played (0: it was only ever marked).
     pub played: i64,
@@ -2067,7 +2069,7 @@ pub struct Seen {
 
 /// Everything watched or started, latest first (the core's history, with when you last watched).
 pub async fn viewing_history() -> Result<Vec<Seen>> {
-    recent_viewing(600).await
+    recent_viewing(usize::MAX).await
 }
 
 /// The latest `limit` entries of `viewing_history` (fewer when some are add-on bookkeeping rows).
@@ -2093,7 +2095,7 @@ pub async fn recent_viewing(limit: usize) -> Result<Vec<Seen>> {
         out.push(Seen {
             at,
             played,
-            media,
+            media: std::sync::Arc::new(media),
             episode,
         });
     }

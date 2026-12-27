@@ -112,6 +112,8 @@ pub(super) struct Words {
     pub sounds: Texts,
     /// The letters in the sound of each, a bit for one: what lacks too many is not compared.
     pub letters: Vec<u32>,
+    /// The places of the numbers in words ("seven", which sounds as "7" does).
+    pub numbers: Vec<u32>,
 }
 /// Folded names, one a line, whose each line is and the words it is made of.
 #[derive(Default)]
@@ -134,6 +136,9 @@ impl Names {
                 words.letters.push(letters(&sound));
                 words.sounds.push(&sound);
                 let place = words.written.push(w);
+                if w.len() > 2 && figure(w) != w {
+                    words.numbers.push(place);
+                }
                 known.insert(w.to_owned(), place);
                 place
             });
@@ -199,9 +204,8 @@ pub(super) fn lists() -> &'static Lists {
         }
     })
 }
-/// Make the lists now, off the UI thread (they take a television a moment), so that the first
-/// letter typed is answered at once.
-pub(crate) fn warm() {
+/// Makes the lists.
+pub(super) fn warm() {
     let _ = lists();
 }
 /// Whether they are made: a page that can do without them does not wait.
@@ -331,7 +335,9 @@ pub(super) fn nearness_joined(name: &str, joined: &str) -> Option<f32> {
 pub(crate) fn near_name(name: &str, query: &str) -> Option<f32> {
     let typed = fold(query);
     let words: Vec<&str> = typed.split(' ').filter(|w| !w.is_empty()).collect();
-    nearness(&fold(name), &typed, &words)
+    let name = fold(name);
+    // ("spiderman" is the Spider-Man of a new film as it is of the ones known.)
+    nearness(&name, &typed, &words).or_else(|| nearness_joined(&name, &words.concat()))
 }
 /// What the index answers to a search.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -352,7 +358,7 @@ pub(crate) struct Found {
 const TITLES: usize = 60;
 const PEOPLE: usize = 12;
 /// What answers, with its score, nearest first.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Hits {
     pub titles: Vec<(f32, u16)>,
     pub people: Vec<(f32, u16)>,
@@ -397,34 +403,68 @@ impl Hits {
         self.sorted()
     }
 }
-/// Everything the index has for `query`, nearest first. With `forgiving`, words that name nothing
-/// are read as they sound and with a slip in them.
-pub(crate) fn search(query: &str, forgiving: bool) -> Found {
-    let typed = fold(query);
-    // One letter answers with half the index.
-    if typed.chars().count() < 2 {
-        return Found::default();
-    }
-    let hits = look(&typed);
-    if hits.sure() {
-        return Found {
-            sure: true,
-            ..found(hits, &typed, None)
+/// Everything the index has for some words, nearest first: as they are written ([`Looked::plain`]),
+/// and, where that is not sure, as they sound and with a slip in them.
+pub(crate) struct Looked {
+    typed: String,
+    hits: Hits,
+}
+impl Looked {
+    pub(crate) fn at(query: &str) -> Self {
+        let typed = fold(query);
+        // One letter answers with half the index.
+        let hits = if typed.chars().count() < 2 {
+            Hits::default()
+        } else {
+            look(&typed)
         };
+        Self { typed, hits }
     }
-    if !forgiving {
-        return found(hits, &typed, None);
+    pub(crate) fn plain(&self) -> Found {
+        Found {
+            sure: self.hits.sure(),
+            ..found(self.hits.clone(), &self.typed, None)
+        }
     }
-    let (near, read) = look_near(&typed);
-    let entire = near.entire;
-    // As it is written comes before as it may have been meant, unless that is much the better.
-    if near.best() < hits.best() + 0.3 {
-        return found(hits, &typed, None);
+    /// `wanted`: whether somebody still waits for it, asked between one pass over the names and
+    /// the next (each takes a television a while). None once nobody does.
+    pub(crate) fn forgiving(self, wanted: &dyn Fn() -> bool) -> Option<Found> {
+        if self.hits.sure() || self.typed.chars().count() < 2 {
+            return Some(self.plain());
+        }
+        let (near, read) = look_near(&self.typed, wanted)?;
+        let entire = near.entire;
+        // As it is written comes before as it may have been meant, unless that is much the better.
+        if near.best() < self.hits.best() + 0.3 {
+            return Some(self.plain());
+        }
+        let Self { typed, hits } = self;
+        Some(Found {
+            sure: entire,
+            ..found(hits.and(near), &typed, read.filter(|r| *r != typed))
+        })
     }
-    Found {
-        sure: entire,
-        ..found(hits.and(near), &typed, read.filter(|r| *r != typed))
+}
+/// Both at once. With `forgiving`, words that name nothing are read as they sound.
+#[cfg(test)]
+pub(crate) fn search(query: &str, forgiving: bool) -> Found {
+    let looked = Looked::at(query);
+    if forgiving {
+        looked.forgiving(&|| true).unwrap()
+    } else {
+        looked.plain()
     }
+}
+/// Whether a word is one of the names' own: several of them have it.
+pub(super) fn is_a_names(word: &str) -> bool {
+    let lists = lists();
+    let written = &lists.words.written;
+    let place = (0..lists.words.letters.len()).find(|i| written.get(*i) == word);
+    let Some(place) = place.map(|p| p as u32) else {
+        return false;
+    };
+    let words = lists.titles.words.iter().chain(&lists.people.words);
+    words.filter(|w| **w == place).take(3).count() == 3
 }
 /// Each one once, by its nearest name.
 pub(super) fn once(hits: impl Iterator<Item = (f32, u16)>) -> Vec<(f32, u16)> {

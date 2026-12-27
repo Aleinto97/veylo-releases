@@ -379,8 +379,9 @@ impl App {
     /// The rows before anything is typed.
     fn tv_search_idle(&self) -> Vec<Line> {
         let mut lines = vec![];
-        if !self.history.queries.is_empty() {
-            let words = self.history.queries.iter().take(8).cloned().collect();
+        let asked = |q: &&String| !self.history.vibes.contains(*q);
+        let words: Vec<String> = self.history.queries.iter().filter(asked).take(8).cloned().collect();
+        if !words.is_empty() {
             lines.push(Line::new(
                 "recent",
                 tr!("Recent searches"),
@@ -968,8 +969,6 @@ impl App {
             nav.row = row;
             nav.row_key = line.key.clone();
             nav.cards.insert(line.key.clone(), card);
-            // Searches run as they are typed: the one that found something is worth keeping.
-            let words = self.query.trim().to_owned();
             match &line.cards {
                 Cards::Words(q) => {
                     let q = q[card].clone();
@@ -981,21 +980,15 @@ impl App {
                         Opens::Theme(t) => t.browse(),
                         Opens::Asked(b) => b.clone(),
                     };
-                    if typed {
-                        backend::remember_query(&mut self.history, &words);
-                    }
                     self.open_genre(page);
                 }
                 Cards::People(people) => {
                     if typed {
-                        backend::remember_query(&mut self.history, people[card].name());
+                        backend::remember_query(&mut self.history, people[card].name(), false);
                     }
                     self.open_known(people[card]);
                 }
                 Cards::Films(films) => {
-                    if typed {
-                        backend::remember_query(&mut self.history, &words);
-                    }
                     self.open(films[card].clone());
                 }
             }
@@ -1009,7 +1002,7 @@ impl App {
             return;
         }
         self.faces.0 = Some(revision);
-        let kept: Vec<Media> = self.library.iter().map(|m| (**m).clone()).collect();
+        let kept = self.library.clone();
         let jobs = self.jobs.clone();
         if let Ok(rt) = backend::runtime() {
             rt.spawn_blocking(move || {

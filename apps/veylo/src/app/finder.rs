@@ -19,7 +19,37 @@ pub(super) struct Answer {
     pub themes: Vec<&'static Theme>,
     /// The title the words name beyond doubt: what it is like, and who made it.
     pub named: Option<Named>,
+    /// What the services online are to be asked beside these words.
+    beyond: Beyond,
     titles: Vec<(f32, Film)>,
+}
+/// The catalog's entry of a title both know, with what it leaves out as the index has it: a search
+/// answers with little more than a name and a poster, and the page has shown more by then.
+fn filled(m: &Film, own: &Media) -> Film {
+    let has = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        other => !other.is_null(),
+    };
+    const FACTS: [&str; 5] = ["runtime", "background", "genres", "poster", "imdbRating"];
+    let lacks = |k: &&str| !has(&m.raw[*k]) && has(&own.raw[*k]);
+    if !FACTS.iter().any(|k| lacks(&k)) {
+        return m.clone();
+    }
+    let mut out = (**m).clone();
+    for k in FACTS.iter().filter(|k| lacks(k)) {
+        out.raw[*k] = own.raw[*k].clone();
+    }
+    if out.background.is_empty() {
+        out.background.clone_from(&own.background);
+    }
+    if out.poster.is_empty() {
+        out.poster.clone_from(&own.poster);
+    }
+    if out.genres.is_empty() {
+        out.genres.clone_from(&own.genres);
+    }
+    Arc::new(out)
 }
 pub(super) fn this_year() -> i32 {
     (1970. + backend::now_secs() as f64 / 31_556_952.) as i32
@@ -63,8 +93,16 @@ pub(super) fn work_name(who: Person) -> String {
 impl Answer {
     /// The index's answer. Takes a few milliseconds (the first one more), so it runs off the UI
     /// thread.
+    #[cfg(test)]
     pub fn to(query: &str) -> Self {
-        let (mut found, mut asked) = read(query);
+        Self::by(query, read(query, &|| true).unwrap())
+    }
+    /// The same to the words being typed: None once others are.
+    pub fn typed(query: &str) -> Option<Self> {
+        Some(Self::by(query, reading(query)?))
+    }
+    fn by(query: &str, (mut found, mut asked): Read) -> Self {
+        let beyond = Beyond::by(&found, asked.as_ref());
         if let Some(b) = asked.as_ref().filter(|b| !b.people().is_empty()) {
             found = atlas::Found {
                 people: b.people().to_vec(),
@@ -98,6 +136,7 @@ impl Answer {
             person_first: found.person_first
                 && asked.as_ref().is_none_or(|(b, _)| !b.people().is_empty()),
             asked,
+            beyond,
             themes: atlas::themes_for(query),
             titles: found
                 .titles
@@ -173,12 +212,16 @@ impl Answer {
             .map(|(i, (_, m))| (id(m), i))
             .collect();
         let mut all = self.titles.clone();
+        // (The first add-on to list a title keeps it.)
+        let mut told: HashSet<usize> = HashSet::new();
         for (i, m) in online.iter().enumerate() {
             if backend::imdb_number(&m.id).is_some_and(atlas::left_out) {
                 continue;
             }
             if let Some(at) = places.get(&id(m)) {
-                all[*at].1 = m.clone();
+                if told.insert(*at) {
+                    all[*at].1 = filled(m, &all[*at].1);
+                }
                 continue;
             }
             let near = self.near(m);
@@ -188,6 +231,7 @@ impl Answer {
             let late = (0.01 * i as f32).min(0.5) + if m.poster.is_empty() { 1.5 } else { 0. };
             let score = near.map_or(0.5, |near| near + worth(m)) - late;
             places.insert(id(m), all.len());
+            told.insert(all.len());
             all.push((score, m.clone()));
         }
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -204,32 +248,73 @@ pub(super) struct Beyond {
     pub unsure: bool,
 }
 impl Beyond {
+    #[cfg(test)]
     pub fn of(query: &str) -> Self {
-        let (found, asked) = read(query);
+        let (found, asked) = read(query, &|| true).unwrap();
+        Self::by(&found, asked.as_ref())
+    }
+    /// For the words being typed.
+    pub fn typed(query: &str) -> Self {
+        reading(query).map_or_else(Self::default, |(found, asked)| {
+            Self::by(&found, asked.as_ref())
+        })
+    }
+    /// By what the index made of the words.
+    fn by(found: &atlas::Found, asked: Option<&Browse>) -> Self {
         Self {
             unsure: asked.is_none() && (!found.sure || found.read_as.is_some()),
-            read_as: found.read_as,
+            read_as: found.read_as.clone(),
         }
     }
 }
 /// What the index makes of the words: the titles and people called so, and what they ask for.
-fn read(query: &str) -> (atlas::Found, Option<Browse>) {
+type Read = (atlas::Found, Option<Browse>);
+/// `wanted`: whether somebody still waits for it; None once nobody does.
+fn read(query: &str, wanted: &dyn Fn() -> bool) -> Option<Read> {
     // A title or a name that is just this is what was typed.
-    let found = atlas::search(query, false);
+    let looked = atlas::Looked::at(query);
+    let found = looked.plain();
     if found.sure {
-        return (found, atlas::asked(query, false));
+        return Some((found, atlas::asked(query, false, true)));
     }
     // Words for a genre are no mistake; the others may be a name with one in it, and when they are
     // not the whole of one, people are looked for among them.
-    if let Some(genre) = atlas::asked(query, false) {
-        return (found, Some(genre));
+    if let Some(genre) = atlas::asked(query, false, false) {
+        return Some((found, Some(genre)));
     }
-    let heard = atlas::search(query, true);
+    let heard = looked.forgiving(wanted)?;
     if heard.sure {
-        return (heard, None);
+        return Some((heard, None));
     }
-    let asked = atlas::asked(query, true);
-    (if asked.is_some() { found } else { heard }, asked)
+    let asked = atlas::asked(query, true, false);
+    Some((if asked.is_some() { found } else { heard }, asked))
+}
+/// The words typed last, and what the index makes of them: worked out once, whoever asks for it
+/// first, while the others wait for that.
+struct Reading {
+    words: String,
+    made: std::sync::OnceLock<Option<Read>>,
+}
+/// What the index makes of the words being typed; None when others have been since, for then it
+/// stops where it is.
+fn reading(query: &str) -> Option<Read> {
+    static LAST: std::sync::Mutex<Option<Arc<Reading>>> = std::sync::Mutex::new(None);
+    let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let one = {
+        let mut last = last();
+        match last.as_ref().filter(|r| r.words == query) {
+            Some(same) => same.clone(),
+            None => {
+                let new = Arc::new(Reading {
+                    words: query.to_owned(),
+                    made: Default::default(),
+                });
+                last.insert(new).clone()
+            }
+        }
+    };
+    let wanted = || last().as_ref().is_some_and(|r| Arc::ptr_eq(r, &one));
+    one.made.get_or_init(|| read(query, &wanted)).clone()
 }
 impl App {
     /// Ask the index for the words typed.
@@ -240,7 +325,23 @@ impl App {
         }
         let (jobs, words) = (self.jobs.clone(), query);
         if let Ok(rt) = backend::runtime() {
-            rt.spawn_blocking(move || jobs.post(Msg::Answer(Box::new(Answer::to(&words)))));
+            rt.spawn_blocking(move || {
+                if let Some(answer) = Answer::typed(&words) {
+                    jobs.post(Msg::Answer(Box::new(answer)));
+                }
+            });
+        }
+    }
+    /// What the services online are asked beside `query`, when the index has answered it already.
+    pub(super) fn beyond(&self, query: &str) -> Option<Beyond> {
+        (self.answer.query == query).then(|| self.answer.beyond.clone())
+    }
+    /// The words typed have found something: they are among the recent ones from now on.
+    pub(super) fn keep_words(&mut self) {
+        let on_results = self.page == Page::Search && self.detail.is_none() && self.place.is_none();
+        let words = self.query.trim().to_owned();
+        if on_results && !words.is_empty() {
+            backend::remember_query(&mut self.history, &words, self.vibe);
         }
     }
     /// The words are gone, and every answer to them.
@@ -507,5 +608,36 @@ mod tests {
                 answer.titles.len()
             );
         }
+    }
+
+    /// Regression: when the catalogs answered, their bare entries took the place of the index's:
+    /// "Under 2 hours" went empty and the best match lost its picture.
+    #[test]
+    fn a_catalogs_entry_keeps_what_the_index_knew() {
+        let own = |id: &str, name: &str, addon: &str| {
+            let raw = serde_json::json!({"id": id, "type": "movie", "name": name});
+            Arc::new(Media::from_json(&raw, addon).unwrap())
+        };
+        let answer = Answer::to("godfather");
+        let online = [
+            own("tt0068646", "The Godfather", "https://first.invalid"),
+            own("tt0068646", "The Godfather", "https://second.invalid"),
+            own("tt99999991", "The Godfather Again", "https://first.invalid"),
+            own("tt99999991", "The Godfather Again", "https://second.invalid"),
+        ];
+        let all = answer.joined(&online);
+        let first = all.iter().find(|m| m.id == "tt0068646").unwrap();
+        assert_eq!(first.addon_url, "https://first.invalid");
+        assert!(first.raw["runtime"].as_str().is_some_and(|r| r.contains("min")));
+        assert!(!first.background.is_empty() && !first.poster.is_empty());
+        let new: Vec<_> = all.iter().filter(|m| m.id == "tt99999991").collect();
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].addon_url, "https://first.invalid");
+    }
+    #[test]
+    fn a_new_film_answers_words_written_together() {
+        assert!(atlas::near_name("Spider-Man: Brand New Day", "spiderman").is_some());
+        assert!(atlas::near_name("Top Gun: Another One", "topgun").is_some());
+        assert!(atlas::near_name("Something else", "spiderman").is_none());
     }
 }

@@ -37,9 +37,9 @@ use veylo_player::render::{display_size, DrawPath, HdrToneMapMode, SDR_REFERENCE
 use veylo_player::{ColorSpace, DmaBufExport, PixelFormat, ZeroCopyFrame};
 
 /// Why the OpenGL renderer has no layer: its window surface cannot be seen through.
-const ON_OPENGL: &str = "the OpenGL renderer draws the picture itself";
-const SURFACE_OPAQUE: &str = "the window's surface is not see-through";
-const NO_LAYER: &str = "the system video layer could not be made";
+const ON_OPENGL: &str = word!("the OpenGL renderer draws the picture itself");
+const SURFACE_OPAQUE: &str = word!("the window's surface is not see-through");
+const NO_LAYER: &str = word!("the system video layer could not be made");
 
 /// What the last picture's output was, for the log, the stats HUD and the profile lines.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,16 +181,15 @@ fn needs_gpu(s: &VideoRenderSettings) -> bool {
 /// The display line's words: `unavailable` is why there is no video layer (the picture is then
 /// always SDR), `screen` the screen's EDR headroom.
 fn summary_words(unavailable: Option<&'static str>, screen: ScreenHeadroom) -> (String, String) {
-    const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
-    if let Some(why) = unavailable {
-        return ("SDR".into(), format!("{TONE_MAPPED}: {why}."));
+    if let Some(why) = unavailable.map(crate::lang::say) {
+        return ("SDR".into(), tr!("HDR videos are tone-mapped to SDR: {why}."));
     }
     if !screen.shows_hdr() {
-        return ("SDR".into(), format!("{TONE_MAPPED} on this screen."));
+        return ("SDR".into(), tr!("HDR is tone-mapped for this surface.").into());
     }
     (
         "HDR (EDR)".into(),
-        format!(
+        tr!(
             "HDR videos play in HDR, up to {:.1}x SDR white on this screen.",
             screen.potential
         ),

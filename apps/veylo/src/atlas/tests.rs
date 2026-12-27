@@ -47,7 +47,9 @@ fn titles_are_known_by_their_italian_names() {
     assert_eq!(italian_name("tt0068646"), Some("Il padrino"));
     assert_eq!(italian_name("tt0099785"), Some("Mamma, ho perso l'aereo"));
     // The same in both languages.
-    assert_eq!(italian_name("tt1375666"), Some("Inception"));
+    // (None where it is the English one, or nobody has written one down.)
+    assert_eq!(italian_name("tt1375666"), None);
+    assert_eq!(english_name("tt1375666"), Some("Inception"));
     assert_eq!(italian_name("tt9999999999"), None);
     assert_eq!(italian_name("tt0068646?x=1"), None);
 }
@@ -230,7 +232,7 @@ fn italy_has_its_series_and_its_comedians() {
     assert_eq!(people("checco zalone")[0], "Checco Zalone");
     // By the name he was born with, too.
     assert_eq!(people("luca medici")[0], "Checco Zalone");
-    let page = browse::asked("ficarra e picone", true).unwrap();
+    let page = browse::asked("ficarra e picone", true, false).unwrap();
     assert_eq!(page.people().len(), 2, "{}", page.name);
     assert!(page.best().len() >= 5);
     // An American film with Italian spoken in it is not from Italy.
@@ -242,7 +244,7 @@ fn italy_has_its_series_and_its_comedians() {
 
 #[test]
 fn a_genres_page_has_what_is_of_that_genre() {
-    let shelf = |asks: &str| names(&browse::asked(asks, true).unwrap().best());
+    let shelf = |asks: &str| names(&browse::asked(asks, true, false).unwrap().best());
     let comedies = shelf("commedia");
     assert!(comedies.contains(&"Home Alone"), "{comedies:?}");
     for not in ["Breaking Bad", "Pulp Fiction", "The Simpsons"] {
@@ -308,10 +310,10 @@ fn every_tile_has_films_and_a_picture() {
 fn words_that_name_a_genre_are_a_genre() {
     let a = atlas();
     // The very page of the tile, by its name.
-    let italian = browse::asked("commedia italiana", true).unwrap();
+    let italian = browse::asked("commedia italiana", true, false).unwrap();
     assert_eq!(italian, italian.theme().unwrap().browse());
     assert_eq!(italian.name, "Italian comedy");
-    let eighties = browse::asked("commedie italiane anni 80", true).unwrap();
+    let eighties = browse::asked("commedie italiane anni 80", true, false).unwrap();
     let films = &eighties.shelves(2026)[0].1;
     assert!(films.iter().all(|t| (1980..1990).contains(&a.year_of(*t))));
     for asks in [
@@ -337,13 +339,13 @@ fn words_that_name_a_genre_are_a_genre() {
         "film anni 90",
         "film 1994",
     ] {
-        assert!(browse::asked(asks, true).is_some(), "{asks}");
+        assert!(browse::asked(asks, true, false).is_some(), "{asks}");
         assert!(
-            browse::asked(asks, true).unwrap().best().len() >= 5,
+            browse::asked(asks, true, false).unwrap().best().len() >= 5,
             "{asks}"
         );
     }
-    let page = |asks: &str| browse::asked(asks, true).unwrap().name;
+    let page = |asks: &str| browse::asked(asks, true, false).unwrap().name;
     assert_eq!(
         page("thriller coreani anni 2000"),
         "Thriller · South Korea · the 2000s"
@@ -352,7 +354,7 @@ fn words_that_name_a_genre_are_a_genre() {
     assert_eq!(page("serie crime italiane"), "Crime · Italy · Series");
     // Titles, not genres.
     for title in ["1917", "the godfather", "italian job", "parasite"] {
-        assert!(browse::asked(title, true).is_none(), "{title}");
+        assert!(browse::asked(title, true, false).is_none(), "{title}");
     }
 }
 
@@ -477,9 +479,10 @@ fn what_is_not_for_a_shelf_answers_to_its_whole_name_only() {
 
 #[test]
 fn the_people_to_meet_are_the_viewers_own_first() {
-    let kept: Vec<Media> = ["tt2358891", "tt3312830", "tt10837582"]
+    let film = |id: &str| json!({"id": id, "type": "movie", "name": id});
+    let kept: Vec<std::sync::Arc<Media>> = ["tt2358891", "tt3312830", "tt10837582"]
         .into_iter()
-        .map(|id| Media::from_json(&json!({"id": id, "type": "movie", "name": id}), "x").unwrap())
+        .map(|id| Media::from_json(&film(id), "x").unwrap().into())
         .collect();
     let met = faces(&kept, 20);
     assert_eq!(met.len(), 20);
@@ -492,4 +495,105 @@ fn the_people_to_meet_are_the_viewers_own_first() {
     once.sort();
     once.dedup();
     assert_eq!(once.len(), 20);
+}
+
+/// Regression: words of titles were taken for misspelt genres, and a genre's films stood before
+/// what was asked for.
+#[test]
+fn words_that_names_have_are_no_slips() {
+    for title in [
+        "animali fantastici",
+        "la ragazza",
+        "le ragazze",
+        "il bambino",
+        "fatale",
+        "hollywood movies",
+        "riders",
+        "nazione",
+    ] {
+        assert!(browse::asked(title, false, false).is_none(), "{title}");
+    }
+    for slip in ["comedia italiana", "trhiller", "fantascienca"] {
+        assert!(browse::asked(slip, true, false).is_some(), "{slip}");
+    }
+    assert!(browse::asked("comedia italiana", true, true).is_none(), "a title's own words");
+}
+
+/// Regression: "fratelli Marx" were Groucho, Groucho, Groucho, Harpo, Chico, Harpo and Chico.
+#[test]
+fn brothers_are_there_once_each() {
+    for (words, all) in [
+        ("fratelli marx", &["Groucho Marx", "Harpo Marx", "Chico Marx"][..]),
+        ("fratelli affleck", &["Ben Affleck", "Casey Affleck"]),
+        ("fratelli coen", &["Joel Coen", "Ethan Coen"]),
+        ("russo brothers", &[]),
+    ] {
+        let who: Vec<_> = who::together(words).iter().map(|p| p.name()).collect();
+        let once: std::collections::HashSet<_> = who.iter().collect();
+        assert_eq!(once.len(), who.len(), "{words}: {who:?}");
+        if !who.is_empty() {
+            assert!(all.iter().all(|n| who.contains(n)), "{words}: {who:?}");
+        }
+    }
+}
+
+/// Regression: a film's maker was looked up by name alone, and the actor who died in 1980 had
+/// directed "12 Years a Slave".
+#[test]
+fn a_films_people_are_its_own() {
+    let film = |id: &str| {
+        let raw = json!({"id": id, "type": "movie", "name": id});
+        Media::from_json(&raw, "x").unwrap()
+    };
+    let born = |id: &str, name: &str| person_of(&film(id), name).unwrap().born();
+    assert_eq!(born("tt2024544", "Steve McQueen"), Some(1969));
+    assert_eq!(born("tt0062765", "Steve McQueen"), Some(1930));
+    assert_eq!(person_named("Steve McQueen").unwrap().born(), Some(1930));
+}
+
+#[test]
+fn a_role_is_what_the_credits_say_it_is() {
+    for p in (0..atlas().people as u16).step_by(97).map(Person) {
+        let (directed, acted) = p.work();
+        let both = p.is(ACTS) && p.is(DIRECTS);
+        let woman = p.is(WOMAN);
+        let wanted = match both {
+            true if directed.len() * 2 >= acted.len() => Role::DirectorActor { woman },
+            true => Role::ActorDirector { woman },
+            false if p.is(DIRECTS) => Role::Director,
+            false => Role::Actor { woman },
+        };
+        assert_eq!(p.role(), wanted, "{}", p.name());
+    }
+}
+
+#[test]
+fn a_number_is_the_same_in_figures() {
+    for (typed, name) in [
+        ("7 samurai", "Seven Samurai"),
+        ("7 spose per 7 fratelli", "Seven Brides for Seven Brothers"),
+        ("sevn", "Seven"),
+        ("se7en", "Seven"),
+    ] {
+        assert!(hits(typed).iter().take(8).any(|n| *n == name), "{typed}: {:?}", hits(typed));
+    }
+}
+
+/// Regression: what came out between 2020 and three years ago was on no shelf of a genre's page.
+#[test]
+fn every_decade_has_its_shelf() {
+    let theme = themes().find(|t| t.name == "Sci-Fi").unwrap();
+    let shelves = theme.browse().shelves(2026);
+    let there = |imdb: u32| {
+        let t = atlas().by_imdb(imdb).unwrap();
+        shelves.iter().any(|(_, titles)| titles.contains(&t))
+    };
+    assert!(there(6723592) && there(10872600), "Tenet and No Way Home");
+}
+
+/// Regression: words overtaken by others went on being worked out to their end.
+#[test]
+fn what_nobody_waits_for_is_given_up() {
+    let looked = find::Looked::at("una frase che non vuol dire niente");
+    assert!(looked.forgiving(&|| false).is_none());
 }

@@ -59,6 +59,17 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(3);
 /// Why an add-on that has to be configured first is not installed from its plain link.
 pub const NEEDS_SETUP: &str = "Addon must be configured first";
 
+/// The subtitles of a list at addresses that whoever wrote it may name: an add-on in the internet
+/// points at nothing in the home, nor on this device.
+fn nameable(addon: &str, list: &[Value]) -> Vec<Value> {
+    let near = |v: &&Value| {
+        let to = v["url"].as_str().and_then(|u| url::Url::parse(u).ok());
+        let from = url::Url::parse(addon).ok();
+        from.zip(to).is_some_and(|(from, to)| veylo_http::may_name(&from, &to))
+    };
+    list.iter().filter(near).cloned().collect()
+}
+
 /// Which network lane a request waits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
@@ -883,7 +894,7 @@ impl Core {
                 let v=match core.fetch(&url,a.allow_http,0,0,Lane::Interactive).await {
                     Ok(f)=>match f.body.get("subtitles").filter(|v| !v.is_null()) {
                         None=>json!({"subtitles":[]}),
-                        Some(v) if v.is_array()=>json!({"subtitles":v}),
+                        Some(Value::Array(list))=>json!({"subtitles":nameable(&a.url,list)}),
                         _=>json!({"subtitles":[],"error":"Addon subtitles must be an array","addon_url":a.url}),
                     },
                     Err(e)=>json!({"subtitles":[],"error":addon::redact(e.to_string()),"addon_url":a.url}),
@@ -1064,7 +1075,7 @@ impl Core {
     }
     /// Everything watched or started, latest first, with when it was last seen (unix seconds).
     fn history(&self, req: &Value) -> Result<Value> {
-        let limit = req["limit"].as_u64().unwrap_or(600).clamp(1, 2000) as i64;
+        let limit = req["limit"].as_u64().unwrap_or(600).clamp(1, 1_000_000) as i64;
         let rows = self.with_db(|db| db::history(db, limit))?;
         let items: Vec<Value> = rows
             .into_iter()

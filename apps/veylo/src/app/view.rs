@@ -427,6 +427,29 @@ pub(super) fn card_orb(
     resp
 }
 
+/// The buttons in a card's corner are parts of this id: "arm", "yes" and "keep".
+pub(super) const CORNER: &str = "corner";
+/// Whether a card shows the buttons in its corner without a pointer over it: a finger has nothing
+/// to rest there, and with keys they are reached from the card with Tab, which takes the focus
+/// from it first.
+pub(super) fn corner_wanted(ui: &Ui, card: &Response) -> bool {
+    let cid = card.id.with(CORNER);
+    let holds = |part: &str| ui.memory(|m| m.has_focus(cid.with(part)));
+    cfg!(target_os = "android")
+        || card.has_focus()
+        || card.lost_focus()
+        || ["arm", "yes", "keep"].into_iter().any(holds)
+        || ui.input(|i| i.any_touches())
+}
+/// Delete on a card in hand asks to remove it: the red button has the focus next.
+pub(super) fn delete_pressed(ui: &Ui, card: &Response) -> bool {
+    let pressed =
+        card.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
+    if pressed {
+        ui.memory_mut(|m| m.request_focus(card.id.with(CORNER).with("yes")));
+    }
+    pressed
+}
 /// What waited for a second press does not any more.
 pub(super) fn disarm(ctx: &Context) {
     arm(ctx, None);
@@ -510,11 +533,11 @@ fn one_of_each(shelves: Vec<(String, Films)>, min: usize) -> Vec<(String, Films)
 /// page, or already kept) are taken out.
 fn consider_for_tonight<'a>(
     rows: impl Iterator<Item = &'a Films>,
-    hidden: &HashSet<String>,
+    hidden: impl Fn(&Media) -> bool,
 ) -> Option<Films> {
     rows.map(|r| {
         r.iter()
-            .filter(|m| !hidden.contains(&m.key()))
+            .filter(|m| !hidden(m))
             .cloned()
             .collect::<Films>()
     })
@@ -527,6 +550,25 @@ pub(super) struct Removal<'a> {
     pub armed: &'a mut Option<String>,
 }
 impl App {
+    /// A shelf whose films are on their way: its name, and boxes where the posters will be.
+    fn shelf_to_come(&mut self, ui: &mut Ui, name: &str) {
+        ui.add_space(26.);
+        ui.label(heading(name, head(20.), white(0.6)));
+        ui.add_space(4.);
+        let width = poster_width(ui);
+        let posters = (ui.available_width() / (width + 16.)).ceil() as usize;
+        shelf_scroll(ui, (name, "to come"), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.;
+                for _ in 0..posters {
+                    let size = vec2(width, card_height(width));
+                    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let r = Rect::from_min_size(r.min + vec2(0., 6.), vec2(width, width * 1.5));
+                    ui.painter().rect_filled(r, POSTER_RADIUS, white(0.05));
+                }
+            });
+        });
+    }
     fn shelf(&mut self, ui: &mut Ui, name: &str, items: &[Film]) {
         if items.is_empty() {
             return;
@@ -668,13 +710,12 @@ impl App {
         let mut confirmed = false;
         let mut corner_clicked = false;
         if let Some(remove) = remove.as_mut() {
-            let show_corner = is_armed
-                || pointer_in
-                || resp.has_focus()
-                || cfg!(target_os = "android")
-                || ui.input(|i| i.any_touches());
+            let show_corner = is_armed || pointer_in || corner_wanted(ui, &resp);
+            if !is_armed && delete_pressed(ui, &resp) {
+                *remove.armed = Some(remove.card_id.to_owned());
+            }
             if show_corner {
-                let cid = resp.id.with("corner");
+                let cid = resp.id.with(CORNER);
                 if is_armed {
                     let keep = card_orb(
                         ui,
@@ -909,23 +950,14 @@ mod poster_tests {
     #[test]
     fn consider_for_tonight_leaves_out_what_the_page_already_shows() {
         let rows = [row(&["a", "b"]), row(&["b", "c", "d"]), row(&["e"])];
-        let hidden: HashSet<String> = ["a", "b", "c"].iter().map(|i| film(i).key()).collect();
-        let pick = consider_for_tonight(rows.iter(), &hidden).unwrap();
+        let hidden = |m: &Media| ["a", "b", "c"].contains(&m.id.as_str());
+        let pick = consider_for_tonight(rows.iter(), hidden).unwrap();
         assert_eq!(
             pick.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["d"]
         );
-        let all: HashSet<String> = ["a", "b", "c", "d", "e"]
-            .iter()
-            .map(|i| film(i).key())
-            .collect();
-        assert!(consider_for_tonight(rows.iter(), &all).is_none());
-        assert_eq!(
-            consider_for_tonight(rows.iter(), &HashSet::new())
-                .unwrap()
-                .len(),
-            2
-        );
+        assert!(consider_for_tonight(rows.iter(), |_| true).is_none());
+        assert_eq!(consider_for_tonight(rows.iter(), |_| false).unwrap().len(), 2);
     }
     #[test]
     fn a_tagged_poster_shows_the_year_only() {

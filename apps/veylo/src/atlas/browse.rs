@@ -302,7 +302,7 @@ impl Browse {
         }
         shelf(tr!("Series").into(), from(&series, &|_| true));
         if self.years.is_none() {
-            for decade in [2010u16, 2000, 1990, 1980, 1970, 1960] {
+            for decade in (1960..=this_year / 10 * 10).rev().step_by(10) {
                 let name = if decade >= 2000 {
                     tr!("The {decade}s")
                 } else {
@@ -668,11 +668,13 @@ const NEW_WORDS: &[&str] = &[
 fn this_year() -> u16 {
     (1970. + crate::backend::now_secs() as f64 / 31_556_952.) as u16
 }
-/// The genre or the country a word with a slip in it was meant to be: "comedia", "trhiller".
+/// The genre or the country a word with a slip in it was meant to be: "comedia", "trhiller". One
+/// that names have is no slip: "ragazza" is not "ragazzi", nor "hollywood" "bollywood".
 fn mended(word: &str) -> Option<&'static str> {
     let genres = GENRE_WORDS.iter().chain(ABOUT_WORDS).map(|(w, _)| *w);
     let countries = COUNTRY_WORDS.iter().map(|(w, _)| *w);
-    genres.chain(countries).find(|w| heard::one_slip(word, w))
+    let meant = genres.chain(countries).find(|w| heard::one_slip(word, w))?;
+    (!find::is_a_names(word)).then_some(meant)
 }
 /// The people the words left over name; `true` beside a word that asks for nothing.
 fn people_in(left: &[(&str, bool)]) -> Vec<Person> {
@@ -702,10 +704,14 @@ fn people_in(left: &[(&str, bool)]) -> Vec<Person> {
 /// What the words ask for when they name a genre, a country, a decade, or people beside any of
 /// them or together, and nothing else: "commedia italiana anni 80", "film horror coreani", "french
 /// comedies", "film con brad pitt", "bud spencer e terence hill". `None` for a title. People are
-/// looked for only with `people`: not when the words are a title's or somebody's name already.
-pub(crate) fn asked(query: &str, people: bool) -> Option<Browse> {
+/// looked for only with `people`: not when the words are a title's or somebody's name already, and
+/// then there is no slip in them either (`named`).
+pub(crate) fn asked(query: &str, people: bool, named: bool) -> Option<Browse> {
     let typed = fold(query);
     read(&typed, people).or_else(|| {
+        if named {
+            return None;
+        }
         // Not a word of it is a name's: one may have a slip in it.
         let mut changed = false;
         let words: Vec<&str> = typed

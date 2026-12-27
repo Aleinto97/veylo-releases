@@ -1594,6 +1594,15 @@ pub(crate) fn counted(ui: &mut Ui, label: &str, count: usize, on: bool) -> bool 
     }
     activate(resp)
 }
+/// How far something has come up that is `on` (0 to 1), in so many seconds; at once where nothing
+/// moves.
+pub(crate) fn come_up(ctx: &Context, id: Id, on: bool, secs: f32) -> f32 {
+    if still(ctx) {
+        f32::from(u8::from(on))
+    } else {
+        ctx.animate_bool_with_time(id, on, secs)
+    }
+}
 // "Are you sure?" on a computer or a phone (a television asks in the middle of its screen): the
 // first press arms a control, which turns red, and the second one does it. One thing at a time is
 // armed, by its name; Escape takes it back, and so does going anywhere else.
@@ -1670,6 +1679,13 @@ pub(crate) fn tag(ui: &mut Ui, text: &str) {
 }
 /// Text fields are pills, as tall as the Flutter client's.
 pub(crate) const FIELD_HEIGHT: f32 = 40.;
+/// Whether Enter has just ended the typing in this [`field`]. (Not the OK that opens a
+/// television's: what stands in it would be sent as it is.)
+pub(crate) fn entered(ui: &Ui, field: &Response) -> bool {
+    let last = ui.data(|d| d.get_temp::<(u64, Id)>(Id::unique(ENTERED)));
+    last == Some((ui.ctx().cumulative_frame_nr(), field.id))
+}
+const ENTERED: &str = "field-entered";
 /// A text field as a glass pill: an optional icon before the words and, with `clear`
 /// named and something typed, an orb that empties it. The pearl edge is its focus ring.
 /// Returns the field and whether it was just cleared.
@@ -1729,6 +1745,10 @@ pub(crate) fn field(
                 .desired_width(edit.width())
                 .hint_text(RichText::new(hint).size(14.).color(GREY)),
         );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(Id::unique(ENTERED), (frame, resp.id)));
+        }
         if resp.has_focus() {
             // One line has no use for up and down: they travel on to the next control.
             let filter = EventFilter {

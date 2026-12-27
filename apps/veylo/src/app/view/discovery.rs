@@ -60,13 +60,15 @@ fn current_calendar_year() -> i32 {
 impl App {
     pub(super) fn build_programme(&self) -> Programme {
         let picks = self.page == Page::Picks;
+        // (The setting itself, which another device may have changed.)
+        let hide_watched = backend::shared_settings().picks_hide_watched;
         let mut available_genres = vec![];
         let mut pool = if picks {
             let raw_pool: Vec<Media> = if self.picks_saved_only {
                 self.library
                     .iter()
                     .filter(|m| m.saved && m.liked >= 0)
-                    .filter(|m| !(self.duel.hide_watched && m.watched))
+                    .filter(|m| !(hide_watched && m.watched))
                     .map(|m| (**m).clone())
                     .collect()
             } else {
@@ -82,7 +84,7 @@ impl App {
                     if f.liked < 0 {
                         continue;
                     }
-                    if self.duel.hide_watched && f.watched {
+                    if hide_watched && f.watched {
                         continue;
                     }
                     let key = format!("{}|{}", f.kind, f.id);
@@ -711,10 +713,14 @@ impl App {
                     }
 
                     // Corner orbs: Info + Trash (or armed red Remove + Keep).
-                    let show_corner = is_armed || pointer_in || resp.has_focus() || touch_device;
+                    let show_corner =
+                        is_armed || pointer_in || touch_device || corner_wanted(ui, &resp);
+                    if !is_armed && delete_pressed(ui, &resp) {
+                        armed = Some(key.clone());
+                    }
                     let mut corner_hit = false;
                     if show_corner {
-                        let cid = resp.id.with("cw-corner");
+                        let cid = resp.id.with(CORNER);
                         if is_armed {
                             let keep = card_orb(
                                 ui,
@@ -729,7 +735,7 @@ impl App {
                                 ui,
                                 r,
                                 pos2(r.right() - 50., r.top() + 9.),
-                                cid.with("remove"),
+                                cid.with("yes"),
                                 tr!("Remove"),
                             );
                             if sure(yes) {
@@ -744,7 +750,7 @@ impl App {
                             let trash = card_orb(
                                 ui,
                                 pos2(r.right() - 26., r.top() + 26.),
-                                cid.with("trash"),
+                                cid.with("arm"),
                                 &icons::TRASH,
                                 tr!("Remove from Continue watching"),
                                 36.,
@@ -864,7 +870,6 @@ pub(in crate::app) struct Duel {
     pub genres: Vec<String>,
     pub from_year: String,
     pub to_year: String,
-    pub hide_watched: bool,
     /// Active tonight moods: `(label, phrase)`.
     pub moods: Vec<(String, String)>,
     pub mood_input: String,
@@ -877,7 +882,7 @@ pub(in crate::app) struct Duel {
 }
 impl Default for Duel {
     fn default() -> Self {
-        Self::with_hide_watched(true)
+        Self::new()
     }
 }
 impl Duel {
@@ -885,7 +890,7 @@ impl Duel {
     pub(super) fn close_sheet(&mut self) -> bool {
         self.slot.take().is_some()
     }
-    pub fn with_hide_watched(hide_watched: bool) -> Self {
+    fn new() -> Self {
         Self {
             browse: false,
             seen: Default::default(),
@@ -899,7 +904,6 @@ impl Duel {
             genres: vec![],
             from_year: String::new(),
             to_year: String::new(),
-            hide_watched,
             moods: vec![],
             mood_input: String::new(),
             slot: None,
@@ -1061,7 +1065,6 @@ impl Duel {
         let genres = self.genres.clone();
         let from_year = self.from_year.clone();
         let to_year = self.to_year.clone();
-        let hide_watched = self.hide_watched;
         *self = Self {
             browse,
             kind,
@@ -1069,7 +1072,6 @@ impl Duel {
             genres,
             from_year,
             to_year,
-            hide_watched,
             ..Default::default()
         };
     }
@@ -2052,7 +2054,7 @@ impl App {
                                     let hw = Pill::new(tr!("Hide watched"))
                                         .icon(&icons::EYE_OFF)
                                         .size(Size::Small)
-                                        .on(self.duel.hide_watched);
+                                        .on(backend::shared_settings().picks_hide_watched);
                                     if activate(pill(ui, lamp, hw)) {
                                         toggle_hide_watched = true;
                                     }
@@ -2186,9 +2188,7 @@ impl App {
             self.clear_picks_moods();
         }
         if toggle_hide_watched {
-            self.duel.hide_watched = !self.duel.hide_watched;
-            let hw = self.duel.hide_watched;
-            backend::update_settings(|s| s.picks_hide_watched = hw);
+            backend::update_settings(|s| s.picks_hide_watched = !s.picks_hide_watched);
             filters_changed = true;
         }
         if toggle_saved_only {

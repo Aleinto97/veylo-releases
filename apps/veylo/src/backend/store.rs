@@ -7,6 +7,8 @@ use super::*;
 /// Viewer settings kept in the app's own folder (settings.json).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// The Library's order for what is saved (0: the last changed first); this device's own.
+    pub library_order: usize,
     /// BetterPosters (btttr.cc) first, the add-on's poster as fallback.
     pub better_posters: bool,
     /// Picks leaves out titles you finished watching.
@@ -96,15 +98,13 @@ pub const DEFAULT_RUST_CONTRAST_RECOVERY: f32 = 0.3;
 /// Rust player SDR output gamut when none (or an unknown one) is saved.
 pub const DEFAULT_RUST_OUTPUT_GAMUT: &str = "auto";
 
-/// Whether `v` names a Rust player HDR tone-mapping curve.
+/// Whether `v` names a Rust player HDR tone-mapping curve. (Until 0.25 there was `passthrough`
+/// too: it was the default one by another name.)
 pub fn is_rust_tone_map(v: &str) -> bool {
-    matches!(
-        v,
-        "spline" | "bt2390" | "hable" | "reinhard" | "passthrough"
-    )
+    matches!(v, "spline" | "bt2390" | "hable" | "reinhard")
 }
 
-/// Whether `v` names a Rust player SDR output gamut.
+/// Whether `v` names a Rust player SDR output gamut (`auto`: Rec.709).
 pub fn is_rust_output_gamut(v: &str) -> bool {
     matches!(v, "auto" | "bt709" | "p3")
 }
@@ -218,6 +218,7 @@ impl Default for Settings {
             rust_dynamic_peak: true,
             rust_contrast_recovery: DEFAULT_RUST_CONTRAST_RECOVERY,
             rust_perceptual_gamut: true,
+            library_order: 0,
             rust_output_gamut: DEFAULT_RUST_OUTPUT_GAMUT.into(),
         }
     }
@@ -322,6 +323,7 @@ fn parse_settings(v: &Value) -> Settings {
         ),
         rust_perceptual_gamut: v["rust_perceptual_gamut"].as_bool().unwrap_or(true),
         rust_output_gamut: rust_output_gamut(v["rust_output_gamut"].as_str()),
+        library_order: v["library_order"].as_u64().unwrap_or(0) as usize,
     }
 }
 
@@ -547,14 +549,13 @@ fn settings_json(settings: &Settings) -> Value {
         "rust_contrast_recovery": clamp_f32(settings.rust_contrast_recovery, DEFAULT_RUST_CONTRAST_RECOVERY, 0.0, 1.0),
         "rust_perceptual_gamut": settings.rust_perceptual_gamut,
         "rust_output_gamut": rust_output_gamut(Some(&settings.rust_output_gamut)),
+        "library_order": settings.library_order,
     })
 }
 
-/// Write settings.json first; the in-memory cache and live switches change only once the file is
-/// safely on disk (a failed write leaves the running state matching what is saved).
-fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
-    let data = settings_json(settings).to_string();
-    write_private_file(&backend().data_dir.join("settings.json"), data.as_bytes())?;
+/// The settings are these from now on: the in-memory copy and the live switches. (Who calls it
+/// writes the file.)
+fn apply_settings(settings: &Settings) {
     let previous = SETTINGS_CACHE
         .lock()
         .ok()
@@ -586,7 +587,9 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
         clear_title_artwork_cache();
     }
     sync_soon();
-    Ok(())
+}
+fn settings_path() -> std::path::PathBuf {
+    backend().data_dir.join("settings.json")
 }
 
 /// Whether a settings change can alter which sources autoplay would pick.
@@ -896,22 +899,8 @@ pub fn diagnostic_report() -> String {
     ));
     out.push_str("--- Recent events ---\n");
     let mut lines: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(backend().data_dir.join("dev-log.txt")) {
-        for l in raw
-            .lines()
-            .rev()
-            .take(120)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            lines.push(redact_diagnostic(l));
-        }
-    }
-    if lines.is_empty() {
-        if let Ok(q) = DIAG_RING.lock() {
-            lines.extend(q.iter().cloned());
-        }
+    if let Ok(q) = DIAG_RING.lock() {
+        lines.extend(q.iter().cloned());
     }
     if lines.is_empty() {
         out.push_str("(no recent events)\n");
@@ -1367,34 +1356,39 @@ pub async fn import_watch_history(raw: &str) -> Result<usize> {
     Ok(count)
 }
 
-/// Change one or more settings: read, changed, saved and applied; returns what was saved.
-/// When the file can't be written nothing changes and the unchanged settings come back.
+/// Change one or more settings; returns them as they are now. They count at once, and the file
+/// follows behind: the interface, which calls this, never waits for a disk.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Settings {
-    match try_update_settings(change) {
-        Ok(saved) => saved,
-        Err((unchanged, error)) => {
-            record_diag_line(&format!("settings not saved: {error}"));
-            unchanged
-        }
-    }
+    let _guard = SETTINGS_LOCK.lock();
+    let mut settings = current_settings();
+    change(&mut settings);
+    write_soon(settings_path(), settings_json(&settings).to_string());
+    apply_settings(&settings);
+    settings
+}
+/// (Under `SETTINGS_LOCK`.)
+fn current_settings() -> Settings {
+    let cached = SETTINGS_CACHE.lock().ok();
+    let cached = cached.and_then(|g| g.as_deref().cloned());
+    cached.unwrap_or_else(read_settings_file)
 }
 
-/// Like `update_settings`, but says whether the file was written (the error carries the settings in force).
+/// Like `update_settings`, but the file is written first: nothing changes when it cannot be (the
+/// error carries the settings in force). Not for the interface's thread.
 // A settings save is rare and the caller wants the settings back by value on failure too.
 #[allow(clippy::result_large_err)]
 pub fn try_update_settings(
     change: impl FnOnce(&mut Settings),
 ) -> std::result::Result<Settings, (Settings, std::io::Error)> {
     let _guard = SETTINGS_LOCK.lock();
-    let current = SETTINGS_CACHE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_deref().cloned())
-        .unwrap_or_else(read_settings_file);
+    let current = current_settings();
     let mut settings = current.clone();
     change(&mut settings);
-    match save_settings_unlocked(&settings) {
-        Ok(()) => Ok(settings),
+    match write_now(&settings_path(), &settings_json(&settings).to_string()) {
+        Ok(()) => {
+            apply_settings(&settings);
+            Ok(settings)
+        }
         Err(e) => Err((current, e)),
     }
 }
@@ -1530,6 +1524,14 @@ pub(super) fn write_soon(path: std::path::PathBuf, text: String) {
 static PENDING_WRITES: Mutex<Option<HashMap<std::path::PathBuf, String>>> = Mutex::new(None);
 static WRITING: Mutex<()> = Mutex::new(());
 
+/// Write a file now; what `write_soon` still holds for it is older.
+fn write_now(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let _turn = WRITING.lock();
+    if let Ok(mut held) = PENDING_WRITES.lock() {
+        held.as_mut().and_then(|p| p.remove(path));
+    }
+    write_private_file(path, text.as_bytes())
+}
 /// Write what `write_soon` still holds, now: before a file is read back or the app exits.
 pub fn flush_writes() {
     let _turn = WRITING.lock();
@@ -1539,7 +1541,10 @@ pub fn flush_writes() {
         .and_then(|mut p| p.take())
         .unwrap_or_default();
     for (path, text) in batch {
-        let _ = write_private_file(&path, text.as_bytes());
+        if let Err(e) = write_private_file(&path, text.as_bytes()) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            record_diag_line(&format!("{name} not saved: {:?}", e.kind()));
+        }
     }
 }
 
@@ -1549,6 +1554,8 @@ pub fn flush_writes() {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct History {
     pub queries: Vec<String>,
+    /// Those of `queries` that were asked of the vibe search, and are asked of it again.
+    pub vibes: HashSet<String>,
     pub items: Vec<Media>,
 }
 
@@ -1564,14 +1571,13 @@ pub fn load_history() -> History {
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return History::default();
     };
+    let words = |key: &str| {
+        let list = v[key].as_array().cloned().unwrap_or_default();
+        list.into_iter().filter_map(|q| q.as_str().map(str::to_owned))
+    };
     History {
-        queries: v["queries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        queries: words("queries").collect(),
+        vibes: words("vibes").collect(),
         items: v["items"]
             .as_array()
             .into_iter()
@@ -1603,7 +1609,7 @@ pub(super) fn save_history(h: &History) {
         .collect();
     write_soon(
         history_path(),
-        json!({"queries":h.queries,"items":items}).to_string(),
+        json!({"queries":h.queries,"vibes":h.vibes,"items":items}).to_string(),
     );
 }
 
@@ -1622,8 +1628,16 @@ pub fn recent_queries(query: &str, previous: &[String]) -> Vec<String> {
     out
 }
 
-pub fn remember_query(h: &mut History, query: &str) {
+pub fn remember_query(h: &mut History, query: &str, vibe: bool) {
     h.queries = recent_queries(query, &h.queries);
+    let query = query.trim();
+    if vibe {
+        h.vibes.insert(query.to_owned());
+    } else {
+        h.vibes.remove(query);
+    }
+    let kept = &h.queries;
+    h.vibes.retain(|q| kept.contains(q));
     save_history(h);
 }
 
@@ -1812,6 +1826,11 @@ mod tests {
             parse_settings(&json!({ "rust_hdr_tone_map": "bt2390" })).rust_hdr_tone_map,
             "bt2390"
         );
+        // One there is no more reads as the default.
+        assert_eq!(
+            parse_settings(&json!({ "rust_hdr_tone_map": "passthrough" })).rust_hdr_tone_map,
+            "spline"
+        );
         assert_eq!(parse_settings(&json!({})), d);
         assert_eq!(parse_settings(&settings_json(&d)), d);
 
@@ -1842,7 +1861,7 @@ mod tests {
         for (curve, gamut) in [
             ("spline", "bt709"),
             ("reinhard", "auto"),
-            ("passthrough", "p3"),
+            ("hable", "p3"),
         ] {
             let s = Settings {
                 rust_hdr_tone_map: curve.into(),

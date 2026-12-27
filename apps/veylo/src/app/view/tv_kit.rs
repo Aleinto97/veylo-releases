@@ -467,7 +467,7 @@ impl TvPanel {
                     if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                         self.at = i;
                     }
-                    let lit = ctx.animate_bool_with_time(id.with(("lit", i)), i == at, 0.1);
+                    let lit = come_up(ctx, id.with(("lit", i)), i == at, 0.1);
                     big_row(&lp, r, row, lit, lamp, u);
                     if resp.clicked_by(PointerButton::Primary) && row.enabled {
                         out = Some(PanelOut::Chosen(i));

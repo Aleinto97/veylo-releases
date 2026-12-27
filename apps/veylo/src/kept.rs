@@ -160,6 +160,8 @@ impl Kept {
     /// half a file. Blocking: call off the UI thread. Failures only mean a later fetch.
     pub fn write(&self, url: &str, bytes: &[u8]) {
         self.save(&self.dir.join(self.name(url)), bytes);
+        // One that came with a mark is older, and would be shown first.
+        let _ = fs::remove_file(self.marked(url));
     }
     fn save(&self, path: &Path, bytes: &[u8]) {
         if bytes.is_empty()
@@ -343,5 +345,17 @@ mod tests {
         aged(&said, url, MAX_AGE);
         let (age, bytes) = said.read_aged(url).unwrap();
         assert!(age >= MAX_AGE && bytes == b"{}");
+    }
+
+    /// Regression: a picture whose service stopped marking it was shown as it was with its mark.
+    #[test]
+    fn a_newer_picture_without_a_mark_takes_the_place_of_a_marked_one() {
+        let store = tempfile::tempdir().unwrap();
+        let kept = pictures(store.path());
+        let url = "https://btttr.cc/poster/movie/tt1/auto~gr.png";
+        kept.write_marked(url, b"old", "\"1\"");
+        kept.write(url, b"new");
+        assert!(kept.read_marked(url).is_none());
+        assert_eq!(kept.read(url).as_deref(), Some(&b"new"[..]));
     }
 }

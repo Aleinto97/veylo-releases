@@ -18,6 +18,8 @@ pub struct DownloadEntry {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DownloadState {
+    /// Its turn has not come (two run at a time), or its line went away and is tried again soon.
+    Waiting,
     Running,
     Failed(String),
 }
@@ -45,6 +47,15 @@ static DOWNLOADS_CACHE: Mutex<Option<Vec<DownloadEntry>>> = Mutex::new(None);
 static DOWNLOADS_REV: AtomicU64 = AtomicU64::new(0);
 static DOWNLOAD_NONCE: AtomicU64 = AtomicU64::new(1);
 static DOWNLOAD_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Says what the job numbered `generation` is doing.
+fn set_state(key: &str, generation: u64, state: DownloadState) {
+    if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
+        let job = g.as_mut().and_then(|m| m.get_mut(key));
+        if let Some(job) = job.filter(|j| j.generation == generation) {
+            job.progress.state = state;
+        }
+    }
+}
 /// One lock per download key: a job waits here until the previous job for the same title has
 /// fully stopped, so two tasks never write the same `.part` file.
 static KEY_LOCKS: Mutex<Option<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
@@ -110,7 +121,9 @@ fn save_queue(jobs: &HashMap<String, ActiveJob>) {
 }
 
 fn queue_json<'a>(jobs: impl Iterator<Item = &'a ActiveJob>) -> Value {
-    jobs.map(|j| {
+    let mut jobs: Vec<&ActiveJob> = jobs.collect();
+    jobs.sort_by_key(|j| j.spec.order);
+    jobs.iter().map(|j| {
         json!({
             "media": media_json(&j.spec.media),
             "video_id": j.spec.video_id,
@@ -121,7 +134,7 @@ fn queue_json<'a>(jobs: impl Iterator<Item = &'a ActiveJob>) -> Value {
             "filename": j.spec.filename,
             "failed": match &j.progress.state {
                 DownloadState::Failed(why) => Some(why),
-                DownloadState::Running => None,
+                DownloadState::Waiting | DownloadState::Running => None,
             },
         })
     })
@@ -150,6 +163,7 @@ fn read_queue(text: &str) -> Vec<(DownloadSpec, Option<String>)> {
                     url,
                     headers: serde_json::from_value(e["headers"].clone()).unwrap_or_default(),
                     filename: e["filename"].as_str().map(str::to_owned),
+                    order: next_order(),
                     generation: 0,
                 },
                 e["failed"].as_str().map(str::to_owned),
@@ -313,7 +327,7 @@ fn promised_bytes(but: &str) -> u64 {
     };
     g.iter()
         .flat_map(|m| m.values())
-        .filter(|j| j.progress.key != but && j.progress.state == DownloadState::Running)
+        .filter(|j| j.progress.key != but && !matches!(j.progress.state, DownloadState::Failed(_)))
         .filter_map(|j| Some(j.progress.total?.saturating_sub(j.progress.downloaded)))
         .sum()
 }
@@ -663,15 +677,14 @@ pub fn find_download(media: &Media, video_id: &str) -> Option<DownloadEntry> {
         .filter(|e| read_head(&e.path).is_ok_and(|head| not_a_video(&head).is_none()))
 }
 
+/// The downloads not finished yet, in the order they were asked for.
 pub fn active_downloads() -> Vec<DownloadProgress> {
-    ACTIVE_DOWNLOADS
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .map(|m| m.values().map(|j| j.progress.clone()).collect())
-        })
-        .unwrap_or_default()
+    let Ok(g) = ACTIVE_DOWNLOADS.lock() else {
+        return Vec::new();
+    };
+    let mut jobs: Vec<&ActiveJob> = g.iter().flat_map(HashMap::values).collect();
+    jobs.sort_by_key(|j| j.spec.order);
+    jobs.into_iter().map(|j| j.progress.clone()).collect()
 }
 
 pub fn cancel_download(key: &str) {
@@ -749,8 +762,14 @@ pub fn start_download(
         url,
         headers,
         filename,
+        order: next_order(),
         generation: 0,
     })
+}
+/// The place of the next download in the list.
+fn next_order() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::Relaxed)
 }
 
 fn start_spec(mut spec: DownloadSpec) -> Result<()> {
@@ -767,7 +786,7 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
         if map.values().any(|j| {
             j.spec.video_id == spec.video_id
                 && is_same_title(&j.spec.media, &spec.media)
-                && matches!(j.progress.state, DownloadState::Running)
+                && !matches!(j.progress.state, DownloadState::Failed(_))
                 && !*j.cancel_tx.borrow()
         }) {
             return Ok(());
@@ -780,7 +799,7 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
                     title: spec.title.clone(),
                     downloaded: 0,
                     total: None,
-                    state: DownloadState::Running,
+                    state: DownloadState::Waiting,
                 },
                 cancel_tx,
                 spec: spec.clone(),
@@ -890,6 +909,7 @@ async fn run_with_retries(
             _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
             p = slots.clone().acquire_owned() => p.ok(),
         };
+        set_state(&spec.key, spec.generation, DownloadState::Running);
         let Err(e) = run_download_to(dir, index_path, spec.clone(), cancel_rx.clone()).await else {
             return Ok(());
         };
@@ -917,6 +937,7 @@ async fn run_with_retries(
             return Err(e);
         };
         failures += 1;
+        set_state(&spec.key, spec.generation, DownloadState::Waiting);
         tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
@@ -981,6 +1002,8 @@ struct DownloadSpec {
     url: String,
     headers: Vec<(String, String)>,
     filename: Option<String>,
+    /// Its place in the list, which a new try does not change.
+    order: u64,
     /// The generation of the job this spec runs for (0 outside a queued job).
     generation: u64,
 }
@@ -1410,6 +1433,7 @@ mod tests {
             url,
             headers: vec![("X-Test".into(), "1".into())],
             filename: Some("Film.2020.mkv".into()),
+            order: 0,
             generation: 0,
         }
     }
@@ -1669,6 +1693,7 @@ mod tests {
                     url: format!("http://{addr}/inception.mkv"),
                     headers: vec![],
                     filename: Some("Inception.2010.1080p.mkv".into()),
+                    order: 0,
                     generation: 0,
                 },
                 rx,
@@ -1771,6 +1796,7 @@ mod tests {
             url: "https://x.invalid/a.mkv".into(),
             headers: vec![],
             filename: None,
+            order: 0,
             generation: 7,
         };
         ACTIVE_DOWNLOADS
@@ -1897,6 +1923,7 @@ mod tests {
                     url,
                     headers: vec![],
                     filename: None,
+                    order: 0,
                     generation: 0,
                 },
                 rx,

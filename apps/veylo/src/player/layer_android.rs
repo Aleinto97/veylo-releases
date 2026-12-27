@@ -176,8 +176,6 @@ pub(super) struct LayerLink {
     base: policy::DirectStats,
     /// The HDR picture the GPU drew went with the layer's Surface.
     lost_picture: video_layer::LostPicture,
-    /// [`hdr_surface`] as the presenter's settings last had it.
-    hdr_surface: bool,
 }
 
 impl LayerLink {
@@ -188,8 +186,6 @@ impl LayerLink {
         let gpu_wanted = video_layer::needs_gpu(&crate::playback::config::render_settings(
             presenter.settings(),
             settings,
-            false,
-            false,
         ));
         policy::set_gl_processing_wanted(gpu_wanted);
         let hold = layer::Hold::new();
@@ -204,7 +200,6 @@ impl LayerLink {
             cleared_gpu_picture: false,
             base: policy::direct_stats(),
             lost_picture: Default::default(),
-            hdr_surface: false,
         }
     }
 
@@ -278,18 +273,6 @@ impl LayerLink {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         self.log_output(s);
-        // The presenter's settings say whether the picture reaches an HDR surface (Settings'
-        // passthrough curve applies only then); the GPU renderer's own surface is SDR.
-        let hdr = hdr_surface();
-        if hdr != self.hdr_surface {
-            self.hdr_surface = hdr;
-            presenter.set_settings(crate::playback::config::render_settings(
-                presenter.settings(),
-                &crate::backend::load_settings(),
-                hdr,
-                false,
-            ));
-        }
         // The HDR picture the GPU drew on the old Surface comes back on the new one. (A window
         // that went to a direct decoder is no loss: that decoder shows the picture.)
         let direct = policy::last_decision().is_some_and(|d| d.direct);
@@ -395,14 +378,6 @@ fn signal_out(direct: bool) -> DirectSignal {
         Some(WindowSignal::Hlg) => DirectSignal::Hlg,
         None => DirectSignal::Sdr,
     }
-}
-
-/// Whether the picture reaches an HDR surface now: a direct codec renders HDR into the video
-/// layer (HDR10, HDR10+, HLG or Dolby Vision on a display that shows it).
-pub(super) fn hdr_surface() -> bool {
-    policy::last_decision().is_some_and(|d| d.direct)
-        && layer::held()
-        && policy::direct_signal().is_hdr()
 }
 
 /// The words for what reaches the display (see `VideoOutput::signal`).

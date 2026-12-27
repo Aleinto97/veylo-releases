@@ -36,10 +36,6 @@ pub(super) fn direct_only(presenter: &VideoPresenter) -> bool {
     crate::webos::has_video_window() && !presenter.supports_dmabuf_import()
 }
 
-pub(super) fn hdr_surface() -> bool {
-    active() && policy::direct_signal().is_hdr()
-}
-
 /// What became of a picture the engine handed over.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Pumped {

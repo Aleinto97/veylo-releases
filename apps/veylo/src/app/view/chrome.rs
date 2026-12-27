@@ -1,4 +1,5 @@
 //! The navigation is laid out in window space. Only the picture scrolls behind it.
+use super::collection::account_view;
 use super::*;
 
 /// The sections, in the order the bar shows them. Search is an orb of its own.
@@ -470,9 +471,7 @@ impl App {
         };
         // At rest the bar only shades the top of the page. Once the page moves under it,
         // smoke gathers behind the controls and thins out below them.
-        let smoke = ui
-            .ctx()
-            .animate_bool_with_time(Id::unique("header-smoke"), scrolled, 0.18);
+        let smoke = come_up(ui.ctx(), Id::unique("header-smoke"), scrolled, 0.18);
         // Edge to edge, the status bar sits over the window's top: the bar's shade runs up
         // under it at the strength it has at its own top edge.
         let lead = Rect::from_min_max(screen.min, pos2(screen.max.x, nav.top()));
@@ -1436,12 +1435,25 @@ pub(super) fn scrim(ui: &mut Ui, screen: Rect, name: &'static str) -> Response {
     ui.advance_cursor_after_rect(screen);
     ui.interact(screen, Id::unique(name), Sense::click())
 }
-/// Words that were cut short where they stand, opened in full.
+/// Words that were cut short where they stand, opened in full; or a page's address, where there is
+/// no browser to open it, for a phone's camera.
 pub(in crate::app) struct InFull {
     pub title: String,
     pub words: String,
+    pub code: Option<crate::account::QrMatrix>,
 }
 impl App {
+    /// Opens a page in the browser, or shows its address where there is none.
+    pub(super) fn open_page(&mut self, title: &str, url: &str) {
+        if crate::browser_here() && crate::open_external(url) {
+            return;
+        }
+        self.in_full = Some(InFull {
+            title: title.to_owned(),
+            words: tr!("Point your phone\u{2019}s camera at the code to open this page there.").into(),
+            code: crate::account::QrMatrix::new(url),
+        });
+    }
     /// The card with those words; a press anywhere, or Back, closes it.
     fn in_full_card(&mut self, ctx: &Context, screen: Rect) {
         let Some(reading) = &self.in_full else {
@@ -1468,14 +1480,20 @@ impl App {
                 );
                 job.sections[0].format.line_height = Some(25.);
                 let words = p.layout_job(job);
-                let above = 24. + title.size().y + 14.;
+                let code = reading.code.as_ref().map(|qr| (qr, 220_f32.min(w - 48.)));
+                let above = 24. + title.size().y + 14. + code.map_or(0., |(_, side)| side + 16.);
                 let room = screen.height() - bars.top - bars.bottom - 48.;
                 let h = (above + words.size().y + 26.).min(room);
                 let card = Rect::from_center_size(screen.center(), vec2(w, h));
                 shadow(&p, card, 26., C::from_black_alpha(140), 32, 12);
                 p.rect_filled(card, 26., C::from_rgba_unmultiplied(18, 19, 24, 248));
                 rim(&p, card, 26., edge(), sheen(), 1.);
+                let under = card.top() + 24. + title.size().y + 14.;
                 p.galley(card.min + vec2(24., 24.), title, WHITE);
+                if let Some((qr, side)) = code {
+                    let r = Rect::from_min_size(pos2(card.left() + 24., under), Vec2::splat(side));
+                    account_view::qr_code(&p, r, qr);
+                }
                 let body = Rect::from_min_max(
                     pos2(card.left() + 24., card.top() + above),
                     pos2(card.right() - 12., card.bottom() - 12.),
@@ -1495,6 +1513,8 @@ impl App {
                     });
                 close |= dark.clicked();
             });
+        // A remote's OK puts it away as Back does.
+        close |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if close {
             self.in_full = None;
         }

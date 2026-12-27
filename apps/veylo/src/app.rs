@@ -57,8 +57,9 @@ enum Msg {
     SavedRows(u64, Vec<(usize, String, Films)>),
     /// Every live shelf of this load has answered (or failed).
     RowsDone(u64),
-    /// A library reload: which one, the library, the history and the last title played.
-    Library(u64, Films, Vec<backend::Seen>, Option<Film>),
+    /// A library reload: which one, the library, the history and the last title played. None: the
+    /// store could not be read, and what is on screen stays.
+    Library(u64, Option<(Films, Vec<backend::Seen>, Option<Film>)>),
     Picks(u64, Films, Box<brain::Brain>),
     /// A projection fitted to the titles embedded since that ranking.
     PicksSpace(u64, Box<brain::Space>),
@@ -649,6 +650,7 @@ pub struct App {
     library_order: usize,
     /// Library's lists, kept until what they are made of changes.
     library_lists: Option<Arc<view::collection::LibraryLists>>,
+    downloads: view::collection::DownloadsHere,
     search_films: bool,
     search_short: bool,
     catalog_id: u64,
@@ -725,6 +727,8 @@ pub struct App {
     typed: bool,
     /// The number of this visit of a title's page: each has its own place on it.
     visit: u64,
+    /// The pages' pictures were let go for the film that plays.
+    rested: bool,
     /// Available app update from GitHub public releases, and where its pill is.
     update: Option<crate::updater::Release>,
     update_step: crate::updater::Step,
@@ -841,8 +845,9 @@ impl App {
             last_played: None,
             picks_saved_only: false,
             library_query: String::new(),
-            library_order: 0,
+            library_order: backend::shared_settings().library_order,
             library_lists: None,
+            downloads: Default::default(),
             search_films: false,
             search_short: false,
             catalog_id: 0,
@@ -850,9 +855,7 @@ impl App {
             accent: crate::light::LAMP,
             wash: None,
             picks: vec![],
-            duel: view::discovery::Duel::with_hide_watched(
-                backend::load_settings().picks_hide_watched,
-            ),
+            duel: Default::default(),
             reading: Default::default(),
             brain: None,
             picks_session: brain::new_night(),
@@ -894,6 +897,7 @@ impl App {
             in_full: None,
             typed: false,
             visit: 0,
+            rested: false,
             update: None,
             update_step: crate::updater::Step::Offer,
             addon_link: None,
@@ -1166,17 +1170,26 @@ impl App {
         self.library_asked.set(asked);
         self.jobs.run(async move {
             backend::flush_progress().await;
-            let (library, history) = tokio::join!(backend::library(), backend::viewing_history(),);
-            let history = history.unwrap_or_default();
+            let read = tokio::join!(backend::library(), backend::viewing_history());
+            let (Ok(library), Ok(mut history)) = read else {
+                return Msg::Library(asked, None);
+            };
+            let library = films(library);
+            // One copy of each title is held, the library's: the history says when.
+            let kept: std::collections::HashMap<_, _> = library
+                .iter()
+                .map(|m| ((m.kind.as_str(), m.id.as_str()), m))
+                .collect();
+            for s in &mut history {
+                let own = kept.get(&(s.media.kind.as_str(), s.media.id.as_str()));
+                if let Some(own) = own.copied().cloned() {
+                    s.media = own;
+                }
+            }
             // (Marking something watched is not playing it.)
             let last = history.iter().filter(|s| s.played > 0);
-            let last_played = last.max_by_key(|s| s.played).map(|s| Arc::new(s.media.clone()));
-            Msg::Library(
-                asked,
-                films(library.unwrap_or_default()),
-                history,
-                last_played,
-            )
+            let last_played = last.max_by_key(|s| s.played).map(|s| s.media.clone());
+            Msg::Library(asked, Some((library, history, last_played)))
         });
     }
     /// A library reload asked for earlier is still out.
@@ -1402,9 +1415,11 @@ impl App {
         // them when the new answer lands.
         self.searching = true;
         if record_history {
-            backend::remember_query(&mut self.history, &query);
+            backend::remember_query(&mut self.history, &query, self.vibe);
         }
         let vibe = self.vibe;
+        // (Worked out with the index's answer to these words, when that one is here.)
+        let beyond = self.beyond(&query);
         let jobs = self.jobs.clone();
         self.search_job = Some(backend::runtime().unwrap().spawn(async move {
             let mut wider = false;
@@ -1414,10 +1429,15 @@ impl App {
                     .await
                     .map(|list| (films(list), Vec::new()))
             } else {
-                let words = query.clone();
-                let beyond = tokio::task::spawn_blocking(move || finder::Beyond::of(&words))
-                    .await
-                    .unwrap_or_default();
+                let beyond = match beyond {
+                    Some(known) => known,
+                    None => {
+                        let words = query.clone();
+                        tokio::task::spawn_blocking(move || finder::Beyond::typed(&words))
+                            .await
+                            .unwrap_or_default()
+                    }
+                };
                 wider = beyond.unsure;
                 // Slower than the catalogs, so their answer does not wait for it; given up with
                 // this search, as everything in here is.
@@ -1462,6 +1482,7 @@ impl App {
         self.settle_page();
         self.visit += 1;
         if self.page == Page::Search {
+            self.keep_words();
             backend::remember_item(&mut self.history, &m);
         }
         self.sources = None;
@@ -1682,7 +1703,7 @@ impl App {
             self.last_played = self
                 .viewing_history
                 .first()
-                .map(|s| Arc::new(s.media.clone()));
+                .map(|s| s.media.clone());
         }
         let mut updated = Vec::with_capacity(self.library.len());
         for f in &self.library {
@@ -2312,6 +2333,13 @@ impl App {
         self.duel.reset();
         self.programme = None;
     }
+    /// The film that was opened is given up before any of it was seen: nothing of it is noted.
+    pub(in crate::app) fn give_up_film(&mut self) {
+        if let Some(p) = self.player.as_mut() {
+            p.unseen();
+        }
+        self.player_action(PlayerAction::Close);
+    }
     /// Carries out what the viewer asked for inside the player.
     fn player_action(&mut self, action: PlayerAction) {
         match action {
@@ -2533,7 +2561,10 @@ impl App {
                 }
                 // Only the newest reload: an older one that answers late would undo what came
                 // after it (a change saved meanwhile, a title forgotten).
-                Msg::Library(asked, list, history, last_played)
+                Msg::Library(asked, None) => {
+                    self.library_applied = self.library_applied.max(asked);
+                }
+                Msg::Library(asked, Some((list, history, last_played)))
                     if asked == self.library_asked.get() =>
                 {
                     self.library_applied = asked;
@@ -3215,9 +3246,11 @@ impl eframe::App for App {
             self.motion.hurry();
         }
         // The moments told have the keys and the pointer, whatever is under them.
-        let told = self.lights.as_mut().filter(|l| l.tells());
-        if let Some(prints) = told.and_then(view::Lights::prints) {
-            prints.hook(&mut raw_input.events);
+        if let Some(l) = self.lights.as_mut().filter(|l| l.covers()) {
+            match l.prints() {
+                Some(prints) => prints.hook(&mut raw_input.events),
+                None => l.hook(&mut raw_input.events),
+            }
         }
         let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
         if self.player.is_none() && dark {
@@ -3312,6 +3345,14 @@ impl eframe::App for App {
             self.open_video(target, "Test clip".into());
         }
         crate::picks_ai::hold(self.player.is_some() || self.opening);
+        // A set's memory is the film's for as long as it plays (see `art::Cache::let_go`).
+        let small = crate::is_tv() || cfg!(target_os = "android");
+        let plays = self.player.is_some() && self.lights.is_none();
+        if small && plays && !std::mem::replace(&mut self.rested, plays) {
+            self.art.let_go();
+            self.left_at.clear();
+        }
+        self.rested &= plays;
         #[cfg(target_os = "android")]
         self.poll_android(ctx);
         let account_update = self.account.poll();

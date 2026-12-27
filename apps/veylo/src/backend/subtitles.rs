@@ -636,7 +636,9 @@ pub async fn fetch_subtitle(url: &str) -> Result<String> {
 /// Download and validate one subtitle with an optional language hint (ISO 639-1/2 code or name)
 /// so legacy non-UTF-8 encodings decode using the right code page.
 pub async fn fetch_subtitle_for_lang(url: &str, lang: Option<&str>) -> Result<String> {
-    let mut req = json!({"op":"subtitle_file","url":url});
+    // (Only text, and only from where its add-on may point: see the core's `subtitles`.)
+    let mut req =
+        json!({"op":"subtitle_file","url":url,"allow_http":url.starts_with("http://")});
     if let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) {
         req["lang"] = json!(l);
     }

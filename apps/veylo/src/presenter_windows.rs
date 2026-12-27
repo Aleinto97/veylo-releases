@@ -128,19 +128,21 @@ pub fn unavailable_reason(software_adapter: Option<&str>) -> Option<String> {
 /// The display line's words: `layer` is `None` when the picture has no layer of its own (it is
 /// then always SDR), `Some(None)` when the display under the window was not found.
 pub fn summary_words(layer: Option<Option<DisplayHdr>>) -> (String, String) {
-    const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
     match layer {
-        None => ("SDR".into(), format!("{TONE_MAPPED} on this surface.")),
-        Some(None) => ("SDR".into(), format!("{TONE_MAPPED}: the display was not found.")),
+        None => ("SDR".into(), tr!("HDR is tone-mapped for this surface.").into()),
+        Some(None) => (
+            "SDR".into(),
+            tr!("HDR videos are tone-mapped to SDR: the display was not found.").into(),
+        ),
         Some(Some(d)) if !d.hdr => (
             "SDR".into(),
-            format!("{TONE_MAPPED}. Turn on Use HDR in the Windows display settings to play them in HDR10."),
+            tr!("HDR videos are tone-mapped to SDR. Turn on Use HDR in the Windows display settings to play them in HDR10.").into(),
         ),
         Some(Some(d)) if d.peak_nits > 0.0 => (
             "HDR10".into(),
-            format!("HDR videos play in HDR10 (display peak {:.0} nits).", d.peak_nits),
+            tr!("HDR videos play in HDR10 (display peak {:.0} nits).", d.peak_nits),
         ),
-        Some(Some(_)) => ("HDR10".into(), "HDR videos play in HDR10.".into()),
+        Some(Some(_)) => ("HDR10".into(), tr!("HDR videos play in HDR10.").into()),
     }
 }
 

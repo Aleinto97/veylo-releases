@@ -210,26 +210,20 @@ fn non_blank(s: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The tone-mapping curve a saved `rust_hdr_tone_map` names. `passthrough` sends the PQ / HLG
-/// signal out untouched, which only looks right on a surface in HDR; the
-/// player's egui surface is always SDR (`hdr_surface` false), so there it falls back to the
-/// default spline instead of showing a washed-out picture.
-pub fn tone_map(saved: &str, hdr_surface: bool) -> HdrToneMapMode {
+/// The tone-mapping curve a saved `rust_hdr_tone_map` names.
+pub fn tone_map(saved: &str) -> HdrToneMapMode {
     match saved.trim() {
         "bt2390" => HdrToneMapMode::Bt2390,
         "hable" => HdrToneMapMode::Hable,
         "reinhard" => HdrToneMapMode::Reinhard,
-        "passthrough" if hdr_surface => HdrToneMapMode::Passthrough,
         _ => HdrToneMapMode::Spline,
     }
 }
 
-/// The SDR output gamut a saved `rust_output_gamut` names. `auto` is Display P3 only on a
-/// screen known to be wide-gamut (`wide_screen`), Rec.709 otherwise.
-pub fn output_gamut(saved: &str, wide_screen: bool) -> OutputGamut {
+/// The SDR output gamut a saved `rust_output_gamut` names.
+pub fn output_gamut(saved: &str) -> OutputGamut {
     match saved.trim() {
         "p3" => OutputGamut::DisplayP3,
-        "auto" if wide_screen => OutputGamut::DisplayP3,
         _ => OutputGamut::Bt709,
     }
 }
@@ -240,16 +234,14 @@ pub fn output_gamut(saved: &str, wide_screen: bool) -> OutputGamut {
 pub fn render_settings(
     base: VideoRenderSettings,
     s: &Settings,
-    hdr_surface: bool,
-    wide_screen: bool,
 ) -> VideoRenderSettings {
     VideoRenderSettings {
-        hdr_tone_map: tone_map(&s.rust_hdr_tone_map, hdr_surface),
+        hdr_tone_map: tone_map(&s.rust_hdr_tone_map),
         hdr_target_nits: s.rust_hdr_target_nits,
         dynamic_peak: s.rust_dynamic_peak,
         contrast_recovery: s.rust_contrast_recovery,
         perceptual_gamut: s.rust_perceptual_gamut,
-        output_gamut: output_gamut(&s.rust_output_gamut, wide_screen),
+        output_gamut: output_gamut(&s.rust_output_gamut),
         sharpness: s.rust_sharpness,
         deband: s.rust_deband,
         ..base
@@ -710,7 +702,7 @@ mod tests {
             high_quality_scaling: true,
             ..VideoRenderSettings::default()
         };
-        let v = render_settings(base, &s, false, false);
+        let v = render_settings(base, &s);
         assert_eq!(
             (v.hdr_tone_map, v.output_gamut),
             (HdrToneMapMode::Hable, OutputGamut::DisplayP3)
@@ -728,13 +720,8 @@ mod tests {
         // Picture levels and scaling the session set stay.
         assert_eq!(v.brightness, 0.1);
         assert!(v.high_quality_scaling);
-        // The defaults: spline, Rec.709 on a screen not known to be wide.
-        let d = render_settings(
-            VideoRenderSettings::default(),
-            &Settings::default(),
-            false,
-            false,
-        );
+        // The defaults: spline, Rec.709.
+        let d = render_settings(VideoRenderSettings::default(), &Settings::default());
         assert_eq!(
             (d.hdr_tone_map, d.output_gamut),
             (HdrToneMapMode::Spline, OutputGamut::Bt709)
@@ -747,17 +734,16 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_needs_an_hdr_surface() {
-        assert_eq!(tone_map("passthrough", true), HdrToneMapMode::Passthrough);
-        // The SDR surface never shows the raw PQ signal.
-        assert_eq!(tone_map("passthrough", false), HdrToneMapMode::Spline);
-        assert_eq!(tone_map("bt2390", false), HdrToneMapMode::Bt2390);
-        assert_eq!(tone_map("reinhard", false), HdrToneMapMode::Reinhard);
-        assert_eq!(tone_map("aces", false), HdrToneMapMode::Spline);
-        assert_eq!(output_gamut("auto", true), OutputGamut::DisplayP3);
-        assert_eq!(output_gamut("auto", false), OutputGamut::Bt709);
-        assert_eq!(output_gamut("bt709", true), OutputGamut::Bt709);
-        assert_eq!(output_gamut("rec2020", true), OutputGamut::Bt709);
+    fn every_choice_does_something_of_its_own() {
+        let curves = crate::player::TONE_MAPS.map(|(k, _)| tone_map(k));
+        for (i, curve) in curves.iter().enumerate() {
+            assert!(!curves[..i].contains(curve), "{curve:?} twice");
+        }
+        // One kept from a version that had others.
+        assert_eq!(tone_map("passthrough"), HdrToneMapMode::Spline);
+        let gamuts = crate::player::OUTPUT_GAMUTS.map(|(k, _)| output_gamut(k));
+        assert_eq!(gamuts, [OutputGamut::Bt709, OutputGamut::DisplayP3]);
+        assert_eq!(output_gamut("auto"), OutputGamut::Bt709);
     }
 
     #[test]

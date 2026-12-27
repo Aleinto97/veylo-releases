@@ -1,5 +1,5 @@
 use super::*;
-mod account_view;
+pub(super) mod account_view;
 
 const TABS: [&str; 7] = [
     word!("All"),
@@ -60,20 +60,6 @@ const VIDEO_OUTPUTS: [(&str, &str); 3] = [
     ("gpu", word!("GPU")),
     ("direct", word!("Direct")),
 ];
-/// HDR tone-mapping curves the player knows (`backend::Settings::rust_hdr_tone_map`).
-const TONE_MAPS: [(&str, &str); 5] = [
-    ("spline", word!("Spline")),
-    ("bt2390", word!("BT.2390")),
-    ("hable", word!("Hable")),
-    ("reinhard", word!("Reinhard")),
-    ("passthrough", word!("Passthrough")),
-];
-/// SDR output gamuts (`backend::Settings::rust_output_gamut`).
-const GAMUTS: [(&str, &str); 3] = [
-    ("auto", word!("Auto")),
-    ("bt709", word!("Rec.709")),
-    ("p3", word!("P3")),
-];
 /// Max streaming bitrate cap choices (`backend::Settings::max_bitrate_mbps`).
 const BITRATES: [(&str, &str, Option<u32>); 7] = [
     ("auto", word!("Auto"), None),
@@ -115,34 +101,49 @@ const LEVEL_STEPS: [(f32, &str); 5] = [
     (0.75, "75%"),
     (1.0, "100%"),
 ];
-/// Hardware decoding 3-way choices (`backend::Settings::hwdec_mode`).
-const HWDEC_MODES: [(&str, &str); 3] = [
-    ("auto", word!("Auto")),
-    ("copy", word!("Copy")),
-    ("no", word!("Off")),
-];
 /// Embedded open-source licences shown in Privacy & About.
 const VEYLO_LICENSE: &str = include_str!("../../../../../LICENSE");
 const THIRD_PARTY_LICENSES: &str = include_str!("../../../../../THIRD_PARTY_LICENSES.md");
 
-fn nearest_step(val: f32, steps: &[(f32, &str)]) -> usize {
-    steps
-        .iter()
-        .enumerate()
-        .min_by(|(_, (a, _)), (_, (b, _))| (val - *a).abs().total_cmp(&(val - *b).abs()))
-        .map_or(0, |(i, _)| i)
+/// The step a value stands at; past the last one when it is between two (the player's own sheet has
+/// finer ones), so that no word is lit and any can be pressed.
+fn step_of(val: f32, steps: &[(f32, &str)]) -> usize {
+    let at = steps.iter().position(|(s, _)| (val - s).abs() < 0.01);
+    at.unwrap_or(steps.len())
 }
-fn bitrate_key(cap: Option<u32>) -> &'static str {
-    BITRATES
+/// What a setting does, and where it stands when that is no step of its own.
+fn about_step(about: &str, on_step: bool, now: impl std::fmt::Display) -> String {
+    if on_step {
+        about.to_owned()
+    } else {
+        format!("{about} {}", tr!("Now: {now}."))
+    }
+}
+fn bitrate_key(cap: Option<u32>) -> String {
+    match BITRATES.iter().find(|(_, _, v)| *v == cap) {
+        Some((k, _, _)) => (*k).to_owned(),
+        None => cap.unwrap_or(0).to_string(),
+    }
+}
+/// The caps to choose from: one set in an earlier version, which had others, stands among them for
+/// as long as it counts.
+fn bitrate_choices(cap: Option<u32>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = BITRATES
         .iter()
-        .find(|(_, _, v)| *v == cap)
-        .map_or("auto", |(k, _, _)| *k)
+        .map(|(k, n, _)| ((*k).into(), say(n).into()))
+        .collect();
+    if let Some(own) = cap.filter(|c| BITRATES.iter().all(|(_, _, v)| *v != Some(*c))) {
+        let lower = |(_, _, v): &(&str, &str, Option<u32>)| v.is_some_and(|v| v > 0 && v < own);
+        let at = BITRATES.iter().position(lower).unwrap_or(out.len());
+        out.insert(at, (own.to_string(), format!("{own} Mbps")));
+    }
+    out
 }
 fn parse_bitrate_key(key: &str) -> Option<u32> {
-    BITRATES
-        .iter()
-        .find(|(k, _, _)| *k == key)
-        .and_then(|(_, _, v)| *v)
+    match BITRATES.iter().find(|(k, _, _)| *k == key) {
+        Some((_, _, v)) => *v,
+        None => key.parse().ok(),
+    }
 }
 /// Every language the add-ons know, as (key, name).
 fn language_choices() -> Vec<(String, String)> {
@@ -356,7 +357,7 @@ fn download_line(d: &backend::DownloadEntry) -> String {
 /// Sorts anything that wraps a title by the library's order (0 keeps the given order).
 fn sort_by_order<T>(items: &mut [T], order: usize, media: impl Fn(&T) -> &Media) {
     match order {
-        1 => items.sort_by_cached_key(|t| media(t).name.to_lowercase()),
+        1 => items.sort_by_cached_key(|t| crate::atlas::fold(&media(t).title())),
         2 => items.sort_by_key(|t| year(media(t)).map_or((1, 0), |y| (0, -y))),
         3 => items.sort_by_key(|t| year(media(t)).map_or((1, 0), |y| (0, y))),
         _ => {}
@@ -397,12 +398,20 @@ fn taste(lib: &[Film]) -> (usize, usize, usize, Option<String>) {
         top,
     )
 }
+/// The finished downloads as they were last looked at (see [`App::downloads_here`]).
+#[derive(Default)]
+pub(in crate::app) struct DownloadsHere {
+    asked: (u64, i64),
+    keys: Vec<String>,
+    number: u64,
+}
 /// What Library's lists were built from (see [`LibraryLists`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) struct ListsKey {
     library: u64,
     history: u64,
-    downloads: (u64, i64),
+    /// The finished downloads on this device, by number (see [`App::downloads_here`]).
+    downloads: u64,
     filter: usize,
     order: usize,
     query: String,
@@ -421,7 +430,7 @@ pub(in crate::app) struct LibraryLists {
     downloads: Vec<backend::DownloadEntry>,
     saved: Films,
     history: Vec<backend::Seen>,
-    week: Vec<(backend::Seen, Film)>,
+    week: Vec<backend::Seen>,
     months: Vec<(String, Films)>,
 }
 impl LibraryLists {
@@ -461,35 +470,26 @@ impl LibraryLists {
             downloads.len(),
         ];
         let (f, order) = (key.filter, key.order);
-        let words: Vec<&str> = key.query.split_whitespace().collect();
+        // What the page shows is what is found: the title in the interface's language and the
+        // catalog's, accents or not, and the genre by the name it goes by here.
+        let words = crate::atlas::fold(&key.query);
+        let words: Vec<&str> = words.split_whitespace().collect();
         let fits = |hay: String| {
-            let hay = hay.to_lowercase();
+            let hay = crate::atlas::fold(&hay);
             words.iter().all(|w| hay.contains(w))
         };
-        let text_match = |m: &Media| {
-            words.is_empty()
-                || fits(format!(
-                    "{} {} {} {}",
-                    m.name,
-                    m.title(),
-                    m.year,
-                    m.genres.join(" ")
-                ))
+        let of = |m: &Media| {
+            let genres: Vec<&str> = m.genres.iter().flat_map(|g| [g.as_str(), say(g)]).collect();
+            format!("{} {} {} {}", m.name, m.title(), m.year, genres.join(" "))
         };
-        let mut dl: Vec<backend::DownloadEntry> = downloads
+        let text_match = |m: &Media| words.is_empty() || fits(of(m));
+        let dl: Vec<backend::DownloadEntry> = downloads
             .into_iter()
             .filter(|d| {
-                words.is_empty()
-                    || fits(format!(
-                        "{} {} {} {}",
-                        d.title,
-                        d.subtitle,
-                        d.media.year,
-                        d.media.genres.join(" ")
-                    ))
+                let own = || format!("{} {} {}", d.title, d.subtitle, of(&d.media));
+                words.is_empty() || fits(own())
             })
             .collect();
-        sort_by_order(&mut dl, order, |d| &d.media);
         let mut saved: Films = saved_all
             .into_iter()
             .filter(|m| lib_matches(m, f) && text_match(m))
@@ -504,19 +504,13 @@ impl LibraryLists {
         let mut months: Vec<(String, Films)> = Vec::new();
         for s in &history {
             if is_this_week(s.at, now) {
-                week.push((s.clone(), Arc::new(s.media.clone())));
+                week.push(s.clone());
                 continue;
             }
             let label = month_group_label(s.at);
-            let arc = Arc::new(s.media.clone());
             match months.iter_mut().find(|(l, _)| *l == label) {
-                Some((_, list)) => list.push(arc),
-                None => months.push((label, vec![arc])),
-            }
-        }
-        if order != 0 {
-            for (_, items) in &mut months {
-                sort_by_order(items, order, |m| m);
+                Some((_, list)) => list.push(s.media.clone()),
+                None => months.push((label, vec![s.media.clone()])),
             }
         }
         Self {
@@ -626,7 +620,7 @@ fn month_group_label(seen_at: i64) -> String {
     if seen_at <= 0 {
         return tr!("Earlier").to_owned();
     }
-    let (y, m, _, _) = backend::civil(seen_at);
+    let (y, m, _, _) = backend::civil(seen_at + backend::local_offset(seen_at));
     format!("{} {y}", say(backend::month_name(m)))
 }
 
@@ -668,6 +662,20 @@ fn work(ctx: &Context) -> Shared {
     })
 }
 impl App {
+    /// The number of the list of finished downloads on this device: another one when it changed. A
+    /// file removed behind the app's back is noticed within a few seconds.
+    fn downloads_here(&mut self, now: i64) -> u64 {
+        let asked = (backend::downloads_revision(), now / 5);
+        if self.downloads.asked != asked {
+            self.downloads.asked = asked;
+            let keys: Vec<String> = backend::list_downloads().into_iter().map(|d| d.key).collect();
+            if self.downloads.keys != keys {
+                self.downloads.keys = keys;
+                self.downloads.number += 1;
+            }
+        }
+        self.downloads.number
+    }
     /// Library's lists for the filter `f`, the order and the words, from the cache while the
     /// library, the history, the downloads and the hour stay the same.
     fn library_lists(&mut self, f: usize, order: usize, query: &str) -> Arc<LibraryLists> {
@@ -675,8 +683,7 @@ impl App {
         let key = ListsKey {
             library: self.library.revision(),
             history: self.viewing_history.revision(),
-            // A file removed behind the app's back is noticed within a few seconds.
-            downloads: (backend::downloads_revision(), now / 5),
+            downloads: self.downloads_here(now),
             filter: f,
             order,
             query: query.to_owned(),
@@ -752,12 +759,11 @@ impl App {
         &mut self,
         ui: &mut Ui,
         seen: &backend::Seen,
-        film: &Film,
         size: Vec2,
         now: i64,
         armed: &mut Option<String>,
     ) -> bool {
-        let f = film.clone();
+        let f = seen.media.clone();
         let card_id = format!("week-{}", f.key());
         let (outer, resp) = ui.allocate_exact_size(size, Sense::click());
         if !ui.is_rect_visible(outer.expand(24.)) {
@@ -851,15 +857,14 @@ impl App {
             ring(p, r, 14.);
         }
 
-        let show_corner = is_armed
-            || pointer_in
-            || resp.has_focus()
-            || cfg!(target_os = "android")
-            || ui.input(|i| i.any_touches());
+        let show_corner = is_armed || pointer_in || corner_wanted(ui, &resp);
+        if !is_armed && delete_pressed(ui, &resp) {
+            *armed = Some(card_id.clone());
+        }
         let mut removed = false;
         let mut corner_hit = false;
         if show_corner {
-            let cid = resp.id.with("wk-corner");
+            let cid = resp.id.with(CORNER);
             if is_armed {
                 let keep = card_orb(
                     ui,
@@ -1033,7 +1038,7 @@ impl App {
                         Some(filtered_saved.len()),
                     );
                     // As many as the duel would show: it leaves out what "Hide watched" hides.
-                    let hide = self.duel.hide_watched;
+                    let hide = backend::shared_settings().picks_hide_watched;
                     let pickable = filtered_saved.iter().filter(|m| !hide || !m.watched);
                     if pickable.count() >= 2 {
                         let pick_pill = Pill::new(tr!("Pick from Saved"))
@@ -1049,6 +1054,10 @@ impl App {
                         sort(ui, &mut order);
                     }
                 });
+                if !beside && f == 5 {
+                    ui.add_space(10.);
+                    ui.horizontal_wrapped(|ui| sort(ui, &mut order));
+                }
                 ui.add_space(6.);
                 if let Some(m) =
                     self.removable_grid(ui, "saved", filtered_saved, tr!("Unsave"), &mut armed)
@@ -1078,16 +1087,15 @@ impl App {
                         ui.push_id(("week-row", ri), |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
-                                for (s, film) in row {
+                                for s in row {
                                     if self.week_card(
                                         ui,
                                         s,
-                                        film,
                                         vec2(card_w, card_h),
                                         now,
                                         &mut armed,
                                     ) {
-                                        to_forget = Some(film.clone());
+                                        to_forget = Some(s.media.clone());
                                     }
                                 }
                             });
@@ -1145,7 +1153,10 @@ impl App {
                 }
                 ui.add_space(28.);
             }
-            self.library_order = order;
+            if self.library_order != order {
+                self.library_order = order;
+                backend::update_settings(|s| s.library_order = order);
+            }
         });
 
         arm(ui.ctx(), armed);
@@ -1331,15 +1342,42 @@ impl App {
                             (backend::DownloadState::Running, None) => {
                                 line13(ui, tr!("Downloading"), GREY)
                             }
+                            (backend::DownloadState::Waiting, _) => {
+                                line13(ui, tr!("Waiting for its turn"), GREY)
+                            }
                             (backend::DownloadState::Failed(why), _) => line13(ui, why, AMBER),
                         }
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.;
                         match &job.state {
-                            backend::DownloadState::Running => {
-                                if activate(pill(ui, MIST, small(tr!("Cancel"), &icons::CLOSE))) {
-                                    backend::cancel_download(&job.key);
+                            backend::DownloadState::Waiting | backend::DownloadState::Running => {
+                                // What is here already goes with it: asked first, once there is
+                                // enough of it to be sorry for.
+                                let ask = format!("cancel-download:{}", job.key);
+                                if armed(ui.ctx()).as_ref() == Some(&ask) {
+                                    ui.spacing_mut().item_spacing.x = 6.;
+                                    if sure(confirm(ui, tr!("Cancel"))) {
+                                        arm(ui.ctx(), None);
+                                        backend::cancel_download(&job.key);
+                                    }
+                                    let keep = Orb {
+                                        size: 36.,
+                                        ..Default::default()
+                                    };
+                                    if activate(orb(ui, MIST, &icons::CLOSE, tr!("Keep"), keep)) {
+                                        arm(ui.ctx(), None);
+                                    }
+                                } else if activate(pill(
+                                    ui,
+                                    MIST,
+                                    small(tr!("Cancel"), &icons::CLOSE),
+                                )) {
+                                    if job.downloaded > 50_000_000 {
+                                        arm(ui.ctx(), Some(ask));
+                                    } else {
+                                        backend::cancel_download(&job.key);
+                                    }
                                 }
                                 ui.ctx().request_repaint_after(Duration::from_secs(1));
                             }
@@ -1364,9 +1402,8 @@ impl App {
     /// The first catalog row with something new for the library, as a shelf for tonight.
     /// `shown` holds the titles the sections above already list.
     fn tonight(&mut self, ui: &mut Ui, shown: &HashSet<String>) {
-        let mut hidden: HashSet<String> = self.library.iter().map(|m| m.key()).collect();
-        hidden.extend(shown.iter().cloned());
-        let row: Option<Films> = consider_for_tonight(self.rows.values().map(|(_, r)| r), &hidden);
+        let hidden = |m: &Media| self.kept(&m.kind, &m.id).is_some() || shown.contains(&m.key());
+        let row: Option<Films> = consider_for_tonight(self.rows.values().map(|(_, r)| r), hidden);
         if let Some(row) = row {
             // The shared shelf keeps the spacing it has on every other page.
             ui.scope(|ui| {
@@ -1633,10 +1670,7 @@ impl App {
             backend::update_settings(|s| s.subtitle_language = Some(key).filter(|k| !k.is_empty()));
         }
         rule(ui);
-        let br_opts: Vec<(String, String)> = BITRATES
-            .iter()
-            .map(|(k, n, _)| ((*k).into(), say(n).into()))
-            .collect();
+        let br_opts = bitrate_choices(cfg.max_bitrate_mbps);
         let br_about = match backend::connection_mbps() {
             Some(mbps) if mbps > 0.5 => tr!(
                 "Cap Smart Play stream bitrate. Auto matches your connection (recently ~{:.0} Mbps).",
@@ -1650,7 +1684,7 @@ impl App {
             tr!("Max streaming bitrate"),
             &br_about,
             &br_opts,
-            bitrate_key(cfg.max_bitrate_mbps),
+            &bitrate_key(cfg.max_bitrate_mbps),
         ) {
             let cap = parse_bitrate_key(&key);
             backend::update_settings(|s| s.max_bitrate_mbps = cap);
@@ -1668,12 +1702,15 @@ impl App {
         }
         rule(ui);
         let dlg_labels: Vec<&str> = DIALOGUE_STEPS.iter().map(|(_, n)| *n).collect();
-        let dlg_idx = nearest_step(cfg.rust_dialogue_boost_db, &DIALOGUE_STEPS);
+        let dlg_idx = step_of(cfg.rust_dialogue_boost_db, &DIALOGUE_STEPS);
+        let dlg_about = tr!("Lift the centre dialogue channel on surround tracks.");
+        let db = cfg.rust_dialogue_boost_db;
+        let on_step = dlg_idx < DIALOGUE_STEPS.len();
         row(
             ui,
             "dialogue-boost",
             tr!("Dialogue boost"),
-            tr!("Lift the centre dialogue channel on surround tracks."),
+            &about_step(dlg_about, on_step, format!("+{db:.0} dB")),
             |ui| {
                 if let Some(i) = segmented(ui, "dialogue-boost", &dlg_labels, dlg_idx, true) {
                     let db = DIALOGUE_STEPS[i].0;
@@ -1739,30 +1776,22 @@ impl App {
         ) {
             backend::update_settings(|s| s.say_again = on);
         }
-        rule(ui);
-        let hw_labels: Vec<&str> = HWDEC_MODES.iter().map(|(_, n)| *n).collect();
-        let hw_idx = HWDEC_MODES
-            .iter()
-            .position(|(k, _)| *k == cfg.hwdec_mode)
-            .unwrap_or(0);
-        row(
-            ui,
-            "hardware",
-            tr!("Hardware video decoding"),
-            if crate::is_tv() {
-                // No I key on a remote.
-                tr!("Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding.")
-            } else {
-                tr!("Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.")
-            },
-            |ui| {
-                if let Some(i) = segmented(ui, "hardware", &hw_labels, hw_idx, true) {
-                    let mode = HWDEC_MODES[i].0;
-                    self.hardware = mode != "no";
-                    backend::update_settings(|s| s.hwdec_mode = mode.into());
-                }
-            },
-        );
+        // Where nothing else decodes films there is nothing to switch off.
+        if backend::plays_in_software() || cfg.hwdec_mode == "no" {
+            rule(ui);
+            if let Some(on) = switch_row(
+                ui,
+                "hardware",
+                tr!("Hardware video decoding"),
+                tr!("Off decodes films on the processor, for a graphics driver that shows them wrong. It takes a fast computer."),
+                cfg.hwdec_mode != "no",
+                ["On", "Off"],
+            ) {
+                self.hardware = on;
+                let mode = if on { "auto" } else { "no" };
+                backend::update_settings(|s| s.hwdec_mode = mode.into());
+            }
+        }
         rule(ui);
         // A television has no disk to spare for it (`playback::config::television_memory`).
         if !crate::is_tv() {
@@ -1835,6 +1864,10 @@ impl App {
                 self.notify(tr!("Motion preference applies to this session only."));
             }
         }
+        if cfg!(target_os = "android") || crate::is_tv() {
+            // No window to drop a file onto, and no path of another app's that opens.
+            return;
+        }
         rule(ui);
         // The field takes what the row can spare, measured here so the row's own
         // measurement of its controls stays stable.
@@ -1867,7 +1900,7 @@ impl App {
                 let hit = ui
                     .add_enabled_ui(ready, |ui| activate(pill(ui, MIST, play)))
                     .inner;
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let enter = entered(ui, &field);
                 if (hit || enter) && ready {
                     let path = self.path.trim().trim_matches(|c| c == '"' || c == '\'');
                     self.local(&std::path::PathBuf::from(path));
@@ -1899,8 +1932,19 @@ impl App {
     /// Picture and discovery preferences, with what this screen can do with HDR said plainly.
     fn display_body(&mut self, ui: &mut Ui) {
         let cfg = backend::shared_settings();
-        let (name, about) = crate::display::summary(crate::display::screen());
-        let status = format!("{name} \u{b7} {about}");
+        // (Asked of the system once a second: on Windows that takes longer than a frame.)
+        let asked = Id::unique("veylo-display-line");
+        let now = ui.input(|i| i.time);
+        let kept = ui.data(|d| d.get_temp::<(f64, String)>(asked));
+        let status = match kept.filter(|(at, _)| now - at < 1.) {
+            Some((_, status)) => status,
+            None => {
+                let (name, about) = crate::display::summary(crate::display::screen());
+                let status = format!("{name} \u{b7} {about}");
+                ui.data_mut(|d| d.insert_temp(asked, (now, status.clone())));
+                status
+            }
+        };
         ui.add_space(12.);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
@@ -1949,126 +1993,9 @@ impl App {
             }
             rule(ui);
         }
-        let curves: Vec<(String, String)> = TONE_MAPS
-            .iter()
-            .map(|(k, n)| ((*k).into(), say(n).into()))
-            .collect();
-        if let Some(key) = choice_row(
-            ui,
-            "tone-map",
-            tr!("HDR tone mapping"),
-            tr!("How HDR highlights are fitted to a screen that cannot show them. Spline suits most films."),
-            &curves,
-            &cfg.rust_hdr_tone_map,
-        ) {
-            if backend::is_rust_tone_map(&key) {
-                backend::update_settings(|s| s.rust_hdr_tone_map = key);
-            }
+        if crate::gpu::picture().any {
+            self.picture_rows(ui, &cfg);
         }
-        rule(ui);
-        let nits_labels: Vec<&str> = HDR_NITS.iter().map(|(_, n)| *n).collect();
-        let nits_idx = nearest_step(cfg.rust_hdr_target_nits, &HDR_NITS);
-        row(
-            ui,
-            "hdr-target-nits",
-            tr!("HDR target brightness (nits)"),
-            tr!("Reference peak brightness HDR highlights are tone-mapped to (203 nits is SDR reference white)."),
-            |ui| {
-                if let Some(i) = segmented(ui, "hdr-target-nits", &nits_labels, nits_idx, true) {
-                    let nits = HDR_NITS[i].0;
-                    backend::update_settings(|s| s.rust_hdr_target_nits = nits);
-                }
-            },
-        );
-        rule(ui);
-        // Only the gl renderer measures the scene; on wgpu these two would do nothing (the
-        // player's Picture sheet leaves them out as well).
-        if crate::gpu::running() != Some(crate::gpu::Backend::Wgpu) {
-            if let Some(on) = switch_row(
-                ui,
-                "dynamic-peak",
-                tr!("Dynamic peak detection"),
-                tr!("Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata."),
-                cfg.rust_dynamic_peak,
-                ["On", "Off"],
-            ) {
-                backend::update_settings(|s| s.rust_dynamic_peak = on);
-            }
-            rule(ui);
-            let cr_labels: Vec<&str> = CONTRAST_STEPS.iter().map(|(_, n)| *n).collect();
-            let cr_idx = nearest_step(cfg.rust_contrast_recovery, &CONTRAST_STEPS);
-            row(
-                ui,
-                "contrast-recovery",
-                tr!("HDR contrast recovery"),
-                tr!("Preserve local highlight contrast after tone-mapping."),
-                |ui| {
-                    if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
-                        let v = CONTRAST_STEPS[i].0;
-                        backend::update_settings(|s| s.rust_contrast_recovery = v);
-                    }
-                },
-            );
-            rule(ui);
-        }
-        if let Some(on) = switch_row(
-            ui,
-            "oklab-gamut",
-            tr!("Perceptual gamut mapping (Oklab)"),
-            tr!("Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping."),
-            cfg.rust_perceptual_gamut,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.rust_perceptual_gamut = on);
-        }
-        rule(ui);
-        let gamuts: Vec<&str> = GAMUTS.iter().map(|(_, n)| *n).collect();
-        let at = GAMUTS
-            .iter()
-            .position(|(k, _)| *k == cfg.rust_output_gamut)
-            .unwrap_or(0);
-        row(
-            ui,
-            "gamut",
-            tr!("SDR colour gamut"),
-            tr!("Auto uses Display P3 on a wide-gamut screen."),
-            |ui| {
-                if let Some(i) = segmented(ui, "gamut", &gamuts, at, true) {
-                    let key = GAMUTS[i].0;
-                    backend::update_settings(|s| s.rust_output_gamut = key.into());
-                }
-            },
-        );
-        rule(ui);
-        let lvl_labels: Vec<&str> = LEVEL_STEPS.iter().map(|(_, n)| *n).collect();
-        let sharp_idx = nearest_step(cfg.rust_sharpness, &LEVEL_STEPS);
-        row(
-            ui,
-            "cas-sharpness",
-            tr!("CAS sharpness"),
-            tr!("Contrast Adaptive Sharpening filter during video playback."),
-            |ui| {
-                if let Some(i) = segmented(ui, "cas-sharpness", &lvl_labels, sharp_idx, true) {
-                    let v = LEVEL_STEPS[i].0;
-                    backend::update_settings(|s| s.rust_sharpness = v);
-                }
-            },
-        );
-        rule(ui);
-        let deband_idx = nearest_step(cfg.rust_deband, &LEVEL_STEPS);
-        row(
-            ui,
-            "deband",
-            tr!("Deband"),
-            tr!("Smooth compression colour banding in dark gradients."),
-            |ui| {
-                if let Some(i) = segmented(ui, "deband", &lvl_labels, deband_idx, true) {
-                    let v = LEVEL_STEPS[i].0;
-                    backend::update_settings(|s| s.rust_deband = v);
-                }
-            },
-        );
-        rule(ui);
         if let Some(on) = switch_row(
             ui,
             "better-posters",
@@ -2091,7 +2018,6 @@ impl App {
             ["On", "Off"],
         ) {
             backend::update_settings(|s| s.picks_hide_watched = on);
-            self.duel.hide_watched = on;
             self.programme = None;
         }
         rule(ui);
@@ -2140,42 +2066,128 @@ impl App {
             self.notify(tr!("Learned taste reset."));
         }
     }
-    /// Watch history portability, diagnostics, licences, policy and credits.
-    fn about_body(&mut self, ui: &mut Ui) {
-        let cfg = backend::shared_settings();
-        let shared = work(ui.ctx());
-        // The update the pill offers stays here after Later.
-        if let Some(release) = self.update.clone() {
-            let step = &self.update_step;
-            let (line, action) =
-                crate::updater::pill_copy(step, &release.version, crate::updater::progress());
-            let working = *step == crate::updater::Step::Working;
-            let mut start = false;
-            row(ui, "app-update", tr!("App update"), &line, |ui| {
-                let it = small(action, &icons::DOWNLOAD).look(Look::Accent);
-                if activate(ui.add_enabled_ui(!working, |ui| pill(ui, MIST, it)).inner) {
-                    start = true;
+    /// How our own renderer shows the picture (the player's Picture sheet has the same ones).
+    fn picture_rows(&mut self, ui: &mut Ui, cfg: &backend::Settings) {
+        use crate::player::{OUTPUT_GAMUTS, TONE_MAPS};
+        let curves: Vec<(String, String)> = TONE_MAPS
+            .iter()
+            .map(|(k, n)| ((*k).into(), say(n).into()))
+            .collect();
+        if let Some(key) = choice_row(
+            ui,
+            "tone-map",
+            tr!("HDR tone mapping"),
+            tr!("How HDR highlights are fitted to a screen that cannot show them. Spline suits most films."),
+            &curves,
+            &cfg.rust_hdr_tone_map,
+        ) {
+            if backend::is_rust_tone_map(&key) {
+                backend::update_settings(|s| s.rust_hdr_tone_map = key);
+            }
+        }
+        rule(ui);
+        // A value of a few steps to choose from.
+        let steps = |ui: &mut Ui,
+                     key: &str,
+                     label: &str,
+                     about: &str,
+                     (now, shown): (f32, String),
+                     steps: &[(f32, &'static str)],
+                     set: fn(&mut backend::Settings, f32)| {
+            let words: Vec<&str> = steps.iter().map(|(_, n)| *n).collect();
+            let at = step_of(now, steps);
+            row(ui, key, label, &about_step(about, at < steps.len(), shown), |ui| {
+                if let Some(i) = segmented(ui, key, &words, at, true) {
+                    backend::update_settings(|s| set(s, steps[i].0));
                 }
             });
-            if start {
-                self.start_update();
+            rule(ui);
+        };
+        let percent = |v: f32| (v, format!("{:.0}%", v * 100.));
+        let nits = cfg.rust_hdr_target_nits;
+        steps(
+            ui,
+            "hdr-target-nits",
+            tr!("HDR target brightness (nits)"),
+            tr!("Reference peak brightness HDR highlights are tone-mapped to (203 nits is SDR reference white)."),
+            (nits, format!("{nits:.0}")),
+            &HDR_NITS,
+            |s, v| s.rust_hdr_target_nits = v,
+        );
+        if crate::gpu::picture().shader {
+            if let Some(on) = switch_row(
+                ui,
+                "dynamic-peak",
+                tr!("Dynamic peak detection"),
+                tr!("Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata."),
+                cfg.rust_dynamic_peak,
+                ["On", "Off"],
+            ) {
+                backend::update_settings(|s| s.rust_dynamic_peak = on);
             }
             rule(ui);
-        }
-        if !cfg!(target_os = "android") && !crate::is_tv() {
-            row(
+            steps(
                 ui,
-                "keyboard-shortcuts",
-                tr!("Keyboard shortcuts"),
-                tr!("View keyboard shortcuts for browsing, search and playback (or press ? anytime)."),
-                |ui| {
-                    if activate(pill(ui, MIST, small(tr!("View"), &icons::KEYBOARD))) {
-                        self.shortcuts_open = true;
-                    }
-                },
+                "contrast-recovery",
+                tr!("HDR contrast recovery"),
+                tr!("Preserve local highlight contrast after tone-mapping."),
+                percent(cfg.rust_contrast_recovery),
+                &CONTRAST_STEPS,
+                |s, v| s.rust_contrast_recovery = v,
             );
-            rule(ui);
         }
+        if let Some(on) = switch_row(
+            ui,
+            "oklab-gamut",
+            tr!("Perceptual gamut mapping (Oklab)"),
+            tr!("Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping."),
+            cfg.rust_perceptual_gamut,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.rust_perceptual_gamut = on);
+        }
+        rule(ui);
+        let gamuts: Vec<&str> = OUTPUT_GAMUTS.iter().map(|(_, n)| *n).collect();
+        let at = OUTPUT_GAMUTS
+            .iter()
+            .position(|(k, _)| *k == cfg.rust_output_gamut)
+            .unwrap_or(0);
+        row(
+            ui,
+            "gamut",
+            tr!("SDR colour gamut"),
+            tr!("Rec.709 suits most screens. Display P3 is for a wide-gamut screen that nothing else manages the colours of."),
+            |ui| {
+                if let Some(i) = segmented(ui, "gamut", &gamuts, at, true) {
+                    let key = OUTPUT_GAMUTS[i].0;
+                    backend::update_settings(|s| s.rust_output_gamut = key.into());
+                }
+            },
+        );
+        rule(ui);
+        if crate::gpu::picture().shader {
+            steps(
+                ui,
+                "cas-sharpness",
+                tr!("CAS sharpness"),
+                tr!("Contrast Adaptive Sharpening filter during video playback."),
+                percent(cfg.rust_sharpness),
+                &LEVEL_STEPS,
+                |s, v| s.rust_sharpness = v,
+            );
+            steps(
+                ui,
+                "deband",
+                tr!("Deband"),
+                tr!("Smooth compression colour banding in dark gradients."),
+                percent(cfg.rust_deband),
+                &LEVEL_STEPS,
+                |s, v| s.rust_deband = v,
+            );
+        }
+    }
+    /// The history out of Veylo and into it.
+    fn history_rows(&mut self, ui: &mut Ui, shared: &Shared) {
         let hist_open_id = Id::unique("veylo-hist-import-open");
         let mut hist_open = ui
             .data(|d| d.get_temp::<bool>(hist_open_id))
@@ -2274,6 +2286,47 @@ impl App {
         }
         ui.data_mut(|d| d.insert_temp(hist_open_id, hist_open));
         rule(ui);
+    }
+    /// Watch history portability, diagnostics, licences, policy and credits.
+    fn about_body(&mut self, ui: &mut Ui) {
+        let cfg = backend::shared_settings();
+        let shared = work(ui.ctx());
+        // The update the pill offers stays here after Later.
+        if let Some(release) = self.update.clone() {
+            let step = &self.update_step;
+            let (line, action) =
+                crate::updater::pill_copy(step, &release.version, crate::updater::progress());
+            let working = *step == crate::updater::Step::Working;
+            let mut start = false;
+            row(ui, "app-update", tr!("App update"), &line, |ui| {
+                let it = small(action, &icons::DOWNLOAD).look(Look::Accent);
+                if activate(ui.add_enabled_ui(!working, |ui| pill(ui, MIST, it)).inner) {
+                    start = true;
+                }
+            });
+            if start {
+                self.start_update();
+            }
+            rule(ui);
+        }
+        if !cfg!(target_os = "android") && !crate::is_tv() {
+            row(
+                ui,
+                "keyboard-shortcuts",
+                tr!("Keyboard shortcuts"),
+                tr!("View keyboard shortcuts for browsing, search and playback (or press ? anytime)."),
+                |ui| {
+                    if activate(pill(ui, MIST, small(tr!("View"), &icons::KEYBOARD))) {
+                        self.shortcuts_open = true;
+                    }
+                },
+            );
+            rule(ui);
+        }
+        // (Copied and pasted, neither of which a television can: the account brings the history.)
+        if !crate::is_tv() {
+            self.history_rows(ui, &shared);
+        }
         if let Some(on) = switch_row(
             ui,
             "diagnostics-opt-in",
@@ -2296,7 +2349,8 @@ impl App {
             tr!("Inspect or copy a redacted report of recent playback and app events."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
-                if activate(pill(ui, MIST, small(tr!("Copy report"), &icons::COPY))) {
+                let copies = !crate::is_tv();
+                if copies && activate(pill(ui, MIST, small(tr!("Copy report"), &icons::COPY))) {
                     let report = backend::diagnostic_report();
                     if crate::account::copy_to_clipboard(ui.ctx(), "Veylo diagnostics", &report) {
                         self.notify(tr!("Redacted diagnostics copied."));
@@ -2317,13 +2371,23 @@ impl App {
                 }
             },
         );
+        let made = Id::unique("veylo-diag-report");
+        if !diag_open {
+            ui.data_mut(|d| d.remove_temp::<Arc<String>>(made));
+        }
         if diag_open {
             drawer(ui, |ui| {
-                let report = backend::diagnostic_report();
+                // As it was when it was opened: making it reads files and runs over every line.
+                let kept = ui.data(|d| d.get_temp::<Arc<String>>(made));
+                let report = kept.unwrap_or_else(|| {
+                    let report = Arc::new(backend::diagnostic_report());
+                    ui.data_mut(|d| d.insert_temp(made, report.clone()));
+                    report
+                });
                 tvnav::reading_box(ui, "veylo-diag-scroll", 220., |ui| {
                     ui.add(
                         Label::new(
-                            RichText::new(report)
+                            RichText::new(report.as_str())
                                 .font(FontId::monospace(11.5))
                                 .color(SYNOPSIS),
                         )
@@ -2405,7 +2469,7 @@ impl App {
             tr!("How Veylo handles your data."),
             |ui| {
                 if activate(pill(ui, MIST, small(tr!("Open policy"), &icons::LINK))) {
-                    crate::open_external(PRIVACY_URL);
+                    self.open_page(tr!("Privacy policy"), PRIVACY_URL);
                 }
             },
         );
@@ -2417,7 +2481,7 @@ impl App {
             tr!("This product uses the TMDB API but is not endorsed or certified by TMDB. IMDb, Rotten Tomatoes and Metacritic and their logos are trademarks of their owners, who do not endorse Veylo. TV data from TVmaze.com (CC BY-SA 4.0). The search index is made from Wikidata (CC0); biographies come from Wikipedia (CC BY-SA 4.0) and portraits from Wikimedia Commons. Veylo is independent and not affiliated with or endorsed by Stremio."),
             |ui| {
                 if activate(pill(ui, MIST, small(tr!("TVmaze.com"), &icons::LINK))) {
-                    crate::open_external(TVMAZE_URL);
+                    self.open_page("TVmaze.com", TVMAZE_URL);
                 }
             },
         );
@@ -2439,6 +2503,7 @@ impl App {
             ui.add_space(15.);
         }
         let mut start: Option<(addons::Row, bool)> = None;
+        let mut configure: Option<(String, String)> = None;
         for (i, row) in self.providers.iter().enumerate() {
             if i > 0 {
                 rule(ui);
@@ -2504,7 +2569,7 @@ impl App {
                                 if row.configurable {
                                     let cfg_btn = small(tr!("Configure"), &icons::SLIDERS);
                                     if activate(pill(ui, MIST, cfg_btn)) {
-                                        row.open_configure();
+                                        configure = row.configure_url().map(|u| (row.name.clone(), u));
                                     }
                                 }
                                 if let Some(update) = &row.update {
@@ -2557,6 +2622,9 @@ impl App {
                 }
             }
         });
+        if let Some((name, page)) = configure {
+            self.open_page(&name, &page);
+        }
         if let Some((row, remove)) = start {
             if let Ok(mut w) = shared.lock() {
                 w.busy = Some(row.key());
@@ -2586,19 +2654,22 @@ impl App {
                         .font(strong(15.))
                         .color(WHITE),
                 );
-                if let Some(i) = segmented(
-                    ui,
-                    "addon-setup-tabs",
-                    &[
-                        word!("Link"),
-                        word!("Bundle"),
-                        word!("Stremio"),
-                        word!("Directory"),
-                    ],
-                    setup_tab,
-                    true,
-                ) {
-                    setup_tab = i;
+                // (A bundle is pasted, and a television has nothing to paste from.)
+                let ways: Vec<(usize, &str)> = [
+                    word!("Link"),
+                    word!("Bundle"),
+                    word!("Stremio"),
+                    word!("Directory"),
+                ]
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1 || !crate::is_tv())
+                .collect();
+                let words: Vec<&str> = ways.iter().map(|(_, w)| *w).collect();
+                let at = ways.iter().position(|(i, _)| *i == setup_tab).unwrap_or(0);
+                setup_tab = ways[at].0;
+                if let Some(i) = segmented(ui, "addon-setup-tabs", &words, at, true) {
+                    setup_tab = ways[i].0;
                 }
             });
             ui.data_mut(|d| d.insert_temp(tab_id, setup_tab));
@@ -2659,7 +2730,7 @@ impl App {
                             .size(Size::Small)
                             .look(Look::Accent);
                         let hit = pill_if(ui, ready, MIST, install);
-                        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = entered(ui, &field);
                         if (hit || enter) && ready {
                             // (The link stays in its field until it is installed.)
                             let link = self.link.trim().to_owned();
@@ -2702,9 +2773,11 @@ impl App {
                         .ok()
                         .map(|w| w.bundle_input.clone())
                         .unwrap_or_default();
+                    // (Its links can carry keys: what is in the box is counted, not shown.)
                     let resp = ui.add(
                         TextEdit::multiline(&mut raw)
                             .id(Id::unique("provider-bundle-input"))
+                            .password(true)
                             .desired_rows(3)
                             .desired_width(ui.available_width())
                             .hint_text(tr!("Paste bundle JSON or manifest links (one per line)…")),
@@ -2713,6 +2786,24 @@ impl App {
                         if let Ok(mut w) = shared.lock() {
                             w.bundle_input = raw.clone();
                         }
+                    }
+                    if !raw.trim().is_empty() {
+                        let count = ui.data_mut(|d| {
+                            let (len, count): (usize, usize) =
+                                d.get_temp(resp.id).unwrap_or_default();
+                            if len == raw.len() && !resp.changed() {
+                                return count;
+                            }
+                            let count = addons::parse_bundle_urls(&raw).len();
+                            d.insert_temp(resp.id, (raw.len(), count));
+                            count
+                        });
+                        ui.add_space(4.);
+                        let found = match count {
+                            1 => tr!("{count} link").to_owned(),
+                            _ => tr!("{count} links"),
+                        };
+                        line13(ui, &found, GREY);
                     }
                     ui.add_space(8.);
                     ui.horizontal_wrapped(|ui| {
@@ -2800,7 +2891,7 @@ impl App {
                             MIST,
                             small(tr!("Import from Stremio"), &icons::DOWNLOAD).look(Look::Accent),
                         );
-                        let enter = pf.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = entered(ui, &pf);
                         if (go || enter) && ready {
                             let e = email.trim().to_owned();
                             let p = pass.clone();
@@ -2867,7 +2958,7 @@ impl App {
                             MIST,
                             small(tr!("Load"), &icons::REFRESH).look(Look::Accent),
                         );
-                        let enter = df.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let enter = entered(ui, &df);
                         if (hit || enter) && ready {
                             let url = dir_url.trim().to_owned();
                             self.jobs.run(async move {
@@ -3000,7 +3091,7 @@ mod tests {
         ListsKey {
             library: 1,
             history: 1,
-            downloads: (0, 0),
+            downloads: 0,
             filter,
             order,
             query: query.into(),
@@ -3022,7 +3113,7 @@ mod tests {
             saved("tt2", "Arrival", "2016"),
         ];
         let seen = |id: &str, name: &str, at: i64| backend::Seen {
-            media: film(id, name, "1999"),
+            media: film(id, name, "1999").into(),
             at,
             played: at,
             episode: None,
@@ -3039,13 +3130,26 @@ mod tests {
         let names = |v: &Films| v.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&l.saved), ["Arrival", "Zodiac"], "A–Z");
         assert_eq!(l.week.len(), 1);
-        assert_eq!(l.week[0].1.name, "Zodiac");
+        assert_eq!(l.week[0].media.name, "Zodiac");
+        assert!(Arc::ptr_eq(&l.week[0].media, &history[0].media), "no copies");
         assert_eq!(l.months.len(), 1);
         assert_eq!(names(&l.months[0].1), ["Heat", "Ronin"]);
         // The words narrow every list; Saved shows only what was kept.
         let l = LibraryLists::build(key(0, 0, "heat"), &library, &history, vec![], now);
         assert!(l.saved.is_empty() && l.week.is_empty());
         assert_eq!(l.history.len(), 1);
+        // What the page shows is what is found: with or without accents, and a genre by the name
+        // it goes by here.
+        let mut amelie = film("tt5", "Am\u{e9}lie", "2001");
+        amelie.genres = vec!["Comedy".into()];
+        amelie.saved = true;
+        let shelf = [Arc::new(amelie)];
+        for (words, italian) in [("amelie", false), ("comedy 2001", false), ("commedia", true)] {
+            crate::lang::TEST_LANG.set(italian.then_some(crate::lang::Lang::Italian));
+            let l = LibraryLists::build(key(0, 0, words), &shelf, &[], vec![], now);
+            crate::lang::TEST_LANG.set(None);
+            assert_eq!(l.saved.len(), 1, "{words}");
+        }
         let l = LibraryLists::build(key(5, 0, ""), &library, &history, vec![], now);
         assert_eq!(l.saved.len(), 2);
         assert!(l.history.is_empty());
@@ -3081,7 +3185,8 @@ mod tests {
         let now = backend::load_settings();
         assert_eq!(now.stream_language.as_deref(), Some("italian"));
         assert!(!now.auto_next && !now.auto_skip_intro);
-        // What is on disk is what a restart reads back.
+        // What is on disk, a moment later, is what a restart reads back.
+        backend::flush_writes();
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
                 .unwrap();
@@ -3097,15 +3202,26 @@ mod tests {
         assert!(all.iter().any(|(k, n)| k == "english" && n == "English"));
         assert_eq!(choice_name(&all, "italian"), "Italian");
         assert_eq!(choice_name(&all, "nonsense"), all[0].1);
+        use crate::player::{OUTPUT_GAMUTS, TONE_MAPS};
         assert!(TONE_MAPS.iter().all(|(k, _)| backend::is_rust_tone_map(k)));
-        assert!(GAMUTS.iter().all(|(k, _)| backend::is_rust_output_gamut(k)));
+        assert!(OUTPUT_GAMUTS.iter().all(|(k, _)| backend::is_rust_output_gamut(k)));
         assert_eq!(bitrate_key(None), "auto");
         assert_eq!(bitrate_key(Some(0)), "unlimited");
         assert_eq!(bitrate_key(Some(40)), "40");
         assert_eq!(parse_bitrate_key("unlimited"), Some(0));
         assert_eq!(parse_bitrate_key("auto"), None);
-        assert_eq!(nearest_step(203.0, &HDR_NITS), 1);
-        assert_eq!(nearest_step(6.0, &DIALOGUE_STEPS), 2);
+        // One set in an earlier version, which had others, is shown as long as it counts.
+        assert_eq!(bitrate_key(Some(8)), "8");
+        assert_eq!(parse_bitrate_key("8"), Some(8));
+        let caps = bitrate_choices(Some(8));
+        assert_eq!(caps.len(), BITRATES.len() + 1);
+        assert_eq!(caps[6], ("8".to_owned(), "8 Mbps".to_owned()));
+        assert_eq!(bitrate_choices(Some(40)).len(), BITRATES.len());
+        assert_eq!(step_of(203.0, &HDR_NITS), 1);
+        assert_eq!(step_of(6.0, &DIALOGUE_STEPS), 2);
+        // A value between two steps lights neither: "Off" was lit over a filter that ran.
+        assert_eq!(step_of(0.1, &LEVEL_STEPS), LEVEL_STEPS.len());
+        assert_eq!(about_step("Sharpens.", false, "10%"), "Sharpens. Now: 10%.");
         assert!(!VEYLO_LICENSE.is_empty() && !THIRD_PARTY_LICENSES.is_empty());
         // The version shown is the crate's: a release bump never needs a test change.
         assert!(

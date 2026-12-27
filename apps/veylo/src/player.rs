@@ -57,6 +57,7 @@ use egui::{self, Align2, Color32 as C, Key};
 use profile::*;
 use said::Jump;
 use sheets::*;
+pub(crate) use sheets::{OUTPUT_GAMUTS, TONE_MAPS};
 use stats_hud::StatsHud;
 // HUD tokens, type and drawing come from the shared glass look.
 use crate::glass::{
@@ -327,24 +328,9 @@ impl RenderPrefs {
 
     fn persist_and_apply(&self, presenter: &VideoPresenter, appearance: &Appearance) {
         let settings = backend::update_settings(|s| self.write_to_settings(s));
-        let base = playback::config::render_settings(
-            presenter.settings(),
-            &settings,
-            hdr_surface(),
-            false,
-        );
+        let base = playback::config::render_settings(presenter.settings(), &settings);
         presenter.set_settings(appearance.apply_to(base));
     }
-}
-
-/// Whether the picture reaches an HDR surface, which Settings' passthrough curve needs: Android,
-/// while a direct codec renders HDR into the video layer. The GPU renderer draws into the
-/// interface's SDR surface everywhere.
-fn hdr_surface() -> bool {
-    #[cfg(any(target_os = "android", feature = "webos"))]
-    return video_link::hdr_surface();
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    false
 }
 
 /// The app has the whole screen by itself: there is no window to put the player back into.
@@ -731,14 +717,10 @@ impl Session {
         let presenter = &self.presenter;
         self.id = SESSION.fetch_add(1, Relaxed) + 1;
         presenter.reset_for_new_session();
-        // Settings' HDR curve and target, gamut, sharpening and debanding; the egui surface
-        // is SDR and no wide-gamut screen is known here (Android: the session's layer link
-        // sets `hdr_surface` while a direct codec renders HDR into the video layer).
+        // Settings' HDR curve and target, gamut, sharpening and debanding.
         presenter.set_settings(playback::config::render_settings(
             presenter.settings(),
             &settings,
-            false,
-            false,
         ));
         // Playback is paced by the engine. The presenter keeps only the
         // newest picture, so a busy compositor never piles frames up or
@@ -834,6 +816,10 @@ impl Session {
     }
     pub fn held(&self) -> bool {
         self.held
+    }
+    /// Nobody saw anything of it: closing it notes nothing.
+    pub fn unseen(&mut self) {
+        self.held = true;
     }
     /// The film goes on, and its sound comes up from silence.
     pub fn begin(&mut self) {
@@ -2630,8 +2616,8 @@ impl Session {
                     Menu::Clips => choice_rows(self.lineup.clips.rows(), Act::Clip),
                     Menu::Picture => {
                         let mut rows = picture_rows(&self.appearance, &self.render_prefs);
-                        if crate::gpu::running() == Some(crate::gpu::Backend::Wgpu) {
-                            // Only the GLES shader has these; on wgpu they would do nothing.
+                        let has = crate::gpu::picture();
+                        if !has.shader {
                             const GLES_ONLY: [&str; 4] = [
                                 word!("Sharpness (CAS)"),
                                 word!("Deband"),
@@ -2640,8 +2626,7 @@ impl Session {
                             ];
                             rows.retain(|r| !GLES_ONLY.iter().any(|k| say(k) == r.label));
                         }
-                        if cfg!(feature = "webos") {
-                            // The television itself shows the picture, with its own settings.
+                        if !has.any {
                             let streaming = rows.iter().position(|r| r.label == tr!("Streaming"));
                             rows.drain(..streaming.unwrap_or(0));
                         }

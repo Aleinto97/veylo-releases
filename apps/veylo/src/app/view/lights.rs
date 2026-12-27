@@ -85,6 +85,11 @@ pub(in crate::app) struct Lights {
     pub sent: Option<f64>,
     /// How long it has been open without showing anything.
     blank: f32,
+    /// The pointer, which is the room's while it is dark: where it is, where a press began, and the
+    /// click just made (from, to).
+    pointer: Option<Pos2>,
+    pressed: Option<Pos2>,
+    clicked: Option<(Pos2, Pos2)>,
 }
 impl Lights {
     pub fn new(film: Option<Film>, name: String, line: String) -> Self {
@@ -108,7 +113,45 @@ impl Lights {
             opens: Default::default(),
             sent: None,
             blank: 0.,
+            pointer: None,
+            pressed: None,
+            clicked: None,
         }
+    }
+    /// Nothing under the dark is seen, so nothing there hears of the pointer: a click meant for
+    /// "Cancel" pressed the seek bar of the player that was already open beneath it. (For
+    /// `raw_input_hook`; the moments told have a hook of their own.)
+    pub fn hook(&mut self, events: &mut Vec<Event>) {
+        use egui::{PointerButton::Primary, TouchPhase};
+        events.retain(|e| match e {
+            Event::PointerMoved(at) => {
+                self.pointer = Some(*at);
+                false
+            }
+            Event::PointerButton {
+                pos,
+                button: Primary,
+                pressed,
+                ..
+            } => {
+                self.pointer = Some(*pos);
+                if *pressed {
+                    self.pressed = Some(*pos);
+                    return false;
+                }
+                // A press from before the dark lets go where it began.
+                let from = self.pressed.take();
+                self.clicked = from.map(|from| (from, *pos));
+                from.is_none()
+            }
+            Event::PointerGone => {
+                self.pointer = None;
+                true
+            }
+            Event::Touch { phase, .. } => matches!(phase, TouchPhase::End | TouchPhase::Cancel),
+            Event::MouseWheel { .. } | Event::Zoom(_) => false,
+            _ => true,
+        });
     }
     /// Moments of the film are told before it goes on.
     pub fn tell(&mut self, prints: Prints) {
@@ -422,9 +465,12 @@ impl Lights {
             );
         }
         // ---- How to go back, once it has taken a while.
+        let click = self.clicked.take();
         if self.covers() && self.prints.is_none() {
             let a = smooth((self.age - if tv { PATIENCE } else { 1.2 }) / 0.6);
-            let at = pos2(screen.center().x, screen.bottom() - 56. * u);
+            // (Clear of a phone's own bar.)
+            let foot = if tv { 0. } else { system_insets(ctx).bottom };
+            let at = pos2(screen.center().x, screen.bottom() - 56. * u - foot);
             let text = if tv {
                 tr!("Back to cancel")
             } else {
@@ -433,17 +479,16 @@ impl Lights {
             if a > 0.01 {
                 let g = p.layout_no_wrap(text.to_owned(), strong(24. * u), white(0.5 * a));
                 let r = Rect::from_center_size(at, g.size());
-                let hot = !tv
-                    && ctx
-                        .pointer_hover_pos()
-                        .is_some_and(|m| r.expand(18.).contains(m));
+                let on = |m: Pos2| !tv && r.expand(18.).contains(m);
+                let hot = self.pointer.is_some_and(on);
                 let ink = white(if hot { 0.95 } else { 0.5 } * a);
                 p.galley_with_override_text_color(r.min, g, ink);
                 if hot {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    if ctx.input(|i| i.pointer.primary_clicked()) {
-                        out.push(Out::Cancel);
-                    }
+                }
+                // (A finger is gone by the time it has clicked.)
+                if click.is_some_and(|(from, to)| on(from) && on(to)) {
+                    out.push(Out::Cancel);
                 }
             }
         }
@@ -553,8 +598,12 @@ impl App {
         let bars = self.player.as_ref().map_or(0., |p| p.bars(ctx));
         let out = lights.show(ctx, self.accent, wash, bars, crate::is_tv(), stand);
         if back || out.contains(&Out::Cancel) {
+            // It may be open already, with its first picture still to come.
+            let given_up = opened && self.player.is_some();
             self.cancel_open();
-            if let Some(p) = self.player.as_mut() {
+            if given_up {
+                self.give_up_film();
+            } else if let Some(p) = self.player.as_mut() {
                 p.open_cancelled();
             }
             lights.open(false);
@@ -697,5 +746,46 @@ mod tests {
         // The picture that comes too late does not take the page away again.
         l.open(true);
         assert!(matches!(l.going, Some((false, _))));
+    }
+
+    /// Regression: with a finger, "Cancel" lit up and did nothing, for the pointer is gone in the
+    /// very frame it clicks; and a click on it reached the player underneath.
+    #[test]
+    fn a_finger_gives_the_film_up_and_nothing_under_the_dark_hears_of_it() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut l = Lights::new(None, "Sud".into(), String::new());
+        let show = |l: &mut Lights, at: f64| {
+            let mut out = vec![];
+            crate::run_headless(&ctx, frame(at), |ui| {
+                out.extend(l.show(ui.ctx(), MIST, None, 0., false, Stand::Coming));
+            });
+            out
+        };
+        for i in 0..120 {
+            assert!(show(&mut l, f64::from(i) / 60.).is_empty());
+        }
+        let word = pos2(480., 540. - 56. * 0.62);
+        let press = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (at, wanted) in [(pos2(200., 200.), false), (word, true)] {
+            let mut down = vec![Event::PointerMoved(at), press(at, true)];
+            l.hook(&mut down);
+            assert!(down.is_empty(), "{down:?}");
+            show(&mut l, 2.1);
+            let mut up = vec![press(at, false), Event::PointerGone];
+            l.hook(&mut up);
+            assert_eq!(up, [Event::PointerGone]);
+            assert_eq!(show(&mut l, 2.2).contains(&Out::Cancel), wanted);
+        }
+        // The press that asked for the film was made on the page, and lets go there.
+        let mut up = vec![press(word, false)];
+        l.hook(&mut up);
+        assert_eq!(up.len(), 1);
+        assert!(show(&mut l, 2.3).is_empty());
     }
 }
