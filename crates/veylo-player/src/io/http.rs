@@ -82,8 +82,10 @@ use super::net::{self, parse_content_range, CancelToken, SendError};
 use crate::{PlayerError, Result};
 
 mod line;
+mod sequential;
 mod side;
 use line::LineMeter;
+pub use sequential::SequentialHttpReader;
 pub(crate) use side::{Blocks, SideNotes};
 
 /// Longest run of blocks one bounded request fetches during sequential reads
@@ -2387,7 +2389,7 @@ impl HttpRangeReader {
             Opened::Ranged(r) => Ok(*r),
             Opened::Sequential(r) => Err(PlayerError::Network(format!(
                 "{}: server does not support byte ranges",
-                r.label
+                r.label()
             ))),
         }
     }
@@ -2425,7 +2427,9 @@ impl HttpRangeReader {
                     Probed::Ranged(len, first) => (len, first),
                     Probed::NoRanges(resp) => {
                         log::info!("http: {label} has no byte ranges; reading it front to back");
-                        return SequentialHttpReader::start(fetcher, resp, config.timeout)
+                        let memory = max_cached.saturating_mul(block_size as usize);
+                        let timeout = config.timeout;
+                        return SequentialHttpReader::start(fetcher, resp, timeout, memory)
                             .map(Opened::Sequential);
                     }
                 }
@@ -3232,309 +3236,19 @@ impl Seek for HttpRangeReader {
     }
 }
 
-/// Start of a resource a [`SequentialHttpReader`] keeps, so container probes
-/// that seek back to the start cost no new request.
-const SEQ_HEAD_KEEP: usize = 1 << 20;
-/// Bytes per chunk the sequential reader's pump thread reads.
-const SEQ_CHUNK: usize = 64 << 10;
-/// Chunks the pump reads ahead of the reader (4 MiB).
-const SEQ_PUMP_CHUNKS: usize = 64;
-/// Reconnects in a row before a sequential read fails.
-const SEQ_RECONNECTS: u32 = 3;
-
-/// One streaming `GET` of a whole resource, read on a background thread.
-struct Pump {
-    rx: Receiver<io::Result<Vec<u8>>>,
-    /// Resource offset of `chunk[off]`.
-    pos: u64,
-    chunk: Vec<u8>,
-    off: usize,
-}
-
-impl Pump {
-    /// Starts reading `resp` (positioned at byte 0) on a detached thread; it
-    /// ends at EOF, on an error, or once the reader drops the pump.
-    fn start(mut resp: Response) -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel(SEQ_PUMP_CHUNKS);
-        std::thread::Builder::new()
-            .name("veylo-http-seq".into())
-            .spawn(move || loop {
-                let mut buf = vec![0u8; SEQ_CHUNK];
-                match resp.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.truncate(n);
-                        if tx.send(Ok(buf)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        let _ = tx.send(Err(io::Error::new(e.kind(), "reading stream")));
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            rx,
-            pos: 0,
-            chunk: Vec::new(),
-            off: 0,
-        })
-    }
-}
-
-/// Fallback reader for servers that ignore byte ranges: ONE `GET` streamed
-/// front to back (read ahead on a background thread). Seeking forward skips
-/// through the stream, seeking back past the kept start of the resource
-/// opens it again from byte 0 and skips to the target, and a connection
-/// that breaks off is reopened the same way. `SeekFrom::End` needs a stated
-/// length. Same privacy rules as [`HttpRangeReader`].
-pub struct SequentialHttpReader {
-    fetcher: Arc<Fetcher>,
-    label: String,
-    len: Option<u64>,
-    pos: u64,
-    /// Bytes `0..head.len()` of the resource.
-    head: Vec<u8>,
-    pump: Option<Pump>,
-    /// Longest wait for the next chunk.
-    timeout: Duration,
-}
-
-impl std::fmt::Debug for SequentialHttpReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SequentialHttpReader")
-            .field("host", &self.label)
-            .field("len", &self.len)
-            .field("pos", &self.pos)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SequentialHttpReader {
-    /// Continues `resp` (a `200` to the open probe) when there is one, else
-    /// sends a plain `GET`.
-    fn start(fetcher: Arc<Fetcher>, resp: Option<Response>, timeout: Duration) -> Result<Self> {
-        let label = fetcher.label.clone();
-        let mut reader = Self {
-            fetcher,
-            label,
-            len: None,
-            pos: 0,
-            head: Vec::new(),
-            pump: None,
-            timeout,
-        };
-        let resp = match resp {
-            Some(r) => {
-                reader.len = r.content_length();
-                r
-            }
-            None => reader.get()?,
-        };
-        reader.pump = Some(Pump::start(resp)?);
-        Ok(reader)
-    }
-
-    /// `host[:port]` of the source, safe to show or log.
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// The length the server stated, if any.
-    pub fn content_length(&self) -> Option<u64> {
-        self.len
-    }
-
-    /// Where the requests go now (the final URL after redirects); never log it.
-    pub(crate) fn final_url(&self) -> Url {
-        self.fetcher.url()
-    }
-
-    /// A fresh `GET` of the whole resource (with retries; interruptible).
-    fn get(&mut self) -> Result<Response> {
-        let fetcher = Arc::clone(&self.fetcher);
-        let (resp, len) =
-            net::interruptible(self.fetcher.cancel.as_ref(), &self.label, move || {
-                fetcher.with_retries("GET", &mut |d| fetcher.sleep(d), Fetcher::try_get_whole)
-            })?;
-        if self.len.is_none() {
-            self.len = len;
-        }
-        Ok(resp)
-    }
-
-    /// The next chunk of the pump: `None` at the end of the body.
-    /// `began`: the read it is for.
-    fn next_chunk(&self, pump: &Pump, began: Instant) -> io::Result<Option<Vec<u8>>> {
-        let started = Instant::now();
-        let token = self.fetcher.cancel.as_ref();
-        loop {
-            // (A read only slow for a moment goes on: what comes after one given up is read from
-            // the start of the file again.)
-            let long = began.elapsed() >= net::READ_STALL;
-            if self.fetcher.cancelled() || long && token.is_some_and(|c| c.gives_way(began)) {
-                return Err(io::Error::other(net::cancelled(&self.label)));
-            }
-            match pump.rx.recv_timeout(net::POLL) {
-                Ok(Ok(c)) => return Ok(Some(c)),
-                Ok(Err(e)) => return Err(e),
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(RecvTimeoutError::Timeout) => {
-                    if started.elapsed() >= self.timeout {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Reads at `pos` from the stream: skips forward to it, or reopens
-    /// from byte 0 when the stream is already past it.
-    fn read_stream(&mut self, buf: &mut [u8], began: Instant) -> io::Result<usize> {
-        if self.pump.as_ref().is_none_or(|p| p.pos > self.pos) {
-            self.pump = None;
-            let resp = self.get().map_err(io::Error::other)?;
-            self.pump = Some(Pump::start(resp)?);
-        }
-        loop {
-            let Some(mut pump) = self.pump.take() else {
-                return Ok(0);
-            };
-            if pump.off < pump.chunk.len() {
-                let avail = (pump.chunk.len() - pump.off) as u64;
-                if pump.pos < self.pos {
-                    let skip = avail.min(self.pos - pump.pos);
-                    pump.off += skip as usize;
-                    pump.pos += skip;
-                    self.pump = Some(pump);
-                    continue;
-                }
-                let n = (avail as usize).min(buf.len());
-                buf[..n].copy_from_slice(&pump.chunk[pump.off..pump.off + n]);
-                pump.off += n;
-                pump.pos += n as u64;
-                self.pos += n as u64;
-                self.pump = Some(pump);
-                return Ok(n);
-            }
-            let next = self.next_chunk(&pump, began);
-            match next {
-                Ok(Some(c)) => {
-                    let at = usize::try_from(pump.pos).unwrap_or(usize::MAX);
-                    if at == self.head.len() && at < SEQ_HEAD_KEEP {
-                        let keep = c.len().min(SEQ_HEAD_KEEP - at);
-                        self.head.extend_from_slice(&c[..keep]);
-                    }
-                    pump.chunk = c;
-                    pump.off = 0;
-                    self.pump = Some(pump);
-                }
-                Ok(None) => {
-                    if self.len.is_some_and(|l| pump.pos < l) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "stream ended early",
-                        ));
-                    }
-                    // Kept (at its end) so the next read reports EOF again.
-                    self.pump = Some(pump);
-                    return Ok(0);
-                }
-                Err(e) => {
-                    self.pump = Some(pump);
-                    return Err(e);
-                }
-            }
-        }
-    }
-}
-
-impl Read for SequentialHttpReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.len.is_some_and(|l| self.pos >= l) {
-            return Ok(0);
-        }
-        if let Ok(at) = usize::try_from(self.pos) {
-            if at < self.head.len() {
-                let n = (self.head.len() - at).min(buf.len());
-                buf[..n].copy_from_slice(&self.head[at..at + n]);
-                self.pos += n as u64;
-                return Ok(n);
-            }
-        }
-        let began = Instant::now();
-        let mut reconnects = 0;
-        let token = self.fetcher.cancel.clone();
-        let given_up = || token.as_ref().is_some_and(CancelToken::given_up);
-        loop {
-            match self.read_stream(buf, began) {
-                Ok(n) => return Ok(n),
-                Err(e)
-                    if self.fetcher.cancelled() || given_up() || reconnects >= SEQ_RECONNECTS =>
-                {
-                    // As a network error: a demuxer takes a bare "unexpected
-                    // end" for the end of the file, and the film for over.
-                    return Err(match e.get_ref() {
-                        Some(inner) if inner.is::<PlayerError>() => e,
-                        _ => io::Error::other(PlayerError::Network(format!("{}: {e}", self.label))),
-                    });
-                }
-                Err(e) => {
-                    reconnects += 1;
-                    log::warn!(
-                        "http: {} stream broke off ({}); reopening ({reconnects} of {SEQ_RECONNECTS})",
-                        self.label,
-                        e.kind()
-                    );
-                    // The next read opens it again from byte 0 and skips.
-                    self.pump = None;
-                }
-            }
-        }
-    }
-}
-
-impl Seek for SequentialHttpReader {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => match self.len {
-                Some(len) => len.checked_add_signed(d),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "the server states no length to seek from",
-                    ))
-                }
-            },
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-        };
-        let target = target.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )
-        })?;
-        self.pos = target;
-        Ok(target)
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::io::test_server::{ServerOptions, TestServer};
     use std::sync::atomic::Ordering;
 
-    fn pattern(len: usize) -> Vec<u8> {
+    pub(super) fn pattern(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_left(7) as u8)
             .collect()
     }
 
-    fn small_blocks() -> HttpConfig {
+    pub(super) fn small_blocks() -> HttpConfig {
         HttpConfig {
             block_size: 4096,
             max_cached_blocks: 8,
@@ -4947,102 +4661,6 @@ mod tests {
         assert!(seen.iter().all(carries_secret));
     }
 
-    #[test]
-    fn server_without_ranges_is_read_front_to_back() {
-        let data = pattern(3 << 20);
-        let server = TestServer::start(
-            vec![("/v.bin", data.clone())],
-            ServerOptions {
-                ignore_ranges: true,
-                ..ServerOptions::default()
-            },
-        );
-        let url = server.url("/v.bin");
-        assert!(HttpRangeReader::open(&url, small_blocks()).is_err());
-        let gets = server.state.gets.load(Ordering::SeqCst);
-        let HttpSource::Sequential(mut r) = open_http_source(&url, small_blocks()).unwrap() else {
-            panic!("expected the sequential fallback");
-        };
-        assert_eq!(r.content_length(), Some(data.len() as u64));
-        // The probe's own response is read: no second request.
-        let mut head = vec![0u8; 1000];
-        r.read_exact(&mut head).unwrap();
-        assert_eq!(head, data[..1000]);
-        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 1);
-        // Forward seeks skip through the stream; back within the kept
-        // start is served from memory.
-        r.seek(SeekFrom::Start(2 << 20)).unwrap();
-        let mut mid = vec![0u8; 4096];
-        r.read_exact(&mut mid).unwrap();
-        assert_eq!(mid, data[2 << 20..(2 << 20) + 4096]);
-        r.seek(SeekFrom::Start(10)).unwrap();
-        r.read_exact(&mut mid).unwrap();
-        assert_eq!(mid, data[10..10 + 4096]);
-        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 1);
-        // Back past the kept start: reopened from byte 0 and skipped.
-        r.seek(SeekFrom::Start((1 << 20) + 5)).unwrap();
-        r.read_exact(&mut mid).unwrap();
-        assert_eq!(mid, data[(1 << 20) + 5..(1 << 20) + 5 + 4096]);
-        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 2);
-        r.seek(SeekFrom::End(-10)).unwrap();
-        let mut tail = Vec::new();
-        r.read_to_end(&mut tail).unwrap();
-        assert_eq!(tail, data[data.len() - 10..]);
-    }
-
-    /// Regression: a step back in a film from a server without ranges loaded all that lies before
-    /// it once more, and neither the next press nor a stop ended that.
-    #[test]
-    fn a_way_through_the_whole_file_can_be_ended() {
-        let data = pattern(24 << 20);
-        let server = TestServer::start(
-            vec![("/v.bin", data.clone())],
-            ServerOptions {
-                ignore_ranges: true,
-                ..ServerOptions::default()
-            },
-        );
-        let cancel = CancelToken::new();
-        let config = HttpConfig {
-            cancel: Some(cancel.clone()),
-            ..small_blocks()
-        };
-        let source = open_http_source(&server.url("/v.bin"), config).unwrap();
-        let HttpSource::Sequential(mut r) = source else {
-            panic!("expected the sequential fallback");
-        };
-        let mut some = vec![0u8; 4096];
-        r.seek(SeekFrom::Start(20 << 20)).unwrap();
-        r.read_exact(&mut some).unwrap();
-        let gets = || server.state.gets.load(Ordering::SeqCst);
-        let before = gets();
-        // Four seconds of loading.
-        server.state.bytes_per_sec.store(4 << 20, Ordering::SeqCst);
-        r.seek(SeekFrom::Start(16 << 20)).unwrap();
-        cancel.begin_read(true);
-        cancel.interrupt();
-        let began = Instant::now();
-        assert!(r.read_exact(&mut some).is_err());
-        assert!(began.elapsed() < Duration::from_millis(1500));
-        assert!(cancel.end_read(), "given up, not failed");
-        // What came is not loaded once more.
-        server.state.bytes_per_sec.store(0, Ordering::SeqCst);
-        r.read_exact(&mut some).unwrap();
-        assert_eq!(some, data[16 << 20..(16 << 20) + 4096]);
-        assert_eq!(gets(), before + 1);
-        // A stop ends it as well.
-        server.state.bytes_per_sec.store(4 << 20, Ordering::SeqCst);
-        r.seek(SeekFrom::Start(12 << 20)).unwrap();
-        let stop = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            stop.cancel();
-        });
-        let began = Instant::now();
-        assert!(r.read_exact(&mut some).is_err());
-        assert!(began.elapsed() < Duration::from_millis(1200));
-    }
-
     /// Regression: after a reconnect whoever read beside the film asked the reader that was
     /// closed, which has nothing any more.
     #[test]
@@ -5265,30 +4883,6 @@ mod tests {
         assert!(out == data);
         let sent = r.http_requests();
         assert!(sent <= 6, "{sent} requests for one pass");
-    }
-
-    /// Regression: a connection cut half way read as "unexpected end", which
-    /// the MKV demuxer takes for the end of the film.
-    #[test]
-    fn a_cut_stream_without_ranges_is_a_network_error() {
-        let data = pattern(200_000);
-        let opts = ServerOptions {
-            ignore_ranges: true,
-            ..ServerOptions::default()
-        };
-        let server = TestServer::start(vec![("/v.bin", data.clone())], opts);
-        server.state.cut_after.store(100_000, Ordering::SeqCst);
-        server.state.cut_gets.store(100, Ordering::SeqCst);
-        let source = open_http_source(&server.url("/v.bin"), small_blocks()).unwrap();
-        let HttpSource::Sequential(mut r) = source else {
-            panic!("expected the sequential fallback");
-        };
-        let mut out = Vec::new();
-        let e = r.read_to_end(&mut out).unwrap_err();
-        assert!(out == data[..100_000]);
-        assert_ne!(e.kind(), io::ErrorKind::UnexpectedEof);
-        let inner = e.get_ref().and_then(|e| e.downcast_ref::<PlayerError>());
-        assert!(matches!(inner, Some(PlayerError::Network(_))), "{e}");
     }
 
     #[test]

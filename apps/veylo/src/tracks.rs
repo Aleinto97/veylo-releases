@@ -4,7 +4,8 @@
 //! length) to rank files by what they are, as labels written by add-ons and scrapers are often
 //! wrong.
 
-use veylo_player::demux::mkv::codec_name;
+use veylo_player::demux::mkv::{self, codec_name};
+use veylo_player::demux::mp4;
 
 /// One audio track: its language tag as the file has it ("eng", "it", "" when untagged or "und"),
 /// its name ("English commentary"), and whether the container flagged it as commentary.
@@ -586,7 +587,10 @@ fn elements(b: &[u8]) -> EbmlIter<'_> {
     }
 }
 
-fn infer_lang_from_name(name: &str) -> Option<&'static str> {
+/// The code of the language a track's name speaks of ("Français", "VFF"). The player's readers go
+/// by it too (`veylo_player::set_language_of_name`), so that they say of a file what was found here
+/// before Play.
+pub fn language_of_name(name: &str) -> Option<&'static str> {
     // (Of several, which one it is cannot be told.)
     let found = crate::addons::languages_in(name);
     let one = (found.count_ones() == 1).then(|| found.trailing_zeros() as usize)?;
@@ -613,21 +617,9 @@ fn parse_tracks_entries(tracks_payload: &[u8]) -> Vec<AudioTrack> {
                     _ => {}
                 }
             }
-            // RFC 9559: LanguageBCP47 takes precedence when present (even if "und"). When a muxer
-            // omits the language element or writes "und", check TrackName first so a track titled
-            // "French VFF" or "Français" is never misclassified as English by the Matroska default.
-            let explicit = bcp47
-                .filter(|l| !l.is_empty())
-                .or_else(|| lang.filter(|l| !l.is_empty()));
-            let resolved = match explicit {
-                Some(l) if l.eq_ignore_ascii_case("und") => infer_lang_from_name(&name)
-                    .map(str::to_owned)
-                    .unwrap_or_default(),
-                Some(l) => l,
-                None => infer_lang_from_name(&name).unwrap_or("eng").to_owned(),
-            };
-            audio.then_some(AudioTrack {
-                lang: resolved,
+            let (bcp47, lang) = (bcp47.as_deref(), lang.as_deref());
+            audio.then(|| AudioTrack {
+                lang: mkv::track_language(bcp47, lang, &name, language_of_name),
                 name,
                 commentary,
             })
@@ -995,7 +987,7 @@ fn mp4(head: &[u8]) -> Option<Vec<AudioTrack>> {
                 if hdlr.get(8..12) != Some(b"soun") {
                     return None;
                 }
-                let mut name = hdlr.get(24..).map(text).unwrap_or_default();
+                let mut name = mp4::handler_title(hdlr).unwrap_or_default();
                 let mut commentary = false;
                 if let Some((_, us, ue, _)) = trak_boxes.iter().find(|b| &b.0 == b"udta") {
                     let udta = &trak[*us..*ue];
@@ -1004,13 +996,8 @@ fn mp4(head: &[u8]) -> Option<Vec<AudioTrack>> {
                             b"name" => {
                                 let u = text(&udta[s..e]);
                                 if !u.is_empty() {
-                                    if is_extra_audio_name(&u) {
-                                        commentary = true;
-                                    }
-                                    if name.is_empty() || name.eq_ignore_ascii_case("SoundHandler")
-                                    {
-                                        name = u;
-                                    }
+                                    commentary |= is_extra_audio_name(&u);
+                                    name = u;
                                 }
                             }
                             b"tagc" => {
@@ -1056,14 +1043,13 @@ fn mp4(head: &[u8]) -> Option<Vec<AudioTrack>> {
                     })
                     .unwrap_or_default();
                 // Allow BCP-47 numeric region subtags such as `es-419` (Latin-American Spanish).
+                let written = !lang.eq_ignore_ascii_case("und")
+                    && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                let lang = Some(lang).filter(|l| written && !l.is_empty());
                 Some(AudioTrack {
-                    lang: if lang.eq_ignore_ascii_case("und")
-                        || !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                    {
-                        String::new()
-                    } else {
-                        lang
-                    },
+                    lang: lang
+                        .or_else(|| language_of_name(&name).map(str::to_owned))
+                        .unwrap_or_default(),
                     name,
                     commentary,
                 })
@@ -1733,5 +1719,26 @@ mod tests {
         assert_eq!(ten_bit("vp9", &[1, 0, 0, 0, 2, 51, 0xA0, 9, 16, 9, 0, 0]), Some(true));
         assert_eq!(ten_bit("vp9", &[1, 0, 0, 0, 0, 41, 0x80, 2, 2, 2, 0, 0]), Some(false));
         assert_eq!(ten_bit("vp9", &[]), None);
+    }
+
+    /// What the player's readers go by as well: see [`language_of_name`].
+    #[test]
+    fn a_track_is_known_by_its_name_where_its_language_is_not_written() {
+        // MP4Box keeps the names in the handler, and leaves the language at "und".
+        let moov = [
+            trak(b"soun", "und", "Italian 5.1"),
+            trak(b"soun", "und", "Commentary"),
+            trak(b"soun", "eng", "SoundHandler"),
+        ]
+        .concat();
+        let file = [bx(b"ftyp", b"isom"), bx(b"moov", &moov)].concat();
+        let tracks = audio_tracks(&file).unwrap();
+        let read: Vec<(&str, &str)> = tracks.iter().map(|t| (&*t.lang, &*t.name)).collect();
+        assert_eq!(read, [("it", "Italian 5.1"), ("", "Commentary"), ("eng", "")]);
+        assert!(tracks[1].extra() && !tracks[0].extra());
+        assert_eq!(language_of_name("Français"), Some("fr"));
+        assert_eq!(language_of_name("Русский (Кубик в Кубе)"), Some("ru"));
+        assert_eq!(language_of_name("Deutsch 5.1"), Some("de"));
+        assert_eq!(language_of_name("English + Italian"), None);
     }
 }

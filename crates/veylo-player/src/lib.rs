@@ -261,6 +261,23 @@ impl VideoTrackInfo {
     }
 }
 
+/// Tells the language that the name of a track speaks of: "Français" is "fr".
+pub type LanguageOfName = fn(&str) -> Option<&'static str>;
+
+static LANGUAGE_OF_NAME: std::sync::OnceLock<LanguageOfName> = std::sync::OnceLock::new();
+
+/// Lets the readers go by the name of a track where a file does not say its
+/// language. The names of languages are the app's to know, not the player's.
+pub fn set_language_of_name(of_name: LanguageOfName) {
+    let _ = LANGUAGE_OF_NAME.set(of_name);
+}
+
+/// The code of the language a track's name speaks of, by what
+/// [`set_language_of_name`] was given.
+fn language_of_name(name: &str) -> Option<&'static str> {
+    LANGUAGE_OF_NAME.get().and_then(|of_name| of_name(name))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioTrackInfo {
     pub track_id: u32,

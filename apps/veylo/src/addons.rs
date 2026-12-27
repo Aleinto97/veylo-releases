@@ -54,7 +54,7 @@ fn language_names() -> &'static HashMap<String, u64> {
         for (i, l) in LANGUAGES.iter().enumerate() {
             let more = MORE.iter().filter(|(key, _)| *key == l.key).map(|m| m.1);
             for name in l.tags.iter().copied().chain([l.flag]).chain(more) {
-                *names.entry(name.to_ascii_lowercase()).or_insert(0) |= 1 << i;
+                *names.entry(name.to_lowercase()).or_insert(0) |= 1 << i;
             }
         }
         names
@@ -161,7 +161,7 @@ pub fn sound_in(label: &str) -> Sound {
     ];
     const SKIP_AFTER: &[&str] = &["ad", "dvs"];
     const SKIP_ROLE: &[&str] = &["director", "directors", "cast", "crew", "audio"];
-    // (No tag and no flag is longer.)
+    // (No tag in Latin letters without marks is longer.)
     const LONGEST: usize = 12;
     let names = language_names();
     let is_any = |arr: &[&str], w: &str| arr.iter().any(|s| w.eq_ignore_ascii_case(s));
@@ -193,11 +193,16 @@ pub fn sound_in(label: &str) -> Sound {
                 (Some(start), false) => {
                     let word = &line[start..at];
                     let mut small = [0u8; LONGEST];
-                    let languages = (small.get_mut(..word.len())).and_then(|small| {
-                        small.copy_from_slice(word.as_bytes());
-                        small.make_ascii_lowercase();
-                        names.get(std::str::from_utf8(small).ok()?).copied()
-                    });
+                    let languages = match small.get_mut(..word.len()) {
+                        _ if !word.is_ascii() => names.get(&word.to_lowercase()).copied(),
+                        Some(small) => {
+                            small.copy_from_slice(word.as_bytes());
+                            small.make_ascii_lowercase();
+                            let small = std::str::from_utf8(small).ok();
+                            small.and_then(|w| names.get(w).copied())
+                        }
+                        None => None,
+                    };
                     words.push(Named {
                         from: start,
                         to: at,
@@ -234,7 +239,7 @@ pub fn sound_in(label: &str) -> Sound {
 /// Whether a word of a release name is a language tag ("ITA", "iTALiAN"), whatever the language.
 pub fn is_language_word(word: &str) -> bool {
     let is_name = |w: &str| language_names().contains_key(w);
-    is_name(word) || is_name(&word.to_ascii_lowercase())
+    is_name(word) || is_name(&word.to_lowercase())
 }
 
 /// The key of the language releases call so ("ita", "pl"), in small letters.
@@ -266,7 +271,7 @@ pub const LANGUAGES: &[Language] = &[
         "spanish",
         "Spanish",
         "🇪🇸",
-        ["SPA", "ESP", "SPANISH", "CASTELLANO", "ESPANOL"],
+        ["SPA", "ESP", "SPANISH", "CASTELLANO", "ESPANOL", "ESPAÑOL"],
         ["es", "spa"]
     ),
     lang!(
@@ -299,99 +304,99 @@ pub const LANGUAGES: &[Language] = &[
         "german",
         "German",
         "🇩🇪",
-        ["GER", "DEU", "GERMAN"],
+        ["GER", "DEU", "GERMAN", "DEUTSCH"],
         ["de", "ger", "deu"]
     ),
     lang!(
         "portuguese",
         "Portuguese",
         "🇵🇹",
-        ["POR", "PORTUGUESE", "DUBLADO"],
+        ["POR", "PORTUGUESE", "DUBLADO", "PORTUGUES", "PORTUGUÊS"],
         ["pt", "por", "pt-br", "pob"]
     ),
     lang!(
         "dutch",
         "Dutch",
         "🇳🇱",
-        ["DUT", "NLD", "DUTCH"],
+        ["DUT", "NLD", "DUTCH", "NEDERLANDS"],
         ["nl", "dut", "nld"]
     ),
     lang!(
         "polish",
         "Polish",
         "🇵🇱",
-        ["POL", "POLISH", "PL"],
+        ["POL", "POLISH", "PL", "POLSKI"],
         ["pl", "pol"]
     ),
     lang!(
         "russian",
         "Russian",
         "🇷🇺",
-        ["RUS", "RUSSIAN"],
+        ["RUS", "RUSSIAN", "РУССКИЙ"],
         ["ru", "rus"]
     ),
     lang!(
         "ukrainian",
         "Ukrainian",
         "🇺🇦",
-        ["UKR", "UKRAINIAN"],
+        ["UKR", "UKRAINIAN", "УКРАЇНСЬКА"],
         ["uk", "ukr"]
     ),
     lang!(
         "turkish",
         "Turkish",
         "🇹🇷",
-        ["TUR", "TURKISH"],
+        ["TUR", "TURKISH", "TÜRKÇE"],
         ["tr", "tur"]
     ),
     lang!(
         "greek",
         "Greek",
         "🇬🇷",
-        ["GRE", "GREEK"],
+        ["GRE", "GREEK", "ΕΛΛΗΝΙΚΆ"],
         ["el", "gre", "ell"]
     ),
     lang!(
         "swedish",
         "Swedish",
         "🇸🇪",
-        ["SWE", "SWEDISH"],
+        ["SWE", "SWEDISH", "SVENSKA"],
         ["sv", "swe"]
     ),
-    lang!("danish", "Danish", "🇩🇰", ["DAN", "DANISH"], ["da", "dan"]),
+    lang!("danish", "Danish", "🇩🇰", ["DAN", "DANISH", "DANSK"], ["da", "dan"]),
     lang!(
         "norwegian",
         "Norwegian",
         "🇳🇴",
-        ["NOR", "NORWEGIAN"],
+        ["NOR", "NORWEGIAN", "NORSK"],
         ["no", "nor", "nob", "nb"]
     ),
     lang!(
         "finnish",
         "Finnish",
         "🇫🇮",
-        ["FIN", "FINNISH"],
+        ["FIN", "FINNISH", "SUOMI"],
         ["fi", "fin"]
     ),
     lang!(
         "czech",
         "Czech",
         "🇨🇿",
-        ["CZE", "CES", "CZECH"],
+        ["CZE", "CES", "CZECH", "ČEŠTINA"],
         ["cs", "cze", "ces"]
     ),
     lang!(
         "hungarian",
         "Hungarian",
         "🇭🇺",
-        ["HUN", "HUNGARIAN"],
+        ["HUN", "HUNGARIAN", "MAGYAR"],
         ["hu", "hun"]
     ),
     lang!(
         "romanian",
         "Romanian",
         "🇷🇴",
-        ["ROM", "RON", "ROMANIAN"],
+        ["ROM", "RON", "ROMANIAN", "ROMÂNĂ"],
         ["ro", "rum", "ron"]
     ),
     lang!("arabic", "Arabic", "🇸🇦", ["ARA", "ARABIC"], ["ar", "ara"]),
@@ -401,15 +406,15 @@ pub const LANGUAGES: &[Language] = &[
         "japanese",
         "Japanese",
         "🇯🇵",
-        ["JAP", "JPN", "JAPANESE"],
+        ["JAP", "JPN", "JAPANESE", "日本語"],
         ["ja", "jpn"]
     ),
-    lang!("korean", "Korean", "🇰🇷", ["KOR", "KOREAN"], ["ko", "kor"]),
+    lang!("korean", "Korean", "🇰🇷", ["KOR", "KOREAN", "한국어"], ["ko", "kor"]),
     lang!(
         "chinese",
         "Chinese",
         "🇨🇳",
-        ["CHI", "CHN", "CHINESE", "MANDARIN"],
+        ["CHI", "CHN", "CHINESE", "MANDARIN", "中文"],
         ["zh", "chi", "zho"]
     ),
 ];

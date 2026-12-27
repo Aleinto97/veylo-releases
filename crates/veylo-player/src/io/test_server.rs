@@ -23,6 +23,8 @@ pub(crate) struct ServerOptions {
     pub redirects: Vec<(String, String)>,
     /// Answer every `GET` with `200` and the whole body, ignoring `Range`.
     pub ignore_ranges: bool,
+    /// With it: no length is stated, the body comes in chunks.
+    pub no_length: bool,
 }
 
 impl Default for ServerOptions {
@@ -32,6 +34,7 @@ impl Default for ServerOptions {
             required_header: None,
             redirects: Vec::new(),
             ignore_ranges: false,
+            no_length: false,
         }
     }
 }
@@ -248,14 +251,28 @@ fn respond(
         if head {
             return send(w, "200 OK", &[], data);
         }
-        w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").as_bytes())?;
+        let chunked = shared.opts.no_length;
+        let body = match chunked {
+            true => "Transfer-Encoding: chunked".to_owned(),
+            false => format!("Content-Length: {len}"),
+        };
+        w.write_all(format!("HTTP/1.1 200 OK\r\n{body}\r\n\r\n").as_bytes())?;
         for part in data.chunks(64 << 10) {
+            if chunked {
+                w.write_all(format!("{:x}\r\n", part.len()).as_bytes())?;
+            }
             w.write_all(part)?;
+            if chunked {
+                w.write_all(b"\r\n")?;
+            }
             let pace = shared.state.bytes_per_sec.load(Ordering::SeqCst);
             if pace > 0 {
                 let secs = part.len() as f64 / pace as f64;
                 std::thread::sleep(Duration::from_secs_f64(secs));
             }
+        }
+        if chunked {
+            w.write_all(b"0\r\n\r\n")?;
         }
         return w.flush();
     }

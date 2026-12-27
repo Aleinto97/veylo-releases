@@ -40,7 +40,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::capped_len;
+use super::{capped_len, Access};
 use crate::bitstream::{self, BitReader};
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, ReadSeek, Result,
@@ -1377,7 +1377,7 @@ impl TsDemuxer {
 
     /// Opens a transport stream from any seekable byte source.
     pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Self> {
-        Self::open_reader_with(reader, true)
+        Self::open_with(reader, Access::Anywhere)
     }
 
     /// Opens a transport stream segment held in memory (HLS). Its duration
@@ -1386,12 +1386,18 @@ impl TsDemuxer {
     /// packets are the same either way (without it `info().duration_secs`
     /// is 0).
     pub fn open_segment(bytes: Vec<u8>, with_duration: bool) -> Result<Self> {
-        Self::open_reader_with(Box::new(std::io::Cursor::new(bytes)), with_duration)
+        let len = bytes.len() as u64;
+        Self::open_sized(Box::new(std::io::Cursor::new(bytes)), len, with_duration)
     }
 
-    fn open_reader_with(mut reader: Box<dyn ReadSeek>, with_duration: bool) -> Result<Self> {
-        let len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+    /// [`TsDemuxer::open_reader`] of a source that may not be readable from
+    /// everywhere: its length in time stands at its end, and stays unknown.
+    pub(crate) fn open_with(mut reader: Box<dyn ReadSeek>, access: Access) -> Result<Self> {
+        let len = access.length(&mut *reader)?;
+        Self::open_sized(reader, len, access == Access::Anywhere)
+    }
+
+    fn open_sized(mut reader: Box<dyn ReadSeek>, len: u64, with_duration: bool) -> Result<Self> {
         let mut head = vec![0u8; capped_len(len, SYNC_SEARCH)];
         let mut n = 0;
         while n < head.len() {

@@ -188,6 +188,7 @@ pub fn init() -> Result<()> {
     if BACKEND.get().is_some() {
         return Ok(());
     }
+    veylo_player::set_language_of_name(crate::tracks::language_of_name);
     let runtime = runtime()?;
     let dir = data_dir();
     std::fs::create_dir_all(&dir).context("Couldn't create the data folder")?;

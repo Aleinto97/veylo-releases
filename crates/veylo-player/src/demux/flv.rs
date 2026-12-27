@@ -26,7 +26,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::capped_len;
+use super::{capped_len, Access};
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, HdrMetadata, MediaInfo, Packet, PlayerError, ReadSeek,
     Result, TrackKind, VideoCodec, VideoTrackInfo,
@@ -210,9 +210,14 @@ impl FlvDemuxer {
     }
 
     /// Opens an FLV stream from any seekable byte source.
-    pub fn open_reader(mut reader: Box<dyn ReadSeek>) -> Result<Self> {
-        let file_len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+    pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Self> {
+        Self::open_with(reader, Access::Anywhere)
+    }
+
+    /// [`FlvDemuxer::open_reader`] of a source that may not be readable from
+    /// everywhere.
+    pub(crate) fn open_with(mut reader: Box<dyn ReadSeek>, access: Access) -> Result<Self> {
+        let file_len = access.length(&mut *reader)?;
 
         let mut hdr_buf = [0u8; FLV_HEADER_SIZE];
         read_exact_or_err(&mut *reader, &mut hdr_buf, "truncated FLV header")?;
