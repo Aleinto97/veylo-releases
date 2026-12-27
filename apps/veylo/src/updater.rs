@@ -1434,7 +1434,8 @@ mod tests {
     #[test]
     fn a_build_folder_copy_never_updates_itself() {
         // `cargo test` runs from target/, which has no .veylo-bundle: no check, no install.
-        if !cfg!(target_os = "android") {
+        // (Android and an LG go by what they are.)
+        if !cfg!(any(target_os = "android", feature = "webos")) {
             assert!(!installed());
             assert!(!enabled());
         }
@@ -1442,10 +1443,9 @@ mod tests {
 
     #[test]
     fn picks_this_platforms_release_file() {
-        assert_eq!(
-            asset_for(std::env::consts::OS, std::env::consts::ARCH),
-            ASSET
-        );
+        let here = asset_for(std::env::consts::OS, std::env::consts::ARCH);
+        let lg = cfg!(feature = "webos").then_some("veylo-webos.ipk");
+        assert_eq!(ASSET, lg.or(here));
         assert_eq!(asset_for("android", "arm"), Some("veylo-android-armv7.apk"));
         assert_eq!(
             asset_for("android", "aarch64"),
@@ -1576,10 +1576,13 @@ mod tests {
         assert_eq!(android_outcome("permission"), Outcome::NeedsPermission);
         assert_eq!(android_outcome("installing"), Outcome::Installing);
         let v = "0.15.0";
-        assert_eq!(
-            pill_copy(&Step::Offer, v, (0, None)),
-            ("Veylo 0.15.0 is available".into(), "Update")
-        );
+        let offer = pill_copy(&Step::Offer, v, (0, None));
+        if cfg!(feature = "webos") {
+            // An LG installs nothing by itself: it is told, without a button.
+            assert!(offer.0.contains(v) && offer.1.is_empty(), "{offer:?}");
+            return;
+        }
+        assert_eq!(offer, ("Veylo 0.15.0 is available".into(), "Update"));
         assert_eq!(
             pill_copy(&Step::Working, v, (0, None)).0,
             "Downloading Veylo 0.15.0\u{2026}"

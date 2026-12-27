@@ -432,31 +432,7 @@ pub fn wake_on_links(ctx: &egui::Context) {
 /// VeyloActivity is being destroyed and ends the process next: write the progress and the settings
 /// that still wait. On Java's main thread, so never for longer than two seconds.
 extern "system" fn save_now(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
-    let (done, saved) = std::sync::mpsc::channel();
-    let started = std::thread::Builder::new()
-        .name("veylo-save".into())
-        .spawn(move || {
-            // Settings first: they never wait for a busy database.
-            crate::backend::flush_writes();
-            if let Ok(runtime) = crate::backend::runtime() {
-                runtime.block_on(crate::backend::flush_progress());
-                let _ = done.send(());
-                // The rest of the time there is, for the device the film goes on with.
-                let limit = std::time::Duration::from_secs(2);
-                runtime.block_on(crate::backend::sync_before_leaving(limit));
-            }
-            let _ = done.send(());
-        });
-    if started.is_ok() {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        // Saved, then sent.
-        for _ in 0..2 {
-            let left = end.saturating_duration_since(std::time::Instant::now());
-            if saved.recv_timeout(left).is_err() {
-                return;
-            }
-        }
-    }
+    crate::backend::save_before_the_end(std::time::Duration::from_secs(2));
 }
 
 /// Call `static String name()` on one of the app's classes, None when it returns null or fails.

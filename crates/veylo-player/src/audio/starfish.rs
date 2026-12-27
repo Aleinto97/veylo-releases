@@ -133,7 +133,7 @@ impl StarfishStream {
         own.sound = sound_of(track);
         own.packets.clear();
         // At once: the pipeline is about to load for it.
-        self.feeder.set_sound(chosen(&self.inner, &own));
+        self.feeder.set_sound(chosen(&self.inner, &own), true);
         drop(own);
         self.control.wake();
     }
@@ -234,7 +234,7 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
         let sound = {
             let own = control.own();
             let sound = chosen(inner, &own);
-            feeder.set_sound(sound);
+            feeder.set_sound(sound, false);
             sound
         };
         if inner.paused.load(Ordering::Acquire) {

@@ -106,16 +106,17 @@ pub struct Host {
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
-/// The pipeline of the newest decoder.
+/// The pipeline that was loaded last: the one on the screen. (A film that is
+/// opened loads none before it is its turn, and may never have one.)
 static ACTIVE: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+/// That of the decoder made last: what a sound output that opens now is for.
+static NEWEST: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
 /// Counts loads, so the host notices a new picture.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// The one output that may feed sound (0: there is none), and the last number
-/// given out.
-static FEEDER: AtomicU64 = AtomicU64::new(0);
+/// The last number given to a sound output.
 static FEEDERS: AtomicU64 = AtomicU64::new(0);
-/// The sound that output gives.
-static SOUND: Mutex<Sound> = Mutex::new(Sound::Pcm);
+/// A stream that starts over by itself has its new pipeline within this time.
+const RESTART_LIMIT: Duration = Duration::from_secs(12);
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -123,6 +124,18 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub fn set_host(host: Host) {
     *guard(&HOST) = Some(host);
+}
+
+/// The panel shows Dolby Vision, as far as is known.
+static SHOWS_DOLBY: AtomicBool = AtomicBool::new(true);
+
+/// Whether the television's panel shows Dolby Vision (it is asked once).
+pub fn set_dolby_vision(shows: bool) {
+    SHOWS_DOLBY.store(shows, Ordering::Release);
+}
+
+fn shows_dolby() -> bool {
+    SHOWS_DOLBY.load(Ordering::Acquire)
 }
 
 fn active() -> Option<Arc<Shared>> {
@@ -156,7 +169,8 @@ pub fn showing() -> Option<Showing> {
     // A pipeline that refused the stream, never came up with what it was
     // given or stopped with pictures left starts over where playback is.
     let events = &shared.events;
-    if !events.lost.load(Ordering::Acquire) {
+    let by_itself = events.starts_over();
+    if !by_itself && !events.lost.load(Ordering::Acquire) {
         if let Some(why) = inner.trouble() {
             let at = inner.timeline.media_secs(inner.reported);
             log::warn!("starfish: {why} at {at:.3} s, dolby={:?}", inner.dolby);
@@ -170,19 +184,23 @@ pub fn showing() -> Option<Showing> {
         width: inner.picture.0,
         height: inner.picture.1,
         visible,
-        lost: failed || events.lost.load(Ordering::Acquire),
+        lost: !by_itself && (failed || events.lost.load(Ordering::Acquire)),
         stood_at: stood.then(|| inner.timeline.media_secs(inner.reported)),
         generation: GENERATION.load(Ordering::Relaxed),
     })
 }
 
 /// When the host asks for a stream the television lost again, and where: from
-/// nothing, each time, so hardly ever while it is still on its way.
+/// nothing, each time, so hardly ever while it is still on its way. (Once a
+/// new pipeline was loaded that was the answer, and what is lost since then is
+/// lost anew.)
 #[derive(Debug, Default)]
-pub struct Revive(Option<Instant>);
+pub struct Revive(Option<(Instant, u64)>);
 
 const ASK_EVERY: Duration = Duration::from_millis(1500);
 const ASK_LOADING: Duration = Duration::from_secs(12);
+/// In any case.
+const ASK_AGAIN: Duration = Duration::from_millis(300);
 
 impl Revive {
     /// Where to seek now, if at all.
@@ -190,15 +208,19 @@ impl Revive {
         if !showing.lost || !state.loaded || state.ended {
             return None;
         }
-        let every = if state.buffering {
-            ASK_LOADING
-        } else {
-            ASK_EVERY
-        };
-        if self.0.is_some_and(|asked| asked.elapsed() < every) {
-            return None;
+        if let Some((asked, generation)) = self.0 {
+            let every = if showing.generation != generation {
+                ASK_AGAIN
+            } else if state.buffering {
+                ASK_LOADING
+            } else {
+                ASK_EVERY
+            };
+            if asked.elapsed() < every {
+                return None;
+            }
         }
-        self.0 = Some(Instant::now());
+        self.0 = Some((Instant::now(), showing.generation));
         // From the picture on the screen: the sound may have gone on without it.
         Some(showing.stood_at.unwrap_or(state.position_secs).max(0.0))
     }
@@ -225,6 +247,20 @@ struct Events {
     /// five times a second.
     time: Mutex<Option<(f64, Instant)>>,
     pace: Mutex<Pace>,
+    /// Since when the stream starts over by itself (a jump, another speed or
+    /// track): the pipeline there is belongs to what was before, whatever
+    /// becomes of it.
+    over: Mutex<Option<Instant>>,
+}
+
+impl Events {
+    fn start_over(&self) {
+        guard(&self.over).get_or_insert_with(Instant::now);
+    }
+
+    fn starts_over(&self) -> bool {
+        guard(&self.over).is_some_and(|since| since.elapsed() < RESTART_LIMIT)
+    }
 }
 
 /// How evenly the pictures follow each other, as far as the position tells.
@@ -279,11 +315,20 @@ struct Inner {
     video_first: Option<f64>,
     first_at: Instant,
     audio_next: Option<f64>,
+    /// None of the stream's sound went in yet: what lies before `audio_next`
+    /// is our own silence, and the first of it goes to its place to the
+    /// sample. (What it is off there it stays off.)
+    sound_begins: bool,
+    /// The output that may feed sound (0: there is none), and what it gives.
+    feeder: u64,
+    sound: Sound,
     /// The position last reported, when, and whether it moved since playback
     /// (re)started.
     reported: f64,
     reported_at: Instant,
     moving: bool,
+    /// It did so at all in this pipeline.
+    played: bool,
     /// When the picture last changed (or could have begun to).
     moved_at: Instant,
     /// The times of the pictures handed over and not shown yet.
@@ -313,9 +358,13 @@ impl Inner {
             video_first: None,
             first_at: now,
             audio_next: None,
+            sound_begins: true,
+            feeder: 0,
+            sound: Sound::default(),
             reported: 0.0,
             reported_at: now,
             moving: false,
+            played: false,
             moved_at: now,
             waiting: Vec::new(),
             full_since: None,
@@ -393,6 +442,7 @@ impl Inner {
         }
         if at > self.reported_at {
             self.moving |= self.playing;
+            self.played |= self.playing;
             if raw != self.reported {
                 self.moved_at = at;
             }
@@ -401,7 +451,13 @@ impl Inner {
             self.waiting.retain(|&t| t > raw + 0.001);
         }
         let carried = if self.playing && self.moving {
-            self.reported_at.elapsed().as_secs_f64().min(CARRY_LIMIT)
+            // It tells the time of the last picture, and runs by its sound: up
+            // to where the next one is due it is where the clock on the wall
+            // says (as far as it has sound, see `end`).
+            let next = self.waiting.iter().copied().fold(f64::INFINITY, f64::min);
+            let free = self.moved_at.elapsed().as_secs_f64().min(next - raw);
+            let since = self.reported_at.elapsed().as_secs_f64();
+            since.min(CARRY_LIMIT).max(free)
         } else {
             0.0
         };
@@ -427,6 +483,11 @@ impl Inner {
         self.timeline.start()
     }
 
+    /// The sound a pipeline is loaded for now.
+    fn wanted_sound(&self) -> Option<Sound> {
+        (self.feeder != 0).then_some(self.sound)
+    }
+
     fn rebase(&mut self, timeline: Timeline) {
         self.timeline = timeline;
         *guard(&self.events.time) = None;
@@ -434,10 +495,12 @@ impl Inner {
         self.video_end = start;
         self.video_first = None;
         self.audio_next = None;
+        self.sound_begins = true;
         self.reported = start;
         self.reported_at = Instant::now();
         self.moved_at = self.reported_at;
         self.moving = false;
+        self.played = false;
         self.waiting.clear();
         self.full_since = None;
     }
@@ -549,9 +612,11 @@ fn note_event(events: &Events, kind: c_int, value: i64, text: &str) {
 // The sound's side
 // ---------------------------------------------------------------------------
 
-/// The way in for the sound: one at a time, the newest wins.
+/// The way in for the sound: one at a time for a pipeline, the newest wins.
 pub(crate) struct AudioFeeder {
     shared: Mutex<Arc<Shared>>,
+    /// What it gives, for a pipeline that takes the place of this one.
+    sound: Mutex<Sound>,
     token: u64,
 }
 
@@ -566,11 +631,11 @@ pub(crate) enum AudioFed {
 
 impl Drop for AudioFeeder {
     fn drop(&mut self) {
-        let last = FEEDER.compare_exchange(self.token, 0, Ordering::AcqRel, Ordering::Acquire);
-        if last.is_ok() {
+        let shared = Arc::clone(&guard(&self.shared));
+        let mut inner = guard(&shared.inner);
+        if inner.feeder == self.token {
+            inner.feeder = 0;
             // A pipeline with a silent track would wait for its sound.
-            let shared = self.shared();
-            let inner = guard(&shared.inner);
             if inner.player.is_some() && inner.audio.is_some() && !inner.retired {
                 shared.events.lost.store(true, Ordering::Release);
             }
@@ -582,8 +647,9 @@ impl AudioFeeder {
     /// For the video decoder opened last; `None` without one. A pipeline
     /// already loaded without sound has to load again for it.
     pub(crate) fn open() -> Option<Self> {
-        let shared = active()?;
-        {
+        let shared = guard(&NEWEST).upgrade()?;
+        let token = FEEDERS.fetch_add(1, Ordering::AcqRel) + 1;
+        let sound = {
             let mut inner = guard(&shared.inner);
             if inner.retired {
                 return None;
@@ -592,11 +658,13 @@ impl AudioFeeder {
                 shared.events.lost.store(true, Ordering::Release);
             }
             inner.audio_next = None;
-        }
-        let token = FEEDERS.fetch_add(1, Ordering::AcqRel) + 1;
-        FEEDER.store(token, Ordering::Release);
+            inner.sound_begins = true;
+            inner.feeder = token;
+            inner.sound
+        };
         Some(Self {
             shared: Mutex::new(shared),
+            sound: Mutex::new(sound),
             token,
         })
     }
@@ -605,8 +673,16 @@ impl AudioFeeder {
     fn shared(&self) -> Arc<Shared> {
         let mut shared = guard(&self.shared);
         if guard(&shared.inner).retired {
-            if let Some(next) = active() {
-                *shared = next;
+            let newest = guard(&NEWEST).upgrade();
+            if let Some(next) = newest.filter(|n| !Arc::ptr_eq(n, &shared)) {
+                let mut inner = guard(&next.inner);
+                // (Not that of another film, which has its own.)
+                if !inner.retired && inner.feeder == 0 {
+                    inner.feeder = self.token;
+                    inner.sound = *guard(&self.sound);
+                    drop(inner);
+                    *shared = next;
+                }
             }
         }
         Arc::clone(&shared)
@@ -623,18 +699,18 @@ impl AudioFeeder {
     /// A seek: what comes next belongs elsewhere.
     pub(crate) fn restart(&self) {
         let shared = self.shared();
-        guard(&shared.inner).audio_next = None;
+        let mut inner = guard(&shared.inner);
+        inner.audio_next = None;
+        inner.sound_begins = true;
     }
 
     /// While paused no sound comes, and a pipeline that is to come up (to show
     /// the picture playback stands at) waits for some: silence up to there.
     pub(crate) fn prime(&self) {
-        if FEEDER.load(Ordering::Acquire) != self.token {
-            return;
-        }
         let shared = self.shared();
         let mut inner = guard(&shared.inner);
-        if inner.player.is_none()
+        if inner.feeder != self.token
+            || inner.player.is_none()
             || inner.audio.is_none()
             || inner.audio_next.is_some()
             || inner.settle()
@@ -653,18 +729,23 @@ impl AudioFeeder {
     }
 
     /// What the sound comes as from now on: a pipeline loaded for another
-    /// kind has to load again.
-    pub(crate) fn set_sound(&self, sound: Sound) {
-        if FEEDER.load(Ordering::Acquire) != self.token {
+    /// kind has to load again. `jumps`: whoever changed it has the stream
+    /// start over anyway.
+    pub(crate) fn set_sound(&self, sound: Sound, jumps: bool) {
+        let shared = self.shared();
+        let mut inner = guard(&shared.inner);
+        if inner.feeder != self.token {
             return;
         }
-        if std::mem::replace(&mut *guard(&SOUND), sound) == sound {
+        *guard(&self.sound) = sound;
+        if std::mem::replace(&mut inner.sound, sound) == sound {
             return;
         }
         log::info!("audio output: {sound:?}");
-        let shared = self.shared();
-        let inner = guard(&shared.inner);
         if inner.player.is_some() && inner.audio.is_some_and(|a| a != sound) {
+            if jumps {
+                shared.events.start_over();
+            }
             shared.events.lost.store(true, Ordering::Release);
         }
     }
@@ -672,15 +753,15 @@ impl AudioFeeder {
     /// One packet of the stream's own Dolby Digital, `secs` long, that belongs
     /// at `media` seconds; `None`: the stream has none left, silence follows.
     pub(crate) fn feed_packet(&self, packet: Option<(&[u8], f64, f64)>) -> AudioFed {
-        if FEEDER.load(Ordering::Acquire) != self.token {
+        let shared = self.shared();
+        let mut inner = guard(&shared.inner);
+        if inner.feeder != self.token {
             return AudioFed::Gone;
         }
-        if *guard(&SOUND) == Sound::Pcm {
+        if inner.sound == Sound::Pcm {
             // Changed since this one was picked: no pipeline will take it.
             return AudioFed::Taken;
         }
-        let shared = self.shared();
-        let mut inner = guard(&shared.inner);
         if inner.player.is_none() || matches!(inner.audio, None | Some(Sound::Pcm)) {
             return AudioFed::Later;
         }
@@ -731,18 +812,19 @@ impl AudioFeeder {
             return AudioFed::Later;
         }
         inner.audio_next = Some(place + secs);
+        inner.sound_begins = false;
         AudioFed::Taken
     }
 
     /// The stream has no sound of its own before `media` seconds: silence is
     /// what is played there, and goes along.
     pub(crate) fn fill_to(&self, media: f64) {
-        if FEEDER.load(Ordering::Acquire) != self.token {
-            return;
-        }
         let shared = self.shared();
         let mut inner = guard(&shared.inner);
-        if inner.player.is_none() || matches!(inner.audio, None | Some(Sound::Pcm)) {
+        if inner.feeder != self.token
+            || inner.player.is_none()
+            || matches!(inner.audio, None | Some(Sound::Pcm))
+        {
             return;
         }
         let own = inner.timeline.pipe_secs(media);
@@ -758,20 +840,23 @@ impl AudioFeeder {
     /// `pcm` (16-bit stereo at [`payload::PCM_RATE`]) that belongs at `media`
     /// seconds of the stream (NaN: right after what came before).
     pub(crate) fn feed(&self, pcm: &[i16], media: f64) -> AudioFed {
-        if FEEDER.load(Ordering::Acquire) != self.token {
+        let shared = self.shared();
+        let mut inner = guard(&shared.inner);
+        if inner.feeder != self.token {
             return AudioFed::Gone;
         }
-        if *guard(&SOUND) != Sound::Pcm {
+        if inner.sound != Sound::Pcm {
             // The track turned out to be Dolby Digital after this block was mixed: waiting for
             // a pipeline that takes it would be waiting for ever.
             return AudioFed::Taken;
         }
-        let shared = self.shared();
-        let mut inner = guard(&shared.inner);
         if inner.player.is_none() || inner.audio != Some(Sound::Pcm) {
             return AudioFed::Later;
         }
+        let rate = f64::from(payload::PCM_RATE);
         let mut own = inner.timeline.pipe_secs(media);
+        // (What comes right after what came before is no beginning.)
+        let begins = inner.sound_begins && own.is_finite();
         if inner.audio_next.is_none() && !own.is_finite() {
             // Silence before anything was heard has no place yet.
             let Some(from) = inner.silence_from() else {
@@ -782,11 +867,9 @@ impl AudioFeeder {
         // The pipeline runs by its sound: it waits for ever where the pictures
         // begin (at a keyframe, before the place sought) unless the sound
         // begins there too, and where there is a hole in it.
-        let (next, slack) = match (inner.audio_next, inner.video_first) {
-            (Some(next), _) => (next, GAP_SECS),
-            // To the sample: what it is off at the start it stays off.
-            (None, Some(first)) => (first, 0.5 / f64::from(payload::PCM_RATE)),
-            (None, None) => return AudioFed::Later,
+        let slack = if begins { 0.5 / rate } else { GAP_SECS };
+        let Some(next) = inner.audio_next.or(inner.video_first) else {
+            return AudioFed::Later;
         };
         if own - next > slack {
             let Some(end) = inner.feed_silence(next, own) else {
@@ -797,10 +880,17 @@ impl AudioFeeder {
                 return AudioFed::Later;
             }
         }
-        let place = timeline::audio_place(inner.audio_next, own);
-        // Silence took the place of sound that came too late: what is left of
-        // it goes on where it belongs, or it would stay late for good.
-        let over = timeline::overlap(place, own, f64::from(payload::PCM_RATE));
+        let (place, over) = if begins {
+            // What belongs before the first picture (or under the silence that
+            // brought the pipeline up) is left out.
+            let place = inner.audio_next.unwrap_or(next);
+            (place, ((place - own) * rate).round().max(0.0) as usize)
+        } else {
+            let place = timeline::audio_place(inner.audio_next, own);
+            // Silence took the place of sound that came too late: what is left
+            // of it goes on where it belongs, or it would stay late for good.
+            (place, timeline::overlap(place, own, rate))
+        };
         let Some(pcm) = pcm
             .get(over * payload::PCM_CHANNELS..)
             .filter(|p| !p.is_empty())
@@ -819,7 +909,8 @@ impl AudioFeeder {
         match fed {
             Fed::Taken => {
                 let frames = pcm.len() / payload::PCM_CHANNELS;
-                inner.audio_next = Some(place + frames as f64 / f64::from(payload::PCM_RATE));
+                inner.audio_next = Some(place + frames as f64 / rate);
+                inner.sound_begins &= !begins;
                 AudioFed::Taken
             }
             Fed::Later | Fed::Refused => AudioFed::Later,
@@ -843,6 +934,8 @@ struct NalStream {
     /// The temporal layers an HEVC stream has.
     layers: u8,
     transfer: Option<TransferFunction>,
+    /// The size of its pictures by the parameter sets.
+    size: Option<(u32, u32)>,
     /// The Dolby Vision units go along (else the HDR10 base layer alone).
     keep_dolby: bool,
 }
@@ -915,14 +1008,17 @@ impl NalStream {
             bitstream::hevc::ParsedNal::new(sps)
                 .ok()
                 .and_then(|p| bitstream::hevc::Sps::parse(&p.rbsp).ok())
-                .map(|s| s.color_signal())
+                .map(|s| (s.color_signal(), (s.cropped_width(), s.cropped_height())))
         } else {
             self.ten_bit |= sps.get(1).is_some_and(|p| matches!(p, 110 | 122 | 244));
             sps.get(1..)
                 .and_then(|b| bitstream::h264::Sps::parse(&bitstream::rbsp_from_ebsp(b)).ok())
-                .map(|s| s.color_signal())
+                .map(|s| (s.color_signal(), (s.cropped_width(), s.cropped_height())))
         };
-        self.transfer = signal.and_then(|s| s.transfer).or(self.transfer);
+        if let Some((signal, size)) = signal {
+            self.transfer = signal.transfer.or(self.transfer);
+            self.size = Some(size);
+        }
         self.parameter_sets = bitstream::avcc_to_annexb_from(&sets);
     }
 
@@ -1002,20 +1098,14 @@ impl NalStream {
 /// The Dolby Vision profile the television decodes itself: the single-layer
 /// ones. Profile 7 is made one of them ([`StarfishDecoder::two_layers`]).
 fn dolby_profile(track: &VideoTrackInfo) -> Option<u8> {
-    track
-        .dolby_vision_profile
-        .filter(|p| track.codec == VideoCodec::Hevc && matches!(p, 5 | 8))
+    let taken = |p: &u8| track.codec == VideoCodec::Hevc && matches!(p, 5 | 8);
+    track.dolby_vision_profile.filter(taken).filter(|_| shows_dolby())
 }
 
 /// Whether a stream of this Dolby Vision profile is a picture without it too:
 /// all but profile 5, whose colours are its own.
 fn has_base(profile: u8) -> bool {
     profile != 5
-}
-
-/// The sound a pipeline is loaded for now.
-fn wanted_sound() -> Option<Sound> {
-    (FEEDER.load(Ordering::Acquire) != 0).then(|| *guard(&SOUND))
 }
 
 /// A stream on the television's own pipeline (see the module).
@@ -1034,8 +1124,9 @@ pub struct StarfishDecoder {
     unit: Vec<u8>,
     made: Option<u64>,
     seek_floor: Option<f64>,
-    /// The keyframe the pipeline started at last.
+    /// The keyframe the pipeline started at last, and the size of its pictures.
     first: f64,
+    size: (u32, u32),
     speed: f64,
     /// The pipeline starts over at the next keyframe.
     restart: bool,
@@ -1097,6 +1188,12 @@ impl StarfishDecoder {
             ))
         })?;
         let dolby = dolby_profile(track);
+        if track.dolby_vision_profile == Some(5) && dolby.is_none() {
+            // Its colours are its own: green and purple without it.
+            return Err(PlayerError::UnsupportedCodec(
+                "the television does not show Dolby Vision".into(),
+            ));
+        }
         let nals = match track.codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
                 let mut n = NalStream::of(track)?;
@@ -1111,21 +1208,24 @@ impl StarfishDecoder {
             inner: Mutex::new(Inner::new(track, Arc::clone(&events))),
             events,
         });
-        *guard(&ACTIVE) = Arc::downgrade(&shared);
+        *guard(&NEWEST) = Arc::downgrade(&shared);
         Ok(Self {
             shared,
             track: track.clone(),
             codec,
             nals,
             dolby,
-            two_layers: (track.codec == VideoCodec::Hevc && track.dolby_vision_profile == Some(7))
-                .then(SingleLayer::default),
+            two_layers: (track.codec == VideoCodec::Hevc
+                && track.dolby_vision_profile == Some(7)
+                && shows_dolby())
+            .then(SingleLayer::default),
             hdr: track.hdr_metadata,
             reorder: Reorder::default(),
             unit: Vec::new(),
             made: None,
             seek_floor: None,
             first: 0.0,
+            size: (track.width, track.height),
             speed: 1.0,
             restart: true,
             hdr_told: false,
@@ -1154,19 +1254,20 @@ impl StarfishDecoder {
     /// `first` is where its first picture, a keyframe, is.
     fn start_at(&mut self, media: f64, first: f64) -> Result<()> {
         let events = &self.shared.events;
+        *guard(&ACTIVE) = Arc::downgrade(&self.shared);
         self.reorder.clear();
         // The library takes some 0.3 s to end one and to load the next: not
         // with the lock held, which the interface asks for with every frame.
         let old = guard(&self.shared.inner).take_player();
         drop(old);
         let timeline = Timeline::new(media, self.speed, first);
-        let audio = wanted_sound();
-        {
+        let audio = {
             let mut inner = guard(&self.shared.inner);
             inner.rebase(timeline);
-            inner.audio = audio;
+            inner.audio = inner.wanted_sound();
             inner.dolby = self.dolby;
-        }
+            inner.audio
+        };
         for event in [&events.failed, &events.lost, &events.judder] {
             event.store(false, Ordering::Release);
         }
@@ -1185,7 +1286,10 @@ impl StarfishDecoder {
             dolby_vision: self.dolby,
         });
         log::trace!("starfish: {message}");
-        let mut player = Player::new().map_err(|e| PlayerError::HwDec(format!("starfish: {e}")))?;
+        let mut player = match Player::new() {
+            Ok(player) => player,
+            Err(e) => return Err(self.did_not_load(&e)),
+        };
         let user = Arc::as_ptr(events).cast_mut().cast::<c_void>();
         // `events` lives in the Arc whose drop closes the player first.
         let started = player.load(&message, on_event, user);
@@ -1194,15 +1298,16 @@ impl StarfishDecoder {
             self.codec, self.track.width, self.track.height, self.track.fps, self.dolby
         );
         if !started {
-            return Err(PlayerError::HwDec(
-                "starfish: the pipeline did not load".into(),
-            ));
+            drop(player);
+            return Err(self.did_not_load("the pipeline did not load"));
         }
+        self.size = (self.track.width, self.track.height);
+        *guard(&events.over) = None;
         GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut inner = guard(&self.shared.inner);
         inner.player = Some(player);
         inner.fed_at = Instant::now();
-        if wanted_sound() != audio {
+        if inner.wanted_sound() != audio {
             // Another one was chosen meanwhile.
             events.lost.store(true, Ordering::Release);
         }
@@ -1219,28 +1324,55 @@ impl StarfishDecoder {
         Ok(())
     }
 
+    /// The library took none of it: tried at the next keyframe once more, then
+    /// the stream is given up.
+    fn did_not_load(&mut self, why: &str) -> PlayerError {
+        self.failures += 1;
+        let words = if self.failures >= 2 { GIVES_UP } else { why };
+        PlayerError::HwDec(format!("starfish: {words}"))
+    }
+
+    /// The pipeline ended with an error, which is counted here whoever saw it
+    /// first. Whether it had come up; `Err`: the stream is given up.
+    fn broke(&mut self) -> Result<bool> {
+        self.shared.events.failed.store(false, Ordering::Release);
+        let mut inner = guard(&self.shared.inner);
+        // (The television takes a pipeline that played away with an error too.)
+        let came_up = inner.settle() && inner.played;
+        let at = inner.timeline.media_secs(inner.reported);
+        let old = inner.take_player();
+        drop(inner);
+        drop(old);
+        log::warn!("starfish: the pipeline ended with an error at {at:.3} s, up={came_up}");
+        let left = (!came_up || self.two_layers.is_some()) && self.leave_dolby();
+        let given_up = if came_up {
+            self.stood += 1;
+            self.stood > STOOD_LIMIT
+        } else {
+            self.failures = if left { 0 } else { self.failures + 1 };
+            self.failures >= 2
+        };
+        if given_up {
+            self.restart = true;
+            return Err(PlayerError::HwDec(format!("starfish: {GIVES_UP}")));
+        }
+        Ok(came_up)
+    }
+
     /// Whether the pipeline takes data: `Err` while it loads (`WouldBlock`)
     /// and when it refused the stream.
     fn ready(&mut self) -> Result<()> {
-        let events = &self.shared.events;
-        if events.failed.load(Ordering::Acquire) {
-            self.failures += 1;
-            let mut inner = guard(&self.shared.inner);
-            // (The television takes a pipeline that played away with an error too.)
-            let came_up = inner.settle() && inner.moving;
-            let old = inner.take_player();
-            drop(inner);
-            drop(old);
-            self.restart = true;
-            if (!came_up || self.two_layers.is_some()) && self.leave_dolby() {
-                self.failures = 0;
+        if self.shared.events.failed.load(Ordering::Acquire) {
+            if self.broke()? {
+                // In mid-film: the host has it go on from the picture on the
+                // screen, not from the next keyframe.
+                self.shared.events.lost.store(true, Ordering::Release);
+                return Err(would_block());
             }
-            let words = if self.failures >= 2 {
-                GIVES_UP
-            } else {
-                "the pipeline reported an error"
-            };
-            return Err(PlayerError::HwDec(format!("starfish: {words}")));
+            self.restart = true;
+            return Err(PlayerError::HwDec(
+                "starfish: the pipeline reported an error".into(),
+            ));
         }
         if !self.hdr_told {
             if self.dolby.is_none() {
@@ -1299,6 +1431,10 @@ impl StarfishDecoder {
             } else if self.stood > STOOD_LIMIT {
                 return Err(PlayerError::HwDec(format!("starfish: {GIVES_UP}")));
             }
+        }
+        if self.restart && self.shared.events.failed.load(Ordering::Acquire) {
+            // The host saw it first, and the stream starts over already.
+            self.broke()?;
         }
         // Turned away for want of room, it is there as it was.
         let made = self.made.take() == Some(packet.pts_secs.to_bits()) && !self.restart;
@@ -1368,7 +1504,21 @@ impl StarfishDecoder {
                 self.dolby = stream.keep_dolby.then_some(8);
             }
             if keyframe {
+                let was = stream.size;
                 stream.adopt_sets(&nals);
+                let is = stream.size;
+                if let Some((w, h)) = is.filter(|_| was.is_some() && is != was) {
+                    // Another quality of the same film.
+                    log::info!("starfish: the pictures are {w}x{h} from here on");
+                    (self.track.width, self.track.height) = (w, h);
+                    guard(&self.shared.inner).picture = square_pixels(&self.track);
+                    GENERATION.fetch_add(1, Ordering::Relaxed);
+                    let most = payload::most(self.size);
+                    if w > most.0 || h > most.1 {
+                        // More than the pipeline was loaded for.
+                        self.restart = true;
+                    }
+                }
                 if stream.hevc {
                     for nal in &nals {
                         if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
@@ -1510,6 +1660,7 @@ impl VideoDecoder for StarfishDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
+        self.shared.events.start_over();
         self.restart = true;
         self.reorder.clear();
         Ok(())
@@ -1578,6 +1729,10 @@ impl VideoDecoder for StarfishDecoder {
     fn set_speed(&mut self, speed: f64) -> bool {
         let changed = (speed - self.speed).abs() > 1e-6;
         self.speed = speed;
+        if changed && guard(&self.shared.inner).player.is_some() {
+            // (The sound becomes another as well, and may be first to say so.)
+            self.shared.events.start_over();
+        }
         changed
     }
 }

@@ -56,11 +56,13 @@ mod display {
     pub fn screen() -> Option<Screen> {
         #[cfg(target_os = "android")]
         return crate::video_layer_android::screen();
-        // Every television with this pipeline and an OLED or NanoCell panel shows it.
         #[cfg(feature = "webos")]
-        return crate::webos::has_video_window().then_some(Screen {
-            dolby_vision: true,
-            hdr: true,
+        return crate::webos::has_video_window().then(|| {
+            let panel = crate::webos::set::panel();
+            Screen {
+                dolby_vision: panel.dolby_vision,
+                hdr: panel.hdr,
+            }
         });
         #[cfg(any(windows, target_os = "macos"))]
         return crate::presenter::VideoPresenter::shows_hdr().map(|hdr| Screen {
@@ -431,7 +433,9 @@ fn start_failed(why: &str, detail: Option<&str>) {
         };
         message_box(&text);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(feature = "webos")]
+    webos::leave(2);
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
     std::process::exit(2);
 }
 /// A desktop notification: with no window of its own Veylo has nothing better, and every desktop has
@@ -461,7 +465,7 @@ fn message_box(text: &str) {
 }
 #[cfg(feature = "webos")]
 fn message_box(text: &str) {
-    webos::awake::toast(text);
+    webos::luna::toast(text);
 }
 #[cfg(target_os = "android")]
 fn message_box(text: &str) {

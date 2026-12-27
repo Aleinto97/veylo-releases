@@ -3073,6 +3073,7 @@ impl App {
                                 backend::keep_sources_of(&m.kind, video);
                             }
                             self.launch = Some(launch);
+                            p.go(&self.jobs.1);
                             self.player = Some(p);
                             if let Some(t) = self.theatre.as_mut() {
                                 t.phase = TheatrePhase::Playing;

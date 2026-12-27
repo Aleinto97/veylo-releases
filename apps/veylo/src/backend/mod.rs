@@ -987,6 +987,36 @@ enum ProgressWrite {
 }
 static PROGRESS: OnceLock<tokio::sync::mpsc::UnboundedSender<ProgressWrite>> = OnceLock::new();
 
+/// Writes what is queued, and then, as far as there is time for it, sends it to the other devices:
+/// for an end that asks nobody. Waits for it this long at most.
+#[cfg_attr(not(any(target_os = "android", feature = "webos")), allow(dead_code))]
+pub(crate) fn save_before_the_end(limit: Duration) {
+    let (done, saved) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("veylo-save".into())
+        .spawn(move || {
+            // Settings first: they never wait for a busy database.
+            flush_writes();
+            if let Ok(runtime) = runtime() {
+                runtime.block_on(flush_progress());
+                let _ = done.send(());
+                // The rest of the time there is, for the device the film goes on with.
+                runtime.block_on(sync_before_leaving(limit));
+            }
+            let _ = done.send(());
+        });
+    if started.is_ok() {
+        let end = std::time::Instant::now() + limit;
+        // Saved, then sent.
+        for _ in 0..2 {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if saved.recv_timeout(left).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Playback completion refreshes Picks only after all preceding progress writes are stored.
 pub(crate) async fn flush_progress() {
     if let Some(queue) = PROGRESS.get() {

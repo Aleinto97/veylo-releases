@@ -9,9 +9,12 @@
 //! television's video layer.
 
 pub mod awake;
+pub mod luna;
+pub mod set;
 
 use egui_glow::glow::{self, HasContext};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -479,7 +482,7 @@ pub fn prepare() {
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let dirs = (home.clone(), std::env::current_exe().ok());
-    let writable = |dir: &std::path::Path| {
+    let writable = |dir: &Path| {
         std::fs::create_dir_all(dir).is_ok() && {
             let probe = dir.join(".veylo-write");
             let ok = std::fs::write(&probe, b"").is_ok();
@@ -487,18 +490,33 @@ pub fn prepare() {
             ok
         }
     };
-    let app = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
-    let data = [
+    let app = dirs.1.as_deref().and_then(Path::parent);
+    let own = app.map(|a| a.join("data"));
+    let folders: Vec<PathBuf> = [
         home.map(|h| h.join(".veylo")),
-        app.map(|a| a.join("data")),
         Some("/media/developer/temp/.veylo".into()),
+        own.clone(),
     ]
     .into_iter()
     .flatten()
-    .find(|dir| writable(dir));
-    let Some(data) = data else { return };
+    .collect();
+    // (When its library was written last, where there is one.)
+    let used = |dir: &Path| {
+        let store = std::fs::metadata(dir.join("veylo-dx/core.sqlite3")).ok()?;
+        store.modified().ok()
+    };
+    let Some(mut data) = data_folder(&folders, writable, used) else {
+        return;
+    };
+    if own.as_ref() == Some(&data) && used(&data).is_some() {
+        // An update takes this one away: what is in it moves, where that is possible.
+        let better = folders.iter().find(|d| **d != data && writable(d));
+        if let Some(better) = better {
+            if std::fs::rename(data.join("veylo-dx"), better.join("veylo-dx")).is_ok() {
+                data = better.clone();
+            }
+        }
+    }
     log_to(&data.join("veylo.log"));
     log_line(&format!("Veylo {}", env!("CARGO_PKG_VERSION")));
     log_line(&format!(
@@ -514,6 +532,20 @@ pub fn prepare() {
         std::env::set_var("TMPDIR", &cache);
         veylo_player::io::set_cache_root(cache);
     }
+}
+
+/// Where Veylo keeps its things: where they are already (the folder `used` last), else the first one
+/// that can be written to. A set's rights change with its firmware, and the library must not.
+fn data_folder(
+    folders: &[PathBuf],
+    writable: impl Fn(&Path) -> bool,
+    used: impl Fn(&Path) -> Option<std::time::SystemTime>,
+) -> Option<PathBuf> {
+    let with_data = folders.iter().filter(|d| used(d).is_some() && writable(d));
+    let newest = with_data.max_by_key(|d| used(d));
+    newest
+        .or_else(|| folders.iter().find(|d| writable(d)))
+        .cloned()
 }
 
 /// webOS gives an app no terminal: what it prints goes to a file, the last run's kept beside it.
@@ -851,6 +883,7 @@ pub fn run(
         "window {size:?} ({logical:?}), {version} on {renderer}"
     ));
     open_video_window(&sdl);
+    set::ask();
     let mut painter =
         egui_glow::Painter::new(Arc::clone(&gl), "", None, false).map_err(|e| e.to_string())?;
 
@@ -874,7 +907,8 @@ pub fn run(
     let mut focused = true;
     let mut first = true;
     due.after(Duration::ZERO);
-    'app: loop {
+    // One frame after the other, until Veylo is closed.
+    let mut run = || 'app: loop {
         let (size, logical) = window.size();
         let mut leaving = false;
         let mut raw_event = RawEvent([0; 64]);
@@ -915,7 +949,8 @@ pub fn run(
         }
         if away() && !leaving {
             input.events.clear();
-            due.wait(EVENTS_EVERY_AWAY);
+            // Whatever is due: nothing is drawn. (Coming back is an event.)
+            std::thread::sleep(EVENTS_EVERY_AWAY);
             continue;
         }
         if !leaving && !due.take() {
@@ -987,18 +1022,29 @@ pub fn run(
         if close {
             break;
         }
-    }
-    log_line("closing");
+    };
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let fell_over = catch_unwind(AssertUnwindSafe(&mut run)).is_err();
+    log_line(if fell_over { "closing after a panic" } else { "closing" });
     // A film's pipeline is ended here and now, not half way by the end of the program.
-    starfish::release_for_background();
-    app.on_exit(Some(&gl));
+    let _ = catch_unwind(starfish::release_for_background);
+    if fell_over {
+        // What is queued is written; the app itself is asked nothing any more.
+        let _ = catch_unwind(|| crate::backend::save_before_the_end(Duration::from_secs(2)));
+    } else {
+        app.on_exit(Some(&gl));
+    }
     log_line("closed");
-    // All is saved, and the system takes the rest back. The way out through `main` takes the
-    // television's own libraries apart while threads of theirs still run (the screen saver's
-    // questions come on one); what crashes then hangs on to the television's crash collector, the
-    // app counts as open until the set restarts and neither starts nor updates (seen on an LG CX).
+    leave(i32::from(fell_over))
+}
+
+/// The end of the program, once all is saved: the system takes the rest back. The way out through
+/// `main` takes the television's own libraries apart while threads of theirs still run (the screen
+/// saver's questions come on one); what crashes then hangs on to the television's crash collector,
+/// the app counts as open until the set restarts and neither starts nor updates (seen on an LG CX).
+pub fn leave(status: i32) -> ! {
     // SAFETY: a plain system call.
-    unsafe { libc::_exit(0) }
+    unsafe { libc::_exit(status) }
 }
 
 /// Test builds: `cmd` in [`DIR`](dev::DIR), one command a line, taken and removed.
@@ -1230,6 +1276,29 @@ mod tests {
         assert_eq!(key(29), Some(egui::Key::Z));
         assert_eq!(key(39), Some(egui::Key::Num0));
         assert_eq!(key(483), None);
+    }
+
+    #[test]
+    fn the_library_is_looked_for_where_it_is() {
+        let folders: Vec<PathBuf> = ["home", "temp", "app"].map(PathBuf::from).into();
+        let at = |secs: u64| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        let none = |_: &Path| None;
+        // A new set: the first that can be written, the app's own folder last.
+        let all = |_: &Path| true;
+        assert_eq!(data_folder(&folders, all, none), Some("home".into()));
+        let not_home = |d: &Path| d != Path::new("home");
+        assert_eq!(data_folder(&folders, not_home, none), Some("temp".into()));
+        assert_eq!(data_folder(&folders, |_| false, none), None);
+        // The library is in the last one, and the first can be written to since the new firmware.
+        let in_app = |d: &Path| (d == Path::new("app")).then(|| at(5));
+        assert_eq!(data_folder(&folders, all, in_app), Some("app".into()));
+        // In two: the one used last.
+        let in_two = |d: &Path| match d.to_str() {
+            Some("temp") => Some(at(9)),
+            Some("app") => Some(at(5)),
+            _ => None,
+        };
+        assert_eq!(data_folder(&folders, all, in_two), Some("temp".into()));
     }
 
     #[test]

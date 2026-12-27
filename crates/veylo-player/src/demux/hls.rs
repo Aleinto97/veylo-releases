@@ -1285,6 +1285,9 @@ struct Stream {
     video_id: Option<u32>,
     audio_id: Option<u32>,
     base_video: Option<VideoBase>,
+    /// Another variant's parameter sets went out: the decoder no longer has
+    /// those it was opened with.
+    other_sets: bool,
     /// Parameter sets to put in front of the next video keyframe.
     inject: Option<Vec<u8>>,
     /// Rewrite NAL length prefixes from `.0` to `.1` bytes.
@@ -1328,6 +1331,7 @@ impl Stream {
             video_id: None,
             audio_id: None,
             base_video: None,
+            other_sets: false,
             inject: None,
             relength: None,
             segments_fetched: 0,
@@ -1640,7 +1644,11 @@ impl Stream {
         {
             self.relength = Some((v.nal_length_size, base.nal_length_size));
         }
-        if v.extra_data != base.extra_data {
+        // Encoders number them all 0, so those of one variant take the place
+        // of another's: once they did, every segment brings its own, those of
+        // the first variant too.
+        self.other_sets |= v.extra_data != base.extra_data;
+        if self.other_sets {
             self.inject = parameter_set_nals(&v.codec, &v.extra_data, base.nal_length_size);
         }
     }
@@ -4707,6 +4715,64 @@ mod tests {
         assert_eq!(d.variant_bandwidth(), Some(300_000));
         all.extend(collect(&mut d));
         check_continuous(&all, 150);
+    }
+
+    #[test]
+    fn a_step_down_and_up_again_brings_the_first_quality_s_sets_back() {
+        let mut files = Vec::new();
+        for (sub, size) in [("lo", "80x60"), ("hi", "160x120")] {
+            let args = [
+                "-hls_segment_type",
+                "fmp4",
+                "-hls_fmp4_init_filename",
+                "init.mp4",
+            ];
+            let sized = |a: &str| {
+                a.replace("duration=2", "duration=6")
+                    .replace("size=160x120", &format!("size={size}"))
+            };
+            let name = format!("abrsets{sub}");
+            let Some((dir, text)) = hls_sample_with(&name, &args, "seg%d.m4s", sized) else {
+                return;
+            };
+            for (path, data) in routes(&dir, &format!("/s/{sub}/")) {
+                let list = path.ends_with(".m3u8");
+                files.push((path, if list { text.clone().into_bytes() } else { data }));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let master = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=80x60\n\
+            lo/media.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=160x120\n\
+            hi/media.m3u8\n";
+        files.push(("/s/master.m3u8".into(), master.as_bytes().to_vec()));
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let mut d = HlsDemuxer::open_url(&server.url("/s/master.m3u8"), &[]).unwrap();
+        assert_eq!(d.variant_bandwidth(), Some(900_000));
+        let first = d.info().video.as_ref().unwrap().clone();
+        let sets = parameter_set_nals(&first.codec, &first.extra_data, 4).unwrap();
+        d.pin_throughput(Some(100_000.0));
+        let (mut was, mut changes) = (Some(900_000), Vec::new());
+        while let Some(p) = d.next_packet().unwrap() {
+            if d.current_segment() == Some(2) {
+                d.pin_throughput(Some(10_000_000.0));
+            }
+            let is = d.variant_bandwidth();
+            if is != was && p.kind == TrackKind::Video && p.is_keyframe {
+                was = is;
+                // (An access unit of 4-byte lengths: the sets come first.)
+                changes.push((is, p.data[4] & 0x1f, p.data.starts_with(&sets)));
+            }
+        }
+        assert_eq!(
+            changes,
+            [(Some(300_000), 7, false), (Some(900_000), 7, true)],
+            "each change brings the sets that its pictures need"
+        );
     }
 
     #[test]

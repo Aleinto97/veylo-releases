@@ -396,7 +396,7 @@ jobs:
       - name: App clippy
         run: cargo clippy -p veylo --locked --features webos-dev --all-targets -- -D warnings
       - name: App tests
-        run: cargo test -p veylo --locked --features webos-dev --lib webos
+        run: cargo test -p veylo --locked --features webos-dev --lib -- webos updater player
 
   package-linux:
     needs: changes

@@ -1848,7 +1848,10 @@ fn build_worker_with(
         late_drop_streak: 0,
         catch_up_floor: false,
         initial_hwdec_failures: 0,
-        silent_hw: SilentHwWatch::new(!cfg!(any(target_os = "android", feature = "webos"))),
+        // (Android's and LG's own decoders watch themselves.)
+        silent_hw: SilentHwWatch::new(
+            !(using_hwdec && cfg!(any(target_os = "android", feature = "webos"))),
+        ),
         unsupported_hw_kept: false,
         video_held: false,
         mid_stream_hwdec_failures: 0,

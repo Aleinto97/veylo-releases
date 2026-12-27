@@ -836,7 +836,8 @@ impl Session {
     }
 
     /// Takes the screen from the session shown until now (drop that one afterwards): from here
-    /// on this one owns the presenter and its pictures reach it. UI thread, once.
+    /// on this one owns the presenter and its pictures reach it. UI thread, once. It stands still
+    /// until [`Self::go`], for what the viewer set to be there first.
     pub fn activate(&mut self) -> anyhow::Result<()> {
         let Some(starting) = self.starting.take() else {
             return Ok(());
@@ -945,14 +946,26 @@ impl Session {
                     }
                 })?,
         );
-        // (It began at rest where its decoder takes the display from the film that was on.)
-        let _ = handle.send(Cmd::Rest(false));
-        if !self.held {
-            let _ = handle.send(Cmd::Play);
-        }
         #[cfg(target_os = "android")]
         crate::android::set_immersive(true);
         Ok(())
+    }
+
+    /// It has the screen and what the viewer set: it shows its first picture, and plays (unless it
+    /// is held).
+    pub fn go(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.handle.as_ref().map(PlayerHandle::state_arc) else {
+            return;
+        };
+        // In the right language from the first sample on: an LG loads its pipeline for one track.
+        self.choose_tracks(&state, ctx);
+        if let Some(handle) = &self.handle {
+            // (It began at rest where its decoder takes the display from the film that was on.)
+            let _ = handle.send(Cmd::Rest(false));
+            if !self.held {
+                let _ = handle.send(Cmd::Play);
+            }
+        }
     }
 
     /// Its first picture is on screen.
@@ -4588,6 +4601,7 @@ mod tests {
             });
             session.auto_next = false;
             session.activate().unwrap();
+            session.go(&ctx);
             let mut sofa = Self {
                 ctx,
                 presenter,
@@ -5047,6 +5061,7 @@ mod tests {
         let mut playing = open(CancelToken::new()).unwrap();
         assert!(playing.id == 0 && presenter.counters().coalesced == 0);
         playing.activate().unwrap();
+        playing.go(&egui::Context::default());
         wait("the film's pictures arrive", &|| {
             presenter.counters().coalesced > 3
         });
@@ -5085,6 +5100,7 @@ mod tests {
         )
         .unwrap();
         session.activate().unwrap();
+        session.go(&egui::Context::default());
         session.auto_next = true;
         let episode = |number: i64| backend::Episode {
             id: format!("e{number}"),
@@ -7114,6 +7130,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         assert!(state(&session).paused && state(&session).position_secs <= 30.05);
         session.activate().unwrap();
+        session.go(&context());
         let since = Instant::now();
         while state(&session).position_secs < 30.2 {
             assert!(since.elapsed().as_secs() < 20, "it plays once it has it");
@@ -7205,7 +7222,7 @@ mod tests {
     /// paused.
     #[test]
     fn a_double_click_never_pauses() {
-        if no_video() {
+        if no_video() || super::ALWAYS_FULL {
             return;
         }
         use super::*;
