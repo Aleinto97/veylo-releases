@@ -1383,8 +1383,10 @@ impl App {
     fn has_addon_updates(&self) -> bool {
         self.providers.iter().any(|r| r.update.is_some())
     }
+    /// Nothing is synced until this is settled: the key is missing, or whose library is here is
+    /// still to be said.
     fn has_account_attention(&self) -> bool {
-        self.account.snap.key_needed
+        self.account.snap.key_needed || self.account.snap.library_question
     }
     fn has_app_update(&self) -> bool {
         self.update.is_some()
