@@ -115,8 +115,6 @@ pub struct PlaybackConfig {
     pub parallel_http: bool,
     /// Play 5.1 / 7.1 as discrete channels instead of a stereo downmix.
     pub prefer_multichannel: bool,
-    /// Output device id from [`veylo_player::audio::list_output_devices`]; `None` is the default.
-    pub audio_device: Option<String>,
     /// The sound's settings ([`audio_dsp`]).
     pub audio_dsp: AudioDspSettings,
     /// A separate audio stream played with the picture. Never logged.
@@ -142,7 +140,6 @@ impl Default for PlaybackConfig {
             memory: 0,
             parallel_http: true,
             prefer_multichannel: false,
-            audio_device: None,
             audio_dsp: AudioDspSettings::default(),
             audio_url: None,
             external_sub: None,
@@ -163,7 +160,6 @@ impl std::fmt::Debug for PlaybackConfig {
             .field("memory", &self.memory)
             .field("parallel_http", &self.parallel_http)
             .field("prefer_multichannel", &self.prefer_multichannel)
-            .field("audio_device", &self.audio_device)
             .field("audio_dsp", &self.audio_dsp)
             .field("audio_url", &self.audio_url.as_ref().map(|_| "<set>"))
             .field("external_sub", &self.external_sub.is_some())
@@ -181,8 +177,8 @@ impl std::fmt::Debug for PlaybackConfig {
     }
 }
 
-/// The engine config for `source` with `opts`. Blank device / audio-link strings count as unset,
-/// and a negative or non-finite start position starts from the beginning.
+/// The engine config for `source` with `opts`. A blank audio link counts as unset, and a negative
+/// or non-finite start position starts from the beginning.
 pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfig {
     let mut config = EngineConfig::new(source.trim());
     config.headers = opts.headers.clone();
@@ -205,7 +201,6 @@ pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfi
     };
     config.start_lead_secs = START_LEAD_SECS;
     config.prefer_multichannel = opts.prefer_multichannel;
-    config.audio_device = non_blank(opts.audio_device.as_deref());
     config.audio_dsp = opts.audio_dsp;
     config.audio_url = non_blank(opts.audio_url.as_deref());
     config.external_sub = opts.external_sub.clone();
@@ -573,7 +568,7 @@ mod tests {
         assert_eq!(c.start_secs, 0.0);
         assert_eq!(c.start_lead_secs, START_LEAD_SECS);
         assert_eq!(c.cache_dir, veylo_player::io::cache_root());
-        assert!(c.audio_device.is_none() && c.audio_url.is_none() && c.external_sub.is_none());
+        assert!(c.audio_url.is_none() && c.external_sub.is_none());
     }
 
     #[test]
@@ -597,7 +592,6 @@ mod tests {
     #[test]
     fn passes_streams_headers_and_start() {
         let opts = PlaybackConfig {
-            audio_device: Some("  sink-1 ".into()),
             audio_url: Some("https://example.invalid/a.m4a".into()),
             external_sub: Some(PathBuf::from("/tmp/x.srt")),
             headers: vec![("Authorization".into(), "Bearer secret".into())],
@@ -606,7 +600,6 @@ mod tests {
         };
         let c = build_engine_config("  /media/a.mkv ".into(), &opts);
         assert_eq!(c.source, "/media/a.mkv");
-        assert_eq!(c.audio_device.as_deref(), Some("sink-1"));
         assert_eq!(
             c.audio_url.as_deref(),
             Some("https://example.invalid/a.m4a")
@@ -623,13 +616,11 @@ mod tests {
     fn blank_strings_and_bad_starts_are_unset() {
         for start in [-3.0, f64::NAN, f64::INFINITY] {
             let opts = PlaybackConfig {
-                audio_device: Some("   ".into()),
                 audio_url: Some(String::new()),
                 start_secs: start,
                 ..PlaybackConfig::default()
             };
             let c = build_engine_config("a.mkv".into(), &opts);
-            assert!(c.audio_device.is_none());
             assert!(c.audio_url.is_none());
             assert_eq!(c.start_secs, 0.0);
         }

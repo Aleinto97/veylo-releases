@@ -755,15 +755,11 @@ pub(super) struct OpenSlStream {
 
 impl OpenSlStream {
     /// Open an f32 stream of `channels` (2, 6 or 8, WAVE order) at
-    /// `rate` Hz, then start calling `render`. OpenSL ES routes to the
-    /// default output: `device` is ignored.
-    pub(super) fn open<F>(rate: u32, channels: u16, device: Option<&str>, render: F) -> Result<Self>
+    /// `rate` Hz on the default output, then start calling `render`.
+    pub(super) fn open<F>(rate: u32, channels: u16, render: F) -> Result<Self>
     where
         F: FnMut(&mut [f32], f64) + Send + 'static,
     {
-        if device.is_some() {
-            log::info!("opensles: device routing is not available; using the default output");
-        }
         if rate == 0 || channels == 0 {
             return Err(PlayerError::Audio(format!(
                 "opensles: invalid format {channels} ch at {rate} Hz"

@@ -27,9 +27,9 @@
 //! Pause only pauses the stream: what it holds plays on resume, so the clock
 //! carries on without a jump. A seek flushes it, and a disconnected stream
 //! (headphones unplugged, a Bluetooth or HDMI route change) is closed and
-//! reopened with a bounded backoff, on the default device once a chosen one
-//! stays gone. A Bluetooth route's latency arrives in the timestamps like
-//! any other: the first agreeing ones after the reopen move the clock once.
+//! reopened with a bounded backoff. A Bluetooth route's latency arrives in the
+//! timestamps like any other: the first agreeing ones after the reopen move
+//! the clock once.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -38,7 +38,6 @@ use std::time::Duration;
 
 use super::mix::Remixer;
 use super::playhead::LatencyTracker;
-use super::AudioDeviceInfo;
 use crate::{PlayerError, Result};
 
 const AAUDIO_OK: i32 = 0;
@@ -82,8 +81,6 @@ const STATE_TIMEOUT_NS: i64 = 100_000_000;
 /// [`REOPEN_MAX_DELAY`].
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
 const REOPEN_MAX_DELAY: Duration = Duration::from_secs(2);
-/// Failed reopen attempts on a chosen device before using the default.
-const DEVICE_ATTEMPTS: u32 = 5;
 
 #[repr(C)]
 struct AAudioStreamBuilder {
@@ -116,7 +113,6 @@ struct Api {
     set_format: BuilderSetFn,
     set_sharing_mode: BuilderSetFn,
     set_performance_mode: BuilderSetFn,
-    set_device_id: BuilderSetFn,
     /// `setBufferCapacityInFrames` (optional, so a missing one only loses
     /// the headroom).
     set_buffer_capacity: Option<BuilderSetFn>,
@@ -176,7 +172,6 @@ impl Api {
                 set_format: sym!("AAudioStreamBuilder_setFormat"),
                 set_sharing_mode: sym!("AAudioStreamBuilder_setSharingMode"),
                 set_performance_mode: sym!("AAudioStreamBuilder_setPerformanceMode"),
-                set_device_id: sym!("AAudioStreamBuilder_setDeviceId"),
                 set_buffer_capacity: opt!("AAudioStreamBuilder_setBufferCapacityInFrames"),
                 set_usage: opt!("AAudioStreamBuilder_setUsage"),
                 set_content_type: opt!("AAudioStreamBuilder_setContentType"),
@@ -302,8 +297,6 @@ fn reopen_delay(failures: u32) -> Duration {
 struct Params {
     rate: u32,
     channels: u16,
-    /// `AudioDeviceInfo.getId()`, or `None` for the default output.
-    device: Option<i32>,
 }
 
 /// An open AAudio stream, stopped and closed on drop.
@@ -324,7 +317,7 @@ struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-    fn open(api: &'static Api, params: &Params, use_device: bool) -> Result<Self> {
+    fn open(api: &'static Api, params: &Params) -> Result<Self> {
         let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
         // SAFETY: valid out pointer.
         let r = unsafe { (api.create_builder)(&mut builder) };
@@ -346,9 +339,6 @@ impl Stream {
             (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
             if let Some(f) = api.set_buffer_capacity {
                 f(builder, frames_for_ms(params.rate, CAPACITY_MS));
-            }
-            if let (true, Some(id)) = (use_device, params.device) {
-                (api.set_device_id)(builder, id);
             }
             if let Some(f) = api.set_usage {
                 f(builder, AAUDIO_USAGE_MEDIA);
@@ -647,10 +637,10 @@ pub(super) struct AAudioStream {
 
 impl AAudioStream {
     /// Open an f32 stream of `channels` (2, 6 or 8, WAVE order) at
-    /// `rate` Hz on `device` (`None`: the default output), then start
-    /// calling `render`. Fails (so OpenSL ES is tried) before Android 8.1,
-    /// without `libaaudio.so`, or when the device refuses the format.
-    pub(super) fn open<F>(rate: u32, channels: u16, device: Option<&str>, render: F) -> Result<Self>
+    /// `rate` Hz on the default output, then start calling `render`. Fails
+    /// (so OpenSL ES is tried) before Android 8.1, without `libaaudio.so`, or
+    /// when the device refuses the format.
+    pub(super) fn open<F>(rate: u32, channels: u16, render: F) -> Result<Self>
     where
         F: FnMut(&mut [f32], f64) + Send + 'static,
     {
@@ -666,14 +656,8 @@ impl AAudioStream {
             )));
         }
         let api = api()?;
-        let params = Params {
-            rate,
-            channels,
-            device: device
-                .and_then(|d| d.trim().parse::<i32>().ok())
-                .filter(|&id| id > 0),
-        };
-        let stream = Stream::open(api, &params, true)?;
+        let params = Params { rate, channels };
+        let stream = Stream::open(api, &params)?;
         log::info!(
             "aaudio: {rate} Hz {channels} ch {} burst {} buffer {}/{} frames, performance mode {}",
             if stream.float { "f32" } else { "s16" },
@@ -783,8 +767,7 @@ fn output_loop<F>(
         drop(c);
 
         let Some(s) = stream.as_mut() else {
-            let use_device = params.device.is_some() && failures < DEVICE_ATTEMPTS;
-            let opened = Stream::open(api, &params, use_device).or_else(|e| {
+            let opened = Stream::open(api, &params).or_else(|e| {
                 if params.channels <= 2 {
                     return Err(e);
                 }
@@ -792,7 +775,7 @@ fn output_loop<F>(
                     channels: 2,
                     ..params
                 };
-                Stream::open(api, &stereo, use_device)
+                Stream::open(api, &stereo)
             });
             match opened {
                 Ok(s) => {
@@ -800,14 +783,7 @@ fn output_loop<F>(
                         log::info!("aaudio: the device plays {} ch now; remixing", s.channels);
                         Remixer::new(channels, s.channels.max(1))
                     });
-                    log::info!(
-                        "aaudio: reopened on {} after {failures} failed attempts",
-                        if use_device {
-                            "the chosen device"
-                        } else {
-                            "the default device"
-                        }
-                    );
+                    log::info!("aaudio: reopened after {failures} failed attempts");
                     stream = Some(s);
                     failures = 0;
                     paused_applied = false;
@@ -901,14 +877,6 @@ fn output_loop<F>(
             }
         }
     }
-}
-
-/// Output devices as AAudio sees them. Routing by id works when the app
-/// passes an `AudioDeviceInfo.getId()` as the device name; the list itself
-/// needs `AudioManager.getDevices` (Java), so it is empty here and the
-/// default output is offered.
-pub(super) fn list_output_devices() -> Vec<AudioDeviceInfo> {
-    Vec::new()
 }
 
 #[cfg(test)]

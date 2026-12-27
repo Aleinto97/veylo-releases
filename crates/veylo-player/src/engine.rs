@@ -215,7 +215,12 @@ const REBUFFER_VIDEO_WATERMARK_FRAMES: usize = 2;
 const AUDIO_TRACK_GAP_SECS: f64 = 1.0;
 /// Sound that begins this much after the picture (or later) has silence before
 /// it.
-const LATE_SOUND_SECS: f64 = 0.1;
+const LATE_SOUND_SECS: f64 = 0.02;
+/// How often a sound output is looked for while there is none (a television
+/// that comes up, headphones that connect), for how many times, and then.
+const OUTPUT_RETRY: Duration = Duration::from_secs(2);
+const OUTPUT_RETRIES: u32 = 30;
+const OUTPUT_RETRY_SLOWLY: Duration = Duration::from_secs(10);
 /// Reconnect attempts after a network error mid-stream, and the wait
 /// before each.
 const RECONNECT_BACKOFF: [Duration; 3] = [
@@ -340,9 +345,6 @@ pub struct EngineConfig {
     /// Play sources with more than two channels as discrete 5.1 / 7.1 PCM
     /// instead of a stereo downmix. See [`AudioOutputConfig::prefer_multichannel`].
     pub prefer_multichannel: bool,
-    /// Output device (PulseAudio / PipeWire sink or cpal device name);
-    /// `None` is the default device. See [`AudioOutputConfig::device_name`].
-    pub audio_device: Option<String>,
     /// The sound's settings from its first sample on
     /// ([`EngineCommand::SetAudioDsp`] changes them later). A television that
     /// plays Dolby as it is in the file has to know before it loads.
@@ -383,11 +385,10 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// The audio output choice this config asks for.
+    /// The audio output this config asks for.
     fn audio_output_config(&self) -> AudioOutputConfig {
         AudioOutputConfig {
             prefer_multichannel: self.prefer_multichannel,
-            device_name: self.audio_device.clone(),
         }
     }
 }
@@ -407,7 +408,6 @@ impl Default for EngineConfig {
             memory_cache_bytes: 0,
             parallel_connections: 1,
             prefer_multichannel: false,
-            audio_device: None,
             audio_dsp: AudioDspSettings::default(),
             audio_url: None,
             prefer_hwdec: true,
@@ -454,7 +454,6 @@ impl fmt::Debug for EngineConfig {
             .field("memory_cache_bytes", &self.memory_cache_bytes)
             .field("parallel_connections", &self.parallel_connections)
             .field("prefer_multichannel", &self.prefer_multichannel)
-            .field("audio_device", &self.audio_device)
             .field("audio_dsp", &self.audio_dsp)
             .field("audio_url", &self.audio_url().map(redact_source))
             .field("prefer_hwdec", &self.prefer_hwdec)
@@ -1736,6 +1735,8 @@ fn build_worker_with(
         }
     };
     let (audio_dec, audio_out, audio_index) = (opened.dec, opened.out, opened.index);
+    let output_wanted =
+        (audio_dec.is_some() && audio_out.is_none()).then(|| (Instant::now(), 0));
     let stills = still_source(&config, demuxer.as_ref(), http_stats.as_ref());
     let spoken = demuxer.spoken();
     let file = FilmFile::new(http_stats.as_ref(), local_source(&config));
@@ -1894,8 +1895,11 @@ fn build_worker_with(
         drained_since: None,
         clock_watch: None,
         audio_stall_drops: 0,
+        output_wanted,
         #[cfg(all(test, not(target_os = "android")))]
         test_deviceless_audio: false,
+        #[cfg(all(test, not(target_os = "android")))]
+        test_missing_outputs: 0,
         step_pending: false,
         stepped: false,
         last_cpu_frame: None,
@@ -1961,8 +1965,9 @@ fn local_source(config: &EngineConfig) -> Option<PathBuf> {
 ///
 /// Fails with [`PlayerError::UnsupportedCodec`] when the file has audio
 /// but no track's codec is supported, so the host can switch players
-/// rather than play muted. Any other failure (no device, a decoder that
-/// will not open for another reason) mutes audio.
+/// rather than play muted. Any other failure (a decoder that will not open
+/// for another reason) mutes audio; without a device the decoder stays, for
+/// when there is one.
 /// What [`open_audio`] opened, and why audio is off when it is.
 struct OpenedAudio {
     dec: Option<AudioDecoder>,
@@ -2032,7 +2037,10 @@ fn open_audio(
         }
         Err(e) => {
             log::warn!("no audio output ({e}); video only");
-            Ok(muted(Some(index), format!("no audio output: {e}")))
+            Ok(OpenedAudio {
+                dec: Some(dec),
+                ..muted(Some(index), format!("no audio output: {e}"))
+            })
         }
     }
 }
@@ -3043,9 +3051,15 @@ struct Worker {
     /// (see [`Worker::check_audio_clock_stall`]); a seek reopens one while
     /// this is below [`MAX_AUDIO_STALL_REOPENS`].
     audio_stall_drops: u32,
+    /// There was no sound output to open: when the last try was, and how many
+    /// there were.
+    output_wanted: Option<(Instant, u32)>,
     /// Tests: open device-less outputs instead of the real device.
     #[cfg(all(test, not(target_os = "android")))]
     test_deviceless_audio: bool,
+    /// Tests: the next so many are not there.
+    #[cfg(all(test, not(target_os = "android")))]
+    test_missing_outputs: u32,
     /// `StepFrame`: the next picture shown moves the clock to its time.
     step_pending: bool,
     /// Copy of the newest CPU picture handed to the host (`None` once a
@@ -3476,6 +3490,7 @@ impl Worker {
             self.update_buffering();
             self.hold_clock();
             self.check_audio_clock_stall();
+            self.look_for_an_output();
             let wait = self.present_due();
             self.check_ab_loop();
             self.check_ended();
@@ -3846,6 +3861,16 @@ impl Worker {
             }
             EngineCommand::SetAudioDelay(delay) => {
                 if let Some(delay) = clamp_audio_delay(delay) {
+                    let nothing_heard = self
+                        .audio_out
+                        .as_ref()
+                        .is_none_or(|out| out.buffered_secs() == 0.0);
+                    if nothing_heard && (delay < 0.0 || self.sound_floor.is_some()) {
+                        // The film is about to begin: its first sound is that
+                        // of its first picture.
+                        let from = self.pictures_begin().unwrap_or_else(|| self.position());
+                        self.sound_floor = Some((from - delay).max(0.0));
+                    }
                     self.audio_delay = delay;
                     self.apply_audio_effects();
                 }
@@ -4742,6 +4767,13 @@ impl Worker {
         }
         self.audio_decode_errors = 0;
         self.reopen_stalled_audio();
+        if let Some((_, tries)) = self.output_wanted {
+            // Somebody is there: at once.
+            if let Some(due) = Instant::now().checked_sub(OUTPUT_RETRY_SLOWLY) {
+                self.output_wanted = Some((due, tries));
+            }
+            self.look_for_an_output();
+        }
         // Streamed cues are re-read from the new position; the external
         // file's cues stay.
         self.streamed_subs.clear();
@@ -4763,7 +4795,8 @@ impl Worker {
         self.ended = false;
         // Audio-only playback lifts it at the first audio frame there.
         self.seek_floor = Some(floor);
-        self.sound_floor = Some(floor);
+        // Of the sound what is heard with that picture.
+        self.sound_floor = Some((floor - self.audio_delay).max(0.0));
         self.back_step = back_step.is_some();
         self.preview_pending = self.paused && self.video_dec.is_some();
         self.buffering = true;
@@ -4861,6 +4894,7 @@ impl Worker {
             let track = self.audio_tracks[index].clone();
             if let Err(e) = self.open_audio_output(&track) {
                 self.record_audio_error(format!("no audio output: {e}"));
+                self.output_wanted = Some((Instant::now(), 0));
             }
         } else if let Some(out) = &self.audio_out {
             out.set_track(&self.audio_tracks[index]);
@@ -4874,7 +4908,10 @@ impl Worker {
     /// volume, delay and DSP state.
     fn open_audio_output(&mut self, track: &AudioTrackInfo) -> Result<()> {
         #[cfg(all(test, not(target_os = "android")))]
-        let opened = if self.test_deviceless_audio {
+        let opened = if self.test_missing_outputs > 0 {
+            self.test_missing_outputs -= 1;
+            Err(PlayerError::Audio("no device".into()))
+        } else if self.test_deviceless_audio {
             Ok(AudioOutput::without_device(
                 track.sample_rate.max(1),
                 track.channels.max(1),
@@ -4905,6 +4942,44 @@ impl Worker {
             out.set_track(track);
         }
         Ok(())
+    }
+
+    /// The film began without a sound output: one may have come up since. (One
+    /// that goes away later is followed by the output itself.)
+    fn look_for_an_output(&mut self) {
+        let Some((last, tries)) = self.output_wanted else {
+            return;
+        };
+        let track = self.audio_index.and_then(|i| self.audio_tracks.get(i));
+        let (Some(track), true, true) = (
+            track.cloned(),
+            self.audio_out.is_none() && self.audio_dec.is_some(),
+            self.audio_output_enabled,
+        ) else {
+            self.output_wanted = None;
+            return;
+        };
+        let every = if tries < OUTPUT_RETRIES {
+            OUTPUT_RETRY
+        } else {
+            OUTPUT_RETRY_SLOWLY
+        };
+        if last.elapsed() < every {
+            return;
+        }
+        match self.open_audio_output(&track) {
+            Ok(()) => {
+                log::info!("a sound output is there now");
+                self.output_wanted = None;
+                self.clock_watch = None;
+                self.state.audio_error = None;
+                self.dirty = true;
+            }
+            Err(e) => {
+                log::debug!("still no audio output: {e}");
+                self.output_wanted = Some((Instant::now(), tries.saturating_add(1)));
+            }
+        }
     }
 
     /// A seek after the stall watchdog dropped the audio output opens a new
@@ -5116,7 +5191,11 @@ impl Worker {
             _ => false,
         };
         let lag = match (self.last_video_read_pts, self.last_audio_read_pts) {
-            (Some(picture), Some(sound)) if dry => (picture - sound).clamp(0.0, MAX_SOUND_LAG_SECS),
+            (Some(picture), Some(sound)) if dry => {
+                // (Sound set to come earlier is read that much further ahead.)
+                let early = (-self.audio_delay).max(0.0);
+                (picture - sound).clamp(0.0, MAX_SOUND_LAG_SECS) + early
+            }
             _ => 0.0,
         };
         let rate = 1000.0 / f64::from(self.frame_budget_ms().max(4.0));
@@ -5985,9 +6064,11 @@ impl Worker {
                 }
                 reached_floor = true;
             }
-            if let Some(from) = from.filter(|&t| frame.pts_secs > t + LATE_SOUND_SECS) {
+            let due = |picture: f64| picture - self.audio_delay;
+            if let Some(from) = from.filter(|&t| frame.pts_secs > due(t) + LATE_SOUND_SECS) {
                 // The clock follows the sound: a track that begins later than
-                // the picture would take it there at once.
+                // the picture (or is set to be heard later) would take it there
+                // at once.
                 out.begin_at(from, frame.pts_secs);
             }
             if let Err(e) = out.push_frame(&frame) {
@@ -7860,6 +7941,60 @@ mod tests {
         assert_eq!(w.last_delivered_pts, Some(1.0), "the first one is shown");
         assert!(w.queue.is_empty());
         assert_eq!(w.state.dropped_frames, dropped + 2, "later late ones drop");
+    }
+
+    /// Regression: a film begun while the television came up stayed silent to
+    /// its end.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_sound_output_that_comes_up_later_is_used() {
+        let (mut b, _, _, _) = manual_worker(30.0);
+        let w = &mut b.worker;
+        w.audio_output_enabled = true;
+        w.test_deviceless_audio = true;
+        w.test_missing_outputs = 3;
+        w.audio_tracks[1] = audio_track(4, AudioCodec::Pcm);
+        w.select_audio_index(1);
+        // (Choosing a track starts over from here, which looks once more.)
+        assert!(w.audio_out.is_none() && w.audio_dec.is_some());
+        assert!(w.state.audio_error.is_some());
+        assert_eq!(w.test_missing_outputs, 1);
+        // Not over and over.
+        w.look_for_an_output();
+        assert_eq!(w.test_missing_outputs, 1);
+        // Nobody has to choose anything again.
+        for _ in 0..2 {
+            let (_, tries) = w.output_wanted.unwrap();
+            w.output_wanted = Some((Instant::now() - OUTPUT_RETRY, tries));
+            w.look_for_an_output();
+        }
+        assert!(w.audio_out.is_some() && w.output_wanted.is_none());
+        assert_eq!(w.state.audio_error, None);
+        w.look_for_an_output();
+        // Off is off.
+        w.audio_out = None;
+        w.audio_dec = None;
+        w.output_wanted = Some((Instant::now(), 0));
+        w.look_for_an_output();
+        assert!(w.output_wanted.is_none());
+    }
+
+    /// Regression: with the sound set 0.3 s later or earlier every jump landed
+    /// off by as much.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_jump_takes_the_sound_that_belongs_to_the_picture() {
+        let mut b = worker_with_audio(60.0);
+        let w = &mut b.worker;
+        for (delay, floor) in [(0.3, 19.7), (-0.3, 20.3), (0.0, 20.0)] {
+            w.process_commands(Some(EngineCommand::SetAudioDelay(delay)));
+            w.seek_to(20.0);
+            assert!((w.sound_floor.unwrap() - floor).abs() < 1e-9, "{delay}");
+        }
+        // Set before the first sound: from the start.
+        w.seek_to(0.0);
+        w.process_commands(Some(EngineCommand::SetAudioDelay(-0.4)));
+        assert!((w.sound_floor.unwrap() - 0.4).abs() < 1e-9);
     }
 
     #[cfg(not(target_os = "android"))]
@@ -10070,18 +10205,15 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(config.headers.is_empty());
         assert_eq!(config.start_secs, 0.0);
         assert!(!config.prefer_multichannel);
-        assert!(config.audio_device.is_none());
         assert_eq!(config.audio_output_config(), AudioOutputConfig::default());
         let custom = EngineConfig {
             prefer_multichannel: true,
-            audio_device: Some("alsa_output.hdmi".into()),
             ..EngineConfig::new("movie.mkv")
         };
         assert_eq!(
             custom.audio_output_config(),
             AudioOutputConfig {
                 prefer_multichannel: true,
-                device_name: Some("alsa_output.hdmi".into()),
             }
         );
         let state = EngineState::default();
