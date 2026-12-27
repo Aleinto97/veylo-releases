@@ -253,7 +253,7 @@ enum AudioBackend {
     Pcm(pcm::PcmDecoder),
     /// Opus through the system libopus.
     Opus(Box<opus::OpusDecoder>),
-    /// AAC-LC, and the AAC-LC core of HE-AAC.
+    /// AAC-LC and HE-AAC.
     Aac(Box<aac::AacDecoder>),
     /// AC-3 and E-AC-3.
     Ac3(Box<ac3::Ac3Decoder>),
@@ -498,9 +498,17 @@ impl AudioDecoder {
                 self.muted = d.concealed();
                 return Ok(frames);
             }
-            AudioBackend::Ac3(d) => return d.decode(&packet.data, packet.pts_secs),
+            AudioBackend::Ac3(d) => {
+                let frames = d.decode(&packet.data, packet.pts_secs)?;
+                self.muted = d.concealed();
+                return Ok(frames);
+            }
             AudioBackend::Mlp(d) => return d.decode(&packet.data, packet.pts_secs),
-            AudioBackend::Dts(d) => return d.decode(&packet.data, packet.pts_secs),
+            AudioBackend::Dts(d) => {
+                let frames = d.decode(&packet.data, packet.pts_secs)?;
+                self.muted = d.concealed();
+                return Ok(frames);
+            }
             AudioBackend::Pcm(d) => return Ok(d.decode(&packet.data, packet.pts_secs)),
             AudioBackend::Opus(d) => return d.decode(&packet.data, packet.pts_secs),
             AudioBackend::Symphonia(_) => {}
@@ -4629,10 +4637,20 @@ mod tests {
         let aac = track(AudioCodec::Aac, 48_000, 2, vec![0x11, 0x90]);
         let mp3 = track(AudioCodec::Mp3, 48_000, 2, vec![]);
         let dts = track(AudioCodec::Unknown("A_DTS".into()), 48_000, 6, vec![]);
-        for t in [aac, mp3, dts] {
+        let ac3 = track(AudioCodec::Ac3, 48_000, 6, vec![]);
+        let garbage = vec![0xe5; 600];
+        // Changed by a tool that left the checksum alone.
+        let mut frame = include_bytes!("silence.ac3").to_vec();
+        frame[200] ^= 1;
+        for (t, data) in [
+            (aac, &garbage),
+            (mp3, &garbage),
+            (dts, &garbage),
+            (ac3, &frame),
+        ] {
             let mut dec = AudioDecoder::new(&t).unwrap();
             for i in 0..200 {
-                let mut p = packet(f64::from(i) * 0.024, vec![0xe5; 600]);
+                let mut p = packet(f64::from(i) * 0.024, data.clone());
                 p.duration_secs = 0.024;
                 dec.decode(&p).unwrap();
             }

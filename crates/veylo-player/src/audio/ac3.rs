@@ -10,11 +10,14 @@
 //!
 //! The first independent substream is decoded, along with an E-AC-3
 //! dependent substream (`strmtyp == 1`, `substreamid == 0`) when it adds
-//! rear surrounds (`chanmap` `Lrs/Rrs`) to a 5.1 core for 7.1 output.
+//! rear surrounds (`chanmap` `Lrs/Rrs`) to a 5.1 core for 7.1 output; on a
+//! disc that core is plain AC-3.
 //! Other dependent extensions (height/wide/object metadata such as Atmos
 //! JOC) and additional independent programs are skipped, so a 5.1 core
 //! plus unsupported extensions plays as clean 5.1. Enhanced coupling
 //! (very rare in practice) is detected and its frame muted.
+//!
+//! What cannot be decoded keeps its time: the sound before it fades out.
 //!
 //! Output is interleaved f32 in the WAV / SMPTE order the
 //! [`crate::audio::mix::Remixer`] assumes for a channel count:
@@ -215,6 +218,22 @@ struct FrameHeader {
     lfe_on: bool,
 }
 
+impl FrameHeader {
+    /// Not an extension of the frame before it, nor another programme.
+    fn plays_by_itself(&self) -> bool {
+        self.strmtyp != 1 && self.substreamid == 0
+    }
+
+    fn channels(&self) -> usize {
+        ACMOD_CHANNELS[self.acmod as usize] + usize::from(self.lfe_on)
+    }
+
+    /// What the state between two frames belongs to.
+    fn layout(&self) -> (u8, bool, u32) {
+        (self.acmod, self.lfe_on, self.sample_rate)
+    }
+}
+
 /// Peek the frame size and type without parsing the whole bsi.
 fn peek_header(b: &[u8]) -> Option<FrameHeader> {
     if b.len() < 7 || b[0] != 0x0B || b[1] != 0x77 {
@@ -288,6 +307,8 @@ fn peek_header(b: &[u8]) -> Option<FrameHeader> {
 #[cfg(feature = "webos")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PacketInfo {
+    /// What the frames are that play by themselves: on a disc AC-3, though
+    /// an extension of theirs is E-AC-3 and names the track.
     pub eac3: bool,
     pub sample_rate: u32,
     /// How long it plays.
@@ -301,11 +322,11 @@ pub(crate) fn packet_info(data: &[u8]) -> Option<PacketInfo> {
     let (mut at, mut blocks) = (0, 0);
     while at < data.len() {
         let h = peek_header(&data[at..])?;
-        if h.eac3 != first.eac3 || h.sample_rate != first.sample_rate {
-            return None;
-        }
         // Dependent substreams and other programs play along with the first.
-        if h.strmtyp != 1 && h.substreamid == 0 {
+        if h.plays_by_itself() {
+            if h.eac3 != first.eac3 || h.sample_rate != first.sample_rate {
+                return None;
+            }
             blocks += h.num_blocks;
         }
         at += h.frame_size;
@@ -315,6 +336,20 @@ pub(crate) fn packet_info(data: &[u8]) -> Option<PacketInfo> {
         sample_rate: first.sample_rate,
         secs: (blocks * 256) as f64 / f64::from(first.sample_rate),
     })
+}
+
+/// The AC-3 frames of a packet without their E-AC-3 extensions.
+#[cfg(feature = "webos")]
+pub(crate) fn ac3_alone(data: &[u8]) -> Vec<u8> {
+    let (mut at, mut alone) = (0, Vec::with_capacity(data.len()));
+    while let Some(h) = data.get(at..).and_then(peek_header) {
+        let frame = &data[at..data.len().min(at + h.frame_size)];
+        if !h.eac3 {
+            alone.extend_from_slice(frame);
+        }
+        at += h.frame_size;
+    }
+    alone
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +597,8 @@ struct BitAllocKey {
 struct Core {
     #[cfg(test)]
     stats: ToolStats,
+    /// The arrangement of the frames so far (coding mode, LFE, rate).
+    layout: Option<(u8, bool, u32)>,
     // Frame parameters.
     eac3: bool,
     strmtyp: u8,
@@ -676,6 +713,7 @@ impl Core {
         Box::new(Self {
             #[cfg(test)]
             stats: ToolStats::default(),
+            layout: None,
             eac3: false,
             strmtyp: 0,
             chanmap_exists: false,
@@ -754,6 +792,32 @@ impl Core {
             bin_to_band,
             mant: MantTables::new(),
         })
+    }
+
+    /// No spectrum in this block.
+    fn silence(&mut self) {
+        self.coeffs = [[0.0; 256]; MAX_CH];
+        self.block_switch = [false; MAX_CH];
+    }
+
+    /// Whether frames of `h`'s arrangement begin here. Nothing of another
+    /// one is to be left then: coupling and phase flags of a programme that
+    /// ended would be read into the next.
+    fn begins(&mut self, h: &FrameHeader) -> bool {
+        if self.layout == Some(h.layout()) {
+            return false;
+        }
+        if self.layout.is_some() {
+            let fresh = Self {
+                #[cfg(test)]
+                stats: self.stats,
+                rng: self.rng,
+                ..*Self::new()
+            };
+            *self = fresh;
+        }
+        self.layout = Some(h.layout());
+        true
     }
 
     fn next_rand(&mut self) -> u32 {
@@ -996,6 +1060,10 @@ impl Core {
         self.dba_syntax = br.get1();
         self.skip_syntax = br.get1();
         let spx_atten = br.get1();
+        // In force until a block of this frame sends its own (E.1.3.3.7,
+        // E.1.3.3.15), whichever the first one is to use them.
+        self.spx_band_struct = DEFAULT_SPX_BAND_STRUCT;
+        self.cpl_band_struct = DEFAULT_CPL_BAND_STRUCT;
 
         let mut num_cpl_blocks = 0;
         if self.acmod > 1 {
@@ -1089,22 +1157,16 @@ impl Core {
 
     // ---- band structures, spectral extension, coupling ---------------------
 
-    /// Returns (number of bands, band sizes) after reading or defaulting the
-    /// banding structure for subbands `start..end`.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns the number of bands of subbands `start..end` and leaves their
+    /// sizes, after reading the banding structure if a new one is there.
     fn band_structure(
         br: &mut Bits,
-        blk: usize,
         eac3: bool,
         start: usize,
         end: usize,
-        default: &[u8],
         band_struct: &mut [u8],
         sizes: &mut [usize; 22],
     ) -> usize {
-        if blk == 0 {
-            band_struct.copy_from_slice(default);
-        }
         let n_sub = end - start;
         if !eac3 || br.get1() {
             for sb in 1..n_sub {
@@ -1126,7 +1188,7 @@ impl Core {
         n_bands
     }
 
-    fn spx_strategy(&mut self, br: &mut Bits, blk: usize) -> Res<()> {
+    fn spx_strategy(&mut self, br: &mut Bits) -> Res<()> {
         if self.acmod == 1 {
             self.channel_uses_spx[1] = true;
         } else {
@@ -1154,11 +1216,9 @@ impl Core {
         self.spx_dst_end = dst_end;
         self.num_spx_bands = Self::band_structure(
             br,
-            blk,
             self.eac3,
             start_sb,
             end_sb,
-            &DEFAULT_SPX_BAND_STRUCT,
             &mut self.spx_band_struct,
             &mut self.spx_band_sizes,
         );
@@ -1244,11 +1304,9 @@ impl Core {
         self.end_freq[CPL] = end_sb * 12 + 37;
         self.num_cpl_bands = Self::band_structure(
             br,
-            blk,
             self.eac3,
             start_sb,
             end_sb,
-            &DEFAULT_CPL_BAND_STRUCT,
             &mut self.cpl_band_struct,
             &mut self.cpl_band_sizes,
         );
@@ -1490,14 +1548,21 @@ impl Core {
 
     // ---- mantissas ---------------------------------------------------------
 
+    /// A dither value: evenly spread between -0.707 and 0.707 (6.3.4).
+    fn dither(&mut self) -> i32 {
+        ((((self.next_rand() >> 8) * 181) >> 8) as i32) - 5_931_008
+    }
+
     fn decode_coeffs_ch(&mut self, br: &mut Bits, ch: usize, g: &mut MantGroups) {
-        let dither = ch == CPL || self.dither_flag[ch];
+        // (The coupling channel's comes in [`Self::uncouple`], another for
+        // each channel that shares it.)
+        let dither = ch != CPL && self.dither_flag[ch];
         for bin in self.start_freq[ch]..self.end_freq[ch] {
             let bap = self.bap[ch][bin];
             let mant: i32 = match bap {
                 0 => {
                     if dither {
-                        ((((self.next_rand() >> 8) * 181) >> 8) as i32) - 5_931_008
+                        self.dither()
                     } else {
                         0
                     }
@@ -1587,8 +1652,10 @@ impl Core {
             let bits = u32::from(BITS_VS_HEBAP[hebap.min(19)]);
             let mut pm = [0i32; 6];
             if hebap == 0 {
-                for v in &mut pm {
-                    *v = (self.next_rand() & 0x7F_FFFF) as i32 - 0x40_0000;
+                if ch != CPL {
+                    for v in &mut pm {
+                        *v = (self.next_rand() & 0x7F_FFFF) as i32 - 0x40_0000;
+                    }
                 }
             } else if hebap < 8 {
                 let idx = br.get(bits) as usize;
@@ -1615,7 +1682,9 @@ impl Core {
                     0
                 };
                 let gbits = bits - log_gain as u32;
-                let h = (hebap - 8).min(8);
+                let fine = (hebap - 8).min(11);
+                // (Gains come with the coarser ones only.)
+                let h = fine.min(8);
                 for v in &mut pm {
                     let mut mant = br.sget(gbits);
                     if log_gain != 0 && mant == -(1 << (gbits - 1)) {
@@ -1634,8 +1703,8 @@ impl Core {
                     } else {
                         mant = mant.wrapping_mul(1 << (24 - bits));
                         if log_gain == 0 {
-                            mant += ((i64::from(GAQ_REMAP_1[h.min(11)]) * i64::from(mant)) >> 15)
-                                as i32;
+                            mant +=
+                                ((i64::from(GAQ_REMAP_1[fine]) * i64::from(mant)) >> 15) as i32;
                         }
                     }
                     *v = mant;
@@ -1654,9 +1723,13 @@ impl Core {
         if blk == 0 {
             self.decode_aht_ch(br, ch);
         }
+        let dither = self.dither_flag[ch];
         for bin in self.start_freq[ch]..self.end_freq[ch] {
-            self.coeffs[ch][bin] =
-                self.pre_mantissa[ch][bin][blk] as f32 * exp_scale(self.dexps[ch][bin]);
+            self.coeffs[ch][bin] = if self.bap[ch][bin] == 0 && !dither {
+                0.0
+            } else {
+                self.pre_mantissa[ch][bin][blk] as f32 * exp_scale(self.dexps[ch][bin])
+            };
         }
     }
 
@@ -1677,19 +1750,19 @@ impl Core {
             };
             self.coeffs[ch][end.min(256)..].fill(0.0);
         }
-        // Remove dither from coupled channels that do not want it.
-        for ch in 1..=self.fbw {
-            if !self.dither_flag[ch] && self.channel_in_cpl[ch] {
-                for bin in self.start_freq[CPL]..self.end_freq[CPL] {
-                    if self.bap[CPL][bin] == 0 {
-                        self.coeffs[ch][bin] = 0.0;
-                    }
-                }
-            }
-        }
     }
 
+    /// The channels that share the coupling channel, each at its own level.
+    /// Where that has no bits each gets a noise of its own (6.3.4): one and
+    /// the same in all of them would stand in the middle, and be louder than
+    /// it should once they are mixed.
     fn uncouple(&mut self) {
+        // As loud as the noise in the channels that are coded alone.
+        let noise = if self.channel_uses_aht[CPL] {
+            3f32.sqrt()
+        } else {
+            1.0
+        };
         let mut bin = self.start_freq[CPL];
         for band in 0..self.num_cpl_bands {
             let band_end = (bin + self.cpl_band_sizes[band]).min(256);
@@ -1698,11 +1771,18 @@ impl Core {
                     continue;
                 }
                 let mut c = self.cpl_coords[ch][band];
-                if ch == 2 && self.phase_flags[band] {
+                if ch == 2 && self.phase_flags_in_use && self.phase_flags[band] {
                     c = -c;
                 }
+                let dither = self.dither_flag[ch];
                 for b in bin..band_end {
-                    self.coeffs[ch][b] = self.coeffs[CPL][b] * c;
+                    self.coeffs[ch][b] = if self.bap[CPL][b] != 0 {
+                        self.coeffs[CPL][b] * c
+                    } else if dither {
+                        self.dither() as f32 * exp_scale(self.dexps[CPL][b]) * c * noise
+                    } else {
+                        0.0
+                    };
                 }
             }
             bin = band_end;
@@ -1845,7 +1925,7 @@ impl Core {
         if self.eac3 && (blk == 0 || br.get1()) {
             self.spx_in_use = br.get1();
             if self.spx_in_use {
-                self.spx_strategy(br, blk)?;
+                self.spx_strategy(br)?;
             }
         }
         if !self.eac3 || !self.spx_in_use {
@@ -1968,9 +2048,10 @@ impl Core {
                 ));
             }
         }
-        // SNR offsets (and AC-3 fast gains).
-        if !self.eac3 || blk == 0 {
-            if self.snr_offset_strategy != 0 && br.get1() {
+        // SNR offsets (and AC-3 fast gains). E-AC-3 has them for the whole
+        // frame, or in the blocks: always in the first, which says nothing.
+        if self.snr_offset_strategy != 0 {
+            if (self.eac3 && blk == 0) || br.get1() {
                 let csnr = (br.get(6) as i32 - 15) << 4;
                 let mut snr = 0;
                 for ch in ch0..=self.channels {
@@ -1982,7 +2063,7 @@ impl Core {
                         self.fast_gain[ch] = FAST_GAIN[br.get(3) as usize];
                     }
                 }
-            } else if !self.eac3 && blk == 0 {
+            } else if blk == 0 {
                 return Err(DecodeError::Invalid("SNR offsets missing in block 0"));
             }
         }
@@ -2054,7 +2135,9 @@ impl Core {
                 dba_lengths: self.dba_lengths[ch],
                 dba_values: self.dba_values[ch],
             };
-            if self.ba_key[ch] == Some(key) {
+            // (The hybrid transform has all its mantissas in the first block.)
+            let all_there = blk > 0 && self.channel_uses_aht[ch];
+            if all_there || self.ba_key[ch] == Some(key) {
                 continue;
             }
             self.calc_psd(ch);
@@ -2156,15 +2239,15 @@ fn idct6(p: &mut [i32; 6]) {
 // Output channel mapping
 // ---------------------------------------------------------------------------
 
-/// (output channel count, [(AC-3 channel index 1-based, output slot, gain)]).
-fn output_map(acmod: u8, lfe: bool) -> (usize, Vec<(usize, usize, f32)>) {
+/// The output's channel count and the way of each coded channel into it.
+fn output_map(acmod: u8, lfe: bool) -> (usize, Vec<Route>) {
     const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
     // Slots of the 6-channel layout: FL FR FC LFE BL BR.
     let (fl, fr, fc, lf, bl, br) = (0, 1, 2, 3, 4, 5);
     let fbw = ACMOD_CHANNELS[acmod as usize];
     let lfe_idx = fbw + 1;
     // AC-3 coded order per acmod -> 6-channel slots.
-    let six: Vec<(usize, usize, f32)> = match acmod {
+    let six: Vec<Route> = match acmod {
         0 => vec![(1, fl, 1.0), (2, fr, 1.0)],
         1 => vec![(1, fc, 1.0)],
         2 => vec![(1, fl, 1.0), (2, fr, 1.0)],
@@ -2207,14 +2290,16 @@ fn output_map(acmod: u8, lfe: bool) -> (usize, Vec<(usize, usize, f32)>) {
     }
 }
 
-/// `(core_routes, dep_routes)` of `(1-based coded channel, 0-based output slot)` pairs.
-type DepChannelMap = (&'static [(usize, usize)], &'static [(usize, usize)]);
+/// `(1-based coded channel, 0-based output slot, gain)`.
+type Route = (usize, usize, f32);
+
+/// The routes of the core and those of its extension.
+type DepChannelMap = (&'static [Route], &'static [Route]);
 
 /// Channel routing for pairing a 5.1 independent core with a supported
 /// E-AC-3 dependent substream (`strmtyp == 1`, `substreamid == 0`) into
 /// WAV / SMPTE 7.1 order: `FL FR FC LFE BL BR SL SR`.
 ///
-/// Returns `(core_map, dep_map)` of `(1-based coded channel, 0-based output slot)` pairs.
 fn dependent_71_map(
     core_acmod: u8,
     core_lfe: bool,
@@ -2230,13 +2315,21 @@ fn dependent_71_map(
         // Standard 7.1: core carries L, C, R, Ls(SL), Rs(SR), LFE;
         // dependent adds Lrs(BL), Rrs(BR).
         (CHANMAP_LRS_RRS, 2) => Some((
-            &[(1, 0), (2, 2), (3, 1), (4, 6), (5, 7), (6, 3)],
-            &[(1, 4), (2, 5)],
+            &[
+                (1, 0, 1.0),
+                (2, 2, 1.0),
+                (3, 1, 1.0),
+                (4, 6, 1.0),
+                (5, 7, 1.0),
+                (6, 3, 1.0),
+            ],
+            &[(1, 4, 1.0), (2, 5, 1.0)],
         )),
-        // 4-channel dependent replaces Ls/Rs and adds Lrs/Rrs.
-        (m, 6) if m == (CHANMAP_LS | CHANMAP_RS | CHANMAP_LRS_RRS) => Some((
-            &[(1, 0), (2, 2), (3, 1), (6, 3)],
-            &[(1, 6), (2, 7), (3, 4), (4, 5)],
+        // Four channels replace Ls/Rs and add Lrs/Rrs, in the order of the
+        // map whatever arrangement the substream is coded as.
+        (m, 5 | 6) if m == (CHANMAP_LS | CHANMAP_RS | CHANMAP_LRS_RRS) => Some((
+            &[(1, 0, 1.0), (2, 2, 1.0), (3, 1, 1.0), (6, 3, 1.0)],
+            &[(1, 6, 1.0), (2, 7, 1.0), (3, 4, 1.0), (4, 5, 1.0)],
         )),
         _ => None,
     }
@@ -2249,6 +2342,7 @@ fn dependent_71_map(
 /// AC-3 / E-AC-3 decoder producing interleaved f32 in WAV/SMPTE order.
 pub struct Ac3Decoder {
     core: Box<Core>,
+    /// Its E-AC-3 extension's, once one is there.
     dep_core: Option<Box<Core>>,
     imdct512: Imdct,
     imdct256: Imdct,
@@ -2260,10 +2354,15 @@ pub struct Ac3Decoder {
     tmp: [f32; 256],
     short_in: [f32; 128],
     warnings: u64,
-    last_layout: Option<(u8, bool, u32)>,
-    dep_layout: Option<(u8, bool, u32, u16)>,
+    /// The last frame that was whole.
+    last: Option<FrameHeader>,
+    /// Frames of the last packet of which something was decoded.
+    decoded: usize,
+    dep_chanmap: u16,
+    /// The extension's channels of one frame, one after the other.
+    dep_pcm: Vec<f32>,
     /// Output channel map of the layout last seen (`map_for`).
-    map: (usize, Vec<(usize, usize, f32)>),
+    map: (usize, Vec<Route>),
     map_for: Option<(u8, bool)>,
 }
 
@@ -2298,8 +2397,10 @@ impl Ac3Decoder {
             tmp: [0.0; 256],
             short_in: [0.0; 128],
             warnings: 0,
-            last_layout: None,
-            dep_layout: None,
+            last: None,
+            decoded: 0,
+            dep_chanmap: 0,
+            dep_pcm: Vec::new(),
             map: (0, Vec::new()),
             map_for: None,
         }
@@ -2310,15 +2411,15 @@ impl Ac3Decoder {
         let rng = self.core.rng;
         self.core = Core::new();
         self.core.rng = rng;
-        if let Some(dep) = self.dep_core.as_mut() {
-            let dep_rng = dep.rng;
-            **dep = *Core::new();
-            dep.rng = dep_rng;
-        }
+        self.dep_core = None;
         self.delay = [[0.0; 128]; 6];
         self.dep_delay = [[0.0; 128]; 6];
-        self.last_layout = None;
-        self.dep_layout = None;
+        self.last = None;
+    }
+
+    /// Nothing in the last packet could be decoded.
+    pub fn concealed(&self) -> bool {
+        self.decoded == 0
     }
 
     fn warn(&mut self, msg: &str) {
@@ -2330,149 +2431,176 @@ impl Ac3Decoder {
 
     /// Decode one packet holding one or more AC-3 / E-AC-3 syncframes
     /// (independent and dependent substreams) into interleaved f32 frames.
+    /// A frame that is cut or damaged keeps its time: what comes after it
+    /// would be early against the picture otherwise.
     pub fn decode(&mut self, data: &[u8], pts_secs: f64) -> Result<Vec<AudioFrame>> {
-        let mut out = Vec::new();
-        let mut pos = 0;
-        let mut pts = pts_secs;
-        let mut skipped_garbage = false;
+        self.decoded = 0;
+        let mut out: Vec<AudioFrame> = Vec::new();
+        let (mut pos, mut found) = (0, false);
         while pos + 7 <= data.len() {
-            if data[pos] != 0x0B || data[pos + 1] != 0x77 {
-                pos += 1;
-                skipped_garbage = true;
-                continue;
-            }
             let Some(h) = peek_header(&data[pos..]) else {
                 pos += 1;
-                skipped_garbage = true;
                 continue;
             };
-            if pos + h.frame_size > data.len() {
-                self.warn("truncated syncframe dropped");
+            found = true;
+            let Some(frame) = data.get(pos..pos + h.frame_size) else {
+                self.warn("truncated syncframe");
+                if h.plays_by_itself() {
+                    out.push(self.conceal(&h));
+                }
                 break;
-            }
-            let frame = &data[pos..pos + h.frame_size];
+            };
             pos += h.frame_size;
-            if h.eac3 && (h.strmtyp == 1 || h.substreamid != 0) {
+            if !h.plays_by_itself() {
                 // Orphan dependent substream or another independent program.
                 continue;
             }
             if crc16(&frame[2..]) != 0 {
-                // Keep the timeline: a dropped frame would pull everything
-                // after it 32 ms early against the video.
-                self.warn("syncframe CRC mismatch, frame muted");
-                out.push(self.silent_frame(&h, &mut pts));
+                self.warn("syncframe CRC mismatch");
+                out.push(self.conceal(&h));
                 continue;
             }
-            // Look ahead for a paired E-AC-3 dependent substream (strmtyp=1, substreamid=0).
-            let dep = if h.eac3 && h.strmtyp == 0 && pos + 7 <= data.len() {
-                if let Some(dep_h) = peek_header(&data[pos..]) {
-                    if dep_h.eac3 && dep_h.strmtyp == 1 && dep_h.substreamid == 0 {
-                        if pos + dep_h.frame_size > data.len() {
-                            self.warn("truncated dependent syncframe dropped");
-                            None
-                        } else {
-                            let dep_frame = &data[pos..pos + dep_h.frame_size];
-                            pos += dep_h.frame_size;
-                            if crc16(&dep_frame[2..]) != 0 {
-                                self.warn("dependent syncframe CRC mismatch, frame dropped");
-                                self.dep_delay = [[0.0; 128]; 6];
-                                None
-                            } else {
-                                Some((dep_frame, dep_h))
-                            }
-                        }
-                    } else {
+            // An extension of it, where one follows.
+            let dep = data
+                .get(pos..)
+                .and_then(peek_header)
+                .filter(|d| d.eac3 && d.strmtyp == 1 && d.substreamid == 0);
+            let dep = dep.and_then(|dep_h| {
+                let whole = data.get(pos..pos + dep_h.frame_size);
+                pos += dep_h.frame_size;
+                match whole {
+                    Some(dep) if crc16(&dep[2..]) == 0 => Some((dep, dep_h)),
+                    _ => {
+                        self.warn("dependent syncframe damaged, left out");
                         None
                     }
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
-            let decoded = match dep {
-                Some((dep_frame, dep_h)) => {
-                    self.decode_frame_with_dep(frame, &h, dep_frame, &dep_h)
+            });
+            let (decoded, result) = self.decode_frame(frame, &h, dep);
+            match result {
+                Ok(()) => {
+                    self.decoded += 1;
+                    self.last = Some(h);
                 }
-                None => self.decode_frame(frame, &h),
-            };
-            match decoded {
-                Ok(f) => {
-                    let n = (f.samples.len() / usize::from(f.channels.max(1))) as f64;
-                    let rate = f64::from(f.sample_rate);
-                    let mut f = f;
-                    f.pts_secs = pts;
-                    pts += n / rate;
-                    out.push(f);
-                }
-                Err(e) => {
-                    // A frame that passed its CRC but cannot be decoded
-                    // (syntax violation or enhanced coupling): keep the
-                    // timeline with silence instead of a gap.
-                    let msg = match e {
-                        DecodeError::Invalid(m) => format!("invalid frame: {m}"),
-                        DecodeError::Unsupported(m) => format!("unsupported tool: {m}"),
-                    };
-                    self.warn(&format!("{msg}; frame muted"));
-                    out.push(self.silent_frame(&h, &mut pts));
+                // It passed its CRC and cannot be decoded all the same
+                // (syntax violation or enhanced coupling).
+                Err(DecodeError::Invalid(why)) => self.warn(&format!("invalid frame: {why}")),
+                Err(DecodeError::Unsupported(what)) => {
+                    self.warn(&format!("unsupported tool: {what}"));
                 }
             }
+            out.push(decoded);
         }
-        if skipped_garbage && out.is_empty() {
+        if !found && !data.is_empty() {
+            // In the middle of a track, one whose head is damaged.
             self.warn("no syncframe in packet");
+            if let Some(last) = self.last {
+                out.push(self.conceal(&last));
+            }
+        }
+        let mut pts = pts_secs;
+        for f in &mut out {
+            f.pts_secs = pts;
+            let samples = f.samples.len() / usize::from(f.channels.max(1));
+            pts += samples as f64 / f64::from(f.sample_rate.max(1));
         }
         Ok(out)
     }
 
-    /// The silence standing in for an undecodable syncframe at `pts`
-    /// (advanced past it); the overlap-add history restarts from zero.
-    fn silent_frame(&mut self, h: &FrameHeader, pts: &mut f64) -> AudioFrame {
-        let (nch, _) = output_map(h.acmod, h.lfe_on);
-        let n = h.num_blocks * 256;
-        let f = AudioFrame {
-            pts_secs: *pts,
+    /// What stands in for the undecodable frame `h`, as long as it and in the
+    /// arrangement of the frames before it (its own header may be what is
+    /// damaged): the last sound fades out, silence follows.
+    fn conceal(&mut self, h: &FrameHeader) -> AudioFrame {
+        let h = self.last.unwrap_or(*h);
+        self.dep_delay = [[0.0; 128]; 6];
+        self.fit_map(&h);
+        let (nch, map) = std::mem::take(&mut self.map);
+        let (samples, _) = self.decode_core(None, &h, nch, &map);
+        self.map = (nch, map);
+        AudioFrame {
+            pts_secs: 0.0,
             sample_rate: h.sample_rate,
             channels: nch as u16,
-            samples: vec![0.0; n * nch],
-        };
-        *pts += n as f64 / f64::from(h.sample_rate.max(1));
-        self.delay = [[0.0; 128]; 6];
-        self.dep_delay = [[0.0; 128]; 6];
-        f
+            samples,
+        }
     }
 
-    fn decode_frame(&mut self, frame: &[u8], h: &FrameHeader) -> Res<AudioFrame> {
-        let mut br = Bits::new(frame);
-        self.core.parse_header(&mut br, h)?;
-        debug_assert_eq!(
-            self.core.channels,
-            ACMOD_CHANNELS[h.acmod as usize] + usize::from(h.lfe_on)
-        );
-        let layout = (h.acmod, h.lfe_on, h.sample_rate);
-        if self.last_layout != Some(layout) {
-            if self.last_layout.is_some() {
-                self.delay = [[0.0; 128]; 6];
-            }
-            self.last_layout = Some(layout);
-        }
-        let channels = self.core.channels;
-        let nblocks = h.num_blocks;
-        let n = nblocks * 256;
+    fn fit_map(&mut self, h: &FrameHeader) {
         if self.map_for != Some((h.acmod, h.lfe_on)) {
             self.map = output_map(h.acmod, h.lfe_on);
             self.map_for = Some((h.acmod, h.lfe_on));
         }
-        let (nch, map) = std::mem::take(&mut self.map);
-        let mut samples = vec![0.0f32; n * nch];
+    }
+
+    /// One syncframe, with its extension to 7.1 if there is one. After an
+    /// error the frame has what was decoded before it.
+    fn decode_frame(
+        &mut self,
+        frame: &[u8],
+        h: &FrameHeader,
+        dep: Option<(&[u8], FrameHeader)>,
+    ) -> (AudioFrame, Res<()>) {
+        // The extension first: the core is a whole mix by itself, for when it
+        // cannot be decoded.
+        let extension = dep.and_then(|(frame, dep_h)| self.decode_extension(frame, &dep_h, h));
+        let (channels, (samples, result)) = if let Some((core_map, dep_map)) = extension {
+            const WIDE: usize = 8;
+            let (mut samples, result) = self.decode_core(Some(frame), h, WIDE, core_map);
+            let n = h.num_blocks * 256;
+            for &(src, dst, gain) in dep_map {
+                let from = &self.dep_pcm[(src - 1) * n..src * n];
+                for (frame, &v) in samples.chunks_exact_mut(WIDE).zip(from) {
+                    frame[dst] += v * gain;
+                }
+            }
+            (WIDE, (samples, result))
+        } else {
+            self.dep_delay = [[0.0; 128]; 6];
+            self.fit_map(h);
+            let (nch, map) = std::mem::take(&mut self.map);
+            let decoded = self.decode_core(Some(frame), h, nch, &map);
+            self.map = (nch, map);
+            (nch, decoded)
+        };
+        let decoded = AudioFrame {
+            pts_secs: 0.0,
+            sample_rate: h.sample_rate,
+            channels: channels as u16,
+            samples,
+        };
+        (decoded, result)
+    }
+
+    /// The core's channels of one syncframe (`None`: of one that is lost), on
+    /// their ways into `nch` interleaved ones. From the first block on that
+    /// cannot be decoded there is no spectrum.
+    fn decode_core(
+        &mut self,
+        frame: Option<&[u8]>,
+        h: &FrameHeader,
+        nch: usize,
+        map: &[Route],
+    ) -> (Vec<f32>, Res<()>) {
+        if self.core.begins(h) {
+            self.delay = [[0.0; 128]; 6];
+        }
+        let mut br = Bits::new(frame.unwrap_or_default());
+        let mut result = match frame {
+            Some(_) => self.core.parse_header(&mut br, h),
+            None => Err(DecodeError::Invalid("lost")),
+        };
+        let channels = h.channels();
+        let mut samples = vec![0.0f32; h.num_blocks * 256 * nch];
         // One block (256 samples per channel) at a time: synthesise it, then
         // route it into the interleaved output. Per output sample the
         // contributions are added in map order, as for a whole frame.
         let mut block = [[0.0f32; 256]; 6];
-        let mut result = Ok(());
-        for blk in 0..nblocks {
-            if let Err(e) = self.core.decode_block(&mut br, blk) {
-                result = Err(e);
-                break;
+        for (blk, chunk) in samples.chunks_exact_mut(256 * nch).enumerate() {
+            if result.is_ok() {
+                result = self.core.decode_block(&mut br, blk);
+            }
+            if result.is_err() {
+                self.core.silence();
             }
             for ch in 1..=channels {
                 Self::synthesize_with(
@@ -2487,173 +2615,81 @@ impl Ac3Decoder {
                     &mut block[ch - 1],
                 );
             }
-            let base = blk * 256;
-            for &(src, dst, gain) in &map {
+            for &(src, dst, gain) in map {
                 if src > channels {
                     continue;
                 }
-                let frames = samples[base * nch..(base + 256) * nch].chunks_exact_mut(nch);
-                for (frame, &v) in frames.zip(&block[src - 1]) {
+                for (frame, &v) in chunk.chunks_exact_mut(nch).zip(&block[src - 1]) {
                     frame[dst] += v * gain;
                 }
             }
         }
-        self.map = (nch, map);
-        result?;
-        Ok(AudioFrame {
-            pts_secs: 0.0,
-            sample_rate: h.sample_rate,
-            channels: nch as u16,
-            samples,
-        })
+        (samples, result)
     }
 
-    fn decode_frame_with_dep(
+    /// Decodes the extension of a frame `h` into `dep_pcm` and says where its
+    /// channels and those of the core go; `None` when it adds no channels to
+    /// 7.1 or cannot be decoded.
+    fn decode_extension(
         &mut self,
         frame: &[u8],
-        h: &FrameHeader,
-        dep_frame: &[u8],
         dep_h: &FrameHeader,
-    ) -> Res<AudioFrame> {
+        h: &FrameHeader,
+    ) -> Option<DepChannelMap> {
         if dep_h.sample_rate != h.sample_rate || dep_h.num_blocks != h.num_blocks {
-            self.warn("dependent substream rate/blocks mismatch; skipping extension");
-            self.dep_delay = [[0.0; 128]; 6];
-            return self.decode_frame(frame, h);
+            self.warn("dependent substream of another rate or length, left out");
+            return None;
         }
-        let mut dep_br = Bits::new(dep_frame);
-        let dep_parse = {
-            let dep_core = self.dep_core.get_or_insert_with(Core::new);
-            dep_core
-                .parse_header(&mut dep_br, dep_h)
-                .map(|()| (dep_core.chanmap_exists, dep_core.chanmap, dep_core.channels))
-        };
-        let (chanmap_exists, chanmap, dep_channels) = match dep_parse {
-            Ok(info) => info,
-            Err(e) => {
-                let msg = match e {
-                    DecodeError::Invalid(m) => format!("invalid dependent frame: {m}"),
-                    DecodeError::Unsupported(m) => format!("unsupported dependent tool: {m}"),
-                };
-                self.warn(&format!("{msg}; skipping extension"));
-                self.dep_delay = [[0.0; 128]; 6];
-                return self.decode_frame(frame, h);
-            }
-        };
-        let Some((core_map, dep_map)) = dependent_71_map(
+        let core = self.dep_core.get_or_insert_with(Core::new);
+        let begins = core.begins(dep_h);
+        let mut br = Bits::new(frame);
+        let mut result = core.parse_header(&mut br, dep_h);
+        let routes = dependent_71_map(
             h.acmod,
             h.lfe_on,
             dep_h.acmod,
             dep_h.lfe_on,
-            chanmap_exists,
-            chanmap,
-        ) else {
-            // Non-7.1 / replacement / object extension: keep the clean core output.
-            return self.decode_frame(frame, h);
-        };
-
-        let mut br = Bits::new(frame);
-        self.core.parse_header(&mut br, h)?;
-        let layout = (h.acmod, h.lfe_on, h.sample_rate);
-        if self.last_layout != Some(layout) {
-            if self.last_layout.is_some() {
-                self.delay = [[0.0; 128]; 6];
-            }
-            self.last_layout = Some(layout);
-        }
-        let dep_layout = (dep_h.acmod, dep_h.lfe_on, dep_h.sample_rate, chanmap);
-        if self.dep_layout != Some(dep_layout) {
-            if self.dep_layout.is_some() {
+            core.chanmap_exists,
+            core.chanmap,
+        );
+        if result.is_ok() {
+            // Height, wide or object channels: the core plays alone.
+            let routes = routes?;
+            if begins || self.dep_chanmap != core.chanmap {
                 self.dep_delay = [[0.0; 128]; 6];
+                self.dep_chanmap = core.chanmap;
             }
-            self.dep_layout = Some(dep_layout);
-        }
-
-        let core_channels = self.core.channels;
-        let nblocks = h.num_blocks;
-        let nch = 8usize;
-        let mut samples = vec![0.0f32; nblocks * 256 * nch];
-        let mut core_block = [[0.0f32; 256]; 6];
-        let mut dep_block = [[0.0f32; 256]; 6];
-        let mut dep_failed = false;
-
-        for blk in 0..nblocks {
-            self.core.decode_block(&mut br, blk)?;
-            for ch in 1..=core_channels {
-                Self::synthesize_with(
-                    &self.core,
-                    &mut self.delay[ch - 1],
-                    &mut self.imdct512,
-                    &mut self.imdct256,
-                    &self.window,
-                    &mut self.tmp,
-                    &mut self.short_in,
-                    ch,
-                    &mut core_block[ch - 1],
-                );
-            }
-            if !dep_failed {
-                let dep_res = self
-                    .dep_core
-                    .as_mut()
-                    .expect("dep_core initialized")
-                    .decode_block(&mut dep_br, blk);
-                match dep_res {
-                    Ok(()) => {
-                        let dep_core = self.dep_core.as_ref().expect("dep_core initialized");
-                        for ch in 1..=dep_channels {
-                            Self::synthesize_with(
-                                dep_core,
-                                &mut self.dep_delay[ch - 1],
-                                &mut self.imdct512,
-                                &mut self.imdct256,
-                                &self.window,
-                                &mut self.tmp,
-                                &mut self.short_in,
-                                ch,
-                                &mut dep_block[ch - 1],
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let msg = match e {
-                            DecodeError::Invalid(m) => format!("invalid dependent block: {m}"),
-                            DecodeError::Unsupported(m) => {
-                                format!("unsupported dependent tool: {m}")
-                            }
-                        };
-                        self.warn(&format!("{msg}; extension muted for frame"));
-                        self.dep_delay = [[0.0; 128]; 6];
-                        dep_block = [[0.0; 256]; 6];
-                        dep_failed = true;
-                    }
+            let (channels, n) = (dep_h.channels(), dep_h.num_blocks * 256);
+            self.dep_pcm.clear();
+            self.dep_pcm.resize(channels * n, 0.0);
+            for blk in 0..dep_h.num_blocks {
+                result = core.decode_block(&mut br, blk);
+                if result.is_err() {
+                    break;
+                }
+                for ch in 1..=channels {
+                    let at = (ch - 1) * n + blk * 256;
+                    Self::synthesize_with(
+                        core,
+                        &mut self.dep_delay[ch - 1],
+                        &mut self.imdct512,
+                        &mut self.imdct256,
+                        &self.window,
+                        &mut self.tmp,
+                        &mut self.short_in,
+                        ch,
+                        &mut self.dep_pcm[at..at + 256],
+                    );
                 }
             }
-            let base = blk * 256;
-            let chunk = &mut samples[base * nch..(base + 256) * nch];
-            for &(src, dst) in core_map {
-                if src > core_channels {
-                    continue;
-                }
-                for (out_frame, &v) in chunk.chunks_exact_mut(nch).zip(&core_block[src - 1]) {
-                    out_frame[dst] = v;
-                }
-            }
-            for &(src, dst) in dep_map {
-                if src > dep_channels {
-                    continue;
-                }
-                for (out_frame, &v) in chunk.chunks_exact_mut(nch).zip(&dep_block[src - 1]) {
-                    out_frame[dst] = v;
-                }
+            if result.is_ok() {
+                return Some(routes);
             }
         }
-
-        Ok(AudioFrame {
-            pts_secs: 0.0,
-            sample_rate: h.sample_rate,
-            channels: nch as u16,
-            samples,
-        })
+        if let Err(DecodeError::Invalid(why) | DecodeError::Unsupported(why)) = result {
+            self.warn(&format!("dependent substream left out: {why}"));
+        }
+        None
     }
 
     /// IMDCT, windowing and overlap-add of one block of channel `ch`.
@@ -3185,12 +3221,18 @@ mod tests {
             let mut ours = Vec::new();
             let mut channels = 0;
             let mut rate = 0;
-            let mut pos = 0;
-            while pos + 7 <= data.len() {
-                let Some(h) = peek_header(&data[pos..]) else {
-                    break;
-                };
-                let end = (pos + h.frame_size).min(data.len());
+            // A frame and its extension, as a container keeps them.
+            let start = |at: usize| (at..data.len()).find(|&p| peek_header(&data[p..]).is_some());
+            let mut pos = start(0).unwrap_or(data.len());
+            while let Some(h) = peek_header(&data[pos..]) {
+                let mut end = pos + h.frame_size;
+                while let Some(h) = data.get(end..).and_then(peek_header) {
+                    if h.plays_by_itself() {
+                        break;
+                    }
+                    end += h.frame_size;
+                }
+                let end = end.min(data.len());
                 for f in dec.decode(&data[pos..end], 0.0).expect("decode") {
                     channels = usize::from(f.channels);
                     rate = f.sample_rate;
@@ -3322,9 +3364,11 @@ mod tests {
             let data = std::fs::read(&path).expect("read stream");
             let frames = syncframes(&data);
             let mut dec = Ac3Decoder::new();
-            // Truncated frame: dropped, no output.
+            // Truncated frame: silence as long as it.
             let f = frames[3];
-            assert!(dec.decode(&f[..f.len() / 2], 0.0).expect("ok").is_empty());
+            let cut = dec.decode(&f[..f.len() / 2], 0.0).expect("ok");
+            assert_eq!(cut.len(), 1);
+            assert_eq!(cut[0].samples, vec![0.0; 2 * 1536]);
             // Bit flips: CRC rejects them; still never panics or errors.
             for i in 0..frames.len() {
                 let mut g = frames[i].to_vec();
@@ -3400,7 +3444,7 @@ mod tests {
         // 5.1 core + 2ch Lrs/Rrs (0x0200) -> FL FR FC LFE BL BR SL SR.
         let (core, dep) = dependent_71_map(7, true, 2, false, true, CHANMAP_LRS_RRS)
             .expect("standard 7.1 mapping");
-        let slot = |m: &[(usize, usize)], src| m.iter().find(|e| e.0 == src).map(|e| e.1);
+        let slot = |m: &[Route], src| m.iter().find(|e| e.0 == src).map(|e| e.1);
         assert_eq!(
             [
                 slot(core, 1), // L -> FL
@@ -3423,38 +3467,26 @@ mod tests {
                 Some(7)
             ]
         );
-        // 5.1 core + 4ch Ls/Rs/Lrs/Rrs (0x1A00) -> FL FR FC LFE BL BR SL SR.
-        let (core4, dep4) = dependent_71_map(
-            7,
-            true,
-            6,
-            false,
-            true,
-            CHANMAP_LS | CHANMAP_RS | CHANMAP_LRS_RRS,
-        )
-        .expect("4ch dependent 7.1 mapping");
-        assert_eq!(
-            [
-                slot(core4, 1),
-                slot(core4, 3),
-                slot(core4, 2),
-                slot(core4, 6),
-                slot(dep4, 3),
-                slot(dep4, 4),
-                slot(dep4, 1),
-                slot(dep4, 2),
-            ],
-            [
-                Some(0),
-                Some(1),
-                Some(2),
-                Some(3),
-                Some(4),
-                Some(5),
-                Some(6),
-                Some(7)
-            ]
-        );
+        // 5.1 core + 4ch Ls/Rs/Lrs/Rrs (0x1A00) -> FL FR FC LFE BL BR SL SR,
+        // coded as 2/2 or, on discs, as 3/1.
+        for acmod in [5, 6] {
+            let map = CHANMAP_LS | CHANMAP_RS | CHANMAP_LRS_RRS;
+            let (core4, dep4) = dependent_71_map(7, true, acmod, false, true, map)
+                .expect("4ch dependent 7.1 mapping");
+            assert_eq!(
+                [
+                    slot(core4, 1),
+                    slot(core4, 3),
+                    slot(core4, 2),
+                    slot(core4, 6),
+                    slot(dep4, 3),
+                    slot(dep4, 4),
+                    slot(dep4, 1),
+                    slot(dep4, 2),
+                ],
+                std::array::from_fn(Some)
+            );
+        }
         // Unsupported / replacement / missing chanmap -> None (keep clean 5.1).
         assert!(dependent_71_map(7, true, 2, false, false, 0).is_none());
         assert!(dependent_71_map(7, true, 2, false, true, CHANMAP_LS | CHANMAP_RS).is_none());
@@ -3516,13 +3548,29 @@ mod tests {
     /// substream (`strmtyp = 1`, `substreamid = 0`) with the given `chanmap`
     /// (or `chanmape = 0` when `chanmap` is `None`).
     fn stereo_eac3_to_dependent(frame: &[u8], chanmap: Option<u16>) -> Vec<u8> {
+        rewritten(frame, Rewrite::Dependent(chanmap))
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Rewrite {
+        /// As a dependent substream with this `chanmap`, if any.
+        Dependent(Option<u16>),
+        /// With the SNR offsets in the blocks instead of for the frame.
+        SnrInBlocks,
+    }
+
+    fn rewritten(frame: &[u8], how: Rewrite) -> Vec<u8> {
+        let dependent = matches!(how, Rewrite::Dependent(_));
+        // A word more has room for whatever is added.
+        let size = frame.len() + if dependent { 0 } else { 2 };
         let mut br = Bits::new(frame);
         let mut bw = BitWriter::new();
         bw.copy_from(&mut br, 16); // syncword
         let _old_strmtyp = br.get(2);
-        bw.put(1, 2); // strmtyp = 1 (dependent)
+        bw.put(u32::from(dependent), 2); // strmtyp
         bw.copy_from(&mut br, 3); // substreamid = 0
-        bw.copy_from(&mut br, 11); // frmsiz
+        br.skip(11); // frmsiz
+        bw.put(size as u32 / 2 - 1, 11);
         bw.copy_from(&mut br, 2); // fscod
         let numblkscod = bw.copy_from(&mut br, 2);
         assert_eq!(numblkscod, 3, "expected 6 blocks per frame");
@@ -3537,11 +3585,13 @@ mod tests {
             bw.copy_from(&mut br, 8); // compr
         }
         // Insert chanmape / chanmap for dependent substream.
-        if let Some(cm) = chanmap {
-            bw.put(1, 1);
-            bw.put(u32::from(cm), 16);
-        } else {
-            bw.put(0, 1);
+        match how {
+            Rewrite::Dependent(Some(cm)) => {
+                bw.put(1, 1);
+                bw.put(u32::from(cm), 16);
+            }
+            Rewrite::Dependent(None) => bw.put(0, 1),
+            Rewrite::SnrInBlocks => {}
         }
         assert_eq!(bw.copy_from(&mut br, 1), 0, "mixmdate");
         assert_eq!(bw.copy_from(&mut br, 1), 0, "infomdate");
@@ -3549,7 +3599,13 @@ mod tests {
         // audfrm
         assert_eq!(bw.copy_from(&mut br, 1), 0, "ac3_expstr");
         assert_eq!(bw.copy_from(&mut br, 1), 0, "ahte");
-        let snr_str = bw.copy_from(&mut br, 2);
+        let snr_str = br.get(2);
+        if dependent {
+            bw.put(snr_str, 2);
+        } else {
+            assert_eq!(snr_str, 0, "offsets for the frame");
+            bw.put(1, 2);
+        }
         assert_eq!(bw.copy_from(&mut br, 1), 0, "transproce");
         let blksw_syn = bw.copy_from(&mut br, 1) != 0;
         let dither_syn = bw.copy_from(&mut br, 1) != 0;
@@ -3576,9 +3632,14 @@ mod tests {
             }
         }
         // Drop convexpstr (5 * fbw = 10 bits): absent when strmtyp == 1.
-        br.skip(10);
-        if snr_str == 0 {
-            bw.copy_from(&mut br, 10); // csnroffst + fsnroffst
+        if dependent {
+            br.skip(10);
+        } else {
+            bw.copy_from(&mut br, 10);
+        }
+        let offsets = if snr_str == 0 { br.get(10) } else { 0 };
+        if dependent && snr_str == 0 {
+            bw.put(offsets, 10); // csnroffst + fsnroffst
         }
         assert_eq!(bw.copy_from(&mut br, 1), 0, "blkstrtinfo");
 
@@ -3680,6 +3741,13 @@ mod tests {
                 core.dbknee = DB_PER_BIT[bw.copy_from(&mut br, 2) as usize];
                 core.floor = FLOOR[bw.copy_from(&mut br, 3) as usize];
             }
+            if how == Rewrite::SnrInBlocks {
+                if blk == 0 {
+                    bw.put(offsets, 10);
+                } else {
+                    bw.put(0, 1);
+                }
+            }
             if blk == 0 && snr_str != 0 && bw.copy_from(&mut br, 1) != 0 {
                 let csnr = (bw.copy_from(&mut br, 6) as i32 - 15) << 4;
                 let mut snr = 0;
@@ -3697,6 +3765,9 @@ mod tests {
             }
             // Drop convsnroffste (1 bit, plus 10 if set): absent when strmtyp == 1.
             assert_eq!(br.get(1), 0, "unexpected convsnroffste=1");
+            if !dependent {
+                bw.put(0, 1);
+            }
             if dba_syn && bw.copy_from(&mut br, 1) != 0 {
                 for ch in 1..=2 {
                     core.dba_mode[ch] = bw.copy_from(&mut br, 2) as u8;
@@ -3737,7 +3808,7 @@ mod tests {
                 bw.copy_from(&mut br, 1);
             }
         }
-        bw.finish_with_crc(frame.len())
+        bw.finish_with_crc(size)
     }
 
     #[test]
@@ -3945,5 +4016,299 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].channels, 6);
         assert_eq!(out[1].channels, 8);
+    }
+
+    #[test]
+    fn a_disc_71_is_an_ac3_frame_and_an_extension() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("disc-71");
+        let core: Vec<String> = FREQS_51.iter().map(|&f| voice(f, 1.0)).collect();
+        let backs: Vec<String> = [1540.0, 1760.0].iter().map(|&f| voice(f, 1.0)).collect();
+        let core = encode(
+            &scratch.0, "c.ac3", "ac3", 48_000, "5.1", &core, "448k",
+        );
+        let backs = encode_with(
+            &scratch.0,
+            "d.eac3",
+            "eac3",
+            48_000,
+            "stereo",
+            &backs,
+            "192k",
+            &["-channel_coupling", "0"],
+        );
+        let (ref_core, ref_backs) = (reference(&core), reference(&backs));
+        let core = std::fs::read(&core).expect("read core");
+        let backs = std::fs::read(&backs).expect("read extension");
+        let packets: Vec<Vec<u8>> = syncframes(&core)
+            .iter()
+            .zip(syncframes(&backs))
+            .map(|(c, d)| {
+                let d = stereo_eac3_to_dependent(d, Some(CHANMAP_LRS_RRS));
+                [c, d.as_slice()].concat()
+            })
+            .collect();
+        let mut dec = Ac3Decoder::new();
+        let mut ours = Vec::new();
+        for p in &packets {
+            let out = dec.decode(p, 0.0).expect("ok");
+            assert_eq!((out.len(), out[0].channels), (1, 8));
+            ours.extend_from_slice(&out[0].samples);
+        }
+        // FL FR FC LFE BL BR SL SR, the core's surrounds at the sides.
+        let whole: Vec<f32> = ref_core
+            .chunks_exact(6)
+            .zip(ref_backs.chunks_exact(2))
+            .flat_map(|(c, b)| [c[0], c[1], c[2], c[3], b[0], b[1], c[4], c[5]])
+            .collect();
+        assert_eq!(ours.len(), whole.len());
+        for (ch, (corr, snr)) in compare(&whole, &ours, 8).into_iter().enumerate() {
+            assert!(corr > 0.99 && snr > 35.0, "ch{ch}: corr {corr} snr {snr}");
+        }
+    }
+
+    #[cfg(feature = "webos")]
+    #[test]
+    fn a_disc_71_is_known_by_its_core() {
+        let ac3: &[u8] = include_bytes!("silence.ac3");
+        let mut dep = include_bytes!("silence.eac3").to_vec();
+        dep[2] = (dep[2] & 0x3f) | 0x40;
+        let disc = [ac3, &dep].concat();
+        let info = packet_info(&disc).expect("whole frames");
+        assert!(!info.eac3);
+        assert!((info.secs - 0.032).abs() < 1e-9, "{info:?}");
+        assert_eq!(ac3_alone(&disc), ac3);
+        // An extension of E-AC-3 stays with it.
+        let stream = [&include_bytes!("silence.eac3")[..], &dep].concat();
+        assert!(packet_info(&stream).expect("whole frames").eac3);
+        // Two that play by themselves and are not of a kind are no packet.
+        assert!(packet_info(&[ac3, include_bytes!("silence.eac3")].concat()).is_none());
+    }
+
+    #[test]
+    fn the_hybrid_codebooks_begin_and_end_as_printed() {
+        // TS 102 366, Table E.3.4.
+        assert_eq!(VQ_HEBAP4[0], [22787, 5568, -5658, -156, -506, -33]);
+        assert_eq!(VQ_HEBAP4[31], [7788, 1462, 18395, 15296, -15763, -1131]);
+    }
+
+    #[test]
+    fn the_finest_hybrid_quantisers_are_all_but_exact() {
+        for (hebap, bits, m, want) in [
+            (19u8, 16, 12_345i32, 12_345 << 8),
+            (19, 16, -20_000, -20_000 << 8),
+            (17, 12, 1000, (1000 << 12) + ((8i64 * (1000 << 12)) >> 15) as i32),
+        ] {
+            let mut core = Core::new();
+            core.start_freq[1] = 0;
+            core.end_freq[1] = 1;
+            core.bap[1][0] = hebap;
+            let mut bw = BitWriter::new();
+            bw.put(0, 2); // no gains
+            bw.put(m as u32 & ((1u32 << bits) - 1), bits);
+            bw.bits.resize(256, 0);
+            let bytes: Vec<u8> = bw
+                .bits
+                .chunks_exact(8)
+                .map(|b| b.iter().fold(0, |v, &bit| v << 1 | bit))
+                .collect();
+            core.decode_aht_ch(&mut Bits::new(&bytes), 1);
+            // Only the first of the six: the same in every block.
+            assert_eq!(core.pre_mantissa[1][0], [want; 6], "hebap {hebap}");
+        }
+    }
+
+    #[test]
+    fn coupled_channels_have_a_noise_of_their_own() {
+        let mut core = Core::new();
+        core.start_freq[CPL] = 37;
+        core.end_freq[CPL] = 133;
+        core.num_cpl_bands = 8;
+        core.cpl_band_sizes = [12; 22];
+        core.channel_in_cpl[1..=2].fill(true);
+        core.cpl_coords = [[1.0; 22]; MAX_CH];
+        core.dither_flag[1..=2].fill(true);
+        core.uncouple();
+        let (l, r) = (core.coeffs[1], core.coeffs[2]);
+        let power = |x: &[f32; 256], y: &[f32; 256]| -> f32 {
+            x[37..133].iter().zip(&y[37..133]).map(|(a, b)| a * b).sum()
+        };
+        let correlation = power(&l, &r) / (power(&l, &l) * power(&r, &r)).sqrt();
+        assert!(correlation.abs() < 0.4, "{correlation}");
+        // None where a channel does not want any.
+        core.dither_flag[2] = false;
+        core.uncouple();
+        assert!(core.coeffs[1][37..133].iter().all(|&c| c != 0.0));
+        assert!(core.coeffs[2][37..133].iter().all(|&c| c == 0.0));
+    }
+
+    #[test]
+    fn snr_offsets_in_the_blocks_are_read() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("snr-blocks");
+        let path = encode_with(
+            &scratch.0,
+            "s.eac3",
+            "eac3",
+            48_000,
+            "stereo",
+            &[voice(440.0, 1.0), voice(660.0, 1.0)],
+            "192k",
+            &["-channel_coupling", "0"],
+        );
+        let data = std::fs::read(&path).expect("read stream");
+        let (mut plain, mut blocks) = (Ac3Decoder::new(), Ac3Decoder::new());
+        for frame in syncframes(&data) {
+            let a = plain.decode(frame, 0.0).expect("ok");
+            let b = blocks
+                .decode(&rewritten(frame, Rewrite::SnrInBlocks), 0.0)
+                .expect("ok");
+            assert!(!plain.concealed() && !blocks.concealed());
+            assert!(a == b, "the same sound, said in another way");
+        }
+    }
+
+    #[test]
+    fn a_frame_begins_with_the_default_bands() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("bands");
+        let path = encode(
+            &scratch.0,
+            "b.eac3",
+            "eac3",
+            48_000,
+            "stereo",
+            &[voice(440.0, 1.0), voice(660.0, 1.0)],
+            "192k",
+        );
+        let data = std::fs::read(&path).expect("read stream");
+        let h = peek_header(&data).expect("header");
+        let mut core = Core::new();
+        // What the frame before sent for itself.
+        core.cpl_band_struct = [1; 18];
+        core.spx_band_struct = [0; 17];
+        core.parse_header(&mut Bits::new(&data), &h).expect("ok");
+        assert_eq!(core.cpl_band_struct, DEFAULT_CPL_BAND_STRUCT);
+        assert_eq!(core.spx_band_struct, DEFAULT_SPX_BAND_STRUCT);
+        // Coupling that begins in a later block and says nothing of bands.
+        let mut sizes = [0; 22];
+        let n = Core::band_structure(
+            &mut Bits::new(&[0]),
+            true,
+            0,
+            18,
+            &mut core.cpl_band_struct,
+            &mut sizes,
+        );
+        let joined = DEFAULT_CPL_BAND_STRUCT.iter().filter(|&&b| b != 0).count();
+        assert_eq!(n, 18 - joined);
+    }
+
+    #[test]
+    fn a_programme_leaves_nothing_to_the_next() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("programmes");
+        let stereo = encode_with(
+            &scratch.0,
+            "2.eac3",
+            "eac3",
+            48_000,
+            "stereo",
+            &[voice(4200.0, 1.0), voice(6000.0, 1.0)],
+            "128k",
+            &["-channel_coupling", "1", "-cpl_start_band", "0"],
+        );
+        let mono = encode(
+            &scratch.0,
+            "1.eac3",
+            "eac3",
+            48_000,
+            "mono",
+            &[voice(5000.0, 1.0)],
+            "96k",
+        );
+        let stereo = std::fs::read(&stereo).expect("read stereo");
+        let reference = reference(&mono);
+        let mono = std::fs::read(&mono).expect("read mono");
+        let mut dec = Ac3Decoder::new();
+        decode_all(&mut dec, &stereo, 1);
+        assert!(dec.core.stats.coupling > 0, "coupling exercised");
+        let ours = decode_all(&mut dec, &mono, 1);
+        assert_eq!(ours.channels, 1);
+        assert!(!dec.concealed());
+        let (corr, snr) = compare(&reference, &ours.samples, 1)[0];
+        assert!(corr > 0.99 && snr > 35.0, "corr {corr} snr {snr}");
+        // And phase flags of a stereo programme do not turn the centre of
+        // the 5.1 one after it round.
+        dec.core.phase_flags = [true; 22];
+        dec.core.phase_flags_in_use = true;
+        let h = FrameHeader {
+            acmod: 7,
+            lfe_on: true,
+            sample_rate: 48_000,
+            ..FrameHeader::default()
+        };
+        assert!(dec.core.begins(&h));
+        assert!(!dec.core.phase_flags_in_use && !dec.core.phase_flags[0]);
+        assert!(!dec.core.begins(&h));
+    }
+
+    #[test]
+    fn a_damaged_frame_fades_out_and_keeps_its_time() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("fades");
+        for codec in ["ac3", "eac3"] {
+            // Deep, so that a sample is close to the one after it.
+            let path = encode(
+                &scratch.0,
+                &format!("f.{codec}"),
+                codec,
+                48_000,
+                "stereo",
+                &["0.7*cos(2*PI*60*t)".into(), "0.7*sin(2*PI*50*t)".into()],
+                "192k",
+            );
+            let data = std::fs::read(&path).expect("read stream");
+            let frames = syncframes(&data);
+            for damage in ["flipped", "cut", "no head"] {
+                let mut dec = Ac3Decoder::new();
+                let mut before = Vec::new();
+                for f in &frames[..20] {
+                    before = dec.decode(f, 0.0).expect("ok")[0].samples.clone();
+                    assert!(!dec.concealed());
+                }
+                let mut bad = frames[20].to_vec();
+                match damage {
+                    "flipped" => bad[100] ^= 4,
+                    "cut" => bad.truncate(300),
+                    _ => bad[0] = 0,
+                }
+                let out = dec.decode(&bad, 1.0).expect("ok");
+                assert!(dec.concealed(), "{codec} {damage}");
+                assert_eq!(out.len(), 1, "{codec} {damage}");
+                assert_eq!((out[0].channels, out[0].pts_secs), (2, 1.0));
+                let faded = &out[0].samples;
+                assert_eq!(faded.len(), before.len(), "{codec} {damage}");
+                for ch in 0..2 {
+                    let step = faded[ch] - before[before.len() - 2 + ch];
+                    assert!(step.abs() < 0.03, "{codec} {damage}: a step of {step}");
+                }
+                assert!(faded[2 * 256..].iter().all(|&s| s.abs() < 1e-6));
+                // And the next one comes in as softly.
+                let next = dec.decode(frames[21], 2.0).expect("ok");
+                assert!(!dec.concealed());
+                assert!(next[0].samples[..2].iter().all(|s| s.abs() < 0.03));
+            }
+        }
     }
 }

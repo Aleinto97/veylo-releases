@@ -3,7 +3,9 @@
 //! The decoder takes whole access units (one or more per packet, the way
 //! Matroska, MP4 and MPEG-TS carry them) and produces interleaved `f32` PCM
 //! in WAV / SMPTE channel order (`FL FR FC LFE BL BR FLC FRC BC SL SR ...`,
-//! the WAVE_FORMAT_EXTENSIBLE bit order). Output is bit-exact with FFmpeg's
+//! the WAVE_FORMAT_EXTENSIBLE bit order), widened with silent channels where
+//! the [`crate::audio::mix::Remixer`] would take the count for another set of
+//! speakers. Output is bit-exact with FFmpeg's
 //! `mlp` / `truehd` decoders: samples are 24-bit integers scaled so that
 //! `1.0` is full scale, exactly as FFmpeg's `s32` -> `flt` conversion does.
 //!
@@ -17,6 +19,7 @@
 //! Dolby Atmos streams carry a fourth substream with object data; only the
 //! first three (up to the 7.1 bed) are decoded.
 
+use super::mix::{layout, Pos};
 use crate::{AudioFrame, PlayerError, Result};
 
 /// Coded channels in one substream.
@@ -467,6 +470,8 @@ pub struct MlpDecoder {
     matrix_changed: u32,
     filter_changed: [[u32; 2]; MAX_CHANNELS],
     out_mask: u64,
+    /// Where the speakers of `out_mask` go, if not one after the other.
+    columns: Option<Columns>,
     /// Scratch: the PCM of the access unit being decoded, reused from unit
     /// to unit.
     au_buf: Vec<f32>,
@@ -513,6 +518,7 @@ impl MlpDecoder {
             matrix_changed: 0,
             filter_changed: [[0; 2]; MAX_CHANNELS],
             out_mask: 0,
+            columns: None,
             au_buf: Vec::new(),
             checks_failed: 0,
             access_units: 0,
@@ -527,11 +533,6 @@ impl MlpDecoder {
         self.matrix_changed = 0;
         self.filter_changed = [[0; 2]; MAX_CHANNELS];
         self.samples.fill([0; BUF_CH]);
-    }
-
-    /// Speaker mask (WAVE_FORMAT_EXTENSIBLE bits) of the last output.
-    pub fn channel_mask(&self) -> u64 {
-        self.out_mask
     }
 
     /// Number of failed checksums / lossless checks seen so far.
@@ -573,7 +574,10 @@ impl MlpDecoder {
                 Ok(true) => {
                     let samples = &scratch;
                     let info = self.info.expect("output implies a major sync");
-                    let channels = (self.out_mask.count_ones() as u16).max(1);
+                    let channels = match &self.columns {
+                        Some(columns) => columns.count as u16,
+                        None => (self.out_mask.count_ones() as u16).max(1),
+                    };
                     let n = samples.len() as u64 / u64::from(channels);
                     // The access units of one packet are contiguous: merge
                     // them into one frame (the first one's PTS) so the audio
@@ -854,9 +858,6 @@ impl MlpDecoder {
         if max_matrix_channel > std_max {
             return Err(bad(format!("max matrix channel {max_matrix_channel}")));
         }
-        if max_channel != max_matrix_channel && ss == self.max_decoded_substream {
-            return Err(bad("max channel differs from max matrix channel"));
-        }
         if max_matrix_channel > MAX_MATRIX_CHANNEL_MLP && !noise_type {
             return Err(bad("more than 6 channels need TrueHD noise"));
         }
@@ -868,7 +869,9 @@ impl MlpDecoder {
         let s = &mut self.subs[ss];
         s.min_channel = min_channel;
         s.max_channel = max_channel;
-        s.coded_channels = ((1u32 << (max_channel - min_channel + 1)) - 1) << min_channel;
+        // None at all in the second substream of a mono track, which only
+        // mixes the two of the first.
+        s.coded_channels = ((1u32 << (max_channel + 1 - min_channel)) - 1) << min_channel;
         s.max_matrix_channel = max_matrix_channel;
         s.noise_type = noise_type;
         s.noise_shift = b.get(4);
@@ -919,7 +922,7 @@ impl MlpDecoder {
         s.lossless_check = Some(0);
         s.output_shift = [0; MAX_CHANNELS];
         s.quant_step = [0; MAX_CHANNELS];
-        for cp in &mut s.channels[min_channel..=max_channel] {
+        for cp in &mut s.channels[min_channel..max_channel + 1] {
             cp.fir.order = 0;
             cp.iir.order = 0;
             cp.fir.shift = 0;
@@ -1375,8 +1378,103 @@ impl MlpDecoder {
                 pack::<false, false>(rows, assign, shift, 0, out);
             }
         }
-        self.out_mask = s.mask;
+        if std::mem::replace(&mut self.out_mask, s.mask) != s.mask {
+            self.columns = Columns::of(s.mask);
+        }
+        if let Some(columns) = &self.columns {
+            columns.spread(out, n);
+        }
         Ok(true)
+    }
+}
+
+/// The way of a set of speakers into the layout the mixer assumes for a
+/// channel count, where a count alone would mean other ones: of `L R C Cs`
+/// it would play the centre at the left and the surround at the right.
+struct Columns {
+    count: usize,
+    /// For each speaker in the order of the mask: up to two columns, each
+    /// with its gain.
+    of: Vec<[(usize, f32); 2]>,
+}
+
+impl Columns {
+    fn of(mask: u64) -> Option<Self> {
+        const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const PAIRS: [u64; 6] = [BL | BR, SL | SR, FLC | FRC, TFL | TFR, WL | WR, SDL | SDR];
+        let has = |speakers: u64| mask & speakers != 0;
+        let pairs: Vec<u64> = PAIRS.into_iter().filter(|&p| has(p)).collect();
+        let count = match (pairs.len(), has(FC), has(LFE), has(BC)) {
+            (0, true, false, false) if !has(STEREO) => 1,
+            (0, false, false, false) => 2,
+            (0, true, false, false) => 3,
+            (0, false, false, true) | (1, false, false, false) => 4,
+            (0, true, false, true) | (1, true, false, false) => 5,
+            (0, _, true, _) | (1, _, true, false) => 6,
+            (1, _, _, true) => 7,
+            _ => 8,
+        };
+        let column = |pos: Pos| layout(count).iter().position(|&p| p == pos);
+        // Where a pair goes, and the back centre with it.
+        let sides = match count {
+            7 => [(Pos::SideLeft, Pos::SideRight); 2],
+            _ => [
+                (Pos::RearLeft, Pos::RearRight),
+                (Pos::SideLeft, Pos::SideRight),
+            ],
+        };
+        let of: Vec<[(usize, f32); 2]> = (0..64)
+            .map(|bit| 1u64 << bit)
+            .filter(|&s| has(s))
+            .map(|speaker| {
+                let both = |(l, r): (Pos, Pos)| [(l, K), (r, K)];
+                let ways = match speaker {
+                    FL => [(Pos::FrontLeft, 1.0), (Pos::FrontLeft, 0.0)],
+                    FR => [(Pos::FrontRight, 1.0), (Pos::FrontRight, 0.0)],
+                    FC => [(Pos::FrontCentre, 1.0), (Pos::FrontCentre, 0.0)],
+                    LFE => [(Pos::Lfe, 1.0), (Pos::Lfe, 0.0)],
+                    BC if count == 7 => [(Pos::RearCentre, 1.0), (Pos::RearCentre, 0.0)],
+                    BC => both(sides[0]),
+                    // Overhead in the middle: from the front; the second bass
+                    // channel with the first.
+                    TC | TFC => both((Pos::FrontLeft, Pos::FrontRight)),
+                    LFE2 => [(Pos::Lfe, 1.0), (Pos::Lfe, 0.0)],
+                    _ => {
+                        let pair = pairs.iter().position(|p| p & speaker != 0).unwrap_or(0);
+                        let (l, r) = sides[pair.min(1)];
+                        // (The left one of a pair is its lower bit.)
+                        let left = pairs[pair] & (speaker - 1) == 0;
+                        let gain = if pair > 1 { K } else { 1.0 };
+                        let pos = if left { l } else { r };
+                        [(pos, gain), (pos, 0.0)]
+                    }
+                };
+                ways.map(|(pos, gain)| column(pos).map_or((0, 0.0), |c| (c, gain)))
+            })
+            .collect();
+        let as_they_are = of.len() == count
+            && of
+                .iter()
+                .enumerate()
+                .all(|(i, ways)| ways[0] == (i, 1.0) && ways[1].1 == 0.0);
+        (!as_they_are).then_some(Self { count, of })
+    }
+
+    /// Puts frames of `n` channels, as the mask has them, into the columns.
+    fn spread(&self, pcm: &mut Vec<f32>, n: usize) {
+        let frames = pcm.len() / n;
+        let mut wide = vec![0.0f32; frames * self.count];
+        for (to, from) in wide
+            .chunks_exact_mut(self.count)
+            .zip(pcm.chunks_exact(n))
+        {
+            for (ways, &sample) in self.of.iter().zip(from) {
+                for &(column, gain) in ways {
+                    to[column] += sample * gain;
+                }
+            }
+        }
+        *pcm = wide;
     }
 }
 
@@ -1944,5 +2042,147 @@ mod tests {
             ac3_frame_len(&[0x0B, 0x77, 0, 0, 0x1C, 0x40]),
             Some(384 * 4)
         );
+    }
+
+    /// Real discs' streams (mono, 7.1, Atmos, ...): set `VEYLO_THD_SAMPLES`
+    /// to a directory of `.thd` / `.mlp` files, e.g. FFmpeg's FATE suite's,
+    /// to compare them against ffmpeg.
+    #[test]
+    fn real_samples_match_ffmpeg() {
+        let Some(dir) = std::env::var_os("VEYLO_THD_SAMPLES") else {
+            eprintln!("VEYLO_THD_SAMPLES not set; skipping real-sample comparison");
+            return;
+        };
+        if !have_ffmpeg() {
+            return;
+        }
+        let out = scratch("real");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "thd" || e == "mlp") {
+                continue;
+            }
+            let decoded = out.join("ref.f32");
+            let s = |p: &Path| p.to_str().unwrap().to_owned();
+            ffmpeg(&["-i", &s(&path), "-f", "f32le", "-c:a", "pcm_f32le", &s(&decoded)]);
+            let reference = read_f32(&decoded);
+            let data = std::fs::read(&path).unwrap();
+            let mut dec = MlpDecoder::new();
+            let mut ours = Vec::new();
+            for f in dec.decode(&data, 0.0).unwrap() {
+                ours.extend_from_slice(&f.samples);
+            }
+            println!("{}: {} of {} samples, {dec:?}", s(&path), ours.len(), reference.len());
+            assert!(!ours.is_empty());
+            let n = ours.len().min(reference.len());
+            assert!(n + 4000 > reference.len(), "all of it");
+            assert_eq!(max_err(&ours[..n], &reference[..n]), 0.0);
+        }
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    #[test]
+    fn a_mono_track_has_a_substream_without_channels() {
+        let mut dec = MlpDecoder::new();
+        dec.info = Some(StreamInfo {
+            truehd: true,
+            sample_rate: 48_000,
+            bits: 24,
+            access_unit_size: 40,
+            access_unit_size_pow2: 64,
+            num_substreams: 2,
+            substream_info: 0,
+            header_size: 28,
+            layout1: FC,
+            layout2: FC,
+            needs_reordering: false,
+        });
+        dec.max_decoded_substream = 1;
+        // It mixes channels 0 and 1 of the first one into one.
+        let fields = [
+            (0x31EB, 14u32),
+            (0, 16),
+            (2, 4), // first channel
+            (1, 4), // last one
+            (0, 4), // last one after the matrix
+            (0, 4 + 23),
+            (0, 19 + 1 + 8 + 16),
+            (0, 6),
+        ];
+        let mut bits: Vec<u8> = fields
+            .iter()
+            .flat_map(|&(v, n)| (0..n).rev().map(move |i| (v as u64 >> i & 1) as u8))
+            .collect();
+        let bytes = |bits: &[u8]| -> Vec<u8> {
+            bits.chunks(8)
+                .map(|b| (0..8).fold(0, |v, i| v << 1 | b.get(i).copied().unwrap_or(0)))
+                .collect()
+        };
+        let sum = restart_checksum(&bytes(&bits), 0, bits.len());
+        bits.extend((0..8).rev().map(|i| sum >> i & 1));
+        bits.extend([0; 16]);
+        let buf = bytes(&bits);
+        dec.read_restart_header(1, &mut Bits::new(&buf), &buf)
+            .unwrap();
+        assert_eq!(dec.checks_failed(), 0);
+        let s = &dec.subs[1];
+        assert_eq!((s.coded_channels, s.mask), (0, FC));
+        // Fewer still is damage.
+        let mut worse = buf.clone();
+        worse[4] &= 0xC3; // the last channel: 0
+        assert!(dec
+            .read_restart_header(1, &mut Bits::new(&worse), &worse)
+            .is_err());
+    }
+
+    #[test]
+    fn speakers_come_out_where_the_mixer_looks_for_them() {
+        const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        // What a count says already.
+        for mask in [
+            FC,
+            STEREO,
+            SURROUND,
+            QUAD,
+            STEREO | SL | SR,
+            L5_0_BACK,
+            L5_1_BACK,
+            SURROUND | LFE | SL | SR,
+            SURROUND | LFE | BC | SL | SR,
+            L5_1_BACK | SL | SR,
+        ] {
+            assert!(Columns::of(mask).is_none(), "{mask:#x}");
+        }
+        let spread = |mask: u64| {
+            let columns = Columns::of(mask).unwrap();
+            // The speaker's number in the mask, from one.
+            let mut pcm: Vec<f32> = (1..=mask.count_ones()).map(|i| i as f32).collect();
+            let n = pcm.len();
+            columns.spread(&mut pcm, n);
+            assert_eq!(pcm.len(), columns.count);
+            pcm
+        };
+        assert_eq!(spread(L4_0), [1.0, 2.0, 3.0, 4.0 * K, 4.0 * K]);
+        assert_eq!(spread(SURROUND | LFE), [1.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
+        assert_eq!(
+            spread(L4_0 | LFE),
+            [1.0, 2.0, 3.0, 4.0, 5.0 * K, 5.0 * K]
+        );
+        assert_eq!(spread(STEREO | LFE), [1.0, 2.0, 0.0, 3.0, 0.0, 0.0]);
+        assert_eq!(spread(L2_1), [1.0, 2.0, 3.0 * K, 3.0 * K]);
+        assert_eq!(spread(QUAD | LFE), [1.0, 2.0, 0.0, 3.0, 4.0, 5.0]);
+        assert_eq!(
+            spread(SURROUND | BC | SL | SR),
+            [1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0]
+        );
+        assert_eq!(
+            spread(L5_0_BACK | SL | SR),
+            [1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 7.0]
+        );
+        // Heights beside the surrounds.
+        assert_eq!(spread(SURROUND | SL | SR | TFL | TFR).len(), 8);
+        let mut two = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        Columns::of(L4_0).unwrap().spread(&mut two, 4);
+        assert_eq!(two[5..8], [5.0, 6.0, 7.0]);
     }
 }
