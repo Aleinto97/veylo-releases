@@ -3484,15 +3484,39 @@ mod tests {
             )
             .unwrap();
             set_saved(&film, true).await.unwrap();
+            // (The sync that signing in began may have sent it already.)
             let (took, sent) = sync_now().await.unwrap();
             println!("first sync: took {took}, sent {sent}");
-            assert!(sent >= 1);
             let (token, uid) = id_token().await.unwrap();
             let docs = list_items(&token, &uid, None, None, 50).await.unwrap();
             println!("on the server: {} document(s)", docs.len());
             assert!(docs
                 .iter()
                 .any(|(_, f)| f["sealed"]["stringValue"].is_string() && f["data"].is_null()));
+            // What a version before 0.26 left there: taken, and named anew.
+            let base = documents().unwrap();
+            let key = ensure_sync_key(&uid).unwrap();
+            let row = json!({"t":"m","type":"movie","id":"tt0133093","addon_url":CINEMETA,"saved":true,"watched":false,
+                "position_ms":0,"duration_ms":0,"watched_ms":0,"liked":0,"updated":now_secs(),"meta":{"name":"The Matrix"}});
+            let old = named_the_old_way(&row_key(&row));
+            let write = fitting_item_write(&base, &uid, &old, &row, &key)
+                .unwrap()
+                .unwrap();
+            commit(&token, vec![write]).await.unwrap();
+            let (took, sent) = sync_now().await.unwrap();
+            println!("an old document: took {took}, sent {sent}");
+            assert_eq!((took, sent), (1, 1));
+            let docs = list_items(&token, &uid, None, None, 50).await.unwrap();
+            assert!(docs.len() == 2 && docs.iter().all(|(name, fields)| {
+                let ItemOpen::Ok(row) = open_item_fields(fields, &key) else {
+                    return false;
+                };
+                name.ends_with(&item_name(&key, &row_key(&row)))
+            }));
+            assert!(library().await.unwrap().iter().any(|m| m.id == "tt0133093"));
+            let (took, sent) = sync_now().await.unwrap();
+            assert_eq!((took, sent), (0, 0), "settled");
+            assert!(sync_recovery_code().is_some(), "the key is known to be right");
             // The QR handshake: a computer asks, the phone (this session) answers, the computer takes it.
             let offer = offer_link().await.unwrap();
             assert!(take_link(&offer).await.unwrap().is_none(), "unanswered yet");
