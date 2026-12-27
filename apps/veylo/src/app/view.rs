@@ -26,6 +26,7 @@ mod tv_spine;
 mod tv_title;
 pub(crate) mod tvnav;
 /// Play's episode for a series, also for the title page's prefetch in `app.rs`.
+pub(super) use chrome::InFull;
 pub(super) use stage::series_primary_cta;
 /// The television's own screens: Channels, the spine and pointer mode (see their modules).
 #[derive(Default)]
@@ -426,20 +427,32 @@ pub(super) fn card_orb(
     resp
 }
 
-/// A compact red confirmation pill (`Remove` / `Unsave`) placed directly over card artwork.
+/// What waited for a second press does not any more.
+pub(super) fn disarm(ctx: &Context) {
+    arm(ctx, None);
+}
+/// A compact red confirmation pill (`Remove`) placed directly over card artwork, inside `card`.
 pub(super) fn card_danger_pill(
     ui: &mut Ui,
+    card: Rect,
     right_top: Pos2,
     id: Id,
     label: &str,
-) -> (Response, f32) {
+) -> Response {
     let text = ui
         .painter()
         .layout_no_wrap(label.to_owned(), strong(12.5), C::WHITE);
     let h = 34.;
     let inner = 14. + 6. + text.size().x;
     let w = 12. + inner + 12.;
-    let r = Rect::from_min_size(pos2(right_top.x - w, right_top.y), vec2(w, h));
+    // A long word goes under the keep button rather than off the card.
+    let left = (right_top.x - w).max((card.left() + 6.).min(card.right() - w - 6.));
+    let r = Rect::from_min_size(pos2(left, right_top.y), vec2(w, h));
+    let r = if r.right() > right_top.x + 1. {
+        r.translate(vec2(0., h + 8.))
+    } else {
+        r
+    };
     let resp = ui
         .interact(r, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -469,7 +482,7 @@ pub(super) fn card_danger_pill(
             ring(p, r, h * 0.5);
         }
     }
-    (resp, w)
+    resp
 }
 
 /// Fewest films a shelf keeps once the ones an earlier shelf showed are taken out.
@@ -672,13 +685,14 @@ impl App {
                         34.,
                         15.,
                     );
-                    let (yes, _) = card_danger_pill(
+                    let yes = card_danger_pill(
                         ui,
+                        r,
                         pos2(r.right() - 46., r.top() + 7.),
                         cid.with("yes"),
-                        remove.label,
+                        tr!("Remove"),
                     );
-                    if activate(yes) {
+                    if sure(yes) {
                         confirmed = true;
                         corner_clicked = true;
                         *remove.armed = None;
@@ -720,6 +734,9 @@ impl App {
                 if let Some(remove) = remove.as_mut() {
                     *remove.armed = None;
                 }
+            } else if self.detail.is_some() {
+                // From a title's page: Back returns to it.
+                self.go_to_title(f.clone());
             } else {
                 self.open(f.clone());
             }

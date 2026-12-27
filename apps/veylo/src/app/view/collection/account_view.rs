@@ -7,6 +7,9 @@ const OK_FG: C = C::from_rgb(0x86, 0xEF, 0xAC);
 const WARN_BG: C = C::from_rgba_premultiplied(44, 35, 4, 46);
 const PROBLEM_FG: C = C::from_rgb(0xFF, 0xD2, 0xC8);
 
+/// What the account's deletion is armed as.
+const DELETE: &str = "delete-account";
+
 #[derive(Clone, Copy)]
 enum Tone {
     Ok,
@@ -557,6 +560,10 @@ impl App {
                         a.sign_out();
                     }
                 }
+                if !tv && a.confirm_delete && busy != Some(Busy::Delete) {
+                    // Taken back with Escape, or by going elsewhere.
+                    a.confirm_delete = armed(ui.ctx()).as_deref() == Some(DELETE);
+                }
                 if tv && !a.confirm_delete {
                     if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small(tr!("Delete account"), &icons::TRASH).look(Look::Danger)))).inner {
                         tv_confirm::ask(
@@ -568,13 +575,14 @@ impl App {
                     }
                 } else if a.confirm_delete {
                     let label = if busy == Some(Busy::Delete) { tr!("Deleting\u{2026}") } else { tr!("Confirm delete") };
-                    if ui.add_enabled_ui(idle, |ui| activate(confirm(ui, label))).inner {
+                    if ui.add_enabled_ui(idle, |ui| sure(confirm(ui, label))).inner {
                         a.delete_account();
                     }
                     if activate(orb(ui, MIST, &icons::CLOSE, tr!("Keep account"), Orb { size: 36., ..Default::default() })) {
                         a.confirm_delete = false;
                     }
                 } else if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small(tr!("Delete account"), &icons::TRASH).look(Look::Danger)))).inner {
+                    arm(ui.ctx(), Some(DELETE.into()));
                     a.delete_account();
                 }
             },

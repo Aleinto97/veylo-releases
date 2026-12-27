@@ -1594,6 +1594,38 @@ pub(crate) fn counted(ui: &mut Ui, label: &str, count: usize, on: bool) -> bool 
     }
     activate(resp)
 }
+// "Are you sure?" on a computer or a phone (a television asks in the middle of its screen): the
+// first press arms a control, which turns red, and the second one does it. One thing at a time is
+// armed, by its name; Escape takes it back, and so does going anywhere else.
+const ARMED: &str = "veylo-armed";
+/// The second press does nothing before this (seconds): it is still the first one, twice.
+const STEADY: f64 = 0.4;
+/// What is armed.
+pub(crate) fn armed(ctx: &Context) -> Option<String> {
+    let kept = ctx.data(|d| d.get_temp::<(String, f64)>(Id::unique(ARMED)));
+    kept.map(|(what, _)| what)
+}
+/// Arms `what`, or nothing.
+pub(crate) fn arm(ctx: &Context, what: Option<String>) {
+    let id = Id::unique(ARMED);
+    match what {
+        Some(what) if armed(ctx).as_ref() == Some(&what) => {}
+        Some(what) => {
+            let now = ctx.input(|i| i.time);
+            ctx.data_mut(|d| d.insert_temp(id, (what, now)));
+        }
+        None => ctx.data_mut(|d| {
+            d.remove_temp::<(String, f64)>(id);
+        }),
+    }
+}
+/// The second press of what is armed, once it can be one.
+pub(crate) fn sure(response: Response) -> bool {
+    let ctx = response.ctx.clone();
+    let since = ctx.data(|d| d.get_temp::<(String, f64)>(Id::unique(ARMED)));
+    let now = ctx.input(|i| i.time);
+    activate(response) && since.is_none_or(|(_, at)| now - at >= STEADY)
+}
 /// The second step of a destructive action: a small pill in solid red with white type.
 pub(crate) fn confirm(ui: &mut Ui, label: &str) -> Response {
     let text = ui

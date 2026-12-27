@@ -416,6 +416,10 @@ impl App {
             let tray = &pool[first..(first + TONIGHT).min(pool.len())];
             let top = ui.next_widget_position();
             let turn = self.hero(ui, &m, &reason, false, tray);
+            if matches!(turn, Some(stage::Turn::Choose(_))) {
+                // The mouse goes along the filmstrip: that is no swipe over the picture.
+                ui.data_mut(|d| d.remove_temp::<Pos2>(ui.scope_id().with(SWIPE)));
+            }
             // Have the neighbours' logos ready before the viewer turns to them.
             for step in [1, pool.len().saturating_sub(1)] {
                 let next = &pool[(current + step) % pool.len()];
@@ -435,8 +439,8 @@ impl App {
             }
             let mut shift = 0;
             if !crate::is_tv()
-                && self.sources.is_none()
-                && !(egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()))
+                && !self.covered(ui.ctx())
+                && !ui.memory(|m| m.focused().is_some())
             {
                 ui.input_mut(|i| {
                     if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
@@ -528,8 +532,10 @@ impl App {
 pub(super) fn short(m: &Media) -> bool {
     m.kind == "movie" && minutes(&m.raw["runtime"]).is_some_and(|t| (1..120).contains(&t))
 }
+/// Where the press over the stage began.
+const SWIPE: &str = "swipe-stage";
 fn swipe(ui: &Ui, area: Rect) -> Option<isize> {
-    let id = ui.scope_id().with("swipe-stage");
+    let id = ui.scope_id().with(SWIPE);
     let (pressed, released, at) = ui.input(|i| {
         (
             i.pointer.primary_pressed(),
@@ -592,8 +598,7 @@ impl App {
         ui.add_space(4.);
         let accent = self.accent;
         let size = vec2(312_f32.min(ui.available_width() - 24.), 176.);
-        let armed_id = Id::unique("veylo-continue-armed");
-        let mut armed = ui.data(|d| d.get_temp::<String>(armed_id));
+        let mut armed = armed(ui.ctx());
         let mut forget: Option<Film> = None;
         let mut open_detail: Option<Film> = None;
         let mut resume_film: Option<Film> = None;
@@ -602,7 +607,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.;
                 for f in items {
-                    let key = f.key();
+                    let key = format!("going-{}", f.key());
                     let (outer, resp) =
                         ui.allocate_exact_size(size + vec2(0., 22.), Sense::click());
                     if !ui.is_rect_visible(outer.expand(24.)) {
@@ -720,13 +725,14 @@ impl App {
                                 36.,
                                 16.,
                             );
-                            let (yes, _) = card_danger_pill(
+                            let yes = card_danger_pill(
                                 ui,
+                                r,
                                 pos2(r.right() - 50., r.top() + 9.),
                                 cid.with("remove"),
                                 tr!("Remove"),
                             );
-                            if activate(yes) {
+                            if sure(yes) {
                                 corner_hit = true;
                                 armed = None;
                                 forget = Some(f.clone());
@@ -773,14 +779,7 @@ impl App {
                 }
             });
         });
-        ui.data_mut(|d| match &armed {
-            Some(k) => {
-                d.insert_temp(armed_id, k.clone());
-            }
-            None => {
-                d.remove::<String>(armed_id);
-            }
-        });
+        arm(ui.ctx(), armed);
         if let Some(f) = forget {
             self.not_going_on(&f);
         } else if let Some(f) = open_detail {

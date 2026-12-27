@@ -44,7 +44,7 @@ async fn get_json_ruled(
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let said = answers::answer_by(url.into(), rule, way).await?;
+    let said = answers::answer_by(url.into(), rule, way, answers::anything).await?;
     Some(Arc::unwrap_or_clone(said))
 }
 type Asking = std::pin::Pin<Box<dyn Future<Output = Option<Packed>> + Send>>;
@@ -556,11 +556,15 @@ pub(super) async fn anime_stills(m: &Media, season: i64) -> HashMap<i64, String>
 /// Where a series stands: its next episode and when it airs, or that it has ended.
 pub async fn series_status(m: &Media) -> Option<String> {
     let show = tvmaze_show(m).await?;
+    let today = day_label(now_secs().div_euclid(86_400));
     let next = &show["_embedded"]["nextepisode"];
     if let (Some(season), Some(number), Some(date)) = (
         next["season"].as_i64(),
         next["number"].as_i64(),
-        next["airdate"].as_str().filter(|d| !d.is_empty()),
+        // (What is kept of a series may be some days old: a date that is over is not next.)
+        next["airdate"]
+            .as_str()
+            .filter(|d| !d.is_empty() && *d >= today.as_str()),
     ) {
         // "27 Nov" this year, "27 Nov 2027" beyond it: the fact shares one row with the others.
         let this_year = day_label(now_secs().div_euclid(86_400))[..4].to_owned();
@@ -1896,7 +1900,7 @@ mod tests {
                 a.len(),
                 a.iter().take(4).map(|m| &m.name).collect::<Vec<_>>()
             );
-            let r = similar_titles(&film).await;
+            let r = similar_titles(&film, &Default::default()).await;
             println!(
                 "similar: {} {:?}",
                 r.len(),

@@ -1,7 +1,8 @@
 //! "Install add-on?": the confirmation a `stremio://` or `veylo://install?url=…` link opens (the
 //! installers register both schemes; desktop gets the link as an argument, Android as the
 //! intent's data). Any web page can fire such a link, so nothing is fetched until the viewer asks
-//! to inspect the add-on, and nothing is installed until they press Install.
+//! to inspect the add-on, and nothing is installed until they press Install. Settings' add-on
+//! directory opens it too, already asked to inspect.
 use super::*;
 
 /// The link waiting for an answer and what is known about its add-on so far.
@@ -54,10 +55,88 @@ impl AddonLink {
 enum Act {
     Cancel,
     Inspect,
+    SetUp,
     Install,
 }
 
+/// The card: its head with the title, the space under each paragraph, and its foot with the
+/// buttons.
+const HEAD: f32 = 66.;
+const GAP: f32 = 8.;
+const FOOT: f32 = 66.;
+
+impl AddonLink {
+    /// What the dialog says, laid out in paragraphs of this width.
+    fn said(&self, p: &Painter, wide: f32) -> Vec<Arc<egui::Galley>> {
+        let mut out = vec![];
+        let mut say = |text: &str, font: FontId, colour: C, rows: usize| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, colour, wide);
+            job.wrap.max_rows = rows;
+            out.push(p.layout_job(job));
+        };
+        let plain = FontId::proportional;
+        let wrong = DANGER.lerp_to_gamma(WHITE, 0.35);
+        let host = &self.host;
+        match &self.phase {
+            Phase::Ask => {
+                let asks = tr!("An external link asked Veylo to add an add-on from {host}.");
+                say(&asks, plain(14.), SYNOPSIS, 6);
+                let look = tr!("Inspect the add-on before deciding whether to install it.");
+                say(look, plain(14.), GREY, 4);
+            }
+            Phase::Reading => {
+                let reads = tr!("Reading the add-on from {host}\u{2026}");
+                say(&reads, plain(14.), GREY, 4);
+            }
+            Phase::Unreadable(why) => {
+                say(&tr!("Host: {host}"), plain(14.), GREY, 2);
+                say(why, plain(14.), wrong, 8);
+            }
+            Phase::Read(info, _) | Phase::Installing(info) => {
+                let version = info.version.trim_start_matches('v');
+                let title = if version.is_empty() {
+                    info.name.clone()
+                } else {
+                    format!("{}  v{version}", info.name)
+                };
+                say(&title, strong(15.5), WHITE, 1);
+                let host = &info.host;
+                let mut about = tr!("Host: {host}");
+                if !info.offers.is_empty() {
+                    about.push_str(&format!(" \u{b7} {}", info.offers));
+                }
+                say(&about, plain(13.), GREY, 2);
+                if !info.description.is_empty() {
+                    say(&clip(&info.description, 160), plain(13.5), SYNOPSIS, 5);
+                }
+                if info.set_up.is_some() {
+                    let first = tr!("This add-on has to be set up first, on its own page. Then install the link it gives you.");
+                    say(first, plain(14.), WHITE, 6);
+                }
+                if let Phase::Read(_, Some(why)) = &self.phase {
+                    say(why, plain(14.), wrong, 8);
+                }
+            }
+        }
+        out
+    }
+}
+
 impl App {
+    /// Reads the manifest behind the waiting link.
+    pub(super) fn inspect_link(&mut self) {
+        let Some(link) = self.addon_link.as_mut() else {
+            return;
+        };
+        link.phase = Phase::Reading;
+        let url = link.url.clone();
+        self.jobs.run(async move {
+            let preview = addons::preview_manifest(&url)
+                .await
+                .map_err(|e| backend::redact_diagnostic(&e.to_string()));
+            Msg::LinkPreview(url, preview)
+        });
+    }
     /// The dialog over everything but the player, while a link waits.
     pub(super) fn addon_link_modal(&mut self, ctx: &Context, screen: Rect) {
         let Some(link) = self.addon_link.as_mut() else {
@@ -72,16 +151,15 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 // The scrim takes every click and tap: the page under it is out of reach.
-                let _ = ui.interact(screen, Id::unique("addon-link-scrim"), Sense::click());
+                let _ = chrome::scrim(ui, screen, "addon-link-scrim");
                 ui.painter()
                     .rect_filled(screen, 0., C::from_black_alpha(170));
                 let w = (screen.width() - 32.).min(520.);
                 let inner = w - 44.;
-                let body_lines = match &link.phase {
-                    Phase::Read(p, _) | Phase::Installing(p) if !p.description.is_empty() => 3.,
-                    _ => 1.,
-                };
-                let h = 64. + 24. + 26. * body_lines + 30. + 56.;
+                // As tall as what it says, a long reason included.
+                let said = link.said(ui.painter(), inner);
+                let tall: f32 = said.iter().map(|g| g.size().y + GAP).sum();
+                let h = HEAD + tall + FOOT;
                 let card = Rect::from_center_size(screen.center(), vec2(w, h));
                 let _ = ui.interact(card, Id::unique("addon-link-card"), Sense::click());
                 let p = ui.painter();
@@ -105,77 +183,15 @@ impl App {
                     WHITE,
                 );
 
-                let mut col = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(Rect::from_min_size(
-                            pos2(card.left() + 22., card.top() + 66.),
-                            vec2(inner, h - 66. - 14.),
-                        ))
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                col.spacing_mut().item_spacing.y = 8.;
-                let line = |ui: &mut Ui, text: &str, colour: C| {
-                    ui.add(Label::new(RichText::new(text).size(14.).color(colour)).wrap());
-                };
-                match &link.phase {
-                    Phase::Ask => {
-                        line(
-                            &mut col,
-                            &tr!(
-                                "An external link asked Veylo to add an add-on from {}.",
-                                link.host
-                            ),
-                            SYNOPSIS,
-                        );
-                        line(
-                            &mut col,
-                            tr!("Inspect the add-on before deciding whether to install it."),
-                            GREY,
-                        );
-                    }
-                    Phase::Reading => line(
-                        &mut col,
-                        &tr!("Reading the add-on from {}\u{2026}", link.host),
-                        GREY,
-                    ),
-                    Phase::Unreadable(e) => {
-                        line(&mut col, &tr!("Host: {}", link.host), GREY);
-                        line(&mut col, e, DANGER.lerp_to_gamma(WHITE, 0.35));
-                    }
-                    Phase::Read(info, _) | Phase::Installing(info) => {
-                        let error = match &link.phase {
-                            Phase::Read(_, e) => e.clone(),
-                            _ => None,
-                        };
-                        let version = info.version.trim_start_matches('v');
-                        let title = if version.is_empty() {
-                            info.name.clone()
-                        } else {
-                            format!("{}  v{version}", info.name)
-                        };
-                        col.add(
-                            Label::new(RichText::new(title).font(strong(15.5)).color(WHITE))
-                                .truncate(),
-                        );
-                        let mut about = tr!("Host: {}", info.host);
-                        if !info.offers.is_empty() {
-                            about.push_str(&format!(" \u{b7} {}", info.offers));
-                        }
-                        col.add(Label::new(RichText::new(about).size(13.).color(GREY)).truncate());
-                        if !info.description.is_empty() {
-                            col.add(
-                                Label::new(
-                                    RichText::new(clip(&info.description, 160))
-                                        .size(13.5)
-                                        .color(SYNOPSIS),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        if let Some(e) = error {
-                            line(&mut col, &e, DANGER.lerp_to_gamma(WHITE, 0.35));
-                        }
-                    }
+                let mut y = card.top() + HEAD;
+                for galley in said {
+                    let row = Rect::from_min_size(pos2(card.left() + 22., y), galley.size());
+                    y = row.bottom() + GAP;
+                    let text = galley.text().to_owned();
+                    p.galley(row.min, galley, WHITE);
+                    // (Said to who listens to the screen, as a label of its own.)
+                    ui.interact(row, Id::unique(("addon-link", &text)), Sense::hover())
+                        .widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
                 }
 
                 let actions = Rect::from_min_max(
@@ -192,6 +208,9 @@ impl App {
                 let busy = matches!(link.phase, Phase::Reading | Phase::Installing(_));
                 let primary = match &link.phase {
                     Phase::Ask => Some((tr!("Inspect add-on"), &icons::SEARCH, Act::Inspect)),
+                    // It finds nothing before it was set up: that is where the link to install is.
+                    Phase::Read(info, _) if info.set_up.is_some() => crate::browser_here()
+                        .then(|| (tr!("Open its page"), &icons::GLOBE, Act::SetUp)),
                     Phase::Read(..) => Some((tr!("Install"), &icons::PLUS, Act::Install)),
                     Phase::Installing(_) => {
                         Some((tr!("Installing\u{2026}"), &icons::PLUS, Act::Install))
@@ -235,15 +254,12 @@ impl App {
         }
         match act {
             Some(Act::Cancel) => self.addon_link = None,
-            Some(Act::Inspect) => {
-                link.phase = Phase::Reading;
-                let url = link.url.clone();
-                self.jobs.run(async move {
-                    let preview = addons::preview_manifest(&url)
-                        .await
-                        .map_err(|e| backend::redact_diagnostic(&e.to_string()));
-                    Msg::LinkPreview(url, preview)
-                });
+            Some(Act::Inspect) => self.inspect_link(),
+            Some(Act::SetUp) => {
+                if let Phase::Read(info, _) = &link.phase {
+                    crate::open_external(info.set_up.as_deref().unwrap_or_default());
+                }
+                self.addon_link = None;
             }
             Some(Act::Install) => {
                 if let Phase::Read(info, _) = &link.phase {
@@ -260,6 +276,46 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: on a phone the last lines of the question, and the reason of a failure, were
+    /// under the buttons.
+    #[test]
+    fn the_card_is_as_tall_as_what_it_says() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut link = AddonLink::new("https://aiostreams.elfhosted.com/manifest.json".into());
+        let info = addons::ManifestPreview {
+            url: String::new(),
+            host: "aiostreams.elfhosted.com".into(),
+            name: "AIOStreams".into(),
+            version: "2.0".into(),
+            description: "word ".repeat(60),
+            offers: "stream, subtitles".into(),
+            set_up: None,
+        };
+        let long = "That add-on couldn't be installed. Check the link and your connection.";
+        for phase in [
+            Phase::Ask,
+            Phase::Unreadable(long.repeat(3)),
+            Phase::Read(info, Some(long.repeat(2))),
+        ] {
+            link.phase = phase;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 640.))),
+                ..Default::default()
+            };
+            let mut said = vec![];
+            crate::run_headless(&ctx, input, |ui| said = link.said(ui.painter(), 284.));
+            let tall: f32 = said.iter().map(|g| g.size().y + GAP).sum();
+            assert!(said.iter().all(|g| g.size().x <= 285. && !g.elided || g.rows.len() >= 5));
+            assert!(tall > 60. && HEAD + tall + FOOT < 640., "{tall}");
         }
     }
 }

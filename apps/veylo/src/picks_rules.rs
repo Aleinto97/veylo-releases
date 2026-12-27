@@ -385,7 +385,7 @@ pub fn aired(e: &crate::backend::Episode, now: i64) -> bool {
 }
 
 /// Normal released episodes only; specials must not become a new viewer's first episode.
-pub fn regular_episodes(
+pub(crate) fn regular_episodes(
     list: &[crate::backend::Episode],
     now: i64,
 ) -> Vec<&crate::backend::Episode> {
@@ -403,66 +403,72 @@ pub fn series_complete(list: &[crate::backend::Episode], seen: &HashSet<String>,
     !available.is_empty() && available.iter().all(|e| seen.contains(&e.id))
 }
 
+/// What a series goes on with.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CardPlayback {
-    pub video: String,
-    pub label: String,
+pub enum GoesOn<'a> {
+    /// The video it was left in the middle of.
+    Resume(String),
+    /// This episode; `first` when nothing of the series was seen yet.
+    Play {
+        episode: &'a crate::backend::Episode,
+        first: bool,
+    },
+    /// Every episode that is out was seen.
+    Done,
+    /// Its episodes are not known (or none is out yet).
+    Unknown,
 }
-/// Resolve from stored progress, not a catalogue card's usually empty progress fields.
-pub fn card_playback(
+/// The one answer to what Play on a series plays, for every button that says it, for Continue
+/// watching and for Play itself: what is under way; else the episode after the last one watched;
+/// else, when that one was seen too (episodes were marked by hand, or brought by an import), the
+/// one after the furthest seen; else one that was passed over. An episode that is not out yet is
+/// never offered. `seen`: the episodes watched.
+pub fn goes_on<'a>(
     media: &Media,
-    list: &[crate::backend::Episode],
+    list: &'a [crate::backend::Episode],
     seen: &HashSet<String>,
     now: i64,
-) -> Option<CardPlayback> {
-    if media.kind == "movie" {
-        return Some(CardPlayback {
-            video: media.id.clone(),
-            label: if crate::backend::in_progress(media) {
-                "Resume"
-            } else {
-                "Play"
-            }
-            .into(),
-        });
+) -> GoesOn<'a> {
+    if crate::backend::in_progress(media) {
+        if let Some(video) = &media.last_video_id {
+            return GoesOn::Resume(video.clone());
+        }
     }
     let episodes = regular_episodes(list, now);
-    if let Some(video) = media
-        .last_video_id
-        .as_ref()
-        .filter(|v| crate::backend::in_progress(media) && !seen.contains(*v))
-    {
-        let label = episodes
-            .iter()
-            .find(|e| &e.id == video)
-            .map(|e| e.label())
-            .or_else(|| crate::backend::episode_label(video));
-        return Some(CardPlayback {
-            video: video.clone(),
-            label: label
-                .map(|l| format!("Resume {l}"))
-                .unwrap_or_else(|| "Resume".into()),
-        });
+    let last = media.last_video_id.as_deref();
+    let is_last = |e: &crate::backend::Episode| {
+        let named = || crate::backend::parse_video_episode(last?);
+        last == Some(e.id.as_str()) || last.is_some() && named() == Some((e.season, e.number))
+    };
+    let was_seen = |e: &crate::backend::Episode| {
+        seen.contains(&e.id) || media.video_watched && is_last(e)
+    };
+    let play = |episode| GoesOn::Play {
+        episode,
+        first: !media.video_watched && seen.is_empty(),
+    };
+    if episodes.is_empty() {
+        // Specials alone, or nothing out yet.
+        let mut out = list.iter().filter(|e| aired(e, now));
+        return match out.find(|e| !was_seen(e)) {
+            Some(e) => play(e),
+            None if list.iter().any(|e| aired(e, now)) => GoesOn::Done,
+            None => GoesOn::Unknown,
+        };
     }
-    // If S3E4 was finished or marked watched, continue with S3E5, rather than replaying S3E4.
-    let furthest = episodes.iter().rposition(|e| seen.contains(&e.id));
-    let next = furthest
-        .and_then(|i| episodes.iter().skip(i + 1).find(|e| !seen.contains(&e.id)))
-        .copied()
-        .or_else(|| episodes.iter().find(|e| !seen.contains(&e.id)).copied())
-        .or_else(|| episodes.first().copied())?;
-    Some(CardPlayback {
-        video: next.id.clone(),
-        label: format!(
-            "{} {}",
-            if furthest.is_some() && !seen.contains(&next.id) {
-                "Resume"
-            } else {
-                "Play"
-            },
-            next.label()
-        ),
-    })
+    let at = episodes.iter().position(|e| is_last(e)).filter(|_| media.video_watched);
+    let follows = at.and_then(|i| episodes.get(i + 1).copied());
+    if media.anew && at.is_some() {
+        // Watched all over again: on with the next one, seen or not.
+        return follows.map_or(GoesOn::Done, play);
+    }
+    if let Some(e) = follows.filter(|e| !was_seen(e)) {
+        return play(e);
+    }
+    let furthest = episodes.iter().rposition(|e| was_seen(e));
+    let after = furthest.and_then(|i| episodes.get(i + 1).copied());
+    let passed = || episodes.iter().copied().find(|e| !was_seen(e));
+    after.or_else(passed).map_or(GoesOn::Done, play)
 }
 
 #[cfg(test)]
@@ -568,58 +574,61 @@ mod tests {
             episode(4, 1, "2099-01-01"),
         ];
         let now = 1_800_000_000;
-        let mut seen = HashSet::new();
-        assert_eq!(
-            card_playback(&media, &episodes, &seen, now).unwrap().label,
-            "Play S1 E1"
-        );
+        let mut seen: HashSet<String> = HashSet::new();
+        let video = |m: &Media, seen: &HashSet<String>| match goes_on(m, &episodes, seen, now) {
+            GoesOn::Resume(v) => format!("resume {v}"),
+            GoesOn::Play { episode, first } => {
+                format!("{} {}", if first { "first" } else { "then" }, episode.id)
+            }
+            GoesOn::Done => "done".into(),
+            GoesOn::Unknown => "unknown".into(),
+        };
+        assert_eq!(video(&media, &seen), "first tt-fixture:1:1");
         media.last_video_id = Some("tt-fixture:3:4".into());
         media.position_ms = 120_000;
-        assert_eq!(
-            card_playback(&media, &episodes, &seen, now).unwrap().label,
-            "Resume S3 E4"
-        );
+        assert_eq!(video(&media, &seen), "resume tt-fixture:3:4");
         media.watched = true; // A prior season was complete; the current episode is unfinished.
-        assert_eq!(
-            card_playback(&media, &episodes, &seen, now).unwrap().label,
-            "Resume S3 E4"
-        );
+        assert_eq!(video(&media, &seen), "resume tt-fixture:3:4");
         assert!(!series_complete(&episodes, &seen, now));
-        seen.insert("tt-fixture:3:4".into());
+        // Finished: on with the next one, as the library's copy knows before the marks are read.
         media.video_watched = true;
-        assert_eq!(
-            card_playback(&media, &episodes, &seen, now).unwrap().video,
-            "tt-fixture:3:5"
-        );
-        assert_eq!(
-            card_playback(&media, &episodes, &seen, now).unwrap().label,
-            "Resume S3 E5"
-        );
-        seen.extend(["tt-fixture:1:1".into(), "tt-fixture:3:5".into()]);
+        assert_eq!(video(&media, &seen), "then tt-fixture:3:5");
+        seen.extend(["tt-fixture:3:4".into(), "tt-fixture:3:5".into()]);
+        // The one after was marked by hand; the first was passed over. Season 4 is not out yet.
+        assert_eq!(video(&media, &seen), "then tt-fixture:1:1");
+        seen.insert("tt-fixture:1:1".into());
         assert!(series_complete(&episodes, &seen, now));
         assert!(!series_complete(&[], &seen, now));
-        assert_eq!(
-            card_playback(&media, &episodes, &seen, now).unwrap().label,
-            "Play S1 E1"
-        );
+        assert_eq!(video(&media, &seen), "done");
+        // Watched all over again from the first: on with the second, though it was seen.
+        media.last_video_id = Some("tt-fixture:1:1".into());
+        media.anew = true;
+        assert_eq!(video(&media, &seen), "then tt-fixture:3:4");
+        assert_eq!(goes_on(&media, &[], &seen, now), GoesOn::Unknown);
     }
+
     #[test]
-    fn movie_cards_resume_only_unfinished_playback() {
-        let mut m = media("film", "movie", "2020", &[]);
-        m.position_ms = 40_000;
-        assert_eq!(
-            card_playback(&m, &[], &HashSet::new(), 1_800_000_000)
-                .unwrap()
-                .label,
-            "Resume"
-        );
-        m.watched = true;
-        assert_eq!(
-            card_playback(&m, &[], &HashSet::new(), 1_800_000_000)
-                .unwrap()
-                .label,
-            "Play"
-        );
+    fn marks_by_hand_and_specials_do_not_send_a_series_back_to_its_start() {
+        let list: Vec<_> = [(0, 1), (1, 1), (1, 2), (2, 1)]
+            .map(|(s, n)| episode(s, n, "2020-01-01"))
+            .into();
+        let seen = |ids: &[&str]| -> HashSet<String> {
+            ids.iter().map(|i| format!("tt-fixture:{i}")).collect()
+        };
+        let next = |m: &Media, seen: &HashSet<String>| match goes_on(m, &list, seen, 1_800_000_000) {
+            GoesOn::Play { episode, .. } => episode.id.clone(),
+            other => format!("{other:?}"),
+        };
+        // Three seasons imported, nothing ever played here.
+        let mut m = media("tt-fixture", "series", "2020", &[]);
+        assert_eq!(next(&m, &seen(&["1:1", "1:2"])), "tt-fixture:2:1");
+        // The last thing watched was a special.
+        m.last_video_id = Some("tt-fixture:0:1".into());
+        m.video_watched = true;
+        assert_eq!(next(&m, &seen(&["0:1", "1:1", "1:2"])), "tt-fixture:2:1");
+        // Nothing but a special follows the last regular episode, and it is not offered.
+        m.last_video_id = Some("tt-fixture:2:1".into());
+        assert_eq!(next(&m, &seen(&["1:1", "1:2", "2:1"])), "Done");
     }
 
     #[test]

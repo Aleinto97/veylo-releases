@@ -11,12 +11,12 @@ Requests are objects with `op` and the fields below. Unknown response/stream fie
 | `addons` | — | `{addons:[manifest + manifest_url]}` |
 | `install_addon` | `url`, optional `allow_http` | Manifest descriptor directly |
 | `remove_addon` | `url` | `{removed:bool}` |
-| `refresh_addons` | `skip?:[manifest URLs]` | `{addons:[...],results:[{addon,error?}]}`; independent failures retain old descriptors; removed/reinstalled generations ignore stale responses |
+| `refresh_addons` | `skip?:[hosts]` | `{addons:[...],results:[{addon,error?}]}`; independent failures retain old descriptors; removed/reinstalled generations ignore stale responses |
 | `catalog` | `addon_url,type,id,extra?:object,force?:bool` | `{metas:[],cached:bool,...}` |
 | `meta` | `addon_url,type,id,force?:bool,background?:bool` | `{meta:object,cached:bool,stale?,...}`; for an add-on that is gone, another that lists the id is asked, else the stored details are told |
 | `streams` | `type,id,addon_url?` | `{groups:[{addon_url,addon_name,streams:[raw objects],error?}]}` |
 | `subtitles` | `type,id,extra?:object,addon_url?` | `{subtitles:[raw objects],errors:[]}` |
-| `search` | `query,extra?:object,skip?:[manifest URLs]` | `{groups:[{addon_name,addon_url,catalog_id,type,metas,cached?,stale?,error?}]}`; `Core::search` tells each group as it comes |
+| `search` | `query,extra?:object,skip?:[hosts]` | `{groups:[{addon_name,addon_url,catalog_id,type,metas,cached?,stale?,error?}]}`; `Core::search` tells each group as it comes |
 | `library` | — | `{items:[metadata + state]}` for saved/history/feedback rows and titles with watched episodes |
 | `history` | `limit?` (default 600) | `{items:[metadata without episode lists + state + seen]}`, latest first |
 | `set_library` | `type,id,addon_url,saved,meta?` | `{item:metadata + state}` |

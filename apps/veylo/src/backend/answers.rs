@@ -15,6 +15,9 @@ pub(super) struct Rule {
     /// Until this it is shown while a newer one is on its way.
     pub keep: Duration,
     pub wait: Duration,
+    /// How long the newer one is waited for before the old one is shown: nobody hears of an
+    /// answer that comes later than that, and a chart of the day should be of the day.
+    pub patience: Duration,
 }
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
@@ -23,13 +26,17 @@ const fn rule(fresh: u64, keep: u64, wait: u64) -> Rule {
         fresh: Duration::from_secs(fresh),
         keep: Duration::from_secs(keep),
         wait: Duration::from_secs(wait),
+        patience: Duration::ZERO,
     }
 }
 /// A title's details: they hardly change (the services themselves say two weeks), but a new
 /// film's logo comes in its first days.
 pub(super) const TITLE: Rule = rule(4 * DAY, 60 * DAY, 8);
 /// A chart, or what airs on a day.
-pub(super) const LIST: Rule = rule(HOUR, 3 * DAY, 8);
+pub(super) const LIST: Rule = Rule {
+    patience: Duration::from_millis(2500),
+    ..rule(HOUR, 3 * DAY, 8)
+};
 /// A series that may still be airing, or a new title's rating.
 pub(super) const AIRING: Rule = rule(12 * HOUR, 60 * DAY, 12);
 /// What airs on a day that is over.
@@ -51,28 +58,46 @@ pub(super) type Answer = Arc<Value>;
 type Asking = std::pin::Pin<Box<dyn Future<Output = Option<Packed>> + Send>>;
 pub(super) type Ask = fn(String, Duration) -> Asking;
 
-type InflightMap<T> = OnceLock<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<T>>>>>;
-async fn dedup_inflight<T: Clone + Send + Sync + 'static>(
-    map: &'static InflightMap<T>,
-    key: &str,
-    fetch: impl Future<Output = T>,
-) -> T {
-    let cell = {
-        let mut g = map
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        g.entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
-            .clone()
-    };
-    let val = cell.get_or_init(|| fetch).await.clone();
-    if let Ok(mut g) = map.get_or_init(Default::default).lock() {
-        if g.get(key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-            g.remove(key);
+/// What an address says, once it has been asked. (The map's lock is never held while waiting.)
+type Coming = tokio::sync::watch::Receiver<Option<Option<Answer>>>;
+static ASKING: OnceLock<Mutex<HashMap<String, Coming>>> = OnceLock::new();
+/// One request for everybody who wants `url` now. It goes on by itself: whoever gives up only
+/// stops waiting, and the others, and the disk, have the answer when it comes.
+fn begin(
+    url: &str,
+    fetch: impl Future<Output = Option<Answer>> + Send + 'static,
+) -> Option<Coming> {
+    let mut all = ASKING
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(coming) = all.get(url) {
+        return Some(coming.clone());
+    }
+    let runtime = RUNTIME.get()?;
+    let (tell, coming) = tokio::sync::watch::channel(None);
+    all.insert(url.to_owned(), coming.clone());
+    // Out of the map whatever happens to the request, a panic included.
+    struct Asked(String);
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            if let Ok(mut all) = ASKING.get_or_init(Default::default).lock() {
+                all.remove(&self.0);
+            }
         }
     }
-    val
+    let asked = Asked(url.to_owned());
+    runtime.spawn(async move {
+        let said = fetch.await;
+        drop(asked);
+        let _ = tell.send(Some(said));
+    });
+    Some(coming)
+}
+async fn said(coming: Option<Coming>) -> Option<Answer> {
+    let mut coming = coming?;
+    let said = coming.wait_for(Option::is_some).await.ok()?;
+    said.clone().flatten()
 }
 /// When it was given (none: nobody answered) and what it was.
 #[derive(Clone)]
@@ -86,7 +111,6 @@ impl Held {
     }
 }
 static HELD: OnceLock<Mutex<HashMap<String, Held>>> = OnceLock::new();
-static ASKING: InflightMap<Option<Answer>> = OnceLock::new();
 /// Addresses being asked for again behind an old answer, and when the last try was.
 static RENEWED: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static DISK: OnceLock<Option<Kept>> = OnceLock::new();
@@ -131,42 +155,53 @@ pub(super) async fn sent(request: reqwest::RequestBuilder, wait: Duration) -> Op
     let response = packed::ask(request).timeout(wait).send().await.ok()?;
     packed::read(response.error_for_status().ok()?, SENT).await
 }
+/// Whether an answer says anything. A service that has a title's number but nothing of it yet,
+/// or is refused by its own source for a moment, answers with an empty one: that is nobody
+/// answering, not something to keep for days.
+type Says = fn(&Value) -> bool;
+pub(super) fn anything(_: &Value) -> bool {
+    true
+}
 /// What `url` answers (JSON): kept, or asked for now.
 pub(super) async fn answer(url: String, rule: Rule) -> Option<Answer> {
-    answer_by(url, rule, plainly).await
+    answer_by(url, rule, plainly, anything).await
+}
+/// [`answer`], when it says something.
+pub(super) async fn answer_that(url: String, rule: Rule, says: Says) -> Option<Answer> {
+    answer_by(url, rule, plainly, says).await
 }
 /// [`answer`], asking in another way.
-pub(super) async fn answer_by(url: String, rule: Rule, way: Ask) -> Option<Answer> {
-    if let Some(h) = held(&url) {
-        match h.said.clone() {
-            Some(v) if h.age() < rule.keep => {
-                if h.age() >= rule.fresh {
-                    renew(&url, rule, way);
-                }
+pub(super) async fn answer_by(url: String, rule: Rule, way: Ask, says: Says) -> Option<Answer> {
+    let old = match held(&url) {
+        Some(h) => match h.said.clone() {
+            Some(v) if h.age() < rule.keep => Some((h.age(), v)),
+            None if h.age() < FAILED => return None,
+            _ => None,
+        },
+        None => {
+            let kept = kept(&url).await.filter(|(age, _)| *age < rule.keep);
+            let kept = kept.filter(|(_, v)| says(v));
+            if let Some((age, v)) = &kept {
+                hold(&url, std::time::SystemTime::now() - *age, Some(v.clone()));
+            }
+            kept
+        }
+    };
+    match old {
+        Some((age, v)) if age < rule.fresh => Some(v),
+        Some((_, v)) => {
+            if !renews(&url) {
                 return Some(v);
             }
-            None if h.age() < FAILED => return None,
-            _ => {}
-        }
-    }
-    let key = url.clone();
-    dedup_inflight(&ASKING, &key, async move {
-        if let Some((age, v)) = kept(&url).await.filter(|(age, _)| *age < rule.keep) {
-            let at = std::time::SystemTime::now() - age;
-            hold(&url, at, Some(v.clone()));
-            if age >= rule.fresh {
-                renew(&url, rule, way);
+            let newer = begin(&url, ask(url.clone(), rule, way, says));
+            if rule.patience.is_zero() {
+                return Some(v);
             }
-            return Some(v);
+            let newer = tokio::time::timeout(rule.patience, said(newer)).await;
+            newer.ok().flatten().or(Some(v))
         }
-        ask(url, rule, way).await
-    })
-    .await
-}
-/// Whether an answer is here already, however old: what is shown at once.
-pub(super) async fn known(url: &str, rule: Rule) -> bool {
-    held(url).is_some_and(|h| h.said.is_some() && h.age() < rule.keep)
-        || kept(url).await.is_some_and(|(age, _)| age < rule.keep)
+        None => said(begin(&url, ask(url.clone(), rule, way, says))).await,
+    }
 }
 /// The answer on disk, and its age.
 async fn kept(url: &str) -> Option<(Duration, Answer)> {
@@ -183,16 +218,19 @@ async fn kept(url: &str) -> Option<(Duration, Answer)> {
 }
 pub(super) fn open(bytes: Vec<u8>) -> Option<Answer> {
     let text = Packed::from_kept(bytes).open(OPENED)?;
+    if packed::is_overgrown(&text) {
+        return None;
+    }
     let said: Value = serde_json::from_slice(&text).ok()?;
     (said.is_object() || said.is_array()).then(|| Arc::new(said))
 }
-async fn ask(url: String, rule: Rule, way: Ask) -> Option<Answer> {
+async fn ask(url: String, rule: Rule, way: Ask, says: Says) -> Option<Answer> {
     let to = url.clone();
     let said = on_runtime(async move {
         let sent = way(to.clone(), rule.wait).await?;
         let keep = move || {
             let bytes = sent.as_sent().to_vec();
-            let said = open(bytes)?;
+            let said = open(bytes).filter(|v| says(v))?;
             if let Some(disk) = disk() {
                 disk.write(&to, sent.as_sent());
             }
@@ -209,26 +247,30 @@ async fn ask(url: String, rule: Rule, way: Ask) -> Option<Answer> {
     }
     said
 }
-/// Ask for a newer answer behind the one being shown.
-fn renew(url: &str, rule: Rule, way: Ask) {
+/// Whether a newer answer is to be asked for behind the one there is: not again so soon.
+fn renews(url: &str) -> bool {
     let Ok(mut all) = RENEWED.get_or_init(Default::default).lock() else {
-        return;
+        return false;
     };
     all.retain(|_, at| at.elapsed() < FAILED);
     if all.contains_key(url) {
-        return;
+        return false;
     }
     all.insert(url.to_owned(), std::time::Instant::now());
-    let url = url.to_owned();
-    if let Some(runtime) = RUNTIME.get() {
-        runtime.spawn(ask(url, rule, way));
-    }
+    true
 }
 /// The language on screen changed: what is held open is let go (the files are named by address,
 /// and each language has its own).
 pub(super) fn let_go() {
     if let Some(Ok(mut all)) = HELD.get().map(|c| c.lock()) {
         all.clear();
+    }
+}
+
+/// An answer that is large and was used once need not stay open: the disk has it.
+pub(super) fn close(url: &str) {
+    if let Some(Ok(mut all)) = HELD.get().map(|c| c.lock()) {
+        all.remove(url);
     }
 }
 
@@ -288,7 +330,7 @@ mod tests {
             );
             // As after a launch: nothing is held, the disk has it.
             HELD.get().unwrap().lock().unwrap().remove(&url);
-            assert!(known(&url, TITLE).await);
+            assert!(kept(&url).await.is_some());
             let again = answer(url.clone(), TITLE).await.unwrap();
             assert_eq!(again["meta"]["name"], "Il sorpasso");
             assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -324,7 +366,43 @@ mod tests {
             assert!(answer(url.clone(), TITLE).await.is_none());
             assert!(answer(url.clone(), TITLE).await.is_none());
             assert_eq!(asked.load(Ordering::SeqCst), 1);
-            assert!(!known(&url, TITLE).await);
+            assert!(kept(&url).await.is_none());
+        });
+    }
+    #[test]
+    fn who_gives_up_waiting_does_not_stop_the_request() {
+        let (url, asked) = service(vec![r#"{"meta":{"name":"Amarcord"}}"#]);
+        run(async {
+            let hurried = tokio::time::timeout(Duration::ZERO, answer(url.clone(), TITLE));
+            let (hurried, patient) = tokio::join!(hurried, answer(url.clone(), TITLE));
+            assert!(hurried.is_err());
+            assert_eq!(patient.unwrap()["meta"]["name"], "Amarcord");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "one request for both");
+        });
+    }
+    #[test]
+    fn an_answer_that_says_nothing_is_no_answer() {
+        let (url, asked) = service(vec![r#"{"meta":{}}"#, r#"{"meta":{"name":"X"}}"#]);
+        let named: Says = |v| v["meta"]["name"].is_string();
+        run(async {
+            assert!(answer_that(url.clone(), TITLE, named).await.is_none());
+            assert!(kept(&url).await.is_none(), "nor kept for days");
+            HELD.get().unwrap().lock().unwrap().remove(&url);
+            let later = answer_that(url.clone(), TITLE, named).await;
+            assert_eq!(later.unwrap()["meta"]["name"], "X");
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+        });
+    }
+    #[test]
+    fn a_chart_of_the_day_waits_a_moment_for_the_day_s_own() {
+        let (url, _) = service(vec![r#"{"metas":["old"]}"#, r#"{"metas":["new"]}"#]);
+        let today = Rule {
+            patience: Duration::from_secs(3),
+            ..NOW
+        };
+        run(async {
+            assert_eq!(answer(url.clone(), today).await.unwrap()["metas"][0], "old");
+            assert_eq!(answer(url.clone(), today).await.unwrap()["metas"][0], "new");
         });
     }
     #[test]

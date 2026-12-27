@@ -157,8 +157,6 @@ impl Lineup {
 pub const RESUME_MIN: f64 = 10.;
 /// Fraction of the runtime past which a title counts as finished (no resume prompt).
 pub const RESUME_MAX: f64 = 0.95;
-/// Fraction of the runtime a video reached when core marks it watched.
-const WATCHED_FROM: f64 = 0.8;
 /// How long the resume prompt stays up once the picture shows.
 const RESUME_PROMPT: Duration = Duration::from_secs(8);
 /// The Up Next countdown, and how close to the end it starts without a credits segment.
@@ -227,11 +225,10 @@ pub fn hour_at(at: i64) -> Option<u32> {
 }
 
 /// Where Play starts (seconds) a video whose saved place is `position` of `duration`, in ms. One
-/// left at its end starts over: its saved place shows no picture. The credits of one that was
-/// watched are an end too.
-pub fn start_position(position: i64, duration: i64, watched: bool) -> f64 {
-    let end = if watched { WATCHED_FROM } else { RESUME_MAX };
-    if duration > 0 && position as f64 >= duration as f64 * end {
+/// left at its end starts over: its saved place shows no picture. So does one that is `over`,
+/// watched and not begun once more: what is left of it are its credits.
+pub fn start_position(position: i64, duration: i64, over: bool) -> f64 {
+    if over || duration > 0 && position as f64 >= duration as f64 * RESUME_MAX {
         return 0.;
     }
     position.max(0) as f64 / 1000.
@@ -944,6 +941,16 @@ impl Session {
     pub fn lineup(&self) -> &Lineup {
         &self.lineup
     }
+    /// The lineup for another session of the same video in this one's place. "Start over" and
+    /// "Fell asleep?" were offered with the first picture: where there was none, they still are.
+    pub fn lineup_again(&self) -> Lineup {
+        lineup_again(&self.lineup, self.seen, self.held)
+    }
+    /// The series' episodes, found out after the film was opened.
+    pub fn set_episodes(&mut self, episodes: EpisodeChoices) {
+        self.lineup.episodes = episodes;
+        self.next_episode = None;
+    }
 
     /// The new session the last action asked for could not be opened: this one stays, and
     /// says so. `message` is the app's own fixed text; it is redacted all the same.
@@ -1076,15 +1083,16 @@ impl Session {
                 }
             }
             if s.position_secs > 0.0 && s.duration_secs > 0.0 {
-                backend::record_progress(
-                    (**media).clone(),
-                    Some(id.clone()),
-                    (s.position_secs * 1000.) as i64,
-                    (s.duration_secs * 1000.) as i64,
-                    (self.watched * 1000.) as i64,
-                    with_meta(self.meta_sent, last),
-                    sync,
-                );
+                let ms = |secs: f64| (secs * 1000.) as i64;
+                let segments = self.segments(&s.chapters, s.duration_secs);
+                let progress = backend::Progress {
+                    position_ms: ms(s.position_secs),
+                    duration_ms: ms(s.duration_secs),
+                    watched_ms: ms(self.watched),
+                    credits_ms: credits_start(&segments, s.duration_secs).map(ms),
+                };
+                let with_meta = with_meta(self.meta_sent, last);
+                backend::record_progress(media, Some(id.clone()), progress, with_meta, sync);
                 self.meta_sent = true;
                 self.reported = Some((s.position_secs, sync));
             }
@@ -3609,6 +3617,22 @@ fn up_next_fires(left: f64, auto: bool) -> bool {
     auto && left <= 0.
 }
 
+/// Where the credits at the end of it begin, when that is known.
+fn credits_start(segments: &[Segment], dur: f64) -> Option<f64> {
+    let credits = segments.iter().filter(|s| s.kind == SegmentKind::Credits);
+    credits.map(|s| s.start).find(|start| *start > dur * 0.5)
+}
+
+/// See [`Session::lineup_again`]; `seen`: its picture was.
+fn lineup_again(old: &Lineup, seen: bool, held: bool) -> Lineup {
+    Lineup {
+        resumed_from: old.resumed_from.filter(|_| !seen),
+        slept: old.slept && !seen,
+        held,
+        ..old.clone()
+    }
+}
+
 /// Whether to warm the next episode's stream: Up Next is up, the credits started, or the end
 /// is within [`PREWARM_LEAD`].
 fn prewarm_due(up_next: bool, segments: &[Segment], pos: f64, dur: f64) -> bool {
@@ -3618,9 +3642,7 @@ fn prewarm_due(up_next: bool, segments: &[Segment], pos: f64, dur: f64) -> bool 
     if !(dur.is_finite() && dur > 120. && pos.is_finite() && pos > 0.) {
         return false;
     }
-    let credits = segments
-        .iter()
-        .any(|s| s.kind == SegmentKind::Credits && pos >= s.start && s.start > dur * 0.5);
+    let credits = credits_start(segments, dur).is_some_and(|start| pos >= start);
     credits || dur - pos <= PREWARM_LEAD
 }
 
@@ -3642,7 +3664,7 @@ fn prewarm_episode(
     let (media, video) = (media.clone(), ep.video_id.clone());
     rt.spawn(async move {
         // A downloaded episode opens from disk.
-        if backend::find_download(&media.key(), &video).is_some() {
+        if backend::find_download(&media, &video).is_some() {
             return;
         }
         let ctx = backend::autoplay_context_for_media(&media, &video, None);
@@ -4712,23 +4734,19 @@ mod tests {
         let rt = backend::runtime().unwrap();
         let stored = || {
             rt.block_on(async {
-                backend::flush_progress().await;
-                backend::single_episode_playback(&film, &film.id).await.0
+                backend::video_place(&film, &film.id).await.at
             })
         };
         here.save(false, true);
         assert!((59_000..=61_000).contains(&stored()));
         // Watched on, on another device.
         let elsewhere = |at: i64| {
-            backend::record_progress(
-                (*film).clone(),
-                Some(film.id.clone()),
-                at,
-                180_000,
-                0,
-                false,
-                false,
-            );
+            let progress = backend::Progress {
+                position_ms: at,
+                duration_ms: 180_000,
+                ..Default::default()
+            };
+            backend::record_progress(&film, Some(film.id.clone()), progress, false, false);
         };
         elsewhere(120_000);
         here.save(false, false);
@@ -4752,8 +4770,8 @@ mod tests {
         // Left in the credits: watched, so it starts over; not watched, it goes on.
         assert_eq!(start_position(hour / 10 * 9, hour, true), 0.);
         assert_eq!(start_position(hour / 10 * 9, hour, false), 3240.);
-        // Being watched again, it goes on from there.
-        assert_eq!(start_position(hour / 2, hour, true), 1800.);
+        // A film left at four fifths of it is not over.
+        assert_eq!(start_position(hour / 100 * 82, hour, false), 2952.);
         // No known length (or nothing saved).
         assert_eq!(start_position(90_000, 0, false), 90.);
         assert_eq!(start_position(-5, 0, true), 0.);
@@ -6246,5 +6264,19 @@ mod tests {
         assert!(!dmabuf_retry(true, c(3, 8, 8)));
         assert!(!dmabuf_retry(true, c(0, 8, 5)));
         assert!(!dmabuf_retry(true, c(0, 0, 0)));
+    }
+
+    #[test]
+    fn what_was_never_offered_is_offered_by_the_source_in_its_place() {
+        use super::*;
+        let old = Lineup {
+            resumed_from: Some(2400.),
+            slept: true,
+            ..Default::default()
+        };
+        let again = lineup_again(&old, false, true);
+        assert_eq!((again.resumed_from, again.slept, again.held), (Some(2400.), true, true));
+        let again = lineup_again(&old, true, false);
+        assert_eq!((again.resumed_from, again.slept, again.held), (None, false, false));
     }
 }

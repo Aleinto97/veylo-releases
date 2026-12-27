@@ -307,7 +307,7 @@ impl App {
         let radius = rect.height() / 2.;
         let fid = ui.scope_id().with("search-field");
         let typed = !self.query.is_empty();
-        let waiting = typed && !self.searching && self.query.trim() != self.submitted;
+        let waiting = typed && !self.searching && !self.answered_whole();
         let type_size = if narrow { 16. } else { 17. };
         let mut right = rect.right() - 8.;
         let mut seat = |show: bool| {
@@ -480,7 +480,7 @@ impl App {
             self.search();
         } else if enter && typed {
             let trimmed = self.query.trim();
-            if !self.searching && trimmed == self.submitted && !self.results.is_empty() {
+            if !self.searching && self.answered_whole() && !self.results.is_empty() {
                 let page = self.shelves(ui);
                 if let Some(top) = page.best.clone().or_else(|| page.shown.first().cloned()) {
                     backend::remember_query(&mut self.history, trimmed);
@@ -993,11 +993,14 @@ impl App {
         row.spacing_mut().item_spacing.x = if compact { 8. } else { 10. };
         let label = if backend::in_progress(&status) {
             tr!("Resume")
-        } else if status.kind == "series" && status.last_video_id.is_none() {
-            tr!("Episodes")
         } else {
             tr!("Play")
         };
+        // (A series nobody began opens on its episodes.)
+        let list = is_episodic(&status.kind)
+            && status.last_video_id.is_none()
+            && status.seen_videos == 0;
+        let label = if list { tr!("Episodes") } else { label };
         let play = Pill::new(label).look(Look::Accent).size(size);
         let play = activate(pill(&mut row, MIST, play));
         let details = activate(pill(
@@ -1005,10 +1008,11 @@ impl App {
             MIST,
             Pill::new(tr!("Details")).icon(&icons::INFO).size(size),
         ));
-        if play {
+        if play && !list {
             self.play(&status, None, false);
-        } else if details || activate(resp) {
+        } else if play || details || activate(resp) {
             self.open(f.clone());
+            self.jump_episodes = play;
         }
     }
     /// Posters with their facts, in as many columns as fit; only the rows on screen are built.
@@ -1119,13 +1123,10 @@ impl App {
             } else {
                 ui.add_space(6.);
             }
-            let cid = Id::unique("veylo-search-clear-confirm");
-            let mut confirming = ui.data(|d| d.get_temp::<bool>(cid)).unwrap_or(false);
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                confirming = false;
-            }
+            const CLEAR: &str = "clear-searches";
+            let confirming = armed(ui.ctx()).as_deref() == Some(CLEAR);
             let mut forget = false;
-            let mut arm = false;
+            let mut ask = false;
             let mut cancel = false;
             let chips = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
@@ -1154,7 +1155,7 @@ impl App {
                             ..Default::default()
                         },
                     );
-                    if activate(yes) {
+                    if sure(yes) {
                         forget = true;
                     } else if activate(no) {
                         cancel = true;
@@ -1166,7 +1167,7 @@ impl App {
                         ..Default::default()
                     };
                     if activate(orb(ui, MIST, &icons::TRASH, tr!("Clear history"), bin)) {
-                        arm = true;
+                        ask = true;
                     }
                 }
             };
@@ -1180,13 +1181,12 @@ impl App {
             }
             if forget {
                 backend::clear_history(&mut self.history);
-                confirming = false;
-            } else if arm {
-                confirming = true;
-            } else if cancel {
-                confirming = false;
             }
-            ui.data_mut(|d| d.insert_temp(cid, confirming));
+            if ask {
+                arm(ui.ctx(), Some(CLEAR.into()));
+            } else if forget || cancel {
+                arm(ui.ctx(), None);
+            }
         }
         if let Some(q) = run {
             self.run(&q);

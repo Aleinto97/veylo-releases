@@ -450,12 +450,12 @@ impl App {
     }
     /// The Library as shelves: what is under way, what was kept, liked and watched.
     fn library_shelves(&self) -> Vec<Shelf> {
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
         let history: Films = self
             .viewing_history
             .iter()
-            .filter(|s| seen.insert(s.media.key()))
-            .map(|s| self.known(&Arc::new(s.media.clone())))
+            .filter(|s| seen.insert((&s.media.kind, &s.media.id)))
+            .filter_map(|s| self.kept(&s.media.kind, &s.media.id).cloned())
             .collect();
         let going = self.going();
         let saved: Films = self.library.iter().filter(|m| m.saved).cloned().collect();
@@ -711,10 +711,7 @@ impl App {
         }
         y += 28. * u;
         if person.is_none() {
-            let (label, episode) = match self.next_up(&f) {
-                Some(next) => (tr!("Play {}", next.tag), None),
-                None => stage::series_primary_cta(&stage, &f, None),
-            };
+            let (label, episode) = self.play_of(&stage, &f);
             let name = format!("{label} {}", stage.key());
             self.motion.stay(&p, name, pos2(at(left, 0.).x, y));
             let wide = tv_pill_width(&p, &label, u);
@@ -975,15 +972,8 @@ impl App {
             .insert(page, (shelves[shelf].name.clone(), shelf));
         c.card_of.insert((page, shelves[shelf].name.clone()), card);
         if let Some(m) = play_card {
-            let f = self.known(&m);
-            let (_, episode) = stage::series_primary_cta(&m, &f, None);
-            // Under way: Resume where it was left (the episode it was on).
-            let episode = if backend::in_progress(&f) {
-                None
-            } else {
-                episode
-            };
-            self.play(&f, episode, false);
+            // (Which episode of a series: Play finds out.)
+            self.play(&m, None, false);
         } else if let Some(m) = open {
             // A finished download plays from this device.
             let download = self.on(Page::Library) && shelves[shelf].name == tv_library::DOWNLOADS;

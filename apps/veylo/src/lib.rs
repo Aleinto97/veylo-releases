@@ -95,6 +95,10 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+/// Whether pages open in a browser on this device: a television has none, or a poor one.
+fn browser_here() -> bool {
+    !cfg!(feature = "webos") && !is_tv()
+}
 /// Open an https page in the system browser (Android: an ACTION_VIEW intent).
 fn open_external(url: &str) {
     #[cfg(not(feature = "webos"))]
@@ -109,11 +113,11 @@ fn open_external(url: &str) {
     #[cfg(not(any(target_os = "android", feature = "webos")))]
     let _ = open::that_detached(url);
 }
-/// The add-on manifest a `stremio://` or `veylo://` link opened Veylo with, once: from the
-/// command line on desktop (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo
-/// runs, `instance.rs` hands the second start's over), from the activity's intent on Android (also
-/// while running). Only https manifests (`addons::parse_deep_link`).
-fn take_launch_link() -> Option<String> {
+/// What a `stremio://` or `veylo://` link opened Veylo for, once: from the command line on Windows
+/// and Linux (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo runs,
+/// `instance.rs` hands the second start's over), from the activity's intent on Android (also
+/// while running). See `addons::parse_deep_link` for what is taken.
+fn take_launch_link() -> Option<addons::Link> {
     // A test link (`veylo://debug-play`, test builds only) is kept for the player instead.
     #[cfg(target_os = "android")]
     return android::launch_link()
@@ -123,7 +127,7 @@ fn take_launch_link() -> Option<String> {
     return LAUNCH_LINK.lock().ok().and_then(|mut l| l.take());
 }
 #[cfg(not(target_os = "android"))]
-static LAUNCH_LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static LAUNCH_LINK: std::sync::Mutex<Option<addons::Link>> = std::sync::Mutex::new(None);
 // Wave 1A: Google sign-in and account sync.
 mod account;
 #[cfg(target_os = "android")]
@@ -149,14 +153,16 @@ mod wheel;
 /// In-app trailers: YouTube clips resolved to streams the native player opens.
 mod youtube;
 pub fn run() {
-    let args: Vec<_> = std::env::args().collect();
+    // (A file's name may be in no encoding text can hold; the flags and links are plain text.)
+    let args: Vec<_> = std::env::args_os().collect();
+    let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or_default()).collect();
     // A Windows release build has no console of its own: the command-line flags print to the
     // terminal that started them (a redirected or piped output works without this).
     #[cfg(windows)]
     if args.iter().skip(1).any(|a| a.starts_with("--")) {
         attach_parent_console();
     }
-    if args.iter().skip(1).any(|a| a == "--version") {
+    if args.iter().skip(1).any(|a| *a == "--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -166,15 +172,15 @@ pub fn run() {
     // Frame-timing profile of one stream. The source arrives on stdin so it
     // never shows up in the process list; errors stay generic because they can
     // carry the source or its credentials.
-    if args.iter().skip(1).any(|a| a == "--profile-stream") {
+    if args.iter().skip(1).any(|a| *a == "--profile-stream") {
         if probe::profile_stream().is_err() {
             eprintln!("Stream profile failed");
             std::process::exit(1)
         }
         return;
     }
-    if args.iter().any(|a| a == "--self-test") {
-        if let Err(e) = probe::run(args.iter().any(|a| a == "--require-hardware")) {
+    if args.iter().any(|a| *a == "--self-test") {
+        if let Err(e) = probe::run(args.iter().any(|a| *a == "--require-hardware")) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -182,22 +188,36 @@ pub fn run() {
     }
     // CI's end-to-end update check against a local fake release (see `updater::update_now`).
     #[cfg(not(target_os = "android"))]
-    if args.iter().skip(1).any(|a| a == "--update-now") {
+    if args.iter().skip(1).any(|a| *a == "--update-now") {
         if backend::init().is_err() {
             println!("update: failed Could not open the Veylo store");
             std::process::exit(1);
         }
         std::process::exit(updater::update_now());
     }
-    #[cfg(not(target_os = "android"))]
-    if let Some(url) = args.iter().skip(1).find_map(|a| addons::parse_deep_link(a)) {
-        keep_launch_link(url);
-    }
     #[cfg(any(windows, target_os = "linux"))]
     {
+        let raw = args.iter().skip(1).map(|a| (*a).to_owned());
+        // Handed on by the start before this one (see `start_over_with`), and nobody else's.
+        let kept = std::env::var(LINK_KEPT).ok();
+        std::env::remove_var(LINK_KEPT);
+        let mut links = kept.into_iter().chain(raw);
+        let link = links.find_map(|raw| Some((addons::parse_deep_link(&raw)?, raw)));
         let dir = backend::data_dir();
-        if instance::hand_over(&dir, &second_start(&args)) {
+        let request = match &link {
+            Some((_, raw)) => instance::Request::Link(raw.clone()),
+            None => second_start(),
+        };
+        if instance::hand_over(&dir, &request) {
             return;
+        }
+        if let Some((link, raw)) = link {
+            #[cfg(target_os = "linux")]
+            if args.iter().any(|a| *a == raw) {
+                start_over_with(&raw);
+            }
+            let _ = raw;
+            keep_launch_link(link);
         }
         // Before the slower parts of starting, for the second click of a double click.
         let _ = std::fs::create_dir_all(&dir);
@@ -206,20 +226,29 @@ pub fn run() {
     launch(Default::default());
 }
 #[cfg(not(target_os = "android"))]
-fn keep_launch_link(url: String) {
+fn keep_launch_link(link: addons::Link) {
     if let Ok(mut slot) = LAUNCH_LINK.lock() {
-        *slot = Some(url);
+        *slot = Some(link);
+    }
+}
+/// Where [`start_over_with`] leaves the link.
+#[cfg(any(windows, target_os = "linux"))]
+const LINK_KEPT: &str = "VEYLO_LINK";
+/// An add-on's link can carry a key, and every user of a computer can read what a program was
+/// started with for as long as it runs: Veylo starts over without it and finds it in its
+/// environment, which is this user's alone. Returns when that did not work.
+#[cfg(target_os = "linux")]
+fn start_over_with(link: &str) {
+    use std::os::unix::process::CommandExt;
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).env(LINK_KEPT, link).exec();
     }
 }
 /// What this start would open, for the copy already running to open instead.
 #[cfg(any(windows, target_os = "linux"))]
-fn second_start(args: &[String]) -> instance::Request {
-    let link = args.iter().skip(1);
-    if let Some(link) = link.clone().find(|a| addons::parse_deep_link(a).is_some()) {
-        return instance::Request::Link(link.clone());
-    }
+fn second_start() -> instance::Request {
     // The first argument, as `App::new` reads it; the other copy has its own working directory.
-    match args.get(1).map(std::path::Path::new) {
+    match std::env::args_os().nth(1).map(std::path::PathBuf::from) {
         Some(file) if file.is_file() => {
             std::path::absolute(file).map_or(instance::Request::Show, instance::Request::File)
         }

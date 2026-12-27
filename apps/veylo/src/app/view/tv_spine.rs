@@ -402,9 +402,10 @@ impl App {
                             (None, Some(m)) => {
                                 let room = r.right() - tx - 20. * u;
                                 let t = one(&tp, &m.title(), strong(24. * u), ink, room);
+                                let next = self.next_up(m).map(|n| n.tag.as_str());
                                 let line = one(
                                     &tp,
-                                    &chrome::last_played_line(m),
+                                    &chrome::last_played_line(m, next),
                                     FontId::proportional(20. * u),
                                     if hot { C::from_black_alpha(190) } else { GREY },
                                     room,

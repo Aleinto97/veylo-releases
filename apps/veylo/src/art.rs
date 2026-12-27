@@ -144,6 +144,8 @@ pub struct Cache {
     decodes: Arc<tokio::sync::Semaphore>,
     /// The pictures kept on disk (none before the backend starts, as in unit tests).
     disk: Option<Kept>,
+    /// Whether a picture may be asked for at an address.
+    allowed: fn(&str) -> bool,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -169,6 +171,7 @@ impl Default for Cache {
             slots: Arc::new(tokio::sync::Semaphore::new(FETCHES)),
             decodes: Arc::new(tokio::sync::Semaphore::new(DECODES)),
             disk,
+            allowed: crate::addons::may_show,
         }
     }
 }
@@ -328,6 +331,9 @@ impl Cache {
             if e.pending || e.art.is_some() || e.at.elapsed() < RETRY {
                 return e.art.clone();
             }
+        }
+        if !ours() && !(self.allowed)(url) {
+            return None;
         }
         let waiting = self.hosts.get(host_of(url)).map_or(0, |h| h.pending);
         if waiting >= HOST_PENDING || self.pending >= PENDING {
@@ -1456,6 +1462,7 @@ mod tests {
         let ctx = Context::default();
         let mut cache = Cache {
             disk: Some(kept),
+            allowed: |_| true,
             ..Cache::default()
         };
         // Twice what may wait for one server is on the page before anything else.

@@ -120,10 +120,15 @@ pub(crate) fn commons_file(file: &str, width: u32) -> String {
     format!("https://commons.wikimedia.org/wiki/Special:FilePath/{name}?width={width}")
 }
 
+/// Whether a title's details want words of another service: the interface speaks another
+/// language than the catalogs.
+pub(super) fn words_wanted(m: &Media) -> bool {
+    crate::lang::italian() && imdb_of(m).is_some()
+}
 /// ElfHosted's answer for a title when the interface speaks another language than the catalogs.
 /// The title page waits for it a little, never for long: without it the page is in English.
 pub(super) async fn local_words(m: &Media) -> Option<Answer> {
-    if !crate::lang::italian() {
+    if !words_wanted(m) {
         return None;
     }
     let imdb = imdb_of(m)?;

@@ -128,7 +128,8 @@ impl Location {
         if has_scheme {
             let u = Url::parse(r).map_err(|_| err("invalid URI in HLS playlist"))?;
             return match u.scheme() {
-                "http" | "https" => Ok(Location::Url(u)),
+                "http" | "https" if self.may_name(&u) => Ok(Location::Url(u)),
+                "http" | "https" => Err(err("HLS playlist points into the home network")),
                 // A remote playlist must not read local files.
                 "file" if matches!(self, Location::Url(_)) => {
                     Err(err("remote HLS playlist cannot reference a file:// URI"))
@@ -153,6 +154,15 @@ impl Location {
                     p.parent().unwrap_or_else(|| Path::new("")).join(rp)
                 }))
             }
+        }
+    }
+
+    /// Whether a playlist here may name `target`: one from the internet has no business with the
+    /// devices at home.
+    fn may_name(&self, target: &Url) -> bool {
+        match self {
+            Location::Url(own) => veylo_http::may_name(own, target),
+            Location::Path(_) => true,
         }
     }
 

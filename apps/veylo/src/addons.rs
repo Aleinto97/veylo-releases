@@ -341,8 +341,9 @@ pub fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// (By its host: another add-on may have these words in its path, and must stay removable.)
 fn is_cinemeta(url: &str) -> bool {
-    url.contains("v3-cinemeta.strem.io")
+    host_of(url) == "v3-cinemeta.strem.io"
 }
 
 // ---------------------------------------------------------------- local seen-version record
@@ -434,6 +435,10 @@ pub struct Row {
 }
 
 impl Row {
+    /// It is the add-on this link installs.
+    pub fn is_at(&self, manifest_url: &str) -> bool {
+        self.url == manifest_url
+    }
     /// Custom user-installed add-ons can be removed; Cinemeta is the built-in metadata core.
     pub fn removable(&self) -> bool {
         !is_cinemeta(&self.url)
@@ -491,10 +496,29 @@ fn seen_key(addon: &Value) -> String {
     format!("{}@{}", s(addon, "id"), host_of(&s(addon, "manifest_url")))
 }
 
+/// The add-ons installed from this device or the home network: theirs may be addresses there.
+static NEAR: std::sync::RwLock<Vec<url::Url>> = std::sync::RwLock::new(Vec::new());
+/// Whether a picture may be fetched from this address: anywhere in the internet, but on this device
+/// or in the home network only where an add-on of the viewer's own is there too. (A catalogue
+/// could else have the app knock at the router's door.)
+pub fn may_show(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    veylo_http::place_of(&url) == veylo_http::Place::Public
+        || (NEAR.read()).is_ok_and(|near| near.iter().any(|own| veylo_http::may_name(own, &url)))
+}
+
 /// Installed add-ons with their versions; the first sighting of an add-on is recorded silently,
 /// later a higher version shows as an update until you apply it.
 pub async fn overview() -> Overview {
     let addons = installed().await;
+    if let Ok(mut near) = NEAR.write() {
+        let urls = addons.iter().filter_map(|a| url::Url::parse(&s(a, "manifest_url")).ok());
+        *near = urls
+            .filter(|u| veylo_http::place_of(u) != veylo_http::Place::Public)
+            .collect();
+    }
     let mut store = load();
     let mut changed = false;
     let mut rows = Vec::new();
@@ -548,14 +572,17 @@ pub async fn overview() -> Overview {
     }
 }
 
-/// Ask every installed add-on for its manifest again (new versions), then count updates.
-pub async fn check_updates() -> usize {
-    check().await.0
+/// Ask every installed add-on (but the one that is no longer browsed) for its manifest again.
+async fn ask_again() -> Option<Value> {
+    exec(json!({"op":"refresh_addons","skip":[backend::KITSU_HOST]}))
+        .await
+        .ok()
 }
 
-/// The check, with what to tell you: updates found, and add-ons that didn't answer.
+/// The check for new versions, with what to tell you: updates found, and add-ons that didn't
+/// answer.
 pub async fn check() -> (usize, String) {
-    let refreshed = exec(json!({"op":"refresh_addons"})).await.ok();
+    let refreshed = ask_again().await;
     let unreachable: Vec<String> = refreshed
         .iter()
         .flat_map(|v| v["results"].as_array().cloned().unwrap_or_default())
@@ -594,11 +621,52 @@ pub async fn remove(row: &Row) -> Result<()> {
     Ok(())
 }
 
-/// Extract a Stremio manifest URL from an OS deep link (`stremio://...` or `veylo://install?url=...`).
+/// What a link from outside asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The add-on at this https manifest.
+    Addon(String),
+    /// A title's page, by its type and id.
+    Title(String, String),
+    /// These words in Search.
+    Search(String),
+}
+
+/// What an OS deep link asks for: an add-on (`stremio://...` or `veylo://install?url=...`), or one
+/// of Stremio's own pages (`stremio:///detail/movie/tt0111161`, `stremio:///search?search=...`).
 /// Only https manifests: any web page can fire a deep link, so the plain-http local add-ons a
 /// pasted link may name (`http://127.0.0.1:7000/...`) are never installed from one.
-pub fn parse_deep_link(raw: &str) -> Option<String> {
-    deep_link_manifest(raw).filter(|url| url.starts_with("https://"))
+pub fn parse_deep_link(raw: &str) -> Option<Link> {
+    if let Some(page) = raw.trim().strip_prefix("stremio:///") {
+        return stremio_page(page);
+    }
+    deep_link_manifest(raw)
+        .filter(|url| url.starts_with("https://"))
+        .map(Link::Addon)
+}
+
+/// Stremio's documented links into its own pages; those Veylo has no page for are left alone.
+fn stremio_page(page: &str) -> Option<Link> {
+    let url = url::Url::parse(&format!("https://page.invalid/{page}")).ok()?;
+    let parts: Vec<String> = (url.path_segments()?)
+        .map(|p| {
+            let p = format!("p={}", p.replace('+', "%2B"));
+            let mut pairs = url::form_urlencoded::parse(p.as_bytes());
+            pairs.next().map_or_else(String::new, |(_, v)| v.into_owned())
+        })
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["detail", kind @ ("movie" | "series"), id, ..] if !id.is_empty() && id.len() < 200 => {
+            Some(Link::Title((*kind).to_owned(), (*id).to_owned()))
+        }
+        ["search", ..] => {
+            let words = url.query_pairs().find(|(k, _)| k == "search")?.1;
+            let words: String = words.trim().chars().take(200).collect();
+            (!words.is_empty()).then_some(Link::Search(words))
+        }
+        _ => None,
+    }
 }
 
 fn deep_link_manifest(raw: &str) -> Option<String> {
@@ -649,19 +717,15 @@ pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
     } else {
         trimmed.to_owned()
     };
-    let mut parsed = url::Url::parse(&normalized)
-        .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
-    let host = parsed.host_str().unwrap_or_default();
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let wrong = || anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL."));
+    let parsed = url::Url::parse(&normalized).map_err(|_| wrong())?;
+    let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
         tr!("Add-on links must start with https:// (or stremio://).")
     );
-    if !parsed.path().ends_with("/manifest.json") {
-        let base = parsed.path().trim_end_matches('/').to_owned();
-        parsed.set_path(&format!("{base}/manifest.json"));
-    }
-    Ok(parsed.into())
+    // The rest is the core's rule: what it would install is what is compared and shown here.
+    rustmedia_core::normalize_link(&normalized, false).map_err(|_| wrong())
 }
 
 /// Fetch basic public metadata (name, description, version, resources) of a manifest URL before
@@ -674,6 +738,14 @@ pub struct ManifestPreview {
     pub version: String,
     pub description: String,
     pub offers: String,
+    /// It has to be configured on this page of its own before it can be installed.
+    pub set_up: Option<String>,
+}
+/// The page where an add-on that finds nothing before it was configured is configured.
+fn set_up_page(manifest: &Value, url: &str) -> Option<String> {
+    (manifest["behaviorHints"]["configurationRequired"] == true)
+        .then(|| derive_configure_url(url))
+        .flatten()
 }
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -702,12 +774,6 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
             .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
         let mut resp = None;
         for hop in 0..=3 {
-            let h = current.host_str().unwrap_or_default();
-            let local = matches!(h, "localhost" | "127.0.0.1" | "::1");
-            ensure!(
-                current.scheme() == "https" || (current.scheme() == "http" && local),
-                tr!("Add-on links must stay on https://.")
-            );
             let r = client
                 .get(current.clone())
                 .send()
@@ -722,9 +788,14 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
                     .ok_or_else(|| {
                         anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
                     })?;
-                current = current.join(loc).map_err(|_| {
+                let next = current.join(loc).map_err(|_| {
                     anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
                 })?;
+                ensure!(
+                    veylo_http::may_follow(&current, &next),
+                    tr!("Add-on links must stay on https://.")
+                );
+                current = next;
                 continue;
             }
             resp = Some(r);
@@ -775,6 +846,7 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
         .collect::<Vec<_>>()
         .join(", ");
     Ok(ManifestPreview {
+        set_up: set_up_page(&v, &url),
         url,
         host,
         name,
@@ -790,10 +862,12 @@ pub async fn install_custom(raw: String) -> Result<String> {
     let _one = CHANGING.lock().await;
     let addon = exec(json!({"op":"install_addon","url":url}))
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(tr!(
-                "That add-on couldn't be installed. Check the link and your connection."
-            ))
+        .map_err(|e| {
+            anyhow::anyhow!(if e.to_string() == rustmedia_core::NEEDS_SETUP {
+                tr!("This add-on has to be set up first, on its own page. Then install the link it gives you.")
+            } else {
+                tr!("That add-on couldn't be installed. Check the link and your connection.")
+            })
         })?;
     let mut store = load();
     mark_seen(&mut store, &addon);
@@ -969,13 +1043,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
             .unwrap_or_default();
         let mut urls = Vec::new();
         for item in list {
-            if let Some(u) = item["transportUrl"].as_str() {
-                if let Ok(norm) = normalize_custom_addon_url(u) {
-                    if !is_cinemeta(&norm) {
-                        urls.push(norm);
-                    }
-                }
-            }
+            urls.extend(item["transportUrl"].as_str().and_then(from_account));
         }
         Ok::<Vec<String>, anyhow::Error>(urls)
     })
@@ -990,6 +1058,18 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
     import_bundle(&bundle).await
 }
 
+/// A link of a Stremio account's list that means something here: not Stremio's own server on
+/// the same computer (`127.0.0.1:11470/local-addon`), nor its add-ons of an older kind, which have
+/// no manifest. Counted as failed, they made one look for an add-on that is missing.
+fn from_account(link: &str) -> Option<String> {
+    let own = url::Url::parse(link).is_ok_and(|u| rustmedia_core::is_loopback(&u));
+    let modern = link.split('?').next()?.ends_with("/manifest.json");
+    let url = normalize_custom_addon_url(link)
+        .ok()
+        .filter(|_| modern && !own)?;
+    (!is_cinemeta(&url) && !backend::retired_addon(&url)).then_some(url)
+}
+
 // ---------------------------------------------------------------- generic add-on directory reader
 
 #[derive(Clone, Debug, PartialEq)]
@@ -999,7 +1079,12 @@ pub struct DirectoryEntry {
     pub description: String,
     pub offers: String,
     pub manifest_url: String,
-    pub installed: bool,
+}
+impl DirectoryEntry {
+    /// Where it would be installed from: the rest of an entry is the directory's own words.
+    pub fn host(&self) -> String {
+        host_of(&self.manifest_url)
+    }
 }
 
 /// Read any user-supplied Stremio add-on directory JSON URL (e.g. a community catalog list or
@@ -1008,8 +1093,7 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
     let trimmed = raw_url.trim().to_owned();
     let parsed = url::Url::parse(&trimmed)
         .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid directory URL.")))?;
-    let host = parsed.host_str().unwrap_or_default();
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
         tr!("Directory URLs must start with https://.")
@@ -1025,16 +1109,16 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
             resp.status().is_success(),
             tr!("That directory server returned an error.")
         );
-        resp.json::<Value>()
-            .await
-            .map_err(|_| anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory.")))
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let sent = veylo_http::packed::read(resp, LIMIT).await;
+        let text = sent.and_then(|s| s.open(LIMIT));
+        text.filter(|t| !veylo_http::packed::is_overgrown(t))
+            .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory."))
+            })
     })
     .await??;
-    let here: HashSet<String> = installed()
-        .await
-        .iter()
-        .map(|a| s(a, "manifest_url"))
-        .collect();
     let arr = v
         .as_array()
         .or_else(|| v["addons"].as_array())
@@ -1052,7 +1136,8 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
         let Ok(manifest_url) = normalize_custom_addon_url(raw) else {
             continue;
         };
-        if is_cinemeta(&manifest_url) {
+        // (A list from outside may name no add-on on this device, like a link from outside.)
+        if is_cinemeta(&manifest_url) || !manifest_url.starts_with("https://") {
             continue;
         }
         let m = if item["manifest"].is_object() {
@@ -1080,7 +1165,6 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
             version: s(m, "version"),
             description: s(m, "description").chars().take(180).collect(),
             offers,
-            installed: here.contains(&manifest_url),
             manifest_url,
         });
     }
@@ -1242,9 +1326,18 @@ pub async fn install_pending(pending: &[String]) -> Vec<String> {
     failed
 }
 
-/// At start: check for new versions on user-installed add-ons (never auto-installs anything).
-pub async fn startup() -> usize {
-    check_updates().await
+/// Once per launch: every add-on is asked for its manifest again. True when one of them has other
+/// shelves than before: a new catalogue, or the full set in place of the few a new installation
+/// begins with. (A new version is only announced; `overview` says so.)
+pub async fn startup() -> bool {
+    let shelves = |all: &[Value]| -> Vec<(String, Value)> {
+        all.iter()
+            .map(|a| (s(a, "manifest_url"), a["catalogs"].clone()))
+            .collect()
+    };
+    let before = shelves(&installed().await);
+    ask_again().await;
+    shelves(&installed().await) != before
 }
 
 #[cfg(test)]
@@ -1325,15 +1418,17 @@ mod tests {
         assert!(normalize_custom_addon_url("http://remote.example.com/manifest.json").is_err());
         assert!(normalize_custom_addon_url("not-a-url").is_err());
 
+        let addon_of = |raw: &str| match parse_deep_link(raw) {
+            Some(Link::Addon(url)) => Some(url),
+            _ => None,
+        };
         assert_eq!(
-            parse_deep_link("stremio://addons.example/my-addon/manifest.json").as_deref(),
+            addon_of("stremio://addons.example/my-addon/manifest.json").as_deref(),
             Some("https://addons.example/my-addon/manifest.json")
         );
         assert_eq!(
-            parse_deep_link(
-                "veylo://install?url=https%3A%2F%2Faddons.example%2Fcfg%2Fmanifest.json"
-            )
-            .as_deref(),
+            addon_of("veylo://install?url=https%3A%2F%2Faddons.example%2Fcfg%2Fmanifest.json")
+                .as_deref(),
             Some("https://addons.example/cfg/manifest.json")
         );
         assert_eq!(parse_deep_link("https://example.com/not-a-deep-link"), None);
@@ -1471,5 +1566,20 @@ mod tests {
             assert_eq!(handoff(&here, &[], &store), gone);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_catalogue_does_not_send_the_app_into_the_home_for_a_picture() {
+        assert!(may_show("https://image.tmdb.org/t/p/w300/a.jpg"));
+        assert!(may_show("http://pictures.example/a.jpg"));
+        for near in [
+            "http://192.168.1.1/a.jpg",
+            "https://127.0.0.1:1/a.jpg",
+            "https://nas.local/a.jpg",
+            "file:///etc/passwd",
+            "trail:1",
+        ] {
+            assert!(!may_show(near), "{near}");
+        }
     }
 }

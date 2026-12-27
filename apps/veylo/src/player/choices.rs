@@ -336,6 +336,10 @@ impl EpisodeChoices {
         Self { list, current }
     }
 
+    pub fn list(&self) -> &[Episode] {
+        &self.list
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }

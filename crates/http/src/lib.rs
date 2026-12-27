@@ -8,10 +8,12 @@
 
 mod names;
 pub mod packed;
+mod place;
 
 use std::sync::OnceLock;
 
 pub use names::ask_the_router_too;
+pub use place::{ip_place, is_here, may_follow, may_name, place_of, Place};
 pub use reqwest;
 
 /// Mozilla's root certificates, parsed once.
@@ -63,23 +65,47 @@ fn prefer_light_ciphers(suites: &mut [rustls::SupportedCipherSuite]) {
     });
 }
 
-/// An async client builder that trusts Mozilla's roots.
+/// Where a redirect may lead: anywhere [`may_follow`] says, a few times. Over plain http whoever
+/// is on the line could read the address, with any key in it, and answer in its place. (Code that
+/// follows redirects itself switches this off.)
+pub fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|next| {
+        let from = next.previous().last();
+        let refused = from.is_some_and(|from| !may_follow(from, next.url()));
+        if next.previous().len() > 10 {
+            next.error("too many redirects")
+        } else if refused {
+            next.error("redirect to a place it may not name")
+        } else {
+            next.follow()
+        }
+    })
+}
+
+/// An async client builder that trusts Mozilla's roots. It tells no server which address led to
+/// it: a picture's or an add-on's address can hold a key, and would go in the `Referer`.
 #[allow(clippy::disallowed_methods)]
 pub fn client() -> reqwest::ClientBuilder {
     install_provider();
-    let builder = reqwest::Client::builder().tls_certs_only(roots());
+    let builder = reqwest::Client::builder()
+        .tls_certs_only(roots())
+        .referer(false)
+        .redirect(redirects());
     match names::resolver() {
         Some(names) => builder.dns_resolver(names),
         None => builder,
     }
 }
 
-/// A blocking client builder that trusts Mozilla's roots.
+/// A blocking client builder that trusts Mozilla's roots; see [`client`].
 #[cfg(feature = "blocking")]
 #[allow(clippy::disallowed_methods)]
 pub fn blocking_client() -> reqwest::blocking::ClientBuilder {
     install_provider();
-    let builder = reqwest::blocking::Client::builder().tls_certs_only(roots());
+    let builder = reqwest::blocking::Client::builder()
+        .tls_certs_only(roots())
+        .referer(false)
+        .redirect(redirects());
     match names::resolver() {
         Some(names) => builder.dns_resolver(names),
         None => builder,

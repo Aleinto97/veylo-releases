@@ -174,7 +174,7 @@ impl App {
                 let m = rate.films[i].clone();
                 if v != 0 {
                     // A vote still on its way is taken back once it lands (press again).
-                    if self.pending.contains(&m.key()) {
+                    if self.pending.contains_key(&m.key()) {
                         return;
                     }
                     if self.known(&m).liked == i64::from(v) {

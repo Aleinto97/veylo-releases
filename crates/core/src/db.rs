@@ -274,13 +274,16 @@ pub(crate) struct Media {
     pub video_id: Option<String>,
     /// What it stands at was played after it had been watched: it is being watched again.
     pub again: bool,
+    /// The same, whether that video came to its end once more or not: the ones after it are being
+    /// watched again too.
+    pub anew: bool,
     /// Episodes of it that are marked, or were played through.
     pub seen_videos: i64,
 }
 
 /// What belongs to the viewer and not to the catalogue: never read from stored metadata, where a
 /// title sent back as it was answered had left it.
-const STATE_FIELDS: [&str; 13] = [
+const STATE_FIELDS: [&str; 14] = [
     "library",
     "saved",
     "watched",
@@ -291,6 +294,7 @@ const STATE_FIELDS: [&str; 13] = [
     "liked",
     "video_id",
     "again",
+    "anew",
     "seen_videos",
     "seen",
     "reason",
@@ -358,6 +362,9 @@ impl Media {
         if self.again {
             o.insert("again".into(), json!(true));
         }
+        if self.anew {
+            o.insert("anew".into(), json!(true));
+        }
         if self.seen_videos > 0 {
             o.insert("seen_videos".into(), json!(self.seen_videos));
         }
@@ -394,8 +401,15 @@ fn media_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
         && !at_end(position, duration)
         && (!(watched && kind == "movie") || film_again()?)
         && (!video_watched || video_again()?);
+    // (A video goes on being played for a while after its mark: its credits, a pause in them.)
+    const ANOTHER_DAY: i64 = 6 * 3600;
+    let (mark, place): (Option<i64>, Option<i64>) = (r.get(15)?, r.get(16)?);
+    let anew = video_watched
+        && position > 0
+        && mark.zip(place).is_some_and(|(mark, place)| place - mark > ANOTHER_DAY);
     Ok(Media {
         again,
+        anew,
         seen_videos: r.get(17)?,
         key: r.get(0)?,
         kind,
@@ -426,19 +440,22 @@ const VIEWED: &str = "(m.watched<>0 OR m.position_ms>0 OR m.watched_ms>0
 
 /// Everything watched or started, latest first, each with when it was last seen (unix seconds).
 /// Without the episode lists: the library has them.
-pub(crate) fn history(db: &Connection, limit: i64) -> Result<Vec<(Media, i64)>> {
+/// (And when something of each was last played, 0 for one that was only ever marked.)
+pub(crate) fn history(db: &Connection, limit: i64) -> Result<Vec<(Media, i64, i64)>> {
     let select = media_select(LEAN_META).replacen(
         MEDIA_COLUMNS,
         &format!(
             "{MEDIA_COLUMNS},COALESCE((SELECT MAX(v.updated) FROM playback v WHERE v.media_key=m.key
-             AND (v.watched<>0 OR v.position_ms>0 OR v.watched_ms>0)),m.updated) AS seen_at"
+             AND (v.watched<>0 OR v.position_ms>0 OR v.watched_ms>0)),m.updated) AS seen_at,
+             COALESCE((SELECT MAX(COALESCE(v.place_at,v.updated)) FROM playback v WHERE v.media_key=m.key
+             AND (v.position_ms>0 OR v.watched_ms>0)),0)"
         ),
         1,
     );
     let mut stmt = db.prepare_cached(&format!(
         "{select} WHERE {VIEWED} ORDER BY seen_at DESC LIMIT ?1"
     ))?;
-    let rows = stmt.query_map([limit], |r| Ok((media_row(r)?, r.get(18)?)))?;
+    let rows = stmt.query_map([limit], |r| Ok((media_row(r)?, r.get(18)?, r.get(19)?)))?;
     // A row that can't be read is left out, not the whole history.
     Ok(rows.filter_map(rusqlite::Result::ok).collect())
 }

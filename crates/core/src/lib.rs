@@ -8,6 +8,7 @@ mod subtitle;
 mod subtitle_cache;
 
 use addon::Addon;
+pub use addon::{is_loopback, normalize as normalize_link};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
@@ -54,6 +55,9 @@ const MAX_VIDEOS: usize = 20_000;
 const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// Longest `Retry-After` an interactive retry honours.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3);
+
+/// Why an add-on that has to be configured first is not installed from its plain link.
+pub const NEEDS_SETUP: &str = "Addon must be configured first";
 
 /// Which network lane a request waits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,7 +237,7 @@ impl Core {
     /// now: such a registration only says where old history came from and is never asked.
     fn is_embedded(a: &Addon) -> bool {
         a.manifest["id"] == LOCAL_ADDON_ID
-            && url::Url::parse(&a.url).is_ok_and(|url| addon::is_loopback(&url))
+            && url::Url::parse(&a.url).is_ok_and(|url| is_loopback(&url))
     }
     /// Installed addons that may be queried.
     fn active(&self) -> Result<Vec<Addon>> {
@@ -241,13 +245,17 @@ impl Core {
         installed.retain(|a| !Self::is_embedded(a));
         Ok(installed)
     }
-    /// The same without those a request leaves out (`skip`: manifest URLs).
+    /// The same without those a request leaves out (`skip`: the hosts they are on).
     fn active_for(&self, req: &Value) -> Result<Vec<Addon>> {
         let skip: Vec<&str> = (req["skip"].as_array().into_iter().flatten())
             .filter_map(Value::as_str)
             .collect();
         let mut active = self.active()?;
-        active.retain(|a| !skip.contains(&a.url.as_str()));
+        active.retain(|a| {
+            let url = url::Url::parse(&a.url).ok();
+            let host = url.as_ref().and_then(|u| u.host_str());
+            host.is_none_or(|h| !skip.contains(&h))
+        });
         Ok(active)
     }
     fn get_addon(&self, url: &str) -> Result<Addon> {
@@ -330,6 +338,11 @@ impl Core {
             .fetch(&url, allow_http, 3600, 86400, Lane::Interactive)
             .await?;
         let manifest = addon::validate_manifest(fetched.body)?;
+        // It answers nothing until its own page has made a link with somebody's choices in it.
+        ensure!(
+            manifest["behaviorHints"]["configurationRequired"] != true,
+            NEEDS_SETUP
+        );
         let (stored_url, stored_manifest) = (url.clone(), manifest.to_string());
         self.db(move |core, db| {
             db.execute(
@@ -933,7 +946,7 @@ impl Core {
     }
     /// Asks every add-on with a searchable catalogue at once; `each` hears of every answer as it
     /// comes, so that one slow add-on holds nobody else's titles back. Dropping the future drops
-    /// the requests. (`skip`: manifest URLs that are not asked.)
+    /// the requests. (`skip`: hosts that are not asked.)
     pub async fn search(&self, req: &Value, each: impl Fn(&Value)) -> Result<Value> {
         let mut jobs = JoinSet::new();
         for (i, target) in self.search_plan(req)?.into_iter().enumerate() {
@@ -1055,9 +1068,10 @@ impl Core {
         let rows = self.with_db(|db| db::history(db, limit))?;
         let items: Vec<Value> = rows
             .into_iter()
-            .map(|(media, seen)| {
+            .map(|(media, seen, played)| {
                 let mut item = media.into_value();
                 item["seen"] = json!(seen);
+                item["played"] = json!(played);
                 item
             })
             .collect();
@@ -1415,7 +1429,6 @@ impl Core {
         allow_http: bool,
     ) -> Result<(Vec<u8>, bool, Option<std::time::SystemTime>, bool)> {
         let mut target = url::Url::parse(url).context("Invalid subtitle URL")?;
-        let allow_loopback = addon::is_loopback(&target);
         let mut cacheable = true;
         let mut used_http = false;
         let mut expiry = None;
@@ -1423,11 +1436,7 @@ impl Core {
             // A redirect is a separate network request and must not bypass
             // scoped consent, redirect to loopback, or inject URL credentials.
             addon::validate_transport(&target, allow_http)?;
-            ensure!(
-                allow_loopback || !addon::is_loopback(&target),
-                "Remote subtitle cannot redirect to loopback"
-            );
-            used_http |= target.scheme() == "http" && !addon::is_loopback(&target);
+            used_http |= target.scheme() == "http" && !is_loopback(&target);
             let sent_at = std::time::SystemTime::now();
             let mut response = self
                 .inner
@@ -1461,9 +1470,14 @@ impl Core {
                     .get(reqwest::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
                     .context("Invalid subtitle redirect")?;
-                target = target
+                let next = target
                     .join(location)
                     .map_err(|_| anyhow!("Invalid subtitle redirect"))?;
+                ensure!(
+                    veylo_http::may_follow(&target, &next),
+                    "Subtitle redirects to a place it may not name"
+                );
+                target = next;
                 continue;
             }
             ensure!(

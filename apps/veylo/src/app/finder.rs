@@ -259,8 +259,25 @@ impl App {
         if self.submitted != answer.query {
             answer.still(&mut self.online);
             answer.still(&mut self.wider);
+            // Those words, typed once more, are asked again: their answer is no longer whole.
+            self.asked.catalogs = false;
         }
         self.answer = Arc::new(answer);
+        self.results = self.rejoined();
+    }
+    /// Some of the catalogs answered the words `submitted`: theirs, and what still answers those
+    /// words of what the page had before.
+    pub(super) fn catalogs_so_far(&mut self, mut list: Films) {
+        let there: HashSet<String> = list.iter().map(|m| m.id.clone()).collect();
+        let mut rest = std::mem::take(&mut self.online);
+        rest.retain(|m| !there.contains(&m.id));
+        let words = Answer {
+            query: self.submitted.clone(),
+            ..Default::default()
+        };
+        words.still(&mut rest);
+        list.append(&mut rest);
+        self.online = list;
         self.results = self.rejoined();
     }
     /// The catalogs answered the words `submitted`.

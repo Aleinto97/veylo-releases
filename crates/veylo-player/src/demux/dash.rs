@@ -107,8 +107,13 @@ impl Location {
         });
         if has_scheme {
             let u = Url::parse(r).map_err(|_| err("invalid URI in DASH manifest"))?;
+            let may_name = match self {
+                Location::Url(own) => veylo_http::may_name(own, &u),
+                Location::Path(_) => true,
+            };
             return match u.scheme() {
-                "http" | "https" => Ok(Location::Url(u)),
+                "http" | "https" if may_name => Ok(Location::Url(u)),
+                "http" | "https" => Err(err("DASH manifest points into the home network")),
                 "file" => {
                     if matches!(self, Location::Url(_)) {
                         return Err(err("remote DASH manifest cannot reference file:// URI"));

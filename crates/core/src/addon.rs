@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{header, Client, StatusCode};
 use serde_json::{json, Map, Value};
-use std::{net::IpAddr, time::Duration};
+use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Debug)]
@@ -124,7 +124,9 @@ pub(crate) fn redact(input: impl AsRef<str>) -> String {
     out
 }
 
-pub(crate) fn normalize(input: &str, allow_http: bool) -> Result<String> {
+/// An add-on's link as it is installed: `stremio://` is https, the manifest's name is put where it
+/// was left out, and plain http is for this device unless it was allowed.
+pub fn normalize(input: &str, allow_http: bool) -> Result<String> {
     let input = input.trim();
     ensure!(
         !input.is_empty() && input.len() <= 16384,
@@ -157,28 +159,9 @@ pub(crate) fn normalize(input: &str, allow_http: bool) -> Result<String> {
     }
     Ok(url.to_string())
 }
-/// Loopback, including forms that reach the local machine without saying
-/// `127.0.0.1`: `*.localhost`, the unspecified address (`0.0.0.0`, `::`) and
-/// IPv4-mapped IPv6 (`::ffff:127.0.0.1`).
-pub(crate) fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "localhost"
-                || domain.ends_with(".localhost")
-                || domain
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(ip_is_local)
-        }
-        Some(url::Host::Ipv4(ip)) => ip_is_local(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => ip_is_local(IpAddr::V6(ip)),
-        None => false,
-    }
-}
-fn ip_is_local(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    ip.is_loopback() || ip.is_unspecified()
+/// Loopback, in any form that reaches this device (see `veylo_http::place_of`).
+pub fn is_loopback(url: &Url) -> bool {
+    veylo_http::is_here(url)
 }
 pub(crate) fn validate_transport(url: &Url, allow_http: bool) -> Result<()> {
     let loopback = is_loopback(url);
@@ -375,13 +358,8 @@ async fn fetch_hops(
     max_ttl: i64,
 ) -> Result<Fetched> {
     let mut url = Url::parse(target).map_err(|_| anyhow!("Invalid addon URL"))?;
-    let allow_loopback = is_loopback(&url);
     for redirects in 0..=3 {
         validate_transport(&url, allow_http)?;
-        ensure!(
-            allow_loopback || !is_loopback(&url),
-            "Remote addon cannot redirect to loopback"
-        );
         // reqwest errors name their URL (with the add-on's key in it): keep only the kind.
         let request = veylo_http::packed::ask(client.get(url.clone()));
         let mut response = request.send().await.map_err(|e| {
@@ -400,9 +378,14 @@ async fn fetch_hops(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .context("Invalid addon redirect")?;
-            url = url
+            let next = url
                 .join(location)
                 .map_err(|_| anyhow!("Invalid addon redirect"))?;
+            ensure!(
+                veylo_http::may_follow(&url, &next),
+                "Addon redirects to a place it may not name"
+            );
+            url = next;
             continue;
         }
         let status = response.status();
@@ -480,6 +463,10 @@ async fn fetch_hops(
         let bytes = veylo_http::packed::Packed::from_kept(bytes)
             .open(8 * 1024 * 1024)
             .context("Could not read addon response")?;
+        ensure!(
+            !veylo_http::packed::is_overgrown(&bytes),
+            "Addon response too large"
+        );
         let body: Value =
             serde_json::from_slice(&bytes).map_err(|_| anyhow!("Addon returned invalid JSON"))?;
         ensure!(body.is_object(), "Addon response must be an object");

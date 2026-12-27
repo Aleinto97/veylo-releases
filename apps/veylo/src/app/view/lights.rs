@@ -492,7 +492,9 @@ impl App {
     fn lit(&mut self, ctx: &Context, mut lights: Lights) -> Option<Lights> {
         if lights.mark.is_none() && lights.age < 1. {
             if let Some(m) = lights.film.clone() {
-                let meta = self.meta.clone();
+                // The page's details are those of its own title: another one may be opened over it.
+                let own = self.detail.as_ref().is_some_and(|d| same(d, &m));
+                let meta = self.meta.clone().filter(|_| own);
                 lights.mark = self.title_mark(ctx, &m, meta.as_deref()).0;
             }
         }

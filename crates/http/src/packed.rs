@@ -50,10 +50,27 @@ impl Packed {
     }
 }
 
+/// Whether a JSON text holds more values than any real answer: each takes some thirty bytes once
+/// read, so that a few kilobytes on the line (four million zeros, compressed) would fill a
+/// television's memory. Counted without reading it, from what stands between values.
+pub fn is_overgrown(text: &[u8]) -> bool {
+    const MOST: usize = 600_000;
+    let between = |b: &&u8| matches!(**b, b',' | b'[' | b'{');
+    // (Commas inside of words count too: an answer of 2 MB of prose has a tenth of these.)
+    text.len() > MOST && text.iter().filter(between).count() > MOST
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_text_of_nothing_but_values_is_refused() {
+        assert!(is_overgrown(format!("[{}0]", "0,".repeat(1_000_000)).as_bytes()));
+        let film = r#"{"id":"tt0000001","name":"A film, with commas","genres":["Drama","Crime"]},"#;
+        assert!(!is_overgrown(film.repeat(20_000).as_bytes()));
+    }
 
     fn gzip(text: &[u8]) -> Vec<u8> {
         let mut w = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());

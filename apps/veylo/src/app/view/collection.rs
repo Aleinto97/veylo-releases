@@ -331,12 +331,6 @@ fn download_title(d: &backend::DownloadEntry) -> String {
         d.title.trim().to_owned()
     }
 }
-/// The local file and the title to open for Play, while the file is still there.
-fn playable(d: &backend::DownloadEntry) -> Option<(String, String)> {
-    d.path
-        .is_file()
-        .then(|| (d.path.to_string_lossy().into_owned(), download_title(d)))
-}
 /// "1.4 GB", "812 MB", "3 MB"; nothing for an unknown size.
 fn size_label(bytes: u64) -> String {
     const MB: f64 = 1_000_000.;
@@ -661,6 +655,12 @@ struct Work {
     hist_import: String,
 }
 type Shared = Arc<std::sync::Mutex<Work>>;
+/// All of the pasted add-ons are here: the box is for the next ones.
+pub(in crate::app) fn imported(ctx: &Context) {
+    if let Ok(mut w) = work(ctx).lock() {
+        w.bundle_input.clear();
+    }
+}
 fn work(ctx: &Context) -> Shared {
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Shared>(Id::unique("veylo-provider-work"))
@@ -870,13 +870,14 @@ impl App {
                     34.,
                     15.,
                 );
-                let (yes, _) = card_danger_pill(
+                let yes = card_danger_pill(
                     ui,
+                    r,
                     pos2(r.right() - 46., r.top() + 7.),
                     cid.with("yes"),
                     tr!("Remove"),
                 );
-                if activate(yes) {
+                if sure(yes) {
                     removed = true;
                     corner_hit = true;
                     *armed = None;
@@ -949,11 +950,7 @@ impl App {
         act
     }
     pub(super) fn library_view(&mut self, ui: &mut Ui) {
-        let armed_id = Id::unique("veylo-library-armed");
-        let mut armed = ui.data(|d| d.get_temp::<String>(armed_id));
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
-            armed = None;
-        }
+        let mut armed = armed(ui.ctx());
         let mut to_unsave: Option<Film> = None;
         let mut to_forget: Option<Film> = None;
         let mut pick_from_saved = false;
@@ -1151,14 +1148,7 @@ impl App {
             self.library_order = order;
         });
 
-        ui.data_mut(|d| match &armed {
-            Some(k) => {
-                d.insert_temp(armed_id, k.clone());
-            }
-            None => {
-                d.remove::<String>(armed_id);
-            }
-        });
+        arm(ui.ctx(), armed);
         if let Some(m) = to_unsave {
             self.change(&m, Change::Saved);
         }
@@ -1176,9 +1166,8 @@ impl App {
     /// Finished downloads as rows: what it is, how big, Play (the local file, in the player)
     /// and Delete (two presses: the second, in red, removes the file).
     fn finished_downloads(&mut self, ui: &mut Ui, entries: &[backend::DownloadEntry]) {
-        let confirm_id = Id::unique("veylo-download-confirm");
         let seat_id = Id::unique("veylo-download-seat");
-        let mut confirming = ui.data(|d| d.get_temp::<String>(confirm_id));
+        let mut confirming = armed(ui.ctx());
         let mut seat = ui.data(|d| d.get_temp::<bool>(seat_id)).unwrap_or(false);
         let mut action: Option<(DownloadAct, backend::DownloadEntry)> = None;
         for entry in entries {
@@ -1220,7 +1209,7 @@ impl App {
                         },
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.;
-                            if confirming.as_deref() == Some(entry.key.as_str()) {
+                            if confirming.as_ref() == Some(&ask_key) {
                                 ui.spacing_mut().item_spacing.x = 6.;
                                 let yes = confirm(ui, tr!("Delete"));
                                 if seat {
@@ -1232,7 +1221,7 @@ impl App {
                                     ..Default::default()
                                 };
                                 let no = orb(ui, MIST, &icons::CLOSE, tr!("Keep"), keep);
-                                if activate(yes) {
+                                if sure(yes) {
                                     action = Some((DownloadAct::Delete, entry.clone()));
                                     confirming = None;
                                 } else if activate(no) {
@@ -1270,7 +1259,7 @@ impl App {
                                             .no(tr!("Keep")),
                                         );
                                     } else {
-                                        confirming = Some(entry.key.clone());
+                                        confirming = Some(ask_key.clone());
                                         seat = true;
                                     }
                                 }
@@ -1280,22 +1269,16 @@ impl App {
                 });
             ui.add_space(8.);
         }
-        ui.data_mut(|d| {
-            match &confirming {
-                Some(key) => {
-                    d.insert_temp(confirm_id, key.clone());
-                }
-                None => {
-                    d.remove::<String>(confirm_id);
+        arm(ui.ctx(), confirming);
+        ui.data_mut(|d| d.insert_temp(seat_id, seat));
+        match action {
+            Some((DownloadAct::Play, entry)) => {
+                if entry.path.is_file() {
+                    self.play_download(&entry);
+                } else {
+                    self.notify(tr!("That download is no longer on this device."));
                 }
             }
-            d.insert_temp(seat_id, seat);
-        });
-        match action {
-            Some((DownloadAct::Play, entry)) => match playable(&entry) {
-                Some((path, title)) => self.open_video(path, title),
-                None => self.notify(tr!("That download is no longer on this device.")),
-            },
             Some((DownloadAct::Delete, entry)) => {
                 if backend::remove_download(&entry.key).is_ok() {
                     self.notify(tr!("Download deleted."));
@@ -1886,12 +1869,8 @@ impl App {
                     .inner;
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if (hit || enter) && ready {
-                    let path = self
-                        .path
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == '\'')
-                        .to_owned();
-                    self.local(path);
+                    let path = self.path.trim().trim_matches(|c| c == '"' || c == '\'');
+                    self.local(&std::path::PathBuf::from(path));
                 }
             },
         );
@@ -2116,8 +2095,9 @@ impl App {
             self.programme = None;
         }
         rule(ui);
-        let arm_id = Id::unique("veylo-reset-taste-arm");
-        let mut armed = ui.data(|d| d.get_temp::<bool>(arm_id)).unwrap_or(false);
+        const RESET: &str = "reset-taste";
+        let asked = armed(ui.ctx()).as_deref() == Some(RESET);
+        let ctx = ui.ctx().clone();
         // A television asks in the middle of the screen instead (see `tv_confirm`).
         let mut do_reset = tv_confirm::take_answer(ui.ctx(), "reset-taste") == Some(true);
         row(
@@ -2127,14 +2107,14 @@ impl App {
             tr!("Forget every Picks duel vote and learned taste profile on this device. Your Library and watch history stay untouched."),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
-                if armed {
-                    if activate(confirm(ui, tr!("Reset taste"))) {
+                if asked {
+                    if sure(confirm(ui, tr!("Reset taste"))) {
                         do_reset = true;
-                        armed = false;
+                        arm(&ctx, None);
                     }
                     let keep = Orb { size: 36., ..Default::default() };
                     if activate(orb(ui, MIST, &icons::CLOSE, tr!("Cancel"), keep)) {
-                        armed = false;
+                        arm(&ctx, None);
                     }
                 } else if activate(pill(
                     ui,
@@ -2148,12 +2128,11 @@ impl App {
                                 .note(tr!("Every Picks vote and the taste learned on this device go. Your Library and history stay.")),
                         );
                     } else {
-                        armed = true;
+                        arm(&ctx, Some(RESET.into()));
                     }
                 }
             },
         );
-        ui.data_mut(|d| d.insert_temp(arm_id, armed));
         if do_reset {
             crate::brain::reset();
             self.forget_taste();
@@ -2444,11 +2423,10 @@ impl App {
         );
     }
     fn providers_body(&mut self, ui: &mut Ui, shared: &Shared) {
-        let confirm_id = Id::unique("veylo-remove-confirm");
         // The row whose Remove or Confirm pill takes the keyboard focus when it next appears,
         // so arming and disarming with a remote does not drop the focus.
         let seat_id = Id::unique("veylo-remove-focus");
-        let mut confirming = ui.data(|d| d.get_temp::<String>(confirm_id));
+        let mut confirming = armed(ui.ctx());
         let mut seat = ui.data(|d| d.get_temp::<String>(seat_id));
         let busy = shared.lock().ok().and_then(|w| w.busy.clone());
         if self.providers.is_empty() {
@@ -2501,7 +2479,7 @@ impl App {
                             ui.add_enabled_ui(false, |ui| {
                                 pill(ui, MIST, small(tr!("Working…"), &icons::REFRESH))
                             });
-                        } else if confirming.as_deref() == Some(row_key.as_str()) {
+                        } else if confirming.as_ref() == Some(&ask_key) {
                             ui.spacing_mut().item_spacing.x = 6.;
                             let yes = confirm(ui, tr!("Remove"));
                             if seated {
@@ -2514,7 +2492,7 @@ impl App {
                             };
                             let no = orb(ui, MIST, &icons::CLOSE, tr!("Keep"), keep);
                             let keyed = no.has_focus();
-                            if activate(yes) {
+                            if sure(yes) {
                                 start = Some((row.clone(), true));
                                 confirming = None;
                             } else if activate(no) {
@@ -2557,7 +2535,7 @@ impl App {
                                                 .no(tr!("Keep")),
                                             );
                                         } else {
-                                            confirming = Some(row_key.clone());
+                                            confirming = Some(ask_key.clone());
                                             seat = keyed.then(|| row_key.clone());
                                         }
                                     }
@@ -2568,15 +2546,8 @@ impl App {
                 );
             });
         }
+        arm(ui.ctx(), confirming);
         ui.data_mut(|d| {
-            match &confirming {
-                Some(key) => {
-                    d.insert_temp(confirm_id, key.clone());
-                }
-                None => {
-                    d.remove::<String>(confirm_id);
-                }
-            }
             match &seat {
                 Some(key) => {
                     d.insert_temp(seat_id, key.clone());
@@ -2675,18 +2646,34 @@ impl App {
                                 self.notify(tr!("Clipboard is empty."));
                             }
                         }
-                        let ready = !self.link.trim().is_empty();
-                        let install = Pill::new(tr!("Install"))
+                        let working = Id::unique("veylo-installing-link");
+                        let busy = ui.data(|d| d.get_temp::<String>(working));
+                        let ready = !self.link.trim().is_empty() && busy.is_none();
+                        let install = if busy.is_some() {
+                            tr!("Installing\u{2026}")
+                        } else {
+                            tr!("Install")
+                        };
+                        let install = Pill::new(install)
                             .icon(&icons::PLUS)
                             .size(Size::Small)
                             .look(Look::Accent);
                         let hit = pill_if(ui, ready, MIST, install);
                         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (hit || enter) && ready {
-                            let link = std::mem::take(&mut self.link).trim().to_owned();
+                            // (The link stays in its field until it is installed.)
+                            let link = self.link.trim().to_owned();
                             show = false;
+                            let ctx = ui.ctx().clone();
+                            ctx.data_mut(|d| d.insert_temp(working, link.clone()));
                             self.jobs.run(async move {
-                                Msg::Installed(addons::install_custom(link).await.is_ok())
+                                let done = addons::install_custom(link.clone()).await;
+                                ctx.data_mut(|d| d.remove::<String>(working));
+                                let done = done.map(|_| ());
+                                let why = |e: anyhow::Error| {
+                                    backend::redact_diagnostic(&e.to_string())
+                                };
+                                Msg::Installed(link, done.map_err(why))
                             });
                         }
                     });
@@ -2749,9 +2736,6 @@ impl App {
                             small(tr!("Import bundle"), &icons::DOWNLOAD).look(Look::Accent),
                         ) {
                             let payload = raw.clone();
-                            if let Ok(mut w) = shared.lock() {
-                                w.bundle_input.clear();
-                            }
                             self.jobs.run(async move {
                                 Msg::BundleImported(
                                     addons::import_bundle(&payload)
@@ -2899,7 +2883,11 @@ impl App {
                         ui.add_space(10.);
                         let entries = self.directory_entries.clone();
                         let mut install_url: Option<String> = None;
-                        for (idx, entry) in entries.iter().take(24).enumerate() {
+                        // A list of hundreds is shown a page at a time.
+                        const PAGE: usize = 24;
+                        let shown_id = Id::unique("veylo-directory-shown");
+                        let shown = ui.data(|d| d.get_temp::<usize>(shown_id)).unwrap_or(PAGE);
+                        for (idx, entry) in entries.iter().take(shown).enumerate() {
                             if idx > 0 {
                                 rule(ui);
                             }
@@ -2926,6 +2914,14 @@ impl App {
                                                 );
                                             }
                                         });
+                                        // Its name and words are the list's own: where it
+                                        // comes from says more.
+                                        let host = entry.host();
+                                        ui.label(
+                                            RichText::new(tr!("Host: {host}"))
+                                                .size(12.5)
+                                                .color(GREY),
+                                        );
                                         if !entry.description.is_empty() {
                                             ui.label(
                                                 RichText::new(clip(&entry.description, 120))
@@ -2935,7 +2931,8 @@ impl App {
                                         }
                                     },
                                     |ui| {
-                                        if entry.installed {
+                                        let here = |r: &addons::Row| r.is_at(&entry.manifest_url);
+                                        if self.providers.iter().any(here) {
                                             ui.add_enabled_ui(false, |ui| {
                                                 pill(
                                                     ui,
@@ -2954,10 +2951,18 @@ impl App {
                                 );
                             });
                         }
+                        let rest = entries.len().saturating_sub(shown);
+                        if rest > 0 {
+                            ui.add_space(8.);
+                            let more = tr!("Show {rest} more");
+                            if activate(pill(ui, MIST, Pill::new(&more).size(Size::Small))) {
+                                ui.data_mut(|d| d.insert_temp(shown_id, shown + 4 * PAGE));
+                            }
+                        }
                         if let Some(url) = install_url {
-                            self.jobs.run(async move {
-                                Msg::Installed(addons::install_custom(url).await.is_ok())
-                            });
+                            // Asked for here: what it is, and from where, is read right away.
+                            self.addon_link = Some(addon_link::AddonLink::new(url));
+                            self.inspect_link();
                         }
                     }
                 }
@@ -3019,6 +3024,7 @@ mod tests {
         let seen = |id: &str, name: &str, at: i64| backend::Seen {
             media: film(id, name, "1999"),
             at,
+            played: at,
             episode: None,
         };
         let history = vec![
@@ -3127,8 +3133,6 @@ mod tests {
         assert_eq!(download_title(&e), "Heat");
         e.title = "  ".into();
         assert_eq!(download_title(&e), "Heat");
-        // Play needs the file to be there.
-        assert!(playable(&e).is_none());
     }
     #[test]
     fn downloads_sort_by_the_library_order() {
@@ -3213,17 +3217,14 @@ mod tests {
         let first = list.iter().find(|d| d.key == "one").unwrap();
         assert_eq!(first.bytes, 2048);
         assert_eq!(download_line(first), "<1 MB");
-        // Play opens the local file under the download's own title.
-        let (path, title) = playable(first).unwrap();
-        assert!(path.ends_with("a.mkv"));
-        assert_eq!(title, "First");
+        assert!(first.path.is_file() && first.path.ends_with("a.mkv"));
+        assert_eq!(download_title(first), "First");
         // Delete removes the file and the row, and leaves the other one alone.
         backend::remove_download("one").unwrap();
         assert!(!files.join("a.mkv").exists());
         let left = backend::list_downloads();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].key, "two");
-        assert!(playable(first).is_none());
         assert!(files.join("b.mkv").exists());
     }
 }

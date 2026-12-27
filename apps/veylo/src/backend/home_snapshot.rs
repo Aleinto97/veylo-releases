@@ -23,9 +23,12 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Keeps these shelves for the next launch (written behind the UI).
-pub fn save_home_rows(rows: &[(usize, &str, &[Arc<Media>])]) {
-    let text = home_text(rows, now_secs());
+/// Home's shelves by their place.
+pub type HomeRows = std::collections::BTreeMap<usize, (String, Vec<Arc<Media>>)>;
+
+/// Keeps these shelves for the next launch. Blocking: up to 850 titles are written out.
+pub fn save_home_rows(rows: HomeRows) {
+    let text = home_text(&rows, now_secs());
     write_soon(backend().data_dir.join(FILE), text);
 }
 
@@ -34,10 +37,10 @@ pub fn saved_home_rows() -> Vec<SavedRow> {
     read_home(&backend().data_dir.join(FILE), now_secs())
 }
 
-fn home_text(rows: &[(usize, &str, &[Arc<Media>])], now: i64) -> String {
+fn home_text(rows: &HomeRows, now: i64) -> String {
     let rows: Vec<Value> = rows
         .iter()
-        .map(|(i, name, items)| {
+        .map(|(i, (name, items))| {
             json!({"i": i, "name": name, "items": items.iter().map(|m| to_json(m)).collect::<Vec<_>>()})
         })
         .collect();
@@ -80,6 +83,7 @@ fn to_json(m: &Media) -> Value {
         "poster": m.poster, "background": m.background, "description": m.description,
         "year": m.year, "genres": m.genres, "reason": m.reason, "liked": m.liked,
         "watched": m.watched, "saved": m.saved, "video_watched": m.video_watched,
+        "again": m.again, "anew": m.anew, "seen_videos": m.seen_videos,
         "position_ms": m.position_ms, "duration_ms": m.duration_ms,
         "last_video_id": m.last_video_id, "raw": raw,
     })
@@ -108,6 +112,9 @@ fn from_json(v: &Value) -> Option<Media> {
         watched: v["watched"].as_bool().unwrap_or(false),
         saved: v["saved"].as_bool().unwrap_or(false),
         video_watched: v["video_watched"].as_bool().unwrap_or(false),
+        again: v["again"] == true,
+        anew: v["anew"] == true,
+        seen_videos: v["seen_videos"].as_i64().unwrap_or(0),
         position_ms: v["position_ms"].as_i64().unwrap_or(0),
         duration_ms: v["duration_ms"].as_i64().unwrap_or(0),
         last_video_id: text("last_video_id"),
@@ -144,9 +151,11 @@ mod tests {
     fn shelves_come_back_as_they_were_saved_without_streams() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        let a = [film("tt1"), film("tt2")];
-        let b = [film("tt3")];
-        let text = home_text(&[(0, "Popular", &a), (90, "From the archive", &b)], 1_000);
+        let second = film("tt2");
+        let a = vec![film("tt1"), second.clone()];
+        let b = vec![film("tt3")];
+        let rows = [(0, ("Popular".into(), a)), (90, ("From the archive".into(), b))];
+        let text = home_text(&HomeRows::from(rows), 1_000);
         assert!(!text.contains("secret"), "inline streams are not kept");
         std::fs::write(&path, text).unwrap();
         let rows = read_home(&path, 1_000 + 3600);
@@ -154,7 +163,7 @@ mod tests {
         assert_eq!((rows[0].0, rows[0].1.as_str()), (0, "Popular"));
         assert_eq!((rows[1].0, rows[1].2.len()), (90, 1));
         let got = &rows[0].2[1];
-        let mut want = (*a[1]).clone();
+        let mut want = (*second).clone();
         strip_streams(&mut want.raw);
         assert_eq!(got, &want);
     }
@@ -164,8 +173,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
         assert!(read_home(&path, 0).is_empty());
-        let a = [film("tt1")];
-        std::fs::write(&path, home_text(&[(0, "Popular", &a)], 1_000)).unwrap();
+        let rows = HomeRows::from([(0, ("Popular".into(), vec![film("tt1")]))]);
+        std::fs::write(&path, home_text(&rows, 1_000)).unwrap();
         assert!(read_home(&path, 1_000 + MAX_AGE_SECS).is_empty());
         assert!(
             read_home(&path, 500).is_empty(),

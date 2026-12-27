@@ -171,7 +171,7 @@ pub fn resume_downloads() {
         queued.sort_by_key(|(_, failed)| failed.is_none());
         for (spec, failed) in queued {
             // It finished right before the app went: only the list was not written any more.
-            if find_download(&spec.media.key(), &spec.video_id).is_some() {
+            if find_download(&spec.media, &spec.video_id).is_some() {
                 continue;
             }
             match failed {
@@ -649,11 +649,16 @@ pub fn list_downloads() -> Vec<DownloadEntry> {
     list
 }
 
-pub fn find_download(media_key: &str, video_id: &str) -> Option<DownloadEntry> {
-    let want = download_key(media_key, video_id);
+/// Whether two titles are one, whichever add-on each was found through: the ids of IMDb and Kitsu
+/// mean the same everywhere, another one only to the add-on that gave it.
+fn is_same_title(a: &Media, b: &Media) -> bool {
+    let shared = a.id.starts_with("tt") || a.id.starts_with("kitsu:");
+    a.kind == b.kind && a.id == b.id && (shared || a.addon_url == b.addon_url)
+}
+pub fn find_download(media: &Media, video_id: &str) -> Option<DownloadEntry> {
     list_downloads()
         .into_iter()
-        .find(|e| e.key == want && e.path.is_file())
+        .find(|e| e.video_id == video_id && is_same_title(&e.media, media) && e.path.is_file())
         // Earlier versions kept a playlist or a web page as a finished film: Play streams instead.
         .filter(|e| read_head(&e.path).is_ok_and(|head| not_a_video(&head).is_none()))
 }
@@ -759,8 +764,11 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
             .lock()
             .map_err(|_| anyhow!("download state busy"))?;
         let map = g.get_or_insert_with(HashMap::new);
-        if map.get(&key).is_some_and(|j| {
-            matches!(j.progress.state, DownloadState::Running) && !*j.cancel_tx.borrow()
+        if map.values().any(|j| {
+            j.spec.video_id == spec.video_id
+                && is_same_title(&j.spec.media, &spec.media)
+                && matches!(j.progress.state, DownloadState::Running)
+                && !*j.cancel_tx.borrow()
         }) {
             return Ok(());
         }
@@ -996,34 +1004,9 @@ static DOWNLOAD_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("download http client")
 });
 
-/// Loopback, unspecified, private, link-local or unique-local: a host on this device or its LAN.
+/// A host on this device or in its home network.
 pub(super) fn is_local_host(url: &url::Url) -> bool {
-    use std::net::IpAddr;
-    let local_ip = |ip: IpAddr| match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xFE00) == 0xFC00
-                || (v6.segments()[0] & 0xFFC0) == 0xFE80
-        }
-    };
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => local_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => local_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "localhost" || domain.ends_with(".localhost") || domain.ends_with(".local")
-        }
-        None => true,
-    }
+    veylo_http::place_of(url) != veylo_http::Place::Public
 }
 
 /// A redirect may not downgrade HTTPS to plain HTTP, nor send a download that started on a public
@@ -1616,7 +1599,7 @@ mod tests {
         resume_downloads();
         let listed = |key: &str| active_downloads().into_iter().find(|d| d.key == key);
         let until = std::time::Instant::now() + Duration::from_secs(30);
-        while find_download(&running.spec.media.key(), "restart:1").is_none()
+        while find_download(&running.spec.media, "restart:1").is_none()
             || listed(&running.spec.key).is_some()
             || listed(&failed.spec.key).is_none()
         {
@@ -1633,9 +1616,16 @@ mod tests {
         let left = read_queue(&std::fs::read_to_string(&queue).unwrap());
         assert!(!left.iter().any(|(s, _)| s.video_id.starts_with("restart")));
         // A web page an earlier version kept as a film is not played.
-        let entry = find_download(&running.spec.media.key(), "restart:1").unwrap();
+        let entry = find_download(&running.spec.media, "restart:1").unwrap();
+        // The same film, opened from another add-on's shelf.
+        let elsewhere = Media {
+            addon_url: "https://another.invalid/manifest.json".into(),
+            ..running.spec.media.clone()
+        };
+        let shared = elsewhere.id.starts_with("tt");
+        assert_eq!(find_download(&elsewhere, "restart:1").is_some(), shared);
         std::fs::write(&entry.path, b"<!doctype html>").unwrap();
-        assert!(find_download(&running.spec.media.key(), "restart:1").is_none());
+        assert!(find_download(&running.spec.media, "restart:1").is_none());
     }
 
     #[test]

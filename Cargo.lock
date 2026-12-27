@@ -4740,6 +4740,7 @@ dependencies = [
  "flate2",
  "reqwest",
  "rustls",
+ "url",
  "webpki-root-certs",
 ]
 

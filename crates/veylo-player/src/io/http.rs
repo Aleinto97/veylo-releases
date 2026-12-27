@@ -297,15 +297,6 @@ fn host_label(url: &Url) -> String {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
-
 /// Describes a transport error without its URL.
 fn describe(e: reqwest::Error) -> (bool, String) {
     let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
@@ -2188,7 +2179,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
     let spec = ClientSpec {
         timeout: config.timeout,
         headers: net::build_headers(&config.headers)?,
-        loopback: is_loopback(&parsed),
+        loopback: veylo_http::is_here(&parsed),
     };
     // Surfaces a client that cannot be built at open time.
     let (_, generation) = shared_client(spec.loopback, spec.timeout)

@@ -208,7 +208,7 @@ impl App {
         }
         // ---- What the page holds.
         let series = is_episodic(&m.kind);
-        let (cta, cta_episode) = stage::series_primary_cta(m, &f, t);
+        let (cta, cta_episode) = self.play_of(m, &f);
         let mut acts = vec![Act::Play, Act::Save];
         if !page.clips.is_empty() || page.trailer.is_some() {
             acts.push(Act::Trailer);
@@ -225,15 +225,14 @@ impl App {
         let episodes: Vec<&backend::Episode> = t.map_or(vec![], |t| t.episodes.iter().collect());
         let order = &page.seasons;
         // The season on show: the one chosen, else the next episode's.
-        let next_ep = cta_episode
-            .as_deref()
-            .and_then(|id| episodes.iter().find(|e| e.id == id).copied());
+        let all = t.map_or(&[][..], |t| &t.episodes);
+        let (stands, next_ep) = stage::up_next(&f, all, self.seen.of(&page.key));
         let season = self
             .tv
             .title
             .season
             .filter(|s| order.contains(s))
-            .or(next_ep.map(|e| e.season))
+            .or(stands.filter(|s| order.contains(s)))
             .or(order.first().copied());
         let list: Vec<&backend::Episode> = season.map_or(vec![], |s| {
             episodes.iter().filter(|e| e.season == s).copied().collect()
@@ -770,14 +769,7 @@ impl App {
                     self.open_video(link, format!("{} · Trailer", f.title()));
                 }
             }
-            Act::Watched if is_episodic(&m.kind) => {
-                if page.regular.aired.is_empty() {
-                    self.notify(page.regular.nothing());
-                } else {
-                    let (ids, watched) = page.regular.press(self.series_watched(f, page));
-                    self.mark_episodes(f, ids, watched);
-                }
-            }
+            Act::Watched if is_episodic(&m.kind) => self.mark_series(m),
             Act::Watched => self.change(f, Change::Watched),
             Act::Download => self.play(f, None, true),
             Act::Sources => {
@@ -922,13 +914,16 @@ impl App {
         let note = if waiting {
             String::new()
         } else if count == 0 {
-            tr!("None of your providers has a stream for this title now.").to_owned()
+            let none = tr!("None of your providers has a stream for this title now.");
+            self.silence().unwrap_or_else(|| none.to_owned())
         } else {
-            if count == 1 {
+            let count = if count == 1 {
                 tr!("{count} source")
             } else {
                 tr!("{count} sources")
-            }
+            };
+            let silent = self.silence().map(|s| format!(" \u{b7} {s}"));
+            count + &silent.unwrap_or_default()
         };
         // Nothing found is no dead end.
         if !waiting && count == 0 {

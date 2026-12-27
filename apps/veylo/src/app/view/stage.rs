@@ -29,12 +29,15 @@ const REVEAL: f32 = 0.24;
 /// How long each hero still stays on screen before rotating on Title Details.
 const STILL_ROTATE_SECS: f64 = 9.0;
 
-/// Primary Play / Resume CTA label and target episode id for a film or series.
+/// Primary Play / Resume CTA label and target episode id for a film or series. `seen`: its
+/// episodes watched, where they are known. Without a target Play itself finds out which it is.
 pub(in crate::app) fn series_primary_cta(
     m: &Film,
     f: &Film,
     meta: Option<&TitleMeta>,
+    seen: Option<&HashSet<String>>,
 ) -> (String, Option<String>) {
+    use crate::picks_rules::GoesOn;
     if !is_episodic(&m.kind) {
         return (
             if backend::in_progress(f) {
@@ -46,38 +49,70 @@ pub(in crate::app) fn series_primary_cta(
             None,
         );
     }
-    if backend::in_progress(f) {
-        let label = f
-            .last_video_id
-            .as_deref()
-            .and_then(backend::episode_label)
-            .map_or_else(|| tr!("Resume").to_owned(), |tag| tr!("Resume {tag}"));
-        return (label, f.last_video_id.clone());
-    }
-    if let Some(t) = meta.filter(|t| !t.episodes.is_empty()) {
-        let mut regular: Vec<&backend::Episode> =
-            t.episodes.iter().filter(|e| e.season > 0).collect();
-        regular.sort_by_key(|e| (e.season, e.number));
-        if f.video_watched {
-            if let Some(last_id) = f.last_video_id.as_deref() {
-                let last_se = backend::parse_video_episode(last_id);
-                let cur = regular.iter().position(|e| {
-                    e.id == last_id || last_se.is_some_and(|(s, n)| e.season == s && e.number == n)
-                });
-                if let Some(ep) = cur.and_then(|i| regular.get(i + 1)) {
-                    return (tr!("Play {}", ep.label()), Some(ep.id.clone()));
-                }
-            }
+    let list = meta.map_or(&[][..], |t| &t.episodes);
+    let nothing = HashSet::new();
+    let now = backend::now_secs();
+    match crate::picks_rules::goes_on(f, list, seen.unwrap_or(&nothing), now) {
+        GoesOn::Resume(video) => {
+            let label = backend::episode_label(&video)
+                .map_or_else(|| tr!("Resume").to_owned(), |tag| tr!("Resume {tag}"));
+            (label, Some(video))
         }
-        if let Some(first) = regular.first().copied().or_else(|| t.episodes.first()) {
-            return (tr!("Play {}", first.label()), Some(first.id.clone()));
+        GoesOn::Play { episode, .. } => {
+            (tr!("Play {}", episode.label()), Some(episode.id.clone()))
+        }
+        GoesOn::Done => {
+            let first = list.iter().find(|e| e.season > 0).or(list.first());
+            (tr!("Watch again").to_owned(), first.map(|e| e.id.clone()))
+        }
+        // Whichever it is: Play finds out.
+        GoesOn::Unknown => (tr!("Play").to_owned(), None),
+    }
+}
+
+/// Where a series' page stands: the season it opens on, and the episode that is up next, if one is
+/// (what [`series_primary_cta`] plays, but for "Watch again").
+pub(super) fn up_next<'a>(
+    f: &Media,
+    episodes: &'a [backend::Episode],
+    seen: Option<&HashSet<String>>,
+) -> (Option<i64>, Option<&'a backend::Episode>) {
+    use crate::picks_rules::GoesOn;
+    let nothing = HashSet::new();
+    let now = backend::now_secs();
+    let find = |id: &str| episodes.iter().find(|e| e.id == id);
+    let next = match crate::picks_rules::goes_on(f, episodes, seen.unwrap_or(&nothing), now) {
+        GoesOn::Resume(video) => find(&video),
+        GoesOn::Play { episode, .. } => Some(episode),
+        GoesOn::Done | GoesOn::Unknown => None,
+    };
+    // Everything seen: where the viewer was last, which is no special.
+    let regular = || episodes.iter().filter(|e| e.season > 0);
+    let last = || {
+        let was = f.last_video_id.as_deref().and_then(find);
+        let was = was.filter(|e| e.season > 0);
+        was.or_else(|| regular().rfind(|e| crate::picks_rules::aired(e, now)))
+    };
+    (next.or_else(last).map(|e| e.season), next)
+}
+impl App {
+    /// What Play says and plays for `m` (`f`: the library's copy of it), by all that is known of
+    /// it here: its page's episodes and marks, else what the library goes on with.
+    pub(super) fn play_of(&self, m: &Film, f: &Film) -> (String, Option<String>) {
+        let on_page = self.detail.as_ref().is_some_and(|d| same(d, m));
+        match self.meta.as_deref().filter(|_| on_page) {
+            Some(t) => series_primary_cta(m, f, Some(t), self.seen.of(&m.key())),
+            None => match self.next_up(f) {
+                Some(next) => (tr!("Play {}", next.tag), None),
+                None => series_primary_cta(m, f, None, None),
+            },
         }
     }
-    if f.video_watched {
-        // Whichever follows: Play finds out.
-        return (tr!("Next episode").to_owned(), None);
-    }
-    (tr!("Play").to_owned(), f.last_video_id.clone())
+}
+
+/// A window with no height to give away: a phone on its side.
+pub(super) fn is_low(ctx: &Context) -> bool {
+    ctx.content_rect().height() < 500. && !crate::is_tv()
 }
 
 /// What the viewer asked of the stage beyond its own buttons.
@@ -223,7 +258,8 @@ impl App {
         // so its copy keeps its place below the header.
         let bars = system_insets(ui.ctx());
         // Home's 16:9 filmstrip switcher: beside the copy, or under it on a narrow screen.
-        let strip_count = if !detail && tray.len() > 1 {
+        let low = is_low(ui.ctx());
+        let strip_count = if !detail && tray.len() > 1 && !low {
             tray.len().min(4)
         } else {
             0
@@ -247,7 +283,10 @@ impl App {
         };
         let below = narrow && tray_size.x > 0.;
         let h = bars.top
-            + if detail {
+            + if low {
+                // Its button is on the first screen all the same.
+                (viewport.height() - bars.top - bars.bottom - 8.).max(300.)
+            } else if detail {
                 (viewport.height() * 0.68).clamp(440., 680.)
             } else {
                 let least = if w < 400. {
@@ -568,7 +607,8 @@ impl App {
             bar = Rect::from_min_size(pos2(left, y - 56.), vec2(reach, 56.));
             facts = bar.top() - 22. - 34.;
             y = facts - 18.;
-            if let Some(words) = tagline.filter(|t| !t.is_empty() && t.chars().count() < 140) {
+            let fits = |t: &&str| !low && !t.is_empty() && t.chars().count() < 140;
+            if let Some(words) = tagline.filter(fits) {
                 let line = copy(
                     &p,
                     words,
@@ -584,8 +624,8 @@ impl App {
             }
         } else {
             // Why this film is here, said quietly under the actions.
-            y -= 38.;
-            if !reason.is_empty() {
+            y -= if low { 0. } else { 38. };
+            if !reason.is_empty() && !low {
                 icons::paint(
                     &p,
                     Rect::from_min_size(pos2(left, y + 2.5), Vec2::splat(13.)),
@@ -605,9 +645,9 @@ impl App {
                 p.galley(pos2(left + 19., y), why, WHITE);
             }
             bar = Rect::from_min_size(pos2(left, y - 8. - 56.), vec2(reach, 56.));
-            y = bar.top() - 12. - 50.;
+            y = bar.top() - 12. - if low { 0. } else { 50. };
             let synopsis = self.synopsis(ui.ctx(), m, None);
-            if !synopsis.is_empty() {
+            if !synopsis.is_empty() && !low {
                 let body = copy(
                     &p,
                     &synopsis,
@@ -767,12 +807,12 @@ impl App {
         );
         let ui = &mut actions;
         ui.spacing_mut().item_spacing.x = if w <= 430. { 8. } else { 10. };
-        let (mut label, target_ep) = series_primary_cta(m, &f, data);
+        let (mut label, target_ep) = self.play_of(m, &f);
         // A narrow phone has no room for every word here, and what ran over left the screen: an
         // episode goes without "Resume" (the button's light says it), Details becomes its icon.
         let after = Orb::default().size + ui.spacing().item_spacing.x;
         let play = |label: &str| Pill::new(label).width(ui);
-        if detail && play(&label) + 3. * after > bar.width() {
+        if detail && target_ep.is_some() && play(&label) + 3. * after > bar.width() {
             if let Some((_, episode)) = label.split_once(' ') {
                 label = episode.to_owned();
             }
@@ -999,7 +1039,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            series_primary_cta(&m, &m, Some(&meta)),
+            series_primary_cta(&m, &m, Some(&meta), None),
             ("Play S1 E1".into(), Some("tt1:1:1".into()))
         );
 
@@ -1009,7 +1049,7 @@ mod tests {
         in_prog.duration_ms = 2_400_000;
         let in_prog = Arc::new(in_prog);
         assert_eq!(
-            series_primary_cta(&m, &in_prog, Some(&meta)),
+            series_primary_cta(&m, &in_prog, Some(&meta), None),
             ("Resume S1 E1".into(), Some("tt1:1:1".into()))
         );
 
@@ -1018,8 +1058,21 @@ mod tests {
         finished.video_watched = true;
         let finished = Arc::new(finished);
         assert_eq!(
-            series_primary_cta(&m, &finished, Some(&meta)),
+            series_primary_cta(&m, &finished, Some(&meta), None),
             ("Play S1 E2".into(), Some("tt1:1:2".into()))
+        );
+        // The next one comes out one day: it is not offered.
+        let mut ahead = meta.clone();
+        ahead.episodes[1].released = "2999-01-01".into();
+        assert_eq!(
+            series_primary_cta(&m, &finished, Some(&ahead), None),
+            ("Watch again".into(), Some("tt1:1:1".into()))
+        );
+        // Marked by hand, never played here.
+        let seen = HashSet::from(["tt1:1:1".to_owned()]);
+        assert_eq!(
+            series_primary_cta(&m, &m, Some(&meta), Some(&seen)).1.as_deref(),
+            Some("tt1:1:2")
         );
     }
 }

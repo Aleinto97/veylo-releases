@@ -73,6 +73,7 @@ pub(super) struct Step {
     nav: view::TitleNav,
     meta: Option<Arc<TitleMeta>>,
     similar: Arc<Films>,
+    visit: u64,
     /// It went on to a person's page, not to another title's.
     to_place: bool,
 }
@@ -182,6 +183,7 @@ impl App {
             nav: std::mem::take(&mut self.tv.title),
             meta: self.meta.clone(),
             similar: self.similar.clone(),
+            visit: self.visit,
             to_place,
         });
     }
@@ -204,6 +206,7 @@ impl App {
         self.meta = step.meta;
         self.similar = step.similar;
         self.tv.title = step.nav;
+        self.visit = step.visit;
         true
     }
     /// A genre's page.
@@ -274,7 +277,7 @@ impl App {
     }
     /// Show a place over the page, and its number.
     fn show_place(&mut self, subject: Subject, shelves: Vec<Shelf>, waiting: bool) -> u64 {
-        self.wheel.reset();
+        self.settle_page();
         self.place_id += 1;
         self.close_title();
         self.place = Some(Place {

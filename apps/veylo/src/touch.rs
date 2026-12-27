@@ -20,8 +20,8 @@
 //! A gesture egui already owns (a slider, selecting text, a popup's own scroll) is left
 //! alone, and the player bypasses all of this for its own gestures.
 use egui::{
-    Context, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, TouchId, TouchPhase,
-    Vec2,
+    Context, Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, TouchId,
+    TouchPhase, Vec2,
 };
 
 /// How far a finger may wander (points) and still tap: Android's touch slop, 8 dp.
@@ -118,6 +118,9 @@ pub(crate) struct TouchScroller {
     swiped: Option<(Pos2, Vec2)>,
     /// `swiped` is in the context's data and has to be taken out again.
     published: bool,
+    /// What does not move with the page (the bars over it): a tap there is a tap, whatever still
+    /// glides beneath.
+    pub(crate) fixed: Vec<Rect>,
 }
 impl Default for TouchScroller {
     fn default() -> Self {
@@ -130,10 +133,18 @@ impl Default for TouchScroller {
             injected: false,
             swiped: None,
             published: false,
+            fixed: Vec::new(),
         }
     }
 }
 impl TouchScroller {
+    /// Another page is shown: what glided on the one before does not scroll it.
+    pub(crate) fn stop(&mut self) {
+        if matches!(self.state, State::Gliding { .. }) {
+            self.state = State::Idle;
+            self.gone = true;
+        }
+    }
     /// For `App::raw_input_hook`, on pages only.
     pub(crate) fn hook(&mut self, ctx: &Context, raw: &mut RawInput) {
         let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
@@ -293,7 +304,8 @@ impl TouchScroller {
     ) {
         match (self.state, phase) {
             (State::Idle | State::Gliding { .. }, TouchPhase::Start) => {
-                let caught = matches!(self.state, State::Gliding { velocity, .. } if velocity.abs() >= CATCH);
+                let glides = matches!(self.state, State::Gliding { velocity, .. } if velocity.abs() >= CATCH);
+                let caught = glides && !self.fixed.iter().any(|r| r.contains(pos));
                 self.state = State::Pending {
                     id,
                     origin: pos,
@@ -665,6 +677,33 @@ mod tests {
         seen.extend(s.process(finger(TouchPhase::End, at), t, false));
         assert_eq!(presses(&seen) + releases(&seen), 0, "nothing is tapped");
         assert_eq!(wheel(&seen), Vec2::ZERO);
+    }
+
+    /// Regression: with a list still gliding, the first tap on the bottom bar or on Back was lost.
+    #[test]
+    fn a_tap_on_a_bar_over_a_gliding_list_is_a_tap() {
+        let mut s = TouchScroller::default();
+        let mut t = 1.;
+        swipe(&mut s, &mut t, pos2(200., 800.), Vec2::new(0., -400.), 8);
+        s.fixed = vec![Rect::from_min_size(pos2(0., 840.), Vec2::new(400., 60.))];
+        let at = pos2(220., 870.);
+        t += 1. / 60.;
+        let mut seen = s.process(finger(TouchPhase::Start, at), t, false);
+        t += 0.05;
+        seen.extend(s.process(finger(TouchPhase::End, at), t, false));
+        assert_eq!((presses(&seen), releases(&seen)), (1, 1));
+        assert!(!s.needs_frame(), "and the list stands still");
+    }
+
+    #[test]
+    fn a_glide_does_not_go_on_in_another_page() {
+        let mut s = TouchScroller::default();
+        let mut t = 1.;
+        swipe(&mut s, &mut t, pos2(200., 800.), Vec2::new(0., -400.), 8);
+        s.stop();
+        t += 1. / 60.;
+        assert_eq!(s.process(Vec::new(), t, false), vec![Event::PointerGone]);
+        assert!(!s.needs_frame());
     }
 
     #[test]

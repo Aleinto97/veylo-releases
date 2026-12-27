@@ -346,14 +346,14 @@ Version {}
 = Versione {}
 Install add-on?
 = Installare l’add-on?
-An external link asked Veylo to add an add-on from {}.
-= Un link esterno ha chiesto a Veylo di aggiungere un add-on da {}.
+An external link asked Veylo to add an add-on from {host}.
+= Un link esterno ha chiesto a Veylo di aggiungere un add-on da {host}.
 Inspect the add-on before deciding whether to install it.
 = Esamina l’add-on prima di decidere se installarlo.
-Reading the add-on from {}…
-= Leggo l’add-on da {}…
-Host: {}
-= Host: {}
+Reading the add-on from {host}…
+= Leggo l’add-on da {host}…
+Host: {host}
+= Host: {host}
 Inspect add-on
 = Esamina l’add-on
 Install
@@ -1868,8 +1868,6 @@ Provider updated.
 = Provider aggiornato.
 Could not update this provider.
 = Non è stato possibile aggiornare questo provider.
-Could not install this provider.
-= Non è stato possibile installare questo provider.
 No playable source. Add a provider in Settings.
 = Nessuna fonte da riprodurre. Aggiungi un provider nelle Impostazioni.
 Your providers did not answer. Check your connection, or try again in a moment.
@@ -2426,3 +2424,25 @@ Dolby surround is on. Any change here makes it stereo.
 = Il surround Dolby è attivo. Qualsiasi modifica qui lo rende stereo.
 In stereo now. Dolby surround needs normal speed, volume at 100% and everything here off.
 = Ora in stereo. Il surround Dolby vuole velocità normale, volume al 100% e tutto il resto qui spento.
+All watched
+= Tutto visto
+You have seen every episode that is out.
+= Hai già visto tutti gli episodi usciti.
+That title could not be found.
+= Quel titolo non è stato trovato.
+The episodes could not be loaded. Try again.
+= Non è stato possibile caricare gli episodi. Riprova.
+This add-on has to be set up first, on its own page. Then install the link it gives you.
+= Questo add-on va prima configurato sulla sua pagina. Poi installa il link che ti dà.
+Show {rest} more
+= Mostra altri {rest}
+Open its page
+= Apri la sua pagina
+Read it all
+= Leggi tutto
+The episodes could not be loaded.
+= Non è stato possibile caricare gli episodi.
+The details of this title could not be loaded.
+= Non è stato possibile caricare i dettagli di questo titolo.
+{names} did not answer.
+= {names}: nessuna risposta.

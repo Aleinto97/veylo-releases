@@ -192,7 +192,7 @@ impl App {
             .then(|| {
                 backend::list_downloads()
                     .into_iter()
-                    .find(|d| d.media.key() == film.key())
+                    .find(|d| same(&d.media, &film))
             })
             .flatten();
         let goes_on = self.going().iter().any(|m| same(m, &film));
@@ -209,17 +209,12 @@ impl App {
     pub(super) fn tv_play_download(&mut self, m: &Media) -> bool {
         let Some(d) = backend::list_downloads()
             .into_iter()
-            .find(|d| d.media.key() == m.key())
+            .find(|d| same(&d.media, m))
         else {
             return false;
         };
         if d.path.is_file() {
-            let title = if d.subtitle.is_empty() {
-                d.title.clone()
-            } else {
-                format!("{} · {}", d.title, d.subtitle)
-            };
-            self.open_video(d.path.to_string_lossy().into_owned(), title);
+            self.play_download(&d);
         } else {
             self.notify(tr!("That download is no longer on this device."));
         }

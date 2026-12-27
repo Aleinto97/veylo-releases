@@ -25,7 +25,7 @@ pub enum Request {
     File(PathBuf),
 }
 
-const HELLO: &str = "veylo-1";
+const HELLO: &str = "veylo-2";
 /// How long a running copy's window may take to answer; one still starting up gets longer.
 const ANSWER: Duration = Duration::from_secs(5);
 const ANSWER_STARTING: Duration = Duration::from_secs(10);
@@ -47,6 +47,27 @@ fn random_hex() -> Option<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).ok()?;
     Some(crate::hex(&raw))
+}
+
+/// A path's own bytes: on Linux its name may be in no encoding text can hold.
+fn bytes_of(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    path.to_string_lossy().into_owned().into_bytes()
+}
+fn path_of(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return Some(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes).into());
+    #[cfg(not(unix))]
+    Some(std::str::from_utf8(bytes).ok()?.into())
+}
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16);
+    (text.len() % 2 == 0).then_some(())?;
+    (text.as_bytes().chunks_exact(2))
+        .map(|two| Some((digit(two[0])? * 16 + digit(two[1])?) as u8))
+        .collect()
 }
 
 fn proof(token: &str, nonce: &str) -> String {
@@ -90,7 +111,7 @@ fn ask(data_dir: &Path, request: &Request, patience: Duration) -> Option<()> {
     let message = match request {
         Request::Show => json!({ "token": token }),
         Request::Link(link) => json!({ "token": token, "link": link }),
-        Request::File(path) => json!({ "token": token, "file": path.to_str()? }),
+        Request::File(path) => json!({ "token": token, "file": crate::hex(&bytes_of(path)) }),
     };
     (&socket)
         .write_all(format!("{message}\n").as_bytes())
@@ -191,7 +212,7 @@ fn answer(socket: &TcpStream, token: &str, desk: &Desk) -> Option<()> {
     let request = if let Some(link) = message["link"].as_str() {
         Request::Link(link.to_owned())
     } else if let Some(path) = message["file"].as_str() {
-        Request::File(path.into())
+        Request::File(path_of(&unhex(path)?)?)
     } else {
         Request::Show
     };
@@ -287,6 +308,7 @@ mod tests {
             link,
             Request::Show,
             Request::File("/films/a \"film\".mkv".into()),
+            Request::File(path_of(b"/films/caff\xe8.mkv").unwrap_or_else(|| "/a.mkv".into())),
         ] {
             let window = std::thread::spawn({
                 let (desk, ctx) = (desk.clone(), ctx.clone());

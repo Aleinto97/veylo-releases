@@ -2032,10 +2032,10 @@ async fn a_search_tells_each_answer_as_it_comes() {
     assert_eq!((told[0].0.as_str(), told[1].0.as_str()), ("Quick", "Slow"));
     assert!(told[0].1 < 1200, "{told:?}");
     assert_eq!(all["groups"].as_array().unwrap().len(), 2);
-    let without = json!({"op":"search","query":"alien","skip":[slow.url()]});
+    let without = json!({"op":"search","query":"alien","skip":["127.0.0.1"]});
     let groups = core.execute(without).await.unwrap()["groups"].clone();
-    assert_eq!(groups.as_array().unwrap().len(), 1);
-    assert_eq!(slow.count("alien"), 0);
+    assert_eq!(groups, json!([]));
+    assert_eq!(slow.count("alien") + quick.count("alien"), 0);
 }
 
 /// Details asked for by something nobody waits for hold up neither Play nor a page.
@@ -2094,4 +2094,22 @@ async fn another_store_takes_this_ones_place_while_the_app_runs() {
     core.reopen(&d.0, || Ok(std::fs::rename(&aside, &here)?))
         .unwrap();
     assert_eq!(saved(core.clone()).await, 1);
+}
+
+#[tokio::test]
+async fn an_addon_that_must_be_configured_first_is_not_installed() {
+    let s = Server::new(|p| {
+        let mut m = manifest();
+        m["behaviorHints"] = json!({"configurable":true,"configurationRequired":!p.contains("set-up")});
+        Reply::ok(m)
+    });
+    let d = Data::new();
+    let core = d.core();
+    let plain = core.execute(json!({"op":"install_addon","url":s.url()}));
+    let refused = plain.await.unwrap_err();
+    assert_eq!(refused.to_string(), rustmedia_core::NEEDS_SETUP);
+    let ready = s.url().replace("/configured/", "/set-up/");
+    core.execute(json!({"op":"install_addon","url":ready}))
+        .await
+        .unwrap();
 }

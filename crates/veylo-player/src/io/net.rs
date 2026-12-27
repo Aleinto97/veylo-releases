@@ -418,6 +418,13 @@ pub(crate) fn send(
                 next.scheme()
             )));
         }
+        // (An https server that sends its film over plain http is its own master: the configured
+        // headers, which may hold a key, stay behind; see `headers_for`.)
+        if !veylo_http::may_name(&url, &next) {
+            return Err(SendError::Redirect(
+                "redirect from the internet into the home network".into(),
+            ));
+        }
         if status == StatusCode::SEE_OTHER && method != Method::HEAD {
             method = Method::GET;
         }
@@ -497,15 +504,6 @@ fn host_label(url: &Url) -> String {
     match url.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
-    }
-}
-
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
     }
 }
 
@@ -737,7 +735,7 @@ impl HttpGetter {
             return Ok(c.clone());
         }
         let headers = build_headers(&self.pairs)?;
-        let loopback = is_loopback(url);
+        let loopback = veylo_http::is_here(url);
         let (client, generation) =
             super::http::shared_client(loopback, self.timeout).map_err(|e| {
                 let (GetFailure::Transient(m, _) | GetFailure::Fatal(m)) = describe(e);

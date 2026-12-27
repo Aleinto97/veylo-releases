@@ -230,13 +230,14 @@ impl MediaProxy {
         )
     }
 }
-/// Where a redirect from `url` leads. An https link never goes on over plain http.
+/// Where a redirect from `url` leads. An https link never goes on over plain http, nor a public
+/// one into the home network.
 fn next_hop(url: &Url, location: &str) -> Result<Url> {
     validate_reference(location)?;
     let next = url.join(location)?;
     ensure!(
-        url.scheme() == "http" || next.scheme() != "http",
-        "redirect drops encryption"
+        veylo_http::may_follow(url, &next),
+        "redirect drops encryption or leaves the internet"
     );
     Ok(next)
 }
@@ -298,22 +299,9 @@ fn validate_reference(reference: &str) -> Result<()> {
     }
     Ok(())
 }
-/// Loopback, including forms that reach this machine without saying `127.0.0.1`:
-/// `*.localhost`, the unspecified address (`0.0.0.0`, `::`) and IPv4-mapped IPv6.
+/// Loopback, in any form that reaches this device.
 fn is_loopback(url: &Url) -> bool {
-    fn local(ip: std::net::IpAddr) -> bool {
-        let ip = ip.to_canonical();
-        ip.is_loopback() || ip.is_unspecified()
-    }
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => local(ip.into()),
-        Some(url::Host::Ipv6(ip)) => local(ip.into()),
-        Some(url::Host::Domain(name)) => {
-            let name = name.trim_end_matches('.').to_ascii_lowercase();
-            name == "localhost" || name.ends_with(".localhost")
-        }
-        None => false,
-    }
+    veylo_http::is_here(url)
 }
 fn validate_url(url: &Url, allow_http: bool) -> Result<()> {
     validate_target_url(url, allow_http, true)

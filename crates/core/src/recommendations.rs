@@ -207,6 +207,7 @@ mod tests {
             video_id: None,
             video_watched: false,
             again: false,
+            anew: false,
             seen_videos: 0,
         }
     }
