@@ -1987,6 +1987,13 @@ impl App {
             });
         }
     }
+    /// Nothing learned about the viewer is held any more (its files are gone, or another's).
+    pub(in crate::app) fn forget_taste(&mut self) {
+        self.brain = None;
+        self.untaught.clear();
+        self.duel.reset();
+        self.programme = None;
+    }
     /// Carries out what the viewer asked for inside the player.
     fn player_action(&mut self, action: PlayerAction) {
         match action {
@@ -2872,6 +2879,13 @@ impl eframe::App for App {
         #[cfg(target_os = "android")]
         self.poll_android(ctx);
         let account_update = self.account.poll();
+        if account_update.viewer {
+            // Another viewer's library took this one's place: their taste and searches too.
+            self.history = backend::load_history();
+            self.forget_taste();
+            self.next_up.clear();
+            self.last_played = None;
+        }
         if account_update.config {
             // Synced add-ons (including RD-configured ones) or settings arrived: reload providers,
             // catalogs, library and watched episodes right away.
@@ -2938,15 +2952,21 @@ impl eframe::App for App {
         [0., 0., 0., 1.]
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        let leaves_film = self.player.is_some();
         #[cfg(any(windows, target_os = "linux"))]
         crate::instance::close();
         self.player = None;
         crate::player::moments::settle(Duration::from_millis(1500));
         // The GL renderer goes while eframe's context is still current.
         self.presenter.destroy_gl();
-        backend::runtime()
-            .unwrap()
-            .block_on(backend::flush_progress());
+        backend::runtime().unwrap().block_on(async {
+            backend::flush_progress().await;
+            if leaves_film {
+                backend::sync_soon();
+            }
+            // The device the film goes on with should find it where it was left here.
+            backend::sync_before_leaving(Duration::from_secs(2)).await;
+        });
         backend::flush_writes();
     }
 }

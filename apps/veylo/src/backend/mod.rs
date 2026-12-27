@@ -47,6 +47,7 @@ mod aside;
 mod decodes;
 mod downloads;
 mod home_snapshot;
+mod libraries;
 mod line;
 mod local;
 mod metadata;

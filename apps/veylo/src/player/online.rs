@@ -22,7 +22,6 @@ use std::{
     collections::hash_map::DefaultHasher,
     future::Future,
     hash::{Hash, Hasher},
-    path::Path,
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -195,30 +194,17 @@ pub(super) struct Online {
     said: Arc<[f64]>,
 }
 
-/// The subtitle-language setting's file in the app data directory (written by Settings).
-const SUBTITLE_LANGUAGE_FILE: &str = "subtitle-language";
-
 /// The preferred subtitle language from Settings as a display name ("Italian"), `None` for
 /// "same as audio" or when unset.
 pub(super) fn preferred_language() -> Option<String> {
-    preferred_language_in(&backend::backend_data_dir())
-}
-
-fn preferred_language_in(dir: &Path) -> Option<String> {
-    preferred_language_key_in(dir)
-        .and_then(|k| crate::addons::language(&k))
-        .map(|l| l.label.to_owned())
+    let key = preferred_language_key()?;
+    crate::addons::language(&key).map(|l| l.label.to_owned())
 }
 
 /// The preferred subtitle language from Settings as its key ("italian"), `None` for "same as
 /// audio" or when unset.
 pub(super) fn preferred_language_key() -> Option<String> {
-    preferred_language_key_in(&backend::backend_data_dir())
-}
-
-fn preferred_language_key_in(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(SUBTITLE_LANGUAGE_FILE)).ok()?;
-    crate::addons::language(text.trim()).map(|l| l.key.to_owned())
+    backend::shared_settings().subtitle_language.clone()
 }
 
 impl Online {
@@ -1302,27 +1288,6 @@ mod tests {
         assert!(Online::with_preferred(Some("  ".into()))
             .preferred
             .is_none());
-    }
-
-    #[test]
-    fn the_setting_file_names_the_preferred_language() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(preferred_language_in(dir.path()), None);
-        std::fs::write(dir.path().join(SUBTITLE_LANGUAGE_FILE), "italian\n").unwrap();
-        assert_eq!(
-            preferred_language_in(dir.path()).as_deref(),
-            Some("Italian")
-        );
-        // The player picks embedded tracks by the key.
-        assert_eq!(
-            preferred_language_key_in(dir.path()).as_deref(),
-            Some("italian")
-        );
-        std::fs::write(dir.path().join(SUBTITLE_LANGUAGE_FILE), "").unwrap();
-        assert_eq!(preferred_language_in(dir.path()), None);
-        std::fs::write(dir.path().join(SUBTITLE_LANGUAGE_FILE), "klingon").unwrap();
-        assert_eq!(preferred_language_in(dir.path()), None);
-        assert_eq!(preferred_language_key_in(dir.path()), None);
     }
 
     #[test]

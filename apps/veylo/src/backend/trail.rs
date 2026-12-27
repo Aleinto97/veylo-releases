@@ -85,6 +85,7 @@ fn file_name(name: &str, file: u32) -> String {
 }
 
 impl Trails {
+    /// (Blocking, but for a few files at most.)
     fn load(dir: PathBuf) -> Self {
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap_or_default();
         let v: Value = serde_json::from_str(&text).unwrap_or_default();
@@ -94,7 +95,22 @@ impl Trails {
                 all.insert(name.clone(), read(t));
             }
         }
-        Self { dir, all }
+        let trails = Self { dir, all };
+        trails.drop_strays();
+        trails
+    }
+    /// Pictures the list does not name: the app ended between a picture and its entry, or the
+    /// list was lost. Nothing would ever take them away again.
+    fn drop_strays(&self) {
+        let ours: std::collections::HashSet<String> = (self.all.iter())
+            .flat_map(|(name, t)| t.prints.iter().map(|p| file_name(name, p.file)))
+            .collect();
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if file.ends_with(".jpg") && !ours.contains(&file) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
     fn save(&self) {
         let titles: serde_json::Map<String, Value> =
@@ -277,7 +293,14 @@ pub fn trail_clear() {
         for name in t.all.keys().cloned().collect::<Vec<_>>() {
             t.forget(&name);
         }
+        t.drop_strays();
         t.save();
+    }
+}
+/// The folder holds another viewer's now.
+pub(super) fn trail_reload() {
+    if let Some(mut t) = trails() {
+        *t = Trails::load(t.dir.clone());
     }
 }
 /// The address of a title's picture, for whoever loads pictures.

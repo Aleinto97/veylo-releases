@@ -139,6 +139,25 @@ impl Core {
         let mut db = self.inner.db.lock().unwrap_or_else(|p| p.into_inner());
         f(&mut db)
     }
+    /// Puts another store in this one's place (`between` moves the files in `data_dir`, while
+    /// none of them is open) and goes on with that one.
+    pub fn reopen(
+        &self,
+        data_dir: impl AsRef<Path>,
+        between: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.with_db(|db| {
+            *db = rusqlite::Connection::open_in_memory()?;
+            let moved = between();
+            // Whether they moved or not, there is a store to go on with.
+            *db = db::open(data_dir.as_ref())?;
+            self.addons_changed();
+            if let Ok(mut streams) = self.inner.streams.lock() {
+                streams.clear();
+            }
+            moved
+        })
+    }
     /// Storage work from async code: SQLite (and waiting for its lock behind a long transaction)
     /// runs on the blocking pool, never on an async worker, which on a 2-core TV would stall
     /// every other request and the media relay with it.

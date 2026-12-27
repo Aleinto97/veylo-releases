@@ -88,6 +88,9 @@ static LAST_SYNCED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64:
 static SYNC_KEY_NEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// This device's key has opened the account's data, or began it.
 static KEY_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the library here is another account's, and what becomes of it is still to be said:
+/// until then nothing is synced.
+static LIBRARY_QUESTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 static SYNC_KEY_LOCK: Mutex<()> = Mutex::new(());
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -166,7 +169,7 @@ fn write_key_file(path: &Path, key: &[u8; 32], uid: &str) -> Result<()> {
     write_private_file(path, data.as_bytes()).context(tr!("Couldn't save the encryption key"))
 }
 
-fn uid_tag(uid: &str) -> String {
+pub(super) fn uid_tag(uid: &str) -> String {
     crate::hex(&Sha256::digest(
         format!("veylo-sync-key-owner\0{uid}").as_bytes(),
     ))[..16]
@@ -359,6 +362,7 @@ fn load_session() {
                 provider: s(&v, "provider"),
             };
             let uid = account.uid.clone();
+            look_at_library(&uid);
             if let Ok(mut slot) = SESSION.lock() {
                 *slot = Some(Session {
                     account,
@@ -400,8 +404,79 @@ pub fn account() -> Option<Account> {
     SESSION.lock().ok()?.as_ref().map(|x| x.account.clone())
 }
 
+/// The library on this device was last another account's: whoever signed in is asked whether it
+/// joins theirs (`join_library`) or is put away (`keep_libraries_apart`).
+pub fn library_question() -> bool {
+    LIBRARY_QUESTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// (Versions before 0.26 did not write whose it is: the Sync Key they left says so.)
+fn library_owner(dir: &Path) -> Option<String> {
+    libraries::owner_in(dir).or_else(|| match read_key_file(&dir.join(SYNC_KEY_FILE)) {
+        KeyFile::Found { uid, .. } => uid,
+        _ => None,
+    })
+}
+/// Notes whether `uid` finds somebody else's library here. Before their key takes the place of
+/// the one that tells.
+fn look_at_library(uid: &str) -> bool {
+    let dir = &backend().data_dir;
+    let other = library_owner(dir).filter(|owner| owner != uid);
+    if let Some(owner) = &other {
+        libraries::set_owner_in(dir, owner);
+    }
+    LIBRARY_QUESTION.store(other.is_some(), std::sync::atomic::Ordering::Relaxed);
+    other.is_some()
+}
+
+/// What is on this device goes into the account that is signed in now.
+pub fn join_library() {
+    let Some(me) = account() else { return };
+    libraries::set_owner_in(&backend().data_dir, &me.uid);
+    LIBRARY_QUESTION.store(false, std::sync::atomic::Ordering::Relaxed);
+    sync_soon();
+}
+
+/// The other account's library, add-ons and taste are put away until it is back; this one starts
+/// with its own.
+pub async fn keep_libraries_apart() -> Result<()> {
+    let me = account().context(tr!("Not signed in"))?;
+    let _one = SYNCING.lock().await;
+    flush_progress().await;
+    let done = on_runtime(async move {
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let dir = &backend().data_dir;
+            let Some(owner) = library_owner(dir).filter(|owner| *owner != me.uid) else {
+                return Ok(());
+            };
+            flush_writes();
+            backend()
+                .core
+                .reopen(dir, || libraries::swap_in(dir, &owner, &me.uid))?;
+            forget_personal();
+            libraries::set_owner_in(dir, &me.uid);
+            Ok(())
+        })
+        .await?
+    })
+    .await?;
+    done?;
+    LIBRARY_QUESTION.store(false, std::sync::atomic::Ordering::Relaxed);
+    library_changed();
+    sync_soon();
+    Ok(())
+}
+/// What is held in memory of the files that just changed hands.
+fn forget_personal() {
+    forget_track_prefs();
+    forget_aside();
+    trail_reload();
+    clear_title_meta_cache();
+    forget_sources();
+}
+
 fn set_session(session: Session) -> Account {
     let account = session.account.clone();
+    look_at_library(&account.uid);
     {
         let _io = SESSION_IO.lock();
         // Anything still running for the earlier session must not touch this one's files.
@@ -794,6 +869,7 @@ fn forget_session_locked() {
     LAST_SYNCED.store(0, std::sync::atomic::Ordering::Relaxed);
     SYNC_KEY_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
     KEY_VERIFIED.store(false, std::sync::atomic::Ordering::Relaxed);
+    LIBRARY_QUESTION.store(false, std::sync::atomic::Ordering::Relaxed);
     save_session(None);
 }
 
@@ -1162,10 +1238,7 @@ fn item_name(sync_key: &[u8; 32], row_key: &str) -> String {
     use ring::hmac::{sign, Key, HMAC_SHA256};
     // A key of its own, so that the one that seals is used for nothing else.
     let naming = sign(&Key::new(HMAC_SHA256, sync_key), b"veylo-item-names-v4");
-    let name = sign(
-        &Key::new(HMAC_SHA256, naming.as_ref()),
-        row_key.as_bytes(),
-    );
+    let name = sign(&Key::new(HMAC_SHA256, naming.as_ref()), row_key.as_bytes());
     crate::hex(name.as_ref())[..40].to_owned()
 }
 /// How the documents of an account are named: 0 as earlier versions did, 4 as `item_name` does.
@@ -1601,12 +1674,7 @@ struct Taken {
 
 /// Opens a page. A document that is named the old way is noted to be taken down, and its row to
 /// be sent under its own name.
-fn open_page(
-    docs: &[(String, Value)],
-    sync_key: &[u8; 32],
-    horizon: i64,
-    st: &mut State,
-) -> Taken {
+fn open_page(docs: &[(String, Value)], sync_key: &[u8; 32], horizon: i64, st: &mut State) -> Taken {
     let mut page = Taken::default();
     for (name, fields) in docs {
         let mut row = match open_item_fields(fields, sync_key) {
@@ -1893,7 +1961,14 @@ impl Pass {
             let rows = |list: &str| changes[list].as_array().cloned().unwrap_or_default();
             let (media, playback) = (rows("media"), rows("playback"));
             let mut out = outgoing(&media, true, place, &self.sync_key, st, &mut gone)?;
-            out.extend(outgoing(&playback, true, place, &self.sync_key, st, &mut gone)?);
+            out.extend(outgoing(
+                &playback,
+                true,
+                place,
+                &self.sync_key,
+                st,
+                &mut gone,
+            )?);
             total += self.send(out, st, read_at).await?;
             // Everything up to the page's last row was looked at, sent or not.
             for (rows, cursor) in [
@@ -1921,19 +1996,30 @@ impl Pass {
 
         // Rows that were merged on the way in, or go under their new name: whenever they changed.
         while !st.again.is_empty() {
-            let some: Vec<(String, Value)> =
-                (st.again.iter().take(500)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let some: Vec<(String, Value)> = (st.again.iter().take(500))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             let named = |of_video: bool| -> Vec<&Value> {
                 let rows = some.iter().map(|(_, row)| row);
-                rows.filter(|r| r["video_id"].is_string() == of_video).collect()
+                rows.filter(|r| r["video_id"].is_string() == of_video)
+                    .collect()
             };
-            let changes = exec(json!({"op":"sync_changes","media_since":DONE,"playback_since":DONE,
-                "also_media":named(false),"also_playback":named(true)}))
+            let changes = exec(
+                json!({"op":"sync_changes","media_since":DONE,"playback_since":DONE,
+                "also_media":named(false),"also_playback":named(true)}),
+            )
             .await?;
             let mut out = Vec::new();
             for list in ["media", "playback"] {
                 let rows = changes[list].as_array().cloned().unwrap_or_default();
-                out.extend(outgoing(&rows, false, place, &self.sync_key, st, &mut gone)?);
+                out.extend(outgoing(
+                    &rows,
+                    false,
+                    place,
+                    &self.sync_key,
+                    st,
+                    &mut gone,
+                )?);
             }
             total += self.send(out, st, now).await?;
             for (key, _) in &some {
@@ -1959,8 +2045,9 @@ impl Pass {
 
         // Everything has its new name now: the old documents go.
         if !st.old_names.is_empty() {
-            let writes: Vec<Value> =
-                (st.old_names.iter()).map(|n| json!({"delete": n})).collect();
+            let writes: Vec<Value> = (st.old_names.iter())
+                .map(|n| json!({"delete": n}))
+                .collect();
             commit(&self.token, writes).await?;
             st.old_names.clear();
         }
@@ -1973,6 +2060,10 @@ fn wrong_key_words() -> &'static str {
 }
 
 async fn sync_now_locked() -> Result<(usize, usize)> {
+    anyhow::ensure!(
+        !library_question(),
+        tr!("First say what becomes of the library on this device.")
+    );
     // Everything below is for the session at this moment: if it changes (sign-out, another
     // account), the sync stops and writes nothing more of its own.
     let gen = SESSION_GEN.load(Acquire);
@@ -2013,6 +2104,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     st.sent_until = st.media_sent_until.min(st.playback_sent_until);
     st.last = now_secs();
     pass.save(&st)?;
+    libraries::set_owner_in(&backend().data_dir, &pass.uid);
     Ok((taken, total_sent))
 }
 
@@ -2067,10 +2159,10 @@ fn backoff_secs(failures: u32) -> u64 {
 }
 
 /// Whether to sync now, asked every five seconds: something changed here or two minutes went by,
-/// and a failure before this one was waited out. A device that needs the Recovery Key can do
-/// nothing until somebody types it (which syncs at once).
-fn is_due(wanted: bool, idle: u32, rested: bool, key_needed: bool) -> bool {
-    (wanted || idle >= 24) && rested && !key_needed
+/// and a failure before this one was waited out. A device that needs the Recovery Key, or an
+/// answer, can do nothing until somebody gives it (which syncs at once).
+fn is_due(wanted: bool, idle: u32, rested: bool, waits: bool) -> bool {
+    (wanted || idle >= 24) && rested && !waits
 }
 
 /// The app is closing, or goes to the background: what changed since the last sync goes now, for
@@ -2078,6 +2170,7 @@ fn is_due(wanted: bool, idle: u32, rested: bool, key_needed: bool) -> bool {
 pub async fn sync_before_leaving(limit: Duration) -> bool {
     if account().is_none()
         || sync_key_needed()
+        || library_question()
         || !WANTED.swap(false, std::sync::atomic::Ordering::Relaxed)
     {
         return true;
@@ -2124,7 +2217,12 @@ pub fn start_sync() {
             idle += 1;
             let wanted = WANTED.load(std::sync::atomic::Ordering::Relaxed);
             let rested = std::time::Instant::now() >= retry_at;
-            if is_due(wanted, idle, rested, sync_key_needed()) {
+            if is_due(
+                wanted,
+                idle,
+                rested,
+                sync_key_needed() || library_question(),
+            ) {
                 WANTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 idle = 0;
                 match sync_now().await {
@@ -2339,7 +2437,11 @@ fn merge_keys(
     );
     let mut prefs = serde_json::Map::new();
     let names = [&local["prefs"], &remote["prefs"]];
-    for name in names.iter().filter_map(|p| p.as_object()).flat_map(|p| p.keys()) {
+    for name in names
+        .iter()
+        .filter_map(|p| p.as_object())
+        .flat_map(|p| p.keys())
+    {
         let value = pick(
             local["prefs"].get(name),
             remote["prefs"].get(name),
@@ -2348,7 +2450,10 @@ fn merge_keys(
         prefs.insert(name.clone(), value);
     }
     out["prefs"] = Value::Object(prefs);
-    let mut tracks = remote["track_prefs"].as_object().cloned().unwrap_or_default();
+    let mut tracks = remote["track_prefs"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let chosen = |v: Option<&Value>| v.map_or(-1, |v| v["at"].as_i64().unwrap_or(0));
     for (title, mine) in local["track_prefs"].as_object().into_iter().flatten() {
         if chosen(Some(mine)) >= chosen(tracks.get(title)) {
@@ -2382,7 +2487,8 @@ fn open_keys_payload(sync_key: &[u8; 32], fields: &Value) -> KeysOpen {
     let Some(sealed) = sealed.filter(|_| version_of(fields).unwrap_or(1) >= 3) else {
         return KeysOpen::Empty;
     };
-    let opened = open_sealed(sync_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let opened =
+        open_sealed(sync_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let Some(mut payload) = opened else {
         return KeysOpen::WrongKey;
     };
@@ -2991,6 +3097,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
         !session.refresh.is_empty() && !session.account.uid.is_empty(),
         tr!("The code didn't match. Show a new one and scan it again.")
     );
+    let others = look_at_library(&session.account.uid);
     // Transfer the E2EE Sync Key before starting sync so encrypted history & add-ons open immediately.
     // The key this device had is backed up first, never overwritten.
     if let Some(code) = v["sync_key"].as_str() {
@@ -3002,7 +3109,9 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
             SYNC_KEY_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    if let Some(mut keys) = v.get("keys").filter(|k| k.is_object()).cloned() {
+    // (Into somebody else's library nothing is put: the account's own come with its first sync.)
+    let keys = v.get("keys").filter(|k| k.is_object() && !others);
+    if let Some(mut keys) = keys.cloned() {
         // A device being linked keeps its own add-ons, whatever was once removed on the other.
         if let Some(addons) = keys["addons"].as_object_mut() {
             addons.remove("removed");
@@ -3691,7 +3800,8 @@ mod tests {
         let plain = json!({"data": {"stringValue": row.to_string()}});
         assert_eq!(open_item_fields(&plain, &key), ItemOpen::Empty);
         let sealed = seal(&key, row.to_string().as_bytes()).unwrap();
-        let version = |v: &str| json!({"sealed": {"stringValue": sealed}, "v": {"integerValue": v}});
+        let version =
+            |v: &str| json!({"sealed": {"stringValue": sealed}, "v": {"integerValue": v}});
         assert_eq!(open_item_fields(&version("3"), &key), ItemOpen::Ok(row));
         assert_eq!(open_item_fields(&version("2"), &key), ItemOpen::Empty);
         // The same for the settings document, which names add-ons to install.
@@ -3749,7 +3859,8 @@ mod tests {
         let remote = json!({"stream_language": "english", "addons": {"urls": ["https://b.example/m.json", "https://a.example/m.json"]},
             "prefs": {"auto_next": true, "sub_bg": true}, "track_prefs": {"tt2": {"audio": "eng"}}});
         // Both were changed on this device since the two last agreed.
-        let last = json!({"stream_language": "english", "prefs": {"auto_next": true, "sub_scale": 1.0}});
+        let last =
+            json!({"stream_language": "english", "prefs": {"auto_next": true, "sub_scale": 1.0}});
         let merged = merge_keys(&local, &remote, None, Some(&last));
         assert_eq!(merged["stream_language"], "italian");
         assert_eq!(
@@ -3779,15 +3890,27 @@ mod tests {
             "prefs":{"audio_night_mode":false,"auto_next":true,"say_again":false},"track_prefs":{"s|tt1|x":{"audio":"eng","at":9}}});
         let merged = merge_keys(&tv, &account, None, None);
         assert_eq!(merged["stream_language"], "italian");
-        assert_eq!(merged["prefs"], json!({"audio_night_mode":true,"auto_next":false,"say_again":false}));
-        assert_eq!(merged["track_prefs"]["s|tt1|x"]["audio"], "jpn", "the later choice");
-        assert_eq!(merged["addons"]["urls"].as_array().unwrap().len(), 2, "add-ons of both");
+        assert_eq!(
+            merged["prefs"],
+            json!({"audio_night_mode":true,"auto_next":false,"say_again":false})
+        );
+        assert_eq!(
+            merged["track_prefs"]["s|tt1|x"]["audio"], "jpn",
+            "the later choice"
+        );
+        assert_eq!(
+            merged["addons"]["urls"].as_array().unwrap().len(),
+            2,
+            "add-ons of both"
+        );
     }
 
     #[test]
     fn going_back_to_the_systems_language_is_a_choice_too() {
         let mut settings = Settings::default();
-        assert!(prefs_snapshot(&settings, None).get("app_language").is_none());
+        assert!(prefs_snapshot(&settings, None)
+            .get("app_language")
+            .is_none());
         settings.app_language = Some("english".into());
         let had = prefs_snapshot(&settings, None);
         assert_eq!(had["app_language"], "english");
@@ -3795,8 +3918,13 @@ mod tests {
         let back = prefs_snapshot(&settings, Some(&had));
         assert!(back.get("app_language").is_some_and(Value::is_null));
         // And it stays said, or the next push of another device would bring the language back.
-        assert!(prefs_snapshot(&settings, Some(&back)).get("app_language").is_some());
-        assert!(back.get("max_bitrate_mbps").is_none(), "a device's own line");
+        assert!(prefs_snapshot(&settings, Some(&back))
+            .get("app_language")
+            .is_some());
+        assert!(
+            back.get("max_bitrate_mbps").is_none(),
+            "a device's own line"
+        );
     }
 
     #[test]
@@ -3816,19 +3944,29 @@ mod tests {
     fn progress_that_did_not_change_is_not_written_again() {
         let dir = temp_dir("same");
         let path = dir.join(STATE_FILE);
-        let mut st = State { uid: "a".into(), last: 1_000, ..State::default() };
+        let mut st = State {
+            uid: "a".into(),
+            last: 1_000,
+            ..State::default()
+        };
         write_state_to(&path, &st);
         std::fs::write(&path, "mine").unwrap();
         st.last = 1_120;
         write_state_to(&path, &st);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine", "only the time went by");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "mine",
+            "only the time went by"
+        );
         st.last = 1_000 + STATE_TIME_SECS;
         write_state_to(&path, &st);
         assert!(std::fs::read_to_string(&path).unwrap().contains("last"));
         st.media_sent_until = 5;
         std::fs::write(&path, "mine").unwrap();
         write_state_to(&path, &st);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("media_sent_until"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("media_sent_until"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3875,7 +4013,10 @@ mod tests {
         assert_eq!(row["updated"].as_i64(), Some(horizon));
         assert_eq!(st.seen.get(&key), Some(&stamp_of(&row)));
         assert!(st.known.contains(&key));
-        assert!(!record_pulled_row(&key, &mut row, horizon, &mut st), "no news");
+        assert!(
+            !record_pulled_row(&key, &mut row, horizon, &mut st),
+            "no news"
+        );
         // The same second, but another half of it changed: news.
         row["marks_at"] = json!(horizon - 5);
         assert!(record_pulled_row(&key, &mut row, horizon, &mut st));
@@ -3934,9 +4075,15 @@ mod tests {
         }
         /// Written after `taken`, oldest first.
         fn since(&self, taken: usize) -> Vec<(String, Value)> {
-            let mut new: Vec<_> = self.docs.iter().filter(|(_, (at, _))| *at > taken).collect();
+            let mut new: Vec<_> = self
+                .docs
+                .iter()
+                .filter(|(_, (at, _))| *at > taken)
+                .collect();
             new.sort_by_key(|(_, (at, _))| *at);
-            new.into_iter().map(|(name, (_, fields))| (name.clone(), fields.clone())).collect()
+            new.into_iter()
+                .map(|(name, (_, fields))| (name.clone(), fields.clone()))
+                .collect()
         }
         fn rows_since(&self, taken: usize) -> Vec<Value> {
             let open = |(_, fields): &(String, Value)| match open_item_fields(fields, &KEY) {
@@ -3989,7 +4136,9 @@ mod tests {
         async fn send(&mut self, cloud: &mut Cloud, meanwhile: impl FnOnce()) {
             let also = |of_video: bool| -> Vec<Value> {
                 let rows = self.st.again.values();
-                rows.filter(|r| r["video_id"].is_string() == of_video).cloned().collect()
+                rows.filter(|r| r["video_id"].is_string() == of_video)
+                    .cloned()
+                    .collect()
             };
             let changes = self
                 .run(
@@ -4019,8 +4168,13 @@ mod tests {
             self.st.again.clear();
             for (key, row) in gone {
                 let name = item_name(&KEY, &key);
-                let write = fitting_item_write("b", "u", &name, &row, &KEY).unwrap().unwrap();
-                cloud.put(&format!("b/users/u/items/{name}"), write["update"]["fields"].clone());
+                let write = fitting_item_write("b", "u", &name, &row, &KEY)
+                    .unwrap()
+                    .unwrap();
+                cloud.put(
+                    &format!("b/users/u/items/{name}"),
+                    write["update"]["fields"].clone(),
+                );
             }
             self.st.forgotten.clear();
             for name in std::mem::take(&mut self.st.old_names) {
@@ -4077,7 +4231,10 @@ mod tests {
                 let write = fitting_item_write("b", "u", &name, &row, &KEY)
                     .unwrap()
                     .unwrap();
-                cloud.put(&format!("b/users/u/items/{name}"), write["update"]["fields"].clone());
+                cloud.put(
+                    &format!("b/users/u/items/{name}"),
+                    write["update"]["fields"].clone(),
+                );
             }
             assert_eq!(a.sync(cloud).await, 2);
             assert!(a.saved().await);
@@ -4085,7 +4242,8 @@ mod tests {
             assert_eq!((cloud.len(), cloud.docs.len()), (4, 2));
             assert!(cloud.docs.keys().all(|name| {
                 let rows = cloud.rows_since(0);
-                rows.iter().any(|r| name.ends_with(&item_name(&KEY, &row_key(r))))
+                rows.iter()
+                    .any(|r| name.ends_with(&item_name(&KEY, &row_key(r))))
             }));
             a.sync(cloud).await;
             assert_eq!(cloud.len(), 4, "once");
@@ -4149,8 +4307,10 @@ mod tests {
     #[test]
     fn a_heart_given_while_a_film_plays_elsewhere_stays() {
         in_two_stores("sync-halves", async |tv, phone, cloud| {
-            let play = |at: i64| json!({"op":"progress","type":"movie","id":"tt1","addon_url":CINEMETA,
-                "position_ms":at,"duration_ms":9_000_000,"meta":{"name":"Film"}});
+            let play = |at: i64| {
+                json!({"op":"progress","type":"movie","id":"tt1","addon_url":CINEMETA,
+                "position_ms":at,"duration_ms":9_000_000,"meta":{"name":"Film"}})
+            };
             tv.run(play(600_000)).await;
             tv.sync(cloud).await;
             phone.sync(cloud).await;
@@ -4163,7 +4323,10 @@ mod tests {
             phone.sync(cloud).await;
             for device in [&*tv, &*phone] {
                 let i = device.item().await;
-                assert_eq!((i["library"].clone(), i["position_ms"].clone()), (json!(true), json!(1_800_000)));
+                assert_eq!(
+                    (i["library"].clone(), i["position_ms"].clone()),
+                    (json!(true), json!(1_800_000))
+                );
             }
             let settled = cloud.len();
             for _ in 0..3 {
@@ -4187,7 +4350,14 @@ mod tests {
             phone.sync(cloud).await;
             for device in [&*computer, &*phone] {
                 let i = device.item().await;
-                assert_eq!((i["library"].clone(), i["liked"].clone(), i["position_ms"].clone()), (json!(true), json!(1), json!(1000)));
+                assert_eq!(
+                    (
+                        i["library"].clone(),
+                        i["liked"].clone(),
+                        i["position_ms"].clone()
+                    ),
+                    (json!(true), json!(1), json!(1000))
+                );
             }
         });
     }
@@ -4199,7 +4369,9 @@ mod tests {
             a.sync(cloud).await;
             b.sync(cloud).await;
             a.film("set_library", false).await;
-            let done = a.run(json!({"op":"forget","type":"movie","id":"tt1","addon_url":CINEMETA})).await;
+            let done = a
+                .run(json!({"op":"forget","type":"movie","id":"tt1","addon_url":CINEMETA}))
+                .await;
             a.st.forgotten.push(json!({"t":"m","type":"movie","id":"tt1","addon_url":CINEMETA,"updated":done["updated"],"deleted":true}));
             a.sync(cloud).await;
             assert_eq!(cloud.docs.len(), 1);

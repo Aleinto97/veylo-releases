@@ -248,6 +248,8 @@ impl App {
             parts.join(" \u{b7} ")
         };
         let key_needed = a.snap.key_needed;
+        let question = a.snap.library_question;
+        let checking = !a.snap.key_verified && !question;
         split(
             ui,
             "account-hero",
@@ -281,6 +283,8 @@ impl App {
                             ui.label(RichText::new(&name).font(strong(15.5)).color(WHITE));
                             if key_needed {
                                 status(ui, Some(&icons::ALERT), tr!("Key needed"), Tone::Warn);
+                            } else if checking {
+                                status(ui, None, tr!("Checking your key\u{2026}"), Tone::Warn);
                             } else {
                                 status(ui, Some(&icons::LOCK), tr!("E2EE active"), Tone::Ok);
                             }
@@ -306,7 +310,7 @@ impl App {
                     tr!("Sync now")
                 };
                 if ui
-                    .add_enabled_ui(busy.is_none(), |ui| {
+                    .add_enabled_ui(busy.is_none() && !question, |ui| {
                         activate(pill(ui, MIST, small(label, &icons::REFRESH)))
                     })
                     .inner
@@ -315,10 +319,34 @@ impl App {
                 }
             },
         );
+        if question {
+            rule(ui);
+            row(
+                ui,
+                "account-library",
+                tr!("Whose library is this?"),
+                tr!("The library and add-ons on this device belong to another account. Keep them apart and yours takes their place here (theirs is back when they sign in again), or add them to your account and to all your devices."),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    ui.add_enabled_ui(busy.is_none(), |ui| {
+                        let apart = small(tr!("Keep apart"), &icons::CHECK).look(Look::Accent);
+                        if activate(pill(ui, MIST, apart)) {
+                            a.keep_libraries_apart();
+                        }
+                        let join = Pill::new(tr!("Add to mine")).size(Size::Small);
+                        if activate(pill(ui, MIST, join)) {
+                            a.join_library();
+                        }
+                    });
+                },
+            );
+        }
         rule(ui);
         // The end-to-end encryption key.
         let about = if key_needed {
             tr!("This account has encrypted cloud data (library, settings and add-ons) from another device. Enter its Recovery Key below to unlock and install them here.")
+        } else if checking || question {
+            tr!("Your key is still to be checked against your account. It can be shown and handed on once this device has synced.")
         } else {
             tr!("Library, progress, likes, preferences and add-ons are AES-256-GCM encrypted on this device. Keep a copy of your Recovery Key for new devices.")
         };

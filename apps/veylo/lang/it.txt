@@ -660,8 +660,6 @@ Subtitle language
 = Lingua dei sottotitoli
 The language to look for first when you search for subtitles.
 = La lingua da cercare per prima quando cerchi i sottotitoli.
-Couldn’t save the subtitle language.
-= Non è stato possibile salvare la lingua dei sottotitoli.
 Cap Smart Play stream bitrate. Auto matches your connection (recently ~{:.0} Mbps).
 = Limita il bitrate delle fonti scelte da Riproduci. Auto si adatta alla tua connessione (di recente ~{:.0} Mbps).
 Cap Smart Play stream bitrate. Auto matches your connection speed.
@@ -2210,6 +2208,22 @@ Couldn't reach Veylo's accounts. Check your connection and try again.
 = Gli account di Veylo non rispondono. Controlla la connessione e riprova.
 Veylo's accounts are busy. Try again in a moment.
 = Il servizio degli account di Veylo è occupato. Riprova tra un momento.
+First say what becomes of the library on this device.
+= Prima scegli che cosa fare della libreria su questo dispositivo.
+Whose library is this?
+= Di chi è questa libreria?
+The library and add-ons on this device belong to another account. Keep them apart and yours takes their place here (theirs is back when they sign in again), or add them to your account and to all your devices.
+= La libreria e gli add-on su questo dispositivo sono di un altro account. Tienili separati e qui arriva la tua (la loro torna quando rientrano), oppure aggiungili al tuo account e a tutti i tuoi dispositivi.
+Keep apart
+= Tieni separate
+Add to mine
+= Aggiungi alla mia
+Your own library is here now.
+= Ora qui c’è la tua libreria.
+Checking your key…
+= Verifico la chiave…
+Your key is still to be checked against your account. It can be shown and handed on once this device has synced.
+= La chiave va ancora confrontata con il tuo account. Si potrà vedere e trasferire dopo la prima sincronizzazione di questo dispositivo.
 Google sign-in isn't set up in this build
 = In questa versione l’accesso con Google non è configurato
 Not signed in

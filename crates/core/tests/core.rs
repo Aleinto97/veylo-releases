@@ -2071,3 +2071,27 @@ async fn play_never_waits_behind_details() {
     assert!(started.elapsed() < std::time::Duration::from_millis(900));
     while asked.join_next().await.is_some() {}
 }
+
+#[tokio::test]
+async fn another_store_takes_this_ones_place_while_the_app_runs() {
+    let d = Data::new();
+    let core = d.core();
+    let save = json!({"op":"set_library","type":"movie","id":"tt1","addon_url":"https://a.test/manifest.json","saved":true});
+    core.execute(save).await.unwrap();
+    let (here, aside) = (d.0.join("core.sqlite3"), d.0.join("anna.sqlite3"));
+    let saved = |core: Core| async move {
+        core.execute(json!({"op":"library"})).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    core.reopen(&d.0, || Ok(std::fs::rename(&here, &aside)?))
+        .unwrap();
+    assert_eq!(saved(core.clone()).await, 0);
+    // A swap that fails leaves the store it had.
+    let failed = core.reopen(&d.0, || anyhow::bail!("no room"));
+    assert!(failed.is_err());
+    core.reopen(&d.0, || Ok(std::fs::rename(&aside, &here)?))
+        .unwrap();
+    assert_eq!(saved(core.clone()).await, 1);
+}

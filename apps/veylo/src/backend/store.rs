@@ -383,7 +383,9 @@ fn read_settings_from(dir: &std::path::Path) -> (Settings, bool) {
     let (v, lost) = match read_json(&path) {
         Ok(v) => (v.unwrap_or_default(), false),
         Err(why) => {
-            record_diag_line(&format!("settings.json could not be read ({why}); kept aside"));
+            record_diag_line(&format!(
+                "settings.json could not be read ({why}); kept aside"
+            ));
             let aside = dir.join("settings.json.unreadable");
             if std::fs::copy(&path, &aside).is_err() {
                 let _ = std::fs::rename(&path, &aside);
@@ -625,7 +627,10 @@ const TRACK_PREFS_MAX: usize = 400;
 fn drop_oldest_prefs(map: &mut HashMap<String, TrackPref>, spare: Option<&str>) {
     while map.len() > TRACK_PREFS_MAX {
         let titles = map.iter().filter(|(k, _)| Some(k.as_str()) != spare);
-        let Some(oldest) = titles.min_by_key(|(k, p)| (p.at, *k)).map(|(k, _)| k.clone()) else {
+        let Some(oldest) = titles
+            .min_by_key(|(k, p)| (p.at, *k))
+            .map(|(k, _)| k.clone())
+        else {
             return;
         };
         map.remove(&oldest);
@@ -663,6 +668,13 @@ fn ensure_track_prefs_loaded() {
     let loaded = read_track_prefs_from(&track_prefs_path());
     if let Ok(mut guard) = TRACK_PREFS.lock() {
         guard.get_or_insert(loaded);
+    }
+}
+
+/// The file is another one now.
+pub(super) fn forget_track_prefs() {
+    if let Ok(mut prefs) = TRACK_PREFS.lock() {
+        *prefs = None;
     }
 }
 
@@ -725,7 +737,10 @@ pub(super) fn merge_track_prefs_value(v: &Value) {
     for (k, entry) in remote {
         let pref = TrackPref::parse(entry);
         // The choice made last, on whichever device.
-        if map.get(k).is_none_or(|mine| mine.at <= pref.at && *mine != pref) {
+        if map
+            .get(k)
+            .is_none_or(|mine| mine.at <= pref.at && *mine != pref)
+        {
             map.insert(k.clone(), pref);
             changed = true;
         }
@@ -1172,8 +1187,9 @@ pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
         // One JSON text, or several pasted one after the other (Trakt has a file for films and
         // one for series). Half a file is refused: taken for a list of ids, its series and
         // episodes would become films somebody watched.
-        let parts: std::result::Result<Vec<Value>, _> =
-            serde_json::Deserializer::from_str(text).into_iter().collect();
+        let parts: std::result::Result<Vec<Value>, _> = serde_json::Deserializer::from_str(text)
+            .into_iter()
+            .collect();
         for part in parts.unwrap_or_default() {
             json_titles(&part, &mut found);
         }
@@ -2083,7 +2099,10 @@ mod tests {
         let films = "[\n {\n \"last_watched_at\": \"2024-01-01T00:00:00Z\",\n \"movie\": {\"title\":\"Dune\",\"ids\":{\"imdb\":\"tt1160419\"}}\n }\n]";
         let shows = "[\n {\n \"last_watched_at\": \"2024-01-01T00:00:00Z\",\n \"show\": {\"title\":\"Severance\",\"ids\":{\n\"imdb\": \"tt11280740\"}}\n }\n]";
         let both = parse_watch_history_import(&format!("{films}\n{shows}"));
-        let kinds: Vec<(&str, &str)> = both.iter().map(|t| (t.kind.as_str(), t.id.as_str())).collect();
+        let kinds: Vec<(&str, &str)> = both
+            .iter()
+            .map(|t| (t.kind.as_str(), t.id.as_str()))
+            .collect();
         assert_eq!(kinds, [("movie", "tt1160419"), ("series", "tt11280740")]);
         let named = format!(r#"{{"movies":{films},"shows":{shows}}}"#);
         assert_eq!(parse_watch_history_import(&named).len(), 2);
@@ -2124,9 +2143,14 @@ mod tests {
 
     #[test]
     fn the_oldest_choice_of_tracks_goes_when_there_are_too_many() {
-        let pref = |at: i64| TrackPref { sub_off: true, at, ..TrackPref::default() };
-        let mut map: HashMap<String, TrackPref> =
-            (0..=TRACK_PREFS_MAX as i64).map(|n| (format!("series|tt{n}|x"), pref(1000 - n))).collect();
+        let pref = |at: i64| TrackPref {
+            sub_off: true,
+            at,
+            ..TrackPref::default()
+        };
+        let mut map: HashMap<String, TrackPref> = (0..=TRACK_PREFS_MAX as i64)
+            .map(|n| (format!("series|tt{n}|x"), pref(1000 - n)))
+            .collect();
         drop_oldest_prefs(&mut map, None);
         assert_eq!(map.len(), TRACK_PREFS_MAX);
         assert!(!map.contains_key(&format!("series|tt{TRACK_PREFS_MAX}|x")));
@@ -2137,12 +2161,17 @@ mod tests {
     fn a_report_holds_no_folder_key_or_title() {
         let clean = |line: &str| redact_diagnostic(line);
         let folders = [r"C:\Users\Mario Rossi".to_owned()];
-        let line = r#"open C:\Users\Mario Rossi\AppData\x and path: "C:\\Users\\Mario Rossi\\AppData""#;
+        let line =
+            r#"open C:\Users\Mario Rossi\AppData\x and path: "C:\\Users\\Mario Rossi\\AppData""#;
         let out = without_folders(line, &folders);
         assert!(!out.contains("Rossi"), "{out}");
         let out = clean(r#"path: "C:\\Users\\mrossi\\AppData\\Veylo""#);
         assert!(!out.contains("mrossi"), "{out}");
-        for line in ["x|torbox=abcdef0123456789|y", "premiumize=abcdefgh12345678", "|debridlink%3Dqwerty12"] {
+        for line in [
+            "x|torbox=abcdef0123456789|y",
+            "premiumize=abcdefgh12345678",
+            "|debridlink%3Dqwerty12",
+        ] {
             let out = clean(line);
             assert!(!out.contains("abcdef") && !out.contains("qwerty"), "{out}");
         }

@@ -335,11 +335,22 @@ extern "system" fn save_now(_env: *mut std::ffi::c_void, _class: *mut std::ffi::
             crate::backend::flush_writes();
             if let Ok(runtime) = crate::backend::runtime() {
                 runtime.block_on(crate::backend::flush_progress());
+                let _ = done.send(());
+                // The rest of the time there is, for the device the film goes on with.
+                let limit = std::time::Duration::from_secs(2);
+                runtime.block_on(crate::backend::sync_before_leaving(limit));
             }
             let _ = done.send(());
         });
     if started.is_ok() {
-        let _ = saved.recv_timeout(std::time::Duration::from_secs(2));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Saved, then sent.
+        for _ in 0..2 {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if saved.recv_timeout(left).is_err() {
+                return;
+            }
+        }
     }
 }
 

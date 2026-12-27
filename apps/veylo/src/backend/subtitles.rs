@@ -326,7 +326,7 @@ pub async fn online_subtitles(
 }
 
 /// The subtitle language to rank first for a video: the one remembered for this title (what the
-/// viewer last picked in the player), else the Audio-language setting's.
+/// viewer last picked in the player), else the one chosen in Settings, else the audio's.
 fn preferred_subtitle_language(kind: &str, video_id: &str) -> Option<String> {
     // A series' video id is "<title id>:<season>:<episode>" ("kitsu:<id>:<episode>" for anime).
     let parts: Vec<&str> = video_id.split(':').collect();
@@ -339,7 +339,11 @@ fn preferred_subtitle_language(kind: &str, video_id: &str) -> Option<String> {
         .and_then(|p| p.sub_lang)
         .map(|code| crate::engine::language_name(&code))
         .filter(|l| !l.is_empty());
-    remembered.or_else(|| stream_language().map(|k| subtitle_language_of(&k)))
+    let chosen = shared_settings().subtitle_language.clone();
+    remembered.or_else(|| {
+        let key = chosen.or_else(stream_language)?;
+        Some(subtitle_language_of(&key))
+    })
 }
 
 /// "Portuguese (Brazil)" is "Portuguese": the base language name, lower case, without a region.

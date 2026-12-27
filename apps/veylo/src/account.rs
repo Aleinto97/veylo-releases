@@ -233,6 +233,10 @@ pub struct Snapshot {
     pub account: Option<Account>,
     /// The account's encrypted data needs another device's Recovery Key here.
     pub key_needed: bool,
+    /// This device's key is known to be the account's.
+    pub key_verified: bool,
+    /// The library here is another account's: what becomes of it is asked first.
+    pub library_question: bool,
     pub last_synced: i64,
     /// Goes up when a sync brought something here.
     pub revision: u64,
@@ -245,6 +249,8 @@ impl Snapshot {
             available: backend::accounts_available(),
             google: backend::google_available(),
             key_needed: account.is_some() && backend::sync_key_needed(),
+            key_verified: account.is_some() && backend::sync_key_verified(),
+            library_question: account.is_some() && backend::library_question(),
             last_synced: if account.is_some() {
                 backend::last_synced()
             } else {
@@ -284,6 +290,7 @@ pub enum Busy {
     Offer,
     Answer,
     Delete,
+    Library,
 }
 
 /// An active sign-in offer (either a browser/phone QR relay or a Veylo device-link code), its
@@ -349,6 +356,8 @@ enum Done {
     Waiting(u64, Option<String>),
     Answered(Result<()>),
     Deleted(Result<()>),
+    /// The other account's library was put away.
+    Apart(Result<()>),
 }
 
 /// What changed on the last `poll()`, so the app refreshes only what moved.
@@ -358,6 +367,8 @@ pub struct PollUpdate {
     pub library: bool,
     /// Settings or add-ons arrived from sync (reload providers and refresh catalogs).
     pub config: bool,
+    /// The whole library is another viewer's now: nothing of the last one stays on screen.
+    pub viewer: bool,
 }
 
 pub struct AccountState {
@@ -522,6 +533,7 @@ impl AccountState {
             let u = self.apply(done);
             update.library |= u.library;
             update.config |= u.config;
+            update.viewer |= u.viewer;
         }
         if self.read_at.is_none_or(|t| t.elapsed() >= REFRESH) {
             update.library |= self.reread();
@@ -730,6 +742,18 @@ impl AccountState {
                     }
                     Err(e) => self.problem = Some(words(&e)),
                 }
+            }
+            Done::Apart(result) => {
+                self.busy = None;
+                match result {
+                    Ok(()) => {
+                        self.problem = None;
+                        self.note = Some(tr!("Your own library is here now.").into());
+                        (update.library, update.config, update.viewer) = (true, true, true);
+                    }
+                    Err(e) => self.problem = Some(words(&e)),
+                }
+                self.reread();
             }
             Done::Deleted(result) => {
                 self.busy = None;
@@ -941,8 +965,25 @@ impl AccountState {
         });
     }
 
+    /// The library on this device, another account's, joins this one.
+    pub fn join_library(&mut self) {
+        if self.idle() {
+            backend::join_library();
+            self.reread();
+            self.sync_now();
+        }
+    }
+    /// It is put away, and this account's own takes its place.
+    pub fn keep_libraries_apart(&mut self) {
+        if self.idle() {
+            self.spawn(Some(Busy::Library), async {
+                Done::Apart(backend::keep_libraries_apart().await)
+            });
+        }
+    }
+
     pub fn sync_now(&mut self) {
-        if !self.idle() || !self.signed_in() {
+        if !self.idle() || !self.signed_in() || self.snap.library_question {
             return;
         }
         self.spawn(Some(Busy::Sync), async {
@@ -1143,6 +1184,8 @@ mod tests {
                 provider: provider.into(),
             }),
             key_needed: false,
+            key_verified: true,
+            library_question: false,
             last_synced: 100,
             revision: 0,
         }

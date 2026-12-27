@@ -144,34 +144,12 @@ fn parse_bitrate_key(key: &str) -> Option<u32> {
         .find(|(k, _, _)| *k == key)
         .and_then(|(_, _, v)| *v)
 }
-/// The file that keeps the subtitle language: Settings has no field for it, so it sits beside
-/// `reduce-motion`. Empty or missing means the audio language is used.
-const SUBTITLE_LANGUAGE_FILE: &str = "subtitle-language";
-
 /// Every language the add-ons know, as (key, name).
 fn language_choices() -> Vec<(String, String)> {
     crate::addons::LANGUAGES
         .iter()
         .map(|l| (l.key.to_owned(), say(l.label).to_owned()))
         .collect()
-}
-/// The preferred subtitle language (a key of `addons::LANGUAGES`), `None` for the audio language.
-pub(in crate::app) fn subtitle_language() -> Option<String> {
-    subtitle_language_in(&backend::backend_data_dir())
-}
-fn subtitle_language_in(dir: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(SUBTITLE_LANGUAGE_FILE)).ok()?;
-    let key = text.trim();
-    crate::addons::language(key).map(|l| l.key.to_owned())
-}
-fn set_subtitle_language(language: Option<&str>) -> std::io::Result<()> {
-    set_subtitle_language_in(&backend::backend_data_dir(), language)
-}
-fn set_subtitle_language_in(dir: &std::path::Path, language: Option<&str>) -> std::io::Result<()> {
-    let key = language
-        .filter(|k| crate::addons::language(k).is_some())
-        .unwrap_or("");
-    backend::write_private_file(&dir.join(SUBTITLE_LANGUAGE_FILE), key.as_bytes())
 }
 /// The name shown for a stored choice, or the first option's when it is unknown.
 fn choice_name<'a>(options: &'a [(String, String)], key: &str) -> &'a str {
@@ -1660,7 +1638,7 @@ impl App {
         rule(ui);
         let mut subtitles = vec![(String::new(), tr!("Same as audio").to_owned())];
         subtitles.extend(languages);
-        let now = subtitle_language().unwrap_or_default();
+        let now = cfg.subtitle_language.clone().unwrap_or_default();
         if let Some(key) = choice_row(
             ui,
             "subtitle-language",
@@ -1669,10 +1647,7 @@ impl App {
             &subtitles,
             &now,
         ) {
-            let choice = Some(key.as_str()).filter(|k| !k.is_empty());
-            if set_subtitle_language(choice).is_err() {
-                self.notify(tr!("Couldn\u{2019}t save the subtitle language."));
-            }
+            backend::update_settings(|s| s.subtitle_language = Some(key).filter(|k| !k.is_empty()));
         }
         rule(ui);
         let br_opts: Vec<(String, String)> = BITRATES
@@ -2181,10 +2156,7 @@ impl App {
         ui.data_mut(|d| d.insert_temp(arm_id, armed));
         if do_reset {
             crate::brain::reset();
-            self.brain = None;
-            self.untaught.clear();
-            self.duel.reset();
-            self.programme = None;
+            self.forget_taste();
             self.rank();
             self.notify(tr!("Learned taste reset."));
         }
@@ -3112,19 +3084,6 @@ mod tests {
         assert_eq!(saved["auto_skip_intro"], false);
         assert_eq!(saved["rust_hdr_tone_map"], "hable");
         assert_eq!(saved["rust_output_gamut"], "p3");
-    }
-    #[test]
-    fn subtitle_language_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(subtitle_language_in(dir.path()), None);
-        set_subtitle_language_in(dir.path(), Some("french")).unwrap();
-        assert_eq!(subtitle_language_in(dir.path()).as_deref(), Some("french"));
-        // An unknown key is stored as "same as audio".
-        set_subtitle_language_in(dir.path(), Some("klingon")).unwrap();
-        assert_eq!(subtitle_language_in(dir.path()), None);
-        set_subtitle_language_in(dir.path(), Some("german")).unwrap();
-        set_subtitle_language_in(dir.path(), None).unwrap();
-        assert_eq!(subtitle_language_in(dir.path()), None);
     }
     #[test]
     fn language_choices_are_known_and_named() {
