@@ -46,7 +46,7 @@ use crate::{
     light::LAMP,
 };
 use crate::{
-    playback,
+    playback::{self, config::SubtitlePlan},
     presenter::{FallbackPicture, PresenterCounters, VideoPresenter, FALLBACK_MAX_WIDTH},
 };
 use appearance::{Adjust, Appearance, CaptionColor, Step};
@@ -1521,7 +1521,7 @@ impl Session {
     /// The sound and the subtitles a film begins with, once its tracks are known: what was chosen
     /// for the title before, else by the languages in Settings.
     fn choose_tracks(&mut self, s: &EngineState, ctx: &egui::Context) {
-        use playback::config::{self, SubtitlePlan};
+        use playback::config;
         if self.languages_applied || !s.loaded || s.audio_tracks.is_empty() {
             return;
         }
@@ -1581,9 +1581,14 @@ impl Session {
                 (plan, by_settings.and_then(crate::addons::language))
             }
         };
-        let label = lang.map_or(tr!("On"), |l| say(l.label));
+        // A film from the disk with a file of its name beside it: somebody put it there to be read.
+        let beside = source.is_none() && self.lineup.captions.is_some() && !pref.sub_off;
+        let shown = beside_too(plan, beside);
+        let label = lang
+            .filter(|_| shown == plan)
+            .map_or(tr!("On"), |l| say(l.label));
         let mut told = None;
-        match plan {
+        match shown {
             SubtitlePlan::Nothing | SubtitlePlan::Off => {}
             SubtitlePlan::Embedded(id) => {
                 let _ = handle.send(Cmd::SelectSubtitle(Some(id)));
@@ -1600,7 +1605,7 @@ impl Session {
                 told = Some(tr!("Subtitles: {label}"));
             }
             SubtitlePlan::Download | SubtitlePlan::DownloadForced => {
-                let forced = plan == SubtitlePlan::DownloadForced;
+                let forced = shown == SubtitlePlan::DownloadForced;
                 let marked = lang.filter(|_| forced);
                 if let Some(id) = marked.and_then(|l| config::may_mark_forced(&subtitles, l.key)) {
                     // (Until there is a file with them, if any.)
@@ -2059,10 +2064,15 @@ impl Session {
                 );
                 // Like picking a row: a download still on its way is dropped.
                 self.online.cancel_selection();
-                if enable {
+                // The film brings none, but there is a file beside it.
+                let none = s.subtitle_tracks.is_empty() && !s.has_external_subtitle;
+                let beside = self.lineup.captions.clone().filter(|_| none);
+                if enable || beside.is_some() {
                     send(Cmd::SetSubtitleEnabled(true))
                 }
-                if next {
+                if let Some(file) = beside {
+                    send(Cmd::LoadExternalSubtitle(file.into()))
+                } else if next {
                     send(Cmd::NextSubtitleTrack)
                 }
             }
@@ -2378,7 +2388,8 @@ impl Session {
         let shown_pos = self.pending_seek.map_or(s.position_secs, |p| p.0);
         let long = s.duration_secs >= 3600.;
         let speed_label = format!("{}×", s.speed);
-        let mut avail = avail(s, self.source.is_some(), cfg!(target_os = "android"));
+        let more = self.source.is_some() || self.lineup.captions.is_some();
+        let mut avail = avail(s, more, cfg!(target_os = "android"));
         avail.sources = self.lineup.sources.has_alternatives();
         avail.episodes = self.lineup.episodes.len() > 1;
         avail.clips = self.lineup.clips.has_alternatives();
@@ -4439,6 +4450,14 @@ fn nothing_new(reported: f64, position: f64, watched: f64, paused: bool) -> bool
 fn with_meta(sent: bool, last: bool) -> bool {
     !sent || last
 }
+/// What a film begins with where a file of subtitles lies `beside` it on the disk: that one, unless
+/// its sound is known to need none.
+fn beside_too(plan: SubtitlePlan, beside: bool) -> SubtitlePlan {
+    match plan {
+        SubtitlePlan::Nothing | SubtitlePlan::Off if beside => SubtitlePlan::Download,
+        plan => plan,
+    }
+}
 /// The C key: `(enable, next)`. Turning disabled subtitles back on shows the
 /// selected track before cycling to another one.
 fn subtitle_key(enabled: bool, has_source: bool) -> (bool, bool) {
@@ -5404,6 +5423,19 @@ mod tests {
         assert!(!g.pause && !g.letters);
     }
 
+    /// Regression: "Film.srt" beside a film whose sound does not say its language was never shown,
+    /// and there was no button to choose it with.
+    #[test]
+    fn a_file_beside_a_film_is_there_to_be_read() {
+        use super::{beside_too, playback::config::SubtitlePlan as Plan};
+        assert_eq!(beside_too(Plan::Nothing, true), Plan::Download);
+        assert_eq!(beside_too(Plan::Off, true), Plan::Download);
+        assert_eq!(beside_too(Plan::Nothing, false), Plan::Nothing);
+        for plan in [Plan::Embedded(3), Plan::DownloadForced, Plan::Download] {
+            assert_eq!(beside_too(plan, true), plan);
+        }
+    }
+
     #[test]
     fn subtitle_key_reenables_before_cycling() {
         assert_eq!(super::subtitle_key(true, true), (false, true));
@@ -5755,12 +5787,16 @@ mod tests {
             "Dynamic peak",
             "Contrast recovery",
             "Perceptual gamut (Oklab)",
-            "Output gamut",
             "SSD ring cache (256 MiB)",
             "Parallel HTTP boost",
         ] {
             let _ = row(&rows, label);
         }
+        // (Windows and macOS see to the screen's colours themselves.)
+        assert_eq!(
+            rows.iter().any(|r| r.label == "Output gamut"),
+            !crate::playback::config::SYSTEM_MANAGES_COLOURS
+        );
         // Reset shows once something changed.
         assert!(!rows.iter().any(|r| r.label == "Reset picture"));
         assert!(picture_rows(&a, &prefs)

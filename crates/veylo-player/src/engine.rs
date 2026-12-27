@@ -11846,7 +11846,10 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
                     assert!(!available.contains(&label), "{label}: {}", dec.name());
                 }
                 Ok((dec, false)) => {
-                    assert!(dec.name().starts_with("sw-"), "{}", dec.name());
+                    // (macOS's own says so at the end.)
+                    let name = dec.name();
+                    let ours = name.starts_with("sw-") || name.ends_with("(software)");
+                    assert!(ours, "{name}");
                     assert!(available.contains(&label));
                 }
                 Err(e) => assert!(!available.contains(&label), "{label}: {e}"),

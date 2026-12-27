@@ -10,7 +10,7 @@ From this directory, with a recent stable Rust toolchain, run
 cargo run --release --locked
 ```
 
-Open a local film by dropping it onto the window, entering its path or address in Settings, or supplying its path as the first argument. For a reproducible picture test, run
+Open a local film by dropping it onto the window, entering its path in Settings, or supplying its path as the first argument. For a reproducible picture test, run
 
 ```sh
 cargo run --release --locked -- assets/colour-bars.mp4

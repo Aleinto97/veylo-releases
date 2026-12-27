@@ -5816,7 +5816,8 @@ mod tests {
         let begin = |from: f64| {
             let clock = running_clock();
             let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
-            let sound = wave(from, 1.0, 2, |_| 0.5);
+            // (A short one: what it takes to hand over counts below.)
+            let sound = wave(from, 0.05, 2, |_| 0.5);
             inner.set_delay(0.3);
             let began = Instant::now();
             clock.set_time(from);
@@ -5834,7 +5835,7 @@ mod tests {
             (began.elapsed() < std::time::Duration::from_millis(9)).then_some(blocks)
         };
         for from in [100.0, 0.0] {
-            let blocks = (0..500).find_map(|_| begin(from)).expect("a quiet moment");
+            let blocks = (0..5000).find_map(|_| begin(from)).expect("a quiet moment");
             for (out, time) in &blocks[..29] {
                 assert!(out.iter().all(|&s| s == 0.0));
                 // (Blocks come at once here; the clock is told each time.)

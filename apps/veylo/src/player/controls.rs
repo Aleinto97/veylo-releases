@@ -342,12 +342,12 @@ impl NextKind {
     }
 }
 
-/// Audio needs a track; subtitles a track, a loaded file or a film to search
-/// for online; chapters at least two; shortcuts a keyboard (not a phone).
-pub(super) fn avail(s: &EngineState, online: bool, android: bool) -> Avail {
+/// Audio needs a track; subtitles a track, a loaded file or `more` to choose from (a film to
+/// search for online, a file beside it); chapters at least two; shortcuts a keyboard (not a phone).
+pub(super) fn avail(s: &EngineState, more: bool, android: bool) -> Avail {
     Avail {
         audio: !s.audio_tracks.is_empty(),
-        subtitles: !s.subtitle_tracks.is_empty() || s.has_external_subtitle || online,
+        subtitles: !s.subtitle_tracks.is_empty() || s.has_external_subtitle || more,
         chapters: s.chapters.len() >= 2,
         shortcuts: !android,
         ..Avail::default()
