@@ -329,8 +329,10 @@ pub(super) enum Listing {
     /// It is here, with where it is loaded again from when it grows.
     Here(Box<MediaPlaylist>, Option<Location>),
     /// It has to be found out from the file (a DASH `SegmentBase`).
-    Asked(Arc<dyn Fn(&mut Fetcher) -> Result<MediaPlaylist> + Send + Sync>),
+    Asked(Arc<Ask>),
 }
+/// Finds out from the file what a playlist would say.
+type Ask = dyn Fn(&mut Fetcher) -> Result<MediaPlaylist> + Send + Sync;
 
 impl fmt::Debug for Listing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -441,7 +443,8 @@ impl Fetcher {
         let what = format!("{} {what}", self.kind);
         match loc {
             Location::Path(p) => {
-                let failed = |e: std::io::Error| err(format!("{what} cannot be read: {}", e.kind()));
+                let failed =
+                    |e: std::io::Error| err(format!("{what} cannot be read: {}", e.kind()));
                 let mut file = std::fs::File::open(p).map_err(failed)?;
                 let mut bytes = Vec::new();
                 let most = range.map_or(limit, |r| r.length);
@@ -562,12 +565,15 @@ fn is_gone(e: &PlayerError) -> bool {
 // The loader's work
 // ---------------------------------------------------------------------------
 
+/// An initialisation section and its bytes.
+type Init = (Arc<InitSection>, Arc<Vec<u8>>);
+
 /// What the streams of one film share.
 #[derive(Default)]
 struct Common {
     /// Keys by URI. Never logged.
     keys: Mutex<HashMap<Location, [u8; 16]>>,
-    inits: Mutex<VecDeque<(Arc<InitSection>, Arc<Vec<u8>>)>>,
+    inits: Mutex<VecDeque<Init>>,
     #[cfg(test)]
     key_fetches: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -585,12 +591,16 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Common {
     fn init(&self, of: &InitSection) -> Option<Arc<Vec<u8>>> {
         let inits = locked(&self.inits);
-        inits.iter().find(|(i, _)| **i == *of).map(|i| Arc::clone(&i.1))
+        inits
+            .iter()
+            .find(|(i, _)| **i == *of)
+            .map(|i| Arc::clone(&i.1))
     }
 
     fn keep_init(&self, of: &Arc<InitSection>, bytes: Vec<u8>) -> Arc<Vec<u8>> {
         #[cfg(test)]
-        self.init_fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.init_fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bytes = Arc::new(bytes);
         let mut inits = locked(&self.inits);
         inits.push_back((Arc::clone(of), Arc::clone(&bytes)));
@@ -602,7 +612,8 @@ impl Common {
 
     fn keep_key(&self, uri: &Location, bytes: &[u8]) -> Result<[u8; 16]> {
         #[cfg(test)]
-        self.key_fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.key_fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let key: [u8; 16] = bytes.try_into().map_err(|_| {
             err(format!(
                 "AES-128 key from {} has {} bytes, expected 16",
@@ -684,7 +695,10 @@ impl ChangePoint {
     /// first one, and the segment that holds it. A live list is moved onto
     /// the film's time. `None`: a live one that does not list it yet.
     fn place(&self, list: &mut MediaPlaylist) -> Result<Option<(usize, usize)>> {
-        let &(start, sequence) = self.bounds.first().ok_or_else(|| err("nothing is left to play"))?;
+        let &(start, sequence) = self
+            .bounds
+            .first()
+            .ok_or_else(|| err("nothing is left to play"))?;
         if list.segments.is_empty() {
             return Err(err("the list of another quality is empty"));
         }
@@ -700,7 +714,9 @@ impl ChangePoint {
                 list.segments.iter().position(same)
             };
             let bounds = self.bounds.iter().enumerate();
-            let common = bounds.filter_map(|(k, b)| begins(b.0).map(|i| (k, i))).next();
+            let common = bounds
+                .filter_map(|(k, b)| begins(b.0).map(|i| (k, i)))
+                .next();
             common.unwrap_or_else(|| (0, list.segment_at(start)))
         } else {
             let Some(i) = list.segments.iter().position(|s| s.sequence == sequence) else {
@@ -773,7 +789,15 @@ impl Worker {
         let load_init = init.filter(|_| init_here.is_none()).map(|i| {
             let range = i.byte_range;
             let what = "init section";
-            Beside::fetch(&self.fetcher, &i.location, &i.mirrors, range, what, MAX_INIT_BYTES, job)
+            Beside::fetch(
+                &self.fetcher,
+                &i.location,
+                &i.mirrors,
+                range,
+                what,
+                MAX_INIT_BYTES,
+                job,
+            )
         });
         let mut keys: Vec<&SegmentKey> = seg.key.as_deref().into_iter().collect();
         if load_init.is_some() {
@@ -841,14 +865,20 @@ impl Worker {
             if !self.fetcher.http.sleep(wait, Some(job)) {
                 return Err(crate::io::net::cancelled("live playlist"));
             }
-            let list = self.fetcher.playlist(&live.from, "live playlist", Some(job))?;
+            let list = self
+                .fetcher
+                .playlist(&live.from, "live playlist", Some(job))?;
             let loaded = Instant::now();
             let new = list.follows(live.after);
             let (ended, target_now) = (list.ended, list.target_duration);
             let mut next: Vec<Wanted<Job>> = Vec::new();
             let mut last = live.after;
             // (What does not follow on is the reader's to see.)
-            for s in list.segments.iter().skip(new.unwrap_or(list.segments.len())) {
+            for s in list
+                .segments
+                .iter()
+                .skip(new.unwrap_or(list.segments.len()))
+            {
                 last = s.sequence;
                 let mut s = s.clone();
                 s.variant = live.variant;
@@ -858,7 +888,11 @@ impl Worker {
                 if new.is_some() && !ended {
                     let live = LiveJob {
                         after: last,
-                        target: if target_now > 0.0 { target_now } else { live.target },
+                        target: if target_now > 0.0 {
+                            target_now
+                        } else {
+                            live.target
+                        },
                         loaded,
                         ..live.clone()
                     };
@@ -901,8 +935,16 @@ impl Worker {
                 at: change.point.at + skip,
                 index,
             },
-            Ok(None) => News::NoChange { asked, to, error: None },
-            Err(e) => News::NoChange { asked, to, error: Some(e) },
+            Ok(None) => News::NoChange {
+                asked,
+                to,
+                error: None,
+            },
+            Err(e) => News::NoChange {
+                asked,
+                to,
+                error: Some(e),
+            },
         }
     }
 }
@@ -984,7 +1026,10 @@ impl MediaPlaylist {
     /// Index of the first segment after number `after`. `None`: this list
     /// does not go on from there (the stream left us behind, or began anew).
     fn follows(&self, after: u64) -> Option<usize> {
-        let (first, last) = (self.segments.first()?.sequence, self.segments.last()?.sequence);
+        let (first, last) = (
+            self.segments.first()?.sequence,
+            self.segments.last()?.sequence,
+        );
         // Back by more than its own length: no old copy (a load or two
         // behind), the numbers began again.
         let window = self.segments.len() as u64;
@@ -1046,7 +1091,12 @@ enum Heard {
     /// The live stream went on without us, or began anew.
     Jump,
     /// Another quality takes over, or does not (`false`) for now or for good.
-    Changed { to: usize, taken: bool, error: Option<String>, lasting: bool },
+    Changed {
+        to: usize,
+        taken: bool,
+        error: Option<String>,
+        lasting: bool,
+    },
 }
 
 /// What a lane is made with.
@@ -1152,16 +1202,33 @@ impl Lane {
                 // another change there.)
                 News::Change { asked, .. } | News::NoChange { asked, .. }
                     if self.change.as_ref().map(ChangeJob::id) != Some(asked) => {}
-                News::Change { to, list, from, at, index, .. } => {
+                News::Change {
+                    to,
+                    list,
+                    from,
+                    at,
+                    index,
+                    ..
+                } => {
                     self.change = None;
                     self.splice(to as u32, list, from, at, index);
-                    return Heard::Changed { to, taken: true, error: None, lasting: false };
+                    return Heard::Changed {
+                        to,
+                        taken: true,
+                        error: None,
+                        lasting: false,
+                    };
                 }
                 News::NoChange { to, error, .. } => {
                     self.change = None;
                     let lasting = matches!(&error, Some(e) if !is_passing(e));
                     let error = error.map(|e| e.to_string());
-                    return Heard::Changed { to, taken: false, error, lasting };
+                    return Heard::Changed {
+                        to,
+                        taken: false,
+                        error,
+                        lasting,
+                    };
                 }
             }
         }
@@ -1181,17 +1248,28 @@ impl Lane {
         // Both number their runs; the server's count may start at the first
         // that it still lists. A segment both have tells the difference.
         let known = |s: &Segment| {
-            let ours = self.list.segments.iter().rev().find(|o| o.sequence == s.sequence)?;
+            let ours = self
+                .list
+                .segments
+                .iter()
+                .rev()
+                .find(|o| o.sequence == s.sequence)?;
             Some(ours.discontinuity.wrapping_sub(s.discontinuity))
         };
         let shift = fresh.segments.iter().rev().find_map(known);
-        let shift = shift.unwrap_or(last.discontinuity.wrapping_sub(fresh.discontinuity_sequence));
+        let shift = shift.unwrap_or(
+            last.discontinuity
+                .wrapping_sub(fresh.discontinuity_sequence),
+        );
         let mut end = last.start + last.duration;
         self.list.ended = fresh.ended;
         if fresh.target_duration > 0.0 {
             self.list.target_duration = fresh.target_duration;
         }
-        self.first_listed = fresh.segments.first().map_or(self.first_listed, |s| s.sequence);
+        self.first_listed = fresh
+            .segments
+            .first()
+            .map_or(self.first_listed, |s| s.sequence);
         for mut s in fresh.segments.into_iter().skip(new) {
             s.start = end;
             end += s.duration;
@@ -1534,7 +1612,9 @@ impl Stream {
                 Taken::Segment(loaded) => break loaded,
                 Taken::Enough => return Ok(false),
                 Taken::Unknown | Taken::List if seg.gap => {
-                    return Err(PlayerError::Network("HTTP 404: the list has a gap here".into()))
+                    return Err(PlayerError::Network(
+                        "HTTP 404: the list has a gap here".into(),
+                    ))
                 }
                 Taken::Unknown | Taken::List => {
                     // (Another list may have led the loader elsewhere.)
@@ -1569,7 +1649,9 @@ impl Stream {
         // over shows by times that go back. (Another quality may be cut
         // otherwise.) After a jump it is where the list has it, more or less:
         // the lengths of a list may be rounded, all of them alike.
-        let before = i.checked_sub(1).and_then(|p| self.lane.list.segments.get(p));
+        let before = i
+            .checked_sub(1)
+            .and_then(|p| self.lane.list.segments.get(p));
         let follows = self.finished.is_some_and(|f| f + 1 == i);
         let goes_on = follows && before.is_some_and(|b| b.variant == seg.variant);
         let far = (2.0 * self.lane.list.target_duration).max(10.0);
@@ -1584,7 +1666,9 @@ impl Stream {
         let bytes = loaded.bytes;
         // (The programme tables of a transport stream may be in a map.)
         let ts = |b: &[u8]| b.first() == Some(&0x47) && b.get(188).is_none_or(|x| *x == 0x47);
-        let init = loaded.init.filter(|_| !ts(&bytes) && !PackedAudio::sniff(&bytes));
+        let init = loaded
+            .init
+            .filter(|_| !ts(&bytes) && !PackedAudio::sniff(&bytes));
         let tables = match (&init, &seg.init) {
             (None, Some(_)) => loaded_tables(&seg.init, &self.lane, &ts),
             _ => None,
@@ -1597,7 +1681,9 @@ impl Stream {
             let offset = match (seg.offset, clocks.mp4.get(&run)) {
                 // Times that a manifest maps, unless they begin at 0 in each
                 // segment.
-                (Some(o), _) if seg.start - o > 0.1 && first < (seg.start - o) * 0.5 && first < 0.1 => {
+                (Some(o), _)
+                    if seg.start - o > 0.1 && first < (seg.start - o) * 0.5 && first < 0.1 =>
+                {
                     seg.start
                 }
                 (Some(o), _) => o,
@@ -1612,7 +1698,9 @@ impl Stream {
                     o
                 }
             };
-            let audio = self.audio_index.and_then(|k| mp4.info().audio_tracks.get(k));
+            let audio = self
+                .audio_index
+                .and_then(|k| mp4.info().audio_tracks.get(k));
             if let Some(id) = audio.map(|a| a.track_id) {
                 mp4.select_audio_track(id)?;
             }
@@ -1661,7 +1749,9 @@ impl Stream {
             Current::Packed(p) => p.set_clock(clock, due),
             Current::Mp4 { .. } => {}
         }
-        let audio = self.audio_index.and_then(|k| cur.info().audio_tracks.get(k));
+        let audio = self
+            .audio_index
+            .and_then(|k| cur.info().audio_tracks.get(k));
         if let Some(id) = audio.map(|a| a.track_id) {
             cur.select_audio_track(id)?;
         }
@@ -2063,7 +2153,10 @@ impl Texts {
 
     /// The next line that is on at `now`.
     fn next(&mut self, now: f64) -> Option<Packet> {
-        let due = self.lines.front().is_some_and(|l| l.pts_secs <= now + TEXT_AHEAD_SECS);
+        let due = self
+            .lines
+            .front()
+            .is_some_and(|l| l.pts_secs <= now + TEXT_AHEAD_SECS);
         due.then(|| self.lines.pop_front()).flatten()
     }
 }
@@ -2333,7 +2426,10 @@ impl SegmentedDemuxer {
             let first = list.live_start();
             (first, list.segments[first].start)
         } else {
-            let from = list.start_offset.filter(|_| hints.start_secs <= 0.0).unwrap_or(0.0);
+            let from = list
+                .start_offset
+                .filter(|_| hints.start_secs <= 0.0)
+                .unwrap_or(0.0);
             let from = if from < 0.0 { list.end() + from } else { from };
             let at = hints.start_secs.max(from).max(0.0);
             // (The place of a longer film: from the start, then.)
@@ -2360,7 +2456,10 @@ impl SegmentedDemuxer {
         let inside = (!grows && at > 0.0).then_some(at);
         main.load_segment(&mut clocks, first, inside, |_| false)?;
         main.lane.next_index = first + 1;
-        let segment = main.current.as_ref().ok_or_else(|| err("the first segment did not open"))?;
+        let segment = main
+            .current
+            .as_ref()
+            .ok_or_else(|| err("the first segment did not open"))?;
         let mut info = segment.info().clone();
         let duration = match film.duration {
             Some(d) => d,
@@ -2396,7 +2495,11 @@ impl SegmentedDemuxer {
             let same = other.sound_group == rung.sound_group;
             other.quality.is_playable() && (same || rung.sound_apart && other.sound_apart)
         };
-        let blocked = film.rungs.iter().map(|r| (!goes_with(r)).then_some(None)).collect();
+        let blocked = film
+            .rungs
+            .iter()
+            .map(|r| (!goes_with(r)).then_some(None))
+            .collect();
         let mut d = Self {
             fetcher: fetcher.clone(),
             common: Arc::clone(common),
@@ -2424,7 +2527,11 @@ impl SegmentedDemuxer {
             audio_floor: None,
             audio_end: None,
             start_point: at,
-            begins: if grows || hints.start_secs <= 0.0 { at } else { 0.0 },
+            begins: if grows || hints.start_secs <= 0.0 {
+                at
+            } else {
+                0.0
+            },
             reserves,
         };
         d.list_texts();
@@ -2437,7 +2544,11 @@ impl SegmentedDemuxer {
         log::info!(
             "{} segment(s), {} from {}, {} separate sound(s), {} subtitle(s)",
             d.main.lane.list.segments.len(),
-            if grows { "live".to_string() } else { format!("{duration:.1} s") },
+            if grows {
+                "live".to_string()
+            } else {
+                format!("{duration:.1} s")
+            },
             d.main.lane.label,
             d.renditions.len(),
             d.text_renditions.len()
@@ -2473,7 +2584,10 @@ impl SegmentedDemuxer {
     fn open_renditions(&mut self, duration: f64) -> Result<()> {
         let pick = default_rendition(&self.renditions);
         let probe = if self.renditions[pick].listing.is_some() {
-            let at = self.main.begins().map_or(self.start_point, |b| b.min(self.start_point));
+            let at = self
+                .main
+                .begins()
+                .map_or(self.start_point, |b| b.min(self.start_point));
             let stream = self.open_rendition(pick, at)?;
             let probe = stream.current.as_ref().and_then(|c| c.info().audio.clone());
             self.audio = Some(stream);
@@ -2496,8 +2610,16 @@ impl SegmentedDemuxer {
 
     /// A lane for `rendition`'s list, `share` of the film's memory for it. A
     /// live list is moved onto the times of the picture's.
-    fn rendition_lane(&mut self, of: &Rendition, share: usize, reserve: Arc<Reserve>) -> Result<Lane> {
-        let listing = of.listing.as_ref().ok_or_else(|| err("nothing to load it from"))?;
+    fn rendition_lane(
+        &mut self,
+        of: &Rendition,
+        share: usize,
+        reserve: Arc<Reserve>,
+    ) -> Result<Lane> {
+        let listing = of
+            .listing
+            .as_ref()
+            .ok_or_else(|| err("nothing to load it from"))?;
         let (mut list, live_from) = listing.load(&mut self.fetcher, "rendition playlist")?;
         if !list.ended {
             align_live(&mut list, &self.main.lane.list);
@@ -2560,7 +2682,8 @@ impl SegmentedDemuxer {
         let v = &self.ladder[i].quality;
         // Lists without codecs are common: such qualities are taken to be
         // alike, and the first segment tells (see `check_formats`).
-        let undeclared = !v.declared && !active.declared && v.size.is_some() == active.size.is_some();
+        let undeclared =
+            !v.declared && !active.declared && v.size.is_some() == active.size.is_some();
         let codec = self.info.video.as_ref().map(|v| &v.codec);
         let pixels = v.size.map(|(w, h)| u64::from(w) * u64::from(h));
         let bytes_only = v.bandwidth <= active.bandwidth;
@@ -2584,7 +2707,9 @@ impl SegmentedDemuxer {
     /// The smallest quality there is below the one that is loaded.
     fn next_lower(&self, choices: &[Choice]) -> Option<u64> {
         let current = choices.get(self.main.lane.variant as usize)?.bandwidth;
-        let lower = choices.iter().filter(|c| c.compatible && c.bandwidth < current);
+        let lower = choices
+            .iter()
+            .filter(|c| c.compatible && c.bandwidth < current);
         lower.map(|c| c.bandwidth).min()
     }
 
@@ -2592,7 +2717,9 @@ impl SegmentedDemuxer {
     fn held_secs(&self) -> f64 {
         let lane = &self.main.lane;
         let next = lane.list.segments.get(lane.next_index);
-        let held = next.zip(self.reserves[0].loaded_to()).map(|(s, to)| to - s.start);
+        let held = next
+            .zip(self.reserves[0].loaded_to())
+            .map(|(s, to)| to - s.start);
         held.map_or(0.0, |h| h.max(0.0))
     }
 
@@ -2623,7 +2750,8 @@ impl SegmentedDemuxer {
                 heard => self.changed(heard),
             }
         }
-        if self.ladder.len() < 2 || self.main.lane.change.is_some() || self.main.lane.tail.is_some() {
+        if self.ladder.len() < 2 || self.main.lane.change.is_some() || self.main.lane.tail.is_some()
+        {
             return;
         }
         if sampled {
@@ -2633,11 +2761,22 @@ impl SegmentedDemuxer {
                 return;
             }
         }
-        let Some(p) = self.main.lane.loader.progress().filter(|p| p.id.variant != Id::LIST) else {
+        let Some(p) = self
+            .main
+            .lane
+            .loader
+            .progress()
+            .filter(|p| p.id.variant != Id::LIST)
+        else {
             return;
         };
         let lane = &self.main.lane;
-        let running = lane.list.segments.iter().skip(lane.next_index).find(|s| id_of(s) == p.id);
+        let running = lane
+            .list
+            .segments
+            .iter()
+            .skip(lane.next_index)
+            .find(|s| id_of(s) == p.id);
         let Some(seg) = running else { return };
         let needed_in = self.held_secs() + PLAYER_HOLDS_SECS;
         let lower = self.next_lower(&self.choices());
@@ -2694,7 +2833,13 @@ impl SegmentedDemuxer {
 
     /// Quality `to` answered, or could not.
     fn changed(&mut self, heard: Heard) {
-        let Heard::Changed { to, taken, error, lasting } = heard else {
+        let Heard::Changed {
+            to,
+            taken,
+            error,
+            lasting,
+        } = heard
+        else {
             return;
         };
         if let Some(e) = error {
@@ -2715,7 +2860,9 @@ impl SegmentedDemuxer {
     fn entered(&mut self) -> Result<()> {
         let lane = &self.main.lane;
         let at = self.main.current_index;
-        let variant = at.and_then(|i| lane.list.segments.get(i)).map(|s| s.variant as usize);
+        let variant = at
+            .and_then(|i| lane.list.segments.get(i))
+            .map(|s| s.variant as usize);
         let Some(to) = variant.filter(|v| *v != self.rung) else {
             return Ok(());
         };
@@ -2724,7 +2871,11 @@ impl SegmentedDemuxer {
             if !first {
                 return Err(e.0);
             }
-            log::warn!("changing to {} bit/s: {}", self.ladder[to].quality.bandwidth, e.0);
+            log::warn!(
+                "changing to {} bit/s: {}",
+                self.ladder[to].quality.bandwidth,
+                e.0
+            );
             self.blocked[to] = Some(None);
             let i = at.unwrap_or(0);
             self.main.lane.take_back();
@@ -2815,7 +2966,10 @@ impl SegmentedDemuxer {
         let first_of_change = lane.tail.as_ref().is_some_and(|t| t.at == i);
         if first_of_change {
             let to = lane.variant as usize;
-            log::warn!("changing to {} bit/s: {e}", self.ladder[to].quality.bandwidth);
+            log::warn!(
+                "changing to {} bit/s: {e}",
+                self.ladder[to].quality.bandwidth
+            );
             self.blocked[to] = Some(Some(Instant::now() + ASK_AGAIN));
             self.main.lane.take_back();
             return Ok(());
@@ -2994,7 +3148,9 @@ impl SegmentedDemuxer {
     /// A subtitle line that is due at `now`.
     fn next_line(&mut self, now: f64) -> Option<Packet> {
         for i in 0..self.texts.len() {
-            let Some(texts) = &mut self.texts[i] else { continue };
+            let Some(texts) = &mut self.texts[i] else {
+                continue;
+            };
             let goes_on = texts.read(&self.clocks, now);
             if let Some(line) = texts.next(now) {
                 return Some(line);
@@ -3042,7 +3198,11 @@ impl Demuxer for SegmentedDemuxer {
                 _ => false,
             };
             if self.texts.iter().any(Option::is_some) {
-                let next = if take_audio { &self.audio_peek } else { &self.main_peek };
+                let next = if take_audio {
+                    &self.audio_peek
+                } else {
+                    &self.main_peek
+                };
                 let now = next.as_ref().map(|p| p.dts_secs);
                 if let Some(line) = now.and_then(|now| self.next_line(now)) {
                     return Ok(Some(line));
@@ -3069,7 +3229,11 @@ impl Demuxer for SegmentedDemuxer {
     }
 
     fn seek(&mut self, time_secs: f64) -> Result<()> {
-        let time_secs = if time_secs.is_finite() { time_secs } else { 0.0 };
+        let time_secs = if time_secs.is_finite() {
+            time_secs
+        } else {
+            0.0
+        };
         if let Some(a) = self.audio.as_mut() {
             // The sound's segment comes while the picture's is loaded and
             // scanned for its keyframe. The sound goes to that keyframe's
@@ -3098,7 +3262,10 @@ impl Demuxer for SegmentedDemuxer {
             // Line the sound up with the keyframe the picture starts on.
             self.main_peek = self.main_next()?;
             self.main_done = self.main_peek.is_none();
-            let video = self.main_peek.as_ref().filter(|p| p.kind == TrackKind::Video);
+            let video = self
+                .main_peek
+                .as_ref()
+                .filter(|p| p.kind == TrackKind::Video);
             let at = video.map_or(time_secs, |p| p.pts_secs.min(time_secs));
             self.start_point = at;
             if let Some(a) = self.audio.as_mut() {
@@ -3126,7 +3293,9 @@ impl Demuxer for SegmentedDemuxer {
         let listed = |s: &&Segment| s.sequence >= lane.first_listed;
         // (The first of them goes next.)
         let first = lane.list.segments.iter().filter(listed).nth(1);
-        first.filter(|_| lane.grows() && !lane.list.event).map(|s| s.start)
+        first
+            .filter(|_| lane.grows() && !lane.list.event)
+            .map(|s| s.start)
     }
 
     fn live_end(&self) -> Option<f64> {
@@ -3150,7 +3319,9 @@ impl Demuxer for SegmentedDemuxer {
             return self.select_rendition(idx);
         }
         let current = self.main.current.as_ref();
-        let seg_id = current.and_then(|c| c.info().audio_tracks.get(idx)).map(|a| a.track_id);
+        let seg_id = current
+            .and_then(|c| c.info().audio_tracks.get(idx))
+            .map(|a| a.track_id);
         if let (Some(cur), Some(id)) = (self.main.current.as_mut(), seg_id) {
             cur.select_audio_track(id)?;
         }
@@ -3185,11 +3356,15 @@ impl SegmentedDemuxer {
     }
 
     pub(super) fn key_fetches(&self) -> u64 {
-        self.common.key_fetches.load(std::sync::atomic::Ordering::SeqCst)
+        self.common
+            .key_fetches
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) fn init_fetches(&self) -> u64 {
-        self.common.init_fetches.load(std::sync::atomic::Ordering::SeqCst)
+        self.common
+            .init_fetches
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Blocks until everything is loaded that there is room for.

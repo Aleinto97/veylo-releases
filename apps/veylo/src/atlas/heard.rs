@@ -232,10 +232,7 @@ pub(super) fn near_line(
 }
 /// What answers the words by their sound, and what the best of it reads them as. None when nobody
 /// wants it any more.
-pub(super) fn look_near(
-    typed: &str,
-    wanted: &dyn Fn() -> bool,
-) -> Option<(Hits, Option<String>)> {
+pub(super) fn look_near(typed: &str, wanted: &dyn Fn() -> bool) -> Option<(Hits, Option<String>)> {
     let words: Vec<&str> = typed.split(' ').take(WORDS).collect();
     // Reading a word is the slow part: each is read once.
     let read_one = |w| wanted().then(|| Typed::new(w, words.len() == 1, &lists().words));

@@ -112,7 +112,8 @@ impl Text {
     fn says(&self, at: usize, words: &[String]) -> bool {
         at + words.len() <= self.len()
             && (0..words.len()).all(|k| {
-                is_word(self.word(at + k), &words[k]) || k > 0 && self.counts_alike(at + k, words, k)
+                is_word(self.word(at + k), &words[k])
+                    || k > 0 && self.counts_alike(at + k, words, k)
             })
     }
     /// The same number, one in figures and one not: "Creed 2" for "Creed II", "Part Two".
@@ -842,7 +843,9 @@ impl<'a> Names<'a> {
     /// The years its own name tells, but for a number that belongs to a title.
     pub fn years(&self, asked: &Asked) -> Vec<i32> {
         let words = 0..self.own.len();
-        words.filter_map(|i| asked.year_told(&self.own, i)).collect()
+        words
+            .filter_map(|i| asked.year_told(&self.own, i))
+            .collect()
     }
     /// It is named as an episode (`S01E02`, `1x02`): not a film.
     pub fn is_episode(&self) -> bool {
@@ -1115,7 +1118,10 @@ impl Asked {
         });
         let mut other_names: HashMap<char, Vec<String>> = HashMap::new();
         for name in others.map(|w| w.concat()) {
-            let same = name.chars().next().map(|first| other_names.entry(first).or_default());
+            let same = name
+                .chars()
+                .next()
+                .map(|first| other_names.entry(first).or_default());
             if let Some(same) = same.filter(|same| !same.contains(&name)) {
                 same.push(name);
             }
@@ -1168,7 +1174,11 @@ impl Asked {
     fn year_told(&self, name: &Text, i: usize) -> Option<i32> {
         let word = name.word(i);
         let year = year_of(word)?;
-        let of_title = || self.titles.iter().any(|t| t.words.iter().any(|w| w == word));
+        let of_title = || {
+            self.titles
+                .iter()
+                .any(|t| t.words.iter().any(|w| w == word))
+        };
         let own = self.own_words().any(|own| own == word) || !self.year_fits(year) && of_title();
         (!own).then_some(year)
     }
@@ -1572,7 +1582,10 @@ impl Asked {
         };
         let mut lines = names.lines.iter().map(|l| &l.0);
         let Some(first) = lines.next() else {
-            return names.name.lines().all(|line| nothing_told(&Text::new(line)));
+            return names
+                .name
+                .lines()
+                .all(|line| nothing_told(&Text::new(line)));
         };
         self.is_only_title(first) && lines.all(nothing_told)
     }
@@ -1589,7 +1602,11 @@ impl Asked {
     /// It goes by a name that is another one's too, and does not say which of them it is.
     fn is_namesake(&self, names: &Names) -> bool {
         let (own, at) = (&names.own, names.own.start(0));
-        let mut by = self.titles.iter().filter(|t| Self::end_of(own, at, t).is_some()).peekable();
+        let mut by = self
+            .titles
+            .iter()
+            .filter(|t| Self::end_of(own, at, t).is_some())
+            .peekable();
         let told = |t: &Text| self.years_fit(t, 0) == Some(true);
         self.series()
             && by.peek().is_some()
@@ -1756,7 +1773,9 @@ impl Asked {
                 *told.entry(*n).or_default() += 1;
             }
         }
-        let most = told.iter().max_by_key(|(n, files)| (**files, std::cmp::Reverse(**n)));
+        let most = told
+            .iter()
+            .max_by_key(|(n, files)| (**files, std::cmp::Reverse(**n)));
         self.part_number = most.map(|(n, _)| *n);
     }
     /// Whether a number is the one of the episode asked for. `season`: its season is told, and it is
@@ -1788,8 +1807,13 @@ impl Asked {
         let one = first == last && self.counts_on;
         if want_season != *season {
             // "One.Piece.S01E1085": more than that season has, so it is the show's.
-            let beyond = self.count(*season).is_some_and(|episodes| *first > episodes);
-            return one && beyond && self.is_number(*first, false) && self.before(want_season).is_some();
+            let beyond = self
+                .count(*season)
+                .is_some_and(|episodes| *first > episodes);
+            return one
+                && beyond
+                && self.is_number(*first, false)
+                && self.before(want_season).is_some();
         }
         if self.part.is_some() {
             return (self.part_number).map_or(*last > want, |its| (*first..=*last).contains(&its));
@@ -1808,7 +1832,9 @@ impl Asked {
         };
         let in_front = || {
             let at = own.start(0);
-            let n = self.number_of(own.word(at)).filter(|_| self.title_at(own, at).is_none())?;
+            let n = self
+                .number_of(own.word(at))
+                .filter(|_| self.title_at(own, at).is_none())?;
             (own.len() > at + 1).then_some((n, n))
         };
         let anywhere = || bare_number(names.file, self.counts_on).map(|n| (n, n));
@@ -2982,9 +3008,16 @@ mod tests {
             "Türkçe Ses\nVidPlay",
             "",
         ] {
-            assert!(nameless(&film, "", about) && nameless(&first, "", about), "{about}");
+            assert!(
+                nameless(&film, "", about) && nameless(&first, "", about),
+                "{about}"
+            );
         }
-        assert!(nameless(&film, "", "Oppenheimer (2023)\n💾 1.2 GB 🔗 SuperVideo"));
+        assert!(nameless(
+            &film,
+            "",
+            "Oppenheimer (2023)\n💾 1.2 GB 🔗 SuperVideo"
+        ));
         assert!(nameless(&film, "master.m3u8", "Oppenheimer\nBingr · HLS"));
         assert!(nameless(&first, "index.m3u8", "Breaking Bad\nBingr · HLS"));
         for (file, about) in [
@@ -3005,7 +3038,10 @@ mod tests {
 
     #[test]
     fn a_films_file_may_be_called_by_its_title_alone() {
-        let titles = ["The Good, the Bad and the Ugly", "Il buono, il brutto, il cattivo"];
+        let titles = [
+            "The Good, the Bad and the Ugly",
+            "Il buono, il brutto, il cattivo",
+        ];
         takes(
             &film(&titles, 1966, None),
             &[
@@ -3029,13 +3065,28 @@ mod tests {
     #[test]
     fn a_sequels_number_may_be_written_in_any_way() {
         for (title, year, files) in [
-            ("Creed II", 2018, ["Creed.2.2018.1080p.mkv", "Creed.Two.2018.1080p.mkv"]),
-            ("Rocky IV", 1985, ["Rocky.4.1985.1080p.mkv", "Rocky.IV.1985.1080p.mkv"]),
-            ("Rocky V", 1990, ["Rocky.5.1990.1080p.mkv", "Rocky.V.1990.1080p.mkv"]),
+            (
+                "Creed II",
+                2018,
+                ["Creed.2.2018.1080p.mkv", "Creed.Two.2018.1080p.mkv"],
+            ),
+            (
+                "Rocky IV",
+                1985,
+                ["Rocky.4.1985.1080p.mkv", "Rocky.IV.1985.1080p.mkv"],
+            ),
+            (
+                "Rocky V",
+                1990,
+                ["Rocky.5.1990.1080p.mkv", "Rocky.V.1990.1080p.mkv"],
+            ),
             (
                 "The Godfather Part II",
                 1974,
-                ["The.Godfather.Part.2.1974.1080p.mkv", "The.Godfather.Pt.II.1974.1080p.mkv"],
+                [
+                    "The.Godfather.Part.2.1974.1080p.mkv",
+                    "The.Godfather.Pt.II.1974.1080p.mkv",
+                ],
             ),
             (
                 "Harry Potter and the Deathly Hallows: Part 2",
@@ -3048,7 +3099,10 @@ mod tests {
             (
                 "Kill Bill: Vol. 2",
                 2004,
-                ["Kill.Bill.Volume.2.2004.1080p.mkv", "Kill.Bill.Vol.II.2004.1080p.mkv"],
+                [
+                    "Kill.Bill.Volume.2.2004.1080p.mkv",
+                    "Kill.Bill.Vol.II.2004.1080p.mkv",
+                ],
             ),
         ] {
             takes(&film(&[title], year, None), &files.map(|f| (f, "")));
@@ -3056,7 +3110,10 @@ mod tests {
         refuses(
             &film(&["Rocky II"], 1979, None),
             Refused::Title,
-            &[("Rocky.III.1979.1080p.mkv", ""), ("Rocky.3.1979.1080p.mkv", "")],
+            &[
+                ("Rocky.III.1979.1080p.mkv", ""),
+                ("Rocky.3.1979.1080p.mkv", ""),
+            ],
         );
         // Letters that are none.
         refuses(
@@ -3080,7 +3137,10 @@ mod tests {
             &[
                 ("[Group] Sword Art Online II - 03 [1080p].mkv", ""),
                 ("Sword.Art.Online.II.S02E03.1080p.mkv", ""),
-                ("[Erai-raws] Sword Art Online 2nd Season - 03 [1080p].mkv", ""),
+                (
+                    "[Erai-raws] Sword Art Online 2nd Season - 03 [1080p].mkv",
+                    "",
+                ),
             ],
         );
         refuses(
@@ -3088,13 +3148,19 @@ mod tests {
             Refused::Episode,
             &[
                 ("[Group] Sword Art Online II - 03 [1080p].mkv", ""),
-                ("[Erai-raws] Sword Art Online 2nd Season - 03 [1080p].mkv", ""),
+                (
+                    "[Erai-raws] Sword Art Online 2nd Season - 03 [1080p].mkv",
+                    "",
+                ),
             ],
         );
         takes(
             &sword((4, 8)),
             &[
-                ("[Erai-raws] Sword Art Online 4th Season - 08 [1080p][Multiple Subtitle].mkv", ""),
+                (
+                    "[Erai-raws] Sword Art Online 4th Season - 08 [1080p][Multiple Subtitle].mkv",
+                    "",
+                ),
                 ("Sword.Art.Online.4th.Season.1080p.WEB", ""),
             ],
         );
@@ -3111,13 +3177,22 @@ mod tests {
         refuses(
             &gomorrah((2, 7)),
             Refused::Episode,
-            &[("Gomorra - Terza stagione - Ep 07 1080p.mkv", ""), ("Gomorra 3x7 1080p.mkv", "")],
+            &[
+                ("Gomorra - Terza stagione - Ep 07 1080p.mkv", ""),
+                ("Gomorra 3x7 1080p.mkv", ""),
+            ],
         );
     }
 
     #[test]
     fn a_title_may_be_written_in_one_word() {
-        let police = show(&["Chicago P.D."], (1, 2), "", &[(15, 2014)], "United States");
+        let police = show(
+            &["Chicago P.D."],
+            (1, 2),
+            "",
+            &[(15, 2014)],
+            "United States",
+        );
         takes(
             &police,
             &[
@@ -3125,7 +3200,11 @@ mod tests {
                 ("Chicago.P.D.S01E02.1080p.WEB.h264-GRP.mkv", ""),
             ],
         );
-        refuses(&police, Refused::Title, &[("Chicago.Fire.S01E02.1080p.mkv", "")]);
+        refuses(
+            &police,
+            Refused::Title,
+            &[("Chicago.Fire.S01E02.1080p.mkv", "")],
+        );
         takes(
             &show(&["The O.C."], (1, 2), "", &[(27, 2003)], "United States"),
             &[("The.OC.S01E02.1080p.mkv", "")],
@@ -3154,11 +3233,19 @@ mod tests {
         seasons.push((20, 9));
         seasons.push((21, 197));
         ctx.seasons = seasons;
-        let before: usize = ctx.seasons.iter().filter(|(s, _)| *s < 21).map(|(_, n)| n).sum();
+        let before: usize = ctx
+            .seasons
+            .iter()
+            .filter(|(s, _)| *s < 21)
+            .map(|(_, n)| n)
+            .sum();
         assert_eq!(before, 950);
         // (One count a season.)
         ctx.seasons.retain(|(s, n)| !(*s == 20 && *n == 9));
-        ctx.seasons.iter_mut().filter(|(s, _)| *s == 20).for_each(|(_, n)| *n = 56);
+        ctx.seasons
+            .iter_mut()
+            .filter(|(s, _)| *s == 20)
+            .for_each(|(_, n)| *n = 56);
         takes(
             &ctx,
             &[
@@ -3189,7 +3276,13 @@ mod tests {
             )],
         );
         takes(
-            &show(&["Jo Nesbø's Detective Hole"], (1, 2), "", &[(9, 2026)], "Norway"),
+            &show(
+                &["Jo Nesbø's Detective Hole"],
+                (1, 2),
+                "",
+                &[(9, 2026)],
+                "Norway",
+            ),
             &[("Jo.Nesbos.Detective.Hole.S01E02.1080p.mkv", "")],
         );
         takes(
@@ -3265,6 +3358,9 @@ mod tests {
             release("[Group] Attack on Titan S3 - 01.mkv", ""),
             release("[Group] Attack on Titan Season 3 Part 2 - 01.mkv", ""),
         ];
-        assert_eq!(accepted(&first), ["[Group] Attack on Titan Season 3 Part 2 - 01.mkv"]);
+        assert_eq!(
+            accepted(&first),
+            ["[Group] Attack on Titan Season 3 Part 2 - 01.mkv"]
+        );
     }
 }

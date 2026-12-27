@@ -73,12 +73,14 @@ pub fn vui_rate(codec: &VideoCodec, extra_data: &[u8]) -> Option<f64> {
             let nal = hevc::ParsedNal::new(nal).ok()?;
             let sps = (nal.header.nal_unit_type == hevc::NAL_SPS).then_some(&nal.rbsp)?;
             let v = hevc::Sps::parse(sps).ok()?.vui?;
-            v.timing_info_present_flag.then_some((v.num_units_in_tick, v.time_scale, 1))
+            v.timing_info_present_flag
+                .then_some((v.num_units_in_tick, v.time_scale, 1))
         } else {
             let nal = h264::ParsedNal::new(nal).ok()?;
             let sps = (nal.header.nal_unit_type == h264::NAL_SPS).then_some(&nal.rbsp)?;
             let v = h264::Sps::parse(sps).ok()?.vui?;
-            v.timing_info_present_flag.then_some((v.num_units_in_tick, v.time_scale, 2))
+            v.timing_info_present_flag
+                .then_some((v.num_units_in_tick, v.time_scale, 2))
         }
     });
     ticks.and_then(|(tick, scale, per_frame)| rate_from_ticks(tick, scale, per_frame))

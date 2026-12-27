@@ -2100,7 +2100,8 @@ async fn another_store_takes_this_ones_place_while_the_app_runs() {
 async fn an_addon_that_must_be_configured_first_is_not_installed() {
     let s = Server::new(|p| {
         let mut m = manifest();
-        m["behaviorHints"] = json!({"configurable":true,"configurationRequired":!p.contains("set-up")});
+        m["behaviorHints"] =
+            json!({"configurable":true,"configurationRequired":!p.contains("set-up")});
         Reply::ok(m)
     });
     let d = Data::new();

@@ -25,7 +25,8 @@ fn free_name(folder: &Path, name: &str) -> PathBuf {
     let (stem, ending) = name.rsplit_once('.').unwrap_or((name, ""));
     let numbered = (2..1000).map(|n| folder.join(format!("{stem} ({n}).{ending}")));
     let mut all = std::iter::once(folder.join(name)).chain(numbered);
-    all.find(|p| !p.exists()).unwrap_or_else(|| folder.join(name))
+    all.find(|p| !p.exists())
+        .unwrap_or_else(|| folder.join(name))
 }
 #[cfg(not(target_os = "android"))]
 fn downloads() -> Option<PathBuf> {
@@ -45,7 +46,9 @@ fn downloads() -> Option<PathBuf> {
 }
 #[cfg(any(target_os = "linux", test))]
 fn xdg_downloads(dirs: &str, home: &Path) -> Option<PathBuf> {
-    let line = dirs.lines().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let line = dirs
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
     let path = line.trim().trim_matches('"');
     Some(match path.strip_prefix("$HOME") {
         Some(rest) => home.join(rest.trim_start_matches('/')),
@@ -62,7 +65,10 @@ pub fn is_history(path: &Path) -> bool {
 const SUBTITLES: [&str; 6] = ["srt", "ass", "ssa", "vtt", "sup", "idx"];
 /// Whether a file is subtitles, by its name.
 pub fn is_subtitles(path: &Path) -> bool {
-    let ending = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let ending = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     ending.is_some_and(|e| SUBTITLES.contains(&e.as_str()))
 }
 /// The subtitles that lie beside a film on the disk: a file of its name, and of several ("Film.srt",
@@ -71,7 +77,12 @@ pub fn is_subtitles(path: &Path) -> bool {
 pub fn subtitles_beside(film: &Path) -> Option<PathBuf> {
     let settings = super::shared_settings();
     let reads = settings.subtitle_language.clone();
-    beside(film, reads.or_else(|| settings.stream_language.clone()).as_deref())
+    beside(
+        film,
+        reads
+            .or_else(|| settings.stream_language.clone())
+            .as_deref(),
+    )
 }
 fn beside(film: &Path, language: Option<&str>) -> Option<PathBuf> {
     let stem = film.file_stem()?.to_str()?.to_lowercase();
@@ -100,7 +111,9 @@ fn beside(film: &Path, language: Option<&str>) -> Option<PathBuf> {
 
 /// A text file the viewer chose. Blocking.
 pub fn read_text(path: &Path) -> Result<String> {
-    let long = std::fs::metadata(path).context(tr!("Couldn't read the file"))?.len();
+    let long = std::fs::metadata(path)
+        .context(tr!("Couldn't read the file"))?
+        .len();
     anyhow::ensure!(long <= MOST, tr!("That file is too large."));
     let bytes = std::fs::read(path).context(tr!("Couldn't read the file"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -114,7 +127,10 @@ mod tests {
     fn the_downloads_folder_goes_by_the_desktops_own_name() {
         let home = Path::new("/home/alice");
         let dirs = "# written by xdg\nXDG_DESKTOP_DIR=\"$HOME/Scrivania\"\nXDG_DOWNLOAD_DIR=\"$HOME/Scaricati\"\n";
-        assert_eq!(xdg_downloads(dirs, home), Some("/home/alice/Scaricati".into()));
+        assert_eq!(
+            xdg_downloads(dirs, home),
+            Some("/home/alice/Scaricati".into())
+        );
         let elsewhere = "XDG_DOWNLOAD_DIR=\"/mnt/big/dl\"";
         assert_eq!(xdg_downloads(elsewhere, home), Some("/mnt/big/dl".into()));
         assert_eq!(xdg_downloads("", home), None);

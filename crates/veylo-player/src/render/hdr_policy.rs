@@ -363,12 +363,18 @@ mod tests {
             ..HdrMetadata::default()
         };
         let told = hdr10_units(&brought_down(&film, 600.0), 600.0);
-        assert_eq!((told.max_mastering, told.max_cll, told.max_fall), (600, 600, 180));
+        assert_eq!(
+            (told.max_mastering, told.max_cll, told.max_fall),
+            (600, 600, 180)
+        );
         assert_eq!(told.min_mastering, 50);
         // A film that says nothing is not announced as one of 10,000 nits.
         let bare = HdrMetadata::default();
         let peak = crate::render::unmeasured_peak_nits(TransferFunction::Pq, &bare, None);
-        assert_eq!(hdr10_units(&brought_down(&bare, peak), peak).max_mastering, 1000);
+        assert_eq!(
+            hdr10_units(&brought_down(&bare, peak), peak).max_mastering,
+            1000
+        );
     }
 
     #[test]

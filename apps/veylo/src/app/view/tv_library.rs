@@ -67,6 +67,7 @@ fn year_of(m: &Media) -> i64 {
         .unwrap_or(0)
 }
 /// A title's download on this device.
+#[allow(clippy::large_enum_variant)] // (one of them at a time, on the page of a title)
 #[derive(Clone)]
 pub(in crate::app) enum Saved {
     Here(backend::DownloadEntry),
@@ -78,7 +79,9 @@ impl Saved {
     fn note(&self) -> String {
         match self {
             Self::Here(_) => String::new(),
-            Self::Coming(job) => job.failed().map_or_else(|| coming_words(job), str::to_owned),
+            Self::Coming(job) => job
+                .failed()
+                .map_or_else(|| coming_words(job), str::to_owned),
         }
     }
     /// Which episode it is, where the title has several.
@@ -141,7 +144,14 @@ pub(super) fn coming(
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
     tv_search::foot_shade(&clip, r, 0.5, C::from_black_alpha(238), radius);
     let ink = if job.failed().is_some() { AMBER } else { WHITE };
-    let words = limited(p, &coming_words(job), strong(21. * u), ink, r.width() - 28. * u, 2);
+    let words = limited(
+        p,
+        &coming_words(job),
+        strong(21. * u),
+        ink,
+        r.width() - 28. * u,
+        2,
+    );
     let at = pos2(r.left() + 14. * u, r.bottom() - 20. * u - words.size().y);
     p.galley(at, words, ink);
     if let Some(part) = job.part() {
@@ -623,7 +633,10 @@ mod tests {
         let failed = acts(Failed("no space".into()));
         assert!(failed.contains(&Act::RetryDownload) && failed.contains(&Act::DropDownload));
         assert!(!failed.contains(&Act::StopDownload));
-        assert_eq!(Saved::Coming(job(Failed("no space".into()), 0)).note(), "no space");
+        assert_eq!(
+            Saved::Coming(job(Failed("no space".into()), 0)).note(),
+            "no space"
+        );
     }
 
     /// Regression: of several episodes downloaded on a television only the last one could be
@@ -653,12 +666,22 @@ mod tests {
             total: Some(1000),
             state: backend::DownloadState::Running,
         });
-        let mut list = vec![entry("tt1:1:10", "S1 E10"), coming, entry("tt1:1:1", "S1 E1")];
+        let mut list = vec![
+            entry("tt1:1:10", "S1 E10"),
+            coming,
+            entry("tt1:1:1", "S1 E1"),
+        ];
         list.sort_by_cached_key(Saved::place);
         let panel = downloads_panel("Show", &list);
-        let rows: Vec<(&str, &str)> =
-            (panel.rows.iter().map(|r| (r.label.as_str(), r.sub.as_str()))).collect();
-        assert_eq!(rows, [("S1 E1", ""), ("S1 E2", "Downloading 34%"), ("S1 E10", "")]);
+        let rows: Vec<(&str, &str)> = (panel
+            .rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.sub.as_str())))
+        .collect();
+        assert_eq!(
+            rows,
+            [("S1 E1", ""), ("S1 E2", "Downloading 34%"), ("S1 E10", "")]
+        );
         assert_eq!(list[0].acts(), [Act::PlayDownload, Act::DeleteDownload]);
         assert_eq!(list[1].acts(), [Act::StopDownload]);
     }

@@ -990,7 +990,11 @@ pub fn run(
     };
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let fell_over = catch_unwind(AssertUnwindSafe(&mut run)).is_err();
-    log_line(if fell_over { "closing after a panic" } else { "closing" });
+    log_line(if fell_over {
+        "closing after a panic"
+    } else {
+        "closing"
+    });
     // A film's pipeline is ended here and now, not half way by the end of the program.
     let _ = catch_unwind(starfish::release_for_background);
     if fell_over {

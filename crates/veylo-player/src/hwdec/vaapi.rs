@@ -22,9 +22,7 @@ use crate::bitstream::h264::{
     NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
 };
 use crate::bitstream::h264_dpb::{CurrentPicture, Dpb, DpbPicture, Reference, NON_EXISTING};
-use crate::bitstream::{
-    self, packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits,
-};
+use crate::bitstream::{self, packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits};
 use crate::decoders::{CodecDecode, DecodeCaps, MaxPicture};
 use crate::{
     ColorSpace, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
@@ -152,9 +150,8 @@ impl Flaws {
             return true;
         }
         self.0 += 1;
-        let flaw = status == VA_STATUS_ERROR_DECODING_ERROR
-            && took < Self::HUNG
-            && self.0 < Self::MOST;
+        let flaw =
+            status == VA_STATUS_ERROR_DECODING_ERROR && took < Self::HUNG && self.0 < Self::MOST;
         if flaw {
             log::warn!("VA-API: a damaged picture");
         }
@@ -379,7 +376,9 @@ impl Display {
     fn decodes_films(&self) -> bool {
         let film = |p: VAProfile| {
             let name = profile_name(p);
-            ["H264", "HEVC", "VP9", "AV1"].iter().any(|codec| name.contains(codec))
+            ["H264", "HEVC", "VP9", "AV1"]
+                .iter()
+                .any(|codec| name.contains(codec))
         };
         let profiles = self.profiles().unwrap_or_default();
         profiles.into_iter().filter(|p| film(*p)).any(|p| {
@@ -1427,7 +1426,9 @@ impl VaapiH264Decoder {
             pts_secs: pic.pts_secs,
             color,
         };
-        self.reader.read(&self.display, &picture).map(Decoded::Frame)
+        self.reader
+            .read(&self.display, &picture)
+            .map(Decoded::Frame)
     }
 
     /// Colour description of a picture decoded now in session `s`: the
@@ -1581,7 +1582,8 @@ impl VaapiH264Decoder {
         self.finish_picture(&mut frames)?;
         let mut rest = self.dpb.flush();
         if let Some(refresh) = self.refresh.take() {
-            rest.retain(|p| !(p.pts_secs < refresh.shown_from));
+            // (A picture without a time of its own stays.)
+            rest.retain(|p| p.pts_secs >= refresh.shown_from || p.pts_secs.is_nan());
         }
         // A seek past the last picture: the newest withheld one is all
         // there is to show (its surface was not reused since).

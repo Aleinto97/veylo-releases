@@ -85,7 +85,7 @@ struct Press {
 }
 impl Press {
     /// Whether a drag of this `kind` that began here belongs to the system.
-    fn from_the_edge(&self, kind: DragKind) -> bool {
+    fn is_from_the_edge(&self, kind: DragKind) -> bool {
         let (o, r) = (self.origin, self.rect);
         match kind {
             DragKind::Scrub => o.x < r.left() + SYSTEM_SIDE || o.x > r.right() - SYSTEM_SIDE,
@@ -168,8 +168,8 @@ impl Gestures {
             } else {
                 DragKind::Brightness
             };
-            press.not_ours = press.from_the_edge(kind);
-            press.drag = Some(kind).filter(|_| !press.not_ours);
+            press.not_ours = press.is_from_the_edge(kind);
+            press.drag = (!press.not_ours).then_some(kind);
             // A drag breaks any double tap or seek run.
             self.last_tap = None;
             self.run = None;

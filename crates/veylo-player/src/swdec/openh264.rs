@@ -278,7 +278,9 @@ impl OpenH264Decoder {
             self.signal = sps.color_signal();
             return Ok(());
         };
-        Err(PlayerError::UnsupportedCodec(format!("OpenH264 decodes no {what}")))
+        Err(PlayerError::UnsupportedCodec(format!(
+            "OpenH264 decodes no {what}"
+        )))
     }
 
     /// Whether a seek pre-roll may drop this access unit undecoded.

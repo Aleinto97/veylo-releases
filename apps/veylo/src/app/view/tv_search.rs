@@ -405,7 +405,14 @@ impl App {
     fn tv_search_idle(&self) -> Vec<Line> {
         let mut lines = vec![];
         let asked = |q: &&String| !self.history.vibes.contains(*q);
-        let words: Vec<String> = self.history.queries.iter().filter(asked).take(8).cloned().collect();
+        let words: Vec<String> = self
+            .history
+            .queries
+            .iter()
+            .filter(asked)
+            .take(8)
+            .cloned()
+            .collect();
         if !words.is_empty() {
             lines.push(Line::new(
                 "recent",
@@ -605,7 +612,9 @@ impl App {
             true => !self.searching,
             false => self.answer.query == self.query.trim(),
         };
-        self.tv.search.answered(typed && ours && !lines.is_empty(), waiting);
+        self.tv
+            .search
+            .answered(typed && ours && !lines.is_empty(), waiting);
         // The pointer went from over a key or a card: the remote goes on from it.
         if let Some(i) = (0..caps().len()).find(|i| self.tv_dropped(&ctx, key_id(*i))) {
             let nav = &mut self.tv.search;

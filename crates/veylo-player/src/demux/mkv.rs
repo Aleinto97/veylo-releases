@@ -37,13 +37,13 @@ use std::sync::Arc;
 use super::keys::{KeyFile, KeyIndex};
 use super::{
     avcc_nal_length_size, capped_len, chapters_from, dovi_base, dovi_profile, flac_streaminfo,
-    h273_matrix, h273_transfer, hvcc_nal_length_size, is_eof, make_aac_config, reduce_ratio, Access,
-    FAR_START_SECS,
+    h273_matrix, h273_transfer, hvcc_nal_length_size, is_eof, make_aac_config, reduce_ratio,
+    Access, FAR_START_SECS,
 };
 use crate::{
     AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, Line, LineIndex,
-    LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec, SubtitleTrackInfo,
-    TrackKind, VideoCodec, VideoTrackInfo,
+    LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken,
+    SubtitleCodec, SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
 };
 
 // Element IDs (with their length marker bits, as written in the file).
@@ -1021,13 +1021,17 @@ fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
             }
         }
         if let Some(time) = time {
-            cues.extend(positions.iter().map(|&(track, cluster, lasts, within)| CueEntry {
-                time,
-                track,
-                cluster,
-                lasts,
-                within,
-            }));
+            cues.extend(
+                positions
+                    .iter()
+                    .map(|&(track, cluster, lasts, within)| CueEntry {
+                        time,
+                        track,
+                        cluster,
+                        lasts,
+                        within,
+                    }),
+            );
         }
     }
     cues.sort_by_key(|c| (c.time, c.cluster));
@@ -1324,7 +1328,9 @@ impl Keys {
 
     /// Where the cluster of picture `i` begins.
     pub fn place(&self, i: usize) -> u64 {
-        self.cues.get(i).map_or(self.body.segment_end, |c| c.cluster)
+        self.cues
+            .get(i)
+            .map_or(self.body.segment_end, |c| c.cluster)
     }
 }
 
@@ -1399,7 +1405,9 @@ impl Lines {
 
 impl LineIndex for Lines {
     fn knows(&self, track_id: u32) -> bool {
-        self.cues.iter().any(|c| c.track == track_id && c.within > 0)
+        self.cues
+            .iter()
+            .any(|c| c.track == track_id && c.within > 0)
     }
 
     fn read(
@@ -1733,7 +1741,9 @@ impl MkvDemuxer {
             inflater: Inflater::new(),
         };
         if first_cluster < segment_end {
-            let first = readable(d.cluster_at(first_cluster))?.flatten().unwrap_or(0);
+            let first = readable(d.cluster_at(first_cluster))?
+                .flatten()
+                .unwrap_or(0);
             if d.ticks_to_secs(first) > FAR_START_SECS {
                 d.body.origin = first;
                 for c in &mut cues {
@@ -1759,7 +1769,11 @@ impl MkvDemuxer {
     /// How long the film is, in ticks: as it is `stated`, else up to the last
     /// block there is; 0 when nothing tells.
     fn length(&mut self, stated: f64, access: Access) -> f64 {
-        let stated = if stated.is_finite() { stated.max(0.0) } else { 0.0 };
+        let stated = if stated.is_finite() {
+            stated.max(0.0)
+        } else {
+            0.0
+        };
         let last_cue = self.cues.last().and_then(|c| i64::try_from(c.time).ok());
         if stated > 0.0 && self.body.origin == 0 {
             return stated;
@@ -1823,11 +1837,7 @@ impl MkvDemuxer {
     }
 
     /// Reads single blocks of a file whose header was read already.
-    fn beside(
-        mut reader: Box<dyn ReadSeek>,
-        body: Body,
-        cues: Arc<Vec<CueEntry>>,
-    ) -> Result<Self> {
+    fn beside(mut reader: Box<dyn ReadSeek>, body: Body, cues: Arc<Vec<CueEntry>>) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
         Ok(Self {
@@ -2135,7 +2145,8 @@ impl MkvDemuxer {
             (CLUSTER | SEGMENT, _) => {
                 if h.id == CLUSTER {
                     self.cluster_ts = 0;
-                    self.parent_end = end.map_or(self.body.segment_end, |e| e.min(self.body.segment_end));
+                    self.parent_end =
+                        end.map_or(self.body.segment_end, |e| e.min(self.body.segment_end));
                 }
                 self.pos = h.data;
             }
@@ -2502,7 +2513,10 @@ impl MkvDemuxer {
             .clusters
             .partition_point(|c| c.0 <= target)
             .saturating_sub(1);
-        let cluster = scan.clusters.get(i).map_or(self.body.first_cluster, |c| c.1);
+        let cluster = scan
+            .clusters
+            .get(i)
+            .map_or(self.body.first_cluster, |c| c.1);
         Ok((cluster, target_secs))
     }
 }
@@ -2573,7 +2587,10 @@ impl Demuxer for MkvDemuxer {
         };
         let lines = Lines {
             tracks: self.subtitle_choices.iter().filter_map(codec).collect(),
-            video: self.video.as_ref().and_then(|v| u32::try_from(v.number).ok()),
+            video: self
+                .video
+                .as_ref()
+                .and_then(|v| u32::try_from(v.number).ok()),
             body: self.body,
             cues: Arc::clone(&self.cues),
         };
@@ -3836,16 +3853,31 @@ pub(crate) mod tests {
             until,
             first,
         };
-        assert_eq!(texts(ahead(14.5, 20.0, true)), ["A sign for long", "In the same ten seconds", "Ahead"]);
+        assert_eq!(
+            texts(ahead(14.5, 20.0, true)),
+            ["A sign for long", "In the same ten seconds", "Ahead"]
+        );
         assert_eq!(texts(ahead(14.5, 20.0, false)), ["Ahead"]);
         // Pictures: the one on the screen, with what it builds on.
-        assert_eq!(read(4, sought(11.0)), [(2_000, white_display_set()), (8_000, goes_on.clone())]);
+        assert_eq!(
+            read(4, sought(11.0)),
+            [(2_000, white_display_set()), (8_000, goes_on.clone())]
+        );
         assert_eq!(read(4, sought(4.0)), []);
-        assert_eq!(read(4, sought(16.0)), [], "the film brings the next one, which is on by then");
+        assert_eq!(
+            read(4, sought(16.0)),
+            [],
+            "the film brings the next one, which is on by then"
+        );
         assert_eq!(read(4, sought(21.0)), [], "nothing is on");
-        let four: Vec<u64> = read(4, ahead(9.0, 20.0, true)).iter().map(|s| s.0).collect();
+        let four: Vec<u64> = read(4, ahead(9.0, 20.0, true))
+            .iter()
+            .map(|s| s.0)
+            .collect();
         assert_eq!(four, [2_000, 8_000, 15_000, 17_000]);
-        assert!(index.read(Box::new(std::io::Cursor::new(vec![0; 90])), 3, sought(11.0)).is_err());
+        assert!(index
+            .read(Box::new(std::io::Cursor::new(vec![0; 90])), 3, sought(11.0))
+            .is_err());
     }
 
     /// `secs` one-second clusters of a keyframe and a PCM packet, no Cues.
@@ -4073,8 +4105,14 @@ pub(crate) mod tests {
         }
         assert_eq!(codec_name(VFW, &private(b"MJPG")), None);
         assert_eq!(codec_name(VFW, &[0; 10]), None);
-        assert_eq!(video_codec("V_MPEG1", &[]).0, VideoCodec::Unknown("mpeg2".into()));
-        assert_eq!(video_codec("V_MPEG4/ISO/AVC", &[1, 100]), (VideoCodec::H264, vec![1, 100]));
+        assert_eq!(
+            video_codec("V_MPEG1", &[]).0,
+            VideoCodec::Unknown("mpeg2".into())
+        );
+        assert_eq!(
+            video_codec("V_MPEG4/ISO/AVC", &[1, 100]),
+            (VideoCodec::H264, vec![1, 100])
+        );
         let (codec, _) = video_codec("V_THEORA", &[]);
         assert_eq!(codec, VideoCodec::Unknown("V_THEORA".into()));
     }
@@ -4156,19 +4194,42 @@ pub(crate) mod tests {
                 el(CUE_TRACK_POSITIONS, &both)
             };
             let within = uint(CLUSTER_TIMESTAMP, 0).len() + line_at(0).len();
-            let line = cat(&[uint(CUE_RELATIVE_POSITION, within as u64), uint(CUE_DURATION, 400)]);
+            let line = cat(&[
+                uint(CUE_RELATIVE_POSITION, within as u64),
+                uint(CUE_DURATION, 400),
+            ]);
             cat(&[
-                el(CUE_POINT, &cat(&[uint(CUE_TIME, time), place(1, Vec::new())])),
-                el(CUE_POINT, &cat(&[uint(CUE_TIME, time + 500), place(3, line)])),
+                el(
+                    CUE_POINT,
+                    &cat(&[uint(CUE_TIME, time), place(1, Vec::new())]),
+                ),
+                el(
+                    CUE_POINT,
+                    &cat(&[uint(CUE_TIME, time + 500), place(3, line)]),
+                ),
             ])
         };
-        let cues = |first: u64| el(CUES, &cat(&(0..4).map(|n| point(n, first)).collect::<Vec<_>>()));
+        let cues = |first: u64| {
+            el(
+                CUES,
+                &cat(&(0..4).map(|n| point(n, first)).collect::<Vec<_>>()),
+            )
+        };
         let first = (info.len() + tracks.len() + chapters.len() + cues(0).len()) as u64;
         let body = cat(&[info, tracks, chapters, cues(first), clusters.concat()]);
         let bytes = cat(&[el(EBML, &text(DOC_TYPE, "matroska")), el(SEGMENT, &body)]);
         let mut d = open_bytes(bytes.clone());
-        assert!((d.info().duration_secs - 30.5).abs() < 1e-9, "{}", d.info().duration_secs);
-        let named: Vec<(f64, &str)> = d.info().chapters.iter().map(|c| (c.start_secs, &*c.title)).collect();
+        assert!(
+            (d.info().duration_secs - 30.5).abs() < 1e-9,
+            "{}",
+            d.info().duration_secs
+        );
+        let named: Vec<(f64, &str)> = d
+            .info()
+            .chapters
+            .iter()
+            .map(|c| (c.start_secs, &*c.title))
+            .collect();
         assert_eq!(named, [(0.0, "Into it"), (20.0, "Later")]);
         d.seek(25.0).unwrap();
         let p = d.next_packet().unwrap().unwrap();
@@ -4177,7 +4238,11 @@ pub(crate) mod tests {
         assert_eq!(keys.times, [0.0, 10.0, 20.0, 30.0]);
         let spoken: Vec<f64> = d.spoken().unwrap()(3).iter().map(|l| l.from).collect();
         assert_eq!(spoken, [0.5, 10.5, 20.5, 30.5]);
-        let ahead = LinesWanted::Ahead { after: 5.0, until: 25.0, first: false };
+        let ahead = LinesWanted::Ahead {
+            after: 5.0,
+            until: 25.0,
+            first: false,
+        };
         let reader = Box::new(std::io::Cursor::new(bytes));
         let lines = d.line_index().unwrap().read(reader, 3, ahead).unwrap();
         let shown: Vec<f64> = lines.iter().map(|p| p.pts_secs).collect();
@@ -4192,7 +4257,11 @@ pub(crate) mod tests {
         assert_eq!(d.info().duration_secs, 39.0);
         // Cut off in the middle of its last picture.
         let mut segment_open = whole[..whole.len() - 3000].to_vec();
-        let at = segment_open.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).unwrap() + 4;
+        let at = segment_open
+            .windows(4)
+            .position(|w| w == [0x18, 0x53, 0x80, 0x67])
+            .unwrap()
+            + 4;
         segment_open[at..at + 8].copy_from_slice(&[1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         let d = open_bytes(segment_open);
         assert_eq!(d.info().duration_secs, 39.0);
@@ -4222,10 +4291,16 @@ pub(crate) mod tests {
             let p = d.next_packet().unwrap().unwrap();
             crate::subs::decode_packet_styled(&SubtitleCodec::WebVtt, &p, None).unwrap()
         };
-        let cue = read("D_WEBVTT/SUBTITLES", b"12\nline:10% align:center\nHello\nthere");
+        let cue = read(
+            "D_WEBVTT/SUBTITLES",
+            b"12\nline:10% align:center\nHello\nthere",
+        );
         assert_eq!(cue.cue.text, "Hello\nthere");
         assert_ne!(cue.placement, Default::default(), "its settings go along");
-        assert_eq!(read("D_WEBVTT/CAPTIONS", b"\r\n\r\nHello").cue.text, "Hello");
+        assert_eq!(
+            read("D_WEBVTT/CAPTIONS", b"\r\n\r\nHello").cue.text,
+            "Hello"
+        );
         // The older name holds the text alone.
         assert_eq!(read("S_TEXT/WEBVTT", b"12\n13").cue.text, "12\n13");
         assert_eq!(subtitle_codec("D_WEBVTT/METADATA"), None);
@@ -4287,7 +4362,11 @@ pub(crate) mod tests {
         assert_eq!(of(None, None, ""), "eng", "the default of the standard");
         assert_eq!(of(None, None, "Surround 5.1"), "eng");
         assert_eq!(of(None, None, "VFF"), "fre");
-        assert_eq!(of(None, Some("eng"), "VFF"), "eng", "what is written counts");
+        assert_eq!(
+            of(None, Some("eng"), "VFF"),
+            "eng",
+            "what is written counts"
+        );
         assert_eq!(of(Some("und"), Some("eng"), "VFF"), "fre");
         assert_eq!(of(Some("und"), Some("eng"), "Stereo"), "");
         assert_eq!(of(Some("pt-BR"), Some("por"), "VFF"), "pt-BR");

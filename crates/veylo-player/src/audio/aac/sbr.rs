@@ -356,7 +356,7 @@ impl Bands {
                 j -= 1;
                 let sb = master[j];
                 let odd = (sb + k0) % 2;
-                if sb + odd + 1 <= k0 + msb || j == 0 {
+                if sb + odd < k0 + msb || j == 0 {
                     break (sb, odd);
                 }
             };
@@ -692,7 +692,8 @@ impl Sbr {
             if br.over() {
                 return Err("truncated SBR header");
             }
-            let same = |a: &Header| a.range == header.range && a.limiter_bands == header.limiter_bands;
+            let same =
+                |a: &Header| a.range == header.range && a.limiter_bands == header.limiter_bands;
             if !self.header.as_ref().is_some_and(same) || self.bands.is_none() {
                 let bands = Bands::new(&header.range, header.limiter_bands, rate);
                 let new = bands.as_ref().ok();
@@ -788,7 +789,13 @@ impl Sbr {
             stereo.run(&mut left[0], &mut right[0]);
             wide = 2;
         }
-        for ((bank, x), out) in self.banks.iter_mut().zip(&self.x).zip(&mut self.out).take(wide) {
+        for ((bank, x), out) in self
+            .banks
+            .iter_mut()
+            .zip(&self.x)
+            .zip(&mut self.out)
+            .take(wide)
+        {
             for (bands, out) in x.iter().zip(out.chunks_exact_mut(BANDS)) {
                 bank.run(bands, out);
             }
@@ -1008,7 +1015,6 @@ impl Reading<'_> {
         }
         Ok(out)
     }
-
 }
 
 /// Energies of the bands, and of the noise against them.
@@ -1097,15 +1103,13 @@ impl Channel {
                 if header.smooth && !sudden {
                     const OVER: [f32; 5] = [
                         0.333_333_34,
-                        0.301_502_83,
+                        0.301_502_82,
                         0.218_169_5,
-                        0.115_163_834,
+                        0.115_163_83,
                         0.031_830_5,
                     ];
                     let over = |past: &[[f32; HIGH]; 5]| -> [f32; HIGH] {
-                        std::array::from_fn(|m| {
-                            OVER.iter().zip(past).map(|(w, g)| w * g[m]).sum()
-                        })
+                        std::array::from_fn(|m| OVER.iter().zip(past).map(|(w, g)| w * g[m]).sum())
                     };
                     (copies, noise) = (over(&self.gains), over(&self.noises));
                 }
@@ -1210,7 +1214,11 @@ impl Channel {
         }
         self.ahead_core = kx;
         self.ahead_slots = slots.end.saturating_sub(SLOTS);
-        for (ahead, made) in self.ahead.iter_mut().zip(&made[SLOTS..slots.end.max(SLOTS)]) {
+        for (ahead, made) in self
+            .ahead
+            .iter_mut()
+            .zip(&made[SLOTS..slots.end.max(SLOTS)])
+        {
             *ahead = [Cpx::ZERO; BANDS];
             ahead[kx..kx + count].copy_from_slice(&made[..count]);
         }
@@ -1276,12 +1284,7 @@ struct Gains {
 }
 
 impl Wanted {
-    fn new(
-        side: &Side,
-        bands: &Bands,
-        l: usize,
-        tone: &[bool; HIGH],
-    ) -> Self {
+    fn new(side: &Side, bands: &Bands, l: usize, tone: &[bool; HIGH]) -> Self {
         let grid = &side.grid;
         let floor = usize::from(grid.floors > 1 && grid.edges[l] >= grid.floor_edges[1]);
         let kx = bands.made().0;
@@ -1307,13 +1310,7 @@ impl Wanted {
 
     /// The gains that bring `copies`, the slots of this envelope, there
     /// (4.6.18.7.3 to 4.6.18.7.5).
-    fn gains(
-        &self,
-        bands: &Bands,
-        header: &Header,
-        copies: &[[Cpx; HIGH]],
-        sudden: bool,
-    ) -> Gains {
+    fn gains(&self, bands: &Bands, header: &Header, copies: &[[Cpx; HIGH]], sudden: bool) -> Gains {
         const LIMITS: [f32; 4] = [0.707_95, 1.0, 1.412_54, 1e10];
         let (kx, count) = bands.made();
         let mut there = [0.0f32; HIGH];
@@ -1447,7 +1444,9 @@ mod tests {
     #[test]
     fn every_header_gives_bands_that_fit_or_none() {
         let mut usable = 0;
-        for rate in [16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000] {
+        for rate in [
+            16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000,
+        ] {
             for bits in 0..1u32 << 16 {
                 let range = Range {
                     start: (bits & 15) as usize,
@@ -1472,7 +1471,10 @@ mod tests {
                 // but for a sliver at the top.
                 let copied: usize = b.patches.iter().map(|p| p.1).sum();
                 assert!(copied <= count && copied + 3 > count, "{b:?}");
-                assert!(b.patches.iter().all(|p| p.0 + p.1 <= b.first && b.first <= kx));
+                assert!(b
+                    .patches
+                    .iter()
+                    .all(|p| p.0 + p.1 <= b.first && b.first <= kx));
                 assert!(b.limiter.windows(2).all(|e| e[0] < e[1]), "{b:?}");
                 assert_eq!(b.limiter[0], kx);
                 assert!(b.limiter.last() <= b.high.last());
@@ -1492,14 +1494,33 @@ mod tests {
         assert_eq!((g.count, g.floors, g.coarse), (1, 1, false));
         // From an edge past the end backwards, a sudden sound at the second
         // to last envelope's start.
-        let fixvar = [(1, 2), (2, 2), (2, 2), (0, 2), (1, 2), (2, 2), (1, 1), (0, 1), (0, 1)];
+        let fixvar = [
+            (1, 2),
+            (2, 2),
+            (2, 2),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (1, 1),
+            (0, 1),
+            (0, 1),
+        ];
         let g = Grid::parse(&mut Bits::new(&bits(&fixvar)), true).unwrap();
         assert_eq!((g.count, &g.edges[..4]), (3, &[0, 12, 16, 18][..]));
         assert_eq!(g.sudden, Some(2));
         assert_eq!(g.floor_edges, [0, 16, 18]);
         assert_eq!(g.fine[..3], [false, false, true]);
         // Out of order.
-        let varfix = [(2, 2), (0, 2), (3, 2), (3, 2), (3, 2), (3, 2), (0, 3), (0, 4)];
+        let varfix = [
+            (2, 2),
+            (0, 2),
+            (3, 2),
+            (3, 2),
+            (3, 2),
+            (3, 2),
+            (0, 3),
+            (0, 4),
+        ];
         assert!(Grid::parse(&mut Bits::new(&bits(&varfix)), true).is_err());
     }
 }

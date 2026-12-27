@@ -774,9 +774,21 @@ mod tests {
             (w, h, out.chunks(4).map(|p| p[0]).collect::<Vec<u8>>())
         };
         let stored = || rgba(&[1, 2, 3, 4, 5, 6]);
-        assert_eq!(of(turned(2, 3, stored(), 0)), (2, 3, vec![1, 2, 3, 4, 5, 6]));
-        assert_eq!(of(turned(2, 3, stored(), 90)), (3, 2, vec![5, 3, 1, 6, 4, 2]));
-        assert_eq!(of(turned(2, 3, stored(), 180)), (2, 3, vec![6, 5, 4, 3, 2, 1]));
-        assert_eq!(of(turned(2, 3, stored(), 270)), (3, 2, vec![2, 4, 6, 1, 3, 5]));
+        assert_eq!(
+            of(turned(2, 3, stored(), 0)),
+            (2, 3, vec![1, 2, 3, 4, 5, 6])
+        );
+        assert_eq!(
+            of(turned(2, 3, stored(), 90)),
+            (3, 2, vec![5, 3, 1, 6, 4, 2])
+        );
+        assert_eq!(
+            of(turned(2, 3, stored(), 180)),
+            (2, 3, vec![6, 5, 4, 3, 2, 1])
+        );
+        assert_eq!(
+            of(turned(2, 3, stored(), 270)),
+            (3, 2, vec![2, 4, 6, 1, 3, 5])
+        );
     }
 }

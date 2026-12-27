@@ -267,13 +267,6 @@ pub(super) fn let_go() {
     }
 }
 
-/// An answer that is large and was used once need not stay open: the disk has it.
-pub(super) fn close(url: &str) {
-    if let Some(Ok(mut all)) = HELD.get().map(|c| c.lock()) {
-        all.remove(url);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -30,12 +30,19 @@ pub(crate) struct XmlScanner<'a> {
 
 impl<'a> XmlScanner<'a> {
     pub fn new(input: &'a str) -> Self {
-        Self { input, pos: 0, spaces: false }
+        Self {
+            input,
+            pos: 0,
+            spaces: false,
+        }
     }
 
     /// For a document of text, where a space between two words counts.
     pub fn with_spaces(input: &'a str) -> Self {
-        Self { spaces: true, ..Self::new(input) }
+        Self {
+            spaces: true,
+            ..Self::new(input)
+        }
     }
 
     fn remaining(&self) -> &'a str {

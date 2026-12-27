@@ -65,20 +65,31 @@ fn header(framing: Framing, b: &[u8]) -> Option<AudioFrameHeader> {
 
 /// What `payload`, of a PES packet, says of its sound.
 pub(super) fn format(framing: Framing, codec: &AudioCodec, payload: &[u8]) -> Option<Format> {
-    let known = |rate, channels| Format { rate, channels, decoder: Vec::new(), pcm: None };
+    let known = |rate, channels| Format {
+        rate,
+        channels,
+        decoder: Vec::new(),
+        pcm: None,
+    };
     let mut headers = (0..payload.len()).filter_map(|i| Some((i, header(framing, &payload[i..])?)));
     match framing {
         Framing::Whole => crate::audio::probe_format(codec, payload).map(|(r, c)| known(r, c)),
         Framing::Lpcm => {
             let l = Lpcm::parse(payload)?;
             let pcm = Some(l.format());
-            Some(Format { pcm, ..known(l.rate, l.order.len() as u16) })
+            Some(Format {
+                pcm,
+                ..known(l.rate, l.order.len() as u16)
+            })
         }
         Framing::Latm => headers.find_map(|(i, h)| {
             let mut latm = Latm::default();
             latm.read(payload.get(i..i + h.frame_len)?).ok()?;
             let c = latm.config?;
-            Some(Format { decoder: c.decoder, ..known(c.sample_rate, c.channels) })
+            Some(Format {
+                decoder: c.decoder,
+                ..known(c.sample_rate, c.channels)
+            })
         }),
         Framing::Adts => headers.next().map(|(_, h)| {
             // (It may leave its speakers to the stream (0): the decoder finds
@@ -86,9 +97,14 @@ pub(super) fn format(framing: Framing, codec: &AudioCodec, payload: &[u8]) -> Op
             let channels = h.channels.max(1);
             let decoder =
                 super::super::make_aac_config(h.object_type.max(1), h.sample_rate, channels);
-            Format { decoder, ..known(h.sample_rate, channels) }
+            Format {
+                decoder,
+                ..known(h.sample_rate, channels)
+            }
         }),
-        Framing::MpegAudio => headers.next().map(|(_, h)| known(h.sample_rate, h.channels.max(1))),
+        Framing::MpegAudio => headers
+            .next()
+            .map(|(_, h)| known(h.sample_rate, h.channels.max(1))),
         Framing::Dolby => {
             let (_, first) = headers.find(|(_, h)| h.samples > 0)?;
             Some(known(first.sample_rate, first.channels))
@@ -119,10 +135,16 @@ impl Cutter {
         match framing {
             Framing::Whole => {
                 let at = at.or(self.next).unwrap_or(0.0);
-                return out(Frame { at, secs: 0.0, data: payload });
+                return out(Frame {
+                    at,
+                    secs: 0.0,
+                    data: payload,
+                });
             }
             Framing::Lpcm => {
-                let Some(l) = Lpcm::parse(&payload) else { return };
+                let Some(l) = Lpcm::parse(&payload) else {
+                    return;
+                };
                 let at = at.or(self.next).unwrap_or(0.0);
                 let (data, secs) = l.samples(&payload[LPCM_HEADER..]);
                 self.next = Some(at + secs);
@@ -167,7 +189,11 @@ impl Cutter {
                 let secs = f64::from(c.samples) / f64::from(c.sample_rate.max(1));
                 let count = units.len();
                 for (i, data) in units.into_iter().enumerate() {
-                    out(Frame { at: at + i as f64 * secs, secs, data });
+                    out(Frame {
+                        at: at + i as f64 * secs,
+                        secs,
+                        data,
+                    });
                 }
                 self.next = Some(at + count as f64 * secs);
                 continue;
@@ -320,7 +346,10 @@ mod tests {
         let mut c = Cutter::default();
         let first = feed(&mut c, Framing::Dolby, Some(1.0), &stream[..cut]);
         assert_eq!(first.len(), 1);
-        assert_eq!((first[0].at, first[0].secs, &*first[0].data), (1.0, secs, one));
+        assert_eq!(
+            (first[0].at, first[0].secs, &*first[0].data),
+            (1.0, secs, one)
+        );
         // The time of the PES is that of the first frame that begins in it.
         let rest = feed(&mut c, Framing::Dolby, Some(5.0), &stream[cut..]);
         assert_eq!(rest.len(), 2);
@@ -344,14 +373,20 @@ mod tests {
         ]
         .concat();
         let known = format(Framing::Latm, &AudioCodec::Aac, &stream).unwrap();
-        assert_eq!((known.rate, known.channels, &*known.decoder), (48_000, 2, &[0x11, 0x90][..]));
+        assert_eq!(
+            (known.rate, known.channels, &*known.decoder),
+            (48_000, 2, &[0x11, 0x90][..])
+        );
         let mut c = Cutter::default();
         let mut frames = feed(&mut c, Framing::Latm, Some(2.0), &stream[..20]);
         frames.extend(feed(&mut c, Framing::Latm, None, &stream[20..]));
         let data: Vec<&[u8]> = frames.iter().map(|f| &*f.data).collect();
         assert_eq!(data, [&b"one"[..], b"two", b"three", b"four"]);
         let steps: Vec<f64> = frames.windows(2).map(|w| w[1].at - w[0].at).collect();
-        assert!(steps.iter().all(|s| (s - 1024.0 / 48_000.0).abs() < 1e-9), "{steps:?}");
+        assert!(
+            steps.iter().all(|s| (s - 1024.0 / 48_000.0).abs() < 1e-9),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -364,7 +399,10 @@ mod tests {
             }
         }
         let known = format(Framing::Lpcm, &AudioCodec::Pcm, &pes).unwrap();
-        assert_eq!((known.rate, known.channels, known.pcm), (48_000, 6, Some(PcmFormat::S24Be)));
+        assert_eq!(
+            (known.rate, known.channels, known.pcm),
+            (48_000, 6, Some(PcmFormat::S24Be))
+        );
         let mut c = Cutter::default();
         let frames = feed(&mut c, Framing::Lpcm, Some(3.0), &pes);
         assert_eq!((frames.len(), frames[0].secs), (1, 2.0 / 48_000.0));

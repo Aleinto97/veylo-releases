@@ -184,10 +184,16 @@ fn needs_gpu(s: &VideoRenderSettings) -> bool {
 /// always SDR), `screen` the screen's EDR headroom.
 fn summary_words(unavailable: Option<&'static str>, screen: ScreenHeadroom) -> (String, String) {
     if let Some(why) = unavailable.map(crate::lang::say) {
-        return ("SDR".into(), tr!("HDR videos are tone-mapped to SDR: {why}."));
+        return (
+            "SDR".into(),
+            tr!("HDR videos are tone-mapped to SDR: {why}."),
+        );
     }
     if !screen.shows_hdr() {
-        return ("SDR".into(), tr!("HDR is tone-mapped for this surface.").into());
+        return (
+            "SDR".into(),
+            tr!("HDR is tone-mapped for this surface.").into(),
+        );
     }
     (
         "HDR (EDR)".into(),

@@ -64,7 +64,10 @@ mod tests {
     use crate::{ColorSpace, TransferFunction};
 
     fn sei(messages: &[(u32, &[u8])]) -> Vec<u8> {
-        let mut rbsp: Vec<u8> = messages.iter().flat_map(|(t, p)| sei_message(*t, p)).collect();
+        let mut rbsp: Vec<u8> = messages
+            .iter()
+            .flat_map(|(t, p)| sei_message(*t, p))
+            .collect();
         rbsp.push(0x80);
         let mut ebsp = Vec::new();
         ebsp_from_rbsp(&rbsp, &mut ebsp);
@@ -83,7 +86,9 @@ mod tests {
             bits.push('0');
         }
         let mut out = vec![0xb5, 0, 0x3c, 0, 1];
-        out.extend((0..bits.len() / 8).map(|i| u8::from_str_radix(&bits[i * 8..][..8], 2).unwrap()));
+        out.extend(
+            (0..bits.len() / 8).map(|i| u8::from_str_radix(&bits[i * 8..][..8], 2).unwrap()),
+        );
         out
     }
 
@@ -106,10 +111,14 @@ mod tests {
         // The same in AV1, whose metadata has a type before it.
         let mut light = StreamLight::default();
         light.take_av1(&[1, 0, 0, 0, 0]).unwrap();
-        light.take_av1(&[&[4][..], &scene(11_000)].concat()).unwrap();
+        light
+            .take_av1(&[&[4][..], &scene(11_000)].concat())
+            .unwrap();
         assert_eq!(light.metadata.max_cll, Some(1100));
         light.take_av1(&[1, 3, 0x20, 0, 100]).unwrap();
-        light.take_av1(&[&[4][..], &scene(11_000)].concat()).unwrap();
+        light
+            .take_av1(&[&[4][..], &scene(11_000)].concat())
+            .unwrap();
         assert_eq!(light.metadata.max_cll, Some(800));
         assert!(light.take_av1(&[1, 3]).is_err());
     }

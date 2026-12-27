@@ -753,12 +753,7 @@ fn offer(row: usize, sub: &OnlineSubtitle) -> Option<Offer> {
 
 /// The rows in a language (a key of `addons::LANGUAGES`): those with every line, or any where
 /// there is none of those; with `forced` those with the foreign parts only.
-fn in_language(
-    list: &[OnlineSubtitle],
-    key: &str,
-    forced: bool,
-    titles: &[String],
-) -> Vec<usize> {
+fn in_language(list: &[OnlineSubtitle], key: &str, forced: bool, titles: &[String]) -> Vec<usize> {
     let speaks = |sub: &OnlineSubtitle| {
         !sub.url.trim().is_empty()
             && crate::playback::config::track_speaks(&sub.code, &sub.language, key)
@@ -777,11 +772,7 @@ fn in_language(
 
 /// Those with every line in the first of `languages` (keys of `addons::LANGUAGES`) there are any in.
 /// `titles`: the film's names.
-pub(super) fn offers(
-    list: &[OnlineSubtitle],
-    languages: &[&str],
-    titles: &[String],
-) -> Vec<Offer> {
+pub(super) fn offers(list: &[OnlineSubtitle], languages: &[&str], titles: &[String]) -> Vec<Offer> {
     let full = |key: &&str| -> Vec<Offer> {
         (in_language(list, key, false, titles).into_iter())
             .filter(|i| !is_online_forced(&list[*i], titles))
@@ -988,13 +979,17 @@ mod tests {
     #[test]
     fn searching_hides_rows_and_failure_is_a_fixed_status() {
         let mut online = Online::default();
-        let generation = online.begin_search("series", "tt0000001:1:2", false).unwrap();
+        let generation = online
+            .begin_search("series", "tt0000001:1:2", false)
+            .unwrap();
         assert_eq!(online.status(), Some(SEARCHING));
         assert!(online.results().is_empty());
         online.finish_search(generation, Err(()));
         assert_eq!(online.status(), Some(UNAVAILABLE));
         // A failed search may be retried for the same video.
-        assert!(online.begin_search("series", "tt0000001:1:2", false).is_some());
+        assert!(online
+            .begin_search("series", "tt0000001:1:2", false)
+            .is_some());
     }
 
     #[test]

@@ -65,7 +65,8 @@ fn nameable(addon: &str, list: &[Value]) -> Vec<Value> {
     let near = |v: &&Value| {
         let to = v["url"].as_str().and_then(|u| url::Url::parse(u).ok());
         let from = url::Url::parse(addon).ok();
-        from.zip(to).is_some_and(|(from, to)| veylo_http::may_name(&from, &to))
+        from.zip(to)
+            .is_some_and(|(from, to)| veylo_http::may_name(&from, &to))
     };
     list.iter().filter(near).cloned().collect()
 }

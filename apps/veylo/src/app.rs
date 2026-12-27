@@ -143,7 +143,10 @@ enum Msg {
     /// The series key, the store's watched episodes, and the ticket `Seen::begin` gave.
     Seen(String, HashSet<String>, watched::Ticket),
     /// Where each episode of the open series stands.
-    EpisodeProgress(String, std::collections::HashMap<String, backend::VideoPlace>),
+    EpisodeProgress(
+        String,
+        std::collections::HashMap<String, backend::VideoPlace>,
+    ),
     /// Episodes marked in the store: the series key, which, watched or not, whether it
     /// worked, and the write number `Seen::set` gave.
     Marked(String, Vec<String>, bool, bool, u64),
@@ -306,7 +309,10 @@ fn download_words(m: &Media, video: &str, page: Option<&TitleMeta>) -> String {
     let tag = listed
         .map(backend::Episode::label)
         .or_else(|| backend::episode_label(video));
-    match (tag, listed.map(|e| e.title.trim()).filter(|t| !t.is_empty())) {
+    match (
+        tag,
+        listed.map(|e| e.title.trim()).filter(|t| !t.is_empty()),
+    ) {
         (Some(tag), Some(title)) => format!("{tag} \u{b7} {title}"),
         (Some(tag), None) => tag,
         (None, _) => m.year.clone(),
@@ -553,7 +559,10 @@ async fn ranked_picks(
         let done = library.iter().filter(|m| m.liked != 0 || m.watched);
         let mut seen: HashSet<String> = done.map(|m| brain::id(m)).collect();
         let fresh = rec.iter().chain(&pool).filter(|m| m.liked >= 0);
-        let fresh: Films = fresh.filter(|m| seen.insert(brain::id(m))).cloned().collect();
+        let fresh: Films = fresh
+            .filter(|m| seen.insert(brain::id(m)))
+            .cloned()
+            .collect();
         let mut ranked = taste.ranked(&fresh);
         ranked.truncate(90);
         for m in &mut ranked {
@@ -864,7 +873,10 @@ pub struct App {
     /// The series marked as watched with one press in this run, and what of them had been before.
     marked_whole: std::collections::HashMap<String, HashSet<String>>,
     /// Where each episode of the open series stands.
-    episode_progress: (String, std::collections::HashMap<String, backend::VideoPlace>),
+    episode_progress: (
+        String,
+        std::collections::HashMap<String, backend::VideoPlace>,
+    ),
     /// The episodes that came for a video before its player did.
     late_episodes: Option<(String, EpisodeChoices)>,
     /// How often the details of the title on the page were asked for in vain.
@@ -1096,9 +1108,9 @@ impl App {
             addons::Link::Addon(url) => {
                 self.addon_link = Some(view::addon_link::AddonLink::new(url));
             }
-            addons::Link::Title(kind, id) => self
-                .jobs
-                .run(async move { Msg::Linked(backend::title_by_id(&kind, &id).await.map(Arc::new)) }),
+            addons::Link::Title(kind, id) => self.jobs.run(async move {
+                Msg::Linked(backend::title_by_id(&kind, &id).await.map(Arc::new))
+            }),
             addons::Link::Search(words) => {
                 self.nav(Page::Search);
                 self.query = words;
@@ -1284,7 +1296,10 @@ impl App {
     /// The ranking under way, and what the last one still does, are of use to nobody any more.
     fn drop_ranking(&mut self) {
         self.rank_id += 1;
-        for task in [self.ranking.take(), self.warming.take()].into_iter().flatten() {
+        for task in [self.ranking.take(), self.warming.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
         self.rank_at = None;
@@ -1312,8 +1327,11 @@ impl App {
         let jobs = self.jobs.clone();
         self.ranking = Some(backend::runtime().unwrap().spawn(async move {
             let rec = films(backend::picks().await.map(|p| p.items).unwrap_or_default());
-            let made = ranked_picks(library.clone(), rec.clone(), pool.clone(), taste, session).await;
-            let known = made.as_ref().map(|(_, taste)| (taste.space.clone(), taste.titles()));
+            let made =
+                ranked_picks(library.clone(), rec.clone(), pool.clone(), taste, session).await;
+            let known = made
+                .as_ref()
+                .map(|(_, taste)| (taste.space.clone(), taste.titles()));
             jobs.post(Msg::Picks(id, made.map(Box::new)));
             // The model reads behind the screen (see `picks_ai::warm`), first what the taste is
             // made of and the top of each shelf: with those read the ranking is worth making
@@ -1785,10 +1803,7 @@ impl App {
         // Optimistically drop from local viewing history and clear in-progress state right away.
         self.viewing_history.retain(|s| !same(&s.media, &item));
         if self.last_played.as_ref().is_some_and(|l| same(l, &item)) {
-            self.last_played = self
-                .viewing_history
-                .first()
-                .map(|s| s.media.clone());
+            self.last_played = self.viewing_history.first().map(|s| s.media.clone());
         }
         let mut updated = Vec::with_capacity(self.library.len());
         for f in &self.library {
@@ -1961,14 +1976,7 @@ impl App {
                 let session = tokio::task::spawn_blocking(move || {
                     ticket.open(|cancel| {
                         Session::open(
-                            l.link,
-                            l.title,
-                            None,
-                            0.,
-                            hardware,
-                            &presenter,
-                            ctx_ui,
-                            cancel,
+                            l.link, l.title, None, 0., hardware, &presenter, ctx_ui, cancel,
                         )
                     })
                 })
@@ -2527,7 +2535,8 @@ impl App {
                 self.lights = Some(lights);
             }
             PlayerAction::Retry { at } => {
-                let (Some(mut launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
+                let (Some(mut launch), Some(p)) = (self.launch.clone(), self.player.as_ref())
+                else {
                     return;
                 };
                 // (Where its link led is what may have gone wrong.)
@@ -2680,7 +2689,9 @@ impl App {
                         continue;
                     }
                     for (i, name, items) in rows {
-                        self.before.entry(i).or_insert((name.clone(), items.clone()));
+                        self.before
+                            .entry(i)
+                            .or_insert((name.clone(), items.clone()));
                         if let std::collections::btree_map::Entry::Vacant(e) = self.rows.entry(i) {
                             e.insert((name, items));
                             self.saved_rows.insert(i);
@@ -2861,7 +2872,10 @@ impl App {
                     if crate::updater::offer_found(&mut self.update, &mut self.update_step, release)
                     {
                         let version = self.update.as_ref().map(|r| &r.version);
-                        match self.update_failed.take_if(|failed| Some(&*failed) == version) {
+                        match self
+                            .update_failed
+                            .take_if(|failed| Some(&*failed) == version)
+                        {
                             Some(failed) => {
                                 self.update_step = crate::updater::did_not_start(&failed);
                             }
@@ -3679,7 +3693,10 @@ impl App {
         let on = self.launch.take().filter(|_| self.player.is_some());
         let (mut link, mut file) = (None, None);
         match on {
-            Some(Launch { source: Some((m, _)), .. }) => {
+            Some(Launch {
+                source: Some((m, _)),
+                ..
+            }) => {
                 link = addons::title_link(&m.kind, &m.id);
             }
             Some(other) => {
@@ -4028,7 +4045,8 @@ mod tests {
         };
         let words = download_words(&show, "tt0386676:2:4", Some(&meta));
         assert_eq!(words, "S2 E4 \u{b7} The Fire");
-        let film = film_of(serde_json::json!({"id": "tt1", "type": "movie", "releaseInfo": "1999"}));
+        let film =
+            film_of(serde_json::json!({"id": "tt1", "type": "movie", "releaseInfo": "1999"}));
         assert_eq!(download_words(&film, "tt1", None), "1999");
     }
 

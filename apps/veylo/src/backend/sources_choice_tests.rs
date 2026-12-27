@@ -832,7 +832,11 @@ fn a_playlist_is_not_measured_by_the_films_size() {
     assert!(found.ok && found.debrid.is_none(), "{found:?}");
     let pick = run(pick_source_with(vec![film], &AutoplayContext::default()));
     let best = pick.best.unwrap();
-    assert_eq!(best.size_bytes, Some(1_200_000_000), "the film's, as it was said");
+    assert_eq!(
+        best.size_bytes,
+        Some(1_200_000_000),
+        "the film's, as it was said"
+    );
     // And one that nobody stated stays unknown.
     let bare = json!({"title": "Film 1080p", "url": format!("http://127.0.0.1:{port}/b.m3u8")});
     let bare = source_of(&format!("addon {port}"), &bare);
@@ -868,11 +872,17 @@ fn links_that_share_no_more_than_a_bare_name_are_no_copies() {
 fn a_small_host_is_no_measure_of_the_line() {
     let at = |url: &str, gb: f64| {
         let hints = json!({"videoSize": (gb * 1e9) as u64});
-        source_of("A", &json!({"title": "Film 2160p", "url": url, "behaviorHints": hints}))
+        source_of(
+            "A",
+            &json!({"title": "Film 2160p", "url": url, "behaviorHints": hints}),
+        )
     };
     assert!(measures_the_line(&at("https://cdn.invalid/film", 20.)));
     assert!(!measures_the_line(&at("https://cdn.invalid/film", 0.4)));
-    assert!(!measures_the_line(&at("http://192.168.1.20:8096/film", 20.)));
+    assert!(!measures_the_line(&at(
+        "http://192.168.1.20:8096/film",
+        20.
+    )));
     let mut unknown = at("https://cdn.invalid/film", 20.);
     unknown.size_bytes = None;
     assert!(!measures_the_line(&unknown));
@@ -900,7 +910,10 @@ fn the_add_ons_link_is_kept_beside_the_address_it_led_to() {
     });
     let mut film = link(port, "/link", "Film.2020.2160p.WEB-DL.mkv", 20.);
     film.headers = vec![("Authorization".into(), "x".into())];
-    let pick = run(pick_source_with(vec![film.clone()], &AutoplayContext::default()));
+    let pick = run(pick_source_with(
+        vec![film.clone()],
+        &AutoplayContext::default(),
+    ));
     let best = pick.best.unwrap();
     assert_eq!((&best.url, &best.headers), (&film.url, &film.headers));
     assert!(best.opens_at().ends_with("/The%20Film.mkv?sig=1"));
@@ -917,12 +930,18 @@ fn nobody_in_the_internet_has_play_knock_at_the_routers_door() {
         "https://addon.invalid/manifest.json",
         &film("http://127.0.0.1:9/film.mkv")
     ));
-    assert!(!leads_home("http://192.168.1.5:7000/manifest.json", &film("http://192.168.1.5:7000/x")));
-    assert!(!leads_home("https://addon.invalid/manifest.json", &film("https://cdn.invalid/x")));
+    assert!(!leads_home(
+        "http://192.168.1.5:7000/manifest.json",
+        &film("http://192.168.1.5:7000/x")
+    ));
+    assert!(!leads_home(
+        "https://addon.invalid/manifest.json",
+        &film("https://cdn.invalid/x")
+    ));
     let mut list = vec![router];
     list[0].at_home = true;
     let ctx = AutoplayContext::simple("Film", Some(2020), None);
-    assert!(play_order_for_cli(&mut list.clone(), &ctx).is_empty());
+    assert!(classify_and_order(&mut list.clone(), &ctx).is_empty());
     classify_manual_sources_with(&mut list, &ctx);
     assert_eq!(list[0].doubt(), Some("In your home network"));
 }
@@ -939,7 +958,10 @@ fn who_chooses_by_hand_sees_what_play_refuses() {
     };
     let mut list = vec![
         one(1, "Judy.BDRemux.1080p.mkv"),
-        source_of("B", &json!({"title": "Original Audio", "name": "4K", "url": "https://x.invalid/2"})),
+        source_of(
+            "B",
+            &json!({"title": "Original Audio", "name": "4K", "url": "https://x.invalid/2"}),
+        ),
         one(3, "Digger.2026.1080p.WEB.mkv"),
     ];
     let ctx = AutoplayContext::simple("Digger", Some(2026), None);
@@ -954,8 +976,12 @@ fn who_chooses_by_hand_sees_what_play_refuses() {
         ]
     );
     // Play takes the one that names nothing when there is no other, and the wrong one never.
-    let order = play_order_for_cli(&mut list, &ctx);
-    let order: Vec<_> = order.iter().filter(|s| !s.off_title).map(|s| s.url.as_str()).collect();
+    let order = classify_and_order(&mut list, &ctx);
+    let order: Vec<_> = order
+        .iter()
+        .filter(|s| !s.off_title)
+        .map(|s| s.url.as_str())
+        .collect();
     assert_eq!(order, ["https://x.invalid/3", "https://x.invalid/2"]);
 }
 
@@ -1003,7 +1029,14 @@ fn a_link_that_says_nothing_does_not_hold_the_other_add_ons_up() {
 #[test]
 fn the_list_fills_as_the_add_ons_answer() {
     let kind = "as-they-come";
-    let one = |i: u8| json!([stream(1, &format!("/{i}"), &format!("Film.2020.1080p.WEB-DL-{i}.mkv"), 3.)]);
+    let one = |i: u8| {
+        json!([stream(
+            1,
+            &format!("/{i}"),
+            &format!("Film.2020.1080p.WEB-DL-{i}.mkv"),
+            3.
+        )])
+    };
     let media = json!({"id": "x", "type": kind, "name": "Film", "releaseInfo": "2020"});
     let media = Media::from_json(&media, "https://a.invalid/manifest.json").unwrap();
     run(async {
@@ -1018,7 +1051,10 @@ fn the_list_fills_as_the_add_ons_answer() {
         assert!(started.elapsed() >= Duration::from_millis(1500) && failed.is_empty());
         assert_eq!(names(&list).len(), 2);
         let (first, found) = told[0];
-        assert!(first < Duration::from_millis(1200) && found == 1, "{told:?}");
+        assert!(
+            first < Duration::from_millis(1200) && found == 1,
+            "{told:?}"
+        );
         // Play asks, and the sheet has its answer without asking anybody.
         assert_eq!(play_sources(kind, "x", None).await.0.len(), 2);
         let started = std::time::Instant::now();

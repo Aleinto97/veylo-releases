@@ -100,7 +100,10 @@ impl Source {
     /// The languages of its sound, as its label names them.
     pub fn languages(&self) -> impl Iterator<Item = &'static str> + '_ {
         let spoken = |l: &&crate::addons::Language| self.label.speaks(l);
-        crate::addons::LANGUAGES.iter().filter(spoken).map(|l| l.label)
+        crate::addons::LANGUAGES
+            .iter()
+            .filter(spoken)
+            .map(|l| l.label)
     }
     /// What is to be said of it before anybody chooses it.
     pub fn doubt(&self) -> Option<&'static str> {
@@ -325,6 +328,8 @@ impl AutoplayContext {
         }
     }
 
+    /// Of a title and its year alone.
+    #[cfg(test)]
     pub fn simple(title: &str, year: Option<i32>, pack_episodes: Option<usize>) -> Self {
         Self {
             titles: if title.trim().is_empty() {
@@ -587,7 +592,7 @@ pub(super) fn is_cinema_copy(label: &str) -> bool {
 
 /// True when `s` is a non-feature extra (trailer, featurette, making-of, anime NCOP/NCED)
 /// and the requested title itself doesn't contain that word.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn is_extra_clip(s: &Source, titles: &[String]) -> bool {
     is_extra_clip_for(s, titles, &[])
 }
@@ -1607,7 +1612,8 @@ impl Wish {
     pub fn rank(&self, mut working: Vec<VerifiedSource>) -> Vec<VerifiedSource> {
         // Compute max effective size per same-class remux group (among fitting sources with the same
         // first fields of the key) so an original-language remux beats a larger multi-dub remux.
-        let group = |w: &VerifiedSource| Some((remux_class(&w.source)?, first(&self.key_of_checked(w))));
+        let group =
+            |w: &VerifiedSource| Some((remux_class(&w.source)?, first(&self.key_of_checked(w))));
         let groups: Vec<_> = working.iter().map(group).collect();
         let mut largest: HashMap<_, u64> = HashMap::new();
         for (w, group) in working.iter().zip(&groups) {
@@ -1633,16 +1639,15 @@ impl Wish {
             place: first(&self.key_of_checked(best)),
         };
         let theirs = |w: &&VerifiedSource| {
-            remux_class(&w.source) == Some(rivals.class) && first(&self.key_of_checked(w)) == rivals.place
+            remux_class(&w.source) == Some(rivals.class)
+                && first(&self.key_of_checked(w)) == rivals.place
         };
         (working.iter().filter(theirs).count() < REMUX_RIVALS).then_some(rivals)
     }
     /// Whether an unchecked source may turn out to be one of them: as good in all that comes before
     /// the picture.
     fn is_rival(&self, s: &Source, rivals: Option<Rivals>) -> bool {
-        rivals.is_some_and(|r| {
-            remux_class(s) == Some(r.class) && first(&self.hope(s)) == r.place
-        })
+        rivals.is_some_and(|r| remux_class(s) == Some(r.class) && first(&self.hope(s)) == r.place)
     }
 }
 /// What decides before the quality does: the title, how well it plays here, its language, the line.
@@ -1658,6 +1663,7 @@ pub(super) struct Rivals {
 }
 
 /// The source's label names the Audio-language setting's language (flag, name or release tag).
+#[cfg(test)]
 pub fn claims_language(s: &Source) -> bool {
     stream_language()
         .and_then(|l| crate::addons::language(&l))
@@ -1788,9 +1794,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     let mut learned = false;
     if let Some(lookup) = localized {
         // (Others may be better, under that title: a moment is worth it.)
-        let marked = |s: &Source| {
-            !(s.off_title || s.unnamed) && playable(s) && label_in_language(s, &ctx)
-        };
+        let marked =
+            |s: &Source| !(s.off_title || s.unnamed) && playable(s) && label_in_language(s, &ctx);
         let until = if list.iter().any(marked) {
             latest.min(now + LOCALIZED_TITLE_MOMENT)
         } else {
@@ -2044,7 +2049,9 @@ async fn confirmed_same_film(
     candidates: Vec<Source>,
     ctx: &AutoplayContext,
 ) -> Option<(Source, Vec<Source>)> {
-    ctx.preferred_language.as_deref().and_then(crate::addons::language)?;
+    ctx.preferred_language
+        .as_deref()
+        .and_then(crate::addons::language)?;
     ctx.expected_seconds?;
     let mut wave = group_releases(&candidates, ctx.pack_episodes);
     wave.truncate(PROBE_FIRST);
@@ -2186,9 +2193,9 @@ pub fn classify_manual_sources(list: &mut Vec<Source>, media: &Media, video_id: 
     classify_manual_sources_with(list, &ctx);
 }
 
-/// Classify and rank sources for the `--sources` developer CLI using the exact same rules as autoplay.
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub fn play_order_for_cli(list: &mut Vec<Source>, ctx: &AutoplayContext) -> Vec<Source> {
+/// What Play chooses of a list, the best first.
+#[cfg(test)]
+pub(super) fn classify_and_order(list: &mut Vec<Source>, ctx: &AutoplayContext) -> Vec<Source> {
     classify_sources(list, ctx);
     play_order_with_ctx(list, ctx)
 }
@@ -2437,51 +2444,6 @@ pub(super) fn group_releases(
     groups
 }
 
-/// Simple wrapper kept for callers/tests without full metadata context.
-pub async fn pick_source(candidates: Vec<Source>, pack_episodes: Option<usize>) -> Pick {
-    let ctx = AutoplayContext {
-        pack_episodes,
-        preferred_language: stream_language(),
-        ..AutoplayContext::default()
-    };
-    pick_source_with(candidates, &ctx).await
-}
-
-/// Self-test hook: exercises off-thread `display::screen()` and the Tokio autoplay ranking path
-/// (same worker pool as `probe_wave`) so an unguarded UI-thread runtime call on Windows/macOS is
-/// caught in CI before release.
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub(crate) async fn selftest_autoplay_off_thread() -> Result<String> {
-    let sample = source_of(
-        "SelfTest",
-        &json!({
-            "title": "SelfTest.2026.2160p.WEB-DL.HDR10.HEVC.mkv",
-            "url": "https://self-test.invalid/clip.mkv",
-            "behaviorHints": { "filename": "SelfTest.2026.2160p.WEB-DL.HDR10.HEVC.mkv", "videoSize": 12_000_000_000u64 }
-        }),
-    );
-    let (ranked, shows) = on_runtime(async move {
-        let wish = Wish {
-            lang: crate::addons::language("english"),
-            pack_episodes: None,
-            expected_seconds: Some(6600.0),
-            budget: BandwidthBudget::unlimited(),
-            shows: Shows::here(),
-        };
-        let _ = wish.hope(&sample);
-        let working = vec![VerifiedSource {
-            source: sample,
-            audio: Some((true, true)),
-            has_original_lang: true,
-        }];
-        let _ = wish.rivals(&working);
-        (wish.rank(working), wish.shows)
-    })
-    .await?;
-    anyhow::ensure!(ranked.len() == 1, "expected 1 ranked self-test source");
-    Ok(format!("off-thread display & autoplay ok ({shows:?})"))
-}
-
 /// Verified working source ready for unified final ranking.
 #[derive(Clone)]
 pub(super) struct VerifiedSource {
@@ -2701,8 +2663,16 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         let grouped = unasked.iter().chain(asked).flat_map(|g| &g.mirrors);
         let left = grouped.filter(|c| !settled.contains(&probe_key(c)));
         let mut rest: Vec<Source> = left.cloned().collect();
-        let known: HashSet<String> = groups.iter().flat_map(|g| &g.mirrors).map(probe_key).collect();
-        rest.extend(candidates.into_iter().filter(|c| !known.contains(&probe_key(c))));
+        let known: HashSet<String> = groups
+            .iter()
+            .flat_map(|g| &g.mirrors)
+            .map(probe_key)
+            .collect();
+        rest.extend(
+            candidates
+                .into_iter()
+                .filter(|c| !known.contains(&probe_key(c))),
+        );
         rest.sort_by_key(|c| c.uncached);
         return Pick {
             best: None,
@@ -2996,7 +2966,9 @@ pub(super) async fn probe_one(
             let bytes = probe["bytes"].as_u64().filter(|_| !playlist);
             let stand_in = is_stand_in(&src, bytes);
             let ok = probe["ok"] == true && !stand_in;
-            let debrid = probe["debrid_status"].as_str().or(stand_in.then_some(NOTICE));
+            let debrid = probe["debrid_status"]
+                .as_str()
+                .or(stand_in.then_some(NOTICE));
             let debrid = debrid.map(str::to_owned);
             let probe_resolved = probe["resolved_url"].as_str().map(str::to_owned);
             // Header reads hit the CDN, not the add-on: run outside the per-addon semaphore gate.
@@ -3196,7 +3168,9 @@ pub(super) async fn file_header_with_client_full(
             Err(_) => {}
         }
     }
-    let speed_sample = burst.line(read_started.elapsed()).filter(|_| measuring.is_some());
+    let speed_sample = burst
+        .line(read_started.elapsed())
+        .filter(|_| measuring.is_some());
     drop(response);
     // Known from here on: what is still to be read of this file takes a while.
     if let Some((bytes, elapsed)) = speed_sample {
@@ -3516,7 +3490,9 @@ pub fn notice_below(s: &Source) -> u64 {
 /// Whether a file that goes by a name two series have is about as long as an episode of the one asked
 /// for: "Avatar - La leggenda di Aang" is a cartoon of 23 minutes and a series of an hour.
 fn is_the_right_namesake(pic: Option<&crate::tracks::Picture>, expected: Option<f64>) -> bool {
-    let known = pic.and_then(|p| p.seconds).zip(expected.filter(|e| *e >= 600.0));
+    let known = pic
+        .and_then(|p| p.seconds)
+        .zip(expected.filter(|e| *e >= 600.0));
     known.is_none_or(|(got, want)| (want * 0.6..=want * 1.7).contains(&got))
 }
 
@@ -3604,7 +3580,7 @@ pub(super) async fn probe_wave(
                     }
                     st.probed += 1;
                     let asked = std::time::Instant::now();
-                    let line = Some(line.clone()).filter(|_| measures_the_line(&mirror));
+                    let line = measures_the_line(&mirror).then(|| line.clone());
                     let outcome = probe_one(mirror.clone(), line).await;
                     // Silent to the end is no answer, whichever limit was reached first.
                     let silent = outcome.is_none() && asked.elapsed() >= PROBE_TIMEOUT;
@@ -3916,9 +3892,7 @@ mod unit_tests {
             })
             .collect();
         let wish = Wish::in_test(None, Some(7200.0), BandwidthBudget::unlimited());
-        wish.rank(items).into_iter()
-        .map(|w| w.source)
-        .collect()
+        wish.rank(items).into_iter().map(|w| w.source).collect()
     }
 
     /// AV1 with no decoder, H.264 and HEVC in hardware.
@@ -4460,8 +4434,8 @@ mod unit_tests {
         judy.off_title = !names_title(&judy, "Digger", Some(2026));
         assert!(!digger.off_title && judy.off_title);
 
-        let ranked = Wish::in_test(Some("english"), Some(6600.0), BandwidthBudget::unlimited()).rank(
-            vec![
+        let ranked = Wish::in_test(Some("english"), Some(6600.0), BandwidthBudget::unlimited())
+            .rank(vec![
                 VerifiedSource {
                     source: judy.clone(),
                     audio: Some((true, true)),
@@ -4472,8 +4446,7 @@ mod unit_tests {
                     audio: Some((false, false)),
                     has_original_lang: false,
                 },
-            ],
-        );
+            ]);
         assert_eq!(ranked[0].source.filename, digger.filename);
 
         // Manual Source Chooser also flags Judy as off-title and sorts Digger ahead of it.
@@ -4513,8 +4486,8 @@ mod unit_tests {
         );
 
         // English user: untagged 4K YTS (audio: None) beats tagged 1080p MIRCrew (audio: Some((true, false))).
-        let eng = Wish::in_test(Some("english"), Some(6600.0), BandwidthBudget::unlimited()).rank(
-            vec![
+        let eng =
+            Wish::in_test(Some("english"), Some(6600.0), BandwidthBudget::unlimited()).rank(vec![
                 VerifiedSource {
                     source: mircrew.clone(),
                     audio: Some((true, false)),
@@ -4525,13 +4498,12 @@ mod unit_tests {
                     audio: None,
                     has_original_lang: false,
                 },
-            ],
-        );
+            ]);
         assert_eq!(eng[0].source.url, yts_4k.url);
 
         // Italian user: MIRCrew (verified Italian) beats Amen (French+English only) and untagged YTS.
-        let ita = Wish::in_test(Some("italian"), Some(6600.0), BandwidthBudget::unlimited()).rank(
-            vec![
+        let ita =
+            Wish::in_test(Some("italian"), Some(6600.0), BandwidthBudget::unlimited()).rank(vec![
                 VerifiedSource {
                     source: amen_vf,
                     audio: Some((false, false)),
@@ -4547,8 +4519,7 @@ mod unit_tests {
                     audio: Some((true, true)),
                     has_original_lang: true,
                 },
-            ],
-        );
+            ]);
         assert_eq!(ita[0].source.url, mircrew.url);
     }
 
@@ -4649,27 +4620,39 @@ mod unit_tests {
         };
 
         // Fast 150 Mbps fiber (Auto): 60 Mbps 4K Remux fits and wins.
-        let fast = Wish::in_test(Some("english"), Some(7200.0), BandwidthBudget::from_settings(None, Some(150.0))).rank(
-            all(),
-        );
+        let fast = Wish::in_test(
+            Some("english"),
+            Some(7200.0),
+            BandwidthBudget::from_settings(None, Some(150.0)),
+        )
+        .rank(all());
         assert_eq!(fast[0].source.url, remux.url);
 
         // 30 Mbps tablet Wi-Fi (Auto -> ~17.6 Mbps encode / ~15.5 Mbps remux safe cap): 13 Mbps 4K HDR10+ wins!
-        let wifi = Wish::in_test(Some("english"), Some(7200.0), BandwidthBudget::from_settings(None, Some(30.0))).rank(
-            all(),
-        );
+        let wifi = Wish::in_test(
+            Some("english"),
+            Some(7200.0),
+            BandwidthBudget::from_settings(None, Some(30.0)),
+        )
+        .rank(all());
         assert_eq!(wifi[0].source.url, web4k.url);
 
         // Slow 5 Mbps hotel Wi-Fi (Auto -> 4.0 Mbps floor; only 4 Mbps 1080p fits, or if all over, smallest wins).
-        let slow = Wish::in_test(Some("english"), Some(7200.0), BandwidthBudget::from_settings(None, Some(5.0))).rank(
-            all(),
-        );
+        let slow = Wish::in_test(
+            Some("english"),
+            Some(7200.0),
+            BandwidthBudget::from_settings(None, Some(5.0)),
+        )
+        .rank(all());
         assert_eq!(slow[0].source.url, web1080.url);
 
         // Manual Unlimited (Some(0)): Remux wins even on 15 Mbps measured speed.
-        let unlim = Wish::in_test(Some("english"), Some(7200.0), BandwidthBudget::from_settings(Some(0), Some(15.0))).rank(
-            all(),
-        );
+        let unlim = Wish::in_test(
+            Some("english"),
+            Some(7200.0),
+            BandwidthBudget::from_settings(Some(0), Some(15.0)),
+        )
+        .rank(all());
         assert_eq!(unlim[0].source.url, remux.url);
     }
 
@@ -4695,8 +4678,8 @@ mod unit_tests {
             "https://x.invalid/fre",
             55_000_000_000,
         );
-        let ranked = Wish::in_test(Some("english"), Some(7920.0), BandwidthBudget::unlimited()).rank(
-            vec![
+        let ranked = Wish::in_test(Some("english"), Some(7920.0), BandwidthBudget::unlimited())
+            .rank(vec![
                 VerifiedSource {
                     source: fre,
                     audio: Some((false, false)),
@@ -4707,8 +4690,7 @@ mod unit_tests {
                     audio: Some((false, false)),
                     has_original_lang: true,
                 },
-            ],
-        );
+            ]);
         assert_eq!(ranked[0].source.url, kor.url);
 
         // Localized title matching via `names_title_any`.
@@ -5058,9 +5040,7 @@ mod match_tests {
         let budget = BandwidthBudget::from_settings(Some(15), None);
         let big_ita = mk("Film.2025.2160p.REMUX.ITA.mkv", 70_000_000_000);
         let small_eng = mk("Film.2025.1080p.WEB-DL.ENG.mkv", 3_000_000_000);
-        let key = |s: &Source| {
-            Wish::in_test(Some("italian"), Some(7200.0), budget).key(s)
-        };
+        let key = |s: &Source| Wish::in_test(Some("italian"), Some(7200.0), budget).key(s);
         assert!(exceeds_budget(
             &big_ita,
             70_000_000_000,

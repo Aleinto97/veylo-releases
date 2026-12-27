@@ -57,7 +57,9 @@ impl Sequence {
             _ => return None,
         };
         let depth = self.bit_depth;
-        Some(format!("Windows has no decoder for {name} {chroma} in {depth} bits"))
+        Some(format!(
+            "Windows has no decoder for {name} {chroma} in {depth} bits"
+        ))
     }
 }
 
@@ -105,6 +107,7 @@ pub(crate) fn of_codec(
 
 /// How long after the graphics driver went away a device without one is refused: a driver that is
 /// being replaced is back within seconds, and a film would stay on the processor for good.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const DRIVER_COMES_BACK: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]

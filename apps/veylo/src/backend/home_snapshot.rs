@@ -101,7 +101,11 @@ fn from_json(v: &Value) -> Option<Media> {
         description: text("description").unwrap_or_default(),
         year: text("year").unwrap_or_default(),
         genres: crate::picks_rules::tidy_genres(
-            v["genres"].as_array().into_iter().flatten().filter_map(Value::as_str),
+            v["genres"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
         ),
         reason: text("reason").unwrap_or_default(),
         liked: v["liked"].as_i64().unwrap_or(0),
@@ -150,7 +154,10 @@ mod tests {
         let second = film("tt2");
         let a = vec![film("tt1"), second.clone()];
         let b = vec![film("tt3")];
-        let rows = [(0, ("Popular".into(), a)), (90, ("From the archive".into(), b))];
+        let rows = [
+            (0, ("Popular".into(), a)),
+            (90, ("From the archive".into(), b)),
+        ];
         let text = home_text(&HomeRows::from(rows), 1_000);
         assert!(!text.contains("secret"), "inline streams are not kept");
         std::fs::write(&path, text).unwrap();

@@ -410,7 +410,13 @@ impl Api {
             let found = candidates
                 .into_iter()
                 .find(|&off| read(off) == AV_NOPTS_VALUE && read(off + 8) == AV_NOPTS_VALUE);
-            let ratio = |off: usize| frame.cast::<u8>().add(off).cast::<[c_int; 2]>().read_unaligned();
+            let ratio = |off: usize| {
+                frame
+                    .cast::<u8>()
+                    .add(off)
+                    .cast::<[c_int; 2]>()
+                    .read_unaligned()
+            };
             let sar = [
                 offset_of!(FrameWithoutKeyFrame, sample_aspect_ratio),
                 offset_of!(FrameWithKeyFrame, sample_aspect_ratio),
@@ -633,7 +639,9 @@ fn vc1_headers(data: &[u8]) -> Option<Vec<u8>> {
     const ENTRY_POINT: u8 = 0x0e;
     const PICTURE: std::ops::RangeInclusive<u8> = 0x0b..=0x0d;
     let codes = data.windows(4).enumerate();
-    let mut codes = codes.filter(|(_, w)| w[..3] == [0, 0, 1]).map(|(at, w)| (at, w[3]));
+    let mut codes = codes
+        .filter(|(_, w)| w[..3] == [0, 0, 1])
+        .map(|(at, w)| (at, w[3]));
     let (from, _) = codes.find(|(_, code)| *code == SEQUENCE)?;
     let (mut entry, mut to) = (false, data.len());
     for (at, code) in codes {

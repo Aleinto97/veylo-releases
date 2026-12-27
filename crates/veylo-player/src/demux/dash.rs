@@ -244,7 +244,10 @@ impl Purpose {
     fn of(adaptation: &DashAdaptationSet) -> Self {
         let mut purpose = Self::Plain;
         for (scheme, value) in &adaptation.roles {
-            purpose = match (&*value.to_ascii_lowercase(), scheme.contains("AudioPurposeCS")) {
+            purpose = match (
+                &*value.to_ascii_lowercase(),
+                scheme.contains("AudioPurposeCS"),
+            ) {
                 ("1", true) | ("description", _) => Self::Described,
                 ("commentary", _) => Self::Commentary,
                 ("2", true) | ("enhanced-audio-intelligibility" | "caption", _) => {
@@ -277,7 +280,9 @@ fn title_of(adaptation: &DashAdaptationSet) -> String {
         return label;
     };
     let low = label.to_ascii_lowercase();
-    let told = ["descri", "comment", "hearing"].iter().any(|word| low.contains(word));
+    let told = ["descri", "comment", "hearing"]
+        .iter()
+        .any(|word| low.contains(word));
     match label.is_empty() {
         true => purpose.to_string(),
         false if told => label,
@@ -287,7 +292,9 @@ fn title_of(adaptation: &DashAdaptationSet) -> String {
 
 /// Whether it is in WebM.
 fn is_webm(adaptation: &DashAdaptationSet, rep: &DashRepresentation) -> bool {
-    effective_mime(adaptation, rep).to_ascii_lowercase().ends_with("/webm")
+    effective_mime(adaptation, rep)
+        .to_ascii_lowercase()
+        .ends_with("/webm")
 }
 
 fn audio_codec_hint(codecs: &str) -> AudioCodec {
@@ -350,8 +357,11 @@ fn select_audio_representation(adaptation: &DashAdaptationSet) -> Option<&DashRe
 /// nothing else.
 fn sets_of(period: &DashPeriod, is: fn(&DashAdaptationSet) -> bool) -> Vec<&DashAdaptationSet> {
     let webm = |a: &DashAdaptationSet| a.representations.iter().all(|r| is_webm(a, r));
-    let mut sets: Vec<&DashAdaptationSet> =
-        period.adaptation_sets.iter().filter(|a| is(a) && !a.representations.is_empty()).collect();
+    let mut sets: Vec<&DashAdaptationSet> = period
+        .adaptation_sets
+        .iter()
+        .filter(|a| is(a) && !a.representations.is_empty())
+        .collect();
     if sets.iter().any(|a| !webm(a)) {
         sets.retain(|a| !webm(a));
     }
@@ -444,7 +454,10 @@ fn resolve_segments(
     let bases = base_candidates(root, layers)?;
     let expanded = expand_segments_relative(manifest, period, adaptation, rep);
     if expanded.is_empty() {
-        let base = rep.segment_base.as_ref().or(adaptation.segment_base.as_ref());
+        let base = rep
+            .segment_base
+            .as_ref()
+            .or(adaptation.segment_base.as_ref());
         return match base {
             Some(sb) => index_segments(fetcher, &bases, sb, start, first),
             // Subtitles are often one file.
@@ -476,7 +489,9 @@ fn resolve_segments(
     for (n, seg) in expanded.into_iter().enumerate() {
         let (location, mirrors) = places(&bases, &seg.url)?;
         let init_range = range(seg.init_range);
-        let same = init.as_ref().filter(|(u, r, _)| Some(u) == seg.init_url.as_ref() && *r == init_range);
+        let same = init
+            .as_ref()
+            .filter(|(u, r, _)| Some(u) == seg.init_url.as_ref() && *r == init_range);
         let section = match (same, seg.init_url) {
             (Some((.., section)), _) => Some(Arc::clone(section)),
             (None, Some(url)) => {
@@ -516,7 +531,9 @@ fn resolve_segments(
 /// and at the others should it not be there.
 fn places(bases: &[Location], media: &str) -> Result<(Location, Vec<Location>)> {
     let mut all = bases.iter().map(|b| join_ref(b, media));
-    let first = all.next().ok_or_else(|| err("DASH segment has no BaseURL"))??;
+    let first = all
+        .next()
+        .ok_or_else(|| err("DASH segment has no BaseURL"))??;
     Ok((first, all.filter_map(Result::ok).collect()))
 }
 
@@ -644,7 +661,10 @@ fn index_segments(
             .filter(|&t| t > 0)
             .unwrap_or(u64::from(index.timescale)) as f64;
     // The init section: as declared, else everything before the index.
-    let declared = sb.initialization_range.as_deref().and_then(parse_byte_range);
+    let declared = sb
+        .initialization_range
+        .as_deref()
+        .and_then(parse_byte_range);
     let init_range = declared.or((index_at > 0).then_some((0, index_at)));
     let init_url = sb.initialization_url.as_deref().unwrap_or_default();
     let (location, init_mirrors) = places(bases, init_url)?;
@@ -764,9 +784,17 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
     let place = |period: usize, ad: &DashAdaptationSet, rep: &DashRepresentation| {
         let sets = &manifest.periods[period].adaptation_sets;
         let set = sets.iter().position(|a| std::ptr::eq(a, ad))?;
-        let rep = ad.representations.iter().position(|r| std::ptr::eq(r, rep))?;
+        let rep = ad
+            .representations
+            .iter()
+            .position(|r| std::ptr::eq(r, rep))?;
         let start = starts[period];
-        Some(Pick { period, set, rep, start })
+        Some(Pick {
+            period,
+            set,
+            rep,
+            start,
+        })
     };
     // The qualities are those of the first period with a picture. Later ones
     // go on with the representation of the same name, else the one nearest.
@@ -776,13 +804,16 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
     // Sounds and subtitles, each with what goes on with it later.
     let renditions = |is: fn(&DashAdaptationSet) -> bool| -> Vec<(Purpose, Rendition)> {
         let mut all = Vec::new();
-        for (pos, ad) in sets_of(&manifest.periods[first], is).into_iter().enumerate() {
+        for (pos, ad) in sets_of(&manifest.periods[first], is)
+            .into_iter()
+            .enumerate()
+        {
             let Some(rep) = select_audio_representation(ad) else {
                 continue;
             };
             let mut picks: Vec<Pick> = place(first, ad, rep).into_iter().collect();
-            for later in first + 1..manifest.periods.len() {
-                let ad = goes_on(&sets_of(&manifest.periods[later], is), ad, pos);
+            for (later, period) in manifest.periods.iter().enumerate().skip(first + 1) {
+                let ad = goes_on(&sets_of(period, is), ad, pos);
                 let rep = ad.and_then(|a| select_audio_representation(a).map(|r| (a, r)));
                 picks.extend(rep.and_then(|(a, r)| place(later, a, r)));
             }
@@ -793,34 +824,39 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
                 name = ad.id.clone().unwrap_or_default();
             }
             let purpose = Purpose::of(ad);
-            all.push((purpose, Rendition {
-                name,
-                language,
-                default: false,
-                autoselect: matches!(purpose, Purpose::Main | Purpose::Plain),
-                forced: purpose == Purpose::Forced,
-                channels: None,
-                codec: Some(audio_codec_hint(effective_codecs(ad, rep))),
-                listing: Some(listing(&manifest, root, picks)),
-            }));
+            all.push((
+                purpose,
+                Rendition {
+                    name,
+                    language,
+                    default: false,
+                    autoselect: matches!(purpose, Purpose::Main | Purpose::Plain),
+                    forced: purpose == Purpose::Forced,
+                    channels: None,
+                    codec: Some(audio_codec_hint(effective_codecs(ad, rep))),
+                    listing: Some(listing(&manifest, root, picks)),
+                },
+            ));
         }
         all
     };
     let mut sounds = renditions(is_audio_adaptation);
     // The one that calls itself the main one, or the first for everybody.
-    let main = [Purpose::Main, Purpose::Plain].iter().find_map(|p| {
-        sounds.iter().position(|(purpose, _)| purpose == p)
-    });
+    let main = [Purpose::Main, Purpose::Plain]
+        .iter()
+        .find_map(|p| sounds.iter().position(|(purpose, _)| purpose == p));
     if let Some((_, sound)) = sounds.get_mut(main.unwrap_or(0)) {
         sound.default = true;
     }
     let sounds: Vec<Rendition> = sounds.into_iter().map(|(_, r)| r).collect();
-    let texts = renditions(is_text_adaptation).into_iter().map(|(_, r)| r).collect();
+    let texts = renditions(is_text_adaptation)
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
     let mut rungs: Vec<Rung> = Vec::new();
     for (ad, rep) in video_representations(&manifest.periods[first]) {
         let mut picks: Vec<Pick> = place(first, ad, rep).into_iter().collect();
-        for later in first + 1..manifest.periods.len() {
-            let period = &manifest.periods[later];
+        for (later, period) in manifest.periods.iter().enumerate().skip(first + 1) {
             // (The decoder goes on: the codec counts before the name.)
             let codec = quality_of(ad, rep).video;
             let pixels = |r: &DashRepresentation| {
@@ -829,7 +865,12 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
             let near = |(a, r): &(&DashAdaptationSet, &DashRepresentation)| {
                 let other = quality_of(a, r).video != codec;
                 let size = pixels(r).abs_diff(pixels(rep));
-                (other, r.id != rep.id, size, r.bandwidth.abs_diff(rep.bandwidth))
+                (
+                    other,
+                    r.id != rep.id,
+                    size,
+                    r.bandwidth.abs_diff(rep.bandwidth),
+                )
             };
             let best = video_representations(period).min_by_key(near);
             picks.extend(best.and_then(|(a, r)| place(later, a, r)));
@@ -842,7 +883,9 @@ fn film(root: &Location, fetcher: &mut Fetcher, xml: &str) -> Result<Presentatio
         });
     }
     rungs.sort_by_key(|r| r.quality.bandwidth);
-    let one = (manifest.periods.len() == 1).then(|| manifest.periods[0].duration).flatten();
+    let one = (manifest.periods.len() == 1)
+        .then(|| manifest.periods[0].duration)
+        .flatten();
     let duration = manifest.media_presentation_duration.or(one);
     Ok(Presentation {
         label: root.label(),
@@ -887,7 +930,11 @@ pub(crate) fn open_url_text(
 /// Opens a local `.mpd` manifest, resolving relative segment paths on disk.
 pub fn open_file(path: &Path) -> Result<SegmentedDemuxer> {
     let fetcher = Fetcher::new("DASH", &[], None);
-    open_location(&Location::Path(path.to_path_buf()), fetcher, &HttpConfig::default())
+    open_location(
+        &Location::Path(path.to_path_buf()),
+        fetcher,
+        &HttpConfig::default(),
+    )
 }
 
 fn open_location(
@@ -1168,10 +1215,7 @@ mod tests {
         for (name, body) in cases {
             let p = dir.path().join(name);
             std::fs::write(&p, body).unwrap();
-            assert!(
-                open_file(&p).is_err(),
-                "expected error for {name}"
-            );
+            assert!(open_file(&p).is_err(), "expected error for {name}");
         }
 
         // Missing file path.
@@ -1535,7 +1579,10 @@ mod tests {
         assert!((segs[0].offset.unwrap() + 10.0).abs() < 1e-9);
         assert!(segs[0].start.abs() < 1e-9);
         assert!((segs[1].start - 2.0).abs() < 1e-9);
-        assert!(Arc::ptr_eq(segs[0].init.as_ref().unwrap(), segs[1].init.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            segs[0].init.as_ref().unwrap(),
+            segs[1].init.as_ref().unwrap()
+        ));
         let segs = segments(1, 4.0);
         assert!((segs[0].start - 4.0).abs() < 1e-9);
         assert!((segs[0].offset.unwrap() - 4.0).abs() < 1e-9);
@@ -1825,10 +1872,24 @@ mod tests {
             return;
         };
         let mut args: Vec<&str> = vec!["-f", "lavfi", "-i"];
-        args.extend(["testsrc=size=160x120:rate=25:duration=12", "-map", "0:v", "-map", "0:v"]);
+        args.extend([
+            "testsrc=size=160x120:rate=25:duration=12",
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+        ]);
         args.extend(H264);
         args.extend(["-b:v:0", "900k", "-b:v:1", "100k", "-s:v:1", "80x60"]);
-        args.extend(["-f", "dash", "-seg_duration", "2", "-use_timeline", "0", "manifest.mpd"]);
+        args.extend([
+            "-f",
+            "dash",
+            "-seg_duration",
+            "2",
+            "-use_timeline",
+            "0",
+            "manifest.mpd",
+        ]);
         if !ffmpeg_ok(dir.path(), &args) {
             return;
         }
@@ -1878,15 +1939,18 @@ mod tests {
     /// both had the same name; subtitles were left out without a word.
     #[test]
     fn sounds_and_subtitles_say_what_they_are() {
-        let template = r#"<SegmentTemplate media="$Number$.m4s" initialization="i.mp4" duration="2"/>"#;
+        let template =
+            r#"<SegmentTemplate media="$Number$.m4s" initialization="i.mp4" duration="2"/>"#;
         let sound = |attrs: &str, inner: &str| {
             format!(
                 r#"<AdaptationSet contentType="audio" mimeType="audio/mp4" lang="it" {attrs}>{inner}
                 {template}<Representation id="a" bandwidth="1" codecs="mp4a.40.2"/></AdaptationSet>"#
             )
         };
-        let role = |v: &str| format!(r#"<Role schemeIdUri="urn:mpeg:dash:role:2011" value="{v}"/>"#);
-        let blind = r#"<Accessibility schemeIdUri="urn:tva:metadata:cs:AudioPurposeCS:2007" value="1"/>"#;
+        let role =
+            |v: &str| format!(r#"<Role schemeIdUri="urn:mpeg:dash:role:2011" value="{v}"/>"#);
+        let blind =
+            r#"<Accessibility schemeIdUri="urn:tva:metadata:cs:AudioPurposeCS:2007" value="1"/>"#;
         let text = |mime: &str, codecs: &str, inner: &str| {
             format!(
                 r#"<AdaptationSet mimeType="{mime}" codecs="{codecs}" lang="en">{inner}
@@ -1902,9 +1966,16 @@ mod tests {
             sound("", &format!("{}{blind}", role("main"))),
             sound("", &format!("{}<Label>Regista</Label>", role("commentary"))),
             sound("", ""),
-            sound("", &format!("{}<Label>Audio descrizione</Label>", role("description"))),
+            sound(
+                "",
+                &format!("{}<Label>Audio descrizione</Label>", role("description")),
+            ),
             text("text/vtt", "", "<Label>English</Label>"),
-            text("application/mp4", "stpp.ttml.im1t", &role("forced-subtitle")),
+            text(
+                "application/mp4",
+                "stpp.ttml.im1t",
+                &role("forced-subtitle"),
+            ),
             text("image/jpeg", "", ""),
             "</Period></MPD>".to_string(),
         ]
@@ -1929,7 +2000,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(list.segments.len(), 1);
-        assert_eq!((list.segments[0].duration, list.segments[0].init.is_none()), (4.0, true));
+        assert_eq!(
+            (list.segments[0].duration, list.segments[0].init.is_none()),
+            (4.0, true)
+        );
         let at = Url::parse("https://cdn.example/f/en.vtt").unwrap();
         assert_eq!(list.segments[0].location, Location::Url(at));
     }
@@ -1980,12 +2054,17 @@ mod tests {
                     video("b", "video/mp4", "avc1.640020", 2, 720),
                     video("c", "video/mp4", "avc1.640028", 9, 1080),
                 ],
-                &[sound("e2", "audio/mp4", "ec-3"), sound("m2", "audio/mp4", "mp4a.40.2")],
+                &[
+                    sound("e2", "audio/mp4", "ec-3"),
+                    sound("m2", "audio/mp4", "mp4a.40.2")
+                ],
             ),
         );
         let film = described(&xml);
         let files = |listing: &Listing| -> Vec<String> {
-            let Listing::Asked(ask) = listing else { panic!("{listing:?}") };
+            let Listing::Asked(ask) = listing else {
+                panic!("{listing:?}")
+            };
             let list = ask(&mut Fetcher::new("DASH", &[], None)).unwrap();
             let name = |s: &Segment| match &s.location {
                 Location::Url(u) => u.path().rsplit('/').next().unwrap().to_string(),
@@ -1996,7 +2075,10 @@ mod tests {
         let videos: Vec<_> = film.rungs.iter().map(|r| files(&r.listing)).collect();
         assert_eq!(videos, [["a-1", "c-1"]]);
         let sounds = &film.sounds[""];
-        let sounds: Vec<_> = sounds.iter().map(|s| files(s.listing.as_ref().unwrap())).collect();
+        let sounds: Vec<_> = sounds
+            .iter()
+            .map(|s| files(s.listing.as_ref().unwrap()))
+            .collect();
         assert_eq!(sounds, [["m-1", "m2-1"], ["e-1", "e2-1"]]);
     }
 
@@ -2004,7 +2086,8 @@ mod tests {
     /// waited all its retries there before the second was asked.
     #[test]
     fn the_server_that_works_is_asked_first() {
-        let files: Vec<(String, Vec<u8>)> = (0..6).map(|n| (format!("/b/{n}"), vec![n; 9])).collect();
+        let files: Vec<(String, Vec<u8>)> =
+            (0..6).map(|n| (format!("/b/{n}"), vec![n; 9])).collect();
         let files = files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
         let server = TestServer::start(files, ServerOptions::default());
         let mut fetcher = Fetcher::new("DASH", &[], None);
@@ -2014,12 +2097,23 @@ mod tests {
             let at = |base: &str| Location::Url(Url::parse(&format!("{base}{n}")).unwrap());
             let mirrors = [at(&server.url("/a/")), at(&server.url("/b/"))];
             let from = at("http://127.0.0.1:9/");
-            let got = fetcher.fetch_any(&from, &mirrors, None, "x", 99, None).unwrap();
+            let got = fetcher
+                .fetch_any(&from, &mirrors, None, "x", 99, None)
+                .unwrap();
             assert_eq!(got, [n; 9]);
         }
-        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            began.elapsed()
+        );
         assert_eq!(server.asked("/a/0"), 1);
-        assert_eq!((1..6).map(|n| server.asked(&format!("/a/{n}"))).sum::<usize>(), 0);
+        assert_eq!(
+            (1..6)
+                .map(|n| server.asked(&format!("/a/{n}")))
+                .sum::<usize>(),
+            0
+        );
     }
 
     /// Subtitles in one file for all of the film, and in TTML.
@@ -2049,9 +2143,16 @@ mod tests {
         std::fs::write(&mpd, xml).unwrap();
         let mut d = open_file(&mpd).unwrap();
         let tracks = d.info().subtitle_tracks.clone();
-        assert_eq!(tracks.iter().map(|t| &*t.lang).collect::<Vec<_>>(), ["en", "it"]);
-        for (track, want) in [(0, vec![(0.5, "one"), (3.0, "two")]), (1, vec![(1.0, "uno")])] {
-            d.select_subtitle_track(Some(tracks[track].track_id)).unwrap();
+        assert_eq!(
+            tracks.iter().map(|t| &*t.lang).collect::<Vec<_>>(),
+            ["en", "it"]
+        );
+        for (track, want) in [
+            (0, vec![(0.5, "one"), (3.0, "two")]),
+            (1, vec![(1.0, "uno")]),
+        ] {
+            d.select_subtitle_track(Some(tracks[track].track_id))
+                .unwrap();
             d.seek(0.0).unwrap();
             std::thread::sleep(Duration::from_millis(100));
             let lines: Vec<(f64, String)> = collect_packets(&mut d)

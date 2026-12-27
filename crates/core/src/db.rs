@@ -406,7 +406,9 @@ fn media_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
     let (mark, place): (Option<i64>, Option<i64>) = (r.get(15)?, r.get(16)?);
     let anew = video_watched
         && position > 0
-        && mark.zip(place).is_some_and(|(mark, place)| place - mark > ANOTHER_DAY);
+        && mark
+            .zip(place)
+            .is_some_and(|(mark, place)| place - mark > ANOTHER_DAY);
     Ok(Media {
         again,
         anew,

@@ -83,7 +83,12 @@ impl TrackUnits {
 
     /// Those of `kinds` (`nal_unit_type`), behind start codes.
     pub fn annexb(&self, kind: impl Fn(&[u8]) -> bool) -> Vec<u8> {
-        let nals: Vec<&[u8]> = self.nals.iter().map(Vec::as_slice).filter(|n| kind(n)).collect();
+        let nals: Vec<&[u8]> = self
+            .nals
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|n| kind(n))
+            .collect();
         avcc_to_annexb_from(&nals)
     }
 }
@@ -231,7 +236,10 @@ mod tests {
         // An empty unit: the lengths add up, but cannot be overwritten in place.
         let empty = [&[0, 0, 0, 0][..], &[0, 0, 0, 5], &SPS].concat();
         assert_eq!(packet_nals(&empty, 4).unwrap(), [&SPS[..]]);
-        assert_eq!(written(&AnnexB::of(&empty, 4).unwrap()), [&[0, 0, 0, 1][..], &SPS].concat());
+        assert_eq!(
+            written(&AnnexB::of(&empty, 4).unwrap()),
+            [&[0, 0, 0, 1][..], &SPS].concat()
+        );
         for size in [1, 2, 4] {
             assert!(packet_nals(&[9, 9, 9, 9, 9], size).is_err());
             assert!(AnnexB::of(&[9, 9, 9, 9, 9], size).is_err());

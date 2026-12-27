@@ -305,7 +305,9 @@ impl PixelBufferImage {
                     .as_ref()
                     .map(|p| &p[..]),
             );
-            let ambient = hdr.ambient_viewing.filter(|_| transfer != TransferFunction::Sdr);
+            let ambient = hdr
+                .ambient_viewing
+                .filter(|_| transfer != TransferFunction::Sdr);
             self.attach_bytes(
                 ffi::kCVImageBufferAmbientViewingEnvironmentKey,
                 ambient.as_ref().map(|p| &p[..]),

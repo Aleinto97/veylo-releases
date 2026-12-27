@@ -32,7 +32,10 @@ pub(crate) fn is_ttml(text: &str) -> bool {
         end -= 1;
     }
     let head = &start[..end];
-    head.contains("<tt ") || head.contains("<tt>") || head.contains(":tt ") || head.contains("<tt\n")
+    head.contains("<tt ")
+        || head.contains("<tt>")
+        || head.contains(":tt ")
+        || head.contains("<tt\n")
 }
 
 fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -42,7 +45,12 @@ fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 impl Clock {
     fn of(attrs: &[(String, String)]) -> Self {
-        let number = |name| attribute(attrs, name)?.parse::<f64>().ok().filter(|n| *n > 0.0);
+        let number = |name| {
+            attribute(attrs, name)?
+                .parse::<f64>()
+                .ok()
+                .filter(|n| *n > 0.0)
+        };
         let frames = number("frameRate").unwrap_or(30.0);
         let multiplier = attribute(attrs, "frameRateMultiplier").and_then(|m| {
             let (n, d) = m.split_once([' ', ':'])?;
@@ -52,7 +60,11 @@ impl Clock {
         let frames = frames * multiplier.unwrap_or(1.0);
         Self {
             frames,
-            ticks: number("tickRate").unwrap_or(if number("frameRate").is_some() { frames } else { 1.0 }),
+            ticks: number("tickRate").unwrap_or(if number("frameRate").is_some() {
+                frames
+            } else {
+                1.0
+            }),
         }
     }
 
@@ -84,14 +96,21 @@ impl Clock {
 /// The lines of a document, by their beginning.
 pub(crate) fn read_cues(text: &str) -> Result<Vec<VttCue>> {
     let mut scanner = XmlScanner::with_spaces(text.trim_start_matches('\u{feff}'));
-    let mut clock = Clock { frames: 30.0, ticks: 1.0 };
+    let mut clock = Clock {
+        frames: 30.0,
+        ticks: 1.0,
+    };
     let mut open: Vec<Open> = Vec::new();
     // The paragraph under way: its times, and its text so far.
     let mut line: Option<(f64, Option<f64>, String)> = None;
     let mut cues: Vec<VttCue> = Vec::new();
     while let Some(event) = scanner.next_event()? {
         match event {
-            XmlEvent::Start { name, attrs, self_closing } => {
+            XmlEvent::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
                 let name = local_name(&name).to_string();
                 if name == "tt" {
                     clock = Clock::of(&attrs);
@@ -104,7 +123,9 @@ pub(crate) fn read_cues(text: &str) -> Result<Vec<VttCue>> {
                 let until = open.last().and_then(|o| o.ends);
                 let time = |name| attribute(&attrs, name).and_then(|t| clock.secs(t));
                 let begins = from + time("begin").unwrap_or(0.0);
-                let ends = time("dur").map(|d| begins + d).or(time("end").map(|e| from + e));
+                let ends = time("dur")
+                    .map(|d| begins + d)
+                    .or(time("end").map(|e| from + e));
                 let ends = match (ends, until) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -119,7 +140,12 @@ pub(crate) fn read_cues(text: &str) -> Result<Vec<VttCue>> {
                 if let (true, Some((.., text))) = (italic, &mut line) {
                     text.push_str("<i>");
                 }
-                open.push(Open { name, begins, ends, italic });
+                open.push(Open {
+                    name,
+                    begins,
+                    ends,
+                    italic,
+                });
             }
             XmlEvent::Text(text) => {
                 // (What describes the document has paragraphs of no time.)
@@ -138,10 +164,16 @@ pub(crate) fn read_cues(text: &str) -> Result<Vec<VttCue>> {
                 if closed.name != "p" {
                     continue;
                 }
-                let Some((begins, ends, text)) = line.take() else { continue };
+                let Some((begins, ends, text)) = line.take() else {
+                    continue;
+                };
                 let lines = text.split('\n').map(str::trim).filter(|l| !l.is_empty());
                 let text = lines.collect::<Vec<_>>().join("\n");
-                let empty = text.replace("<i>", "").replace("</i>", "").trim().is_empty();
+                let empty = text
+                    .replace("<i>", "")
+                    .replace("</i>", "")
+                    .trim()
+                    .is_empty();
                 if let Some(ends) = ends.filter(|e| *e > begins && !empty) {
                     cues.push(VttCue {
                         start_secs: begins,
@@ -194,8 +226,10 @@ mod tests {
   <p begin="1500ms" end="2s">zero</p></body></tt>"#;
         assert!(is_ttml(doc) && !is_ttml("WEBVTT\n\n<tt >") && !is_ttml("<b>1</b>"));
         let cues = read_cues(doc).unwrap();
-        let told: Vec<(f64, f64, &str)> =
-            cues.iter().map(|c| (c.start_secs, c.end_secs, &*c.text)).collect();
+        let told: Vec<(f64, f64, &str)> = cues
+            .iter()
+            .map(|c| (c.start_secs, c.end_secs, &*c.text))
+            .collect();
         assert_eq!(
             told,
             [
@@ -204,7 +238,9 @@ mod tests {
                 (15.0, 17.0, "six"),
             ]
         );
-        assert!(read_cues("<tt><body><p begin='1s' end='2s'>x").unwrap().is_empty());
+        assert!(read_cues("<tt><body><p begin='1s' end='2s'>x")
+            .unwrap()
+            .is_empty());
         assert!(read_cues("<tt a=").is_err());
     }
 }

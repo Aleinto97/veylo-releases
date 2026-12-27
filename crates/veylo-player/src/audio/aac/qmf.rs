@@ -147,9 +147,7 @@ fn banks() -> &'static Banks {
             large: Fft::new(128),
             analysis: (
                 std::array::from_fn(|n| Cpx::turned(PI * n as f64 / 64.0, 1.0)),
-                std::array::from_fn(|k| {
-                    Cpx::turned(-PI * (k as f64 + 0.5) / 128.0, 2.0 * SIXTEEN)
-                }),
+                std::array::from_fn(|k| Cpx::turned(-PI * (k as f64 + 0.5) / 128.0, 2.0 * SIXTEEN)),
             ),
             synthesis: (
                 std::array::from_fn(|k| {
@@ -247,13 +245,21 @@ mod tests {
     #[test]
     fn the_transforms_are_the_sums_of_the_standard() {
         use std::f64::consts::PI;
-        let samples: Vec<f32> = (0..64).map(|i| ((i * 37 % 101) as f32 - 50.0) / 60.0).collect();
+        let samples: Vec<f32> = (0..64)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 60.0)
+            .collect();
         let mut bank = Analysis::new();
         bank.run(&samples[..32]);
         let got = bank.run(&samples[32..]);
         let t = banks();
         // x[n], the newest first; what came before is silence.
-        let x = |n: usize| if n < 64 { f64::from(samples[63 - n]) } else { 0.0 };
+        let x = |n: usize| {
+            if n < 64 {
+                f64::from(samples[63 - n])
+            } else {
+                0.0
+            }
+        };
         for (k, got) in got.iter().enumerate() {
             let (mut re, mut im) = (0.0, 0.0);
             for n in 0..64 {
@@ -272,7 +278,8 @@ mod tests {
 
     #[test]
     fn a_tone_goes_through_both_banks_at_its_level() {
-        let tone = |i: usize, rate: f64| (2.0 * std::f64::consts::PI * 3000.0 * i as f64 / rate).sin();
+        let tone =
+            |i: usize, rate: f64| (2.0 * std::f64::consts::PI * 3000.0 * i as f64 / rate).sin();
         let (mut into, mut out_of) = (Analysis::new(), Synthesis::new());
         let (mut out, mut loudest) = (Vec::new(), 0.0f32);
         for slot in 0..200 {

@@ -1033,28 +1033,41 @@ pub(crate) struct Shape {
 impl Default for Shape {
     /// Nothing known: square pixels.
     fn default() -> Self {
-        Self { size: (0, 0), sar: (1, 1), color: bitstream::ColorSignal::default() }
+        Self {
+            size: (0, 0),
+            sar: (1, 1),
+            color: bitstream::ColorSignal::default(),
+        }
     }
 }
 
 impl Shape {
-
     /// By an H.264 or HEVC parameter set (a NAL unit).
     pub(crate) fn of_sps(codec: &VideoCodec, nal: &[u8]) -> Option<Self> {
         let (size, color) = match codec {
             VideoCodec::H264 if !nal.is_empty() && nal_type(codec, nal) == 7 => {
                 let sps = bitstream::rbsp_from_ebsp(&nal[1..]);
                 let sps = bitstream::h264::Sps::parse(&sps).ok()?;
-                ((sps.cropped_width(), sps.cropped_height()), sps.color_signal())
+                (
+                    (sps.cropped_width(), sps.cropped_height()),
+                    sps.color_signal(),
+                )
             }
             VideoCodec::Hevc if nal.len() > 2 && nal_type(codec, nal) == 33 => {
                 let sps = bitstream::rbsp_from_ebsp(&nal[2..]);
                 let sps = bitstream::hevc::Sps::parse(&sps).ok()?;
-                ((sps.cropped_width(), sps.cropped_height()), sps.color_signal())
+                (
+                    (sps.cropped_width(), sps.cropped_height()),
+                    sps.color_signal(),
+                )
             }
             _ => return None,
         };
-        Some(Self { size, sar: color.sar.unwrap_or((1, 1)), color })
+        Some(Self {
+            size,
+            sar: color.sar.unwrap_or((1, 1)),
+            color,
+        })
     }
 
     /// By the configuration record of a track.
@@ -1068,7 +1081,10 @@ impl Shape {
         if header.len() < 4 || header[0] != 0xB3 {
             return None;
         }
-        let size = (u32::from(be16(header, 1) >> 4), u32::from(be16(header, 2) & 0x0FFF));
+        let size = (
+            u32::from(be16(header, 1) >> 4),
+            u32::from(be16(header, 2) & 0x0FFF),
+        );
         let picture = match header.get(4).map_or(0, |b| b >> 4) {
             2 => (4, 3),
             3 => (16, 9),
@@ -1384,7 +1400,13 @@ impl PesAssembler {
 
     /// Feeds one packet; completed PES packets are appended to `out`.
     fn feed(&mut self, packet: &TsPacket<'_>, out: &mut Vec<(u16, PesPacket)>) {
-        let TsPacket { pid, pusi, payload, counter, .. } = *packet;
+        let TsPacket {
+            pid,
+            pusi,
+            payload,
+            counter,
+            ..
+        } = *packet;
         if payload.is_empty() {
             return;
         }
@@ -1561,7 +1583,9 @@ impl Tables {
     fn feed(&mut self, p: &TsPacket<'_>) -> Option<PmtSection> {
         if p.pid == PAT_PID {
             for section in self.pat.feed(p.pusi, p.payload) {
-                let Some(programs) = parse_pat(&section) else { continue };
+                let Some(programs) = parse_pat(&section) else {
+                    continue;
+                };
                 if programs.is_empty() || programs == self.programs {
                     continue;
                 }
@@ -1578,7 +1602,9 @@ impl Tables {
         }
         let mut changed = None;
         for section in self.pmt.feed(p.pusi, p.payload) {
-            let Some(table) = parse_pmt_section(&section) else { continue };
+            let Some(table) = parse_pmt_section(&section) else {
+                continue;
+            };
             // (One programme alone may be numbered otherwise in its PAT.)
             let ours = table.program_number == self.program || self.programs.len() == 1;
             if ours && table != self.now {
@@ -1739,7 +1765,9 @@ impl TsDemuxer {
                 streams.push(s);
             }
         }
-        let video = streams.iter().position(|s| matches!(s.kind, EsKind::Video(_)));
+        let video = streams
+            .iter()
+            .position(|s| matches!(s.kind, EsKind::Video(_)));
         let types = || {
             listed
                 .iter()
@@ -1766,7 +1794,9 @@ impl TsDemuxer {
                 types()
             ))
         };
-        let first_audio = streams.iter().position(|s| matches!(s.kind, EsKind::Audio(_)));
+        let first_audio = streams
+            .iter()
+            .position(|s| matches!(s.kind, EsKind::Audio(_)));
         if video.is_none() && first_audio.is_none() {
             return Err(nothing_to_play());
         }
@@ -1814,11 +1844,15 @@ impl TsDemuxer {
             }
             sound
         });
-        d.video = d.streams.iter().position(|s| matches!(s.kind, EsKind::Video(_)));
+        d.video = d
+            .streams
+            .iter()
+            .position(|s| matches!(s.kind, EsKind::Video(_)));
         // Of the sounds the first that is on air, and meant for everybody.
         let sounds = d.streams.iter().enumerate();
-        let mut sounds: Vec<(usize, &Stream)> =
-            sounds.filter(|(_, s)| matches!(s.kind, EsKind::Audio(_))).collect();
+        let mut sounds: Vec<(usize, &Stream)> = sounds
+            .filter(|(_, s)| matches!(s.kind, EsKind::Audio(_)))
+            .collect();
         sounds.sort_by_key(|(_, s)| (!heard(&probes, s), s.made_for.is_some()));
         d.audio = sounds.first().map(|(i, _)| *i);
         if d.video.is_none() && d.audio.is_none() {
@@ -1875,7 +1909,10 @@ impl TsDemuxer {
                         extra_data: format.map(|f| f.decoder.clone()).unwrap_or_default(),
                         duration_secs: duration,
                         lang: s.lang.clone(),
-                        title: s.made_for.map(|m| m.title().to_string()).unwrap_or_default(),
+                        title: s
+                            .made_for
+                            .map(|m| m.title().to_string())
+                            .unwrap_or_default(),
                         default: d.audio == Some(i),
                         forced: false,
                         pcm_format: format.and_then(|f| f.pcm),
@@ -1939,7 +1976,9 @@ impl TsDemuxer {
 
     /// The film's length, by the last picture and the clock there.
     fn length(&self) -> f64 {
-        let last = self.last_ts.map(|t| self.clock_at(self.reader.len).peek_secs(t));
+        let last = self
+            .last_ts
+            .map(|t| self.clock_at(self.reader.len).peek_secs(t));
         last.map_or(0.0, |l| {
             (l + self.frame_secs - self.base_clock.anchor_secs()).max(0.0)
         })
@@ -1951,7 +1990,12 @@ impl TsDemuxer {
         if let Some(v) = &mut self.info.video {
             v.duration_secs = secs;
         }
-        for a in self.info.audio_tracks.iter_mut().chain(&mut self.info.audio) {
+        for a in self
+            .info
+            .audio_tracks
+            .iter_mut()
+            .chain(&mut self.info.audio)
+        {
             a.duration_secs = secs;
         }
     }
@@ -1981,7 +2025,10 @@ impl TsDemuxer {
     /// last seek.
     fn without_holes(&self, clock: TsClock) -> TsClock {
         let left_out: f64 = self.holes.iter().map(|h| h.1).sum();
-        TsClock { anchor_secs: clock.anchor_secs - left_out, ..clock }
+        TsClock {
+            anchor_secs: clock.anchor_secs - left_out,
+            ..clock
+        }
     }
 
     /// PID carrying the selected program's PCR, if any.
@@ -2036,7 +2083,8 @@ impl TsDemuxer {
         self.pcr.step = None;
         if (0..LONGEST_CUT).contains(&delta) {
             // A part was cut out: the film's own times have the hole.
-            self.holes.push((new_secs, (delta - step).max(0) as f64 / TS_CLOCK_HZ));
+            self.holes
+                .push((new_secs, (delta - step).max(0) as f64 / TS_CLOCK_HZ));
             return;
         }
         // They begin anew: what lies behind this place goes by the new clock.
@@ -2044,7 +2092,15 @@ impl TsDemuxer {
         let i = self.restarts.partition_point(|r| r.from < at);
         let clock = TsClock::new(pcr, new_secs + left_out);
         let (old_pcr, new_pcr) = (last, pcr);
-        self.restarts.insert(i, Restart { from: at, clock, old_pcr, new_pcr });
+        self.restarts.insert(
+            i,
+            Restart {
+                from: at,
+                clock,
+                old_pcr,
+                new_pcr,
+            },
+        );
         self.seek_points.retain(|p| p.0 < at);
         self.look_for_restart(at);
         self.set_length();
@@ -2068,7 +2124,8 @@ impl TsDemuxer {
         let Some(id) = track_id else { return Ok(None) };
         let ours = |s: &Stream| s.id == id && matches!(s.kind, EsKind::Subtitle(_));
         let i = self.streams.iter().position(ours);
-        i.map(Some).ok_or_else(|| err(format!("no subtitle track with id {id}")))
+        i.map(Some)
+            .ok_or_else(|| err(format!("no subtitle track with id {id}")))
     }
 
     fn pid(&self, track: Option<usize>) -> Option<u16> {
@@ -2077,7 +2134,9 @@ impl TsDemuxer {
 
     /// The tracks that play.
     fn chosen(&self) -> impl Iterator<Item = usize> {
-        [self.video, self.audio, self.subtitle, self.beside].into_iter().flatten()
+        [self.video, self.audio, self.subtitle, self.beside]
+            .into_iter()
+            .flatten()
     }
 
     fn selected(&self, pid: u16) -> bool {
@@ -2088,8 +2147,11 @@ impl TsDemuxer {
     /// that takes its place. What was begun of the old ones goes to `done`.
     fn change_tables(&mut self, table: &PmtSection, done: &mut Vec<(u16, PesPacket)>) {
         let bluray = self.reader.size == BLURAY_PACKET || table.hdmv;
-        let mut free: Vec<Stream> =
-            table.streams.iter().filter_map(|s| Stream::of(s, bluray)).collect();
+        let mut free: Vec<Stream> = table
+            .streams
+            .iter()
+            .filter_map(|s| Stream::of(s, bluray))
+            .collect();
         let mut left: Vec<usize> = (0..self.streams.len()).collect();
         // Those that play choose first: the one that still is where it was,
         // the one of the same language, any of the kind.
@@ -2150,13 +2212,24 @@ impl TsDemuxer {
         let sized = matches!(video, Some(EsKind::Video(codec)) if states_dimensions(codec));
         // The sound worth the whole budget: one that is sure, else one that
         // may be sound. Ad markers come once in minutes: not worth waiting for.
-        let sounds: Vec<&Stream> =
-            self.streams.iter().filter(|s| matches!(s.kind, EsKind::Audio(_))).collect();
-        let sure: Vec<u16> =
-            sounds.iter().filter(|s| s.unproven.is_none()).map(|s| s.pid).collect();
+        let sounds: Vec<&Stream> = self
+            .streams
+            .iter()
+            .filter(|s| matches!(s.kind, EsKind::Audio(_)))
+            .collect();
+        let sure: Vec<u16> = sounds
+            .iter()
+            .filter(|s| s.unproven.is_none())
+            .map(|s| s.pid)
+            .collect();
         let may_be = |s: &&&Stream| s.unproven != Some(SCTE35_OR_DTS_HD);
         let awaited = match sure.is_empty() {
-            true => sounds.iter().find(may_be).map(|s| s.pid).into_iter().collect(),
+            true => sounds
+                .iter()
+                .find(may_be)
+                .map(|s| s.pid)
+                .into_iter()
+                .collect(),
             false => sure,
         };
         let sounds: Vec<u16> = sounds.iter().map(|s| s.pid).collect();
@@ -2220,7 +2293,9 @@ impl TsDemuxer {
             });
             // (A PID that is not on air has nothing: another that is will do.)
             let heard = |pid: &u16| {
-                probes.get(pid).is_some_and(|p| p.first_ts.is_some() && p.audio.is_some())
+                probes
+                    .get(pid)
+                    .is_some_and(|p| p.first_ts.is_some() && p.audio.is_some())
             };
             let essential = picture && (awaited.is_empty() || awaited.iter().any(heard));
             let all = essential && sounds.iter().all(heard);
@@ -2264,7 +2339,10 @@ impl TsDemuxer {
                     let table = parse_pmt_section(&section);
                     let bluray = self.reader.size == BLURAY_PACKET;
                     let picture = table.and_then(|t| {
-                        let mut all = t.streams.iter().filter_map(|s| Stream::of(s, bluray || t.hdmv));
+                        let mut all = t
+                            .streams
+                            .iter()
+                            .filter_map(|s| Stream::of(s, bluray || t.hdmv));
                         all.find(|s| matches!(s.kind, EsKind::Video(_)))
                     });
                     if let Some(s) = picture.filter(|s| !self.main_pids.contains(&s.pid)) {
@@ -2518,7 +2596,12 @@ impl TsDemuxer {
         self.clock.expect_near(secs);
         self.look_for_restart(pos);
         // The tables there may be others than those of where it was.
-        let table = self.known_tables.iter().rev().find(|t| t.0 <= pos).map(|t| t.1.clone());
+        let table = self
+            .known_tables
+            .iter()
+            .rev()
+            .find(|t| t.0 <= pos)
+            .map(|t| t.1.clone());
         if let Some(table) = table.filter(|t| *t != self.tables.now) {
             self.change_tables(&table, &mut Vec::new());
             self.tables.now = table;
@@ -2642,12 +2725,7 @@ impl TsDemuxer {
 
     /// Keyframe PES starts `(offset, pts secs)` from `from` until a PES
     /// starts with a decode time after `until`, or `budget` bytes were read.
-    fn scan_keyframes(
-        &mut self,
-        from: u64,
-        until: f64,
-        budget: u64,
-    ) -> Result<Vec<(u64, f64)>> {
+    fn scan_keyframes(&mut self, from: u64, until: f64, budget: u64) -> Result<Vec<(u64, f64)>> {
         self.reader.seek(from)?;
         let codec = self.video.and_then(|v| match &self.streams[v].kind {
             EsKind::Video(codec) => Some(codec.clone()),
@@ -2842,7 +2920,9 @@ fn probe_tables(pr: &mut PacketReader, data_start: u64, bdav: bool) -> Result<Ta
             continue;
         }
         for section in bufs.entry(p.pid).or_default().feed(p.pusi, p.payload) {
-            let Some(section) = parse_pmt_section(&section) else { continue };
+            let Some(section) = parse_pmt_section(&section) else {
+                continue;
+            };
             // Programs sharing a PMT PID are told apart by program number; a
             // PID used by one program takes its PMT whatever the number says.
             let on_pid: Vec<usize> = (0..programs.len())
@@ -2870,7 +2950,10 @@ fn probe_tables(pr: &mut PacketReader, data_start: u64, bdav: bool) -> Result<Ta
     if let Some(i) = pick_program(&pmts, bdav, true) {
         if let Some(now) = pmts[i].take() {
             let (program, pid) = programs[i];
-            log::debug!("ts: playing program {program} (PMT PID {pid:#x}, PCR PID {:?})", now.pcr_pid);
+            log::debug!(
+                "ts: playing program {program} (PMT PID {pid:#x}, PCR PID {:?})",
+                now.pcr_pid
+            );
             return Ok(Tables {
                 programs,
                 program,
@@ -2932,7 +3015,11 @@ impl Demuxer for TsDemuxer {
         self.queue.retain(|p| p.kind != TrackKind::Audio);
         self.cutter = Cutter::default();
         self.audio = Some(i);
-        let track = self.info.audio_tracks.iter().find(|t| t.track_id == track_id);
+        let track = self
+            .info
+            .audio_tracks
+            .iter()
+            .find(|t| t.track_id == track_id);
         self.info.audio = track.cloned();
         Ok(())
     }
@@ -3898,11 +3985,17 @@ mod tests {
         assert!(!is_keyframe(&VideoCodec::Hevc, &[0, 0, 1, 1 << 1, 1, 0xAF]));
         // VC-1: an entry point before the picture; MPEG-4: an I-VOP.
         let vc1 = VideoCodec::Unknown("vc1".into());
-        assert!(is_keyframe(&vc1, &[0, 0, 1, 0x0F, 0xC0, 0, 0, 1, 0x0E, 1, 0, 0, 1, 0x0D, 1]));
+        assert!(is_keyframe(
+            &vc1,
+            &[0, 0, 1, 0x0F, 0xC0, 0, 0, 1, 0x0E, 1, 0, 0, 1, 0x0D, 1]
+        ));
         assert!(is_keyframe(&vc1, &[0, 0, 1, 0x0E, 1, 0, 0, 1, 0x0D, 1]));
         assert!(!is_keyframe(&vc1, &[0, 0, 1, 0x0D, 0x61, 0, 0, 1, 0x0E, 1]));
         let mpeg4 = VideoCodec::Unknown("mpeg4".into());
-        assert!(is_keyframe(&mpeg4, &[0, 0, 1, 0x20, 8, 0, 0, 1, 0xB6, 0x10, 1]));
+        assert!(is_keyframe(
+            &mpeg4,
+            &[0, 0, 1, 0x20, 8, 0, 0, 1, 0xB6, 0x10, 1]
+        ));
         assert!(!is_keyframe(&mpeg4, &[0, 0, 1, 0xB6, 0x50, 1]));
 
         let s = synthetic_stream();
@@ -4615,7 +4708,11 @@ mod tests {
     /// The marks of the pictures, and whether both streams go on evenly.
     fn check_even(all: &[Packet]) -> Vec<u8> {
         for kind in [TrackKind::Video, TrackKind::Audio] {
-            let of: Vec<f64> = all.iter().filter(|p| p.kind == kind).map(|p| p.dts_secs).collect();
+            let of: Vec<f64> = all
+                .iter()
+                .filter(|p| p.kind == kind)
+                .map(|p| p.dts_secs)
+                .collect();
             let even = |w: &[f64]| (w[1] - w[0] - 0.04).abs() < 1e-6;
             let odd = of.windows(2).position(|w| !even(w));
             assert_eq!(odd.map(|i| (i, of[i], of[i + 1])), None, "{kind:?}");
@@ -4637,13 +4734,21 @@ mod tests {
         let marks = check_even(&collect(&mut d));
         assert_eq!(marks, [vec![1; 500], vec![2; 625]].concat());
         // What lies behind the place goes by the clock there.
-        assert!((d.info().duration_secs - 45.0).abs() < 0.1, "{}", d.info().duration_secs);
+        assert!(
+            (d.info().duration_secs - 45.0).abs() < 0.1,
+            "{}",
+            d.info().duration_secs
+        );
         assert!(d.holes().is_empty());
         for (to, mark, pictures) in [(30.5, 2, 375), (10.5, 1, 875), (44.9, 2, 25)] {
             d.seek(to).unwrap();
             let all = collect(&mut d);
             let first = all.iter().find(|p| p.kind == TrackKind::Video).unwrap();
-            assert!((first.dts_secs - to.floor()).abs() < 1e-6, "{to}: {}", first.dts_secs);
+            assert!(
+                (first.dts_secs - to.floor()).abs() < 1e-6,
+                "{to}: {}",
+                first.dts_secs
+            );
             let marks = check_even(&all);
             assert_eq!((marks[0], marks.len()), (mark, pictures), "{to}");
         }
@@ -4665,7 +4770,10 @@ mod tests {
         assert_eq!(marks, [vec![1; 500], vec![2; 500]].concat());
         let holes = d.holes();
         assert_eq!(holes.len(), 1);
-        assert!((holes[0].0 - 19.9).abs() < 0.1 && (holes[0].1 - 300.0).abs() < 1e-3, "{holes:?}");
+        assert!(
+            (holes[0].0 - 19.9).abs() < 0.1 && (holes[0].1 - 300.0).abs() < 1e-3,
+            "{holes:?}"
+        );
         let place = |t: f64| t + holes.iter().filter(|h| h.0 <= t).map(|h| h.1).sum::<f64>();
         // A place told so is found again.
         d.seek(place(30.5)).unwrap();
@@ -4687,20 +4795,36 @@ mod tests {
         let lang = |l: &[u8; 3]| [&[0x0A, 4][..], l, &[0]].concat();
         let mut m = Muxer::new();
         let (ita, eng) = (lang(b"ita"), lang(b"eng"));
-        let first = [(0x1B, 0x100, vec![]), (0x0F, 0x101, ita.clone()), (0x0F, 0x102, eng.clone())];
+        let first = [
+            (0x1B, 0x100, vec![]),
+            (0x0F, 0x101, ita.clone()),
+            (0x0F, 0x102, eng.clone()),
+        ];
         tables(&mut m, &first);
         recording(&mut m, [0x100, 0x101], T0, 10, 1);
         // The English one comes first now, on the PID the picture had.
-        let then = [(0x0F, 0x100, eng), (0x0F, 0x201, ita), (0x1B, 0x200, vec![])];
+        let then = [
+            (0x0F, 0x100, eng),
+            (0x0F, 0x201, ita),
+            (0x1B, 0x200, vec![]),
+        ];
         m.psi(0, &pat(0x1000));
         m.psi(0x1000, &pmt(0x200, &then));
         recording(&mut m, [0x200, 0x201], T0 + 10 * 90_000, 10, 1);
         let mut d = open(m.out);
-        assert!((d.info().duration_secs - 20.0).abs() < 0.1, "{}", d.info().duration_secs);
+        assert!(
+            (d.info().duration_secs - 20.0).abs() < 0.1,
+            "{}",
+            d.info().duration_secs
+        );
         let check = |d: &mut TsDemuxer, pictures: usize| {
             let all = collect(d);
             assert_eq!(check_even(&all).len(), pictures);
-            let ids = |kind| all.iter().filter(move |p| p.kind == kind).map(|p| p.track_id);
+            let ids = |kind| {
+                all.iter()
+                    .filter(move |p| p.kind == kind)
+                    .map(|p| p.track_id)
+            };
             assert!(ids(TrackKind::Video).all(|id| id == 0x100));
             assert!(ids(TrackKind::Audio).all(|id| id == 0x101));
             assert_eq!(ids(TrackKind::Audio).count(), pictures);
@@ -4715,7 +4839,10 @@ mod tests {
         tables(&mut m, &usual());
         recording(&mut m, BOTH, T0, 4, 1);
         m.psi(0, &pat_programs(&[(7, 0x700)]));
-        m.psi(0x700, &pmt_program(7, 0x300, &[(0x1B, 0x300, vec![]), (0x0F, 0x301, vec![])]));
+        m.psi(
+            0x700,
+            &pmt_program(7, 0x300, &[(0x1B, 0x300, vec![]), (0x0F, 0x301, vec![])]),
+        );
         recording(&mut m, [0x300, 0x301], T0 + 4 * 90_000, 4, 1);
         assert_eq!(check_even(&collect(&mut open(m.out))).len(), 200);
     }
@@ -4733,10 +4860,20 @@ mod tests {
             (0x06, vec![0x7F, 2, 0x15, 0], named("ac4")),
         ] {
             let mut m = Muxer::new();
-            tables(&mut m, &[(0x1B, VIDEO_PID, vec![]), (stream_type, AUDIO_PID, descriptors)]);
+            tables(
+                &mut m,
+                &[
+                    (0x1B, VIDEO_PID, vec![]),
+                    (stream_type, AUDIO_PID, descriptors),
+                ],
+            );
             recording(&mut m, BOTH, T0, 2, 1);
             let d = open(m.out);
-            assert_eq!(d.info().audio.as_ref().map(|a| &a.codec), Some(&codec), "{stream_type:#x}");
+            assert_eq!(
+                d.info().audio.as_ref().map(|a| &a.codec),
+                Some(&codec),
+                "{stream_type:#x}"
+            );
         }
         assert!(crate::audio::AudioDecoder::new(&AudioTrackInfo {
             track_id: 1,
@@ -4753,7 +4890,10 @@ mod tests {
         })
         .is_err());
         // The types of a Blu-ray, in a programme registered as one.
-        let mut section = pmt(VIDEO_PID, &[(0x1B, VIDEO_PID, vec![]), (0x80, 0x101, vec![])]);
+        let mut section = pmt(
+            VIDEO_PID,
+            &[(0x1B, VIDEO_PID, vec![]), (0x80, 0x101, vec![])],
+        );
         section.truncate(section.len() - 4);
         section.splice(12..12, registered(b"HDMV"));
         section[11] = 6;
@@ -4770,7 +4910,10 @@ mod tests {
         m.data(VIDEO_PID, &pes(0xE0, Some(T0 + 3600), None, &p_au(), false));
         let mut d = open(m.out);
         let a = d.info().audio.clone().unwrap();
-        assert_eq!((a.codec, a.sample_rate, a.channels), (AudioCodec::Pcm, 48_000, 2));
+        assert_eq!(
+            (a.codec, a.sample_rate, a.channels),
+            (AudioCodec::Pcm, 48_000, 2)
+        );
         assert_eq!(a.pcm_format, Some(crate::PcmFormat::S16Be));
         let all = collect(&mut d);
         let sound = all.iter().find(|p| p.kind == TrackKind::Audio).unwrap();
@@ -4792,21 +4935,37 @@ mod tests {
         ];
         tables(&mut m, &streams);
         for i in 0..50 {
-            m.data(0x105, &pes(0xC0, Some(T0 + i * 3600), None, &adts(90), true));
+            m.data(
+                0x105,
+                &pes(0xC0, Some(T0 + i * 3600), None, &adts(90), true),
+            );
             recording(&mut m, BOTH, T0 + i * 90_000, 1, 1);
         }
         let len = m.out.len() as u64;
         let (reader, read) = counting_reader(m.out);
         let mut d = TsDemuxer::open_reader(Box::new(reader)).unwrap();
         let read = read.load(Ordering::SeqCst);
-        assert!(read < len / 2 + PROBE_SOFT_LIMIT + 2 * TAIL_SCAN, "{read} of {len}");
+        assert!(
+            read < len / 2 + PROBE_SOFT_LIMIT + 2 * TAIL_SCAN,
+            "{read} of {len}"
+        );
         let info = d.info().clone();
         assert_eq!(info.audio.unwrap().track_id, u32::from(AUDIO_PID));
-        let tracks: Vec<_> = info.audio_tracks.iter().map(|t| (&*t.title, t.default)).collect();
-        assert_eq!(tracks, [("", false), ("Audio description", false), ("", true)]);
+        let tracks: Vec<_> = info
+            .audio_tracks
+            .iter()
+            .map(|t| (&*t.title, t.default))
+            .collect();
+        assert_eq!(
+            tracks,
+            [("", false), ("Audio description", false), ("", true)]
+        );
         assert!(collect(&mut d).iter().any(|p| p.kind == TrackKind::Audio));
         // DVB says it in a descriptor of its own, too.
-        assert_eq!(MadeFor::supplementary(&[0x06, 1 << 2]), Some(MadeFor::VisuallyImpaired));
+        assert_eq!(
+            MadeFor::supplementary(&[0x06, 1 << 2]),
+            Some(MadeFor::VisuallyImpaired)
+        );
         assert_eq!(MadeFor::supplementary(&[0x06, 0x80]), None);
     }
 
@@ -4823,7 +4982,13 @@ mod tests {
         let mut dvb = Vec::new();
         for (i, p) in m.out.chunks(188).enumerate() {
             dvb.extend_from_slice(p);
-            dvb.extend((0..16u8).map(|k| if (i + usize::from(k)) % 13 == 0 { 0x47 } else { k }));
+            dvb.extend((0..16u8).map(|k| {
+                if (i + usize::from(k)) % 13 == 0 {
+                    0x47
+                } else {
+                    k
+                }
+            }));
         }
         let format = crate::demux::detect_format(&dvb);
         assert_eq!(format, Some(crate::demux::ContainerFormat::MpegTs));
@@ -4833,7 +4998,12 @@ mod tests {
         let mut cut = dvb;
         cut.drain(204 * 40 + 50..204 * 40 + 90);
         let got = collect(&mut open(cut));
-        assert!(want.len() - got.len() <= 2, "{} of {}", got.len(), want.len());
+        assert!(
+            want.len() - got.len() <= 2,
+            "{} of {}",
+            got.len(),
+            want.len()
+        );
     }
 
     #[test]
@@ -4841,8 +5011,21 @@ mod tests {
         let mpeg2 = VideoCodec::Unknown("mpeg2".into());
         let shape = |w: u32, h: u32, aspect: u8| {
             let size = w << 12 | h;
-            let header = [0, 0, 1, 0xB3, (size >> 16) as u8, (size >> 8) as u8, size as u8];
-            video_shape(&mpeg2, &[&header[..], &[aspect << 4 | 3, 0xFF, 0xFF]].concat()).unwrap().sar
+            let header = [
+                0,
+                0,
+                1,
+                0xB3,
+                (size >> 16) as u8,
+                (size >> 8) as u8,
+                size as u8,
+            ];
+            video_shape(
+                &mpeg2,
+                &[&header[..], &[aspect << 4 | 3, 0xFF, 0xFF]].concat(),
+            )
+            .unwrap()
+            .sar
         };
         assert_eq!(shape(720, 576, 3), (64, 45));
         assert_eq!(shape(720, 576, 2), (16, 15));
@@ -4850,8 +5033,18 @@ mod tests {
         assert_eq!(shape(1920, 1080, 3), (1, 1));
         assert_eq!(shape(1920, 1080, 1), (1, 1));
         let args = [
-            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=1", "-vf", "setsar=4/3",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mpegts",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=25:duration=1",
+            "-vf",
+            "setsar=4/3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
         ];
         if let Some(path) = ffmpeg_sample("shape.ts", &args) {
             let d = TsDemuxer::open(&path).unwrap();

@@ -21,20 +21,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    hwdec, others_open, surface_out, surface_refused_for, system_property,
-    visible_rect, AMediaCodec, AMediaCodecBufferInfo, Api, Codec, MediaCodecDecoder,
-    OperatingRateRefused, Out, AMEDIA_OK, API_ALLOW_FRAME_DROP, BUFFER_FLAG_CODEC_CONFIG,
-    BUFFER_FLAG_END_OF_STREAM, COLOR_FORMAT_SURFACE,
+    hwdec, others_open, surface_out, surface_refused_for, system_property, visible_rect,
+    AMediaCodec, AMediaCodecBufferInfo, Api, Codec, MediaCodecDecoder, OperatingRateRefused, Out,
+    AMEDIA_OK, API_ALLOW_FRAME_DROP, BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM,
+    COLOR_FORMAT_SURFACE,
 };
 use crate::bitstream::dovi_rpu::SingleLayer;
 use crate::hwdec::direct_output::{
     self as policy, Decision, DirectInputs, DirectSignal, DisplaySurface, DvTarget, LeaseBook,
     TakenWindow, VideoOutputPref,
 };
-use crate::{
-    DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction,
-    ZeroCopyFrame,
-};
+use crate::{DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction, ZeroCopyFrame};
 
 /// `AMediaCodec_releaseOutputBufferAtTime` (API 21).
 type ReleaseAtFn = unsafe extern "C" fn(*mut AMediaCodec, usize, i64) -> i32;

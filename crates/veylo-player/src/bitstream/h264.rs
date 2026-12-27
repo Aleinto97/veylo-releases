@@ -1842,7 +1842,13 @@ pub(crate) mod tests {
         assert_eq!(recovery_frame_cnt(&[0, 2, 9, 9, 6, 1, 0x80, 0x80]), Some(0));
         // Emulation prevention does not count into the sizes.
         assert_eq!(recovery_frame_cnt(&[0, 3, 0, 0, 3, 1, 6, 1, 0xc0]), Some(0));
-        for other in [&[][..], &[5], &[5, 9, 1], &[0xff, 6, 1, 6], &[4, 1, 6, 0x80]] {
+        for other in [
+            &[][..],
+            &[5],
+            &[5, 9, 1],
+            &[0xff, 6, 1, 6],
+            &[4, 1, 6, 0x80],
+        ] {
             assert_eq!(recovery_frame_cnt(other), None, "{other:?}");
         }
     }

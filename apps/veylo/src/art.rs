@@ -681,11 +681,7 @@ enum Sent {
     /// It is the one that is here.
     Same,
 }
-async fn download(
-    http: &reqwest::Client,
-    url: &str,
-    mark: Option<&str>,
-) -> Result<Sent, Miss> {
+async fn download(http: &reqwest::Client, url: &str, mark: Option<&str>) -> Result<Sent, Miss> {
     use reqwest::header::{ETAG, IF_NONE_MATCH};
     let mut request = http.get(url).timeout(Duration::from_secs(12));
     if let Some(mark) = mark {
@@ -1775,7 +1771,10 @@ mod tests {
             allowed: |_| true,
             ..Cache::default()
         };
-        let (gone, own) = ("https://example.invalid/it.jpg", "https://example.invalid/own.jpg");
+        let (gone, own) = (
+            "https://example.invalid/it.jpg",
+            "https://example.invalid/own.jpg",
+        );
         let ago = Instant::now() - RETRY - Duration::from_secs(1);
         cache.insert(
             gone,
@@ -1788,7 +1787,11 @@ mod tests {
                 missing: Some(Miss::Gone),
             },
         );
-        let tex = ctx.load_texture("own", ColorImage::filled([4, 4], C::BLUE), Default::default());
+        let tex = ctx.load_texture(
+            "own",
+            ColorImage::filled([4, 4], C::BLUE),
+            Default::default(),
+        );
         cache.insert(
             own,
             300,
@@ -1812,7 +1815,7 @@ mod tests {
     #[test]
     fn a_line_that_dropped_says_nothing_of_the_picture() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let http = reqwest::Client::new();
+        let http = veylo_http::client().build().unwrap();
         let get = |url: &str| runtime.block_on(download(&http, url, None)).err();
         assert_eq!(get("http://127.0.0.1:1/a.jpg"), Some(Miss::Line));
         let there = image_server(Some(vec![1, 2, 3]));
@@ -1825,7 +1828,11 @@ mod tests {
         let ctx = Context::default();
         let mut cache = Cache::default();
         let idle = Instant::now() - Duration::from_secs(10);
-        let tex = ctx.load_texture("a", ColorImage::filled([64, 64], C::RED), Default::default());
+        let tex = ctx.load_texture(
+            "a",
+            ColorImage::filled([64, 64], C::RED),
+            Default::default(),
+        );
         cache.bytes += tex.byte_size();
         cache.insert(
             "https://example.invalid/a",

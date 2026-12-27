@@ -22,8 +22,8 @@ use crate::bitstream::hevc::{
 use crate::bitstream::hevc_dpb::{CurrentPicture, HevcDpb, HevcPicture, Reference, RpsCurr};
 use crate::bitstream::{packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits};
 use crate::{
-    ColorSpace, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
-    VideoFrame, VideoTrackInfo, ZeroCopyFrame,
+    ColorSpace, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
+    VideoTrackInfo, ZeroCopyFrame,
 };
 
 /// Shared with every backend: see [`super::check_dolby_vision`].
@@ -1080,7 +1080,9 @@ impl VaapiHevcDecoder {
             pts_secs: pic.pts_secs,
             color,
         };
-        self.reader.read(&self.display, &picture).map(Decoded::Frame)
+        self.reader
+            .read(&self.display, &picture)
+            .map(Decoded::Frame)
     }
 
     /// Colour description of a picture decoded now in session `s`: the

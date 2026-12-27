@@ -267,7 +267,9 @@ impl App {
                 if wide < 0.01 {
                     // No more of the screen is blended than there is shade on.
                     let r = screen.with_max_x(screen.left() + screen.width() * RAIL);
-                    art::sheet(p, r, &[0., 0.035 / RAIL, 1.], &[0., 1.], None, |x, _| ink(x * RAIL));
+                    art::sheet(p, r, &[0., 0.035 / RAIL, 1.], &[0., 1.], None, |x, _| {
+                        ink(x * RAIL)
+                    });
                 } else {
                     let across = [0., 0.035, RAIL, 0.23, 0.36, 0.8, 1.];
                     art::sheet(p, screen, &across, &[0., 1.], None, |x, _| ink(x));

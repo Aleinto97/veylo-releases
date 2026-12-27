@@ -194,7 +194,9 @@ impl SideReader {
         // (Each comes over the line that the film's own loading is measured
         // on: it counts there, block by block.)
         let counted = |size: usize| {
-            self.shared.downloaded.fetch_add(size as u64, Ordering::Relaxed);
+            self.shared
+                .downloaded
+                .fetch_add(size as u64, Ordering::Relaxed);
             self.notes.loaded.fetch_add(size as u64, Ordering::Relaxed);
             vec![0; size]
         };

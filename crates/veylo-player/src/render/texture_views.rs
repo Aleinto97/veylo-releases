@@ -31,6 +31,7 @@ impl<V> Default for TextureViews<V> {
 }
 
 impl<V> TextureViews<V> {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn clear(&mut self) {
         self.0.clear();
     }

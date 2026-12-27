@@ -555,9 +555,7 @@ impl Av1ColorConfig {
             } else {
                 ColorRange::Limited
             }),
-            chroma_location: Some(crate::ChromaLocation::from_av1(
-                self.chroma_sample_position,
-            )),
+            chroma_location: Some(crate::ChromaLocation::from_av1(self.chroma_sample_position)),
             ..Default::default()
         }
     }
@@ -3586,7 +3584,13 @@ pub(crate) mod tests {
         let unit = |refresh: u64, metadata: Option<&[u8]>| {
             let mut w = BitWriter::new();
             // An inter frame that is shown, not error resilient.
-            w.f(false).u(2, 1).f(true).f(false).f(false).f(false).f(false);
+            w.f(false)
+                .u(2, 1)
+                .f(true)
+                .f(false)
+                .f(false)
+                .f(false)
+                .f(false);
             w.u(7, 3).u(3, 0).f(false).u(8, refresh);
             let mut unit = Vec::new();
             write_obu(OBU_TEMPORAL_DELIMITER, None, &[], &mut unit);
@@ -3599,7 +3603,10 @@ pub(crate) mod tests {
         let t35 = [4, 0xb5, 0, 0x3c, 0, 1, 4, 0, 0x80];
         assert!(temporal_unit_is_disposable(&seq, &unit(0, None)));
         assert!(temporal_unit_is_disposable(&seq, &unit(0, Some(&t35))));
-        assert!(temporal_unit_is_disposable(&seq, &unit(0, Some(&[5, 0, 0x80]))));
+        assert!(temporal_unit_is_disposable(
+            &seq,
+            &unit(0, Some(&[5, 0, 0x80]))
+        ));
         // What holds on, and a picture others are made from.
         for lasting in [&[1, 3, 0x20, 0, 100][..], &[2, 0], &[3, 0], &[]] {
             assert!(!temporal_unit_is_disposable(&seq, &unit(0, Some(lasting))));

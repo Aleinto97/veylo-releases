@@ -201,7 +201,10 @@ mod tests {
     fn a_passing_account_has_one_report_only() {
         // As the rules spell it: string(9999999999999 - auth_time) + '-' + uid.
         assert_eq!(passing_report_id(1_798_000_000, "Ab1"), "9998201999999-Ab1");
-        assert!(report_id(1_798_000_001, "x") < report_id(1_798_000_000, "x"), "newest first");
+        assert!(
+            report_id(1_798_000_001, "x") < report_id(1_798_000_000, "x"),
+            "newest first"
+        );
     }
 
     #[test]

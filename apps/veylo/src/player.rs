@@ -215,7 +215,8 @@ fn needs_line(s: &EngineState, now: bool) -> bool {
     const PLENTY: f64 = 60.;
     let streams = s.http_stats.is_some() && s.loaded && !s.ended && s.error.is_none();
     let enough = s.buffered_ahead_secs >= if now { PLENTY } else { LOW };
-    let to_end = s.duration_secs > 0. && s.duration_secs - s.position_secs <= s.buffered_ahead_secs + 1.;
+    let to_end =
+        s.duration_secs > 0. && s.duration_secs - s.position_secs <= s.buffered_ahead_secs + 1.;
     streams && !(enough || to_end || is_full(s))
 }
 /// How close to the end the next episode's stream is warmed up (without a credits segment), as soon
@@ -980,7 +981,7 @@ impl Session {
     }
 
     /// Its first picture is on screen.
-    pub fn shown(&self) -> bool {
+    pub fn has_shown(&self) -> bool {
         self.seen
     }
     /// That picture moves. One that stands there for long (a slow line) is seen as it is, with
@@ -1488,11 +1489,17 @@ impl Session {
             let known = !crate::engine::language_name(l).is_empty();
             known.then(|| l.trim().to_owned())
         };
-        let on = s.audio_tracks.iter().find(|t| Some(t.track_id) == s.selected_audio_id);
+        let on = s
+            .audio_tracks
+            .iter()
+            .find(|t| Some(t.track_id) == s.selected_audio_id);
         let hears = on.and_then(|t| tag(&t.lang));
-        let shows = s.subtitle_enabled
-            && (s.using_external_subtitle || s.selected_subtitle_id.is_some());
-        let track = s.subtitle_tracks.iter().find(|t| Some(t.track_id) == s.selected_subtitle_id);
+        let shows =
+            s.subtitle_enabled && (s.using_external_subtitle || s.selected_subtitle_id.is_some());
+        let track = s
+            .subtitle_tracks
+            .iter()
+            .find(|t| Some(t.track_id) == s.selected_subtitle_id);
         let reads = if s.using_external_subtitle {
             self.online.active_language().and_then(tag)
         } else {
@@ -1608,7 +1615,8 @@ impl Session {
                     };
                     self.online.for_film(film, said);
                     let (key, label) = (lang.key, lang.label);
-                    self.online.auto_download(&media.kind, video, key, label, forced, ctx);
+                    self.online
+                        .auto_download(&media.kind, video, key, label, forced, ctx);
                 }
             }
         }
@@ -1640,7 +1648,9 @@ impl Session {
         let on = self.next_gate.auto(self.auto_next)
             && !self.up_next_dismissed
             && !self.moments.tired(s.position_secs);
-        let next = Some(()).filter(|()| over && on).and_then(|()| self.find_next())?;
+        let next = Some(())
+            .filter(|()| over && on)
+            .and_then(|()| self.find_next())?;
         self.next_gate.fired();
         self.hand_over(
             PlayerAction::PlayEpisode(next),
@@ -1880,9 +1890,7 @@ impl Session {
         };
         // Held down, a key that turns something over counts once.
         let once = |k: Key| {
-            let fresh = |e: &egui::Event| {
-                matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k)
-            };
+            let fresh = |e: &egui::Event| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k);
             ctx.input(|i| i.events.iter().any(fresh))
         };
         if gate.pause && once(Key::Space) {
@@ -2550,7 +2558,13 @@ impl Session {
                 }
             }
             for region in &s.subtitle_regions {
-                (self.appearance.captions).paint_placed(ui, rect, picture, region, (lift, title_high));
+                (self.appearance.captions).paint_placed(
+                    ui,
+                    rect,
+                    picture,
+                    region,
+                    (lift, title_high),
+                );
             }
         }
         let since = std::mem::replace(&mut self.quiet_at, Instant::now()).elapsed();
@@ -2568,10 +2582,7 @@ impl Session {
             match n.show(ui, egui::pos2(safe.center().x, notice_y), &hud, hid) {
                 Some(NoticeButton::Retry) => {
                     self.lineup.steps = 0;
-                    action = Some((
-                        PlayerAction::Retry { at: from_here },
-                        tr!("Opening again…"),
-                    ))
+                    action = Some((PlayerAction::Retry { at: from_here }, tr!("Opening again…")))
                 }
                 Some(NoticeButton::Switch) => {
                     if let Some(choice) = next_source.clone() {
@@ -3483,12 +3494,14 @@ impl Session {
         // Only when it comes by itself: the add-ons are asked for it, which nobody else wished for.
         // Not while the line has enough to do with this one.
         if let Some(next) = next_episode.as_ref().filter(|_| {
-            live && plays_on && spares(s) && prewarm_due(
-                self.up_next.is_some(),
-                &segments,
-                shown_pos,
-                s.duration_secs,
-            )
+            live && plays_on
+                && spares(s)
+                && prewarm_due(
+                    self.up_next.is_some(),
+                    &segments,
+                    shown_pos,
+                    s.duration_secs,
+                )
         }) {
             prewarm_episode(&mut self.prewarmed, self.source.as_ref(), next);
         }
@@ -3878,13 +3891,17 @@ fn window_shape(s: &EngineState) -> (i32, i32) {
 }
 /// Whether the subtitles on now are pictures, as a disc has them: they come as they are.
 fn shows_pictures(s: &EngineState) -> bool {
-    let on = s.subtitle_tracks.iter().find(|t| Some(t.track_id) == s.selected_subtitle_id);
+    let on = s
+        .subtitle_tracks
+        .iter()
+        .find(|t| Some(t.track_id) == s.selected_subtitle_id);
     let track = on.is_some_and(|t| playback::config::is_image_subtitle(&t.codec));
-    s.subtitle_enabled && if s.using_external_subtitle {
-        s.subtitle_bitmap_id != 0
-    } else {
-        track
-    }
+    s.subtitle_enabled
+        && if s.using_external_subtitle {
+            s.subtitle_bitmap_id != 0
+        } else {
+            track
+        }
 }
 /// Where a picture subtitle goes: `cell` on the `canvas` it was drawn for, laid over the window
 /// `rect` as the film is (`fit`), its pixels `pixel` times as wide as high. Never beyond the edge of
@@ -3907,11 +3924,19 @@ fn place_picture(
     let start = rect.center() - canvas * scale * 0.5 + cell.min.to_vec2() * scale;
     let mut at = egui::Rect::from_min_size(start, cell.size() * scale);
     let foot = rect.bottom() - lift - EDGE;
-    let down = (at.bottom() - foot).max(0.).min((at.top() - rect.top()).max(0.));
+    let down = (at.bottom() - foot)
+        .max(0.)
+        .min((at.top() - rect.top()).max(0.));
     at = at.translate(egui::vec2(0., -down));
-    let up = (rect.top() - at.top()).max(0.).min((foot - at.bottom()).max(0.));
-    let left = (at.right() - rect.right()).max(0.).min((at.left() - rect.left()).max(0.));
-    let right = (rect.left() - at.left()).max(0.).min((rect.right() - at.right()).max(0.));
+    let up = (rect.top() - at.top())
+        .max(0.)
+        .min((foot - at.bottom()).max(0.));
+    let left = (at.right() - rect.right())
+        .max(0.)
+        .min((at.left() - rect.left()).max(0.));
+    let right = (rect.left() - at.left())
+        .max(0.)
+        .min((rect.right() - at.right()).max(0.));
     at.translate(egui::vec2(right - left, up))
 }
 
@@ -4586,7 +4611,10 @@ mod tests {
             let ctx = context();
             let presenter = VideoPresenter::new_unavailable();
             let mut session = Session::open(
-                Link::to(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4")),
+                Link::to(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/colour-bars.mp4"
+                )),
                 "Bars".into(),
                 None,
                 at,
@@ -4924,7 +4952,8 @@ mod tests {
                 .collect()
         };
         let (mut keyboard, mut focus_row) = (false, false);
-        let row = |i: usize| egui::Id::unique("veylo-hud-menu").with(("row", ("episode", i as u64)));
+        let row =
+            |i: usize| egui::Id::unique("veylo-hud-menu").with(("row", ("episode", i as u64)));
         // The rows wholly inside what the panel shows of them.
         let whole = std::cell::RefCell::new(vec![]);
         let mut show = |title: &str, rows: &[MenuRow], open: bool, keys: &[Key]| {
@@ -5019,7 +5048,10 @@ mod tests {
         *NO.get_or_init(|| {
             crate::init_test_backend();
             let opened = Session::open(
-                Link::to(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4")),
+                Link::to(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/colour-bars.mp4"
+                )),
                 "Bars".into(),
                 None,
                 0.,
@@ -5102,7 +5134,10 @@ mod tests {
         crate::init_test_backend();
         let presenter = VideoPresenter::new_unavailable();
         let mut session = Session::open(
-            Link::to(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4")),
+            Link::to(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/colour-bars.mp4"
+            )),
             "Bars".into(),
             source,
             0.,
@@ -5289,11 +5324,7 @@ mod tests {
             s.paused && (s.position_secs - 60.).abs() < 1. && !s.buffering
         });
         let rt = backend::runtime().unwrap();
-        let stored = || {
-            rt.block_on(async {
-                backend::video_place(&film, &film.id).await.at
-            })
-        };
+        let stored = || rt.block_on(async { backend::video_place(&film, &film.id).await.at });
         here.save(false, true);
         assert!((59_000..=61_000).contains(&stored()));
         // Watched on, on another device.
@@ -6841,9 +6872,15 @@ mod tests {
             ..Default::default()
         };
         let again = lineup_again(&old, false, true);
-        assert_eq!((again.resumed_from, again.slept, again.held), (Some(2400.), true, true));
+        assert_eq!(
+            (again.resumed_from, again.slept, again.held),
+            (Some(2400.), true, true)
+        );
         let again = lineup_again(&old, true, false);
-        assert_eq!((again.resumed_from, again.slept, again.held), (None, false, false));
+        assert_eq!(
+            (again.resumed_from, again.slept, again.held),
+            (None, false, false)
+        );
     }
 
     /// Regression: with the picture on a layer of its own a line came and went up to half a second
@@ -6889,7 +6926,11 @@ mod tests {
             (spares(&s), spares_much(&s))
         };
         assert_eq!(line(3., 5., 0), (false, false));
-        assert_eq!(line(8., 1.15, 4 << 20), (true, false), "the reserve grows first");
+        assert_eq!(
+            line(8., 1.15, 4 << 20),
+            (true, false),
+            "the reserve grows first"
+        );
         assert_eq!(line(8., 2.1, 4 << 20), (true, true));
         assert_eq!(line(8., 1.15, 40 << 20), (true, true), "until it is full");
         s.paused = true;
@@ -6941,7 +6982,11 @@ mod tests {
             assert!(place(fit, 200.).bottom() <= 880.);
         }
         let fit = place(FitMode::Fit, 0.);
-        assert_eq!((fit.top(), fit.center().x), (950., 1200.), "nothing moves without need");
+        assert_eq!(
+            (fit.top(), fit.center().x),
+            (950., 1200.),
+            "nothing moves without need"
+        );
         // A sign at the top edge is not cut either.
         let sign = egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(400., 60.));
         let at = place_picture(rect, canvas, sign, 1., FitMode::Fill, 0.);
@@ -6974,7 +7019,10 @@ mod tests {
         let all = all_segments(online.clone(), named.clone(), false);
         assert_eq!(kinds(&all), [SegmentKind::Intro, SegmentKind::Credits]);
         assert_eq!(all[1].start, 2410., "of those both know the online one");
-        assert_eq!(kinds(&all_segments(online, named, true)), [SegmentKind::Credits]);
+        assert_eq!(
+            kinds(&all_segments(online, named, true)),
+            [SegmentKind::Credits]
+        );
         // The first chapter of a film is no intro, and nothing is skipped to the end.
         let film = [chapter(0., "Opening Credits"), chapter(360., "The heist")];
         assert!(chapter_segments(&film, 7200.).is_empty());
@@ -7000,7 +7048,10 @@ mod tests {
         };
         assert!(!up_next_due(&credits(1310., 1400.), 1320., 1440.));
         assert!(up_next_due(&credits(1310., 1400.), 1401., 1440.));
-        assert!(up_next_due(&credits(1310., 1430.), 1320., 1440.), "nothing comes after these");
+        assert!(
+            up_next_due(&credits(1310., 1430.), 1320., 1440.),
+            "nothing comes after these"
+        );
     }
 
     /// Regression: a row that came in above moved the light on to another one, and the row lost it
@@ -7018,7 +7069,19 @@ mod tests {
             let _ = crate::run_headless(&ctx, raw, |ui| {
                 let at = egui::pos2(1200., 700.);
                 let (anchor, by, row) = (egui::Rect::NOTHING, &mut keyboard, &mut focus_row);
-                acts = sheet(ui.ctx(), &hud, "Subtitles", rows, at, 500., 600., anchor, by, row).acts;
+                acts = sheet(
+                    ui.ctx(),
+                    &hud,
+                    "Subtitles",
+                    rows,
+                    at,
+                    500.,
+                    600.,
+                    anchor,
+                    by,
+                    row,
+                )
+                .acts;
             });
             acts
         };
@@ -7063,8 +7126,21 @@ mod tests {
             let _ = crate::run_headless(&ctx, input(&[]), |ui| {
                 let at = egui::pos2(1200., 700.);
                 let (anchor, by, row) = (egui::Rect::NOTHING, &mut keyboard, &mut focus_row);
-                sheet(ui.ctx(), &hud, "Episodes", &rows, at, 500., 600., anchor, by, row);
-                drawn = (0..1000).filter(|i| ui.ctx().read_response(id(*i)).is_some()).collect();
+                sheet(
+                    ui.ctx(),
+                    &hud,
+                    "Episodes",
+                    &rows,
+                    at,
+                    500.,
+                    600.,
+                    anchor,
+                    by,
+                    row,
+                );
+                drawn = (0..1000)
+                    .filter(|i| ui.ctx().read_response(id(*i)).is_some())
+                    .collect();
             });
         }
         assert!(drawn.contains(&500) && drawn.len() < 40, "{}", drawn.len());
@@ -7087,7 +7163,11 @@ mod tests {
         assert!(tv.press(&[Key::ArrowUp, Key::Enter]).is_none());
         assert!(tv.session.remote.scrub.is_none());
         let to = tv.session.pending_seek.expect("it goes there").0;
-        assert!((to - scrub.target).abs() < 10.1, "{to} for {}", scrub.target);
+        assert!(
+            (to - scrub.target).abs() < 10.1,
+            "{to} for {}",
+            scrub.target
+        );
         // A place that is not there does nothing.
         tv.press(&[Key::ArrowRight]);
         let ctx = tv.ctx.clone();
@@ -7103,7 +7183,11 @@ mod tests {
         }
         use super::*;
         let mut tv = Sofa::new(10.);
-        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
         let _ = tv.session.handle.as_ref().unwrap().send(Cmd::Pause);
         tv.until("paused", |t| t.state().paused);
         tv.session.last_input = ago(60);
@@ -7135,7 +7219,8 @@ mod tests {
         let mut tv = Sofa::new(10.);
         tv.until("it plays", |t| !t.state().paused);
         let next = tv.session.find_next().expect("there is one");
-        tv.session.hand_over(PlayerAction::PlayEpisode(next), "Opening");
+        tv.session
+            .hand_over(PlayerAction::PlayEpisode(next), "Opening");
         tv.until("it waits", |t| t.state().paused);
         let asked = tv.press(&[Key::Escape]);
         assert!(matches!(asked, Some(PlayerAction::CancelOpen)), "{asked:?}");
@@ -7144,7 +7229,8 @@ mod tests {
         // One that was paused stays so.
         let _ = tv.session.handle.as_ref().unwrap().send(Cmd::Pause);
         tv.until("paused", |t| t.state().paused);
-        tv.session.hand_over(PlayerAction::Retry { at: 1. }, "Opening");
+        tv.session
+            .hand_over(PlayerAction::Retry { at: 1. }, "Opening");
         tv.session.open_cancelled();
         std::thread::sleep(Duration::from_millis(60));
         assert!(tv.state().paused);
@@ -7205,7 +7291,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         };
         assert!(matches!(next, PlayerAction::PlayEpisode(e) if e.video_id == "e3"));
-        assert!(tv.session.played > 7., "what ran was counted: {}", tv.session.played);
+        assert!(
+            tv.session.played > 7.,
+            "what ran was counted: {}",
+            tv.session.played
+        );
     }
 
     /// Regression: a film that could not go on where it was left lost that place ten seconds later.

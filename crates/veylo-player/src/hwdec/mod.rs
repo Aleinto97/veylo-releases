@@ -38,21 +38,18 @@ pub mod d3d11_windows;
 pub mod direct_output;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
-/// Bookkeeping and rules of MediaCodec's zero-copy output, no FFI (tested on every host).
-#[cfg(any(target_os = "android", test))]
-#[path = "mediacodec/surface_out.rs"]
-pub(crate) mod surface_out;
 #[cfg(windows)]
 pub mod mf;
-/// What `mf` goes by, no OS types (tested on every host).
-#[cfg(any(windows, test))]
-pub(crate) mod windows_rules;
 /// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
 #[cfg(target_os = "macos")]
 pub mod pixel_buffer_macos;
 /// LG televisions (webOS): the system's own pipeline decodes and shows the picture.
 #[cfg(feature = "webos")]
 pub mod starfish;
+/// Bookkeeping and rules of MediaCodec's zero-copy output, no FFI (tested on every host).
+#[cfg(any(target_os = "android", test))]
+#[path = "mediacodec/surface_out.rs"]
+pub(crate) mod surface_out;
 /// How many decoder textures the display may hold (Windows D3D11 decode);
 /// no OS types, tested on every host.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -63,6 +60,9 @@ pub mod video_output_macos;
 /// (Its helpers are tested on every host; the decoder is macOS only.)
 #[cfg(any(target_os = "macos", test))]
 pub mod videotoolbox;
+/// What `mf` goes by, no OS types (tested on every host).
+#[cfg(any(windows, test))]
+pub(crate) mod windows_rules;
 
 #[cfg(target_os = "linux")]
 pub use vaapi::VaapiH264Decoder;
@@ -125,7 +125,10 @@ pub fn set_drawing_card(node: Option<String>) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn drawing_card() -> Option<String> {
-    DRAWING_CARD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    DRAWING_CARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Probe this OS's hardware decoder (VA-API, VideoToolbox, Media

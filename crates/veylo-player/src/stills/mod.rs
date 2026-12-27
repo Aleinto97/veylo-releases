@@ -14,9 +14,7 @@ use std::sync::Arc;
 
 use crate::bitstream::dovi_rpu::{find_rpu_nal, RpuParser};
 use crate::bitstream::{packet_nals, ColorSignal, PictureColor, TrackUnits};
-use crate::{
-    ColorSpace, PlayerError, Result, VideoCodec, VideoFrame, VideoTrackInfo,
-};
+use crate::{ColorSpace, PlayerError, Result, VideoCodec, VideoFrame, VideoTrackInfo};
 pub use shelf::{step_back, Pack, Soon, StillSource, Stills, Wish};
 
 /// More samples than any film has (8192 x 4352), and no side longer than this.

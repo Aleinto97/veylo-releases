@@ -123,7 +123,9 @@ impl Cache {
                 .map(|(k, s)| (s.used.load(Ordering::Relaxed), k, &s.vector))
                 .collect();
             all.sort_by_key(|(used, ..)| *used);
-            all.into_iter().map(|(_, k, v)| (k.clone(), v.clone())).collect()
+            all.into_iter()
+                .map(|(_, k, v)| (k.clone(), v.clone()))
+                .collect()
         })
     }
 }
@@ -401,7 +403,10 @@ fn paths() -> Result<(PathBuf, PathBuf)> {
 #[cfg(any(target_os = "android", test))]
 pub fn folder_name() -> String {
     let pins = include_str!("../../../tools/picks-ai/pins.json");
-    format!("{FOLDER}{}", &crate::hex(&Sha256::digest(pins.as_bytes()))[..12])
+    format!(
+        "{FOLDER}{}",
+        &crate::hex(&Sha256::digest(pins.as_bytes()))[..12]
+    )
 }
 #[cfg(any(target_os = "android", test))]
 const FOLDER: &str = "picks-ai-";
@@ -726,7 +731,9 @@ fn let_go_soon() {
     }
     std::thread::spawn(|| loop {
         std::thread::sleep(IDLE);
-        let idle = WORKED.lock().map(|w| w.is_none_or(|at| at.elapsed() >= IDLE));
+        let idle = WORKED
+            .lock()
+            .map(|w| w.is_none_or(|at| at.elapsed() >= IDLE));
         if idle.unwrap_or(true) {
             LETTING_GO.store(false, Ordering::Release);
             let_go();
@@ -848,7 +855,9 @@ pub async fn embed_query(text: &str) -> Result<Vector> {
         {
             return Ok(v.clone());
         }
-        let vector: Vector = embedder.embed_text(&format!("{QUERY_PREFIX}{clean}"))?.into();
+        let vector: Vector = embedder
+            .embed_text(&format!("{QUERY_PREFIX}{clean}"))?
+            .into();
         cache()
             .write()
             .map_err(|_| anyhow!("Embedding cache lock"))?
@@ -1201,7 +1210,12 @@ mod tests {
         left.sort();
         assert_eq!(left, [name.clone(), "settings.json".into()]);
         // The next version finds them there: nothing is written again.
-        let when = || std::fs::metadata(dir.join("model.onnx")).unwrap().modified().unwrap();
+        let when = || {
+            std::fs::metadata(dir.join("model.onnx"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
         let before = when();
         unpack_files(root.path(), &name, &files).unwrap();
         assert_eq!(before, when());
@@ -1211,10 +1225,19 @@ mod tests {
     #[test]
     fn nothing_is_embedded_while_a_film_plays() {
         let titles: Vec<Arc<Media>> = (0..3)
-            .map(|i| Arc::new(fixture(&format!("Held {i}"), "2020", "A synopsis long enough to be embedded.")))
+            .map(|i| {
+                Arc::new(fixture(
+                    &format!("Held {i}"),
+                    "2020",
+                    "A synopsis long enough to be embedded.",
+                ))
+            })
             .collect();
         hold(true);
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let warmed = runtime.block_on(async {
             tokio::time::timeout(Duration::from_millis(200), warm(titles.clone(), 3)).await
         });

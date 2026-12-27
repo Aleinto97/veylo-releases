@@ -1003,9 +1003,8 @@ impl App {
             tr!("Play")
         };
         // (A series nobody began opens on its episodes.)
-        let list = is_episodic(&status.kind)
-            && status.last_video_id.is_none()
-            && status.seen_videos == 0;
+        let list =
+            is_episodic(&status.kind) && status.last_video_id.is_none() && status.seen_videos == 0;
         let label = if list { tr!("Episodes") } else { label };
         let play = Pill::new(label).look(Look::Accent).size(size);
         let play = activate(pill(&mut row, MIST, play));
@@ -1139,7 +1138,11 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
                 for q in self.history.queries.iter().take(8) {
                     let vibe = self.history.vibes.contains(q);
-                    let mark = if vibe { &icons::SPARKLES } else { &icons::HISTORY };
+                    let mark = if vibe {
+                        &icons::SPARKLES
+                    } else {
+                        &icons::HISTORY
+                    };
                     if query_chip(ui, mark, q, room) {
                         run = Some((q.clone(), vibe));
                     }

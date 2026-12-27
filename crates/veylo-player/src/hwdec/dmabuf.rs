@@ -118,16 +118,17 @@ fn same_buffers(fds: &[OwnedFd]) -> Vec<usize> {
             .map(|st| (st.st_dev, st.st_ino))
     };
     let buffers: Vec<_> = fds.iter().map(buffer).collect();
-    let first = |i: usize| buffers[..i].iter().position(|b| b.is_some() && *b == buffers[i]);
+    let first = |i: usize| {
+        buffers[..i]
+            .iter()
+            .position(|b| b.is_some() && *b == buffers[i])
+    };
     (0..fds.len()).map(|i| first(i).unwrap_or(i)).collect()
 }
 
 /// The planes of an exported surface and the objects they lie in, one or
 /// two, each once. `same`: see [`same_buffers`].
-fn planes_in(
-    layers: &[VADRMPRIMELayer],
-    same: &[usize],
-) -> Result<(Vec<DmaBufPlane>, Vec<usize>)> {
+fn planes_in(layers: &[VADRMPRIMELayer], same: &[usize]) -> Result<(Vec<DmaBufPlane>, Vec<usize>)> {
     let (mut planes, mut objects) = (Vec::new(), Vec::new());
     for layer in layers {
         for p in 0..(layer.num_planes as usize).min(4) {
@@ -135,10 +136,13 @@ fn planes_in(
             let object = *same
                 .get(named)
                 .ok_or_else(|| hw_err(format!("surface plane in unknown DRM object {named}")))?;
-            let at = objects.iter().position(|&o| o == object).unwrap_or_else(|| {
-                objects.push(object);
-                objects.len() - 1
-            });
+            let at = objects
+                .iter()
+                .position(|&o| o == object)
+                .unwrap_or_else(|| {
+                    objects.push(object);
+                    objects.len() - 1
+                });
             planes.push(DmaBufPlane {
                 offset: layer.offset[p],
                 pitch: layer.pitch[p],
@@ -228,10 +232,16 @@ mod tests {
         };
         // Mesa up to 24.0.
         let (planes, objects) = planes_in(&layers, &[0, 0]).unwrap();
-        assert_eq!((planes, objects), (vec![plane(0, 0), plane(4096, 0)], vec![0]));
+        assert_eq!(
+            (planes, objects),
+            (vec![plane(0, 0), plane(4096, 0)], vec![0])
+        );
         // NVIDIA's driver.
         let (planes, objects) = planes_in(&layers, &[0, 1]).unwrap();
-        assert_eq!((planes, objects), (vec![plane(0, 0), plane(4096, 1)], vec![0, 1]));
+        assert_eq!(
+            (planes, objects),
+            (vec![plane(0, 0), plane(4096, 1)], vec![0, 1])
+        );
         assert!(planes_in(&layers, &[0]).is_err());
         assert!(planes_in(&[], &[0]).is_err());
     }

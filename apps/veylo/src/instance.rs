@@ -484,7 +484,9 @@ mod tests {
                 })
             })
             .collect();
-        let first = starts.into_iter().filter_map(|s| s.join().unwrap().then_some(()));
+        let first = starts
+            .into_iter()
+            .filter_map(|s| s.join().unwrap().then_some(()));
         assert_eq!(first.count(), 1);
     }
 
@@ -526,6 +528,11 @@ mod tests {
         std::fs::write(file(dir.path()), "{").unwrap();
         assert_eq!(ask(&link), Err(Refused::Silent));
         // It never answers: this start opens after all.
-        assert!(first_with(dir.path(), &link, &Arc::default(), Duration::from_millis(200)));
+        assert!(first_with(
+            dir.path(),
+            &link,
+            &Arc::default(),
+            Duration::from_millis(200)
+        ));
     }
 }

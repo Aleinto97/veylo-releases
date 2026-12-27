@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use super::{Yuv, MOST, MOST_SIDE};
 use crate::bitstream::hevc::{
-    is_slice, sei_hdr_metadata, ParsedNal, Pps, SliceSegmentHeader, SliceType, Sps,
-    NAL_PPS, NAL_SPS,
+    is_slice, sei_hdr_metadata, ParsedNal, Pps, SliceSegmentHeader, SliceType, Sps, NAL_PPS,
+    NAL_SPS,
 };
 use crate::{PlayerError, Result};
 use tree::{Factors, Layout, Picture, Tree};

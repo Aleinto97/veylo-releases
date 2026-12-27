@@ -240,10 +240,7 @@ impl Fact {
 /// Whether a title of the library says something about taste: it was liked or not, finished,
 /// saved, or watched for ten minutes.
 pub fn says(m: &Media) -> bool {
-    m.liked != 0
-        || m.watched
-        || m.saved
-        || m.raw["watched_ms"].as_i64().unwrap_or(0) >= 600_000
+    m.liked != 0 || m.watched || m.saved || m.raw["watched_ms"].as_i64().unwrap_or(0) >= 600_000
 }
 /// The library titles that say something about taste. A title the library holds more than once
 /// (one entry per source) is one fact, with the strongest of what each entry says: it must not
@@ -302,7 +299,9 @@ fn unit(e: &[f64]) -> Option<Vec<f64>> {
 /// The features of the titles asked about, by what they are made of: Picks scores its whole pool
 /// at every vote, and only a vector the model has read since changes them.
 #[derive(Default)]
-struct Known(Mutex<HashMap<u64, (bool, Arc<[f64]>)>>);
+struct Known(Mutex<HashMap<u64, KnownFeatures>>);
+/// Whether the model has read the title, and its features.
+type KnownFeatures = (bool, Arc<[f64]>);
 impl Known {
     const MOST: usize = 3000;
     fn key(m: &Media) -> u64 {
@@ -1462,13 +1461,18 @@ fn append_lines<'a>(dir: &Path, lines: impl Iterator<Item = &'a String>) -> usiz
         return 0;
     };
     // A line cut short by a full disk must not take the next one with it.
-    let mut last = [b'\n'];
-    let _ = log.seek(SeekFrom::End(-1)).and_then(|_| log.read(&mut last));
-    let mut cut = last != [b'\n'];
+    let mut last = *b"\n";
+    let _ = log
+        .seek(SeekFrom::End(-1))
+        .and_then(|_| log.read(&mut last));
+    let mut cut = last != *b"\n";
     let mut done = 0;
     for line in lines {
         let start = if std::mem::take(&mut cut) { "\n" } else { "" };
-        if log.write_all(format!("{start}{line}\n").as_bytes()).is_err() {
+        if log
+            .write_all(format!("{start}{line}\n").as_bytes())
+            .is_err()
+        {
             break;
         }
         done += 1;
@@ -1745,7 +1749,7 @@ fn writer() -> &'static mpsc::Sender<PersistMsg> {
 /// others (what was liked or finished since), the store is written too.
 pub fn persist(brain: &mut Brain, event: &Event) {
     let gen = RESET_GEN.load(Ordering::Acquire);
-    let (line, items) = brain.to_write(event);
+    let (line, items) = brain.write_of(event);
     let _ = writer().send(PersistMsg::Write {
         gen,
         dir: dir(),
@@ -1754,7 +1758,7 @@ pub fn persist(brain: &mut Brain, event: &Event) {
     });
 }
 impl Brain {
-    fn to_write(&mut self, event: &Event) -> (String, Option<PendingItems>) {
+    fn write_of(&mut self, event: &Event) -> (String, Option<PendingItems>) {
         let ids = event.ids().into_iter();
         let new: Vec<(String, Item)> = ids
             .filter(|id| self.unsaved.remove(*id))
@@ -2034,7 +2038,14 @@ mod tests {
             before.set_mood("Scary", Some(axis(3, 9, 0.1))),
         ];
         assert_eq!((before.moods().len(), before.votes_tonight()), (1, 1));
-        append_lines(dir, events.iter().map(|e| log_line(e, &[])).collect::<Vec<_>>().iter());
+        append_lines(
+            dir,
+            events
+                .iter()
+                .map(|e| log_line(e, &[]))
+                .collect::<Vec<_>>()
+                .iter(),
+        );
         std::fs::write(
             dir.join(ITEMS_FILE),
             items_value(&before.items, &before.events, &[]).to_string(),
@@ -2074,7 +2085,7 @@ mod tests {
             media("store a", "movie", "1994", &["Crime"]),
             media("store b", "series", "2019", &["Comedy"]),
         );
-        let events = vec![brain.keep(&a, &b), brain.neither(&a, &b), brain.play(&a)];
+        let events = [brain.keep(&a, &b), brain.neither(&a, &b), brain.play(&a)];
         let lines: Vec<String> = events.iter().map(|e| log_line(e, &[])).collect();
         assert_eq!(append_lines(&dir, lines.iter()), 3);
         std::fs::write(
@@ -2371,7 +2382,7 @@ mod tests {
         let films: Vec<Arc<Media>> = (0..4).map(film).collect();
         let vote = |brain: &mut Brain, lesson: Lesson| {
             let event = brain.take(&lesson);
-            let (line, items) = brain.to_write(&event);
+            let (line, items) = brain.write_of(&event);
             assert!(items.is_none(), "a vote never writes the whole store");
             let mut pending = Pending::default();
             let gen = RESET_GEN.load(Ordering::Acquire);
@@ -2417,13 +2428,16 @@ mod tests {
         let liked = media("liked", "movie", "1999", &["Crime"]);
         brain.put("tt-liked", Item::of(&liked));
         let event = brain.play(&media("pending", "movie", "1999", &["Crime"]));
-        let (line, items) = brain.to_write(&event);
+        let (line, items) = brain.write_of(&event);
         assert!(items.is_some(), "a ranking brought another title");
         let mut pending = Pending::default();
         let gen = RESET_GEN.load(Ordering::Acquire);
         pending.accept(gen, dir.to_path_buf(), Some(line), items);
         assert!(!pending.flush(), "the write fails");
-        assert!(pending.held.len() == 1 && pending.items.is_some(), "nothing is dropped");
+        assert!(
+            pending.held.len() == 1 && pending.items.is_some(),
+            "nothing is dropped"
+        );
         // The log can be written again: the vote is there with its title, the store still waits.
         std::fs::remove_dir_all(dir.join(EVENTS_FILE)).unwrap();
         assert!(!pending.flush() && pending.held.is_empty());
@@ -2440,7 +2454,7 @@ mod tests {
         let mut brain = Brain::default();
         let mut vote = |n: usize| {
             let event = brain.play(&media(&format!("cut {n}"), "movie", "1999", &["Crime"]));
-            brain.to_write(&event).0
+            brain.write_of(&event).0
         };
         append_lines(dir, [vote(0)].iter());
         let half = &vote(1)[..30];

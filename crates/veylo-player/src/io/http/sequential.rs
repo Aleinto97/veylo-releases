@@ -255,7 +255,7 @@ impl SequentialHttpReader {
     }
 
     /// Copies what is at `pos` out of the window: `None` when it is not there.
-    fn from_window(&mut self, buf: &mut [u8]) -> Option<usize> {
+    fn out_of_window(&mut self, buf: &mut [u8]) -> Option<usize> {
         let after = self.window.partition_point(|(at, _)| *at <= self.pos);
         let (at, chunk) = self.window.get(after.checked_sub(1)?)?;
         let rest = chunk.get(usize::try_from(self.pos - at).ok()?..)?;
@@ -291,7 +291,7 @@ impl SequentialHttpReader {
     /// that place went by.
     fn read_stream(&mut self, buf: &mut [u8], began: Instant) -> io::Result<usize> {
         loop {
-            if let Some(n) = self.from_window(buf) {
+            if let Some(n) = self.out_of_window(buf) {
                 return Ok(n);
             }
             let went_by = self.pos < self.next;
@@ -526,7 +526,10 @@ mod tests {
         r.window.clear();
         r.window_len = 0;
         r.read_exact(&mut some).unwrap();
-        assert!(some == pattern(100_000), "its first bytes, at the place read up to");
+        assert!(
+            some == pattern(100_000),
+            "its first bytes, at the place read up to"
+        );
         assert_eq!(r.pos, 200_000);
     }
 

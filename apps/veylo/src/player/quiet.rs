@@ -203,7 +203,11 @@ mod tests {
         while q.step_at(true, 0.05, false, minute) == Some(Duration::ZERO) {}
         assert_eq!(q.step_at(true, 0.125, false, minute), Some(PACE));
         q.age = LATE + 10.;
-        assert_eq!(q.step_at(true, 0.125, false, minute), Some(PACE), "it goes out by degrees");
+        assert_eq!(
+            q.step_at(true, 0.125, false, minute),
+            Some(PACE),
+            "it goes out by degrees"
+        );
         q.age = LATE + 31.;
         assert_eq!(q.step_at(true, 0.125, false, minute), Some(minute));
         // Its age is told by the time that passed, however few pictures that were.

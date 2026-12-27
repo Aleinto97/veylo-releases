@@ -245,7 +245,6 @@ pub(crate) fn property(name: &std::ffi::CStr) -> Option<String> {
 /// UI mode is television, the device has the Leanback feature (Android TV, Google TV), or the
 /// build says "tv" in ro.build.characteristics (what the Dioxus app checked; true on the TCL TV).
 /// Asked of the activity once and cached; before the activity exists only the property is read.
-#[allow(dead_code)] // called by the app's `is_tv()` (lib.rs), with the VEYLO_TV override there
 pub fn is_tv() -> bool {
     static TV: OnceLock<bool> = OnceLock::new();
     if let Some(tv) = TV.get() {
@@ -340,16 +339,17 @@ pub fn update_error() -> Option<Option<String>> {
         return Some(None);
     }
     // The Java side speaks English; the installer's own words after it are in the system's.
-    Some(Some(match said.strip_prefix("The update wasn't installed: ") {
-        Some(why) => tr!("The update wasn't installed: {why}"),
-        None => crate::lang::say(&said).to_owned(),
-    }))
+    Some(Some(
+        match said.strip_prefix("The update wasn't installed: ") {
+            Some(why) => tr!("The update wasn't installed: {why}"),
+            None => crate::lang::say(&said).to_owned(),
+        },
+    ))
 }
 
 /// The `stremio:` or `veylo:` link that opened the app or reached it while it runs, once
 /// (VeyloActivity keeps the latest). None when there is none. Never log it: an add-on link can
 /// carry a key. Cheap enough to poll a few times a second, e.g. on every resume.
-#[allow(dead_code)] // polled by the app to open add-on links
 pub fn launch_link() -> Option<String> {
     let link = take_static_string("dev.veylo.nativeapp.VeyloActivity", jni_str!("takeLink"))?;
     let (scheme, _) = link.split_once(':')?;
@@ -495,7 +495,8 @@ pub fn probe(window: (i32, i32), content: (i32, i32, i32, i32)) -> crate::insets
         let activity = env.new_local_ref(&*global)?;
         probe.bars = bar_dimensions(env, &activity);
         let told = window_insets(env, &activity, probe.sdk).ok().flatten();
-        (probe.reported, probe.keyboard) = told.map_or((None, None), |(bars, keys)| (Some(bars), keys));
+        (probe.reported, probe.keyboard) =
+            told.map_or((None, None), |(bars, keys)| (Some(bars), keys));
         Ok(())
     });
     probe
@@ -810,7 +811,11 @@ pub fn copy_text(label: &str, text: &str) -> Result<()> {
                 &[],
             )?
             .l()?;
-        let marks = env.new_object(jni_str!("android/os/PersistableBundle"), jni_sig!("()V"), &[])?;
+        let marks = env.new_object(
+            jni_str!("android/os/PersistableBundle"),
+            jni_sig!("()V"),
+            &[],
+        )?;
         // (`ClipDescription.EXTRA_IS_SENSITIVE`, by its value: the name is Android 13's.)
         let sensitive = env.new_string("android.content.extra.IS_SENSITIVE")?;
         env.call_method(
@@ -1035,7 +1040,7 @@ pub mod film {
                 at: s.position_secs.max(0.),
                 length: s.duration_secs.max(0.),
                 plays,
-                speed: if plays && !s.buffering { s.speed as f64 } else { 0. },
+                speed: if plays && !s.buffering { s.speed } else { 0. },
                 beside: BESIDES.load(Ordering::Relaxed),
             };
             let right = (self.told.as_ref())
@@ -1140,10 +1145,7 @@ pub mod film {
             }
             _ => return,
         };
-        ASKED
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(asked);
+        ASKED.lock().unwrap_or_else(|p| p.into_inner()).push(asked);
         if let Some(ctx) = LINK_WAKE.get() {
             ctx.request_repaint();
         }

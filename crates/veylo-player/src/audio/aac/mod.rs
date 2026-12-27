@@ -27,6 +27,9 @@
 mod ps;
 mod qmf;
 mod sbr;
+// (Numbers as the standard's own code has them, many to a line.)
+#[rustfmt::skip]
+#[allow(clippy::excessive_precision)]
 mod sbr_tables;
 mod tables;
 #[cfg(test)]

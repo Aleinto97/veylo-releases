@@ -8,8 +8,8 @@
 //!
 //! Privacy: the addresses stay in here, and nothing of them is logged or shown.
 use crate::backend;
-use std::path::{Path, PathBuf};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use veylo_player::engine::SubtitleFile;
@@ -222,10 +222,18 @@ mod tests {
             })
         };
         let begun = tokio::time::Instant::now();
-        let files = vec![came(0, None, 30), came(1, Some(0.8), 1), came(2, Some(0.9), 2)];
+        let files = vec![
+            came(0, None, 30),
+            came(1, Some(0.8), 1),
+            came(2, Some(0.9), 2),
+        ];
         let it = choose(files.into_iter(), true).await.unwrap();
         assert_eq!(it.row, 2);
-        assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+        assert!(
+            begun.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            begun.elapsed()
+        );
         // One that comes at once and fits is not compared with any other.
         let files = vec![came(0, Some(0.8), 1), came(1, Some(0.9), 1)];
         assert_eq!(choose(files.into_iter(), true).await.unwrap().row, 0);

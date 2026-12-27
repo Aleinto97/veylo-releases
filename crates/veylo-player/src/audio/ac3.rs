@@ -320,7 +320,11 @@ pub(crate) fn frame_info(data: &[u8]) -> Option<FrameInfo> {
     Some(FrameInfo {
         eac3: h.eac3,
         size: h.frame_size,
-        samples: if h.plays_by_itself() { h.num_blocks as u32 * 256 } else { 0 },
+        samples: if h.plays_by_itself() {
+            h.num_blocks as u32 * 256
+        } else {
+            0
+        },
         sample_rate: h.sample_rate,
         channels: h.channels() as u16,
     })
@@ -1726,8 +1730,7 @@ impl Core {
                     } else {
                         mant = mant.wrapping_mul(1 << (24 - bits));
                         if log_gain == 0 {
-                            mant +=
-                                ((i64::from(GAQ_REMAP_1[fine]) * i64::from(mant)) >> 15) as i32;
+                            mant += ((i64::from(GAQ_REMAP_1[fine]) * i64::from(mant)) >> 15) as i32;
                         }
                     }
                     *v = mant;
@@ -4049,9 +4052,7 @@ mod tests {
         let scratch = Scratch::new("disc-71");
         let core: Vec<String> = FREQS_51.iter().map(|&f| voice(f, 1.0)).collect();
         let backs: Vec<String> = [1540.0, 1760.0].iter().map(|&f| voice(f, 1.0)).collect();
-        let core = encode(
-            &scratch.0, "c.ac3", "ac3", 48_000, "5.1", &core, "448k",
-        );
+        let core = encode(&scratch.0, "c.ac3", "ac3", 48_000, "5.1", &core, "448k");
         let backs = encode_with(
             &scratch.0,
             "d.eac3",
@@ -4122,7 +4123,12 @@ mod tests {
         for (hebap, bits, m, want) in [
             (19u8, 16, 12_345i32, 12_345 << 8),
             (19, 16, -20_000, -20_000 << 8),
-            (17, 12, 1000, (1000 << 12) + ((8i64 * (1000 << 12)) >> 15) as i32),
+            (
+                17,
+                12,
+                1000,
+                (1000 << 12) + ((8i64 * (1000 << 12)) >> 15) as i32,
+            ),
         ] {
             let mut core = Core::new();
             core.start_freq[1] = 0;

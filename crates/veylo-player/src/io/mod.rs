@@ -11,8 +11,8 @@ mod cookies;
 pub mod disk_cache;
 pub mod film;
 pub mod http;
-mod space;
 pub mod net;
+mod space;
 
 #[cfg(test)]
 pub(crate) mod test_server;

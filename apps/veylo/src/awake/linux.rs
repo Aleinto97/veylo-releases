@@ -147,7 +147,11 @@ fn read_head(have: &[u8]) -> Option<(usize, Option<(u32, bool)>)> {
     let head = have.get(..16)?;
     let number = |b: &[u8]| {
         let b = [b[0], b[1], b[2], b[3]];
-        if head[0] == b'B' { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+        if head[0] == b'B' {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
     };
     let (body, fields) = (number(&head[4..]) as usize, number(&head[12..]) as usize);
     let end = 16usize.checked_add(fields)?;
@@ -160,7 +164,11 @@ fn read_head(have: &[u8]) -> Option<(usize, Option<(u32, bool)>)> {
     };
     let to = (16..end).step_by(8).find_map(field);
     let kind = head[1];
-    Some((length, to.filter(|_| matches!(kind, 2 | 3)).map(|to| (to, kind == 3))))
+    Some((
+        length,
+        to.filter(|_| matches!(kind, 2 | 3))
+            .map(|to| (to, kind == 3)),
+    ))
 }
 
 /// More of what the bus says, and the file that came with it.
@@ -296,7 +304,10 @@ mod tests {
 
     /// A bus that answers the second call as told (with an open file, if any), and says which
     /// methods it was asked for.
-    fn bus(kind: u8, file: Option<std::fs::File>) -> (String, std::thread::JoinHandle<Vec<u8>>, tempfile::TempDir) {
+    fn bus(
+        kind: u8,
+        file: Option<std::fs::File>,
+    ) -> (String, std::thread::JoinHandle<Vec<u8>>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bus");
         let listener = UnixListener::bind(&path).unwrap();
@@ -372,7 +383,12 @@ mod tests {
         let (address, served, _dir) = bus(2, None);
         assert!(matches!(screen_saver(&address), Some(Granted::Bus(_))));
         let calls = served.join().unwrap();
-        for word in ["Hello", "org.freedesktop.ScreenSaver", "Inhibit", "Playing a film"] {
+        for word in [
+            "Hello",
+            "org.freedesktop.ScreenSaver",
+            "Inhibit",
+            "Playing a film",
+        ] {
             assert!(says(&calls, word), "{word}");
         }
         assert!(connect("tcp:host=localhost").is_none());

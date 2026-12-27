@@ -1058,9 +1058,18 @@ mod tests {
         };
         let time = "00:00:01,000 --> 00:00:02,000";
         let next = "00:00:03,000 --> 00:00:04,000";
-        assert_eq!(texts(&format!("1\r\r\n{time}\r\r\nHello\r\r\n\r\r\n")), ["Hello"]);
-        assert_eq!(texts(&format!("1\n\n{time}\n\nHello\n\n2\n\n{next}\n\nB")), ["Hello", "B"]);
-        assert_eq!(texts(&format!("1\n{time}\n- A\n\n- B\n\n2\n{next}\nC")), ["- A\n- B", "C"]);
+        assert_eq!(
+            texts(&format!("1\r\r\n{time}\r\r\nHello\r\r\n\r\r\n")),
+            ["Hello"]
+        );
+        assert_eq!(
+            texts(&format!("1\n\n{time}\n\nHello\n\n2\n\n{next}\n\nB")),
+            ["Hello", "B"]
+        );
+        assert_eq!(
+            texts(&format!("1\n{time}\n- A\n\n- B\n\n2\n{next}\nC")),
+            ["- A\n- B", "C"]
+        );
         // A cue without a text has no number for one, and a number may be all of a text.
         assert_eq!(texts(&format!("1\n{time}\n\n2\n{next}\nB")), ["B"]);
         assert_eq!(texts(&format!("{time}\n3\n\n{next}\nB")), ["3", "B"]);

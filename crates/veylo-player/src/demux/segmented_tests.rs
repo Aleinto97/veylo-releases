@@ -25,7 +25,15 @@ enum Tracks {
 /// A bare AAC frame that holds `mark`.
 fn adts(mark: u8) -> Vec<u8> {
     let len = 7 + 20;
-    let mut f = vec![0xFF, 0xF1, 0x4C, 0x80, (len >> 3) as u8, ((len & 7) << 5) as u8 | 0x1F, 0xFC];
+    let mut f = vec![
+        0xFF,
+        0xF1,
+        0x4C,
+        0x80,
+        (len >> 3) as u8,
+        ((len & 7) << 5) as u8 | 0x1F,
+        0xFC,
+    ];
     f.extend([mark; 20]);
     f
 }
@@ -38,7 +46,11 @@ fn tables(tracks: Tracks) -> Vec<u8> {
     if tracks != Tracks::Picture {
         streams.push((0x0F, AUDIO, Vec::new()));
     }
-    let clock = if tracks == Tracks::Sound { AUDIO } else { VIDEO };
+    let clock = if tracks == Tracks::Sound {
+        AUDIO
+    } else {
+        VIDEO
+    };
     let mut m = Muxer::new();
     m.psi(0, &pat(0x1000));
     m.psi(0x1000, &pmt(clock, &streams));
@@ -55,7 +67,9 @@ fn media(at: f64, secs: f64, mark: u8, tracks: Tracks) -> Vec<u8> {
         for i in 0..(secs * FPS as f64).round() as u64 {
             let t = i as f64 / FPS as f64;
             let nal = if i % FPS == 0 { 0x65 } else { 0x41 };
-            let au = [0, 0, 0, 1, 9, 0xF0, 0, 0, 0, 1, nal, 0x88, mark, i as u8, 0x80];
+            let au = [
+                0, 0, 0, 1, 9, 0xF0, 0, 0, 0, 1, nal, 0x88, mark, i as u8, 0x80,
+            ];
             units.push((t, VIDEO, pes(0xE0, Some(raw(t)), None, &au, false)));
         }
     }
@@ -164,11 +178,21 @@ fn check_even(all: &[Packet], pictures: usize) {
     assert_eq!(video.len(), pictures);
     for w in video.windows(2) {
         let step = w[1].pts_secs - w[0].pts_secs;
-        assert!((step - 0.04).abs() < 1e-3, "{} to {}", w[0].pts_secs, w[1].pts_secs);
+        assert!(
+            (step - 0.04).abs() < 1e-3,
+            "{} to {}",
+            w[0].pts_secs,
+            w[1].pts_secs
+        );
     }
     for w in of(all, TrackKind::Audio).windows(2) {
         let step = w[1].pts_secs - w[0].pts_secs;
-        assert!((step - FRAME).abs() < 1e-3, "sound: {} to {}", w[0].pts_secs, w[1].pts_secs);
+        assert!(
+            (step - FRAME).abs() < 1e-3,
+            "sound: {} to {}",
+            w[0].pts_secs,
+            w[1].pts_secs
+        );
     }
 }
 
@@ -191,14 +215,19 @@ fn a_live_channel_is_loaded_ahead_of_its_viewer() {
     assert_eq!((d.begins_at(), d.live_end()), (0.0, Some(3.0)));
     server.put("/live.m3u8", Some(list("s", 0, 5).into_bytes()));
     // Nobody has read anything yet.
-    wait_for("the new segments are loaded", || server.asked("/s4.ts") == 1);
+    wait_for("the new segments are loaded", || {
+        server.asked("/s4.ts") == 1
+    });
     assert!(server.asked("/live.m3u8") >= 2);
     wait_for("and here", || d.main.lane.loader.news() >= 6);
     server.state.hang.store(true, Ordering::SeqCst);
     let mut all = read_to(&mut d, 4);
     assert_eq!(d.live_end(), Some(5.0));
     server.state.hang.store(false, Ordering::SeqCst);
-    server.put("/live.m3u8", Some((list("s", 2, 8) + "#EXT-X-ENDLIST\n").into_bytes()));
+    server.put(
+        "/live.m3u8",
+        Some((list("s", 2, 8) + "#EXT-X-ENDLIST\n").into_bytes()),
+    );
     all.extend(rest(&mut d));
     assert_eq!(marks(&all), (0..8).collect::<Vec<u8>>());
     check_even(&all, 200);
@@ -236,7 +265,11 @@ fn picture_and_sound_stay_together_over_a_jump() {
     files.push(("/m.m3u8".into(), master.into()));
     // The sound's list is a segment further on, or both are alike, or only
     // the sound's list ended a segment sooner before.
-    for (known, v, a) in [(3, (40, 46), (41, 47)), (3, (40, 46), (40, 46)), (4, (4, 9), (4, 9))] {
+    for (known, v, a) in [
+        (3, (40, 46), (41, 47)),
+        (3, (40, 46), (40, 46)),
+        (4, (4, 9), (4, 9)),
+    ] {
         let server = server(files.clone(), ServerOptions::default());
         server.put("/v.m3u8", Some(list("v", 0, known).into_bytes()));
         server.put("/a.m3u8", Some(list("a", 0, 3).into_bytes()));
@@ -252,7 +285,10 @@ fn picture_and_sound_stay_together_over_a_jump() {
         let audio = clock_offset(&after, TrackKind::Audio);
         assert!(!video.is_empty() && !audio.is_empty(), "{v:?} {a:?}");
         for offset in video.iter().chain(&audio) {
-            assert!((offset - video[0]).abs() < 1e-3, "{v:?} {a:?}: {video:?} {audio:?}");
+            assert!(
+                (offset - video[0]).abs() < 1e-3,
+                "{v:?} {a:?}: {video:?} {audio:?}"
+            );
         }
         // The film's time goes on where it was.
         let first = of(&after, TrackKind::Video)[0].pts_secs;
@@ -267,13 +303,19 @@ fn a_change_between_uneven_cuts_repeats_nothing() {
         let mut files = Vec::new();
         for n in 0..5u8 {
             let at = f64::from(n) * 4.0;
-            files.push((format!("/hi{n}.ts"), segment(50.0 + at, 4.0, n, Tracks::Both)));
+            files.push((
+                format!("/hi{n}.ts"),
+                segment(50.0 + at, 4.0, n, Tracks::Both),
+            ));
         }
         let count = (20.0_f64 / lengths).ceil() as u8;
         for n in 0..count {
             let at = f64::from(n) * lengths;
             let secs = (20.0 - at).min(lengths);
-            files.push((format!("/lo{n}.ts"), segment(50.0 + at, secs, 100 + n, Tracks::Both)));
+            files.push((
+                format!("/lo{n}.ts"),
+                segment(50.0 + at, secs, 100 + n, Tracks::Both),
+            ));
         }
         let list = |name: &str, count: u8, secs: f64| {
             let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:{secs}\n");
@@ -306,7 +348,12 @@ fn a_change_between_uneven_cuts_repeats_nothing() {
         let audio = of(&all, TrackKind::Audio);
         for w in audio.windows(2) {
             let step = w[1].pts_secs - w[0].pts_secs;
-            assert!((step - FRAME).abs() < 1e-3, "{} to {}", w[0].pts_secs, w[1].pts_secs);
+            assert!(
+                (step - FRAME).abs() < 1e-3,
+                "{} to {}",
+                w[0].pts_secs,
+                w[1].pts_secs
+            );
         }
         assert!((audio.last().unwrap().pts_secs - 19.98).abs() < 0.03);
         // Every picture is there, those of the overlap to build on.
@@ -334,7 +381,9 @@ fn a_missing_segment_does_not_end_the_film() {
     let mut d = open(&server, "/f.m3u8");
     let all = rest(&mut d);
     assert_eq!(marks(&all), [0, 1, 3, 4, 6, 7]);
-    assert!(clock_offset(&all, TrackKind::Video).iter().all(|o| (o - 100.0).abs() < 1e-3));
+    assert!(clock_offset(&all, TrackKind::Video)
+        .iter()
+        .all(|o| (o - 100.0).abs() < 1e-3));
     assert_eq!(server.asked("/s5.ts"), 0);
     // A jump right into it lands on the next one.
     d.seek(2.5).unwrap();
@@ -399,7 +448,12 @@ fn a_clock_that_starts_over_is_followed() {
     assert_eq!(video.len(), 1200);
     for w in video.windows(2) {
         let step = w[1].pts_secs - w[0].pts_secs;
-        assert!((step - 0.04).abs() < 0.03, "{} to {}", w[0].pts_secs, w[1].pts_secs);
+        assert!(
+            (step - 0.04).abs() < 0.03,
+            "{} to {}",
+            w[0].pts_secs,
+            w[1].pts_secs
+        );
     }
     d.seek(30.0).unwrap();
     let p = d.next_packet().unwrap().unwrap();
@@ -418,7 +472,10 @@ fn a_jump_does_not_land_after_its_place() {
             (format!("/s{n}.ts"), segment(at, secs, n, Tracks::Picture))
         })
         .collect();
-    files.push(("/f.m3u8".into(), (list("s", 0, 100) + "#EXT-X-ENDLIST\n").into_bytes()));
+    files.push((
+        "/f.m3u8".into(),
+        (list("s", 0, 100) + "#EXT-X-ENDLIST\n").into_bytes(),
+    ));
     let server = server(files, ServerOptions::default());
     let mut d = open(&server, "/f.m3u8");
     // (The first segments tell where the run begins.)
@@ -427,7 +484,11 @@ fn a_jump_does_not_land_after_its_place() {
         d.seek(target).unwrap();
         let p = d.next_packet().unwrap().unwrap();
         assert!(p.is_keyframe);
-        assert!((target - 1.05..=target).contains(&p.pts_secs), "{target}: {}", p.pts_secs);
+        assert!(
+            (target - 1.05..=target).contains(&p.pts_secs),
+            "{target}: {}",
+            p.pts_secs
+        );
         assert_eq!(mark(&p), (target / secs) as u8, "{target}");
     }
 }
@@ -439,11 +500,16 @@ fn all_that_a_live_list_has_is_within_reach() {
     let server = server(seconds("s", 30, Tracks::Both), ServerOptions::default());
     server.put("/live.m3u8", Some(list("s", 0, 20).into_bytes()));
     let mut d = open(&server, "/live.m3u8");
-    assert_eq!((d.begins_at(), d.live_begin(), d.live_end()), (17.0, Some(1.0), Some(20.0)));
+    assert_eq!(
+        (d.begins_at(), d.live_begin(), d.live_end()),
+        (17.0, Some(1.0), Some(20.0))
+    );
     assert_eq!(mark(&d.next_packet().unwrap().unwrap()), 17);
     d.seek(d.live_begin().unwrap()).unwrap();
     let pictures = |p: &Packet| p.kind == TrackKind::Video;
-    let p = std::iter::from_fn(|| d.next_packet().unwrap()).find(pictures).unwrap();
+    let p = std::iter::from_fn(|| d.next_packet().unwrap())
+        .find(pictures)
+        .unwrap();
     assert_eq!((mark(&p), p.pts_secs), (1, 1.0));
     // A place in the list that asks to be the start.
     let start = |at: &str| {
@@ -510,7 +576,11 @@ fn runs_are_numbered_on_when_a_tag_slides_out() {
         l.next_index = l.list.segments.len() - 1;
         l.trim(l.next_index);
     }
-    assert!(l.list.segments.len() < LIVE_TRIM_SLACK + 6, "{}", l.list.segments.len());
+    assert!(
+        l.list.segments.len() < LIVE_TRIM_SLACK + 6,
+        "{}",
+        l.list.segments.len()
+    );
     assert_eq!(l.list.segments.last().unwrap().sequence, 299);
     assert_eq!(l.first_listed, 296);
 }
@@ -556,10 +626,17 @@ fn a_quality_of_another_sound_group_is_there_to_go_to() {
 #[test]
 fn separate_subtitles_are_tracks() {
     let mut files = seconds("s", 6, Tracks::Both);
-    files.push(("/s.m3u8".into(), (list("s", 0, 6) + "#EXT-X-ENDLIST\n").into_bytes()));
+    files.push((
+        "/s.m3u8".into(),
+        (list("s", 0, 6) + "#EXT-X-ENDLIST\n").into_bytes(),
+    ));
     let cue = |from: f64, text: &str| {
         let time = |t: f64| format!("00:00:{t:06.3}");
-        format!("{} --> {} line:10%\n{text}\n\n", time(from), time(from + 0.5))
+        format!(
+            "{} --> {} line:10%\n{text}\n\n",
+            time(from),
+            time(from + 0.5)
+        )
     };
     // Two seconds each. Their clock begins at 0 for the picture's 100 s.
     let head = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:9000000\n\n";
@@ -581,7 +658,10 @@ fn separate_subtitles_are_tracks() {
     let server = server(files, ServerOptions::default());
     let mut d = open(&server, "/m.m3u8");
     let track = d.info().subtitle_tracks[0].clone();
-    assert_eq!((&*track.lang, &*track.title, track.codec), ("en", "English", SubtitleCodec::WebVtt));
+    assert_eq!(
+        (&*track.lang, &*track.title, track.codec),
+        ("en", "English", SubtitleCodec::WebVtt)
+    );
     assert!(rest(&mut d).iter().all(|p| p.kind != TrackKind::Subtitle));
     assert_eq!(server.asked("/t.m3u8"), 0, "nobody chose them");
     d.select_subtitle_track(Some(track.track_id)).unwrap();
@@ -599,10 +679,19 @@ fn separate_subtitles_are_tracks() {
     };
     let line = |at: f64, text: &str| (at, text.to_string());
     d.seek(0.0).unwrap();
-    let all = [line(0.5, "one"), line(1.8, "two"), line(2.5, "three"), line(5.0, "four")];
+    let all = [
+        line(0.5, "one"),
+        line(1.8, "two"),
+        line(2.5, "three"),
+        line(5.0, "four"),
+    ];
     assert_eq!(lines(&mut d), all);
     d.seek(2.6).unwrap();
-    assert_eq!(lines(&mut d), all[2..], "from the picture the jump lands on");
+    assert_eq!(
+        lines(&mut d),
+        all[2..],
+        "from the picture the jump lands on"
+    );
     assert!(d.select_subtitle_track(Some(1)).is_err());
     d.select_subtitle_track(None).unwrap();
     d.seek(0.0).unwrap();
@@ -665,7 +754,10 @@ fn a_slow_key_holds_up_only_its_segment() {
     for n in 0..2u8 {
         let whole = segment(100.0 + f64::from(n), 1.0, n, Tracks::Both);
         files.push((format!("/k{n}"), vec![n; 16]));
-        files.push((format!("/s{n}.ts"), aes128::cbc_encrypt(&[n; 16], &[0; 16], &whole)));
+        files.push((
+            format!("/s{n}.ts"),
+            aes128::cbc_encrypt(&[n; 16], &[0; 16], &whole),
+        ));
         text.push_str(&format!(
             "#EXT-X-KEY:METHOD=AES-128,URI=\"k{n}\",IV=0x0\n#EXTINF:1,\ns{n}.ts\n"
         ));
@@ -679,7 +771,11 @@ fn a_slow_key_holds_up_only_its_segment() {
     while of(&all, TrackKind::Video).len() < 25 {
         all.push(d.next_packet().unwrap().unwrap());
     }
-    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
     server.hold("/k1", false);
     all.extend(rest(&mut d));
     check_even(&all, 50);
@@ -723,7 +819,10 @@ fn cookies_go_with_the_segments() {
 #[test]
 fn a_silent_connection_is_replaced() {
     let mut files = seconds("s", 3, Tracks::Both);
-    files.push(("/f.m3u8".into(), (list("s", 0, 3) + "#EXT-X-ENDLIST\n").into_bytes()));
+    files.push((
+        "/f.m3u8".into(),
+        (list("s", 0, 3) + "#EXT-X-ENDLIST\n").into_bytes(),
+    ));
     let server = server(files, ServerOptions::default());
     let mut d = open(&server, "/f.m3u8");
     d.settle();
@@ -731,7 +830,9 @@ fn a_silent_connection_is_replaced() {
     d.main.lane.loader.clear();
     d.main.lane.queue(1);
     let asked = server.asked("/s1.ts");
-    wait_for("it is asked for again", || server.asked("/s1.ts") >= asked + 2);
+    wait_for("it is asked for again", || {
+        server.asked("/s1.ts") >= asked + 2
+    });
     server.hold("/s1.ts", false);
     check_even(&rest(&mut d), 75);
 }
@@ -740,7 +841,10 @@ fn a_silent_connection_is_replaced() {
 #[test]
 fn a_quality_the_device_does_not_decode_is_not_chosen() {
     let mut files = seconds("s", 3, Tracks::Both);
-    files.push(("/s.m3u8".into(), (list("s", 0, 3) + "#EXT-X-ENDLIST\n").into_bytes()));
+    files.push((
+        "/s.m3u8".into(),
+        (list("s", 0, 3) + "#EXT-X-ENDLIST\n").into_bytes(),
+    ));
     let master = "#EXTM3U\n\
         #EXT-X-STREAM-INF:BANDWIDTH=20000000,RESOLUTION=3840x2160,CODECS=\"hvc1.2.4.L153.b0\"\n\
         none.m3u8\n\
@@ -841,7 +945,10 @@ fn a_live_channel_without_segments_ends() {
     assert_eq!(http_status(&error), Some(404), "{error}");
     let asked: usize = (3..20).map(|n| server.asked(&format!("/s{n}.ts"))).sum();
     assert!((2..=20).contains(&asked), "{asked}");
-    server.put("/live.m3u8", Some((list("s", 20, 26) + "#EXT-X-ENDLIST\n").into_bytes()));
+    server.put(
+        "/live.m3u8",
+        Some((list("s", 20, 26) + "#EXT-X-ENDLIST\n").into_bytes()),
+    );
     assert_eq!(marks(&rest(&mut d)), [23, 24, 25]);
 }
 
@@ -867,7 +974,10 @@ fn live_subtitles_outlive_their_list() {
     d.select_subtitle_track(Some(track)).unwrap();
     let texts = |all: &[Packet]| -> Vec<String> {
         let text = |p: &Packet| {
-            crate::subs::decode_packet_styled(&SubtitleCodec::WebVtt, p, None).unwrap().cue.text
+            crate::subs::decode_packet_styled(&SubtitleCodec::WebVtt, p, None)
+                .unwrap()
+                .cue
+                .text
         };
         of(all, TrackKind::Subtitle).into_iter().map(text).collect()
     };
@@ -880,16 +990,22 @@ fn live_subtitles_outlive_their_list() {
     server.put("/t.m3u8", Some(list("t", 0, 6).into_bytes()));
     all.extend(read_to(&mut d, 4));
     wait_for("it is loaded again", || {
-        d.next_line(5.0).map(|l| all.push(l));
+        all.extend(d.next_line(5.0));
         texts(&all).len() == 6
     });
-    assert_eq!(texts(&all), (0..6).map(|n| format!("line {n}")).collect::<Vec<_>>());
+    assert_eq!(
+        texts(&all),
+        (0..6).map(|n| format!("line {n}")).collect::<Vec<_>>()
+    );
     // It went on without them, though the picture's did not.
     server.put("/t.m3u8", Some(list("t", 9, 14).into_bytes()));
-    server.put("/s.m3u8", Some((list("s", 0, 14) + "#EXT-X-ENDLIST\n").into_bytes()));
+    server.put(
+        "/s.m3u8",
+        Some((list("s", 0, 14) + "#EXT-X-ENDLIST\n").into_bytes()),
+    );
     let mut all = read_to(&mut d, 8);
     wait_for("the newest of them are read", || {
-        d.next_line(13.0).map(|l| all.push(l));
+        all.extend(d.next_line(13.0));
         texts(&all).last().is_some_and(|l| l == "line 13")
     });
 }

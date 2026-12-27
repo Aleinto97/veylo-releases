@@ -576,17 +576,29 @@ fn starts_where_a_stream_refreshes_itself() {
         let aus = access_units(&stream);
         let recovers = |au: &Vec<&[u8]>| {
             let sei = au.iter().filter(|n| n[0] & 0x1f == 6);
-            sei.filter_map(|n| bitstream::h264::recovery_frame_cnt(&n[1..])).next()
+            sei.filter_map(|n| bitstream::h264::recovery_frame_cnt(&n[1..]))
+                .next()
         };
-        let found = aus.iter().enumerate().skip(1).find_map(|(i, au)| Some((i, recovers(au)?)));
-        let Some((start, count)) = found.filter(|_| aus.iter().skip(1).all(|au| !is_idr(au))) else {
+        let found = aus
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, au)| Some((i, recovers(au)?)));
+        let Some((start, count)) = found.filter(|_| aus.iter().skip(1).all(|au| !is_idr(au)))
+        else {
             skip("encoder does not refresh bit by bit");
             return;
         };
         let packets: Vec<Packet> = aus
             .iter()
             .enumerate()
-            .map(|(i, au)| packet(bitstream::avcc_to_annexb_from(au), i, recovers(au).is_some()))
+            .map(|(i, au)| {
+                packet(
+                    bitstream::avcc_to_annexb_from(au),
+                    i,
+                    recovers(au).is_some(),
+                )
+            })
             .collect();
         let Some(mut dec) = open_decoder(&track(w, h, Vec::new(), 0)) else {
             return;
@@ -602,10 +614,16 @@ fn starts_where_a_stream_refreshes_itself() {
         got.extend(dec.flush().unwrap());
         let first = want.iter().position(|f| *f == nv12_bytes(&got[0]));
         let first = first.expect("the first picture shown is one of the film's");
-        assert!(first >= start + count as usize, "{first} from {start} on, {count} later");
+        assert!(
+            first >= start + count as usize,
+            "{first} from {start} on, {count} later"
+        );
         // (The count is of reference pictures: up to so many others are between two.)
         let most = count as usize * (1 + bframes) + 3;
-        assert!(first <= start + most, "{first} from {start} on, {count} later");
+        assert!(
+            first <= start + most,
+            "{first} from {start} on, {count} later"
+        );
         assert_eq!(first + got.len(), want.len());
         assert_frames_match("refresh", &got, &want[first..], w, h);
     }
@@ -619,23 +637,40 @@ fn pictures_keep_their_colours_across_a_new_sequence() {
     let of = |matrix: &str, transfer: &str| format!("colormatrix={matrix}:transfer={transfer}");
     let halves = [of("bt709", "bt709"), of("bt2020nc", "smpte2084")];
     let check = |label: &str, first: usize, got: Vec<VideoFrame>| {
-        assert!(first > 4 && got.len() > first + 4, "{label}: {first} of {}", got.len());
+        assert!(
+            first > 4 && got.len() > first + 4,
+            "{label}: {first} of {}",
+            got.len()
+        );
         for (i, frame) in got.iter().enumerate() {
             let want = if i < first {
                 (ColorSpace::Bt709, TransferFunction::Sdr)
             } else {
                 (ColorSpace::Bt2020, TransferFunction::Pq)
             };
-            assert_eq!((frame.color_space, frame.transfer), want, "{label}: picture {i}");
+            assert_eq!(
+                (frame.color_space, frame.transfer),
+                want,
+                "{label}: picture {i}"
+            );
         }
     };
     if ready() {
         let mut files = TempFiles(Vec::new());
         let clips = halves.each_ref().map(|colors| {
             let x264 = format!("aud=1:bframes=3:b-pyramid=none:scenecut=0:{colors}");
-            make_clip(w, h, 0.4, &["-profile:v", "high", "-x264-params", &x264], &mut files)
+            make_clip(
+                w,
+                h,
+                0.4,
+                &["-profile:v", "high", "-x264-params", &x264],
+                &mut files,
+            )
         });
-        let aus: Vec<_> = clips.iter().map(|(stream, _)| access_units(stream)).collect();
+        let aus: Vec<_> = clips
+            .iter()
+            .map(|(stream, _)| access_units(stream))
+            .collect();
         let packets: Vec<Packet> = aus
             .iter()
             .flatten()
@@ -1239,7 +1274,10 @@ fn hevc_a_lost_picture_does_not_stop_the_film() {
     let got = decode_all(dec.as_mut(), &packets);
     assert_eq!(got.len(), want.len() - 1);
     for (i, frame) in got.iter().take(5).enumerate() {
-        assert!(frame_bytes(frame) == want[i], "picture {i} came before the loss");
+        assert!(
+            frame_bytes(frame) == want[i],
+            "picture {i} came before the loss"
+        );
     }
     let after = &frame_bytes(&got[5]);
     assert!(after != &want[6], "it was made from another picture");

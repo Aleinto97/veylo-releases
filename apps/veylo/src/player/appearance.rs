@@ -203,7 +203,8 @@ impl Captions {
     pub fn from_settings(s: &crate::backend::Settings) -> Self {
         let hex = |c: &CaptionColor| c.hex().eq_ignore_ascii_case(&s.sub_color);
         let unasked = crate::backend::Settings::default();
-        let same = (s.sub_scale, s.sub_pos, s.sub_bg) == (unasked.sub_scale, unasked.sub_pos, unasked.sub_bg);
+        let same = (s.sub_scale, s.sub_pos, s.sub_bg)
+            == (unasked.sub_scale, unasked.sub_pos, unasked.sub_bg);
         if same && s.sub_color == unasked.sub_color {
             return Self::default();
         }
@@ -211,7 +212,10 @@ impl Captions {
         let size = ((s.sub_scale * 100. / step).round() * step) as u16;
         Self {
             size_pct: size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX),
-            position: s.sub_pos.clamp(CAPTION_POSITION_MIN.into(), CAPTION_POSITION_MAX.into()) as u8,
+            position: s
+                .sub_pos
+                .clamp(CAPTION_POSITION_MIN.into(), CAPTION_POSITION_MAX.into())
+                as u8,
             boxed: s.sub_bg,
             color: CaptionColor::ALL.into_iter().find(hex).unwrap_or_default(),
         }
@@ -292,7 +296,9 @@ impl Appearance {
                 s.picture_fine_scaling = self.picture.high_quality_scaling;
             })),
             Effect::Captions => {
-                drop(crate::backend::update_settings(|s| self.captions.write_to(s)));
+                drop(crate::backend::update_settings(|s| {
+                    self.captions.write_to(s)
+                }));
             }
         }
     }
@@ -699,7 +705,11 @@ impl Captions {
                 Some([r, g, b, _]) => own_color(r, g, b).unwrap_or(self.color.color()),
                 None => self.color.color(),
             };
-            let line = if span.underline { (size / 16.).max(1.) } else { 0. };
+            let line = if span.underline {
+                (size / 16.).max(1.)
+            } else {
+                0.
+            };
             let format = egui::TextFormat {
                 font_id: match span.bold {
                     true => crate::glass::strong(size),
@@ -964,7 +974,10 @@ mod tests {
         press(&mut a, Action::CaptionPosition(Step::Down), 3);
         a.apply(Action::CaptionColor(CaptionColor::Yellow));
         a.captions.write_to(&mut s);
-        assert_eq!((s.sub_scale, s.sub_pos, s.sub_color.as_str()), (1.4, 89, "#F5C518"));
+        assert_eq!(
+            (s.sub_scale, s.sub_pos, s.sub_color.as_str()),
+            (1.4, 89, "#F5C518")
+        );
         assert_eq!(Captions::from_settings(&s), a.captions);
         // Reset is a choice too, and one from an older version comes near enough.
         Captions::default().write_to(&mut s);
@@ -974,7 +987,10 @@ mod tests {
         s.picture_levels = [5, -90, 0, 10];
         s.picture_fine_scaling = true;
         let a = Appearance::from_settings(&s);
-        assert_eq!((a.picture.brightness, a.picture.contrast, a.picture.gamma), (5, -40, 10));
+        assert_eq!(
+            (a.picture.brightness, a.picture.contrast, a.picture.gamma),
+            (5, -40, 10)
+        );
         assert!(a.picture.high_quality_scaling);
     }
 
@@ -1019,7 +1035,10 @@ mod tests {
             .collect();
         let ours = CaptionColor::Yellow.color();
         let red = C::from_rgb(0xFF, 0x20, 0x20);
-        assert_eq!(drawn, [(true, ours), (false, ours), (false, red), (false, ours)]);
+        assert_eq!(
+            drawn,
+            [(true, ours), (false, ours), (false, red), (false, ours)]
+        );
     }
 
     /// Regression: "Position" did nothing for a script with margins of its own, and lines with a
@@ -1037,7 +1056,10 @@ mod tests {
             };
             c.placed_origin(rect, rect, size, &p, (0., 0.)).y
         };
-        assert!((y(95) - (1080. - 54. - 80.)).abs() < 1e-3, "95 keeps the script's place");
+        assert!(
+            (y(95) - (1080. - 54. - 80.)).abs() < 1e-3,
+            "95 keeps the script's place"
+        );
         assert!(y(80) < y(95) && y(100) > y(95));
         let c = Captions::default();
         let place = |anchor: u8, at: [f32; 2], bars: (f32, f32)| {
@@ -1048,7 +1070,10 @@ mod tests {
         assert!(place(2, [0.5, 0.95], (140., 90.)) + size.y <= 940.);
         assert!(place(8, [0.5, 0.01], (140., 90.)) >= 90.);
         // A sign in the middle of the picture stays, and so does everything without controls.
-        assert_eq!(place(5, [0.5, 0.5], (140., 90.)), place(5, [0.5, 0.5], (0., 0.)));
+        assert_eq!(
+            place(5, [0.5, 0.5], (140., 90.)),
+            place(5, [0.5, 0.5], (0., 0.))
+        );
         assert!(place(2, [0.5, 0.95], (0., 0.)) > 940.);
     }
 
@@ -1072,6 +1097,9 @@ mod tests {
         // Without a size, or where dialogue stands: as the viewer has it.
         let usual = captions.look(rect);
         assert_eq!(captions.look_of(rect, rect, &sign([0.2, 0.2], None)), usual);
-        assert_eq!(captions.look_of(rect, rect, &sign([0.5, 0.95], Some(0.03))), usual);
+        assert_eq!(
+            captions.look_of(rect, rect, &sign([0.5, 0.95], Some(0.03))),
+            usual
+        );
     }
 }

@@ -913,7 +913,10 @@ impl Fetcher {
                 if !net::worth_waiting(Some(after), self.cancel.as_ref()) =>
             {
                 self.failed_requests.fetch_add(1, Ordering::Relaxed);
-                Err(PlayerError::Network(format!("{} {what}: {msg}", self.label)))
+                Err(PlayerError::Network(format!(
+                    "{} {what}: {msg}",
+                    self.label
+                )))
             }
             Failure::Transient(msg) if tries < self.max_retries && fits(backoff(tries)) => {
                 let wait = backoff(tries);
@@ -2286,7 +2289,10 @@ pub struct HttpStatsHandle {
 
 impl HttpStatsHandle {
     fn shared(&self) -> Arc<Shared> {
-        self.reader.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The source was opened again: this handle and all its clones speak
@@ -2359,7 +2365,10 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
     let (_, generation) = shared_client(spec.loopback, spec.timeout)
         .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", describe(e).1)))?;
     // (Held to the rule of a redirect, which it was.)
-    let start = config.start_at.as_deref().and_then(|at| Url::parse(at).ok());
+    let start = config
+        .start_at
+        .as_deref()
+        .and_then(|at| Url::parse(at).ok());
     let start = start.filter(|at| veylo_http::may_lead(&parsed, at));
     Ok(Fetcher {
         spec,
@@ -2590,13 +2599,18 @@ impl HttpRangeReader {
                 log::debug!("http: {label} opening from a prewarmed head");
                 let same = |b: &Vec<u8>| b.len() as u64 == block_size;
                 let blocks = match p.blocks.split_last() {
-                    Some((last, all)) if all.iter().all(same) && last.len() as u64 <= block_size => {
+                    Some((last, all))
+                        if all.iter().all(same) && last.len() as u64 <= block_size =>
+                    {
                         p.blocks
                     }
                     // (Loaded for a reader of other blocks.)
                     _ => {
                         let whole = p.blocks.concat();
-                        whole.chunks(block_size as usize).map(<[u8]>::to_vec).collect()
+                        whole
+                            .chunks(block_size as usize)
+                            .map(<[u8]>::to_vec)
+                            .collect()
                     }
                 };
                 (p.total_len, blocks)
@@ -4201,7 +4215,11 @@ pub(super) mod tests {
         let url = server.url("/b?token=SECRET");
         let came = |bytes| prewarm_head(&url, &HttpConfig::default(), bytes).unwrap();
         assert_eq!(came(10_000), 10_000);
-        assert_eq!(came(1 << 20), data.len() as u64, "shorter resource: all of it");
+        assert_eq!(
+            came(1 << 20),
+            data.len() as u64,
+            "shorter resource: all of it"
+        );
         assert_eq!(came(0), 0);
         assert_eq!(
             server.state.ranges(),
@@ -4838,14 +4856,14 @@ pub(super) mod tests {
                     let range = head.iter().find_map(|l| l.split_once("bytes="));
                     let (from, to) = range.unwrap().1.split_once('-').unwrap();
                     let from: usize = from.parse().unwrap();
-                    let to = to.parse().map_or(film.len(), |t: usize| t + 1).min(film.len());
+                    let to = to
+                        .parse()
+                        .map_or(film.len(), |t: usize| t + 1)
+                        .min(film.len());
                     // (Not all of it: the next part takes another request.)
                     let to = to.min(from + 40_000);
-                    let range = format!(
-                        "Content-Range: bytes {from}-{}/{}\r\n",
-                        to - 1,
-                        film.len()
-                    );
+                    let range =
+                        format!("Content-Range: bytes {from}-{}/{}\r\n", to - 1, film.len());
                     ("206 Partial Content", range, &film[from..to])
                 };
                 let head = format!(
@@ -4920,7 +4938,11 @@ pub(super) mod tests {
         let mut some = [0; 100];
         side.read_exact(&mut some).unwrap();
         assert_eq!(some, data[..100]);
-        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets, "it was here");
+        assert_eq!(
+            server.state.gets.load(Ordering::SeqCst),
+            gets,
+            "it was here"
+        );
         // What it loads itself comes over the same line, and is counted there.
         let before = film.stats().total_downloaded_bytes;
         side.seek(SeekFrom::Start(30_000)).unwrap();
@@ -5160,8 +5182,16 @@ pub(super) mod tests {
         r.seek(SeekFrom::Start(20 * 4096)).unwrap();
         r.read_exact(&mut b).unwrap();
         assert!(b == data[20 * 4096..24 * 4096]);
-        assert!(eventually(|| r.shared.lock().next >= 50), "{}", r.shared.lock().next);
-        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets, "the same connection");
+        assert!(
+            eventually(|| r.shared.lock().next >= 50),
+            "{}",
+            r.shared.lock().next
+        );
+        assert_eq!(
+            server.state.gets.load(Ordering::SeqCst),
+            gets,
+            "the same connection"
+        );
     }
 
     /// Regression: how far away a place is was told by how fast memory gave
@@ -5185,7 +5215,11 @@ pub(super) mod tests {
         r.read_exact(&mut b).unwrap();
         assert!(b == data[at as usize * 4096..][..4096]);
         let asked = format!("bytes={}-", at * 4096);
-        assert!(server.state.ranges().contains(&asked), "{:?}", server.state.ranges());
+        assert!(
+            server.state.ranges().contains(&asked),
+            "{:?}",
+            server.state.ranges()
+        );
         // Not only after a jump the engine tells of.
         r.shared.line_bps.store(10 * 4096, Ordering::Relaxed);
         let st = r.shared.lock();
@@ -5227,14 +5261,24 @@ pub(super) mod tests {
         r.read_exact(&mut b).unwrap();
         // The stream's connection falls silent, and a second one is idle.
         server.state.stall_secs.store(60, Ordering::SeqCst);
-        server.state.stall_after.store(10 * 4096 + 100, Ordering::SeqCst);
+        server
+            .state
+            .stall_after
+            .store(10 * 4096 + 100, Ordering::SeqCst);
         r.read_exact(&mut b).unwrap();
         assert!(eventually(|| r.shared.lock().next >= 12));
         server.state.stall_after.store(0, Ordering::SeqCst);
-        assert!(r.shared.fetcher.try_blocks(0, 4095, 4096, &|n| vec![0; n]).is_ok());
+        assert!(r
+            .shared
+            .fetcher
+            .try_blocks(0, 4095, 4096, &|n| vec![0; n])
+            .is_ok());
         let connections = server.state.connections.load(Ordering::SeqCst);
         assert!(connections >= 2);
-        server.state.dead_before.store(connections, Ordering::SeqCst);
+        server
+            .state
+            .dead_before
+            .store(connections, Ordering::SeqCst);
         let t = Instant::now();
         assert!(read_all(&mut r, 4096) == data[2 * 4096..]);
         assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
@@ -5251,7 +5295,9 @@ pub(super) mod tests {
         let mut b = vec![0u8; 20 * 4096];
         r.read_exact(&mut b).unwrap();
         assert!(r.stats().disk_capacity_bytes > 0);
-        let failing = DiskCache::new(&dir.0, 4096, 64 * 4096).unwrap().refusing_writes();
+        let failing = DiskCache::new(&dir.0, 4096, 64 * 4096)
+            .unwrap()
+            .refusing_writes();
         *r.shared.disk.write().unwrap() = Some(Arc::new(failing));
         let rest = read_all(&mut r, 4096);
         assert!(rest == data[20 * 4096..], "played on from memory");
@@ -5277,10 +5323,17 @@ pub(super) mod tests {
                 most = most.max(helpers);
                 loaded += rate(helpers) / 10;
             }
-            (boost.helpers(start + Duration::from_secs(10), loaded, 3), most, at_first)
+            (
+                boost.helpers(start + Duration::from_secs(10), loaded, 3),
+                most,
+                at_first,
+            )
         };
         // The line is what holds it up: one is tried, and stops.
-        assert_eq!(run(&|_| 4 * MB), (0, 1, Some(2 * MB + (4 * MB / 10 * 6 - 2 * MB))));
+        assert_eq!(
+            run(&|_| 4 * MB),
+            (0, 1, Some(2 * MB + (4 * MB / 10 * 6 - 2 * MB)))
+        );
         // The server gives each connection so much.
         assert_eq!(run(&|n| (n as u64 + 1) * 2 * MB).0, 3);
         // Two of them fill the line.
@@ -5321,7 +5374,10 @@ pub(super) mod tests {
         };
         let mut r = HttpRangeReader::open(&server.url("/b"), config(1024 * 1024)).unwrap();
         assert_eq!(r.stats().ram_capacity_bytes, 64 * 1024);
-        assert_eq!(r.stats_handle().stream_lead_capacity_bytes(), (192 + 256) * 1024);
+        assert_eq!(
+            r.stats_handle().stream_lead_capacity_bytes(),
+            (192 + 256) * 1024
+        );
         assert!(read_all(&mut r, 5000) == data);
         assert!(r.cached_blocks() <= 64);
         let r = HttpRangeReader::open(&server.url("/b"), config(0)).unwrap();

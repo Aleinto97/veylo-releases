@@ -296,11 +296,7 @@ impl EglWindowOutput {
     /// # Safety
     /// `window` must be a live `ANativeWindow*` that nothing else renders into while the
     /// output exists (a decoder, another surface).
-    pub unsafe fn new(
-        window: *mut c_void,
-        signal: WindowSignal,
-        size: (u32, u32),
-    ) -> Result<Self> {
+    pub unsafe fn new(window: *mut c_void, signal: WindowSignal, size: (u32, u32)) -> Result<Self> {
         if window.is_null() {
             return Err(render_err("no window"));
         }

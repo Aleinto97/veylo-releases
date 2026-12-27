@@ -1464,10 +1464,7 @@ impl Columns {
     fn spread(&self, pcm: &mut Vec<f32>, n: usize) {
         let frames = pcm.len() / n;
         let mut wide = vec![0.0f32; frames * self.count];
-        for (to, from) in wide
-            .chunks_exact_mut(self.count)
-            .zip(pcm.chunks_exact(n))
-        {
+        for (to, from) in wide.chunks_exact_mut(self.count).zip(pcm.chunks_exact(n)) {
             for (ways, &sample) in self.of.iter().zip(from) {
                 for &(column, gain) in ways {
                     to[column] += sample * gain;
@@ -2064,7 +2061,15 @@ mod tests {
             }
             let decoded = out.join("ref.f32");
             let s = |p: &Path| p.to_str().unwrap().to_owned();
-            ffmpeg(&["-i", &s(&path), "-f", "f32le", "-c:a", "pcm_f32le", &s(&decoded)]);
+            ffmpeg(&[
+                "-i",
+                &s(&path),
+                "-f",
+                "f32le",
+                "-c:a",
+                "pcm_f32le",
+                &s(&decoded),
+            ]);
             let reference = read_f32(&decoded);
             let data = std::fs::read(&path).unwrap();
             let mut dec = MlpDecoder::new();
@@ -2072,7 +2077,12 @@ mod tests {
             for f in dec.decode(&data, 0.0).unwrap() {
                 ours.extend_from_slice(&f.samples);
             }
-            println!("{}: {} of {} samples, {dec:?}", s(&path), ours.len(), reference.len());
+            println!(
+                "{}: {} of {} samples, {dec:?}",
+                s(&path),
+                ours.len(),
+                reference.len()
+            );
             assert!(!ours.is_empty());
             let n = ours.len().min(reference.len());
             assert!(n + 4000 > reference.len(), "all of it");
@@ -2164,10 +2174,7 @@ mod tests {
         };
         assert_eq!(spread(L4_0), [1.0, 2.0, 3.0, 4.0 * K, 4.0 * K]);
         assert_eq!(spread(SURROUND | LFE), [1.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
-        assert_eq!(
-            spread(L4_0 | LFE),
-            [1.0, 2.0, 3.0, 4.0, 5.0 * K, 5.0 * K]
-        );
+        assert_eq!(spread(L4_0 | LFE), [1.0, 2.0, 3.0, 4.0, 5.0 * K, 5.0 * K]);
         assert_eq!(spread(STEREO | LFE), [1.0, 2.0, 0.0, 3.0, 0.0, 0.0]);
         assert_eq!(spread(L2_1), [1.0, 2.0, 3.0 * K, 3.0 * K]);
         assert_eq!(spread(QUAD | LFE), [1.0, 2.0, 0.0, 3.0, 4.0, 5.0]);

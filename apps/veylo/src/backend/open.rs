@@ -324,13 +324,6 @@ pub(super) fn tvmaze_production(show: &Value) -> Artwork {
     }
 }
 
-/// Free high-res TVmaze artwork for a series (used when BetterPosters has no backdrop/poster).
-pub(super) async fn tvmaze_backdrop_artwork(m: &Media) -> Option<Artwork> {
-    let show = tvmaze_show(m).await?;
-    let art = tvmaze_production(&show);
-    (art.backdrop.is_some() || art.poster.is_some()).then_some(art)
-}
-
 /// TVmaze's episode stills for one season: episode number -> full-resolution image.
 pub(super) async fn tvmaze_stills(m: &Media, season: i64) -> HashMap<i64, String> {
     let Some(show) = tvmaze_show(m).await else {
@@ -600,7 +593,9 @@ pub(super) fn tvmaze_media(s: &Value) -> Option<Media> {
     let summary = html_tag()
         .replace_all(s["summary"].as_str().unwrap_or_default(), "")
         .to_string();
-    let own = s["image"]["original"].as_str().or(s["image"]["medium"].as_str());
+    let own = s["image"]["original"]
+        .as_str()
+        .or(s["image"]["medium"].as_str());
     let meta = json!({
         "id": imdb, "type": "series", "name": s["name"], "description": summary,
         "releaseInfo": match (year, ended) { (0, _) => String::new(), (y, Some(e)) if e != y => format!("{y}–{e}"), (y, Some(_)) => y.to_string(), (y, None) => format!("{y}–") },
@@ -1370,7 +1365,6 @@ const CINEMETA_GENRES: [&str; 19] = [
 
 /// Picks' wider catalogue without a TMDB key: Cinemeta's popular and top-rated lists (for the
 /// genre, when Cinemeta has it), at the pages' depths, narrowed to the style and years here.
-/// Genres only other add-ons know are theirs to answer (genre_candidates).
 pub(super) async fn cinemeta_candidates(
     selected_genres: Vec<String>,
     kind: Option<String>,

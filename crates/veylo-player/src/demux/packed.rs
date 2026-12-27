@@ -118,7 +118,9 @@ impl PackedAudio {
                 o += 1; // damaged: find the next frame
                 continue;
             };
-            let other = format.as_ref().is_some_and(|(c, _)| kind(c) != kind(&codec));
+            let other = format
+                .as_ref()
+                .is_some_and(|(c, _)| kind(c) != kind(&codec));
             let in_step = o == begins || frames.last().is_some_and(|f| f.end == o);
             if other || !in_step && !is_followed(&data, o, &codec, h.frame_len) {
                 o += 1;
@@ -322,7 +324,9 @@ pub(crate) mod tests {
             ("packed.eac3", "eac3", AudioCodec::Eac3),
         ] {
             let sine = "anoisesrc=duration=2:sample_rate=48000:amplitude=0.4";
-            let args = ["-f", "lavfi", "-i", sine, "-c:a", codec, "-ac", "6", "-b:a", "384k"];
+            let args = [
+                "-f", "lavfi", "-i", sine, "-c:a", codec, "-ac", "6", "-b:a", "384k",
+            ];
             let Some(path) = ffmpeg_sample(name, &args) else {
                 return;
             };
@@ -336,7 +340,10 @@ pub(crate) mod tests {
             assert_eq!((a.codec, a.sample_rate, a.channels), (want, 48000, 6));
             let frames: Vec<Packet> = std::iter::from_fn(|| p.next_packet()).collect();
             assert!((60..=64).contains(&frames.len()), "{}", frames.len());
-            assert_eq!(frames.iter().map(|f| f.data.len()).sum::<usize>(), bytes.len());
+            assert_eq!(
+                frames.iter().map(|f| f.data.len()).sum::<usize>(),
+                bytes.len()
+            );
             assert!(frames.iter().all(|f| f.data.starts_with(&[0x0B, 0x77])));
             assert!((frames[1].pts_secs - frames[0].pts_secs - 0.032).abs() < 1e-9);
         }

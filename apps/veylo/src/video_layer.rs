@@ -152,7 +152,11 @@ pub fn pictures_a_second(fps: f64, speed: f64) -> f32 {
 /// which on most televisions is a quarter of the panel's.)
 pub fn buffers_for(picture: (u32, u32), panel: (u32, u32)) -> (u32, u32) {
     let sides = |(w, h): (u32, u32)| (f64::from(w.max(h)), f64::from(w.min(h).max(1)));
-    let panel = if panel.0 == 0 || panel.1 == 0 { (1920, 1080) } else { panel };
+    let panel = if panel.0 == 0 || panel.1 == 0 {
+        (1920, 1080)
+    } else {
+        panel
+    };
     let ((long, short), (most_long, most_short)) = (sides(picture), sides(panel));
     let scale = (most_long / long.max(1.0)).min(most_short / short).min(1.0);
     let side = |v: u32| ((f64::from(v) * scale / 2.0).round() as u32 * 2).max(2);
@@ -189,7 +193,11 @@ impl FrameInterval {
     pub fn note(&mut self, pts: f64) -> f64 {
         let step = pts - self.last_pts;
         if step.is_finite() && step > 0.002 && step < 0.25 {
-            self.longer = if step < self.secs * 1.6 { 0 } else { self.longer + 1 };
+            self.longer = if step < self.secs * 1.6 {
+                0
+            } else {
+                self.longer + 1
+            };
             if self.secs <= 0.0 || step < self.secs * 0.6 || self.longer >= LONGER_STEPS {
                 self.secs = step;
                 self.longer = 0;

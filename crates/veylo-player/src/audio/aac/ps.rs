@@ -68,6 +68,7 @@ struct Tables {
 }
 
 /// Gains of the all-pass filters, and how they are damped towards the top.
+#[allow(clippy::excessive_precision)] // (as the standard has them)
 const LINKS: [f32; 3] = [0.651_439_06, 0.564_718_1, 0.489_541_65];
 const LINK_DELAY: [usize; 3] = [3, 4, 5];
 
@@ -113,9 +114,7 @@ fn tables() -> &'static Tables {
             down.chain([0.0]).chain(up.iter().copied()).collect()
         };
         let levels: Vec<f64> = steps(&coarse).into_iter().chain(steps(&fine)).collect();
-        const LIKENESS: [f64; 8] = [
-            1.0, 0.937, 0.841_18, 0.600_92, 0.367_64, 0.0, -0.589, -1.0,
-        ];
+        const LIKENESS: [f64; 8] = [1.0, 0.937, 0.841_18, 0.600_92, 0.367_64, 0.0, -0.589, -1.0];
         let mix = |rotated: bool| -> Vec<[[f32; 4]; 8]> {
             levels
                 .iter()
@@ -451,6 +450,7 @@ impl Stereo {
     /// A copy that sounds alike and is not: through all-pass filters or, higher
     /// up, late; and quieter after a sudden sound, whose echo it would be.
     fn decorrelate(&mut self, t: &Tables) {
+        #[allow(clippy::excessive_precision)]
         const PEAK_FALL: f32 = 0.765_928_33;
         const SMOOTH: f32 = 0.25;
         const IMPACT: f32 = 1.5;
@@ -472,7 +472,11 @@ impl Stereo {
                 *smooth += SMOOTH * (power - *smooth);
                 *fall += SMOOTH * (*peak - power - *fall);
                 let after = IMPACT * *fall;
-                *g = if after > *smooth { *smooth / after } else { 1.0 };
+                *g = if after > *smooth {
+                    *smooth / after
+                } else {
+                    1.0
+                };
             }
         }
         for (k, delay) in self.delay.iter_mut().enumerate() {
@@ -581,8 +585,8 @@ fn resample(values: &mut [i8; 34], from: usize, to: usize) {
         20 => out[..PARAMS].copy_from_slice(&twenty),
         _ => {
             const OF: [u8; 34] = [
-                0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 8, 8, 9, 9, 10, 11, 12, 13, 14, 14, 15, 15,
-                16, 16, 17, 17, 18, 18, 18, 18, 19, 19,
+                0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 8, 8, 9, 9, 10, 11, 12, 13, 14, 14, 15, 15, 16,
+                16, 17, 17, 18, 18, 18, 18, 19, 19,
             ];
             for (v, of) in out.iter_mut().zip(OF) {
                 *v = twenty[usize::from(of)];
@@ -661,7 +665,10 @@ mod tests {
                         continue;
                     }
                     let off = *x - tone(frame * SLOTS + n, k);
-                    assert!(off.power() < 1e-3 * (1 + k * k) as f32, "{frame} {n} {k}: {off:?}");
+                    assert!(
+                        off.power() < 1e-3 * (1 + k * k) as f32,
+                        "{frame} {n} {k}: {off:?}"
+                    );
                     assert_eq!(*x, right[n][k]);
                 }
             }

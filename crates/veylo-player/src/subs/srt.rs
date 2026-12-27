@@ -246,9 +246,15 @@ mod tests {
         let file = format!("1\n{time}\n- Hello.\n\n- Hi.\n\n2\n{next}\nB\n");
         assert_eq!(texts(&file), ["- Hello.\n- Hi.", "B"]);
         // A number before the next cue's time belongs to that, also with a gap between them.
-        assert_eq!(texts(&format!("1\n{time}\nA\n\n2\n\n{next}\nB\n")), ["A", "B"]);
+        assert_eq!(
+            texts(&format!("1\n{time}\nA\n\n2\n\n{next}\nB\n")),
+            ["A", "B"]
+        );
         // Somebody's answer does not.
-        assert_eq!(texts(&format!("1\n{time}\nHow many?\n3\n\n{next}\nB\n")), ["How many?\n3", "B"]);
+        assert_eq!(
+            texts(&format!("1\n{time}\nHow many?\n3\n\n{next}\nB\n")),
+            ["How many?\n3", "B"]
+        );
         assert_eq!(texts(&format!("{time}\nA\n{next}\nB")), ["A", "B"]);
     }
 

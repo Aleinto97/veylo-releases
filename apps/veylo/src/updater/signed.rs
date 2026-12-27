@@ -57,7 +57,10 @@ pub fn check(text: &[u8], signature: &str, key: &str) -> Result<()> {
         field(&mut signed, part);
     }
     let mut key = Fields(&key);
-    let raw = key.next().filter(|kind| *kind == KIND).and_then(|_| key.next());
+    let raw = key
+        .next()
+        .filter(|kind| *kind == KIND)
+        .and_then(|_| key.next());
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw.context("not a key")?)
         .verify(&signed, made)
         .ok()

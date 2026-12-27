@@ -67,7 +67,9 @@ mod tests {
 
     #[test]
     fn a_text_of_nothing_but_values_is_refused() {
-        assert!(is_overgrown(format!("[{}0]", "0,".repeat(1_000_000)).as_bytes()));
+        assert!(is_overgrown(
+            format!("[{}0]", "0,".repeat(1_000_000)).as_bytes()
+        ));
         let film = r#"{"id":"tt0000001","name":"A film, with commas","genres":["Drama","Crime"]},"#;
         assert!(!is_overgrown(film.repeat(20_000).as_bytes()));
     }

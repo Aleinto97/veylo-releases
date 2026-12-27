@@ -564,7 +564,15 @@ impl PulseStream {
             .spawn(move || {
                 let _exit = ExitFlag(Arc::clone(&thread_control));
                 let near = &thread_near;
-                output_loop(conn, &api, &params, &thread_control, near, REST_AFTER, render);
+                output_loop(
+                    conn,
+                    &api,
+                    &params,
+                    &thread_control,
+                    near,
+                    REST_AFTER,
+                    render,
+                );
             })?;
         Ok(Self {
             control,

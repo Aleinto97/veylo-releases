@@ -636,7 +636,9 @@ fn looks_like_a_segment(data: &[u8]) -> bool {
     let boxes: [&[u8; 4]; 7] = [
         b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"emsg", b"prft",
     ];
-    let mp4 = data.get(4..8).is_some_and(|t| boxes.iter().any(|b| t == *b));
+    let mp4 = data
+        .get(4..8)
+        .is_some_and(|t| boxes.iter().any(|b| t == *b));
     let sound = data.starts_with(b"ID3")
         || data.starts_with(&[0x0B, 0x77])
         || data.first() == Some(&0xFF) && data.get(1).is_some_and(|b| b & 0xE0 == 0xE0);

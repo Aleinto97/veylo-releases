@@ -537,15 +537,27 @@ mod tests {
             ..Default::default()
         };
         let on = pos2(700., 700.);
-        frame(&mut p, &ctx, 0., vec![Event::PointerMoved(on), button(on, true)]);
+        frame(
+            &mut p,
+            &ctx,
+            0.,
+            vec![Event::PointerMoved(on), button(on, true)],
+        );
         let (_, out) = frame(&mut p, &ctx, LONG + 0.1, vec![]);
         assert_eq!(out[2..], menu());
-        assert!(matches!(out[..2], [Event::PointerMoved(a), Event::PointerMoved(b)] if a.distance(on) > 60. && b == on));
+        assert!(
+            matches!(out[..2], [Event::PointerMoved(a), Event::PointerMoved(b)] if a.distance(on) > 60. && b == on)
+        );
         let (_, out) = frame(&mut p, &ctx, 1.2, vec![button(on, false)]);
         assert_eq!(out, [button(on, false)]);
         // Moved along while it presses, it is no press on that card.
         frame(&mut p, &ctx, 2., vec![button(on, true)]);
-        frame(&mut p, &ctx, 2.2, vec![Event::PointerMoved(on + vec2(80., 0.))]);
+        frame(
+            &mut p,
+            &ctx,
+            2.2,
+            vec![Event::PointerMoved(on + vec2(80., 0.))],
+        );
         assert!(frame(&mut p, &ctx, 3., vec![]).1.is_empty());
     }
     #[test]
@@ -558,7 +570,12 @@ mod tests {
         frame(&mut p, &ctx, 0.1, vec![key(Key::ArrowRight, true)]);
         assert_eq!(p.dropped_at.take(), Some(on));
         // Once: the next arrow is only an arrow, and a pointer that goes was not in hand.
-        frame(&mut p, &ctx, 0.2, vec![key(Key::ArrowRight, true), Event::PointerGone]);
+        frame(
+            &mut p,
+            &ctx,
+            0.2,
+            vec![key(Key::ArrowRight, true), Event::PointerGone],
+        );
         assert_eq!(p.dropped_at, None);
         frame(&mut p, &ctx, 0.3, vec![Event::PointerMoved(on)]);
         frame(&mut p, &ctx, 0.4, vec![Event::PointerGone]);

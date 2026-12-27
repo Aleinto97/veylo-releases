@@ -50,8 +50,6 @@ use crate::{PlayerError, Result};
 
 #[cfg(windows)]
 pub mod d3d11;
-#[cfg(any(windows, test))]
-mod texture_views;
 #[cfg(windows)]
 pub mod dcomp_windows;
 pub mod deinterlace;
@@ -60,6 +58,8 @@ pub mod dmabuf_egl;
 pub mod hdr_policy;
 #[cfg(all(target_os = "macos", feature = "wgpu-render"))]
 mod iosurface_macos;
+#[cfg(any(windows, test))]
+mod texture_views;
 /// The system video layer under the UI (`AVSampleBufferDisplayLayer`).
 #[cfg(target_os = "macos")]
 pub mod video_layer_macos;
@@ -2302,7 +2302,10 @@ impl RenderCore {
             PixelFormat::P010 if as_numbers => {
                 [wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint]
             }
-            PixelFormat::P010 => [wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm],
+            PixelFormat::P010 => [
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+            ],
             _ => [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
         };
         let [luma, chroma] = iosurface_macos::planes(&self.device, image, formats)?;

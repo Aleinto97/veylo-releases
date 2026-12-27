@@ -118,10 +118,7 @@ fn own_path(from: &Url) -> String {
 fn http_date(text: &str) -> Option<SystemTime> {
     const MONTHS: &str = "janfebmaraprmayjunjulaugsepoctnovdec";
     let after = text.split_once(',').map_or(text, |(_, rest)| rest);
-    let words: Vec<&str> = after
-        .split([' ', '-'])
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words: Vec<&str> = after.split([' ', '-']).filter(|w| !w.is_empty()).collect();
     let [day, month, year, time, ..] = words[..] else {
         return None;
     };
@@ -136,8 +133,13 @@ fn http_date(text: &str) -> Option<SystemTime> {
     let mut clock = time.split(':').map(|n| n.parse::<i64>().ok());
     let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
     // Days since 1970, in years that begin in March.
-    let (y, m0) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
-    let days = y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400)
+    let (y, m0) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = y * 365 + y.div_euclid(4) - y.div_euclid(100)
+        + y.div_euclid(400)
         + (153 * m0 + 2) / 5
         + day
         - 719_469;
@@ -224,8 +226,14 @@ mod tests {
         let here = "https://cdn.example.com/films/one/seg0.ts";
         assert_eq!(sent(page, &["s=1; HttpOnly", "b=x=y"], here), "s=1; b=x=y");
         // By its page's path when it names none, else by its own.
-        assert_eq!(sent(page, &["s=1"], "https://cdn.example.com/other/seg0.ts"), "");
-        assert_eq!(sent(page, &["s=1; Path=/"], "https://cdn.example.com/other/a"), "s=1");
+        assert_eq!(
+            sent(page, &["s=1"], "https://cdn.example.com/other/seg0.ts"),
+            ""
+        );
+        assert_eq!(
+            sent(page, &["s=1; Path=/"], "https://cdn.example.com/other/a"),
+            "s=1"
+        );
         assert_eq!(sent(page, &["s=1; Path=/films/o"], here), "");
         // By its host, or the domain it names.
         let other = "https://media.example.com/films/one/a.ts";
@@ -233,7 +241,14 @@ mod tests {
         assert_eq!(sent(page, &["s=1; Domain=.example.com"], other), "s=1");
         assert_eq!(sent(page, &["s=1; Domain=elsewhere.com"], here), "");
         assert_eq!(sent(page, &["s=1; Domain=com"], here), "");
-        assert_eq!(sent("http://192.0.2.1/a", &["s=1; Domain=0.2.1"], "http://192.0.2.1/b"), "");
+        assert_eq!(
+            sent(
+                "http://192.0.2.1/a",
+                &["s=1; Domain=0.2.1"],
+                "http://192.0.2.1/b"
+            ),
+            ""
+        );
         // Not over an open line when it says so.
         let open = "http://cdn.example.com/films/one/seg0.ts";
         assert_eq!(sent(page, &["s=1; Secure"], here), "s=1");
@@ -249,7 +264,10 @@ mod tests {
         assert_eq!(sent(page, &["s=1; Max-Age=60"], page), "s=1");
         let past = "s=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
         assert_eq!(sent(page, &[past], page), "");
-        assert_eq!(sent(page, &["s=1; expires=Wed, 21-Oct-2099 07:28:00 GMT"], page), "s=1");
+        assert_eq!(
+            sent(page, &["s=1; expires=Wed, 21-Oct-2099 07:28:00 GMT"], page),
+            "s=1"
+        );
         assert_eq!(sent(page, &["nothing", "=1"], page), "");
         let long = format!("s={}", "x".repeat(LONGEST));
         assert_eq!(sent(page, &[&long], page), "");

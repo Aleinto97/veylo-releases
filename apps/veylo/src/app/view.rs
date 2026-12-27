@@ -58,9 +58,6 @@ pub(in crate::app) struct Tv {
     /// A card's action waiting on its confirmation.
     pub asking: Option<(tv_library::Act, Film, Option<tv_library::Saved>)>,
 }
-pub(super) use tv_pointer::Hold;
-/// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
-pub(super) use tvnav::swallow as swallow_travel;
 use super::*;
 pub(super) use crate::glass::BLACK;
 use crate::glass::*;
@@ -73,7 +70,10 @@ pub(super) use motion::Motion;
 use motion::{Pane, Part};
 pub(super) use prints::Prints;
 pub(super) use tv_home::Shelf;
+pub(super) use tv_pointer::Hold;
 pub(super) use tv_title::TitleNav;
+/// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
+pub(super) use tvnav::swallow as swallow_travel;
 pub(super) fn setup(ctx: &Context) {
     let mut defs = FontDefinitions::default();
     // Static weights cut from two variable fonts (see `tools/fonts/cut.py`): egui cannot set a
@@ -444,8 +444,7 @@ pub(super) fn corner_wanted(ui: &Ui, card: &Response) -> bool {
 }
 /// Delete on a card in hand asks to remove it: the red button has the focus next.
 pub(super) fn delete_pressed(ui: &Ui, card: &Response) -> bool {
-    let pressed =
-        card.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
+    let pressed = card.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
     if pressed {
         ui.memory_mut(|m| m.request_focus(card.id.with(CORNER).with("yes")));
     }
@@ -542,13 +541,8 @@ fn consider_for_tonight<'a>(
     rows: impl Iterator<Item = &'a Films>,
     hidden: impl Fn(&Media) -> bool,
 ) -> Option<Films> {
-    rows.map(|r| {
-        r.iter()
-            .filter(|m| !hidden(m))
-            .cloned()
-            .collect::<Films>()
-    })
-    .find(|r| !r.is_empty())
+    rows.map(|r| r.iter().filter(|m| !hidden(m)).cloned().collect::<Films>())
+        .find(|r| !r.is_empty())
 }
 /// The two-step Remove/Unsave control a Library card can carry.
 pub(super) struct Removal<'a> {
@@ -985,7 +979,10 @@ mod poster_tests {
             ["d"]
         );
         assert!(consider_for_tonight(rows.iter(), |_| true).is_none());
-        assert_eq!(consider_for_tonight(rows.iter(), |_| false).unwrap().len(), 2);
+        assert_eq!(
+            consider_for_tonight(rows.iter(), |_| false).unwrap().len(),
+            2
+        );
     }
     #[test]
     fn a_tagged_poster_shows_the_year_only() {
@@ -1023,7 +1020,10 @@ mod poster_tests {
             ctx.set_fonts(defs);
             let _ = crate::run_headless(&ctx, Default::default(), |_| {});
             let id = FontId::proportional(20.);
-            for letter in letters.chars().flat_map(|c| [c, c.to_uppercase().next().unwrap_or(c)]) {
+            for letter in letters
+                .chars()
+                .flat_map(|c| [c, c.to_uppercase().next().unwrap_or(c)])
+            {
                 assert!(ctx.fonts_mut(|f| f.has_glyph(&id, letter)), "{letter}");
             }
         }

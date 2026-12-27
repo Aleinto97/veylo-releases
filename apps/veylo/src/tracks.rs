@@ -225,7 +225,7 @@ pub fn picture(head: &[u8]) -> Option<Picture> {
 
 /// A length that something can have: up to six hours. (A few seconds are a clip's.)
 fn plausible(seconds: f64) -> Option<f64> {
-    (seconds >= 1.0 && seconds <= 6.0 * 3600.0).then_some(seconds)
+    (1.0..=6.0 * 3600.0).contains(&seconds).then_some(seconds)
 }
 
 /// A Dolby Vision configuration record's profile.
@@ -1713,12 +1713,28 @@ mod tests {
     /// Regression: a 10-bit VP9 file in Matroska or WebM was taken for an 8-bit one.
     #[test]
     fn the_bits_of_vp9_are_read_as_each_container_writes_them() {
-        assert_eq!(ten_bit("vp9", &[1, 1, 2, 2, 1, 50, 3, 1, 10, 4, 1, 1]), Some(true));
-        assert_eq!(ten_bit("vp9", &[1, 1, 2]), Some(true), "a profile with more than 8 bits");
-        assert_eq!(ten_bit("vp9", &[1, 1, 0, 2, 1, 41, 3, 1, 8, 4, 1, 1]), Some(false));
+        assert_eq!(
+            ten_bit("vp9", &[1, 1, 2, 2, 1, 50, 3, 1, 10, 4, 1, 1]),
+            Some(true)
+        );
+        assert_eq!(
+            ten_bit("vp9", &[1, 1, 2]),
+            Some(true),
+            "a profile with more than 8 bits"
+        );
+        assert_eq!(
+            ten_bit("vp9", &[1, 1, 0, 2, 1, 41, 3, 1, 8, 4, 1, 1]),
+            Some(false)
+        );
         // An MP4's own box.
-        assert_eq!(ten_bit("vp9", &[1, 0, 0, 0, 2, 51, 0xA0, 9, 16, 9, 0, 0]), Some(true));
-        assert_eq!(ten_bit("vp9", &[1, 0, 0, 0, 0, 41, 0x80, 2, 2, 2, 0, 0]), Some(false));
+        assert_eq!(
+            ten_bit("vp9", &[1, 0, 0, 0, 2, 51, 0xA0, 9, 16, 9, 0, 0]),
+            Some(true)
+        );
+        assert_eq!(
+            ten_bit("vp9", &[1, 0, 0, 0, 0, 41, 0x80, 2, 2, 2, 0, 0]),
+            Some(false)
+        );
         assert_eq!(ten_bit("vp9", &[]), None);
     }
 
@@ -1735,7 +1751,10 @@ mod tests {
         let file = [bx(b"ftyp", b"isom"), bx(b"moov", &moov)].concat();
         let tracks = audio_tracks(&file).unwrap();
         let read: Vec<(&str, &str)> = tracks.iter().map(|t| (&*t.lang, &*t.name)).collect();
-        assert_eq!(read, [("it", "Italian 5.1"), ("", "Commentary"), ("eng", "")]);
+        assert_eq!(
+            read,
+            [("it", "Italian 5.1"), ("", "Commentary"), ("eng", "")]
+        );
         assert!(tracks[1].extra() && !tracks[0].extra());
         assert_eq!(language_of_name("Français"), Some("fr"));
         assert_eq!(language_of_name("Русский (Кубик в Кубе)"), Some("ru"));

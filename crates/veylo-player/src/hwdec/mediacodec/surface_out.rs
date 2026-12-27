@@ -302,7 +302,6 @@ impl Faults {
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
-
 }
 
 /// What a stream's pictures go into.

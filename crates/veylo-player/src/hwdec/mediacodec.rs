@@ -71,10 +71,10 @@ pub mod direct;
 use crate::bitstream::av1::Av1Config;
 use crate::bitstream::dovi_rpu;
 use crate::bitstream::hevc::HvccConfig;
-use crate::decoders::AndroidDecoder;
 use crate::bitstream::{
     self, packet_nals, AuScan, ColorSignal, NalCodec, PictureColor, PreRollGate, TrackUnits,
 };
+use crate::decoders::AndroidDecoder;
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
     TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
@@ -2372,7 +2372,9 @@ impl MediaCodecDecoder {
             hdr_metadata: self.sei_hdr,
             ..self.signal
         };
-        let color = signal.or(&self.track_signal).resolve(guess_color_space(height));
+        let color = signal
+            .or(&self.track_signal)
+            .resolve(guess_color_space(height));
         if self.track.dolby_vision_ipt() {
             color.dolby_vision_ipt()
         } else {

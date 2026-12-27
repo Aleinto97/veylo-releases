@@ -322,7 +322,6 @@ impl std::fmt::Debug for Stream {
 
 /// What [`resolve`] found for one clip.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct Resolved {
     pub id: String,
     pub title: String,

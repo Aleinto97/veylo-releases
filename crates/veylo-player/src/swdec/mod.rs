@@ -2826,7 +2826,11 @@ mod tests {
             (&["-c:v", "libx264"][..], "yuv420p", true),
             (&["-c:v", "libx264"], "yuv420p10le", false),
             (&["-c:v", "libx264"], "yuv422p", false),
-            (&["-c:v", "libx264", "-x264-params", "interlaced=1"], "yuv420p", false),
+            (
+                &["-c:v", "libx264", "-x264-params", "interlaced=1"],
+                "yuv420p",
+                false,
+            ),
         ] {
             let Some(clip) = make_clip(args, pix_fmt, 0.2, &mut files) else {
                 skip("this libx264 does not encode it");
@@ -2857,7 +2861,15 @@ mod tests {
         for (size, aspect, want) in [("720x576", "16:9", (64, 45)), ("720x576", "4:3", (16, 15))] {
             let ts = temp_path(&mut files, "ts");
             assert!(run(Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i"
+                ])
                 .arg(format!("testsrc=size={size}:rate=25"))
                 .args(["-t", "0.4", "-c:v", "mpeg2video", "-aspect", aspect])
                 .arg(&ts)));
@@ -2865,15 +2877,19 @@ mod tests {
             let mut dec = open_software(&track).expect("open MPEG-2");
             let frames = decode_all(dec.as_mut(), &packets);
             assert!(!frames.is_empty());
-            assert!(frames.iter().all(|f| f.sar == want), "{aspect}: {:?}", frames[0].sar);
+            assert!(
+                frames.iter().all(|f| f.sar == want),
+                "{aspect}: {:?}",
+                frames[0].sar
+            );
         }
     }
 
     /// The headers of a VC-1 stream, which its decoder wants when it opens.
     const VC1_HEADERS: [u8; 41] = [
-        0, 0, 1, 0x0f, 0xdb, 0xfe, 0x3b, 0xf2, 0x1b, 0xca, 0x3b, 0xf8, 0x86, 0xf1, 0x80, 0xca, 0x02,
-        0x02, 0x03, 0x09, 0xa5, 0xb8, 0xd7, 0x07, 0xfc, 0, 0, 1, 0x0e, 0x5a, 0xc7, 0xfc, 0xef, 0xc8,
-        0x6c, 0x40, 0, 0, 1, 0x0d, 0x11,
+        0, 0, 1, 0x0f, 0xdb, 0xfe, 0x3b, 0xf2, 0x1b, 0xca, 0x3b, 0xf8, 0x86, 0xf1, 0x80, 0xca,
+        0x02, 0x02, 0x03, 0x09, 0xa5, 0xb8, 0xd7, 0x07, 0xfc, 0, 0, 1, 0x0e, 0x5a, 0xc7, 0xfc,
+        0xef, 0xc8, 0x6c, 0x40, 0, 0, 1, 0x0d, 0x11,
     ];
 
     #[test]
@@ -2886,7 +2902,11 @@ mod tests {
         let headers = &VC1_HEADERS[..36];
         // Matroska (after its reader took the BITMAPINFOHEADER off), MP4
         // (seven bytes of the box before them), a transport stream (none).
-        for extra in [headers.to_vec(), [&[0xc0, 0, 0, 0, 0, 0, 0][..], headers].concat(), vec![]] {
+        for extra in [
+            headers.to_vec(),
+            [&[0xc0, 0, 0, 0, 0, 0, 0][..], headers].concat(),
+            vec![],
+        ] {
             let mut track = test_track(codec.clone());
             track.extra_data = extra;
             let mut dec = open_software(&track).unwrap();
@@ -2915,11 +2935,24 @@ mod tests {
                 c
             };
             for container in ["mkv", "ts"] {
-                let (film, raw) = (temp_path(&mut files, container), temp_path(&mut files, "yuv"));
-                assert!(run(ffmpeg().arg(sample.path()).args(["-c", "copy"]).arg(&film)));
+                let (film, raw) = (
+                    temp_path(&mut files, container),
+                    temp_path(&mut files, "yuv"),
+                );
+                assert!(run(ffmpeg()
+                    .arg(sample.path())
+                    .args(["-c", "copy"])
+                    .arg(&film)));
                 assert!(run(ffmpeg()
                     .arg(&film)
-                    .args(["-fps_mode", "passthrough", "-pix_fmt", "nv12", "-f", "rawvideo"])
+                    .args([
+                        "-fps_mode",
+                        "passthrough",
+                        "-pix_fmt",
+                        "nv12",
+                        "-f",
+                        "rawvideo"
+                    ])
                     .arg(&raw)));
                 let (packets, track) = demux_video(&film);
                 assert_eq!(track.codec, VideoCodec::Unknown("vc1".into()));
@@ -2954,11 +2987,19 @@ mod tests {
     fn live_annexb_parameter_sets_in_place_of_the_record() {
         type Open = (Opener, &'static str, bool);
         let h264: [Open; 2] = [
-            (open_libavcodec, "sw-h264 (libavcodec)", libavcodec::supports(&VideoCodec::H264)),
+            (
+                open_libavcodec,
+                "sw-h264 (libavcodec)",
+                libavcodec::supports(&VideoCodec::H264),
+            ),
             (open_openh264, "sw-h264 (openh264)", openh264::available()),
         ];
         let hevc: [Open; 2] = [
-            (open_libavcodec, "sw-hevc (libavcodec)", libavcodec::supports(&VideoCodec::Hevc)),
+            (
+                open_libavcodec,
+                "sw-hevc (libavcodec)",
+                libavcodec::supports(&VideoCodec::Hevc),
+            ),
             (open_de265, "sw-hevc (libde265)", de265::available()),
         ];
         for (args, openers) in [(x264_args(), h264), (x265_args(), hevc)] {
@@ -2967,7 +3008,9 @@ mod tests {
                 skip("no encoder");
                 continue;
             };
-            clip.track.extra_data = bitstream::TrackUnits::of(&clip.track).unwrap().annexb(|_| true);
+            clip.track.extra_data = bitstream::TrackUnits::of(&clip.track)
+                .unwrap()
+                .annexb(|_| true);
             clip.track.nal_length_size = 0;
             for p in &mut clip.packets {
                 p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();

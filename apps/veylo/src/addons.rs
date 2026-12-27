@@ -79,7 +79,14 @@ pub fn languages_in(label: &str) -> u64 {
 /// What stands before the languages of the subtitles, or after them.
 fn is_subtitles(word: &str) -> bool {
     const WORDS: [&str; 8] = [
-        "sub", "subs", "subbed", "subtitle", "subtitles", "subtitled", "sottotitoli", "softsubs",
+        "sub",
+        "subs",
+        "subbed",
+        "subtitle",
+        "subtitles",
+        "subtitled",
+        "sottotitoli",
+        "softsubs",
     ];
     WORDS.iter().any(|w| word.eq_ignore_ascii_case(w))
 }
@@ -215,21 +222,22 @@ pub fn sound_in(label: &str) -> Sound {
         }
         leave_subtitles_out(line, &mut words);
         let word = |i: usize| words.get(i).map_or("", |w| &line[w.from..w.to]);
-        for i in 0..words.len() {
+        for (i, languages) in words.iter().map(|w| w.languages).enumerate() {
             let before = || i.checked_sub(1).map_or("", word);
             // "MULTi", "Dual Audio", but not "Multi-Subs" or "sub MULTI".
             if is_any(&["multi", "dual", "multiaudio", "dualaudio"], word(i)) {
                 out.several |= !is_subtitles(word(i + 1)) && !is_subtitles(before());
                 continue;
             }
-            if words[i].languages == 0 || is_any(OTHER, before()) {
+            if languages == 0 || is_any(OTHER, before()) {
                 continue;
             }
             let (next, next_but_one) = (word(i + 1), word(i + 2));
             let role = is_any(SKIP_ROLE, next)
-                && (is_any(OTHER, next_but_one) || next_but_one.eq_ignore_ascii_case("description"));
+                && (is_any(OTHER, next_but_one)
+                    || next_but_one.eq_ignore_ascii_case("description"));
             if !(is_any(OTHER, next) || is_any(SKIP_AFTER, next) || role) {
-                out.languages |= words[i].languages;
+                out.languages |= languages;
             }
         }
     }
@@ -363,7 +371,13 @@ pub const LANGUAGES: &[Language] = &[
         ["SWE", "SWEDISH", "SVENSKA"],
         ["sv", "swe"]
     ),
-    lang!("danish", "Danish", "🇩🇰", ["DAN", "DANISH", "DANSK"], ["da", "dan"]),
+    lang!(
+        "danish",
+        "Danish",
+        "🇩🇰",
+        ["DAN", "DANISH", "DANSK"],
+        ["da", "dan"]
+    ),
     lang!(
         "norwegian",
         "Norwegian",
@@ -409,7 +423,13 @@ pub const LANGUAGES: &[Language] = &[
         ["JAP", "JPN", "JAPANESE", "日本語"],
         ["ja", "jpn"]
     ),
-    lang!("korean", "Korean", "🇰🇷", ["KOR", "KOREAN", "한국어"], ["ko", "kor"]),
+    lang!(
+        "korean",
+        "Korean",
+        "🇰🇷",
+        ["KOR", "KOREAN", "한국어"],
+        ["ko", "kor"]
+    ),
     lang!(
         "chinese",
         "Chinese",
@@ -549,7 +569,6 @@ impl Row {
         }
         derive_configure_url(&self.url)
     }
-
 }
 
 /// Derive a Stremio add-on's `/configure` URL from its manifest URL, preserving query parameters.
@@ -597,7 +616,9 @@ pub fn may_show(url: &str) -> bool {
 pub async fn overview() -> Overview {
     let addons = installed().await;
     if let Ok(mut near) = NEAR.write() {
-        let urls = addons.iter().filter_map(|a| url::Url::parse(&s(a, "manifest_url")).ok());
+        let urls = addons
+            .iter()
+            .filter_map(|a| url::Url::parse(&s(a, "manifest_url")).ok());
         *near = urls
             .filter(|u| veylo_http::place_of(u) != veylo_http::Place::Public)
             .collect();
@@ -743,7 +764,9 @@ fn stremio_page(page: &str) -> Option<Link> {
         .map(|p| {
             let p = format!("p={}", p.replace('+', "%2B"));
             let mut pairs = url::form_urlencoded::parse(p.as_bytes());
-            pairs.next().map_or_else(String::new, |(_, v)| v.into_owned())
+            pairs
+                .next()
+                .map_or_else(String::new, |(_, v)| v.into_owned())
         })
         .collect();
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -1205,9 +1228,7 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
         let text = sent.and_then(|s| s.open(LIMIT));
         text.filter(|t| !veylo_http::packed::is_overgrown(t))
             .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
-            .ok_or_else(|| {
-                anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory."))
-            })
+            .ok_or_else(|| anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory.")))
     })
     .await??;
     let arr = v
@@ -1488,16 +1509,31 @@ mod tests {
         for (label, languages) in [
             ("Film.2020.KOR.Eng.Subs.1080p", "korean"),
             ("La vita AC3 5.1 ITA 1080p H265 sub ita.eng", "italian"),
-            ("Il Padrino ITA.ENG 2160p H265 HDR10 sub ita.eng", "english italian"),
-            ("Dune.2021.720p.AC3.ITA.ENG.SUBS.TheEmojiCrew", "english italian"),
+            (
+                "Il Padrino ITA.ENG 2160p H265 HDR10 sub ita.eng",
+                "english italian",
+            ),
+            (
+                "Dune.2021.720p.AC3.ITA.ENG.SUBS.TheEmojiCrew",
+                "english italian",
+            ),
             ("Show S01 720p.iTA.ENG.SUBS.HEVC", "english italian"),
-            ("Attack on Titan S02 [720p Ita Eng Jap SubS][MirCrew]", "english italian japanese"),
+            (
+                "Attack on Titan S02 [720p Ita Eng Jap SubS][MirCrew]",
+                "english italian japanese",
+            ),
             ("Nuovo Cinema Paradiso (1988) - ITA (ENG SUBS)", "italian"),
             ("[Judas] Show (Season 2) [BD 1080p][Eng-Subs] (Batch)", ""),
             ("Nosferatu.2024.WEBDL Eng Sub Ita x265", "english"),
             ("Show [RUS(int) JAP+Sub] [2023 WEB-DL]", "russian japanese"),
-            ("The Godfather [1972] Sub (Rus Eng) + Original Eng", "english"),
-            ("Show S01 [BD 1080p] [DUAL JAP PT-BR] [SUB PT-BR ENG]", "japanese"),
+            (
+                "The Godfather [1972] Sub (Rus Eng) + Original Eng",
+                "english",
+            ),
+            (
+                "Show S01 [BD 1080p] [DUAL JAP PT-BR] [SUB PT-BR ENG]",
+                "japanese",
+            ),
             ("Spirited Away [Sub - English Arabic] ITA", "italian"),
             (
                 "[Erai-raws] Show - 01 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][ITA][RUS]",

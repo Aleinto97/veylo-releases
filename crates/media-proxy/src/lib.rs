@@ -245,7 +245,10 @@ impl MediaProxy {
 fn next_hop(url: &Url, location: &str) -> Result<Url> {
     let mut next = url.join(location.trim())?;
     next.set_fragment(None);
-    ensure!(veylo_http::may_lead(url, &next), "redirect leaves the internet");
+    ensure!(
+        veylo_http::may_lead(url, &next),
+        "redirect leaves the internet"
+    );
     Ok(next)
 }
 /// A configured header that carries no credential, so it may follow a redirect to another host.
@@ -430,10 +433,40 @@ pub fn debrid_status_clip(url: &Url, bytes: Option<u64>) -> Option<&'static str>
     // What a word of its name begins with. The refusals first: "download_failed", "queue_full",
     // "daily_download_limit" are no downloads.
     const REFUSED: [&str; 34] = [
-        "fail", "error", "limit", "exceed", "expired", "cancel", "infring", "unavailable", "legal",
-        "denied", "block", "invalid", "premium", "payment", "auth", "unauth", "forbidden", "token",
-        "credential", "allowed", "unsupported", "full", "enough", "space", "found", "big", "many",
-        "matching", "account", "access", "subscription", "required", "banned", "removed",
+        "fail",
+        "error",
+        "limit",
+        "exceed",
+        "expired",
+        "cancel",
+        "infring",
+        "unavailable",
+        "legal",
+        "denied",
+        "block",
+        "invalid",
+        "premium",
+        "payment",
+        "auth",
+        "unauth",
+        "forbidden",
+        "token",
+        "credential",
+        "allowed",
+        "unsupported",
+        "full",
+        "enough",
+        "space",
+        "found",
+        "big",
+        "many",
+        "matching",
+        "account",
+        "access",
+        "subscription",
+        "required",
+        "banned",
+        "removed",
     ];
     const WAITS: [&str; 9] = [
         "download", "queue", "cach", "process", "prepar", "wait", "pending", "fetch", "progress",
@@ -477,7 +510,11 @@ mod tests {
         ] {
             assert_eq!(to(location).as_deref(), Some(at), "{location}");
         }
-        for location in ["http://192.168.1.1/b", "http://127.0.0.1/b", "file:///etc/passwd"] {
+        for location in [
+            "http://192.168.1.1/b",
+            "http://127.0.0.1/b",
+            "file:///etc/passwd",
+        ] {
             assert_eq!(to(location), None, "{location}");
         }
     }
@@ -524,7 +561,12 @@ mod tests {
         let status = |url: &str| debrid_status_clip(&Url::parse(url).unwrap(), Some(400_000));
         let named = |name: &str| status(&format!("https://h.example/videos/{name}.mp4"));
         // (Names from the add-ons' public sources.)
-        for name in ["downloading_v3", "queued", "media_not_cached_yet", "torrent_not_downloaded"] {
+        for name in [
+            "downloading_v3",
+            "queued",
+            "media_not_cached_yet",
+            "torrent_not_downloaded",
+        ] {
             assert_eq!(named(name), Some("downloading"), "{name}");
         }
         for name in [
@@ -546,7 +588,11 @@ mod tests {
         }
         assert_eq!(named("the.terror.s01e01"), None);
         let large = Url::parse("https://h.example/videos/Access.Denied.2024.mp4").unwrap();
-        assert_eq!(debrid_status_clip(&large, Some(900_000_000)), None, "a film");
+        assert_eq!(
+            debrid_status_clip(&large, Some(900_000_000)),
+            None,
+            "a film"
+        );
         assert_eq!(
             status("https://torrentio.strem.fun/videos/downloading_v2.mp4"),
             Some("downloading")

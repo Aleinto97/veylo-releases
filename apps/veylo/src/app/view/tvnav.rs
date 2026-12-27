@@ -216,7 +216,9 @@ struct Pages {
 }
 /// Up and Down on a reading box turn its pages while it has more that way.
 fn turn_page(ctx: &Context, focused: Id, presses: &[Go]) -> bool {
-    let first = presses.first().filter(|go| !matches!(go, Go::Left | Go::Right));
+    let first = presses
+        .first()
+        .filter(|go| !matches!(go, Go::Left | Go::Right));
     let (Some(pages), Some(go)) = (ctx.data(|d| d.get_temp::<Pages>(focused)), first) else {
         return false;
     };
@@ -302,9 +304,8 @@ fn beside(stops: &[Stop], from: Id, left: bool) -> Option<Id> {
     let cur = stops.iter().find(|s| s.id == from)?.rect;
     // As tall as they are, two controls stand on one row when the middle of either is level with
     // the other.
-    let level = |r: &Rect| {
-        r.y_range().contains(cur.center().y) || cur.y_range().contains(r.center().y)
-    };
+    let level =
+        |r: &Rect| r.y_range().contains(cur.center().y) || cur.y_range().contains(r.center().y);
     let away = |r: &Rect| match left {
         true => cur.left() - r.center().x,
         false => r.center().x - cur.right(),
@@ -492,7 +493,9 @@ mod tests {
     /// Regression: CH- scrolled Settings away from the control with the remote.
     #[test]
     fn a_page_key_goes_a_screen_of_rows() {
-        let s: Vec<Stop> = (0..20).map(|i| stop(i, 0., i as f32 * 60., 200., 40.)).collect();
+        let s: Vec<Stop> = (0..20)
+            .map(|i| stop(i, 0., i as f32 * 60., 200., 40.))
+            .collect();
         let bar = Id::unique("bar");
         let walked = |from: u32, go: Go| walk(&s, Id::unique(from), &[go], bar, 300.);
         assert_eq!(walked(1, Go::PageDown), Some(Step::To(Id::unique(6u32))));

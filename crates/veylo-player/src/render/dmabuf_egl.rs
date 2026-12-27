@@ -495,7 +495,10 @@ impl EglApi {
     /// The DRM render node of the graphics card behind `display`, where EGL says so.
     #[cfg(target_os = "linux")]
     fn card_of(&self, display: EglDisplay) -> Option<String> {
-        let (attrib, string) = (self.query_display_attrib_ext?, self.query_device_string_ext?);
+        let (attrib, string) = (
+            self.query_display_attrib_ext?,
+            self.query_device_string_ext?,
+        );
         let mut device: isize = 0;
         // SAFETY: an initialised display and a valid out pointer; the string is EGL's own.
         let node = unsafe {
@@ -6230,13 +6233,10 @@ impl EglDmaBufRenderer {
         }
         self.prefetch_programs(Sampler::Planes, &spec)?;
         let timed = self.gpu_begin();
-        let picture = self.last_upload.map(|(id, ..)| (id.pts_bits, id.sample_hash));
-        spec.analysis = self.analyze(
-            Sampler::Planes,
-            &spec,
-            (frame.width, frame.height),
-            picture,
-        );
+        let picture = self
+            .last_upload
+            .map(|(id, ..)| (id.pts_bits, id.sample_hash));
+        spec.analysis = self.analyze(Sampler::Planes, &spec, (frame.width, frame.height), picture);
         let result = self
             .display_program(Sampler::Planes, &spec)
             .and_then(|program| {
@@ -11417,7 +11417,11 @@ mod tests {
                 };
                 let variant = draw(false);
                 let special = draw(true);
-                let worst = variant.iter().zip(&special).map(|(a, b)| a.abs_diff(*b)).max();
+                let worst = variant
+                    .iter()
+                    .zip(&special)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
                 let differing = variant.iter().zip(&special).filter(|(a, b)| a != b).count();
                 assert!(
                     worst <= Some(1) && differing * 500 <= variant.len(),

@@ -32,8 +32,8 @@ fn filled(m: &Film, own: &Media) -> Film {
         other => !other.is_null(),
     };
     const FACTS: [&str; 5] = ["runtime", "background", "genres", "poster", "imdbRating"];
-    let lacks = |k: &&str| !has(&m.raw[*k]) && has(&own.raw[*k]);
-    if !FACTS.iter().any(|k| lacks(&k)) {
+    let lacks = |k: &str| !has(&m.raw[k]) && has(&own.raw[k]);
+    if !FACTS.iter().any(|k| lacks(k)) {
         return m.clone();
     }
     let mut out = (**m).clone();
@@ -623,12 +623,18 @@ mod tests {
             own("tt0068646", "The Godfather", "https://first.invalid"),
             own("tt0068646", "The Godfather", "https://second.invalid"),
             own("tt99999991", "The Godfather Again", "https://first.invalid"),
-            own("tt99999991", "The Godfather Again", "https://second.invalid"),
+            own(
+                "tt99999991",
+                "The Godfather Again",
+                "https://second.invalid",
+            ),
         ];
         let all = answer.joined(&online);
         let first = all.iter().find(|m| m.id == "tt0068646").unwrap();
         assert_eq!(first.addon_url, "https://first.invalid");
-        assert!(first.raw["runtime"].as_str().is_some_and(|r| r.contains("min")));
+        assert!(first.raw["runtime"]
+            .as_str()
+            .is_some_and(|r| r.contains("min")));
         assert!(!first.background.is_empty() && !first.poster.is_empty());
         let new: Vec<_> = all.iter().filter(|m| m.id == "tt99999991").collect();
         assert_eq!(new.len(), 1);

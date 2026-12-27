@@ -217,7 +217,9 @@ fn another_quality_of_the_film_is_shown_at_its_own_size() {
     let mut key = |d: &mut StarfishDecoder, wide: u32, high: u32| {
         let mut data = vec![0, 0, 0, 1];
         data.extend(sps(wide, high));
-        data.extend([0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        data.extend([
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ]);
         time += 1.0;
         let packet = Packet {
             track_id: 1,
@@ -421,7 +423,8 @@ mod whole {
                 cancel: cancel.clone(),
                 ..config
             };
-            let source = ReadAhead::around(Box::new(self), cancel, crate::demux::ahead::Most::NETWORK);
+            let source =
+                ReadAhead::around(Box::new(self), cancel, crate::demux::ahead::Most::NETWORK);
             let (handle, frames, _) =
                 launch_with(config, source, Some(Box::new(decoder)), true, None).expect("plays");
             Playing {
@@ -491,7 +494,8 @@ mod whole {
                 .map(|p| packet(3, TrackKind::Audio, p.pts_secs, 0.032, true, frame.to_vec()))
                 .collect();
             self.packets.extend(second);
-            self.packets.sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
+            self.packets
+                .sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
             self
         }
 
@@ -942,7 +946,10 @@ fn a_broadcast_says_in_a_message_that_it_is_hlg() {
         transfer: Some(TransferFunction::Sdr),
         ..NalStream::default()
     };
-    let (sps, sei) = ([HEVC_SPS << 1, 1, 0], [HEVC_PREFIX_SEI << 1, 1, 147, 1, 18, 0x80]);
+    let (sps, sei) = (
+        [HEVC_SPS << 1, 1, 0],
+        [HEVC_PREFIX_SEI << 1, 1, 147, 1, 18, 0x80],
+    );
     s.note_light(&[&sps, &sei]);
     assert_eq!(s.light.preferred_transfer, Some(TransferFunction::Hlg));
     // It is said again with every sequence, or holds no more.

@@ -516,14 +516,20 @@ fn words_that_names_have_are_no_slips() {
     for slip in ["comedia italiana", "trhiller", "fantascienca"] {
         assert!(browse::asked(slip, true, false).is_some(), "{slip}");
     }
-    assert!(browse::asked("comedia italiana", true, true).is_none(), "a title's own words");
+    assert!(
+        browse::asked("comedia italiana", true, true).is_none(),
+        "a title's own words"
+    );
 }
 
 /// Regression: "fratelli Marx" were Groucho, Groucho, Groucho, Harpo, Chico, Harpo and Chico.
 #[test]
 fn brothers_are_there_once_each() {
     for (words, all) in [
-        ("fratelli marx", &["Groucho Marx", "Harpo Marx", "Chico Marx"][..]),
+        (
+            "fratelli marx",
+            &["Groucho Marx", "Harpo Marx", "Chico Marx"][..],
+        ),
         ("fratelli affleck", &["Ben Affleck", "Casey Affleck"]),
         ("fratelli coen", &["Joel Coen", "Ethan Coen"]),
         ("russo brothers", &[]),
@@ -575,7 +581,11 @@ fn a_number_is_the_same_in_figures() {
         ("sevn", "Seven"),
         ("se7en", "Seven"),
     ] {
-        assert!(hits(typed).iter().take(8).any(|n| *n == name), "{typed}: {:?}", hits(typed));
+        assert!(
+            hits(typed).iter().take(8).any(|n| *n == name),
+            "{typed}: {:?}",
+            hits(typed)
+        );
     }
 }
 

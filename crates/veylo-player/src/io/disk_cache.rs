@@ -211,7 +211,12 @@ impl DiskCache {
                 Ok(c) => return Ok(c),
                 // Bad sizes fail the same way everywhere. (And where the disk
                 // is full the next directory may be memory.)
-                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::StorageFull) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::StorageFull
+                    ) =>
+                {
                     return Err(e)
                 }
                 Err(e) => {
@@ -230,7 +235,8 @@ impl DiskCache {
     /// where that is too little to be worth it.
     pub fn fitting(dir: &Path, block_size: usize, max_bytes: u64) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let bytes = to_spare(max_bytes, super::free_space(dir)).ok_or(io::ErrorKind::StorageFull)?;
+        let bytes =
+            to_spare(max_bytes, super::free_space(dir)).ok_or(io::ErrorKind::StorageFull)?;
         Self::new(dir, block_size, bytes)
     }
 
@@ -956,7 +962,11 @@ pub(crate) mod tests {
         assert_eq!(to_spare(256 * MB, None), Some(256 * MB));
         assert_eq!(to_spare(256 * MB, Some(900 * MB)), Some(256 * MB));
         assert_eq!(to_spare(256 * MB, Some(600 * MB)), Some(100 * MB));
-        assert_eq!(to_spare(256 * MB, Some(540 * MB)), None, "40 MB are not worth it");
+        assert_eq!(
+            to_spare(256 * MB, Some(540 * MB)),
+            None,
+            "40 MB are not worth it"
+        );
         assert_eq!(to_spare(256 * MB, Some(100 * MB)), None);
         let free = crate::io::free_space(&std::env::temp_dir());
         assert!(free.is_some_and(|f| f > 0), "{free:?}");

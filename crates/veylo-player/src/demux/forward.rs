@@ -119,7 +119,11 @@ impl Demuxer for Forward {
     }
 
     fn seek(&mut self, time_secs: f64) -> Result<()> {
-        let time = if time_secs.is_finite() { time_secs.max(0.0) } else { 0.0 };
+        let time = if time_secs.is_finite() {
+            time_secs.max(0.0)
+        } else {
+            0.0
+        };
         if self.entry(time).is_none() && time < self.read_to {
             if time > EPS && !self.whole {
                 return Err(PlayerError::Demux(
@@ -209,7 +213,7 @@ mod tests {
     }
 
     impl Film {
-        fn new(secs: usize, duration: f64, bytes: usize) -> (Forward, Arc<Mutex<Vec<f64>>>) {
+        fn forward(secs: usize, duration: f64, bytes: usize) -> (Forward, Arc<Mutex<Vec<f64>>>) {
             let sought = Arc::<Mutex<Vec<f64>>>::default();
             let mut info = MediaInfo {
                 duration_secs: duration,
@@ -276,7 +280,7 @@ mod tests {
 
     #[test]
     fn everything_comes_once_and_in_order() {
-        let (mut d, sought) = Film::new(20, 0.0, 100);
+        let (mut d, sought) = Film::forward(20, 0.0, 100);
         let pictures = play(&mut d, f64::INFINITY);
         let want: Vec<f64> = (0..500).map(|n| f64::from(n) / 25.0).collect();
         assert_eq!(pictures, want);
@@ -286,7 +290,7 @@ mod tests {
 
     #[test]
     fn a_jump_ahead_reads_on_to_its_key_picture() {
-        let (mut d, sought) = Film::new(60, 0.0, 100);
+        let (mut d, sought) = Film::forward(60, 0.0, 100);
         play(&mut d, 2.0);
         d.seek(31.5).unwrap();
         assert_eq!(first(&mut d), 31.0);
@@ -300,7 +304,9 @@ mod tests {
         d.seek(35.9).unwrap();
         assert_eq!(first(&mut d), 35.0);
         let pictures = play(&mut d, 50.0);
-        assert!(pictures.windows(2).all(|w| (w[1] - w[0] - 0.04).abs() < 1e-9));
+        assert!(pictures
+            .windows(2)
+            .all(|w| (w[1] - w[0] - 0.04).abs() < 1e-9));
         assert!(sought.lock().unwrap().is_empty(), "nothing was read twice");
         // Past the end: the last key picture there is.
         d.seek(500.0).unwrap();
@@ -312,14 +318,14 @@ mod tests {
     fn a_long_way_back_begins_at_the_front_or_is_refused() {
         // Two megabytes a picture: a second is more than is kept.
         let big = 2 << 20;
-        let (mut d, sought) = Film::new(6, 6.0, big);
+        let (mut d, sought) = Film::forward(6, 6.0, big);
         play(&mut d, 4.5);
         assert!(d.kept_bytes <= KEPT_BYTES + 50 * big, "{}", d.kept_bytes);
         d.seek(1.2).unwrap();
         assert_eq!(first(&mut d), 1.0);
         assert_eq!(*sought.lock().unwrap(), [0.0]);
         // Nobody says how long it is: a channel. It goes on where it was.
-        let (mut d, sought) = Film::new(6, 0.0, big);
+        let (mut d, sought) = Film::forward(6, 0.0, big);
         let before = play(&mut d, 4.5);
         assert!(d.seek(1.2).is_err());
         assert!(sought.lock().unwrap().is_empty());
@@ -334,7 +340,7 @@ mod tests {
     #[test]
     fn a_part_too_large_is_left_out() {
         let bytes = PASSED_BYTES / 30;
-        let (mut d, _) = Film::new(4, 4.0, bytes);
+        let (mut d, _) = Film::forward(4, 4.0, bytes);
         d.seek(1.96).unwrap();
         assert_eq!(first(&mut d), 2.0);
         assert!(d.kept_bytes <= PASSED_BYTES + bytes);
@@ -342,7 +348,7 @@ mod tests {
 
     #[test]
     fn what_is_kept_has_a_limit_while_it_plays() {
-        let (mut d, _) = Film::new(100, 0.0, 100_000);
+        let (mut d, _) = Film::forward(100, 0.0, 100_000);
         while let Some(_p) = d.next_packet().unwrap() {
             assert!(d.kept_bytes <= KEPT_BYTES + 50 * 100_000);
         }

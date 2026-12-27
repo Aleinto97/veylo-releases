@@ -397,7 +397,11 @@ impl Media {
             year: s(v, "releaseInfo"),
             // (`raw` keeps them as they came.)
             genres: crate::picks_rules::tidy_genres(
-                v["genres"].as_array().into_iter().flatten().filter_map(Value::as_str),
+                v["genres"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
             ),
             reason: s(v, "reason"),
             liked: v.get("liked").and_then(Value::as_i64).unwrap_or(0),
@@ -1446,10 +1450,9 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
     // wait for the slowest of three services, only a moment longer than for the add-on.
     let (told_bp, told_words) = (OnceLock::new(), OnceLock::new());
     let others = async {
-        tokio::join!(
-            async { drop(told_bp.set(bp_meta(media).await)) },
-            async { drop(told_words.set(local_words(media).await)) },
-        )
+        tokio::join!(async { drop(told_bp.set(bp_meta(media).await)) }, async {
+            drop(told_words.set(local_words(media).await))
+        },)
     };
     let (addon, _) = with_grace(request, others, TITLE_META_GRACE).await;
     let bp = match (told_bp.get(), &addon) {
@@ -1610,7 +1613,10 @@ pub async fn video_place(media: &Media, video_id: &str) -> VideoPlace {
     let ask = json!({
         "op":"playback","type":media.kind,"id":media.id,"addon_url":media.addon_url,"video_id":video_id
     });
-    exec(ask).await.map(|v| VideoPlace::read(&v)).unwrap_or_default()
+    exec(ask)
+        .await
+        .map(|v| VideoPlace::read(&v))
+        .unwrap_or_default()
 }
 
 /// A movie franchise / collection shelf shown on a TitlePage.
@@ -2218,15 +2224,16 @@ pub fn local_offset(at: i64) -> i64 {
         };
         // A day apart at most, whichever way the date line goes; in quarters of an hour.
         let off = secs(&here) - secs(&there)
-            + 86_400 * (i64::from(here.wDay != there.wDay)
-                * if (here.wMonth, here.wDay) > (there.wMonth, there.wDay)
-                    && !(here.wMonth == 12 && there.wMonth == 1)
-                    || (here.wMonth == 1 && there.wMonth == 12)
-                {
-                    1
-                } else {
-                    -1
-                });
+            + 86_400
+                * (i64::from(here.wDay != there.wDay)
+                    * if (here.wMonth, here.wDay) > (there.wMonth, there.wDay)
+                        && !(here.wMonth == 12 && there.wMonth == 1)
+                        || (here.wMonth == 1 && there.wMonth == 12)
+                    {
+                        1
+                    } else {
+                        -1
+                    });
         (off as f64 / 900.).round() as i64 * 900
     }
     #[cfg(not(any(unix, windows)))]
@@ -2490,19 +2497,6 @@ mod subtitle_tests {
             rank_subtitles(vec![sub("1", "spa"), sub("2", "eng")], None)[0].language,
             "English"
         );
-    }
-
-    #[test]
-    fn search_by_language_name_or_code() {
-        let br = sub("1", "pob");
-        assert_eq!(br.language, "Portuguese (Brazil)");
-        for q in ["", "port", "Brazil", "pob", "  PORTUGUESE "] {
-            assert!(subtitle_matches(&br, q), "{q}");
-        }
-        for q in ["ita", "razil", "po b"] {
-            assert!(!subtitle_matches(&br, q), "{q}");
-        }
-        assert!(subtitle_matches(&sub("2", "ita"), "it"));
     }
 
     #[test]
@@ -3334,7 +3328,10 @@ mod tests {
         .into_iter()
         .map(|s| s.label.trim().to_owned())
         .collect();
-        assert_eq!(order, [dv5, plus, real, fake].map(|s| s.label.trim().to_owned()));
+        assert_eq!(
+            order,
+            [dv5, plus, real, fake].map(|s| s.label.trim().to_owned())
+        );
         // 2.5 GB over two hours is under 3 Mb/s: a 4K that competes as a 1080p, against a bigger 1080p.
         let thin = with_picture(
             src("Film 2025 2160p WEB-DL 2.5 GB"),

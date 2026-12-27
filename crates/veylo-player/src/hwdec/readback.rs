@@ -215,9 +215,8 @@ impl Reader {
         let mut image = VAImage::default();
         let (w, h) = (pic.coded.0 as c_int, pic.coded.1 as c_int);
         // SAFETY: a live display and valid out-pointers.
-        let status = unsafe {
-            (display.api.vaCreateImage)(display.dpy, &mut format, w, h, &mut image)
-        };
+        let status =
+            unsafe { (display.api.vaCreateImage)(display.dpy, &mut format, w, h, &mut image) };
         display.check(status, "vaCreateImage")?;
         self.image = Some(image);
         Ok(image)
@@ -576,7 +575,11 @@ mod tests {
         assert!(layout(&image(64, 64 * 48, 64 * 72), &whole).is_ok());
         assert!(layout(&image(64, 64 * 48, 64 * 72 - 1), &whole).is_err());
         assert!(layout(&image(63, 64 * 48, 64 * 72), &whole).is_err());
-        assert!(layout(&image(64, 64 * 48, 64 * 72), &picture(VA_FOURCC_NV12, (0, 0), (0, 8))).is_err());
+        assert!(layout(
+            &image(64, 64 * 48, 64 * 72),
+            &picture(VA_FOURCC_NV12, (0, 0), (0, 8))
+        )
+        .is_err());
         let one_plane = VAImage {
             num_planes: 1,
             ..image(64, 0, 64 * 72)

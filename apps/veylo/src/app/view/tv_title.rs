@@ -95,7 +95,10 @@ impl TitleNav {
     ) {
         let act = self.on.act.and_then(|a| acts.iter().position(|x| *x == a));
         self.act = act.unwrap_or(self.act).min(acts.len().saturating_sub(1));
-        let chan = self.on.chan.and_then(|c| chans.iter().position(|x| x.0 == c));
+        let chan = self
+            .on
+            .chan
+            .and_then(|c| chans.iter().position(|x| x.0 == c));
         self.chan = chan.unwrap_or(self.chan).min(chans.len().saturating_sub(1));
         for (chan, name) in &self.on.cards {
             if let Some(i) = find(*chan, name) {
@@ -126,13 +129,13 @@ impl TitleNav {
         }
     }
     /// A pointer, or the page itself, takes the remote there.
-    fn to_act(&mut self, i: usize) {
+    fn go_to_act(&mut self, i: usize) {
         (self.spot, self.act, self.on.act) = (Spot::Actions, i, None);
     }
-    fn to_chan(&mut self, i: usize) {
+    fn go_to_chan(&mut self, i: usize) {
         (self.spot, self.chan, self.on.chan) = (Spot::Cards, i, None);
     }
-    fn to_card(&mut self, chan: Chan, i: usize) {
+    fn go_to_card(&mut self, chan: Chan, i: usize) {
         self.cards.insert(chan, i);
         self.on.cards.remove(&chan);
     }
@@ -349,7 +352,7 @@ impl App {
         // viewer comes back from the ones that were played.
         if place {
             if let Some(i) = list.iter().position(|e| Some(e.id.as_str()) == next_id) {
-                self.tv.title.to_card(Chan::Episodes, i);
+                self.tv.title.go_to_card(Chan::Episodes, i);
             }
         }
         let seasons = order.len() > 1;
@@ -368,11 +371,11 @@ impl App {
         });
         // The pointer went from over a button or a card: the remote goes on from it.
         if let Some(i) = (0..acts.len()).find(|i| self.tv_dropped(&ctx, act_id(*i))) {
-            self.tv.title.to_act(i);
+            self.tv.title.go_to_act(i);
         } else if let Some((c, len)) = chans.get(self.tv.title.chan).copied() {
             if let Some(i) = (0..len).find(|i| self.tv_dropped(&ctx, card_id(c, *i))) {
                 self.tv.title.spot = Spot::Cards;
-                self.tv.title.to_card(c, i);
+                self.tv.title.go_to_card(c, i);
             }
         }
         let mut ask = vec![];
@@ -392,7 +395,7 @@ impl App {
             self.tv.keys.claim();
             // A number key goes straight to its row, as on Home.
             if let Some(row) = tv_dial::asked(&ctx).filter(|r| *r < chans.len()) {
-                self.tv.title.to_chan(row);
+                self.tv.title.go_to_chan(row);
             }
         }
         if self.tv.title.chan != was {
@@ -780,7 +783,7 @@ impl App {
             self.tv.keys.has_menu();
         }
         if let Some(i) = clicked {
-            self.tv.title.to_act(i);
+            self.tv.title.go_to_act(i);
             ask.push(Ask::Activate);
         }
         if let Some(d) = season_click {
@@ -788,7 +791,7 @@ impl App {
             ask.push(Ask::Season(d));
         }
         if let Some(i) = chan_click {
-            self.tv.title.to_chan(i);
+            self.tv.title.go_to_chan(i);
             ctx.request_repaint();
         }
         let mut card = card;
@@ -796,7 +799,7 @@ impl App {
             card = i;
             self.tv.title.spot = Spot::Cards;
             if let Some((c, _)) = chan {
-                self.tv.title.to_card(c, i);
+                self.tv.title.go_to_card(c, i);
             }
             ask.push(Ask::Activate);
         }
@@ -818,11 +821,13 @@ impl App {
                             .unwrap_or(0);
                         let nav = &mut self.tv.title;
                         (nav.season, nav.browsed) = (Some(*s), true);
-                        nav.to_card(Chan::Episodes, first);
+                        nav.go_to_card(Chan::Episodes, first);
                     }
                 }
                 Ask::Menu => {
-                    if let Some(s) = card_under.filter(|_| on_similar).and_then(|i| similar.get(i))
+                    if let Some(s) = card_under
+                        .filter(|_| on_similar)
+                        .and_then(|i| similar.get(i))
                     {
                         self.tv_menu_open(s.clone(), "");
                     }
@@ -1078,7 +1083,8 @@ impl App {
             } else {
                 tr!("{count} sources")
             };
-            let more = Some(tr!("Checking your providers…")).filter(|_| self.more_sources);
+            let checking = tr!("Checking your providers…");
+            let more = self.more_sources.then_some(checking);
             let more = more.map(str::to_owned).or_else(|| self.silence());
             count + &more.map_or(String::new(), |s| format!(" \u{b7} {s}"))
         };
@@ -1224,13 +1230,20 @@ mod tests {
         let people = ["Anna", "Bruno", "Carla"];
         let with_director = ["Zoe", "Anna", "Bruno", "Carla"];
         let name = |of: &[&str], chan, i: usize| {
-            (chan == Chan::Cast).then(|| of.get(i).map(|n| n.to_string())).flatten()
+            (chan == Chan::Cast)
+                .then(|| of.get(i).map(|n| n.to_string()))
+                .flatten()
         };
         let first = [(Chan::Cast, 3), (Chan::Similar, 9)];
         let mut nav = TitleNav::default();
         // Before the remote goes there the first row is on show, whichever that is.
         nav.stand(&[Act::Play], &first, |c, i| name(&people, c, i));
-        let all = [(Chan::Episodes, 8), (Chan::Trailers, 2), (Chan::Cast, 4), (Chan::Similar, 9)];
+        let all = [
+            (Chan::Episodes, 8),
+            (Chan::Trailers, 2),
+            (Chan::Cast, 4),
+            (Chan::Similar, 9),
+        ];
         nav.settle(&[Act::Play], &all, |_, _| None);
         assert_eq!(nav.chan, 0);
         // On the second person of the cast.
@@ -1238,7 +1251,9 @@ mod tests {
         walk(&mut nav, &first, false, &[TvKey::Down, TvKey::Right]);
         nav.stand(&[Act::Play], &first, |c, i| name(&people, c, i));
         nav.settle(&[Act::Play], &all, |c, n| {
-            (c == Chan::Cast).then(|| with_director.iter().position(|p| *p == n)).flatten()
+            (c == Chan::Cast)
+                .then(|| with_director.iter().position(|p| *p == n))
+                .flatten()
         });
         assert_eq!((nav.chan, nav.cards[&Chan::Cast]), (2, 2));
     }
@@ -1254,7 +1269,12 @@ mod tests {
         assert!(nav.goes_on_to(Some("tt1:2:1")) && nav.season.is_none());
         // Along the row, or in another season, it is where the viewer took it.
         let chans = [(Chan::Episodes, 10), (Chan::Cast, 5)];
-        walk(&mut nav, &chans, false, &[TvKey::Down, TvKey::Down, TvKey::Right]);
+        walk(
+            &mut nav,
+            &chans,
+            false,
+            &[TvKey::Down, TvKey::Down, TvKey::Right],
+        );
         assert!(!nav.browsed, "the cast is no episode");
         assert!(nav.goes_on_to(Some("tt1:2:2")));
         walk(&mut nav, &chans, false, &[TvKey::Up, TvKey::Right]);

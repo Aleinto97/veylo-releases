@@ -146,9 +146,9 @@ impl HdrLayer {
         let mut stage = core.stage.take();
         // The window went back to a decoder or the Surface was replaced; or the stream's signal
         // changed: a new output.
-        let stale = stage.as_ref().is_some_and(|s| {
-            !provider.valid(s.window.token) || s.output.0.signal() != signal
-        });
+        let stale = stage
+            .as_ref()
+            .is_some_and(|s| !provider.valid(s.window.token) || s.output.0.signal() != signal);
         if stale {
             core.stage = stage.take();
             leave(core);
@@ -233,9 +233,10 @@ impl HdrLayer {
     /// frame's turn, or the picture's own.)
     pub fn tick(&self) -> bool {
         let mut core = self.core();
-        let revoked = core.stage.as_ref().is_some_and(|s| {
-            policy::display_surface().is_none_or(|p| !p.valid(s.window.token))
-        });
+        let revoked = core
+            .stage
+            .as_ref()
+            .is_some_and(|s| policy::display_surface().is_none_or(|p| !p.valid(s.window.token)));
         if revoked {
             return leave(core);
         }

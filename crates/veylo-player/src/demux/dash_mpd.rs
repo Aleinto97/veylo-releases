@@ -1573,7 +1573,10 @@ mod tests {
             );
             let m = parse_mpd(&xml).unwrap();
             let p = &m.periods[0];
-            let (a, r) = (&p.adaptation_sets[0], &p.adaptation_sets[0].representations[0]);
+            let (a, r) = (
+                &p.adaptation_sets[0],
+                &p.adaptation_sets[0].representations[0],
+            );
             expand_segments(&m, p, a, r).len()
         };
         assert_eq!(of("PT600.6S", 2002), 300);

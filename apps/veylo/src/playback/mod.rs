@@ -11,10 +11,10 @@ pub mod fallback;
 pub mod lifecycle;
 pub mod stats;
 
-pub use config::{build_engine_config, PlaybackConfig, DISK_CACHE_BYTES, PARALLEL_CONNECTIONS};
-pub use extras::{prewarm_blocking, prewarm_next, PREWARM_BYTES};
+pub use config::{build_engine_config, PlaybackConfig};
+pub use extras::prewarm_next;
 pub use fallback::{
     classify_error, redact_message, should_try_next_source, source_is_spent, ErrorKind,
 };
-pub use lifecycle::{DeferredTrim, OpenTicket, TEARDOWN_TRIM_DELAY};
+pub use lifecycle::{DeferredTrim, OpenTicket};
 pub use stats::{HostCounters, VideoOutput};

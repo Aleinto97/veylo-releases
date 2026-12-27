@@ -17,7 +17,12 @@ extern "C" {
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
     fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
-    fn class_addMethod(class: Id, name: Sel, body: unsafe extern "C" fn(), types: *const c_char) -> i8;
+    fn class_addMethod(
+        class: Id,
+        name: Sel,
+        body: unsafe extern "C" fn(),
+        types: *const c_char,
+    ) -> i8;
     fn objc_registerClassPair(class: Id);
 }
 #[allow(non_upper_case_globals)]
@@ -50,7 +55,11 @@ pub fn listen() {
     // SAFETY: plain runtime calls on the main thread; the class is registered once and its one
     // object lives as long as the process (the notification centre keeps no reference to it).
     unsafe {
-        let class = objc_allocateClassPair(objc_getClass(c"NSObject".as_ptr()), c"VeyloLinks".as_ptr(), 0);
+        let class = objc_allocateClassPair(
+            objc_getClass(c"NSObject".as_ptr()),
+            c"VeyloLinks".as_ptr(),
+            0,
+        );
         if class.is_null() {
             return;
         }
@@ -60,11 +69,23 @@ pub fn listen() {
         let add = |name: &CStr, body: Body, types: &CStr| {
             class_addMethod(class, sel_registerName(name.as_ptr()), body, types.as_ptr())
         };
-        add(c"launching:", std::mem::transmute::<unsafe extern "C" fn(Id, Sel, Id), Body>(launching), c"v@:@");
-        add(c"opened:reply:", std::mem::transmute::<unsafe extern "C" fn(Id, Sel, Id, Id), Body>(opened), c"v@:@@");
+        add(
+            c"launching:",
+            std::mem::transmute::<unsafe extern "C" fn(Id, Sel, Id), Body>(launching),
+            c"v@:@",
+        );
+        add(
+            c"opened:reply:",
+            std::mem::transmute::<unsafe extern "C" fn(Id, Sel, Id, Id), Body>(opened),
+            c"v@:@@",
+        );
         objc_registerClassPair(class);
         let ours = msg!(Id, msg!(Id, class, c"alloc"), c"init");
-        let centre = msg!(Id, objc_getClass(c"NSNotificationCenter".as_ptr()), c"defaultCenter");
+        let centre = msg!(
+            Id,
+            objc_getClass(c"NSNotificationCenter".as_ptr()),
+            c"defaultCenter"
+        );
         msg!(
             (), centre, c"addObserver:selector:name:object:",
             Id: ours,
@@ -75,7 +96,11 @@ pub fn listen() {
     }
 }
 unsafe extern "C" fn launching(this: Id, _: Sel, _: Id) {
-    let events = msg!(Id, objc_getClass(c"NSAppleEventManager".as_ptr()), c"sharedAppleEventManager");
+    let events = msg!(
+        Id,
+        objc_getClass(c"NSAppleEventManager".as_ptr()),
+        c"sharedAppleEventManager"
+    );
     msg!(
         (), events, c"setEventHandler:andSelector:forEventClass:andEventID:",
         Id: this,

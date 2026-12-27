@@ -37,7 +37,9 @@ impl std::error::Error for Notice {}
 pub fn reason(failure: &anyhow::Error) -> Option<&'static str> {
     let notice = failure.downcast_ref::<Notice>()?;
     if notice.0 == "short" {
-        return Some(tr!("This source has only a short clip in the film\u{2019}s place."));
+        return Some(tr!(
+            "This source has only a short clip in the film\u{2019}s place."
+        ));
     }
     Some(backend::no_source_message(Some(notice.0)))
 }
@@ -131,8 +133,7 @@ pub fn open_first<T>(
                 let wrong = source.in_language.is_none()
                     && language.is_some_and(|l| lacks_language(&tracks(&opened), l));
                 let next = sources.next_after(at, claims).filter(|_| wrong);
-                let last =
-                    next.is_none() || turn + 1 == MOST_OPENS || started.elapsed() >= limit;
+                let last = next.is_none() || turn + 1 == MOST_OPENS || started.elapsed() >= limit;
                 if !wrong || last && without.is_none() {
                     return Ok(opened);
                 }

@@ -29,10 +29,8 @@ pub(super) const TARGET_NITS_STEPS: [f32; 10] =
     [100., 150., 203., 250., 300., 400., 500., 600., 800., 1000.];
 
 /// SDR output gamuts (`backend::Settings::rust_output_gamut`; the first one is `auto` too).
-pub(crate) const OUTPUT_GAMUTS: [(&str, &str); 2] = [
-    ("bt709", word!("Rec.709")),
-    ("p3", word!("Display P3")),
-];
+pub(crate) const OUTPUT_GAMUTS: [(&str, &str); 2] =
+    [("bt709", word!("Rec.709")), ("p3", word!("Display P3"))];
 
 pub(super) fn tone_map_display(key: &str) -> &'static str {
     TONE_MAPS
@@ -1160,7 +1158,14 @@ pub(super) fn sheet(
     // OK held a moment too long opened the panel and must not press its first row too.
     ctx.input_mut(|i| {
         let held = |e: &egui::Event| {
-            matches!(e, egui::Event::Key { key: Key::Enter | Key::Space, repeat: true, .. })
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Enter | Key::Space,
+                    repeat: true,
+                    ..
+                }
+            )
         };
         i.events.retain(|e| !held(e));
     });
@@ -1260,27 +1265,28 @@ pub(super) fn sheet(
     let wide_id = menu_id.with("wide");
     let known = ctx.data(|d| d.get_temp::<(usize, f32, f32)>(wide_id));
     let known = known.filter(|(n, at, _)| rows.len() >= LONG && *n == rows.len() && *at == u);
-    let measure = || rows
-        .iter()
-        .map(|r| match &r.kind {
-            Row::Head | Row::Note => 0.,
-            Row::Pick { sub, .. } => {
-                let sub_w = sub.as_ref().map_or(0., |s| {
-                    width_of(ctx, s, &egui::FontId::proportional(13. * u))
-                });
-                width_of(ctx, &r.label, &label_font).max(sub_w) + 86. * u
-            }
-            Row::Step { .. } => width_of(ctx, &r.label, &small) + 186. * u,
-            Row::Toggle { .. } => width_of(ctx, &r.label, &small) + 110. * u,
-            Row::Swatches { .. } => width_of(ctx, &r.label, &small) + 164. * u,
-            Row::Line(v) => width_of(ctx, v, &strong(14.5 * u)) + 136. * u,
-            Row::Keys(k) => {
-                width_of(ctx, k, &strong(12.5 * u))
-                    + width_of(ctx, &r.label, &egui::FontId::proportional(13.5 * u))
-                    + 64. * u
-            }
-        })
-        .fold(width_of(ctx, title, &head(20. * u)) + 100. * u, f32::max);
+    let measure = || {
+        rows.iter()
+            .map(|r| match &r.kind {
+                Row::Head | Row::Note => 0.,
+                Row::Pick { sub, .. } => {
+                    let sub_w = sub.as_ref().map_or(0., |s| {
+                        width_of(ctx, s, &egui::FontId::proportional(13. * u))
+                    });
+                    width_of(ctx, &r.label, &label_font).max(sub_w) + 86. * u
+                }
+                Row::Step { .. } => width_of(ctx, &r.label, &small) + 186. * u,
+                Row::Toggle { .. } => width_of(ctx, &r.label, &small) + 110. * u,
+                Row::Swatches { .. } => width_of(ctx, &r.label, &small) + 164. * u,
+                Row::Line(v) => width_of(ctx, v, &strong(14.5 * u)) + 136. * u,
+                Row::Keys(k) => {
+                    width_of(ctx, k, &strong(12.5 * u))
+                        + width_of(ctx, &r.label, &egui::FontId::proportional(13.5 * u))
+                        + 64. * u
+                }
+            })
+            .fold(width_of(ctx, title, &head(20. * u)) + 100. * u, f32::max)
+    };
     let need = known.map_or_else(measure, |k| k.2);
     ctx.data_mut(|d| d.insert_temp(wide_id, (rows.len(), u, need)));
     let sheet_w = need.clamp((300. * u).min(max_w), max_w);

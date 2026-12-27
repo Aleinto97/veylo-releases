@@ -557,7 +557,7 @@ impl App {
             if let Some(at) = lights.sent.take() {
                 p.go_to(at);
             }
-            if p.held() && !p.shown() {
+            if p.held() && !p.has_shown() {
                 lights.blank += ctx.input(|i| i.stable_dt).min(0.1);
                 if lights.blank > BLANK {
                     // It shows nothing while it stands: better heard than not seen.
@@ -568,16 +568,16 @@ impl App {
         let player = self.player.as_ref().filter(|_| opened);
         if lights.covers() && !self.opening {
             match player {
-                Some(p) if p.shown() && lights.tells() => lights.at(Step::Shown),
+                Some(p) if p.has_shown() && lights.tells() => lights.at(Step::Shown),
                 Some(p) if p.plays() => lights.open(true),
                 // Its first picture is there and does not move yet.
-                Some(p) if p.shown() => lights.at(Step::Shown),
+                Some(p) if p.has_shown() => lights.at(Step::Shown),
                 Some(p) if p.waits() => {}
                 _ => lights.open(false),
             }
         }
         if let Some(prints) = lights.prints.as_mut() {
-            prints.near = player.is_some_and(|p| p.shown());
+            prints.near = player.is_some_and(|p| p.has_shown());
         }
         let stands = player.and_then(|p| p.stands(ctx));
         let stand = stands.map_or(Stand::Coming, Stand::Here);

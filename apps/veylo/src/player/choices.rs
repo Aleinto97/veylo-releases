@@ -287,7 +287,15 @@ fn safe_text(raw: &str, max: usize) -> Option<String> {
 fn release_text(raw: &str, max: usize) -> Option<String> {
     let line = one_line(raw, usize::MAX)?;
     let lower = line.to_ascii_lowercase();
-    let secret = ["://", "www.", "token=", "apikey", "api_key", "key=", "password="];
+    let secret = [
+        "://",
+        "www.",
+        "token=",
+        "apikey",
+        "api_key",
+        "key=",
+        "password=",
+    ];
     if secret.iter().any(|s| lower.contains(s)) || has_token_run(&line) {
         return None;
     }

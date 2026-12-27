@@ -879,8 +879,12 @@ impl FormatSpec {
             key: c"av1C",
             atom: av1c,
         };
-        let dims = sequence_header
-            .map(|s| (s.max_frame_width_minus_1 + 1, s.max_frame_height_minus_1 + 1));
+        let dims = sequence_header.map(|s| {
+            (
+                s.max_frame_width_minus_1 + 1,
+                s.max_frame_height_minus_1 + 1,
+            )
+        });
         Self::finish(track, source, dims, bit_depth, 0, signal)
     }
 
@@ -1018,7 +1022,10 @@ impl Fortune {
         };
         if self.again >= tries {
             Cure::GiveUp
-        } else if self.last.is_some_and(|t| now.saturating_duration_since(t) < Self::APART) {
+        } else if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::APART)
+        {
             Cure::Later
         } else {
             self.again += 1;
@@ -1808,7 +1815,11 @@ pub(super) mod imp {
                 cf_set(
                     &decoder_spec,
                     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-                    if hardware { kCFBooleanTrue } else { kCFBooleanFalse },
+                    if hardware {
+                        kCFBooleanTrue
+                    } else {
+                        kCFBooleanFalse
+                    },
                 );
             }
             let attributes = cf_dictionary()?;
@@ -2024,8 +2035,7 @@ pub(super) mod imp {
                 reorder_depth: 0,
                 track_signal: ColorSignal::from_track(track),
                 light: StreamLight::default(),
-                dolby_vision_ipt: track.dolby_vision_ipt()
-                    && track.codec == VideoCodec::Hevc,
+                dolby_vision_ipt: track.dolby_vision_ipt() && track.codec == VideoCodec::Hevc,
                 need_keyframe: true,
                 skip_rasl: false,
                 seek_floor: None,
@@ -2253,7 +2263,11 @@ pub(super) mod imp {
 
         /// The format a VP9 or AV1 keyframe says it has.
         fn follow_keyframe(&mut self, now: FormatSpec) {
-            if self.spec.as_ref().is_none_or(|spec| spec.differs_from(&now)) {
+            if self
+                .spec
+                .as_ref()
+                .is_none_or(|spec| spec.differs_from(&now))
+            {
                 self.set_spec(now, false);
             }
         }
@@ -2268,7 +2282,11 @@ pub(super) mod imp {
                 .map_or(packet.is_keyframe, |h| h.is_keyframe());
             if let Some(h) = header.as_ref().filter(|h| h.is_keyframe()) {
                 let vpcc = vpcc_from_keyframe(h, &self.track);
-                self.follow_keyframe(FormatSpec::vp9(&self.track, vpcc, Some((h.width, h.height))));
+                self.follow_keyframe(FormatSpec::vp9(
+                    &self.track,
+                    vpcc,
+                    Some((h.width, h.height)),
+                ));
             }
             Prepared {
                 sample: Cow::Borrowed(&packet.data),
@@ -2359,7 +2377,11 @@ pub(super) mod imp {
             if let Some(status) = lost {
                 self.lose_session(status);
             } else if bad.suspicious() && !std::mem::replace(&mut self.renewed, true) {
-                log::warn!("{}: {} bad pictures in a row; a new session", self.name, bad.pictures);
+                log::warn!(
+                    "{}: {} bad pictures in a row; a new session",
+                    self.name,
+                    bad.pictures
+                );
                 self.session = None;
                 self.need_keyframe = true;
             }
@@ -2524,7 +2546,10 @@ pub(super) mod imp {
             let sent = Submitted {
                 pts_secs: packet.pts_secs,
                 keyframe,
-                signal: ColorSignal { hdr_metadata: self.light.metadata, ..signal },
+                signal: ColorSignal {
+                    hdr_metadata: self.light.metadata,
+                    ..signal
+                },
             };
             self.make_room().sent.insert(seq, sent);
             let flags = DECODE_ASYNC | if hide { DECODE_DO_NOT_OUTPUT } else { 0 };
@@ -2601,7 +2626,10 @@ pub(super) mod imp {
         /// The picture still in its pixel buffer: nothing is locked or
         /// copied, the buffer is kept alive by the frame.
         fn to_zero_copy(&self, picture: Decoded) -> Result<ZeroCopyFrame> {
-            let Decoded { packet, buffer: buf } = picture;
+            let Decoded {
+                packet,
+                buffer: buf,
+            } = picture;
             let code = buf.pixel_format();
             let (format, range) = buf.layout().ok_or_else(|| {
                 hw_err(format!(
@@ -2668,7 +2696,10 @@ pub(super) mod imp {
 
         /// [`Self::collect`] handed on as it is.
         fn zero_copy_frames(&self, ready: Vec<Decoded>) -> Result<Vec<ZeroCopyFrame>> {
-            ready.into_iter().map(|picture| self.to_zero_copy(picture)).collect()
+            ready
+                .into_iter()
+                .map(|picture| self.to_zero_copy(picture))
+                .collect()
         }
 
         /// Decode one packet; the pictures that are ready, in their pixel
@@ -3190,7 +3221,10 @@ mod tests {
             )
         };
         let now = vp9(0, 8, 41, (1920, 1080));
-        assert!(!now.differs_from(&vp9(0, 8, 31, (1920, 1080))), "only the level");
+        assert!(
+            !now.differs_from(&vp9(0, 8, 31, (1920, 1080))),
+            "only the level"
+        );
         assert!(now.differs_from(&vp9(0, 8, 31, (1280, 720))));
         assert!(now.differs_from(&vp9(2, 10, 41, (1920, 1080))));
 
@@ -3200,7 +3234,10 @@ mod tests {
         assert_eq!((hd.width, hd.height), (1920, 1080));
         assert!(!hd.differs_from(&hd.clone()));
         let mut small = header.clone();
-        (small.max_frame_width_minus_1, small.max_frame_height_minus_1) = (1279, 719);
+        (
+            small.max_frame_width_minus_1,
+            small.max_frame_height_minus_1,
+        ) = (1279, 719);
         assert!(hd.differs_from(&FormatSpec::av1(&t, av1c, Some(&small))));
     }
 

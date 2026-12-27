@@ -35,7 +35,12 @@ pub fn ask() {
     let _ = std::thread::Builder::new()
         .name("veylo-panel".into())
         .spawn(|| {
-            if !send(CONFIGS, &json!({ "configNames": [HDR, DOLBY_VISION] }), on_configs, false) {
+            if !send(
+                CONFIGS,
+                &json!({ "configNames": [HDR, DOLBY_VISION] }),
+                on_configs,
+                false,
+            ) {
                 log_line("the television does not say what its panel shows");
             }
         });
@@ -71,19 +76,31 @@ mod tests {
         let said = |configs: Value| read(&json!({ "returnValue": true, "configs": configs }));
         assert_eq!(
             said(json!({ HDR: true, DOLBY_VISION: true })),
-            Some(Panel { hdr: true, dolby_vision: true })
+            Some(Panel {
+                hdr: true,
+                dolby_vision: true
+            })
         );
         // An UHD set without Dolby Vision.
         assert_eq!(
             said(json!({ HDR: true, DOLBY_VISION: false })),
-            Some(Panel { hdr: true, dolby_vision: false })
+            Some(Panel {
+                hdr: true,
+                dolby_vision: false
+            })
         );
         // One that knows only the first name, or none, or does not answer.
         assert_eq!(
             said(json!({ HDR: false })),
-            Some(Panel { hdr: false, dolby_vision: true })
+            Some(Panel {
+                hdr: false,
+                dolby_vision: true
+            })
         );
         assert_eq!(said(json!({})), None);
-        assert_eq!(read(&json!({ "returnValue": false, "errorCode": -1 })), None);
+        assert_eq!(
+            read(&json!({ "returnValue": false, "errorCode": -1 })),
+            None
+        );
     }
 }

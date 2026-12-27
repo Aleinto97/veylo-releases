@@ -382,7 +382,12 @@ impl UnderLayer {
                 drop(frame);
                 Shown::Skipped { zero_copy }
             }
-            Err(_) if core.renderer.as_ref().is_some_and(D3d11Renderer::waits_for_driver) => {
+            Err(_)
+                if core
+                    .renderer
+                    .as_ref()
+                    .is_some_and(D3d11Renderer::waits_for_driver) =>
+            {
                 // It is back in a few seconds, or another device takes its place then.
                 drop(core);
                 Shown::Skipped { zero_copy }

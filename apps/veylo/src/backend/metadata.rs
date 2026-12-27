@@ -33,7 +33,9 @@ pub(super) fn bp_ranked(id: &str) -> bool {
 }
 /// Whether the shelf of this name is one of the Top 10 ones.
 pub fn is_top_ten(name: &str) -> bool {
-    BP_CHARTS.iter().any(|(_, id, title)| *title == name && bp_ranked(id))
+    BP_CHARTS
+        .iter()
+        .any(|(_, id, title)| *title == name && bp_ranked(id))
 }
 
 pub fn better_posters_on() -> bool {
@@ -978,9 +980,8 @@ pub async fn missing_stills(m: &Media, episodes: Vec<super::Episode>) -> HashMap
     for season in seasons {
         let stills = season_stills(m, season).await;
         let of_season = bare.iter().filter(|e| e.season == season);
-        found.extend(
-            of_season.filter_map(|e| Some((e.id.clone(), stills.get(&e.number)?.clone()))),
-        );
+        found
+            .extend(of_season.filter_map(|e| Some((e.id.clone(), stills.get(&e.number)?.clone()))));
     }
     found
 }

@@ -2022,8 +2022,7 @@ impl Inner {
         let waiting = |ring: &SampleRing| until.saturating_sub(ring.read_pos()) as usize;
         if rs.behind > 0 {
             let over = rs.behind.min((waiting(&self.ring) / ch) as u64);
-            self.ring
-                .skip_to(self.ring.read_pos() + over * ch as u64);
+            self.ring.skip_to(self.ring.read_pos() + over * ch as u64);
             rs.behind -= over;
         }
         let spare = rs.queue.capacity() - rs.queue.len();
@@ -2774,13 +2773,10 @@ fn reopen_format(
     others.sort_by_key(|&ch| (ch.abs_diff(queue_channels), ch));
     counts.extend(others);
     let default_rate = default.map(|(_, rate)| rate);
-    counts
-        .into_iter()
-        .filter(|&ch| ch > 0)
-        .find_map(|ch| {
-            let keep_own = cfg!(target_os = "macos");
-            reopen_rate(ranges, ch, current_rate, default_rate, keep_own).map(|r| (ch, r))
-        })
+    counts.into_iter().filter(|&ch| ch > 0).find_map(|ch| {
+        let keep_own = cfg!(target_os = "macos");
+        reopen_rate(ranges, ch, current_rate, default_rate, keep_own).map(|r| (ch, r))
+    })
 }
 
 /// Rebuild the stream for an existing `inner` (after a stream error, or
@@ -3097,11 +3093,9 @@ impl AudioOutput {
             render_inner.render(buf, latency);
         };
         let backend = match backend {
-            AndroidBackend::AAudio => OutputBackend::AAudio(aaudio::AAudioStream::open(
-                device_rate,
-                channels,
-                render,
-            )?),
+            AndroidBackend::AAudio => {
+                OutputBackend::AAudio(aaudio::AAudioStream::open(device_rate, channels, render)?)
+            }
             AndroidBackend::OpenSlEs => OutputBackend::OpenSlEs(opensles::OpenSlStream::open(
                 device_rate,
                 channels,
@@ -3159,11 +3153,7 @@ impl AudioOutput {
     }
 
     #[cfg(not(any(target_os = "android", feature = "webos")))]
-    fn open_cpal(
-        sample_rate: u32,
-        clock: Arc<MasterClock>,
-        want_channels: u16,
-    ) -> Result<Self> {
+    fn open_cpal(sample_rate: u32, clock: Arc<MasterClock>, want_channels: u16) -> Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Arc<Inner>>>();
         let (stop_tx, cmd_rx) = mpsc::channel::<CpalCmd>();
         let reopen_tx = stop_tx.clone();
@@ -3271,7 +3261,13 @@ impl AudioOutput {
     pub fn set_paused(&self, paused: bool) {
         self.inner.set_paused(paused);
         #[cfg(not(any(target_os = "android", feature = "webos")))]
-        if let (false, OutputBackend::Cpal { stop: Some(tell), .. }) = (paused, &self.backend) {
+        if let (
+            false,
+            OutputBackend::Cpal {
+                stop: Some(tell), ..
+            },
+        ) = (paused, &self.backend)
+        {
             let _ = tell.send(CpalCmd::Wake);
         }
         #[cfg(target_os = "linux")]
@@ -4008,7 +4004,10 @@ mod tests {
             inner.push(&frame).unwrap();
         };
         (0..20).for_each(push);
-        assert!(inner.buffered_secs() > 1.9, "the device may be slow to begin");
+        assert!(
+            inner.buffered_secs() > 1.9,
+            "the device may be slow to begin"
+        );
         std::thread::sleep(std::time::Duration::from_millis(NO_DEVICE_MS + 50));
         (20..600).for_each(push);
         let left = inner.buffered_secs();
@@ -4585,7 +4584,11 @@ mod tests {
     fn device_buffer_is_fixed_within_the_supported_range() {
         use cpal::{BufferSize, SupportedBufferSize};
         assert_eq!(
-            device_buffer_size(&SupportedBufferSize::Range { min: 64, max: 8192 }, 48_000, false),
+            device_buffer_size(
+                &SupportedBufferSize::Range { min: 64, max: 8192 },
+                48_000,
+                false
+            ),
             BufferSize::Fixed(DEVICE_BUFFER_FRAMES)
         );
         assert_eq!(
@@ -4600,7 +4603,11 @@ mod tests {
             BufferSize::Fixed(2048)
         );
         assert_eq!(
-            device_buffer_size(&SupportedBufferSize::Range { min: 16, max: 256 }, 48_000, false),
+            device_buffer_size(
+                &SupportedBufferSize::Range { min: 16, max: 256 },
+                48_000,
+                false
+            ),
             BufferSize::Fixed(256)
         );
         assert_eq!(
@@ -5377,7 +5384,10 @@ mod tests {
         let two = [fixed(2, 32_000), fixed(2, 96_000), fixed(2, 44_100)];
         assert_eq!(reopen_rate(&two, 2, 48_000, None, false), Some(44_100));
         // A default the device cannot play in this layout is skipped.
-        assert_eq!(reopen_rate(&two, 2, 48_000, Some(22_050), false), Some(44_100));
+        assert_eq!(
+            reopen_rate(&two, 2, 48_000, Some(22_050), false),
+            Some(44_100)
+        );
         // Per channel count: none of that count, no rate (`reopen_format`
         // then tries another count).
         assert_eq!(
@@ -5598,7 +5608,13 @@ mod tests {
     #[test]
     fn untouched_sound_leaves_as_it_came() {
         let inner = Inner::new(48_000, 48_000, 2, running_clock());
-        let loud = |t: f64| if (t * 48_000.0).round() as usize % 7 == 0 { 1.0 } else { -0.95 };
+        let loud = |t: f64| {
+            if (t * 48_000.0).round() as usize % 7 == 0 {
+                1.0
+            } else {
+                -0.95
+            }
+        };
         inner.push(&wave(0.0, 0.5, 2, loud)).unwrap();
         let mut out = vec![0.0f32; 4800 * 2];
         inner.render(&mut out, 0.0);
@@ -5673,7 +5689,9 @@ mod tests {
         let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
         let tone = |t: f64| (0.05 * (std::f64::consts::TAU * 200.0 * t).sin()) as f32;
         for k in 0..60 {
-            inner.push(&wave(f64::from(k) * 0.025, 0.025, 2, tone)).unwrap();
+            inner
+                .push(&wave(f64::from(k) * 0.025, 0.025, 2, tone))
+                .unwrap();
         }
         let mut out = vec![0.0f32; 480 * 2];
         let mut heard: Vec<f32> = Vec::new();
@@ -5694,7 +5712,9 @@ mod tests {
         play(60, &mut heard);
         let peak = |from: f64, to: f64| {
             let at = |t: f64| (t * 48_000.0) as usize;
-            heard[at(from)..at(to)].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+            heard[at(from)..at(to)]
+                .iter()
+                .fold(0.0f32, |m, s| m.max(s.abs()))
         };
         assert!((peak(0.1, 0.3) - 0.05).abs() < 1e-3, "{}", peak(0.1, 0.3));
         let (at_once, then) = (peak(0.45, 0.5), peak(0.7, 0.8));
@@ -5728,7 +5748,9 @@ mod tests {
             let inner = Inner::new(48_000, 48_000, 2, running_clock());
             inner.set_dsp(eq(6.0));
             for k in 0..50 {
-                inner.push(&wave(f64::from(k) * 0.02, 0.02, 2, sound)).unwrap();
+                inner
+                    .push(&wave(f64::from(k) * 0.02, 0.02, 2, sound))
+                    .unwrap();
             }
             let mut heard = Vec::new();
             let mut out = vec![0.0f32; 480 * 2];
@@ -5771,7 +5793,7 @@ mod tests {
                 .collect();
             // The clock runs on while the machine does something else, and
             // what is late by then is left out: such a run tells nothing.
-            (began.elapsed() < Duration::from_millis(9)).then_some(blocks)
+            (began.elapsed() < std::time::Duration::from_millis(9)).then_some(blocks)
         };
         for from in [100.0, 0.0] {
             let blocks = (0..500).find_map(|_| begin(from)).expect("a quiet moment");
@@ -5793,7 +5815,11 @@ mod tests {
         let mut rs = inner.lock_render();
         inner.take_from_ring(&mut rs);
         // As if the callback were interrupted here.
-        assert!(inner.buffered_secs() >= 0.9 - 1e-9, "{}", inner.buffered_secs());
+        assert!(
+            inner.buffered_secs() >= 0.9 - 1e-9,
+            "{}",
+            inner.buffered_secs()
+        );
     }
 
     #[test]

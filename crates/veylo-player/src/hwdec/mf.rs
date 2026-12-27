@@ -66,9 +66,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MIN_MASTERING_LUMINANCE,
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS,
-    MF_SA_D3D11_SHARED_WITHOUT_MUTEX,
-    MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_SA_D3D11_SHARED_WITHOUT_MUTEX, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT,
+    MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -236,10 +235,11 @@ impl MfApi {
     /// ones.
     fn decoders(&self, subtype: &GUID) -> Result<Decoders> {
         let asynchronous = if async_allowed() {
-            self.enumerate(subtype, MAKERS_DECODERS).unwrap_or_else(|e| {
-                log::debug!("mf: no hardware decoder list: {e}");
-                Vec::new()
-            })
+            self.enumerate(subtype, MAKERS_DECODERS)
+                .unwrap_or_else(|e| {
+                    log::debug!("mf: no hardware decoder list: {e}");
+                    Vec::new()
+                })
         } else {
             Vec::new()
         };
@@ -415,7 +415,11 @@ pub fn decodes() -> Result<DecodeCaps> {
     let av1 = D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0;
     Ok(DecodeCaps {
         // Baseline, Main and High, says its documentation.
-        h264: codec(MFVideoFormat_H264, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, None),
+        h264: codec(
+            MFVideoFormat_H264,
+            D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+            None,
+        ),
         hevc: codec(
             MFVideoFormat_HEVC,
             D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
@@ -434,11 +438,7 @@ pub fn decodes() -> Result<DecodeCaps> {
 
 /// The largest pictures the graphics chip decodes with `profile` into
 /// `format`.
-fn chip_takes(
-    chip: &ID3D11VideoDevice,
-    profile: &GUID,
-    format: DXGI_FORMAT,
-) -> Option<MaxPicture> {
+fn chip_takes(chip: &ID3D11VideoDevice, profile: &GUID, format: DXGI_FORMAT) -> Option<MaxPicture> {
     // SAFETY: plain queries of a live device.
     let knows = unsafe { chip.CheckVideoDecoderFormat(profile, format) };
     if !knows.is_ok_and(|yes| yes.as_bool()) {
@@ -567,7 +567,10 @@ pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecod
 /// Why Windows' decoders cannot take what the container says of `track`.
 fn refused_config(track: &VideoTrackInfo) -> Option<String> {
     let units = TrackUnits::of(track).ok()?;
-    let mut sequences = units.nals.iter().filter_map(|nal| Sequence::of(&track.codec, nal));
+    let mut sequences = units
+        .nals
+        .iter()
+        .filter_map(|nal| Sequence::of(&track.codec, nal));
     sequences.find_map(|s| s.refusal(&track.codec))
 }
 
@@ -952,7 +955,10 @@ impl MfVideoDecoder {
             return false;
         }
         // SAFETY: COM call on the live transform; 0 takes the device away.
-        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0) };
+        let _ = unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0)
+        };
         self.dxva = None;
         self.hardware = false;
         self.texture_out = false;
@@ -1925,7 +1931,7 @@ impl MfVideoDecoder {
             return Err(self.refusal());
         }
         let prefix: &[u8] = if headers { &self.headers } else { &[] };
-        if prefix.is_empty() && body.len() == 0 {
+        if prefix.is_empty() && body.is_empty() {
             return Ok(());
         }
         let sample = self.make_sample(prefix, &body, packet)?;
@@ -2397,7 +2403,10 @@ impl VideoDecoder for MfVideoDecoder {
             }
         }
         // SAFETY: as above.
-        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
+        let _ = unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+        };
         self.drained = false;
         self.restarted = false;
         self.discontinuity = true;

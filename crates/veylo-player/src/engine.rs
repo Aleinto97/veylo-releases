@@ -56,9 +56,9 @@ use crate::stills::StillSource;
 use crate::subs::{pace::Pace, SubtitleEngine};
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
-    AudioTrackInfo, ChapterInfo, ColorSpace, Demuxer, LineIndex, MediaInfo, Packet, PixelFormat, PlayerError,
-    Result, Spoken, StyledSubtitle, SubtitleBitmap, SubtitleTrackInfo, TrackKind, TransferFunction,
-    VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
+    AudioTrackInfo, ChapterInfo, ColorSpace, Demuxer, LineIndex, MediaInfo, Packet, PixelFormat,
+    PlayerError, Result, Spoken, StyledSubtitle, SubtitleBitmap, SubtitleTrackInfo, TrackKind,
+    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
 
 mod again;
@@ -498,7 +498,7 @@ fn start_lead_bytes(
 fn source_byte_rate(measured: Option<f64>, content_length: u64, duration: f64) -> Option<f64> {
     let measured = measured.filter(|r| r.is_finite() && *r > 0.0);
     let whole = content_length > 0 && duration.is_finite() && duration > 0.0;
-    let average = whole.then(|| content_length as f64 / duration);
+    let average = whole.then_some(content_length as f64 / duration);
     match (measured, average) {
         (Some(m), Some(a)) => Some(m.max(a)),
         (m, a) => m.or(a),
@@ -1749,8 +1749,7 @@ fn build_worker_with(
         }
     };
     let (audio_dec, audio_out, audio_index) = (opened.dec, opened.out, opened.index);
-    let output_wanted =
-        (audio_dec.is_some() && audio_out.is_none()).then(|| (Instant::now(), 0));
+    let output_wanted = (audio_dec.is_some() && audio_out.is_none()).then(|| (Instant::now(), 0));
     let stills = still_source(&config, demuxer.as_ref(), http_stats.as_ref());
     let spoken = demuxer.spoken();
     let file = FilmFile::new(http_stats.as_ref(), local_source(&config));
@@ -1765,7 +1764,10 @@ fn build_worker_with(
             let mut config = config.clone();
             (config.start_secs, config.stream.quality) = (at, quality);
             let (demuxer, stats) = open_source(&config)?;
-            Ok((ReadAhead::around(demuxer, config.cancel.clone(), most), stats))
+            Ok((
+                ReadAhead::around(demuxer, config.cancel.clone(), most),
+                stats,
+            ))
         })
     };
     let reopen = remote.then(|| Arc::clone(&open_again));
@@ -3473,7 +3475,8 @@ impl Worker {
             st.codec = codec_label(&video.codec);
             st.width = video.width;
             st.height = video.height;
-            st.display_aspect = shown_aspect(video.width, video.height, video.sar, video.rotation_deg);
+            st.display_aspect =
+                shown_aspect(video.width, video.height, video.sar, video.rotation_deg);
             st.video_fps = nominal_fps(self.video_track.as_ref().map_or(video.fps, |t| t.fps));
             // Before the first picture: the host builds its shaders for them.
             let color = crate::bitstream::PictureColor::of_track(video);
@@ -3504,7 +3507,9 @@ impl Worker {
         if beyond {
             // This file is shorter than the one that place is from.
             let length = self.duration;
-            self.record_warning(format!("seek to {start:.3} s failed: the file has {length:.0} s"));
+            self.record_warning(format!(
+                "seek to {start:.3} s failed: the file has {length:.0} s"
+            ));
         }
         if beyond || !(start.is_finite() && start > 0.0) || start == begins {
             // Read on from here, however little the first seconds take: what
@@ -4138,7 +4143,11 @@ impl Worker {
     /// was left out on the way there ([`Demuxer::holes`]).
     fn place(&self) -> f64 {
         let at = self.position();
-        let passed = self.demuxer.holes().into_iter().filter(|(when, _)| *when <= at);
+        let passed = self
+            .demuxer
+            .holes()
+            .into_iter()
+            .filter(|(when, _)| *when <= at);
         let place = at + passed.map(|(_, secs)| secs).sum::<f64>();
         if self.duration > 0.0 {
             place.min(self.duration)
@@ -4171,7 +4180,9 @@ impl Worker {
         let start = self.pictures_ahead().map_or(1, |n| (n / 3).max(1));
         let video_ready = self.video_dec.is_none() || self.queue.len() >= start;
         let audio_ready = match (&self.audio_out, &self.audio_dec) {
-            (Some(out), Some(_)) => out.buffered_secs() >= AUDIO_PREROLL_SECS || self.sound_is_mute(),
+            (Some(out), Some(_)) => {
+                out.buffered_secs() >= AUDIO_PREROLL_SECS || self.sound_is_mute()
+            }
             _ => true,
         };
         // `wants_packet` stops reading at a full queue, so a full queue must
@@ -5224,11 +5235,7 @@ impl Worker {
     fn active_subtitle_all(
         &self,
         time_secs: f64,
-    ) -> (
-        Option<String>,
-        Vec<StyledSubtitle>,
-        Option<f64>,
-    ) {
+    ) -> (Option<String>, Vec<StyledSubtitle>, Option<f64>) {
         match self.shown_subs() {
             Some(engine) => {
                 let (text, regions) = engine.active_all_at(time_secs);
@@ -5665,7 +5672,10 @@ impl Worker {
     fn stream_ahead(&self) -> Option<(f64, bool)> {
         let read = self.last_video_read_pts.or(self.last_audio_read_pts);
         let read = read.unwrap_or_else(|| self.position());
-        let read_ones = self.reserves.iter().filter_map(|r| Some((r.loaded_to()?, r)));
+        let read_ones = self
+            .reserves
+            .iter()
+            .filter_map(|r| Some((r.loaded_to()?, r)));
         let (to, loading) = read_ones.fold((f64::INFINITY, false), |(least, any), (to, r)| {
             (to.min(least), any || r.is_loading())
         });
@@ -5701,15 +5711,19 @@ impl Worker {
     /// Bytes of the packets read for each second of film, once enough of them were.
     fn measured_byte_rate(&self) -> Option<f64> {
         let known = self.stream_span_secs >= MIN_BYTE_RATE_SPAN_SECS && self.stream_bytes > 0;
-        known.then(|| self.stream_bytes as f64 / self.stream_span_secs)
+        known.then_some(self.stream_bytes as f64 / self.stream_span_secs)
     }
 
     /// `prefetch_bytes` of HTTP read-ahead in media seconds at the
     /// stream's byte rate (0 until that is known).
     fn http_ahead_secs(&self, prefetch_bytes: u64) -> f64 {
-        let length = self.http_stats.as_ref().map_or(0, HttpStatsHandle::content_length);
+        let length = self
+            .http_stats
+            .as_ref()
+            .map_or(0, HttpStatsHandle::content_length);
         let measured = self.measured_byte_rate();
-        let Some(byte_rate) = measured.and_then(|m| source_byte_rate(Some(m), length, self.duration))
+        let Some(byte_rate) =
+            measured.and_then(|m| source_byte_rate(Some(m), length, self.duration))
         else {
             return 0.0;
         };
@@ -5907,7 +5921,11 @@ impl Worker {
     fn replace_silent_decoder(&mut self) -> bool {
         log::warn!(
             "no picture from the {} decoder in {} packets",
-            if self.using_hwdec { "hardware" } else { "software" },
+            if self.using_hwdec {
+                "hardware"
+            } else {
+                "software"
+            },
             self.silent_hw.packets
         );
         self.silent_hw.restart();
@@ -6156,7 +6174,9 @@ impl Worker {
         if let Some(floor) = self.seek_floor.take() {
             self.back_step = false;
             self.clear_decoder_seek_floor();
-            let last = self.last_video_read_pts.filter(|_| self.video_dec.is_some());
+            let last = self
+                .last_video_read_pts
+                .filter(|_| self.video_dec.is_some());
             if let Some(frame) = self.floor_holdback.take() {
                 self.queue.push_back(frame);
             } else if let Some(last) = last.filter(|t| t + SEEK_FLOOR_TOLERANCE_SECS < floor) {
@@ -6892,7 +6912,10 @@ impl Worker {
         self.next_subtitle_check = Instant::now() + SUBTITLE_REFRESH_INTERVAL;
         self.say_until(position);
         self.streamed_subs.trim_bitmap_cache(position);
-        let others = [self.external_subs.as_mut(), self.again.as_mut().map(|a| &mut a.subs)];
+        let others = [
+            self.external_subs.as_mut(),
+            self.again.as_mut().map(|a| &mut a.subs),
+        ];
         for subs in others.into_iter().flatten() {
             subs.trim_bitmap_cache(position);
         }
@@ -7622,7 +7645,8 @@ mod tests {
 
         fn live_end(&self) -> Option<f64> {
             let last = self.packets.iter().rfind(|p| p.kind == TrackKind::Video);
-            last.filter(|_| self.live).map(|p| p.pts_secs + p.duration_secs)
+            last.filter(|_| self.live)
+                .map(|p| p.pts_secs + p.duration_secs)
         }
 
         fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
@@ -7892,7 +7916,10 @@ mod tests {
         }
         fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
             let mut out = self.of.decode(packet)?;
-            out.retain(|f| self.floor.is_none_or(|floor| f.pts_secs + self.margin >= floor));
+            out.retain(|f| {
+                self.floor
+                    .is_none_or(|floor| f.pts_secs + self.margin >= floor)
+            });
             Ok(out)
         }
         fn flush(&mut self) -> Result<Vec<VideoFrame>> {

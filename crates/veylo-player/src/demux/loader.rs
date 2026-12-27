@@ -235,7 +235,10 @@ impl<J> State<J> {
             return false;
         };
         // (Until it is here, or has failed.)
-        if self.waited_for.is_some_and(|id| !self.held.iter().any(|h| h.id == id)) {
+        if self
+            .waited_for
+            .is_some_and(|id| !self.held.iter().any(|h| h.id == id))
+        {
             return true;
         }
         let ahead = self.held.iter().filter(|h| h.ahead);
@@ -275,7 +278,8 @@ impl<J> State<J> {
     fn loaded_to(&self) -> f64 {
         let here = self.order.iter().take_while(|p| self.here(p.id));
         let to = here.last().map(|p| p.ends);
-        to.or(self.order.first().map(|p| p.begins)).unwrap_or(f64::NAN)
+        to.or(self.order.first().map(|p| p.begins))
+            .unwrap_or(f64::NAN)
     }
 }
 
@@ -449,7 +453,8 @@ impl<J: Send + 'static> Loader<J> {
         let mut st = self.shared.lock();
         st.failures = 0;
         let listed = |id: Id| list.iter().any(|w| w.id == id);
-        st.held.retain(|h| h.what.is_ok() && (!h.id.is_list() || listed(h.id)));
+        st.held
+            .retain(|h| h.what.is_ok() && (!h.id.is_list() || listed(h.id)));
         // A list that came just now led on already: that goes on.
         let led_on = list.last().is_some_and(|w| w.id.is_list() && st.here(w.id));
         for h in &mut st.held {
@@ -723,7 +728,10 @@ mod tests {
         l.want(some(0, 100));
         l.wait_settled();
         assert_eq!(fake.asked(), [0, 1, 2, 3, 4], "ten seconds");
-        assert_eq!((reserve.loaded_to(), reserve.is_loading()), (Some(10.0), false));
+        assert_eq!(
+            (reserve.loaded_to(), reserve.is_loading()),
+            (Some(10.0), false)
+        );
         assert_eq!(l.samples().len(), 5);
         assert!(l.samples().is_empty());
         // One read makes room for one more.
@@ -803,7 +811,10 @@ mod tests {
         let fake = Fake::open();
         let (l, reserve) = loader(&fake, ROOM);
         let list = Wanted {
-            id: Id { variant: Id::LIST, number: 6 },
+            id: Id {
+                variant: Id::LIST,
+                number: 6,
+            },
             ends: 0.0,
             plays: 0.0,
             job: 0,
@@ -811,7 +822,10 @@ mod tests {
         assert_eq!(reserve.loaded_to(), None, "nobody reads it");
         l.want([some(6, 7), vec![list.clone()]].concat());
         l.wait_settled();
-        assert!(l.is_here(id(7)), "loaded before the reader has seen the list");
+        assert!(
+            l.is_here(id(7)),
+            "loaded before the reader has seen the list"
+        );
         assert_eq!(reserve.loaded_to(), Some(16.0));
         // The reader, who has not seen the list yet, asks for it once more.
         l.want([some(6, 7), vec![list.clone()]].concat());

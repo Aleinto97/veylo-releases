@@ -23,7 +23,8 @@ struct PlayerLog {
 /// there is to go by, to its notes too.
 pub fn listen() {
     static LOG: OnceLock<PlayerLog> = OnceLock::new();
-    let log = LOG.get_or_init(|| PlayerLog::new(cfg!(feature = "webos"), cfg!(feature = "webos-dev")));
+    let log =
+        LOG.get_or_init(|| PlayerLog::new(cfg!(feature = "webos"), cfg!(feature = "webos-dev")));
     if log::set_logger(log).is_ok() {
         log::set_max_level(log.most.max(log.chatty));
     }
@@ -92,7 +93,11 @@ mod tests {
             l.enabled(&Metadata::builder().target(target).level(level).build())
         };
         let usual = PlayerLog::new(false, false);
-        assert!(hears(&usual, "veylo_player::render::dmabuf_egl", Level::Warn));
+        assert!(hears(
+            &usual,
+            "veylo_player::render::dmabuf_egl",
+            Level::Warn
+        ));
         assert!(!hears(&usual, "veylo_player::render", Level::Info));
         assert!(!hears(&usual, "wgpu_core::device", Level::Error));
         let set = PlayerLog::new(true, false);
@@ -102,7 +107,12 @@ mod tests {
         assert!(hears(&test_build, "veylo_player::io::http", Level::Trace));
         assert!(!hears(&test_build, "veylo_player::engine", Level::Debug));
 
-        let line = |n| Record::builder().target("veylo_player::render").line(Some(n)).build();
+        let line = |n| {
+            Record::builder()
+                .target("veylo_player::render")
+                .line(Some(n))
+                .build()
+        };
         let heard = |l: &PlayerLog, n| (0..20).filter(|_| l.may_speak(&line(n))).count();
         assert_eq!(heard(&usual, 7), MOST as usize);
         assert_eq!(heard(&usual, 8), MOST as usize);

@@ -1371,7 +1371,8 @@ mod tests {
         };
         // The fifth weighs more than the others.
         let heavy = 40 + 16 * 5;
-        let pack = move |light: &u32| Some(vec![0; if light.abs_diff(heavy) <= 1 { 12 } else { 8 }]);
+        let pack =
+            move |light: &u32| Some(vec![0; if light.abs_diff(heavy) <= 1 { 12 } else { 8 }]);
         let wish = Wish {
             width: 160,
             keep: 8,

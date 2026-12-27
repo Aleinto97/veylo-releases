@@ -1169,7 +1169,10 @@ fn is_unreadable_ass_cue(text: &str, subsetted_header: bool) -> bool {
     if lines.is_empty() {
         return true;
     }
-    if lines.iter().all(|l| is_obfuscated_glyph_line(l, subsetted_header)) {
+    if lines
+        .iter()
+        .all(|l| is_obfuscated_glyph_line(l, subsetted_header))
+    {
         return true;
     }
     // Subsetted tracks also emit lone single-letter positioned glyph fragments
@@ -1270,7 +1273,10 @@ fn is_obfuscated_glyph_line(line: &str, cut: bool) -> bool {
     let classes = usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit);
     // 2+ internal weird punctuation marks mixed with upper+lower case, no spaces. Real lines have
     // them too ("No,no,no!", "J.J.Abrams"), but between words.
-    let words = || line.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
+    let words = || {
+        line.split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+    };
     let odd = || digit_letter_flips >= 2 || line.contains(';') || !words().all(is_spelt);
     if weird_punct >= 2 && has_upper && has_lower && (cut || odd()) {
         return true;

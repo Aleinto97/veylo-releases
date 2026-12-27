@@ -74,34 +74,6 @@ pub const START_LEAD_SECS: f64 = if cfg!(feature = "webos") { 0.75 } else { 1.5 
 const _: () =
     assert!(PARALLEL_CONNECTIONS >= 2 && PARALLEL_CONNECTIONS <= MAX_PARALLEL_CONNECTIONS);
 
-/// HTTP block size the engine streams with, and how many of them it keeps ahead in RAM (its
-/// `HttpConfig` defaults).
-const HTTP_BLOCK_BYTES: u64 = 256 * 1024;
-const RAM_AHEAD_BLOCKS: u64 = 192;
-/// The most the engine streams past the RAM window onto the disk ring.
-const MAX_DISK_AHEAD_BYTES: u64 = 256 * HTTP_BLOCK_BYTES;
-
-/// Bytes the engine can hold ahead of the reader for one HTTP source: the RAM look-ahead plus
-/// the disk look-ahead (half the ring, capped), as `HttpRangeReader::open` sizes them.
-pub fn stream_lead_bytes(disk_cache: bool) -> u64 {
-    let ram = RAM_AHEAD_BLOCKS * HTTP_BLOCK_BYTES;
-    let disk = if disk_cache {
-        let slots = DISK_CACHE_BYTES / HTTP_BLOCK_BYTES;
-        (slots / 2).min(slots.saturating_sub(RAM_AHEAD_BLOCKS)) * HTTP_BLOCK_BYTES
-    } else {
-        0
-    };
-    ram + disk.min(MAX_DISK_AHEAD_BYTES)
-}
-
-/// Seconds of playback that lead covers at `mbit_per_sec`.
-pub fn lead_secs(lead_bytes: u64, mbit_per_sec: f64) -> f64 {
-    if !(mbit_per_sec.is_finite() && mbit_per_sec > 0.) {
-        return f64::INFINITY;
-    }
-    lead_bytes as f64 * 8. / (mbit_per_sec * 1_000_000.)
-}
-
 /// One open's playback options. `Debug` never prints the audio link or header values.
 #[derive(Clone)]
 pub struct PlaybackConfig {
@@ -270,10 +242,7 @@ pub fn output_gamut(saved: &str) -> OutputGamut {
 /// `base` with the picture settings the Settings screen saves (HDR curve and target, dynamic
 /// peak, contrast recovery, perceptual gamut, output gamut, sharpening, debanding) put in,
 /// clamped. Picture levels, scaling, zoom and pan of `base` are kept.
-pub fn render_settings(
-    base: VideoRenderSettings,
-    s: &Settings,
-) -> VideoRenderSettings {
+pub fn render_settings(base: VideoRenderSettings, s: &Settings) -> VideoRenderSettings {
     VideoRenderSettings {
         hdr_tone_map: tone_map(&s.rust_hdr_tone_map),
         hdr_target_nits: s.rust_hdr_target_nits,
@@ -399,7 +368,9 @@ pub fn subtitles_tagged(
         let last = std::cmp::Reverse(t.track_id);
         (text, !names_sounds(&t.title), t.default, last)
     };
-    let language = crate::addons::LANGUAGES.iter().find(|l| track_speaks(tag, "", l.key));
+    let language = crate::addons::LANGUAGES
+        .iter()
+        .find(|l| track_speaks(tag, "", l.key));
     let plan = match tracks.iter().filter(own).max_by_key(rank) {
         Some(t) => SubtitlePlan::Embedded(t.track_id),
         None if language.is_some() => SubtitlePlan::Download,
@@ -442,7 +413,9 @@ fn is_forced(words: &[&str]) -> bool {
     const PARTS: [&str; 5] = ["parts", "audio", "language", "dialogue", "only"];
     let word = |w: &&str| {
         matches!(*w, "forced" | "forcé" | "forcés")
-            || ["forzat", "forzad", "forçad", "erzwungen"].iter().any(|s| w.starts_with(s))
+            || ["forzat", "forzad", "forçad", "erzwungen"]
+                .iter()
+                .any(|s| w.starts_with(s))
     };
     let pair = |w: &[&str]| match w {
         ["foreign", of] => PARTS.contains(of),
@@ -461,7 +434,10 @@ pub fn is_forced_release(release: &str, titles: &[String]) -> bool {
         words.filter(|w| !w.is_empty()).map(str::to_owned).collect()
     };
     let name = words(release);
-    let begins = titles.iter().map(|t| words(t)).filter(|t| name.starts_with(t));
+    let begins = titles
+        .iter()
+        .map(|t| words(t))
+        .filter(|t| name.starts_with(t));
     let own = begins.map(|t| t.len()).max().unwrap_or(0);
     let rest: Vec<&str> = name[own..].iter().map(String::as_str).collect();
     is_forced(&rest)
@@ -539,7 +515,9 @@ pub fn auto_subtitle_plan(
     let unknown = |t: &&AudioTrackInfo| unknown_audio_language(&t.lang, &t.title);
     if main_audio.is_empty() || main_audio.iter().any(unknown) {
         let meant = full().filter(|t| t.default || subtitle_language.is_some());
-        return meant.map_or(SubtitlePlan::Nothing, |t| SubtitlePlan::Embedded(t.track_id));
+        return meant.map_or(SubtitlePlan::Nothing, |t| {
+            SubtitlePlan::Embedded(t.track_id)
+        });
     }
     match full() {
         Some(t) => SubtitlePlan::Embedded(t.track_id),
@@ -587,6 +565,34 @@ fn unknown_audio_language(lang_tag: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HTTP block size the engine streams with, and how many of them it keeps ahead in RAM (its
+    /// `HttpConfig` defaults).
+    const HTTP_BLOCK_BYTES: u64 = 256 * 1024;
+    const RAM_AHEAD_BLOCKS: u64 = 192;
+    /// The most the engine streams past the RAM window onto the disk ring.
+    const MAX_DISK_AHEAD_BYTES: u64 = 256 * HTTP_BLOCK_BYTES;
+
+    /// Bytes the engine can hold ahead of the reader for one HTTP source: the RAM look-ahead plus
+    /// the disk look-ahead (half the ring, capped), as `HttpRangeReader::open` sizes them.
+    fn stream_lead_bytes(disk_cache: bool) -> u64 {
+        let ram = RAM_AHEAD_BLOCKS * HTTP_BLOCK_BYTES;
+        let disk = if disk_cache {
+            let slots = DISK_CACHE_BYTES / HTTP_BLOCK_BYTES;
+            (slots / 2).min(slots.saturating_sub(RAM_AHEAD_BLOCKS)) * HTTP_BLOCK_BYTES
+        } else {
+            0
+        };
+        ram + disk.min(MAX_DISK_AHEAD_BYTES)
+    }
+
+    /// Seconds of playback that lead covers at `mbit_per_sec`.
+    fn lead_secs(lead_bytes: u64, mbit_per_sec: f64) -> f64 {
+        if !(mbit_per_sec.is_finite() && mbit_per_sec > 0.) {
+            return f64::INFINITY;
+        }
+        lead_bytes as f64 * 8. / (mbit_per_sec * 1_000_000.)
+    }
 
     #[test]
     fn defaults_match_the_settings_defaults() {
@@ -816,7 +822,10 @@ mod tests {
             true => OutputGamut::Bt709,
             false => OutputGamut::DisplayP3,
         };
-        assert_eq!((v.hdr_tone_map, v.output_gamut), (HdrToneMapMode::Hable, wide));
+        assert_eq!(
+            (v.hdr_tone_map, v.output_gamut),
+            (HdrToneMapMode::Hable, wide)
+        );
         assert_eq!(
             (
                 v.hdr_target_nits,
@@ -1015,14 +1024,25 @@ mod tests {
         assert!(is_forced_name("Foreign Parts Only"));
         assert!(is_forced_name("Signs & Songs"));
         assert!(!is_forced_name("Air Force One 1080p BluRay"));
-        for title in ["Italiano (Forzati)", "Français (forcé)", "Español forzados", "Erzwungen"] {
+        for title in [
+            "Italiano (Forzati)",
+            "Français (forcé)",
+            "Español forzados",
+            "Erzwungen",
+        ] {
             assert!(is_forced_name(title), "{title}");
         }
         assert!(!is_forced_name("Foreign Correspondent"));
         // A film's own name says nothing about its subtitles.
         let film = ["Forced Vengeance".to_owned(), "Forza d'urto".to_owned()];
-        assert!(!is_forced_release("Forced.Vengeance.1982.1080p.BluRay", &film));
-        assert!(is_forced_release("Forced.Vengeance.1982.FORCED.1080p.BluRay", &film));
+        assert!(!is_forced_release(
+            "Forced.Vengeance.1982.1080p.BluRay",
+            &film
+        ));
+        assert!(is_forced_release(
+            "Forced.Vengeance.1982.FORCED.1080p.BluRay",
+            &film
+        ));
         assert!(is_forced_release("Another.1982.FORCED", &film));
         assert!(!is_forced_name("English SDH"));
 
@@ -1067,10 +1087,20 @@ mod tests {
             auto_subtitle_plan(&eng, subs, Some("italian"), None)
         };
         let sounds = titled(1, "Italian SDH");
-        assert_eq!(plan(&[sounds.clone(), titled(2, "Italian")]), SubtitlePlan::Embedded(2));
-        assert_eq!(plan(&[sounds]), SubtitlePlan::Embedded(1), "better than none");
+        assert_eq!(
+            plan(&[sounds.clone(), titled(2, "Italian")]),
+            SubtitlePlan::Embedded(2)
+        );
+        assert_eq!(
+            plan(&[sounds]),
+            SubtitlePlan::Embedded(1),
+            "better than none"
+        );
         // What the director says is not what is said in the film.
-        assert_eq!(plan(&[titled(1, "Commento del regista")]), SubtitlePlan::Download);
+        assert_eq!(
+            plan(&[titled(1, "Commento del regista")]),
+            SubtitlePlan::Download
+        );
     }
 
     /// Regression: a commentary in the wanted language became the film's sound, and with it went
@@ -1107,9 +1137,15 @@ mod tests {
         assert_eq!(preferred_audio_track(&tagged, Some(1), "latino"), Some(2));
         assert_eq!(preferred_audio_track(&tagged, Some(2), "spanish"), Some(1));
         // One that does not say which is better than the wrong one, and that better than none.
-        let one = [audio(1, "eng", "", true), audio(2, "spa", "Castellano", false)];
+        let one = [
+            audio(1, "eng", "", true),
+            audio(2, "spa", "Castellano", false),
+        ];
         assert_eq!(preferred_audio_track(&one, Some(1), "latino"), Some(2));
-        let plain = [audio(1, "spa", "Castellano", true), audio(2, "spa", "", false)];
+        let plain = [
+            audio(1, "spa", "Castellano", true),
+            audio(2, "spa", "", false),
+        ];
         assert_eq!(preferred_audio_track(&plain, Some(1), "latino"), Some(2));
         // Languages that share nothing are as before.
         assert!(track_speaks("en-US", "", "english") && track_speaks("pt-BR", "", "portuguese"));

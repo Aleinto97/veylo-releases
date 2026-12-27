@@ -51,7 +51,9 @@ pub(super) fn planes(
     let raw = {
         // SAFETY: only its `MTLDevice` is taken, to make textures with.
         let hal = unsafe { device.as_hal::<Metal>() };
-        hal.ok_or_else(|| err("the device is not Metal's"))?.raw_device().clone()
+        hal.ok_or_else(|| err("the device is not Metal's"))?
+            .raw_device()
+            .clone()
     };
     let (width, height) = image.size();
     let sizes = [(width, height), (width.div_ceil(2), height.div_ceil(2))];

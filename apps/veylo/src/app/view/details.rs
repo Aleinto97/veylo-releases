@@ -637,7 +637,11 @@ struct SourceRow<'a> {
 impl SourceRow<'_> {
     /// A small capsule with these words, its left end at `x` or its middle there.
     fn chip(&self, p: &Painter, words: &str, at: Pos2, lit: bool, middle: bool) -> f32 {
-        let (size, pad, high) = if lit { (12., 16., 24.) } else { (11.5, 14., 22.) };
+        let (size, pad, high) = if lit {
+            (12., 16., 24.)
+        } else {
+            (11.5, 14., 22.)
+        };
         let ink = if lit { C::BLACK } else { WHITE };
         let text = p.layout_no_wrap(words.to_owned(), strong(size), ink);
         let wide = text.size().x + pad;
@@ -670,8 +674,7 @@ impl SourceRow<'_> {
         };
         let whole = ui.interact(row, n, sense);
         whole.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Play {}", file)));
-        let lit =
-            ui.rect_contains_pointer(row) || self.hot.is_some_and(|f| row.contains_rect(f));
+        let lit = ui.rect_contains_pointer(row) || self.hot.is_some_and(|f| row.contains_rect(f));
         let k = warm(ui, n.with("hot"), lit);
         let p = ui.painter().clone();
         p.rect_filled(row, 18., white(0.05 + 0.035 * k));
@@ -709,7 +712,11 @@ impl SourceRow<'_> {
         } else {
             let x = row.left() + 12. + 33.;
             let (quality, hdr) = (item.quality, item.hdr);
-            let apart = if quality.is_some() && hdr.is_some() { 14. } else { 0. };
+            let apart = if quality.is_some() && hdr.is_some() {
+                14.
+            } else {
+                0.
+            };
             if let Some(quality) = quality {
                 self.chip(&p, quality, pos2(x, row.center().y - apart), true, true);
             }
@@ -1174,7 +1181,9 @@ impl App {
                     1.4,
                 );
                 let at = pos2(r.left() + 14., y);
-                cut = outline.elided.then(|| Rect::from_min_size(at, outline.size()));
+                cut = outline
+                    .elided
+                    .then(|| Rect::from_min_size(at, outline.size()));
                 p.galley(at, outline, ink);
             }
             p.hline(r.x_range(), foot, Stroke::new(1.0_f32, white(0.06)));
@@ -1646,7 +1655,9 @@ impl App {
                 };
                 line(ui, why);
                 ui.add_space(10.);
-                let again = Pill::new(tr!("Try again")).icon(&icons::REFRESH).size(Size::Small);
+                let again = Pill::new(tr!("Try again"))
+                    .icon(&icons::REFRESH)
+                    .size(Size::Small);
                 if activate(pill(ui, self.accent, again)) {
                     self.unanswered = 0;
                     self.ask_details(m.clone(), Duration::ZERO);
@@ -2140,7 +2151,9 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(w - 48.);
                             ui.vertical_centered(|ui| {
-                                let none = tr!("No matching direct streams. Check your providers in Settings.");
+                                let none = tr!(
+                                    "No matching direct streams. Check your providers in Settings."
+                                );
                                 line(ui, why.as_deref().unwrap_or(none));
                                 ui.add_space(14.);
                                 let again = Pill::new(tr!("Try again"));
@@ -2167,9 +2180,12 @@ impl App {
                     (false, false) => 60.,
                 };
                 let rows: f32 = items.iter().map(|i| high(i) + 8.).sum();
-                let more = if silence.is_some() || more_come { 60. } else { 0. };
-                let tall =
-                    (rows + 30. + more).min((screen.height() * 0.82 - 80. - foot).max(160.));
+                let more = if silence.is_some() || more_come {
+                    60.
+                } else {
+                    0.
+                };
+                let tall = (rows + 30. + more).min((screen.height() * 0.82 - 80. - foot).max(160.));
                 scroller(ui, ScrollArea::vertical())
                     .max_height(tall)
                     .min_scrolled_height(tall)

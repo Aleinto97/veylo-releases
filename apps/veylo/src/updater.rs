@@ -449,7 +449,10 @@ async fn fetch_latest(asset: &str) -> std::result::Result<Option<Release>, ()> {
         let answer = answer.error_for_status().map_err(|_| ())?;
         answer.text().await.map_err(|_| ())
     };
-    let (list, signature) = (text(&offer.sums_url).await?, text(&offer.signature_url).await?);
+    let (list, signature) = (
+        text(&offer.sums_url).await?,
+        text(&offer.signature_url).await?,
+    );
     // Fail closed: never offer an update that Veylo's key did not sign.
     let signed = signed_checksum(&list, &signature, &release_key(), &offer.version, asset);
     let sha256 = match signed {
@@ -555,7 +558,9 @@ impl Partial {
         }
         if let Some(rest) = answer.content_length() {
             let total = self.written.saturating_add(rest);
-            (total <= MAX_UPDATE_BYTES).then_some(()).ok_or_else(too_large)?;
+            (total <= MAX_UPDATE_BYTES)
+                .then_some(())
+                .ok_or_else(too_large)?;
             EXPECTED.store(total, Ordering::Relaxed);
         }
         while let Some(chunk) = answer.chunk().await.map_err(|_| Stopped::Line)? {
@@ -610,9 +615,17 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
             Err(Stopped::For(why)) => return failed(why),
             Err(Stopped::Line) => {}
         }
-        in_a_row = if partial.written > had { 0 } else { in_a_row + 1 };
+        in_a_row = if partial.written > had {
+            0
+        } else {
+            in_a_row + 1
+        };
         had = partial.written;
-        let most = if had == 0 { WITHOUT_ANY } else { GO_ON_AFTER.len() };
+        let most = if had == 0 {
+            WITHOUT_ANY
+        } else {
+            GO_ON_AFTER.len()
+        };
         let Some(wait) = GO_ON_AFTER[..most].get(in_a_row) else {
             return failed(anyhow!(match had {
                 0 => tr!("Couldn't download the update"),
@@ -626,7 +639,9 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
     }
     drop(partial.file);
     if crate::hex(&partial.digest.finalize()) != expected {
-        return failed(anyhow!(tr!("The downloaded update failed verification. Try again.")));
+        return failed(anyhow!(tr!(
+            "The downloaded update failed verification. Try again."
+        )));
     }
     if let Err(e) = std::fs::rename(&part, &to) {
         return failed(anyhow::Error::new(e).context(tr!("Couldn't save the update")));
@@ -906,9 +921,8 @@ pub async fn fetch(release: Release) -> Result<Ready> {
     let (name, text) = ("apply.sh", APPLY_LINUX);
     let script = work.join(name);
     let done = download(release.url.clone(), file.clone(), release.sha256.clone()).await;
-    let done = done.and_then(|()| {
-        std::fs::write(&script, text).context(tr!("Couldn't save the update"))
-    });
+    let done =
+        done.and_then(|()| std::fs::write(&script, text).context(tr!("Couldn't save the update")));
     if let Err(e) = done {
         let _ = std::fs::remove_dir_all(&work);
         return Err(e);
@@ -936,21 +950,39 @@ fn hand_over(ready: &Ready, restart: bool) -> std::io::Result<()> {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("powershell.exe"));
         let mut helper = std::process::Command::new(ps);
-        let quiet = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden"];
+        let quiet = [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+        ];
         helper.args(quiet).arg("-File").arg(&ready.script);
         helper.args(["-ProcessId", &me, "-Version", &ready.version]);
         helper.args(["-Restart", if restart { "1" } else { "0" }]);
-        helper.arg("-Zip").arg(&ready.file).arg("-Dest").arg(&ready.dest);
+        helper
+            .arg("-Zip")
+            .arg(&ready.file)
+            .arg("-Dest")
+            .arg(&ready.dest);
         // Not Veylo's folder (the shortcuts' working directory), which moves, nor the update's own,
         // which goes at the end.
-        helper.current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW);
+        helper
+            .current_dir(std::env::temp_dir())
+            .creation_flags(CREATE_NO_WINDOW);
         helper
     };
     #[cfg(not(target_os = "windows"))]
     let mut helper = {
         let mut helper = std::process::Command::new("/bin/sh");
-        helper.arg(&ready.script).arg(me).arg(&ready.file).arg(&ready.dest);
-        helper.arg(&ready.version).arg(if restart { "1" } else { "0" });
+        helper
+            .arg(&ready.script)
+            .arg(me)
+            .arg(&ready.file)
+            .arg(&ready.dest);
+        helper
+            .arg(&ready.version)
+            .arg(if restart { "1" } else { "0" });
         helper
     };
     let nothing = std::process::Stdio::null;
@@ -1086,7 +1118,6 @@ fn macos_installed_bundle(app: &std::path::Path) -> bool {
     });
     app.file_name().is_some_and(|n| n == "Veylo.app") && !in_build_output
 }
-
 
 /// Where the update pill is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1483,21 +1514,33 @@ mod tests {
         };
         let asset = "veylo-linux-x64.tar.gz";
         let hex = "B".repeat(64);
-        let entry = |name: &str| serde_json::json!({ "name": name, "browser_download_url": at(name) });
+        let entry =
+            |name: &str| serde_json::json!({ "name": name, "browser_download_url": at(name) });
         let mut file = entry(asset);
         file["digest"] = serde_json::json!(format!("sha256:{hex}"));
         let release = |assets: Vec<serde_json::Value>| serde_json::json!({ "tag_name": "v0.27.0", "assets": assets });
-        let whole = release(vec![entry("veylo-windows-x64.zip"), file.clone(), entry(SUMS), entry(SIGNATURE)]);
+        let whole = release(vec![
+            entry("veylo-windows-x64.zip"),
+            file.clone(),
+            entry(SUMS),
+            entry(SIGNATURE),
+        ]);
         let found = offer(&whole, asset, "0.26.0").unwrap();
         assert_eq!((found.version.as_str(), &found.url), ("0.27.0", &at(asset)));
         assert_eq!(found.digest, Some(hex.to_ascii_lowercase()));
-        assert_eq!((found.sums_url, found.signature_url), (at(SUMS), at(SIGNATURE)));
+        assert_eq!(
+            (found.sums_url, found.signature_url),
+            (at(SUMS), at(SIGNATURE))
+        );
         // Same or older: nothing; a platform without a file: nothing.
         assert_eq!(offer(&whole, asset, "0.27.0"), None);
         assert_eq!(offer(&whole, asset, "0.27.1"), None);
         assert_eq!(offer(&whole, "veylo-android-armv7.apk", "0.26.0"), None);
         // Nor without the list, or without its signature.
-        for lacking in [vec![file.clone(), entry(SUMS)], vec![file.clone(), entry(SIGNATURE)]] {
+        for lacking in [
+            vec![file.clone(), entry(SUMS)],
+            vec![file.clone(), entry(SIGNATURE)],
+        ] {
             assert_eq!(offer(&release(lacking), asset, "0.26.0"), None);
         }
         // A download off GitHub's hosts is never offered.
@@ -1521,7 +1564,15 @@ mod tests {
         };
         let os = std::ffi::OsStr::new;
         let key = path("key");
-        if !keygen(&[os("-q"), os("-t"), os("ed25519"), os("-N"), os(""), os("-f"), key.as_os_str()]) {
+        if !keygen(&[
+            os("-q"),
+            os("-t"),
+            os("ed25519"),
+            os("-N"),
+            os(""),
+            os("-f"),
+            key.as_os_str(),
+        ]) {
             // (No OpenSSH here: `signed.rs` tests a signature made before.)
             return;
         }
@@ -1531,7 +1582,14 @@ mod tests {
         let list = format!("# Veylo 0.27.0\n{hex}  veylo-linux-x64.tar.gz\n");
         std::fs::write(path(SUMS), &list).unwrap();
         let sums = path(SUMS);
-        let sign = [os("-Y"), os("sign"), os("-f"), key.as_os_str(), os("-n"), os("veylo-release")];
+        let sign = [
+            os("-Y"),
+            os("sign"),
+            os("-f"),
+            key.as_os_str(),
+            os("-n"),
+            os("veylo-release"),
+        ];
         assert!(keygen(&[&sign[..], &[sums.as_os_str()]].concat()));
         let signature = std::fs::read_to_string(path(SIGNATURE)).unwrap();
         let told = |list: &str, key: &str, version: &str| {
@@ -1608,7 +1666,10 @@ mod tests {
             pill_copy(&Step::Failed("No".into()), v, (0, None)),
             ("No".into(), "Try again")
         );
-        assert_eq!(pill_copy(&Step::Ready, v, (100, Some(100))).0, "Veylo 0.15.0 is ready");
+        assert_eq!(
+            pill_copy(&Step::Ready, v, (100, Some(100))).0,
+            "Veylo 0.15.0 is ready"
+        );
         for name in ["offer", "working", "ready", "permission", "failed"] {
             assert!(Step::preview(name).is_some(), "{name}");
         }
@@ -1746,7 +1807,10 @@ mod tests {
             assert_eq!(fake.version(), "0.15.0\n");
             let dest = fake.dest();
             assert!(!dest.join("lib").exists(), "the earlier client's files go");
-            assert!(!fake.at("my lib/veylo.old").exists(), "the backup is removed");
+            assert!(
+                !fake.at("my lib/veylo.old").exists(),
+                "the backup is removed"
+            );
             assert!(dest.join("picks-ai/runtime").is_dir() && fake.note().is_none());
             let icon = fake.at("home/icons/hicolor/512x512/apps/veylo.png");
             assert_eq!(std::fs::read_to_string(icon).unwrap(), "png");
@@ -1756,7 +1820,10 @@ mod tests {
             // It ends before its window is up.
             let fake = Fake::new();
             assert!(!fake.update("1", |dir| fake.good(dir, "exit 1")));
-            assert!(wait_for(&fake.at("old-started")), "the old copy is started again");
+            assert!(
+                wait_for(&fake.at("old-started")),
+                "the old copy is started again"
+            );
             assert!(fake.is_the_old_one());
             assert_eq!(fake.note().as_deref(), Some("0.15.0\n"));
             // It does not even run here: nothing was moved.

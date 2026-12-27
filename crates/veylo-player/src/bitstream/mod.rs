@@ -142,8 +142,15 @@ impl ColorSignal {
             VideoCodec::Av1 => {
                 let record = av1::Av1Config::parse(&track.extra_data).ok()?;
                 let units = av1::split_obus(&record.config_obus).ok()?;
-                let header = units.iter().find(|o| o.obu_type == av1::OBU_SEQUENCE_HEADER)?;
-                Some(av1::Av1SequenceHeader::parse(header.payload).ok()?.color.color_signal())
+                let header = units
+                    .iter()
+                    .find(|o| o.obu_type == av1::OBU_SEQUENCE_HEADER)?;
+                Some(
+                    av1::Av1SequenceHeader::parse(header.payload)
+                        .ok()?
+                        .color
+                        .color_signal(),
+                )
             }
             _ => None,
         };
@@ -299,7 +306,6 @@ impl Hdr10PlusMetadata {
         }
         Some((raw.min(100_000) as f32) / 10.0)
     }
-
 }
 
 /// Where a Dolby Vision RPU marker was detected.
@@ -1912,7 +1918,10 @@ pub(crate) mod tests {
         rbsp.push(0x80);
         let mut ebsp = Vec::new();
         ebsp_from_rbsp(&rbsp, &mut ebsp);
-        assert_eq!(sei_hdr_metadata_from_ebsp(&ebsp).ambient_viewing, Some(room));
+        assert_eq!(
+            sei_hdr_metadata_from_ebsp(&ebsp).ambient_viewing,
+            Some(room)
+        );
         // Cut short, it says nothing.
         let mut short = sei_message(SEI_AMBIENT_VIEWING_ENVIRONMENT, &room[..6]);
         short.push(0x80);

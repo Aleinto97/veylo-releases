@@ -1,8 +1,8 @@
 //! WebVTT (`.vtt`) parsing.
 
 use super::{
-    decode_entities, normalize_newlines, parse_html_color, parse_timing_line,
-    srt::starts_next_cue, strip_tags, tidy_lines, SpanBuilder, StyledCue, StyledText,
+    decode_entities, normalize_newlines, parse_html_color, parse_timing_line, srt::starts_next_cue,
+    strip_tags, tidy_lines, SpanBuilder, StyledCue, StyledText,
 };
 use crate::{PlayerError, Result, SubtitleAlign, SubtitleCue, SubtitlePlacement};
 
@@ -65,7 +65,9 @@ pub(crate) fn read_cues(input: &str) -> Result<Vtt> {
 
     let all_blocks = blocks(text);
     let classes = style_class_colors(&all_blocks);
-    let map = all_blocks.first().and_then(|b| b.iter().find_map(|l| timestamp_map(l)));
+    let map = all_blocks
+        .first()
+        .and_then(|b| b.iter().find_map(|l| timestamp_map(l)));
     let mut cues = Vec::new();
     for (index, block) in all_blocks.into_iter().enumerate() {
         let timing_at = if index == 0 {
@@ -462,7 +464,10 @@ mod tests {
     fn cues_without_a_blank_line_between_them_are_two() {
         let file = "WEBVTT\n\n00:01.000 --> 00:02.000\nA\n2\n00:03.000 --> 00:04.000 position:35% align:start\nB\n00:05.000 --> 00:06.000\nC\n";
         let cues = parse_vtt_styled(file).unwrap();
-        let said: Vec<_> = cues.iter().map(|c| (c.cue.start_secs, c.cue.text.as_str())).collect();
+        let said: Vec<_> = cues
+            .iter()
+            .map(|c| (c.cue.start_secs, c.cue.text.as_str()))
+            .collect();
         assert_eq!(said, [(1.0, "A"), (3.0, "B"), (5.0, "C")]);
         // One that begins a third in from the left, at the foot as usual.
         let placed = cues[1].placement;

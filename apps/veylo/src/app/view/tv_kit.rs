@@ -876,7 +876,10 @@ mod tests {
             k.hook(&ctx, &mut raw);
             k.take_fresh(&ctx)
         };
-        let (down, up) = (|| key(Key::ArrowRight, true), || key(Key::ArrowRight, false));
+        let (down, up) = (
+            || key(Key::ArrowRight, true),
+            || key(Key::ArrowRight, false),
+        );
         // Held: the first press counts, the repeats do not.
         assert_eq!(frame(true, vec![down()]), vec![TvKey::Right]);
         assert!(frame(true, vec![down()]).is_empty());
@@ -914,7 +917,10 @@ mod tests {
         assert_eq!((moves, last), (&vec![right(), right()], &vec![right()]));
         assert_eq!((&one[..], &two[..]), (&ok()[..], &ok()[..]));
         // The player took the screen meanwhile: nothing is pressed there, nothing stays held.
-        let mut all: Vec<Event> = ok().into_iter().chain([right(), key(Key::ArrowRight, false)]).collect();
+        let mut all: Vec<Event> = ok()
+            .into_iter()
+            .chain([right(), key(Key::ArrowRight, false)])
+            .collect();
         assert!(remote.in_turn(&mut all));
         all.clear();
         remote.forget(&mut all);
@@ -945,7 +951,9 @@ mod tests {
                     ..Default::default()
                 };
                 crate::run_headless(&ctx, input, |ui| {
-                    under |= ui.interact(screen, Id::unique("page"), Sense::click()).clicked();
+                    under |= ui
+                        .interact(screen, Id::unique("page"), Sense::click())
+                        .clicked();
                     let said = panel.show(ui.ctx(), Id::unique("drawer"), &[], WHITE);
                     out = said.or(out.take());
                 });

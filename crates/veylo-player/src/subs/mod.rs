@@ -811,10 +811,7 @@ impl SubtitleEngine {
     /// [`active_text_at`](Self::active_text_at) and
     /// [`active_regions_at`](Self::active_regions_at) from a single scan of
     /// the timeline.
-    pub fn active_all_at(
-        &self,
-        time_secs: f64,
-    ) -> (Option<String>, Vec<StyledSubtitle>) {
+    pub fn active_all_at(&self, time_secs: f64) -> (Option<String>, Vec<StyledSubtitle>) {
         let active = self.active_indices(time_secs);
         let regions = self.regions_of(&active);
         let text = self.text_of(&active);
@@ -914,8 +911,8 @@ impl SubtitleEngine {
                     .collect();
                 out.push(self.merge_styled(&group, align, self.styles[group[0]].placement));
             }
-            let placed = (band.iter().copied())
-                .filter(|&i| self.styles[i].placement.position.is_some());
+            let placed =
+                (band.iter().copied()).filter(|&i| self.styles[i].placement.position.is_some());
             out.extend(self.rows_of(placed.collect()));
         }
         out
@@ -971,11 +968,17 @@ impl SubtitleEngine {
         rows.retain(|row| {
             // What is left of a font cut to the letters of a sign says nothing by itself.
             let text = &self.cues[row[0]].text;
-            row.len() > 1 || text.len() > 1 || !text.contains(|c: char| c.is_ascii_lowercase() && c != 'a')
+            row.len() > 1
+                || text.len() > 1
+                || !text.contains(|c: char| c.is_ascii_lowercase() && c != 'a')
         });
         let join = |row: Vec<usize>| {
             let (first, last) = (row[0], row[row.len() - 1]);
-            let mut line = self.merge_styled(&row[..1], self.styles[first].align, self.styles[first].placement);
+            let mut line = self.merge_styled(
+                &row[..1],
+                self.styles[first].align,
+                self.styles[first].placement,
+            );
             for pair in row.windows(2) {
                 let (before, i) = (pair[0], pair[1]);
                 let expected = match line.placement.horizontal() {
@@ -2474,9 +2477,22 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
         let song = &regions[1].placement;
         assert_eq!(song.size, Some(0.05));
         let [x, y] = song.position.unwrap();
-        assert!((x - 437.0 / 640.0).abs() < 0.01 && (y - 60.0 / 360.0).abs() < 0.001, "{x} {y}");
-        assert_eq!(regions[2].placement.size, None, "as large as the viewer likes it");
-        assert_eq!(regions[1].spans.iter().map(|s| s.text.as_str()).collect::<String>(), "karaka no");
+        assert!(
+            (x - 437.0 / 640.0).abs() < 0.01 && (y - 60.0 / 360.0).abs() < 0.001,
+            "{x} {y}"
+        );
+        assert_eq!(
+            regions[2].placement.size, None,
+            "as large as the viewer likes it"
+        );
+        assert_eq!(
+            regions[1]
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>(),
+            "karaka no"
+        );
     }
 
     #[test]
@@ -2488,7 +2504,10 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
         };
         assert_eq!(size("{\\pos(100,100)}Hotel"), 36.0);
         assert_eq!(size("{\\pos(100,100)\\fs90}Hotel"), 90.0);
-        assert_eq!(size("{\\pos(100,100)\\fs90\\fscy50\\fscx20\\fsp3}Hotel"), 45.0);
+        assert_eq!(
+            size("{\\pos(100,100)\\fs90\\fscy50\\fscx20\\fsp3}Hotel"),
+            45.0
+        );
         assert_eq!(size("{\\pos(100,100)\\fs+5}Hotel"), 54.0);
         assert_eq!(size("{\\pos(100,100)\\fs90\\fs}Hotel"), 36.0);
         assert_eq!(size("{\\pos(100,100)\\fs90\\rSong}Hotel"), 18.0);
@@ -2514,10 +2533,16 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
         engine.trim_bitmap_cache(9.0);
         let codec = SubtitleCodec::Pgs;
         for i in 0..400 {
-            engine.push_packet(&codec, &set(10.0 + f64::from(i) * 0.04, white_display_set()));
+            engine.push_packet(
+                &codec,
+                &set(10.0 + f64::from(i) * 0.04, white_display_set()),
+            );
         }
         engine.push_packet(&codec, &set(200.0, clear_display_set()));
-        assert!(engine.pgs().events().len() < 60, "made shortly before they are due");
+        assert!(
+            engine.pgs().events().len() < 60,
+            "made shortly before they are due"
+        );
         let mut ids = std::collections::HashSet::new();
         for i in 0..400 {
             let at = 10.0 + f64::from(i) * 0.04 + 0.01;

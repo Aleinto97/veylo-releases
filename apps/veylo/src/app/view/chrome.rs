@@ -186,6 +186,7 @@ pub(super) fn last_played_line(m: &Media, next: Option<&str>) -> String {
 /// Flutter's `_LastPlayedPill`: glass capsule right beside the Search orb showing the
 /// circular progress ring, the title and the resume line; collapses cleanly to a
 /// 48 px ring orb when horizontal room is tight.
+#[allow(clippy::too_many_arguments)]
 fn last_played_pill(
     ui: &Ui,
     lamp: C,
@@ -1485,7 +1486,8 @@ impl App {
         }
         self.in_full = Some(InFull {
             title: title.to_owned(),
-            words: tr!("Point your phone\u{2019}s camera at the code to open this page there.").into(),
+            words: tr!("Point your phone\u{2019}s camera at the code to open this page there.")
+                .into(),
             code: crate::account::QrMatrix::new(url),
         });
     }

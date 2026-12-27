@@ -287,7 +287,12 @@ fn key_tag(key: &[u8; 32]) -> String {
 
 /// The key the account goes on with: `old`, or a new one when that is the key of the sign-ins
 /// that were ended (`State::renewing`).
-fn key_to_go_on_with(dir: &Path, uid: &str, old: [u8; 32], renewing: Option<&str>) -> Result<[u8; 32]> {
+fn key_to_go_on_with(
+    dir: &Path,
+    uid: &str,
+    old: [u8; 32],
+    renewing: Option<&str>,
+) -> Result<[u8; 32]> {
     if renewing != Some(key_tag(&old).as_str()) {
         return Ok(old);
     }
@@ -739,7 +744,8 @@ pub async fn reset_password(email: String) -> Result<()> {
     .map(|_| ())
 }
 
-/// Sign in with a Google ID token (from Android's account sheet or the computer's browser).
+/// Sign in with a Google ID token, which Android's account sheet gives.
+#[cfg(target_os = "android")]
 pub async fn sign_in_google_token(id_token: String) -> Result<Account> {
     let post_body: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("id_token", &id_token)
@@ -1008,7 +1014,9 @@ pub fn take_sign_in_ended() -> bool {
 async fn was_ended() -> bool {
     let asked = async {
         let (token, uid) = id_token().await.ok()?;
-        let access = get_doc(&token, access_path(&documents()?, &uid)).await.ok()??;
+        let access = get_doc(&token, access_path(&documents()?, &uid))
+            .await
+            .ok()??;
         Some(ends_sign_in(&access["fields"], signed_in_at(&token)?))
     };
     let ended = asked.await.unwrap_or(false);
@@ -4647,7 +4655,10 @@ mod tests {
         assert!(!ends_sign_in(access, 5_000), "this one");
         assert!(!ends_sign_in(access, 5_001), "one made since");
         assert!(!ends_sign_in(&json!({}), 1), "nobody ended anything");
-        assert!(write["update"]["name"].as_str().unwrap().ends_with("/users/u/config/access"));
+        assert!(write["update"]["name"]
+            .as_str()
+            .unwrap()
+            .ends_with("/users/u/config/access"));
     }
 
     /// The account goes on with a key the ended sign-ins do not have, and only once: a sync that

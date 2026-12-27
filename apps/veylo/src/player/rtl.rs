@@ -16,8 +16,14 @@ fn is_mark(c: char) -> bool {
 }
 /// The other one of a pair: what opens a bracket in a line read from the right looks to the right.
 fn mirrored(c: char) -> char {
-    const PAIRS: [(char, char); 6] =
-        [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'), ('\u{ab}', '\u{bb}'), ('\u{2039}', '\u{203a}')];
+    const PAIRS: [(char, char); 6] = [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('<', '>'),
+        ('\u{ab}', '\u{bb}'),
+        ('\u{2039}', '\u{203a}'),
+    ];
     for (a, b) in PAIRS {
         if c == a {
             return b;
@@ -72,9 +78,8 @@ pub(super) fn in_order(job: LayoutJob, wide: impl Fn(&str, &TextFormat) -> f32) 
         return job;
     }
     let style_at = |at: usize| {
-        let holds = |s: &egui::text::LayoutSection| {
-            s.byte_range.start.0 <= at && at < s.byte_range.end.0
-        };
+        let holds =
+            |s: &egui::text::LayoutSection| s.byte_range.start.0 <= at && at < s.byte_range.end.0;
         job.sections.iter().position(holds).unwrap_or(0)
     };
     let letters: Vec<(char, usize)> = (job.text.char_indices())
@@ -83,7 +88,7 @@ pub(super) fn in_order(job: LayoutJob, wide: impl Fn(&str, &TextFormat) -> f32) 
     let mut out = Pieces {
         job: LayoutJob {
             halign: job.halign,
-            wrap: job.wrap.clone(),
+            wrap: job.wrap,
             ..LayoutJob::default()
         },
         styles: &job,
@@ -104,7 +109,9 @@ pub(super) fn in_order(job: LayoutJob, wide: impl Fn(&str, &TextFormat) -> f32) 
             let parts = word.chunk_by(|a, b| a.1 == b.1);
             let width = |part: &[(char, usize)]| {
                 let text: String = part.iter().map(|(c, _)| *c).collect();
-                job.sections.get(part[0].1).map_or(0., |s| wide(&text, &s.format))
+                job.sections
+                    .get(part[0].1)
+                    .map_or(0., |s| wide(&text, &s.format))
             };
             parts.map(width).sum()
         };
@@ -165,14 +172,21 @@ mod tests {
 
     fn seen(text: &str, rtl: bool) -> String {
         let row: Vec<(char, ())> = text.chars().map(|c| (c, ())).collect();
-        as_seen(&row, rtl).into_iter().flatten().map(|(c, _)| c).collect()
+        as_seen(&row, rtl)
+            .into_iter()
+            .flatten()
+            .map(|(c, _)| c)
+            .collect()
     }
 
     /// Regression: the words of a line in Hebrew or Arabic stood in the wrong order.
     #[test]
     fn words_read_from_the_right_stand_from_the_right() {
         // (Each word stays as it is read: egui turns it round.)
-        let (a, b) = ("\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{5e2}\u{5d5}\u{5dc}\u{5dd}");
+        let (a, b) = (
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "\u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+        );
         assert_eq!(seen(&format!("{a} {b}"), true), format!("{b} {a}"));
         assert_eq!(seen(&format!("{a}, ({b})!"), true), format!("!({b}) ,{a}"));
         // A number and a name in another script are read as ever.
@@ -202,7 +216,14 @@ mod tests {
             };
             let galley = painter.layout_job(in_order(job, wide));
             let rows: Vec<String> = (galley.rows.iter())
-                .map(|r| r.glyphs.iter().map(|g| g.chr).collect::<String>().trim().to_owned())
+                .map(|r| {
+                    r.glyphs
+                        .iter()
+                        .map(|g| g.chr)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
                 .collect();
             assert!(rows.len() > 3, "{rows:?}");
             assert_eq!(rows.last().map(String::as_str), Some("plain words"));
@@ -210,7 +231,11 @@ mod tests {
             // letter turned round more than once.)
             let mut read = vec![];
             for row in &rows[..rows.len() - 1] {
-                read.extend(row.split_whitespace().rev().filter_map(|w| w.chars().next()));
+                read.extend(
+                    row.split_whitespace()
+                        .rev()
+                        .filter_map(|w| w.chars().next()),
+                );
             }
             assert_eq!(read, (0..12).map(letter).collect::<Vec<_>>());
             assert!(galley.size().x <= 201.);

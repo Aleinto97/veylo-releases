@@ -54,7 +54,10 @@ fn object_type(r: &mut BitReader) -> Result<u32> {
 fn sample_rate(r: &mut BitReader) -> Result<u32> {
     match r.read_bits(4)? {
         15 => r.read_bits(24),
-        i => super::AAC_RATES.get(i as usize).copied().ok_or_else(|| unknown("an unknown rate")),
+        i => super::AAC_RATES
+            .get(i as usize)
+            .copied()
+            .ok_or_else(|| unknown("an unknown rate")),
     }
 }
 
@@ -192,6 +195,9 @@ impl Latm {
 }
 
 #[cfg(test)]
+pub(super) use tests::frame as test_frame;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -214,7 +220,7 @@ mod tests {
                 w.put(0, 2);
                 w.put(16, 8);
             }
-            w.put(0b00010_0011_0010_000, 16);
+            w.put(0b0001_0001_1001_0000, 16);
             w.put(0, 3);
             w.put(0xFF, 8);
             w.bit(false);
@@ -243,13 +249,19 @@ mod tests {
         for lengths in [false, true] {
             let mut latm = Latm::default();
             // Nothing can be told of one that came before its set-up.
-            assert!(latm.read(&frame(&[b"lost"], false, lengths)).unwrap().is_empty());
+            assert!(latm
+                .read(&frame(&[b"lost"], false, lengths))
+                .unwrap()
+                .is_empty());
             let first = frame(&[b"abc", &long], true, lengths);
             assert_eq!(frame_len(&first), Some(first.len()));
             assert_eq!(latm.read(&first).unwrap(), [b"abc".to_vec(), long.clone()]);
             let config = latm.config.clone().unwrap();
             assert_eq!(config.decoder, [0x11, 0x90]);
-            assert_eq!((config.sample_rate, config.channels, config.samples), (48_000, 2, 1024));
+            assert_eq!(
+                (config.sample_rate, config.channels, config.samples),
+                (48_000, 2, 1024)
+            );
             let next = frame(&[b"def", b"g"], false, lengths);
             assert_eq!(latm.read(&next).unwrap(), [b"def".to_vec(), b"g".to_vec()]);
             assert!(latm.read(&next[..5]).is_err(), "cut short");
@@ -257,6 +269,3 @@ mod tests {
         assert_eq!(frame_len(&[0x56, 0xC0, 0]), None);
     }
 }
-
-#[cfg(test)]
-pub(super) use tests::frame as test_frame;

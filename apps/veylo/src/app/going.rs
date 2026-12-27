@@ -185,9 +185,8 @@ impl App {
         }
         if going {
             self.stands_nowhere(&known);
-            self.jobs.run(async move {
-                Msg::Forgotten(backend::leave(&known).await.is_ok())
-            });
+            self.jobs
+                .run(async move { Msg::Forgotten(backend::leave(&known).await.is_ok()) });
         }
         self.programme = None;
         self.tv.channels.rebuild();

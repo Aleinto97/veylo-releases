@@ -182,10 +182,7 @@ async fn upstream_errors_never_carry_the_source_url() {
     let port = closed.local_addr().unwrap().port();
     drop(closed);
     let url = format!("http://127.0.0.1:{port}/debrid-secret-token-1234/film.mkv");
-    let e = MediaProxy::new()
-        .probe(&url, &json!({}))
-        .await
-        .unwrap_err();
+    let e = MediaProxy::new().probe(&url, &json!({})).await.unwrap_err();
     let text = format!("{e:#} {e:?}");
     assert!(!text.contains("debrid-secret-token-1234"), "{text}");
 }

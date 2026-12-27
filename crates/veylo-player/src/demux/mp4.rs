@@ -30,14 +30,14 @@ use std::sync::Arc;
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{
-    aac_config_rate_channels, avcc_nal_length_size, capped_len, dovi_base, dovi_profile, flac_streaminfo,
-    chapters_from, h273_matrix, h273_transfer, hvcc_nal_length_size, is_eof, reduce_ratio, Access,
-    ENDLESS, FAR_START_SECS,
+    aac_config_rate_channels, avcc_nal_length_size, capped_len, chapters_from, dovi_base,
+    dovi_profile, flac_streaminfo, h273_matrix, h273_transfer, hvcc_nal_length_size, is_eof,
+    reduce_ratio, Access, ENDLESS, FAR_START_SECS,
 };
 use crate::{
     AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, ColorSpace, Demuxer, HdrMetadata, Line,
-    LineIndex, LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken, SubtitleCodec,
-    SubtitleTrackInfo, TrackKind, TransferFunction, VideoCodec, VideoTrackInfo,
+    LineIndex, LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken,
+    SubtitleCodec, SubtitleTrackInfo, TrackKind, TransferFunction, VideoCodec, VideoTrackInfo,
 };
 
 /// Largest `moov` we are willing to load.
@@ -1221,7 +1221,15 @@ pub fn handler_title(hdlr: &[u8]) -> Option<String> {
     let name = box_string(name);
     let low = name.to_ascii_lowercase();
     let program = ["handler", "core media", "produced by", "media file"];
-    let kind = ["", "audio", "sound", "video", "text", "subtitle", "subtitles"];
+    let kind = [
+        "",
+        "audio",
+        "sound",
+        "video",
+        "text",
+        "subtitle",
+        "subtitles",
+    ];
     let stock = program.iter().any(|p| low.contains(p)) || kind.contains(&low.as_str());
     (!stock && !name.contains(char::is_control)).then_some(name)
 }
@@ -1808,7 +1816,9 @@ fn parse_trak(trak: &[u8], movie_timescale: u32, file_len: u64) -> Result<Option
         .or_else(|| handler_title(hdlr))
         .unwrap_or_default();
     if lang.is_empty() || lang.eq_ignore_ascii_case("und") {
-        lang = crate::language_of_name(&title).unwrap_or_default().to_owned();
+        lang = crate::language_of_name(&title)
+            .unwrap_or_default()
+            .to_owned();
     }
 
     // The tables stay compact: only the tracks that get played are expanded
@@ -1916,9 +1926,7 @@ fn read_moov<R: Read + Seek>(r: &mut R, file_len: u64, access: Access) -> Result
                 top.sidx = Some((buf, pos + size));
             }
             // All of the film would come by, and then once more to be seen.
-            b"mdat"
-                if moov.is_none() && access != Access::Anywhere && size > MOST_BEFORE_INDEX =>
-            {
+            b"mdat" if moov.is_none() && access != Access::Anywhere && size > MOST_BEFORE_INDEX => {
                 return Err(err(
                     "the index stands behind the film, which only comes front to back",
                 ));
@@ -2362,7 +2370,9 @@ impl Mp4Demuxer {
     pub(crate) fn open_texts(init: Arc<Vec<u8>>, segment: Arc<Vec<u8>>) -> Result<Self> {
         let mut d = Self::open_segment_owned(init, segment)?;
         let first = d.info.subtitle_tracks.first().map(|t| t.track_id);
-        d.select_subtitle_track(Some(first.ok_or_else(|| err("no subtitles in this segment"))?))?;
+        d.select_subtitle_track(Some(
+            first.ok_or_else(|| err("no subtitles in this segment"))?,
+        ))?;
         Ok(d)
     }
 
@@ -2463,7 +2473,10 @@ impl Mp4Demuxer {
             .map(parse_chpl)
             .unwrap_or_default();
         // Where the samples in `moov` itself end.
-        let in_moov = tracks.iter().map(|t| t.secs(t.frag_dts)).fold(0.0, f64::max);
+        let in_moov = tracks
+            .iter()
+            .map(|t| t.secs(t.frag_dts))
+            .fold(0.0, f64::max);
 
         // Expand only what plays: the video track and the default audio
         // track. The other audio and subtitle tracks stay in their compact
@@ -2534,7 +2547,11 @@ impl Mp4Demuxer {
             }
         }
         // (The parts of a stream keep its clock: it is the playlist's.)
-        let start = if segment { 0.0 } else { d.count_from_the_start() };
+        let start = if segment {
+            0.0
+        } else {
+            d.count_from_the_start()
+        };
 
         let mut info = MediaInfo::default();
         if let Some((t, v)) = video.and_then(|i| Some((&d.tracks[i], d.tracks[i].video.clone()?))) {
@@ -2595,7 +2612,11 @@ impl Mp4Demuxer {
             // is the first second or so. What nobody tells is unknown, 0:
             // the first fragment says nothing about the others.
             let movie = movie.filter(|m| *m > in_moov + 1.0);
-            let ends = [movie, stated(fragment_duration), frag_end.map(|e| e - start)];
+            let ends = [
+                movie,
+                stated(fragment_duration),
+                frag_end.map(|e| e - start),
+            ];
             ends.into_iter().flatten().fold(0.0, f64::max)
         };
         if d.frag.is_some() {
@@ -2754,7 +2775,11 @@ impl Mp4Demuxer {
     fn fill_fragments(&mut self) -> Result<()> {
         while self.frag.as_ref().is_some_and(|f| !f.done) {
             let last = |t: &Track| t.samples.last().map(|s| t.dts_secs(s));
-            let loaded = self.tracks.iter().filter_map(last).fold(f64::NEG_INFINITY, f64::max);
+            let loaded = self
+                .tracks
+                .iter()
+                .filter_map(last)
+                .fold(f64::NEG_INFINITY, f64::max);
             let (mut next_dts, mut out) = (f64::INFINITY, Vec::new());
             for slot in self.active().into_iter().flatten() {
                 let t = &self.tracks[slot];
@@ -3142,7 +3167,12 @@ impl LineIndex for FileLines {
         wanted: LinesWanted,
     ) -> Result<Vec<Packet>> {
         // (A seek brings the line that is on by itself: the sample tables tell which it is.)
-        let LinesWanted::Ahead { after, until, first } = wanted else {
+        let LinesWanted::Ahead {
+            after,
+            until,
+            first,
+        } = wanted
+        else {
             return Ok(Vec::new());
         };
         let track = self.0.iter().find(|t| t.track == track_id);
@@ -4681,29 +4711,47 @@ mod tests {
         let mut t = SampleTables {
             stts: vec![(minute, 1)],
             stsc: vec![(1, 24_000)],
-            sizes: SizeTable::Constant { size: 4, count: minute as usize },
+            sizes: SizeTable::Constant {
+                size: 4,
+                count: minute as usize,
+            },
             chunk_offsets: (0..120).map(|c| 1000 + c * 200_000).collect(),
             frame: Some(4),
             ..SampleTables::default()
         };
         let s = build_samples(&t).unwrap();
         assert!(s.len() < 3000, "{}", s.len());
-        assert_eq!(s.iter().map(|s| u64::from(s.duration)).sum::<u64>(), u64::from(minute));
+        assert_eq!(
+            s.iter().map(|s| u64::from(s.duration)).sum::<u64>(),
+            u64::from(minute)
+        );
         assert!(s.windows(2).all(|w| w[1].dts() == w[0].end()));
         // None goes from one chunk into the next.
         let ends = |s: &Sample| (s.offset() - 1000) % 200_000 + u64::from(s.size());
         assert!(s.iter().all(|s| ends(s) <= 96_000));
-        assert_eq!(s.iter().map(|s| u64::from(s.size())).sum::<u64>(), 4 * u64::from(minute));
+        assert_eq!(
+            s.iter().map(|s| u64::from(s.size())).sum::<u64>(),
+            4 * u64::from(minute)
+        );
         // More than twenty minutes are a track like any other.
-        t.sizes = SizeTable::Constant { size: 4, count: 60_000_000 };
+        t.sizes = SizeTable::Constant {
+            size: 4,
+            count: 60_000_000,
+        };
         assert!(t.validate().is_ok() && build_samples(&t).is_ok());
         // Old QuickTime programs give the size of all of them as 1.
-        t.sizes = SizeTable::Constant { size: 1, count: 1500 };
+        t.sizes = SizeTable::Constant {
+            size: 1,
+            count: 1500,
+        };
         let s = build_samples(&t).unwrap();
         assert_eq!((s.len(), s[0].size(), s[1].size()), (2, 4096, 476 * 4));
         // Whole packets of a constant size are none of that.
         t.stts = vec![(3, 1024)];
-        t.sizes = SizeTable::Constant { size: 4096, count: 3 };
+        t.sizes = SizeTable::Constant {
+            size: 4096,
+            count: 3,
+        };
         assert_eq!(build_samples(&t).unwrap()[2].size(), 4096);
     }
 
@@ -4718,7 +4766,12 @@ mod tests {
         ] {
             let mut args = vec!["-f", "lavfi", "-i", sine, "-c:a", codec, "-ac", "2"];
             if name.contains("frag") {
-                args.extend(["-movflags", "frag_keyframe+empty_moov", "-frag_duration", "500000"]);
+                args.extend([
+                    "-movflags",
+                    "frag_keyframe+empty_moov",
+                    "-frag_duration",
+                    "500000",
+                ]);
             }
             let Some(path) = ffmpeg_sample(name, &args) else {
                 return;
@@ -4784,7 +4837,11 @@ mod tests {
         assert_eq!(entry(b"ec-3", &[dec3(&[1 << 1, 0b10])]).channels, 8);
         // DTS, as ffmpeg puts it into an MP4.
         let dts = entry(b"mp4a", &[esds(0xA9, &[])]);
-        assert!(crate::audio::has_native_decoder(&dts.codec), "{:?}", dts.codec);
+        assert!(
+            crate::audio::has_native_decoder(&dts.codec),
+            "{:?}",
+            dts.codec
+        );
     }
 
     #[test]
@@ -4800,7 +4857,10 @@ mod tests {
         let title = |name: &[u8]| handler_title(&hdlr(&[0; 4], name));
         assert_eq!(title(b"Commentary\0").as_deref(), Some("Commentary"));
         assert_eq!(title(b"Italian 5.1").as_deref(), Some("Italian 5.1"));
-        assert_eq!(handler_title(&hdlr(b"mhlr", b"\x07Deutsch")).as_deref(), Some("Deutsch"));
+        assert_eq!(
+            handler_title(&hdlr(b"mhlr", b"\x07Deutsch")).as_deref(),
+            Some("Deutsch")
+        );
         for stock in [
             &b"SoundHandler\0"[..],
             b"\0",
@@ -4870,7 +4930,11 @@ mod tests {
             let count = secs as u32 * 25;
             let video = one_moof(1, at, count, 40, size);
             let sound = one_moof(2, at, count, 40, 10);
-            let both = if sound_first { [sound, video] } else { [video, sound] };
+            let both = if sound_first {
+                [sound, video]
+            } else {
+                [video, sound]
+            };
             file.extend(both.concat());
         }
         file
@@ -4888,7 +4952,9 @@ mod tests {
             let mut d = opened(&one_each(0, 6, 10, 100, sound_first));
             let all = collect_all(&mut d);
             assert_eq!(all.len(), 2 * 60 * 25);
-            assert!(all.windows(2).all(|w| w[1].dts_secs >= w[0].dts_secs - 1e-9));
+            assert!(all
+                .windows(2)
+                .all(|w| w[1].dts_secs >= w[0].dts_secs - 1e-9));
             for target in [33.0, 5.0, 41.0] {
                 d.seek(target).unwrap();
                 let mut first = |kind| loop {
@@ -4899,7 +4965,10 @@ mod tests {
                 };
                 let key = (target / 10.0_f64).floor() * 10.0;
                 assert_eq!(first(TrackKind::Video), key, "{sound_first} {target}");
-                assert!((first(TrackKind::Audio) - key).abs() < 0.1, "{sound_first} {target}");
+                assert!(
+                    (first(TrackKind::Audio) - key).abs() < 0.1,
+                    "{sound_first} {target}"
+                );
             }
         }
         // Sound that ends before the film does not hold up its pictures, and
@@ -4910,7 +4979,11 @@ mod tests {
         }
         let mut d = opened(&file);
         while d.next_packet().unwrap().unwrap().dts_secs < 11.0 {}
-        let loaded = d.tracks[0].samples.last().map(|s| d.tracks[0].dts_secs(s)).unwrap();
+        let loaded = d.tracks[0]
+            .samples
+            .last()
+            .map(|s| d.tracks[0].dts_secs(s))
+            .unwrap();
         assert!((40.0..=60.0).contains(&loaded), "{loaded}");
         assert_eq!(d.next_packet().unwrap().unwrap().kind, TrackKind::Video);
     }
@@ -4928,7 +5001,11 @@ mod tests {
             file.extend(s);
         }
         let mut d = opened(&file);
-        assert!((d.info().duration_secs - 2.0).abs() < 1e-9, "{}", d.info().duration_secs);
+        assert!(
+            (d.info().duration_secs - 2.0).abs() < 1e-9,
+            "{}",
+            d.info().duration_secs
+        );
         d.seek(1.7).unwrap();
         assert_eq!(d.next_packet().unwrap().unwrap().data, [1, 4, 0]);
         // A header that counts no more than what stands in it.
@@ -4948,7 +5025,11 @@ mod tests {
         };
         let d = Mp4Demuxer::open(&path).unwrap();
         assert!(d.is_fragmented());
-        assert!((d.info().duration_secs - 2.0).abs() < 0.1, "{}", d.info().duration_secs);
+        assert!(
+            (d.info().duration_secs - 2.0).abs() < 0.1,
+            "{}",
+            d.info().duration_secs
+        );
         remove(&path);
     }
 
@@ -4957,7 +5038,11 @@ mod tests {
     fn a_recording_counts_from_its_own_beginning() {
         for from in [3600, 1_700_000_000] {
             let mut d = opened(&one_each(from, 6, 10, 100, false));
-            assert!((d.info().duration_secs - 60.0).abs() < 1e-3, "{}", d.info().duration_secs);
+            assert!(
+                (d.info().duration_secs - 60.0).abs() < 1e-3,
+                "{}",
+                d.info().duration_secs
+            );
             let p = d.next_packet().unwrap().unwrap();
             assert_eq!((p.kind, p.pts_secs.abs() < 1e-3), (TrackKind::Video, true));
             d.seek(35.0).unwrap();
@@ -4987,7 +5072,11 @@ mod tests {
                 assert_eq!((p.kind, p.pts_secs), (TrackKind::Video, key), "{target}");
                 let sound = std::iter::from_fn(|| d.next_packet().unwrap());
                 let sound = sound.take(20).find(|p| p.kind == TrackKind::Audio).unwrap();
-                assert!((sound.dts_secs - key).abs() < 0.1, "{target}: {}", sound.dts_secs);
+                assert!(
+                    (sound.dts_secs - key).abs() < 0.1,
+                    "{target}: {}",
+                    sound.dts_secs
+                );
                 let took = read.load(std::sync::atomic::Ordering::Relaxed) - before;
                 assert!(took < file.len() as u64 / 10, "{n}: {target} took {took}");
             }

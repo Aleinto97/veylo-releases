@@ -3229,7 +3229,11 @@ pub(crate) mod tests {
         let kept = (1..whole.len())
             .rev()
             .filter_map(|n| Sps::parse(&whole[..n]).ok())
-            .find(|s| s.vui.as_ref().is_some_and(|v| !v.bitstream_restriction_flag))
+            .find(|s| {
+                s.vui
+                    .as_ref()
+                    .is_some_and(|v| !v.bitstream_restriction_flag)
+            })
             .unwrap();
         let mut told = 0;
         for n in 1..whole.len() {

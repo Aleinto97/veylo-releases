@@ -58,9 +58,7 @@ pub(in crate::app) fn series_primary_cta(
                 .map_or_else(|| tr!("Resume").to_owned(), |tag| tr!("Resume {tag}"));
             (label, Some(video))
         }
-        GoesOn::Play { episode, .. } => {
-            (tr!("Play {}", episode.label()), Some(episode.id.clone()))
-        }
+        GoesOn::Play { episode, .. } => (tr!("Play {}", episode.label()), Some(episode.id.clone())),
         GoesOn::Done => {
             let first = list.iter().find(|e| e.season > 0).or(list.first());
             (tr!("Watch again").to_owned(), first.map(|e| e.id.clone()))
@@ -1071,7 +1069,9 @@ mod tests {
         // Marked by hand, never played here.
         let seen = HashSet::from(["tt1:1:1".to_owned()]);
         assert_eq!(
-            series_primary_cta(&m, &m, Some(&meta), Some(&seen)).1.as_deref(),
+            series_primary_cta(&m, &m, Some(&meta), Some(&seen))
+                .1
+                .as_deref(),
             Some("tt1:1:2")
         );
     }

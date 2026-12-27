@@ -224,7 +224,9 @@ impl App {
                 pool.truncate(24);
             } else {
                 let on = self.selection.as_ref().filter(|_| self.on(Page::Home));
-                let on = on.map(|m| self.known(m)).filter(|m| !m.watched && m.liked >= 0);
+                let on = on
+                    .map(|m| self.known(m))
+                    .filter(|m| !m.watched && m.liked >= 0);
                 tonight(&mut pool, on.map(|m| (self.feature, m)));
             }
             resume = self.going();
@@ -439,10 +441,7 @@ impl App {
                 None => {}
             }
             let mut shift = 0;
-            if !crate::is_tv()
-                && !self.covered(ui.ctx())
-                && !ui.memory(|m| m.focused().is_some())
-            {
+            if !crate::is_tv() && !self.covered(ui.ctx()) && !ui.memory(|m| m.focused().is_some()) {
                 ui.input_mut(|i| {
                     if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
                         shift = 1;
@@ -1041,10 +1040,15 @@ impl Duel {
     ) -> impl Iterator<Item = &'a (String, &'b Film)> {
         let champion = move |k: &String| self.champion.as_ref() == Some(k);
         let first = of.iter().filter(move |(k, _)| champion(k));
-        let fresh = of.iter().filter(move |(k, _)| !self.later.contains(k) && !champion(k));
+        let fresh = of
+            .iter()
+            .filter(move |(k, _)| !self.later.contains(k) && !champion(k));
         let again = self.later.iter().filter(move |k| !champion(k));
         let again = again.filter_map(move |k| of.iter().find(|(id, _)| id == k));
-        first.chain(fresh).chain(again).filter(|(k, _)| !self.seen.contains(k))
+        first
+            .chain(fresh)
+            .chain(again)
+            .filter(|(k, _)| !self.seen.contains(k))
     }
     /// Whether a night with no pair left is one that played out, rather than filters that leave
     /// too little to choose from: the pool has a pair, but every title in it had its turn (or
@@ -3224,20 +3228,41 @@ mod tests {
         let [a, b, c, d] = [1, 2, 3, 4].map(film);
         let of = |v: &[&Film]| v.iter().map(|m| (*m).clone()).collect::<Films>();
         let mut duel = Duel::default();
-        assert_eq!(names(duel.pair(&of(&[&a, &b, &c]))), pair("Film 1", "Film 2"));
-        assert_eq!(names(duel.pair(&of(&[&c, &b, &a]))), pair("Film 1", "Film 2"));
+        assert_eq!(
+            names(duel.pair(&of(&[&a, &b, &c]))),
+            pair("Film 1", "Film 2")
+        );
+        assert_eq!(
+            names(duel.pair(&of(&[&c, &b, &a]))),
+            pair("Film 1", "Film 2")
+        );
         // One of them is gone: another stands at its side, the other stays where it is.
-        assert_eq!(names(duel.pair(&of(&[&d, &c, &b]))), pair("Film 4", "Film 2"));
+        assert_eq!(
+            names(duel.pair(&of(&[&d, &c, &b]))),
+            pair("Film 4", "Film 2")
+        );
         // A filter or a mood was chosen: the films it asks for.
         duel.deal();
-        assert_eq!(names(duel.pair(&of(&[&c, &d, &b]))), pair("Film 3", "Film 4"));
+        assert_eq!(
+            names(duel.pair(&of(&[&c, &d, &b]))),
+            pair("Film 3", "Film 4")
+        );
         duel.keep(&d, &c);
-        assert_eq!(names(duel.pair(&of(&[&c, &a, &d]))), pair("Film 4", "Film 1"));
+        assert_eq!(
+            names(duel.pair(&of(&[&c, &a, &d]))),
+            pair("Film 4", "Film 1")
+        );
         // Asked for on every frame, and worked out once.
-        assert_eq!(names(duel.on_show(1, &of(&[&a, &b]))), pair("Film 2", "Film 1"));
+        assert_eq!(
+            names(duel.on_show(1, &of(&[&a, &b]))),
+            pair("Film 2", "Film 1")
+        );
         assert_eq!(names(duel.on_show(1, &[])), pair("Film 2", "Film 1"));
         duel.drop_title(&a);
-        assert_eq!(names(duel.on_show(1, &of(&[&a, &b, &d]))), pair("Film 2", "Film 4"));
+        assert_eq!(
+            names(duel.on_show(1, &of(&[&a, &b, &d]))),
+            pair("Film 2", "Film 4")
+        );
     }
     /// Regression: the entry of another add-on brought a film back that had been voted out, and
     /// one listed under two ids stood on both sides.
@@ -3268,8 +3293,14 @@ mod tests {
             pool.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
         };
         assert_eq!(stage(None), ["Film 11", "Film 12", "Film 13", "Film 14"]);
-        assert_eq!(stage(Some((1, film(2)))), ["Film 11", "Film 2", "Film 12", "Film 13"]);
-        assert_eq!(stage(Some((0, film(12)))), ["Film 12", "Film 11", "Film 13", "Film 14"]);
+        assert_eq!(
+            stage(Some((1, film(2)))),
+            ["Film 11", "Film 2", "Film 12", "Film 13"]
+        );
+        assert_eq!(
+            stage(Some((0, film(12)))),
+            ["Film 12", "Film 11", "Film 13", "Film 14"]
+        );
     }
     /// Regression: with a fitted taste a mood whose words could not be embedded did nothing at
     /// all, while its chip stayed lit.

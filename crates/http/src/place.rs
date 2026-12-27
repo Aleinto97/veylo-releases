@@ -25,13 +25,21 @@ pub fn place_of(url: &Url) -> Place {
             if let Ok(ip) = bare.parse::<IpAddr>() {
                 return ip_place(ip);
             }
-            let ends = |s: &str| name == s || name.strip_suffix(s).is_some_and(|r| r.ends_with('.'));
+            let ends =
+                |s: &str| name == s || name.strip_suffix(s).is_some_and(|r| r.ends_with('.'));
             if ends("localhost") {
                 Place::Here
             } else if !name.contains('.')
-                || ["local", "internal", "lan", "home", "localdomain", "home.arpa"]
-                    .iter()
-                    .any(|s| ends(s))
+                || [
+                    "local",
+                    "internal",
+                    "lan",
+                    "home",
+                    "localdomain",
+                    "home.arpa",
+                ]
+                .iter()
+                .any(|s| ends(s))
             {
                 Place::Home
             } else {

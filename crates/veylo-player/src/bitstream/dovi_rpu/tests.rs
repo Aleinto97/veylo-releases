@@ -489,7 +489,12 @@ fn rpu_nal(body: &[u8]) -> Vec<u8> {
 #[test]
 fn padding_before_the_checksum_and_behind_the_end_is_none_of_the_rpu() {
     let blocks = [
-        vec![level1(0, 2941, 1088), (2, vec![0x80; 11]), (4, vec![0; 3]), (6, vec![0; 8])],
+        vec![
+            level1(0, 2941, 1088),
+            (2, vec![0x80; 11]),
+            (4, vec![0; 3]),
+            (6, vec![0; 8]),
+        ],
         vec![level1(0, 2941, 1088), (5, vec![0; 7]), (6, vec![0; 8])],
         vec![level1(0, 2941, 1088)],
     ];
@@ -508,7 +513,11 @@ fn padding_before_the_checksum_and_behind_the_end_is_none_of_the_rpu() {
         }
         for behind in [&[0x80, 0x12, 0, 7][..], &[1], &[0, 0x80], &[0x80, 0x80]] {
             let padded = [&rpu.nal()[..], behind].concat();
-            assert_eq!(RpuParser::new().parse(&padded).unwrap(), plain, "{behind:?}");
+            assert_eq!(
+                RpuParser::new().parse(&padded).unwrap(),
+                plain,
+                "{behind:?}"
+            );
         }
     }
     // The same in a two-layer one on its way to a television.

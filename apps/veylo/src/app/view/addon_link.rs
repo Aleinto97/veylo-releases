@@ -245,7 +245,10 @@ impl App {
                 }
             });
         let focused = ctx.memory(|m| m.focused());
-        if let Some(first) = ours.first().filter(|_| !focused.is_some_and(|f| ours.contains(&f))) {
+        if let Some(first) = ours
+            .first()
+            .filter(|_| !focused.is_some_and(|f| ours.contains(&f)))
+        {
             ctx.memory_mut(|m| m.request_focus(*first));
         }
         let installing = matches!(link.phase, Phase::Installing(_));
@@ -318,7 +321,9 @@ mod tests {
             let mut said = vec![];
             crate::run_headless(&ctx, input, |ui| said = link.said(ui.painter(), 284.));
             let tall: f32 = said.iter().map(|g| g.size().y + GAP).sum();
-            assert!(said.iter().all(|g| g.size().x <= 285. && !g.elided || g.rows.len() >= 5));
+            assert!(said
+                .iter()
+                .all(|g| g.size().x <= 285. && !g.elided || g.rows.len() >= 5));
             assert!(tall > 60. && HEAD + tall + FOOT < 640., "{tall}");
         }
     }

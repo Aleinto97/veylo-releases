@@ -137,7 +137,8 @@ impl Resampler {
             // How far the first tap is from the output's place. The sines of
             // equal steps follow from each other.
             let first = -(half - 1.0) - phase as f64 / PHASES as f64;
-            let (mut sin, mut before) = ((PI * cut * first).sin(), (PI * cut * (first - 1.0)).sin());
+            let (mut sin, mut before) =
+                ((PI * cut * first).sin(), (PI * cut * (first - 1.0)).sin());
             let twice = 2.0 * (PI * cut).cos();
             let mut sum = 0.0;
             for (n, h) in row.iter_mut().enumerate() {
@@ -232,7 +233,10 @@ impl Resampler {
                 *h = a + (b - a) * part;
             }
             let from = self.newest + MOST_TAPS + 1 - taps;
-            for (out, ring) in frame.iter_mut().zip(self.history.chunks_exact(2 * MOST_TAPS)) {
+            for (out, ring) in frame
+                .iter_mut()
+                .zip(self.history.chunks_exact(2 * MOST_TAPS))
+            {
                 *out = dot(&filter[..taps], &ring[from..from + taps]);
             }
             self.frac += step;
@@ -372,7 +376,11 @@ mod tests {
     /// 10 kHz on a Mac at 44.1 kHz had one at 6.1 kHz beside it, 29 dB down.
     #[test]
     fn no_false_tones_beside_the_sound() {
-        for (from, to) in [(48_000.0, 44_100.0), (44_100.0, 48_000.0), (24_000.0, 48_000.0)] {
+        for (from, to) in [
+            (48_000.0, 44_100.0),
+            (44_100.0, 48_000.0),
+            (24_000.0, 48_000.0),
+        ] {
             for freq in [1000.0, 5000.0, 10_000.0, 15_000.0, 18_000.0] {
                 if freq > 0.41 * from {
                     continue;
@@ -413,7 +421,11 @@ mod tests {
 
     #[test]
     fn a_tone_keeps_its_place_in_time() {
-        for (from, to) in [(48_000.0, 44_100.0), (44_100.0, 48_000.0), (96_000.0, 48_000.0)] {
+        for (from, to) in [
+            (48_000.0, 44_100.0),
+            (44_100.0, 48_000.0),
+            (96_000.0, 48_000.0),
+        ] {
             let out = convert(&sine(700.0, from, 6000), from, to);
             for (n, s) in out.iter().enumerate().skip(40) {
                 let want = (2.0 * PI * 700.0 * n as f64 / to).sin();

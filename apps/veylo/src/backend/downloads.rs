@@ -454,7 +454,11 @@ fn part_filename(key: &str, url: &str) -> String {
 /// The length of the file, from the `Content-Range: bytes */<total>` of an answer that there is
 /// nothing more of it.
 fn length_reached(header: &str) -> Option<u64> {
-    let total = header.trim().strip_prefix("bytes")?.trim().strip_prefix("*/")?;
+    let total = header
+        .trim()
+        .strip_prefix("bytes")?
+        .trim()
+        .strip_prefix("*/")?;
     total.trim().parse().ok()
 }
 
@@ -863,7 +867,9 @@ pub fn retry_download(key: &str) -> Result<Started> {
 pub fn remove_download(key: &str) -> Result<()> {
     list_downloads();
     if let Ok(mut cache) = DOWNLOADS_CACHE.lock() {
-        let list = cache.as_mut().context(tr!("Couldn't delete the downloaded file"))?;
+        let list = cache
+            .as_mut()
+            .context(tr!("Couldn't delete the downloaded file"))?;
         list.retain(|e| e.key != key);
     }
     downloads_changed();
@@ -960,7 +966,11 @@ fn start_spec(mut spec: DownloadSpec, asked: bool) -> Result<Started> {
         if (map.values()).any(|j| same(j) && !failed(j) && !*j.cancel_tx.borrow()) {
             return Ok(Started::Already);
         }
-        let old: Vec<String> = map.iter().filter(|(_, j)| same(j)).map(|(k, _)| k.clone()).collect();
+        let old: Vec<String> = map
+            .iter()
+            .filter(|(_, j)| same(j))
+            .map(|(k, _)| k.clone())
+            .collect();
         before.extend(old.iter().filter_map(|k| map.remove(k)).map(|j| j.spec));
         map.insert(
             key.clone(),
@@ -1084,8 +1094,15 @@ async fn keep_captions(
         let Ok(path) = fetch_subtitle_for_lang(&sub.url, Some(&sub.code)).await else {
             continue;
         };
-        let code: String = sub.code.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
-        let kind = std::path::Path::new(&path).extension().and_then(|e| e.to_str());
+        let code: String = sub
+            .code
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect();
+        let kind = std::path::Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str());
         let beside = film.with_extension(format!("{code}.{}", kind.unwrap_or("srt")));
         if std::fs::copy(&path, &beside).is_ok() {
             if !note_captions(index_path, dir, &spec.key, &beside) {
@@ -1486,7 +1503,11 @@ async fn run_download_to(
     let stored_validator = read_part_validator(&part_path);
     // Only attempt resume when we have BOTH an existing partial file AND a stored strong validator.
     let on_disk = std::fs::metadata(&part_path).map_or(0, |m| m.len());
-    let existing = if stored_validator.is_some() { on_disk } else { 0 };
+    let existing = if stored_validator.is_some() {
+        on_disk
+    } else {
+        0
+    };
     let answer = tokio::select! {
         biased;
         _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
@@ -1541,7 +1562,9 @@ async fn run_download_to(
     } else {
         // Invalidate the old sidecar, truncate `.part`, then record the new validator so a crash
         // between steps can never pair old bytes with the new object's validator.
-        let validator = resp.as_ref().and_then(|r| extract_strong_validator(r.headers()));
+        let validator = resp
+            .as_ref()
+            .and_then(|r| extract_strong_validator(r.headers()));
         write_part_validator(&part_path, None);
         let f = tokio::fs::File::create(&part_path).await?;
         write_part_validator(&part_path, validator.as_deref());
@@ -2350,7 +2373,9 @@ mod tests {
             }
         })]);
         let to = format!("Location: http://localhost:{}/film.mkv\r\n", cdn.port());
-        let (addr, first) = serve(vec![Box::new(move |_: &str| answers("302 Found", &to, b""))]);
+        let (addr, first) = serve(vec![Box::new(move |_: &str| {
+            answers("302 Found", &to, b"")
+        })]);
         let dir = tempfile::tempdir().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
         spec.headers = [
@@ -2373,7 +2398,11 @@ mod tests {
     fn a_partial_file_that_is_complete_is_the_film() {
         let film: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
         let nothing_more = |_: &str| {
-            answers("416 Range Not Satisfiable", "Content-Range: bytes */50000\r\n", b"")
+            answers(
+                "416 Range Not Satisfiable",
+                "Content-Range: bytes */50000\r\n",
+                b"",
+            )
         };
         let (addr, server) = serve(vec![Box::new(nothing_more)]);
         let dir = tempfile::tempdir().unwrap();
@@ -2422,7 +2451,11 @@ mod tests {
                     let part = files.join(part_filename(&spec.key, &spec.url));
                     let here = std::fs::metadata(&part).unwrap().len();
                     let gone = matches!(e.downcast_ref(), Some(Stop::LinkGone(403)));
-                    assert!(if gone { here == farthest } else { here >= farthest + 1_000_000 });
+                    assert!(if gone {
+                        here == farthest
+                    } else {
+                        here >= farthest + 1_000_000
+                    });
                     farthest = here;
                 }
             }

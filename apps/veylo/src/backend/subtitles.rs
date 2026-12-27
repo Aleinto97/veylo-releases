@@ -551,20 +551,6 @@ pub fn rank_subtitles_for(
     list
 }
 
-/// Subtitles whose language name or code starts a word with the query ("ita", "port", "pob").
-pub fn subtitle_matches(s: &OnlineSubtitle, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    s.code.to_lowercase() == q
-        || s.language
-            .to_lowercase()
-            .split([' ', '(', ')', ','])
-            .any(|w| w.starts_with(&q))
-        || s.language.to_lowercase().starts_with(&q)
-}
-
 fn format_vtt_time(ms: i64) -> String {
     let ms = ms.max(0);
     let h = ms / 3_600_000;
@@ -633,18 +619,11 @@ pub(super) fn sanitize_cue_text(text: &str) -> String {
     lines.join("\n")
 }
 
-/// Download and validate one subtitle through core and return its local file path for the player.
-/// Never falls back to handing an unvalidated remote URL directly to libmpv.
-pub async fn fetch_subtitle(url: &str) -> Result<String> {
-    fetch_subtitle_for_lang(url, None).await
-}
-
 /// Download and validate one subtitle with an optional language hint (ISO 639-1/2 code or name)
 /// so legacy non-UTF-8 encodings decode using the right code page.
 pub async fn fetch_subtitle_for_lang(url: &str, lang: Option<&str>) -> Result<String> {
     // (Only text, and only from where its add-on may point: see the core's `subtitles`.)
-    let mut req =
-        json!({"op":"subtitle_file","url":url,"allow_http":url.starts_with("http://")});
+    let mut req = json!({"op":"subtitle_file","url":url,"allow_http":url.starts_with("http://")});
     if let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) {
         req["lang"] = json!(l);
     }

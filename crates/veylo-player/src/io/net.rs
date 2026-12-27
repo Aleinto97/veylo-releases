@@ -415,6 +415,7 @@ pub(crate) enum SendError {
 /// [`headers_for`]) plus `extra` (e.g. `Range`), following redirects by
 /// hand (the shared clients follow none). `unanswered` knows since when each
 /// hop waits for its answer. Returns the final response and its URL.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send(
     client: &Client,
     method: Method,
@@ -608,7 +609,10 @@ impl Download {
     /// Bytes here, and in all when the server said so.
     pub(crate) fn progress(&self) -> (u64, Option<u64>) {
         let total = self.total.load(Ordering::Relaxed);
-        (self.got.load(Ordering::Relaxed), (total > 0).then_some(total))
+        (
+            self.got.load(Ordering::Relaxed),
+            (total > 0).then_some(total),
+        )
     }
 
     fn begin(&self, total: Option<u64>) {
@@ -644,7 +648,11 @@ impl Patience {
             false => answer,
             true => body,
         };
-        self.heard.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= limit
+        self.heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+            >= limit
     }
 }
 
@@ -865,7 +873,11 @@ impl HttpGetter {
 
     /// Whether what fails is asked for again, or there is another place to ask.
     pub(crate) fn be_patient(&mut self, patient: bool) {
-        self.budget = if patient { RETRY_BUDGET } else { Duration::ZERO };
+        self.budget = if patient {
+            RETRY_BUDGET
+        } else {
+            Duration::ZERO
+        };
     }
 
     /// The presentation's origin, unless the first download already set it.
@@ -909,10 +921,8 @@ impl HttpGetter {
         }
         let headers = build_headers(&self.pairs)?;
         let loopback = veylo_http::is_here(url);
-        let (client, generation) =
-            super::http::shared_client(loopback, self.timeout).map_err(|e| {
-                PlayerError::Network(format!("HTTP client setup: {}", e.without_url()))
-            })?;
+        let (client, generation) = super::http::shared_client(loopback, self.timeout)
+            .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", e.without_url())))?;
         self.headers = Some(headers);
         self.set_origin(url);
         self.loopback = loopback;
@@ -935,7 +945,10 @@ impl HttpGetter {
         let body = self.silent_after * (1 << tries.min(4));
         // (The first one says nothing yet of what this server takes.)
         let answer = self.slowest.map_or(self.timeout, |s| (s * 4).max(body));
-        (answer.min(self.timeout), body.min(MAX_SILENCE.max(self.silent_after)))
+        (
+            answer.min(self.timeout),
+            body.min(MAX_SILENCE.max(self.silent_after)),
+        )
     }
 
     /// Downloads `url` (`range`: `(offset, length)` bytes of it), at most
@@ -961,10 +974,11 @@ impl HttpGetter {
                 return Err(cancelled(what));
             }
             let client = self.client(url)?;
-            let failure = match self.attempt(client, url, range, limit, what, &job, budget.tries())? {
-                Ok(r) => return Ok(r),
-                Err(f) => f,
-            };
+            let failure =
+                match self.attempt(client, url, range, limit, what, &job, budget.tries())? {
+                    Ok(r) => return Ok(r),
+                    Err(f) => f,
+                };
             if job.is_stopped() || self.cancelled() {
                 return Err(cancelled(what));
             }

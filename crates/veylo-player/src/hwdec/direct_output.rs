@@ -1364,9 +1364,18 @@ mod tests {
         assert!(decide(&DirectInputs { uhd: false, ..tv }).direct);
         // Not what it cannot do itself.
         for gpu in [
-            DirectInputs { gl_processing: true, ..tv },
-            DirectInputs { rotated: true, ..tv },
-            DirectInputs { window_available: false, ..tv },
+            DirectInputs {
+                gl_processing: true,
+                ..tv
+            },
+            DirectInputs {
+                rotated: true,
+                ..tv
+            },
+            DirectInputs {
+                window_available: false,
+                ..tv
+            },
             DirectInputs {
                 transfer: TransferFunction::Pq,
                 display_shows_transfer: Some(false),
@@ -1400,7 +1409,11 @@ mod tests {
                 let tremble = i64::from(seed) % (2 * noise + 1) - noise;
                 let pts = f64::from(i) / fps;
                 let due = r.one_ns + phase + (pts * (1.0 + drift) * 1e9) as i64 + tremble;
-                let pts = if rounded { (pts * 1e3).round() / 1e3 } else { pts };
+                let pts = if rounded {
+                    (pts * 1e3).round() / 1e3
+                } else {
+                    pts
+                };
                 shown_on(cadence.hand_over_at(pts, due, 1.0, 1.0 / fps, Some(r)), r)
             })
             .collect();
@@ -1436,7 +1449,10 @@ mod tests {
             for step in 0..40 {
                 let phase = step * (1e9 / hz) as i64 / 40;
                 let stays = stays(fps, hz, phase, 400_000, false, 0.0);
-                let wrong = stays.iter().filter(|s| **s > most || **s < most - 1).count();
+                let wrong = stays
+                    .iter()
+                    .filter(|s| **s > most || **s < most - 1)
+                    .count();
                 assert!(wrong <= 1, "{fps} on {hz}: {wrong} at {phase}");
                 let odd = stays.iter().filter(|s| **s < 1).count();
                 assert_eq!(odd, 0, "a picture is never seen: {fps} on {hz} at {phase}");
@@ -1447,15 +1463,27 @@ mod tests {
     #[test]
     fn a_jump_or_another_speed_starts_the_cadence_anew() {
         let mut c = Cadence::default();
-        assert_eq!(c.hand_over_at(1.0, 1_000_000_000, 1.0, 0.04, None), 1_000_000_000);
+        assert_eq!(
+            c.hand_over_at(1.0, 1_000_000_000, 1.0, 0.04, None),
+            1_000_000_000
+        );
         // On time, a little off: mostly where the last one leads to.
-        assert_eq!(c.hand_over_at(1.04, 1_041_600_000, 1.0, 0.04, None), 1_040_100_000);
+        assert_eq!(
+            c.hand_over_at(1.04, 1_041_600_000, 1.0, 0.04, None),
+            1_040_100_000
+        );
         // Twice as fast: half as long.
         let at = c.hand_over_at(1.08, 1_060_100_000, 2.0, 0.04, None);
         assert_eq!(at, 1_060_100_000);
         // Elsewhere in the film, and back.
-        assert_eq!(c.hand_over_at(90.0, 2_000_000_000, 1.0, 0.04, None), 2_000_000_000);
-        assert_eq!(c.hand_over_at(5.0, 2_100_000_000, 1.0, 0.04, None), 2_100_000_000);
+        assert_eq!(
+            c.hand_over_at(90.0, 2_000_000_000, 1.0, 0.04, None),
+            2_000_000_000
+        );
+        assert_eq!(
+            c.hand_over_at(5.0, 2_100_000_000, 1.0, 0.04, None),
+            2_100_000_000
+        );
         assert_eq!(c.hand_over_at(f64::NAN, 7, 1.0, 0.04, None), 7);
     }
 

@@ -553,7 +553,9 @@ impl VaapiVp9Decoder {
             pts_secs: pic.pts_secs,
             color: pic.color,
         };
-        self.reader.read(&self.display, &picture).map(Decoded::Frame)
+        self.reader
+            .read(&self.display, &picture)
+            .map(Decoded::Frame)
     }
 
     /// Whether frames are read back with `vaDeriveImage`

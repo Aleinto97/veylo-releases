@@ -4,10 +4,8 @@
 #[macro_use]
 extern crate veylo_lang;
 
-#[allow(dead_code)]
 mod addons;
 mod awake;
-#[allow(dead_code)]
 mod backend;
 mod brain;
 mod engine;
@@ -28,7 +26,6 @@ mod picks_rules;
 /// `VEYLO_PICTURE_TEST`: the CI colour-bar check of what the renderer drew.
 #[cfg_attr(feature = "webos", allow(dead_code))]
 mod picture_test;
-#[allow(dead_code, unused_imports)]
 mod playback;
 mod player;
 mod player_log;
@@ -36,7 +33,6 @@ mod presenter;
 /// Android and LG televisions: the interface's window onto the video layer under it.
 #[cfg(any(target_os = "android", feature = "webos"))]
 mod presenter_android;
-#[allow(dead_code)]
 mod tracks;
 mod updater;
 /// The video layer under the interface (direct-to-display output): geometry and pacing.
@@ -46,7 +42,6 @@ mod video_layer_android;
 /// The screen the app shows on, as far as the platform tells: Android asks its display for its HDR
 /// formats (`Display.getHdrCapabilities`) and the device for Dolby Vision decoders
 /// (`video_layer_android.rs`); elsewhere nothing is known and HDR is tone-mapped.
-#[allow(dead_code)]
 mod display {
     pub struct Screen {
         /// The display shows Dolby Vision and a decoder for it exists.
@@ -70,12 +65,7 @@ mod display {
             dolby_vision: false,
             hdr,
         });
-        #[cfg(not(any(
-            target_os = "android",
-            feature = "webos",
-            windows,
-            target_os = "macos"
-        )))]
+        #[cfg(not(any(target_os = "android", feature = "webos", windows, target_os = "macos")))]
         None
     }
     pub fn summary(_: Option<Screen>) -> (String, String) {
@@ -170,7 +160,10 @@ mod youtube;
 pub fn run() {
     // (A file's name may be in no encoding text can hold; the flags and links are plain text.)
     let args: Vec<_> = std::env::args_os().collect();
-    let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or_default()).collect();
+    let args: Vec<_> = args
+        .iter()
+        .map(|a| a.to_str().unwrap_or_default())
+        .collect();
     // A Windows release build has no console of its own: the command-line flags print to the
     // terminal that started them (a redirected or piped output works without this).
     #[cfg(windows)]
@@ -201,8 +194,8 @@ pub fn run() {
         }
         return;
     }
-    if args.iter().any(|a| *a == "--self-test") {
-        if let Err(e) = probe::run(args.iter().any(|a| *a == "--require-hardware")) {
+    if args.contains(&"--self-test") {
+        if let Err(e) = probe::run(args.contains(&"--require-hardware")) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -275,8 +268,12 @@ pub(crate) fn start_anew(link: Option<String>, file: Option<std::path::PathBuf>)
     const TIMES: &str = "VEYLO_ANEW";
     /// One that ran for so long is no failure of the last attempt.
     const RAN: std::time::Duration = std::time::Duration::from_secs(300);
-    let times = std::env::var(TIMES).ok().and_then(|t| t.parse::<u32>().ok());
-    let times = times.filter(|_| gpu::started().elapsed() < RAN).unwrap_or(0);
+    let times = std::env::var(TIMES)
+        .ok()
+        .and_then(|t| t.parse::<u32>().ok());
+    let times = times
+        .filter(|_| gpu::started().elapsed() < RAN)
+        .unwrap_or(0);
     if times < 2 {
         if let Ok(exe) = std::env::current_exe() {
             let mut next = std::process::Command::new(exe);
@@ -381,9 +378,9 @@ fn launch(mut opts: eframe::NativeOptions) {
         opts.viewport = opts.viewport.with_icon(icon);
     }
     #[cfg(feature = "webos")]
-    if let Err(e) = webos::run(|cc| {
-        picture_test::wrap(app::App::new(cc, presenter::VideoPresenter::init(cc)))
-    }) {
+    if let Err(e) =
+        webos::run(|cc| picture_test::wrap(app::App::new(cc, presenter::VideoPresenter::init(cc))))
+    {
         start_failed(tr!("Veylo could not open its window."), Some(&e));
     }
     #[cfg(not(feature = "webos"))]
@@ -447,7 +444,12 @@ fn message_box(text: &str) {
     use std::io::IsTerminal;
     if !std::io::stderr().is_terminal() {
         let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=Veylo", "--icon=veylo", "--urgency=critical", "--"])
+            .args([
+                "--app-name=Veylo",
+                "--icon=veylo",
+                "--urgency=critical",
+                "--",
+            ])
             .args(["Veylo", text])
             .status();
     }
@@ -459,7 +461,10 @@ fn message_box(text: &str) {
         // (The words are an argument of the script's, not a part of it.)
         let _ = std::process::Command::new("/usr/bin/osascript")
             .args(["-e", "on run said"])
-            .args(["-e", "display alert \"Veylo\" message (item 1 of said) as critical"])
+            .args([
+                "-e",
+                "display alert \"Veylo\" message (item 1 of said) as critical",
+            ])
             .args(["-e", "end run", text])
             .stdout(std::process::Stdio::null())
             .status();

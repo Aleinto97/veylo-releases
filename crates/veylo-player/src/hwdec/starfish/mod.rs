@@ -1096,7 +1096,10 @@ impl NalStream {
 /// ones. Profile 7 is made one of them ([`StarfishDecoder::two_layers`]).
 fn dolby_profile(track: &VideoTrackInfo) -> Option<u8> {
     let taken = |p: &u8| track.codec == VideoCodec::Hevc && matches!(p, 5 | 8);
-    track.dolby_vision_profile.filter(taken).filter(|_| shows_dolby())
+    track
+        .dolby_vision_profile
+        .filter(taken)
+        .filter(|_| shows_dolby())
 }
 
 /// Whether a stream of this Dolby Vision profile is a picture without it too:

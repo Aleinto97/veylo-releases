@@ -408,9 +408,8 @@ pub fn goes_on<'a>(
         let named = || crate::backend::parse_video_episode(last?);
         last == Some(e.id.as_str()) || last.is_some() && named() == Some((e.season, e.number))
     };
-    let was_seen = |e: &crate::backend::Episode| {
-        seen.contains(&e.id) || media.video_watched && is_last(e)
-    };
+    let was_seen =
+        |e: &crate::backend::Episode| seen.contains(&e.id) || media.video_watched && is_last(e);
     let play = |episode| GoesOn::Play {
         episode,
         first: !media.video_watched && seen.is_empty(),
@@ -424,7 +423,10 @@ pub fn goes_on<'a>(
             None => GoesOn::Unknown,
         };
     }
-    let at = episodes.iter().position(|e| is_last(e)).filter(|_| media.video_watched);
+    let at = episodes
+        .iter()
+        .position(|e| is_last(e))
+        .filter(|_| media.video_watched);
     let follows = at.and_then(|i| episodes.get(i + 1).copied());
     if media.anew && at.is_some() {
         // Watched all over again: on with the next one, seen or not.
@@ -482,7 +484,12 @@ mod tests {
     /// Fiction" matched none of its own films, and talk shows stood in the duel.
     #[test]
     fn genres_have_the_apps_names_from_the_start() {
-        let m = media("x", "movie", "2020", &["Science Fiction", "sci-fi", "Reality-TV", "Film-Noir"]);
+        let m = media(
+            "x",
+            "movie",
+            "2020",
+            &["Science Fiction", "sci-fi", "Reality-TV", "Film-Noir"],
+        );
         assert_eq!(m.genres, ["Sci-Fi", "Reality", "Film-Noir"]);
         assert!(has_genre(&m, &genre_choices(&m)[0]) && is_format(&m));
         assert_eq!(canonical_genre("COMEDY"), "Comedy");
@@ -553,7 +560,8 @@ mod tests {
         let seen = |ids: &[&str]| -> HashSet<String> {
             ids.iter().map(|i| format!("tt-fixture:{i}")).collect()
         };
-        let next = |m: &Media, seen: &HashSet<String>| match goes_on(m, &list, seen, 1_800_000_000) {
+        let next = |m: &Media, seen: &HashSet<String>| match goes_on(m, &list, seen, 1_800_000_000)
+        {
             GoesOn::Play { episode, .. } => episode.id.clone(),
             other => format!("{other:?}"),
         };
@@ -777,7 +785,12 @@ mod tests {
         assert_eq!(pool.len(), 3);
         let name = "Frieren: Beyond Journey's End";
         let mut pool = vec![listed("kitsu:9", "anime", name, "2023")];
-        let other = listed("tt22248376", "series", &name.replace('\'', "\u{2019}"), "2023–");
+        let other = listed(
+            "tt22248376",
+            "series",
+            &name.replace('\'', "\u{2019}"),
+            "2023–",
+        );
         merge(&mut pool, [other]);
         assert_eq!(pool.len(), 1);
     }
@@ -836,7 +849,12 @@ mod tests {
         // Same title and year as `a`, but another source without an IMDb id.
         let v = json!({"id": "tmdb:5", "type": "movie", "name": "tt1", "releaseInfo": "2001", "genres": ["Comedy"]});
         let a_other = Arc::new(Media::from_json(&v, "b").unwrap());
-        let more = [a_other, b.clone(), a.clone(), title("tt3", "series", "2003", &[])];
+        let more = [
+            a_other,
+            b.clone(),
+            a.clone(),
+            title("tt3", "series", "2003", &[]),
+        ];
         let mut pool = vec![a.clone(), b.clone()];
         merge(&mut pool, more.clone());
         assert_eq!(ids(pool.clone()), ["tt1", "tt2", "tt3"]);

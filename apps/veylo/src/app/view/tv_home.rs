@@ -411,9 +411,8 @@ impl App {
     /// The Library as shelves: what is under way, what was kept, liked and watched.
     fn library_shelves(&mut self) -> Vec<Shelf> {
         let going = self.going();
-        let listed = |keep: &dyn Fn(&Media) -> bool| {
-            once(self.library.iter().filter(|m| keep(m)).cloned())
-        };
+        let listed =
+            |keep: &dyn Fn(&Media) -> bool| once(self.library.iter().filter(|m| keep(m)).cloned());
         let (saved, liked) = (listed(&|m| m.saved), listed(&|m| m.liked > 0));
         let history = self.viewing_history.iter();
         let watched = history.filter_map(|s| self.kept(&s.media.kind, &s.media.id));
@@ -421,12 +420,13 @@ impl App {
         let watched: Films = once(watched).into_iter().take(60).collect();
         // Those on their way first: they are the ones there is something to do about.
         let coming = backend::active_downloads().into_iter().map(|d| d.media);
-        let here = backend::list_downloads().into_iter().map(|d| Arc::new(d.media));
+        let here = backend::list_downloads()
+            .into_iter()
+            .map(|d| Arc::new(d.media));
         let downloads = once(coming.chain(here).map(|m| self.known(&m)));
         // A title that is marked stays where it is on its shelf.
-        let mut kept = |name, films| {
-            in_place(self.tv.channels.kept_order.entry(name).or_default(), films)
-        };
+        let mut kept =
+            |name, films| in_place(self.tv.channels.kept_order.entry(name).or_default(), films);
         let (saved, liked) = (kept("Saved", saved), kept("Liked", liked));
         // Sort and filter (MENU): Continue watching keeps the order it was watched in.
         let o = self.tv.library;
@@ -473,7 +473,13 @@ impl App {
                 .min(shelves[s].films.len().saturating_sub(1))
         };
         let mut card = card_at(&self.tv.channels, shelf);
-        let mut zone = self.tv.channels.zone_of.get(&page).copied().unwrap_or_default();
+        let mut zone = self
+            .tv
+            .channels
+            .zone_of
+            .get(&page)
+            .copied()
+            .unwrap_or_default();
         let over = Over {
             rate: self.on(Page::Picks),
             person: person.is_some(),
@@ -524,8 +530,8 @@ impl App {
             zone = Zone::Rate;
         } else if self.tv_dropped(&ctx, more_id) {
             zone = Zone::More;
-        } else if let Some(i) = (shelves[shelf].films.iter())
-            .position(|m| self.tv_dropped(&ctx, card_id(shelf, m)))
+        } else if let Some(i) =
+            (shelves[shelf].films.iter()).position(|m| self.tv_dropped(&ctx, card_id(shelf, m)))
         {
             (zone, card) = (Zone::Cards, i);
             self.tv.channels.moved.insert(page);
@@ -775,7 +781,7 @@ impl App {
                 rows.push((from, -dir * 56. * e, 1. - e));
             }
         }
-        let mut open = Some(focused.clone()).filter(|_| ok && zone == Zone::Cards);
+        let mut open = (ok && zone == Zone::Cards).then(|| focused.clone());
         let mut jump: Option<usize> = None;
         // The card under the pointer, while one is in hand: Play and MENU are for it.
         let mut under: Option<Film> = None;
@@ -1641,14 +1647,26 @@ mod tests {
         let step = |at, press| step(&[5, 3], at, press, PLAIN);
         assert_eq!(step((0, 0, Zone::Cards), TvKey::Left), None);
         assert_eq!(step((1, 0, Zone::Play), TvKey::Left), None);
-        assert_eq!(step((0, 2, Zone::Cards), TvKey::Left), Some((0, 1, Zone::Cards)));
+        assert_eq!(
+            step((0, 2, Zone::Cards), TvKey::Left),
+            Some((0, 1, Zone::Cards))
+        );
     }
     #[test]
     fn up_from_the_first_shelf_lands_on_play_and_up_from_play_stays() {
         let step = |at, press| step(&[5, 3], at, press, PLAIN);
-        assert_eq!(step((0, 2, Zone::Cards), TvKey::Up), Some((0, 2, Zone::Play)));
-        assert_eq!(step((0, 2, Zone::Play), TvKey::Up), Some((0, 2, Zone::Play)));
-        assert_eq!(step((0, 2, Zone::Play), TvKey::Down), Some((0, 2, Zone::Cards)));
+        assert_eq!(
+            step((0, 2, Zone::Cards), TvKey::Up),
+            Some((0, 2, Zone::Play))
+        );
+        assert_eq!(
+            step((0, 2, Zone::Play), TvKey::Up),
+            Some((0, 2, Zone::Play))
+        );
+        assert_eq!(
+            step((0, 2, Zone::Play), TvKey::Down),
+            Some((0, 2, Zone::Cards))
+        );
     }
     #[test]
     fn right_stops_at_the_last_card_and_shelves_stop_at_the_ends() {

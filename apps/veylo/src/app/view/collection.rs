@@ -670,7 +670,10 @@ impl App {
         let asked = (backend::downloads_revision(), now / 5);
         if self.downloads.asked != asked {
             self.downloads.asked = asked;
-            let keys: Vec<String> = backend::list_downloads().into_iter().map(|d| d.key).collect();
+            let keys: Vec<String> = backend::list_downloads()
+                .into_iter()
+                .map(|d| d.key)
+                .collect();
             if self.downloads.keys != keys {
                 self.downloads.keys = keys;
                 self.downloads.number += 1;
@@ -1090,13 +1093,8 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for s in row {
-                                    if self.week_card(
-                                        ui,
-                                        s,
-                                        vec2(card_w, card_h),
-                                        now,
-                                        &mut armed,
-                                    ) {
+                                    if self.week_card(ui, s, vec2(card_w, card_h), now, &mut armed)
+                                    {
                                         to_forget = Some(s.media.clone());
                                     }
                                 }
@@ -2111,11 +2109,17 @@ impl App {
                      set: fn(&mut backend::Settings, f32)| {
             let words: Vec<&str> = steps.iter().map(|(_, n)| *n).collect();
             let at = step_of(now, steps);
-            row(ui, key, label, &about_step(about, at < steps.len(), shown), |ui| {
-                if let Some(i) = segmented(ui, key, &words, at, true) {
-                    backend::update_settings(|s| set(s, steps[i].0));
-                }
-            });
+            row(
+                ui,
+                key,
+                label,
+                &about_step(about, at < steps.len(), shown),
+                |ui| {
+                    if let Some(i) = segmented(ui, key, &words, at, true) {
+                        backend::update_settings(|s| set(s, steps[i].0));
+                    }
+                },
+            );
             rule(ui);
         };
         let percent = |v: f32| (v, format!("{:.0}%", v * 100.));
@@ -2649,14 +2653,12 @@ impl App {
             });
         }
         arm(ui.ctx(), confirming);
-        ui.data_mut(|d| {
-            match &seat {
-                Some(key) => {
-                    d.insert_temp(seat_id, key.clone());
-                }
-                None => {
-                    d.remove::<String>(seat_id);
-                }
+        ui.data_mut(|d| match &seat {
+            Some(key) => {
+                d.insert_temp(seat_id, key.clone());
+            }
+            None => {
+                d.remove::<String>(seat_id);
             }
         });
         if let Some((name, page)) = configure {
@@ -2778,9 +2780,8 @@ impl App {
                                 let done = addons::install_custom(link.clone()).await;
                                 ctx.data_mut(|d| d.remove::<String>(working));
                                 let done = done.map(|_| ());
-                                let why = |e: anyhow::Error| {
-                                    backend::redact_diagnostic(&e.to_string())
-                                };
+                                let why =
+                                    |e: anyhow::Error| backend::redact_diagnostic(&e.to_string());
                                 Msg::Installed(link, done.map_err(why))
                             });
                         }
@@ -3168,7 +3169,10 @@ mod tests {
         assert_eq!(names(&l.saved), ["Arrival", "Zodiac"], "A–Z");
         assert_eq!(l.week.len(), 1);
         assert_eq!(l.week[0].media.name, "Zodiac");
-        assert!(Arc::ptr_eq(&l.week[0].media, &history[0].media), "no copies");
+        assert!(
+            Arc::ptr_eq(&l.week[0].media, &history[0].media),
+            "no copies"
+        );
         assert_eq!(l.months.len(), 1);
         assert_eq!(names(&l.months[0].1), ["Heat", "Ronin"]);
         // The words narrow every list; Saved shows only what was kept.
@@ -3181,7 +3185,11 @@ mod tests {
         amelie.genres = vec!["Comedy".into()];
         amelie.saved = true;
         let shelf = [Arc::new(amelie)];
-        for (words, italian) in [("amelie", false), ("comedy 2001", false), ("commedia", true)] {
+        for (words, italian) in [
+            ("amelie", false),
+            ("comedy 2001", false),
+            ("commedia", true),
+        ] {
             crate::lang::TEST_LANG.set(italian.then_some(crate::lang::Lang::Italian));
             let l = LibraryLists::build(key(0, 0, words), &shelf, &[], vec![], now);
             crate::lang::TEST_LANG.set(None);
@@ -3242,7 +3250,9 @@ mod tests {
         assert_eq!(choice_name(&all, "nonsense"), all[0].1);
         use crate::player::{OUTPUT_GAMUTS, TONE_MAPS};
         assert!(TONE_MAPS.iter().all(|(k, _)| backend::is_rust_tone_map(k)));
-        assert!(OUTPUT_GAMUTS.iter().all(|(k, _)| backend::is_rust_output_gamut(k)));
+        assert!(OUTPUT_GAMUTS
+            .iter()
+            .all(|(k, _)| backend::is_rust_output_gamut(k)));
         assert_eq!(bitrate_key(None), "auto");
         assert_eq!(bitrate_key(Some(0)), "unlimited");
         assert_eq!(bitrate_key(Some(40)), "40");

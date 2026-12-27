@@ -76,12 +76,17 @@ fn a_channel_is_joined_at_its_edge_and_never_left_behind_it() {
 #[test]
 fn a_film_whose_sound_gives_nothing_plays_on_without() {
     let mut b = worker_with_sound(30.0, |clip| {
-        for p in clip.packets.iter_mut().filter(|p| p.kind == TrackKind::Audio) {
+        for p in clip
+            .packets
+            .iter_mut()
+            .filter(|p| p.kind == TrackKind::Audio)
+        {
             p.data = vec![0x64, 0x58, 0x20, 0x25, 0, 0, 0, 0];
         }
     });
     let w = &mut b.worker;
-    w.audio_dec = Some(AudioDecoder::new(&audio_track(4, AudioCodec::Unknown("A_DTS".into()))).unwrap());
+    w.audio_dec =
+        Some(AudioDecoder::new(&audio_track(4, AudioCodec::Unknown("A_DTS".into()))).unwrap());
     pump_until(w, "playback", |w| !w.buffering);
     let from = w.position();
     let began = Instant::now();
@@ -105,7 +110,10 @@ fn presses_are_answered_while_the_source_is_opened_again() {
         while !gate.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
-        Ok((Box::new(FakeDemuxer::new(10.0, Arc::default())) as Box<dyn Demuxer>, None))
+        Ok((
+            Box::new(FakeDemuxer::new(10.0, Arc::default())) as Box<dyn Demuxer>,
+            None,
+        ))
     }));
     w.connection_lost(&PlayerError::Network("connection reset".into()));
     w.reconnect.as_mut().unwrap().next_at = Instant::now();
@@ -173,7 +181,10 @@ fn a_file_that_breaks_off_is_no_film_that_ended() {
     play_until(w, "its end", |w| w.halted);
     w.refresh_state();
     let error = w.state.error.clone().expect("told");
-    assert!(error.starts_with("the file breaks off at 2 s of 100"), "{error}");
+    assert!(
+        error.starts_with("the file breaks off at 2 s of 100"),
+        "{error}"
+    );
     assert!(!w.state.ended);
     assert!((1.5..2.5).contains(&w.state.position_secs));
     // Its last minute, or its last pictures, may be missing.
@@ -310,7 +321,10 @@ fn choosing_a_track_gives_way_to_the_next_press() {
     loaded.store(true, Ordering::Release);
     let index = w.resume_track.take().unwrap();
     w.select_audio_index(index);
-    assert_eq!((w.audio_index, selects.load(Ordering::SeqCst)), (Some(1), 1));
+    assert_eq!(
+        (w.audio_index, selects.load(Ordering::SeqCst)),
+        (Some(1), 1)
+    );
     assert_eq!(w.state.warning, None);
 }
 
@@ -338,7 +352,9 @@ fn the_end_waits_for_the_sound_on_its_way() {
     pump_until(w, "playback", |w| !w.buffering);
     // As a device says it, 300 ms from the ear.
     w.clock.on_audio_callback(None, 0.3, 480, 48_000);
-    play_until(w, "nothing left to hand over", |w| w.drained_since.is_some());
+    play_until(w, "nothing left to hand over", |w| {
+        w.drained_since.is_some()
+    });
     assert!(!w.ended);
     let began = Instant::now();
     play_until(w, "the end", |w| w.ended);
@@ -354,7 +370,11 @@ fn a_track_of_pictures_that_ends_early_leaves_the_sound_its_time() {
     let mut b = worker_with_sound(120.0, |clip| {
         clip.packets
             .retain(|p| p.kind != TrackKind::Video || p.pts_secs < 1.0);
-        for p in clip.packets.iter_mut().filter(|p| p.kind == TrackKind::Audio) {
+        for p in clip
+            .packets
+            .iter_mut()
+            .filter(|p| p.kind == TrackKind::Audio)
+        {
             // 40 ms of 48 kHz stereo.
             p.data = vec![0; 1_920 * 4];
         }
@@ -401,7 +421,9 @@ fn only_a_server_that_answers_costs_an_attempt() {
     let net = |m: &str| PlayerError::Network(m.into());
     assert!(!server_answered(&inside(net("connect: no route"))));
     assert!(server_answered(&inside(net("a GET: HTTP 503 Busy"))));
-    assert!(server_answered(&PlayerError::Io(std::io::ErrorKind::NotFound.into())));
+    assert!(server_answered(&PlayerError::Io(
+        std::io::ErrorKind::NotFound.into()
+    )));
 }
 
 /// Regression: with no sound device left the film never ended.
@@ -643,7 +665,9 @@ fn talking_film(name: &str, lines: &[(u64, u64, &str)]) -> (BuiltWorker, PathBuf
     };
     let decoder = Some(fake_decoder() as Box<dyn VideoDecoder>);
     let mut b = build_worker(config, demuxer, decoder, None).expect("build");
-    let i = (b.worker.subtitle_tracks.iter()).position(|t| t.track_id == 3).unwrap();
+    let i = (b.worker.subtitle_tracks.iter())
+        .position(|t| t.track_id == 3)
+        .unwrap();
     b.worker.set_subtitle_source(SubtitleSource::Track(i), true);
     (b, path)
 }
@@ -666,7 +690,10 @@ fn said_soon(w: &mut Worker, at: f64) -> Option<String> {
 /// also after choosing the subtitles, which seeks to where the film is.
 #[test]
 fn the_line_being_said_is_there_after_a_seek() {
-    let (mut b, path) = talking_film("said", &[(8_500, 3_000, "Being said"), (12_000, 900, "Next")]);
+    let (mut b, path) = talking_film(
+        "said",
+        &[(8_500, 3_000, "Being said"), (12_000, 900, "Next")],
+    );
     let w = &mut b.worker;
     w.set_paused(true);
     w.seek_to(10.9);
@@ -679,7 +706,11 @@ fn the_line_being_said_is_there_after_a_seek() {
     w.seek_to(10.9);
     w.set_subtitle_source(SubtitleSource::Off, true);
     assert_eq!(w.active_subtitle_all(10.9).0, None);
-    let i = w.subtitle_tracks.iter().position(|t| t.track_id == 3).unwrap();
+    let i = w
+        .subtitle_tracks
+        .iter()
+        .position(|t| t.track_id == 3)
+        .unwrap();
     w.set_subtitle_source(SubtitleSource::Track(i), true);
     assert_eq!(said_soon(w, 10.9).as_deref(), Some("Being said"));
     let _ = std::fs::remove_file(path);
@@ -810,7 +841,10 @@ fn a_cut_moves_the_place_not_the_clock() {
     w.clock.set_time(1.5);
     assert_eq!((w.position(), w.place()), (1.5, 301.5));
     w.refresh_state();
-    assert_eq!((w.state.position_secs, w.state.duration_secs), (301.5, 310.0));
+    assert_eq!(
+        (w.state.position_secs, w.state.duration_secs),
+        (301.5, 310.0)
+    );
     let _ = w.handle_command(EngineCommand::SeekRelative(-3.0));
     assert_eq!(seeks.lock().unwrap().last().copied(), Some(298.5));
 }
@@ -830,7 +864,10 @@ fn a_file_that_grew_meanwhile_goes_on() {
         len: 5,
         reopen: Arc::new(move |at, _| {
             places.lock().unwrap().push(at);
-            Ok((Box::new(FakeDemuxer::new(3.0, Arc::default())) as Box<dyn Demuxer>, None))
+            Ok((
+                Box::new(FakeDemuxer::new(3.0, Arc::default())) as Box<dyn Demuxer>,
+                None,
+            ))
         }),
     });
     std::fs::write(&path, vec![0u8; GROWN_BY as usize + 5]).unwrap();
@@ -866,7 +903,11 @@ fn a_file_is_read_on_a_thread_of_its_own() {
     let w = &mut b.worker;
     let began = Instant::now();
     assert!(!w.read_packet(), "none is there yet");
-    assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        began.elapsed()
+    );
     play_until(w, "playback", |w| !w.buffering);
     std::fs::remove_file(&path).unwrap();
 }
@@ -895,7 +936,11 @@ fn the_colours_are_known_before_the_first_picture() {
 #[test]
 fn a_stream_with_fields_hands_out_copies() {
     let record = crate::render::deinterlace::tests::avcc;
-    for (fields, forced) in [(true, None), (false, None), (true, Some(DeinterlaceMode::Off))] {
+    for (fields, forced) in [
+        (true, None),
+        (false, None),
+        (true, Some(DeinterlaceMode::Off)),
+    ] {
         let mut b = hw_worker((90.0, 91.0), "", open_sw_fake);
         let w = &mut b.worker;
         let mut clip = FakeDemuxer::new(5.0, Arc::default());
@@ -908,7 +953,11 @@ fn a_stream_with_fields_hands_out_copies() {
         }
         pump_until(w, "a picture", |w| !w.queue.is_empty());
         let copied = matches!(w.queue[0], EngineFrame::Cpu(_));
-        assert_eq!(copied, fields && forced.is_none(), "fields: {fields}, {forced:?}");
+        assert_eq!(
+            copied,
+            fields && forced.is_none(),
+            "fields: {fields}, {forced:?}"
+        );
         assert!(w.using_hwdec);
     }
 }

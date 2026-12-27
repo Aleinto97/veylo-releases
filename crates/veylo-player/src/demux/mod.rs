@@ -313,7 +313,11 @@ fn open_format(
         ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open_with(reader, access)?)),
         ContainerFormat::Matroska => {
             let d = mkv::MkvDemuxer::open_with(reader, access)?;
-            Ok(if d.has_index() { Box::new(d) } else { sought(Box::new(d)) })
+            Ok(if d.has_index() {
+                Box::new(d)
+            } else {
+                sought(Box::new(d))
+            })
         }
         ContainerFormat::MpegTs => {
             let d = ts::TsDemuxer::open_with(reader, access)?;
@@ -455,7 +459,8 @@ fn read_manifest(reader: &mut dyn ReadSeek, label: &str) -> Result<String> {
 fn manifest_text(bytes: Vec<u8>, limit: u64) -> Result<String> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let bytes = veylo_http::packed::Packed::from_kept(bytes).open(limit);
-    let bytes = bytes.ok_or_else(|| PlayerError::Demux("a damaged or oversized playlist".into()))?;
+    let bytes =
+        bytes.ok_or_else(|| PlayerError::Demux("a damaged or oversized playlist".into()))?;
     Ok(match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
@@ -1090,7 +1095,10 @@ mod tests {
         assert_eq!(avcc_nal_length_size(&[]), 4);
         // Annex B parameter sets, as some Matroska files have them.
         assert_eq!(avcc_nal_length_size(&[0, 0, 0, 1, 0x67, 0x64]), 0);
-        assert_eq!(hvcc_nal_length_size(&[&[0, 0, 1, 0x40][..], &[9; 30]].concat()), 0);
+        assert_eq!(
+            hvcc_nal_length_size(&[&[0, 0, 1, 0x40][..], &[9; 30]].concat()),
+            0
+        );
         let mut hvcc = [0u8; 23];
         hvcc[21] = 0x0F;
         assert_eq!(hvcc_nal_length_size(&hvcc), 4);
@@ -1440,7 +1448,16 @@ mod http_tests {
         let sine = "sine=frequency=440:sample_rate=48000:duration=8";
         let video = [
             &["-f", "lavfi", "-i", noise, "-f", "lavfi", "-i", sine][..],
-            &["-c:v", "libx264", "-preset", "ultrafast", "-qp", "28", "-g", "25"],
+            &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "28",
+                "-g",
+                "25",
+            ],
             &["-c:a", "aac", "-shortest"],
         ]
         .concat();
@@ -1490,7 +1507,11 @@ mod http_tests {
                     let p = { p }.find(|p| p.kind == TrackKind::Video).unwrap();
                     assert!(p.is_keyframe, "{case}, to {target}");
                     let key = target.floor();
-                    assert!((p.pts_secs - key).abs() < 0.25, "{case}, to {target}: {}", p.pts_secs);
+                    assert!(
+                        (p.pts_secs - key).abs() < 0.25,
+                        "{case}, to {target}: {}",
+                        p.pts_secs
+                    );
                 }
             }
         }
@@ -1505,7 +1526,9 @@ mod http_tests {
         head.extend([0; 5000]);
         let reader = || Box::new(std::io::Cursor::new(head.clone()));
         let from_front = Access::FrontToBack(Some(201 << 20));
-        let e = open_format(reader(), ContainerFormat::Mp4, from_front).err().unwrap();
+        let e = open_format(reader(), ContainerFormat::Mp4, from_front)
+            .err()
+            .unwrap();
         assert!(e.to_string().contains("front to back"), "{e}");
     }
 }

@@ -172,7 +172,10 @@ struct KeyframeEntry {
 #[derive(Debug, PartialEq)]
 enum VideoTag<'a> {
     /// The codec's configuration record.
-    Setup { codec: VideoCodec, record: &'a [u8] },
+    Setup {
+        codec: VideoCodec,
+        record: &'a [u8],
+    },
     Picture {
         codec: VideoCodec,
         is_keyframe: bool,
@@ -186,7 +189,10 @@ enum VideoTag<'a> {
 /// What a tag of sound holds.
 #[derive(Debug, PartialEq)]
 enum AudioTag<'a> {
-    Setup { codec: AudioCodec, record: &'a [u8] },
+    Setup {
+        codec: AudioCodec,
+        record: &'a [u8],
+    },
     Frames {
         codec: AudioCodec,
         sample_rate: u32,
@@ -314,9 +320,13 @@ impl FlvDemuxer {
                 }
                 TAG_VIDEO => match parse_video_tag(&self.tag_buf) {
                     Ok(VideoTag::Setup { codec, record }) => {
-                        self.info.video.get_or_insert_with(|| video_track(codec, record));
+                        self.info
+                            .video
+                            .get_or_insert_with(|| video_track(codec, record));
                     }
-                    Ok(VideoTag::Picture { codec, is_keyframe, .. }) => {
+                    Ok(VideoTag::Picture {
+                        codec, is_keyframe, ..
+                    }) => {
                         unknown = unknown.or(Some(codec));
                         if is_keyframe {
                             let dts_secs = self.secs(tag.timestamp_ms);
@@ -336,16 +346,24 @@ impl FlvDemuxer {
                 VideoCodec::Unknown(name) => name,
                 known => format!("{known:?} without its set-up"),
             };
-            return Err(PlayerError::UnsupportedCodec(format!("FLV with {codec} video")));
+            return Err(PlayerError::UnsupportedCodec(format!(
+                "FLV with {codec} video"
+            )));
         }
         if self.info.video.is_none() && self.info.audio.is_none() {
-            return Err(PlayerError::Demux("no picture and no sound in this FLV".into()));
+            return Err(PlayerError::Demux(
+                "no picture and no sound in this FLV".into(),
+            ));
         }
 
         if !at_end && !metadata.keyframes.is_empty() {
             // Its times are the tags', or count from the first picture.
             let first = f64::from(self.first_ms.unwrap_or(0)) / 1000.0;
-            let from = if metadata.keyframes[0].0 * 2.0 < first { 0.0 } else { first };
+            let from = if metadata.keyframes[0].0 * 2.0 < first {
+                0.0
+            } else {
+                first
+            };
             self.has_table = true;
             for (time_secs, offset) in metadata.keyframes {
                 if (self.indexed_up_to..self.file_len).contains(&offset) {
@@ -370,7 +388,12 @@ impl FlvDemuxer {
             v.fps = metadata.framerate.unwrap_or(0.0);
             v.duration_secs = duration_secs;
         }
-        for a in self.info.audio.iter_mut().chain(&mut self.info.audio_tracks) {
+        for a in self
+            .info
+            .audio
+            .iter_mut()
+            .chain(&mut self.info.audio_tracks)
+        {
             a.duration_secs = duration_secs;
         }
         Ok(())
@@ -394,7 +417,9 @@ impl FlvDemuxer {
         let mut last = None;
         let mut next = self.resync(end.saturating_sub(TAIL_LIMIT).max(self.data_start))?;
         while let Some(at) = next {
-            let Some(tag) = self.valid_tag_at(at)? else { break };
+            let Some(tag) = self.valid_tag_at(at)? else {
+                break;
+            };
             if is_media(&tag) {
                 last = Some(self.secs(tag.timestamp_ms));
             }
@@ -415,7 +440,13 @@ impl FlvDemuxer {
                 let (rate, channels) = format_of_setup(&codec, record).unwrap_or(told);
                 audio_track(codec, rate, channels, record.to_vec())
             }
-            Ok(AudioTag::Frames { codec, sample_rate, channels, pcm, .. }) => {
+            Ok(AudioTag::Frames {
+                codec,
+                sample_rate,
+                channels,
+                pcm,
+                ..
+            }) => {
                 if self.info.audio.is_some() {
                     return;
                 }
@@ -425,7 +456,10 @@ impl FlvDemuxer {
             }
             Ok(AudioTag::Nothing) | Err(_) => return,
         };
-        let track = AudioTrackInfo { duration_secs: self.info.duration_secs, ..track };
+        let track = AudioTrackInfo {
+            duration_secs: self.info.duration_secs,
+            ..track
+        };
         self.info.audio = Some(track.clone());
         self.info.audio_tracks = vec![track];
     }
@@ -537,8 +571,15 @@ impl FlvDemuxer {
             if tag.tag_type == TAG_VIDEO {
                 self.read_tag_payload(tag.data_size.min(SCAN_HEAD))?;
                 let head = parse_video_tag(&self.tag_buf);
-                key = matches!(head, Ok(VideoTag::Picture { is_keyframe: true, .. }));
-                self.reader.seek_relative((tag.data_size - self.tag_buf.len()) as i64)?;
+                key = matches!(
+                    head,
+                    Ok(VideoTag::Picture {
+                        is_keyframe: true,
+                        ..
+                    })
+                );
+                self.reader
+                    .seek_relative((tag.data_size - self.tag_buf.len()) as i64)?;
             } else {
                 self.reader.seek_relative(tag.data_size as i64)?;
             }
@@ -579,14 +620,16 @@ impl FlvDemuxer {
             let before = |k: &KeyframeEntry| k.dts_secs <= target_secs + 1e-6;
             let known = self.keyframes.iter().rposition(before);
             let next = known.map_or(0, |i| i + 1);
-            let covered = self.keyframes.get(next).is_some_and(|k| {
-                self.has_table || k.offset < self.indexed_up_to
-            });
+            let covered = self
+                .keyframes
+                .get(next)
+                .is_some_and(|k| self.has_table || k.offset < self.indexed_up_to);
             let from = known.map_or(self.data_start, |i| self.keyframes[i].offset);
             if covered || self.indexed_up_to >= self.file_len {
                 // (The places a table names are not trusted: one without a
                 // picture is taken off it.)
-                let is_there = matches!(self.valid_tag_at(from)?, Some(t) if t.tag_type == TAG_VIDEO);
+                let is_there =
+                    matches!(self.valid_tag_at(from)?, Some(t) if t.tag_type == TAG_VIDEO);
                 match known {
                     Some(i) if !is_there => {
                         self.keyframes.remove(i);
@@ -750,8 +793,12 @@ impl Demuxer for FlvDemuxer {
             let dts_secs = self.secs(tag.timestamp_ms);
             match tag.tag_type {
                 TAG_VIDEO => {
-                    let Ok(VideoTag::Picture { is_keyframe, shown_after, data, .. }) =
-                        parse_video_tag(&self.tag_buf)
+                    let Ok(VideoTag::Picture {
+                        is_keyframe,
+                        shown_after,
+                        data,
+                        ..
+                    }) = parse_video_tag(&self.tag_buf)
                     else {
                         continue;
                     };
@@ -773,7 +820,12 @@ impl Demuxer for FlvDemuxer {
                     }));
                 }
                 TAG_AUDIO => {
-                    if self.info.audio.as_ref().is_none_or(|a| a.extra_data.is_empty()) {
+                    if self
+                        .info
+                        .audio
+                        .as_ref()
+                        .is_none_or(|a| a.extra_data.is_empty())
+                    {
                         self.learn_audio();
                     }
                     let Ok(AudioTag::Frames { data, .. }) = parse_audio_tag(&self.tag_buf) else {
@@ -811,8 +863,13 @@ impl Demuxer for FlvDemuxer {
         // Sound alone: from the nearest tag that was seen before the place,
         // or by halves, on to the first one there.
         let known = self.audio_index.partition_point(|&(t, _)| t <= time_secs);
-        let low = known.checked_sub(1).map_or(self.data_start, |i| self.audio_index[i].1);
-        let high = self.audio_index.get(known).map_or(self.file_len, |&(_, o)| o);
+        let low = known
+            .checked_sub(1)
+            .map_or(self.data_start, |i| self.audio_index[i].1);
+        let high = self
+            .audio_index
+            .get(known)
+            .map_or(self.file_len, |&(_, o)| o);
         let mut from = self.find_near(low, high, time_secs)?;
         if from != self.data_start && self.valid_tag_at(from)?.is_none() {
             // What was noted no longer holds: from the start instead.
@@ -839,7 +896,10 @@ impl Demuxer for FlvDemuxer {
 fn note_audio(index: &mut Vec<(f64, u64)>, offset: u64, secs: f64) {
     let i = index.partition_point(|&(_, o)| o < offset);
     let far = |n: Option<&(f64, u64)>| n.is_none_or(|&(t, _)| (secs - t).abs() >= 1.0);
-    if index.len() < 1 << 20 && far(i.checked_sub(1).and_then(|b| index.get(b))) && far(index.get(i)) {
+    if index.len() < 1 << 20
+        && far(i.checked_sub(1).and_then(|b| index.get(b)))
+        && far(index.get(i))
+    {
         index.insert(i, (secs, offset));
     }
 }
@@ -956,13 +1016,19 @@ fn parse_video_tag(data: &[u8]) -> Result<VideoTag<'_>> {
         if kind == EX_PKT_MULTITRACK {
             return Ok(picture(VideoCodec::Unknown("multitrack".into()), 0, &[]));
         }
-        if !matches!(kind, EX_PKT_SEQUENCE_START | EX_PKT_CODED_FRAMES | EX_PKT_CODED_FRAMES_X) {
+        if !matches!(
+            kind,
+            EX_PKT_SEQUENCE_START | EX_PKT_CODED_FRAMES | EX_PKT_CODED_FRAMES_X
+        ) {
             return Ok(VideoTag::Nothing);
         }
         let codec = video_of(data.get(1..5).ok_or_else(truncated)?);
         let has_nals = matches!(codec, VideoCodec::H264 | VideoCodec::Hevc);
         return match kind {
-            EX_PKT_SEQUENCE_START => Ok(VideoTag::Setup { codec, record: &data[5..] }),
+            EX_PKT_SEQUENCE_START => Ok(VideoTag::Setup {
+                codec,
+                record: &data[5..],
+            }),
             EX_PKT_CODED_FRAMES if has_nals => Ok(picture(codec, shown_after(5)?, &data[8..])),
             _ => Ok(picture(codec, 0, &data[5..])),
         };
@@ -985,7 +1051,10 @@ fn parse_video_tag(data: &[u8]) -> Result<VideoTag<'_>> {
     let kind = *data.get(1).ok_or_else(truncated)?;
     let shown_after = shown_after(2)?;
     Ok(match kind {
-        0 => VideoTag::Setup { codec, record: &data[5..] },
+        0 => VideoTag::Setup {
+            codec,
+            record: &data[5..],
+        },
         1 => picture(codec, shown_after, &data[5..]),
         _ => VideoTag::Nothing,
     })
@@ -1036,21 +1105,36 @@ fn parse_audio_tag(data: &[u8]) -> Result<AudioTag<'_>> {
             _ => AudioTag::Nothing,
         },
         AUDIO_FORMAT_AAC => match data.get(1).ok_or_else(truncated)? {
-            0 => AudioTag::Setup { codec: AudioCodec::Aac, record: &data[2..] },
+            0 => AudioTag::Setup {
+                codec: AudioCodec::Aac,
+                record: &data[2..],
+            },
             1 => frames(AudioCodec::Aac, told, &data[2..]),
             _ => AudioTag::Nothing,
         },
         format @ (AUDIO_FORMAT_MP3 | AUDIO_FORMAT_MP3_8K) => {
             let data = &data[1..];
-            let rate = if format == AUDIO_FORMAT_MP3_8K { 8000 } else { sound_rate };
-            frames(AudioCodec::Mp3, parse_mp3_header(data).unwrap_or((rate, channels)), data)
+            let rate = if format == AUDIO_FORMAT_MP3_8K {
+                8000
+            } else {
+                sound_rate
+            };
+            frames(
+                AudioCodec::Mp3,
+                parse_mp3_header(data).unwrap_or((rate, channels)),
+                data,
+            )
         }
         // (Its byte order is "that of the machine": everybody wrote this one.)
         AUDIO_FORMAT_PCM | AUDIO_FORMAT_PCM_LE => AudioTag::Frames {
             codec: AudioCodec::Pcm,
             sample_rate: sound_rate,
             channels,
-            pcm: Some(if first & 0x02 != 0 { PcmFormat::S16Le } else { PcmFormat::U8 }),
+            pcm: Some(if first & 0x02 != 0 {
+                PcmFormat::S16Le
+            } else {
+                PcmFormat::U8
+            }),
             data: &data[1..],
         },
         other => {
@@ -1786,13 +1870,28 @@ mod tests {
         let mut flv = Vec::new();
         push_header(&mut flv, FLAG_AUDIO | FLAG_VIDEO);
         push_tag(&mut flv, TAG_VIDEO, first_ms, &build_avc_seq_header());
-        push_tag(&mut flv, TAG_AUDIO, first_ms, &build_aac_seq_header(&[0x11, 0x90]));
+        push_tag(
+            &mut flv,
+            TAG_AUDIO,
+            first_ms,
+            &build_aac_seq_header(&[0x11, 0x90]),
+        );
         let mut nal = vec![0x5A; size];
         for i in 0..secs * 4 {
             let key = i % 4 == 0;
             nal[0] = if key { 0x65 } else { 0x41 };
-            push_tag(&mut flv, TAG_VIDEO, first_ms + i * 250, &build_avc_packet(key, 0, &nal));
-            push_tag(&mut flv, TAG_AUDIO, first_ms + i * 250, &build_aac_packet(&[1, 2]));
+            push_tag(
+                &mut flv,
+                TAG_VIDEO,
+                first_ms + i * 250,
+                &build_avc_packet(key, 0, &nal),
+            );
+            push_tag(
+                &mut flv,
+                TAG_AUDIO,
+                first_ms + i * 250,
+                &build_aac_packet(&[1, 2]),
+            );
         }
         flv
     }
@@ -1830,13 +1929,20 @@ mod tests {
         let places: Vec<f64> = times.iter().map(|t| 13.0 + t * 1000.0).collect();
         let meta = table(7200.0, &times, &places);
         let read = parse_on_metadata(&meta).unwrap();
-        assert_eq!((read.duration_secs, read.keyframes.len()), (Some(7200.0), 3600));
+        assert_eq!(
+            (read.duration_secs, read.keyframes.len()),
+            (Some(7200.0), 3600)
+        );
         assert_eq!(read.keyframes[3599], (7198.0, 7_198_013));
         let cut = parse_on_metadata(&meta[..60]).unwrap();
         assert_eq!((cut.duration_secs, cut.keyframes.len()), (Some(7200.0), 0));
         // A count that the tag has no room for.
         let mut lies = meta;
-        let at = lies.windows(13).position(|w| w == b"filepositions").unwrap() + 14;
+        let at = lies
+            .windows(13)
+            .position(|w| w == b"filepositions")
+            .unwrap()
+            + 14;
         lies[at..at + 4].fill(0xFF);
         assert!(parse_on_metadata(&lies).unwrap().keyframes.is_empty());
     }
@@ -1867,12 +1973,17 @@ mod tests {
         let film = |video: &[&[u8]], audio: &[u8]| {
             let mut flv = Vec::new();
             push_header(&mut flv, FLAG_AUDIO | FLAG_VIDEO);
-            video.iter().for_each(|tag| push_tag(&mut flv, TAG_VIDEO, 0, tag));
+            video
+                .iter()
+                .for_each(|tag| push_tag(&mut flv, TAG_VIDEO, 0, tag));
             push_tag(&mut flv, TAG_AUDIO, 0, audio);
             FlvDemuxer::open_reader(Box::new(Cursor::new(flv)))
         };
         let mp3 = [0x2F, 0xFF, 0xFB, 0x90, 0x00, 0x11, 0x22];
-        for (tag, name) in [(&[0x14, 1, 2][..], "vp6"), (&[0x91, b'v', b'v', b'c', b'1', 1], "vvc1")] {
+        for (tag, name) in [
+            (&[0x14, 1, 2][..], "vp6"),
+            (&[0x91, b'v', b'v', b'c', b'1', 1], "vvc1"),
+        ] {
             let refused = film(&[tag], &mp3).err().unwrap();
             let told = matches!(&refused, PlayerError::UnsupportedCodec(m) if m.contains(name));
             assert!(told, "{refused}");
@@ -1880,36 +1991,89 @@ mod tests {
         // Those that do play come by their FourCC.
         let av1 = [&[0x90][..], b"av01", &[0x81, 0, 0, 0]].concat();
         let frame = [&[0x91][..], b"av01", &[0x12, 0, 7]].concat();
-        let ac3 = [&[0x91][..], b"ac-3", &[0x0B, 0x77, 0, 0, 0x04, 0x40, 0xE1, 0, 0]].concat();
+        let ac3 = [
+            &[0x91][..],
+            b"ac-3",
+            &[0x0B, 0x77, 0, 0, 0x04, 0x40, 0xE1, 0, 0],
+        ]
+        .concat();
         let mut d = film(&[&av1, &frame], &ac3).unwrap();
         let info = d.info().clone();
-        assert_eq!(info.video.map(|v| (v.codec, v.extra_data)), Some((VideoCodec::Av1, vec![0x81, 0, 0, 0])));
+        assert_eq!(
+            info.video.map(|v| (v.codec, v.extra_data)),
+            Some((VideoCodec::Av1, vec![0x81, 0, 0, 0]))
+        );
         let a = info.audio.unwrap();
-        assert_eq!((a.codec, a.sample_rate, a.channels), (AudioCodec::Ac3, 48_000, 6));
+        assert_eq!(
+            (a.codec, a.sample_rate, a.channels),
+            (AudioCodec::Ac3, 48_000, 6)
+        );
         assert_eq!(d.next_packet().unwrap().unwrap().data, [0x12, 0, 7]);
         assert_eq!(d.next_packet().unwrap().unwrap().data[..2], [0x0B, 0x77]);
         // (Size and pixels are those of the record.)
-        let sps = [0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xF6, 0x80, 0x6D, 0x0A, 0x13, 0x50];
-        let record = [&[1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 13][..], &sps, &[1, 0, 2, 0x68, 0xCE]].concat();
+        let sps = [
+            0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xF6, 0x80, 0x6D, 0x0A, 0x13, 0x50,
+        ];
+        let record = [
+            &[1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 13][..],
+            &sps,
+            &[1, 0, 2, 0x68, 0xCE],
+        ]
+        .concat();
         let shape = super::super::ts::Shape::of_record(&VideoCodec::H264, &record);
         let hevc = [&[0x1C, 0, 0, 0, 0][..], &[0; 23]].concat();
         let d = film(&[&[&[0x17, 0, 0, 0, 0], &record[..]].concat()], &mp3).unwrap();
         let v = d.info().video.clone().unwrap();
-        assert_eq!(Some(((v.width, v.height), v.sar)), shape.map(|s| (s.size, s.sar)));
+        assert_eq!(
+            Some(((v.width, v.height), v.sar)),
+            shape.map(|s| (s.size, s.sar))
+        );
         assert!(v.width > 0);
-        assert_eq!(film(&[&hevc], &mp3).unwrap().info().video.as_ref().unwrap().codec, VideoCodec::Hevc);
+        assert_eq!(
+            film(&[&hevc], &mp3)
+                .unwrap()
+                .info()
+                .video
+                .as_ref()
+                .unwrap()
+                .codec,
+            VideoCodec::Hevc
+        );
         // Sound: PCM plays, Speex is named; Opus and FLAC say their format.
         let sound = |tag: &[u8]| film(&[&av1], tag).unwrap().info().audio.clone().unwrap();
         let pcm = sound(&[0x3E, 1, 2, 3, 4]);
-        assert_eq!((pcm.codec, pcm.pcm_format), (AudioCodec::Pcm, Some(PcmFormat::S16Le)));
+        assert_eq!(
+            (pcm.codec, pcm.pcm_format),
+            (AudioCodec::Pcm, Some(PcmFormat::S16Le))
+        );
         assert_eq!(sound(&[0xB2, 1]).codec, AudioCodec::Unknown("speex".into()));
-        let head = [&[0x90][..], b"Opus", b"OpusHead", &[1, 6, 0, 0, 0x80, 0xBB, 0, 0]].concat();
+        let head = [
+            &[0x90][..],
+            b"Opus",
+            b"OpusHead",
+            &[1, 6, 0, 0, 0x80, 0xBB, 0, 0],
+        ]
+        .concat();
         let opus = sound(&head);
-        assert_eq!((opus.codec, opus.sample_rate, opus.channels), (AudioCodec::Opus, 48_000, 6));
+        assert_eq!(
+            (opus.codec, opus.sample_rate, opus.channels),
+            (AudioCodec::Opus, 48_000, 6)
+        );
         let info = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x17, 0x70, 0x02, 0xF0];
-        let flac = [&[0x90][..], b"fLaC", b"fLaC", &[0x80, 0, 0, 34], &info, &[0; 20]].concat();
+        let flac = [
+            &[0x90][..],
+            b"fLaC",
+            b"fLaC",
+            &[0x80, 0, 0, 34],
+            &info,
+            &[0; 20],
+        ]
+        .concat();
         let flac = sound(&flac);
-        assert_eq!((flac.codec, flac.sample_rate, flac.channels), (AudioCodec::Flac, 96_000, 2));
+        assert_eq!(
+            (flac.codec, flac.sample_rate, flac.channels),
+            (AudioCodec::Flac, 96_000, 2)
+        );
     }
 
     /// Regression: a seek beyond what had been read went through all of the
@@ -1937,7 +2101,12 @@ mod tests {
         push_header(&mut flv, FLAG_AUDIO);
         push_tag(&mut flv, TAG_AUDIO, 0, &build_aac_seq_header(&[0x11, 0x90]));
         for i in 0..2400 {
-            push_tag(&mut flv, TAG_AUDIO, i * 250, &build_aac_packet(&[7; 10_000]));
+            push_tag(
+                &mut flv,
+                TAG_AUDIO,
+                i * 250,
+                &build_aac_packet(&[7; 10_000]),
+            );
         }
         let (reader, read) = crate::demux::test_util::counting_reader(flv);
         let mut d = FlvDemuxer::open_reader(Box::new(reader)).unwrap();

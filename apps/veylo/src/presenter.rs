@@ -1249,15 +1249,6 @@ impl VideoPresenter {
         })
     }
 
-    /// [`Self::take_fallback_rgba`] at [`FALLBACK_MAX_WIDTH`], as
-    /// `(width, height, rgba)`.
-    // No caller: the player takes `FallbackPicture`s directly. Kept as the plain-tuple form.
-    #[allow(dead_code)]
-    pub fn fallback_cpu_rgba(&self) -> Option<(usize, usize, Vec<u8>)> {
-        self.take_fallback_rgba(FALLBACK_MAX_WIDTH)
-            .map(|p| (p.width, p.height, p.rgba))
-    }
-
     /// Drops the GL renderer on the GL thread while its context is current
     /// (eframe's `App::on_exit`). Elsewhere, or never called, the renderer
     /// is leaked rather than freed without its context.

@@ -19,9 +19,10 @@ use super::vaapi::{hw_err, Display};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::av1::Av1ColorConfig;
 use crate::bitstream::av1::{
-    split_obus, Av1Config, Av1FrameHeader, Av1Parser, Av1SequenceHeader, Av1TileGroup, KEY_FRAME, LAST_FRAME, MAX_SEGMENTS, NUM_REF_FRAMES, OBU_FRAME, OBU_FRAME_HEADER,
-    OBU_METADATA, OBU_REDUNDANT_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER,
-    OBU_TILE_GROUP, REFS_PER_FRAME,
+    split_obus, Av1Config, Av1FrameHeader, Av1Parser, Av1SequenceHeader, Av1TileGroup, KEY_FRAME,
+    LAST_FRAME, MAX_SEGMENTS, NUM_REF_FRAMES, OBU_FRAME, OBU_FRAME_HEADER, OBU_METADATA,
+    OBU_REDUNDANT_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP,
+    REFS_PER_FRAME,
 };
 use crate::bitstream::{ColorSignal, PictureColor, StreamLight};
 use crate::{
@@ -829,17 +830,17 @@ impl VaapiAv1Decoder {
 
     /// Hands a picture out, unless nobody sees it; one of several layers
     /// waits for the end of its temporal unit.
-    fn show(
-        &mut self,
-        slot: &SlotSurfaces,
-        pts_secs: f64,
-        out: &mut Vec<Decoded>,
-    ) -> Result<()> {
+    fn show(&mut self, slot: &SlotSurfaces, pts_secs: f64, out: &mut Vec<Decoded>) -> Result<()> {
         if below_seek_floor(self.seek_floor, pts_secs) {
             return Ok(());
         }
         let pic = self.out_picture(slot, pts_secs);
-        if self.parser.seq.as_ref().is_some_and(|s| s.spatial_layers() > 1) {
+        if self
+            .parser
+            .seq
+            .as_ref()
+            .is_some_and(|s| s.spatial_layers() > 1)
+        {
             self.layer = Some(pic);
         } else {
             out.push(self.emit(pic)?);
@@ -1011,7 +1012,9 @@ impl VaapiAv1Decoder {
             pts_secs: pic.pts_secs,
             color: pic.color,
         };
-        self.reader.read(&self.display, &picture).map(Decoded::Frame)
+        self.reader
+            .read(&self.display, &picture)
+            .map(Decoded::Frame)
     }
 
     /// Whether frames are read back with `vaDeriveImage`

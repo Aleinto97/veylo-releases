@@ -429,7 +429,11 @@ impl HevcDpb {
                 p.reference = Reference::None;
             }
         }
-        let curr = [&mut rps.st_curr_before, &mut rps.st_curr_after, &mut rps.lt_curr];
+        let curr = [
+            &mut rps.st_curr_before,
+            &mut rps.st_curr_after,
+            &mut rps.lt_curr,
+        ];
         for entry in curr.into_iter().flatten().filter(|e| e.pic.is_none()) {
             entry.pic = self.stand_in(entry.poc);
         }
@@ -442,7 +446,10 @@ impl HevcDpb {
     /// that needs the lost one would stop the film until the next IRAP. It
     /// is a reference from now on. `None` when nothing is here.
     fn stand_in(&mut self, poc: i32) -> Option<HevcPicture> {
-        let nearest = self.pictures.iter_mut().min_by_key(|p| p.poc.abs_diff(poc))?;
+        let nearest = self
+            .pictures
+            .iter_mut()
+            .min_by_key(|p| p.poc.abs_diff(poc))?;
         if !nearest.is_reference() {
             nearest.reference = Reference::ShortTerm;
         }
@@ -876,7 +883,12 @@ mod tests {
         let s = sps(0, 5);
         let mut dpb = HevcDpb::new();
         let mut id = 0;
-        let mut pics = vec![slice(NAL_IDR_W_RADL, 0, SliceType::I, StRefPicSet::default())];
+        let mut pics = vec![slice(
+            NAL_IDR_W_RADL,
+            0,
+            SliceType::I,
+            StRefPicSet::default(),
+        )];
         // (POC 5 is left out.)
         for poc in (1..12u32).filter(|&p| p != 5) {
             pics.push(slice(NAL_TRAIL_R, poc, SliceType::P, rps(&[-1], &[])));
@@ -900,7 +912,10 @@ mod tests {
         let entry = &cur.rps.st_curr_before[0];
         assert_eq!(entry.poc, 6);
         let id = entry.pic.as_ref().unwrap().id;
-        assert!(dpb.references().any(|p| p.id == id), "it stays while it is needed");
+        assert!(
+            dpb.references().any(|p| p.id == id),
+            "it stays while it is needed"
+        );
         let [l0, l1] = dpb.ref_pic_lists(&cur, &sh).unwrap();
         assert!(l0.iter().chain(&l1).all(Option::is_some));
 

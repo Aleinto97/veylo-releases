@@ -1401,108 +1401,6 @@ fn current_settings() -> Settings {
     cached.unwrap_or_else(read_settings_file)
 }
 
-/// Like `update_settings`, but the file is written first: nothing changes when it cannot be (the
-/// error carries the settings in force). Not for the interface's thread.
-// A settings save is rare and the caller wants the settings back by value on failure too.
-#[allow(clippy::result_large_err)]
-pub fn try_update_settings(
-    change: impl FnOnce(&mut Settings),
-) -> std::result::Result<Settings, (Settings, std::io::Error)> {
-    let _guard = SETTINGS_LOCK.lock();
-    let current = current_settings();
-    let mut settings = current.clone();
-    change(&mut settings);
-    match write_now(&settings_path(), &settings_json(&settings).to_string()) {
-        Ok(()) => {
-            apply_settings(&settings);
-            Ok(settings)
-        }
-        Err(e) => Err((current, e)),
-    }
-}
-
-// ---------------------------------------------------------------- picks duel
-
-/// Genres some installed catalog can be asked for (lower-case), e.g. Cinemeta's genre list.
-pub async fn catalog_genres() -> HashSet<String> {
-    let Ok(v) = exec(json!({"op":"addons"})).await else {
-        return HashSet::new();
-    };
-    v["addons"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| !retired_addon(&s(a, "manifest_url")))
-        .flat_map(|a| a["catalogs"].as_array().into_iter().flatten())
-        .flat_map(|c| c["extra"].as_array().into_iter().flatten())
-        .filter(|e| e["name"] == "genre")
-        .flat_map(|e| e["options"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// More candidates for a genre: every installed catalog that declares this genre as an option
-/// (Cinemeta for its own, an installed anime add-on for genres such as Martial Arts), first page of each.
-pub async fn genre_candidates(genre: &str) -> Vec<Media> {
-    let Ok(v) = exec(json!({"op":"addons"})).await else {
-        return Vec::new();
-    };
-    let mut requests = Vec::new();
-    for addon in v["addons"].as_array().into_iter().flatten() {
-        let url = s(addon, "manifest_url");
-        if retired_addon(&url) {
-            continue;
-        }
-        for c in addon["catalogs"].as_array().into_iter().flatten() {
-            let extras: Vec<&Value> = c["extra"].as_array().into_iter().flatten().collect();
-            // Only catalogs whose other extras are optional, and that list this genre.
-            if extras
-                .iter()
-                .any(|e| e["isRequired"] == true && e["name"] != "genre")
-            {
-                continue;
-            }
-            let option = extras
-                .iter()
-                .filter(|e| e["name"] == "genre")
-                .flat_map(|e| e["options"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str)
-                .find(|o| o.eq_ignore_ascii_case(genre));
-            if let Some(option) = option {
-                requests.push(json!({"op":"catalog","addon_url":url,"type":s(c, "type"),"id":s(c, "id"),"extra":{"genre":option}}));
-            }
-        }
-    }
-    let requests: Vec<Value> = requests.into_iter().take(6).collect();
-    on_runtime(async move {
-        let mut jobs = tokio::task::JoinSet::new();
-        for (i, req) in requests.into_iter().enumerate() {
-            jobs.spawn(async move {
-                let origin = s(&req, "addon_url");
-                let items = backend()
-                    .core
-                    .execute(req)
-                    .await
-                    .ok()
-                    .map(|v| metas(&v, &origin))
-                    .unwrap_or_default();
-                (i, items)
-            });
-        }
-        let mut results: Vec<(usize, Vec<Media>)> = Vec::new();
-        while let Some(done) = jobs.join_next().await {
-            if let Ok(pair) = done {
-                results.push(pair);
-            }
-        }
-        results.sort_by_key(|(i, _)| *i);
-        results.into_iter().flat_map(|(_, items)| items).collect()
-    })
-    .await
-    .unwrap_or_default()
-}
-
 /// A title as JSON that `Media::from_json` reads back unchanged, without a series' episode list
 /// (hundreds of entries nothing reads back from here).
 pub(super) fn media_json(m: &Media) -> Value {
@@ -1552,14 +1450,6 @@ pub(super) fn write_soon(path: std::path::PathBuf, text: String) {
 static PENDING_WRITES: Mutex<Option<HashMap<std::path::PathBuf, String>>> = Mutex::new(None);
 static WRITING: Mutex<()> = Mutex::new(());
 
-/// Write a file now; what `write_soon` still holds for it is older.
-fn write_now(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let _turn = WRITING.lock();
-    if let Ok(mut held) = PENDING_WRITES.lock() {
-        held.as_mut().and_then(|p| p.remove(path));
-    }
-    write_private_file(path, text.as_bytes())
-}
 /// Write what `write_soon` still holds, now: before a file is read back or the app exits.
 pub fn flush_writes() {
     let _turn = WRITING.lock();
@@ -1601,7 +1491,8 @@ pub fn load_history() -> History {
     };
     let words = |key: &str| {
         let list = v[key].as_array().cloned().unwrap_or_default();
-        list.into_iter().filter_map(|q| q.as_str().map(str::to_owned))
+        list.into_iter()
+            .filter_map(|q| q.as_str().map(str::to_owned))
     };
     History {
         queries: words("queries").collect(),
@@ -1886,11 +1777,7 @@ mod tests {
             parse_settings(&serde_json::from_str::<Value>(&text).unwrap()),
             custom
         );
-        for (curve, gamut) in [
-            ("spline", "bt709"),
-            ("reinhard", "auto"),
-            ("hable", "p3"),
-        ] {
+        for (curve, gamut) in [("spline", "bt709"), ("reinhard", "auto"), ("hable", "p3")] {
             let s = Settings {
                 rust_hdr_tone_map: curve.into(),
                 rust_output_gamut: gamut.into(),

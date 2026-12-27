@@ -263,7 +263,10 @@ impl Dpb {
         self.pictures.push(DpbPicture {
             id,
             pts_secs: f64::NAN,
-            frame_num: cur.frame_num.checked_sub(1).unwrap_or(self.max_frame_num - 1),
+            frame_num: cur
+                .frame_num
+                .checked_sub(1)
+                .unwrap_or(self.max_frame_num - 1),
             long_term_frame_idx: 0,
             top_field_order_cnt: before(cur.top_field_order_cnt),
             bottom_field_order_cnt: before(cur.bottom_field_order_cnt),
@@ -1281,7 +1284,10 @@ mod tests {
             let sh = slice(SliceType::P, false, 2, i, 10 + 2 * i);
             shown.extend(decode(&mut dpb, &s, &sh, 1 + i).1);
         }
-        assert!(dpb.references().all(|p| p.id != 77), "it slides out like any other");
+        assert!(
+            dpb.references().all(|p| p.id != 77),
+            "it slides out like any other"
+        );
         shown.extend(dpb.flush().iter().map(|p| p.id));
         assert_eq!(shown, [1, 2, 3, 4, 5, 6], "and is never shown");
     }

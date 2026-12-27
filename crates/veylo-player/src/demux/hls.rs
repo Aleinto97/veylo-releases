@@ -28,10 +28,10 @@ use std::sync::Arc;
 use url::Url;
 
 use super::quality::{video_codec, Quality};
-use super::segmented::{Fetcher, Listing, Presentation, Rendition, Rung};
 pub use super::segmented::{
     ByteRange, InitSection, Location, MediaPlaylist, Segment, SegmentKey, SegmentedDemuxer,
 };
+use super::segmented::{Fetcher, Listing, Presentation, Rendition, Rung};
 use crate::io::{Cookies, HttpConfig};
 use crate::{PlayerError, Result};
 
@@ -185,7 +185,10 @@ fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// The encryption an `#EXT-X-KEY` tag sets up.
 enum KeyTag {
     None,
-    Aes128 { uri: Location, iv: Option<[u8; 16]> },
+    Aes128 {
+        uri: Location,
+        iv: Option<[u8; 16]>,
+    },
     /// For the players of somebody else.
     Foreign,
 }
@@ -396,7 +399,8 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 autoselect: is("AUTOSELECT"),
                 forced: is("FORCED"),
                 channels: attr(&attrs, "CHANNELS").and_then(|c| {
-                    let digits: String = c.trim().chars().take_while(char::is_ascii_digit).collect();
+                    let digits: String =
+                        c.trim().chars().take_while(char::is_ascii_digit).collect();
                     digits.parse().ok().filter(|&n: &u16| n > 0)
                 }),
                 describes: text("CHARACTERISTICS").contains("describes-video"),
@@ -519,11 +523,17 @@ fn film(playlist: Playlist, from: Location) -> Presentation {
     };
     let mut sounds: HashMap<String, Vec<Rendition>> = HashMap::new();
     for m in master.media.iter().filter(|m| m.kind == MediaKind::Audio) {
-        sounds.entry(m.group_id.clone()).or_default().push(m.rendition());
+        sounds
+            .entry(m.group_id.clone())
+            .or_default()
+            .push(m.rendition());
     }
     // The subtitles of the variants: as a rule one group for all of them.
     let group = master.variants.iter().find_map(|v| v.text_group.clone());
-    let texts = master.media.iter().filter(|m| m.kind == MediaKind::Subtitles);
+    let texts = master
+        .media
+        .iter()
+        .filter(|m| m.kind == MediaKind::Subtitles);
     let texts = texts.filter(|m| group.as_ref().is_none_or(|g| *g == m.group_id));
     let texts = texts.map(Media::rendition).collect();
     master.variants.sort_by_key(|v| v.bandwidth);
@@ -576,7 +586,12 @@ pub(crate) fn open_url_text(
     fetcher.http.set_cookies(cookies);
     let from = Location::Url(url);
     let playlist = parse_playlist(text, &from)?;
-    SegmentedDemuxer::open(film(playlist, from), fetcher, config.stream.clone(), config.memory())
+    SegmentedDemuxer::open(
+        film(playlist, from),
+        fetcher,
+        config.stream.clone(),
+        config.memory(),
+    )
 }
 
 /// Opens a local `.m3u8` playlist; segment URIs may be relative paths or URLs.
@@ -593,15 +608,20 @@ fn open_location(
 ) -> Result<SegmentedDemuxer> {
     let (text, base) = fetcher.text(&from, "playlist", MAX_PLAYLIST_BYTES, None)?;
     let playlist = parse_playlist(&text, &base)?;
-    SegmentedDemuxer::open(film(playlist, from), fetcher, config.stream.clone(), config.memory())
+    SegmentedDemuxer::open(
+        film(playlist, from),
+        fetcher,
+        config.stream.clone(),
+        config.memory(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demux::test_util::{h264_aac_args, sample_root};
     use crate::demux::quality::{self, StreamHints};
     use crate::demux::segmented::{aes128, parameter_set_nals, RENDITION_TRACK_BASE};
+    use crate::demux::test_util::{h264_aac_args, sample_root};
     use crate::io::test_server::{ServerOptions, TestServer};
     use crate::io::CancelToken;
     use crate::{AudioCodec, Demuxer, Packet, TrackKind, VideoCodec};
@@ -817,7 +837,11 @@ mod tests {
         let Playlist::Media(list) = parse_playlist(both, &url("https://h/v.m3u8")).unwrap() else {
             panic!()
         };
-        let keys: Vec<_> = list.segments.iter().map(|s| s.key.as_ref().map(|k| &k.uri)).collect();
+        let keys: Vec<_> = list
+            .segments
+            .iter()
+            .map(|s| s.key.as_ref().map(|k| &k.uri))
+            .collect();
         assert_eq!(keys, [Some(&url("https://h/k")), None]);
         let master = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n";
         assert!(parse_playlist(master, &url("https://h/m.m3u8")).is_err());
@@ -915,11 +939,17 @@ mod tests {
         );
         let film = film(Playlist::Master(m), url("https://h/m/master.m3u8"));
         // By ascending bandwidth.
-        let codecs: Vec<_> = film.rungs.iter().map(|r| r.quality.video.clone().unwrap()).collect();
+        let codecs: Vec<_> = film
+            .rungs
+            .iter()
+            .map(|r| r.quality.video.clone().unwrap())
+            .collect();
         assert_eq!(codecs, [VideoCodec::H264, VideoCodec::Vp9, VideoCodec::Av1]);
         let ext = &film.sounds["ext"];
         assert_eq!(
-            ext.iter().map(|r| (&*r.name, &*r.language, r.default)).collect::<Vec<_>>(),
+            ext.iter()
+                .map(|r| (&*r.name, &*r.language, r.default))
+                .collect::<Vec<_>>(),
             [("English", "en", true), ("Italiano", "it", false)]
         );
         assert!(ext.iter().all(|r| r.listing.is_some()));
@@ -932,7 +962,10 @@ mod tests {
         assert_eq!(muxed[1].name, "Extra (Audio description)");
         assert_eq!(film.rungs[0].sound_group, None);
         assert_eq!(film.texts.len(), 1);
-        assert_eq!((&*film.texts[0].language, film.texts[0].forced), ("en", true));
+        assert_eq!(
+            (&*film.texts[0].language, film.texts[0].forced),
+            ("en", true)
+        );
 
         // A missing rendition playlist fails without leaking its URI.
         let only_ext = "#EXTM3U\n\
@@ -1252,7 +1285,11 @@ mod tests {
         let link = server.url("/p/media.m3u8?token=PRIVATE");
         let mut d = open(&link, &[]).unwrap();
         d.settle();
-        assert_eq!(gets(), 1 + n, "the playlist and all three seconds of the film");
+        assert_eq!(
+            gets(),
+            1 + n,
+            "the playlist and all three seconds of the film"
+        );
         let reserves = d.reserves();
         assert!((reserves[0].loaded_to().unwrap() - pl.duration()).abs() < 1e-6);
         assert!(!reserves[0].is_loading());
@@ -1281,7 +1318,11 @@ mod tests {
         let mut d = open_url(&link, &there).unwrap();
         d.settle();
         assert_eq!(d.current_segment(), Some(n - 1));
-        assert_eq!(server.state.seen().len() - from, 2, "the playlist and one segment");
+        assert_eq!(
+            server.state.seen().len() - from,
+            2,
+            "the playlist and one segment"
+        );
         // The engine asks for the place once more: no request.
         d.seek(there.stream.start_secs).unwrap();
         assert_eq!(d.next_packet().unwrap().unwrap(), first);
@@ -1370,8 +1411,7 @@ mod tests {
             files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
             ServerOptions::default(),
         );
-        let mut http =
-            open(&server.url("/f/media.m3u8?token=PRIVATE"), &[]).unwrap();
+        let mut http = open(&server.url("/f/media.m3u8?token=PRIVATE"), &[]).unwrap();
         assert_eq!(collect(&mut http), all);
         http.settle();
         assert_eq!(
@@ -1893,8 +1933,7 @@ mod tests {
         // Choosing Italian right after opening, as the app does (the engine
         // then seeks to where it is): nothing is downloaded twice.
         let from = server.state.seen().len();
-        let mut fresh =
-            open(&server.url("/r/master.m3u8?token=PRIVATE"), &headers).unwrap();
+        let mut fresh = open(&server.url("/r/master.m3u8?token=PRIVATE"), &headers).unwrap();
         fresh.settle();
         fresh.select_audio_track(t1.track_id).unwrap();
         fresh.settle();
@@ -2145,7 +2184,11 @@ mod tests {
         while d.variant_bandwidth() == Some(900_000) {
             all.push(d.next_packet().unwrap().expect("more"));
         }
-        assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            began.elapsed()
+        );
         assert_eq!(d.variant_bandwidth(), Some(300_000));
         server.state.bytes_per_sec.store(0, Ordering::SeqCst);
         all.extend(collect(&mut d));
@@ -2246,7 +2289,14 @@ mod tests {
             };
             for (path, data) in routes(&dir, &format!("/s/{sub}/")) {
                 let list = path.ends_with(".m3u8");
-                files.push((path, if list { text.clone().into_bytes() } else { data }));
+                files.push((
+                    path,
+                    if list {
+                        text.clone().into_bytes()
+                    } else {
+                        data
+                    },
+                ));
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -2458,9 +2508,7 @@ mod tests {
             ServerOptions::default(),
         );
         let cancel = CancelToken::new();
-        let mut d =
-            open_with(&server.url("/c/media.m3u8"), &cancel)
-                .unwrap();
+        let mut d = open_with(&server.url("/c/media.m3u8"), &cancel).unwrap();
         d.next_packet().unwrap();
         server.state.hang.store(true, Ordering::SeqCst);
         let reader = std::thread::spawn(move || {
@@ -2502,9 +2550,7 @@ mod tests {
             ServerOptions::default(),
         );
         let cancel = CancelToken::new();
-        let mut d =
-            open_with(&server.url("/c/media.m3u8"), &cancel)
-                .unwrap();
+        let mut d = open_with(&server.url("/c/media.m3u8"), &cancel).unwrap();
         d.next_packet().unwrap();
         server.state.hang.store(true, Ordering::SeqCst);
         let there = d.info().duration_secs - 0.5;

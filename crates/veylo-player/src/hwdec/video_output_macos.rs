@@ -439,8 +439,13 @@ pub fn mastering_display_payload(meta: &HdrMetadata) -> Option<[u8; MASTERING_DI
     // Below the peak whatever the stream says.
     let min_units = ((f64::from(min) * 10_000.0).round() as u32).min(max_units - 1);
     let mut chromaticities = BT2020_D65_CHROMATICITIES;
-    let named = meta.mastering_primaries.map(|[red, green, blue]| [green, blue, red]);
-    let points = named.into_iter().flatten().chain(meta.mastering_white_point);
+    let named = meta
+        .mastering_primaries
+        .map(|[red, green, blue]| [green, blue, red]);
+    let points = named
+        .into_iter()
+        .flatten()
+        .chain(meta.mastering_white_point);
     let at = if named.is_some() { 0 } else { 6 };
     for (i, v) in points.flatten().enumerate() {
         chromaticities[at + i] = crate::chromaticity_cta861(v);

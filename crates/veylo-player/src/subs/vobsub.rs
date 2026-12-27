@@ -1324,7 +1324,11 @@ pub(crate) mod tests {
         ];
         for (i, (delay, commands)) in steps.iter().enumerate() {
             let here = spu.len();
-            let next = if i + 1 < steps.len() { here + 4 + commands.len() } else { here };
+            let next = if i + 1 < steps.len() {
+                here + 4 + commands.len()
+            } else {
+                here
+            };
             spu.extend(delay.to_be_bytes());
             spu.extend((next as u16).to_be_bytes());
             spu.extend(*commands);
@@ -1343,7 +1347,12 @@ pub(crate) mod tests {
     fn letters_without_the_colours_of_the_disc_are_white() {
         let mut spec = SpuSpec::sample();
         // Two rows of letters in their rim.
-        let row = |inner| std::iter::once(1).chain([inner; 10]).chain([1]).collect::<Vec<u8>>();
+        let row = |inner| {
+            std::iter::once(1)
+                .chain([inner; 10])
+                .chain([1])
+                .collect::<Vec<u8>>()
+        };
         spec.rows = vec![row(1), row(2), row(2), row(1)];
         spec.alpha = [0, 15, 15, 15];
         let line = decode_spu(&spec.build(), &VobSubHeader::default()).unwrap();

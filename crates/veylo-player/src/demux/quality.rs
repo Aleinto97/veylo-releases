@@ -48,14 +48,20 @@ pub(super) fn video_codec(codecs: &str) -> Option<(VideoCodec, bool)> {
         let depth = parts.nth(1).unwrap_or("");
         if c.starts_with("avc1") || c.starts_with("avc3") {
             // The profile: High 10 and its like.
-            Some((VideoCodec::H264, matches!(first.get(..2), Some("6e" | "7a" | "f4"))))
+            Some((
+                VideoCodec::H264,
+                matches!(first.get(..2), Some("6e" | "7a" | "f4")),
+            ))
         } else if c.starts_with("hvc1") || c.starts_with("hev1") {
             let profile = first.trim_start_matches(|p: char| p.is_ascii_alphabetic());
             Some((VideoCodec::Hevc, !matches!(profile, "" | "1")))
         } else if c.starts_with("av01") {
             Some((VideoCodec::Av1, matches!(depth, "10" | "12")))
         } else if c.starts_with("vp09") || c.starts_with("vp9") {
-            Some((VideoCodec::Vp9, matches!(first, "02" | "03") || matches!(depth, "10" | "12")))
+            Some((
+                VideoCodec::Vp9,
+                matches!(first, "02" | "03") || matches!(depth, "10" | "12"),
+            ))
         } else {
             super::dovi_codec(&c).map(|(codec, _)| (codec, true))
         }
@@ -109,7 +115,10 @@ pub(super) fn enough_pixels(all: &[Quality], screen: Option<(u32, u32)>) -> u64 
     // (A film in cinema format fills the long side alone.)
     let fills = |(w, h): (u32, u32)| w.max(h) >= long || w.min(h) >= short;
     let filling = all.iter().filter(|q| q.size.is_some_and(fills));
-    filling.filter_map(Quality::pixels).min().unwrap_or(u64::MAX)
+    filling
+        .filter_map(Quality::pixels)
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 /// The qualities (which ascend by bandwidth) in the order in which they are
@@ -135,7 +144,10 @@ pub(super) fn order(all: &[Quality], hints: &StreamHints) -> Vec<usize> {
             carried && q.pixels().is_none_or(|p| p <= enough)
         };
         // (Of equal ones the first listed.)
-        let best = ours.iter().filter(fits).max_by_key(|&&i| (all[i].bandwidth, Reverse(i)));
+        let best = ours
+            .iter()
+            .filter(fits)
+            .max_by_key(|&&i| (all[i].bandwidth, Reverse(i)));
         let first = best.or(ours.first()).copied();
         let below = ours.iter().rev().filter(|&&i| Some(i) < first);
         let above = ours.iter().filter(|&&i| Some(i) > first);
@@ -356,7 +368,10 @@ mod tests {
         assert_eq!(order(&all, &hints)[0], 0);
         // Without any codec or size said, by the line alone.
         let bare: Vec<Quality> = [1.0, 5.0, 25.0]
-            .map(|m| Quality { bandwidth: (m * 1e6) as u64, ..Quality::default() })
+            .map(|m| Quality {
+                bandwidth: (m * 1e6) as u64,
+                ..Quality::default()
+            })
             .into();
         assert_eq!(order(&bare, &StreamHints::default()), [1, 0, 2]);
     }
@@ -403,7 +418,11 @@ mod tests {
         };
         abr.record(10_000_000, 40.0);
         assert!(abr.ema_bps.unwrap() > 30e6);
-        assert_eq!(abr.decide(&ladder, 3, true), Some(0), "2 Mbit/s carry 1 x 1.15");
+        assert_eq!(
+            abr.decide(&ladder, 3, true),
+            Some(0),
+            "2 Mbit/s carry 1 x 1.15"
+        );
         let mut abr = Abr {
             ema_bps: Some(50e6),
             ..Abr::default()
@@ -414,21 +433,43 @@ mod tests {
 
     #[test]
     fn a_download_that_cannot_be_here_in_time_is_given_up() {
-        let id = Id { variant: 3, number: 7 };
+        let id = Id {
+            variant: 3,
+            number: 7,
+        };
         // 10 MB at 250 kB/s: 39 s to go after the first.
-        let p = Progress { id, got: 250_000, total: Some(10_000_000), secs: 1.0 };
+        let p = Progress {
+            id,
+            got: 250_000,
+            total: Some(10_000_000),
+            secs: 1.0,
+        };
         assert_eq!(comes_too_late(&p, 5.0, 10.0, Some(1_000_000)), Some(2e6));
         // With enough loaded before it, it may take that long.
         assert_eq!(comes_too_late(&p, 45.0, 10.0, Some(1_000_000)), None);
         // Nothing smaller, not known how large, or only just begun.
         assert_eq!(comes_too_late(&p, 5.0, 10.0, None), None);
-        assert_eq!(comes_too_late(&Progress { total: None, ..p }, 5.0, 10.0, Some(1)), None);
-        assert_eq!(comes_too_late(&Progress { secs: 0.4, ..p }, 5.0, 10.0, Some(1)), None);
+        assert_eq!(
+            comes_too_late(&Progress { total: None, ..p }, 5.0, 10.0, Some(1)),
+            None
+        );
+        assert_eq!(
+            comes_too_late(&Progress { secs: 0.4, ..p }, 5.0, 10.0, Some(1)),
+            None
+        );
         // Nearly here, it is there before anything else.
-        let nearly = Progress { got: 9_700_000, secs: 38.8, ..p };
+        let nearly = Progress {
+            got: 9_700_000,
+            secs: 38.8,
+            ..p
+        };
         assert_eq!(comes_too_late(&nearly, 0.0, 10.0, Some(1_000_000)), None);
         // Nothing comes at all.
-        let dead = Progress { got: 0, secs: 3.0, ..p };
+        let dead = Progress {
+            got: 0,
+            secs: 3.0,
+            ..p
+        };
         assert_eq!(comes_too_late(&dead, 0.0, 10.0, Some(1_000_000)), Some(0.0));
     }
 

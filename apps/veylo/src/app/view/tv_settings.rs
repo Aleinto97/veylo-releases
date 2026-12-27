@@ -346,7 +346,11 @@ mod tests {
                 for (i, y) in [0., 60., 300.].into_iter().enumerate() {
                     let r = Rect::from_min_size(pos2(0., y), vec2(90., 40.));
                     let ours = UiBuilder::new().max_rect(r);
-                    let ours = if busy && i == 0 { ours.disabled() } else { ours };
+                    let ours = if busy && i == 0 {
+                        ours.disabled()
+                    } else {
+                        ours
+                    };
                     let ui = ui.new_child(ours);
                     tvnav::note(&ui.interact(r, id(i), Sense::click()));
                 }
@@ -359,7 +363,10 @@ mod tests {
         for _ in 0..3 {
             frame(&mut nav, true);
         }
-        assert_eq!((nav.inside, ctx.memory(|m| m.focused())), (true, Some(id(1))));
+        assert_eq!(
+            (nav.inside, ctx.memory(|m| m.focused())),
+            (true, Some(id(1)))
+        );
         crate::TEST_TV.set(false);
     }
 }

@@ -508,7 +508,7 @@ extern "system" fn native_refresh(
 pub fn refreshes() -> Option<policy::Refreshes> {
     let one_ns = REFRESH_NS.load(Ordering::Relaxed);
     let hz = f64::from(display().refresh_hz);
-    (one_ns > 0 && hz > 0.0).then(|| policy::Refreshes {
+    (one_ns > 0 && hz > 0.0).then_some(policy::Refreshes {
         one_ns,
         period_ns: (1e9 / hz) as i64,
     })
