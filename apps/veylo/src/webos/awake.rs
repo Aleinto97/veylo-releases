@@ -125,6 +125,15 @@ fn send(to: &CStr, words: &Value, reply: Reply, multiple: bool) -> bool {
     unsafe { (helpers.call)(to.as_ptr(), words.as_ptr(), call) == 0 }
 }
 
+/// A line of the television's own over whatever is on, for when Veylo has no window to say it in.
+pub fn toast(text: &str) {
+    const TOAST: &CStr = c"luna://com.webos.notification/createToast";
+    let words = json!({ "sourceId": client(), "message": text });
+    if !send(TOAST, &words, on_answered, false) {
+        log_line("the television shows no line of ours");
+    }
+}
+
 /// What the message of a reply says.
 ///
 /// # Safety
@@ -171,7 +180,7 @@ unsafe extern "C" fn on_request(_: *mut c_void, message: *mut c_void, _: *mut c_
 
 unsafe extern "C" fn on_answered(_: *mut c_void, message: *mut c_void, _: *mut c_void) -> bool {
     if let Some(words) = words_of(message).filter(|w| w["returnValue"] == false) {
-        log_line(&format!("about the screen saver: {}", words["errorText"]));
+        log_line(&format!("the television says no: {}", words["errorText"]));
     }
     true
 }

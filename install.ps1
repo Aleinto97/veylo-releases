@@ -16,6 +16,32 @@ $repo = 'Aleinto97/veylo-releases'
 $assetName = 'veylo-windows-x64.zip'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\Veylo'
 $exe = Join-Path $dest 'veylo-dx.exe'
+# The public half of the key that every release's list of checksums is signed with.
+$listKey = 'AAAAC3NzaC1lZDI1NTE5AAAAIOJlPi/M2mqe0EfwHYT4I0ZxtJwAeRWs6uQSMTAb3HRZ'
+
+# Checks the signature <list>.sig of a release's list of checksums, where OpenSSH 8.1 or newer is
+# there to do it (Windows 10 and 11 bring it along); elsewhere the checksums themselves have to do.
+function Test-ListSignature([string]$List) {
+    $tool = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $signers = Join-Path (Split-Path $List) 'signers'
+    $said = Join-Path (Split-Path $List) 'said'
+    # Runs it with <list> as its input; its answer goes to the file $said.
+    $run = {
+        param($Arguments)
+        $p = Start-Process -FilePath $tool.Source -ArgumentList $Arguments -NoNewWindow -Wait -PassThru `
+            -RedirectStandardInput $List -RedirectStandardOutput "$said.out" -RedirectStandardError $said
+        $p.ExitCode
+    }
+    if ($tool) { [void](& $run '-Y verify') }
+    if (-not $tool -or (Get-Content -Raw $said) -notmatch 'Too few arguments for verify') {
+        Write-Host 'Note: without a recent ssh-keygen (OpenSSH) only the checksums are checked.'
+        return
+    }
+    if (-not (Test-Path "$List.sig")) { throw 'Refusing to install: this release is not signed.' }
+    [IO.File]::WriteAllText($signers, "veylo ssh-ed25519 $listKey`n")
+    $code = & $run "-Y verify -f `"$signers`" -I veylo -n veylo-release -s `"$List.sig`""
+    if ($code -ne 0) { throw "Refusing to install: this release's signature is not Veylo's." }
+}
 
 if ($env:VEYLO_ZIP) {
     $label = 'from ' + (Split-Path -Leaf $env:VEYLO_ZIP)
@@ -70,6 +96,11 @@ try {
             Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsFile
         } catch {
             throw "Refusing to install: couldn't download SHA256SUMS.txt to verify the release."
+        }
+        # (0.25.1 is the last release from before the list was signed.)
+        if ($label -ne 'v0.25.1') {
+            try { Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile "$sumsFile.sig" } catch {}
+            Test-ListSignature $sumsFile
         }
         $sumsText = [IO.File]::ReadAllText($sumsFile)
         $expected = $null

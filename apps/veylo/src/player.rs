@@ -861,6 +861,8 @@ impl Session {
         let target = presenter.clone();
         let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
         let watch = handle.state_watch();
+        #[cfg(target_os = "android")]
+        let title = self.title.clone();
         #[cfg(any(target_os = "android", feature = "webos"))]
         let mut pump = {
             #[cfg(feature = "webos")]
@@ -881,6 +883,8 @@ impl Session {
                     loop {
                         let state = watch.state_arc();
                         film.plays(plays(&state));
+                        #[cfg(target_os = "android")]
+                        film.is_at(&title, &state);
                         // The headphones are gone, a call came, the app was left; or the call is
                         // over. (Not in `show`: a hidden interface draws nothing.)
                         #[cfg(target_os = "android")]
@@ -1959,7 +1963,21 @@ impl Session {
         if plain && self.menu.is_none() && self.busy.is_none() {
             next_pressed |= once(Key::MediaTrackNext);
             stop = once(Key::MediaStop);
-            if once(Key::MediaTrackPrevious) {
+            let mut back = once(Key::MediaTrackPrevious);
+            // The headphones, the small window and a watch ask the same things.
+            #[cfg(target_os = "android")]
+            for asked in crate::android::film::asked() {
+                use crate::android::film::Asked;
+                match asked {
+                    Asked::Stop => stop = true,
+                    Asked::Next => next_pressed = true,
+                    Asked::Previous => back = true,
+                    Asked::Forward => nudge += KEY_SEEK,
+                    Asked::Back => nudge -= KEY_SEEK,
+                    Asked::Seek(to) => seek_abs = Some(to.clamp(0., s.duration_secs.max(0.))),
+                }
+            }
+            if std::mem::take(&mut back) {
                 let from = self.pending_seek.map_or(s.position_secs, |p| p.0);
                 seek_abs = Some(chapter_step(&s.chapters, from, false).unwrap_or(0.));
             }
@@ -2322,6 +2340,12 @@ impl Session {
         } else {
             None
         };
+        #[cfg(target_os = "android")]
+        {
+            let playing = self.lineup.episodes.current_episode();
+            let line = playing.map(|e| e.line()).unwrap_or_default();
+            crate::android::film::beside(&line, avail.next.is_some());
+        }
         let dead = self.failed || fatal || stillborn;
         // Why it failed, in fixed English: never the engine's own text (it can carry a link).
         let kind = if fatal {

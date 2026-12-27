@@ -2336,9 +2336,8 @@ impl App {
             let mut start = false;
             row(ui, "app-update", tr!("App update"), &line, |ui| {
                 let it = small(action, &icons::DOWNLOAD).look(Look::Accent);
-                if activate(ui.add_enabled_ui(!working, |ui| pill(ui, MIST, it)).inner) {
-                    start = true;
-                }
+                start = !action.is_empty()
+                    && activate(ui.add_enabled_ui(!working, |ui| pill(ui, MIST, it)).inner);
             });
             if start {
                 self.start_update();

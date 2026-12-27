@@ -63,6 +63,7 @@ unsafe extern "C" fn pause_and_stop(activity: *mut ndk_sys::ANativeActivity) {
     let Some((pause, stop)) = ON_PAUSE.get() else {
         return;
     };
+    last_frame();
     // SAFETY: android-activity's own callbacks, on the thread and with the activity they expect.
     unsafe {
         // (Seen again in between it goes on as if nothing had been said: `onResume` is told anyway.)
@@ -71,6 +72,28 @@ unsafe extern "C" fn pause_and_stop(activity: *mut ndk_sys::ANativeActivity) {
         }
         stop(activity);
     }
+}
+
+/// Veylo leaves a television's screen: the pictures of its pages, up to 40 MB of a set that has little
+/// for anybody, go with one more frame, drawn while there is a surface to draw on.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+fn last_frame() {
+    let Some(ctx) = LINK_WAKE.get().filter(|_| is_tv()) else {
+        return;
+    };
+    LEAVING.store(true, Ordering::Release);
+    ctx.request_repaint();
+    // Until it has begun: what comes next waits for the end of it by itself. (The activity is behind
+    // another one by now, and a frame is a matter of 16 ms.)
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while LEAVING.load(Ordering::Acquire) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    LEAVING.store(false, Ordering::Release);
+}
+/// Whether the frame that begins is that one, and lets all pictures go.
+pub fn leaves() -> bool {
+    LEAVING.swap(false, Ordering::AcqRel)
 }
 
 #[no_mangle]
@@ -308,17 +331,19 @@ pub fn install_update(apk: &Path) -> Result<String> {
     .map_err(|_| anyhow::anyhow!(tr!("Couldn't start Android's installer")))
 }
 
-/// Why the last update stopped after it was handed to Android (the installer refused it, or its
-/// confirmation screen could not be shown), once; None while nothing went wrong. Plain words,
-/// never a path or URL: show it with "Try again". Poll it while an update is in progress.
-#[allow(dead_code)] // polled by the app's updater on Android
-pub fn update_error() -> Option<String> {
+/// How the last update ended after it was handed to Android, once; None while nothing went wrong.
+/// The viewer said no (`Some(None)`), or the installer refused it, or its question could not be
+/// shown: why, in plain words, never a path or URL. Poll it while an update is in progress.
+pub fn update_error() -> Option<Option<String>> {
     let said = take_static_string("dev.veylo.nativeapp.VeyloUpdate", jni_str!("takeError"))?;
+    if said.is_empty() {
+        return Some(None);
+    }
     // The Java side speaks English; the installer's own words after it are in the system's.
-    Some(match said.strip_prefix("The update wasn't installed: ") {
+    Some(Some(match said.strip_prefix("The update wasn't installed: ") {
         Some(why) => tr!("The update wasn't installed: {why}"),
         None => crate::lang::say(&said).to_owned(),
-    })
+    }))
 }
 
 /// The `stremio:` or `veylo:` link that opened the app or reached it while it runs, once
@@ -345,7 +370,7 @@ pub fn link_arrived() -> bool {
 /// Lets a link that reaches the running app wake the UI. An idle app draws no frames, and the
 /// link is only taken on a frame (app.rs `poll_android`), so until something else moved it sat
 /// unread. VeyloActivity calls its `linkArrived` once it keeps a link (or a picked file); this
-/// registers it, and `saveNow` (see `save_now`) and `insetsChanged` with it.
+/// registers it, and `saveNow` (see `save_now`), `insetsChanged` and `giveBack` with it.
 pub fn wake_on_links(ctx: &egui::Context) {
     extern "system" fn wake(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
         LINK_ARRIVED.store(true, Ordering::Release);
@@ -358,6 +383,13 @@ pub fn wake_on_links(ctx: &egui::Context) {
         if let Some(ctx) = LINK_WAKE.get() {
             ctx.request_repaint();
         }
+    }
+    /// Memory that is free but kept goes back to the system. On Java's main thread, which does not
+    /// wait for it.
+    extern "system" fn give_back(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+        let _ = std::thread::Builder::new()
+            .name("veylo-trim".into())
+            .spawn(veylo_player::pool::trim_process_memory);
     }
     if LINK_WAKE.set(ctx.clone()).is_err() {
         return;
@@ -382,6 +414,11 @@ pub fn wake_on_links(ctx: &egui::Context) {
                     jni_str!("insetsChanged"),
                     jni_str!("()V"),
                     insets_changed as *mut std::ffi::c_void,
+                ),
+                jni::NativeMethod::from_raw_parts(
+                    jni_str!("giveBack"),
+                    jni_str!("()V"),
+                    give_back as *mut std::ffi::c_void,
                 ),
             ]
         };
@@ -936,10 +973,12 @@ pub fn insets_epoch() -> u64 {
 
 /// What a film asks of Android and Android of the film (VeyloPlayback.java): the screen stays on
 /// and other sound stops while it plays; it pauses when the headphones go, a call comes or the
-/// app is left.
+/// app is left; and the headphones' button, the small window's and a watch's reach it.
 pub mod film {
     use super::*;
     use std::sync::Mutex;
+    use std::time::Instant;
+    use veylo_player::engine::EngineState;
 
     /// The films in a player, and those of them that play: of two sessions the older one ends
     /// after the newer has begun.
@@ -948,22 +987,100 @@ pub mod film {
     static TOLD: AtomicU32 = AtomicU32::new(0);
     /// 0: nothing; 1: pause; 2: go on.
     static WISH: AtomicU32 = AtomicU32::new(0);
+    /// What else is asked for, which the player's screen does as if a key had been pressed.
+    static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
+    /// Which episode it is, and whether there is one to go on to: the player's screen knows.
+    static BESIDE: Mutex<(String, bool)> = Mutex::new((String::new(), false));
+    /// Counts what changes there.
+    static BESIDES: AtomicU32 = AtomicU32::new(0);
+
+    /// VeyloPlayback's own numbers, from 3 on.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Asked {
+        Stop,
+        Next,
+        Previous,
+        Forward,
+        Back,
+        /// To this second.
+        Seek(f64),
+    }
 
     /// A film in a player.
-    pub struct Open(());
+    pub struct Open {
+        /// What Android was told of it last, and when.
+        told: Option<(About, Instant)>,
+    }
+
+    /// What Android shows of a film.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct About {
+        at: f64,
+        length: f64,
+        plays: bool,
+        /// How fast its time runs now.
+        speed: f64,
+        beside: u32,
+    }
+
+    impl About {
+        /// Whether `now`, `secs` later, is what follows from it by itself.
+        fn leads_to(&self, now: &About, secs: f64) -> bool {
+            const NEAR: f64 = 1.5;
+            let from = About {
+                at: now.at,
+                ..*self
+            };
+            from == *now && (self.at + self.speed * secs - now.at).abs() < NEAR
+        }
+    }
 
     impl Default for Open {
         fn default() -> Self {
             // (What was wished of the one before is not for this one.)
             WISH.store(0, Ordering::Release);
+            ASKED.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            beside("", false);
             count(|f| f.0 += 1);
-            Self(())
+            Self { told: None }
+        }
+    }
+
+    impl Open {
+        /// Asked with every picture; says something only where Android would be wrong by now.
+        pub fn is_at(&mut self, title: &str, s: &EngineState) {
+            if !s.loaded {
+                return;
+            }
+            let plays = !s.paused && !s.ended;
+            let now = About {
+                at: s.position_secs.max(0.),
+                length: s.duration_secs.max(0.),
+                plays,
+                speed: if plays && !s.buffering { s.speed as f64 } else { 0. },
+                beside: BESIDES.load(Ordering::Relaxed),
+            };
+            let right = (self.told.as_ref())
+                .is_some_and(|(was, when)| was.leads_to(&now, when.elapsed().as_secs_f64()));
+            if !right {
+                self.told = Some((now, Instant::now()));
+                about(title, now);
+            }
         }
     }
 
     impl Drop for Open {
         fn drop(&mut self) {
             count(|f| f.0 = f.0.saturating_sub(1));
+        }
+    }
+
+    /// Which episode it is ("" for a film), and whether there is one, or a clip, to go on to.
+    pub fn beside(line: &str, next: bool) {
+        let mut known = BESIDE.lock().unwrap_or_else(|p| p.into_inner());
+        if known.0 != line || known.1 != next {
+            *known = (line.to_owned(), next);
+            BESIDES.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -992,6 +1109,11 @@ pub mod film {
         }
     }
 
+    /// What else was asked of the film since the last call.
+    pub fn asked() -> Vec<Asked> {
+        std::mem::take(&mut *ASKED.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     fn count(change: impl FnOnce(&mut (u32, u32))) {
         // Held while Java is told, so that the last word is the right one.
         let mut films = FILMS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1009,13 +1131,33 @@ pub mod film {
     extern "system" fn wished(
         _env: *mut std::ffi::c_void,
         _class: *mut std::ffi::c_void,
-        play: jni::sys::jboolean,
+        what: jni::sys::jint,
+        at: jni::sys::jlong,
     ) {
-        println!(
-            "Android wants the film to {}",
-            if play { "go on" } else { "pause" }
-        );
-        WISH.store(if play { 2 } else { 1 }, Ordering::Release);
+        let asked = match what {
+            1 | 2 => {
+                println!(
+                    "Android wants the film to {}",
+                    if what == 2 { "go on" } else { "pause" }
+                );
+                WISH.store(what as u32, Ordering::Release);
+                return;
+            }
+            3 => Asked::Stop,
+            4 => Asked::Next,
+            5 => Asked::Previous,
+            6 => Asked::Forward,
+            7 => Asked::Back,
+            8 => Asked::Seek(at as f64 / 1000.),
+            _ => return,
+        };
+        ASKED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(asked);
+        if let Some(ctx) = LINK_WAKE.get() {
+            ctx.request_repaint();
+        }
     }
 
     fn tell(state: u32) {
@@ -1023,12 +1165,12 @@ pub mod film {
         let told = with_activity(|env, activity| {
             let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloPlayback")?;
             if !LINKED.swap(true, Ordering::AcqRel) {
-                // SAFETY: a static native method's function, `(Z)V`: the JNIEnv, the class and a
-                // boolean, and nothing back; it lives as long as the library.
+                // SAFETY: a static native method's function, `(IJ)V`: the JNIEnv, the class, an int
+                // and a long, and nothing back; it lives as long as the library.
                 unsafe {
                     let wish = jni::NativeMethod::from_raw_parts(
                         jni_str!("wish"),
-                        jni_str!("(Z)V"),
+                        jni_str!("(IJ)V"),
                         wished as *mut std::ffi::c_void,
                     );
                     env.register_native_methods(&class, &[wish])?;
@@ -1044,6 +1186,34 @@ pub mod film {
         });
         if let Err(e) = told {
             eprintln!("Android was not told of the film: {e:#}");
+        }
+    }
+
+    fn about(title: &str, now: About) {
+        let (line, next) = BESIDE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let told = with_activity(|env, activity| {
+            let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloPlayback")?;
+            let title = env.new_string(title)?;
+            let line = env.new_string(line)?;
+            env.call_static_method(
+                &class,
+                jni_str!("about"),
+                jni_sig!("(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;JJZFZ)V"),
+                &[
+                    activity.into(),
+                    (&title).into(),
+                    (&line).into(),
+                    ((now.at * 1000.) as i64).into(),
+                    ((now.length * 1000.) as i64).into(),
+                    now.plays.into(),
+                    (now.speed as f32).into(),
+                    next.into(),
+                ],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = told {
+            eprintln!("Android was not told where the film is: {e:#}");
         }
     }
 }
@@ -1080,6 +1250,25 @@ pub fn pip_supported() -> bool {
         })
         .unwrap_or(false)
     })
+}
+
+/// Says something in a line of the system's own, and waits until it was there to be read: Veylo is
+/// about to end, and before Android 11 the line would go with it.
+pub fn toast(text: &str) {
+    let said = with_activity(|env, activity| {
+        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloActivity")?;
+        let text = env.new_string(text)?;
+        env.call_static_method(
+            &cls,
+            jni_str!("toast"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[activity.into(), (&text).into()],
+        )?;
+        Ok(())
+    });
+    if said.is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+    }
 }
 
 /// Request Picture-in-Picture mode for the activity with the video's aspect ratio `num:den`.

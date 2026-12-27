@@ -1,11 +1,22 @@
-# Veylo for LG televisions (webOS): builds the .ipk and keeps it as an artifact. Nothing here
-# publishes: a television takes the package through its Developer Mode.
+# Veylo for LG televisions (webOS): builds the .ipk. On main whenever the app changed, so that the LG
+# toolchain (soft-float calls, 32 bits, a C library of 2018) is tried before a release needs it; from
+# release.yml for the release itself; by hand from Actions. Nothing here publishes.
 name: webos
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        description: "Called by release.yml: the package that is published"
+        type: boolean
+        default: false
+    secrets:
+      VEYLO_FIREBASE_API_KEY: { required: false }
+      VEYLO_FIREBASE_PROJECT: { required: false }
+      VEYLO_GOOGLE_WEB_CLIENT: { required: false }
   push:
-    branches: [webos-tv]
+    branches: [main]
     paths:
       - "apps/veylo/**"
       - "crates/**"
@@ -17,17 +28,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: webos-${{ github.ref }}
-  cancel-in-progress: true
+  group: webos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.release }}
 
 jobs:
   package:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      # A test package need not wait for whole-program optimisation; a manual run makes the real one.
-      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'push' && 'off' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'push' && '16' || '1' }}
+      # To see that it builds one need not wait for whole-program optimisation.
+      QUICK: ${{ github.event_name == 'push' && !inputs.release }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -37,27 +47,32 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
-          shared-key: webos-${{ github.event_name == 'push' && 'quick' || 'full' }}
+          shared-key: webos-${{ github.event_name == 'push' && !inputs.release && 'quick' || 'full' }}
           cache-on-failure: true
-      - name: Zig and cargo-zigbuild
+      - name: Zig, cargo-zigbuild and bsdtar
         run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
           pipx install cargo-zigbuild==0.25.1
           pipx inject cargo-zigbuild ziglang==0.17.1
-          echo "ZIG_PYTHON=$(pipx environment --value PIPX_LOCAL_VENVS)/cargo-zigbuild/bin/python" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bin"
+          python="$(pipx environment --value PIPX_LOCAL_VENVS)/cargo-zigbuild/bin/python"
+          printf '#!/bin/sh\nexec "%s" -m ziglang "$@"\n' "$python" > "$RUNNER_TEMP/bin/zig"
+          chmod +x "$RUNNER_TEMP/bin/zig"
+          echo "CARGO_ZIGBUILD_ZIG_PATH=$RUNNER_TEMP/bin/zig" >> "$GITHUB_ENV"
           command -v llvm-strip || sudo ln -s "$(ls /usr/bin/llvm-strip-* | sort -V | tail -1)" /usr/local/bin/llvm-strip
+          if [ "$QUICK" = true ]; then
+            echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+          fi
       - name: Build the package
         env:
+          VEYLO_TARGET: webos
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          printf '#!/bin/sh\nexec "%s" -m ziglang "$@"\n' "$ZIG_PYTHON" > "$RUNNER_TEMP/bin/zig"
-          chmod +x "$RUNNER_TEMP/bin/zig"
-          export CARGO_ZIGBUILD_ZIG_PATH="$RUNNER_TEMP/bin/zig"
-          tools/native/ipk.sh dist
+        run: tools/release.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: veylo-webos
+          name: ${{ inputs.release && 'release-webos' || 'veylo-webos' }}
           path: dist/veylo-webos.ipk
           if-no-files-found: error

@@ -181,6 +181,13 @@ pub fn run() {
     // Before anything asks for the data folder.
     #[cfg(feature = "webos")]
     webos::prepare();
+    // The script that put this copy in place waits to hear that it is up (`updater::shown`).
+    #[cfg(not(target_os = "android"))]
+    if let Some(at) = args.iter().position(|a| *a == "--updated") {
+        if let Some(told) = std::env::args_os().nth(at + 1) {
+            updater::started_by_update(std::path::Path::new(&told));
+        }
+    }
     // Frame-timing profile of one stream. The source arrives on stdin so it
     // never shows up in the process list; errors stay generic because they can
     // carry the source or its credentials.
@@ -215,25 +222,27 @@ pub fn run() {
         std::env::remove_var(LINK_KEPT);
         let mut links = kept.into_iter().chain(raw);
         let link = links.find_map(|raw| Some((addons::parse_deep_link(&raw)?, raw)));
+        #[cfg(target_os = "linux")]
+        if let Some((_, raw)) = &link {
+            if args.iter().any(|a| a == raw) {
+                start_over_with(raw);
+            }
+        }
         let dir = backend::data_dir();
         let request = match &link {
             Some((_, raw)) => instance::Request::Link(raw.clone()),
             None => second_start(),
         };
-        if instance::hand_over(&dir, &request) {
+        let _ = std::fs::create_dir_all(&dir);
+        // Before the slower parts of starting, for the second click of a double click.
+        if !instance::first(&dir, &request) {
+            // (It works, and another one is open already.)
+            updater::shown();
             return;
         }
-        if let Some((link, raw)) = link {
-            #[cfg(target_os = "linux")]
-            if args.iter().any(|a| *a == raw) {
-                start_over_with(&raw);
-            }
-            let _ = raw;
+        if let Some((link, _)) = link {
             keep_launch_link(link);
         }
-        // Before the slower parts of starting, for the second click of a double click.
-        let _ = std::fs::create_dir_all(&dir);
-        instance::listen(&dir);
     }
     #[cfg(target_os = "macos")]
     {
@@ -273,6 +282,7 @@ pub(crate) fn start_anew(link: Option<String>, file: Option<std::path::PathBuf>)
                 next.env(LINK_KEPT, link);
             }
             if next.spawn().is_ok() {
+                updater::shown();
                 std::process::exit(0);
             }
         }
@@ -403,8 +413,8 @@ fn launch_eframe(mut opts: eframe::NativeOptions) {
         );
     }
 }
-/// Veylo cannot start: say why on stderr (and logcat) and, on Windows, where nobody sees stderr,
-/// in a message box, then exit with status 2. `VEYLO_NO_DIALOG` skips the box (CI checks).
+/// Veylo cannot start: say why on stderr (and logcat), and where whoever started it from an icon sees
+/// it; then exit with status 2. `VEYLO_NO_DIALOG` leaves the second out (CI checks).
 fn start_failed(why: &str, detail: Option<&str>) {
     // The detail is the toolkit's error, redacted all the same.
     let detail = detail.map(backend::redact_diagnostic);
@@ -414,16 +424,48 @@ fn start_failed(why: &str, detail: Option<&str>) {
     }
     #[cfg(target_os = "android")]
     android::log(&format!("{why} {}", detail.as_deref().unwrap_or_default()));
-    #[cfg(windows)]
     if std::env::var_os("VEYLO_NO_DIALOG").is_none() {
         let text = match &detail {
-            Some(d) => format!("{why}\n\nDetails: {d}"),
-            None => why.to_owned(),
+            Some(d) if cfg!(windows) => format!("{why}\n\nDetails: {d}"),
+            _ => why.to_owned(),
         };
         message_box(&text);
     }
     #[cfg(not(target_os = "android"))]
     std::process::exit(2);
+}
+/// A desktop notification: with no window of its own Veylo has nothing better, and every desktop has
+/// the command. In a terminal the words are there already.
+#[cfg(all(target_os = "linux", not(feature = "webos")))]
+fn message_box(text: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Veylo", "--icon=veylo", "--urgency=critical", "--"])
+            .args(["Veylo", text])
+            .status();
+    }
+}
+#[cfg(target_os = "macos")]
+fn message_box(text: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        // (The words are an argument of the script's, not a part of it.)
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "on run said"])
+            .args(["-e", "display alert \"Veylo\" message (item 1 of said) as critical"])
+            .args(["-e", "end run", text])
+            .stdout(std::process::Stdio::null())
+            .status();
+    }
+}
+#[cfg(feature = "webos")]
+fn message_box(text: &str) {
+    webos::awake::toast(text);
+}
+#[cfg(target_os = "android")]
+fn message_box(text: &str) {
+    android::toast(text);
 }
 #[cfg(windows)]
 fn message_box(text: &str) {

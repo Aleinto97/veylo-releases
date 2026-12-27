@@ -1,6 +1,6 @@
 # Builds the Veylo app (apps/veylo: native Rust, egui) for Android (arm64 phones/tablets + armv7
-# 32-bit TVs), Windows x64, macOS arm64 and Linux (x64 + arm64) IN PARALLEL and publishes them as a
-# release whenever a push to main raises [package] version in apps/veylo/Cargo.toml
+# 32-bit TVs), Windows x64, macOS arm64, Linux (x64 + arm64) and LG televisions IN PARALLEL and
+# publishes them as a release whenever a push to main raises [package] version in apps/veylo/Cargo.toml
 # (tools/bump-version.sh). The files keep the names every installed copy (this app, Flutter 0.14.x,
 # the older Dioxus app) looks for, so they all see the release at launch and offer Update.
 # Nothing publishes unless the CI gate (ci.yml, every test, package and launch check) passes, every
@@ -15,6 +15,9 @@
 # VEYLO_GOOGLE_WEB_CLIENT (apps/veylo/firebase), seen only by the build steps, which compile them in
 # (apps/veylo/build.rs reads them; nothing prints them). A build without the Firebase ones has no
 # Account section.
+# VEYLO_LIST_KEY signs the list of checksums, without which no installed copy takes an update. It is
+# a secret of the environment "release", which only main may use: a run of any other branch never
+# sees it. Its public half is in the app (apps/veylo/src/updater/signed.rs) and in the installers.
 # Third-party actions are pinned to full commit SHAs (the tag they were taken from in a comment).
 name: release
 on:
@@ -313,7 +316,7 @@ jobs:
           VEYLO_TARBALL="dist/${{ matrix.asset }}" VEYLO_NO_LAUNCH=1 sh install.sh
           lib="$HOME/.local/lib/veylo"
           grep -q 'x-scheme-handler/stremio;x-scheme-handler/veylo;' ~/.local/share/applications/veylo.desktop
-          grep -qx "Exec=$HOME/.local/bin/veylo %u" ~/.local/share/applications/veylo.desktop
+          grep -qxF "Exec=$HOME/.local/bin/veylo %u" ~/.local/share/applications/veylo.desktop
           test "$(readlink -f "$HOME/.local/bin/veylo")" = "$lib/veylo"
           test "$(cat "$lib/.veylo-bundle")" = "$VERSION"
           test -s ~/.local/share/icons/hicolor/512x512/apps/veylo.png
@@ -479,10 +482,56 @@ jobs:
           path: dist/veylo-macos-arm64.zip
           if-no-files-found: error
 
-  # 5. Privacy check across every file, SHA256SUMS.txt, and the release itself: created as a
-  #    draft, checked to hold every file, then published. Only main publishes.
+  # 5. The package for LG televisions (.github/workflows/webos.yml).
+  webos:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/webos.yml
+    with:
+      release: true
+    secrets:
+      VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
+      VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
+      VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
+
+  # 6. The list of the release (its version, then the checksum of every file), signed. Only the
+  #    finished files come in, once every check has passed; no project code runs here.
+  sign-list:
+    needs: [plan, gate, sign-android, android-update-check, linux, windows, macos, webos]
+    if: needs.plan.outputs.build == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: files
+      - name: List and sign
+        env:
+          KEY: ${{ secrets.VEYLO_LIST_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "::error::The VEYLO_LIST_KEY secret of the environment \"release\" is missing."; exit 1; }
+          mkdir list
+          (echo "# Veylo $VERSION"; cd files; printf '%s\0' * | LC_ALL=C sort -z | xargs -0 sha256sum) > list/SHA256SUMS.txt
+          trap 'rm -f "$RUNNER_TEMP/list.key"' EXIT
+          (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/list.key")
+          ssh-keygen -q -Y sign -f "$RUNNER_TEMP/list.key" -n veylo-release list/SHA256SUMS.txt
+          cat list/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-list
+          path: list/
+          if-no-files-found: error
+          overwrite: true
+
+  # 7. Privacy check across every file and the release itself: created as a draft, checked to hold
+  #    every file, then published. Only main publishes.
   publish:
-    needs: [plan, gate, sign-android, android-update-check, linux, windows, macos]
+    needs: [plan, sign-list]
     if: needs.plan.outputs.build == 'true' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
@@ -502,7 +551,7 @@ jobs:
       - name: Verify all release assets are present
         run: |
           for asset in veylo-windows-x64.zip veylo-macos-arm64.zip veylo-linux-x64.tar.gz veylo-linux-arm64.tar.gz \
-              veylo-android-arm64.apk veylo-android-armv7.apk; do
+              veylo-android-arm64.apk veylo-android-armv7.apk veylo-webos.ipk SHA256SUMS.txt SHA256SUMS.txt.sig; do
             [ -s "$RUNNER_TEMP/extra/$asset" ] || { echo "::error::Missing release asset: $asset"; exit 1; }
           done
           ls -lh "$RUNNER_TEMP/extra"

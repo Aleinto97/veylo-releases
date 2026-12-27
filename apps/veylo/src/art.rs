@@ -321,6 +321,15 @@ impl Cache {
     pub fn let_go(&mut self) {
         self.trim_to(0, 0);
     }
+    /// Lets all of them go, those of this page too: nobody sees it any more.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn let_all_go(&mut self) {
+        let away = Instant::now().checked_sub(IN_USE);
+        for (_, e) in self.items.values_mut().flatten() {
+            e.used = away.unwrap_or(e.used);
+        }
+        self.trim_to(0, 0);
+    }
     /// Evicts the least recently used pictures down to the budget (see [`evictions`]).
     fn trim(&mut self) {
         let budget = budget();

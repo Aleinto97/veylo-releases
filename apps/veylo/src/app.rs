@@ -85,6 +85,8 @@ enum Msg {
     Update(crate::updater::Release),
     /// Install answered (the desktop app quits instead when the helper took over).
     UpdateDone(Result<crate::updater::Outcome, String>),
+    /// Its file is here, or why it is not.
+    UpdateFetched(Result<crate::updater::Ready, String>),
     /// A `stremio://` or `veylo://` add-on link's manifest, read for the confirmation dialog.
     LinkPreview(String, Result<addons::ManifestPreview, String>),
     /// The add-on from a link was installed (`Ok`) or why not.
@@ -793,6 +795,10 @@ pub struct App {
     /// Available app update from GitHub public releases, and where its pill is.
     update: Option<crate::updater::Release>,
     update_step: crate::updater::Step,
+    /// The update that waits until no film is on.
+    update_ready: Option<crate::updater::Ready>,
+    /// The version that was put in place last time and did not start.
+    update_failed: Option<String>,
     /// An add-on link Veylo was opened with, waiting for the viewer to confirm.
     addon_link: Option<view::addon_link::AddonLink>,
     rank_id: u64,
@@ -973,6 +979,8 @@ impl App {
             rested: false,
             update: None,
             update_step: crate::updater::Step::Offer,
+            update_ready: None,
+            update_failed: crate::updater::came_back(),
             addon_link: None,
             rank_id: 0,
             toast: None,
@@ -1392,8 +1400,8 @@ impl App {
         }
         use crate::updater::Step;
         if self.update.is_some() && matches!(self.update_step, Step::Working | Step::Later) {
-            if let Some(error) = crate::android::update_error() {
-                self.update_step = Step::Failed(error);
+            if let Some(end) = crate::android::update_error() {
+                self.update_step = end.map_or(Step::Offer, Step::Failed);
             }
         }
     }
@@ -1413,16 +1421,35 @@ impl App {
         let Some(release) = self.update.clone() else {
             return;
         };
-        if self.update_step == crate::updater::Step::Working {
+        if self.update_step == crate::updater::Step::Working || cfg!(feature = "webos") {
             return;
+        }
+        if let Some(ready) = self.update_ready.take() {
+            return self.apply_update(ready);
         }
         self.update_step = crate::updater::Step::Working;
         self.jobs.run(async move {
-            Msg::UpdateDone(
-                crate::updater::install(release)
-                    .await
-                    .map_err(|e| backend::redact_diagnostic(&e.to_string())),
-            )
+            let fetched = crate::updater::fetch(release).await;
+            Msg::UpdateFetched(fetched.map_err(|e| backend::redact_diagnostic(&e.to_string())))
+        });
+    }
+    /// The update is here. It closes Veylo (or covers it with the installer's question), so one that
+    /// comes during a film waits: until its button is pressed, or Veylo is closed.
+    fn update_fetched(&mut self, fetched: Result<crate::updater::Ready, String>) {
+        match fetched {
+            Ok(ready) if self.player.is_some() || self.opening => {
+                self.update_step = crate::updater::Step::Ready;
+                self.update_ready = Some(ready);
+            }
+            Ok(ready) => self.apply_update(ready),
+            Err(why) => self.update_step = crate::updater::Step::Failed(why),
+        }
+    }
+    fn apply_update(&mut self, ready: crate::updater::Ready) {
+        self.update_step = crate::updater::Step::Working;
+        self.jobs.run(async move {
+            let applied = crate::updater::apply(ready).await;
+            Msg::UpdateDone(applied.map_err(|e| backend::redact_diagnostic(&e.to_string())))
         });
     }
     fn has_settings_dot(&self) -> bool {
@@ -2833,9 +2860,16 @@ impl App {
                 Msg::Update(release) => {
                     if crate::updater::offer_found(&mut self.update, &mut self.update_step, release)
                     {
-                        self.tell_update();
+                        let version = self.update.as_ref().map(|r| &r.version);
+                        match self.update_failed.take_if(|failed| Some(&*failed) == version) {
+                            Some(failed) => {
+                                self.update_step = crate::updater::did_not_start(&failed);
+                            }
+                            None => self.tell_update(),
+                        }
                     }
                 }
+                Msg::UpdateFetched(fetched) => self.update_fetched(fetched),
                 Msg::UpdateDone(result) => {
                     self.update_step = crate::updater::Step::after(result);
                 }
@@ -3509,6 +3543,11 @@ impl eframe::App for App {
                 }
             }
         }
+        // (Drawn for the third time, it is on the screen.)
+        #[cfg(not(target_os = "android"))]
+        if ctx.cumulative_frame_nr() >= 3 {
+            crate::updater::shown();
+        }
         self.events();
         if backend::take_download_trouble() {
             self.notify(tr!("Couldn\u{2019}t delete that download."));
@@ -3568,6 +3607,14 @@ impl eframe::App for App {
         }
         // In the dark the page is not there: nothing of it is drawn, and nothing takes a key.
         let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
+        // Nor in the last frame before Veylo leaves a television's screen.
+        #[cfg(target_os = "android")]
+        let dark = if crate::android::leaves() && self.player.is_none() {
+            self.art.let_all_go();
+            true
+        } else {
+            dark
+        };
         // A picture on a layer of its own under the window shows through a transparent panel.
         let under_layer = self.player.is_some() && self.presenter.under_layer_active();
         CentralPanel::default()
@@ -3615,6 +3662,10 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
         self.leave();
+        #[cfg(not(target_os = "android"))]
+        if let Some(ready) = self.update_ready.take() {
+            crate::updater::apply_on_exit(&ready);
+        }
         // The GL renderer goes while eframe's context is still current.
         self.presenter.destroy_gl();
     }

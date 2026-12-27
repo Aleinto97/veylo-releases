@@ -14,3 +14,12 @@ licenses/THIRD_PARTY_RUST.html @
 # The vendored egui-winit's published manifest names its author (apps/veylo/vendor/egui-winit).
 apps/veylo/vendor/egui-winit/Cargo.toml ^emil\.ernerfeldt@gmail\.com$
 apps/veylo/src/updater.rs ^192\.168\.1\.2$
+apps/veylo/src/addons.rs ^192\.168\.1\.1$
+apps/veylo/src/backend/sources_choice_tests.rs ^(192\.168\.1\.(1|5|20)|10\.0\.0\.2)$
+crates/http/src/place.rs ^(192\.168\.1\.[156]|10\.0\.0\.7|100\.90\.1\.2)$
+crates/media-proxy/src/lib.rs ^192\.168\.1\.1$
+# The redaction's own tests: a made-up person's folders and made-up keys that must not get through.
+apps/veylo/src/backend/store.rs ^C:\\{1,2}Users\\{1,2}(Mario Rossi|mrossi)\\
+apps/veylo/src/backend/store.rs ^(torbox|premiumize)=(abcdef0123456789|abcdefgh12345678)$
+# A file name as release groups write them, with an @ in it.
+apps/veylo/src/player/choices.rs ^Film\.2020\.1080p-GROUP@Site\.mkv$

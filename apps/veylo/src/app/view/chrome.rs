@@ -1893,6 +1893,10 @@ impl App {
             return;
         };
         let working = self.update_step == Step::Working;
+        if self.update_ready.is_some() && (self.player.is_some() || self.opening) {
+            // Not over the film it waits for.
+            return;
+        }
         let progress = crate::updater::progress();
         let (line, action) =
             crate::updater::pill_copy(&self.update_step, &release.version, progress);

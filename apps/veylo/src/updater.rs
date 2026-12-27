@@ -1,25 +1,33 @@
 //! Updates from the public releases repo, on Windows, macOS, Linux and Android.
 //!
 //! At launch and every few hours an installed copy asks GitHub for the latest release. A newer one
-//! with this platform's file and a verified SHA-256 is offered in the update pill
-//! (`app/view/chrome.rs`); Update downloads it, checks the SHA-256 and installs it: the desktop
-//! platforms hand the file to a small helper script that waits for Veylo to quit, swaps the install
-//! folder with a backup (rolled back when anything fails) and starts the new copy; Android hands the
-//! APK to the system installer (`crate::android::install_update`).
+//! with this platform's file, in a list of checksums that Veylo's own key signed (`signed.rs`), is
+//! offered in the update pill (`app/view/chrome.rs`). Update downloads it and checks it
+//! ([`fetch`]); [`apply`] installs it, at once or when the film that began meanwhile is over: the
+//! desktop platforms hand the file to a small script (`updater/apply-*`) that waits for Veylo to
+//! quit, tries the new copy, swaps the install folders and brings the old one back when the new one
+//! does not start; Android hands the APK to the system installer (`crate::android::install_update`).
 //!
-//! The release check, download and install scripts are the ones the Dioxus and Flutter clients
-//! used, so a release published for the native app installs over either of them and the other way
-//! round. Only public release metadata is fetched: no account, key or setting is ever sent.
+//! Files and folders are named as the Dioxus and Flutter clients named them, so a release installs
+//! over either of them. Only public release metadata is fetched: no account, key or setting is ever
+//! sent.
 use anyhow::{anyhow, Context, Result};
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+mod signed;
 
 /// The public repo: its releases are the builds (published by .github/workflows/release.yml).
 pub const REPO: &str = "Aleinto97/veylo-releases";
 
 /// This platform's release asset; `None` where releases aren't packaged (an x86_64 Android
 /// emulator build, an Intel Mac, Windows on ARM).
-pub const ASSET: Option<&str> = if cfg!(all(target_os = "android", target_arch = "arm")) {
+pub const ASSET: Option<&str> = if cfg!(feature = "webos") {
+    Some("veylo-webos.ipk")
+} else if cfg!(all(target_os = "android", target_arch = "arm")) {
     Some("veylo-android-armv7.apk")
 } else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
     Some("veylo-android-arm64.apk")
@@ -73,62 +81,63 @@ impl Release {
     }
 }
 
-/// What a `releases/latest` answer offers this build.
+/// What a `releases/latest` answer offers this build: a newer release that has this platform's file,
+/// the list of its files' checksums and the signature of that list.
 #[derive(Debug, PartialEq)]
-enum Offer {
-    /// Up to date, or nothing installable here (no file for this platform, no checksum).
-    Nothing,
-    Ready(Release),
-    /// Newer, but GitHub gave no digest: its SHA-256 comes from the release's SHA256SUMS.txt.
-    NeedsSums {
-        version: String,
-        url: String,
-        sums_url: String,
-    },
+struct Offer {
+    version: String,
+    url: String,
+    /// What GitHub says the file's checksum is: it has to be what the signed list says.
+    digest: Option<String>,
+    sums_url: String,
+    signature_url: String,
 }
 
-/// Read a `releases/latest` answer: is `tag_name` newer than `current`, with `asset` on GitHub's hosts?
-fn offer(v: &serde_json::Value, asset: &str, current: &str) -> Offer {
-    let Some(tag) = v["tag_name"].as_str() else {
-        return Offer::Nothing;
-    };
-    let version = tag.trim_start_matches('v').to_owned();
+/// The list of a release's checksums, and its signature beside it.
+const SUMS: &str = "SHA256SUMS.txt";
+const SIGNATURE: &str = "SHA256SUMS.txt.sig";
+
+/// Read a `releases/latest` answer: is `tag_name` newer than `current`, with `asset` on GitHub's
+/// hosts, and signed? Whatever is missing, nothing is offered.
+fn offer(v: &serde_json::Value, asset: &str, current: &str) -> Option<Offer> {
+    let version = v["tag_name"].as_str()?.trim_start_matches('v').to_owned();
     if !newer(&version, current) {
-        return Offer::Nothing;
+        return None;
     }
-    let Some(assets) = v["assets"].as_array() else {
-        return Offer::Nothing;
+    let assets = v["assets"].as_array()?;
+    let entry = |name: &str| assets.iter().find(|a| a["name"] == name);
+    let link = |name: &str| {
+        let url = entry(name)?["browser_download_url"].as_str()?;
+        is_allowed_release_url(url).then(|| url.to_owned())
     };
-    let Some(entry) = assets.iter().find(|a| a["name"] == asset) else {
-        return Offer::Nothing;
-    };
-    let Some(url) = entry["browser_download_url"].as_str().map(str::to_owned) else {
-        return Offer::Nothing;
-    };
-    if !is_allowed_release_url(&url) {
-        return Offer::Nothing;
-    }
-    if let Some(sha256) = parse_github_digest(entry["digest"].as_str()) {
-        return Offer::Ready(Release {
-            version,
-            url,
-            sha256,
-        });
-    }
-    match assets
-        .iter()
-        .find(|a| a["name"] == "SHA256SUMS.txt")
-        .and_then(|a| a["browser_download_url"].as_str())
-        .filter(|u| is_allowed_release_url(u))
-    {
-        Some(sums_url) => Offer::NeedsSums {
-            version,
-            url,
-            sums_url: sums_url.to_owned(),
-        },
-        // Fail closed: never offer an update without a valid 64-hex SHA-256 digest.
-        None => Offer::Nothing,
-    }
+    Some(Offer {
+        version,
+        url: link(asset)?,
+        digest: parse_github_digest(entry(asset)?["digest"].as_str()),
+        sums_url: link(SUMS)?,
+        signature_url: link(SIGNATURE)?,
+    })
+}
+
+/// The checksum of `asset` in a release's list, if Veylo's key signed the list and it is the one of
+/// that version (an older list is as well signed).
+fn signed_checksum(
+    list: &str,
+    signature: &str,
+    key: &str,
+    version: &str,
+    asset: &str,
+) -> Result<String> {
+    signed::check(list.as_bytes(), signature, key)?;
+    let of = list.lines().next().and_then(|l| l.strip_prefix("# Veylo "));
+    anyhow::ensure!(of.map(str::trim) == Some(version), "another release's list");
+    parse_sha256sums(list, asset).context("the list lacks the file")
+}
+/// The key that signs releases: Veylo's own, and for CI's stand-in for GitHub the one it names.
+fn release_key() -> String {
+    feed()
+        .and_then(|_| std::env::var("VEYLO_UPDATE_KEY").ok())
+        .unwrap_or_else(|| signed::KEY.to_owned())
 }
 
 /// Keep only safe path characters from a release version string.
@@ -353,8 +362,9 @@ pub fn update_now() -> i32 {
         Err(()) => return failed("the release feed could not be read"),
     };
     ANNOUNCE.store(true, Ordering::Relaxed);
-    match runtime.block_on(install(release)) {
-        // Android only; the desktop install quits instead of returning.
+    let done = runtime.block_on(async { apply(fetch(release).await?).await });
+    match done {
+        // Android only; the desktop quits instead of returning.
         Ok(_) => 0,
         Err(e) => failed(&crate::backend::redact_diagnostic(&e.to_string())),
     }
@@ -402,7 +412,7 @@ pub async fn watch(tell: impl Fn(Release)) {
 /// forward, also after Later; the one already offered changes nothing on screen. An update being
 /// installed is left alone. Whether this version is a new one.
 pub fn offer_found(offered: &mut Option<Release>, step: &mut Step, found: Release) -> bool {
-    if *step == Step::Working {
+    if matches!(step, Step::Working | Step::Ready) {
         return false;
     }
     let new = offered.as_ref().is_none_or(|r| r.version != found.version);
@@ -431,30 +441,30 @@ async fn fetch_latest(asset: &str) -> std::result::Result<Option<Release>, ()> {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return Err(());
     };
-    match offer(&v, asset, RUNNING_VERSION) {
-        Offer::Nothing => Ok(None),
-        Offer::Ready(release) => Ok(Some(release)),
-        Offer::NeedsSums {
-            version,
-            url,
-            sums_url,
-        } => {
-            let resp = http
-                .get(&sums_url)
-                .send()
-                .await
-                .map_err(|_| ())?
-                .error_for_status()
-                .map_err(|_| ())?;
-            let text = resp.text().await.map_err(|_| ())?;
-            // Fail closed: never offer an update unless a valid 64-hex SHA-256 digest was verified.
-            Ok(parse_sha256sums(&text, asset).map(|sha256| Release {
-                version,
-                url,
-                sha256,
-            }))
+    let Some(offer) = offer(&v, asset, RUNNING_VERSION) else {
+        return Ok(None);
+    };
+    let text = async |url: &str| {
+        let answer = http.get(url).send().await.map_err(|_| ())?;
+        let answer = answer.error_for_status().map_err(|_| ())?;
+        answer.text().await.map_err(|_| ())
+    };
+    let (list, signature) = (text(&offer.sums_url).await?, text(&offer.signature_url).await?);
+    // Fail closed: never offer an update that Veylo's key did not sign.
+    let signed = signed_checksum(&list, &signature, &release_key(), &offer.version, asset);
+    let sha256 = match signed {
+        Ok(sha256) if offer.digest.as_ref().is_none_or(|d| *d == sha256) => sha256,
+        Ok(_) => return Ok(None),
+        Err(why) => {
+            crate::backend::dev_log(&format!("update: {} is not offered: {why}", offer.version));
+            return Ok(None);
         }
-    }
+    };
+    Ok(Some(Release {
+        version: offer.version,
+        url: offer.url,
+        sha256,
+    }))
 }
 
 /// Bytes of the update file received so far and its announced size (0 when unknown).
@@ -498,9 +508,76 @@ fn file_matches_sha256(path: &std::path::Path, expected_sha256: &str) -> bool {
     crate::hex(&hasher.finalize()) == expected
 }
 
+/// A file on its way: what is here of it, and the digest of that much.
+struct Partial {
+    file: std::fs::File,
+    digest: sha2::Sha256,
+    written: u64,
+}
+/// Why a download stopped before its end.
+enum Stopped {
+    /// The line broke, or the server did not answer: worth going on.
+    Line,
+    For(anyhow::Error),
+}
+impl Partial {
+    /// Asks for what is missing and takes it in, to the end if the line lasts.
+    async fn go_on(&mut self, url: &str) -> std::result::Result<(), Stopped> {
+        use sha2::Digest;
+        use std::io::{Seek, Write};
+        let refused = || Stopped::For(anyhow!(tr!("Couldn't download the update")));
+        let unsaved = |e: std::io::Error| {
+            Stopped::For(anyhow::Error::new(e).context(tr!("Couldn't save the update")))
+        };
+        let too_large = || Stopped::For(anyhow!(tr!("The update file is unexpectedly large.")));
+        let mut ask = client().get(url);
+        if self.written > 0 {
+            ask = ask.header("range", format!("bytes={}-", self.written));
+        }
+        let mut answer = ask.send().await.map_err(|_| Stopped::Line)?;
+        let status = answer.status().as_u16();
+        // A redirect off GitHub's hosts stops the client at the 3xx answer, which is no update file.
+        match status {
+            200 => {
+                // All of it from the start (again).
+                self.file.set_len(0).map_err(unsaved)?;
+                self.file.rewind().map_err(unsaved)?;
+                (self.digest, self.written) = (sha2::Sha256::new(), 0);
+            }
+            206 => {
+                let range = answer.headers().get("content-range");
+                let from = format!("bytes {}-", self.written);
+                let goes_on = range.is_some_and(|r| r.as_bytes().starts_with(from.as_bytes()));
+                goes_on.then_some(()).ok_or_else(refused)?;
+            }
+            408 | 429 | 500..=599 => return Err(Stopped::Line),
+            _ => return Err(refused()),
+        }
+        if let Some(rest) = answer.content_length() {
+            let total = self.written.saturating_add(rest);
+            (total <= MAX_UPDATE_BYTES).then_some(()).ok_or_else(too_large)?;
+            EXPECTED.store(total, Ordering::Relaxed);
+        }
+        while let Some(chunk) = answer.chunk().await.map_err(|_| Stopped::Line)? {
+            self.written = self.written.saturating_add(chunk.len() as u64);
+            if self.written > MAX_UPDATE_BYTES {
+                return Err(too_large());
+            }
+            RECEIVED.store(self.written, Ordering::Relaxed);
+            self.digest.update(&chunk);
+            self.file.write_all(&chunk).map_err(unsaved)?;
+        }
+        Ok(())
+    }
+}
+
+/// How long a download that broke off waits before it goes on, each time in a row; with nothing here
+/// yet only the first of them count.
+const GO_ON_AFTER: [u64; 6] = [1, 2, 5, 10, 20, 30];
+const WITHOUT_ANY: usize = 2;
+
 async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
+    use sha2::Digest;
     let expected = expected_sha256.trim().to_ascii_lowercase();
     anyhow::ensure!(
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -508,24 +585,6 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
     );
     RECEIVED.store(0, Ordering::Relaxed);
     EXPECTED.store(0, Ordering::Relaxed);
-    let mut response = client()
-        .get(&url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| anyhow!(tr!("Couldn't download the update")))?;
-    // A redirect off GitHub's hosts stops the client at the 3xx answer, which is no update file.
-    anyhow::ensure!(
-        !response.status().is_redirection(),
-        tr!("Couldn't download the update")
-    );
-    if let Some(len) = response.content_length() {
-        anyhow::ensure!(
-            len <= MAX_UPDATE_BYTES,
-            tr!("The update file is unexpectedly large.")
-        );
-        EXPECTED.store(len, Ordering::Relaxed);
-    }
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir).context(tr!("Couldn't save the update"))?;
     }
@@ -534,37 +593,43 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
         to.extension().and_then(|e| e.to_str()).unwrap_or("bin")
     ));
     let _ = std::fs::remove_file(&part);
-    let mut file = std::fs::File::create(&part).context(tr!("Couldn't save the update"))?;
-    let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|_| {
+    let mut partial = Partial {
+        file: std::fs::File::create(&part).context(tr!("Couldn't save the update"))?,
+        digest: sha2::Sha256::new(),
+        written: 0,
+    };
+    // Whatever goes wrong, nothing half-made stays.
+    let failed = |why: anyhow::Error| {
         let _ = std::fs::remove_file(&part);
-        anyhow!(tr!("The download was interrupted"))
-    })? {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > MAX_UPDATE_BYTES {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
-            anyhow::bail!(tr!("The update file is unexpectedly large."));
+        Err(why)
+    };
+    let (mut in_a_row, mut had) = (0, 0);
+    loop {
+        match partial.go_on(&url).await {
+            Ok(()) => break,
+            Err(Stopped::For(why)) => return failed(why),
+            Err(Stopped::Line) => {}
         }
-        RECEIVED.store(written, Ordering::Relaxed);
-        hasher.update(&chunk);
-        if let Err(e) = file.write_all(&chunk) {
-            drop(file);
-            let _ = std::fs::remove_file(&part);
-            return Err(e).context(tr!("Couldn't save the update"));
-        }
+        in_a_row = if partial.written > had { 0 } else { in_a_row + 1 };
+        had = partial.written;
+        let most = if had == 0 { WITHOUT_ANY } else { GO_ON_AFTER.len() };
+        let Some(wait) = GO_ON_AFTER[..most].get(in_a_row) else {
+            return failed(anyhow!(match had {
+                0 => tr!("Couldn't download the update"),
+                _ => tr!("The download was interrupted"),
+            }));
+        };
+        tokio::time::sleep(Duration::from_secs(*wait)).await;
     }
-    file.sync_all().context(tr!("Couldn't save the update"))?;
-    drop(file);
-    let actual = crate::hex(&hasher.finalize());
-    if actual != expected {
-        let _ = std::fs::remove_file(&part);
-        anyhow::bail!(tr!("The downloaded update failed verification. Try again."));
+    if let Err(e) = partial.file.sync_all() {
+        return failed(anyhow::Error::new(e).context(tr!("Couldn't save the update")));
+    }
+    drop(partial.file);
+    if crate::hex(&partial.digest.finalize()) != expected {
+        return failed(anyhow!(tr!("The downloaded update failed verification. Try again.")));
     }
     if let Err(e) = std::fs::rename(&part, &to) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e).context(tr!("Couldn't save the update"));
+        return failed(anyhow::Error::new(e).context(tr!("Couldn't save the update")));
     }
     Ok(())
 }
@@ -676,14 +741,36 @@ pub async fn download_apk(release: &Release) -> Result<PathBuf> {
     Ok(apk)
 }
 
-/// Android: download and verify the APK, then hand it to the system installer (a PackageInstaller
-/// session; see `crate::android::install_update`), which answers `"permission"` when the viewer
-/// must first allow Veylo to install apps, or `"installing"`.
+/// An update whose file is here and right: [`apply`] installs it, now or when it suits.
+#[derive(Clone, Debug)]
+pub struct Ready {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    version: String,
+    file: PathBuf,
+    /// The script that puts it in the place of the folder `dest`.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    script: PathBuf,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    dest: PathBuf,
+}
+
+/// Android: download and verify the APK.
 #[cfg(target_os = "android")]
-pub async fn install(release: Release) -> Result<Outcome> {
-    let apk = download_apk(&release).await?;
+pub async fn fetch(release: Release) -> Result<Ready> {
+    Ok(Ready {
+        file: download_apk(&release).await?,
+        version: release.version,
+        script: PathBuf::new(),
+        dest: PathBuf::new(),
+    })
+}
+/// Android: hand it to the system installer (a PackageInstaller session; see
+/// `crate::android::install_update`), which answers `"permission"` when the viewer must first allow
+/// Veylo to install apps, or `"installing"`.
+#[cfg(target_os = "android")]
+pub async fn apply(ready: Ready) -> Result<Outcome> {
     let status = crate::backend::on_runtime(async move {
-        tokio::task::spawn_blocking(move || crate::android::install_update(&apk))
+        tokio::task::spawn_blocking(move || crate::android::install_update(&ready.file))
             .await
             .map_err(|_| anyhow!(tr!("The installer could not start")))?
     })
@@ -730,119 +817,12 @@ pub const WINDOWS_LEGACY: &[&str] = &[
     "zlib.dll",
 ];
 
-/// Waits for Veylo to close, stages the zip into a fresh folder, swaps atomically with
-/// backup/rollback, and relaunches. `@ALLOWED@` becomes [`WINDOWS_PACKAGE`] and [`WINDOWS_LEGACY`].
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-const APPLY_WINDOWS: &str = r#"param([int]$ProcessId, [string]$Zip, [string]$Dest)
-$ErrorActionPreference = 'Stop'
-$work = Split-Path -Parent $Zip
-$stage = Join-Path $work 'new'
-$backup = "$Dest.old"
-$exe = Join-Path $Dest 'veylo-dx.exe'
-$swapped = $false
-# Out of Veylo's folder: Windows can't move a folder that is any process's current directory, and
-# the shortcuts start Veylo (whose current directory this helper inherits) inside it.
-Set-Location -LiteralPath $work
-# Put the previous install back: whatever half-copied folder sits at $Dest goes, the backup returns.
-function Restore-Backup {
-    if (-not (Test-Path (Join-Path $backup 'veylo-dx.exe'))) { return $false }
-    try {
-        if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest -ErrorAction Stop }
-        Move-Item -Path $backup -Destination $Dest -ErrorAction Stop
-        return $true
-    } catch { return $false }
-}
-try {
-    try { Wait-Process -Id $ProcessId -Timeout 30 -ErrorAction SilentlyContinue } catch {}
-    Start-Sleep -Milliseconds 500
-    # An earlier swap was cut off after the old install moved aside: that backup IS the install.
-    if (-not (Test-Path $exe)) { [void](Restore-Backup) }
-    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-    Expand-Archive -Force -Path $Zip -DestinationPath $stage
-    if (-not (Test-Path (Join-Path $stage 'veylo-dx.exe'))) { throw 'Update archive missing veylo-dx.exe' }
-    if (-not (Test-Path (Join-Path $stage '.veylo-bundle'))) { throw 'Update archive missing .veylo-bundle' }
-    # Only replace the entire parent directory when it exclusively holds Veylo's own files: this
-    # package's, an earlier Veylo's (Dioxus, Flutter) or anything the new bundle ships. If
-    # veylo-dx.exe lives in a shared folder (e.g. Downloads), replace only Veylo's staged entries in place.
-    $allowed = @(@ALLOWED@)
-    foreach ($entry in (Get-ChildItem -LiteralPath $stage -Force)) { $allowed += $entry.Name.ToLowerInvariant() }
-    $hasForeign = $false
-    if (Test-Path $Dest) {
-        foreach ($item in (Get-ChildItem -LiteralPath $Dest -Force)) {
-            $name = $item.Name.ToLowerInvariant()
-            if (($allowed -notcontains $name) -or
-                (($name -eq 'licenses') -and -not (Test-Path (Join-Path $item.FullName 'THIRD_PARTY_LICENSES.md'))) -or
-                (($name -eq 'data') -and -not (Test-Path (Join-Path $item.FullName 'icudtl.dat')))) {
-                $hasForeign = $true; break
-            }
-        }
-    }
-    if ($hasForeign) {
-        $itemBackup = Join-Path $work 'prev-items'
-        for ($i = 0; $i -lt 10 -and -not $swapped; $i++) {
-            $backed = @()
-            try {
-                if (Test-Path $itemBackup) { Remove-Item -Recurse -Force $itemBackup }
-                New-Item -ItemType Directory -Path $itemBackup | Out-Null
-                foreach ($entry in (Get-ChildItem -LiteralPath $stage -Force)) {
-                    $dstItem = Join-Path $Dest $entry.Name
-                    if (($entry.Name -ieq 'licenses') -and (Test-Path $dstItem) -and -not (Test-Path (Join-Path $dstItem 'THIRD_PARTY_LICENSES.md'))) {
-                        continue
-                    }
-                    if (Test-Path $dstItem) {
-                        Move-Item -LiteralPath $dstItem -Destination (Join-Path $itemBackup $entry.Name) -ErrorAction Stop
-                        $backed += $entry.Name
-                    }
-                    Copy-Item -LiteralPath $entry.FullName -Destination $dstItem -Recurse -Force -ErrorAction Stop
-                }
-                if (-not (Test-Path $exe)) { throw 'New install is missing veylo-dx.exe' }
-                $swapped = $true
-            } catch {
-                foreach ($name in $backed) {
-                    $dstItem = Join-Path $Dest $name
-                    $bakItem = Join-Path $itemBackup $name
-                    if (Test-Path $bakItem) {
-                        if (Test-Path $dstItem) { Remove-Item -Recurse -Force $dstItem -ErrorAction SilentlyContinue }
-                        Move-Item -LiteralPath $bakItem -Destination $dstItem -ErrorAction SilentlyContinue
-                    }
-                }
-                Start-Sleep -Seconds 1
-            }
-        }
-    } else {
-        for ($i = 0; $i -lt 10 -and -not $swapped; $i++) {
-            $moved = $false
-            try {
-                # Only remove an existing backup that is genuinely an earlier Veylo bundle and while the current install is healthy.
-                if ((Test-Path (Join-Path $backup 'veylo-dx.exe')) -and (Test-Path $exe)) { Remove-Item -Recurse -Force $backup }
-                Move-Item -Path $Dest -Destination $backup -ErrorAction Stop
-                $moved = $true
-                Move-Item -Path $stage -Destination $Dest -ErrorAction Stop
-                if (-not (Test-Path $exe)) { throw 'New install is missing veylo-dx.exe' }
-                $swapped = $true
-            } catch {
-                if ($moved) { [void](Restore-Backup) }
-                Start-Sleep -Seconds 1
-            }
-        }
-        # The backup is deleted only once the new veylo-dx.exe is verifiably in place.
-        if ($swapped) {
-            if (Test-Path $exe) {
-                Remove-Item -Recurse -Force $backup -ErrorAction SilentlyContinue
-            } else {
-                $swapped = $false
-                [void](Restore-Backup)
-            }
-        }
-    }
-} finally {
-    # Last resort: nothing runnable at $Dest but a backup exists.
-    if (-not (Test-Path $exe)) { [void](Restore-Backup) }
-    if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $Dest }
-    # A failed swap keeps its staging folder (the downloaded zip) for inspection or a retry.
-    if ($swapped) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
-}
-"#;
+const APPLY_WINDOWS: &str = include_str!("updater/apply-windows.ps1");
+#[cfg(target_os = "macos")]
+const APPLY_MAC: &str = include_str!("updater/apply-macos.sh");
+#[cfg(target_os = "linux")]
+const APPLY_LINUX: &str = include_str!("updater/apply-linux.sh");
 
 /// The Windows apply script with its allow-list filled in.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -868,78 +848,6 @@ fn bundle_dir_for(exe: &std::path::Path) -> Option<PathBuf> {
         .then(|| dir.to_path_buf())
 }
 
-/// Download the release, hand it to the helper and quit so the files can be replaced.
-#[cfg(target_os = "windows")]
-pub async fn install(release: Release) -> Result<Outcome> {
-    let exe = std::env::current_exe().context(tr!("Couldn't find Veylo's folder"))?;
-    let dest = bundle_dir_for(&exe).context(tr!(
-        "Install Veylo with the install command first so it can update itself"
-    ))?;
-    let work = update_work_dir(&release.version)?;
-    let zip = work.join(ASSET.context(tr!("No update for this platform"))?);
-    let script = work.join("apply.ps1");
-    download(release.url.clone(), zip.clone(), release.sha256.clone()).await?;
-    std::fs::write(&script, windows_apply_script()).context(tr!("Couldn't save the update"))?;
-    let ps = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .map(|r| r.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-    let mut helper = std::process::Command::new(ps);
-    helper
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script)
-        .arg("-ProcessId")
-        .arg(std::process::id().to_string())
-        .arg("-Zip")
-        .arg(&zip)
-        .arg("-Dest")
-        .arg(&dest)
-        // Not Veylo's folder (the shortcuts' working directory): the swap moves that folder.
-        .current_dir(&work);
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        helper.creation_flags(CREATE_NO_WINDOW);
-    }
-    // Playback progress still queued is written first: the app quits right after the helper starts.
-    crate::backend::flush_progress().await;
-    crate::backend::flush_writes();
-    helper.spawn().context(tr!("Couldn't start the updater"))?;
-    quit_for_update(&release.version);
-}
-
-/// macOS: waits for Veylo to close, stages on the same volume, swaps Veylo.app with rollback on
-/// failure, and relaunches. The zip holds `Veylo.app` at its root.
-#[cfg(target_os = "macos")]
-const APPLY_MAC: &str = r#"pid="$1"; zip="$2"; app="$3"
-work=$(dirname "$zip")
-parent=$(dirname "$app")
-stage="$parent/.Veylo.app.new.$$"
-cleanup() { rm -rf "$work" "$stage"; }
-trap cleanup EXIT
-for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-mkdir -p "$stage" && ditto -x -k "$zip" "$stage" || { open "$app"; exit 1; }
-[ -d "$stage/Veylo.app" ] && [ ! -L "$stage/Veylo.app" ] || { open "$app"; exit 1; }
-rm -rf "$app.old"
-if mv "$app" "$app.old"; then
-    if mv "$stage/Veylo.app" "$app"; then
-        rm -rf "$app.old"
-        xattr -dr com.apple.quarantine "$app" 2>/dev/null
-    else
-        mv "$app.old" "$app" 2>/dev/null
-    fi
-fi
-open "$app"
-"#;
-
 /// The Veylo.app this copy runs from (Veylo.app/Contents/MacOS/<executable>).
 #[cfg(target_os = "macos")]
 pub fn app_bundle() -> Option<PathBuf> {
@@ -950,40 +858,6 @@ pub fn app_bundle() -> Option<PathBuf> {
         .then(|| app.to_path_buf())
 }
 
-#[cfg(target_os = "macos")]
-pub async fn install(release: Release) -> Result<Outcome> {
-    let app = app_bundle().context(tr!(
-        "Only an installed Veylo.app can update itself: run the install command again"
-    ))?;
-    let parent = app
-        .parent()
-        .context(tr!("Couldn't locate Veylo.app's folder"))?;
-    // Verify the target folder is writable before quitting so we don't fail silently after exit.
-    let probe = parent.join(format!(".veylo-update-probe-{}", std::process::id()));
-    std::fs::File::create(&probe).context(tr!(
-        "Veylo doesn't have permission to update the folder Veylo.app is in"
-    ))?;
-    let _ = std::fs::remove_file(&probe);
-    let work = update_work_dir(&release.version)?;
-    let zip = work.join(ASSET.context(tr!("No update for this platform"))?);
-    let script = work.join("apply.sh");
-    download(release.url.clone(), zip.clone(), release.sha256.clone()).await?;
-    std::fs::write(&script, APPLY_MAC).context(tr!("Couldn't save the update"))?;
-    crate::backend::flush_progress().await;
-    crate::backend::flush_writes();
-    std::process::Command::new("/bin/sh")
-        .arg(&script)
-        .arg(std::process::id().to_string())
-        .arg(&zip)
-        .arg(&app)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context(tr!("Couldn't start the updater"))?;
-    quit_for_update(&release.version);
-}
-
 /// The bundled Linux install folder (`~/.local/lib/veylo`), only when installed from a release bundle.
 #[cfg(target_os = "linux")]
 pub fn linux_install_dir() -> Option<PathBuf> {
@@ -991,88 +865,186 @@ pub fn linux_install_dir() -> Option<PathBuf> {
     bundle_dir_for(&exe)
 }
 
-/// Linux: waits for Veylo to close, unpacks the bundle beside the target directory, swaps atomically
-/// with rollback on failure, updates installed user icons if present, and relaunches. The tarball
-/// holds one folder `veylo/` with the executable `veylo/veylo` and the marker `veylo/.veylo-bundle`.
-#[cfg(target_os = "linux")]
-const APPLY_LINUX: &str = r#"pid="$1"; tarball="$2"; dest="$3"
-work=$(dirname "$tarball")
-parent=$(dirname "$dest")
-stage="$parent/.veylo.new.$$"
-cleanup() { rm -rf "$work" "$stage"; }
-trap cleanup EXIT
-i=0
-while [ "$i" -lt 60 ]; do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.5
-    i=$((i + 1))
-done
-mkdir -p "$stage" && tar -xzf "$tarball" -C "$stage" || { nohup "$dest/veylo" >/dev/null 2>&1 </dev/null & exit 1; }
-[ -x "$stage/veylo/veylo" ] && [ -f "$stage/veylo/.veylo-bundle" ] || { nohup "$dest/veylo" >/dev/null 2>&1 </dev/null & exit 1; }
-backup="$dest.old"
-if [ -d "$backup" ] && [ -f "$backup/.veylo-bundle" ]; then
-    rm -rf "$backup"
-elif [ -e "$backup" ]; then
-    backup="$dest.old.$$"
-fi
-if mv "$dest" "$backup"; then
-    if mv "$stage/veylo" "$dest"; then
-        rm -rf "$backup"
-    else
-        mv "$backup" "$dest" 2>/dev/null || true
-    fi
-fi
-data_home=${XDG_DATA_HOME:-$HOME/.local/share}
-if [ -d "$data_home/icons/hicolor" ]; then
-    mkdir -p "$data_home/icons/hicolor/512x512/apps" "$data_home/icons/hicolor/scalable/apps" 2>/dev/null || true
-    [ -f "$dest/icons/veylo.png" ] && cp "$dest/icons/veylo.png" "$data_home/icons/hicolor/512x512/apps/veylo.png" 2>/dev/null || true
-    [ -f "$dest/icons/veylo.svg" ] && cp "$dest/icons/veylo.svg" "$data_home/icons/hicolor/scalable/apps/veylo.svg" 2>/dev/null || true
-fi
-nohup "$dest/veylo" >/dev/null 2>&1 </dev/null &
-"#;
-
-#[cfg(target_os = "linux")]
-pub async fn install(release: Release) -> Result<Outcome> {
-    let dest = linux_install_dir().context(tr!(
-        "Install Veylo with the install script first so it can update itself"
-    ))?;
-    let parent = dest
-        .parent()
-        .context(tr!("Couldn't locate Veylo's folder"))?;
-    let probe = parent.join(format!(".veylo-update-probe-{}", std::process::id()));
-    std::fs::File::create(&probe).context(tr!(
-        "Veylo doesn't have permission to update its install folder"
-    ))?;
-    let _ = std::fs::remove_file(&probe);
-    let work = update_work_dir(&release.version)?;
-    let tarball = work.join(ASSET.context(tr!("No update for this platform"))?);
-    let script = work.join("apply.sh");
-    download(release.url.clone(), tarball.clone(), release.sha256.clone()).await?;
-    std::fs::write(&script, APPLY_LINUX).context(tr!("Couldn't save the update"))?;
-    crate::backend::flush_progress().await;
-    crate::backend::flush_writes();
-    std::process::Command::new("/bin/sh")
-        .arg(&script)
-        .arg(std::process::id().to_string())
-        .arg(&tarball)
-        .arg(&dest)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context(tr!("Couldn't start the updater"))?;
-    quit_for_update(&release.version);
+/// Where this copy is installed: the folder (on a Mac the Veylo.app) that an update replaces.
+#[cfg(not(target_os = "android"))]
+fn install_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return app_bundle();
+    #[cfg(not(target_os = "macos"))]
+    bundle_dir_for(&std::env::current_exe().ok()?)
 }
 
-/// Fallback for unsupported targets.
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "windows",
-    target_os = "macos",
-    target_os = "linux"
-)))]
-pub async fn install(_release: Release) -> Result<Outcome> {
-    Err(anyhow!(tr!("Update Veylo by building it again")))
+/// Whether files can be made in a folder.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn can_write(dir: &Path) -> bool {
+    let probe = dir.join(format!(".veylo-update-probe-{}", std::process::id()));
+    let made = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    made
+}
+
+/// Download the release and check it, and see first that it can take this copy's place: afterwards
+/// Veylo quits, and nobody would hear why not.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub async fn fetch(release: Release) -> Result<Ready> {
+    let dest = install_dir().context(tr!(
+        "Install Veylo with the install command first so it can update itself"
+    ))?;
+    // (On Windows the entries of a folder can change where the folder itself cannot.)
+    let around = dest.parent().is_some_and(can_write);
+    anyhow::ensure!(
+        around || cfg!(target_os = "windows") && can_write(&dest),
+        tr!("Veylo doesn't have permission to update its install folder")
+    );
+    let work = update_work_dir(&release.version)?;
+    let file = work.join(ASSET.context(tr!("No update for this platform"))?);
+    #[cfg(target_os = "windows")]
+    let (name, text) = ("apply.ps1", windows_apply_script());
+    #[cfg(target_os = "macos")]
+    let (name, text) = ("apply.sh", APPLY_MAC);
+    #[cfg(target_os = "linux")]
+    let (name, text) = ("apply.sh", APPLY_LINUX);
+    let script = work.join(name);
+    let done = download(release.url.clone(), file.clone(), release.sha256.clone()).await;
+    let done = done.and_then(|()| {
+        std::fs::write(&script, text).context(tr!("Couldn't save the update"))
+    });
+    if let Err(e) = done {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(e);
+    }
+    Ok(Ready {
+        version: release.version,
+        file,
+        script,
+        dest,
+    })
+}
+
+/// Starts the script that waits for this process to end and puts the update in place; `restart`:
+/// and starts the new copy.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn hand_over(ready: &Ready, restart: bool) -> std::io::Result<()> {
+    let me = std::process::id().to_string();
+    #[cfg(target_os = "windows")]
+    let mut helper = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|r| r.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let mut helper = std::process::Command::new(ps);
+        let quiet = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden"];
+        helper.args(quiet).arg("-File").arg(&ready.script);
+        helper.args(["-ProcessId", &me, "-Version", &ready.version]);
+        helper.args(["-Restart", if restart { "1" } else { "0" }]);
+        helper.arg("-Zip").arg(&ready.file).arg("-Dest").arg(&ready.dest);
+        // Not Veylo's folder (the shortcuts' working directory), which moves, nor the update's own,
+        // which goes at the end.
+        helper.current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW);
+        helper
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut helper = {
+        let mut helper = std::process::Command::new("/bin/sh");
+        helper.arg(&ready.script).arg(me).arg(&ready.file).arg(&ready.dest);
+        helper.arg(&ready.version).arg(if restart { "1" } else { "0" });
+        helper
+    };
+    let nothing = std::process::Stdio::null;
+    helper.stdin(nothing()).stdout(nothing()).stderr(nothing());
+    helper.spawn().map(|_| ())
+}
+
+/// Install what [`fetch`] brought: the script takes over and this copy quits, so that its files can
+/// be replaced. It only quits once the script says that it runs (some computers allow none), else
+/// Veylo would close for nothing.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub async fn apply(ready: Ready) -> Result<Outcome> {
+    // Playback progress still queued is written first.
+    crate::backend::flush_progress().await;
+    crate::backend::flush_writes();
+    hand_over(&ready, true).context(tr!("Couldn't start the updater"))?;
+    let runs = ready.script.with_file_name("runs");
+    let asked = std::time::Instant::now();
+    while !runs.exists() {
+        anyhow::ensure!(
+            asked.elapsed() < Duration::from_secs(20),
+            tr!("Couldn't start the updater")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    quit_for_update(&ready.version);
+}
+/// Veylo is closing anyway: the update that waited for this takes its place, and is there next time.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub fn apply_on_exit(ready: &Ready) {
+    let _ = hand_over(ready, false);
+}
+
+/// The file that the script which started this copy waits for (`--updated`): only one of its own.
+#[cfg(not(target_os = "android"))]
+pub fn started_by_update(told: &Path) {
+    let ours = crate::backend::data_dir().join("updates");
+    if told.starts_with(ours) {
+        let _ = TOLD.set(told.to_owned());
+    }
+}
+#[cfg(not(target_os = "android"))]
+static TOLD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Veylo is up: the script that put this copy in place hears so, and what the copy replaced goes.
+/// (The script sees to that itself, but not when Veylo was closed for the update.)
+#[cfg(not(target_os = "android"))]
+pub fn shown() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(told) = TOLD.get() {
+            let _ = std::fs::write(told, "");
+        }
+        let Some(dest) = install_dir().filter(|_| enabled()) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("old-copy".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(90));
+                clear_old_copy(&dest);
+            });
+    });
+}
+/// What an update leaves beside the folder of the copy it replaced, or in it.
+#[cfg(not(target_os = "android"))]
+fn clear_old_copy(dest: &Path) {
+    let mut old = dest.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    if old.join(".veylo-bundle").is_file() || old.join("Contents/MacOS").is_dir() {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    for entry in std::fs::read_dir(dest).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".veylo-prev.") || name.starts_with(".veylo-new.") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The version that was put in place and did not start, so that this copy is back; told once.
+pub fn came_back() -> Option<String> {
+    let note = crate::backend::try_data_dir()?.join("updates/not-here");
+    let version = std::fs::read_to_string(&note).ok()?;
+    let _ = std::fs::remove_file(note);
+    Some(version.trim().to_owned()).filter(|v| !v.is_empty())
+}
+/// What is said of it.
+pub fn did_not_start(version: &str) -> Step {
+    Step::Failed(tr!(
+        "Veylo {version} did not start on this device: the one before it is back"
+    ))
 }
 
 /// Whether this copy can update itself, so whether the app checks for updates at all: a platform
@@ -1084,8 +1056,10 @@ pub fn installed() -> bool {
     if ASSET.is_none() {
         return false;
     }
-    #[cfg(target_os = "android")]
-    return true;
+    // (An LG television is told, and installs nothing by itself.)
+    if cfg!(any(target_os = "android", feature = "webos")) {
+        return true;
+    }
     #[cfg(target_os = "linux")]
     return linux_install_dir().is_some();
     #[cfg(target_os = "windows")]
@@ -1095,7 +1069,7 @@ pub fn installed() -> bool {
         .is_some();
     #[cfg(target_os = "macos")]
     return app_bundle()
-        .is_some_and(|app| macos_installed_bundle(&app) && app.parent().is_some_and(writable_dir));
+        .is_some_and(|app| macos_installed_bundle(&app) && app.parent().is_some_and(can_write));
     false
 }
 
@@ -1113,16 +1087,6 @@ fn macos_installed_bundle(app: &std::path::Path) -> bool {
     app.file_name().is_some_and(|n| n == "Veylo.app") && !in_build_output
 }
 
-/// Whether this user may create files in `dir` (where the update swaps Veylo.app).
-#[cfg(target_os = "macos")]
-fn writable_dir(dir: &std::path::Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: a valid NUL-terminated path; access only reads it.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
-}
 
 /// Where the update pill is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1131,6 +1095,8 @@ pub enum Step {
     Offer,
     /// Downloading, verifying and handing over (the desktop app quits at the end of it).
     Working,
+    /// All of it is here, and waits: a film was on when it came.
+    Ready,
     /// Android wants the viewer to allow Veylo to install apps; Update again afterwards.
     Permission,
     /// Something failed: the reason and Try again.
@@ -1140,12 +1106,13 @@ pub enum Step {
 }
 
 impl Step {
-    /// A testing hook for the pill's looks: `offer`, `working`, `permission` or `failed`.
+    /// A testing hook for the pill's looks: `offer`, `working`, `ready`, `permission` or `failed`.
     pub fn preview(name: &str) -> Option<Self> {
         Some(match name.trim() {
             "offer" => Step::Offer,
             "working" => Step::Working,
             "permission" => Step::Permission,
+            "ready" => Step::Ready,
             "failed" => Step::Failed("Couldn't download the update".into()),
             _ => return None,
         })
@@ -1189,6 +1156,15 @@ pub fn pill_copy(
             };
             (line, tr!("Updating\u{2026}"))
         }
+        Step::Ready if cfg!(target_os = "android") => {
+            (tr!("Veylo {version} is ready"), tr!("Install"))
+        }
+        Step::Ready => (tr!("Veylo {version} is ready"), tr!("Restart")),
+        // (An LG television takes a package from a computer alone.)
+        _ if cfg!(feature = "webos") => (
+            tr!("Veylo {version} is out: install it from your computer, as you did this one"),
+            "",
+        ),
         Step::Offer | Step::Later => (tr!("Veylo {version} is available"), tr!("Update")),
     }
 }
@@ -1330,6 +1306,7 @@ mod tests {
 
     #[test]
     fn download_verifies_sha256_and_deletes_corrupt_files() {
+        let _one = ONE.lock();
         use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let payload = b"veylo release payload bytes for integrity check";
@@ -1390,6 +1367,60 @@ mod tests {
         });
     }
 
+    /// One download at a time, as in the app: there is one [`progress`].
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The line breaks twice: the rest is fetched, not all of it again.
+    #[test]
+    fn a_download_that_breaks_off_goes_on() {
+        let _one = ONE.lock();
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let payload: Vec<u8> = (0..90_000u32).map(|i| (i % 251) as u8).collect();
+        let hash = crate::hex(&Sha256::digest(&payload));
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/release.zip", listener.local_addr().unwrap());
+            let film = payload.clone();
+            let server = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                for _ in 0..3 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut req = [0u8; 1024];
+                    let n = sock.read(&mut req).await.unwrap();
+                    let req = String::from_utf8_lossy(&req[..n]).to_lowercase();
+                    let from = req.split("bytes=").nth(1).and_then(|r| r.split('-').next());
+                    let from: usize = from.map_or(0, |f| f.parse().unwrap());
+                    asked.push(from);
+                    let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                        film.len() - from,
+                        film.len() - 1,
+                        film.len()
+                    );
+                    sock.write_all(head.as_bytes()).await.unwrap();
+                    let to = (from + 40_000).min(film.len());
+                    sock.write_all(&film[from..to]).await.unwrap();
+                    let _ = sock.shutdown().await;
+                }
+                asked
+            });
+            let to = dir.path().join("good.zip");
+            verify_download_to(url, to.clone(), hash).await.unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), payload);
+            let asked = server.await.unwrap();
+            assert_eq!(asked, [0, 40_000, 80_000]);
+            let all = payload.len() as u64;
+            assert_eq!(progress(), (all, Some(all)));
+        });
+    }
+
     #[test]
     fn bundle_dir_requires_marker() {
         let dir = tempfile::tempdir().unwrap();
@@ -1446,73 +1477,71 @@ mod tests {
     }
 
     #[test]
-    fn offers_a_newer_release_only_with_its_file_and_checksum() {
+    fn offers_a_newer_release_only_with_its_file_and_a_signed_list() {
+        let at = |name: &str| {
+            format!("https://github.com/Aleinto97/veylo-releases/releases/download/v0.27.0/{name}")
+        };
+        let asset = "veylo-linux-x64.tar.gz";
         let hex = "B".repeat(64);
-        let dl = "https://github.com/Aleinto97/veylo-releases/releases/download/v0.15.0/veylo-linux-x64.tar.gz";
-        let sums =
-            "https://github.com/Aleinto97/veylo-releases/releases/download/v0.15.0/SHA256SUMS.txt";
-        let release = |assets: serde_json::Value| serde_json::json!({ "tag_name": "v0.15.0", "assets": assets });
-        let with_digest = release(serde_json::json!([
-            { "name": "veylo-windows-x64.zip", "browser_download_url": "https://github.com/x/y.zip", "digest": format!("sha256:{}", "c".repeat(64)) },
-            { "name": "veylo-linux-x64.tar.gz", "browser_download_url": dl, "digest": format!("sha256:{hex}") },
-        ]));
-        assert_eq!(
-            offer(&with_digest, "veylo-linux-x64.tar.gz", "0.14.13"),
-            Offer::Ready(Release {
-                version: "0.15.0".into(),
-                url: dl.into(),
-                sha256: hex.to_ascii_lowercase()
-            })
-        );
+        let entry = |name: &str| serde_json::json!({ "name": name, "browser_download_url": at(name) });
+        let mut file = entry(asset);
+        file["digest"] = serde_json::json!(format!("sha256:{hex}"));
+        let release = |assets: Vec<serde_json::Value>| serde_json::json!({ "tag_name": "v0.27.0", "assets": assets });
+        let whole = release(vec![entry("veylo-windows-x64.zip"), file.clone(), entry(SUMS), entry(SIGNATURE)]);
+        let found = offer(&whole, asset, "0.26.0").unwrap();
+        assert_eq!((found.version.as_str(), &found.url), ("0.27.0", &at(asset)));
+        assert_eq!(found.digest, Some(hex.to_ascii_lowercase()));
+        assert_eq!((found.sums_url, found.signature_url), (at(SUMS), at(SIGNATURE)));
         // Same or older: nothing; a platform without a file: nothing.
-        assert_eq!(
-            offer(&with_digest, "veylo-linux-x64.tar.gz", "0.15.0"),
-            Offer::Nothing
-        );
-        assert_eq!(
-            offer(&with_digest, "veylo-linux-x64.tar.gz", "0.15.1"),
-            Offer::Nothing
-        );
-        assert_eq!(
-            offer(&with_digest, "veylo-android-armv7.apk", "0.14.13"),
-            Offer::Nothing
-        );
-        // No digest: the checksum comes from SHA256SUMS.txt, and without that file nothing is offered.
-        let no_digest = release(serde_json::json!([
-            { "name": "veylo-linux-x64.tar.gz", "browser_download_url": dl },
-            { "name": "SHA256SUMS.txt", "browser_download_url": sums },
-        ]));
-        assert_eq!(
-            offer(&no_digest, "veylo-linux-x64.tar.gz", "0.14.13"),
-            Offer::NeedsSums {
-                version: "0.15.0".into(),
-                url: dl.into(),
-                sums_url: sums.into()
-            }
-        );
-        let no_checksum = release(
-            serde_json::json!([{ "name": "veylo-linux-x64.tar.gz", "browser_download_url": dl }]),
-        );
-        assert_eq!(
-            offer(&no_checksum, "veylo-linux-x64.tar.gz", "0.14.13"),
-            Offer::Nothing
-        );
+        assert_eq!(offer(&whole, asset, "0.27.0"), None);
+        assert_eq!(offer(&whole, asset, "0.27.1"), None);
+        assert_eq!(offer(&whole, "veylo-android-armv7.apk", "0.26.0"), None);
+        // Nor without the list, or without its signature.
+        for lacking in [vec![file.clone(), entry(SUMS)], vec![file.clone(), entry(SIGNATURE)]] {
+            assert_eq!(offer(&release(lacking), asset, "0.26.0"), None);
+        }
         // A download off GitHub's hosts is never offered.
-        let elsewhere = release(serde_json::json!([
-            { "name": "veylo-linux-x64.tar.gz", "browser_download_url": "https://example.com/v.tar.gz", "digest": format!("sha256:{hex}") },
-        ]));
-        assert_eq!(
-            offer(&elsewhere, "veylo-linux-x64.tar.gz", "0.14.13"),
-            Offer::Nothing
-        );
-        assert_eq!(
-            offer(
-                &serde_json::json!({ "message": "Not Found" }),
-                "veylo-linux-x64.tar.gz",
-                "0.14.13"
-            ),
-            Offer::Nothing
-        );
+        let mut elsewhere = file;
+        elsewhere["browser_download_url"] = serde_json::json!("https://example.com/v.tar.gz");
+        let elsewhere = release(vec![elsewhere, entry(SUMS), entry(SIGNATURE)]);
+        assert_eq!(offer(&elsewhere, asset, "0.26.0"), None);
+        let nothing = serde_json::json!({ "message": "Not Found" });
+        assert_eq!(offer(&nothing, asset, "0.26.0"), None);
+    }
+
+    /// The list signed by a key of this test's own, as `ssh-keygen -Y sign` does it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checksum_counts_from_the_signed_list_of_that_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let keygen = |args: &[&std::ffi::OsStr]| {
+            let run = std::process::Command::new("ssh-keygen").args(args).output();
+            run.is_ok_and(|out| out.status.success())
+        };
+        let os = std::ffi::OsStr::new;
+        let key = path("key");
+        if !keygen(&[os("-q"), os("-t"), os("ed25519"), os("-N"), os(""), os("-f"), key.as_os_str()]) {
+            // (No OpenSSH here: `signed.rs` tests a signature made before.)
+            return;
+        }
+        let public = std::fs::read_to_string(path("key.pub")).unwrap();
+        let public = public.split(' ').nth(1).unwrap().to_owned();
+        let hex = "c".repeat(64);
+        let list = format!("# Veylo 0.27.0\n{hex}  veylo-linux-x64.tar.gz\n");
+        std::fs::write(path(SUMS), &list).unwrap();
+        let sums = path(SUMS);
+        let sign = [os("-Y"), os("sign"), os("-f"), key.as_os_str(), os("-n"), os("veylo-release")];
+        assert!(keygen(&[&sign[..], &[sums.as_os_str()]].concat()));
+        let signature = std::fs::read_to_string(path(SIGNATURE)).unwrap();
+        let told = |list: &str, key: &str, version: &str| {
+            signed_checksum(list, &signature, key, version, "veylo-linux-x64.tar.gz").ok()
+        };
+        assert_eq!(told(&list, &public, "0.27.0"), Some(hex.clone()));
+        assert_eq!(told(&list, &public, "0.28.0"), None, "an older list");
+        assert_eq!(told(&list, signed::KEY, "0.27.0"), None, "another key");
+        let changed = list.replace(&hex, &"d".repeat(64));
+        assert_eq!(told(&changed, &public, "0.27.0"), None);
     }
 
     #[test]
@@ -1576,7 +1605,8 @@ mod tests {
             pill_copy(&Step::Failed("No".into()), v, (0, None)),
             ("No".into(), "Try again")
         );
-        for name in ["offer", "working", "permission", "failed"] {
+        assert_eq!(pill_copy(&Step::Ready, v, (100, Some(100))).0, "Veylo 0.15.0 is ready");
+        for name in ["offer", "working", "ready", "permission", "failed"] {
             assert!(Step::preview(name).is_some(), "{name}");
         }
         assert_eq!(Step::preview("other"), None);
@@ -1594,8 +1624,8 @@ mod tests {
         }
         // The installed identity: the swap and the restart name veylo-dx.exe, and a package
         // without its .veylo-bundle (which makes the next update possible) is refused.
-        assert!(script.contains("Join-Path $Dest 'veylo-dx.exe'"));
-        assert!(script.contains("Join-Path $stage '.veylo-bundle'"));
+        assert!(script.contains("At $Dest 'veylo-dx.exe'"));
+        assert!(script.contains("At $stage '.veylo-bundle'"));
         assert!(
             WINDOWS_PACKAGE.contains(&"veylo-dx.exe") && WINDOWS_PACKAGE.contains(&".veylo-bundle")
         );
@@ -1603,108 +1633,158 @@ mod tests {
         assert!(script.contains("'icudtl.dat'"));
     }
 
-    /// Runs the Linux apply script for real on a fake install: a good package replaces the
-    /// folder (old files gone, icons refreshed, the new copy started); a package without its
-    /// marker leaves the install alone and starts the old copy again.
+    /// Runs the Linux apply script for real on fake installs.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_script_swaps_the_folder_and_rolls_back_a_bad_package() {
+    mod linux_script {
+        use super::*;
         use std::os::unix::fs::PermissionsExt;
-        fn exe(path: &std::path::Path, marker: &std::path::Path) {
-            let body = format!("#!/bin/sh\necho started > '{}'\n", marker.display());
+
+        /// A program that says its version, and when started leaves the mark `started` and does what
+        /// `then` says; `$shown` is where it tells that its window is up.
+        fn program(path: &Path, started: &Path, then: &str) {
+            let body = format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 9.9.9; exit 0; }}\n[ \"$1\" = --updated ] && shown=\"$2\"\necho >> '{}'\n{then}\n",
+                started.display()
+            );
             std::fs::write(path, body).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        fn wait_for(path: &std::path::Path) -> bool {
+        fn wait_for(path: &Path) -> bool {
             (0..100).any(|_| {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
                 path.exists()
             })
         }
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        std::fs::create_dir_all(home.join("icons/hicolor")).unwrap();
-        // The installed copy (an earlier client's folder, with a file the new package lacks).
-        let dest = root.path().join("lib/veylo");
-        std::fs::create_dir_all(dest.join("lib")).unwrap();
-        std::fs::write(dest.join(".veylo-bundle"), "0.14.13\n").unwrap();
-        std::fs::write(dest.join("lib/libflutter_linux_gtk.so"), "old").unwrap();
-        let old_started = root.path().join("old-started");
-        exe(&dest.join("veylo"), &old_started);
-        let dead_pid = {
-            let mut child = std::process::Command::new("true").spawn().unwrap();
-            let pid = child.id();
-            child.wait().unwrap();
-            pid
-        };
-        let run = |package: &std::path::Path| {
-            let work = root.path().join(format!(
-                "work-{}",
-                package.file_name().unwrap().to_string_lossy()
-            ));
-            std::fs::create_dir_all(&work).unwrap();
-            let tarball = work.join("veylo-linux.tar.gz");
-            let ok = std::process::Command::new("tar")
-                .arg("-czf")
-                .arg(&tarball)
-                .arg("-C")
-                .arg(package)
-                .arg("veylo")
-                .status()
-                .unwrap();
-            assert!(ok.success());
-            let script = work.join("apply.sh");
-            std::fs::write(&script, APPLY_LINUX).unwrap();
-            let status = std::process::Command::new("/bin/sh")
-                .arg(&script)
-                .arg(dead_pid.to_string())
-                .arg(&tarball)
-                .arg(&dest)
-                .env("XDG_DATA_HOME", &home)
-                .status()
-                .unwrap();
-            (status, work)
-        };
+        struct Fake {
+            root: tempfile::TempDir,
+        }
+        impl Fake {
+            /// An installed copy: an earlier client's folder, with a file the new package lacks.
+            fn new() -> Self {
+                let root = tempfile::tempdir().unwrap();
+                let fake = Self { root };
+                std::fs::create_dir_all(fake.at("home/icons/hicolor")).unwrap();
+                let dest = fake.dest();
+                std::fs::create_dir_all(dest.join("lib")).unwrap();
+                std::fs::write(dest.join(".veylo-bundle"), "0.14.13\n").unwrap();
+                std::fs::write(dest.join("lib/libflutter_linux_gtk.so"), "old").unwrap();
+                program(&dest.join("veylo"), &fake.at("old-started"), "");
+                fake
+            }
+            fn at(&self, name: &str) -> PathBuf {
+                self.root.path().join(name)
+            }
+            /// (With a space in it.)
+            fn dest(&self) -> PathBuf {
+                self.at("my lib/veylo")
+            }
+            /// Packs what `fill` puts in `veylo/` and applies it; whether the script says it worked.
+            fn update(&self, restart: &str, fill: impl Fn(&Path)) -> bool {
+                let package = self.at("package");
+                let _ = std::fs::remove_dir_all(&package);
+                std::fs::create_dir_all(package.join("veylo/icons")).unwrap();
+                fill(&package.join("veylo"));
+                let work = self.at("updates/veylo-0.15.0-x");
+                std::fs::create_dir_all(&work).unwrap();
+                let tarball = work.join("veylo-linux.tar.gz");
+                let pack = std::process::Command::new("tar")
+                    .arg("-czf")
+                    .arg(&tarball)
+                    .arg("-C")
+                    .arg(&package)
+                    .arg("veylo")
+                    .status();
+                assert!(pack.unwrap().success());
+                let gone = {
+                    let mut child = std::process::Command::new("true").spawn().unwrap();
+                    let _ = child.wait();
+                    child.id().to_string()
+                };
+                let script = work.join("apply.sh");
+                std::fs::write(&script, APPLY_LINUX).unwrap();
+                let done = std::process::Command::new("/bin/sh")
+                    .arg(&script)
+                    .arg(gone)
+                    .arg(&tarball)
+                    .arg(self.dest())
+                    .args(["0.15.0", restart])
+                    .env("XDG_DATA_HOME", self.at("home"))
+                    .status();
+                assert!(!work.exists(), "the staging folder is cleaned up");
+                done.unwrap().success()
+            }
+            fn version(&self) -> String {
+                std::fs::read_to_string(self.dest().join(".veylo-bundle")).unwrap()
+            }
+            fn is_the_old_one(&self) -> bool {
+                self.version() == "0.14.13\n" && self.dest().join("lib").exists()
+            }
+            /// What the copy that is back reads.
+            fn note(&self) -> Option<String> {
+                std::fs::read_to_string(self.at("updates/not-here")).ok()
+            }
+            /// The native package: veylo/veylo, veylo/.veylo-bundle, veylo/icons/*.
+            fn good(&self, dir: &Path, then: &str) {
+                std::fs::create_dir_all(dir.join("picks-ai/runtime")).unwrap();
+                std::fs::write(dir.join(".veylo-bundle"), "0.15.0\n").unwrap();
+                std::fs::write(dir.join("icons/veylo.png"), "png").unwrap();
+                std::fs::write(dir.join("icons/veylo.svg"), "svg").unwrap();
+                program(&dir.join("veylo"), &self.at("new-started"), then);
+            }
+        }
+        /// It is up, and stays for a while.
+        const FINE: &str = "touch \"$shown\"; sleep 3";
 
-        // A package without .veylo-bundle: refused, nothing moves, the old copy starts again.
-        let bad = root.path().join("bad");
-        std::fs::create_dir_all(bad.join("veylo")).unwrap();
-        exe(&bad.join("veylo/veylo"), &root.path().join("never"));
-        let (status, work) = run(&bad);
-        assert!(!status.success());
-        assert!(wait_for(&old_started), "the old copy restarts");
-        assert!(dest.join("lib/libflutter_linux_gtk.so").exists());
-        assert!(!work.exists(), "the staging folder is cleaned up");
-
-        // The native package: veylo/veylo, veylo/.veylo-bundle, veylo/icons/*.
-        let good = root.path().join("good");
-        std::fs::create_dir_all(good.join("veylo/icons")).unwrap();
-        std::fs::create_dir_all(good.join("veylo/picks-ai/runtime")).unwrap();
-        std::fs::write(good.join("veylo/.veylo-bundle"), "0.15.0\n").unwrap();
-        std::fs::write(good.join("veylo/icons/veylo.png"), "png").unwrap();
-        std::fs::write(good.join("veylo/icons/veylo.svg"), "svg").unwrap();
-        let new_started = root.path().join("new-started");
-        exe(&good.join("veylo/veylo"), &new_started);
-        let (status, work) = run(&good);
-        assert!(status.success());
-        assert!(wait_for(&new_started), "the new copy starts");
-        assert_eq!(
-            std::fs::read_to_string(dest.join(".veylo-bundle")).unwrap(),
-            "0.15.0\n"
-        );
-        assert!(
-            !dest.join("lib").exists(),
-            "the earlier client's files go with the old folder"
-        );
-        assert!(
-            !root.path().join("lib/veylo.old").exists(),
-            "the backup is removed"
-        );
-        assert!(dest.join("picks-ai/runtime").is_dir());
-        assert_eq!(
-            std::fs::read_to_string(home.join("icons/hicolor/512x512/apps/veylo.png")).unwrap(),
-            "png"
-        );
-        assert!(!work.exists());
+        #[test]
+        fn a_good_package_takes_the_folder() {
+            let fake = Fake::new();
+            assert!(fake.update("1", |dir| fake.good(dir, FINE)));
+            assert!(wait_for(&fake.at("new-started")), "the new copy starts");
+            assert_eq!(fake.version(), "0.15.0\n");
+            let dest = fake.dest();
+            assert!(!dest.join("lib").exists(), "the earlier client's files go");
+            assert!(!fake.at("my lib/veylo.old").exists(), "the backup is removed");
+            assert!(dest.join("picks-ai/runtime").is_dir() && fake.note().is_none());
+            let icon = fake.at("home/icons/hicolor/512x512/apps/veylo.png");
+            assert_eq!(std::fs::read_to_string(icon).unwrap(), "png");
+        }
+        #[test]
+        fn a_copy_that_does_not_start_gives_way_to_the_old_one() {
+            // It ends before its window is up.
+            let fake = Fake::new();
+            assert!(!fake.update("1", |dir| fake.good(dir, "exit 1")));
+            assert!(wait_for(&fake.at("old-started")), "the old copy is started again");
+            assert!(fake.is_the_old_one());
+            assert_eq!(fake.note().as_deref(), Some("0.15.0\n"));
+            // It does not even run here: nothing was moved.
+            let fake = Fake::new();
+            let broken = |dir: &Path| {
+                fake.good(dir, "");
+                let program = "#!/bin/sh\nexit 127\n";
+                std::fs::write(dir.join("veylo"), program).unwrap();
+            };
+            assert!(!fake.update("1", broken));
+            assert!(fake.is_the_old_one() && fake.note().is_some());
+        }
+        #[test]
+        fn a_package_that_is_none_changes_nothing() {
+            let fake = Fake::new();
+            let never = fake.at("never");
+            assert!(!fake.update("1", |dir| program(&dir.join("veylo"), &never, "")));
+            assert!(wait_for(&fake.at("old-started")), "the old copy restarts");
+            assert!(fake.is_the_old_one() && fake.note().is_none() && !never.exists());
+        }
+        #[test]
+        fn an_update_on_the_way_out_starts_nothing() {
+            let fake = Fake::new();
+            assert!(fake.update("0", |dir| fake.good(dir, FINE)));
+            assert_eq!(fake.version(), "0.15.0\n");
+            assert!(!fake.at("new-started").exists() && !fake.at("old-started").exists());
+            // The old copy goes at the next start.
+            let old = fake.at("my lib/veylo.old");
+            assert!(old.exists());
+            clear_old_copy(&fake.dest());
+            assert!(!old.exists() && fake.version() == "0.15.0\n");
+        }
     }
 }

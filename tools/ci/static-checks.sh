@@ -89,5 +89,8 @@ step "Picks asset fetcher tests"
 python3 -m unittest discover -s tools/picks-ai -p 'test_*.py' 2>&1 | tail -3 || status=1
 [ -f tools/native/test_check.py ] && { python3 -m unittest discover -s tools/native -p 'test_*.py' 2>&1 | tail -3 || status=1; }
 
+step "The choice of the jobs"
+python3 -m unittest discover -s tools/ci -p 'test_*.py' 2>&1 | tail -3 || status=1
+
 [ "$status" = 0 ] && echo "Static checks passed." || echo "Static checks FAILED."
 exit "$status"

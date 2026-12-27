@@ -3,21 +3,37 @@
 
   fake-release.py --tag v0.15.1 [--repo Aleinto97/veylo-releases] <asset file>...
 
-Serves on 127.0.0.1 (a free port, printed as `port=<n>` on the first line of stdout):
+The list of checksums is signed with a key made for this run, printed as `key=<base64>`: Veylo takes
+it from VEYLO_UPDATE_KEY, and only together with a feed on this machine.
+
+Serves on 127.0.0.1 (a free port, printed as `port=<n>`, after the key):
   GET /repos/<repo>/releases/latest  the release JSON in GitHub's shape: tag_name, draft,
                                      prerelease, assets[] with name, size, browser_download_url
                                      and digest "sha256:<hex>"
   GET /download/<name>               an asset;  GET /download/SHA256SUMS.txt  their checksums
+                                     (a `Range: bytes=<n>-` is answered, as GitHub does)
 Everything is loopback; nothing leaves the machine.
 """
 import argparse
 import hashlib
 import http.server
 import json
-import os
+import re
+import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
+
+
+def sign(text):
+    """The signature of `text` (as tools/release.sh makes it) and the public key it was made with."""
+    with tempfile.TemporaryDirectory() as folder:
+        key, listed = Path(folder, "key"), Path(folder, "SHA256SUMS.txt")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key], check=True)
+        listed.write_bytes(text)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key, "-n", "veylo-release", listed], check=True)
+        return Path(f"{listed}.sig").read_bytes(), key.with_suffix(".pub").read_text().split()[1]
 
 
 def main():
@@ -27,12 +43,20 @@ def main():
     ap.add_argument("assets", nargs="+")
     args = ap.parse_args()
     files = {Path(a).name: Path(a).read_bytes() for a in args.assets}
-    sums = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in sorted(files.items()))
+    sums = f"# Veylo {args.tag.lstrip('v')}\n"
+    sums += "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in sorted(files.items()))
     files["SHA256SUMS.txt"] = sums.encode()
+    files["SHA256SUMS.txt.sig"], key = sign(sums.encode())
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def send(self, code, body, kind):
+            first = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range", ""))
+            if code == 200 and first and int(first[1]) < len(body):
+                at, whole = int(first[1]), len(body)
+                code, body = 206, body[at:]
             self.send_response(code)
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {at}-{whole - 1}/{whole}")
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -58,7 +82,7 @@ def main():
             sys.stderr.write("fake-release: " + fmt % a + "\n")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    print(f"port={server.server_port}", flush=True)
+    print(f"key={key}\nport={server.server_port}", flush=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         threading.Event().wait()

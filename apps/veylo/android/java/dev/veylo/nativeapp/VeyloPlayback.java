@@ -17,14 +17,24 @@ import android.view.WindowManager;
  * or this one leaves the screen, the film pauses: its sound would come out of the speaker, over the
  * other one, or out of nowhere. After a call it goes on by itself.
  *
- * Rust says what the film does ({@link #film}, from android.rs film_state) and registers
- * {@link #wish}, by which the film is told to pause or go on. All else happens on the main thread.
+ * Rust says what the film does ({@link #film} and {@link #about}, from android.rs film) and
+ * registers {@link #wish}, by which the film is told what to do. All else happens on the main thread.
  */
 public final class VeyloPlayback {
     /** What {@link #film} is told. */
     private static final int CLOSED = 0;
     private static final int PAUSED = 1;
     private static final int PLAYS = 2;
+
+    /** What {@link #wish} is told (android.rs film::Wish). */
+    static final int PAUSE = 1;
+    static final int GO_ON = 2;
+    static final int STOP = 3;
+    static final int NEXT = 4;
+    static final int PREVIOUS = 5;
+    static final int FORWARD = 6;
+    static final int BACK = 7;
+    static final int SEEK = 8;
 
     private static AudioFocusRequest focus;
     private static BroadcastReceiver headphones;
@@ -34,8 +44,8 @@ public final class VeyloPlayback {
 
     private VeyloPlayback() {}
 
-    /** The film was asked to pause (false) or to go on (true). */
-    private static native void wish(boolean play);
+    /** What the film is asked to do, and for SEEK where to go (milliseconds). */
+    private static native void wish(int what, long at);
 
     public static void film(final Activity activity, final int state) {
         if (activity == null) return;
@@ -45,8 +55,25 @@ public final class VeyloPlayback {
                 screen(activity, state == PLAYS);
                 listen(activity.getApplicationContext(), state == PLAYS);
                 sound(activity, state);
+                if (state == CLOSED) VeyloSession.film(activity, null);
             } catch (Throwable ignored) {
                 // A system that refuses one of these: the film plays all the same.
+            }
+        });
+    }
+
+    /** Which film is open and where it is, each time that changes otherwise than by playing on. */
+    public static void about(final Activity activity, final String title, final String line,
+            final long at, final long length, final boolean plays, final float speed,
+            final boolean next) {
+        if (activity == null) return;
+        final VeyloSession.Film film =
+                new VeyloSession.Film(title, line, at, length, plays, speed, next);
+        activity.runOnUiThread(() -> {
+            try {
+                VeyloSession.film(activity, film);
+            } catch (Throwable ignored) {
+                // Without a session the headphones' button does nothing here: no more than that.
             }
         });
     }
@@ -56,9 +83,10 @@ public final class VeyloPlayback {
      * paused does not go on by itself now either: it would be heard from nowhere.
      */
     static void left(Activity activity) {
+        VeyloSession.onScreen(activity, false);
         interrupted = false;
         if (plays) {
-            ask(false);
+            ask(PAUSE);
             return;
         }
         try {
@@ -66,6 +94,12 @@ public final class VeyloPlayback {
         } catch (Throwable ignored) {
             // Other apps keep waiting for the sound until the film is closed.
         }
+    }
+
+    /** The headphones or the small window paused it: the end of a call does not change that. */
+    static void pausedByHand() {
+        interrupted = false;
+        ask(PAUSE);
     }
 
     private static void screen(Activity activity, boolean on) {
@@ -85,7 +119,7 @@ public final class VeyloPlayback {
                 @Override
                 public void onReceive(Context c, Intent intent) {
                     if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                        ask(false);
+                        ask(PAUSE);
                     }
                 }
             };
@@ -125,19 +159,23 @@ public final class VeyloPlayback {
         // down by itself.)
         if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             interrupted = true;
-            ask(false);
+            ask(PAUSE);
         } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
             interrupted = false;
-            ask(false);
+            ask(PAUSE);
         } else if (change == AudioManager.AUDIOFOCUS_GAIN && interrupted) {
             interrupted = false;
-            ask(true);
+            ask(GO_ON);
         }
     }
 
-    private static void ask(boolean play) {
+    static void ask(int what) {
+        ask(what, 0);
+    }
+
+    static void ask(int what, long at) {
         try {
-            wish(play);
+            wish(what, at);
         } catch (UnsatisfiedLinkError e) {
             // Not registered: there is no film yet.
         }

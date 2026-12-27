@@ -1667,8 +1667,9 @@ fn key_from_named_key(named_key: winit::keyboard::NamedKey) -> Option<egui::Key>
         NamedKey::BrowserStop => Key::BrowserStop,
 
         NamedKey::MediaPlayPause => Key::MediaPlayPause,
-        // Veylo: a remote's Play key (without Pause) plays or pauses like Play/Pause.
-        NamedKey::MediaPlay => Key::MediaPlayPause,
+        // Veylo: a remote's Play key (without Pause) plays or pauses like Play/Pause, and so does
+        // the button on a wired headset (KEYCODE_HEADSETHOOK).
+        NamedKey::MediaPlay | NamedKey::HeadsetHook => Key::MediaPlayPause,
         // Veylo: its other keys, which egui has none for. Rewind and Fast forward move as the arrows
         // do (on an LG too); one that only pauses is a keyboard's Pause.
         NamedKey::MediaPause => Key::Pause,

@@ -112,9 +112,9 @@ mod tests {
 
     #[test]
     fn the_downloads_folder_goes_by_the_desktops_own_name() {
-        let home = Path::new("/home/ada");
+        let home = Path::new("/home/alice");
         let dirs = "# written by xdg\nXDG_DESKTOP_DIR=\"$HOME/Scrivania\"\nXDG_DOWNLOAD_DIR=\"$HOME/Scaricati\"\n";
-        assert_eq!(xdg_downloads(dirs, home), Some("/home/ada/Scaricati".into()));
+        assert_eq!(xdg_downloads(dirs, home), Some("/home/alice/Scaricati".into()));
         let elsewhere = "XDG_DOWNLOAD_DIR=\"/mnt/big/dl\"";
         assert_eq!(xdg_downloads(elsewhere, home), Some("/mnt/big/dl".into()));
         assert_eq!(xdg_downloads("", home), None);

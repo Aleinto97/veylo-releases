@@ -16,6 +16,12 @@ impl Film {
             self.0 = on.then(system::Hold::new);
         }
     }
+
+    /// Where it is, for the headphones' button and the like.
+    #[cfg(target_os = "android")]
+    pub fn is_at(&mut self, title: &str, s: &veylo_player::engine::EngineState) {
+        self.1.is_at(title, s);
+    }
 }
 
 #[cfg(feature = "webos")]

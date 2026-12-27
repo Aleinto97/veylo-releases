@@ -25,7 +25,9 @@ fi
 files=$(git diff --name-only "$base" "$head")
 echo "Changed files:" >&2
 printf '%s\n' "$files" | sed 's/^/  /' >&2
-has() { printf '%s\n' "$files" | grep -Eq "$1"; }
+# (Not through a pipe: grep leaves it at the first match, and a long list still being written to it
+# then counts as "no", under pipefail.)
+has() { grep -Eq "$1" <<< "$files"; }
 # The CI itself changed: run all of it, so a broken job can't hide behind a filter.
 has '^(\.github/|tools/ci/)' && all
 

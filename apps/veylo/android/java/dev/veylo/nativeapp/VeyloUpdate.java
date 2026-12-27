@@ -39,16 +39,44 @@ public final class VeyloUpdate {
     private static Context receiverContext;
     private static int activeSessionId = -1;
     private static String activeNonce;
-    /** Why the last install stopped before Android's confirmation (null: nothing went wrong). */
+    /** Why the last install stopped (null: nothing went wrong; empty: the viewer said no). */
     private static volatile String lastError;
+    /** Android's question came while Veylo was not on the screen: it is asked when it is again. */
+    private static volatile Intent question;
+    private static volatile boolean onScreen = true;
 
     private VeyloUpdate() {}
 
-    /** The reason the installer could not continue, once; null when there is none. Never a path or URL. */
+    /**
+     * The reason the installer could not continue, once; null when there is none, empty when the
+     * viewer said no. Never a path or URL.
+     */
     public static String takeError() {
         String e = lastError;
         lastError = null;
         return e;
+    }
+
+    /** Veylo came to the screen or left it (main thread). Android opens nothing from behind another app. */
+    static void onScreen(Activity activity, boolean is) {
+        onScreen = is;
+        Intent waiting = question;
+        if (is && waiting != null) {
+            question = null;
+            ask(activity, waiting);
+        }
+    }
+
+    private static void ask(Context context, Intent confirm) {
+        int sessionId;
+        synchronized (LOCK) {
+            sessionId = activeSessionId;
+        }
+        try {
+            context.startActivity(confirm);
+        } catch (Throwable t) {
+            fail(sessionId, "The installer's confirmation screen couldn't be shown.");
+        }
     }
 
     /** Says so (logcat, {@link #takeError}) instead of leaving the update silently unfinished. */
@@ -75,6 +103,7 @@ public final class VeyloUpdate {
             return "permission";
         }
         lastError = null;
+        question = null;
         File file = new File(path);
         if (!file.isFile()) {
             throw new IOException("The update file is missing.");
@@ -207,11 +236,17 @@ public final class VeyloUpdate {
                         return;
                     }
                     confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    try {
-                        context.startActivity(confirm);
-                    } catch (Throwable t) {
-                        fail(sessionId, "The installer's confirmation screen couldn't be shown.");
+                    if (onScreen) {
+                        ask(context, confirm);
+                    } else {
+                        question = confirm;
                     }
+                } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+                    // "Cancel": the update is there for another time.
+                    lastError = "";
+                    stopListening(sessionId);
+                } else if (status == PackageInstaller.STATUS_FAILURE_STORAGE) {
+                    fail(sessionId, "There isn't enough free space for the update.");
                 } else if (status != PackageInstaller.STATUS_SUCCESS) {
                     // Success ends quietly (the new version replaces this process); any other
                     // status is told once, with the installer's own words.

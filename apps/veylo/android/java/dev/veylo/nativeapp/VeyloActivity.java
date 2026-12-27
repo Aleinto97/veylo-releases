@@ -1,9 +1,12 @@
 package dev.veylo.nativeapp;
 
+import android.app.Activity;
 import android.app.NativeActivity;
+import android.content.ComponentCallbacks2;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Process;
+import android.widget.Toast;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -61,11 +64,36 @@ public class VeyloActivity extends NativeActivity {
         keep(intent);
     }
 
+    @Override
+    protected void onStart() {
+        super.onStart();
+        VeyloSession.onScreen(this, true);
+        VeyloUpdate.onScreen(this, true);
+    }
+
     /** Off the screen (Home, another app, the screen switched off): a film does not go on unseen. */
     @Override
     protected void onStop() {
         VeyloPlayback.left(this);
+        VeyloUpdate.onScreen(this, false);
         super.onStop();
+    }
+
+    /**
+     * Nobody sees Veylo, or (told up to Android 13) the system is short of memory: what it does not
+     * need goes back.
+     */
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            try {
+                giveBack();
+            } catch (UnsatisfiedLinkError e) {
+                // Not registered yet: the app is starting and has nothing to give.
+            }
+        }
     }
 
     /**
@@ -105,6 +133,11 @@ public class VeyloActivity extends NativeActivity {
         }
     }
 
+    /** Why Veylo cannot start (android.rs toast). */
+    public static void toast(final Activity activity, final String text) {
+        activity.runOnUiThread(() -> Toast.makeText(activity, text, Toast.LENGTH_LONG).show());
+    }
+
     /** Wakes the UI so an idle app takes the link now (android.rs wake_on_links registers it). */
     private static native void linkArrived();
 
@@ -113,6 +146,9 @@ public class VeyloActivity extends NativeActivity {
 
     /** Writes what Rust still holds in memory, waiting a moment at most (android.rs save_now). */
     private static native void saveNow();
+
+    /** Returns memory that is free, but kept, to the system (android.rs give_back). */
+    private static native void giveBack();
 
     /** The link the app was opened with, once; null when there is none (or it was taken). */
     public static String takeLink() {
