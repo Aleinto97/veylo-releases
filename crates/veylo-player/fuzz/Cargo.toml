@@ -116,3 +116,31 @@ path = "fuzz_targets/subs_packets.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "audio_any"
+path = "fuzz_targets/audio_any.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dash_manifest"
+path = "fuzz_targets/dash_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hls_playlist"
+path = "fuzz_targets/hls_playlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dolby_vision_rpu"
+path = "fuzz_targets/dolby_vision_rpu.rs"
+test = false
+doc = false
+bench = false

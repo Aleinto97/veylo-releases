@@ -8,7 +8,8 @@
 //!
 //! On eframe's wgpu renderer (Direct3D 12, Vulkan, Metal; see `gpu.rs`) the
 //! picture goes through the player's wgpu colour pipeline instead
-//! (`presenter_wgpu.rs`): CPU pictures uploaded, the same colour handling.
+//! (`presenter_wgpu.rs`): CPU pictures uploaded, on Metal the decoder's
+//! read in place, the same colour handling.
 //!
 //! Where neither can draw (GLX without the wgpu renderer, no GPU pipeline at
 //! all) the presenter still takes frames and hands CPU pictures out as RGBA8

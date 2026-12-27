@@ -1388,7 +1388,13 @@ impl App {
         self.addon_link_modal(&ctx, screen);
         let tv = crate::is_tv();
         let toast = if theatre || self.lights.is_some() {
-            // The dark room says what a film on its way is doing.
+            // The dark room says what a film on its way is doing. (What is to be said once it is
+            // gone has its whole time then.)
+            if let Some((at, text)) = &mut self.toast {
+                if at.elapsed() < toast_lasts(text) {
+                    *at = Instant::now();
+                }
+            }
             None
         } else if self.opening {
             Some(match (self.opening_next, tv) {
@@ -1400,7 +1406,7 @@ impl App {
         } else {
             self.toast
                 .as_ref()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(4))
+                .filter(|(at, text)| at.elapsed() < toast_lasts(text))
                 .map(|(_, m)| m.as_str())
         };
         if let Some(msg) = toast {
@@ -1438,8 +1444,8 @@ impl App {
                 if activate(cancel) {
                     self.cancel_open();
                 }
-            } else if let Some((at, _)) = &self.toast {
-                ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
+            } else if let Some((at, text)) = &self.toast {
+                ctx.request_repaint_after(toast_lasts(text).saturating_sub(at.elapsed()));
             }
         } else if !theatre
             && !self.shortcuts_open
@@ -1451,6 +1457,11 @@ impl App {
     }
 }
 
+/// How long a message stays: long enough to be read at ease.
+fn toast_lasts(text: &str) -> Duration {
+    let more = text.chars().count().saturating_sub(50) as u64;
+    Duration::from_millis((4000 + 60 * more).min(9000))
+}
 impl App {
     /// A pointer is in hand: the remote's own arrow, or a mouse or a Magic Remote that has moved
     /// since the last key. What is under it is lit then, not where the keys left the remote.

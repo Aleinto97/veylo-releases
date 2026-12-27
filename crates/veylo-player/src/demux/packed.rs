@@ -348,4 +348,24 @@ pub(crate) mod tests {
             assert!((frames[1].pts_secs - frames[0].pts_secs - 0.032).abs() < 1e-9);
         }
     }
+
+    #[test]
+    fn damaged_packed_sound_does_not_panic_or_balloon() {
+        let mut seg = timestamp_tag(900_000);
+        for _ in 0..10 {
+            seg.extend(adts(50));
+        }
+        crate::robust::hammer("packed AAC", &seg, |bytes| {
+            let sniffed = PackedAudio::sniff(&bytes);
+            let Ok(mut p) = PackedAudio::open(Arc::new(bytes)) else {
+                return false;
+            };
+            let _ = p.first_timestamp();
+            for to in [0.0, 0.1, 1e9, f64::NAN] {
+                p.seek(to);
+                assert!(std::iter::from_fn(|| p.next_packet()).take(5_000).count() < 5_000);
+            }
+            sniffed
+        });
+    }
 }

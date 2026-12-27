@@ -1136,6 +1136,8 @@ struct State {
     /// replaced and ends when its read does.
     worker: u64,
     worker_exited: bool,
+    /// When a failed stream was last started again ahead of the reader.
+    restarted: Option<Instant>,
     /// Helper threads still running.
     helpers_alive: usize,
     /// Fetcher threads (stream, helpers) parked in [`Shared::wait`]; the
@@ -1181,6 +1183,7 @@ impl State {
             shutdown: false,
             worker: 0,
             worker_exited: false,
+            restarted: None,
             helpers_alive: 0,
             fetch_waiters: 0,
             pool: Vec::new(),
@@ -1264,6 +1267,11 @@ impl State {
             self.ahead_valid = true;
         }
         self.ahead_end
+    }
+
+    /// Whether a failed stream may be started again by now.
+    fn due_again(&self) -> bool {
+        self.restarted.is_none_or(|t| t.elapsed() >= RESTART_EVERY)
     }
 
     /// Whether the stream last wanted ended in a failure.
@@ -1407,6 +1415,13 @@ impl State {
     }
 }
 
+/// The threads that load ahead, made when they are first needed.
+#[derive(Default)]
+struct Threads {
+    worker: Option<JoinHandle<()>>,
+    helpers: Vec<JoinHandle<()>>,
+}
+
 struct Shared {
     fetcher: Arc<Fetcher>,
     block_size: u64,
@@ -1449,6 +1464,9 @@ struct Shared {
     read_stall_us: AtomicU64,
     /// The next block read is where playback goes on ([`HttpStatsHandle::reads_on`]).
     reads_on: AtomicBool,
+    /// The block read last, also where the reader had it at hand.
+    at: AtomicU64,
+    threads: Mutex<Threads>,
     /// The generation whose stream waits for its connection now (0: none),
     /// and when that brought something last (ms since `born`).
     listening: AtomicU64,
@@ -1459,6 +1477,90 @@ struct Shared {
 }
 
 impl Shared {
+    fn threads(&self) -> MutexGuard<'_, Threads> {
+        self.threads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Points the background stream at block `idx` (the reader being at
+    /// block `consumer`, `idx` or just before it), spawning the thread (and
+    /// any helper connections) on first use. Returns at once.
+    fn start_stream(self: &Arc<Self>, idx: u64, consumer: u64) {
+        let mut threads = self.threads();
+        if threads.worker.is_none() {
+            let shared = self.clone();
+            let number = {
+                let mut st = self.lock();
+                st.worker += 1;
+                st.worker_exited = false;
+                st.worker
+            };
+            match std::thread::Builder::new()
+                .name("veylo-http-prefetch".into())
+                .spawn(move || prefetch_main(shared, number))
+            {
+                Ok(h) => threads.worker = Some(h),
+                Err(e) => {
+                    self.lock().worker_exited = true;
+                    log::warn!("http: {} no prefetch thread ({e})", self.fetcher.label);
+                    return;
+                }
+            }
+            let missing = threads.helpers.len()..self.helpers;
+            for i in missing {
+                let shared = self.clone();
+                self.lock().helpers_alive += 1;
+                match std::thread::Builder::new()
+                    .name(format!("veylo-http-helper-{i}"))
+                    .spawn(move || helper_main(shared))
+                {
+                    Ok(h) => threads.helpers.push(h),
+                    Err(e) => {
+                        self.lock().helpers_alive -= 1;
+                        log::warn!("http: {} no helper thread ({e})", self.fetcher.label);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut st = self.lock();
+        st.generation += 1;
+        st.target = Some(idx);
+        // From the reader on, so its reads up to `idx` count as following
+        // the stream (they let it run on).
+        st.window_start = consumer.min(idx);
+        st.next = idx;
+        st.consumer = consumer;
+        st.failed = None;
+        st.claims.clear();
+        st.boost = Boost::default();
+        drop(st);
+        // A new generation: the stream and the helpers start over.
+        self.cond.notify_all();
+    }
+
+    /// Starts the stream behind what there is from the reader on, where none
+    /// runs. Whether something is on its way then.
+    fn load_on(self: &Arc<Self>) -> bool {
+        let (next, reader) = {
+            let mut st = self.lock();
+            if st.target.is_some() {
+                return true;
+            }
+            st.set_reader(self.at.load(Ordering::Relaxed));
+            let next = st.first_missing();
+            if self.ahead == 0 || st.shutdown || next >= self.block_count() {
+                return false;
+            }
+            if st.stream_failed() && !st.due_again() {
+                return true;
+            }
+            st.restarted = Some(Instant::now());
+            (next, st.reader_block)
+        };
+        self.start_stream(next, reader);
+        true
+    }
+
     fn since_born(&self) -> u64 {
         u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -2205,10 +2307,6 @@ pub struct HttpRangeReader {
     /// the stream, with its TCP/TLS connection, is only moved once
     /// [`PROBE_RESTART_BLOCKS`] consecutive blocks show a real seek.
     far_probe: u8,
-    worker: Option<JoinHandle<()>>,
-    helpers: Vec<JoinHandle<()>>,
-    /// When a failed stream was last started again ahead of the reader.
-    restarted: Option<Instant>,
     /// See [`HttpConfig::silent_after`].
     silent_after: Duration,
     /// Streams given up in a row because their connection was silent, and what
@@ -2323,6 +2421,13 @@ impl HttpStatsHandle {
     /// came with the opening.
     pub fn reads_on(&self) {
         self.shared().reads_on.store(true, Ordering::Relaxed);
+    }
+
+    /// Loads what follows the reader's place although it reads nothing now: whoever waits for a
+    /// reserve, with all of its queues full, else waits for nobody. Whether something is on its
+    /// way.
+    pub fn load_on(&self) -> bool {
+        self.shared().load_on()
     }
 
     /// Whether anything is being loaded ahead of the reader.
@@ -2751,6 +2856,8 @@ impl HttpRangeReader {
             read_stalls: AtomicU64::new(0),
             read_stall_us: AtomicU64::new(0),
             reads_on: AtomicBool::new(false),
+            at: AtomicU64::new(0),
+            threads: Mutex::default(),
             listening: AtomicU64::new(0),
             heard_ms: AtomicU64::new(0),
             asking: AtomicBool::new(false),
@@ -2773,9 +2880,6 @@ impl HttpRangeReader {
             cache_hits: 0,
             playing: false,
             far_probe: 0,
-            worker: None,
-            helpers: Vec::new(),
-            restarted: None,
             silent_after: config.silent_after,
             silent: (0, 0),
             prewarmed_from,
@@ -2866,6 +2970,7 @@ impl HttpRangeReader {
     /// cache, the background stream, or a bounded request (fetching up to
     /// block `last`).
     fn block(&mut self, idx: u64, last: u64) -> io::Result<Block> {
+        self.shared.at.store(idx, Ordering::Relaxed);
         let landing = self.shared.reads_on.load(Ordering::Relaxed)
             && self.shared.reads_on.swap(false, Ordering::Relaxed);
         if !landing {
@@ -2938,8 +3043,7 @@ impl HttpRangeReader {
             let stream_next = if cached.is_none() || in_window || !streaming {
                 None
             } else if st.stream_failed() {
-                let due = self.restarted.is_none_or(|t| t.elapsed() >= RESTART_EVERY);
-                due.then(|| st.first_missing())
+                st.due_again().then(|| st.first_missing())
             } else if landing {
                 Some(st.first_missing())
             } else {
@@ -2960,8 +3064,8 @@ impl HttpRangeReader {
             Some(b) => {
                 self.cache_hits += 1;
                 if let Some(next) = stream_next {
-                    self.restarted = Some(Instant::now());
-                    self.start_stream(next, idx);
+                    self.shared.lock().restarted = Some(Instant::now());
+                    self.shared.start_stream(next, idx);
                 }
                 b
             }
@@ -2970,7 +3074,7 @@ impl HttpRangeReader {
                     // Reading on through the disk cache: get the stream going
                     // so it is ready where the disk copy ends.
                     if in_window.is_none() && streaming {
-                        self.start_stream(idx + 1, idx);
+                        self.shared.start_stream(idx + 1, idx);
                     }
                     b
                 }
@@ -2983,7 +3087,7 @@ impl HttpRangeReader {
                     let wait = match in_window {
                         Some(true) => true,
                         _ if streaming => {
-                            self.start_stream(idx, idx);
+                            self.shared.start_stream(idx, idx);
                             true
                         }
                         _ => false,
@@ -3032,61 +3136,6 @@ impl HttpRangeReader {
         st.blocks.contains_key(&idx) || st.spilled(idx).is_some()
     }
 
-    /// Points the background stream at block `idx` (the reader being at
-    /// block `consumer`, `idx` or just before it), spawning the thread (and
-    /// any helper connections) on first use. Returns at once.
-    fn start_stream(&mut self, idx: u64, consumer: u64) {
-        if self.worker.is_none() {
-            let shared = self.shared.clone();
-            let number = {
-                let mut st = self.shared.lock();
-                st.worker += 1;
-                st.worker_exited = false;
-                st.worker
-            };
-            match std::thread::Builder::new()
-                .name("veylo-http-prefetch".into())
-                .spawn(move || prefetch_main(shared, number))
-            {
-                Ok(h) => self.worker = Some(h),
-                Err(e) => {
-                    log::warn!("http: {} no prefetch thread ({e})", self.label);
-                    return;
-                }
-            }
-            let missing = self.helpers.len()..self.shared.helpers;
-            for i in missing {
-                let shared = self.shared.clone();
-                self.shared.lock().helpers_alive += 1;
-                match std::thread::Builder::new()
-                    .name(format!("veylo-http-helper-{i}"))
-                    .spawn(move || helper_main(shared))
-                {
-                    Ok(h) => self.helpers.push(h),
-                    Err(e) => {
-                        self.shared.lock().helpers_alive -= 1;
-                        log::warn!("http: {} no helper thread ({e})", self.label);
-                        break;
-                    }
-                }
-            }
-        }
-        let mut st = self.shared.lock();
-        st.generation += 1;
-        st.target = Some(idx);
-        // From the reader on, so its reads up to `idx` count as following
-        // the stream (they let it run on).
-        st.window_start = consumer.min(idx);
-        st.next = idx;
-        st.consumer = consumer;
-        st.failed = None;
-        st.claims.clear();
-        st.boost = Boost::default();
-        drop(st);
-        // A new generation: the stream and the helpers start over.
-        self.shared.cond.notify_all();
-    }
-
     /// Whether the stream's connection has been silent for longer than one
     /// may be ([`HttpConfig::silent_after`]).
     fn silent_too_long(&self) -> bool {
@@ -3131,8 +3180,8 @@ impl HttpRangeReader {
         self.shared.fetcher.retries.fetch_add(1, Ordering::Relaxed);
         // The others of the pool are as dead as this one.
         self.shared.fetcher.reset_client();
-        self.worker = None;
-        self.start_stream(next, consumer);
+        self.shared.threads().worker = None;
+        self.shared.start_stream(next, consumer);
     }
 
     /// Block `idx` from the stream or a helper; see [`Self::wait_stream`].
@@ -3171,7 +3220,8 @@ impl HttpRangeReader {
             }
             if st.shutdown
                 || st.generation != generation
-                || self.worker.is_none()
+                || st.worker == 0
+                || st.worker_exited
                 || !(st.claimed(idx) || st.target.is_some() && st.next <= idx)
             {
                 return Ok(Waited::Gone);
@@ -3349,10 +3399,10 @@ impl Drop for HttpRangeReader {
             DROP_JOIN_WAIT
         };
         let deadline = Instant::now() + wait;
+        let has_worker = self.shared.threads().worker.is_some();
         let mut st = self.shared.lock();
         st.shutdown = true;
         self.shared.wake_all();
-        let has_worker = self.worker.is_some();
         while has_worker && !st.worker_exited || st.helpers_alive > 0 {
             let now = Instant::now();
             if now >= deadline {
@@ -3378,10 +3428,8 @@ impl Drop for HttpRangeReader {
         drop(st);
         self.shared.close_disk();
         if exited {
-            if let Some(h) = self.worker.take() {
-                let _ = h.join();
-            }
-            for h in self.helpers.drain(..) {
+            let threads = std::mem::take(&mut *self.shared.threads());
+            for h in threads.worker.into_iter().chain(threads.helpers) {
                 let _ = h.join();
             }
         } else {
@@ -4117,7 +4165,7 @@ pub(super) mod tests {
         assert_eq!(r.shared.helpers, 1);
         let out = read_all(&mut r, 5000);
         assert!(out == data, "data differs");
-        assert_eq!(r.helpers.len(), 1);
+        assert_eq!(r.shared.threads().helpers.len(), 1);
         assert_eq!(r.shared.lock().helpers_alive, 1);
 
         // Seeks bump the generation: helpers drop their chunks, data stays exact.
@@ -4365,6 +4413,36 @@ pub(super) mod tests {
                 "open-ended after the probe: {ranges:?}"
             );
         }
+    }
+
+    /// Regression: a film whose first packets all came with the opening filled its queues with
+    /// them, and then waited for a reserve that nobody loaded.
+    #[test]
+    fn a_reserve_comes_though_nobody_reads() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 64)).unwrap();
+        let handle = r.stats_handle();
+        let mut b = [0u8; 64];
+        for at in [0, 96 * 4096, 40] {
+            r.seek(SeekFrom::Start(at)).unwrap();
+            r.read_exact(&mut b).unwrap();
+        }
+        let before = server.state.ranges().len();
+        assert!(!handle.loading());
+        assert!(handle.load_on() && handle.loading());
+        assert!(handle.load_on(), "asked again while it comes");
+        assert!(eventually(
+            || handle.stats().prefetch_ahead_bytes >= 8 * 4096
+        ));
+        assert_eq!(server.state.ranges()[before..], ["bytes=8192-".to_owned()]);
+        // The reads that come then go along with it.
+        r.seek(SeekFrom::Start(0)).unwrap();
+        assert!(read_all(&mut r, 3000) == data);
+        assert_eq!(server.state.ranges()[before..], ["bytes=8192-".to_owned()]);
+        // Behind the end there is nothing.
+        assert!(eventually(|| !handle.loading()));
+        assert!(!handle.load_on());
     }
 
     #[test]

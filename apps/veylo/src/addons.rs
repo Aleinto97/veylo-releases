@@ -611,6 +611,20 @@ pub fn may_show(url: &str) -> bool {
         || (NEAR.read()).is_ok_and(|near| near.iter().any(|own| veylo_http::may_name(own, &url)))
 }
 
+/// The version of an add-on to say something of, and whether it is seen for the first time. What came
+/// with Veylo follows its own versions: the description it is first there with is older than all of
+/// them, and nobody is to be told so at the first start.
+fn to_announce(store: &Store, addon: &Value) -> (Option<String>, bool) {
+    if is_cinemeta(&s(addon, "manifest_url")) {
+        return (None, false);
+    }
+    let version = s(addon, "version");
+    match store.seen.get(&seen_key(addon)) {
+        Some(seen) => (newer(&version, seen).then_some(version), false),
+        None => (None, true),
+    }
+}
+
 /// Installed add-ons with their versions; the first sighting of an add-on is recorded silently,
 /// later a higher version shows as an update until you apply it.
 pub async fn overview() -> Overview {
@@ -632,16 +646,11 @@ pub async fn overview() -> Overview {
             continue;
         }
         let version = s(a, "version");
-        let key = seen_key(a);
-        let update = match store.seen.get(&key) {
-            Some(seen) if newer(&version, seen) => Some(version.clone()),
-            Some(_) => None,
-            None => {
-                store.seen.insert(key, version.clone());
-                changed = true;
-                None
-            }
-        };
+        let (update, first) = to_announce(&store, a);
+        if first {
+            store.seen.insert(seen_key(a), version.clone());
+            changed = true;
+        }
         let offers = a["resources"]
             .as_array()
             .into_iter()
@@ -1559,6 +1568,31 @@ mod tests {
         assert_eq!(u, "https://addon.example/base/manifest.json?token=abc");
         let cfg = derive_configure_url(&u).unwrap();
         assert_eq!(cfg, "https://addon.example/base/configure?token=abc");
+    }
+
+    /// Regression: whoever started Veylo for the first time was told of an update of the add-on that
+    /// comes with it.
+    #[test]
+    fn a_new_version_is_told_of_what_the_viewer_installed() {
+        let addon =
+            |url: &str, version: &str| json!({"id": "x", "manifest_url": url, "version": version});
+        let (cinemeta, own) = (
+            "https://v3-cinemeta.strem.io/manifest.json",
+            "https://addon.example/manifest.json",
+        );
+        let mut store = Store::default();
+        store
+            .seen
+            .insert(seen_key(&addon(cinemeta, "3.0.0")), "3.0.0".into());
+        assert_eq!(
+            to_announce(&store, &addon(cinemeta, "3.0.14")),
+            (None, false)
+        );
+        assert_eq!(to_announce(&store, &addon(own, "1.0.0")), (None, true));
+        mark_seen(&mut store, &addon(own, "1.0.0"));
+        assert_eq!(to_announce(&store, &addon(own, "1.0.0")), (None, false));
+        let newer = Some("1.1.0".to_owned());
+        assert_eq!(to_announce(&store, &addon(own, "1.1.0")), (newer, false));
     }
 
     #[test]

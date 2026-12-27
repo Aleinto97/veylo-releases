@@ -10,7 +10,7 @@ From this directory, with a recent stable Rust toolchain, run
 cargo run --release --locked
 ```
 
-Open a local film by dropping it onto the window, entering a path in Settings, or supplying its path as the first argument. For a reproducible picture test, run
+Open a local film by dropping it onto the window, entering its path or address in Settings, or supplying its path as the first argument. For a reproducible picture test, run
 
 ```sh
 cargo run --release --locked -- assets/colour-bars.mp4
@@ -31,7 +31,7 @@ The [programme design notes](PROGRAMME.md) describe the look (it follows the Flu
 
 ## Playback
 
-Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device. When supported by installed libraries, software decoding handles incompatible streams. The shader handles scaling, color conversion and HDR tone mapping to SDR. On a display that shows HDR (Android HDR10/HLG panels, Windows in HDR mode, macOS EDR screens) HDR videos leave as HDR, with no setting to turn on; Dolby Vision Profile 5 is converted to HDR10 where the device cannot show Dolby Vision itself.
+Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device; Play asks it first (`src/backend/decodes.rs`). When supported by installed libraries, software decoding handles incompatible streams, and takes over when the hardware's fails. The shader handles scaling, color conversion and HDR tone mapping to SDR. On a display that shows HDR (Android HDR10/HLG panels, Windows in HDR mode, macOS EDR screens) HDR videos leave as HDR, with no setting to turn on; Dolby Vision Profile 5 is converted to HDR10 where the device cannot show Dolby Vision itself.
 
 ## Rendering
 
@@ -39,11 +39,12 @@ The interface and the picture are drawn by the GPU on every platform, by one of 
 
 | Platform | Default | Picture path |
 | --- | --- | --- |
-| Windows | wgpu on Direct3D 12 | decoded planes uploaded to GPU textures |
+| Windows | wgpu on Direct3D 12 | a Direct3D 11 layer of its own under the interface: the decoder's textures drawn in place, HDR10 when the display is in HDR; else planes uploaded to GPU textures |
 | Linux, X11 | wgpu on Vulkan | decoded planes uploaded to GPU textures |
 | Linux, Wayland | OpenGL (EGL) | VA-API pictures imported in place (DMA-BUF, no copy) |
-| macOS | OpenGL | decoded planes uploaded to GPU textures; wgpu on Metal as the fallback |
-| Android, Android TV | OpenGL ES (EGL) | MediaCodec pictures imported in place (hardware buffers, no copy) |
+| macOS | wgpu on Metal | a system video layer under the interface shows VideoToolbox's pixel buffers, HDR where the screen has headroom; what it cannot take is drawn on Metal from the same memory. OpenGL as the fallback |
+| Android, Android TV | OpenGL ES (EGL) | the display's own video layer under the interface, or MediaCodec pictures imported in place (hardware buffers, no copy) |
+| LG televisions | OpenGL ES (SDL2) | the television's media pipeline decodes and shows the film under the interface |
 
 If the default renderer cannot start, the other one opens in the same process. Only when the GPU refuses the video pipeline are pictures converted on the CPU (at most 1920 pixels wide); the app says so on stderr. `VEYLO_RENDERER=wgpu|gl|auto` forces a renderer, and wgpu's own `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` work as documented by wgpu. `VEYLO_PROFILE=1` prints the adapter in use and how many times the interface was redrawn (an idle window is not redrawn).
 
@@ -61,6 +62,7 @@ If the default renderer cannot start, the other one opens in the same process. O
 | Down (nothing focused) | Give focus to Play; arrows then move between controls |
 | Tab | Navigation first, then the page; the focused control scrolls into view |
 | Page Up / Page Down | Turn the page |
+| Play / Pause, Stop, Next, Previous (media keys) | The player; on Android from headphones and a watch as well |
 | Arrows on a television (`VEYLO_TV=1`) | Move between controls and section names; the page follows; Escape returns to where a film was opened |
 
 ## Verify

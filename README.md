@@ -5,7 +5,7 @@
 <h1 align="center">Veylo</h1>
 
 <p align="center">
-  <strong>A fast, quiet media client for Android, Android TV, Windows, macOS, and Linux.</strong><br>
+  <strong>A fast, quiet media client for Android, Android TV, LG televisions, Windows, macOS, and Linux.</strong><br>
   One native Rust app: its own interface, its own player, no web view and no bundled media framework.
 </p>
 
@@ -28,7 +28,7 @@
 
 ## Install
 
-Every installer downloads the latest signed/checksummed release from GitHub, verifies `SHA256SUMS.txt` before touching disk, and requires **no root or admin rights**.
+Every installer downloads the latest release from GitHub, checks that its list of files (`SHA256SUMS.txt`) carries Veylo's signature and that each file is the one on the list before it touches the disk, and requires **no root or admin rights**.
 
 ### Linux (`x86_64` & `ARM64`)
 
@@ -73,13 +73,17 @@ irm https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/install.ps1 
 
 Open the APK on your device and allow installation when prompted.
 
+### LG televisions (webOS 5 and newer)
+
+LG's store does not carry Veylo, so it is installed through the television's **Developer Mode**: turn that on with LG's app of the same name, then send [veylo-webos.ipk](https://github.com/Aleinto97/veylo-releases/releases/latest/download/veylo-webos.ipk) to the set with LG's `ares-install`. The television says when there is a newer Veylo; it is installed the same way.
+
 ### Coming from an earlier Veylo
 
 Veylo 0.15 is the native Rust app. It replaces the earlier Flutter app (0.14) and Dioxus app under the same file names, the same Android package (`dev.veylo.dx`) and the same signing key, so the in-app **Update** installs it over your current copy. Your library, history, settings, add-ons and account sign-in carry over: every Veylo keeps them in the same data folder (`veylo-dx`, or the app's private storage on Android). Update rather than uninstall: uninstalling an Android app deletes its data.
 
 ### In-App Updates
 
-Veylo checks the latest GitHub release at launch and every few hours while it is open, verifies downloads against `SHA256SUMS.txt` (failing closed if verification fails), and offers a one-click **Update** button on Linux, macOS, Windows, and Android. On Android, the first in-app update asks for "Install unknown apps" permission once.
+Veylo checks the latest GitHub release at launch and every few hours while it is open, and offers a one-click **Update** button on Linux, macOS, Windows, and Android. What it downloads must be on the release's signed list, or it is not installed. An update that arrives during a film waits for its end. On a computer the new version is tried before it takes the old one's place, and the old one comes back if the new one does not start. On Android, the first in-app update asks for "Install unknown apps" permission once.
 
 ---
 
@@ -87,15 +91,15 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 
 | Area | What Veylo does |
 | --- | --- |
-| **Its own player** | `crates/veylo-player`: demuxing (MKV, MP4, MPEG-TS, HLS), audio decoding and A/V sync in Rust, video decoded by the device's own hardware decoder (VA-API, Media Foundation, VideoToolbox, MediaCodec) and drawn by the GPU inside the app's window, with HDR10 / HLG tone mapping. Seeking shows the film's own frames to choose from, made while it plays by decoders written here and so there at once, and goes on before a line, never in the middle of a word; a step back plays the last lines again with subtitles, which then go by themselves. A film left paused turns into a quiet screen with the time. Audio and subtitle tracks, online subtitle search (those made for the very file, its release and its frame rate first, and put in step with the film by the times of its own subtitles), audio and subtitle delay, subtitle styling, chapters, playback speed, a sleep timer, intro / recap skipping (chapters, IntroDB and AniSkip), a button for the next episode and an **Up Next** countdown at the end of one, and per-series audio / subtitle memory. |
-| **Smart Autoplay** | Queries add-ons in parallel, reads what they offer by name (the title in every name it has, its year, season and episode however they are written; no extras, spin-offs or another country's version), inspects container headers (real resolution, HDR tier, codec, duration, main vs. commentary tracks), rejects broken, sample and non-video links, puts what your device has no decoder for last, respects what your screen can show and what your connection carries (measured with the first file that answers), asks again for a file a debrid service is still fetching, and fails over to the next source when one won't play. |
-| **Android, Tablet & TV** | One APK layout for phones, tablets and Android TV (`arm64` + 32-bit `armv7`): remote-first D-pad navigation with a visible focus ring and a Leanback banner, touch gestures in the player (double-tap seek, brightness and volume swipes), and Picture-in-Picture. |
+| **Its own player** | `crates/veylo-player`: files and recordings (MKV, WebM, MP4, MPEG-TS, FLV, WAV) and streams in pieces (HLS, DASH, which follow what your line carries), audio decoding (AAC and HE-AAC, Dolby Digital and Digital Plus, TrueHD, DTS, Opus, FLAC, Vorbis, MP3, PCM) and A/V sync in Rust, video decoded by the device's own hardware decoder (VA-API, Media Foundation, VideoToolbox, MediaCodec) and drawn by the GPU inside the app's window, with HDR10 / HLG / Dolby Vision as HDR where the screen shows it and tone mapping where it does not. Seeking shows the film's own frames to choose from, made while it plays by decoders written here and so there at once, and goes on before a line, never in the middle of a word; a step back plays the last lines again with subtitles, which then go by themselves. A film left paused turns into a quiet screen with the time. What fails on the way (a connection, a decoder, a sound device) is replaced while the film goes on. Audio and subtitle tracks (SRT, WebVTT, ASS, TTML, and the pictures of Blu-ray and DVD), online subtitle search (those made for the very file, its release and its frame rate first, and put in step with the film by the times of its own subtitles), audio and subtitle delay, subtitle styling, chapters, playback speed, a sleep timer, intro / recap skipping (chapters, IntroDB and AniSkip), a button for the next episode and an **Up Next** countdown at the end of one, and per-series audio / subtitle memory. |
+| **Smart Autoplay** | Queries add-ons in parallel, reads what they offer by name (the title in every name it has, its year, season and episode however they are written; no extras, spin-offs or another country's version), inspects container headers (real resolution, HDR tier, codec, duration, main vs. commentary tracks), rejects broken, sample and non-video links, puts what your device has no decoder for last, respects what your screen can show and what your connection carries (measured with the first file that answers), asks again for a file a debrid service is still fetching, and fails over to the next source when one won't play. **Choose a source** lists everything the add-ons offer as they answer, and says what it doubts. |
+| **Android, Tablet & TV** | One APK layout for phones, tablets and Android TV (`arm64` + 32-bit `armv7`): remote-first D-pad navigation with a visible focus ring and a Leanback banner, touch gestures in the player (double-tap seek, brightness and volume swipes), headphone and remote media keys, and Picture-in-Picture. |
 | **Search** | Answers every letter, offline first: an index of thirty thousand films and series and the people who made them is inside the app, and the add-ons' catalogs and TMDB (through a keyless add-on) join in. Titles are found by their English, Italian or original name, written wrong or as it sounds ("harry poter", "sofia loren"); an actor or a director shows with their picture and opens a page of what they made, and two of them with what they made together; genres and themes are tiles to press, and words ask for them too ("italian comedy 80s", "thriller with brad pitt"). |
 | **English and Italian** | The whole interface, titles, synopses, episode names and posters where they exist, following the system's language or your choice in **Settings → Display**. |
 | **Local AI Picks** | An endless two-card taste duel powered by an on-device INT8 `bge-small-en-v1.5` embedding model (ONNX Runtime, no cloud inference) and online Bayesian preference learning with moods, match reasons, and a live shortlist. Search has a **Vibe** mode that ranks catalog descriptions by meaning. |
 | **Coming back to a film** | Continue watching shows the very frame a film was left at, and a series that goes on stands there with its next episode. After some days away the last scenes come back like photographs while the film opens, and the last one becomes the film. Whoever fell asleep is asked for the last thing they remember, over several episodes too; what played to nobody is unwatched again. |
-| **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads, and watch-history import / export (Veylo JSON, Trakt JSON, IMDb CSV). |
-| **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. |
+| **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads that stand back while a film needs the line, and the whole watch history as a file, out and in (Veylo JSON, Trakt JSON, IMDb CSV). |
+| **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. Each account's library stays its own on a shared device, and every other device can be signed out at once. |
 | **Neutral Add-ons & Privacy** | Ships with no streaming add-ons. Supports one-tap `stremio://` and `veylo://` links, portable add-on bundles, and one-time Stremio collection import. Credentials are masked and never logged. See [PRIVACY.md](PRIVACY.md). |
 
 ---
@@ -104,14 +108,14 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 
 | Path | What |
 | --- | --- |
-| `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/picks_*.rs`), the self-updater, and the Android manifest, resources and Java glue (`android/`) |
+| `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, the decoders of the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/lang/` | The macros that hold every line of the interface in English and Italian |
 | `crates/http/` | The HTTP client builders every crate uses: rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
-| `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `ci/` (launch checks, UI walk, privacy gate) |
+| `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `fonts/` (cuts the typefaces), `ci/` (launch checks, UI walk, privacy gate) |
 | `licenses/` | The licence texts every package carries |
 | `branding/` | App icon and Android TV banner sources |
 
@@ -156,15 +160,15 @@ cargo test --workspace --locked && cargo clippy --workspace --all-targets --lock
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, only for what a change touches:
 
 * **First signal in minutes:** formatting, a privacy gate (no local paths, private addresses or keys in tracked files), clippy with warnings denied and the unit tests of every crate, plus a font coverage test (every character the interface can draw exists in the bundled fonts).
-* **Every platform compiles and tests itself:** Windows and macOS run the app's clippy and tests natively; Android `arm64` and 32-bit `armv7` are checked with clippy; the LG build plays whole films against a stand-in for the television's pipeline.
-* **The package is the product:** each platform's package is built by `tools/release.sh`, installed with the real installer, and the *installed* copy is started; it must stay up, log no panic, play colour bars that a screenshot check recognises, and pass a scripted walk through every screen that fails on a black, frozen or endlessly repainting screen.
+* **Every platform compiles and tests itself:** Windows and macOS run the app's clippy and tests natively; Android `arm64` and 32-bit `armv7` are checked with clippy, the player's and the core's tests also run in 32 bits; the LG build plays whole films against a stand-in for the television's pipeline.
+* **The package is the product:** each platform's package is built by `tools/release.sh`, installed with the real installer, and the *installed* copy is started; it must stay up, log no panic, play colour bars that a screenshot check recognises, and pass a scripted walk through every screen that fails on a black, frozen or endlessly repainting screen. The in-app update is run whole against a release served on the machine itself: a good one, one with a wrong signature, one that does not start.
 * **Android:** the APK is started on a phone emulator and an Android TV emulator through its launcher entries, and must install over the previous build with its data intact; the release APKs must be able to replace the published ones (same package, same signer, higher version code).
 
 ---
 
 ## Releases
 
-Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bump-version.sh <version>`) triggers `.github/workflows/release.yml`: signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`) and Linux (`x64` + `arm64`) packages plus `SHA256SUMS.txt`, built in parallel. It publishes only after the CI above and an install-and-launch check of every package pass. The files keep the names, the Android id (`dev.veylo.dx`) and the signing key of every earlier Veylo, so installed copies take a new release as their next in-app update and keep their library. `tools/release.sh` runs the same build locally and checks each package before it is written: its exact file list, the libraries it links, and that no local path or key is inside it.
+Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bump-version.sh <version>`) triggers `.github/workflows/release.yml`: signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`), Linux (`x64` + `arm64`) and LG (`veylo-webos.ipk`) packages plus `SHA256SUMS.txt` and its signature `SHA256SUMS.txt.sig`, built in parallel. It publishes only after the CI above and an install-and-launch check of every package pass. The files keep the names, the Android id (`dev.veylo.dx`) and the signing key of every earlier Veylo, so installed copies take a new release as their next in-app update and keep their library. `tools/release.sh` runs the same build locally and checks each package before it is written: its exact file list, the libraries it links, and that no local path or key is inside it.
 
 <details>
 <summary><strong>How on-device Picks AI works</strong></summary>

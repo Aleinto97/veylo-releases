@@ -14,12 +14,15 @@ cargo +nightly fuzz run demux_mp4 # or any target below
 | target | what it feeds |
 | --- | --- |
 | `demux_any` | `demux::open_reader`: container sniffing, then every demuxer |
+| `audio_any` | the same, and every sound through its own decoder |
 | `demux_mp4`, `demux_mkv`, `demux_ts`, `demux_flv`, `demux_wav` | one demuxer: open, drain, seek, drain |
+| `dash_manifest`, `hls_playlist` | the lists a stream in pieces is made of |
 | `h264_stream`, `hevc_stream` | an Annex B stream through SPS/PPS/slice parsing and the DPB |
 | `av1_stream` | OBUs: sequence/frame headers, tile groups, metadata |
 | `vp9_headers` | frame headers and superframe splitting |
 | `sei_and_nal_framing` | HDR SEI, HDR10+ T.35, Annex B / AVCC splitting, the seek pre-roll gate |
-| `subs_text` | SRT / WebVTT / ASS (and sniffed) files, charset detection |
+| `dolby_vision_rpu` | Dolby Vision's side data: parsing, curves, profile 7 to 8.1 |
+| `subs_text` | SRT / WebVTT / ASS / TTML (and sniffed) files, charset detection |
 | `subs_bitmap` | `.sup` (PGS) and `.idx`/`.sub` (VobSub) files |
 | `subs_packets` | streamed subtitle packets for every codec |
 

@@ -120,6 +120,10 @@ unsafe extern "C" fn opened(_: Id, _: Sel, event: Id, _: Id) {
     let link = CStr::from_ptr(text).to_string_lossy();
     if let Some(link) = crate::addons::parse_deep_link(&link) {
         crate::keep_launch_link(link);
+        if crate::profile_enabled() {
+            // (For `tools/ci/links-macos.sh`. Never the link itself: it can hold a key.)
+            eprintln!("Veylo profile: the system handed a link over");
+        }
         if let Some(ctx) = WAKE.get() {
             ctx.request_repaint();
         }

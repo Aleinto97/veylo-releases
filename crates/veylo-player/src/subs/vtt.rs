@@ -27,12 +27,17 @@ pub fn parse_vtt(input: &str) -> Result<Vec<SubtitleCue>> {
 /// `line:` cue setting as vertical alignment.
 pub fn parse_vtt_styled(input: &str) -> Result<Vec<StyledCue>> {
     let vtt = read_cues(input)?;
+    Ok(styled(vtt.cues, &vtt.classes))
+}
+
+/// Cues as they are shown, with the colours of the file's `classes`.
+pub(super) fn styled(cues: Vec<VttCue>, classes: &[(String, u32)]) -> Vec<StyledCue> {
     let styled = |c: VttCue| {
         let text = clean_vtt_text(&c.text);
-        let cue = styled_vtt_text_with(&c.text, &c.settings, &vtt.classes);
+        let cue = styled_vtt_text_with(&c.text, &c.settings, classes);
         cue.into_cue(c.start_secs, c.end_secs, text)
     };
-    Ok(vtt.cues.into_iter().map(styled).collect())
+    cues.into_iter().map(styled).collect()
 }
 
 /// One cue as the file has it, its markup left in.

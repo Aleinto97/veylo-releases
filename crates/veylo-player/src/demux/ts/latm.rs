@@ -268,4 +268,20 @@ mod tests {
         }
         assert_eq!(frame_len(&[0x56, 0xC0, 0]), None);
     }
+
+    #[test]
+    fn damaged_frames_do_not_panic() {
+        let long: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        for lengths in [false, true] {
+            let first = frame(&[b"abc", &long], true, lengths);
+            crate::robust::hammer("LATM frame", &first, |bytes| {
+                let mut latm = Latm::default();
+                let _ = frame_len(&bytes);
+                let read = latm.read(&bytes).is_ok();
+                // The next one, by whatever set-up the damaged one told.
+                let _ = latm.read(&frame(&[b"def"], false, lengths));
+                read
+            });
+        }
+    }
 }

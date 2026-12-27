@@ -159,9 +159,11 @@ impl std::fmt::Debug for PlaybackConfig {
 /// its hardware too), its line, and its screen. What a television shows may be larger than what
 /// the app draws on, so there every quality counts.
 pub fn stream_hints(hardware: bool, ctx: &egui::Context) -> StreamHints {
+    // (Asked before: `input` has the context's one lock while its closure runs.)
+    let zoom = ctx.zoom_factor();
     let screen = ctx.input(|i| {
         let size = i.viewport().monitor_size?;
-        let points = i.viewport().native_pixels_per_point? * ctx.zoom_factor();
+        let points = i.viewport().native_pixels_per_point? * zoom;
         Some((size * points).round())
     });
     let screen = screen.filter(|s| !crate::is_tv() && s.min_elem() >= 1.0);
@@ -699,6 +701,23 @@ mod tests {
             build_engine_config("a".into(), &off).parallel_connections,
             1
         );
+    }
+
+    #[test]
+    fn a_stream_is_chosen_for_the_screen_it_is_seen_on() {
+        let ctx = egui::Context::default();
+        assert_eq!(stream_hints(true, &ctx).screen, None, "nobody told yet");
+        let mut input = egui::RawInput::default();
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.monitor_size = Some(egui::vec2(1280., 720.));
+        window.native_pixels_per_point = Some(1.5);
+        let mut frame = ctx.run_ui(input, |ui| {
+            // While a frame is drawn, and from another thread, as a film is opened.
+            let ctx = ui.ctx().clone();
+            let there = std::thread::spawn(move || stream_hints(true, &ctx).screen);
+            assert_eq!(there.join().unwrap(), Some((1920, 1080)));
+        });
+        frame.textures_delta.clear();
     }
 
     #[test]

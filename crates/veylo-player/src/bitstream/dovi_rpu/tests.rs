@@ -1093,3 +1093,27 @@ fn a_two_layer_access_unit_loses_its_second_layer() {
     let one = SingleLayer::default().access_unit(&nals);
     assert_eq!(one, [picture.to_vec(), hex(P7_MEL_AS_81)]);
 }
+
+#[test]
+fn damaged_side_data_does_not_panic() {
+    for (what, nal) in [
+        ("profile 5", hex(P5_LIBDOVI)),
+        ("profile 5 with curves", p5_reshaping_nal()),
+        ("profile 7", hex(P7_MEL)),
+        ("profile 8.1", hex(P81_LIBDOVI)),
+    ] {
+        crate::robust::hammer(what, &nal, |bytes| {
+            let mut parser = RpuParser::new();
+            let _ = parser.to_profile81(&bytes);
+            let Ok(rpu) = parser.parse(&bytes) else {
+                return false;
+            };
+            let reshape = rpu.reshape();
+            for v in [0.0, 0.3, 0.9999, 1.0, f32::NAN] {
+                let _ = reshape.apply([v; 3]);
+            }
+            let _ = (reshape.peak_nits(), reshape.hdr_metadata());
+            true
+        });
+    }
+}

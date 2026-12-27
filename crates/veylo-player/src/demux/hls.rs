@@ -2657,4 +2657,23 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn damaged_playlists_do_not_panic() {
+        let master =
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"en.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=23.976,\
+             CODECS=\"hvc1.1.6.L120.90,mp4a.40.2\",AUDIO=\"a\"\nhi/index.m3u8\n";
+        let media = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n\
+             #EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"800@0\"\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x00000000000000000000000000000001\n\
+             #EXTINF:4.004,\n#EXT-X-BYTERANGE:1000@800\na.mp4\n#EXT-X-DISCONTINUITY\n\
+             #EXTINF:2,\n#EXT-X-BYTERANGE:900\na.mp4\n#EXT-X-ENDLIST\n";
+        let base = url("https://cdn.example.com/film/index.m3u8");
+        for (what, text) in [("master playlist", master), ("media playlist", media)] {
+            crate::robust::hammer(what, text.as_bytes(), |bytes| {
+                parse_playlist(&String::from_utf8_lossy(&bytes), &base).is_ok()
+            });
+        }
+    }
 }

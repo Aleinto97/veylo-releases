@@ -37,8 +37,9 @@ fn mirrored(c: char) -> char {
 
 /// The letters of one row, each with what it carries, as they stand from left to right: in pieces, of
 /// which those that are read from the right are single words, their letters in the order they are
-/// read in. `rtl`: the line is read from the right.
-fn as_seen<T: Copy>(row: &[(char, T)], rtl: bool) -> Vec<Vec<(char, T)>> {
+/// read in. A word that carries two things (its end in bold) is two pieces. `rtl`: the line is read
+/// from the right.
+fn as_seen<T: Copy + PartialEq>(row: &[(char, T)], rtl: bool) -> Vec<Vec<(char, T)>> {
     let text: String = row.iter().map(|(c, _)| *c).collect();
     let level = if rtl { Level::rtl() } else { Level::ltr() };
     let info = BidiInfo::new(&text, Some(level));
@@ -60,7 +61,9 @@ fn as_seen<T: Copy>(row: &[(char, T)], rtl: bool) -> Vec<Vec<(char, T)>> {
             for (c, carried) in letters {
                 let joins = from_right(*c) || in_word && is_mark(*c);
                 match words.last_mut() {
-                    Some(word) if joins && in_word => word.push((*c, *carried)),
+                    Some(word) if joins && in_word && word[0].1 == *carried => {
+                        word.push((*c, *carried));
+                    }
                     _ => words.push(vec![(mirrored(*c), *carried)]),
                 }
                 in_word = joins;
@@ -197,6 +200,18 @@ mod tests {
         assert_eq!(seen(&line, false), format!("He said {b} {a} twice"));
         assert_eq!(seen("Nothing (here) moves", false), "Nothing (here) moves");
         assert!(!from_right('5') && from_right('\u{627}'));
+        // The comma after a word in bold, which is not, stands to its left.
+        let (bold, plain) = (
+            "\u{628}\u{62e}\u{64a}\u{631}",
+            "\u{60c} \u{634}\u{643}\u{631}",
+        );
+        let carried = |text: &str, n: u8| text.chars().map(|c| (c, n)).collect::<Vec<_>>();
+        let row = [carried(bold, 1), carried(plain, 0)].concat();
+        let pieces: Vec<String> = as_seen(&row, true)
+            .iter()
+            .map(|p| p.iter().map(|(c, _)| *c).collect())
+            .collect();
+        assert_eq!(pieces, ["\u{634}\u{643}\u{631}", " ", "\u{60c}", bold]);
     }
 
     #[test]

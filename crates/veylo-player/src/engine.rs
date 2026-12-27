@@ -5641,13 +5641,13 @@ impl Worker {
                         h.stream_lead_capacity_bytes(),
                     ) {
                         None => true,
-                        // Nothing is on its way: a wait would bring nothing.
-                        Some(_) if !self.rebuffering && !h.loading() => true,
                         Some(need) => {
                             let s = h.stats();
                             let need = need.min(s.remaining_bytes).max(1);
                             loaded = s.prefetch_ahead_bytes as f64 / need as f64;
-                            loaded >= 1.0 || s.remaining_bytes == 0
+                            // (With all queues full nobody reads, and nobody else would ask for
+                            // more. Where nothing can come a wait would bring nothing.)
+                            loaded >= 1.0 || s.remaining_bytes == 0 || !h.load_on()
                         }
                     }
                 }

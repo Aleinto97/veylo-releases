@@ -12,7 +12,8 @@
 #                    which no other job runs)
 #   test-app         apps/veylo on Linux: clippy -D warnings, unit + integration tests (font
 #                    coverage, the committed seed store)
-#   check-desktop    the same player + app checks on Windows and macOS
+#   check-desktop    the same player + app checks on Windows and macOS, and the renderer's tests on
+#                    Metal
 #   check-android    clippy -D warnings for aarch64-linux-android and armv7-linux-androideabi
 #   check-webos      the LG build of player and app (feature webos): clippy, and the whole player
 #                    against a stand-in for the television's pipeline
@@ -25,7 +26,8 @@
 #                    Direct3D 12 on the GPU path), the update script on made-up packages, updater
 #                    end to end
 #   package-macos    tools/release.sh -> install.sh -> codesign, --version, --self-test, launch,
-#                    picture test, renderer colour test (OpenGL and Metal), updater end to end
+#                    picture test, renderer colour test (OpenGL and Metal), veylo:// links,
+#                    updater end to end
 #   android-apk      APKs through tools/release.sh; arm64/armv7 checked against the published ones
 #                    (can the new APK replace the installed app?); the x86_64 test APK for:
 #   android-emulator phone (LAUNCHER) and Android TV (LEANBACK_LAUNCHER): launch, resumed, no
@@ -313,6 +315,11 @@ jobs:
         run: |
           cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --tests -- -D warnings
           cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib
+      # The shaders and the decoder's own memory drawn by Metal: the renderer's tests, which the
+      # app's build of the player leaves out.
+      - name: Player GPU tests (Metal)
+        if: matrix.os == 'macos'
+        run: cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --lib -- render::tests::gpu_
       - name: App clippy (all targets)
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
       - name: App tests
@@ -708,6 +715,8 @@ jobs:
           set -euo pipefail
           VEYLO_EXPECT_ZERO_COPY=1 tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
           tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-gl.png" gl 0
+      - name: Links (veylo://, handed over by the system)
+        run: tools/ci/links-macos.sh /Applications/Veylo.app
       - name: Updater end to end (local fake releases, one that starts and one that does not)
         run: tools/ci/update-e2e.sh "$VEYLO_EXE" dist/veylo-macos-arm64.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

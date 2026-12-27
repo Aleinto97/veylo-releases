@@ -62,7 +62,7 @@ pub fn is_history(path: &Path) -> bool {
     ending.is_some_and(|e| e == "json" || e == "csv")
 }
 /// What the player reads as subtitles, the best kinds first.
-const SUBTITLES: [&str; 6] = ["srt", "ass", "ssa", "vtt", "sup", "idx"];
+const SUBTITLES: [&str; 8] = ["srt", "ass", "ssa", "vtt", "ttml", "dfxp", "sup", "idx"];
 /// Whether a file is subtitles, by its name.
 pub fn is_subtitles(path: &Path) -> bool {
     let ending = path

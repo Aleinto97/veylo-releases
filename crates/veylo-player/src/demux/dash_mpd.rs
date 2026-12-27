@@ -1583,4 +1583,31 @@ mod tests {
         assert_eq!(of("PT600.7S", 2002), 301);
         assert_eq!(of("PT0.5S", 2000), 1);
     }
+
+    #[test]
+    fn damaged_manifests_do_not_panic_or_balloon() {
+        let timeline = r#"<MPD type="dynamic" mediaPresentationDuration="PT20S"><Period>
+            <AdaptationSet contentType="video"><Representation id="v" bandwidth="800000">
+            <SegmentTemplate timescale="90000" initialization="i.mp4" media="$Time$.m4s">
+            <SegmentTimeline><S t="0" d="180000" r="4"/><S d="90000"/></SegmentTimeline>
+            </SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        for (what, xml) in [
+            ("numbered segments", VOD_SEGMENT_TEMPLATE_MPD),
+            ("timed segments", timeline),
+        ] {
+            crate::robust::hammer(what, xml.as_bytes(), |bytes| {
+                let Ok(mpd) = parse_mpd(&String::from_utf8_lossy(&bytes)) else {
+                    return false;
+                };
+                for period in &mpd.periods {
+                    for set in &period.adaptation_sets {
+                        for one in &set.representations {
+                            let _ = expand_segments(&mpd, period, set, one);
+                        }
+                    }
+                }
+                true
+            });
+        }
+    }
 }

@@ -1088,6 +1088,10 @@ impl Av1TileGroup {
     pub fn parse(data: &[u8], hdr: &Av1FrameHeader) -> Result<Self> {
         let ti = &hdr.tile_info;
         let num_tiles = ti.num_tiles();
+        if num_tiles == 0 {
+            // (The header of a picture shown again has none.)
+            return Err(err("AV1 tile group for a frame without tiles"));
+        }
         let mut r = BitReader::new(data);
         let mut flag = false;
         if num_tiles > 1 {

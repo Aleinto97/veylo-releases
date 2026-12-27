@@ -76,7 +76,8 @@ impl Clock {
             let mut next = || parts.next()?.parse::<f64>().ok();
             let (hours, minutes, secs) = (next()?, next()?, next()?);
             let frames = next().unwrap_or(0.0);
-            return Some(hours * 3600.0 + minutes * 60.0 + secs + frames / self.frames);
+            let secs = hours * 3600.0 + minutes * 60.0 + secs + frames / self.frames;
+            return secs.is_finite().then_some(secs);
         }
         let unit = time.find(|c: char| c.is_ascii_alphabetic())?;
         let count = time[..unit].trim().parse::<f64>().ok()?;
@@ -242,5 +243,12 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(read_cues("<tt a=").is_err());
+        // As a file of its own, too.
+        let cues = crate::subs::parse_subtitle_text_styled(doc, Some("ttml")).unwrap();
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[1].cue.text, "One two three\nfour & <five>");
+        // What is no time leaves its paragraph out.
+        let odd = "<tt><body><p begin='nan:0:0' end='inf:0:0'>x</p><p begin='1s' end='2s'>y</p></body></tt>";
+        assert_eq!(read_cues(odd).unwrap().len(), 1);
     }
 }

@@ -430,8 +430,12 @@ impl AudioDecoder {
         if !extra.is_empty() {
             params.with_extra_data(extra.into_boxed_slice());
         }
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &symphonia_options())
+        // (Damaged Vorbis headers make it panic, which would end the film.)
+        let make = std::panic::AssertUnwindSafe(|| {
+            symphonia::default::get_codecs().make_audio_decoder(&params, &symphonia_options())
+        });
+        let decoder = std::panic::catch_unwind(make)
+            .unwrap_or(Err(SymError::DecodeError("its headers are damaged")))
             .map_err(|e| match e {
                 SymError::Unsupported(what) => {
                     PlayerError::UnsupportedCodec(format!("{:?}: {what}", track.codec))
@@ -594,6 +598,13 @@ impl AudioDecoder {
         // intermediate sample buffer.
         let mut samples = Vec::with_capacity(frames * channels);
         decoded.copy_to_vec_interleaved::<f32>(&mut samples);
+        // A damaged Vorbis packet can come out as no numbers at all, which
+        // whatever filters it afterwards would keep hearing.
+        for s in &mut samples {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
 
         Ok(Some(AudioFrame {
             pts_secs: pts,
@@ -3695,6 +3706,27 @@ mod tests {
         .concat();
         assert_eq!(flac_streaminfo(&mp4), si);
         assert!(AudioDecoder::new(&track(AudioCodec::Flac, 44_100, 2, mkv)).is_ok());
+    }
+
+    #[test]
+    fn damaged_vorbis_headers_are_an_error() {
+        use crate::demux::{open_reader, test_util::ffmpeg_sample};
+        let sine = "sine=frequency=440:sample_rate=44100:duration=1";
+        let args = ["-f", "lavfi", "-i", sine, "-ac", "2", "-c:a", "libvorbis"];
+        let Some(path) = ffmpeg_sample("headers.mka", &args) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let film = open_reader(Box::new(std::io::Cursor::new(bytes))).unwrap();
+        let whole = film.info().audio_tracks[0].clone();
+        crate::robust::hammer("vorbis headers", &whole.extra_data, |extra_data| {
+            AudioDecoder::new(&AudioTrackInfo {
+                extra_data,
+                ..whole.clone()
+            })
+            .is_ok()
+        });
     }
 
     #[test]

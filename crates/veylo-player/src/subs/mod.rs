@@ -325,6 +325,9 @@ pub fn parse_subtitle_text_styled(text: &str, extension: Option<&str>) -> Result
     if body.starts_with("WEBVTT") {
         return vtt::parse_vtt_styled(text);
     }
+    if ttml::is_ttml(body) {
+        return Ok(vtt::styled(ttml::read_cues(body)?, &[]));
+    }
     let looks_like_ass = body.lines().any(|line| {
         let line = line.trim();
         line.eq_ignore_ascii_case("[script info]") || line.eq_ignore_ascii_case("[events]")
@@ -2340,7 +2343,12 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
                    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
                    Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an7\\pos(100,50)\\c&H0000FF&}Top\\Nleft\n\
                    Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\b1}Bold {\\i1}both\n";
-        for (ext, text) in [("srt", srt), ("vtt", vtt), ("ass", ass)] {
+        let ttml = "<?xml version=\"1.0\"?>\n<tt xmlns=\"http://www.w3.org/ns/ttml\" \
+                    xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" ttp:frameRate=\"25\">\
+                    <body><div begin=\"10s\"><p begin=\"00:00:01.500\" end=\"00:00:03:05\">One \
+                    <span tts:fontStyle=\"italic\">two</span><br/>three &amp; &#52;</p>\
+                    <p begin=\"50000000t\" dur=\"2s\">six</p></div></body></tt>";
+        for (ext, text) in [("srt", srt), ("vtt", vtt), ("ass", ass), ("ttml", ttml)] {
             let what = format!("{ext} subtitles");
             crate::robust::hammer(&what, text.as_bytes(), |bytes| {
                 let Ok(mut engine) = SubtitleEngine::from_file_bytes(bytes, Some(ext)) else {

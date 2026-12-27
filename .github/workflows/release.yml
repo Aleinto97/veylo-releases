@@ -516,6 +516,8 @@ jobs:
           set -euo pipefail
           [ -n "$KEY" ] || { echo "::error::The VEYLO_LIST_KEY secret of the environment \"release\" is missing."; exit 1; }
           mkdir list
+          # (Of an earlier attempt of this run.)
+          rm -f files/SHA256SUMS.txt files/SHA256SUMS.txt.sig
           (echo "# Veylo $VERSION"; cd files; printf '%s\0' * | LC_ALL=C sort -z | xargs -0 sha256sum) > list/SHA256SUMS.txt
           trap 'rm -f "$RUNNER_TEMP/list.key"' EXIT
           (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/list.key")

@@ -7,8 +7,8 @@
 //!   EGL, CPU planes uploaded on CGL (macOS).
 //! - **wgpu**: eframe's wgpu painter (Direct3D 12, Vulkan or Metal); the picture through the
 //!   player's wgpu colour pipeline (`render::EmbeddedRenderer`) in an `egui_wgpu` paint callback
-//!   (`presenter_wgpu.rs`): CPU planes uploaded, the same Y'CbCr, PQ / HLG tone mapping and
-//!   gamut code as the window player.
+//!   (`presenter_wgpu.rs`): CPU planes uploaded (on Metal the decoder's own memory read in
+//!   place), the same Y'CbCr, PQ / HLG tone mapping and gamut code as the window player.
 //!
 //! The default per platform ([`default_backend`]):
 //!
