@@ -145,8 +145,6 @@ pub(super) struct MacOutput {
     /// Display size of the picture on the layer.
     picture: (u32, u32),
     fit: FitMode,
-    /// Every picture wakes the UI (subtitles change with pictures).
-    frame_wakes: bool,
     /// The last enqueue and the last copy of a CPU picture into a pixel buffer.
     enqueue_ms: f32,
     copy_ms: f32,
@@ -212,7 +210,6 @@ impl MacOutput {
             logged: None,
             picture: (0, 0),
             fit: FitMode::Fit,
-            frame_wakes: false,
             enqueue_ms: 0.,
             copy_ms: 0.,
         }
@@ -326,7 +323,7 @@ impl MacOutput {
                         || self.status.map(|s| s.decision) != Some(decision);
                     self.note(decision, traits);
                     return Offer::Shown {
-                        wake: changed || self.frame_wakes,
+                        wake: changed,
                         replaced: replaced.map(|s| s.frame),
                     };
                 }
@@ -507,8 +504,7 @@ impl MacOutput {
         self.under
     }
 
-    pub(super) fn set_view(&mut self, fit: FitMode, frame_wakes: bool) -> bool {
-        self.frame_wakes = frame_wakes;
+    pub(super) fn set_view(&mut self, fit: FitMode) -> bool {
         std::mem::replace(&mut self.fit, fit) != fit
     }
 

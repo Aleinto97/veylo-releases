@@ -23,6 +23,8 @@ XMLTREE = '''N: android=http://schemas.android.com/apk/res/android (line=2)
         A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.permission.INTERNET" (Raw: "android.permission.INTERNET")
       E: uses-permission (line=6)
         A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.permission.REQUEST_INSTALL_PACKAGES" (Raw: "android.permission.REQUEST_INSTALL_PACKAGES")
+      E: uses-permission (line=7)
+        A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.permission.ACCESS_NETWORK_STATE" (Raw: "android.permission.ACCESS_NETWORK_STATE")
       E: application (line=8)
         A: http://schemas.android.com/apk/res/android:label(0x01010001)="Veylo" (Raw: "Veylo")
         A: http://schemas.android.com/apk/res/android:icon(0x01010002)=@0x7f0d0000

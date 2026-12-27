@@ -17,6 +17,62 @@ static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 /// Bumped whenever immersive mode changes, or the window says that what the system draws over it
 /// did (the keyboard, the bars, the camera's side): cached window insets are asked again.
 static INSETS_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Where Android begins, before `android_main` (the manifest's `android.app.func_name`).
+///
+/// Android calls an activity "paused" as soon as another one has the focus, though it may well be
+/// seen: as the small window a film goes on in, beside another app, under a question of the
+/// system's. winit draws nothing from that word on: the small window stood still, or showed a corner
+/// of the picture, and nothing of the film was noted. So the word is kept back until the activity
+/// leaves the screen, which Android always tells next.
+///
+/// # Safety
+/// Called by `NativeActivity` alone, on its main thread, with its own pointers.
+#[no_mangle]
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn Veylo_onCreate(
+    activity: *mut ndk_sys::ANativeActivity,
+    saved: *mut std::ffi::c_void,
+    size: usize,
+) {
+    extern "C" {
+        fn ANativeActivity_onCreate(
+            activity: *mut ndk_sys::ANativeActivity,
+            saved: *mut std::ffi::c_void,
+            size: usize,
+        );
+    }
+    // SAFETY: the entry point Android would have called itself, with what it was called with. It
+    // fills `callbacks`, which live as long as the activity and are read on this thread.
+    unsafe {
+        ANativeActivity_onCreate(activity, saved, size);
+        let told = &mut *(*activity).callbacks;
+        if let (Some(pause), Some(stop)) = (told.onPause, told.onStop) {
+            let _ = ON_PAUSE.set((pause, stop));
+            told.onPause = Some(pause_later);
+            told.onStop = Some(pause_and_stop);
+        }
+    }
+}
+type Told = unsafe extern "C" fn(*mut ndk_sys::ANativeActivity);
+static ON_PAUSE: OnceLock<(Told, Told)> = OnceLock::new();
+static PAUSED: AtomicBool = AtomicBool::new(false);
+unsafe extern "C" fn pause_later(_: *mut ndk_sys::ANativeActivity) {
+    PAUSED.store(true, Ordering::Relaxed);
+}
+unsafe extern "C" fn pause_and_stop(activity: *mut ndk_sys::ANativeActivity) {
+    let Some((pause, stop)) = ON_PAUSE.get() else {
+        return;
+    };
+    // SAFETY: android-activity's own callbacks, on the thread and with the activity they expect.
+    unsafe {
+        // (Seen again in between it goes on as if nothing had been said: `onResume` is told anyway.)
+        if PAUSED.swap(false, Ordering::Relaxed) {
+            pause(activity);
+        }
+        stop(activity);
+    }
+}
+
 #[no_mangle]
 fn android_main(app: AndroidApp) {
     // Before anything else can fail: stdout/stderr (every `eprintln!`) and panics reach logcat.
@@ -1061,6 +1117,29 @@ pub fn is_in_pip() -> bool {
         env.call_method(
             activity,
             jni_str!("isInPictureInPictureMode"),
+            jni_sig!("()Z"),
+            &[],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
+/// The network in use is paid by what comes over it: mobile data, or a Wi-Fi said to be so.
+pub fn is_metered() -> bool {
+    with_activity(|env, activity| {
+        let service = env.new_string("connectivity")?;
+        let manager = env
+            .call_method(
+                activity,
+                jni_str!("getSystemService"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[(&service).into()],
+            )?
+            .l()?;
+        env.call_method(
+            &manager,
+            jni_str!("isActiveNetworkMetered"),
             jni_sig!("()Z"),
             &[],
         )?

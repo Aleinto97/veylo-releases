@@ -243,7 +243,8 @@ impl StatsHud {
         quality: QualityLevel,
     ) {
         let drops = drop_total(diag, state);
-        let hw = diag.decoder.hw_active || !state.hwdec.is_empty();
+        // (`hwdec` is the decoder's name, whatever decoder that is.)
+        let hw = diag.decoder.hw_active;
         let fell_back = diag.decoder.fallback_reason != FallbackReason::None;
         let fps = fps_label(state, diag);
         let color_txt = color_summary(state, diag, render);

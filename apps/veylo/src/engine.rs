@@ -12,10 +12,31 @@ pub struct Segment {
     pub start: f64,
     pub end: f64,
 }
-/// A language code (ISO 639-1 or -2, as players and the subtitle add-ons write them) in English.
+/// A language code (ISO 639-1 or -2, with a region too, as players and the subtitle add-ons write
+/// them) in English.
 pub fn language_name(code: &str) -> String {
-    let c = code.to_lowercase();
-    match c.as_str() {
+    let c = code.trim().to_lowercase().replace('_', "-");
+    if let Some(name) = name_of(&c) {
+        return name.into();
+    }
+    // "en-US", "es-419", "zh-Hant-TW": what the region changes, else the language alone.
+    let mut parts = c.split('-');
+    let (language, rest) = (parts.next().unwrap_or_default(), parts.collect::<Vec<_>>());
+    let is = |names: &[&str]| rest.iter().any(|p| names.contains(p));
+    // (Spanish that is not Spain's.)
+    let elsewhere = matches!(language, "es" | "spa") && !rest.is_empty() && !is(&["es"]);
+    if elsewhere {
+        "Spanish (Latin America)".into()
+    } else if matches!(language, "zh" | "chi" | "zho") && is(&["hant", "tw", "hk", "mo"]) {
+        "Chinese (traditional)".into()
+    } else if matches!(language, "pt" | "por") && is(&["br"]) {
+        "Portuguese (Brazil)".into()
+    } else {
+        name_of(language).map_or_else(|| code.to_uppercase(), str::to_owned)
+    }
+}
+fn name_of(code: &str) -> Option<&'static str> {
+    Some(match code {
         "en" | "eng" => "English",
         "it" | "ita" => "Italian",
         "es" | "spa" => "Spanish",
@@ -86,7 +107,34 @@ pub fn language_name(code: &str) -> String {
         "cy" | "wel" | "cym" => "Welsh",
         "la" | "lat" => "Latin",
         "und" | "" => "",
-        _ => return code.to_uppercase(),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a track tagged with a region was called "ES-419".
+    #[test]
+    fn a_language_is_named_whatever_region_comes_with_it() {
+        for (code, name) in [
+            ("eng", "English"),
+            ("en-US", "English"),
+            ("EN_gb", "English"),
+            ("es-419", "Spanish (Latin America)"),
+            ("es-MX", "Spanish (Latin America)"),
+            ("es-ES", "Spanish"),
+            ("pt-BR", "Portuguese (Brazil)"),
+            ("pt-PT", "Portuguese"),
+            ("zh-Hant-TW", "Chinese (traditional)"),
+            ("zh-Hans", "Chinese"),
+            ("sr-Latn", "Serbian"),
+            ("und", ""),
+            ("", ""),
+            ("qaa", "QAA"),
+        ] {
+            assert_eq!(language_name(code), name, "{code}");
+        }
     }
-    .into()
 }

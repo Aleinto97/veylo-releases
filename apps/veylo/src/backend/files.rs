@@ -58,6 +58,46 @@ pub fn is_history(path: &Path) -> bool {
     let ending = path.extension().map(|e| e.to_ascii_lowercase());
     ending.is_some_and(|e| e == "json" || e == "csv")
 }
+/// What the player reads as subtitles, the best kinds first.
+const SUBTITLES: [&str; 6] = ["srt", "ass", "ssa", "vtt", "sup", "idx"];
+/// Whether a file is subtitles, by its name.
+pub fn is_subtitles(path: &Path) -> bool {
+    let ending = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    ending.is_some_and(|e| SUBTITLES.contains(&e.as_str()))
+}
+/// The subtitles that lie beside a film on the disk: a file of its name, and of several ("Film.srt",
+/// "Film.it.srt", "Film.eng.srt") the one in the language subtitles are read in, then the one that
+/// says nothing of its language.
+pub fn subtitles_beside(film: &Path) -> Option<PathBuf> {
+    let settings = super::shared_settings();
+    let reads = settings.subtitle_language.clone();
+    beside(film, reads.or_else(|| settings.stream_language.clone()).as_deref())
+}
+fn beside(film: &Path, language: Option<&str>) -> Option<PathBuf> {
+    let stem = film.file_stem()?.to_str()?.to_lowercase();
+    let rank = |path: &PathBuf| -> Option<(bool, bool, usize)> {
+        let name = path.file_name()?.to_str()?.to_lowercase();
+        let rest = name.strip_prefix(stem.as_str())?;
+        let (between, kind) = rest.rsplit_once('.')?;
+        // ("Film 2.srt" is another film's.)
+        if !(between.is_empty() || between.starts_with(['.', '-', '_'])) {
+            return None;
+        }
+        let kind = SUBTITLES.iter().position(|k| *k == kind)?;
+        let words = between.split(|c: char| !c.is_alphanumeric());
+        let ours = |w: &str| {
+            let l = language.and_then(crate::addons::language);
+            l.is_some_and(|l| l.codes.contains(&w) || l.key == w || l.matches(w))
+        };
+        let ours = words.filter(|w| !w.is_empty()).any(ours);
+        Some((!ours, !between.is_empty(), kind))
+    };
+    let files = std::fs::read_dir(film.parent()?).ok()?;
+    let files = files.flatten().map(|f| f.path());
+    let ranked = files.filter_map(|p| Some((rank(&p)?, p)));
+    ranked.min().map(|(_, path)| path)
+}
+
 /// A text file the viewer chose. Blocking.
 pub fn read_text(path: &Path) -> Result<String> {
     let long = std::fs::metadata(path).context(tr!("Couldn't read the file"))?.len();
@@ -87,5 +127,30 @@ mod tests {
         std::fs::write(name("a.json"), "1").unwrap();
         assert_eq!(free_name(dir.path(), "a.json"), name("a (2).json"));
         assert!(is_history(Path::new("x/Trakt.JSON")) && !is_history(Path::new("film.mkv")));
+    }
+
+    /// Regression: a subtitle file beside a film was never looked at.
+    #[test]
+    fn the_subtitles_beside_a_film_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str| std::fs::write(dir.path().join(name), b"x").unwrap();
+        for name in ["Film.mkv", "Film 2.srt", "Another.it.srt", "Film.nfo"] {
+            put(name);
+        }
+        let found = |language: Option<&str>| {
+            let path = beside(&dir.path().join("Film.mkv"), language)?;
+            Some(path.file_name()?.to_str()?.to_owned())
+        };
+        assert_eq!(found(Some("italian")), None);
+        put("Film.eng.srt");
+        assert_eq!(found(Some("italian")).as_deref(), Some("Film.eng.srt"));
+        put("film.srt");
+        assert_eq!(found(Some("italian")).as_deref(), Some("film.srt"));
+        put("Film.it.ass");
+        put("Film.ita.srt");
+        assert_eq!(found(Some("italian")).as_deref(), Some("Film.ita.srt"));
+        assert_eq!(found(Some("english")).as_deref(), Some("Film.eng.srt"));
+        assert_eq!(found(None).as_deref(), Some("film.srt"));
+        assert!(is_subtitles(Path::new("a/B.SRT")) && !is_subtitles(Path::new("a/b.mkv")));
     }
 }

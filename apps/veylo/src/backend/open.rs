@@ -31,7 +31,10 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> i64 {
 /// GET JSON from a fixed public endpoint, with Wikimedia-compliant User-Agent, per-host
 /// concurrency gating and 429 cooldowns for Wikidata and TVmaze. Answers are kept (see
 /// `answers.rs`), most of them as long as a title's details.
-pub(super) async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Value> {
+pub(super) async fn get_json(
+    url: String,
+    query: Vec<(&'static str, String)>,
+) -> Option<Arc<Value>> {
     get_json_ruled(url, query, answers::TITLE, in_turn).await
 }
 async fn get_json_ruled(
@@ -39,13 +42,12 @@ async fn get_json_ruled(
     query: Vec<(&'static str, String)>,
     rule: answers::Rule,
     way: answers::Ask,
-) -> Option<Value> {
+) -> Option<Arc<Value>> {
     let mut url = url::Url::parse(&url).ok()?;
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let said = answers::answer_by(url.into(), rule, way, answers::anything).await?;
-    Some(Arc::unwrap_or_clone(said))
+    answers::answer_by(url.into(), rule, way, answers::anything).await
 }
 type Asking = std::pin::Pin<Box<dyn Future<Output = Option<Packed>> + Send>>;
 /// Asks behind the others that wait for the same service.
@@ -125,25 +127,31 @@ async fn post_json(url: String, body: Value) -> Option<Value> {
     .flatten()
 }
 
-type Shared = HashMap<String, Arc<tokio::sync::OnceCell<Value>>>;
+type Shared = HashMap<String, Arc<tokio::sync::OnceCell<Arc<Value>>>>;
+/// Answers kept open here: a few whole ones, for the page on show and those before it (a long
+/// series' is more than a megabyte), more of those that are some lines. All of them lie on the
+/// disk, see `answers.rs`.
+const WHOLE: usize = 10;
+const LINES: usize = 80;
 
-async fn once(
+async fn once<V: Into<Arc<Value>>>(
     cache: &'static OnceLock<Mutex<Shared>>,
+    keep: usize,
     key: String,
-    fetch: impl Future<Output = Option<Value>>,
-) -> Option<Value> {
+    fetch: impl Future<Output = Option<V>>,
+) -> Option<Arc<Value>> {
     let cell = {
         let mut c = cache.get_or_init(Default::default).lock().ok()?;
         match c.get(&key) {
             Some(cell) => cell.clone(),
             None => {
                 let cell = Arc::new(tokio::sync::OnceCell::new());
-                cache_insert(&mut c, 120, key, cell.clone());
+                cache_insert(&mut c, keep, key, cell.clone());
                 cell
             }
         }
     };
-    cell.get_or_try_init(|| async move { fetch.await.ok_or(()) })
+    cell.get_or_try_init(|| async move { fetch.await.map(Into::into).ok_or(()) })
         .await
         .ok()
         .cloned()
@@ -156,12 +164,12 @@ async fn once(
 static SHOWS: OnceLock<Mutex<Shared>> = OnceLock::new();
 
 /// TVmaze's show for a series, with its cast, crew, seasons, episodes, images and next episode in one answer.
-async fn tvmaze_show(m: &Media) -> Option<Value> {
+async fn tvmaze_show(m: &Media) -> Option<Arc<Value>> {
     if m.kind == "movie" {
         return None;
     }
     let imdb = checked_imdb(m)?;
-    once(&SHOWS, imdb.clone(), async move {
+    once(&SHOWS, WHOLE, imdb.clone(), async move {
         let found = get_json(
             "https://api.tvmaze.com/lookup/shows".into(),
             vec![("imdb", imdb)],
@@ -353,18 +361,18 @@ pub(super) fn is_animated_series(m: &Media) -> bool {
 }
 
 /// Free keyless IMDb -> AniList/TVDB season cross-map (arm.haglund.dev).
-async fn anime_arm(m: &Media) -> Option<Value> {
+async fn anime_arm(m: &Media) -> Option<Arc<Value>> {
     if !is_animated_series(m) {
         return None;
     }
     let imdb = checked_imdb(m)?;
-    once(&ARM, imdb.clone(), async move {
+    once(&ARM, LINES, imdb.clone(), async move {
         get_json(
             "https://arm.haglund.dev/api/v2/imdb".into(),
             vec![("id", imdb)],
         )
         .await
-        .filter(Value::is_array)
+        .filter(|v| v.is_array())
     })
     .await
 }
@@ -473,6 +481,7 @@ async fn anime_artwork(m: &Media) -> Option<Artwork> {
     });
     let resp = once(
         &ANIME_ART,
+        LINES,
         imdb,
         post_json("https://graphql.anilist.co".into(), query),
     )
@@ -522,6 +531,7 @@ pub(super) async fn anime_stills(m: &Media, season: i64) -> HashMap<i64, String>
             set.spawn(async move {
                 let m = once(
                     &ANIZIP,
+                    WHOLE,
                     id.to_string(),
                     get_json(
                         "https://api.ani.zip/mappings".into(),
@@ -711,7 +721,7 @@ async fn sparql_queued(query: String, queued: bool) -> Option<Value> {
 
 /// What the title page takes from Wikidata, in one query: credits (cast with photos and parts),
 /// studios and networks with their logos, languages, the US certificate and review scores.
-async fn wikidata_title(m: &Media) -> Option<Value> {
+async fn wikidata_title(m: &Media) -> Option<Arc<Value>> {
     let imdb = checked_imdb(m)?;
     let query = format!(
         r#"SELECT ?k ?v ?vLabel ?role ?chLabel ?img ?method ?when WHERE {{
@@ -729,7 +739,7 @@ async fn wikidata_title(m: &Media) -> Option<Value> {
   SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
 }} LIMIT 800"#
     );
-    once(&TITLES, imdb, sparql(query)).await
+    once(&TITLES, LINES, imdb, sparql(query)).await
 }
 
 static LOCAL_TITLES: OnceLock<Mutex<Shared>> = OnceLock::new();
@@ -753,6 +763,7 @@ pub(super) async fn localized_titles(imdb: &str, language: &str) -> Option<Vec<S
     );
     let rows = once(
         &LOCAL_TITLES,
+        LINES,
         format!("{imdb}/{language}"),
         sparql_queued(query, false),
     )
@@ -765,7 +776,7 @@ pub(super) fn cached_localized_titles(imdb: &str, language: &str) -> Vec<String>
     LOCAL_TITLES
         .get()
         .and_then(|c| c.lock().ok()?.get(&format!("{imdb}/{language}")).cloned())
-        .and_then(|cell| cell.get().map(parse_localized_titles))
+        .and_then(|cell| cell.get().map(|rows| parse_localized_titles(rows)))
         .unwrap_or_default()
 }
 
@@ -1076,16 +1087,16 @@ pub(super) async fn wikidata_collection_parts(m: &Media) -> Option<CollectionShe
     }
     let imdb = checked_imdb(m)?;
     let query = format!(
-        r#"SELECT DISTINCT ?colLabel ?imdb ?partLabel ?date WHERE {{
+        r#"SELECT ?colLabel ?imdb ?partLabel (MIN(?day) AS ?date) WHERE {{
   ?this wdt:P345 "{imdb}".
   ?this wdt:P179 ?col.
   ?part wdt:P179 ?col; wdt:P345 ?imdb.
   ?part wdt:P31/wdt:P279* wd:Q11424.
-  OPTIONAL {{ ?part wdt:P577 ?date }}
+  OPTIONAL {{ ?part wdt:P577 ?day }}
   SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
-}} LIMIT 40"#
+}} GROUP BY ?colLabel ?imdb ?partLabel LIMIT 200"#
     );
-    let rows = once(&COLLECTIONS, imdb, sparql(query)).await?;
+    let rows = once(&COLLECTIONS, WHOLE, imdb, sparql(query)).await?;
     let today = {
         let (y, mo, d, _) = civil(now_secs());
         format!("{y:04}-{mo:02}-{d:02}")
@@ -1116,7 +1127,7 @@ pub fn cached_series_free(m: &Media) -> Option<Artwork> {
     let tv = SHOWS
         .get()
         .and_then(|c| c.lock().ok()?.get(&imdb).cloned())
-        .and_then(|cell| cell.get().map(tvmaze_production));
+        .and_then(|cell| cell.get().map(|show| tvmaze_production(show)));
     let anime = ANIME_ART
         .get()
         .and_then(|c| c.lock().ok()?.get(&imdb).cloned())

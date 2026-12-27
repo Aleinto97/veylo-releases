@@ -14,8 +14,11 @@ const COMES: f32 = 2.2;
 const GOES: f32 = 0.22;
 /// After so long (seconds) nobody is expected back: it all but goes out.
 const LATE: f32 = 1200.;
-/// Seconds between two of its pictures: nothing on it hurries.
-const PACE: Duration = Duration::from_millis(66);
+/// Seconds that takes.
+const GONE: f32 = 30.;
+/// Seconds between two of its pictures: nothing on it hurries. Once it has all but gone out, or
+/// nothing on it is to move, only the time changes.
+const PACE: Duration = Duration::from_millis(125);
 /// How dark the picture is, where the light is and far from it.
 const NEAR: f32 = 0.12;
 const FAR: f32 = 0.74;
@@ -68,15 +71,21 @@ impl Quiet {
     pub fn is_up(&self) -> bool {
         self.up > 0.
     }
-    /// One frame: `on` while the film stands and nobody touches anything. Returns when the next
-    /// one is due.
+    /// One frame, `dt` seconds after the last: `on` while the film stands and nobody touches
+    /// anything. Returns when the next one is due.
     pub fn step(&mut self, on: bool, dt: f32, calm: bool) -> Option<Duration> {
+        let since = backend::now_secs().rem_euclid(60) as u64;
+        self.step_at(on, dt, calm, Duration::from_secs(60 - since))
+    }
+    /// The same, with the minute changing in so long.
+    fn step_at(&mut self, on: bool, dt: f32, calm: bool, minute: Duration) -> Option<Duration> {
         if on && self.up <= 0. {
             // (A light that always began in the same place would wear it out.)
             self.age = 0.;
             self.from = (backend::now_secs() % 5000) as f32;
         }
-        let step = dt / if on { COMES } else { -GOES };
+        // (The pictures may be far apart; what comes and goes is not to jump for that.)
+        let step = dt.min(0.1) / if on { COMES } else { -GOES };
         self.up = if calm {
             f32::from(u8::from(on))
         } else {
@@ -86,6 +95,7 @@ impl Quiet {
         let moves = !on && self.up > 0. || on && self.up < 1.;
         match (on, moves) {
             (_, true) => Some(Duration::ZERO),
+            (true, _) if calm || self.age > LATE + GONE => Some(minute),
             (true, _) => Some(PACE),
             _ => None,
         }
@@ -101,7 +111,7 @@ impl Quiet {
         }
         let p = ui.painter();
         let t = self.from + self.age;
-        let late = smooth((self.age - LATE) / 30.);
+        let late = smooth((self.age - LATE) / GONE);
         // ---- The dark, and the light that wanders in it.
         const GRID: (u32, u32) = (24, 14);
         let at = light(t);
@@ -168,7 +178,7 @@ mod tests {
         assert!(!q.is_up());
         assert_eq!(q.step(false, 1. / 60., false), None);
         // Where nothing moves it is simply there.
-        assert_eq!(q.step(true, 1. / 60., true), Some(PACE));
+        assert!(q.step(true, 1. / 60., true) >= Some(PACE));
         assert!(q.up >= 1.);
     }
 
@@ -183,5 +193,24 @@ mod tests {
         }
         // And long after hardly anything is left of it.
         assert!(dark(0.5, 0.5, (0.5, 0.5), 1.) > 0.96);
+    }
+
+    /// Regression: a paused film was drawn fifteen times a second for as long as nobody came.
+    #[test]
+    fn a_screen_that_has_gone_out_is_drawn_once_a_minute() {
+        let minute = Duration::from_secs(42);
+        let mut q = Quiet::default();
+        while q.step_at(true, 0.05, false, minute) == Some(Duration::ZERO) {}
+        assert_eq!(q.step_at(true, 0.125, false, minute), Some(PACE));
+        q.age = LATE + 10.;
+        assert_eq!(q.step_at(true, 0.125, false, minute), Some(PACE), "it goes out by degrees");
+        q.age = LATE + 31.;
+        assert_eq!(q.step_at(true, 0.125, false, minute), Some(minute));
+        // Its age is told by the time that passed, however few pictures that were.
+        q.step_at(true, 42., false, minute);
+        assert!(q.age > LATE + 72.);
+        // Without motion there is nothing else to draw.
+        let mut q = Quiet::default();
+        assert_eq!(q.step_at(true, 0.05, true, minute), Some(minute));
     }
 }

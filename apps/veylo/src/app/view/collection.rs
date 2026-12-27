@@ -1321,9 +1321,17 @@ impl App {
                     ("download", &job.key),
                     0.,
                     |ui| {
+                        // (All the episodes of a series have its name.)
+                        let named = job.media.title();
+                        let title = match job.words.trim() {
+                            words if is_episodic(&job.media.kind) && !words.is_empty() => {
+                                format!("{named} \u{b7} {words}")
+                            }
+                            _ => named.into_owned(),
+                        };
                         ui.add(
                             Label::new(
-                                RichText::new(clip(&job.title, 70))
+                                RichText::new(clip(&title, 90))
                                     .font(strong(15.))
                                     .color(WHITE),
                             )
@@ -1340,13 +1348,25 @@ impl App {
                             (backend::DownloadState::Waiting, _) => {
                                 line13(ui, tr!("Waiting for its turn"), GREY)
                             }
+                            (backend::DownloadState::Held(hold), _) => {
+                                line13(ui, tv_library::held_words(*hold), GREY)
+                            }
                             (backend::DownloadState::Failed(why), _) => line13(ui, why, AMBER),
                         }
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.;
+                        let metered = backend::DownloadState::Held(backend::Hold::Metered);
+                        if job.state == metered {
+                            let go = small(tr!("Continue now"), &icons::DOWNLOAD);
+                            if activate(pill(ui, MIST, go)) {
+                                backend::continue_download(&job.key);
+                            }
+                        }
                         match &job.state {
-                            backend::DownloadState::Waiting | backend::DownloadState::Running => {
+                            backend::DownloadState::Waiting
+                            | backend::DownloadState::Held(_)
+                            | backend::DownloadState::Running => {
                                 // What is here already goes with it: asked first, once there is
                                 // enough of it to be sorry for.
                                 let ask = format!("cancel-download:{}", job.key);
@@ -3184,6 +3204,7 @@ mod tests {
             title: name.into(),
             subtitle: subtitle.into(),
             path: file.to_path_buf(),
+            captions: None,
             bytes,
             downloaded_at: 1,
         }
@@ -3353,6 +3374,13 @@ mod tests {
         assert_eq!(download_title(first), "First");
         // Delete removes the file and the row, and leaves the other one alone.
         backend::remove_download("one").unwrap();
+        assert_eq!(backend::list_downloads().len(), 1);
+        // (Its file goes where nobody waits for it.)
+        for _ in 0..400 {
+            if files.join("a.mkv").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         assert!(!files.join("a.mkv").exists());
         let left = backend::list_downloads();
         assert_eq!(left.len(), 1);

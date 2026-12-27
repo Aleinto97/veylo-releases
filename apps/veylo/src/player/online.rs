@@ -174,6 +174,8 @@ pub(super) struct Online {
     fetch_generation: u64,
     search_job: Option<Job<Result<Vec<OnlineSubtitle>, ()>>>,
     fetch_job: Option<(usize, Job<Option<Fetched>>)>,
+    /// That one chooses among several for the player.
+    fetches_any: bool,
     /// A validated local file to hand to the engine on the next poll.
     ready: Option<Fetched>,
     confirm: Option<Confirm>,
@@ -181,6 +183,8 @@ pub(super) struct Online {
     active: Option<usize>,
     /// The engine shows its external subtitle right now (in use and enabled).
     showing_external: bool,
+    /// Somebody asked for this list; else the player did, at the start of the film.
+    asked: bool,
     /// Pending automatic pick once the search finishes.
     auto_pick: Option<AutoPick>,
     /// Display label and forced flag of an auto-downloaded subtitle waiting for confirmation.
@@ -192,6 +196,13 @@ pub(super) struct Online {
     /// The file that plays, and when its own lines begin, for subtitles in step with it.
     film: backend::SubtitlesFor,
     said: Arc<[f64]>,
+}
+
+/// Which of the files on offer an automatic pick is made of.
+#[derive(Clone, Copy, PartialEq)]
+enum Of {
+    Any,
+    ThisOne,
 }
 
 /// The preferred subtitle language from Settings as a display name ("Italian"), `None` for
@@ -249,6 +260,10 @@ impl Online {
             error: state.warning.as_deref(),
         };
         if let Some(it) = self.ready.take() {
+            if it.fits.is_some() {
+                // It is in step as it is: a delay set by hand was another file's.
+                let _ = handle.send(Cmd::SetSubtitleDelay(0.));
+            }
             if handle.send(Cmd::LoadExternalSubtitle(it.file)).is_ok() {
                 self.sent(it.row, it.fits.is_some(), view, Instant::now());
             } else {
@@ -295,15 +310,17 @@ impl Online {
         if same && self.phase == Phase::Ready {
             self.try_auto_pick(ctx);
         } else {
-            self.search(kind, video, ctx);
+            self.search(kind, video, false, ctx);
         }
     }
 
     /// Searches once per video; asking again for the same video while a
-    /// search runs or after it answered does nothing (a failed one retries).
-    pub(super) fn search(&mut self, kind: &str, video: &str, ctx: &egui::Context) {
+    /// search runs or after it answered does nothing (a failed one retries,
+    /// and one somebody `asked` for comes after the player's own, which
+    /// does not wait for what tells the file from others).
+    pub(super) fn search(&mut self, kind: &str, video: &str, asked: bool, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
-        let Some(generation) = self.begin_search(kind, video) else {
+        let Some(generation) = self.begin_search(kind, video, asked) else {
             return;
         };
         let (kind, video) = (kind.trim().to_owned(), video.trim().to_owned());
@@ -330,7 +347,7 @@ impl Online {
             return Some(note);
         }
         match self.phase {
-            Phase::Failed => Some(UNAVAILABLE),
+            Phase::Failed if self.list.is_empty() => Some(UNAVAILABLE),
             Phase::Ready if self.matches().next().is_none() => Some(if self.language.is_some() {
                 NONE_IN_LANGUAGE
             } else {
@@ -343,9 +360,6 @@ impl Online {
     /// Rows for the sheet under the language filter: original index (for
     /// [`select`](Self::select)), label and whether the engine shows it.
     pub(super) fn results(&self) -> Vec<(usize, String, bool)> {
-        if self.phase != Phase::Ready {
-            return Vec::new();
-        }
         self.matches()
             .take(MAX_ROWS)
             .map(|(i, sub)| {
@@ -361,11 +375,15 @@ impl Online {
     pub(super) fn select(&mut self, index: usize, ctx: &egui::Context) {
         self.auto_pick = None;
         self.auto_label = None;
-        self.fetch_best(vec![index], ctx);
+        if self.fetches_any {
+            // What the player was choosing gives way, also where this one was among them.
+            self.cancel_fetch();
+        }
+        self.fetch_best(vec![index], Of::ThisOne, ctx);
     }
 
     /// Fetches the one of these rows (the best guess first) that fits the film best.
-    fn fetch_best(&mut self, rows: Vec<usize>, ctx: &egui::Context) {
+    fn fetch_best(&mut self, rows: Vec<usize>, of: Of, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
         let Some(index) = rows.first().copied() else {
             return;
@@ -376,6 +394,7 @@ impl Online {
         let offers = rows
             .into_iter()
             .filter_map(|row| offer(row, self.list.get(row)?));
+        self.fetches_any = of == Of::Any;
         let work = fetch::best(offers.collect(), self.said.clone());
         match Job::spawn(generation, ctx, work) {
             Some(job) => self.fetch_job = Some((index, job)),
@@ -387,7 +406,8 @@ impl Online {
         let Some(pick) = self.auto_pick.take() else {
             return;
         };
-        let mut rows = in_language(&self.list, &pick.lang_key, pick.forced_only);
+        let titles = &self.film.titles;
+        let mut rows = in_language(&self.list, &pick.lang_key, pick.forced_only, titles);
         if pick.forced_only {
             // Their few lines do not tell whether they fit.
             rows.truncate(1);
@@ -396,7 +416,7 @@ impl Online {
             return;
         }
         self.auto_label = Some((pick.lang_label, pick.forced_only));
-        self.fetch_best(rows, ctx);
+        self.fetch_best(rows, Of::Any, ctx);
     }
 
     /// Languages offered, most subtitles first; empty when there is only one.
@@ -431,7 +451,13 @@ impl Online {
     /// The file the engine holds has the foreign parts only.
     pub(super) fn holds_forced(&self) -> bool {
         let row = self.active.and_then(|i| self.list.get(i));
-        row.is_some_and(is_online_forced)
+        row.is_some_and(|r| is_online_forced(r, &self.film.titles))
+    }
+
+    /// The language code of the file the engine holds.
+    pub(super) fn active_language(&self) -> Option<&str> {
+        let row = self.active.and_then(|i| self.list.get(i))?;
+        Some(row.code.trim()).filter(|c| !c.is_empty())
     }
 
     /// The language filter in use.
@@ -477,7 +503,7 @@ impl Online {
 
     /// Starts a search unless the same video is already searched; returns
     /// the search's generation.
-    fn begin_search(&mut self, kind: &str, video: &str) -> Option<u64> {
+    fn begin_search(&mut self, kind: &str, video: &str, asked: bool) -> Option<u64> {
         let (kind, video) = (kind.trim(), video.trim());
         if video.is_empty() {
             return None;
@@ -486,7 +512,8 @@ impl Online {
             .key
             .as_ref()
             .is_some_and(|(k, v)| k == kind && v == video);
-        if same && matches!(self.phase, Phase::Searching | Phase::Ready) {
+        let anew = asked && !self.asked;
+        if same && matches!(self.phase, Phase::Searching | Phase::Ready) && !anew {
             return None;
         }
         if !same {
@@ -495,9 +522,11 @@ impl Online {
             self.language = None;
             self.cancel_fetch();
             self.active = None;
+            self.list.clear();
         }
+        // (The list there is stays until the new one is here.)
+        self.asked = asked;
         self.search_job = None;
-        self.list.clear();
         self.note = None;
         self.search_generation += 1;
         self.phase = Phase::Searching;
@@ -511,7 +540,7 @@ impl Online {
         self.search_job = None;
         match result {
             Ok(list) => {
-                self.list = list;
+                self.renew(list);
                 self.phase = Phase::Ready;
                 if self.language.is_none() {
                     // Start on the preferred language, named as the rows name it, when any
@@ -523,10 +552,36 @@ impl Online {
                     });
                 }
             }
-            Err(()) => {
-                self.list.clear();
-                self.phase = Phase::Failed;
+            // (What an earlier one found can still be had.)
+            Err(()) if !self.list.is_empty() => {
+                self.asked = false;
+                self.phase = Phase::Ready;
+                self.note = Some(UNAVAILABLE.into());
             }
+            Err(()) => self.phase = Phase::Failed,
+        }
+    }
+
+    /// Another list for the same film. The file on screen, or on its way there, keeps its row:
+    /// at the end where the new one does not have it.
+    fn renew(&mut self, list: Vec<OnlineSubtitle>) {
+        let old = std::mem::replace(&mut self.list, list);
+        let mut place = |row: usize| -> Option<usize> {
+            let sub = old.get(row)?;
+            let known = self.list.iter().position(|s| s.url == sub.url);
+            Some(known.unwrap_or_else(|| {
+                self.list.push(sub.clone());
+                self.list.len() - 1
+            }))
+        };
+        self.active = self.active.and_then(&mut place);
+        if let Some(confirm) = &mut self.confirm {
+            confirm.index = place(confirm.index).unwrap_or(confirm.index);
+        }
+        // One still being fetched would come back with a row of the old list.
+        if self.fetch_job.is_some() || self.ready.is_some() {
+            self.auto_label = None;
+            self.cancel_fetch();
         }
     }
 
@@ -570,6 +625,7 @@ impl Online {
     /// late answers are ignored.
     fn cancel_fetch(&mut self) {
         self.fetch_generation += 1;
+        self.fetches_any = false;
         self.fetch_job = None;
         self.ready = None;
         self.confirm = None;
@@ -697,13 +753,19 @@ fn offer(row: usize, sub: &OnlineSubtitle) -> Option<Offer> {
 
 /// The rows in a language (a key of `addons::LANGUAGES`): those with every line, or any where
 /// there is none of those; with `forced` those with the foreign parts only.
-fn in_language(list: &[OnlineSubtitle], key: &str, forced: bool) -> Vec<usize> {
+fn in_language(
+    list: &[OnlineSubtitle],
+    key: &str,
+    forced: bool,
+    titles: &[String],
+) -> Vec<usize> {
     let speaks = |sub: &OnlineSubtitle| {
         !sub.url.trim().is_empty()
             && crate::playback::config::track_speaks(&sub.code, &sub.language, key)
     };
     let all: Vec<usize> = (0..list.len()).filter(|i| speaks(&list[*i])).collect();
-    let (parts, full): (Vec<_>, Vec<_>) = (all.iter()).partition(|i| is_online_forced(&list[**i]));
+    let (parts, full): (Vec<_>, Vec<_>) =
+        (all.iter()).partition(|i| is_online_forced(&list[**i], titles));
     if forced {
         parts
     } else if full.is_empty() {
@@ -714,10 +776,15 @@ fn in_language(list: &[OnlineSubtitle], key: &str, forced: bool) -> Vec<usize> {
 }
 
 /// Those with every line in the first of `languages` (keys of `addons::LANGUAGES`) there are any in.
-pub(super) fn offers(list: &[OnlineSubtitle], languages: &[&str]) -> Vec<Offer> {
+/// `titles`: the film's names.
+pub(super) fn offers(
+    list: &[OnlineSubtitle],
+    languages: &[&str],
+    titles: &[String],
+) -> Vec<Offer> {
     let full = |key: &&str| -> Vec<Offer> {
-        (in_language(list, key, false).into_iter())
-            .filter(|i| !is_online_forced(&list[*i]))
+        (in_language(list, key, false, titles).into_iter())
+            .filter(|i| !is_online_forced(&list[*i], titles))
             .filter_map(|i| offer(i, &list[i]))
             .collect()
     };
@@ -725,13 +792,12 @@ pub(super) fn offers(list: &[OnlineSubtitle], languages: &[&str]) -> Vec<Offer> 
     found.find(|offers| !offers.is_empty()).unwrap_or_default()
 }
 
-/// Whether an online subtitle row advertises itself as forced / foreign-parts only.
-fn is_online_forced(sub: &OnlineSubtitle) -> bool {
-    crate::playback::config::is_forced_name(&sub.language)
-        || sub
-            .release
-            .as_deref()
-            .is_some_and(crate::playback::config::is_forced_name)
+/// Whether an online subtitle row advertises itself as forced / foreign-parts only. `titles`: what
+/// the film is called, which its release is too.
+fn is_online_forced(sub: &OnlineSubtitle, titles: &[String]) -> bool {
+    use crate::playback::config::{is_forced_name, is_forced_release};
+    let release = sub.release.as_deref();
+    is_forced_name(&sub.language) || release.is_some_and(|r| is_forced_release(r, titles))
 }
 
 /// The subtitle's language is exactly `query` (lower case).
@@ -813,7 +879,7 @@ mod tests {
 
     fn ready(list: Vec<OnlineSubtitle>) -> Online {
         let mut online = Online::default();
-        let generation = online.begin_search("movie", "tt0000001").unwrap();
+        let generation = online.begin_search("movie", "tt0000001", false).unwrap();
         online.finish_search(generation, Ok(list));
         online
     }
@@ -922,32 +988,32 @@ mod tests {
     #[test]
     fn searching_hides_rows_and_failure_is_a_fixed_status() {
         let mut online = Online::default();
-        let generation = online.begin_search("series", "tt0000001:1:2").unwrap();
+        let generation = online.begin_search("series", "tt0000001:1:2", false).unwrap();
         assert_eq!(online.status(), Some(SEARCHING));
         assert!(online.results().is_empty());
         online.finish_search(generation, Err(()));
         assert_eq!(online.status(), Some(UNAVAILABLE));
         // A failed search may be retried for the same video.
-        assert!(online.begin_search("series", "tt0000001:1:2").is_some());
+        assert!(online.begin_search("series", "tt0000001:1:2", false).is_some());
     }
 
     #[test]
     fn duplicate_searches_are_skipped() {
         let mut online = Online::default();
-        assert!(online.begin_search("movie", " ").is_none());
-        let first = online.begin_search("movie", "tt0000001").unwrap();
-        assert!(online.begin_search("movie", " tt0000001 ").is_none());
+        assert!(online.begin_search("movie", " ", false).is_none());
+        let first = online.begin_search("movie", "tt0000001", false).unwrap();
+        assert!(online.begin_search("movie", " tt0000001 ", false).is_none());
         online.finish_search(first, Ok(sample()));
-        assert!(online.begin_search("movie", "tt0000001").is_none());
+        assert!(online.begin_search("movie", "tt0000001", false).is_none());
         assert_eq!(online.results().len(), 5);
     }
 
     #[test]
     fn stale_search_answers_are_dropped() {
         let mut online = Online::default();
-        let old = online.begin_search("movie", "tt0000001").unwrap();
+        let old = online.begin_search("movie", "tt0000001", false).unwrap();
         online.set_language(Some("Italian".into()));
-        let new = online.begin_search("movie", "tt0000002").unwrap();
+        let new = online.begin_search("movie", "tt0000002", false).unwrap();
         assert_eq!(online.language(), None, "a new video clears the filter");
         online.finish_search(old, Ok(sample()));
         assert_eq!(online.status(), Some(SEARCHING));
@@ -987,7 +1053,7 @@ mod tests {
     fn a_new_video_cancels_its_downloads() {
         let mut online = ready(sample());
         let generation = online.begin_fetch(1).unwrap();
-        online.begin_search("movie", "tt0000002").unwrap();
+        online.begin_search("movie", "tt0000002", false).unwrap();
         online.finish_fetch(generation, 1, came(1, &local_file()));
         assert!(online.ready.is_none());
         assert!(online.confirm.is_none());
@@ -1214,7 +1280,7 @@ mod tests {
         assert!(online.ready.is_none());
         assert_eq!(online.status(), Some(LOAD_FAILED));
         let mut failed = Online::default();
-        let generation = failed.begin_search("movie", "tt0000001").unwrap();
+        let generation = failed.begin_search("movie", "tt0000001", false).unwrap();
         failed.finish_search(generation, Err(()));
         for status in [failed.status(), online.status()].into_iter().flatten() {
             assert!(!status.contains("://") && !status.contains("token"));
@@ -1250,7 +1316,7 @@ mod tests {
     fn finished_jobs_are_collected_by_generation() {
         let ctx = egui::Context::default();
         let mut online = Online::default();
-        let generation = online.begin_search("movie", "tt0000001").unwrap();
+        let generation = online.begin_search("movie", "tt0000001", false).unwrap();
         online.search_job = Job::spawn(generation, &ctx, async { Ok(sample()) });
         let deadline = Instant::now() + Duration::from_secs(5);
         while online.phase == Phase::Searching && Instant::now() < deadline {
@@ -1264,7 +1330,7 @@ mod tests {
     #[test]
     fn the_preferred_language_filters_a_fresh_search() {
         let mut online = Online::with_preferred(Some("english".into()));
-        let generation = online.begin_search("movie", "tt0000001").unwrap();
+        let generation = online.begin_search("movie", "tt0000001", false).unwrap();
         online.finish_search(generation, Ok(sample()));
         // Named as the rows name it.
         assert_eq!(online.language(), Some("English"));
@@ -1280,7 +1346,7 @@ mod tests {
     #[test]
     fn a_preferred_language_without_rows_lists_everything() {
         let mut online = Online::with_preferred(Some("Japanese".into()));
-        let generation = online.begin_search("movie", "tt0000001").unwrap();
+        let generation = online.begin_search("movie", "tt0000001", false).unwrap();
         online.finish_search(generation, Ok(sample()));
         assert_eq!(online.language(), None);
         assert_eq!(online.results().len(), sample().len());
@@ -1302,10 +1368,10 @@ mod tests {
             ..Default::default()
         });
         let mut online = Online::default();
-        let generation = online.begin_search("movie", "tt0000001").unwrap();
+        let generation = online.begin_search("movie", "tt0000001", false).unwrap();
         online.finish_search(generation, Ok(list));
         // Full search picks non-forced rows first.
-        let rows = |key: &str, forced: bool| in_language(&online.list, key, forced);
+        let rows = |key: &str, forced: bool| in_language(&online.list, key, forced, &[]);
         assert_eq!(rows("italian", false), [0, 2]);
         assert_eq!(rows("english", false), [1]);
         assert!(rows("japanese", false).is_empty());
@@ -1314,7 +1380,7 @@ mod tests {
         assert!(rows("italian", true).is_empty());
         // The last lines again are read in the first language there are full ones in.
         let offered = |languages: &[&str]| -> Vec<usize> {
-            offers(&online.list, languages)
+            offers(&online.list, languages, &[])
                 .iter()
                 .map(|o| o.row)
                 .collect()
@@ -1330,5 +1396,61 @@ mod tests {
         online.cancel_selection();
         assert!(online.auto_pick.is_none());
         assert!(online.auto_label.is_none());
+    }
+
+    /// Regression: "Search online" did nothing once the player's own search had ended, though that
+    /// one does not ask for what was made for this very file.
+    #[test]
+    fn a_search_by_hand_comes_after_the_players_own() {
+        let sub = |url: &str| OnlineSubtitle {
+            url: url.into(),
+            language: "Italian".into(),
+            ..Default::default()
+        };
+        let mut online = Online::default();
+        let own = online.begin_search("movie", "tt1", false).unwrap();
+        online.finish_search(own, Ok(vec![sub("https://x/a"), sub("https://x/b")]));
+        online.active = Some(1);
+        online.showing_external = true;
+        assert!(online.begin_search("movie", "tt1", false).is_none());
+        let by_hand = online.begin_search("movie", "tt1", true).unwrap();
+        // What was found stays until the answer is there; the file on screen keeps its row.
+        assert_eq!(online.results().len(), 2);
+        online.finish_search(by_hand, Ok(vec![sub("https://x/c"), sub("https://x/b")]));
+        assert_eq!(online.active, Some(1));
+        assert!(online.begin_search("movie", "tt1", true).is_none(), "once");
+        // Gone from the new list, it is kept at its end.
+        online.renew(vec![sub("https://x/c")]);
+        assert_eq!((online.active, online.list.len()), (Some(1), 2));
+        // Nobody answers: the old list is as good as before, and it can be asked for again.
+        online.asked = false;
+        let again = online.begin_search("movie", "tt1", true).unwrap();
+        online.finish_search(again, Err(()));
+        assert_eq!(online.results().len(), 2);
+        assert_eq!(online.status(), Some(UNAVAILABLE));
+        assert!(online.begin_search("movie", "tt1", true).is_some());
+    }
+
+    /// Regression: the row picked by hand was taken for the one the player had begun with, and
+    /// another could come up.
+    #[test]
+    fn a_pick_by_hand_goes_before_the_players_own() {
+        crate::init_test_backend();
+        let ctx = egui::Context::default();
+        let sub = |n: usize| OnlineSubtitle {
+            url: format!("http://127.0.0.1:1/{n}"),
+            ..Default::default()
+        };
+        let mut online = Online::default();
+        let own = online.begin_search("movie", "tt1", false).unwrap();
+        online.finish_search(own, Ok((0..3).map(sub).collect()));
+        online.fetch_best(vec![0, 1, 2], Of::Any, &ctx);
+        let players = online.fetch_generation;
+        online.select(0, &ctx);
+        assert!(online.fetch_generation > players && !online.fetches_any);
+        // The same one pressed twice is fetched once.
+        let ours = online.fetch_generation;
+        online.select(0, &ctx);
+        assert_eq!(online.fetch_generation, ours);
     }
 }

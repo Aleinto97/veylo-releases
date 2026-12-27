@@ -64,7 +64,7 @@ pub fn note_line(url: &str, per_sec: u64) {
         *written = Some((mbps, std::time::Instant::now()));
         let mbps = (mbps * 10.).round() / 10.;
         let text = json!({"mbps": mbps, "at": now_secs()}).to_string();
-        let _ = write_private_file(&line_path(), text.as_bytes());
+        write_soon(line_path(), text);
     }
 }
 

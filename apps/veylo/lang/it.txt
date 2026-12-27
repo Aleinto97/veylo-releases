@@ -1796,6 +1796,18 @@ Already available in Downloads.
 = È già nei Download.
 Download started.
 = Download iniziato.
+Download started, over mobile data.
+= Download avviato, con i dati mobili.
+This title is being downloaded already.
+= Questo titolo è già in download.
+Continue now
+= Continua adesso
+Paused while the film loads
+= In pausa mentre il film si carica
+Waiting for Wi-Fi
+= In attesa del Wi-Fi
+Downloaded episodes
+= Episodi scaricati
 Download unavailable.
 = Download non disponibile.
 This source could not be opened.
@@ -2134,8 +2146,8 @@ The download source is not answering (HTTP {status})
 = La fonte del download non risponde (HTTP {status})
 Download failed (HTTP {status})
 = Download non riuscito (HTTP {status})
-Download source returned partial or unexpected status (HTTP {})
-= La fonte ha dato una risposta parziale o inattesa (HTTP {})
+Download source returned partial or unexpected status (HTTP {status})
+= La fonte ha dato una risposta parziale o inattesa (HTTP {status})
 Connection interrupted
 = Connessione interrotta
 Download returned no data
@@ -2506,3 +2518,7 @@ Choose a file
 = Scegli un file
 Android has no file picker here.
 = Qui Android non ha un selettore di file.
+This source has only a short clip in the film’s place.
+= Questa fonte ha solo una breve clip al posto del film.
+The file beside the film
+= Il file accanto al film

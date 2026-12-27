@@ -704,12 +704,11 @@ impl VideoPresenter {
         drop(synced);
     }
 
-    /// How the player screen wants the layer's picture: its fit mode, and whether every
-    /// picture should wake the UI (subtitles on: they change with the pictures). Returns
-    /// whether the fit changed (one more frame places the layer).
+    /// How the player screen wants the layer's picture: its fit mode. Returns whether that
+    /// changed (one more frame places the layer).
     #[cfg(target_os = "macos")]
-    pub fn set_under_layer_view(&self, fit: FitMode, frame_wakes: bool) -> bool {
-        self.lock().mac.set_view(fit, frame_wakes)
+    pub fn set_under_layer_view(&self, fit: FitMode) -> bool {
+        self.lock().mac.set_view(fit)
     }
 
     /// What the video output is, in words: the path, zero-copy or copied, HDR or tone-mapped,

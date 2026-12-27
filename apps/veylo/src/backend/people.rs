@@ -87,7 +87,7 @@ pub(super) fn in_address(words: &str) -> String {
         })
         .collect()
 }
-async fn summary(wiki: &str, title: &str) -> Option<Value> {
+async fn summary(wiki: &str, title: &str) -> Option<std::sync::Arc<Value>> {
     if title.trim().is_empty() {
         return None;
     }

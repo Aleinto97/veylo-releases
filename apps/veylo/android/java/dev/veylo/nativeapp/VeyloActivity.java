@@ -64,7 +64,7 @@ public class VeyloActivity extends NativeActivity {
     /** Off the screen (Home, another app, the screen switched off): a film does not go on unseen. */
     @Override
     protected void onStop() {
-        VeyloPlayback.left();
+        VeyloPlayback.left(this);
         super.onStop();
     }
 

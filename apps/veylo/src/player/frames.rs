@@ -343,11 +343,15 @@ impl Frames {
         lines: impl FnOnce() -> Arc<Lines>,
     ) {
         let now = ctx.input(|i| i.time);
-        let phone = cfg!(target_os = "android") && !crate::is_tv();
-        if phone || now - self.looked < LOOK || !self.stills(source, ctx) {
+        if now - self.looked < LOOK {
             return;
         }
         self.looked = now;
+        self.leave(now);
+        let phone = cfg!(target_os = "android") && !crate::is_tv();
+        if phone || !self.stills(source, ctx) {
+            return;
+        }
         self.find_stops(lines());
         let Some(stills) = &self.stills else { return };
         let keys = stills.times();
@@ -381,6 +385,18 @@ impl Frames {
             drawn: ctx.input(|i| i.time),
             ahead: true,
         });
+    }
+    /// Nobody points at the bar any more: what was wanted there is not, or nothing would be made
+    /// ahead again, and what was shown there goes.
+    fn leave(&mut self, now: f64) {
+        let left = self.pointed.as_ref().is_some_and(|p| now - p.last > 0.5);
+        if left && !self.on_screen() {
+            self.pointed = None;
+            self.shown.clear();
+            if let Some(stills) = &self.stills {
+                stills.rest();
+            }
+        }
     }
     /// The row is gone, and what was kept for it.
     pub fn put_away(&mut self) {
@@ -434,7 +450,9 @@ impl Frames {
         let Some(row) = &self.row else {
             return false;
         };
-        let frame = row.places.frames[place];
+        let Some(frame) = row.places.frames.get(place).copied() else {
+            return false;
+        };
         if let Some(stills) = &self.stills {
             stills.go_to(frame);
         }

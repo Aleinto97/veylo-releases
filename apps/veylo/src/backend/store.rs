@@ -31,6 +31,11 @@ pub struct Settings {
     pub sub_bg: bool,
     /// Subtitle text color as CSS hex (default "#F2EFEA").
     pub sub_color: String,
+    /// The player's picture: brightness, contrast, saturation and gamma (-50..=50), and fine scaling.
+    pub picture_levels: [i8; 4],
+    pub picture_fine_scaling: bool,
+    /// How loud the player was left (1 is 100%). Of this device alone.
+    pub player_volume: f64,
     /// Dynamic range compression / dialogue boost for quiet 5.1/7.1 tracks on speakers.
     pub audio_night_mode: bool,
     /// The HDMI passthrough switch of earlier versions, kept so settings files and synced
@@ -194,6 +199,9 @@ impl Default for Settings {
             sub_pos: 100,
             sub_bg: false,
             sub_color: "#F2EFEA".into(),
+            picture_levels: [0; 4],
+            picture_fine_scaling: false,
+            player_volume: 1.0,
             audio_night_mode: false,
             audio_passthrough: false,
             hwdec_mode: "auto".into(),
@@ -281,6 +289,11 @@ fn parse_settings(v: &Value) -> Settings {
             .filter(|c| c.starts_with('#') && c.len() == 7)
             .unwrap_or("#F2EFEA")
             .to_owned(),
+        picture_levels: std::array::from_fn(|i| {
+            v["picture_levels"][i].as_i64().unwrap_or(0).clamp(-50, 50) as i8
+        }),
+        picture_fine_scaling: v["picture_fine_scaling"].as_bool().unwrap_or(false),
+        player_volume: v["player_volume"].as_f64().unwrap_or(1.0).clamp(0.05, 1.5),
         audio_night_mode: v["audio_night_mode"].as_bool().unwrap_or(false),
         audio_passthrough: v["audio_passthrough"].as_bool().unwrap_or(false),
         hwdec_mode: match v["hwdec_mode"].as_str() {
@@ -524,6 +537,9 @@ fn settings_json(settings: &Settings) -> Value {
         "sub_pos": settings.sub_pos.clamp(70, 100),
         "sub_bg": settings.sub_bg,
         "sub_color": settings.sub_color,
+        "picture_levels": settings.picture_levels,
+        "picture_fine_scaling": settings.picture_fine_scaling,
+        "player_volume": settings.player_volume.clamp(0.05, 1.5),
         "audio_night_mode": settings.audio_night_mode,
         "audio_passthrough": settings.audio_passthrough,
         "hwdec_mode": settings.hwdec_mode,
@@ -681,10 +697,16 @@ pub(super) fn forget_track_prefs() {
     }
 }
 
-pub fn load_track_pref(media_key: &str) -> Option<TrackPref> {
+/// The tracks chosen for a title before. IMDb's and Kitsu's ids mean the same whichever add-on it
+/// is opened from; another one only to the add-on that gave it.
+pub fn track_pref(m: &Media) -> Option<TrackPref> {
     ensure_track_prefs_loaded();
-    let guard = TRACK_PREFS.lock().ok()?;
-    guard.as_ref()?.get(media_key).cloned()
+    let own = {
+        let guard = TRACK_PREFS.lock().ok()?;
+        guard.as_ref()?.get(&m.key()).cloned()
+    };
+    let shared = m.id.starts_with("tt") || m.id.starts_with("kitsu:");
+    own.or_else(|| load_track_pref_for_title(&m.kind, &m.id).filter(|_| shared))
 }
 
 /// The remembered tracks for a title by its type and id, whichever add-on it was opened from
@@ -699,7 +721,8 @@ pub(super) fn load_track_pref_for_title(kind: &str, id: &str) -> Option<TrackPre
     guard
         .as_ref()?
         .iter()
-        .find(|(k, _)| k.starts_with(&prefix))
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .max_by_key(|(_, p)| p.at)
         .map(|(_, p)| p.clone())
 }
 

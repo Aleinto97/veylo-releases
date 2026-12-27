@@ -3,8 +3,8 @@
 //! With the controls down one press is enough: OK pauses, Left and Right scrub at once, and
 //! each brings the controls up; Up and Down only show them. They hide after [`IDLE`]. Then the
 //! seek bar has the remote: Left/Right scrub (the steps grow while a key is held), OK plays or
-//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Episodes, Speed, Picture) that
-//! each open their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next,
+//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Episodes, Speed, Sleep timer,
+//! Picture) that each open their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next,
 //! Start over) or, with none, hides the controls. A series has the next episode in front of the
 //! orbs, one press to the left of where Down lands. With the controls down OK takes the prompt and
 //! Back puts Up Next away. Play/Pause works at any time. Back hides the panel, then the controls,
@@ -147,6 +147,8 @@ pub(super) struct Now<'a> {
     /// The film ended and the episode after it is on offer: OK and Play go on to it, never
     /// back to the start of this one.
     pub next: bool,
+    /// The film ended.
+    pub ended: bool,
 }
 /// Seconds one step moves once the key has been held this long.
 fn step_secs(held: f64) -> f64 {
@@ -181,6 +183,7 @@ pub(super) fn orbs(a: &Avail) -> Vec<Orb> {
         (a.sources, Menu::Sources),
         (a.episodes, Menu::Episodes),
         (true, Menu::Speed),
+        (true, Menu::Sleep),
         (a.picture, Menu::Picture),
     ];
     let panels = panels.into_iter().filter(|(has, _)| *has);
@@ -230,9 +233,10 @@ impl Remote {
             if let Some(q) = self.ok_takes(false).or(next).filter(|_| p == Press::Ok) {
                 return vec![Out::Prompt(q)];
             }
-            // A film paused or moved in one press, not two.
+            // A film paused or moved in one press, not two. (At its end that would start it over:
+            // it only shows them.)
             match p {
-                Press::Ok => return vec![Out::Toggle, Out::Show],
+                Press::Ok if !n.ended => return vec![Out::Toggle, Out::Show],
                 Press::Left { repeat } | Press::Right { repeat } => {
                     let right = matches!(p, Press::Right { .. });
                     self.lit = None;
@@ -823,6 +827,7 @@ mod tests {
             places: None,
             time,
             next: false,
+            ended: false,
         }
     }
     fn remote(orbs: usize) -> Remote {
@@ -1059,7 +1064,13 @@ mod tests {
             pip: false,
             next: None,
         };
-        let panels = [Menu::Subtitles, Menu::Sources, Menu::Speed, Menu::Picture];
+        let panels = [
+            Menu::Subtitles,
+            Menu::Sources,
+            Menu::Speed,
+            Menu::Sleep,
+            Menu::Picture,
+        ];
         assert_eq!(orbs(&a), panels.map(Orb::Panel));
         // A series has the next episode in front of them.
         let series = Avail {

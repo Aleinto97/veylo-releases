@@ -38,6 +38,8 @@ impl std::fmt::Debug for SourceChoice {
 pub struct SourceChoices {
     list: Vec<Source>,
     current: Option<usize>,
+    /// The rows up to this one were tried, and did not open.
+    tried: Option<usize>,
 }
 
 impl std::fmt::Debug for SourceChoices {
@@ -71,6 +73,7 @@ impl SourceChoices {
         Self {
             list,
             current: None,
+            tried: None,
         }
     }
 
@@ -133,9 +136,16 @@ impl SourceChoices {
         Some(choice)
     }
 
-    /// The source after the current one, to fall back to when it fails; nothing is marked.
+    /// The source after the current one, to fall back to when it fails, and after those that did
+    /// not open before; nothing is marked.
     pub fn next(&self) -> Option<SourceChoice> {
-        self.choice(self.current.map_or(0, |i| i + 1))
+        let last = self.current.max(self.tried);
+        self.choice(last.map_or(0, |i| i + 1))
+    }
+
+    /// The rows up to `index` were tried in vain.
+    pub fn tried_to(&mut self, index: usize) {
+        self.tried = self.tried.max(Some(index));
     }
 
     /// The first source after row `index` that `want`s.
@@ -219,7 +229,7 @@ fn source_detail(s: &Source) -> String {
 fn file_name(s: &Source) -> Option<String> {
     let given = s.filename.rsplit(['/', '\\']).next().unwrap_or_default();
     let given = given.split(['?', '#']).next().unwrap_or_default();
-    if let Some(name) = safe_text(given, 96) {
+    if let Some(name) = release_text(given, 96) {
         return Some(name);
     }
     let url = url::Url::parse(&s.url).ok()?;
@@ -228,7 +238,7 @@ fn file_name(s: &Source) -> Option<String> {
     VIDEO_EXT
         .iter()
         .any(|e| last.to_ascii_lowercase().ends_with(e))
-        .then(|| safe_text(&last, 96))
+        .then(|| release_text(&last, 96))
         .flatten()
 }
 
@@ -259,6 +269,18 @@ fn safe_text(raw: &str, max: usize) -> Option<String> {
         || lower.contains("apikey")
         || lower.contains("api_key");
     if linkish || has_token_run(&line) {
+        return None;
+    }
+    one_line(&line, max)
+}
+
+/// The name of a release fit to show. Unlike other text it may well hold signs that links have too
+/// ("Deadpool.&.Wolverine", "...-GROUP@Site"); a link, or a key given with a name, is refused.
+fn release_text(raw: &str, max: usize) -> Option<String> {
+    let line = one_line(raw, usize::MAX)?;
+    let lower = line.to_ascii_lowercase();
+    let secret = ["://", "www.", "token=", "apikey", "api_key", "key=", "password="];
+    if secret.iter().any(|s| lower.contains(s)) || has_token_run(&line) {
         return None;
     }
     one_line(&line, max)
@@ -926,5 +948,41 @@ mod tests {
         assert_eq!(clips.rows()[0].label, "Trailer");
         assert!(!clips.has_alternatives());
         assert!(clips.next().is_none());
+    }
+
+    /// Regression: the rows of "Deadpool & Wolverine" all read "Torrentio".
+    #[test]
+    fn a_release_is_named_whatever_signs_are_in_it() {
+        for name in [
+            "Deadpool.&.Wolverine.2024.2160p.mkv",
+            "Fast & Furious (2009) [1080p].mkv",
+            "Film.2020.1080p-GROUP@Site.mkv",
+            "The.Token.2020.mkv",
+        ] {
+            let list = SourceChoices::from_sources([src("https://cdn.example/x", name)]);
+            assert_eq!(list.rows()[0].detail, name);
+        }
+        for name in ["www.site.example.mkv", "film apikey=abc.mkv", "x?token=1"] {
+            let list = SourceChoices::from_sources([src("https://cdn.example/x", name)]);
+            assert!(!list.rows()[0].detail.contains("key="), "{name}");
+        }
+    }
+
+    /// Regression: "Switch source" began again with the sources that had just failed.
+    #[test]
+    fn the_next_source_comes_after_those_that_failed() {
+        let one = |n: usize| src(&format!("https://a.invalid/{n}.mkv"), &format!("{n}.mkv"));
+        let mut list = SourceChoices::from_sources((0..7).map(one));
+        list.set_current(0);
+        let next = |l: &SourceChoices| l.next().map(|c| c.source.filename);
+        assert_eq!(next(&list).as_deref(), Some("1.mkv"));
+        list.tried_to(4);
+        assert_eq!(next(&list).as_deref(), Some("5.mkv"));
+        // Also once another one plays, and a shorter round does not take that back.
+        list.set_current(2);
+        list.tried_to(3);
+        assert_eq!(next(&list).as_deref(), Some("5.mkv"));
+        list.tried_to(6);
+        assert!(next(&list).is_none());
     }
 }

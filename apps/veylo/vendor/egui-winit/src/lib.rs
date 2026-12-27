@@ -1669,6 +1669,11 @@ fn key_from_named_key(named_key: winit::keyboard::NamedKey) -> Option<egui::Key>
         NamedKey::MediaPlayPause => Key::MediaPlayPause,
         // Veylo: a remote's Play key (without Pause) plays or pauses like Play/Pause.
         NamedKey::MediaPlay => Key::MediaPlayPause,
+        // Veylo: its other keys, which egui has none for. Rewind and Fast forward move as the arrows
+        // do (on an LG too); one that only pauses is a keyboard's Pause.
+        NamedKey::MediaPause => Key::Pause,
+        NamedKey::MediaRewind => Key::ArrowLeft,
+        NamedKey::MediaFastForward => Key::ArrowRight,
         // Veylo: a TV remote's channel keys (KEYCODE_CHANNEL_UP/DOWN) page like Page Up/Down;
         // the TV layout switches shelves with them and the player steps chapters.
         NamedKey::ChannelUp => Key::PageUp,

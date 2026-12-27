@@ -4549,6 +4549,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4708,6 +4714,7 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "log",
+ "ndk-sys",
  "open",
  "ort",
  "qrcode",
@@ -4723,6 +4730,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tokio",
+ "unicode-bidi",
  "unicode-normalization",
  "url",
  "veylo-http",

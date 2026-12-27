@@ -81,10 +81,36 @@ impl Saved {
             Self::Coming(job) => job.failed().map_or_else(|| coming_words(job), str::to_owned),
         }
     }
+    /// Which episode it is, where the title has several.
+    fn words(&self) -> &str {
+        match self {
+            Self::Here(d) => d.subtitle.trim(),
+            Self::Coming(job) => job.words.trim(),
+        }
+    }
+    /// The numbers of its season and episode, to list several in their order.
+    fn place(&self) -> Vec<i64> {
+        let video = match self {
+            Self::Here(d) => d.video_id.as_str(),
+            Self::Coming(job) => job.key.rsplit('|').next().unwrap_or_default(),
+        };
+        let parts = video.split(':').skip(1);
+        parts.filter_map(|p| p.parse().ok()).collect()
+    }
+    /// What can be done about it.
+    fn acts(&self) -> Vec<Act> {
+        match self {
+            Self::Here(_) => vec![Act::PlayDownload, Act::DeleteDownload],
+            Self::Coming(job) if job.failed().is_some() => {
+                vec![Act::RetryDownload, Act::DropDownload]
+            }
+            Self::Coming(_) => vec![Act::StopDownload],
+        }
+    }
 }
 /// How far a download on its way has come: "Downloading 34%".
 pub(super) fn coming_words(job: &backend::DownloadProgress) -> String {
-    use backend::DownloadState::{Failed, Running, Waiting};
+    use backend::DownloadState::{Failed, Held, Running, Waiting};
     match (&job.state, job.part()) {
         (Running, Some(part)) => {
             let percent = (part * 100.) as u32;
@@ -92,7 +118,15 @@ pub(super) fn coming_words(job: &backend::DownloadProgress) -> String {
         }
         (Running, None) => tr!("Downloading").into(),
         (Waiting, _) => tr!("Waiting for its turn").into(),
+        (Held(hold), _) => held_words(*hold).into(),
         (Failed(_), _) => tr!("Download stopped").into(),
+    }
+}
+/// What a download that stands still waits for.
+pub(super) fn held_words(hold: backend::Hold) -> &'static str {
+    match hold {
+        backend::Hold::Film => tr!("Paused while the film loads"),
+        backend::Hold::Metered => tr!("Waiting for Wi-Fi"),
     }
 }
 /// The same on its card, over the foot of the poster.
@@ -124,6 +158,8 @@ pub(super) fn coming(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum Act {
     Open,
+    /// Of a title that has several: which one.
+    Downloads,
     PlayDownload,
     DeleteDownload,
     StopDownload,
@@ -143,6 +179,7 @@ impl Act {
     fn label(self) -> &'static str {
         match self {
             Act::Open => tr!("Open"),
+            Act::Downloads => tr!("Downloaded episodes"),
             Act::PlayDownload => tr!("Play download"),
             Act::DeleteDownload => tr!("Delete download"),
             Act::StopDownload => tr!("Stop the download"),
@@ -188,14 +225,7 @@ impl Act {
 /// The actions a card offers, in the panel's order.
 fn acts_for(m: &Media, saved: Option<&Saved>, library: bool, goes_on: bool) -> Vec<Act> {
     let mut v = vec![Act::Open];
-    match saved {
-        Some(Saved::Here(_)) => v.extend([Act::PlayDownload, Act::DeleteDownload]),
-        Some(Saved::Coming(job)) if job.failed().is_some() => {
-            v.extend([Act::RetryDownload, Act::DropDownload]);
-        }
-        Some(Saved::Coming(_)) => v.push(Act::StopDownload),
-        None => {}
-    }
+    v.extend(saved.iter().flat_map(|s| s.acts()));
     if backend::in_progress(m) {
         v.push(Act::Forget);
     } else if goes_on {
@@ -223,7 +253,26 @@ pub(in crate::app) enum Menu {
         acts: Vec<Act>,
         panel: TvPanel,
     },
+    /// A title's downloads, where there are several.
+    Downloads {
+        film: Film,
+        list: Vec<Saved>,
+        /// The one chosen is played, if it is here; else what can be done about it is asked.
+        plays: bool,
+        panel: TvPanel,
+    },
     Sort(TvPanel),
+}
+fn downloads_panel(name: &str, list: &[Saved]) -> TvPanel {
+    let row = |s: &Saved| {
+        let named = Some(s.words()).filter(|w| !w.is_empty());
+        let row = Row::new(named.unwrap_or(name));
+        match s {
+            Saved::Here(_) => row,
+            Saved::Coming(job) => row.sub(coming_words(job)),
+        }
+    };
+    TvPanel::new(name, list.iter().map(row).collect())
 }
 fn card_panel(name: &str, acts: &[Act]) -> TvPanel {
     let rows = acts.iter().map(|a| Row::new(a.label())).collect();
@@ -260,9 +309,17 @@ impl App {
     pub(super) fn tv_menu_open(&mut self, film: Film, shelf: &str) {
         let library = self.on(Page::Library);
         let film = self.known(&film);
-        let saved = (shelf == DOWNLOADS).then(|| saved(&film)).flatten();
+        let mut list = match shelf {
+            DOWNLOADS => all_saved(&film),
+            _ => vec![],
+        };
+        let several = list.len() > 1;
+        let saved = list.pop().filter(|_| !several);
         let goes_on = self.going().iter().any(|m| same(m, &film));
-        let acts = acts_for(&film, saved.as_ref(), library, goes_on);
+        let mut acts = acts_for(&film, saved.as_ref(), library, goes_on);
+        if several {
+            acts.insert(1, Act::Downloads);
+        }
         let mut panel = card_panel(&film.title(), &acts);
         panel.note = saved.as_ref().map(Saved::note).unwrap_or_default();
         self.tv.menu = Some(Menu::Card {
@@ -274,7 +331,13 @@ impl App {
     }
     /// Do `a` for `film`, once it was asked about where it cannot be undone.
     pub(super) fn tv_do(&mut self, ctx: &Context, a: Act, film: Film, saved: Option<Saved>) {
-        match a.ask(&film.title()) {
+        // (Which episode of a series it is about.)
+        let words = saved.as_ref().map(Saved::words);
+        let name = match words.filter(|w| is_episodic(&film.kind) && !w.is_empty()) {
+            Some(words) => format!("{} {words}", film.title()),
+            None => film.title().into_owned(),
+        };
+        match a.ask(&name) {
             Some(ask) => {
                 tv_confirm::ask(ctx, ask);
                 self.tv.asking = Some((a, film, saved));
@@ -282,20 +345,32 @@ impl App {
             None => self.tv_act(ctx, a, film, saved),
         }
     }
-    /// Play a finished download of `m`, if this device has one.
-    pub(super) fn tv_play_download(&mut self, m: &Media) -> bool {
-        let Some(d) = backend::list_downloads()
-            .into_iter()
-            .find(|d| same(&d.media, m))
-        else {
+    /// Play a finished download of `m`, if this device has one; of several, the one chosen then.
+    pub(super) fn tv_play_download(&mut self, m: &Film) -> bool {
+        let list = all_saved(m);
+        if !list.iter().any(|s| matches!(s, Saved::Here(_))) {
             return false;
-        };
+        }
+        match list.as_slice() {
+            [Saved::Here(d)] => self.tv_play_entry(d),
+            _ => self.tv_downloads(m, list, true),
+        }
+        true
+    }
+    fn tv_play_entry(&mut self, d: &backend::DownloadEntry) {
         if d.path.is_file() {
-            self.play_download(&d);
+            self.play_download(d);
         } else {
             self.notify(tr!("That download is no longer on this device."));
         }
-        true
+    }
+    fn tv_downloads(&mut self, m: &Film, list: Vec<Saved>, plays: bool) {
+        self.tv.menu = Some(Menu::Downloads {
+            film: m.clone(),
+            panel: downloads_panel(&m.title(), &list),
+            list,
+            plays,
+        });
     }
     /// The open panel, drawn over the page.
     pub(super) fn tv_menu(&mut self, ctx: &Context) {
@@ -314,7 +389,21 @@ impl App {
         let mut close = false;
         let mut done: Option<(Act, Film, Option<Saved>)> = None;
         let mut sort: Option<usize> = None;
+        let mut picked: Option<(Film, Saved, bool)> = None;
         match self.tv.menu.as_mut() {
+            Some(Menu::Downloads {
+                film,
+                list,
+                plays,
+                panel,
+            }) => match panel.show(ctx, Id::unique("tv-downloads-menu"), &keys, lamp) {
+                Some(PanelOut::Chosen(i)) => {
+                    close = true;
+                    picked = list.get(i).map(|s| (film.clone(), s.clone(), *plays));
+                }
+                Some(PanelOut::Closed) => close = true,
+                None => {}
+            },
             Some(Menu::Card {
                 film,
                 saved,
@@ -357,13 +446,31 @@ impl App {
         if let Some((a, film, saved)) = done {
             self.tv_do(ctx, a, film, saved);
         }
+        match picked {
+            Some((_, Saved::Here(d), true)) => self.tv_play_entry(&d),
+            Some((film, saved, _)) => {
+                let acts = saved.acts();
+                let mut panel = card_panel(saved.words(), &acts);
+                panel.note = saved.note();
+                self.tv.menu = Some(Menu::Card {
+                    film,
+                    saved: Some(saved),
+                    acts,
+                    panel,
+                });
+            }
+            None => {}
+        }
     }
     /// Do a card's action.
     fn tv_act(&mut self, ctx: &Context, a: Act, film: Film, saved: Option<Saved>) {
         match a {
             Act::Open => self.open(film),
+            Act::Downloads => self.tv_downloads(&film, all_saved(&film), false),
             Act::PlayDownload => {
-                self.tv_play_download(&film);
+                if let Some(Saved::Here(d)) = &saved {
+                    self.tv_play_entry(d);
+                }
             }
             Act::DeleteDownload => {
                 if let Some(Saved::Here(d)) = saved {
@@ -398,12 +505,13 @@ impl App {
         ctx.request_repaint();
     }
 }
-/// Where the download of `m` stands on this device.
-pub(super) fn saved(m: &Media) -> Option<Saved> {
-    let coming = backend::active_downloads().into_iter();
-    let here = backend::list_downloads().into_iter();
-    let coming = coming.map(Saved::Coming).find(|s| s.is_of(m));
-    coming.or_else(|| here.map(Saved::Here).find(|s| s.is_of(m)))
+/// All the downloads of `m`, on their way and finished: a series in the order of its episodes.
+fn all_saved(m: &Media) -> Vec<Saved> {
+    let coming = backend::active_downloads().into_iter().map(Saved::Coming);
+    let here = backend::list_downloads().into_iter().map(Saved::Here);
+    let mut list: Vec<Saved> = coming.chain(here).filter(|s| s.is_of(m)).collect();
+    list.sort_by_cached_key(Saved::place);
+    list
 }
 impl Saved {
     fn is_of(&self, m: &Media) -> bool {
@@ -475,6 +583,7 @@ mod tests {
             title: "x".into(),
             subtitle: String::new(),
             path: "x.mkv".into(),
+            captions: None,
             bytes: 1,
             downloaded_at: 0,
         });
@@ -502,6 +611,7 @@ mod tests {
             key: "x".into(),
             media: m.clone(),
             title: "x".into(),
+            words: String::new(),
             downloaded,
             total: Some(1000),
             state,
@@ -514,5 +624,42 @@ mod tests {
         assert!(failed.contains(&Act::RetryDownload) && failed.contains(&Act::DropDownload));
         assert!(!failed.contains(&Act::StopDownload));
         assert_eq!(Saved::Coming(job(Failed("no space".into()), 0)).note(), "no space");
+    }
+
+    /// Regression: of several episodes downloaded on a television only the last one could be
+    /// played or deleted.
+    #[test]
+    fn every_downloaded_episode_can_be_reached() {
+        let m = film("series", "tt1", 2000);
+        let entry = |video: &str, words: &str| {
+            Saved::Here(backend::DownloadEntry {
+                key: format!("{}|{video}", m.key()),
+                media: (*m).clone(),
+                video_id: video.into(),
+                title: "Show".into(),
+                subtitle: words.into(),
+                path: "x.mkv".into(),
+                captions: None,
+                bytes: 1,
+                downloaded_at: 0,
+            })
+        };
+        let coming = Saved::Coming(backend::DownloadProgress {
+            key: format!("{}|tt1:1:2", m.key()),
+            media: m.clone(),
+            title: "Show".into(),
+            words: "S1 E2".into(),
+            downloaded: 340,
+            total: Some(1000),
+            state: backend::DownloadState::Running,
+        });
+        let mut list = vec![entry("tt1:1:10", "S1 E10"), coming, entry("tt1:1:1", "S1 E1")];
+        list.sort_by_cached_key(Saved::place);
+        let panel = downloads_panel("Show", &list);
+        let rows: Vec<(&str, &str)> =
+            (panel.rows.iter().map(|r| (r.label.as_str(), r.sub.as_str()))).collect();
+        assert_eq!(rows, [("S1 E1", ""), ("S1 E2", "Downloading 34%"), ("S1 E10", "")]);
+        assert_eq!(list[0].acts(), [Act::PlayDownload, Act::DeleteDownload]);
+        assert_eq!(list[1].acts(), [Act::StopDownload]);
     }
 }

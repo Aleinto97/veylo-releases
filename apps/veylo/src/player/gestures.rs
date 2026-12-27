@@ -18,6 +18,10 @@ pub(super) const DOUBLE_TAP: f64 = 0.32;
 pub(super) const SCRUB_SPAN: f64 = 120.;
 /// Volume a drag over the whole height changes.
 pub(super) const VOLUME_SPAN: f64 = 1.;
+/// Presses this near to the top or the foot of the screen are the way to the system's own bars, and
+/// those this near to a side its Back: no drag of ours begins there.
+pub(super) const SYSTEM_EDGE: f32 = 32.;
+pub(super) const SYSTEM_SIDE: f32 = 24.;
 /// Software brightness range of the dim overlay.
 pub(super) const BRIGHTNESS_MIN: f32 = 0.25;
 pub(super) const BRIGHTNESS_MAX: f32 = 1.;
@@ -76,6 +80,20 @@ struct Press {
     rect: Rect,
     drag: Option<DragKind>,
     last: Pos2,
+    /// It is the system's gesture, not ours: nothing comes of it.
+    not_ours: bool,
+}
+impl Press {
+    /// Whether a drag of this `kind` that began here belongs to the system.
+    fn from_the_edge(&self, kind: DragKind) -> bool {
+        let (o, r) = (self.origin, self.rect);
+        match kind {
+            DragKind::Scrub => o.x < r.left() + SYSTEM_SIDE || o.x > r.right() - SYSTEM_SIDE,
+            DragKind::Volume | DragKind::Brightness => {
+                o.y < r.top() + SYSTEM_EDGE || o.y > r.bottom() - SYSTEM_EDGE
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +127,7 @@ impl Gestures {
                 rect,
                 drag: None,
                 last: p,
+                not_ours: false,
             });
         }
     }
@@ -135,17 +154,22 @@ impl Gestures {
         let press = self.press.as_mut()?;
         press.last = p;
         let d = p - press.origin;
+        if press.not_ours {
+            return None;
+        }
         if press.drag.is_none() {
             if d.length() <= TAP_SLOP {
                 return None;
             }
-            press.drag = Some(if d.x.abs() > d.y.abs() {
+            let kind = if d.x.abs() > d.y.abs() {
                 DragKind::Scrub
             } else if press.origin.x >= press.rect.center().x {
                 DragKind::Volume
             } else {
                 DragKind::Brightness
-            });
+            };
+            press.not_ours = press.from_the_edge(kind);
+            press.drag = Some(kind).filter(|_| !press.not_ours);
             // A drag breaks any double tap or seek run.
             self.last_tap = None;
             self.run = None;
@@ -168,8 +192,8 @@ impl Gestures {
                 done: true,
             });
         }
-        if t - press.at > TAP_MAX {
-            // A long press without movement: nothing.
+        if t - press.at > TAP_MAX || press.not_ours {
+            // A long press without movement, or the system's own gesture: nothing.
             self.last_tap = None;
             return None;
         }
@@ -481,5 +505,31 @@ mod tests {
         assert_eq!(ripple_label(true, 1, 10.), "+10 s");
         assert_eq!(ripple_label(false, 3, 10.), "-30 s");
         assert_eq!(ripple_label(false, 0, 10.), "-10 s");
+    }
+
+    /// Regression: pulling the status bar down over a film turned its volume down.
+    #[test]
+    fn a_swipe_from_the_edge_is_the_systems() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 400.));
+        let drag = |from: Pos2, to: Pos2| {
+            let mut g = Gestures::default();
+            g.press(from, 0., rect);
+            let moved = g.moved(to);
+            // Moving on makes nothing of it either, and lifting is no tap.
+            assert!(moved.is_some() || g.moved(to + egui::vec2(9., 9.)).is_none());
+            (moved.is_some(), g.release(0.1).is_some())
+        };
+        let at = |x: f32, y: f32| egui::pos2(x, y);
+        for (from, to) in [
+            (at(700., 4.), at(700., 160.)),
+            (at(200., 396.), at(200., 240.)),
+            (at(3., 200.), at(120., 200.)),
+            (at(897., 200.), at(700., 200.)),
+        ] {
+            assert_eq!(drag(from, to), (false, false), "{from:?}");
+        }
+        // Along the top a drag still moves the film, and down the side it sets the volume.
+        assert_eq!(drag(at(400., 10.), at(600., 12.)), (true, true));
+        assert_eq!(drag(at(890., 200.), at(890., 100.)), (true, true));
     }
 }

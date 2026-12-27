@@ -77,6 +77,10 @@ impl Alone {
         }
         (self.touched, self.before, self.episodes) = (at, 0., 0);
     }
+    /// The film was sent `by` seconds on or back: that way did not run with nobody there.
+    fn sent(&mut self, by: f64) {
+        self.touched += by;
+    }
     /// The film goes on: whoever was roused is awake after a while, or has gone back to where
     /// they remember it.
     fn goes_on(&mut self, at: f64) {
@@ -90,8 +94,9 @@ fn just_roused(from: f64, at: f64) -> bool {
 /// A session's own part of it.
 pub(super) struct Moments {
     pub alone: Alone,
-    /// Where its last picture was taken.
+    /// Where its last picture was taken, and where the next one was due last.
     last: f64,
+    asked: f64,
     busy: Arc<AtomicBool>,
     /// Where the film stopped by itself with nobody there.
     asleep: Option<f64>,
@@ -107,6 +112,7 @@ impl Moments {
         Self {
             alone: Alone::begin(at),
             last: at,
+            asked: at,
             busy: Arc::default(),
             asleep: None,
             ended: None,
@@ -122,6 +128,10 @@ impl Moments {
     /// Nobody has been there for a while: another episode would play to an empty room.
     pub fn tired(&self, at: f64) -> bool {
         self.alone.episodes >= IN_A_ROW && self.alone.secs(at) >= TIRED
+    }
+    /// The film goes to `to` from `from` now, by somebody's hand or over an intro.
+    pub fn sent(&mut self, from: f64, to: f64) {
+        self.alone.sent(to - from);
     }
     /// The sleep timer stops the film at `at`.
     pub fn dozed(&mut self, at: f64) {
@@ -175,7 +185,13 @@ impl Moments {
         if (at - self.last).abs() > EVERY + 30. || at < self.last {
             self.last = at;
         }
-        at - self.last >= EVERY
+        let since = self.last.max(if self.asked > at { 0. } else { self.asked });
+        let due = at - since >= EVERY;
+        if due {
+            // Once, whatever comes of it: a film may have no pictures to take.
+            self.asked = at;
+        }
+        due
     }
     /// Whether the picture where the film stands is still to be taken.
     pub fn missing(&self, at: f64) -> bool {
@@ -443,5 +459,34 @@ mod tests {
         // Pixels that are not square are made so.
         let wide = Seen::of(&frame(360, 288, (64, 45), |_| 120));
         assert_eq!(wide.image.dimensions(), (512, 288));
+    }
+
+    /// Regression: with a film that has no pictures to take, or in its credits, the trail was
+    /// written anew every two seconds.
+    #[test]
+    fn a_picture_is_due_once_every_two_minutes() {
+        let mut m = Moments::begin(0.);
+        assert_eq!((0..600).filter(|s| m.due(f64::from(*s))).count(), 4);
+        // Sent elsewhere it is counted anew from there.
+        assert!(!m.due(3000.) && !m.due(3100.) && m.due(3120.));
+    }
+
+    /// Regression: a jump of forty minutes counted as forty minutes nobody had seen.
+    #[test]
+    fn a_jump_is_no_time_spent_alone() {
+        let mut a = Alone::begin(0.);
+        a.touch(600.);
+        a.sent(2400.);
+        assert_eq!(a.secs(3010.), 10.);
+        // Back again too.
+        a.sent(-2400.);
+        assert_eq!(a.secs(620.), 20.);
+        // Who was roused and goes back to what they remember is awake.
+        let mut a = Alone::begin(0.);
+        a.touch(LONG + 100.);
+        assert!(a.roused.is_some());
+        a.sent(-900.);
+        a.goes_on(LONG - 800.);
+        assert!(a.roused.is_none());
     }
 }

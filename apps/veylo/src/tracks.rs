@@ -230,7 +230,8 @@ fn dv_profile(record: &[u8]) -> Option<u8> {
 }
 
 /// Whether a stream has more than 8 bits (or, in H.264, colours finer than decoders take), from its
-/// configuration record: `avcC`, `hvcC`, `av1C` or `vpcC`, which Matroska keeps without a box.
+/// configuration record: `avcC`, `hvcC` or `av1C`, which Matroska keeps without a box, or `vpcC`,
+/// in whose place it has a list of what WebM says of VP9 (a number, a length, a value).
 fn ten_bit(codec: &str, record: &[u8]) -> Option<bool> {
     let byte = |i: usize| record.get(i).copied();
     match codec {
@@ -239,6 +240,11 @@ fn ten_bit(codec: &str, record: &[u8]) -> Option<bool> {
         // Main 10, or the depth of its brightness.
         "hevc" => (record.len() > 21).then(|| Some(byte(1)? & 0x1f == 2 || byte(17)? & 7 > 0))?,
         "av1" => (byte(0)? == 0x81).then(|| Some(byte(2)? & 0x40 != 0))?,
+        "vp9" if byte(0)? == 1 && byte(1)? == 1 && record.len() % 3 == 0 => {
+            // 1: the profile, of which 2 and 3 are the fine ones; 3: the bits.
+            let mut said = record.chunks_exact(3).map(|p| (p[0], p[2]));
+            Some(said.any(|(what, v)| what == 1 && v >= 2 || what == 3 && v > 8))
+        }
         "vp9" => Some(byte(6)? >> 4 > 8),
         _ => None,
     }
@@ -1731,5 +1737,17 @@ mod tests {
         let tracks = tracks.expect("real tail moov found past decoy");
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].lang, "ita");
+    }
+
+    /// Regression: a 10-bit VP9 file in Matroska or WebM was taken for an 8-bit one.
+    #[test]
+    fn the_bits_of_vp9_are_read_as_each_container_writes_them() {
+        assert_eq!(ten_bit("vp9", &[1, 1, 2, 2, 1, 50, 3, 1, 10, 4, 1, 1]), Some(true));
+        assert_eq!(ten_bit("vp9", &[1, 1, 2]), Some(true), "a profile with more than 8 bits");
+        assert_eq!(ten_bit("vp9", &[1, 1, 0, 2, 1, 41, 3, 1, 8, 4, 1, 1]), Some(false));
+        // An MP4's own box.
+        assert_eq!(ten_bit("vp9", &[1, 0, 0, 0, 2, 51, 0xA0, 9, 16, 9, 0, 0]), Some(true));
+        assert_eq!(ten_bit("vp9", &[1, 0, 0, 0, 0, 41, 0x80, 2, 2, 2, 0, 0]), Some(false));
+        assert_eq!(ten_bit("vp9", &[]), None);
     }
 }

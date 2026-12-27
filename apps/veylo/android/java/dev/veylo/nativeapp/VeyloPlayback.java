@@ -51,11 +51,20 @@ public final class VeyloPlayback {
         });
     }
 
-    /** The activity is not on the screen any more, not even as a small window. */
-    static void left() {
+    /**
+     * The activity is not on the screen any more, not even as a small window. A film a call had
+     * paused does not go on by itself now either: it would be heard from nowhere.
+     */
+    static void left(Activity activity) {
+        interrupted = false;
         if (plays) {
-            interrupted = false;
             ask(false);
+            return;
+        }
+        try {
+            sound(activity, PAUSED);
+        } catch (Throwable ignored) {
+            // Other apps keep waiting for the sound until the film is closed.
         }
     }
 

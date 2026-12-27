@@ -85,7 +85,7 @@ impl DirectPump {
     /// When the interface looks again after a picture on the layer: at once (`None`) for the
     /// first one and when the captions changed, else at the next [`LOOK_EVERY`].
     fn next_look(&mut self) -> Option<Duration> {
-        let caption = caption_of(&self.state.state_arc());
+        let caption = super::caption_of(&self.state.state_arc());
         (self.caption.replace(caption) == Some(caption)).then_some(LOOK_EVERY)
     }
 
@@ -145,18 +145,6 @@ impl DirectPump {
             }
         }
     }
-}
-
-/// A number for the captions shown now.
-fn caption_of(s: &EngineState) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    s.subtitle_bitmap_id.hash(&mut h);
-    s.subtitle_text.hash(&mut h);
-    for region in &s.subtitle_regions {
-        region.text.hash(&mut h);
-    }
-    h.finish()
 }
 
 /// One player session's link to the layer.

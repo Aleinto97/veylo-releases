@@ -10,7 +10,7 @@
 //! setting (zoom, sharpening, HDR) is carried through untouched.
 use egui::{self, Color32 as C};
 use veylo_player::render::VideoRenderSettings;
-use veylo_player::SubtitlePlacement;
+use veylo_player::{StyledSubtitle, SubtitlePlacement, SubtitleSpan};
 
 /// One press of a picture stepper, on the shared `-50..=50` scale.
 pub const PICTURE_STEP: i8 = 5;
@@ -112,7 +112,6 @@ impl CaptionColor {
         }
     }
 
-    #[cfg(test)]
     pub fn hex(self) -> &'static str {
         match self {
             CaptionColor::Bone => "#F2EFEA",
@@ -198,6 +197,33 @@ pub struct Captions {
     pub color: CaptionColor,
 }
 
+impl Captions {
+    /// What was chosen before, on this device or another. (Every settings file written before
+    /// anybody could choose here says the same of them: that is no choice.)
+    pub fn from_settings(s: &crate::backend::Settings) -> Self {
+        let hex = |c: &CaptionColor| c.hex().eq_ignore_ascii_case(&s.sub_color);
+        let unasked = crate::backend::Settings::default();
+        let same = (s.sub_scale, s.sub_pos, s.sub_bg) == (unasked.sub_scale, unasked.sub_pos, unasked.sub_bg);
+        if same && s.sub_color == unasked.sub_color {
+            return Self::default();
+        }
+        let step = f64::from(CAPTION_SIZE_STEP);
+        let size = ((s.sub_scale * 100. / step).round() * step) as u16;
+        Self {
+            size_pct: size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX),
+            position: s.sub_pos.clamp(CAPTION_POSITION_MIN.into(), CAPTION_POSITION_MAX.into()) as u8,
+            boxed: s.sub_bg,
+            color: CaptionColor::ALL.into_iter().find(hex).unwrap_or_default(),
+        }
+    }
+    pub fn write_to(&self, s: &mut crate::backend::Settings) {
+        s.sub_scale = f64::from(self.size_pct) / 100.;
+        s.sub_pos = self.position.into();
+        s.sub_bg = self.boxed;
+        s.sub_color = self.color.hex().to_owned();
+    }
+}
+
 impl Default for Captions {
     /// The player's original look: white text on a dark box, 35 px above the bottom.
     fn default() -> Self {
@@ -242,6 +268,34 @@ pub struct Appearance {
 }
 
 impl Appearance {
+    /// What was chosen before.
+    pub fn from_settings(s: &crate::backend::Settings) -> Self {
+        let mut picture = Picture {
+            high_quality_scaling: s.picture_fine_scaling,
+            ..Picture::default()
+        };
+        for (a, saved) in Adjust::ALL.into_iter().zip(s.picture_levels) {
+            let (lo, hi) = a.range();
+            *picture.level_mut(a) = saved.clamp(lo, hi);
+        }
+        Self {
+            picture,
+            captions: Captions::from_settings(s),
+        }
+    }
+    /// Keeps what `effect` says was changed.
+    pub fn keep(&self, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Picture => drop(crate::backend::update_settings(|s| {
+                s.picture_levels = Adjust::ALL.map(|a| self.picture.level(a));
+                s.picture_fine_scaling = self.picture.high_quality_scaling;
+            })),
+            Effect::Captions => {
+                drop(crate::backend::update_settings(|s| self.captions.write_to(s)));
+            }
+        }
+    }
     /// Renderer settings from neutral defaults plus the picture levels.
     #[cfg(test)]
     pub fn video(&self) -> VideoRenderSettings {
@@ -364,12 +418,14 @@ const BASE_GAP: f32 = 35.;
 
 impl Captions {
     /// Font size for a picture `rect`: the original `3.9 %` of its height (17..=40 px) times
-    /// the size, but never taller than a tenth of a small window.
+    /// the size, but never taller than a tenth of a small window. Held upright, a phone shows the
+    /// film no higher than its width lets it: the letters are measured by that.
     pub fn font_size(&self, rect: egui::Rect) -> f32 {
-        let base = (rect.height() * 0.039).clamp(17., 40.);
+        let high = rect.height().min(rect.width() * 9. / 16.);
+        let base = (high * 0.039).clamp(17., 40.);
         let scaled =
             base * f32::from(self.size_pct.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX)) / 100.;
-        scaled.min((rect.height() * 0.1).max(12.))
+        scaled.min((high * 0.1).max(12.))
     }
 
     /// Gap between the caption's bottom and the picture's bottom with no controls showing.
@@ -410,28 +466,42 @@ impl Captions {
     /// Paints a plain text caption over the picture `rect`, above controls `lift` tall.
     /// Returns the area covered (box included).
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, text: &str, lift: f32) -> egui::Rect {
+        let plain = SubtitleSpan {
+            text: text.to_owned(),
+            ..SubtitleSpan::default()
+        };
+        self.paint_line(ui, rect, &[plain], lift)
+    }
+    fn paint_line(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        spans: &[SubtitleSpan],
+        lift: f32,
+    ) -> egui::Rect {
         let wrap = self.wrap_width(rect, rect.width());
-        self.paint_with(ui, rect, text, egui::Align::Center, wrap, |size| {
+        self.paint_with(ui, rect, spans, egui::Align::Center, wrap, |size| {
             // Room for the 5 px box margin on every side.
             self.origin(rect.shrink(5.), size, lift)
         })
     }
 
-    /// Paints a caption where its subtitle asked to be: the `\an` anchor, an explicit position
-    /// and margins ([`SubtitlePlacement`]), measured on the displayed `picture` (the window
-    /// `rect` is the area the caption may not leave). A default bottom-centre placement is
-    /// painted by [`Captions::paint`], so the viewer's position setting still applies to it.
+    /// Paints a caption as its subtitle asked for: its italics and colours, and where it is to be,
+    /// by the `\an` anchor, an explicit position and margins ([`SubtitlePlacement`]), measured on
+    /// the displayed `picture` (the window `rect` is the area the caption may not leave). One at
+    /// the bottom centre without more is painted like [`Captions::paint`], so the viewer's position
+    /// setting still applies to it. The controls take `lift` at the foot and `head` at the top.
     pub fn paint_placed(
         &self,
         ui: &egui::Ui,
         rect: egui::Rect,
         picture: egui::Rect,
-        text: &str,
-        placement: &SubtitlePlacement,
-        lift: f32,
+        cue: &StyledSubtitle,
+        (lift, head): (f32, f32),
     ) -> egui::Rect {
+        let placement = &cue.placement;
         if is_plain_bottom(placement) {
-            return self.paint(ui, rect, text, lift);
+            return self.paint_line(ui, rect, &cue.spans, lift);
         }
         let halign = match placement.horizontal() {
             0 => egui::Align::Min,
@@ -440,8 +510,8 @@ impl Captions {
         };
         let sides = (placement.margin_l + placement.margin_r).clamp(0., 0.5);
         let wrap = self.wrap_width(rect, picture.width() * (1. - sides));
-        self.paint_with(ui, rect, text, halign, wrap, |size| {
-            self.placed_origin(rect, picture, size, placement, lift)
+        self.paint_with(ui, rect, &cue.spans, halign, wrap, |size| {
+            self.placed_origin(rect, picture, size, placement, (lift, head))
         })
     }
 
@@ -452,16 +522,18 @@ impl Captions {
 
     /// Top-left corner of a caption of `size` for `placement` on `picture`, inside `rect`
     /// (with the box margin). Without an explicit position the anchor's edges are the picture's,
-    /// less the margins; a bottom anchor without a margin keeps the viewer's position setting.
+    /// less the margins, and a bottom one is moved by what the viewer moved captions by. Where the
+    /// controls are up it stands clear of them.
     pub fn placed_origin(
         &self,
         rect: egui::Rect,
         picture: egui::Rect,
         size: egui::Vec2,
         placement: &SubtitlePlacement,
-        lift: f32,
+        (lift, head): (f32, f32),
     ) -> egui::Pos2 {
-        let lift = if lift.is_finite() { lift.max(0.) } else { 0. };
+        let tall = |v: f32| if v.is_finite() { v.max(0.) } else { 0. };
+        let (lift, head) = (tall(lift), tall(head));
         let col = placement.horizontal();
         // Rows from the bottom: 0 bottom, 1 middle, 2 top.
         let row = (placement.anchor.clamp(1, 9) - 1) / 3;
@@ -499,14 +571,9 @@ impl Captions {
                     1 => picture.center().y - size.y / 2.,
                     _ => {
                         let under = if placement.margin_v > 0. {
-                            margin_v.max(EDGE)
+                            (margin_v + self.gap(rect) - BASE_GAP).max(EDGE)
                         } else {
                             self.gap(rect)
-                        };
-                        let under = if lift > 0. {
-                            under.max(BASE_GAP + lift)
-                        } else {
-                            under
                         };
                         picture.bottom() - under - size.y
                     }
@@ -514,6 +581,14 @@ impl Captions {
                 (x, y)
             }
         };
+        // Out of the way of the bars, whichever half it is in.
+        if y + size.y / 2. >= rect.center().y {
+            if lift > 0. {
+                y = y.min(rect.bottom() - lift - BASE_GAP - size.y);
+            }
+        } else if head > 0. {
+            y = y.max(rect.top() + head);
+        }
         // Never leave the window.
         let inner = rect.shrink(5.);
         let (min, max) = (
@@ -529,20 +604,22 @@ impl Captions {
         &self,
         ui: &egui::Ui,
         rect: egui::Rect,
-        text: &str,
+        spans: &[SubtitleSpan],
         halign: egui::Align,
         wrap: f32,
         origin: impl FnOnce(egui::Vec2) -> egui::Pos2,
     ) -> egui::Rect {
         let painter = ui.painter();
         let color = self.color.color();
-        let mut job = egui::text::LayoutJob::simple(
-            text.to_owned(),
-            egui::FontId::proportional(self.font_size(rect)),
-            color,
-            wrap,
-        );
-        job.halign = halign;
+        let mut job = self.job(spans, self.font_size(rect));
+        if job.text.trim().is_empty() {
+            return egui::Rect::NOTHING;
+        }
+        (job.halign, job.wrap.max_width) = (halign, wrap);
+        let job = super::rtl::in_order(job, |text, format| {
+            let word = egui::text::LayoutJob::single_section(text.to_owned(), format.clone());
+            painter.layout_job(word).size().x
+        });
         let galley = painter.layout_job(job);
         let size = galley.size();
         let at = origin(size);
@@ -576,6 +653,41 @@ impl Captions {
         painter.galley(draw_at, galley, color);
         area
     }
+}
+
+impl Captions {
+    /// `spans` as their script draws them, in the viewer's colour where it names none of its own.
+    fn job(&self, spans: &[SubtitleSpan], size: f32) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob::default();
+        for span in spans {
+            let color = match span.color_rgba.map(u32::to_be_bytes) {
+                // Hidden on purpose.
+                Some([.., 0]) => continue,
+                Some([r, g, b, _]) => own_color(r, g, b).unwrap_or(self.color.color()),
+                None => self.color.color(),
+            };
+            let line = if span.underline { (size / 16.).max(1.) } else { 0. };
+            let format = egui::TextFormat {
+                font_id: match span.bold {
+                    true => crate::glass::strong(size),
+                    false => egui::FontId::proportional(size),
+                },
+                color,
+                italics: span.italic,
+                underline: egui::Stroke::new(line, color),
+                ..Default::default()
+            };
+            job.append(&span.text, 0., format);
+        }
+        job
+    }
+}
+/// The colour a script asks for, if that is one: white is what every script writes, and what is all
+/// but black was made to stand on a light edge, not in our box.
+fn own_color(r: u8, g: u8, b: u8) -> Option<C> {
+    let white = r.min(g).min(b) >= 0xF0;
+    let dark = r.max(g).max(b) < 0x60;
+    (!white && !dark).then(|| C::from_rgb(r, g, b))
 }
 
 /// The placement every plain subtitle has: bottom centre, nothing explicit.
@@ -772,7 +884,7 @@ mod tests {
         let c = Captions::default();
         let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 500.));
         let size = egui::vec2(200., 40.);
-        let at = |p: &SubtitlePlacement| c.placed_origin(rect, rect, size, p, 0.);
+        let at = |p: &SubtitlePlacement| c.placed_origin(rect, rect, size, p, (0., 0.));
 
         // Top right with margins: hugging the corner.
         let mut p = SubtitlePlacement::from_anchor(9);
@@ -806,5 +918,104 @@ mod tests {
 
         assert!(is_plain_bottom(&SubtitlePlacement::default()));
         assert!(!is_plain_bottom(&SubtitlePlacement::from_anchor(8)));
+    }
+
+    /// Regression: what was chosen for captions was forgotten at every start, and what was saved
+    /// or came from another device did nothing.
+    #[test]
+    fn the_look_of_captions_and_picture_is_kept() {
+        let mut s = crate::backend::Settings::default();
+        assert_eq!(Appearance::from_settings(&s), Appearance::default());
+        let mut a = Appearance::default();
+        press(&mut a, Action::CaptionSize(Step::Up), 4);
+        press(&mut a, Action::CaptionPosition(Step::Down), 3);
+        a.apply(Action::CaptionColor(CaptionColor::Yellow));
+        a.captions.write_to(&mut s);
+        assert_eq!((s.sub_scale, s.sub_pos, s.sub_color.as_str()), (1.4, 89, "#F5C518"));
+        assert_eq!(Captions::from_settings(&s), a.captions);
+        // Reset is a choice too, and one from an older version comes near enough.
+        Captions::default().write_to(&mut s);
+        assert_eq!(Captions::from_settings(&s), Captions::default());
+        s.sub_scale = 1.2;
+        assert_eq!(Captions::from_settings(&s).size_pct, 120);
+        s.picture_levels = [5, -90, 0, 10];
+        s.picture_fine_scaling = true;
+        let a = Appearance::from_settings(&s);
+        assert_eq!((a.picture.brightness, a.picture.contrast, a.picture.gamma), (5, -40, 10));
+        assert!(a.picture.high_quality_scaling);
+    }
+
+    /// Regression: held upright, a phone showed letters twice as large as lying down.
+    #[test]
+    fn letters_are_as_large_whichever_way_a_phone_is_held() {
+        let size = |w: f32, h: f32| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            Captions::default().font_size(rect)
+        };
+        assert_eq!(size(412., 915.), size(915., 412.));
+        assert!(size(1920., 1080.) > 39.);
+    }
+
+    /// Regression: italics, colours and what a script hides on purpose were never minded.
+    #[test]
+    fn a_line_is_drawn_as_its_script_says() {
+        let span = |text: &str, color_rgba: Option<u32>| SubtitleSpan {
+            text: text.into(),
+            color_rgba,
+            ..SubtitleSpan::default()
+        };
+        let c = Captions {
+            color: CaptionColor::Yellow,
+            ..Captions::default()
+        };
+        let italic = SubtitleSpan {
+            italic: true,
+            ..span("Hi", None)
+        };
+        let spans = [
+            italic,
+            span(" there", Some(0xFFFF_FFFF)),
+            span(" red", Some(0xFF20_20FF)),
+            span(" hidden", Some(0x00FF_0000)),
+            span(" black", Some(0x0000_00FF)),
+        ];
+        let job = c.job(&spans, 20.);
+        assert_eq!(job.text, "Hi there red black");
+        let drawn: Vec<(bool, C)> = (job.sections.iter())
+            .map(|s| (s.format.italics, s.format.color))
+            .collect();
+        let ours = CaptionColor::Yellow.color();
+        let red = C::from_rgb(0xFF, 0x20, 0x20);
+        assert_eq!(drawn, [(true, ours), (false, ours), (false, red), (false, ours)]);
+    }
+
+    /// Regression: "Position" did nothing for a script with margins of its own, and lines with a
+    /// place of their own lay under the controls.
+    #[test]
+    fn placed_lines_follow_the_position_and_make_way() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920., 1080.));
+        let size = egui::vec2(600., 80.);
+        let mut p = SubtitlePlacement::from_anchor(2);
+        p.margin_v = 0.05;
+        let y = |position: u8| {
+            let c = Captions {
+                position,
+                ..Captions::default()
+            };
+            c.placed_origin(rect, rect, size, &p, (0., 0.)).y
+        };
+        assert!((y(95) - (1080. - 54. - 80.)).abs() < 1e-3, "95 keeps the script's place");
+        assert!(y(80) < y(95) && y(100) > y(95));
+        let c = Captions::default();
+        let place = |anchor: u8, at: [f32; 2], bars: (f32, f32)| {
+            let mut p = SubtitlePlacement::from_anchor(anchor);
+            p.position = Some(at);
+            c.placed_origin(rect, rect, size, &p, bars).y
+        };
+        assert!(place(2, [0.5, 0.95], (140., 90.)) + size.y <= 940.);
+        assert!(place(8, [0.5, 0.01], (140., 90.)) >= 90.);
+        // A sign in the middle of the picture stays, and so does everything without controls.
+        assert_eq!(place(5, [0.5, 0.5], (140., 90.)), place(5, [0.5, 0.5], (0., 0.)));
+        assert!(place(2, [0.5, 0.95], (0., 0.)) > 940.);
     }
 }

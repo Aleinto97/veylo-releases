@@ -16,6 +16,8 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
 
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Whether the network is paid by use: downloads left to themselves wait for one that is not. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <!-- In-app updates: the downloaded, verified release APK goes to PackageInstaller (VeyloUpdate.java). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 
@@ -60,8 +62,10 @@
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender">
-            <!-- NativeActivity loads lib<lib_name>.so: libveylo.so. -->
+            <!-- NativeActivity loads lib<lib_name>.so: libveylo.so, and begins at func_name
+                 (android.rs, Veylo_onCreate). -->
             <meta-data android:name="android.app.lib_name" android:value="veylo"/>
+            <meta-data android:name="android.app.func_name" android:value="Veylo_onCreate"/>
             <!-- Add-on install links: stremio://... and veylo://install?url=... -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
@@ -74,15 +78,16 @@
 
         <!-- The launcher entry keeps the Dioxus app's component name, so home-screen and TV-row
              shortcuts made for the DX and Flutter installs keep working after the update.
-             The lib_name meta-data is repeated here on purpose: NativeActivity reads it from the
+             The meta-data are repeated here on purpose: NativeActivity reads them from the
              ActivityInfo of getIntent().getComponent(), which is this alias when the app is
              started from a launcher, and an alias does not inherit its target's meta-data.
-             Without it NativeActivity looks for libmain.so and the app dies at start. -->
+             Without lib_name NativeActivity looks for libmain.so and the app dies at start. -->
         <activity-alias
             android:name="dev.dioxus.main.MainActivity"
             android:targetActivity="dev.veylo.nativeapp.VeyloActivity"
             android:exported="true">
             <meta-data android:name="android.app.lib_name" android:value="veylo"/>
+            <meta-data android:name="android.app.func_name" android:value="Veylo_onCreate"/>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

@@ -9,7 +9,9 @@
 //! Privacy: the addresses stay in here, and nothing of them is logged or shown.
 use crate::backend;
 use std::path::{Path, PathBuf};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use veylo_player::engine::SubtitleFile;
 use veylo_player::subs::{pace, SubtitleEngine};
 
@@ -18,6 +20,10 @@ pub(super) const TRIES: usize = 6;
 /// So large a share of its lines meets the film's own only if it was made for this film: no other
 /// is looked at.
 const GOOD: f64 = 0.7;
+/// The first of them is waited for so long before the others are asked for beside it, and once one
+/// is here the rest get so long.
+const ALONE: Duration = Duration::from_millis(2500);
+const TOGETHER: Duration = Duration::from_secs(4);
 /// One further down the list has to fit that much better.
 const BETTER: f64 = 0.02;
 
@@ -42,19 +48,44 @@ pub(super) struct Fetched {
 /// The one of `offers` (the best guess first) that fits a film best whose own lines begin at
 /// `film`; the first there is where nothing is known of those.
 pub(super) async fn best(offers: Vec<Offer>, film: Arc<[f64]>) -> Option<Fetched> {
-    let mut offers = offers.into_iter().take(TRIES);
-    let first = fetch(offers.next()?, film.clone()).await;
-    let enough = |f: &Fetched| film.is_empty() || f.fits.is_some_and(|share| share >= GOOD);
-    if first.as_ref().is_some_and(enough) {
-        return first;
-    }
+    let offers = offers.into_iter().take(TRIES);
+    let known = !film.is_empty();
+    choose(offers.map(|offer| fetch(offer, film.clone())), known).await
+}
+
+/// See [`best`]; `known`: when the film's own lines begin.
+async fn choose<F>(mut files: impl Iterator<Item = F>, known: bool) -> Option<Fetched>
+where
+    F: Future<Output = Option<Fetched>> + Send + 'static,
+{
+    let enough = |f: &Fetched| !known || f.fits.is_some_and(|share| share >= GOOD);
     let mut others = tokio::task::JoinSet::new();
-    for offer in offers {
-        others.spawn(fetch(offer, film.clone()));
-    }
-    let mut came: Vec<Fetched> = first.into_iter().collect();
-    while let Some(done) = others.join_next().await {
+    let mut came: Vec<Fetched> = Vec::new();
+    others.spawn(files.next()?);
+    if let Ok(Some(done)) = tokio::time::timeout(ALONE, others.join_next()).await {
         came.extend(done.ok().flatten());
+        if came.iter().any(enough) {
+            return came.pop();
+        }
+    }
+    for file in files {
+        others.spawn(file);
+    }
+    // A server that takes the request and stays silent keeps nobody waiting who has one.
+    let mut until = None;
+    loop {
+        let next = match until {
+            Some(until) => tokio::time::timeout_at(until, others.join_next()).await,
+            None => Ok(others.join_next().await),
+        };
+        let Ok(Some(done)) = next else { break };
+        came.extend(done.ok().flatten());
+        if came.iter().any(enough) && !known {
+            break;
+        }
+        if !came.is_empty() && until.is_none() {
+            until = Some(tokio::time::Instant::now() + TOGETHER);
+        }
     }
     fittest(came)
 }
@@ -176,5 +207,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(validated_path(&dir.path().to_string_lossy()).is_none());
         assert!(validated_path(&dir.path().join("missing.vtt").to_string_lossy()).is_none());
+    }
+
+    /// Regression: a server that took the request and stayed silent kept everybody waiting for
+    /// half a minute, though the next one had a file that fits.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_keeps_nobody_waiting() {
+        type File = std::pin::Pin<Box<dyn Future<Output = Option<Fetched>> + Send>>;
+        let came = |row: usize, fits: Option<f64>, after: u64| -> File {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(after)).await;
+                let file = PathBuf::from("x").into();
+                Some(Fetched { row, file, fits })
+            })
+        };
+        let begun = tokio::time::Instant::now();
+        let files = vec![came(0, None, 30), came(1, Some(0.8), 1), came(2, Some(0.9), 2)];
+        let it = choose(files.into_iter(), true).await.unwrap();
+        assert_eq!(it.row, 2);
+        assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+        // One that comes at once and fits is not compared with any other.
+        let files = vec![came(0, Some(0.8), 1), came(1, Some(0.9), 1)];
+        assert_eq!(choose(files.into_iter(), true).await.unwrap().row, 0);
+        // Where nothing tells whether they fit, the first there is.
+        let files = vec![came(0, None, 30), came(1, None, 1)];
+        let begun = tokio::time::Instant::now();
+        assert_eq!(choose(files.into_iter(), false).await.unwrap().row, 1);
+        assert!(begun.elapsed() < Duration::from_secs(4));
     }
 }

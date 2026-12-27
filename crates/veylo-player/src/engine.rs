@@ -286,6 +286,10 @@ pub struct EngineConfig {
     pub headers: Vec<(String, String)>,
     /// External `.srt` / `.vtt` / `.ass` file, selected at start.
     pub external_sub: Option<PathBuf>,
+    /// Show the first subtitle track from the start on. Not for a host that
+    /// chooses by language once the tracks are known: whatever comes first
+    /// would be on the picture until then.
+    pub first_subtitles: bool,
     /// Start position in seconds (`0.0`: from the beginning).
     pub start_secs: f64,
     /// Ask the decoder for zero-copy DMA-BUF frames first, falling back to
@@ -359,6 +363,7 @@ impl Default for EngineConfig {
             source: String::new(),
             headers: Vec::new(),
             external_sub: None,
+            first_subtitles: true,
             start_secs: 0.0,
             prefer_dmabuf: false,
             enable_audio_output: true,
@@ -571,6 +576,9 @@ pub struct EngineState {
     /// Visible size of the newest decoded picture (the track's size before).
     pub width: u32,
     pub height: u32,
+    /// Width by height of the picture as it is to be shown: the shape of its
+    /// pixels and its turn are minded. 0 until it is known.
+    pub display_aspect: f32,
     /// `nv12`, `p010` or `rgba8` once a picture is decoded.
     pub pixel_format: String,
     pub transfer: TransferFunction,
@@ -671,6 +679,7 @@ impl Default for EngineState {
             hwdec: String::new(),
             width: 0,
             height: 0,
+            display_aspect: 0.0,
             pixel_format: String::new(),
             transfer: TransferFunction::default(),
             color_space: ColorSpace::default(),
@@ -3197,6 +3206,17 @@ fn apply_track_fallback(frame: &mut EngineFrame, track: &VideoTrackInfo) {
     }
 }
 
+/// See [`EngineState::display_aspect`].
+fn shown_aspect(width: u32, height: u32, sar: (u32, u32), rotation_deg: u16) -> f32 {
+    crate::render::display_aspect(width, height, sar, rotation_deg).map_or(0.0, |a| a as f32)
+}
+
+/// Whether the source opened again after a break is the film that broke off: one that runs less
+/// than half as long is what a service plays in its place ("too many requests", "not ready").
+fn same_film(was_secs: f64, secs: f64) -> bool {
+    !(was_secs > 0.0 && secs > 0.0) || secs >= was_secs / 2.0
+}
+
 impl Worker {
     /// Initial state, subtitle selection and start position (before the
     /// thread starts, so `PlayerHandle::state` is complete right away).
@@ -3211,6 +3231,7 @@ impl Worker {
             st.codec = codec_label(&video.codec);
             st.width = video.width;
             st.height = video.height;
+            st.display_aspect = shown_aspect(video.width, video.height, video.sar, video.rotation_deg);
             st.video_fps = nominal_fps(self.video_track.as_ref().map_or(video.fps, |t| t.fps));
         }
         if let Some(dec) = &self.video_dec {
@@ -3221,7 +3242,8 @@ impl Worker {
         if let Some(path) = &config.external_sub {
             self.load_external(&path.clone().into());
         }
-        if self.subtitle_source == SubtitleSource::Off && !self.subtitle_tracks.is_empty() {
+        let first = config.first_subtitles && !self.subtitle_tracks.is_empty();
+        if self.subtitle_source == SubtitleSource::Off && first {
             self.set_subtitle_source(SubtitleSource::Track(0), false);
         }
 
@@ -3578,15 +3600,19 @@ impl Worker {
                 }
             }
             EngineCommand::SelectSubtitle(None) => {
+                // (A file still being read was asked for before this.)
+                self.external_load = None;
                 self.set_subtitle_source(SubtitleSource::Off, true);
             }
             EngineCommand::SelectSubtitle(Some(id)) => {
+                self.external_load = None;
                 match self.subtitle_tracks.iter().position(|t| t.track_id == id) {
                     Some(index) => self.set_subtitle_source(SubtitleSource::Track(index), true),
                     None => log::warn!("no subtitle track with id {id}"),
                 }
             }
             EngineCommand::NextSubtitleTrack => {
+                self.external_load = None;
                 let next = next_subtitle_source(
                     self.subtitle_source,
                     self.external_subs.is_some(),
@@ -4121,6 +4147,9 @@ impl Worker {
         let r = &mut self.diag.snap.rebuffer;
         r.reconnect_attempts = r.reconnect_attempts.saturating_add(1);
         match reopen() {
+            Ok((demuxer, _)) if !same_film(self.duration, demuxer.info().duration_secs) => {
+                self.reconnect_failed(attempt, &"another file came in the film's place");
+            }
             Ok((demuxer, http_stats)) => {
                 let r = &mut self.diag.snap.rebuffer;
                 r.reconnect_successes = r.reconnect_successes.saturating_add(1);
@@ -5662,10 +5691,11 @@ impl Worker {
             }
             EngineFrame::Cpu(f) => self.last_cpu_frame_bytes = cpu_frame_bytes(f),
         }
-        let (range, hdr) = match frame {
-            EngineFrame::Cpu(f) => (f.color_range, f.hdr_metadata),
-            EngineFrame::ZeroCopy(f) => (f.color_range, f.hdr_metadata),
+        let (range, hdr, sar, turn) = match frame {
+            EngineFrame::Cpu(f) => (f.color_range, f.hdr_metadata, f.sar, f.rotation_deg),
+            EngineFrame::ZeroCopy(f) => (f.color_range, f.hdr_metadata, f.sar, f.rotation_deg),
         };
+        let aspect = shown_aspect(frame.width(), frame.height(), sar, turn);
         let nits = |v: Option<f32>| {
             v.filter(|v| v.is_finite() && *v > 0.0)
                 .map_or(0, |v| v as u32)
@@ -5692,12 +5722,14 @@ impl Worker {
         let format = pixel_format_label(frame.format());
         if st.width != frame.width()
             || st.height != frame.height()
+            || st.display_aspect != aspect
             || st.pixel_format != format
             || st.transfer != frame.transfer()
             || st.color_space != frame.color_space()
         {
             st.width = frame.width();
             st.height = frame.height();
+            st.display_aspect = aspect;
             st.pixel_format = format.to_string();
             st.transfer = frame.transfer();
             st.color_space = frame.color_space();
@@ -8181,6 +8213,32 @@ mod tests {
         assert_eq!(said_at(w, 4.3).as_deref(), Some("Second"));
     }
 
+    /// Regression: the clip a service answers with while it is busy took the
+    /// film's place after a break, was at its end at once, and the next
+    /// episode began.
+    #[test]
+    fn a_far_shorter_file_is_not_the_film_that_broke_off() {
+        let (mut b, _, _, selects) = manual_worker(3000.0);
+        let w = &mut b.worker;
+        pump_until(w, "playback", |w| !w.buffering);
+        w.reopen = Some(Box::new(move || {
+            let clip = FakeDemuxer::new(10.0, Arc::clone(&selects));
+            Ok((Box::new(clip) as Box<dyn Demuxer>, None))
+        }));
+        w.connection_lost(&PlayerError::Network("connection reset".into()));
+        let position = w.position();
+        for _ in 0..RECONNECT_BACKOFF.len() {
+            w.reconnect.as_mut().expect("reconnecting").next_at = Instant::now();
+            assert!(w.try_reconnect());
+        }
+        w.refresh_state();
+        assert!(!w.state.ended, "that was not the end of the film");
+        assert!(w.state.error.is_some());
+        assert!((w.state.position_secs - position).abs() < 0.5);
+        assert!(same_film(3000.0, 2990.0) && same_film(0.0, 10.0) && same_film(3000.0, 0.0));
+        assert!(!same_film(3000.0, 10.0));
+    }
+
     /// The fake clip with each packet's bytes read from a server first, the
     /// way a container demuxer does.
     struct NetDemuxer {
@@ -9856,6 +9914,56 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(st.using_external_subtitle && st.loaded);
         drop(handle);
         test_util::remove(&sub);
+    }
+
+    /// Regression: a file still being read when the viewer chose "Off" came on afterwards.
+    #[test]
+    fn a_choice_made_while_a_file_is_read_stands() {
+        let Some(sub) = test_util::write_temp(
+            "engine-late-external.srt",
+            "1\n00:00:00,000 --> 00:00:10,000\nExternal line\n\n",
+        ) else {
+            return;
+        };
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let load = || EngineCommand::LoadExternalSubtitle(sub.clone().into());
+        for choice in [
+            EngineCommand::SelectSubtitle(None),
+            EngineCommand::SelectSubtitle(Some(SUB_TRACK)),
+        ] {
+            let _ = b.worker.handle_command(load());
+            assert!(b.worker.external_load.is_some());
+            let _ = b.worker.handle_command(choice);
+            assert!(b.worker.external_load.is_none());
+        }
+        // Left alone it is shown.
+        let _ = b.worker.handle_command(load());
+        while b.worker.external_load.is_some() {
+            b.worker.poll_external_load();
+        }
+        assert_eq!(b.worker.subtitle_source, SubtitleSource::External);
+        test_util::remove(&sub);
+    }
+
+    /// Regression: a file with other than square pixels, or filmed upright, was measured by its
+    /// columns and rows alone.
+    #[test]
+    fn the_shape_of_the_picture_minds_its_pixels_and_its_turn() {
+        assert!((shown_aspect(720, 576, (64, 45), 0) - 16.0 / 9.0).abs() < 0.001);
+        assert!((shown_aspect(1920, 1080, (1, 1), 90) - 9.0 / 16.0).abs() < 0.001);
+        assert_eq!(shown_aspect(0, 0, (1, 1), 0), 0.0);
+    }
+
+    /// Regression: whatever subtitles came first in the file were on the picture until the host
+    /// had chosen, and for good where it chose nothing.
+    #[test]
+    fn a_host_that_chooses_the_subtitles_begins_without_any() {
+        for first in [true, false] {
+            let mut fake = Fake::new(3.0);
+            fake.config.first_subtitles = first;
+            let ((handle, _frames, _states), _) = fake.start();
+            assert_eq!(handle.state().selected_subtitle_id.is_some(), first);
+        }
     }
 
     #[test]

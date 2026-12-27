@@ -10,7 +10,8 @@
 use super::online::{Job, Taken};
 use super::*;
 use crate::addons::LANGUAGES;
-use crate::playback::config::{extra_audio, is_forced_name, is_image_subtitle, track_speaks};
+use crate::playback::config::{is_forced_name, is_image_subtitle, names_sounds, track_speaks};
+use crate::tracks::is_extra_audio_name;
 use std::cmp::Reverse;
 use veylo_player::engine::{Again, EngineState, Lines as Source, SubtitleFile};
 use veylo_player::{Line, Spoken, SubtitleTrackInfo};
@@ -158,11 +159,16 @@ impl Now<'_> {
         languages.dedup();
         languages
     }
+    /// Whether a track has far fewer lines than are said in the film, as its index tells: they are
+    /// the foreign parts, whatever it is called.
+    pub fn is_partial(&self, t: &SubtitleTrackInfo) -> bool {
+        let count = self.spoken.map_or(0, |of| of(t.track_id).len());
+        count > 0 && (count as f64) < A_MINUTE * self.s.duration_secs / 60.
+    }
     /// Whether a track says all that is said, as far as the index tells.
     fn is_full(&self, t: &SubtitleTrackInfo) -> bool {
-        let few = |lines: usize| (lines as f64) < A_MINUTE * self.s.duration_secs / 60.;
-        let count = self.spoken.map_or(0, |of| of(t.track_id).len());
-        !(t.forced || is_forced_name(&t.title) || extra_audio(&t.title) || count > 0 && few(count))
+        let part = t.forced || is_forced_name(&t.title) || self.is_partial(t);
+        !(part || is_extra_audio_name(&t.title))
     }
     /// Whether everything said can be read already.
     fn is_read(&self) -> bool {
@@ -212,12 +218,6 @@ impl Now<'_> {
             Lines::of(spoken(t.track_id), is_image_subtitle(&t.codec))
         })
     }
-}
-/// Subtitles for who does not hear: the sounds are in them too.
-fn names_sounds(title: &str) -> bool {
-    let title = title.to_ascii_lowercase();
-    let mut words = title.split(|c: char| !c.is_ascii_alphanumeric());
-    words.any(|w| matches!(w, "sdh" | "cc" | "hi" | "hearing" | "udenti"))
 }
 
 /// The lines of a film that brings none.
@@ -357,7 +357,7 @@ fn look_up(
 ) -> Option<Job<Option<SubtitleFile>>> {
     Job::spawn(0, ctx, async move {
         let list = backend::online_subtitles(&kind, &id, &file).await.ok()?;
-        let offers = online::offers(&list, &languages);
+        let offers = online::offers(&list, &languages, &file.titles);
         Some(fetch::best(offers, said).await?.file)
     })
 }

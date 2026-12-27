@@ -358,7 +358,8 @@ def apk(path, abi, version, code, badging_file, xmltree_file, licences, debuggab
         fail(f"{name}: the manifest has no <application>")
     problems = []
     perms = {n["attrs"].get("name") for n in nodes if n["tag"] == "uses-permission"}
-    for p in ("android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES"):
+    for p in ("android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.ACCESS_NETWORK_STATE"):
         if p not in perms:
             problems.append(f"no {p}")
     if truthy(app["attrs"].get("debuggable")) != debuggable:

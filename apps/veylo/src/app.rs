@@ -105,7 +105,7 @@ enum Msg {
     OpeningNext(u64),
     /// The service behind the source chosen has yet to fetch the file: it is asked again.
     StillFetching(u64),
-    Playing(u64, Result<(Box<Session>, Launch), String>),
+    Playing(u64, Result<(Box<Session>, Launch), Refusal>),
     /// Play found out what a series goes on with: the episode, and its name.
     Chosen(u64, String, String),
     /// There is nothing more of the series to play: every episode that is out was seen.
@@ -155,6 +155,19 @@ struct Launch {
     title: String,
     source: Option<(Film, String)>,
 }
+/// Why nothing plays, and the last of the title's sources that was tried.
+struct Refusal {
+    why: String,
+    reached: Option<usize>,
+}
+impl<T: Into<String>> From<T> for Refusal {
+    fn from(why: T) -> Self {
+        Self {
+            why: why.into(),
+            reached: None,
+        }
+    }
+}
 const STREAMS_ONLY: &str = word!("This source streams only and can\u{2019}t be downloaded.");
 /// What an open needs off the UI thread.
 struct Opener {
@@ -179,7 +192,7 @@ impl Opener {
         let opened = tokio::task::spawn_blocking(move || {
             let mut launch = launch;
             let mut tried_others = false;
-            let held = lineup.held;
+            let (held, length) = (lineup.held, lineup.length);
             let session = |l: &Launch, source: Option<&backend::Source>, cancel| {
                 let opened = Session::open(
                     l.url.clone(),
@@ -194,8 +207,8 @@ impl Opener {
                     cancel,
                 );
                 let mut session = opened?;
-                let notice = source.and_then(|s| session.notice(backend::notice_below(s)));
-                if let Some(notice) = notice {
+                let least = source.map_or(0, backend::notice_below);
+                if let Some(notice) = session.notice(least, length) {
                     return Err(notice.into());
                 }
                 if held {
@@ -236,13 +249,19 @@ impl Opener {
                     p.set_lineup(lineup);
                     Ok((Box::new(p), launch))
                 }
-                Err(_) if tried_others => Err(tr!("None of the sources tried could be opened.")),
-                Err(e) => Err(opening::reason(&e).unwrap_or(failed)),
+                Err(e) => Err(Refusal {
+                    why: match opening::reason(&e) {
+                        _ if tried_others => tr!("None of the sources tried could be opened."),
+                        said => said.unwrap_or(failed),
+                    }
+                    .into(),
+                    reached: lineup.sources.current(),
+                }),
             }
         })
         .await
-        .unwrap_or(Err(failed));
-        Msg::Playing(id, opened.map_err(Into::into))
+        .unwrap_or_else(|_| Err(failed.into()));
+        Msg::Playing(id, opened)
     }
 }
 /// The episode a series goes on with, as far as that can be told.
@@ -788,6 +807,8 @@ pub struct App {
     launch: Option<Launch>,
     /// Picture levels and caption style, kept from one session to the next.
     look: Appearance,
+    /// How loud the player was left, and whether it was muted.
+    loudness: Option<(f64, bool)>,
     /// The in-app trailer theatre, while a title's trailers are loading, failed or playing.
     theatre: Option<Theatre>,
     opening: bool,
@@ -957,7 +978,8 @@ impl App {
             toast: None,
             player: None,
             launch: None,
-            look: Appearance::default(),
+            look: Appearance::from_settings(&backend::load_settings()),
+            loudness: None,
             theatre: None,
             opening: false,
             opening_next: false,
@@ -1891,7 +1913,7 @@ impl App {
                 Err(e) if e.is::<crate::youtube::Unavailable>() => {
                     return Msg::ClipUnavailable(id, trailer_error(&e))
                 }
-                Err(e) => return Msg::Playing(id, Err(trailer_error(&e))),
+                Err(e) => return Msg::Playing(id, Err(trailer_error(&e).into())),
             };
             // Best first; a stream that will not open hands over to the next one.
             for stream in resolved.streams {
@@ -1989,7 +2011,17 @@ impl App {
             return;
         };
         let title = path.file_stem().unwrap_or_default();
-        self.open_video(address, title.to_string_lossy().into_owned());
+        let beside = backend::subtitles_beside(path);
+        self.open_file(address, title.to_string_lossy().into_owned(), beside);
+    }
+    /// A file given to the window while something plays: subtitles for it. (Another film waits
+    /// until this one is left.)
+    fn given(&mut self, path: &std::path::Path) {
+        match self.player.as_mut() {
+            Some(p) if backend::is_subtitles(path) => p.show_file(path.to_owned()),
+            Some(_) => {}
+            None => self.local(path),
+        }
     }
     /// Reads a history in from a file: one this app wrote, Trakt's or IMDb's.
     fn import_history(&mut self, path: std::path::PathBuf) {
@@ -2000,6 +2032,10 @@ impl App {
         });
     }
     fn open_video(&mut self, path: String, title: String) {
+        self.open_file(path, title, None);
+    }
+    /// `captions`: the subtitles that lie beside it.
+    fn open_file(&mut self, path: String, title: String, captions: Option<std::path::PathBuf>) {
         // A trailer of the film on the page brings its other clips along.
         let mut clips = self
             .meta
@@ -2021,6 +2057,7 @@ impl App {
             0.,
             Lineup {
                 clips,
+                captions,
                 ..Lineup::default()
             },
             None,
@@ -2110,6 +2147,7 @@ impl App {
             if backend::streams_only(&source.url) {
                 return Msg::Note(STREAMS_ONLY);
             }
+            let least = backend::notice_below(&source);
             let started = backend::start_download(
                 (*m).clone(),
                 video,
@@ -2118,11 +2156,15 @@ impl App {
                 source.url,
                 source.headers,
                 Some(source.filename),
+                least,
             );
-            Msg::Note(if started.is_ok() {
-                tr!("Download started.")
-            } else {
-                tr!("Download unavailable.")
+            Msg::Note(match started {
+                Ok(backend::Started::New) if backend::on_metered_line() => {
+                    tr!("Download started, over mobile data.")
+                }
+                Ok(backend::Started::New) => tr!("Download started."),
+                Ok(backend::Started::Already) => tr!("This title is being downloaded already."),
+                Err(_) => tr!("Download unavailable."),
             })
         });
     }
@@ -2248,7 +2290,9 @@ impl App {
             let mut sources = SourceChoices::default();
             let mut why = backend::no_source_message(None);
             let mut others = None;
+            let (mut captions, mut runs) = (None, None);
             let (path, headers) = if let Some(d) = local.filter(|_| selected.is_none()) {
+                captions = d.captions.clone();
                 (d.path.to_string_lossy().to_string(), vec![])
             } else {
                 let source = if selected.is_some() {
@@ -2258,6 +2302,7 @@ impl App {
                     selected
                 } else {
                     let ctx = backend::autoplay_context_for_media(&m, &video, None);
+                    runs = ctx.expected_seconds.filter(|_| !episodic);
                     let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
                     sources = SourceChoices::from_pick(&pick);
                     why = backend::no_source_message(pick.debrid.as_deref());
@@ -2298,6 +2343,14 @@ impl App {
                     .then_some(start),
                 held,
                 slept: offers,
+                // As it was when it was played, else half of what its page says, which may mean
+                // another cut of it.
+                length: match place.of {
+                    ms if ms > 0 => ms as f64 / 1000.,
+                    _ => runs.unwrap_or(0.) / 2.,
+                },
+                captions,
+                steps: 0,
             };
             let launch = Launch {
                 url: path,
@@ -2399,9 +2452,16 @@ impl App {
     /// Carries out what the viewer asked for inside the player.
     fn player_action(&mut self, action: PlayerAction) {
         match action {
+            PlayerAction::CancelOpen => {
+                self.cancel_open();
+                if let Some(p) = self.player.as_mut() {
+                    p.open_cancelled();
+                }
+            }
             PlayerAction::Close => {
                 if let Some(p) = self.player.take() {
                     self.look = p.appearance();
+                    self.keep_loudness(&p);
                 }
                 self.launch = None;
                 self.theatre = None;
@@ -2475,7 +2535,7 @@ impl App {
                     Some((media, _)) => {
                         self.play_with(&media, Some(ep.video_id), None, Some(episodes))
                     }
-                    None => self.in_player_failure("This episode could not be opened."),
+                    None => self.in_player_failure(tr!("This episode could not be opened."), None),
                 }
             }
             PlayerAction::PlayClip(clip) if crate::youtube::clip_id(&clip.url).is_some() => {
@@ -2486,7 +2546,7 @@ impl App {
                     .and_then(|t| t.index_of_link(&clip.url))
                 {
                     Some(index) => self.open_theatre_clip(index),
-                    None => self.in_player_failure("This clip could not be opened."),
+                    None => self.in_player_failure(tr!("This clip could not be opened."), None),
                 }
             }
             PlayerAction::PlayClip(clip) => {
@@ -2523,10 +2583,22 @@ impl App {
             }
         }
     }
+    /// How loud it was left is how loud the next film begins. (A television's own remote does that.)
+    fn keep_loudness(&mut self, p: &Session) {
+        let loudness = p.loudness().filter(|_| !crate::is_tv());
+        self.loudness = loudness.or(self.loudness);
+        if let Some((volume, _)) = loudness {
+            let volume = (volume * 100.).round() / 100.;
+            if (backend::load_settings().player_volume - volume).abs() > 0.005 {
+                backend::update_settings(|s| s.player_volume = volume);
+            }
+        }
+    }
     /// A failure to open something asked for inside the player: shown there, not as a toast.
-    fn in_player_failure(&mut self, message: &str) {
+    /// `reached`: the last of the title's sources that was tried.
+    fn in_player_failure(&mut self, message: &str, reached: Option<usize>) {
         match self.player.as_mut() {
-            Some(p) => p.open_failed(message),
+            Some(p) => p.open_failed(message, reached),
             None => self.notify(message.to_owned()),
         }
     }
@@ -2543,7 +2615,7 @@ impl App {
                     t.phase = TheatrePhase::Failed(why);
                 }
             },
-            None => self.in_player_failure(&why),
+            None => self.in_player_failure(&why, None),
         }
     }
     fn events(&mut self) {
@@ -2939,6 +3011,10 @@ impl App {
                                 self.look = old.appearance();
                             } else {
                                 p.light = self.accent;
+                                if !crate::is_tv() {
+                                    let left = || (backend::load_settings().player_volume, false);
+                                    p.set_loudness(self.loudness.unwrap_or_else(left));
+                                }
                             }
                             p.set_appearance(self.look);
                             // Out of the dark comes the film alone: the controls wait for a key.
@@ -2962,9 +3038,9 @@ impl App {
                         Err(e) => match self.theatre.as_mut().filter(|_| self.player.is_none()) {
                             Some(t) => {
                                 backend::report_playback_failure("trailer_not_opened");
-                                t.phase = TheatrePhase::Failed(e);
+                                t.phase = TheatrePhase::Failed(e.why);
                             }
-                            None => self.in_player_failure(&e),
+                            None => self.in_player_failure(&e.why, e.reached),
                         },
                     }
                 }
@@ -3358,7 +3434,6 @@ impl eframe::App for App {
         }
     }
     /// Also called while the window is hidden, unlike `ui`.
-    #[cfg(not(target_os = "android"))]
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         crate::links_macos::wakes(ctx);
@@ -3378,7 +3453,15 @@ impl eframe::App for App {
             }
             instance::raise(ctx);
         }
+        #[cfg(not(target_os = "android"))]
         self.take_link();
+        // A film goes on behind another window, and at its end the next episode begins there.
+        if self.player.is_some() || self.opening {
+            self.events();
+        }
+        if let Some(action) = self.player.as_mut().and_then(|p| p.hidden(ctx)) {
+            self.player_action(action);
+        }
     }
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
@@ -3413,6 +3496,9 @@ impl eframe::App for App {
             }
         }
         self.events();
+        if backend::take_download_trouble() {
+            self.notify(tr!("Couldn\u{2019}t delete that download."));
+        }
         if self.spoken != crate::lang::current() {
             self.spoken = crate::lang::current();
             self.relabel();
@@ -3451,12 +3537,12 @@ impl eframe::App for App {
             self.reload_providers();
             self.load_seen();
         }
+        if let Some(path) =
+            ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            self.given(&path);
+        }
         if self.player.is_none() {
-            if let Some(path) =
-                ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
-            {
-                self.local(&path);
-            }
             self.freshen();
         }
         // In the dark the page is not there: nothing of it is drawn, and nothing takes a key.
