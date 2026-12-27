@@ -870,3 +870,45 @@ fn a_file_is_read_on_a_thread_of_its_own() {
     play_until(w, "playback", |w| !w.buffering);
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Regression: until its first picture was decoded a film said "SDR": the shaders were built for
+/// that, and the HDR ones while the first picture waited.
+#[test]
+fn the_colours_are_known_before_the_first_picture() {
+    let mut clip = FakeDemuxer::new(5.0, Arc::default());
+    clip.info.video.as_mut().unwrap().transfer = Some(TransferFunction::Pq);
+    let b = worker_of(clip, plain_config());
+    assert!(b.worker.last_delivered_pts.is_none());
+    assert_eq!(b.worker.state.transfer, TransferFunction::Pq);
+    // Dolby Vision 5 says nothing in its headers: its pictures are PQ in colours of its own.
+    let mut clip = FakeDemuxer::new(5.0, Arc::default());
+    let track = clip.info.video.as_mut().unwrap();
+    (track.codec, track.dolby_vision_profile) = (VideoCodec::Hevc, Some(5));
+    let b = worker_of(clip, plain_config());
+    let st = &b.worker.state;
+    assert_eq!(st.transfer, TransferFunction::Pq);
+    assert_eq!(st.color_space, ColorSpace::DolbyVisionIpt);
+}
+
+/// Regression: pictures the graphics chip decodes went to the screen as they were, and television
+/// channels in 1080i kept the comb lines of their two fields.
+#[test]
+fn a_stream_with_fields_hands_out_copies() {
+    let record = crate::render::deinterlace::tests::avcc;
+    for (fields, forced) in [(true, None), (false, None), (true, Some(DeinterlaceMode::Off))] {
+        let mut b = hw_worker((90.0, 91.0), "", open_sw_fake);
+        let w = &mut b.worker;
+        let mut clip = FakeDemuxer::new(5.0, Arc::default());
+        let track = clip.info.video.as_mut().unwrap();
+        (track.codec, track.extra_data) = (VideoCodec::H264, record(!fields));
+        w.video_track = clip.info.video.clone();
+        w.demuxer = Box::new(clip);
+        if let Some(mode) = forced {
+            w.handle_command(EngineCommand::SetDeinterlace(mode));
+        }
+        pump_until(w, "a picture", |w| !w.queue.is_empty());
+        let copied = matches!(w.queue[0], EngineFrame::Cpu(_));
+        assert_eq!(copied, fields && forced.is_none(), "fields: {fields}, {forced:?}");
+        assert!(w.using_hwdec);
+    }
+}

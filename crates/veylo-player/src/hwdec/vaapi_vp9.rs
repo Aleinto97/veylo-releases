@@ -536,7 +536,6 @@ impl VaapiVp9Decoder {
                 format: pic.format(),
                 color: pic.color,
                 crop_origin: (0, 0),
-                chroma_location: crate::ChromaLocation::default(),
             };
             return Ok(Decoded::DmaBuf(self.zc.export(
                 &self.display,

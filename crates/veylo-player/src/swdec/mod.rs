@@ -1263,7 +1263,7 @@ fn make_frame(
         y_stride: packed.y_stride,
         uv_plane,
         uv_stride: packed.uv_stride,
-        chroma_location: crate::ChromaLocation::default(),
+        chroma_location: color.chroma_location,
         dovi: None,
     }
 }

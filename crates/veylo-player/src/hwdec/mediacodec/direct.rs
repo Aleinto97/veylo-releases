@@ -748,7 +748,7 @@ impl MediaCodecDecoder {
             rotation_deg: color.rotation_deg,
             surface_lease: None,
             crop_origin: (0, 0),
-            chroma_location: crate::ChromaLocation::default(),
+            chroma_location: color.chroma_location,
             deinterlace: None,
             dovi: None,
         }))

@@ -1930,7 +1930,7 @@ impl MediaCodecDecoder {
             layout: None,
             planes: None,
             signal: ColorSignal::default(),
-            track_signal: ColorSignal::from_track(track),
+            track_signal: ColorSignal::of_track(track),
             seek_floor: None,
             pre_roll: match kind {
                 Kind::H264 => Some(PreRollGate::new(NalCodec::H264)),
@@ -2957,7 +2957,7 @@ impl MediaCodecDecoder {
             rotation_deg: color.rotation_deg,
             surface_lease: None,
             crop_origin: (0, 0),
-            chroma_location: crate::ChromaLocation::default(),
+            chroma_location: color.chroma_location,
             deinterlace: None,
             dovi: None,
         })
@@ -3085,7 +3085,7 @@ impl MediaCodecDecoder {
             y_stride,
             uv_plane,
             uv_stride,
-            chroma_location: crate::ChromaLocation::default(),
+            chroma_location: color.chroma_location,
             dovi: None,
         }));
         self.pictures_shown = true;
@@ -3405,6 +3405,10 @@ impl VideoDecoder for MediaCodecDecoder {
             }
             out => out.map(cpu_frames),
         }
+    }
+
+    fn deinterlaces(&self) -> bool {
+        policy::television() || self.direct_active()
     }
 
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {

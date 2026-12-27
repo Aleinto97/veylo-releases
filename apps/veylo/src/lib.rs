@@ -31,6 +31,7 @@ mod picture_test;
 #[allow(dead_code, unused_imports)]
 mod playback;
 mod player;
+mod player_log;
 mod presenter;
 /// Android and LG televisions: the interface's window onto the video layer under it.
 #[cfg(any(target_os = "android", feature = "webos"))]
@@ -362,6 +363,7 @@ thread_local! {
     allow(unused_mut, unused_variables, unused_assignments)
 )]
 fn launch(mut opts: eframe::NativeOptions) {
+    player_log::listen();
     if backend::init().is_err() {
         eprintln!("Could not open the Veylo store");
         start_failed(tr!("Veylo could not open its data folder."), None);

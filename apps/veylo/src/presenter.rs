@@ -911,9 +911,17 @@ impl VideoPresenter {
         if inner.renderer.is_some() {
             inner.warm_up = Some(transfer);
         }
-        // One pipeline serves every transfer: build it before the first picture.
+        // One pipeline serves every transfer: build it before the first picture, on the interface's
+        // own thread. Not where a layer under the interface takes the pictures: should it refuse
+        // one, the pipeline is built then.
+        #[cfg(windows)]
+        let layered = self.under.as_ref().is_some_and(|layer| layer.usable());
+        #[cfg(target_os = "macos")]
+        let layered = inner.mac.wants_buffers();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+        let layered = false;
         #[cfg(not(target_os = "android"))]
-        if let Some(w) = inner.wgpu.as_mut() {
+        if let Some(w) = inner.wgpu.as_mut().filter(|_| !layered) {
             w.want_build();
         }
     }

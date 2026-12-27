@@ -68,8 +68,6 @@ pub(super) struct ExportInfo {
     /// Top-left corner of the visible picture in the surface (the
     /// conformance window's left / top offsets).
     pub crop_origin: (u32, u32),
-    /// Where the chroma samples sit.
-    pub chroma_location: crate::ChromaLocation,
 }
 
 /// A CPU-memory picture described by `color`.
@@ -100,7 +98,7 @@ pub(super) fn video_frame(
         y_stride,
         uv_plane,
         uv_stride,
-        chroma_location: crate::ChromaLocation::default(),
+        chroma_location: color.chroma_location,
         dovi: None,
     }
 }
@@ -316,7 +314,7 @@ impl ZeroCopy {
             sar: info.color.sar,
             rotation_deg: info.color.rotation_deg,
             crop_origin: info.crop_origin,
-            chroma_location: info.chroma_location,
+            chroma_location: info.color.chroma_location,
             deinterlace: None,
             dovi: None,
         })

@@ -697,7 +697,7 @@ fn damage_ends<T>(e: PlayerError) -> Result<Option<T>> {
 
 fn video_track(codec: VideoCodec, record: &[u8]) -> VideoTrackInfo {
     let shape = super::ts::Shape::of_record(&codec, record);
-    let shape = shape.unwrap_or(super::ts::Shape::UNKNOWN);
+    let shape = shape.unwrap_or_default();
     VideoTrackInfo {
         track_id: VIDEO_TRACK_ID,
         nal_length_size: match codec {

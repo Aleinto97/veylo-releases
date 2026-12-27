@@ -555,6 +555,9 @@ impl Av1ColorConfig {
             } else {
                 ColorRange::Limited
             }),
+            chroma_location: Some(crate::ChromaLocation::from_av1(
+                self.chroma_sample_position,
+            )),
             ..Default::default()
         }
     }

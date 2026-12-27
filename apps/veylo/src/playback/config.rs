@@ -255,6 +255,10 @@ pub fn tone_map(saved: &str) -> HdrToneMapMode {
     }
 }
 
+/// Whether the system converts the colours of every window for its screen, from the Rec.709 ones it
+/// takes them for: numbers for a wider screen would come out paler there, not richer.
+pub const SYSTEM_MANAGES_COLOURS: bool = cfg!(any(windows, target_os = "macos"));
+
 /// The SDR output gamut a saved `rust_output_gamut` names.
 pub fn output_gamut(saved: &str) -> OutputGamut {
     match saved.trim() {
@@ -276,7 +280,10 @@ pub fn render_settings(
         dynamic_peak: s.rust_dynamic_peak,
         contrast_recovery: s.rust_contrast_recovery,
         perceptual_gamut: s.rust_perceptual_gamut,
-        output_gamut: output_gamut(&s.rust_output_gamut),
+        output_gamut: match SYSTEM_MANAGES_COLOURS {
+            true => OutputGamut::Bt709,
+            false => output_gamut(&s.rust_output_gamut),
+        },
         sharpness: s.rust_sharpness,
         deband: s.rust_deband,
         ..base
@@ -805,10 +812,11 @@ mod tests {
             ..VideoRenderSettings::default()
         };
         let v = render_settings(base, &s);
-        assert_eq!(
-            (v.hdr_tone_map, v.output_gamut),
-            (HdrToneMapMode::Hable, OutputGamut::DisplayP3)
-        );
+        let wide = match SYSTEM_MANAGES_COLOURS {
+            true => OutputGamut::Bt709,
+            false => OutputGamut::DisplayP3,
+        };
+        assert_eq!((v.hdr_tone_map, v.output_gamut), (HdrToneMapMode::Hable, wide));
         assert_eq!(
             (
                 v.hdr_target_nits,

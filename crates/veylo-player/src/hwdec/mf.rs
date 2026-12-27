@@ -783,7 +783,7 @@ impl MfVideoDecoder {
                 codec: track.codec.clone(),
                 track_w: track.width,
                 track_h: track.height,
-                track_signal: ColorSignal::from_track(track),
+                track_signal: ColorSignal::of_track(track),
                 dolby_vision_p5: track.dolby_vision_ipt(),
                 want_10bit,
                 nal_length_size: track.nal_length_size,
@@ -1620,7 +1620,7 @@ impl MfVideoDecoder {
             sar: color.sar,
             rotation_deg: color.rotation_deg,
             crop_origin: (0, 0),
-            chroma_location: crate::ChromaLocation::default(),
+            chroma_location: color.chroma_location,
             deinterlace: None,
             surface_lease,
             dovi: None,
@@ -1729,7 +1729,7 @@ impl MfVideoDecoder {
             y_stride: y_stride as u32,
             uv_plane,
             uv_stride: uv_stride as u32,
-            chroma_location: crate::ChromaLocation::default(),
+            chroma_location: color.chroma_location,
             dovi: None,
         }))
     }
@@ -2110,7 +2110,7 @@ fn output_signal(mt: &IMFMediaType) -> ColorSignal {
             color_range,
             sar,
             hdr_metadata,
-            rotation_deg: None,
+            ..Default::default()
         }
     }
 }

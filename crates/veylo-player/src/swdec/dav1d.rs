@@ -479,6 +479,7 @@ impl Dav1dDecoder {
             signal = signal_from_h273(seq.mtrx as u8, seq.trc as u8, full);
             // AV1 always codes color_range.
             signal.color_range = Some(bitstream::color_range_from_flag(full));
+            signal.chroma_location = Some(crate::ChromaLocation::from_av1(seq.chr as u8));
         }
         signal.hdr_metadata = self.light.metadata;
         let color = resolve_color(&signal, &self.track, height as u32);

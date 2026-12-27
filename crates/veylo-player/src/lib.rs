@@ -1061,6 +1061,13 @@ pub trait VideoDecoder: Send {
         false
     }
 
+    /// Whether the lines of interlaced video are taken out behind this
+    /// backend (a television's own decoder and screen): no picture has to
+    /// come as a copy for that.
+    fn deinterlaces(&self) -> bool {
+        false
+    }
+
     /// How many pictures to hand over ahead of their time, for a backend
     /// that shows them itself and whose pictures here are empty (LG's
     /// pipeline): it sets the queue's depth, and a part of it is waited for

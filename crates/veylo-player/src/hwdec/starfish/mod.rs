@@ -1713,6 +1713,10 @@ impl VideoDecoder for StarfishDecoder {
         inner.player.is_some() && !inner.settle() && !self.lost()
     }
 
+    fn deinterlaces(&self) -> bool {
+        true
+    }
+
     fn ahead_pictures(&self) -> Option<usize> {
         let fps = if self.track.fps.is_finite() && self.track.fps > 1.0 {
             self.track.fps.min(120.0)

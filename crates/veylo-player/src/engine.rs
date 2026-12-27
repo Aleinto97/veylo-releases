@@ -3475,6 +3475,10 @@ impl Worker {
             st.height = video.height;
             st.display_aspect = shown_aspect(video.width, video.height, video.sar, video.rotation_deg);
             st.video_fps = nominal_fps(self.video_track.as_ref().map_or(video.fps, |t| t.fps));
+            // Before the first picture: the host builds its shaders for them.
+            let color = crate::bitstream::PictureColor::of_track(video);
+            st.transfer = color.transfer;
+            st.color_space = color.color_space;
         }
         if let Some(dec) = &self.video_dec {
             st.hwdec = dec.name().to_string();
@@ -5721,9 +5725,9 @@ impl Worker {
     /// now ([`is_would_block`]): the caller keeps it and offers it again
     /// after [`VIDEO_INPUT_RETRY`].
     fn decode_video(&mut self, packet: &Packet) -> bool {
-        let Some(dec) = self.video_dec.as_mut() else {
+        if self.video_dec.is_none() {
             return false;
-        };
+        }
         if let Some(dovi) = self.dovi.as_mut() {
             // Before the decode: the packet's own picture may come out of
             // this very call.
@@ -5738,6 +5742,13 @@ impl Worker {
             self.interlace =
                 interlace_hint_in_band(&packet.data).map(|hint| (track.track_id, hint));
         }
+        if self.prefer_dmabuf && self.fields_need_copies() {
+            log::info!("the stream may hold fields: its pictures are copied, to be looked at");
+            self.prefer_dmabuf = false;
+        }
+        let Some(dec) = self.video_dec.as_mut() else {
+            return false;
+        };
         let started = Instant::now();
         let result = decode_frames(dec.as_mut(), packet, self.prefer_dmabuf);
         if matches!(&result, Err(e) if is_would_block(e)) {
@@ -6610,6 +6621,16 @@ impl Worker {
         }
     }
 
+    /// Whether pictures must come as copies: only there can the comb meter
+    /// look at them and the filter work, which a stream that may hold fields
+    /// needs (1080i is cheap to copy). Not where a television takes the
+    /// lines out itself.
+    fn fields_need_copies(&mut self) -> bool {
+        self.deinterlace == DeinterlaceMode::Auto
+            && self.video_dec.as_ref().is_some_and(|d| !d.deinterlaces())
+            && self.deinterlace_order().is_some()
+    }
+
     /// The field order to deinterlace with now, `None` to leave pictures
     /// as they are: the stream's own order when it is known interlaced,
     /// top field first when forced on a stream that does not say, nothing
@@ -6649,7 +6670,8 @@ impl Worker {
             }
             // The renderer rebuilds the fields on the GPU, at field rate. A
             // picture there cannot be measured, and a film in an interlaced
-            // stream would lose half its detail: never by itself.
+            // stream would lose half its detail: never by itself (see
+            // `fields_need_copies`).
             (EngineFrame::ZeroCopy(mut zf), order) => {
                 zf.deinterlace = order.filter(|_| !auto);
                 EngineFrame::ZeroCopy(zf)

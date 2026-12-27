@@ -1008,6 +1008,8 @@ pub struct Vui {
     pub colour_primaries: u8,
     pub transfer_characteristics: u8,
     pub matrix_coeffs: u8,
+    /// `chroma_sample_loc_type_top_field`, where it is stated.
+    pub chroma_sample_loc_type: Option<u32>,
     pub field_seq_flag: bool,
     pub frame_field_info_present_flag: bool,
     pub default_display_window_flag: bool,
@@ -1061,7 +1063,7 @@ impl Vui {
             }
         }
         if r.read_flag()? {
-            r.read_ue()?; // chroma_sample_loc_type_top_field
+            v.chroma_sample_loc_type = Some(r.read_ue()?);
             r.read_ue()?; // chroma_sample_loc_type_bottom_field
         }
         r.read_flag()?; // neutral_chroma_indication_flag
@@ -1567,6 +1569,9 @@ impl Sps {
             transfer: self.signalled_transfer(),
             color_range: self.color_range(),
             sar: self.sar(),
+            chroma_location: (self.vui.as_ref())
+                .and_then(|v| v.chroma_sample_loc_type)
+                .map(crate::ChromaLocation::from_h273),
             ..Default::default()
         }
     }
@@ -2646,7 +2651,8 @@ pub(crate) mod tests {
         w.f(true); // VUI
         w.f(false).f(false);
         w.f(true).u(3, 5).f(false).f(true).u(8, 9).u(8, 16).u(8, 9);
-        w.f(false).f(false).f(false).f(false).f(false);
+        w.f(true).ue(2).ue(2); // chroma samples beside the top left luma one
+        w.f(false).f(false).f(false).f(false);
         w.f(true).u(32, 1001).u(32, 60000).f(false).f(true);
         // hrd_parameters(1, 1): NAL HRD only.
         w.f(true)
@@ -2888,6 +2894,8 @@ pub(crate) mod tests {
             (9, 16, 9)
         );
         assert_eq!((vui.num_units_in_tick, vui.time_scale), (1001, 60000));
+        let color = sps.color_signal().resolve(ColorSpace::Bt709);
+        assert_eq!(color.chroma_location, crate::ChromaLocation::TopLeft);
         assert_eq!(sps.color_space(), ColorSpace::Bt2020);
         assert_eq!(sps.transfer(), TransferFunction::Pq);
         assert!(sps.sps_range_extension_flag && sps.high_precision_offsets_enabled_flag);

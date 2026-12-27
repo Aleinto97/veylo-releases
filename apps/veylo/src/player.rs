@@ -463,7 +463,7 @@ pub struct Session {
     /// The RGBA fallback picture, without the GL presenter.
     fallback: Option<Fallback>,
     /// Shader programs for the stream's transfer were asked for.
-    warmed: bool,
+    warmed: Option<veylo_player::TransferFunction>,
     pub title: String,
     pub source: Option<(Arc<Media>, String)>,
     fit: FitMode,
@@ -738,7 +738,7 @@ impl Session {
             #[cfg(any(target_os = "android", feature = "webos"))]
             layer,
             fallback: None,
-            warmed: false,
+            warmed: None,
             title,
             source,
             fit: FitMode::Fit,
@@ -1784,9 +1784,10 @@ impl Session {
             ui.painter().rect_filled(rect, 0, C::from_black_alpha(a));
         }
         // Build the shader programs of the stream's transfer before its
-        // first picture, once the engine has read it.
-        if !self.warmed && !self.seen && s.width > 0 {
-            self.warmed = true;
+        // first picture, once the engine has read it (again should it read
+        // another one on the way there).
+        if !self.seen && s.width > 0 && self.warmed != Some(s.transfer) {
+            self.warmed = Some(s.transfer);
             presenter.warm_up(s.transfer);
         }
         let counters = presenter.counters();

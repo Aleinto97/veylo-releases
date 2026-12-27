@@ -216,6 +216,8 @@ pub struct Vui {
     pub colour_primaries: u8,
     pub transfer_characteristics: u8,
     pub matrix_coefficients: u8,
+    /// `chroma_sample_loc_type_top_field`, where it is stated.
+    pub chroma_sample_loc_type: Option<u32>,
     pub timing_info_present_flag: bool,
     pub num_units_in_tick: u32,
     pub time_scale: u32,
@@ -265,7 +267,7 @@ impl Vui {
             }
         }
         if r.read_flag()? {
-            r.read_ue()?; // chroma_sample_loc_type_top_field
+            v.chroma_sample_loc_type = Some(r.read_ue()?);
             r.read_ue()?; // chroma_sample_loc_type_bottom_field
         }
         if r.read_flag()? {
@@ -649,6 +651,9 @@ impl Sps {
             transfer: self.transfer(),
             color_range: self.color_range(),
             sar: self.sar(),
+            chroma_location: (self.vui.as_ref())
+                .and_then(|v| v.chroma_sample_loc_type)
+                .map(crate::ChromaLocation::from_h273),
             ..Default::default()
         }
     }

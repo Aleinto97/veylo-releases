@@ -464,7 +464,9 @@ pub(crate) mod wgpu_setup {
         egui_wgpu::WgpuConfiguration {
             surface: egui_wgpu::SurfaceConfig {
                 // FIFO: no tearing, and a frame waits for the display instead of spinning.
-                present_mode: wgpu::PresentMode::AutoVsync,
+                // (`AutoVsync` is its relaxed kind where there is one, which tears when a frame
+                // is late: every picture of a film at 24 a second.)
+                present_mode: wgpu::PresentMode::Fifo,
                 // Two frames in flight: smooth 60 Hz video with one frame of input latency to
                 // spare.
                 desired_maximum_frame_latency: Some(2),

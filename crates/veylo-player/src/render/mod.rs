@@ -481,12 +481,13 @@ pub mod gamut {
         [1.0, 0.0326151099, -0.6768871831],
     ];
     /// Linear Dolby IPT LMS -> linear BT.2020: the inverse of BT.2020 ->
-    /// Hunt-Pointer-Estevez LMS with 4% crosstalk (libplacebo
-    /// `pl_ipt_lms2rgb`), normalised so D65 white is LMS (1, 1, 1).
+    /// Hunt-Pointer-Estevez LMS with the 2% crosstalk of IPT-PQ-c2 (the
+    /// `rgb_to_lms` matrix of every Profile 5 RPU: 17081 and -349 in 16384ths;
+    /// ICtCp has 4%), normalised so D65 white is LMS (1, 1, 1).
     pub const DV_LMS_TO_BT2020: [[f64; 3]; 3] = [
-        [3.4368261031, -2.5067776995, 0.0699515963],
-        [-0.7910608328, 1.9836047542, -0.1925439214],
-        [-0.0257268905, -0.0991419206, 1.1248688111],
+        [3.2387314573, -2.3254943749, 0.0867629176],
+        [-0.7192911118, 1.8782684789, -0.1589773671],
+        [-0.0028079651, -0.0715369729, 1.0743449380],
     ];
 
     /// `m` times column vector `c`.
@@ -730,6 +731,22 @@ impl VideoRenderSettings {
         }
     }
 
+    /// These settings without the heavy shader passes, for a renderer without
+    /// a graphics chip (llvmpipe, lavapipe, WARP): bilinear scaling, no
+    /// debanding or sharpening, no dynamic peak analysis or contrast
+    /// recovery, and the desaturating gamut clip instead of the Oklab search.
+    pub fn without_heavy_passes(self) -> Self {
+        Self {
+            high_quality_scaling: false,
+            deband: 0.0,
+            sharpness: 0.0,
+            dynamic_peak: false,
+            contrast_recovery: 0.0,
+            perceptual_gamut: false,
+            ..self
+        }
+    }
+
     /// Whether zoom, pan and aspect override leave the geometry alone.
     pub fn view_neutral(&self) -> bool {
         self.zoom == 1.0 && self.pan_x == 0.0 && self.pan_y == 0.0 && self.aspect_override.is_none()
@@ -837,7 +854,7 @@ impl P010Path {
     }
 }
 
-/// Mirror of `Params` in `shader.wgsl` (96 bytes, std140-compatible).
+/// Mirror of `Params` in `shader.wgsl` (112 bytes, std140-compatible).
 /// Dynamic peak detection and contrast recovery are GLES-only
 /// ([`dmabuf_egl`]); the wgpu presenters tone-map to the static peak.
 #[repr(C)]
@@ -892,8 +909,14 @@ pub struct RenderParams {
     /// 1 = reshape a Dolby Vision IPT picture with the frame's RPU (the
     /// renderer's reshaping buffer), 0 = take the base layer as it is.
     pub dovi: u32,
-    /// Keeps the struct a multiple of 16 bytes.
-    pub reserved: u32,
+    /// Dither amplitude: one step of the target (0: none, a float one).
+    pub dither_lsb: f32,
+    /// PQ signals of the source peak and of the target white, for the tone
+    /// curve; [`with_settings`](Self::with_settings) works them out.
+    pub tone_src_pq: f32,
+    pub tone_dst_pq: f32,
+    /// Keep the struct a multiple of 16 bytes.
+    pub reserved: [u32; 2],
 }
 
 impl Default for RenderParams {
@@ -922,8 +945,12 @@ impl Default for RenderParams {
             chroma_shift_x: 0.25,
             chroma_shift_y: 0.0,
             dovi: 0,
-            reserved: 0,
+            dither_lsb: 1.0 / 255.0,
+            tone_src_pq: 0.0,
+            tone_dst_pq: 0.0,
+            reserved: [0; 2],
         }
+        .with_tone_signals()
     }
 }
 
@@ -954,13 +981,28 @@ impl RenderParams {
     pub fn with_transfer(mut self, transfer: TransferFunction) -> Self {
         self.transfer = transfer_mode(transfer);
         self.peak_nits = default_peak_nits(transfer);
+        self.with_tone_signals()
+    }
+
+    /// The PQ signals of the peak and the white as they are now.
+    fn with_tone_signals(mut self) -> Self {
+        let white = self.ref_white_nits.max(1.0);
+        let peak = self.peak_nits.max(white);
+        self.tone_src_pq = nits_to_pq_signal(f64::from(peak)) as f32;
+        self.tone_dst_pq = nits_to_pq_signal(f64::from(white)) as f32;
+        self
+    }
+
+    /// For a target of `bits` a channel (16 and more: a float one).
+    pub fn with_target_depth(mut self, bits: u8) -> Self {
+        self.dither_lsb = dither_lsb(bits);
         self
     }
 
     /// Overrides the HDR source peak (e.g. from MaxCLL / mastering metadata).
     pub fn with_peak_nits(mut self, nits: f32) -> Self {
         self.peak_nits = nits.max(self.ref_white_nits);
-        self
+        self.with_tone_signals()
     }
 
     /// Turns the Dolby Vision RPU reshaping on (`true` only for an IPT
@@ -1086,7 +1128,18 @@ impl RenderParams {
         self.perceptual_gamut = u32::from(s.perceptual_gamut);
         self.ref_white_nits = s.hdr_target_nits;
         self.peak_nits = self.peak_nits.max(self.ref_white_nits);
-        self
+        self.with_tone_signals()
+    }
+}
+
+/// The dither's amplitude for a `bits`-per-channel target: one step of a
+/// fixed-point target of up to 15 bits (8-bit and below: 1/255), none on a
+/// float one (16 bits and up).
+pub(crate) fn dither_lsb(bits: u8) -> f32 {
+    match bits {
+        0..=8 => 1.0 / 255.0,
+        9..=15 => 1.0 / ((1u32 << bits) - 1) as f32,
+        _ => 0.0,
     }
 }
 
@@ -1871,6 +1924,8 @@ struct RenderCore {
     dovi: Option<std::sync::Arc<crate::DoviReshape>>,
     textures: Option<FrameTextures>,
     p010_path: P010Path,
+    /// Bits a channel of the target, for the dither.
+    target_depth: u8,
     color_space: ColorSpace,
     transfer: TransferFunction,
     color_range: ColorRange,
@@ -2125,6 +2180,11 @@ impl RenderCore {
             dovi: None,
             textures: None,
             p010_path,
+            target_depth: match target_format {
+                wgpu::TextureFormat::Rgb10a2Unorm => 10,
+                wgpu::TextureFormat::Rgba16Float => 16,
+                _ => 8,
+            },
             color_space: ColorSpace::default(),
             transfer: TransferFunction::default(),
             color_range: ColorRange::default(),
@@ -2232,6 +2292,7 @@ impl RenderCore {
         .with_transfer(self.transfer)
         .with_color_range(self.color_range)
         .with_chroma_location(self.chroma_location)
+        .with_target_depth(self.target_depth)
         .with_p010_path(self.p010_path)
         .with_dovi(self.color_space == ColorSpace::DolbyVisionIpt && self.dovi.is_some());
         let params = if self.transfer == TransferFunction::Sdr {
@@ -3916,7 +3977,87 @@ mod hdr_math_tests {
         assert_eq!((p.output_gamut, p.perceptual_gamut), (1, 0));
         let p = RenderParams::default().with_settings(&d);
         assert_eq!((p.output_gamut, p.perceptual_gamut), (0, 1));
-        assert_eq!(std::mem::size_of::<RenderParams>(), 96);
+        assert_eq!(std::mem::size_of::<RenderParams>(), 112);
+    }
+
+    /// The two PQ signals of the tone curve follow the peak and the white
+    /// whatever sets them, and a renderer without a graphics chip gets none
+    /// of the heavy passes.
+    #[test]
+    fn tone_signals_and_light_settings() {
+        let pq = |nits: f64| r::nits_to_pq(nits) as f32;
+        let s = VideoRenderSettings {
+            hdr_target_nits: 250.0,
+            sharpness: 0.4,
+            deband: 0.2,
+            ..VideoRenderSettings::default()
+        };
+        let p = RenderParams::default()
+            .with_transfer(TransferFunction::Pq)
+            .with_peak_nits(1000.0)
+            .with_settings(&s);
+        assert!((p.tone_src_pq - pq(1000.0)).abs() < 1e-6);
+        assert!((p.tone_dst_pq - pq(250.0)).abs() < 1e-6);
+        // A peak under the white counts as the white.
+        let p = p.with_peak_nits(120.0);
+        assert_eq!(p.tone_src_pq, p.tone_dst_pq);
+        let p = RenderParams::default().with_settings(&s.without_heavy_passes());
+        assert_eq!((p.perceptual_gamut, p.high_quality), (0, 0));
+        assert_eq!(s.without_heavy_passes().hdr_target_nits, 250.0);
+        // One step of 8 and 10 bits; none on a float target.
+        assert_eq!(RenderParams::default().dither_lsb, 1.0 / 255.0);
+        assert_eq!(p.with_target_depth(10).dither_lsb, 1.0 / 1023.0);
+        assert_eq!(p.with_target_depth(16).dither_lsb, 0.0);
+    }
+
+    /// The dither the shaders draw with: a level between two steps comes out
+    /// as itself on average, and never more than a step away.
+    #[test]
+    fn dither_keeps_the_average_level() {
+        let ign = |x: f32, y: f32| {
+            let f = (x * 0.067_110_56 + y * 0.005_837_15).fract();
+            (52.982_918 * f).fract()
+        };
+        for (first_x, first_y) in [(0, 0), (1920, 1080), (3584, 1904)] {
+            for level in [0.0f32, 0.1, 0.25, 0.4, 0.5, 0.7, 0.93] {
+                let mut sum = 0.0;
+                for y in 0..256 {
+                    for x in 0..256 {
+                        let at = |v: i32, first: i32| (v + first) as f32 + 0.5;
+                        let u = 2.0 * ign(at(x, first_x), at(y, first_y)) - 1.0;
+                        let d = u.signum() * (1.0 - (1.0 - u.abs()).max(0.0).sqrt());
+                        assert!(d.abs() <= 1.0);
+                        sum += f64::from((100.0 + level + d).round());
+                    }
+                }
+                let mean = sum / 65536.0 - 100.0;
+                assert!(
+                    (mean - f64::from(level)).abs() < 0.03,
+                    "{level} comes out as {mean} at {first_x}, {first_y}"
+                );
+            }
+        }
+    }
+
+    /// `tanh` of a large number is infinity over infinity for the compilers
+    /// of Metal and Direct3D: only the guarded helper may call it, and every
+    /// colour is scrubbed of NaN.
+    #[test]
+    fn every_shader_guards_tanh_and_scrubs_nan() {
+        for (name, src) in [
+            ("shader.wgsl", include_str!("shader.wgsl")),
+            ("d3d11.rs", include_str!("d3d11.rs")),
+        ] {
+            let bare = src
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .filter(|l| l.contains("tanh(") && !l.contains("stanh("))
+                .collect::<Vec<_>>();
+            assert_eq!(bare.len(), 1, "{name}: {bare:?}");
+            assert!(bare[0].contains("clamp(x, -10.0, 10.0)"), "{name}");
+            assert!(src.contains("finite01(picture_adjust(to_display(rgb)))"));
+            assert!(src.contains("& 0x7fffffffu) > 0x7f800000u"));
+        }
     }
 
     #[test]
@@ -3929,14 +4070,26 @@ mod hdr_math_tests {
         for row in gamut::DV_LMS_TO_BT2020 {
             assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{row:?}");
         }
-        // It is the inverse of BT.2020 -> HPE LMS with 4% crosstalk,
-        // normalised to D65 (libplacebo pl_ipt_rgb2lms).
+        // It is the inverse of BT.2020 -> HPE LMS with 2% crosstalk,
+        // normalised to D65: what the RPUs of Profile 5 state (their
+        // `rgb_to_lms` is the inverse of the crosstalk, in 16384ths).
         let hpe = [
             [0.40024, 0.70760, -0.08081],
             [-0.22630, 1.16532, 0.04570],
             [0.0, 0.0, 0.91822],
         ];
-        let crosstalk = [[0.92, 0.04, 0.04], [0.04, 0.92, 0.04], [0.04, 0.04, 0.92]];
+        let crosstalk = [[0.96, 0.02, 0.02], [0.02, 0.96, 0.02], [0.02, 0.02, 0.96]];
+        let rpu = [
+            [17081.0, -349.0, -349.0],
+            [-349.0, 17081.0, -349.0],
+            [-349.0, -349.0, 17081.0],
+        ]
+        .map(|row| row.map(|v: f64| v / 16384.0));
+        for (i, row) in r::multiply(&crosstalk, &rpu).iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                assert!((v - if i == j { 1.0 } else { 0.0 }).abs() < 1e-4);
+            }
+        }
         let raw = r::multiply(
             &r::multiply(&crosstalk, &hpe),
             &r::rgb_to_xyz(r::PRIMARIES_BT2020),
@@ -3952,8 +4105,6 @@ mod hdr_math_tests {
                 assert!((v - want).abs() < 1e-8, "{back:?}");
             }
         }
-        // libplacebo's Dolby rgb2lms (BT.2020): 0.4120 0.5239 0.0641 ...
-        assert!((rgb2lms[0][0] - 0.4120).abs() < 1e-4 && (rgb2lms[2][2] - 0.9004).abs() < 1e-4);
         // And the IPT matrix is the inverse of Ebner & Fairchild's.
         let lms2ipt = [
             [0.4, 0.4, 0.2],
@@ -4327,7 +4478,7 @@ mod tests {
         assert_eq!((p.format_mode, p.color_space), (1, 2));
         assert_eq!(color_space_mode(ColorSpace::Bt601), 1);
         assert_eq!(format_mode(PixelFormat::Nv12), 0);
-        assert_eq!(std::mem::size_of::<RenderParams>(), 96);
+        assert_eq!(std::mem::size_of::<RenderParams>(), 112);
     }
 
     #[test]
@@ -5138,7 +5289,7 @@ mod tests {
         // Byte layout seen by the GPU.
         let uniform = pq.with_p010_path(P010Path::Uint16);
         let bytes = bytemuck::bytes_of(&uniform);
-        assert_eq!(bytes.len(), 96);
+        assert_eq!(bytes.len(), 112);
         let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         assert_eq!([word(4), word(5), word(6), word(7)], [2, 2, 1, 1]);
         assert_eq!(f32::from_bits(word(8)), 203.0);
@@ -5209,6 +5360,15 @@ mod tests {
             ("saturation", std::mem::offset_of!(RenderParams, saturation)),
             ("gamma", std::mem::offset_of!(RenderParams, gamma)),
             ("hdr_mode", std::mem::offset_of!(RenderParams, hdr_mode)),
+            ("dither_lsb", std::mem::offset_of!(RenderParams, dither_lsb)),
+            (
+                "tone_src_pq",
+                std::mem::offset_of!(RenderParams, tone_src_pq),
+            ),
+            (
+                "tone_dst_pq",
+                std::mem::offset_of!(RenderParams, tone_dst_pq),
+            ),
         ] {
             assert_eq!(offset(name), rust, "{name}");
         }
@@ -5888,7 +6048,7 @@ mod tests {
     fn render_params_carry_quality_and_view() {
         assert_eq!(
             std::mem::size_of::<RenderParams>(),
-            96,
+            112,
             "matches shader.wgsl"
         );
         let hq = VideoRenderSettings {
@@ -6004,6 +6164,8 @@ mod tests {
             return;
         };
         renderer.set_settings(HQ);
+        // The shapes alone, without the noise of the dither.
+        renderer.core.target_depth = 16;
 
         // A flat field stays exactly flat (the weights sum to 1).
         let flat = nv12_luma(32, 16, |_, _| 126);
@@ -6056,6 +6218,7 @@ mod tests {
             return;
         };
         renderer.set_settings(HQ);
+        renderer.core.target_depth = 16;
         // Letterboxed grey: the picture's first and last columns are grey,
         // not darkened by the black bars or the texture edge.
         let grey = nv12_luma(32, 32, |_, _| 126);
@@ -6104,6 +6267,52 @@ mod tests {
         let bl = renderer.render(&p010, FitMode::Stretch).unwrap();
         for (x, y) in [(0, 0), (17, 40), (64, 32), (127, 63)] {
             assert_close(rgb_at(&hq, w, x, y), rgb_at(&bl, w, x, y), 0.5, "flat P010");
+        }
+    }
+
+    /// A level between two steps of the target comes out as itself on
+    /// average, with neighbouring steps only.
+    #[test]
+    fn gpu_dither_keeps_levels_between_two_steps() {
+        let (w, h) = (128, 64);
+        let Some(mut renderer) = offscreen(w, h, None) else {
+            return;
+        };
+        for code in [400u16, 401, 402, 403] {
+            let mut frame = generate_test_p010_hdr10_frame(32, 16, 0);
+            frame.transfer = TransferFunction::Sdr;
+            frame.color_space = ColorSpace::Bt709;
+            frame.color_range = crate::ColorRange::Limited;
+            for px in frame.y_plane.chunks_exact_mut(2) {
+                px.copy_from_slice(&(code << 6).to_le_bytes());
+            }
+            for px in frame.uv_plane.chunks_exact_mut(2) {
+                px.copy_from_slice(&(512u16 << 6).to_le_bytes());
+            }
+            let px = renderer.render(&frame, FitMode::Stretch).unwrap();
+            let greens: Vec<f64> = px.chunks_exact(4).map(|p| f64::from(p[1])).collect();
+            let mean = greens.iter().sum::<f64>() / greens.len() as f64;
+            let want = (f64::from(code) - 64.0) / 876.0 * 255.0;
+            assert!((mean - want).abs() < 0.08, "{code}: {mean}, not {want}");
+            assert!(greens.iter().all(|g| (g - want).abs() < 1.6), "{code}");
+        }
+    }
+
+    /// Drawn at a third or a quarter of its size, a picture keeps the light
+    /// of its fine lines, wherever they fall.
+    #[test]
+    fn gpu_small_pictures_read_every_line() {
+        let (w, h) = (64, 32);
+        let Some(mut renderer) = offscreen(w, h, None) else {
+            return;
+        };
+        renderer.core.target_depth = 16;
+        for at in 0..4 {
+            let lines = nv12_luma(w * 4, h * 4, |x, _| if x % 4 == at { 235 } else { 16 });
+            let px = renderer.render(&lines, FitMode::Stretch).unwrap();
+            for x in 1..w - 1 {
+                assert_close(rgb_at(&px, w, x, 16), [63.75; 3], 2.0, "one line in four");
+            }
         }
     }
 

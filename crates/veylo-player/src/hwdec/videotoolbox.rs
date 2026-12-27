@@ -581,6 +581,8 @@ pub(crate) fn vpcc_info(vpcc: &[u8]) -> (Option<u32>, ColorSignal) {
         color_space: bitstream::color_space_from_matrix(vpcc[9]),
         transfer: bitstream::transfer_from_characteristics(vpcc[8]),
         color_range: Some(bitstream::color_range_from_flag(vpcc[6] & 1 != 0)),
+        // `chromaSubsampling`: 1 is 4:2:0 with the samples together.
+        chroma_location: ((vpcc[6] >> 1) & 7 == 1).then_some(crate::ChromaLocation::TopLeft),
         ..Default::default()
     };
     (Some(u32::from(vpcc[6] >> 4)), signal)
@@ -2219,7 +2221,7 @@ pub(super) mod imp {
                 y_stride: y_row as u32,
                 uv_plane,
                 uv_stride: uv_row as u32,
-                chroma_location: crate::ChromaLocation::default(),
+                chroma_location: color.chroma_location,
                 dovi: None,
             })
         }
@@ -2260,7 +2262,7 @@ pub(super) mod imp {
                 sar: color.sar,
                 rotation_deg: color.rotation_deg,
                 crop_origin: (0, 0),
-                chroma_location: crate::ChromaLocation::default(),
+                chroma_location: color.chroma_location,
                 deinterlace: None,
                 surface_lease: None,
                 dovi: None,

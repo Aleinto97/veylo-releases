@@ -79,7 +79,6 @@ struct OutPicture {
     height: u32,
     bit_depth: u8,
     color: PictureColor,
-    chroma_location: crate::ChromaLocation,
     pts_secs: f64,
 }
 
@@ -669,12 +668,6 @@ impl VaapiAv1Decoder {
             height: slot.height,
             bit_depth: self.session.as_ref().map_or(8, |s| s.bit_depth),
             color: self.picture_color(slot.height),
-            chroma_location: crate::ChromaLocation::from_av1(
-                self.parser
-                    .seq
-                    .as_ref()
-                    .map_or(0, |s| s.color.chroma_sample_position),
-            ),
             pts_secs,
         }
     }
@@ -1001,7 +994,6 @@ impl VaapiAv1Decoder {
                 format: pic.format(),
                 color: pic.color,
                 crop_origin: (0, 0),
-                chroma_location: pic.chroma_location,
             };
             return Ok(Decoded::DmaBuf(self.zc.export(
                 &self.display,
@@ -1019,9 +1011,7 @@ impl VaapiAv1Decoder {
             pts_secs: pic.pts_secs,
             color: pic.color,
         };
-        let mut frame = self.reader.read(&self.display, &picture)?;
-        frame.chroma_location = pic.chroma_location;
-        Ok(Decoded::Frame(frame))
+        self.reader.read(&self.display, &picture).map(Decoded::Frame)
     }
 
     /// Whether frames are read back with `vaDeriveImage`

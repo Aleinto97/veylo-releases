@@ -1467,8 +1467,10 @@ fn dolby_vision_ipt_colour_overrides_the_vui() {
         },
         sar: (4, 3),
         rotation_deg: 90,
+        chroma_location: crate::ChromaLocation::TopLeft,
     };
     let dv = vui.dolby_vision_ipt();
+    assert_eq!(dv.chroma_location, crate::ChromaLocation::TopLeft);
     assert_eq!(
         (dv.color_space, dv.transfer, dv.color_range),
         (

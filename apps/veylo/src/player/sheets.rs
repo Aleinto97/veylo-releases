@@ -840,20 +840,22 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         prefs.perceptual_gamut,
         Act::Render(RenderAction::PerceptualGamut(!prefs.perceptual_gamut)),
     ));
-    let g_idx = OUTPUT_GAMUTS
-        .iter()
-        .position(|(k, _)| *k == prefs.output_gamut.trim())
-        .unwrap_or(0);
-    rows.push(MenuRow::step(
-        tr!("Output gamut"),
-        say(OUTPUT_GAMUTS[g_idx].1).to_owned(),
-        Some(Act::Render(RenderAction::OutputGamut(
-            OUTPUT_GAMUTS[(g_idx + OUTPUT_GAMUTS.len() - 1) % OUTPUT_GAMUTS.len()].0,
-        ))),
-        Some(Act::Render(RenderAction::OutputGamut(
-            OUTPUT_GAMUTS[(g_idx + 1) % OUTPUT_GAMUTS.len()].0,
-        ))),
-    ));
+    if !crate::playback::config::SYSTEM_MANAGES_COLOURS {
+        let g_idx = OUTPUT_GAMUTS
+            .iter()
+            .position(|(k, _)| *k == prefs.output_gamut.trim())
+            .unwrap_or(0);
+        rows.push(MenuRow::step(
+            tr!("Output gamut"),
+            say(OUTPUT_GAMUTS[g_idx].1).to_owned(),
+            Some(Act::Render(RenderAction::OutputGamut(
+                OUTPUT_GAMUTS[(g_idx + OUTPUT_GAMUTS.len() - 1) % OUTPUT_GAMUTS.len()].0,
+            ))),
+            Some(Act::Render(RenderAction::OutputGamut(
+                OUTPUT_GAMUTS[(g_idx + 1) % OUTPUT_GAMUTS.len()].0,
+            ))),
+        ));
+    }
 
     rows.push(MenuRow::head(tr!("Scaling")));
     rows.push(MenuRow::toggle(

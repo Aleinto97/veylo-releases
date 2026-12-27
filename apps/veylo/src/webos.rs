@@ -568,42 +568,7 @@ fn log_to(path: &std::path::Path) {
             libc::close(fd);
         }
     }
-    log::set_max_level(if cfg!(feature = "webos-dev") {
-        log::LevelFilter::Trace
-    } else {
-        log::LevelFilter::Info
-    });
-    let _ = log::set_logger(&Stderr);
-}
-
-/// When the log began: its lines carry the seconds since.
-static STARTED: OnceLock<Instant> = OnceLock::new();
-
-/// The player's own notes, redacted, beside the app's.
-struct Stderr;
-impl log::Log for Stderr {
-    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        let most = if cfg!(feature = "webos-dev") {
-            log::Level::Trace
-        } else {
-            log::Level::Info
-        };
-        let own = m.target().starts_with("veylo_player::hwdec::starfish")
-            || m.target().starts_with("veylo_player::io");
-        (m.level() <= log::Level::Info || (own && m.level() <= most))
-            && m.target().starts_with("veylo_player")
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            let text = record.args().to_string();
-            eprintln!(
-                "{:9.3} player: {}",
-                STARTED.get_or_init(Instant::now).elapsed().as_secs_f64(),
-                crate::backend::redact_diagnostic(&text)
-            );
-        }
-    }
-    fn flush(&self) {}
+    crate::player_log::listen();
 }
 
 /// The window, its GL context and what closes them again.

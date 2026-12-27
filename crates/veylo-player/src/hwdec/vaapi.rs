@@ -1414,7 +1414,6 @@ impl VaapiH264Decoder {
                 format: PixelFormat::Nv12,
                 color,
                 crop_origin: (s.crop_left, s.crop_top),
-                chroma_location: crate::ChromaLocation::default(),
             };
             let frame = self.zc.export(&self.display, pic.id, info)?;
             return Ok(Decoded::DmaBuf(frame));

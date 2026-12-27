@@ -382,7 +382,7 @@ fn deinterlace_plane(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ColorRange, ColorSpace, HdrMetadata, TransferFunction};
 
@@ -746,7 +746,7 @@ mod tests {
 
     /// An avcC record around one Baseline SPS (32x16, POC type 2) whose
     /// `frame_mbs_only_flag` is `progressive`.
-    fn avcc(progressive: bool) -> Vec<u8> {
+    pub(crate) fn avcc(progressive: bool) -> Vec<u8> {
         let tail: &[u8] = if progressive {
             &[0xDA, 0x2E, 0x40]
         } else {

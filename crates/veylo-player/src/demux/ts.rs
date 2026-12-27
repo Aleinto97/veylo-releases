@@ -1022,31 +1022,39 @@ fn sei_has_recovery_point(ebsp: &[u8]) -> bool {
 }
 
 /// The size of a picture, and the shape of its pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Shape {
     pub size: (u32, u32),
     pub sar: (u32, u32),
+    /// Its colours, where they are stated.
+    pub color: bitstream::ColorSignal,
+}
+
+impl Default for Shape {
+    /// Nothing known: square pixels.
+    fn default() -> Self {
+        Self { size: (0, 0), sar: (1, 1), color: bitstream::ColorSignal::default() }
+    }
 }
 
 impl Shape {
-    pub(crate) const UNKNOWN: Self = Self { size: (0, 0), sar: (1, 1) };
 
     /// By an H.264 or HEVC parameter set (a NAL unit).
     pub(crate) fn of_sps(codec: &VideoCodec, nal: &[u8]) -> Option<Self> {
-        let (size, sar) = match codec {
+        let (size, color) = match codec {
             VideoCodec::H264 if !nal.is_empty() && nal_type(codec, nal) == 7 => {
                 let sps = bitstream::rbsp_from_ebsp(&nal[1..]);
                 let sps = bitstream::h264::Sps::parse(&sps).ok()?;
-                ((sps.cropped_width(), sps.cropped_height()), sps.sar())
+                ((sps.cropped_width(), sps.cropped_height()), sps.color_signal())
             }
             VideoCodec::Hevc if nal.len() > 2 && nal_type(codec, nal) == 33 => {
                 let sps = bitstream::rbsp_from_ebsp(&nal[2..]);
                 let sps = bitstream::hevc::Sps::parse(&sps).ok()?;
-                ((sps.cropped_width(), sps.cropped_height()), sps.sar())
+                ((sps.cropped_width(), sps.cropped_height()), sps.color_signal())
             }
             _ => return None,
         };
-        Some(Self { size, sar: sar.unwrap_or((1, 1)) })
+        Some(Self { size, sar: color.sar.unwrap_or((1, 1)), color })
     }
 
     /// By the configuration record of a track.
@@ -1075,7 +1083,11 @@ impl Shape {
             a.max(1)
         };
         let by = common(sar.0, sar.1);
-        (size.0 > 0 && size.1 > 0).then_some(Self { size, sar: (sar.0 / by, sar.1 / by) })
+        (size.0 > 0 && size.1 > 0).then_some(Self {
+            size,
+            sar: (sar.0 / by, sar.1 / by),
+            color: bitstream::ColorSignal::default(),
+        })
     }
 }
 
@@ -1832,7 +1844,7 @@ impl TsDemuxer {
             let probe = probes.remove(&s.pid).unwrap_or_default();
             match &s.kind {
                 EsKind::Video(codec) => {
-                    let shape = probe.shape.unwrap_or(Shape::UNKNOWN);
+                    let shape = probe.shape.unwrap_or_default();
                     d.info.video = Some(VideoTrackInfo {
                         track_id: s.id,
                         codec: codec.clone(),
@@ -1843,9 +1855,9 @@ impl TsDemuxer {
                         duration_secs: duration,
                         extra_data: Vec::new(),
                         nal_length_size: 0,
-                        color_space: None,
-                        color_range: None,
-                        transfer: None,
+                        color_space: shape.color.color_space,
+                        color_range: shape.color.color_range,
+                        transfer: shape.color.transfer,
                         hdr_metadata: crate::HdrMetadata::default(),
                         sar: shape.sar,
                         rotation_deg: 0,

@@ -81,8 +81,8 @@ use super::{
 };
 use crate::hwdec::d3d11_windows::{self, D3d11Picture, SharedDevice};
 use crate::{
-    ColorRange, ColorSpace, DoviReshape, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
-    TransferFunction, VideoFrame, ZeroCopyFrame,
+    ChromaLocation, ColorRange, ColorSpace, DoviReshape, FitMode, HdrMetadata, PixelFormat,
+    PlayerError, Result, TransferFunction, VideoFrame, ZeroCopyFrame,
 };
 
 fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
@@ -602,9 +602,11 @@ struct ShaderParams {
     mode2: [i32; 4],
     /// Picture UV to texture UV of a decoder texture: scale.xy, offset.zw.
     src: [f32; 4],
+    /// Chroma lookup offset in chroma texels (xy).
+    siting: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<ShaderParams>() == 176);
+const _: () = assert!(std::mem::size_of::<ShaderParams>() == 192);
 
 /// Shader views of one slice of a decoder texture, kept while the slice
 /// may be drawn again (decoders cycle through a small pool of them).
@@ -632,6 +634,7 @@ struct PictureMeta<'a> {
     hdr_metadata: &'a HdrMetadata,
     sar: (u32, u32),
     rotation_deg: u16,
+    chroma_location: ChromaLocation,
     /// The frame's Dolby Vision RPU reshaping.
     dovi: Option<&'a Arc<DoviReshape>>,
 }
@@ -793,18 +796,6 @@ impl std::fmt::Debug for D3d11Renderer {
             .field("size", &(self.width, self.height))
             .field("output_pq", &self.output_pq)
             .finish_non_exhaustive()
-    }
-}
-
-/// Heavy passes off on WARP (CPU rendering), as on software GL.
-fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
-    VideoRenderSettings {
-        high_quality_scaling: false,
-        deband: 0.0,
-        sharpness: 0.0,
-        dynamic_peak: false,
-        contrast_recovery: 0.0,
-        ..settings
     }
 }
 
@@ -986,18 +977,6 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
     })
 }
 
-/// ST 2084 inverse EOTF of `nits`.
-fn nits_to_pq(nits: f32) -> f32 {
-    const M1: f64 = 0.1593017578125;
-    const M2: f64 = 78.84375;
-    const C1: f64 = 0.8359375;
-    const C2: f64 = 18.8515625;
-    const C3: f64 = 18.6875;
-    let l = (f64::from(nits) / 10000.0).clamp(0.0, 1.0);
-    let p = l.powf(M1);
-    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2) as f32
-}
-
 impl D3d11Renderer {
     /// A presenter for the picture layer under the app's interface in
     /// `hwnd` (the window must be shown through [`dcomp_windows`]), on
@@ -1035,7 +1014,7 @@ impl D3d11Renderer {
             if dynamic_planes { "dynamic" } else { "VRAM" }
         );
         let settings = if bundle.warp {
-            reduced_settings(VideoRenderSettings::default())
+            VideoRenderSettings::default().without_heavy_passes()
         } else {
             VideoRenderSettings::default()
         };
@@ -1282,7 +1261,7 @@ impl D3d11Renderer {
     pub fn set_settings(&mut self, settings: VideoRenderSettings) {
         self.settings = settings.clamped();
         if self.warp {
-            self.settings = reduced_settings(self.settings);
+            self.settings = self.settings.without_heavy_passes();
         }
     }
 
@@ -1776,6 +1755,7 @@ impl D3d11Renderer {
             hdr_metadata: &frame.hdr_metadata,
             sar: frame.sar,
             rotation_deg: frame.rotation_deg,
+            chroma_location: frame.chroma_location,
             dovi: frame.dovi.as_ref(),
         };
         self.render_picture(Source::Cpu(frame), meta, width, height, fit)
@@ -1806,6 +1786,7 @@ impl D3d11Renderer {
             hdr_metadata: &frame.hdr_metadata,
             sar: frame.sar,
             rotation_deg: frame.rotation_deg,
+            chroma_location: frame.chroma_location,
             dovi: frame.dovi.as_ref(),
         };
         self.render_picture(Source::Texture(picture), meta, width, height, fit)
@@ -1873,6 +1854,8 @@ impl D3d11Renderer {
             .with_transfer(transfer)
             .with_peak_nits(peak)
             .with_color_range(frame.color_range)
+            .with_chroma_location(frame.chroma_location)
+            .with_target_depth(if self.output_pq { 10 } else { 8 })
             .with_view(
                 picture,
                 frame.sar,
@@ -1886,11 +1869,6 @@ impl D3d11Renderer {
         let ref_white = params.ref_white_nits.max(1.0);
         let peak_nits = params.peak_nits.max(ref_white);
         let (cw, ch) = (frame.width.div_ceil(2), frame.height.div_ceil(2));
-        let dither_lsb = if self.output_pq {
-            1.0 / 1023.0
-        } else {
-            1.0 / 255.0
-        };
         // An SDR picture inside the HDR10 surface sits where Windows puts
         // SDR white on this display (the BT.2408 level when it is unknown).
         let sdr_white = hdr_policy::sdr_white_scale(
@@ -1916,8 +1894,8 @@ impl D3d11Renderer {
             tone: [
                 ref_white,
                 peak_nits,
-                nits_to_pq(peak_nits),
-                nits_to_pq(ref_white),
+                params.tone_src_pq,
+                params.tone_dst_pq,
             ],
             tex: [
                 frame.width as f32,
@@ -1925,7 +1903,12 @@ impl D3d11Renderer {
                 cw as f32,
                 ch as f32,
             ],
-            enh: [settings.sharpness, settings.deband, dither_lsb, sdr_white],
+            enh: [
+                settings.sharpness,
+                settings.deband,
+                params.dither_lsb,
+                sdr_white,
+            ],
             mode0: [
                 params.format_mode as i32,
                 params.color_space as i32,
@@ -1945,6 +1928,7 @@ impl D3d11Renderer {
                 i32::from(dovi_on),
             ],
             src,
+            siting: [params.chroma_shift_x, params.chroma_shift_y, 0.0, 0.0],
         };
         self.update_hdr_metadata(&static_metadata, static_peak);
         self.draw(&shader)?;
@@ -2592,6 +2576,7 @@ cbuffer Params : register(b0) {
     int4 u_mode1;            // output gamut, perceptual gamut, range, rotation
     int4 u_mode2;            // bicubic, HDR10 output, decoder texture, Dolby Vision RPU
     float4 u_src;            // texture_uv = picture_uv * xy + zw (decoder texture)
+    float4 u_siting;         // chroma lookup offset in chroma texels (ChromaLocation)
 };
 
 // A frame's Dolby Vision RPU reshaping, DoviReshape::gpu_data (178 =
@@ -2695,6 +2680,19 @@ static const float TINY = 1e-20;
 static const float DEBAND_THRESHOLD = 0.035;
 static const float HABLE_EXPOSURE = 2.0;
 
+// tanh as (e^2x - 1) / (e^2x + 1), which this compiler makes of it, is
+// inf / inf from x = 44 on: NaN, and black spots in the brightest colours.
+float stanh(float x) {
+    return tanh(clamp(x, -10.0, 10.0));
+}
+
+// Final colour: NaN to 0, then [0, 1]. The test works on the bits, so no
+// optimisation can fold it away.
+float3 finite01(float3 c) {
+    bool bad = (asuint(c.r + c.g + c.b) & 0x7fffffffu) > 0x7f800000u;
+    return saturate(bad ? float3(0.0, 0.0, 0.0) : c);
+}
+
 float3 dv_ipt_to_lms_pq(float i, float p, float t) {
     float3 c = float3(i, p, t);
     return float3(
@@ -2705,9 +2703,9 @@ float3 dv_ipt_to_lms_pq(float i, float p, float t) {
 
 float3 dv_lms_to_bt2020(float3 c) {
     return float3(
-        dot(float3(3.4368261031, -2.5067776995, 0.0699515963), c),
-        dot(float3(-0.7910608328, 1.9836047542, -0.1925439214), c),
-        dot(float3(-0.0257268905, -0.0991419206, 1.1248688111), c));
+        dot(float3(3.2387314573, -2.3254943749, 0.0867629176), c),
+        dot(float3(-0.7192911118, 1.8782684789, -0.1589773671), c),
+        dot(float3(-0.0028079651, -0.0715369729, 1.0743449380), c));
 }
 
 // Dolby Vision RPU reshaping (libplacebo pl_shader_dovi_reshape):
@@ -2997,7 +2995,7 @@ float3 gamut_map_oklab(float3 rgb) {
     float s_max = max(lo + (hi - lo) * t, 1e-6 / c);
     float d = 1.0 / s_max;
     if (d > GAMUT_KNEE) {
-        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * tanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
+        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * stanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
     }
     return saturate(chroma_scaled(l, dq, d * s_max));
 }
@@ -3171,13 +3169,16 @@ float ign(float2 p) {
     return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
-// Triangular-PDF dither of +-1 output LSB; exact 0 and 1 stay exact.
+// Triangular-PDF dither of +-1 output LSB (as in the GLES shader); black and
+// white stay exact.
+static const float DITHER_EDGE = 1.0 / 4096.0;
 float3 dither(float3 c, float2 frag) {
     if (u_dither_lsb <= 0.0) {
         return c;
     }
-    float d = (ign(frag) - ign(frag + float2(17.0, 31.0))) * u_dither_lsb;
-    float3 inside = (float3)(c > 0.0) * (float3)(c < 1.0);
+    float u = 2.0 * ign(frag) - 1.0;
+    float d = sign(u) * (1.0 - sqrt(max(1.0 - abs(u), 0.0))) * u_dither_lsb;
+    float3 inside = (float3)(c > DITHER_EDGE) * (float3)(c < 1.0 - DITHER_EDGE);
     return saturate(c + d * inside);
 }
 
@@ -3279,6 +3280,9 @@ float2 rotate_uv(float2 uv, int rot) {
 float4 ps_main(VsOut input) : SV_Target {
     float2 frag = input.pos.xy;
     float2 uv = rotate_uv(input.uv, u_rotation);
+    // Taken before any branch: a derivative needs its neighbours.
+    float2 along_x = ddx(uv);
+    float2 along_y = ddy(uv);
     // Crisp letterbox: nothing outside the picture is sampled.
     if (any(uv < 0.0) || any(uv > 1.0)) {
         return float4(0.0, 0.0, 0.0, 1.0);
@@ -3305,6 +3309,17 @@ float4 ps_main(VsOut input) : SV_Target {
 #else
     base = Y_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #endif
+    // Drawn at less than half its size one tap reads a part of the picture
+    // only: four of them, a quarter of a pixel around.
+    [branch]
+    if (any((abs(along_x) + abs(along_y)) * luma_size > 2.05)) {
+        float2 tap_a = 0.25 * (along_x + along_y);
+        float2 tap_b = 0.25 * (along_x - along_y);
+        base = 0.25 * (Y_TAP(clamp(tex_uv + tap_a, u_luma_bounds.xy, u_luma_bounds.zw))
+            + Y_TAP(clamp(tex_uv - tap_a, u_luma_bounds.xy, u_luma_bounds.zw))
+            + Y_TAP(clamp(tex_uv + tap_b, u_luma_bounds.xy, u_luma_bounds.zw))
+            + Y_TAP(clamp(tex_uv - tap_b, u_luma_bounds.xy, u_luma_bounds.zw)));
+    }
     if (u_format == FORMAT_RGBA) {
         rgb = base.rgb;
         if (enhance) {
@@ -3328,9 +3343,9 @@ float4 ps_main(VsOut input) : SV_Target {
     if (enhance) {
         y = saturate(y + luma_delta(y, tex_uv, frag));
     }
-    // 4:2:0 chroma is co-sited with the left luma column: a quarter chroma
-    // texel to the right of the centred position.
-    float2 chroma_uv = tex_uv + float2(0.25 / max(u_tex.z, 1.0), 0.0);
+    // 4:2:0 chroma sits where the stream says: as a rule beside the left luma
+    // column, a quarter chroma texel to the right of the centred position.
+    float2 chroma_uv = tex_uv + u_siting.xy / max(u_tex.zw, 1.0);
     float2 c = C_TAP(clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rg;
     if (u_format == FORMAT_P010) {
         // R16_UNORM returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
@@ -3338,7 +3353,8 @@ float4 ps_main(VsOut input) : SV_Target {
     } else {
         rgb = ycbcr8_to_rgb(float3(y, c), u_color_space);
     }
-    return float4(dither(picture_adjust(to_display(rgb)), frag), 1.0);
+    // NaN scrubbed before the dither.
+    return float4(dither(finite01(picture_adjust(to_display(rgb))), frag), 1.0);
 }
 "#;
 

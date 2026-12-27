@@ -1218,6 +1218,10 @@ impl LibavcodecDecoder {
             color_range: get(c"color_range")
                 .filter(|&r| r != AVCOL_RANGE_UNSPECIFIED)
                 .map(|r| bitstream::color_range_from_flag(r == AVCOL_RANGE_JPEG)),
+            // `AVCHROMA_LOC_*`: 0 is unspecified, the rest are H.273's plus one.
+            chroma_location: get(c"chroma_sample_location")
+                .filter(|v| (1..=6).contains(v))
+                .map(|v| crate::ChromaLocation::from_h273(v as u32 - 1)),
             ..Default::default()
         }
     }

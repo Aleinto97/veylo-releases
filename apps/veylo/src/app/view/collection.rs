@@ -2162,24 +2162,26 @@ impl App {
             backend::update_settings(|s| s.rust_perceptual_gamut = on);
         }
         rule(ui);
-        let gamuts: Vec<&str> = OUTPUT_GAMUTS.iter().map(|(_, n)| *n).collect();
-        let at = OUTPUT_GAMUTS
-            .iter()
-            .position(|(k, _)| *k == cfg.rust_output_gamut)
-            .unwrap_or(0);
-        row(
-            ui,
-            "gamut",
-            tr!("SDR colour gamut"),
-            tr!("Rec.709 suits most screens. Display P3 is for a wide-gamut screen that nothing else manages the colours of."),
-            |ui| {
-                if let Some(i) = segmented(ui, "gamut", &gamuts, at, true) {
-                    let key = OUTPUT_GAMUTS[i].0;
-                    backend::update_settings(|s| s.rust_output_gamut = key.into());
-                }
-            },
-        );
-        rule(ui);
+        if !crate::playback::config::SYSTEM_MANAGES_COLOURS {
+            let gamuts: Vec<&str> = OUTPUT_GAMUTS.iter().map(|(_, n)| *n).collect();
+            let at = OUTPUT_GAMUTS
+                .iter()
+                .position(|(k, _)| *k == cfg.rust_output_gamut)
+                .unwrap_or(0);
+            row(
+                ui,
+                "gamut",
+                tr!("SDR colour gamut"),
+                tr!("Rec.709 suits most screens. Display P3 is for a wide-gamut screen that nothing else manages the colours of."),
+                |ui| {
+                    if let Some(i) = segmented(ui, "gamut", &gamuts, at, true) {
+                        let key = OUTPUT_GAMUTS[i].0;
+                        backend::update_settings(|s| s.rust_output_gamut = key.into());
+                    }
+                },
+            );
+            rule(ui);
+        }
         if crate::gpu::picture().shader {
             steps(
                 ui,

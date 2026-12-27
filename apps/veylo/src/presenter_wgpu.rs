@@ -138,8 +138,18 @@ impl WgpuVideo {
     }
 
     pub(super) fn set_settings(&mut self, settings: VideoRenderSettings) {
+        let settings = self.within_reach(settings);
         if let Some(r) = self.renderer.as_mut() {
             r.set_settings(settings);
+        }
+    }
+
+    /// `settings` without the heavy passes where the processor draws, as the other renderers do.
+    fn within_reach(&self, settings: VideoRenderSettings) -> VideoRenderSettings {
+        if self.is_software() {
+            settings.without_heavy_passes()
+        } else {
+            settings
         }
     }
 
@@ -162,6 +172,7 @@ impl WgpuVideo {
 
     /// How the last picture was drawn, as the GL renderer reports it.
     pub(super) fn draw_info(&self, settings: &VideoRenderSettings) -> DrawInfo {
+        let settings = self.within_reach(*settings);
         let Some(r) = self.renderer.as_ref().filter(|_| self.drew_any) else {
             return DrawInfo::default();
         };
@@ -205,7 +216,7 @@ impl WgpuVideo {
         }
         match error {
             None => {
-                renderer.set_settings(settings);
+                renderer.set_settings(self.within_reach(settings));
                 self.renderer = Some(renderer);
                 if std::env::var_os("VEYLO_PROFILE").is_some() {
                     eprintln!(

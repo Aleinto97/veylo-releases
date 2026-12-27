@@ -61,7 +61,15 @@ struct Params {
     // 1 = reshape Dolby Vision IPT with the frame's RPU (`dovi`), 0 = take
     // the base layer as IPT-PQ-c2 as it is.
     dovi: u32,
-    reserved: u32,
+    // Dither amplitude: one step of the surface (1/255 for 8 bits), 0 for a
+    // floating-point one.
+    dither_lsb: f32,
+    // PQ signals of max(peak, white) and of the white: the same for a whole
+    // picture, so worked out once and not in every pixel.
+    tone_src_pq: f32,
+    tone_dst_pq: f32,
+    reserved0: u32,
+    reserved1: u32,
 };
 
 // A frame's Dolby Vision RPU reshaping, DoviReshape::gpu_data: the
@@ -133,6 +141,26 @@ const HIGHLIGHT_DESAT: f32 = 0.4;
 // Keeps pow() away from 0, where WGSL leaves it undefined.
 const TINY: f32 = 1e-20;
 
+// tanh as (e^2x - 1) / (e^2x + 1), which Metal and Microsoft's compiler make
+// of it, is inf / inf from x = 44 on: NaN, and black spots in the brightest
+// colours. tanh(10) is 1 in single precision already.
+fn stanh(x: f32) -> f32 {
+    return tanh(clamp(x, -10.0, 10.0));
+}
+
+// Final colour: NaN to 0, then [0, 1]. The test works on the bits, so no
+// fast-math compiler can fold it away.
+fn finite01(c: vec3<f32>) -> vec3<f32> {
+    let bad = (bitcast<u32>(c.r + c.g + c.b) & 0x7fffffffu) > 0x7f800000u;
+    return clamp(select(c, vec3<f32>(0.0), bad), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// The picture is drawn at less than half its size: the taps around each
+// pixel's middle that read all of it (as in the GLES shader).
+var<private> minified: bool = false;
+var<private> tap_a: vec2<f32> = vec2<f32>(0.0);
+var<private> tap_b: vec2<f32> = vec2<f32>(0.0);
+
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -183,13 +211,13 @@ fn dv_ipt_to_lms_pq(i: f32, p: f32, t: f32) -> vec3<f32> {
 }
 
 // Linear Dolby IPT LMS -> linear BT.2020: the inverse of BT.2020 -> HPE
-// LMS with 4% crosstalk (libplacebo pl_ipt_lms2rgb), normalised so D65
-// white is LMS (1, 1, 1): every row sums to 1, so greys stay grey.
+// LMS with the 2% crosstalk of IPT-PQ-c2, normalised so D65 white is LMS
+// (1, 1, 1): every row sums to 1, so greys stay grey.
 fn dv_lms_to_bt2020(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
-        dot(vec3<f32>(3.4368261031, -2.5067776995, 0.0699515963), c),
-        dot(vec3<f32>(-0.7910608328, 1.9836047542, -0.1925439214), c),
-        dot(vec3<f32>(-0.0257268905, -0.0991419206, 1.1248688111), c),
+        dot(vec3<f32>(3.2387314573, -2.3254943749, 0.0867629176), c),
+        dot(vec3<f32>(-0.7192911118, 1.8782684789, -0.1589773671), c),
+        dot(vec3<f32>(-0.0028079651, -0.0715369729, 1.0743449380), c),
     );
 }
 
@@ -405,6 +433,12 @@ fn sample_luma(uv: vec2<f32>) -> f32 {
     if (params.high_quality == 1u) {
         return catmull_rom_f32(y_tex, uv).r;
     }
+    if (minified) {
+        return 0.25 * (textureSampleLevel(y_tex, picture_sampler, uv + tap_a, 0.0).r
+            + textureSampleLevel(y_tex, picture_sampler, uv - tap_a, 0.0).r
+            + textureSampleLevel(y_tex, picture_sampler, uv + tap_b, 0.0).r
+            + textureSampleLevel(y_tex, picture_sampler, uv - tap_b, 0.0).r);
+    }
     return textureSampleLevel(y_tex, picture_sampler, uv, 0.0).r;
 }
 
@@ -428,6 +462,9 @@ fn sample_p010_codes(uv: vec2<f32>) -> vec3<f32> {
         var y: f32;
         if (params.high_quality == 1u) {
             y = catmull_rom_u16(y_u16, uv);
+        } else if (minified) {
+            y = 0.25 * (bilinear_u16_r(y_u16, uv + tap_a) + bilinear_u16_r(y_u16, uv - tap_a)
+                + bilinear_u16_r(y_u16, uv + tap_b) + bilinear_u16_r(y_u16, uv - tap_b));
         } else {
             y = bilinear_u16_r(y_u16, uv);
         }
@@ -652,7 +689,7 @@ fn gamut_map_oklab(rgb: vec3<f32>) -> vec3<f32> {
     let d = 1.0 / s_max;
     var d2 = d;
     if (d > GAMUT_KNEE) {
-        d2 = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * tanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
+        d2 = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * stanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
     }
     let mapped = chroma_scaled(l, dq, d2 * s_max);
     return clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -754,14 +791,14 @@ fn tone_map(nits: vec3<f32>, weights: vec3<f32>) -> vec3<f32> {
         let lw = peak / ref_white;
         y_out = min(l * (1.0 + l / (lw * lw)) / (1.0 + l), 1.0);
     } else if (params.hdr_mode == HDR_SPLINE) {
-        let src_pq = pq_inverse_eotf(peak / PQ_MAX_NITS);
-        let dst_pq = pq_inverse_eotf(ref_white / PQ_MAX_NITS);
+        let src_pq = max(params.tone_src_pq, 1e-6);
+        let dst_pq = params.tone_dst_pq;
         let x = min(pq_inverse_eotf(y_in / PQ_MAX_NITS), src_pq);
         y_out = min(pq_eotf(spline_pq(x, src_pq, dst_pq)) * PQ_MAX_NITS / ref_white, 1.0);
     } else {
-        let src_pq = pq_inverse_eotf(peak / PQ_MAX_NITS);
+        let src_pq = max(params.tone_src_pq, 1e-6);
         let e1 = min(pq_inverse_eotf(y_in / PQ_MAX_NITS) / src_pq, 1.0);
-        let max_lum = pq_inverse_eotf(ref_white / PQ_MAX_NITS) / src_pq;
+        let max_lum = params.tone_dst_pq / src_pq;
         let e2 = bt2390_eetf(e1, max_lum);
         y_out = min(pq_eotf(e2 * src_pq) * PQ_MAX_NITS / ref_white, 1.0);
     }
@@ -852,13 +889,39 @@ fn picture_adjust(rgb: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Interleaved gradient noise (Jimenez 2014): cheap, well spread, no texture.
+fn ign(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// Triangular-PDF dither of +-1 step of the surface, so 10-bit and
+// tone-mapped gradients do not band (as in the GLES shader). Black and white
+// stay exact.
+const DITHER_EDGE: f32 = 1.0 / 4096.0;
+fn dither(c: vec3<f32>, at: vec2<f32>) -> vec3<f32> {
+    let u = 2.0 * ign(at) - 1.0;
+    let d = sign(u) * (1.0 - sqrt(max(1.0 - abs(u), 0.0))) * params.dither_lsb;
+    let inside = select(
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+        c > vec3<f32>(DITHER_EDGE) & c < vec3<f32>(1.0 - DITHER_EDGE),
+    );
+    return clamp(c + d * inside, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let display_uv = in.uv;
+    // Picture UV per output pixel, taken before any branch so the
+    // derivatives are well defined.
+    let along_x = dpdx(rotate_uv(display_uv, params.rotation));
+    let along_y = dpdy(rotate_uv(display_uv, params.rotation));
     if (any(display_uv < vec2<f32>(0.0)) || any(display_uv > vec2<f32>(1.0))) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let uv = rotate_uv(display_uv, params.rotation);
+    tap_a = 0.25 * (along_x + along_y);
+    tap_b = 0.25 * (along_x - along_y);
 
     // Explicit LOD keeps sampling valid in this non-uniform branch.
     if (params.format_mode == FORMAT_RGBA8) {
@@ -875,9 +938,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             // sRGB pictures on a P3 surface.
             shown = srgb_oetf(clamp(bt709_to_display_p3(srgb_eotf(shown)), vec3<f32>(0.0), vec3<f32>(1.0)));
         }
-        return vec4<f32>(picture_adjust(shown), 1.0);
+        return vec4<f32>(finite01(picture_adjust(shown)), 1.0);
     }
 
+    var size = vec2<f32>(textureDimensions(y_tex));
+    if (params.format_mode == FORMAT_P010 && params.sample_mode == 1u) {
+        size = vec2<f32>(textureDimensions(y_u16));
+    }
+    minified = any((abs(along_x) + abs(along_y)) * size > vec2<f32>(2.05));
     var rgb: vec3<f32>;
     if (params.format_mode == FORMAT_P010) {
         rgb = p010_to_rgb(sample_p010_codes(uv), params.color_space);
@@ -886,5 +954,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let chroma = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex)), 0.0).rg;
         rgb = ycbcr_to_rgb(y_code, chroma.x, chroma.y, params.color_space);
     }
-    return vec4<f32>(picture_adjust(to_display(rgb)), 1.0);
+    // NaN scrubbed before the dither (its clamp would pass a NaN on).
+    return vec4<f32>(dither(finite01(picture_adjust(to_display(rgb))), in.position.xy), 1.0);
 }

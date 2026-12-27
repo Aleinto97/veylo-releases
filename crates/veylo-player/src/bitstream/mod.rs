@@ -24,7 +24,8 @@ pub use light::StreamLight;
 pub use units::{packet_nals, AnnexB, TrackUnits};
 
 use crate::{
-    ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction, VideoTrackInfo,
+    ChromaLocation, ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction,
+    VideoCodec, VideoTrackInfo,
 };
 
 fn err(msg: impl Into<String>) -> PlayerError {
@@ -106,9 +107,49 @@ pub struct ColorSignal {
     pub sar: Option<(u32, u32)>,
     pub hdr_metadata: HdrMetadata,
     pub rotation_deg: Option<u16>,
+    /// Where the 4:2:0 chroma samples sit.
+    pub chroma_location: Option<ChromaLocation>,
 }
 
 impl ColorSignal {
+    /// What is known of `track`'s pictures before one is decoded: what its
+    /// configuration record says of them, then what the container says. (A
+    /// shape other than square pixels counts wherever it is stated.)
+    pub fn of_track(track: &VideoTrackInfo) -> Self {
+        let container = Self::from_track(track);
+        let stated = container.sar.filter(|(n, d)| n != d);
+        let said = Self::of_config(track).or(&container);
+        Self {
+            sar: stated.or(said.sar),
+            ..said
+        }
+    }
+
+    /// What the parameter sets or the sequence header in `track`'s
+    /// configuration record say.
+    fn of_config(track: &VideoTrackInfo) -> Self {
+        let sequence = || match track.codec {
+            VideoCodec::H264 => TrackUnits::of(track).ok()?.nals.iter().find_map(|nal| {
+                let nal = h264::ParsedNal::new(nal).ok()?;
+                let sps = (nal.header.nal_unit_type == h264::NAL_SPS).then_some(&nal.rbsp)?;
+                Some(h264::Sps::parse(sps).ok()?.color_signal())
+            }),
+            VideoCodec::Hevc => TrackUnits::of(track).ok()?.nals.iter().find_map(|nal| {
+                let nal = hevc::ParsedNal::new(nal).ok()?;
+                let sps = (nal.header.nal_unit_type == hevc::NAL_SPS).then_some(&nal.rbsp)?;
+                Some(hevc::Sps::parse(sps).ok()?.color_signal())
+            }),
+            VideoCodec::Av1 => {
+                let record = av1::Av1Config::parse(&track.extra_data).ok()?;
+                let units = av1::split_obus(&record.config_obus).ok()?;
+                let header = units.iter().find(|o| o.obu_type == av1::OBU_SEQUENCE_HEADER)?;
+                Some(av1::Av1SequenceHeader::parse(header.payload).ok()?.color.color_signal())
+            }
+            _ => None,
+        };
+        sequence().unwrap_or_default()
+    }
+
     /// What the container signalled for `track`.
     pub fn from_track(track: &VideoTrackInfo) -> Self {
         let (n, d) = track.sar;
@@ -119,6 +160,7 @@ impl ColorSignal {
             sar: (n > 0 && d > 0).then_some((n, d)),
             hdr_metadata: track.hdr_metadata,
             rotation_deg: Some(track.rotation_deg % 360),
+            chroma_location: None,
         }
     }
 
@@ -132,6 +174,7 @@ impl ColorSignal {
             sar: self.sar.or(fallback.sar),
             hdr_metadata: self.hdr_metadata.merge_fallback(&fallback.hdr_metadata),
             rotation_deg: self.rotation_deg.or(fallback.rotation_deg),
+            chroma_location: self.chroma_location.or(fallback.chroma_location),
         }
     }
 
@@ -143,7 +186,7 @@ impl ColorSignal {
 
     /// Final values for a picture: unsignalled fields get `guess_space`
     /// (the SD/HD convention on the picture size), SDR, limited range,
-    /// square pixels and no rotation.
+    /// square pixels, no rotation and chroma beside the left luma column.
     pub fn resolve(&self, guess_space: ColorSpace) -> PictureColor {
         PictureColor {
             color_space: self.color_space.unwrap_or(guess_space),
@@ -152,6 +195,7 @@ impl ColorSignal {
             hdr_metadata: self.hdr_metadata,
             sar: self.sar.unwrap_or((1, 1)),
             rotation_deg: self.rotation_deg.unwrap_or(0),
+            chroma_location: self.chroma_location.unwrap_or_default(),
         }
     }
 }
@@ -166,6 +210,7 @@ pub struct PictureColor {
     pub hdr_metadata: HdrMetadata,
     pub sar: (u32, u32),
     pub rotation_deg: u16,
+    pub chroma_location: ChromaLocation,
 }
 
 impl Default for PictureColor {
@@ -175,6 +220,20 @@ impl Default for PictureColor {
 }
 
 impl PictureColor {
+    /// What `track`'s pictures will be like, before one is decoded.
+    pub fn of_track(track: &VideoTrackInfo) -> Self {
+        let guess = match track.height {
+            0..=576 => ColorSpace::Bt601,
+            _ => ColorSpace::Bt709,
+        };
+        let color = ColorSignal::of_track(track).resolve(guess);
+        if track.dolby_vision_ipt() {
+            color.dolby_vision_ipt()
+        } else {
+            color
+        }
+    }
+
     /// The colours of a picture in Dolby Vision's own
     /// ([`VideoTrackInfo::dolby_vision_ipt`]): full-range IPT-PQ-c2,
     /// whatever the VUI says (Profile 5 streams usually signal "unspecified"
@@ -1851,6 +1910,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             rotation_deg: Some(90),
+            chroma_location: Some(ChromaLocation::TopLeft),
         };
         let bitstream = ColorSignal {
             color_range: Some(ColorRange::Limited),
@@ -1868,6 +1928,7 @@ pub(crate) mod tests {
         assert_eq!(c.color_range, ColorRange::Limited);
         assert_eq!(c.sar, (1, 1));
         assert_eq!(c.rotation_deg, 90);
+        assert_eq!(c.chroma_location, ChromaLocation::TopLeft);
         assert_eq!(c.hdr_metadata.max_cll, Some(600));
         assert_eq!(c.hdr_metadata.max_fall, Some(400));
         assert_eq!(c.hdr_metadata.mastering_max_luminance, Some(1000.0));
