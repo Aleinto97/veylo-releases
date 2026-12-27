@@ -789,3 +789,28 @@ fn a_stream_waits_for_its_reserve_too() {
     assert!(!ready(w));
     assert!(w.buffered_ahead(w.position(), 0) >= 3.0);
 }
+
+/// Where a recording had a part cut out, playback goes on without a gap; the
+/// place in the film, and every jump from there, count what is missing.
+#[test]
+fn a_cut_moves_the_place_not_the_clock() {
+    let (mut b, seeks, _, _) = manual_worker(10.0);
+    let w = &mut b.worker;
+    pump_until(w, "playback", |w| !w.buffering);
+    let mut demuxer = FakeDemuxer::new(10.0, Arc::default());
+    demuxer.holes = vec![(1.0, 300.0), (50.0, 7.0)];
+    demuxer.info.duration_secs = 310.0;
+    demuxer.seeks = Arc::clone(&seeks);
+    w.demuxer = Box::new(demuxer);
+    pump_until(w, "the length", |w| w.duration == 310.0);
+    w.paused = true;
+    w.apply_clock();
+    w.clock.set_time(0.5);
+    assert_eq!((w.position(), w.place()), (0.5, 0.5));
+    w.clock.set_time(1.5);
+    assert_eq!((w.position(), w.place()), (1.5, 301.5));
+    w.refresh_state();
+    assert_eq!((w.state.position_secs, w.state.duration_secs), (301.5, 310.0));
+    let _ = w.handle_command(EngineCommand::SeekRelative(-3.0));
+    assert_eq!(seeks.lock().unwrap().last().copied(), Some(298.5));
+}

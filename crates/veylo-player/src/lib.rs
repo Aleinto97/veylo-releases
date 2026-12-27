@@ -729,6 +729,13 @@ pub trait Demuxer: Send {
     fn live_end(&self) -> Option<f64> {
         None
     }
+    /// Where times leap ahead in the film without a gap in its packets, since
+    /// the last seek: `(when, by how much)`. The film is that much further on
+    /// from there (a part was cut out of a recording), and
+    /// [`Demuxer::seek`] and the length go by that.
+    fn holes(&self) -> Vec<(f64, f64)> {
+        Vec::new()
+    }
     /// The quality that plays, in bits a second, of a stream with several.
     fn quality(&self) -> Option<u64> {
         None

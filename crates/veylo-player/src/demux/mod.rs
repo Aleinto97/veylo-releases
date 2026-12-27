@@ -164,10 +164,10 @@ pub(crate) fn looks_like_dash(head: &[u8]) -> bool {
         || (trimmed.starts_with("<?xml") && (trimmed.contains("<MPD") || trimmed.contains(":MPD")))
 }
 
-/// Sync bytes every 188 bytes (offsets 0, 188, 376), or every 192 bytes
-/// after a 4-byte timecode (BDAV / M2TS).
+/// Sync bytes every 188 bytes (offsets 0, 188, 376), or at the distance of
+/// one of the other [`ts::PACKET_LAYOUTS`].
 fn looks_like_ts(head: &[u8]) -> bool {
-    [(0usize, 188usize), (4, 192)].iter().any(|&(first, size)| {
+    ts::PACKET_LAYOUTS.iter().any(|&(size, first)| {
         let at: Vec<usize> = (0..3)
             .map(|k| first + k * size)
             .take_while(|&i| i < head.len())

@@ -42,8 +42,11 @@ struct State {
     live: bool,
     /// See [`Demuxer::live_begin`] and [`Demuxer::live_end`].
     live_span: [Option<f64>; 2],
-    /// See [`Demuxer::quality`].
+    /// See [`Demuxer::quality`] and [`Demuxer::holes`].
     quality: Option<u64>,
+    holes: Vec<(f64, f64)>,
+    /// How long the film is, as far as the source knows now.
+    length: f64,
     /// Asked for packets since the last seek: the thread reads on.
     reading: bool,
     /// The source is wanted back, or was taken back.
@@ -62,6 +65,16 @@ struct State {
 impl State {
     fn half_empty(&self) -> bool {
         self.packets.len() <= AHEAD_PACKETS / 2 && self.bytes <= AHEAD_BYTES / 2
+    }
+
+    /// The source comes back, with what it knows by now.
+    fn put_back(&mut self, source: Box<dyn Demuxer>) {
+        self.live = source.is_live();
+        self.live_span = [source.live_begin(), source.live_end()];
+        self.quality = source.quality();
+        self.holes = source.holes();
+        self.length = source.info().duration_secs;
+        self.source = Some(source);
     }
 }
 
@@ -130,10 +143,7 @@ fn read_on(shared: &Shared) {
         let read = source.next_packet();
         let given_up = CancelToken::end_ahead();
         st = shared.lock();
-        st.live = source.is_live();
-        st.live_span = [source.live_begin(), source.live_end()];
-        st.quality = source.quality();
-        st.source = Some(source);
+        st.put_back(source);
         match read {
             _ if given_up => st.lost_place = true,
             Ok(Some(packet)) => {
@@ -173,6 +183,8 @@ impl ReadAhead {
                     live: source.is_live(),
                     live_span: [source.live_begin(), source.live_end()],
                     quality: source.quality(),
+                    holes: source.holes(),
+                    length: source.info().duration_secs,
                     source: Some(source),
                     packets: VecDeque::new(),
                     bytes: 0,
@@ -211,11 +223,7 @@ impl ReadAhead {
             return Err(lost());
         };
         let done = job(source.as_mut());
-        let mut st = self.shared.lock();
-        st.live = source.is_live();
-        st.live_span = [source.live_begin(), source.live_end()];
-        st.quality = source.quality();
-        st.source = Some(source);
+        self.shared.lock().put_back(source);
         done
     }
 }
@@ -243,6 +251,7 @@ impl Demuxer for ReadAhead {
         let was_held = std::mem::take(&mut st.held);
         let was_reading = std::mem::replace(&mut st.reading, true);
         if let Some(packet) = st.packets.pop_front() {
+            self.info.duration_secs = st.length;
             st.bytes -= packet.data.len();
             let wake = was_held || !was_reading || st.full && st.half_empty();
             drop(st);
@@ -322,6 +331,10 @@ impl Demuxer for ReadAhead {
 
     fn live_end(&self) -> Option<f64> {
         self.shared.lock().live_span[1]
+    }
+
+    fn holes(&self) -> Vec<(f64, f64)> {
+        self.shared.lock().holes.clone()
     }
 
     fn quality(&self) -> Option<u64> {

@@ -150,6 +150,9 @@ impl Demuxer for DoviProbe {
         self.inner.quality()
     }
 
+    fn holes(&self) -> Vec<(f64, f64)> {
+        self.inner.holes()
+    }
     fn reserves(&self) -> Vec<std::sync::Arc<crate::demux::Reserve>> {
         self.inner.reserves()
     }

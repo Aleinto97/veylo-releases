@@ -29,6 +29,7 @@ pub fn is_extra_audio_name(name: &str) -> bool {
         "description",
         "visually impaired",
         "visual impaired",
+        "hearing impaired",
         "(ad)",
         "[ad]",
         "(vi)",

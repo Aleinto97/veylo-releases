@@ -3729,7 +3729,7 @@ impl Worker {
                 }
                 EngineCommand::SeekRelative(delta) => {
                     if delta.is_finite() {
-                        let base = pending_seek.unwrap_or_else(|| self.position());
+                        let base = pending_seek.unwrap_or_else(|| self.place());
                         pending_seek = Some(self.clamp_seek(base + delta));
                     }
                 }
@@ -3792,7 +3792,7 @@ impl Worker {
             }
             EngineCommand::SeekRelative(delta) => {
                 if delta.is_finite() {
-                    self.seek_to(self.position() + delta);
+                    self.seek_to(self.place() + delta);
                 }
             }
             EngineCommand::SetSpeed(speed) => {
@@ -3800,7 +3800,7 @@ impl Worker {
                     self.clock.set_speed(speed);
                     let speed = self.clock.speed();
                     if self.video_dec.as_mut().is_some_and(|d| d.set_speed(speed)) {
-                        self.seek_to(self.position());
+                        self.seek_to(self.place());
                     }
                 }
             }
@@ -4046,7 +4046,7 @@ impl Worker {
         }
         self.resting = false;
         if std::mem::take(&mut self.let_go) {
-            self.seek_to(self.position());
+            self.seek_to(self.place());
         }
     }
 
@@ -4102,7 +4102,21 @@ impl Worker {
         self.dirty = true;
     }
 
-    /// Playback position, held at the duration once ended.
+    /// Where the film is, for the host and for seeks: the position, plus what
+    /// was left out on the way there ([`Demuxer::holes`]).
+    fn place(&self) -> f64 {
+        let at = self.position();
+        let passed = self.demuxer.holes().into_iter().filter(|(when, _)| *when <= at);
+        let place = at + passed.map(|(_, secs)| secs).sum::<f64>();
+        if self.duration > 0.0 {
+            place.min(self.duration)
+        } else {
+            place
+        }
+    }
+
+    /// Playback position on the clock of the packets, held at the duration
+    /// once ended.
     fn position(&self) -> f64 {
         if self.ended && self.duration > 0.0 {
             return self.duration;
@@ -4512,7 +4526,7 @@ impl Worker {
         // It may take a minute, and whoever watches presses pause meanwhile.
         let (tell, coming) = crossbeam_channel::bounded(1);
         let attempt = Arc::clone(&reopen);
-        let (at, quality) = (self.position(), self.demuxer.quality());
+        let (at, quality) = (self.place(), self.demuxer.quality());
         let thread = thread::Builder::new().name("veylo-reopen".into());
         let begun = thread.spawn(move || {
             let _ = tell.send(attempt(at, quality));
@@ -4562,7 +4576,7 @@ impl Worker {
                 } else {
                     // Restart decoding at the position being watched; seeking
                     // keeps the clock stopped (buffering) until data is back.
-                    self.seek_to(self.position());
+                    self.seek_to(self.place());
                 }
                 self.outage = Some(Outage {
                     attempts: attempt,
@@ -4937,7 +4951,7 @@ impl Worker {
         }
         // Restart at the current position so the new track lines up with
         // the picture instead of the demuxer's read-ahead point.
-        self.seek_to(self.position());
+        self.seek_to(self.place());
     }
 
     /// Open the audio device for `track` and hand it the current pause,
@@ -5088,7 +5102,7 @@ impl Worker {
         self.subtitle_source = source;
         self.dirty = true;
         if reseek && changed && matches!(source, SubtitleSource::Track(_)) {
-            self.seek_to(self.position());
+            self.seek_to(self.place());
         }
     }
 
@@ -5320,11 +5334,24 @@ impl Worker {
         false
     }
 
+    /// The source may find out on the way how long the film is: a second
+    /// recording behind the first.
+    fn learn_length(&mut self) {
+        let secs = self.demuxer.info().duration_secs;
+        let other = secs.is_finite() && (secs - self.duration).abs() > 0.5;
+        if other && secs > 0.0 && self.duration > 0.0 {
+            log::info!("the film is {secs:.1} s long, not {:.1} s", self.duration);
+            self.duration = secs;
+            self.state.duration_secs = secs;
+            self.dirty = true;
+        }
+    }
+
     /// Takes the next packet from the demuxer. `false`: it has none ready
     /// ([`Demuxer::poll_packet`]), and there is time for something else.
     fn read_packet(&mut self) -> bool {
         if self.demuxer.needs_seek() {
-            self.resume_seek.get_or_insert(self.position());
+            self.resume_seek.get_or_insert(self.place());
         }
         if let Some(target) = self.resume_seek.take() {
             self.seek_to(target);
@@ -5338,7 +5365,7 @@ impl Worker {
         let stopped =
             began.elapsed() >= crate::io::net::READ_STALL && self.take_back_clock(clock_was);
         if given_up {
-            self.resume_seek = Some(self.position());
+            self.resume_seek = Some(self.place());
             return true;
         }
         self.packet_awaited = matches!(read, Ok(Poll::Pending));
@@ -5349,6 +5376,7 @@ impl Worker {
                     // (Without sound the clock follows the pictures: see `follow_pts_jump`.)
                     self.rebase.map(&mut packet);
                 }
+                self.learn_length();
                 packet
             }
             Ok(Poll::Ready(None)) => {
@@ -5696,7 +5724,7 @@ impl Worker {
                 if anew && !self.demuxer.is_live() {
                     // A keyframe may be ten seconds away: back to the one
                     // before the picture that is on the screen.
-                    let at = self.position();
+                    let at = self.place();
                     log::info!("the decoder was opened again: going on from {at:.3} s");
                     self.seek_to(at);
                     return false;
@@ -6659,7 +6687,7 @@ impl Worker {
         if self.paused || self.buffering {
             return;
         }
-        if self.position() >= end && !self.seek_to(start) {
+        if self.place() >= end && !self.seek_to(start) {
             self.ab_loop = None;
             self.dirty = true;
         }
@@ -6832,7 +6860,7 @@ impl Worker {
     }
 
     fn refresh_state(&mut self) {
-        let position = self.position();
+        let (position, place) = (self.position(), self.place());
         self.refresh_subtitles(position);
         let selected_audio_id = self
             .audio_index
@@ -6860,7 +6888,7 @@ impl Worker {
             0.0
         };
         st.http_stats = http_stats;
-        st.position_secs = position;
+        st.position_secs = place;
         st.paused = self.paused;
         st.ended = self.ended;
         st.speed = self.clock.speed();
@@ -7285,6 +7313,8 @@ mod tests {
         seek_fail: Option<SeekFail>,
         /// What selecting this track teaches about it (HLS, DASH).
         learns: Option<AudioTrackInfo>,
+        /// See [`Demuxer::holes`].
+        holes: Vec<(f64, f64)>,
         live: bool,
     }
 
@@ -7391,6 +7421,7 @@ mod tests {
                 seek_fail: None,
                 learns: None,
                 live: false,
+                holes: Vec::new(),
             }
         }
 
@@ -7500,6 +7531,10 @@ mod tests {
 
         fn is_live(&self) -> bool {
             self.live
+        }
+
+        fn holes(&self) -> Vec<(f64, f64)> {
+            self.holes.clone()
         }
 
         fn live_end(&self) -> Option<f64> {

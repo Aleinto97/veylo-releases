@@ -167,7 +167,7 @@ impl Worker {
     pub(super) fn lines_moved(&mut self) {
         if self.scout.is_some() && self.subtitle_delay > -READ_AHEAD {
             // From here on they come with the film again, which left some out meanwhile.
-            self.seek_to(self.position());
+            self.seek_to(self.place());
         }
     }
 }
