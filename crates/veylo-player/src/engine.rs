@@ -2360,15 +2360,21 @@ impl SilentHwWatch {
     }
 
     /// The decoder took a packet and gave nothing. `true` once it counts as
-    /// stuck.
-    fn on_silent_packet(&mut self, keyframe: bool, shown: bool, now: Instant) -> bool {
+    /// stuck, `wait` after the first of them at the earliest.
+    fn on_silent_packet(
+        &mut self,
+        keyframe: bool,
+        shown: bool,
+        now: Instant,
+        wait: Duration,
+    ) -> bool {
         self.keyframe_seen |= keyframe;
         if !self.enabled || !self.keyframe_seen || !shown {
             return false;
         }
         self.packets = self.packets.saturating_add(1);
         let since = *self.since.get_or_insert(now);
-        self.silent_long_enough() && now.saturating_duration_since(since) >= HWDEC_SILENT_FOR
+        self.silent_long_enough() && now.saturating_duration_since(since) >= wait
     }
 
     /// Enough packets went in without a picture (at the end of the stream,
@@ -5890,13 +5896,19 @@ impl Worker {
         // (A software decoder may be as mute: with a format it only half knows. One that gave
         // pictures before may again.)
         let watched = self.using_hwdec || self.state.decoded_frames == 0;
+        // (Those decode as they are fed, on every system.)
+        let wait = if self.using_hwdec {
+            HWDEC_SILENT_FOR
+        } else {
+            Duration::ZERO
+        };
         if !silent {
             self.silent_hw.restart();
         } else if watched
             && self.video_dec.as_ref().is_some_and(|d| !d.refreshing())
             && self
                 .silent_hw
-                .on_silent_packet(packet.is_keyframe, shown, Instant::now())
+                .on_silent_packet(packet.is_keyframe, shown, Instant::now(), wait)
         {
             self.replace_silent_decoder();
         }
@@ -6163,8 +6175,8 @@ impl Worker {
                 Err(e) => self.record_warning(format!("flushing video decoder: {e}")),
             }
         }
-        if self.using_hwdec && self.silent_hw.silent_long_enough() && self.replace_silent_decoder()
-        {
+        let watched = self.using_hwdec || self.state.decoded_frames == 0;
+        if watched && self.silent_hw.silent_long_enough() && self.replace_silent_decoder() {
             // Software plays it from here, or playback stopped.
             return;
         }
@@ -11829,8 +11841,11 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             (VideoCodec::Av1, "av1"),
         ] {
             match open_video(&track(codec), false) {
-                Ok((dec, hw)) => {
-                    assert!(!hw);
+                // (Windows and macOS have one of their own behind it.)
+                Ok((dec, true)) => {
+                    assert!(!available.contains(&label), "{label}: {}", dec.name());
+                }
+                Ok((dec, false)) => {
                     assert!(dec.name().starts_with("sw-"), "{}", dec.name());
                     assert!(available.contains(&label));
                 }
@@ -12384,33 +12399,33 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         let mut watch = SilentHwWatch::new(true);
         // Landed in the middle of a long GOP: skipped up to the keyframe.
         for _ in 0..1000 {
-            assert!(!watch.on_silent_packet(false, true, later));
+            assert!(!watch.on_silent_packet(false, true, later, HWDEC_SILENT_FOR));
         }
         // A seek's pre-roll of ten seconds before the target.
-        assert!(!watch.on_silent_packet(true, false, now));
+        assert!(!watch.on_silent_packet(true, false, now, HWDEC_SILENT_FOR));
         for _ in 0..240 {
-            assert!(!watch.on_silent_packet(false, false, later));
+            assert!(!watch.on_silent_packet(false, false, later, HWDEC_SILENT_FOR));
         }
         // The deepest reordering, twice over, then a picture.
         for _ in 0..32 {
-            assert!(!watch.on_silent_packet(false, true, later));
+            assert!(!watch.on_silent_packet(false, true, later, HWDEC_SILENT_FOR));
         }
         watch.restart();
         for _ in 0..32 {
-            assert!(!watch.on_silent_packet(true, true, later));
+            assert!(!watch.on_silent_packet(true, true, later, HWDEC_SILENT_FOR));
         }
         // Off (Android): never.
         let mut off = SilentHwWatch::new(false);
         for _ in 0..1000 {
-            assert!(!off.on_silent_packet(true, true, later));
+            assert!(!off.on_silent_packet(true, true, later, HWDEC_SILENT_FOR));
         }
         assert!(!off.silent_long_enough());
         // Stuck: enough packets, and enough time where that counts.
         watch.restart();
         for _ in 1..HWDEC_SILENT_PACKETS {
-            assert!(!watch.on_silent_packet(true, true, now));
+            assert!(!watch.on_silent_packet(true, true, now, HWDEC_SILENT_FOR));
         }
-        assert!(watch.on_silent_packet(false, true, now + HWDEC_SILENT_FOR));
+        assert!(watch.on_silent_packet(false, true, now + HWDEC_SILENT_FOR, HWDEC_SILENT_FOR));
     }
 
     #[test]

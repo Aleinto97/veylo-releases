@@ -5445,11 +5445,17 @@ mod tests {
             reopen_format(&stereo, 6, Some((2, 48_000)), 48_000),
             Some((2, 48_000))
         );
-        // The device still has the queue's layout: kept.
+        // The device still has the queue's layout: kept. (A Mac's keeps its
+        // rate too: other programs have set it.)
         let surround = [range(2, F32), range(6, F32)];
+        let rate = if cfg!(target_os = "macos") {
+            44_100
+        } else {
+            48_000
+        };
         assert_eq!(
             reopen_format(&surround, 6, Some((2, 44_100)), 48_000),
-            Some((6, 48_000))
+            Some((6, rate))
         );
         // Neither the layout nor stereo: the device default, then the
         // nearest count it offers.

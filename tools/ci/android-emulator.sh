@@ -15,8 +15,8 @@
 # load failures. A veylo:// link sent to the running app must not start a second process or crash
 # it, and switching the system's Bold text must not restart it. TV: D-pad presses must not kill it.
 #
-# Then PLAYBACK, twice: the bundled colour-bar clip (apps/veylo/assets/colour-bars.mp4, copied
-# into the app's files) opened with the test link veylo://debug-play (honoured by debuggable
+# Then PLAYBACK, twice: the colour-bar clip with a silent sound (tools/ci/clips/bars-sound.mp4, copied
+# into the app's files; Android gives the headphones' button to who played sound last) opened with the test link veylo://debug-play (honoured by debuggable
 # builds only), once with video output forced to "direct" (the decoder renders into the
 # SurfaceView under the window: src/video_layer_android.rs) and once forced to "gpu". Each time
 # the screenshot must show the bars, the controls must change the screen when they come up
@@ -297,7 +297,7 @@ if [ "$profile" = tv ]; then
     screenshot "android-$profile-dpad"
 fi
 # Playback through both video outputs (before the add-on link below, whose dialog stays open).
-adb push "$here/../../apps/veylo/assets/colour-bars.mp4" /data/local/tmp/veylo-ci-bars.mp4 >/dev/null
+adb push "$here/clips/bars-sound.mp4" /data/local/tmp/veylo-ci-bars.mp4 >/dev/null
 adb shell "run-as $pkg cp /data/local/tmp/veylo-ci-bars.mp4 files/ci-bars.mp4" \
     || fail "could not copy the test clip into the app's files"
 data_dir=$(adb shell "run-as $pkg pwd" | tr -d '\r')

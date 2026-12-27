@@ -1803,7 +1803,10 @@ mod tests {
     }
 
     fn run(cmd: &mut Command) -> bool {
-        let out = cmd.output().expect("run ffmpeg");
+        let Ok(out) = cmd.output() else {
+            eprintln!("no ffmpeg here");
+            return false;
+        };
         if !out.status.success() {
             eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
         }

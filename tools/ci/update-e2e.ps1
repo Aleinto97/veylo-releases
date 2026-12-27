@@ -40,7 +40,8 @@ function Update-To([string]$Version, [string]$Package) {
         -ArgumentList "`"$PSScriptRoot\fake-release.py`"", '--tag', "v$Version", "`"$Package`""
     $said = ''
     for ($i = 0; $i -lt 100 -and $said -notmatch 'port=\d+\s'; $i++) { Start-Sleep -Milliseconds 200; $said = Get-Content -Raw $out -ErrorAction SilentlyContinue }
-    if ($said -notmatch '(?s)key=(\S+)\s+port=(\d+)') { Get-Content $err; throw 'The fake release server did not start' }
+    # (-notmatch leaves $Matches as it was.)
+    if (-not ($said -match '(?s)key=(\S+)\s+port=(\d+)')) { Get-Content $err; throw 'The fake release server did not start' }
     $env:VEYLO_UPDATE_KEY = $Matches[1]
     $env:VEYLO_UPDATE_FEED = "http://127.0.0.1:$($Matches[2])"
     $env:VEYLO_DX_DATA = $data
