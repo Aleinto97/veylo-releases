@@ -18,7 +18,8 @@ start() {
     [ "$restart" = 1 ] || return 0
     if [ -n "${1:-}" ]; then open -n "$app" --args --updated "$1"; else open -n "$app"; fi
 }
-runs() { ps -axo command= | grep -F "$app/Contents/MacOS/" | grep -qv '^grep '; }
+# (By the program itself: another one may well have its path among its words.)
+runs() { ps -axww -o comm= | grep -qF "$app/Contents/MacOS/"; }
 give_up() { start; exit 1; }
 # Read by the copy that stays (updater.rs, `came_back`).
 no_good() { printf '%s\n' "$version" >"$(dirname "$work")/not-here"; }

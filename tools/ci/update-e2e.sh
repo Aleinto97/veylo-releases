@@ -98,7 +98,14 @@ applied() {
     done
     ls -la "$data/updates"; fail "the apply script did not end"
 }
-running() { pgrep -f "^$exe" >/dev/null; }
+# (On macOS a program is started without waiting for it.)
+running() {
+    for _ in $(seq 1 40); do
+        pgrep -f "^$exe" >/dev/null && return
+        sleep 0.5
+    done
+    return 1
+}
 
 second="$major.$minor.$((patch + 1))" third="$major.$minor.$((patch + 2))"
 echo "== $first -> $second, a good one"

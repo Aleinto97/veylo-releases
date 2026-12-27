@@ -38,9 +38,9 @@ function Update-To([string]$Version, [string]$Package) {
     $out = Join-Path $work 'server.out'; $err = Join-Path $work 'server.err'
     $script:server = Start-Process python -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err `
         -ArgumentList "`"$PSScriptRoot\fake-release.py`"", '--tag', "v$Version", "`"$Package`""
-    $said = ''
+    # (A file that is empty still gives nothing at all, which matches and does not match.)
+    [string]$said = ''
     for ($i = 0; $i -lt 100 -and $said -notmatch 'port=\d+\s'; $i++) { Start-Sleep -Milliseconds 200; $said = Get-Content -Raw $out -ErrorAction SilentlyContinue }
-    # (-notmatch leaves $Matches as it was.)
     if (-not ($said -match '(?s)key=(\S+)\s+port=(\d+)')) { Get-Content $err; throw 'The fake release server did not start' }
     $env:VEYLO_UPDATE_KEY = $Matches[1]
     $env:VEYLO_UPDATE_FEED = "http://127.0.0.1:$($Matches[2])"
