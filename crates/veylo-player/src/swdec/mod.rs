@@ -45,7 +45,13 @@ pub use vpx::VpxDecoder;
 pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     crate::hwdec::check_dolby_vision(track)?;
     let backends: &[Opener] = match track.codec {
+        #[cfg(target_os = "macos")]
+        VideoCodec::H264 => &[open_libavcodec, open_videotoolbox, open_openh264],
+        #[cfg(target_os = "macos")]
+        VideoCodec::Hevc => &[open_libavcodec, open_videotoolbox, open_de265],
+        #[cfg(not(target_os = "macos"))]
         VideoCodec::H264 => &[open_libavcodec, open_openh264],
+        #[cfg(not(target_os = "macos"))]
         VideoCodec::Hevc => &[open_libavcodec, open_de265],
         // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
         // (both are conformance decoders) and frame + slice threaded with
@@ -65,11 +71,13 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 /// Codecs whose software library loads on this machine, out of `"h264"`,
 /// `"hevc"`, `"vp9"` and `"av1"`.
 pub fn probe_software() -> Vec<&'static str> {
+    // macOS brings its own (`open_videotoolbox`).
+    let system = cfg!(target_os = "macos");
     let mut codecs = Vec::new();
-    if libavcodec::supports(&VideoCodec::H264) || openh264::available() {
+    if system || libavcodec::supports(&VideoCodec::H264) || openh264::available() {
         codecs.push("h264");
     }
-    if libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
+    if system || libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
         codecs.push("hevc");
     }
     if vpx::available() || libavcodec::supports(&VideoCodec::Vp9) {
@@ -104,6 +112,14 @@ type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
 
 fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(LibavcodecDecoder::new(track)?))
+}
+
+/// macOS's own decoder on the processor, for a film the graphics chip takes
+/// and then fails.
+#[cfg(target_os = "macos")]
+fn open_videotoolbox(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    let decoder = crate::hwdec::videotoolbox::VideoToolboxDecoder::software(track)?;
+    Ok(Box::new(decoder))
 }
 
 fn open_openh264(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

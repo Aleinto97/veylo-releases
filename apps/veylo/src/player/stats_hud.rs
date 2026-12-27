@@ -752,7 +752,7 @@ fn show_pipeline_tab(
     section_heading(ui, u, "Decoder");
     let zc = matches!(
         draw.path,
-        DrawPath::DmaBuf(_) | DrawPath::SystemLayer { zero_copy: true }
+        DrawPath::DmaBuf(_) | DrawPath::MetalTexture | DrawPath::SystemLayer { zero_copy: true }
     );
     let engine_desc = match draw.path {
         DrawPath::SystemLayer { zero_copy: true } => "Pure Rust (Zero-Copy IOSurface)",
@@ -760,6 +760,7 @@ fn show_pipeline_tab(
         DrawPath::DmaBuf(_) => "Pure Rust (zero-copy Direct3D 11 texture)",
         #[cfg(not(windows))]
         DrawPath::DmaBuf(_) => "Pure Rust (Zero-Copy DMA-BUF)",
+        DrawPath::MetalTexture => "Pure Rust (zero-copy Metal texture)",
         _ => "Pure Rust (CPU)",
     };
     kv_line(
@@ -1585,6 +1586,7 @@ fn render_path_label(p: DrawPath) -> String {
         DrawPath::DmaBuf(DmaBufImportPath::D3d11GpuCopy) => {
             "Zero-copy (Direct3D 11 GPU copy)".into()
         }
+        DrawPath::MetalTexture => "Zero-copy (Metal decoder texture)".into(),
         DrawPath::SystemLayer { zero_copy: true } => "Zero-copy (system video layer)".into(),
         DrawPath::SystemLayer { zero_copy: false } => "Copied (system video layer)".into(),
     }

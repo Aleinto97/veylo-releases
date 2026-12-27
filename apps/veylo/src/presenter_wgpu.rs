@@ -9,6 +9,9 @@
 //! its `paint` draws the held textures on every repaint (a HUD fade, a paused picture). Uploaded
 //! counts a picture at its first draw, drawn every draw, so the counters read as on GL.
 //!
+//! macOS: a decoder's picture is not uploaded at all: its planes are sampled where they lie
+//! ([`EmbeddedRenderer::import`]).
+//!
 //! The pipeline (one shader for every format and transfer) is built on the render thread the
 //! first time it is needed (`warm_up`, or the first picture), inside error scopes: a backend
 //! that rejects it (an old shader compiler) leaves the presenter on the CPU fallback with one
@@ -17,7 +20,9 @@
 use super::*;
 use eframe::egui_wgpu;
 use std::time::Instant;
-use veylo_player::render::{EmbeddedRenderer, HdrToneMapMode, P010Path, SDR_REFERENCE_WHITE_NITS};
+use veylo_player::render::{
+    DrawPath, EmbeddedRenderer, HdrToneMapMode, P010Path, SDR_REFERENCE_WHITE_NITS,
+};
 use veylo_player::PixelFormat;
 
 /// eframe's device and what the picture keeps on it.
@@ -32,12 +37,17 @@ pub(super) struct WgpuVideo {
     pub(super) failed: bool,
     /// The pipeline should be built at the next prepare (`warm_up`).
     build_wanted: bool,
+    /// macOS: the GPU refused a decoder's own picture; they are copied from then on.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    copies: bool,
     /// The uploaded picture was not drawn yet.
     undrawn: bool,
     /// This frame's prepare left a picture to draw.
     ready: bool,
-    /// The last upload, for the stats HUD.
+    /// The last upload, for the stats HUD, and whether it was none: the GPU reads the decoder's
+    /// own memory.
     upload_ms: f32,
+    imported: bool,
     ten_bit: bool,
     drew_any: bool,
 }
@@ -88,9 +98,11 @@ impl WgpuVideo {
             renderer: None,
             failed: false,
             build_wanted: false,
+            copies: false,
             undrawn: false,
             ready: false,
             upload_ms: 0.,
+            imported: false,
             ten_bit: false,
             drew_any: false,
         }
@@ -177,10 +189,14 @@ impl WgpuVideo {
             return DrawInfo::default();
         };
         let hdr = r.transfer() != TransferFunction::Sdr;
+        let (path, upload_ms, import_ms) = match self.imported {
+            true => (DrawPath::MetalTexture, 0., self.upload_ms),
+            false => (DrawPath::CpuUpload, self.upload_ms, 0.),
+        };
         DrawInfo {
-            path: veylo_player::render::DrawPath::CpuUpload,
-            upload_ms: self.upload_ms,
-            import_ms: 0.,
+            path,
+            upload_ms,
+            import_ms,
             gpu_ms: None,
             tone_map: settings.hdr_tone_map,
             passthrough: hdr && settings.hdr_tone_map == HdrToneMapMode::Passthrough,
@@ -188,8 +204,14 @@ impl WgpuVideo {
             source_peak_nits: r.source_peak_nits().unwrap_or(SDR_REFERENCE_WHITE_NITS),
             output_gamut: settings.output_gamut,
             perceptual_gamut: settings.perceptual_gamut,
-            ten_bit_upload: self.ten_bit,
+            ten_bit_upload: self.ten_bit && !self.imported,
         }
+    }
+
+    /// macOS: whether a decoder's own picture may come here as it is.
+    #[cfg(target_os = "macos")]
+    pub(super) fn takes_buffers(&self) -> bool {
+        !self.failed && !self.copies
     }
 
     /// Builds the pipeline if it is not yet (on the render thread, inside error scopes).
@@ -295,6 +317,7 @@ impl Inner {
         let upload = match &frame {
             Some(EngineFrame::Cpu(f)) => {
                 let started = Instant::now();
+                w.imported = false;
                 Some(renderer.upload(f).map(|()| {
                     (
                         started.elapsed().as_secs_f32() * 1000.,
@@ -302,6 +325,27 @@ impl Inner {
                     )
                 }))
             }
+            #[cfg(target_os = "macos")]
+            Some(EngineFrame::ZeroCopy(z)) => {
+                let started = Instant::now();
+                let taken = renderer.import(z).or_else(|e| {
+                    eprintln!(
+                        "veylo: the GPU cannot read the decoder's pictures ({}); they are copied",
+                        crate::backend::redact_diagnostic(&e.to_string())
+                    );
+                    w.copies = true;
+                    veylo_player::hwdec::pixel_buffer_macos::copy_to_cpu(z)
+                        .and_then(|f| renderer.upload(&f))
+                });
+                w.imported = !w.copies;
+                Some(taken.map(|()| {
+                    (
+                        started.elapsed().as_secs_f32() * 1000.,
+                        z.format == PixelFormat::P010,
+                    )
+                }))
+            }
+            #[cfg(not(target_os = "macos"))]
             Some(EngineFrame::ZeroCopy(_)) => {
                 // Nothing on this path imports DMA-BUFs (the session asks for CPU pictures).
                 self.counters.unsupported += 1;
@@ -344,7 +388,11 @@ impl Inner {
         w.drew_any = true;
         let c = &mut self.counters;
         c.drawn += 1;
-        c.cpu_draws += 1;
+        if w.imported {
+            c.dmabuf_draws += 1;
+        } else {
+            c.cpu_draws += 1;
+        }
         if std::mem::take(&mut w.undrawn) {
             c.uploaded += 1;
         }

@@ -56,6 +56,8 @@ pub mod deinterlace;
 #[cfg(not(windows))]
 pub mod dmabuf_egl;
 pub mod hdr_policy;
+#[cfg(all(target_os = "macos", feature = "wgpu-render"))]
+mod iosurface_macos;
 /// The system video layer under the UI (`AVSampleBufferDisplayLayer`).
 #[cfg(target_os = "macos")]
 pub mod video_layer_macos;
@@ -70,6 +72,9 @@ pub enum DrawPath {
     CpuUpload,
     /// A DMA-BUF imported zero-copy through this path.
     DmaBuf(DmaBufImportPath),
+    /// macOS: the planes of the decoder's own IOSurface as textures of
+    /// wgpu's Metal device ([`EmbeddedRenderer::import`]).
+    MetalTexture,
     /// macOS: a pixel buffer shown by the system video layer under the UI
     /// (the window server converts and composites it; nothing is drawn by
     /// the app). `zero_copy`: it is the decoder's own buffer, not a CPU
@@ -1893,7 +1898,22 @@ struct FrameTextures {
     y_int: wgpu::Texture,
     /// P010 chroma on [`P010Path::Uint16`].
     uv_int: wgpu::Texture,
+    /// The planes are a decoder's own memory: nothing is uploaded into them.
+    imported: bool,
     bind_group: wgpu::BindGroup,
+}
+
+/// Everything about a picture but its pixels.
+#[cfg(feature = "wgpu-render")]
+struct Described<'a> {
+    color_space: ColorSpace,
+    transfer: TransferFunction,
+    color_range: ColorRange,
+    hdr_metadata: &'a HdrMetadata,
+    sar: (u32, u32),
+    rotation_deg: u16,
+    chroma_location: crate::ChromaLocation,
+    dovi: Option<&'a std::sync::Arc<crate::DoviReshape>>,
 }
 
 /// Device, pipeline and frame textures; draws into any view of
@@ -2027,6 +2047,15 @@ impl EmbeddedRenderer {
 
     pub fn upload(&mut self, frame: &VideoFrame) -> Result<()> {
         self.0.upload_frame(frame)
+    }
+
+    /// Takes a decoder's picture as it is, in its pixel buffer: the GPU
+    /// reads that very memory, and it goes back to the decoder when another
+    /// picture took its place and is drawn. An error leaves the picture
+    /// before in force.
+    #[cfg(target_os = "macos")]
+    pub fn import(&mut self, frame: &crate::ZeroCopyFrame) -> Result<()> {
+        self.0.import_frame(frame)
     }
 
     /// See [`WgpuRenderer::set_settings`]. Takes effect on the next
@@ -2210,10 +2239,9 @@ impl RenderCore {
                 "frame {width}x{height} exceeds the GPU texture limit {max}"
             )));
         }
-        let stale = self
-            .textures
-            .as_ref()
-            .is_none_or(|t| t.format != frame.format || t.width != width || t.height != height);
+        let stale = self.textures.as_ref().is_none_or(|t| {
+            t.imported || t.format != frame.format || t.width != width || t.height != height
+        });
         if stale {
             self.textures = Some(self.create_textures(frame.format, width, height));
         }
@@ -2241,15 +2269,69 @@ impl RenderCore {
         if let (Some(texture), Some(plane)) = (chroma_tex, chroma) {
             upload(texture, plane, &frame.uv_plane, frame.uv_stride)?;
         }
+        self.describe(Described {
+            color_space: frame.color_space,
+            transfer: frame.transfer,
+            color_range: frame.color_range,
+            hdr_metadata: &frame.hdr_metadata,
+            sar: frame.sar,
+            rotation_deg: frame.rotation_deg,
+            chroma_location: frame.chroma_location,
+            dovi: frame.dovi.as_ref(),
+        });
+        Ok(())
+    }
+
+    /// See [`EmbeddedRenderer::import`].
+    #[cfg(target_os = "macos")]
+    fn import_frame(&mut self, frame: &crate::ZeroCopyFrame) -> Result<()> {
+        let image = (frame.dmabuf.pixel_buffer.as_ref())
+            .ok_or_else(|| PlayerError::Render("the picture has no pixel buffer".into()))?;
+        let format = frame.format;
+        let as_numbers = format == PixelFormat::P010 && self.p010_path == P010Path::Uint16;
+        let formats = match format {
+            PixelFormat::P010 if as_numbers => {
+                [wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint]
+            }
+            PixelFormat::P010 => [wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm],
+            _ => [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
+        };
+        let [luma, chroma] = iosurface_macos::planes(&self.device, image, formats)?;
+        // The places this format leaves empty are taken over from the picture
+        // before.
+        let old = match self.textures.take() {
+            Some(t) if t.format == format => t,
+            _ => self.create_textures(format, 1, 1),
+        };
+        let planes = match as_numbers {
+            true => [old.y, old.uv, old.rgba, luma, chroma],
+            false => [luma, chroma, old.rgba, old.y_int, old.uv_int],
+        };
+        let size = (frame.display_width, frame.display_height);
+        self.textures = Some(self.bind_textures(format, size, planes, true));
+        self.describe(Described {
+            color_space: frame.color_space,
+            transfer: frame.transfer,
+            color_range: frame.color_range,
+            hdr_metadata: &frame.hdr_metadata,
+            sar: frame.sar,
+            rotation_deg: frame.rotation_deg,
+            chroma_location: frame.chroma_location,
+            dovi: frame.dovi.as_ref(),
+        });
+        Ok(())
+    }
+
+    /// Everything about the picture in the textures.
+    fn describe(&mut self, frame: Described<'_>) {
         self.color_space = frame.color_space;
         self.transfer = effective_transfer(frame.color_space, frame.transfer);
         self.color_range = frame.color_range;
         let dovi = frame
             .dovi
-            .as_ref()
             .filter(|_| frame.color_space == ColorSpace::DolbyVisionIpt);
         self.hdr_metadata =
-            tone_mapping_metadata(frame.color_space, &frame.hdr_metadata, dovi.map(|d| &**d));
+            tone_mapping_metadata(frame.color_space, frame.hdr_metadata, dovi.map(|d| &**d));
         match dovi {
             // Reshaping changes per scene, not per frame: most frames
             // share their predecessor's (the same Arc, or equal data).
@@ -2267,7 +2349,6 @@ impl RenderCore {
         self.sar = frame.sar;
         self.rotation_deg = frame.rotation_deg;
         self.chroma_location = frame.chroma_location;
-        Ok(())
     }
 
     fn params(&self, surface: (u32, u32), fit: FitMode) -> RenderParams {
@@ -2391,9 +2472,20 @@ impl RenderCore {
         let rgba = texture("veylo-player rgba", rgba_size, Tf::Rgba8Unorm);
         let y_int = texture("veylo-player luma u16", y_int_size, Tf::R16Uint);
         let uv_int = texture("veylo-player chroma u16", uv_int_size, Tf::Rg16Uint);
+        self.bind_textures(format, (width, height), [y, uv, rgba, y_int, uv_int], false)
+    }
 
-        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let views = [&y, &uv, &rgba, &y_int, &uv_int].map(view);
+    /// The bind group of a picture's planes: y, uv, rgba, y_int, uv_int.
+    fn bind_textures(
+        &self,
+        format: PixelFormat,
+        (width, height): (u32, u32),
+        planes: [wgpu::Texture; 5],
+        imported: bool,
+    ) -> FrameTextures {
+        let views =
+            (planes.each_ref()).map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let [y, uv, rgba, y_int, uv_int] = planes;
         let [y_view, uv_view, rgba_view, y_int_view, uv_int_view] = &views;
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("veylo-player bind group"),
@@ -2446,6 +2538,7 @@ impl RenderCore {
             rgba,
             y_int,
             uv_int,
+            imported,
             bind_group,
         }
     }
@@ -2821,10 +2914,28 @@ impl OffscreenRenderer {
     /// Uploads and draws `frame`, returning the target as tightly packed
     /// RGBA8 rows (`width * 4` bytes each), gamma-encoded as a window shows it.
     pub fn render(&mut self, frame: &VideoFrame, fit: FitMode) -> Result<Vec<u8>> {
+        self.render_picture(fit, |core| core.upload_frame(frame))
+    }
+
+    /// [`Self::render`] of a decoder's picture, read where it lies.
+    #[cfg(target_os = "macos")]
+    pub fn render_imported(
+        &mut self,
+        frame: &crate::ZeroCopyFrame,
+        fit: FitMode,
+    ) -> Result<Vec<u8>> {
+        self.render_picture(fit, |core| core.import_frame(frame))
+    }
+
+    fn render_picture(
+        &mut self,
+        fit: FitMode,
+        take: impl FnOnce(&mut RenderCore) -> Result<()>,
+    ) -> Result<Vec<u8>> {
         // A cheap handle, so the core can be borrowed mutably below.
         let device = self.core.device.clone();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let uploaded = self.core.upload_frame(frame);
+        let uploaded = take(&mut self.core);
         self.core.write_params((self.width, self.height), fit);
 
         let view = self
@@ -6267,6 +6378,64 @@ mod tests {
         let bl = renderer.render(&p010, FitMode::Stretch).unwrap();
         for (x, y) in [(0, 0), (17, 40), (64, 32), (127, 63)] {
             assert_close(rgb_at(&hq, w, x, y), rgb_at(&bl, w, x, y), 0.5, "flat P010");
+        }
+    }
+
+    /// A decoder's picture drawn from its own memory looks as its copy does,
+    /// and its buffer is free again when others have taken its place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_reads_a_pixel_buffer_where_it_lies() {
+        use crate::hwdec::pixel_buffer_macos::PixelBufferPool;
+        use crate::hwdec::video_output_macos::BufferLedger;
+        let (w, h) = (128, 72);
+        for path in [None, Some(P010Path::Uint16)] {
+            let Some(mut renderer) = offscreen(w, h, path) else {
+                return;
+            };
+            let mut pool = PixelBufferPool::default();
+            let ledger = BufferLedger::shared();
+            let before = ledger.counts().live;
+            for n in 0..6 {
+                let frame = match n % 2 {
+                    0 => generate_test_nv12_frame(98, 54, n),
+                    _ => generate_test_p010_hdr10_frame(98, 54, n),
+                };
+                let copied = renderer.render(&frame, FitMode::Fit).expect("the copy");
+                let zero_copy = crate::ZeroCopyFrame {
+                    dmabuf: crate::DmaBufExport {
+                        width: frame.width,
+                        height: frame.height,
+                        fourcc: 0,
+                        modifier: 0,
+                        planes: Vec::new(),
+                        pixel_buffer: Some(pool.upload(&frame).expect("a pixel buffer")),
+                    },
+                    display_width: frame.width,
+                    display_height: frame.height,
+                    pts_secs: frame.pts_secs,
+                    format: frame.format,
+                    color_space: frame.color_space,
+                    transfer: frame.transfer,
+                    color_range: frame.color_range,
+                    hdr_metadata: frame.hdr_metadata,
+                    sar: frame.sar,
+                    rotation_deg: frame.rotation_deg,
+                    crop_origin: (0, 0),
+                    chroma_location: frame.chroma_location,
+                    deinterlace: None,
+                    surface_lease: None,
+                    dovi: None,
+                };
+                let imported = renderer
+                    .render_imported(&zero_copy, FitMode::Fit)
+                    .expect("the buffer itself");
+                drop(zero_copy);
+                let differing = copied.iter().zip(&imported).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "picture {n} via {:?}", renderer.p010_path());
+            }
+            drop(renderer);
+            assert_eq!(ledger.counts().live, before, "buffers left behind");
         }
     }
 

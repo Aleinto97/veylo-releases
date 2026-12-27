@@ -257,6 +257,8 @@ pub const SEI_CONTENT_LIGHT_LEVEL_INFO: u32 = 144;
 /// SEI `payloadType` of `alternative_transfer_characteristics`: HLG in DVB
 /// broadcasts, whose parameter sets name an SDR transfer for old sets.
 pub const SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS: u32 = 147;
+/// SEI `payloadType` of `ambient_viewing_environment`.
+pub const SEI_AMBIENT_VIEWING_ENVIRONMENT: u32 = 148;
 
 /// ITU-T T.35 country code for the United States (used by HDR10+ and Dolby Vision).
 pub const ITU_T_T35_COUNTRY_CODE_US: u8 = 0xB5;
@@ -576,9 +578,10 @@ pub fn mastering_chromaticity_gbr(b: &[u8]) -> (Option<[[f32; 2]; 3]>, Option<[f
 
 /// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
 /// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
-/// volume` (137), `content_light_level_info` (144) and `alternative_
-/// transfer_characteristics` (147) message. Other payloads are skipped; a
-/// truncated message ends the walk keeping what was read before it.
+/// volume` (137), `content_light_level_info` (144), `alternative_transfer_
+/// characteristics` (147) and `ambient_viewing_environment` (148) message.
+/// Other payloads are skipped; a truncated message ends the walk keeping
+/// what was read before it.
 pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
     let mut hdr = HdrMetadata::default();
     let mut pos = 0usize;
@@ -630,6 +633,9 @@ pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
             }
             SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS if size >= 1 => {
                 hdr.preferred_transfer = transfer_from_characteristics(payload[0]);
+            }
+            SEI_AMBIENT_VIEWING_ENVIRONMENT => {
+                hdr.ambient_viewing = payload.first_chunk().copied();
             }
             _ => {}
         }
@@ -967,6 +973,7 @@ pub fn sei_may_carry_hdr(ebsp: &[u8]) -> bool {
             SEI_MASTERING_DISPLAY_COLOUR_VOLUME
                 | SEI_CONTENT_LIGHT_LEVEL_INFO
                 | SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS
+                | SEI_AMBIENT_VIEWING_ENVIRONMENT
         ) {
             return true;
         }
@@ -1082,7 +1089,7 @@ pub fn seek_skips_decode(floor: Option<f64>, pts_secs: f64) -> bool {
 /// decoded picture hash, mastering display, content light level and
 /// alternative transfer. A recovery point, film grain (persistent) or
 /// anything unknown keeps its access unit.
-const SEI_PAYLOADS_SAFE_TO_DROP: &[u32] = &[0, 1, 2, 3, 4, 5, 132, 137, 144, 147];
+const SEI_PAYLOADS_SAFE_TO_DROP: &[u32] = &[0, 1, 2, 3, 4, 5, 132, 137, 144, 147, 148];
 
 fn sei_safe_to_drop(ebsp: &[u8]) -> bool {
     let mut safe = true;
@@ -1895,6 +1902,21 @@ pub(crate) mod tests {
         assert_eq!(transfer_from_characteristics(2), None);
         assert_eq!(color_space_from_matrix(9), Some(ColorSpace::Bt2020));
         assert_eq!(color_space_from_matrix(2), None);
+    }
+
+    #[test]
+    fn the_light_of_the_room_is_read_from_the_stream() {
+        // 314 lux of D65, as an iPhone writes it.
+        let room = [0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42];
+        let mut rbsp = sei_message(SEI_AMBIENT_VIEWING_ENVIRONMENT, &room);
+        rbsp.push(0x80);
+        let mut ebsp = Vec::new();
+        ebsp_from_rbsp(&rbsp, &mut ebsp);
+        assert_eq!(sei_hdr_metadata_from_ebsp(&ebsp).ambient_viewing, Some(room));
+        // Cut short, it says nothing.
+        let mut short = sei_message(SEI_AMBIENT_VIEWING_ENVIRONMENT, &room[..6]);
+        short.push(0x80);
+        assert_eq!(parse_sei_hdr_metadata(&short).ambient_viewing, None);
     }
 
     #[test]

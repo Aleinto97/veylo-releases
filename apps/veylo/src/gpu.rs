@@ -27,10 +27,10 @@
 //! - macOS: **wgpu** on Metal. Its window surface is see-through, so a system video layer
 //!   under it shows VideoToolbox's pixel buffers as they are (`presenter_macos.rs`): zero-copy,
 //!   and HDR (EDR) on a screen with headroom. The UI is not repainted for the picture's sake.
-//!   What the layer cannot take is copied and drawn by the wgpu colour pipeline. gl (CGL, an
-//!   API macOS deprecated) is the fallback: an opaque surface, every picture copied and
-//!   uploaded, HDR always tone-mapped; it keeps four picture features the wgpu shader lacks
-//!   (dynamic HDR peak, contrast recovery, CAS sharpening, debanding).
+//!   What the layer cannot take is drawn by the wgpu colour pipeline from the decoder's own
+//!   memory. gl (CGL, an API macOS deprecated) is the fallback: an opaque surface, every picture
+//!   copied and uploaded, HDR always tone-mapped; it keeps four picture features the wgpu shader
+//!   lacks (dynamic HDR peak, contrast recovery, CAS sharpening, debanding).
 //!
 //! `VEYLO_RENDERER=wgpu` or `VEYLO_RENDERER=gl` picks one anywhere but Android (no wgpu in the
 //! Android library). Whatever the choice, a renderer that cannot start is followed by the other

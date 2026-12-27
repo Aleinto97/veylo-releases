@@ -6667,6 +6667,7 @@ mod tests {
             "dmabuf"
         );
         assert_eq!(draw_path_word(DrawPath::CpuUpload, true, 3), "cpu");
+        assert_eq!(draw_path_word(DrawPath::MetalTexture, true, 0), "texture");
         assert_eq!(
             draw_path_word(DrawPath::SystemLayer { zero_copy: true }, true, 0),
             "layer"

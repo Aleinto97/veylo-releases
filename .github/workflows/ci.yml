@@ -695,18 +695,19 @@ jobs:
         run: tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos.png" 30
       - name: Picture test (colour bars reach the screen)
         run: VEYLO_REQUIRE_VIDEO=1 tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos-bars.png" 20 -- "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
-      # The renderer reads back its own frame and measures the six bars: the default (OpenGL)
-      # and Metal through wgpu, both on the GPU path. The system video layer is off here
-      # (VEYLO_VIDEO_OUTPUT=gpu): the window server composites it, so the renderer cannot read it
-      # back, and the app's own `screencapture` (no Screen Recording grant) sees it at a third of
-      # its level. The launch check above captures the layer from outside and finds the bars.
-      - name: Renderer colour test (default, Metal)
+      # The renderer reads back its own frame and measures the six bars, on the GPU path: Metal
+      # (the default), which reads the decoder's own buffers, and OpenGL, which gets copies. The
+      # system video layer is off here (VEYLO_VIDEO_OUTPUT=gpu): the window server composites it,
+      # so the renderer cannot read it back, and the app's own `screencapture` (no Screen Recording
+      # grant) sees it at a third of its level. The launch check above captures the layer from
+      # outside and finds the bars.
+      - name: Renderer colour test (Metal without a copy, OpenGL)
         env:
           VEYLO_VIDEO_OUTPUT: gpu
         run: |
           set -euo pipefail
-          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
-          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-wgpu.png" wgpu 0
+          VEYLO_EXPECT_ZERO_COPY=1 tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
+          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-gl.png" gl 0
       - name: Updater end to end (local fake releases, one that starts and one that does not)
         run: tools/ci/update-e2e.sh "$VEYLO_EXE" dist/veylo-macos-arm64.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

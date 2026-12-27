@@ -916,9 +916,12 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
                 }
             }
             b"clli" if b.len() >= 4 => {
-                entry.hdr.max_cll = Some(u32::from(u16::from_be_bytes([b[0], b[1]])));
-                entry.hdr.max_fall = Some(u32::from(u16::from_be_bytes([b[2], b[3]])));
+                // (0 is "unknown" in CTA-861.3.)
+                let level = |i: usize| u32::from(u16::from_be_bytes([b[i], b[i + 1]]));
+                entry.hdr.max_cll = Some(level(0)).filter(|&v| v > 0);
+                entry.hdr.max_fall = Some(level(2)).filter(|&v| v > 0);
             }
+            b"amve" => entry.hdr.ambient_viewing = b.first_chunk().copied(),
             b"dvcC" | b"dvvC" | b"dvwC" => {
                 if let Some(profile) = dovi_profile(b) {
                     entry.dolby_vision_profile = Some(profile);
@@ -3717,6 +3720,7 @@ mod tests {
                 mp4_box(b"pasp", &be32(&[4, 3])),
                 mp4_box(b"mdcv", &mdcv),
                 mp4_box(b"clli", &clli),
+                mp4_box(b"amve", &[0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42]),
                 mp4_box(b"dvcC", &dvcc),
             ],
         )
@@ -3854,6 +3858,8 @@ mod tests {
             assert_eq!(v.rotation_deg, 90);
             assert_eq!(v.hdr_metadata.max_cll, Some(1000));
             assert_eq!(v.hdr_metadata.max_fall, Some(400));
+            let room = [0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42];
+            assert_eq!(v.hdr_metadata.ambient_viewing, Some(room));
             assert_eq!(v.hdr_metadata.mastering_max_luminance, Some(1000.0));
             assert_eq!(v.hdr_metadata.mastering_min_luminance, Some(0.005));
             let [r, _, _] = v.hdr_metadata.mastering_primaries.expect("primaries");

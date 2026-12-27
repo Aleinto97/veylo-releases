@@ -718,11 +718,13 @@ impl VideoPresenter {
         let synced = {
             let mut inner = self.lock();
             let inner = &mut *inner;
+            let takes_buffers = inner.wgpu.as_ref().is_some_and(|w| w.takes_buffers());
             inner.mac.sync(
                 (size.x, size.y),
                 &inner.settings,
                 &mut inner.frame,
                 &mut inner.fresh,
+                takes_buffers,
                 &mut inner.counters,
             )
         };
@@ -917,7 +919,7 @@ impl VideoPresenter {
         #[cfg(windows)]
         let layered = self.under.as_ref().is_some_and(|layer| layer.usable());
         #[cfg(target_os = "macos")]
-        let layered = inner.mac.wants_buffers();
+        let layered = inner.mac.prefers_layer();
         #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
         let layered = false;
         #[cfg(not(target_os = "android"))]
@@ -1083,11 +1085,12 @@ impl VideoPresenter {
             }
             android_hdr::Shown::Refused(frame) => frame,
         };
-        // macOS: the system video layer takes the pictures it can show as they are; the rest
-        // comes back for the GPU path, copied out of its pixel buffer.
+        // macOS: the system video layer takes the pictures it can show as they are. The rest comes
+        // back for the GPU path, which reads a decoder's picture where it lies: nothing is done for
+        // one that is never drawn.
         #[cfg(target_os = "macos")]
         let frame = {
-            let (offer, stale) = {
+            let (offer, stale, copies) = {
                 let mut inner = self.lock();
                 if !current() {
                     return false;
@@ -1102,7 +1105,8 @@ impl VideoPresenter {
                     }
                     mac_path::Offer::Gpu(_) => None,
                 };
-                (offer, stale)
+                let takes_buffers = inner.wgpu.as_ref().is_some_and(|w| w.takes_buffers());
+                (offer, stale, !takes_buffers)
             };
             drop(stale);
             match offer {
@@ -1111,7 +1115,7 @@ impl VideoPresenter {
                     drop(replaced);
                     return wake;
                 }
-                mac_path::Offer::Gpu(frame) => match mac_path::to_cpu(frame) {
+                mac_path::Offer::Gpu(frame) if copies => match mac_path::to_cpu(frame) {
                     Ok(frame) => frame,
                     Err(e) => {
                         let mut inner = self.lock();
@@ -1123,6 +1127,7 @@ impl VideoPresenter {
                         return false;
                     }
                 },
+                mac_path::Offer::Gpu(frame) => frame,
             }
         };
         let (old, wake) = {
@@ -1133,6 +1138,9 @@ impl VideoPresenter {
                 inner.counters.unsupported += 1;
                 (Some(frame), false)
             } else {
+                // (Together with the picture: the layer's stays until this one covers it.)
+                #[cfg(target_os = "macos")]
+                inner.mac.leave_layer();
                 let was_fresh = std::mem::replace(&mut inner.fresh, true);
                 if was_fresh && inner.frame.is_some() {
                     inner.counters.coalesced += 1;

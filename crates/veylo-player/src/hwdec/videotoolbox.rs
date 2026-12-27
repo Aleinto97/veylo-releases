@@ -13,12 +13,16 @@
 //! * Format descriptions come from the container's `avcC` / `hvcC` / `vpcC`
 //!   / `av1C` record. Annex B streams (TS / HLS) without one build theirs
 //!   from the parameter sets of the first keyframe (VP9 from its keyframe
-//!   header, AV1 from its sequence header OBU), and in-band parameter set
-//!   changes switch the format (a new session when the old one cannot take
-//!   it).
+//!   header, AV1 from its sequence header OBU), and what a keyframe says
+//!   anew switches the format (a new session, at a keyframe, when the old
+//!   one cannot take it).
+//! * A session that fails is made again, at most once a second, and the
+//!   engine starts over from where the film is.
 //! * Hardware decoding is *enabled*, not required, so VideoToolbox's own
 //!   software H.264 / HEVC decoders work where there is no GPU decoder
-//!   (virtual machines such as CI's Macs).
+//!   (virtual machines such as CI's Macs). They can be asked for by
+//!   themselves too, for a film the hardware takes and then fails
+//!   ([`VideoToolboxDecoder::software`]).
 //! * Packets are rewritten to 4-byte big-endian NAL lengths; parameter sets,
 //!   access unit delimiters and filler move out of the samples (and the
 //!   Dolby Vision RPU / enhancement layer NAL units are dropped: Profile 5
@@ -36,9 +40,10 @@ use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ffi::CStr;
+use std::time::{Duration, Instant};
 
-use crate::bitstream::{self, av1, h264, hevc, vp9, ColorSignal, PictureColor};
-use crate::{ColorRange, ColorSpace, HdrMetadata, PixelFormat, TransferFunction, VideoTrackInfo};
+use crate::bitstream::{self, av1, h264, hevc, vp9, ColorSignal, PictureColor, StreamLight};
+use crate::{ColorRange, ColorSpace, PixelFormat, TransferFunction, VideoTrackInfo};
 
 #[cfg(target_os = "macos")]
 pub use imp::{create_video_decoder, decodes, probe, VideoToolboxDecoder};
@@ -224,6 +229,13 @@ impl NalCodec {
         }
     }
 
+    pub fn is_pps(self, t: u8) -> bool {
+        match self {
+            NalCodec::H264 => t == 8,
+            NalCodec::Hevc => t == hevc::NAL_PPS,
+        }
+    }
+
     /// A random access point (H.264 IDR, HEVC IRAP).
     pub fn is_random_access(self, t: u8) -> bool {
         match self {
@@ -244,6 +256,48 @@ impl NalCodec {
         match self {
             NalCodec::H264 => (1..=5).contains(&t),
             NalCodec::Hevc => hevc::is_slice(t),
+        }
+    }
+
+    /// Bytes of a unit's header.
+    fn header_len(self) -> usize {
+        match self {
+            NalCodec::H264 => 1,
+            NalCodec::Hevc => 2,
+        }
+    }
+
+    /// The payload of `nal` (its first `most` bytes), behind its header.
+    fn payload(self, nal: &[u8], most: usize) -> Option<Vec<u8>> {
+        let nal = nal.get(self.header_len()..)?;
+        Some(bitstream::rbsp_from_ebsp(&nal[..nal.len().min(most)]))
+    }
+
+    /// The number a parameter set (a whole unit) goes by, and for a picture
+    /// parameter set the one of the sequence parameter set it belongs to.
+    fn set_ids(self, nal: &[u8]) -> Option<(u32, Option<u32>)> {
+        let payload = self.payload(nal, 256)?;
+        let pair = |ids: crate::Result<(u32, u32)>| ids.ok().map(|(id, of)| (id, Some(of)));
+        match (self, self.nal_type(nal)?) {
+            (NalCodec::H264, 7) => {
+                let mut r = bitstream::BitReader::new(payload.get(3..)?);
+                Some((r.read_ue().ok()?, None))
+            }
+            (NalCodec::H264, 8) => pair(h264::Pps::peek_ids(&payload)),
+            (NalCodec::Hevc, hevc::NAL_VPS) => Some((u32::from(payload.first()? >> 4), None)),
+            (NalCodec::Hevc, hevc::NAL_SPS) => Some((hevc::Sps::peek_id(&payload).ok()?, None)),
+            (NalCodec::Hevc, hevc::NAL_PPS) => pair(hevc::Pps::peek_ids(&payload)),
+            _ => None,
+        }
+    }
+
+    /// The number of the picture parameter set a slice goes by.
+    fn pps_of_slice(self, nal: &[u8]) -> Option<u32> {
+        let t = self.nal_type(nal)?;
+        let head = self.payload(nal, 32)?;
+        match self {
+            NalCodec::H264 => Some(h264::SliceHeader::peek_pps_id(&head).ok()?.1),
+            NalCodec::Hevc => Some(hevc::SliceSegmentHeader::peek_pps_id(&head, t).ok()?.1),
         }
     }
 }
@@ -342,20 +396,51 @@ impl ParamSets {
         self.vps.is_empty() && self.sps.is_empty() && self.pps.is_empty()
     }
 
-    /// `self` over `old`: each kind `self` carries replaces `old`'s.
-    pub fn merged_over(&self, old: &ParamSets) -> ParamSets {
-        let pick = |new: &Vec<Vec<u8>>, old: &Vec<Vec<u8>>| {
-            if new.is_empty() {
-                old.clone()
-            } else {
-                new.clone()
+    /// `self` over `old`: a set replaces the one of its own number, and the
+    /// others stay (a packet may repeat one of several).
+    pub fn merged_over(&self, codec: NalCodec, old: &ParamSets) -> ParamSets {
+        let id = |set: &Vec<u8>| codec.set_ids(set).map(|(id, _)| id);
+        let merge = |new: &[Vec<u8>], old: &[Vec<u8>]| {
+            let mut all = old.to_vec();
+            for set in new {
+                let this = id(set);
+                match all.iter().position(|s| this.is_some() && id(s) == this) {
+                    Some(same) => all[same].clone_from(set),
+                    None if all.contains(set) => {}
+                    None => all.push(set.clone()),
+                }
             }
+            all.sort_by_key(|s| id(s).unwrap_or(u32::MAX));
+            all
         };
         ParamSets {
-            vps: pick(&self.vps, &old.vps),
-            sps: pick(&self.sps, &old.sps),
-            pps: pick(&self.pps, &old.pps),
+            vps: merge(&self.vps, &old.vps),
+            sps: merge(&self.sps, &old.sps),
+            pps: merge(&self.pps, &old.pps),
         }
+    }
+
+    /// Of these sets, those of the picture in `nals`: the sequence parameter
+    /// set its first slice leads to, and all that belong to that one. `None`
+    /// when it leads nowhere.
+    pub fn of_picture(&self, codec: NalCodec, nals: &[&[u8]]) -> Option<ParamSets> {
+        let slice = nals.iter().find(|n| {
+            codec.layer_id(n) == 0 && codec.nal_type(n).is_some_and(|t| codec.is_slice(t))
+        })?;
+        let pps = Some(codec.pps_of_slice(slice)?);
+        let id = |set: &Vec<u8>| codec.set_ids(set).map(|(id, _)| id);
+        let of = |set: &Vec<u8>| codec.set_ids(set).and_then(|(_, of)| of);
+        let sps = Some(of(self.pps.iter().find(|p| id(p) == pps)?)?);
+        Some(ParamSets {
+            vps: self.vps.clone(),
+            sps: vec![self.sps.iter().find(|s| id(s) == sps)?.clone()],
+            pps: self.pps.iter().filter(|p| of(p) == sps).cloned().collect(),
+        })
+    }
+
+    /// Whether nothing but picture parameter sets sets these two apart.
+    pub fn differ_in_pps_only(&self, other: &ParamSets) -> bool {
+        self.vps == other.vps && self.sps == other.sps
     }
 
     /// Enough to describe the format.
@@ -373,17 +458,6 @@ impl ParamSets {
             .chain(&self.pps)
             .map(Vec::as_slice)
             .collect()
-    }
-}
-
-/// HDR metadata of an SEI NAL unit, if it carries any.
-pub(crate) fn sei_hdr_metadata(codec: NalCodec, nal: &[u8]) -> Option<HdrMetadata> {
-    match codec {
-        NalCodec::H264 => {
-            let hdr = bitstream::sei_hdr_metadata_from_ebsp(nal.get(1..)?);
-            (hdr != HdrMetadata::default()).then_some(hdr)
-        }
-        NalCodec::Hevc => hevc::sei_hdr_metadata(nal),
     }
 }
 
@@ -805,13 +879,169 @@ impl FormatSpec {
             key: c"av1C",
             atom: av1c,
         };
-        Self::finish(track, source, None, bit_depth, 0, signal)
+        let dims = sequence_header
+            .map(|s| (s.max_frame_width_minus_1 + 1, s.max_frame_height_minus_1 + 1));
+        Self::finish(track, source, dims, bit_depth, 0, signal)
     }
 
     pub fn pixel_format(&self) -> u32 {
         output_pixel_format(self.ten_bit, self.full_range)
     }
+
+    /// Whether a VP9 or AV1 keyframe described by `now` needs another
+    /// description than this one: its size, its samples or its profile are
+    /// others. (The rest of a record is the container's choice of words.)
+    pub fn differs_from(&self, now: &FormatSpec) -> bool {
+        // `vpcC`: the profile; `av1C`: profile and level of the first point.
+        let profile = |s: &FormatSpec| match &s.source {
+            ConfigSource::Atom { key, atom, .. } if *key == c"vpcC" => atom.get(4).copied(),
+            ConfigSource::Atom { atom, .. } => atom.get(1).map(|b| b >> 5),
+            _ => None,
+        };
+        (self.width, self.height, self.pixel_format(), profile(self))
+            != (now.width, now.height, now.pixel_format(), profile(now))
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Sessions that change or fail
+// ---------------------------------------------------------------------------
+
+/// What becomes of the session when the stream's format changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewFormat {
+    /// It goes on with the new description.
+    Take,
+    /// It goes on as it is, and finds the new picture parameter sets in the
+    /// samples.
+    PassPps,
+    /// A new one, from this keyframe on.
+    Replace,
+    /// None can decode this picture: on with the next keyframe.
+    Wait,
+}
+
+impl NewFormat {
+    /// `accepted`: the session says that it takes the new description.
+    pub fn of(accepted: bool, pps_only: bool, keyframe: bool) -> Self {
+        match (accepted, pps_only, keyframe) {
+            (true, ..) => Self::Take,
+            (false, true, _) => Self::PassPps,
+            (false, false, true) => Self::Replace,
+            (false, false, false) => Self::Wait,
+        }
+    }
+}
+
+/// What an answer of VideoToolbox's (an `OSStatus`) says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Fine,
+    /// This picture came to nothing: it is damaged, or one it refers to is
+    /// not there.
+    BadPicture,
+    /// The session does not work (any more): the system's decoder went away
+    /// or broke, whatever the number.
+    Lost,
+}
+
+impl Answer {
+    pub fn of(status: i32) -> Self {
+        match status {
+            0 => Self::Fine,
+            // kVTVideoDecoderBadDataErr, kVTVideoDecoderReferenceMissingErr
+            // and the older codecBadDataErr.
+            -12909 | -17694 | -8969 => Self::BadPicture,
+            _ => Self::Lost,
+        }
+    }
+}
+
+/// Pictures in a row that came to nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BadRun {
+    pub pictures: u32,
+    /// A keyframe was among them.
+    pub keyframe: bool,
+}
+
+impl BadRun {
+    pub fn add(&mut self, keyframe: bool) {
+        self.pictures = self.pictures.saturating_add(1);
+        self.keyframe |= keyframe;
+    }
+
+    /// So many that another session is worth a try, in case it is not the
+    /// film that is damaged here.
+    pub fn suspicious(self) -> bool {
+        self.pictures >= 12 && self.keyframe
+    }
+
+    /// So many that the engine should know, which has other decoders.
+    pub fn too_long(self) -> bool {
+        self.pictures >= 48
+    }
+}
+
+/// What to do about a session that is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cure {
+    /// A new one.
+    Again,
+    /// A new one, but not yet.
+    Later,
+    /// The decoder is no good for this film.
+    GiveUp,
+}
+
+/// How a decoder's sessions fare.
+#[derive(Debug, Default)]
+pub(crate) struct Fortune {
+    /// Sessions made again since a picture came out, and when the last was.
+    again: u32,
+    last: Option<Instant>,
+    /// A picture came out at some time.
+    works: bool,
+}
+
+impl Fortune {
+    /// Sessions are made again so often at most.
+    const APART: Duration = Duration::from_secs(1);
+    /// So many in a row without a picture, and none that ever gave one.
+    const TRIES: u32 = 4;
+    const TRIES_AT_FIRST: u32 = 1;
+
+    pub fn lost(&mut self, now: Instant) -> Cure {
+        let tries = match self.works {
+            true => Self::TRIES,
+            false => Self::TRIES_AT_FIRST,
+        };
+        if self.again >= tries {
+            Cure::GiveUp
+        } else if self.last.is_some_and(|t| now.saturating_duration_since(t) < Self::APART) {
+            Cure::Later
+        } else {
+            self.again += 1;
+            self.last = Some(now);
+            Cure::Again
+        }
+    }
+
+    pub fn picture(&mut self) {
+        self.again = 0;
+        self.works = true;
+    }
+
+    /// Somebody jumps to another place: a new start.
+    pub fn jump(&mut self) {
+        self.again = 0;
+        self.last = None;
+    }
+}
+
+/// Packets that may be on their way through the decoder at once: one that
+/// takes them all and says nothing would hold a picture of 25 MB for each.
+pub(crate) const MOST_AT_ONCE: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Colour
@@ -984,12 +1214,6 @@ pub(crate) mod ffi {
     pub type VTDecompressionSessionRef = *mut c_void;
 
     pub const NO_ERR: OSStatus = 0;
-    /// `kVTInvalidSessionErr`.
-    pub const VT_INVALID_SESSION: OSStatus = -12903;
-    /// `kVTVideoDecoderBadDataErr`.
-    pub const VT_BAD_DATA: OSStatus = -12909;
-    /// `kVTVideoDecoderMalfunctionErr`.
-    pub const VT_MALFUNCTION: OSStatus = -12911;
 
     /// `kCFNumberSInt32Type`.
     pub const CF_NUMBER_SINT32: CFIndex = 3;
@@ -1043,6 +1267,7 @@ pub(crate) mod ffi {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         pub static kCFBooleanTrue: CFBooleanRef;
+        pub static kCFBooleanFalse: CFBooleanRef;
         pub static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
         pub static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
 
@@ -1211,7 +1436,7 @@ pub(super) mod imp {
     use std::ffi::{c_void, CStr};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::ptr;
-    use std::sync::{Arc, Mutex, MutexGuard, Once};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 
     use super::ffi::*;
     use super::*;
@@ -1222,10 +1447,6 @@ pub(super) mod imp {
         DmaBufExport, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
         ZeroCopyFrame,
     };
-
-    /// Consecutive packets VideoToolbox may reject before the decoder gives
-    /// up (and the engine switches to software decoding).
-    const MAX_CONSECUTIVE_ERRORS: u32 = 48;
 
     fn hw_err(msg: impl Into<String>) -> PlayerError {
         PlayerError::HwDec(msg.into())
@@ -1470,20 +1691,42 @@ pub(super) mod imp {
 
     // -- Shared state and the output callback ------------------------------
 
+    /// What is known of a packet that went into the session.
+    #[derive(Clone, Copy)]
+    struct Submitted {
+        /// Its exact time (the microsecond `CMTime` would round it).
+        pts_secs: f64,
+        keyframe: bool,
+        /// What the stream said of its pictures' colours by then: a picture
+        /// comes out when the stream may be past a change of them.
+        signal: ColorSignal,
+    }
+
+    /// A picture that came out, and the packet it was.
+    struct Decoded {
+        packet: Submitted,
+        buffer: PixelBuffer,
+    }
+
     /// What the output callback (on VideoToolbox's threads) shares with the
     /// decoder.
     #[derive(Default)]
     struct Shared {
-        queue: ReorderQueue<(f64, PixelBuffer)>,
-        /// Exact packet times by `sourceFrameRefCon` (the microsecond
-        /// `CMTime` would round them).
-        pts: HashMap<u64, f64>,
+        queue: ReorderQueue<Decoded>,
+        /// The packets on their way, by `sourceFrameRefCon`.
+        sent: HashMap<u64, Submitted>,
         seek_floor: Option<f64>,
-        /// The session died (invalid / malfunction): recreate it.
+        /// The session died: another one is needed.
         session_lost: Option<OSStatus>,
-        /// Frames in a row VideoToolbox took and then reported as
-        /// undecodable.
-        bad_frames: u32,
+        /// What VideoToolbox took and then reported as undecodable.
+        bad: BadRun,
+    }
+
+    /// [`Shared`], and the bell the callback rings when a packet is through.
+    #[derive(Default)]
+    struct Port {
+        shared: Mutex<Shared>,
+        through: Condvar,
     }
 
     extern "C" fn output_callback(
@@ -1499,33 +1742,41 @@ pub(super) mod imp {
             return;
         }
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: `refcon` is `Arc::as_ptr` of the decoder's shared
-            // state, which outlives the session: the decoder invalidates
-            // and releases its session (after which VideoToolbox makes no
-            // more calls) before the `Arc` is dropped.
-            let shared = unsafe { &*(refcon as *const Mutex<Shared>) };
-            let mut s = lock(shared);
+            // SAFETY: `refcon` is `Arc::as_ptr` of the decoder's port, which
+            // outlives the session: the decoder invalidates and releases its
+            // session (after which VideoToolbox makes no more calls) before
+            // the `Arc` is dropped.
+            let port = unsafe { &*(refcon as *const Port) };
+            let mut s = lock(&port.shared);
             let seq = source as usize as u64;
-            let exact = s.pts.remove(&seq);
-            if status != NO_ERR {
-                if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
-                    s.session_lost.get_or_insert(status);
-                } else {
-                    s.bad_frames = s.bad_frames.saturating_add(1);
+            let sent = s.sent.remove(&seq);
+            port.through.notify_one();
+            match Answer::of(status) {
+                Answer::Fine => s.bad = BadRun::default(),
+                Answer::BadPicture => {
+                    s.bad.add(sent.is_some_and(|p| p.keyframe));
+                    return;
                 }
-                return;
+                Answer::Lost => {
+                    s.session_lost.get_or_insert(status);
+                    return;
+                }
             }
-            s.bad_frames = 0;
             if image.is_null() || info_flags & DECODE_INFO_FRAME_DROPPED != 0 {
                 return;
             }
-            let pts_secs = exact.or(pts.secs()).unwrap_or(0.0);
-            if below_seek_floor(s.seek_floor, pts_secs) {
+            let packet = sent.unwrap_or(Submitted {
+                pts_secs: pts.secs().unwrap_or(0.0),
+                keyframe: false,
+                signal: ColorSignal::default(),
+            });
+            if below_seek_floor(s.seek_floor, packet.pts_secs) {
                 return;
             }
             // SAFETY: `image` is valid for the callback; retained here.
-            let buf = unsafe { PixelBuffer::retain(image) };
-            s.queue.push(secs_to_micros(pts_secs), seq, (pts_secs, buf));
+            let buffer = unsafe { PixelBuffer::retain(image) };
+            let at = secs_to_micros(packet.pts_secs);
+            s.queue.push(at, seq, Decoded { packet, buffer });
         }));
     }
 
@@ -1543,15 +1794,12 @@ pub(super) mod imp {
     unsafe impl Send for Session {}
 
     impl Session {
-        fn new(spec: &FormatSpec, refcon: *const Mutex<Shared>) -> Result<Session> {
-            let format = format_description(spec)?;
-            Self::with_format(spec, format, refcon)
-        }
-
-        fn with_format(
+        /// On the Mac's graphics chip where that can, unless not `hardware`.
+        fn new(
             spec: &FormatSpec,
             format: Cf,
-            refcon: *const Mutex<Shared>,
+            hardware: bool,
+            refcon: *const Port,
         ) -> Result<Session> {
             let pixel_format = spec.pixel_format();
             let decoder_spec = cf_dictionary()?;
@@ -1560,7 +1808,7 @@ pub(super) mod imp {
                 cf_set(
                     &decoder_spec,
                     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-                    kCFBooleanTrue,
+                    if hardware { kCFBooleanTrue } else { kCFBooleanFalse },
                 );
             }
             let attributes = cf_dictionary()?;
@@ -1661,35 +1909,53 @@ pub(super) mod imp {
         rasl: bool,
         /// Nothing later depends on it ([`bitstream::PreRollGate`]).
         disposable: bool,
+        /// The picture parameter sets it brought, as they stand in a sample
+        /// (for [`NewFormat::PassPps`]).
+        pps: Vec<u8>,
     }
 
     /// VideoToolbox decoding into NV12 / P010 pixel buffers, handed on as
     /// they are or copied into system-memory frames.
     pub struct VideoToolboxDecoder {
         // Field order matters: the session goes (waited for, invalidated,
-        // released) before `shared`, the callback's refcon. `Drop` makes
-        // that explicit as well.
+        // released) before `port`, the callback's refcon. `Drop` makes that
+        // explicit as well.
         session: Option<Session>,
-        shared: Arc<Mutex<Shared>>,
+        port: Arc<Port>,
         name: &'static str,
+        /// Whether the graphics chip may decode.
+        hardware: bool,
         track: VideoTrackInfo,
         nal_codec: Option<NalCodec>,
         nal_length_size: u8,
+        /// Every parameter set the stream has given, and those of them that
+        /// `spec` is made of.
         params: ParamSets,
+        in_use: ParamSets,
         spec: Option<FormatSpec>,
-        /// `spec` changed since the session was set up.
+        /// `spec` changed since the session was set up, and whether only by
+        /// picture parameter sets.
         format_dirty: bool,
+        pps_only: bool,
+        /// The session finds new picture parameter sets in the samples.
+        pass_pps: bool,
         reorder_depth: usize,
         track_signal: ColorSignal,
-        sei_hdr: HdrMetadata,
+        light: StreamLight,
         dolby_vision_ipt: bool,
         need_keyframe: bool,
         skip_rasl: bool,
         seek_floor: Option<f64>,
         next_seq: u64,
-        /// The session was recreated and has not produced a frame since.
-        recovering: bool,
-        consecutive_errors: u32,
+        fortune: Fortune,
+        /// The session is lost, and why; no other was made yet.
+        lost: Option<OSStatus>,
+        /// This run of bad pictures had its new session.
+        renewed: bool,
+        /// See [`VideoDecoder::restarted`], and whether the jump that follows
+        /// is the one it asks for.
+        start_over: bool,
+        own_jump: bool,
         /// H.264 / HEVC: which access units a seek pre-roll may leave out.
         pre_roll: Option<bitstream::PreRollGate>,
         /// Access units not submitted before the current seek floor.
@@ -1698,8 +1964,29 @@ pub(super) mod imp {
 
     impl VideoToolboxDecoder {
         pub fn new(track: &VideoTrackInfo) -> Result<Self> {
+            Self::open(track, true)
+        }
+
+        /// The system's own H.264 or HEVC decoder on the processor.
+        pub fn software(track: &VideoTrackInfo) -> Result<Self> {
+            if !matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc) {
+                return Err(PlayerError::UnsupportedCodec(format!(
+                    "VideoToolbox has no software decoder for {:?}",
+                    track.codec
+                )));
+            }
+            Self::open(track, false)
+        }
+
+        fn open(track: &VideoTrackInfo, hardware: bool) -> Result<Self> {
             register_supplemental_decoders();
             let (name, nal_codec) = match track.codec {
+                VideoCodec::H264 if !hardware => {
+                    ("VideoToolbox H.264 (software)", Some(NalCodec::H264))
+                }
+                VideoCodec::Hevc if !hardware => {
+                    ("VideoToolbox HEVC (software)", Some(NalCodec::Hevc))
+                }
                 VideoCodec::H264 => ("VideoToolbox H.264", Some(NalCodec::H264)),
                 VideoCodec::Hevc => ("VideoToolbox HEVC", Some(NalCodec::Hevc)),
                 VideoCodec::Vp9 => {
@@ -1722,41 +2009,48 @@ pub(super) mod imp {
             };
             let mut dec = Self {
                 session: None,
-                shared: Arc::new(Mutex::new(Shared::default())),
+                port: Arc::default(),
                 name,
+                hardware,
                 track: track.clone(),
                 nal_codec,
                 nal_length_size: 0,
                 params: ParamSets::default(),
+                in_use: ParamSets::default(),
                 spec: None,
                 format_dirty: false,
+                pps_only: false,
+                pass_pps: false,
                 reorder_depth: 0,
                 track_signal: ColorSignal::from_track(track),
-                sei_hdr: HdrMetadata::default(),
+                light: StreamLight::default(),
                 dolby_vision_ipt: track.dolby_vision_ipt()
                     && track.codec == VideoCodec::Hevc,
                 need_keyframe: true,
                 skip_rasl: false,
                 seek_floor: None,
                 next_seq: 1,
-                recovering: false,
-                consecutive_errors: 0,
+                fortune: Fortune::default(),
+                lost: None,
+                renewed: false,
+                start_over: false,
+                own_jump: false,
                 pre_roll: None,
                 skipped_decodes: 0,
             };
             dec.spec = dec.initial_spec()?;
+            dec.in_use = dec.params.clone();
             dec.pre_roll = nal_codec.map(|codec| pre_roll_gate(codec, &dec.params));
-            if let Some(spec) = &dec.spec {
+            if dec.spec.is_some() {
                 // Fail now (so the engine picks a software decoder) when
                 // VideoToolbox cannot take this stream.
-                dec.session = Some(Session::new(spec, dec.refcon())?);
-                dec.reorder_depth = spec.reorder_depth;
+                dec.make_session()?;
             }
             Ok(dec)
         }
 
-        fn refcon(&self) -> *const Mutex<Shared> {
-            Arc::as_ptr(&self.shared)
+        fn refcon(&self) -> *const Port {
+            Arc::as_ptr(&self.port)
         }
 
         /// The format the track's codec record describes, if it has one.
@@ -1772,7 +2066,7 @@ pub(super) mod imp {
                 }
                 if extra.is_empty() || bitstream::looks_like_annexb(extra) {
                     // No record to hand on: the parameter sets make one.
-                    return Ok(self.spec_from_params(codec));
+                    return Ok(self.spec_from_params(codec, &self.params));
                 }
             }
             match track.codec {
@@ -1838,35 +2132,57 @@ pub(super) mod imp {
 
         fn take_sei(&mut self, codec: NalCodec, nal: &[u8]) {
             if codec.nal_type(nal).is_some_and(|t| codec.is_sei(t)) {
-                if let Some(hdr) = sei_hdr_metadata(codec, nal) {
-                    self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+                if let Some(ebsp) = nal.get(codec.header_len()..) {
+                    self.light.take_sei(ebsp);
                 }
             }
         }
 
-        fn spec_from_params(&self, codec: NalCodec) -> Option<FormatSpec> {
-            if !self.params.complete(codec) {
+        fn spec_from_params(&self, codec: NalCodec, sets: &ParamSets) -> Option<FormatSpec> {
+            if !sets.complete(codec) {
                 return None;
             }
             Some(match codec {
-                NalCodec::H264 => FormatSpec::h264(
-                    &self.track,
-                    ConfigSource::H264(self.params.clone()),
-                    &self.params.sps,
-                ),
-                NalCodec::Hevc => FormatSpec::hevc(
-                    &self.track,
-                    ConfigSource::Hevc(self.params.clone()),
-                    &self.params.sps,
-                    None,
-                ),
+                NalCodec::H264 => {
+                    let source = ConfigSource::H264(sets.clone());
+                    FormatSpec::h264(&self.track, source, &sets.sps)
+                }
+                NalCodec::Hevc => {
+                    let source = ConfigSource::Hevc(sets.clone());
+                    FormatSpec::hevc(&self.track, source, &sets.sps, None)
+                }
             })
         }
 
-        fn set_spec(&mut self, spec: FormatSpec) {
+        fn set_spec(&mut self, spec: FormatSpec, pps_only: bool) {
             if self.spec.as_ref() != Some(&spec) {
                 self.spec = Some(spec);
+                self.pps_only = pps_only && (self.pps_only || !self.format_dirty);
                 self.format_dirty = true;
+            }
+        }
+
+        /// The parameter sets of a packet, and of its picture: the format to
+        /// decode with changes when these are others than the last.
+        fn follow_params(&mut self, codec: NalCodec, nals: &[&[u8]], keyframe: bool) {
+            let found = ParamSets::from_nals(codec, nals);
+            if !found.sps.is_empty() {
+                // (The message comes again behind them, if it still holds.)
+                self.light.new_sequence();
+            }
+            if !found.is_empty() {
+                self.params = found.merged_over(codec, &self.params);
+            } else if !keyframe {
+                return;
+            }
+            let wanted = self.params.of_picture(codec, nals);
+            let wanted = wanted.unwrap_or_else(|| self.params.clone());
+            if wanted == self.in_use {
+                return;
+            }
+            if let Some(spec) = self.spec_from_params(codec, &wanted) {
+                self.set_spec(spec, wanted.differ_in_pps_only(&self.in_use));
+                self.in_use = wanted;
             }
         }
 
@@ -1880,20 +2196,6 @@ pub(super) mod imp {
                     return None;
                 }
             };
-            let found = ParamSets::from_nals(codec, &nals);
-            if !found.sps.is_empty() {
-                // (The message comes again behind them, if it still holds.)
-                self.sei_hdr.preferred_transfer = None;
-            }
-            if !found.is_empty() {
-                let merged = found.merged_over(&self.params);
-                if merged != self.params {
-                    self.params = merged;
-                    if let Some(spec) = self.spec_from_params(codec) {
-                        self.set_spec(spec);
-                    }
-                }
-            }
             let mut scan = bitstream::AuScan::default();
             if let Some(gate) = self.pre_roll.as_mut() {
                 for nal in &nals {
@@ -1904,14 +2206,19 @@ pub(super) mod imp {
             let mut irap = None;
             let mut slices = 0;
             let mut rasl_slices = 0;
+            let mut pps = Vec::new();
             for nal in &nals {
                 let Some(t) = codec.nal_type(nal) else {
                     continue;
                 };
-                if codec.is_sei(t) {
-                    self.take_sei(codec, nal);
+                if codec.layer_id(nal) != 0 {
+                    continue;
                 }
-                if codec.layer_id(nal) != 0 || !codec.is_slice(t) {
+                if codec.is_pps(t) {
+                    pps.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    pps.extend_from_slice(nal);
+                }
+                if !codec.is_slice(t) {
                     continue;
                 }
                 slices += 1;
@@ -1922,6 +2229,13 @@ pub(super) mod imp {
                     irap = Some(t);
                 }
             }
+            // The container's flag also admits recovery-point I pictures
+            // (open-GOP H.264 in TS); IDR / IRAP units count regardless.
+            let keyframe = irap.is_some() || packet.is_keyframe;
+            self.follow_params(codec, &nals, keyframe);
+            for nal in &nals {
+                self.take_sei(codec, nal);
+            }
             let sample = if is_length_prefixed_sample(codec, &packet.data, &nals) {
                 Cow::Borrowed(packet.data.as_slice())
             } else {
@@ -1929,13 +2243,19 @@ pub(super) mod imp {
             };
             Some(Prepared {
                 sample,
-                // The container's flag also admits recovery-point I pictures
-                // (open-GOP H.264 in TS); IDR / IRAP units count regardless.
-                keyframe: irap.is_some() || packet.is_keyframe,
+                keyframe,
                 open_gop: irap.is_some_and(|t| codec == NalCodec::Hevc && !hevc::is_idr(t)),
                 rasl: slices > 0 && rasl_slices == slices,
                 disposable,
+                pps,
             })
+        }
+
+        /// The format a VP9 or AV1 keyframe says it has.
+        fn follow_keyframe(&mut self, now: FormatSpec) {
+            if self.spec.as_ref().is_none_or(|spec| spec.differs_from(&now)) {
+                self.set_spec(now, false);
+            }
         }
 
         fn prepare_vp9<'a>(&mut self, packet: &'a Packet) -> Prepared<'a> {
@@ -1946,12 +2266,9 @@ pub(super) mod imp {
             let keyframe = header
                 .as_ref()
                 .map_or(packet.is_keyframe, |h| h.is_keyframe());
-            if self.spec.is_none() {
-                if let Some(h) = header.as_ref().filter(|h| h.is_keyframe()) {
-                    let vpcc = vpcc_from_keyframe(h, &self.track);
-                    let spec = FormatSpec::vp9(&self.track, vpcc, Some((h.width, h.height)));
-                    self.set_spec(spec);
-                }
+            if let Some(h) = header.as_ref().filter(|h| h.is_keyframe()) {
+                let vpcc = vpcc_from_keyframe(h, &self.track);
+                self.follow_keyframe(FormatSpec::vp9(&self.track, vpcc, Some((h.width, h.height))));
             }
             Prepared {
                 sample: Cow::Borrowed(&packet.data),
@@ -1961,6 +2278,7 @@ pub(super) mod imp {
                 // VP9 is never skipped: its "non-reference" frames still
                 // update the probability contexts.
                 disposable: false,
+                pps: Vec::new(),
             }
         }
 
@@ -1977,24 +2295,19 @@ pub(super) mod imp {
                             sequence_header = Some(obu.payload.to_vec());
                         }
                         av1::OBU_METADATA => {
-                            if let Ok(Some(hdr)) = av1::parse_metadata_hdr(obu.payload) {
-                                self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
-                            }
+                            let _ = self.light.take_av1(obu.payload);
                         }
                         _ => {}
                     }
                 }
             }
             let keyframe = sequence_header.is_some() || packet.is_keyframe;
-            if self.spec.is_none() {
-                if let Some(seq) = &sequence_header {
-                    match av1c_from_sequence_header(seq) {
-                        Ok((av1c, header)) => {
-                            let spec = FormatSpec::av1(&self.track, av1c, Some(&header));
-                            self.set_spec(spec);
-                        }
-                        Err(e) => log::warn!("{}: sequence header ignored ({e})", self.name),
+            if let Some(seq) = &sequence_header {
+                match av1c_from_sequence_header(seq) {
+                    Ok((av1c, header)) => {
+                        self.follow_keyframe(FormatSpec::av1(&self.track, av1c, Some(&header)));
                     }
+                    Err(e) => log::warn!("{}: sequence header ignored ({e})", self.name),
                 }
             }
             Prepared {
@@ -2003,83 +2316,136 @@ pub(super) mod imp {
                 open_gop: false,
                 rasl: false,
                 disposable: false,
+                pps: Vec::new(),
             }
         }
 
         // -- Sessions -------------------------------------------------------
 
-        /// Recreate a lost session once; a second loss before any picture
-        /// comes out is an error (the engine then decodes in software).
-        fn recover(&mut self, status: OSStatus) -> Result<()> {
-            if self.recovering {
-                return Err(hw_err(format!(
-                    "the VideoToolbox session failed again after a restart (OSStatus {status})"
-                )));
-            }
-            log::warn!(
-                "{}: session lost (OSStatus {status}); recreating it",
-                self.name
-            );
-            self.session = None;
-            {
-                let mut s = lock(&self.shared);
-                s.session_lost = None;
-                s.pts.clear();
-            }
+        /// A session for the format in force, in the place of any other.
+        fn make_session(&mut self) -> Result<()> {
             let spec = self
                 .spec
                 .clone()
-                .ok_or_else(|| hw_err("no format to recreate the VideoToolbox session with"))?;
-            self.session = Some(Session::new(&spec, self.refcon())?);
+                .ok_or_else(|| hw_err("no format to make a VideoToolbox session with"))?;
+            self.session = None;
+            let format = format_description(&spec)?;
+            self.session = Some(Session::new(&spec, format, self.hardware, self.refcon())?);
             self.format_dirty = false;
+            self.pps_only = false;
+            self.pass_pps = false;
             self.reorder_depth = spec.reorder_depth;
-            self.recovering = true;
-            self.need_keyframe = true;
             Ok(())
         }
 
-        fn check_session_lost(&mut self) -> Result<()> {
-            let lost = lock(&self.shared).session_lost.take();
-            match lost {
-                Some(status) => self.recover(status),
-                None => Ok(()),
+        /// The session does not work any more. The pictures that came out of
+        /// it stay.
+        fn lose_session(&mut self, status: OSStatus) {
+            log::warn!("{}: session lost (OSStatus {status})", self.name);
+            self.session = None;
+            self.need_keyframe = true;
+            self.lost.get_or_insert(status);
+            let mut s = lock(&self.port.shared);
+            s.session_lost = None;
+            s.sent.clear();
+        }
+
+        /// Whether a session is there to go on with, or may be made again now.
+        fn mend(&mut self) -> Result<bool> {
+            let (lost, bad) = {
+                let mut s = lock(&self.port.shared);
+                (s.session_lost.take(), s.bad)
+            };
+            if let Some(status) = lost {
+                self.lose_session(status);
+            } else if bad.suspicious() && !std::mem::replace(&mut self.renewed, true) {
+                log::warn!("{}: {} bad pictures in a row; a new session", self.name, bad.pictures);
+                self.session = None;
+                self.need_keyframe = true;
+            }
+            let Some(status) = self.lost else {
+                return Ok(true);
+            };
+            match self.fortune.lost(Instant::now()) {
+                Cure::Again => {
+                    self.lost = None;
+                    self.start_over = true;
+                    Ok(true)
+                }
+                Cure::Later => Ok(false),
+                Cure::GiveUp => Err(hw_err(format!(
+                    "VideoToolbox does not get on with this film: its sessions fail one after \
+                     the other (OSStatus {status})"
+                ))),
             }
         }
 
-        /// A session for the current spec: created, kept (the new format
-        /// is acceptable), or replaced after draining the old one.
-        fn ensure_session(&mut self) -> Result<()> {
-            let Some(spec) = self.spec.clone() else {
-                return Ok(());
-            };
+        /// A session for the current format: made, kept, or replaced after
+        /// draining the old one. `false`: this picture is not for any.
+        fn ensure_session(&mut self, prepared: &Prepared<'_>) -> Result<bool> {
             if self.session.is_none() {
-                self.session = Some(Session::new(&spec, self.refcon())?);
-                self.format_dirty = false;
-                self.reorder_depth = spec.reorder_depth;
-                return Ok(());
+                self.make_session()?;
+                return Ok(true);
             }
-            if !self.format_dirty {
-                return Ok(());
-            }
-            self.format_dirty = false;
+            let Some(spec) = self.spec.clone().filter(|_| self.format_dirty) else {
+                return Ok(true);
+            };
             let format = format_description(&spec)?;
             let session = self.session.as_mut().expect("checked above");
-            if session.pixel_format == spec.pixel_format() && session.can_accept(&format) {
-                session.format = format;
-            } else {
-                log::debug!("{}: new format; starting a new session", self.name);
-                session.finish_delayed();
-                session.wait();
-                // The drained pictures stay queued and come out in order.
-                self.session = None;
-                self.session = Some(Session::with_format(&spec, format, self.refcon())?);
+            let accepted =
+                session.pixel_format == spec.pixel_format() && session.can_accept(&format);
+            match NewFormat::of(accepted, self.pps_only, prepared.keyframe) {
+                NewFormat::Take => {
+                    session.format = format;
+                    self.pass_pps = false;
+                }
+                NewFormat::PassPps => self.pass_pps = true,
+                NewFormat::Replace => {
+                    log::debug!("{}: new format; starting a new session", self.name);
+                    session.finish_delayed();
+                    session.wait();
+                    // The drained pictures stay queued and come out in order.
+                    self.make_session()?;
+                    // It has not seen the pictures before this keyframe.
+                    self.skip_rasl = prepared.open_gop;
+                }
+                NewFormat::Wait => {
+                    self.need_keyframe = true;
+                    return Ok(false);
+                }
             }
+            self.format_dirty = false;
+            self.pps_only = false;
             self.reorder_depth = spec.reorder_depth;
-            Ok(())
+            Ok(true)
+        }
+
+        /// Waits until the session has room for another packet.
+        fn make_room(&self) -> MutexGuard<'_, Shared> {
+            let mut s = lock(&self.port.shared);
+            let until = Instant::now() + Duration::from_millis(500);
+            while s.sent.len() >= MOST_AT_ONCE {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    // (It never answers for them: they count as gone.)
+                    log::warn!("{}: {} packets without an answer", self.name, s.sent.len());
+                    s.sent.clear();
+                    break;
+                }
+                let waited = self.port.through.wait_timeout(s, left);
+                s = waited.unwrap_or_else(|e| e.into_inner()).0;
+            }
+            s
         }
 
         /// Hand one sample to VideoToolbox; its status.
-        fn submit(&mut self, sample: &[u8], packet: &Packet, hide: bool) -> Result<OSStatus> {
+        fn submit(
+            &mut self,
+            sample: &[u8],
+            packet: &Packet,
+            keyframe: bool,
+            hide: bool,
+        ) -> Result<OSStatus> {
             let session = self
                 .session
                 .as_ref()
@@ -2154,8 +2520,13 @@ pub(super) mod imp {
             }
             let sample_buffer = Cf(sample_buffer as CFTypeRef);
             let seq = self.next_seq;
-            self.next_seq = self.next_seq.wrapping_add(1).max(1);
-            lock(&self.shared).pts.insert(seq, packet.pts_secs);
+            let signal = self.spec.as_ref().map(|s| s.signal).unwrap_or_default();
+            let sent = Submitted {
+                pts_secs: packet.pts_secs,
+                keyframe,
+                signal: ColorSignal { hdr_metadata: self.light.metadata, ..signal },
+            };
+            self.make_room().sent.insert(seq, sent);
             let flags = DECODE_ASYNC | if hide { DECODE_DO_NOT_OUTPUT } else { 0 };
             let mut info = 0u32;
             // SAFETY: valid session and sample; the refcon is a plain
@@ -2169,22 +2540,23 @@ pub(super) mod imp {
                     &mut info,
                 )
             };
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
             if status != NO_ERR {
-                lock(&self.shared).pts.remove(&seq);
+                lock(&self.port.shared).sent.remove(&seq);
             }
             Ok(status)
         }
 
         // -- Output -----------------------------------------------------------
 
-        fn picture_color(&self, height: u32, range: ColorRange) -> PictureColor {
-            let signal = self.spec.as_ref().map(|s| s.signal).unwrap_or_default();
-            let mut color = ColorSignal {
-                hdr_metadata: self.sei_hdr,
-                ..signal
-            }
-            .or(&self.track_signal)
-            .resolve(guess_color_space(height));
+        fn picture_color(
+            &self,
+            signal: &ColorSignal,
+            height: u32,
+            range: ColorRange,
+        ) -> PictureColor {
+            let guess = guess_color_space(height);
+            let mut color = signal.or(&self.track_signal).resolve(guess);
             // The buffer's pixel format says which range its samples use.
             color.color_range = range;
             if self.dolby_vision_ipt {
@@ -2194,7 +2566,7 @@ pub(super) mod imp {
             }
         }
 
-        fn to_frame(&self, pts_secs: f64, buf: &PixelBuffer) -> Result<VideoFrame> {
+        fn to_frame(&self, picture: &Decoded) -> Result<VideoFrame> {
             let CopiedPicture {
                 format,
                 range,
@@ -2202,14 +2574,14 @@ pub(super) mod imp {
                 height,
                 y_plane,
                 uv_plane,
-            } = buf.copy_out()?;
+            } = picture.buffer.copy_out()?;
             let bps = if format == PixelFormat::P010 { 2 } else { 1 };
             let (y_row, uv_row, _) = plane_geometry(width as usize, height as usize, bps);
-            let color = self.picture_color(height, range);
+            let color = self.picture_color(&picture.packet.signal, height, range);
             Ok(VideoFrame {
                 width,
                 height,
-                pts_secs,
+                pts_secs: picture.packet.pts_secs,
                 format,
                 color_space: color.color_space,
                 transfer: color.transfer,
@@ -2228,7 +2600,8 @@ pub(super) mod imp {
 
         /// The picture still in its pixel buffer: nothing is locked or
         /// copied, the buffer is kept alive by the frame.
-        fn to_zero_copy(&self, pts_secs: f64, buf: PixelBuffer) -> Result<ZeroCopyFrame> {
+        fn to_zero_copy(&self, picture: Decoded) -> Result<ZeroCopyFrame> {
+            let Decoded { packet, buffer: buf } = picture;
             let code = buf.pixel_format();
             let (format, range) = buf.layout().ok_or_else(|| {
                 hw_err(format!(
@@ -2237,7 +2610,7 @@ pub(super) mod imp {
                 ))
             })?;
             let (width, height) = buf.size();
-            let color = self.picture_color(height, range);
+            let color = self.picture_color(&packet.signal, height, range);
             Ok(ZeroCopyFrame {
                 dmabuf: DmaBufExport {
                     width,
@@ -2253,7 +2626,7 @@ pub(super) mod imp {
                 },
                 display_width: width,
                 display_height: height,
-                pts_secs,
+                pts_secs: packet.pts_secs,
                 format,
                 color_space: color.color_space,
                 transfer: color.transfer,
@@ -2271,43 +2644,37 @@ pub(super) mod imp {
 
         /// Pictures ready in presentation order (all of them with `drain`),
         /// still in their pixel buffers.
-        fn collect(&mut self, drain: bool) -> Vec<(f64, PixelBuffer)> {
+        fn collect(&mut self, drain: bool) -> Vec<Decoded> {
             let mut ready = {
-                let mut s = lock(&self.shared);
+                let mut s = lock(&self.port.shared);
                 if drain {
                     s.queue.drain()
                 } else {
                     s.queue.pop_ready(self.reorder_depth)
                 }
             };
-            ready.retain(|(pts_secs, _)| !below_seek_floor(self.seek_floor, *pts_secs));
+            ready.retain(|p| !below_seek_floor(self.seek_floor, p.packet.pts_secs));
             if !ready.is_empty() {
-                self.recovering = false;
-                self.consecutive_errors = 0;
+                self.fortune.picture();
+                self.renewed = false;
             }
             ready
         }
 
         /// [`Self::collect`] copied into system memory.
-        fn frames(&self, ready: Vec<(f64, PixelBuffer)>) -> Result<Vec<VideoFrame>> {
-            ready
-                .iter()
-                .map(|(pts_secs, buf)| self.to_frame(*pts_secs, buf))
-                .collect()
+        fn frames(&self, ready: Vec<Decoded>) -> Result<Vec<VideoFrame>> {
+            ready.iter().map(|picture| self.to_frame(picture)).collect()
         }
 
         /// [`Self::collect`] handed on as it is.
-        fn zero_copy_frames(&self, ready: Vec<(f64, PixelBuffer)>) -> Result<Vec<ZeroCopyFrame>> {
-            ready
-                .into_iter()
-                .map(|(pts_secs, buf)| self.to_zero_copy(pts_secs, buf))
-                .collect()
+        fn zero_copy_frames(&self, ready: Vec<Decoded>) -> Result<Vec<ZeroCopyFrame>> {
+            ready.into_iter().map(|picture| self.to_zero_copy(picture)).collect()
         }
 
         /// Decode one packet; the pictures that are ready, in their pixel
         /// buffers.
-        fn decode_buffers(&mut self, packet: &Packet) -> Result<Vec<(f64, PixelBuffer)>> {
-            self.check_session_lost()?;
+        fn decode_buffers(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
+            let goes_on = self.mend()?;
             if packet.data.is_empty() {
                 return Ok(self.collect(false));
             }
@@ -2319,7 +2686,7 @@ pub(super) mod imp {
                 None if self.track.codec == VideoCodec::Vp9 => self.prepare_vp9(packet),
                 None => self.prepare_av1(packet),
             };
-            if prepared.sample.is_empty() || self.spec.is_none() {
+            if prepared.sample.is_empty() || self.spec.is_none() || !goes_on {
                 return Ok(self.collect(false));
             }
             if self.need_keyframe {
@@ -2344,63 +2711,45 @@ pub(super) mod imp {
                 self.skipped_decodes += 1;
                 return Ok(self.collect(false));
             }
-            self.ensure_session()?;
+            if !self.ensure_session(&prepared)? {
+                return Ok(self.collect(false));
+            }
+            let sample = match self.pass_pps && !prepared.pps.is_empty() {
+                true => Cow::Owned([&prepared.pps[..], &prepared.sample[..]].concat()),
+                false => prepared.sample,
+            };
             let hide = below_seek_floor(self.seek_floor, packet.pts_secs);
-            let mut status = self.submit(&prepared.sample, packet, hide)?;
-            if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
-                self.recover(status)?;
-                if prepared.keyframe {
-                    status = self.submit(&prepared.sample, packet, hide)?;
-                    if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
-                        return Err(hw_err(format!(
-                            "the VideoToolbox session failed again after a restart (OSStatus {status})"
-                        )));
-                    }
-                } else {
-                    return Ok(self.collect(false));
+            let status = self.submit(&sample, packet, prepared.keyframe, hide)?;
+            // (Most errors only show up later, in the callback.)
+            match Answer::of(status) {
+                Answer::Fine => {
+                    self.need_keyframe = false;
+                    // No need to go back: the film goes on from here.
+                    self.start_over &= !prepared.keyframe;
                 }
+                Answer::BadPicture => {
+                    lock(&self.port.shared).bad.add(prepared.keyframe);
+                }
+                Answer::Lost => self.lose_session(status),
             }
-            if status == NO_ERR {
-                self.need_keyframe = false;
-            } else {
-                self.note_error(status)?;
-            }
-            // Most errors only show up later, in the callback.
-            let bad = lock(&self.shared).bad_frames;
-            if bad >= MAX_CONSECUTIVE_ERRORS {
+            let ready = self.collect(false);
+            let bad = lock(&self.port.shared).bad;
+            if ready.is_empty() && bad.too_long() {
                 return Err(hw_err(format!(
-                    "VideoToolbox could not decode {bad} pictures in a row"
+                    "VideoToolbox could not decode {} pictures in a row",
+                    bad.pictures
                 )));
             }
-            let frames = self.collect(false);
-            self.check_session_lost()?;
-            Ok(frames)
+            Ok(ready)
         }
 
         /// Drain the session; every picture left, in its pixel buffer.
-        fn flush_buffers(&mut self) -> Result<Vec<(f64, PixelBuffer)>> {
+        fn flush_buffers(&mut self) -> Vec<Decoded> {
             if let Some(session) = &self.session {
                 session.finish_delayed();
                 session.wait();
             }
-            let frames = self.collect(true);
-            self.check_session_lost()?;
-            Ok(frames)
-        }
-
-        fn note_error(&mut self, status: OSStatus) -> Result<()> {
-            self.consecutive_errors += 1;
-            log::debug!(
-                "{}: VideoToolbox rejected a packet (OSStatus {status})",
-                self.name
-            );
-            if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                return Err(hw_err(format!(
-                    "VideoToolbox rejected {} packets in a row (OSStatus {status})",
-                    self.consecutive_errors
-                )));
-            }
-            Ok(())
+            self.collect(true)
         }
     }
 
@@ -2415,7 +2764,7 @@ pub(super) mod imp {
         }
 
         fn flush(&mut self) -> Result<Vec<VideoFrame>> {
-            let ready = self.flush_buffers()?;
+            let ready = self.flush_buffers();
             self.frames(ready)
         }
 
@@ -2425,7 +2774,7 @@ pub(super) mod imp {
         }
 
         fn flush_dmabuf(&mut self) -> Result<Option<Vec<ZeroCopyFrame>>> {
-            let ready = self.flush_buffers()?;
+            let ready = self.flush_buffers();
             self.zero_copy_frames(ready).map(Some)
         }
 
@@ -2433,16 +2782,32 @@ pub(super) mod imp {
             if let Some(session) = &self.session {
                 session.wait();
             }
-            {
-                let mut s = lock(&self.shared);
+            let in_trouble = {
+                let mut s = lock(&self.port.shared);
                 s.queue.clear();
-                s.pts.clear();
-                s.bad_frames = 0;
+                s.sent.clear();
+                let bad = std::mem::take(&mut s.bad) != BadRun::default();
+                s.session_lost.take().is_some() || bad
+            };
+            // The next place gets a session that works, whatever became of
+            // this one; a jump of the decoder's own is one of its tries.
+            if in_trouble {
+                self.session = None;
+            }
+            self.lost = None;
+            self.renewed = false;
+            self.start_over = false;
+            if !std::mem::take(&mut self.own_jump) {
+                self.fortune.jump();
             }
             self.need_keyframe = true;
             self.skip_rasl = false;
-            self.consecutive_errors = 0;
             Ok(())
+        }
+
+        fn restarted(&mut self) -> bool {
+            self.own_jump = std::mem::take(&mut self.start_over);
+            self.own_jump
         }
 
         /// Its pictures are shown like any other.
@@ -2452,7 +2817,7 @@ pub(super) mod imp {
 
         fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
             self.seek_floor = floor_secs.filter(|f| f.is_finite());
-            lock(&self.shared).seek_floor = self.seek_floor;
+            lock(&self.port.shared).seek_floor = self.seek_floor;
             if self.skipped_decodes > 0 {
                 log::debug!(
                     "{}: {} access units before the seek floor not decoded",
@@ -2467,9 +2832,9 @@ pub(super) mod imp {
     impl Drop for VideoToolboxDecoder {
         fn drop(&mut self) {
             // Wait for, invalidate and release the session while the
-            // callback's refcon (`shared`) is still alive.
+            // callback's refcon (`port`) is still alive.
             self.session = None;
-            lock(&self.shared).queue.clear();
+            lock(&self.port.shared).queue.clear();
         }
     }
 }
@@ -2694,10 +3059,149 @@ mod tests {
             pps: vec![vec![0x44, 0x01, 0xc2]],
             ..Default::default()
         };
-        let merged = only_pps.merged_over(&sets);
+        let merged = only_pps.merged_over(NalCodec::Hevc, &sets);
         assert_eq!(merged.vps, sets.vps);
         assert_eq!(merged.sps, sets.sps);
         assert_eq!(merged.pps, vec![vec![0x44, 0x01, 0xc2]]);
+        assert!(merged.differ_in_pps_only(&sets));
+    }
+
+    /// `ue(v)` codes, one behind the other, behind `head`.
+    fn unit(head: &[u8], codes: &[u32]) -> Vec<u8> {
+        let mut bits = Bits::new();
+        for &code in codes {
+            let code = u64::from(code) + 1;
+            let len = 64 - code.leading_zeros() as usize;
+            bits.put(code, 2 * len - 1);
+        }
+        let mut out = head.to_vec();
+        out.extend(bits.finish());
+        out
+    }
+
+    /// Regression: a packet with one picture parameter set made the decoder
+    /// forget the others, and the pictures that go by those failed.
+    #[test]
+    fn a_parameter_set_replaces_only_its_own_number() {
+        let h = NalCodec::H264;
+        let sps = |id| unit(&[0x67, 100, 0, 40], &[id]);
+        let pps = |id, of, more: u32| unit(&[0x68], &[id, of, more]);
+        let of = |sps: &[Vec<u8>], pps: &[Vec<u8>]| ParamSets {
+            vps: Vec::new(),
+            sps: sps.to_vec(),
+            pps: pps.to_vec(),
+        };
+        let old = of(&[sps(0)], &[pps(0, 0, 1), pps(1, 0, 1)]);
+        let merged = of(&[], &[pps(1, 0, 9)]).merged_over(h, &old);
+        assert_eq!(merged, of(&[sps(0)], &[pps(0, 0, 1), pps(1, 0, 9)]));
+        // Another stream's comes beside them, in the order of the numbers.
+        let two = of(&[sps(1)], &[pps(2, 1, 1)]).merged_over(h, &merged);
+        assert_eq!(two.sps, [sps(0), sps(1)]);
+        assert_eq!(two.pps.len(), 3);
+        // The same again changes nothing.
+        assert_eq!(of(&[], &[pps(0, 0, 1)]).merged_over(h, &two), two);
+
+        // A picture leads to its own sequence, and to all that goes with it.
+        let slice = |pps| unit(&[0x65], &[0, 7, pps]);
+        let sei = [0x06, 5, 1, 0];
+        let first = two.of_picture(h, &[&sei, &slice(1)]).unwrap();
+        assert_eq!(first, merged);
+        let second = two.of_picture(h, &[&slice(2)]).unwrap();
+        assert_eq!(second, of(&[sps(1)], &[pps(2, 1, 1)]));
+        assert!(!second.differ_in_pps_only(&first));
+        assert_eq!(two.of_picture(h, &[&slice(5)]), None);
+        assert_eq!(two.of_picture(h, &[&sei]), None);
+
+        // HEVC, whose slices begin with one flag, or two at a keyframe.
+        let v = NalCodec::Hevc;
+        assert_eq!(v.set_ids(&[0x40, 0x01, 0x1c]), Some((1, None)));
+        assert_eq!(v.set_ids(&unit(&[0x44, 0x01], &[3, 1])), Some((3, Some(1))));
+        // first_slice_segment_in_pic 1, no_output_of_prior_pics 0, ue(1).
+        assert_eq!(v.pps_of_slice(&[0x26, 0x01, 0b1001_0100, 0]), Some(1));
+        assert_eq!(v.pps_of_slice(&[0x02, 0x01, 0b1010_1000, 0]), Some(1));
+    }
+
+    #[test]
+    fn a_new_format_takes_a_new_session_only_where_one_can_begin() {
+        use NewFormat as N;
+        assert_eq!(N::of(true, false, false), N::Take);
+        // A picture parameter set alone never ends a session.
+        assert_eq!(N::of(false, true, true), N::PassPps);
+        assert_eq!(N::of(false, true, false), N::PassPps);
+        assert_eq!(N::of(false, false, true), N::Replace);
+        assert_eq!(N::of(false, false, false), N::Wait);
+    }
+
+    /// Regression: only two of the codes a dead session answers with were
+    /// known, one restart was all there was, and a jump did not help either.
+    #[test]
+    fn a_lost_session_is_made_again() {
+        for status in [-12903, -12911, -12913, -17690, -17691, -17695, -17696, -1] {
+            assert_eq!(Answer::of(status), Answer::Lost, "{status}");
+        }
+        assert_eq!(Answer::of(-12909), Answer::BadPicture);
+        assert_eq!(Answer::of(-17694), Answer::BadPicture);
+        assert_eq!(Answer::of(0), Answer::Fine);
+
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+        let mut f = Fortune::default();
+        f.picture();
+        assert_eq!(f.lost(at(0.0)), Cure::Again);
+        // Not one after the other without a pause.
+        assert_eq!(f.lost(at(0.5)), Cure::Later);
+        assert_eq!(f.lost(at(1.1)), Cure::Again);
+        f.picture();
+        assert_eq!(f.lost(at(1.5)), Cure::Later);
+        for n in 0..Fortune::TRIES {
+            assert_eq!(f.lost(at(3.0 + f64::from(n) * 2.0)), Cure::Again);
+        }
+        assert_eq!(f.lost(at(30.0)), Cure::GiveUp);
+        // Somebody jumps: from the beginning.
+        f.jump();
+        assert_eq!(f.lost(at(30.1)), Cure::Again);
+        // One that never showed anything has one more chance only.
+        let mut f = Fortune::default();
+        assert_eq!(f.lost(at(0.0)), Cure::Again);
+        assert_eq!(f.lost(at(2.0)), Cure::GiveUp);
+    }
+
+    /// A damaged stretch of a film is not the session's fault; a long one,
+    /// over a keyframe, may be.
+    #[test]
+    fn bad_pictures_in_a_row_are_counted() {
+        let mut bad = BadRun::default();
+        (0..30).for_each(|_| bad.add(false));
+        assert!(!bad.suspicious() && !bad.too_long());
+        bad.add(true);
+        assert!(bad.suspicious() && !bad.too_long());
+        (0..20).for_each(|_| bad.add(false));
+        assert!(bad.too_long());
+    }
+
+    #[test]
+    fn a_keyframe_of_another_size_needs_another_description() {
+        let t = track(crate::VideoCodec::Vp9);
+        let vp9 = |profile, depth, level, size| {
+            FormatSpec::vp9(
+                &t,
+                build_vpcc(profile, level, depth, 0, false, 2, 2, 2).to_vec(),
+                Some(size),
+            )
+        };
+        let now = vp9(0, 8, 41, (1920, 1080));
+        assert!(!now.differs_from(&vp9(0, 8, 31, (1920, 1080))), "only the level");
+        assert!(now.differs_from(&vp9(0, 8, 31, (1280, 720))));
+        assert!(now.differs_from(&vp9(2, 10, 41, (1920, 1080))));
+
+        let (av1c, header) = av1c_from_sequence_header(&av1_sequence_header()).unwrap();
+        let t = track(crate::VideoCodec::Av1);
+        let hd = FormatSpec::av1(&t, av1c.clone(), Some(&header));
+        assert_eq!((hd.width, hd.height), (1920, 1080));
+        assert!(!hd.differs_from(&hd.clone()));
+        let mut small = header.clone();
+        (small.max_frame_width_minus_1, small.max_frame_height_minus_1) = (1279, 719);
+        assert!(hd.differs_from(&FormatSpec::av1(&t, av1c, Some(&small))));
     }
 
     #[test]

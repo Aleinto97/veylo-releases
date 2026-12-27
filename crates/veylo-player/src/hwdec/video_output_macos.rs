@@ -349,8 +349,10 @@ pub enum PrimariesTag {
 /// `kCVImageBufferTransferFunction_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferTag {
-    /// `ITU_R_709_2` (also what BT.601 and SDR BT.2020 use).
-    Bt709,
+    /// `sRGB`, for all SDR: the picture's numbers shown as the interface's
+    /// are. `ITU_R_709_2` is shown with a gamma near 1.96, lighter than any
+    /// television, and lighter than the same picture drawn by the GPU.
+    Srgb,
     /// `SMPTE_ST_2084_PQ`.
     Pq,
     /// `ITU_R_2100_HLG`.
@@ -390,7 +392,7 @@ pub fn color_tags(space: ColorSpace, transfer: TransferFunction) -> Option<Color
         ColorSpace::DolbyVisionIpt => return None,
     };
     let transfer = match transfer {
-        TransferFunction::Sdr => TransferTag::Bt709,
+        TransferFunction::Sdr => TransferTag::Srgb,
         TransferFunction::Pq => TransferTag::Pq,
         TransferFunction::Hlg => TransferTag::Hlg,
     };
@@ -421,10 +423,9 @@ const BT2020_D65_CHROMATICITIES: [u16; 8] = [8500, 39850, 6550, 2300, 35400, 146
 /// white point as `u16` pairs in units of 0.00002, then the maximum and
 /// minimum luminance as `u32` in units of 0.0001 cd/m².
 ///
-/// [`HdrMetadata`] carries the luminances only, so the primaries are the
-/// container's (BT.2020, D65): they claim no more than the stream itself
-/// does. `None` without a usable peak: no attachment is better than an
-/// invented one.
+/// The chromaticities are the stream's own (most films are mastered on a P3
+/// display); BT.2020 and D65, the container's, where it names none. `None`
+/// without a usable peak: no attachment is better than an invented one.
 pub fn mastering_display_payload(meta: &HdrMetadata) -> Option<[u8; MASTERING_DISPLAY_BYTES]> {
     let max = meta
         .mastering_max_luminance
@@ -437,8 +438,15 @@ pub fn mastering_display_payload(meta: &HdrMetadata) -> Option<[u8; MASTERING_DI
     let max_units = ((f64::from(max) * 10_000.0).round() as u32).max(1);
     // Below the peak whatever the stream says.
     let min_units = ((f64::from(min) * 10_000.0).round() as u32).min(max_units - 1);
+    let mut chromaticities = BT2020_D65_CHROMATICITIES;
+    let named = meta.mastering_primaries.map(|[red, green, blue]| [green, blue, red]);
+    let points = named.into_iter().flatten().chain(meta.mastering_white_point);
+    let at = if named.is_some() { 0 } else { 6 };
+    for (i, v) in points.flatten().enumerate() {
+        chromaticities[at + i] = crate::chromaticity_cta861(v);
+    }
     let mut out = [0u8; MASTERING_DISPLAY_BYTES];
-    for (i, v) in BT2020_D65_CHROMATICITIES.iter().enumerate() {
+    for (i, v) in chromaticities.iter().enumerate() {
         out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
     }
     out[16..20].copy_from_slice(&max_units.to_be_bytes());
@@ -941,7 +949,7 @@ mod tests {
             tags(ColorSpace::Bt709, TransferFunction::Sdr),
             ColorTags {
                 primaries: PrimariesTag::Bt709,
-                transfer: TransferTag::Bt709,
+                transfer: TransferTag::Srgb,
                 matrix: MatrixTag::Bt709,
             }
         );
@@ -957,10 +965,10 @@ mod tests {
             tags(ColorSpace::Bt2020, TransferFunction::Hlg).transfer,
             TransferTag::Hlg
         );
-        // SDR BT.2020 keeps the BT.709 curve.
+        // All SDR has the one curve.
         assert_eq!(
             tags(ColorSpace::Bt2020, TransferFunction::Sdr).transfer,
-            TransferTag::Bt709
+            TransferTag::Srgb
         );
         // BT.601 is a matrix here, as in the GPU renderers.
         let sd = tags(ColorSpace::Bt601, TransferFunction::Sdr);
@@ -1000,6 +1008,18 @@ mod tests {
             [8500, 39850, 6550, 2300, 35400, 14600, 15635, 16450]
         );
         assert_eq!((be32(16), be32(20)), (10_000_000, 50));
+        // The film's own display, as nearly every one names it: P3.
+        let named = mastering_display_payload(&HdrMetadata {
+            mastering_primaries: Some([[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]]),
+            ..meta
+        })
+        .unwrap();
+        let be16 = |i: usize| u16::from_be_bytes([named[2 * i], named[2 * i + 1]]);
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6, 7].map(be16),
+            [13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450]
+        );
+        assert_eq!(named[16..], p[16..]);
         // No black level given: the usual one.
         let p = mastering_display_payload(&HdrMetadata {
             mastering_max_luminance: Some(4000.0),

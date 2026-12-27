@@ -142,6 +142,11 @@ pub struct HdrMetadata {
     /// The transfer the stream itself prefers to the one its parameter sets
     /// name for sets that know no better (HLG in DVB broadcasts).
     pub preferred_transfer: Option<TransferFunction>,
+    /// The light of the room the picture was made for, as streams and files
+    /// state it (`ambient_viewing_environment`, the `amve` box): 0.0001 lux
+    /// in 32 bits, then x and y in steps of 0.00002. An iPhone's HDR clips
+    /// have it, and Apple's own screens go by it.
+    pub ambient_viewing: Option<[u8; 8]>,
 }
 
 /// A CIE 1931 xy chromaticity in CTA-861.3 units (steps of 0.00002).
@@ -177,6 +182,7 @@ impl HdrMetadata {
                 .mastering_white_point
                 .or(fallback.mastering_white_point),
             preferred_transfer: self.preferred_transfer.or(fallback.preferred_transfer),
+            ambient_viewing: self.ambient_viewing.or(fallback.ambient_viewing),
         }
     }
 }

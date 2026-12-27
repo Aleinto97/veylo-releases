@@ -57,7 +57,8 @@ pub(crate) mod texture_hold;
 /// macOS output through a system video layer: policy, HDR metadata and
 /// buffer bookkeeping, no FFI (tested on every host).
 pub mod video_output_macos;
-#[cfg(target_os = "macos")]
+/// (Its helpers are tested on every host; the decoder is macOS only.)
+#[cfg(any(target_os = "macos", test))]
 pub mod videotoolbox;
 
 #[cfg(target_os = "linux")]

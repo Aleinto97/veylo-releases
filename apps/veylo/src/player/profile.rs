@@ -179,6 +179,7 @@ pub(super) fn draw_path_word(path: DrawPath, gl_renderer: bool, cpu_draws: u64) 
         #[cfg(windows)]
         DrawPath::DmaBuf(veylo_player::render::DmaBufImportPath::D3d11GpuCopy) => "d3d11_gpu_copy",
         DrawPath::DmaBuf(_) => "dmabuf",
+        DrawPath::MetalTexture => "texture",
         DrawPath::SystemLayer { zero_copy: true } => "layer",
         DrawPath::SystemLayer { zero_copy: false } => "layer_copied",
         DrawPath::CpuUpload => "cpu",
