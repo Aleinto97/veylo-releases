@@ -226,13 +226,23 @@ pub struct Vui {
 }
 
 impl Vui {
-    fn parse(r: &mut BitReader) -> Result<Self> {
+    /// What the VUI says as far as it can be read: a stream is played
+    /// without the end of it, and shape and colours come first.
+    fn parse(r: &mut BitReader) -> Self {
         let mut v = Vui {
             colour_primaries: 2,
             transfer_characteristics: 2,
             matrix_coefficients: 2,
             ..Default::default()
         };
+        if let Err(e) = v.read(r) {
+            log::debug!("H.264 VUI read in part: {e}");
+        }
+        v
+    }
+
+    fn read(&mut self, r: &mut BitReader) -> Result<()> {
+        let v = self;
         if r.read_flag()? {
             v.aspect_ratio_idc = r.read_bits(8)? as u8;
             if v.aspect_ratio_idc == 255 {
@@ -258,11 +268,11 @@ impl Vui {
             r.read_ue()?; // chroma_sample_loc_type_top_field
             r.read_ue()?; // chroma_sample_loc_type_bottom_field
         }
-        v.timing_info_present_flag = r.read_flag()?;
-        if v.timing_info_present_flag {
+        if r.read_flag()? {
             v.num_units_in_tick = r.read_bits(32)?;
             v.time_scale = r.read_bits(32)?;
             v.fixed_frame_rate_flag = r.read_flag()?;
+            v.timing_info_present_flag = true;
         }
         let nal_hrd = r.read_flag()?;
         if nal_hrd {
@@ -276,8 +286,7 @@ impl Vui {
             r.read_flag()?; // low_delay_hrd_flag
         }
         r.read_flag()?; // pic_struct_present_flag
-        v.bitstream_restriction_flag = r.read_flag()?;
-        if v.bitstream_restriction_flag {
+        if r.read_flag()? {
             r.read_flag()?; // motion_vectors_over_pic_boundaries_flag
             r.read_ue()?; // max_bytes_per_pic_denom
             r.read_ue()?; // max_bits_per_mb_denom
@@ -285,8 +294,38 @@ impl Vui {
             r.read_ue()?; // log2_max_mv_length_vertical
             v.max_num_reorder_frames = r.read_ue()?;
             v.max_dec_frame_buffering = r.read_ue()?;
+            // Said only now: half of it would size the buffer for nothing.
+            v.bitstream_restriction_flag = true;
         }
-        Ok(v)
+        Ok(())
+    }
+}
+
+/// `recovery_frame_cnt` of the recovery point message (D.1.8, payload type
+/// 6) in an SEI unit without its header (EBSP): how many frames after this
+/// one a decoder that starts here shows right pictures.
+pub fn recovery_frame_cnt(ebsp: &[u8]) -> Option<u32> {
+    // Sizes count the bytes before emulation prevention was added.
+    let rbsp = super::rbsp_from_ebsp(ebsp);
+    let mut rest = &rbsp[..];
+    let number = |rest: &mut &[u8]| {
+        let mut value = 0usize;
+        loop {
+            let (&b, after) = rest.split_first()?;
+            *rest = after;
+            value = value.saturating_add(usize::from(b));
+            if b != 0xff {
+                return Some(value);
+            }
+        }
+    };
+    loop {
+        let kind = number(&mut rest)?;
+        let size = number(&mut rest)?;
+        if kind == 6 {
+            return BitReader::new(rest).read_ue().ok();
+        }
+        rest = rest.get(size..)?;
     }
 }
 
@@ -431,12 +470,7 @@ impl Sps {
             crop_b = r.read_ue()?;
         }
         let vui_parameters_present_flag = r.read_flag()?;
-        // A malformed or truncated VUI must not make the stream undecodable.
-        let vui = if vui_parameters_present_flag {
-            Vui::parse(&mut r).ok()
-        } else {
-            None
-        };
+        let vui = vui_parameters_present_flag.then(|| Vui::parse(&mut r));
 
         let sps = Sps {
             profile_idc,
@@ -1764,5 +1798,47 @@ pub(crate) mod tests {
             );
             true
         });
+    }
+
+    #[test]
+    fn a_vui_cut_short_keeps_what_it_said() {
+        let write = |restriction: &[u32]| {
+            let mut w = BitWriter::new();
+            w.u(8, 66).u(8, 0).u(8, 30).ue(0);
+            w.ue(0).ue(0).ue(0).ue(1).f(false).ue(44).ue(35);
+            w.f(true).f(true).f(false);
+            w.f(true); // vui_parameters_present_flag
+            w.f(true).u(8, 2).f(false); // 12:11
+            w.f(true).u(3, 5).f(false).f(true).u(8, 9).u(8, 16).u(8, 9);
+            w.f(false); // chroma location
+            w.f(true).u(32, 1001).u(32, 48000).f(true);
+            w.f(false).f(false).f(false); // no HRD, pic_struct
+            w.f(true).f(true);
+            for &v in restriction {
+                w.ue(v);
+            }
+            w
+        };
+        let full = Sps::parse(&write(&[0, 0, 10, 10, 2, 4]).trailing()).unwrap();
+        assert_eq!((full.max_reorder_frames(), full.dpb_frames()), (2, 4));
+        // The buffer's depth is missing: the level's stands, not half of one.
+        let cut = Sps::parse(&write(&[0, 0, 10, 10, 2]).bytes).unwrap();
+        assert_eq!(cut.color_signal(), full.color_signal());
+        assert_eq!(cut.color_signal().transfer, Some(TransferFunction::Pq));
+        assert_eq!(cut.sar(), Some((12, 11)));
+        let vui = cut.vui.as_ref().unwrap();
+        assert!(vui.timing_info_present_flag && !vui.bitstream_restriction_flag);
+        assert!(cut.dpb_frames() > 4);
+    }
+
+    #[test]
+    fn a_recovery_point_is_found_behind_other_messages() {
+        assert_eq!(recovery_frame_cnt(&[6, 1, 0b0010_1000, 0x80]), Some(4));
+        assert_eq!(recovery_frame_cnt(&[0, 2, 9, 9, 6, 1, 0x80, 0x80]), Some(0));
+        // Emulation prevention does not count into the sizes.
+        assert_eq!(recovery_frame_cnt(&[0, 3, 0, 0, 3, 1, 6, 1, 0xc0]), Some(0));
+        for other in [&[][..], &[5], &[5, 9, 1], &[0xff, 6, 1, 6], &[4, 1, 6, 0x80]] {
+            assert_eq!(recovery_frame_cnt(other), None, "{other:?}");
+        }
     }
 }

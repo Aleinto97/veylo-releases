@@ -18,6 +18,7 @@ fn track(codec: VideoCodec) -> VideoTrackInfo {
         sar: (4, 3),
         rotation_deg: 0,
         dolby_vision_profile: None,
+        dolby_vision_base: None,
     }
 }
 
@@ -930,4 +931,23 @@ mod whole {
         p.until("an error", |s| s.error.is_some() || s.hwdec != "starfish");
         sim::report(|r| assert!(r.loads.len() <= 3, "{}", r.loads.len()));
     }
+}
+
+/// HLG as DVB has it: the parameter sets name a transfer old sets know, and a
+/// message behind them the one that is meant.
+#[test]
+fn a_broadcast_says_in_a_message_that_it_is_hlg() {
+    let mut s = NalStream {
+        hevc: true,
+        transfer: Some(TransferFunction::Sdr),
+        ..NalStream::default()
+    };
+    let (sps, sei) = ([HEVC_SPS << 1, 1, 0], [HEVC_PREFIX_SEI << 1, 1, 147, 1, 18, 0x80]);
+    s.note_light(&[&sps, &sei]);
+    assert_eq!(s.light.preferred_transfer, Some(TransferFunction::Hlg));
+    // It is said again with every sequence, or holds no more.
+    s.note_light(&[&sei[..2]]);
+    assert_eq!(s.light.preferred_transfer, Some(TransferFunction::Hlg));
+    s.note_light(&[&sps]);
+    assert_eq!(s.light.preferred_transfer, None);
 }

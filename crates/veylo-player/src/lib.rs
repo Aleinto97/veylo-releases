@@ -138,6 +138,9 @@ pub struct HdrMetadata {
     pub mastering_primaries: Option<[[f32; 2]; 3]>,
     /// Mastering display white point as a CIE 1931 xy chromaticity.
     pub mastering_white_point: Option<[f32; 2]>,
+    /// The transfer the stream itself prefers to the one its parameter sets
+    /// name for sets that know no better (HLG in DVB broadcasts).
+    pub preferred_transfer: Option<TransferFunction>,
 }
 
 /// A CIE 1931 xy chromaticity in CTA-861.3 units (steps of 0.00002).
@@ -172,6 +175,7 @@ impl HdrMetadata {
             mastering_white_point: self
                 .mastering_white_point
                 .or(fallback.mastering_white_point),
+            preferred_transfer: self.preferred_transfer.or(fallback.preferred_transfer),
         }
     }
 }
@@ -239,6 +243,22 @@ pub struct VideoTrackInfo {
     pub rotation_deg: u16,
     /// Dolby Vision profile from the container's configuration record.
     pub dolby_vision_profile: Option<u8>,
+    /// What a set without Dolby Vision makes of the picture, by that record
+    /// (`dv_bl_signal_compatibility_id`): 0 is nothing. `None`: not said.
+    pub dolby_vision_base: Option<u8>,
+}
+
+impl VideoTrackInfo {
+    /// The picture is in Dolby Vision's own colours (IPT-PQ-c2) and nothing
+    /// else: green and purple for whoever takes it for an ordinary one.
+    /// Profile 5 always is, 10 (AV1) and 20 (stereo HEVC) can be.
+    pub fn dolby_vision_ipt(&self) -> bool {
+        match self.dolby_vision_profile {
+            Some(5) => true,
+            Some(10 | 20) => self.dolby_vision_base == Some(0),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -970,6 +990,13 @@ pub trait VideoDecoder: Send {
     /// Such a backend shows its first picture only once it holds several: it
     /// gets them while paused too.
     fn coming_up(&self) -> bool {
+        false
+    }
+
+    /// The stream was entered where it has no whole picture and mends itself
+    /// bit by bit (H.264 with a moving column of intra blocks): no picture
+    /// comes before it has, and that is no sign of a decoder that hangs.
+    fn refreshing(&self) -> bool {
         false
     }
 

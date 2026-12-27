@@ -358,6 +358,7 @@ impl FlvDemuxer {
                                 sar: (1, 1),
                                 rotation_deg: 0,
                                 dolby_vision_profile: None,
+                                dolby_vision_base: None,
                             });
                         }
                         Ok(VideoTag::Packet {
@@ -807,6 +808,7 @@ impl Demuxer for FlvDemuxer {
                                     sar: (1, 1),
                                     rotation_deg: 0,
                                     dolby_vision_profile: None,
+                                    dolby_vision_base: None,
                                 });
                             }
                         }

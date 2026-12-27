@@ -202,6 +202,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: profile,
+            dolby_vision_base: None,
         }
     }
 

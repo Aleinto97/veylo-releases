@@ -108,11 +108,11 @@ pub(crate) fn describe_pixel_format(code: u32) -> Option<(PixelFormat, ColorRang
 pub(crate) fn wants_ten_bit(
     bit_depth: Option<u32>,
     transfer: Option<TransferFunction>,
-    dolby_vision_profile: Option<u8>,
+    dolby_vision_ipt: bool,
 ) -> bool {
     bit_depth.is_some_and(|d| d > 8)
         || matches!(transfer, Some(TransferFunction::Pq | TransferFunction::Hlg))
-        || dolby_vision_profile == Some(5)
+        || dolby_vision_ipt
 }
 
 // ---------------------------------------------------------------------------
@@ -266,35 +266,6 @@ pub(crate) fn pre_roll_gate(codec: NalCodec, params: &ParamSets) -> bitstream::P
             .map(Vec::as_slice),
     );
     gate
-}
-
-/// A valid AVCC NAL length size (1, 2 or 4), or 0 for Annex B.
-pub(crate) fn valid_nal_length_size(n: u8) -> u8 {
-    if matches!(n, 1 | 2 | 4) {
-        n
-    } else {
-        0
-    }
-}
-
-/// Split one packet into NAL units. `annexb_track`: the track has no
-/// `avcC` / `hvcC` (TS, HLS), so a start code at the front decides.
-/// Otherwise length prefixes come first and start codes are the fallback
-/// (a 4-byte length of 256..=511 also begins with `00 00 01`).
-pub(crate) fn split_packet_nals(
-    data: &[u8],
-    nal_length_size: u8,
-    annexb_track: bool,
-) -> crate::Result<Vec<&[u8]>> {
-    let n = valid_nal_length_size(nal_length_size);
-    if n == 0 || (annexb_track && bitstream::looks_like_annexb(data)) {
-        return Ok(bitstream::split_annexb_nals(data));
-    }
-    match bitstream::split_avcc_nals(data, n) {
-        Ok(nals) => Ok(nals),
-        Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-        Err(e) => Err(e),
-    }
 }
 
 /// Join NAL units into a sample with 4-byte big-endian lengths, leaving
@@ -732,7 +703,7 @@ impl FormatSpec {
         signal: ColorSignal,
     ) -> FormatSpec {
         let merged = signal.or(&ColorSignal::from_track(track));
-        let dolby_vision = track.dolby_vision_profile == Some(5);
+        let dolby_vision = track.dolby_vision_ipt();
         let (width, height) = dims
             .filter(|&(w, h)| w > 0 && h > 0)
             .unwrap_or((track.width, track.height));
@@ -740,7 +711,7 @@ impl FormatSpec {
             source,
             width,
             height,
-            ten_bit: wants_ten_bit(bit_depth, merged.transfer, track.dolby_vision_profile),
+            ten_bit: wants_ten_bit(bit_depth, merged.transfer(), dolby_vision),
             full_range: dolby_vision || merged.color_range == Some(ColorRange::Full),
             reorder_depth: reorder_depth.min(MAX_REORDER_DEPTH),
             signal,
@@ -851,14 +822,6 @@ pub(crate) fn guess_color_space(height: u32) -> ColorSpace {
     } else {
         ColorSpace::Bt709
     }
-}
-
-/// Dolby Vision Profile 5: full-range IPT-PQ-c2, whatever the VUI says.
-pub(crate) fn dolby_vision_ipt_color(mut color: PictureColor) -> PictureColor {
-    color.color_space = ColorSpace::DolbyVisionIpt;
-    color.transfer = TransferFunction::Pq;
-    color.color_range = ColorRange::Full;
-    color
 }
 
 // ---------------------------------------------------------------------------
@@ -1709,7 +1672,6 @@ pub(super) mod imp {
         track: VideoTrackInfo,
         nal_codec: Option<NalCodec>,
         nal_length_size: u8,
-        annexb_track: bool,
         params: ParamSets,
         spec: Option<FormatSpec>,
         /// `spec` changed since the session was set up.
@@ -1755,23 +1717,20 @@ pub(super) mod imp {
                     )))
                 }
             };
-            let extra = &track.extra_data;
-            let annexb_track = extra.is_empty() || bitstream::looks_like_annexb(extra);
             let mut dec = Self {
                 session: None,
                 shared: Arc::new(Mutex::new(Shared::default())),
                 name,
                 track: track.clone(),
                 nal_codec,
-                nal_length_size: valid_nal_length_size(track.nal_length_size),
-                annexb_track,
+                nal_length_size: 0,
                 params: ParamSets::default(),
                 spec: None,
                 format_dirty: false,
                 reorder_depth: 0,
                 track_signal: ColorSignal::from_track(track),
                 sei_hdr: HdrMetadata::default(),
-                dolby_vision_ipt: track.dolby_vision_profile == Some(5)
+                dolby_vision_ipt: track.dolby_vision_ipt()
                     && track.codec == VideoCodec::Hevc,
                 need_keyframe: true,
                 skip_rasl: false,
@@ -1801,19 +1760,20 @@ pub(super) mod imp {
         fn initial_spec(&mut self) -> Result<Option<FormatSpec>> {
             let track = self.track.clone();
             let extra = &track.extra_data;
-            match track.codec {
-                VideoCodec::H264 if self.annexb_track => {
-                    self.take_annexb_extradata(NalCodec::H264, extra);
-                    Ok(self.spec_from_params(NalCodec::H264))
+            if let Some(codec) = self.nal_codec {
+                let units = bitstream::TrackUnits::of(&track)?;
+                self.nal_length_size = units.nal_length_size;
+                self.params = ParamSets::from_nals(codec, &units.units());
+                for nal in &units.nals {
+                    self.take_sei(codec, nal);
                 }
+                if extra.is_empty() || bitstream::looks_like_annexb(extra) {
+                    // No record to hand on: the parameter sets make one.
+                    return Ok(self.spec_from_params(codec));
+                }
+            }
+            match track.codec {
                 VideoCodec::H264 => {
-                    let cfg = bitstream::AvccConfig::parse(extra)?;
-                    self.nal_length_size = valid_nal_length_size(cfg.nal_length_size);
-                    self.params = ParamSets {
-                        vps: Vec::new(),
-                        sps: cfg.sps,
-                        pps: cfg.pps,
-                    };
                     if !self.params.complete(NalCodec::H264) {
                         // `avc3`-style: parameter sets arrive in band.
                         return Ok(None);
@@ -1827,23 +1787,8 @@ pub(super) mod imp {
                     };
                     Ok(Some(FormatSpec::h264(&track, source, &self.params.sps)))
                 }
-                VideoCodec::Hevc if self.annexb_track => {
-                    self.take_annexb_extradata(NalCodec::Hevc, extra);
-                    Ok(self.spec_from_params(NalCodec::Hevc))
-                }
                 VideoCodec::Hevc => {
                     let cfg = hevc::HvccConfig::parse(extra)?;
-                    self.nal_length_size = valid_nal_length_size(cfg.nal_length_size);
-                    self.params = ParamSets {
-                        vps: cfg.vps(),
-                        sps: cfg.sps(),
-                        pps: cfg.pps(),
-                    };
-                    for array in &cfg.arrays {
-                        for nal in &array.nalus {
-                            self.take_sei(NalCodec::Hevc, nal);
-                        }
-                    }
                     if !self.params.complete(NalCodec::Hevc) {
                         return Ok(None);
                     }
@@ -1888,14 +1833,6 @@ pub(super) mod imp {
             }
         }
 
-        fn take_annexb_extradata(&mut self, codec: NalCodec, extra: &[u8]) {
-            let nals = bitstream::split_annexb_nals(extra);
-            self.params = ParamSets::from_nals(codec, &nals);
-            for nal in nals {
-                self.take_sei(codec, nal);
-            }
-        }
-
         fn take_sei(&mut self, codec: NalCodec, nal: &[u8]) {
             if codec.nal_type(nal).is_some_and(|t| codec.is_sei(t)) {
                 if let Some(hdr) = sei_hdr_metadata(codec, nal) {
@@ -1933,15 +1870,18 @@ pub(super) mod imp {
         // -- Packet preparation -------------------------------------------
 
         fn prepare_nal<'a>(&mut self, codec: NalCodec, packet: &'a Packet) -> Option<Prepared<'a>> {
-            let nals =
-                match split_packet_nals(&packet.data, self.nal_length_size, self.annexb_track) {
-                    Ok(nals) => nals,
-                    Err(e) => {
-                        log::warn!("{}: skipping a malformed packet ({e})", self.name);
-                        return None;
-                    }
-                };
+            let nals = match bitstream::packet_nals(&packet.data, self.nal_length_size) {
+                Ok(nals) => nals,
+                Err(e) => {
+                    log::warn!("{}: skipping a malformed packet ({e})", self.name);
+                    return None;
+                }
+            };
             let found = ParamSets::from_nals(codec, &nals);
+            if !found.sps.is_empty() {
+                // (The message comes again behind them, if it still holds.)
+                self.sei_hdr.preferred_transfer = None;
+            }
             if !found.is_empty() {
                 let merged = found.merged_over(&self.params);
                 if merged != self.params {
@@ -2245,7 +2185,7 @@ pub(super) mod imp {
             // The buffer's pixel format says which range its samples use.
             color.color_range = range;
             if self.dolby_vision_ipt {
-                dolby_vision_ipt_color(color)
+                color.dolby_vision_ipt()
             } else {
                 color
             }
@@ -2585,6 +2525,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 
@@ -2631,16 +2572,12 @@ mod tests {
 
     #[test]
     fn ten_bit_detection() {
-        assert!(!wants_ten_bit(None, None, None));
-        assert!(!wants_ten_bit(
-            Some(8),
-            Some(TransferFunction::Sdr),
-            Some(8)
-        ));
-        assert!(wants_ten_bit(Some(10), None, None));
-        assert!(wants_ten_bit(Some(8), Some(TransferFunction::Pq), None));
-        assert!(wants_ten_bit(None, Some(TransferFunction::Hlg), None));
-        assert!(wants_ten_bit(Some(8), None, Some(5)));
+        assert!(!wants_ten_bit(None, None, false));
+        assert!(!wants_ten_bit(Some(8), Some(TransferFunction::Sdr), false));
+        assert!(wants_ten_bit(Some(10), None, false));
+        assert!(wants_ten_bit(Some(8), Some(TransferFunction::Pq), false));
+        assert!(wants_ten_bit(None, Some(TransferFunction::Hlg), false));
+        assert!(wants_ten_bit(Some(8), None, true));
     }
 
     #[test]
@@ -2694,17 +2631,17 @@ mod tests {
             0, 0, 1, 0x65, 0x88, 0x84, 0x00, //
             0, 0, 1, 0x06, 0x05, 0x01, 0x80,
         ];
-        let nals = split_packet_nals(&data, 4, true).unwrap();
+        let nals = bitstream::packet_nals(&data, 0).unwrap();
         assert_eq!(nals.len(), 5);
         let sample = length_prefixed_sample(NalCodec::H264, &nals);
         assert!(!is_length_prefixed_sample(NalCodec::H264, &data, &nals));
         // The rebuilt sample is its own identity; dropping SPS/PPS or a
         // short length size is not.
-        let again = split_packet_nals(&sample, 4, false).unwrap();
+        let again = bitstream::packet_nals(&sample, 4).unwrap();
         assert!(is_length_prefixed_sample(NalCodec::H264, &sample, &again));
         let mut with_sps = vec![0, 0, 0, 4, 0x67, 0x64, 0x00, 0x1f];
         with_sps.extend_from_slice(&sample);
-        let with_sps_nals = split_packet_nals(&with_sps, 4, false).unwrap();
+        let with_sps_nals = bitstream::packet_nals(&with_sps, 4).unwrap();
         assert!(!is_length_prefixed_sample(
             NalCodec::H264,
             &with_sps,
@@ -2726,27 +2663,12 @@ mod tests {
     fn short_length_prefixes_are_widened() {
         // Two NAL units with 2-byte lengths.
         let data = [0, 3, 0x65, 0xaa, 0xbb, 0, 2, 0x41, 0xcc];
-        let nals = split_packet_nals(&data, 2, false).unwrap();
+        let nals = bitstream::packet_nals(&data, 2).unwrap();
         assert_eq!(nals, vec![&[0x65, 0xaa, 0xbb][..], &[0x41, 0xcc][..]]);
         assert_eq!(
             length_prefixed_sample(NalCodec::H264, &nals),
             [0, 0, 0, 3, 0x65, 0xaa, 0xbb, 0, 0, 0, 2, 0x41, 0xcc]
         );
-        // A 4-byte length of 0x1a0 starts like a start code but is AVCC here.
-        let mut long = vec![0, 0, 1, 0xa0, 0x65];
-        long.extend(std::iter::repeat_n(0x11, 0x1a0 - 1));
-        let nals = split_packet_nals(&long, 4, false).unwrap();
-        assert_eq!(nals.len(), 1);
-        assert_eq!(nals[0].len(), 0x1a0);
-        // An Annex B packet in an avcC track still splits by start codes.
-        let annexb = [0, 0, 0, 1, 0x65, 0x01, 0x02];
-        assert_eq!(
-            split_packet_nals(&annexb, 4, false).unwrap(),
-            vec![&[0x65, 1, 2][..]]
-        );
-        // Length size 3 is not valid: Annex B.
-        assert_eq!(valid_nal_length_size(3), 0);
-        assert_eq!(split_packet_nals(&annexb, 3, false).unwrap().len(), 1);
     }
 
     #[test]
@@ -2964,7 +2886,7 @@ mod tests {
         assert_eq!(spec.pixel_format(), PIXEL_XF20);
         assert_eq!(spec.reorder_depth, DEFAULT_REORDER_DEPTH);
         assert_eq!((spec.width, spec.height), (1920, 1080));
-        let color = dolby_vision_ipt_color(PictureColor::default());
+        let color = PictureColor::default().dolby_vision_ipt();
         assert_eq!(color.color_space, ColorSpace::DolbyVisionIpt);
         assert_eq!(color.transfer, TransferFunction::Pq);
         assert_eq!(color.color_range, ColorRange::Full);

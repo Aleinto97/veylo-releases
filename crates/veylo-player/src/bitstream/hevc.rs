@@ -669,14 +669,11 @@ fn parse_sub_layer_ordering(
         dpb[i] = r.read_ue()?;
         reorder[i] = r.read_ue()?;
         latency[i] = r.read_ue()?;
-        if dpb[i] > 15 {
-            return Err(err("max_dec_pic_buffering_minus1 out of range"));
+        if dpb[i] > 15 || reorder[i] > 15 {
+            return Err(err("sub-layer ordering info out of range"));
         }
-        if reorder[i] > dpb[i] {
-            return Err(err(
-                "max_num_reorder_pics exceeds max_dec_pic_buffering_minus1",
-            ));
-        }
+        // Old encoders ask for more reordering than their own buffer holds.
+        dpb[i] = dpb[i].max(reorder[i]);
     }
     for i in 0..first {
         dpb[i] = dpb[n - 1];
@@ -1027,13 +1024,21 @@ pub struct Vui {
 }
 
 impl Vui {
-    fn parse(r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<Self> {
+    /// What the VUI says as far as it can be read, and whether that is all
+    /// of it: shape and colours come first, and hold without its end.
+    fn parse(r: &mut BitReader, max_sub_layers_minus1: u8) -> (Self, Result<()>) {
         let mut v = Vui {
             colour_primaries: 2,
             transfer_characteristics: 2,
             matrix_coeffs: 2,
             ..Default::default()
         };
+        let read = v.read(r, max_sub_layers_minus1);
+        (v, read)
+    }
+
+    fn read(&mut self, r: &mut BitReader, max_sub_layers_minus1: u8) -> Result<()> {
+        let v = self;
         if r.read_flag()? {
             v.aspect_ratio_idc = r.read_bits(8)? as u8;
             if v.aspect_ratio_idc == 255 {
@@ -1062,17 +1067,17 @@ impl Vui {
         r.read_flag()?; // neutral_chroma_indication_flag
         v.field_seq_flag = r.read_flag()?;
         v.frame_field_info_present_flag = r.read_flag()?;
-        v.default_display_window_flag = r.read_flag()?;
-        if v.default_display_window_flag {
+        if r.read_flag()? {
             v.def_disp_win_left_offset = r.read_ue()?;
             v.def_disp_win_right_offset = r.read_ue()?;
             v.def_disp_win_top_offset = r.read_ue()?;
             v.def_disp_win_bottom_offset = r.read_ue()?;
+            v.default_display_window_flag = true;
         }
-        v.timing_info_present_flag = r.read_flag()?;
-        if v.timing_info_present_flag {
+        if r.read_flag()? {
             v.num_units_in_tick = r.read_bits(32)?;
             v.time_scale = r.read_bits(32)?;
+            v.timing_info_present_flag = true;
             if r.read_flag()? {
                 r.read_ue()?; // vui_num_ticks_poc_diff_one_minus1
             }
@@ -1080,8 +1085,7 @@ impl Vui {
                 parse_hrd(r, true, max_sub_layers_minus1)?;
             }
         }
-        v.bitstream_restriction_flag = r.read_flag()?;
-        if v.bitstream_restriction_flag {
+        if r.read_flag()? {
             r.read_flag()?; // tiles_fixed_structure_flag
             r.read_flag()?; // motion_vectors_over_pic_boundaries_flag
             r.read_flag()?; // restricted_ref_pic_lists_flag
@@ -1090,8 +1094,9 @@ impl Vui {
             v.max_bits_per_min_cu_denom = r.read_ue()?;
             r.read_ue()?; // log2_max_mv_length_horizontal
             r.read_ue()?; // log2_max_mv_length_vertical
+            v.bitstream_restriction_flag = true;
         }
-        Ok(v)
+        Ok(())
     }
 }
 
@@ -1356,13 +1361,12 @@ impl Sps {
             return Err(err("conformance window crops the whole picture"));
         }
         if r.read_flag()? {
-            // A malformed VUI must not lose the picture: keep the core SPS.
-            match Vui::parse(&mut r, sps_max_sub_layers_minus1) {
-                Ok(v) => sps.vui = Some(v),
-                Err(e) => {
-                    log::warn!("ignoring malformed HEVC VUI: {e}");
-                    return Ok(sps);
-                }
+            let (vui, read) = Vui::parse(&mut r, sps_max_sub_layers_minus1);
+            sps.vui = Some(vui);
+            if let Err(e) = read {
+                // Whatever follows cannot be found.
+                log::debug!("HEVC VUI read in part: {e}");
+                return Ok(sps);
             }
         }
         // Extensions are optional; a truncated tail keeps the defaults.
@@ -3198,5 +3202,53 @@ pub(crate) mod tests {
             let _ = sei_dynamic_hdr_metadata(&b);
             sei_hdr_metadata(&b).is_some()
         });
+    }
+
+    /// The end of the VUI is missing or makes no sense: shape and colours,
+    /// which come first, still hold.
+    #[test]
+    fn a_vui_cut_short_keeps_what_it_said() {
+        let whole = write_main10_sps();
+        let full = Sps::parse(&whole).unwrap();
+        // Cut inside the HRD, which follows the frame rate.
+        let kept = (1..whole.len())
+            .rev()
+            .filter_map(|n| Sps::parse(&whole[..n]).ok())
+            .find(|s| s.vui.as_ref().is_some_and(|v| !v.bitstream_restriction_flag))
+            .unwrap();
+        let mut told = 0;
+        for n in 1..whole.len() {
+            let Ok(sps) = Sps::parse(&whole[..n]) else {
+                continue;
+            };
+            assert_eq!((sps.cropped_width(), sps.cropped_height()), (1920, 1080));
+            // (The matrix comes behind the transfer.)
+            if sps.color_signal().color_space.is_some() {
+                assert_eq!(sps.color_signal(), full.color_signal());
+                told += 1;
+            }
+            if let Some(v) = sps.vui.filter(|v| v.timing_info_present_flag) {
+                assert_eq!((v.num_units_in_tick, v.time_scale), (1001, 60000));
+            }
+        }
+        assert!(told > 10, "{told}");
+        assert_eq!(kept.color_signal(), full.color_signal());
+    }
+
+    #[test]
+    fn more_reordering_than_the_buffer_holds_makes_it_bigger() {
+        let mut w = BitWriter::new();
+        w.ue(2).ue(3).ue(0);
+        w.ue(4).ue(2).ue(0);
+        let bytes = w.trailing();
+        let (dpb, reorder, _) =
+            parse_sub_layer_ordering(&mut BitReader::new(&bytes), true, 1).unwrap();
+        assert_eq!((dpb, reorder), (vec![3, 4], vec![3, 2]));
+        for (dpb, reorder) in [(16, 0), (2, 16)] {
+            let mut w = BitWriter::new();
+            w.ue(dpb).ue(reorder).ue(0);
+            let bytes = w.trailing();
+            assert!(parse_sub_layer_ordering(&mut BitReader::new(&bytes), true, 0).is_err());
+        }
     }
 }

@@ -51,13 +51,14 @@ use libloading::Library;
 
 use super::{
     below_seek_floor, decode_error, decoder_threads_for_track, library_error, load_library,
-    make_frame, pack, pack_semi_planar_raw, packet_nals, planar_from_raw, pts_to_us, resolve_color,
-    us_to_pts, Chroma, SignalLog,
+    make_frame, pack, pack_semi_planar_raw, planar_from_raw, pts_to_us, resolve_color, us_to_pts,
+    Chroma, SignalLog,
 };
-use crate::bitstream::{self, av1, hevc, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
+use crate::bitstream::{
+    self, av1, hevc, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight, TrackUnits,
+};
 use crate::{
-    ColorRange, HdrMetadata, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
-    VideoTrackInfo,
+    ColorRange, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
 };
 
 type AvCodec = c_void;
@@ -97,6 +98,7 @@ const AVERROR_EAGAIN: c_int = -libc::EAGAIN;
 const HEVC_NAL_SPS: u8 = 33;
 const HEVC_NAL_PREFIX_SEI: u8 = 39;
 const HEVC_NAL_SUFFIX_SEI: u8 = 40;
+const H264_NAL_SEI: u8 = 6;
 const H264_NAL_SPS: u8 = 7;
 
 /// `libavcodec` majors this backend knows the ABI of; `libavutil` must be
@@ -563,19 +565,15 @@ pub struct LibavcodecDecoder {
     config_pending: bool,
     /// Colour description of the latest SPS (H.264 / HEVC).
     signal: ColorSignal,
-    /// Static HDR metadata of the latest SEI messages (HEVC).
-    sei_hdr: HdrMetadata,
-    /// [`Self::signal`] and [`Self::sei_hdr`] at each packet sent.
+    /// What the stream's SEI messages (metadata OBUs) said so far.
+    light: StreamLight,
+    /// [`Self::signal`] and [`Self::light`] at each packet sent.
     signals: SignalLog,
-    /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`.
-    has_static_max_cll: bool,
     seek_floor: Option<f64>,
     /// End of stream was sent; the next packet needs a flush first.
     draining: bool,
     /// PTS of the last picture handed out, for pictures without one.
     last_pts: Option<f64>,
-    /// Annex B staging buffer, reused between packets.
-    annexb: Vec<u8>,
     /// Which access units a seek pre-roll may leave undecoded (H.264 /
     /// HEVC).
     pre_roll: Option<PreRollGate>,
@@ -626,13 +624,11 @@ impl LibavcodecDecoder {
             config: Vec::new(),
             config_pending: false,
             signal: ColorSignal::default(),
-            sei_hdr: HdrMetadata::default(),
+            light: StreamLight::default(),
             signals: SignalLog::default(),
-            has_static_max_cll: false,
             seek_floor: None,
             draining: false,
             last_pts: None,
-            annexb: Vec::new(),
             pre_roll: match kind {
                 Kind::H264 => Some(PreRollGate::new(NalCodec::H264)),
                 Kind::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
@@ -689,40 +685,15 @@ impl LibavcodecDecoder {
         if !self.kind.is_nal_based() {
             return Ok(());
         }
-        let valid_len = |n: u8| (1..=4).contains(&n) && n != 3;
-        let nals: Vec<Vec<u8>> = if track.extra_data.is_empty() {
-            self.nal_length_size = if valid_len(track.nal_length_size) {
-                track.nal_length_size
-            } else {
-                0
-            };
-            Vec::new()
-        } else if self.kind == Kind::Hevc {
-            let cfg = hevc::HvccConfig::parse(&track.extra_data)?;
-            self.nal_length_size = cfg.nal_length_size;
-            let mut nals = cfg.parameter_sets();
-            nals.extend(
-                cfg.arrays
-                    .iter()
-                    .filter(|a| {
-                        matches!(a.nal_unit_type, HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI)
-                    })
-                    .flat_map(|a| a.nalus.iter().cloned()),
-            );
-            nals
-        } else {
-            let cfg = AvccConfig::parse(&track.extra_data)?;
-            self.nal_length_size = cfg.nal_length_size;
-            cfg.sps.into_iter().chain(cfg.pps).collect()
-        };
+        let units = TrackUnits::of(track)?;
+        self.nal_length_size = units.nal_length_size;
         if let Some(gate) = self.pre_roll.as_mut() {
-            gate.observe_config(nals.iter().map(Vec::as_slice));
+            gate.observe_config(units.units());
         }
-        for nal in &nals {
+        for nal in &units.nals {
             self.inspect_nal(nal);
-            self.config.extend_from_slice(&[0, 0, 0, 1]);
-            self.config.extend_from_slice(nal);
         }
+        self.config = units.annexb(|_| true);
         self.config_pending = !self.config.is_empty();
         Ok(())
     }
@@ -793,26 +764,12 @@ impl LibavcodecDecoder {
                     if let Ok(parsed) = hevc::ParsedNal::new(nal) {
                         if let Ok(sps) = hevc::Sps::parse(&parsed.rbsp) {
                             self.signal = sps.color_signal();
+                            self.light.new_sequence();
                         }
                     }
                 }
-                HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI => {
-                    if let Some(hdr) = hevc::sei_hdr_metadata(nal) {
-                        if hdr.max_cll.is_some() {
-                            self.has_static_max_cll = true;
-                        }
-                        self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
-                    }
-                    if !self.has_static_max_cll {
-                        if let Some(crate::bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
-                            hevc::sei_dynamic_hdr_metadata(nal)
-                        {
-                            if let Some(peak) = hdr10p.peak_nits() {
-                                self.sei_hdr.max_cll =
-                                    Some(peak.round().clamp(1.0, 10_000.0) as u32);
-                            }
-                        }
-                    }
+                HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI if nal.len() > 2 => {
+                    self.light.take_sei(&nal[2..]);
                 }
                 _ => {}
             },
@@ -821,9 +778,11 @@ impl LibavcodecDecoder {
                 if let Ok(parsed) = ParsedNal::new(nal) {
                     if let Ok(sps) = Sps::parse(&parsed.rbsp) {
                         self.signal = sps.color_signal();
+                        self.light.new_sequence();
                     }
                 }
             }
+            Kind::H264 if first & 0x1f == H264_NAL_SEI => self.light.take_sei(&nal[1..]),
             _ => {}
         }
     }
@@ -838,22 +797,7 @@ impl LibavcodecDecoder {
         for obu in obus {
             match obu.obu_type {
                 av1::OBU_METADATA => {
-                    if let Ok(Some(hdr)) = av1::parse_metadata_hdr(obu.payload) {
-                        if hdr.max_cll.is_some() {
-                            self.has_static_max_cll = true;
-                        }
-                        self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
-                    }
-                    if !self.has_static_max_cll {
-                        if let Some(crate::bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
-                            av1::parse_metadata_dynamic_hdr(obu.payload)
-                        {
-                            if let Some(peak) = hdr10p.peak_nits() {
-                                self.sei_hdr.max_cll =
-                                    Some(peak.round().clamp(1.0, 10_000.0) as u32);
-                            }
-                        }
-                    }
+                    let _ = self.light.take_av1(obu.payload);
                 }
                 av1::OBU_SEQUENCE_HEADER => {
                     self.av1_seq = av1::Av1SequenceHeader::parse(obu.payload).ok();
@@ -861,56 +805,6 @@ impl LibavcodecDecoder {
                 _ => {}
             }
         }
-    }
-
-    /// Build this packet's Annex B payload in `self.annexb` (the
-    /// copying path, for 1- and 2-byte length prefixes, Annex B input and
-    /// packets the 4-byte walk refuses). Returns the pre-roll scan.
-    fn stage_annexb(&mut self, data: &[u8]) -> Result<AuScan> {
-        let mut buf = std::mem::take(&mut self.annexb);
-        buf.clear();
-        let nals = match packet_nals(data, self.nal_length_size) {
-            Ok(n) => n,
-            Err(e) => {
-                // As before: a packet that cannot be framed still uses up
-                // the pending parameter sets.
-                self.config_pending = false;
-                self.annexb = buf;
-                return Err(e);
-            }
-        };
-        if self.config_pending {
-            buf.extend_from_slice(&self.config);
-        }
-        let mut scan = AuScan::default();
-        for nal in nals {
-            self.inspect_nal(nal);
-            if let Some(gate) = self.pre_roll.as_mut() {
-                gate.scan(&mut scan, nal);
-            }
-            buf.extend_from_slice(&[0, 0, 0, 1]);
-            buf.extend_from_slice(nal);
-        }
-        self.annexb = buf;
-        Ok(scan)
-    }
-
-    /// Walk a 4-byte length-prefixed packet for the single-copy path:
-    /// inspects every NAL unit and scans it for the pre-roll. `None` when
-    /// the packet needs the copying path (the walk inspects nothing then:
-    /// it fails before any unit or the packet is refused as a whole).
-    fn walk_len4(&mut self, data: &[u8]) -> Option<AuScan> {
-        if self.nal_length_size != 4 || !bitstream::walk_avcc4(data, |_| {}) {
-            return None;
-        }
-        let mut scan = AuScan::default();
-        bitstream::walk_avcc4(data, |nal| {
-            self.inspect_nal(nal);
-            if let Some(gate) = self.pre_roll.as_mut() {
-                gate.scan(&mut scan, nal);
-            }
-        });
-        Some(scan)
     }
 
     /// Whether a pre-roll may drop this access unit: before the seek
@@ -933,26 +827,24 @@ impl LibavcodecDecoder {
                 .is_some_and(|seq| av1::temporal_unit_is_disposable(seq, data))
     }
 
-    /// Send a 4-byte length-prefixed packet, copied once straight into the
-    /// `AVPacket` (after the pending parameter sets) with its lengths
-    /// overwritten by start codes in place: the same bytes the copying
-    /// path builds.
-    fn send_len4(&mut self, data: &[u8], pts_us: i64, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let prefix = if self.config_pending {
-            self.config_pending = false;
-            std::mem::take(&mut self.config)
-        } else {
-            Vec::new()
-        };
-        let r = self.send_with(prefix.len() + data.len(), pts_us, out, |dst| {
-            dst[..prefix.len()].copy_from_slice(&prefix);
-            dst[prefix.len()..].copy_from_slice(data);
-            let rewritten = bitstream::avcc4_to_annexb_in_place(&mut dst[prefix.len()..]);
-            debug_assert!(rewritten, "walk_avcc4 accepted the packet");
-        });
-        if !prefix.is_empty() {
-            self.config = prefix;
+    /// Send an H.264 / HEVC packet, copied once: straight into the
+    /// `AVPacket`, after the pending parameter sets.
+    fn send_annexb(
+        &mut self,
+        unit: &AnnexB<'_>,
+        pts_us: i64,
+        out: &mut Vec<VideoFrame>,
+    ) -> Result<()> {
+        if !std::mem::take(&mut self.config_pending) {
+            return self.send_with(unit.len(), pts_us, out, |dst| unit.write(dst));
         }
+        let config = std::mem::take(&mut self.config);
+        let r = self.send_with(config.len() + unit.len(), pts_us, out, |dst| {
+            let (head, body) = dst.split_at_mut(config.len());
+            head.copy_from_slice(&config);
+            unit.write(body);
+        });
+        self.config = config;
         r
     }
 
@@ -997,7 +889,7 @@ impl LibavcodecDecoder {
             std::ptr::addr_of_mut!((*head).pts).write(pts_us);
         }
         let in_force = ColorSignal {
-            hdr_metadata: self.sei_hdr,
+            hdr_metadata: self.light.metadata,
             ..self.signal
         };
         self.signals.note(pts_us, in_force);
@@ -1150,7 +1042,7 @@ impl LibavcodecDecoder {
             }
         };
         let now = ColorSignal {
-            hdr_metadata: self.sei_hdr,
+            hdr_metadata: self.light.metadata,
             ..self.signal
         };
         let sent = self.signals.take(raw_pts).unwrap_or(now);
@@ -1264,29 +1156,31 @@ impl VideoDecoder for LibavcodecDecoder {
         let pts_us = pts_to_us(packet.pts_secs);
         let mut out = Vec::new();
         if self.kind.is_nal_based() {
-            if let Some(scan) = self.walk_len4(&packet.data) {
-                if self.pre_roll_skips(&scan, packet.pts_secs) {
-                    self.note_skipped_decode();
-                    return Ok(out);
+            let unit = match AnnexB::of(&packet.data, self.nal_length_size) {
+                Ok(unit) => unit,
+                Err(e) => {
+                    // A packet that cannot be framed still uses up the
+                    // pending parameter sets.
+                    self.config_pending = false;
+                    return Err(e);
                 }
-                self.keyframe_seen |= packet.is_keyframe;
-                self.send_len4(&packet.data, pts_us, &mut out)?;
+            };
+            if unit.is_empty() {
                 return Ok(out);
             }
-            let scan = self.stage_annexb(&packet.data)?;
-            if self.annexb.is_empty() {
-                return Ok(out);
-            }
+            let mut scan = AuScan::default();
+            unit.for_each(|nal| {
+                self.inspect_nal(nal);
+                if let Some(gate) = self.pre_roll.as_mut() {
+                    gate.scan(&mut scan, nal);
+                }
+            });
             if self.pre_roll_skips(&scan, packet.pts_secs) {
                 self.note_skipped_decode();
                 return Ok(out);
             }
-            self.config_pending = false;
             self.keyframe_seen |= packet.is_keyframe;
-            let buf = std::mem::take(&mut self.annexb);
-            let r = self.send(Some((&buf, pts_us)), &mut out);
-            self.annexb = buf;
-            r?;
+            self.send_annexb(&unit, pts_us, &mut out)?;
         } else {
             if packet.data.is_empty() {
                 return Ok(out);

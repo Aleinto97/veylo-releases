@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{
-    aac_config_rate_channels, avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo,
+    aac_config_rate_channels, avcc_nal_length_size, capped_len, dovi_base, dovi_profile, flac_streaminfo,
     h273_matrix, h273_transfer, hvcc_nal_length_size, reduce_ratio,
 };
 use crate::{
@@ -623,6 +623,7 @@ struct VideoEntry {
     hdr: HdrMetadata,
     sar: (u32, u32),
     dolby_vision_profile: Option<u8>,
+    dolby_vision_base: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -800,6 +801,7 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
         hdr: HdrMetadata::default(),
         sar: (1, 1),
         dolby_vision_profile: None,
+        dolby_vision_base: None,
     };
     for (t, b) in children(boxes) {
         match &t {
@@ -844,7 +846,10 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
                 entry.hdr.max_fall = Some(u32::from(u16::from_be_bytes([b[2], b[3]])));
             }
             b"dvcC" | b"dvvC" | b"dvwC" => {
-                entry.dolby_vision_profile = dovi_profile(b).or(entry.dolby_vision_profile);
+                if let Some(profile) = dovi_profile(b) {
+                    entry.dolby_vision_profile = Some(profile);
+                    entry.dolby_vision_base = dovi_base(b);
+                }
             }
             _ => {}
         }
@@ -2319,6 +2324,7 @@ impl Mp4Demuxer {
                 sar: v.sar,
                 rotation_deg: t.rotation_deg,
                 dolby_vision_profile: v.dolby_vision_profile,
+                dolby_vision_base: v.dolby_vision_base,
             });
         }
         info.audio_tracks = audio_slots

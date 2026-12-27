@@ -12,7 +12,6 @@ use super::{Yuv, MOST, MOST_SIDE};
 use crate::bitstream::h264::{
     ParsedNal, Pps, SliceHeader, SliceType, Sps, NAL_PPS, NAL_SLICE, NAL_SLICE_IDR, NAL_SPS,
 };
-use crate::bitstream::AvccConfig;
 use crate::{PlayerError, Result};
 use macroblock::{Factors, Picture, Slice};
 
@@ -28,13 +27,11 @@ pub(super) struct H264 {
 }
 
 impl H264 {
-    /// `config`: the container's record (avcC), if there is one.
-    pub fn new(config: &[u8]) -> Self {
+    /// `units`: the ones the container says, if any.
+    pub fn new(units: &[&[u8]]) -> Self {
         let mut it = Self::default();
-        if let Ok(config) = AvccConfig::parse(config) {
-            for nal in config.sps.iter().chain(&config.pps) {
-                it.note(nal);
-            }
+        for nal in units {
+            it.note(nal);
         }
         it
     }

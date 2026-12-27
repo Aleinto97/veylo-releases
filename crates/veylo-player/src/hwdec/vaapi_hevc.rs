@@ -18,29 +18,18 @@ use super::vaapi::{
 };
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::hevc::{
-    is_slice, is_sub_layer_non_ref, sei_dynamic_hdr_metadata, sei_hdr_metadata, HevcNalHeader,
-    HvccConfig, ParsedNal, Pps, SliceSegmentHeader, Sps, Vps, NAL_AUD, NAL_EOB, NAL_EOS, NAL_PPS,
-    NAL_PREFIX_SEI, NAL_SPS, NAL_SUFFIX_SEI, NAL_VPS,
+    is_slice, is_sub_layer_non_ref, HevcNalHeader, ParsedNal, Pps, SliceSegmentHeader, Sps, Vps,
+    NAL_AUD, NAL_EOB, NAL_EOS, NAL_PPS, NAL_PREFIX_SEI, NAL_SPS, NAL_SUFFIX_SEI, NAL_VPS,
 };
 use crate::bitstream::hevc_dpb::{CurrentPicture, HevcDpb, HevcPicture, Reference, RpsCurr};
-use crate::bitstream::{self, ColorSignal, PictureColor};
+use crate::bitstream::{packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits};
 use crate::{
-    ColorRange, ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
-    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
+    ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
+    VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
 
 /// Shared with every backend: see [`super::check_dolby_vision`].
 pub(super) use super::check_dolby_vision;
-
-/// Colour of a Dolby Vision Profile 5 picture: full-range IPT-PQ-c2,
-/// whatever the VUI says (Profile 5 streams usually signal "unspecified"
-/// or a BT.2020 matrix that does not describe the samples).
-pub(super) fn dolby_vision_ipt_color(mut color: PictureColor) -> PictureColor {
-    color.color_space = ColorSpace::DolbyVisionIpt;
-    color.transfer = TransferFunction::Pq;
-    color.color_range = ColorRange::Full;
-    color
-}
 
 /// Largest HEVC picture (sum of its slice NAL units) sent to Apple AVD.
 ///
@@ -252,15 +241,11 @@ pub struct VaapiHevcDecoder {
     /// Container-level colour, HDR metadata, aspect ratio and rotation:
     /// the fallback for everything the bitstream does not signal.
     track_signal: ColorSignal,
-    /// Static HDR metadata from prefix / suffix SEI (MDCV, CLL), newest
-    /// message per field.
-    sei_hdr: HdrMetadata,
-    /// [`Self::sei_hdr`] when the picture in each surface was decoded: it
+    /// What the SEI messages said so far.
+    light: StreamLight,
+    /// [`Self::light`] when the picture in each surface was decoded: it
     /// is output later, when the next scene's peak may be in force.
     picture_hdr: HashMap<VASurfaceID, HdrMetadata>,
-    /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`,
-    /// so per-scene HDR10+ peaks only populate `max_cll` when static CLL is absent.
-    has_static_max_cll: bool,
     /// Dolby Vision Profile 5: every picture is IPT-PQ-c2.
     dolby_vision_ipt: bool,
     /// Apple AVD: pictures over [`AVD_MAX_HEVC_SLICE_BYTES`] are refused.
@@ -307,6 +292,7 @@ impl VaapiHevcDecoder {
                 "Apple AVD: HEVC pictures over {AVD_MAX_HEVC_SLICE_BYTES} B go to software"
             );
         }
+        let units = TrackUnits::of(track)?;
         let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-hevc ({}, {vendor})", display.device_path);
         let mut dec = Self {
@@ -317,7 +303,7 @@ impl VaapiHevcDecoder {
             derive_works: false,
             forced_copy: false,
             name,
-            nal_length_size: 0,
+            nal_length_size: units.nal_length_size,
             vps: HashMap::new(),
             sps: HashMap::new(),
             pps_raw: HashMap::new(),
@@ -329,45 +315,19 @@ impl VaapiHevcDecoder {
             seek_held: None,
             available_profiles,
             track_signal: ColorSignal::from_track(track),
-            dolby_vision_ipt: track.dolby_vision_profile == Some(5),
-            sei_hdr: HdrMetadata::default(),
+            dolby_vision_ipt: track.dolby_vision_ipt(),
+            light: StreamLight::default(),
             picture_hdr: HashMap::new(),
-            has_static_max_cll: false,
             is_apple_avd,
             buffer_scratch: Vec::new(),
             zc,
             display,
         };
-        let extra = &track.extra_data;
-        if bitstream::looks_like_annexb(extra) {
-            // Some Matroska muxers store Annex B parameter sets instead of hvcC.
-            for nal in bitstream::split_annexb_nals(extra) {
-                dec.handle_sei(nal);
-                if let Err(e) = dec.handle_parameter_set(nal) {
-                    log::warn!("HEVC extradata parameter set ignored: {e}");
-                }
+        for nal in &units.nals {
+            dec.handle_sei(nal);
+            if let Err(e) = dec.handle_parameter_set(nal) {
+                log::warn!("HEVC parameter set of the container ignored: {e}");
             }
-            if (1..=4).contains(&track.nal_length_size) && track.nal_length_size != 3 {
-                dec.nal_length_size = track.nal_length_size;
-            }
-        } else if !extra.is_empty() {
-            let cfg = HvccConfig::parse(extra)?;
-            dec.nal_length_size = cfg.nal_length_size;
-            for nal in cfg.parameter_sets() {
-                if let Err(e) = dec.handle_parameter_set(&nal) {
-                    log::warn!("hvcC parameter set ignored: {e}");
-                }
-            }
-            // Declarative SEI arrays (HDR10 mastering display / light level).
-            for array in &cfg.arrays {
-                if matches!(array.nal_unit_type, NAL_PREFIX_SEI | NAL_SUFFIX_SEI) {
-                    for nal in &array.nalus {
-                        dec.handle_sei(nal);
-                    }
-                }
-            }
-        } else if (1..=4).contains(&track.nal_length_size) && track.nal_length_size != 3 {
-            dec.nal_length_size = track.nal_length_size;
         }
         Ok(dec)
     }
@@ -378,17 +338,6 @@ impl VaapiHevcDecoder {
 
     fn dpy(&self) -> VADisplay {
         self.display.dpy
-    }
-
-    fn split<'a>(&self, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
-        if self.nal_length_size == 0 {
-            return Ok(bitstream::split_annexb_nals(data));
-        }
-        match bitstream::split_avcc_nals(data, self.nal_length_size) {
-            Ok(n) => Ok(n),
-            Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-            Err(e) => Err(e),
-        }
     }
 
     fn handle_parameter_set(&mut self, raw: &[u8]) -> Result<()> {
@@ -405,6 +354,7 @@ impl VaapiHevcDecoder {
                 let sps = Sps::parse(&nal.rbsp)?;
                 self.sps.insert(sps.sps_seq_parameter_set_id, Arc::new(sps));
                 self.pps_cache.clear();
+                self.light.new_sequence();
             }
             NAL_PPS => {
                 let (pps_id, _) = Pps::peek_ids(&nal.rbsp)?;
@@ -765,7 +715,7 @@ impl VaapiHevcDecoder {
             self.seek_held = None;
         }
         self.submit(&pic, &cur, surface)?;
-        self.picture_hdr.insert(surface, self.sei_hdr);
+        self.picture_hdr.insert(surface, self.light.metadata);
         let out = self.dpb.end_picture(cur, surface, pic.pts_secs);
         for p in out {
             self.output(p, frames)?;
@@ -1389,13 +1339,13 @@ impl VaapiHevcDecoder {
                 .picture_hdr
                 .get(&surface)
                 .copied()
-                .unwrap_or(self.sei_hdr),
+                .unwrap_or(self.light.metadata),
             ..s.signal
         }
         .or(&self.track_signal)
         .resolve(s.guess_space);
         if self.dolby_vision_ipt {
-            dolby_vision_ipt_color(color)
+            color.dolby_vision_ipt()
         } else {
             color
         }
@@ -1406,25 +1356,13 @@ impl VaapiHevcDecoder {
         self.dolby_vision_ipt
     }
 
-    /// Record the static HDR metadata of a prefix / suffix SEI NAL unit,
-    /// falling back to HDR10+ (ST 2094-40) peak luminance when static
-    /// MaxCLL is absent.
+    /// Take what a unit (with its header) says of the stream's light, if it
+    /// is an SEI unit.
     fn handle_sei(&mut self, raw: &[u8]) {
-        if let Some(hdr) = sei_hdr_metadata(raw) {
-            if hdr.max_cll.is_some() {
-                self.has_static_max_cll = true;
-            }
-            self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
-        }
-        if !self.has_static_max_cll {
-            if let Some(bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
-                sei_dynamic_hdr_metadata(raw)
-            {
-                if let Some(peak) = hdr10p.peak_nits() {
-                    let nits = peak.round().clamp(1.0, 10_000.0) as u32;
-                    self.sei_hdr.max_cll = Some(nits);
-                }
-            }
+        let sei = HevcNalHeader::parse(raw)
+            .is_ok_and(|h| matches!(h.nal_unit_type, NAL_PREFIX_SEI | NAL_SUFFIX_SEI));
+        if sei {
+            self.light.take_sei(&raw[2..]);
         }
     }
 
@@ -1595,7 +1533,7 @@ impl VideoDecoder for VaapiHevcDecoder {
 impl VaapiHevcDecoder {
     fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
         let mut frames = Vec::new();
-        let nals = self.split(&packet.data)?;
+        let nals = packet_nals(&packet.data, self.nal_length_size)?;
         for raw in nals {
             let header = match HevcNalHeader::parse(raw) {
                 Ok(h) => h,

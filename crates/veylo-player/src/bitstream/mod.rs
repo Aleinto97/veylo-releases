@@ -5,8 +5,10 @@
 //! buffer in [`h264`] and [`h264_dpb`], and their HEVC counterparts (with
 //! the `hvcC` record) in [`hevc`] and [`hevc_dpb`]. VP9 superframes, frame
 //! headers and the reference slot pool live in [`vp9`]; AV1 OBUs, sequence
-//! and frame headers and the reference state in [`av1`]. Colour signalling
-//! shared by the codecs (VUI tables, HDR SEI, track fallbacks) is here.
+//! and frame headers and the reference state in [`av1`]. How the units of a
+//! track and its packets are told apart is in [`units`]. Colour signalling
+//! shared by the codecs (VUI tables, HDR SEI, track fallbacks) is here, and
+//! what holds of it as a stream goes on in [`light`].
 
 pub mod av1;
 pub mod dovi_rpu;
@@ -14,7 +16,12 @@ pub mod h264;
 pub mod h264_dpb;
 pub mod hevc;
 pub mod hevc_dpb;
+pub mod light;
+pub mod units;
 pub mod vp9;
+
+pub use light::StreamLight;
+pub use units::{packet_nals, AnnexB, TrackUnits};
 
 use crate::{
     ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction, VideoTrackInfo,
@@ -128,13 +135,19 @@ impl ColorSignal {
         }
     }
 
+    /// The transfer meant: the stream may prefer another to the one it
+    /// names for old sets ([`HdrMetadata::preferred_transfer`]).
+    pub fn transfer(&self) -> Option<TransferFunction> {
+        self.hdr_metadata.preferred_transfer.or(self.transfer)
+    }
+
     /// Final values for a picture: unsignalled fields get `guess_space`
     /// (the SD/HD convention on the picture size), SDR, limited range,
     /// square pixels and no rotation.
     pub fn resolve(&self, guess_space: ColorSpace) -> PictureColor {
         PictureColor {
             color_space: self.color_space.unwrap_or(guess_space),
-            transfer: self.transfer.unwrap_or_default(),
+            transfer: self.transfer().unwrap_or_default(),
             color_range: self.color_range.unwrap_or_default(),
             hdr_metadata: self.hdr_metadata,
             sar: self.sar.unwrap_or((1, 1)),
@@ -161,12 +174,30 @@ impl Default for PictureColor {
     }
 }
 
+impl PictureColor {
+    /// The colours of a picture in Dolby Vision's own
+    /// ([`VideoTrackInfo::dolby_vision_ipt`]): full-range IPT-PQ-c2,
+    /// whatever the VUI says (Profile 5 streams usually signal "unspecified"
+    /// or a BT.2020 matrix that does not describe the samples).
+    pub fn dolby_vision_ipt(self) -> Self {
+        Self {
+            color_space: ColorSpace::DolbyVisionIpt,
+            transfer: TransferFunction::Pq,
+            color_range: ColorRange::Full,
+            ..self
+        }
+    }
+}
+
 /// SEI `payloadType` of `user_data_registered_itu_t_t35` (ITU-T T.35).
 pub const SEI_USER_DATA_REGISTERED_ITU_T_T35: u32 = 4;
 /// SEI `payloadType` of `mastering_display_colour_volume` (SMPTE ST 2086).
 pub const SEI_MASTERING_DISPLAY_COLOUR_VOLUME: u32 = 137;
 /// SEI `payloadType` of `content_light_level_info` (CTA-861.3).
 pub const SEI_CONTENT_LIGHT_LEVEL_INFO: u32 = 144;
+/// SEI `payloadType` of `alternative_transfer_characteristics`: HLG in DVB
+/// broadcasts, whose parameter sets name an SDR transfer for old sets.
+pub const SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS: u32 = 147;
 
 /// ITU-T T.35 country code for the United States (used by HDR10+ and Dolby Vision).
 pub const ITU_T_T35_COUNTRY_CODE_US: u8 = 0xB5;
@@ -184,7 +215,8 @@ pub const HDR10_PLUS_APPLICATION_IDENTIFIER: u8 = 4;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hdr10PlusMetadata {
     pub application_version: u8,
-    /// `targeted_system_display_maximum_luminance` in units of 0.0001 cd/m² (27-bit).
+    /// `targeted_system_display_maximum_luminance` as coded (27-bit): of the
+    /// display the scene was graded for, not of the scene.
     pub targeted_system_display_max_luminance: u32,
     /// Scene peak R/G/B (`maxscl[0..3]`) in units of 0.1 cd/m² (17-bit, nominal 0..=100000).
     pub maxscl: [u32; 3],
@@ -197,9 +229,9 @@ pub struct Hdr10PlusMetadata {
 }
 
 impl Hdr10PlusMetadata {
-    /// Maximum scene luminance from `maxscl` in cd/m² (nits), if present and non-zero.
+    /// The scene's brightest point from `maxscl` in cd/m² (nits), if present and non-zero.
     /// Values are clamped to the ST 2094-40 nominal ceiling (10,000 cd/m²).
-    pub fn maxscl_peak_nits(&self) -> Option<f32> {
+    pub fn peak_nits(&self) -> Option<f32> {
         let raw = self.maxscl.iter().copied().max()?;
         if raw == 0 {
             return None;
@@ -207,21 +239,6 @@ impl Hdr10PlusMetadata {
         Some((raw.min(100_000) as f32) / 10.0)
     }
 
-    /// `targeted_system_display_maximum_luminance` in cd/m² (nits), if non-zero.
-    pub fn target_display_max_nits(&self) -> Option<f32> {
-        if self.targeted_system_display_max_luminance == 0 {
-            return None;
-        }
-        let nits = self.targeted_system_display_max_luminance as f32 / 10_000.0;
-        nits.is_finite().then_some(nits)
-    }
-
-    /// Safe dynamic peak luminance in cd/m² (nits) derived from `maxscl`,
-    /// falling back to `targeted_system_display_max_luminance` when `maxscl` is zero.
-    pub fn peak_nits(&self) -> Option<f32> {
-        self.maxscl_peak_nits()
-            .or_else(|| self.target_display_max_nits())
-    }
 }
 
 /// Where a Dolby Vision RPU marker was detected.
@@ -500,9 +517,9 @@ pub fn mastering_chromaticity_gbr(b: &[u8]) -> (Option<[[f32; 2]; 3]>, Option<[f
 
 /// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
 /// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
-/// volume` (137) and `content_light_level_info` (144) message. Other
-/// payloads are skipped; a truncated message ends the walk keeping what
-/// was read before it.
+/// volume` (137), `content_light_level_info` (144) and `alternative_
+/// transfer_characteristics` (147) message. Other payloads are skipped; a
+/// truncated message ends the walk keeping what was read before it.
 pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
     let mut hdr = HdrMetadata::default();
     let mut pos = 0usize;
@@ -547,9 +564,13 @@ pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
                     hdr.mastering_min_luminance = Some(min as f32 / 10000.0);
                 }
             }
+            // (0 is "unknown" in CTA-861.3.)
             SEI_CONTENT_LIGHT_LEVEL_INFO if size >= 4 => {
-                hdr.max_cll = Some(u32::from(be16(0)));
-                hdr.max_fall = Some(u32::from(be16(2)));
+                hdr.max_cll = Some(u32::from(be16(0))).filter(|&v| v > 0);
+                hdr.max_fall = Some(u32::from(be16(2))).filter(|&v| v > 0);
+            }
+            SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS if size >= 1 => {
+                hdr.preferred_transfer = transfer_from_characteristics(payload[0]);
             }
             _ => {}
         }
@@ -869,10 +890,9 @@ impl EbspCursor<'_> {
 }
 
 /// Whether an SEI payload (EBSP, without the NAL header) may carry a
-/// `mastering_display_colour_volume` or `content_light_level_info`
-/// message: walks the message headers in place, without unescaping or
-/// allocating. It visits every message [`parse_sei_hdr_metadata`] would
-/// (and possibly more), so `false` is exact.
+/// message [`parse_sei_hdr_metadata`] reads: walks the message headers in
+/// place, without unescaping or allocating. It visits every message that
+/// one would (and possibly more), so `false` is exact.
 pub fn sei_may_carry_hdr(ebsp: &[u8]) -> bool {
     let mut c = EbspCursor {
         data: ebsp,
@@ -885,7 +905,9 @@ pub fn sei_may_carry_hdr(ebsp: &[u8]) -> bool {
         };
         if matches!(
             payload_type,
-            SEI_MASTERING_DISPLAY_COLOUR_VOLUME | SEI_CONTENT_LIGHT_LEVEL_INFO
+            SEI_MASTERING_DISPLAY_COLOUR_VOLUME
+                | SEI_CONTENT_LIGHT_LEVEL_INFO
+                | SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS
         ) {
             return true;
         }
@@ -1420,7 +1442,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A `sei_message()` with ff-coded type and size.
-    fn sei_message(ty: u32, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn sei_message(ty: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for mut v in [ty, payload.len() as u32] {
             while v >= 255 {
@@ -1675,24 +1697,21 @@ pub(crate) mod tests {
         assert_eq!(parsed.average_maxrgb, 3_200);
         assert_eq!(parsed.knee_point, Some((120, 240)));
         assert_eq!(parsed.bezier_anchors, anchors);
-        assert_eq!(parsed.maxscl_peak_nits(), Some(1200.0));
-        assert_eq!(parsed.target_display_max_nits(), Some(400.0));
         assert_eq!(parsed.peak_nits(), Some(1200.0));
 
-        // Zero maxscl falls back to targeted display max luminance.
+        // No maxscl: the display the scene was graded for is not its peak.
         let zero_scl = hdr10_plus_t35_payload(0, 10_000_000, [0, 0, 0], 0, &[], None);
         let parsed_zero = parse_hdr10_plus_t35(&zero_scl).expect("valid HDR10+ no bezier");
         assert_eq!(parsed_zero.knee_point, None);
         assert!(parsed_zero.bezier_anchors.is_empty());
-        assert_eq!(parsed_zero.maxscl_peak_nits(), None);
-        assert_eq!(parsed_zero.peak_nits(), Some(1000.0));
+        assert_eq!(parsed_zero.peak_nits(), None);
 
         // Clamping oversized maxscl (> 100_000).
         let clamped = Hdr10PlusMetadata {
             maxscl: [131_071, 0, 0],
             ..Default::default()
         };
-        assert_eq!(clamped.maxscl_peak_nits(), Some(10_000.0));
+        assert_eq!(clamped.peak_nits(), Some(10_000.0));
 
         // SEI RBSP & EBSP roundtrip (with emulation prevention bytes).
         let mut rbsp = sei_message(SEI_USER_DATA_REGISTERED_ITU_T_T35, &payload);

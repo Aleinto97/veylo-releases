@@ -16,15 +16,17 @@ use std::time::{Duration, Instant};
 use super::ffi::{self, *};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::h264::{
-    ParsedNal, Pps, SliceHeader, Sps, NAL_END_SEQUENCE, NAL_END_STREAM, NAL_PPS, NAL_SEI,
-    NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
+    recovery_frame_cnt, ParsedNal, Pps, SliceHeader, Sps, NAL_END_SEQUENCE, NAL_END_STREAM,
+    NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
 };
 use crate::bitstream::h264_dpb::{CurrentPicture, Dpb, DpbPicture, Reference, NON_EXISTING};
-use crate::bitstream::{self, AvccConfig, ColorSignal, PictureColor};
+use crate::bitstream::{
+    self, packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits,
+};
 use crate::decoders::{CodecDecode, DecodeCaps, MaxPicture};
 use crate::{
-    ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
-    VideoFrame, VideoTrackInfo, ZeroCopyFrame,
+    ColorSpace, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
+    VideoTrackInfo, ZeroCopyFrame,
 };
 
 pub(super) fn hw_err(msg: impl Into<String>) -> PlayerError {
@@ -663,6 +665,19 @@ fn typical(samples: &mut [Duration]) -> Duration {
     }
 }
 
+/// Decoding began at a recovery point (D.2.8) of a stream without whole
+/// intra pictures: each picture mends a part of what the next ones are made
+/// from, and all of them are right from the `count`th frame on. Those before
+/// it are decoded, not shown.
+#[derive(Debug, Clone, Copy)]
+struct Refresh {
+    /// The `frame_num` decoding began at.
+    began: u32,
+    count: u32,
+    /// Where the pictures are right, by time: infinite until it is reached.
+    shown_from: f64,
+}
+
 /// Hardware H.264 decoder over VA-API.
 pub struct VaapiH264Decoder {
     session: Option<Session>,
@@ -681,8 +696,12 @@ pub struct VaapiH264Decoder {
     pps_cache: HashMap<u32, Arc<Pps>>,
     dpb: Dpb,
     current: Option<PendingPicture>,
-    /// Skip pictures until an IDR or I picture (start / after a seek).
+    /// Skip pictures until an IDR or I picture, or a recovery point (start /
+    /// after a seek).
     need_keyframe: bool,
+    /// `recovery_frame_cnt`, if the access unit being read has one.
+    recovery_point: Option<u32>,
+    refresh: Option<Refresh>,
     /// POC of a non-IDR recovery keyframe: earlier-POC (leading) pictures
     /// reference data before the seek point and are dropped.
     recovery_poc: Option<i32>,
@@ -696,9 +715,8 @@ pub struct VaapiH264Decoder {
     /// Container-level colour, HDR metadata, aspect ratio and rotation:
     /// the fallback for everything the bitstream does not signal.
     track_signal: ColorSignal,
-    /// Static HDR metadata from SEI (`mastering_display_colour_volume`,
-    /// `content_light_level_info`), newest message per field.
-    sei_hdr: HdrMetadata,
+    /// What the SEI messages said so far.
+    light: StreamLight,
     zc: ZeroCopy,
     display: Display,
 }
@@ -733,6 +751,7 @@ impl VaapiH264Decoder {
                 display.vendor()
             )));
         }
+        let units = TrackUnits::of(track)?;
         let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-h264 ({}, {})", display.device_path, display.vendor());
         let mut dec = Self {
@@ -741,40 +760,36 @@ impl VaapiH264Decoder {
             readback: Readback::Derive,
             trial: ReadbackTrial::default(),
             name,
-            nal_length_size: 0,
+            nal_length_size: units.nal_length_size,
             sps: HashMap::new(),
             pps_raw: HashMap::new(),
             pps_cache: HashMap::new(),
             dpb: Dpb::new(),
             current: None,
             need_keyframe: true,
+            recovery_point: None,
+            refresh: None,
             recovery_poc: None,
             seek: SeekFloor::default(),
             seek_held: None,
             available_profiles,
             track_signal: ColorSignal::from_track(track),
-            sei_hdr: HdrMetadata::default(),
+            light: StreamLight::default(),
             zc,
             display,
         };
-        if !track.extra_data.is_empty() {
-            let cfg = AvccConfig::parse(&track.extra_data)?;
-            dec.nal_length_size = cfg.nal_length_size;
-            for nal in cfg.sps.iter().chain(cfg.pps.iter()) {
-                if let Err(e) = dec.handle_parameter_set(nal) {
-                    log::warn!("avcC parameter set ignored: {e}");
-                }
+        for nal in &units.nals {
+            if let Err(e) = dec.handle_parameter_set(nal) {
+                log::warn!("H.264 parameter set of the container ignored: {e}");
             }
-            // Reject an unsupported stream before consuming its first keyframe.
-            // A short High 10 clip can otherwise reach EOF before runtime fallback.
-            // Mixed configurations still choose a profile per active SPS.
-            if let Some(first) = dec.sps.values().next() {
-                if !dec.sps.values().any(|sps| dec.choose_profile(sps).is_ok()) {
-                    dec.choose_profile(first)?;
-                }
+        }
+        // Reject an unsupported stream before consuming its first keyframe.
+        // A short High 10 clip can otherwise reach EOF before runtime fallback.
+        // Mixed configurations still choose a profile per active SPS.
+        if let Some(first) = dec.sps.values().next() {
+            if !dec.sps.values().any(|sps| dec.choose_profile(sps).is_ok()) {
+                dec.choose_profile(first)?;
             }
-        } else if (1..=4).contains(&track.nal_length_size) && track.nal_length_size != 3 {
-            dec.nal_length_size = track.nal_length_size;
         }
         Ok(dec)
     }
@@ -787,17 +802,6 @@ impl VaapiH264Decoder {
         self.display.dpy
     }
 
-    fn split<'a>(&self, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
-        if self.nal_length_size == 0 {
-            return Ok(bitstream::split_annexb_nals(data));
-        }
-        match bitstream::split_avcc_nals(data, self.nal_length_size) {
-            Ok(n) => Ok(n),
-            Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-            Err(e) => Err(e),
-        }
-    }
-
     fn handle_parameter_set(&mut self, raw: &[u8]) -> Result<()> {
         let nal = ParsedNal::new(raw)?;
         match nal.header.nal_unit_type {
@@ -805,6 +809,7 @@ impl VaapiH264Decoder {
                 let sps = Sps::parse(&nal.rbsp)?;
                 self.sps.insert(sps.seq_parameter_set_id, Arc::new(sps));
                 self.pps_cache.clear();
+                self.light.new_sequence();
             }
             NAL_PPS => {
                 let (pps_id, _) = Pps::peek_ids(&nal.rbsp)?;
@@ -1072,7 +1077,8 @@ impl VaapiH264Decoder {
         pts_secs: f64,
         frames: &mut Vec<Decoded>,
     ) -> Result<()> {
-        let keyframe = sh.is_idr() || sh.slice_type.is_intra();
+        let intra = sh.is_idr() || sh.slice_type.is_intra();
+        let refresh = self.recovery_point.filter(|_| !intra);
         // 7.4.1: nal_ref_idc == 0 pictures are never references and leave
         // the POC / frame_num history alone (h264_dpb only updates
         // prev_poc_* and prev_ref_frame_num for references; the FrameNumOffset
@@ -1083,7 +1089,7 @@ impl VaapiH264Decoder {
         if seek_skip {
             self.seek.note_skipped_decode();
         }
-        if self.need_keyframe && !keyframe || seek_skip {
+        if self.need_keyframe && !intra && refresh.is_none() || seek_skip {
             self.current = Some(PendingPicture {
                 sps: Arc::clone(sps),
                 pps: Arc::clone(pps),
@@ -1113,9 +1119,21 @@ impl VaapiH264Decoder {
             self.output(p, frames)?;
         }
         let mut skip = false;
-        if self.need_keyframe {
+        if let Some(count) = refresh.filter(|_| self.need_keyframe) {
             self.need_keyframe = false;
-            if !sh.is_idr() {
+            self.refresh = Some(Refresh {
+                began: cur.frame_num,
+                count,
+                shown_from: f64::INFINITY,
+            });
+            // Whatever is on it: nothing made from it is shown.
+            let surface = self.free_surface()?;
+            self.dpb.stand_in(surface, &cur);
+        } else if self.need_keyframe {
+            self.need_keyframe = false;
+            // (An MMCO 5 makes this picture POC 0 when it is done, and what
+            // follows counts from there: nothing leads it.)
+            if !sh.is_idr() && !sh.has_mmco5() {
                 self.recovery_poc = Some(cur.poc());
             }
         } else if self.recovery_poc.is_some_and(|k| cur.poc() < k) {
@@ -1124,6 +1142,14 @@ impl VaapiH264Decoder {
                 cur.poc()
             );
             skip = true;
+        }
+        if let Some(refresh) = self.refresh.as_mut() {
+            let most = sps.max_frame_num();
+            let gone = (cur.frame_num + most - refresh.began) % most;
+            let mended = intra || cur.is_reference() && gone >= refresh.count;
+            if mended && refresh.shown_from.is_infinite() {
+                refresh.shown_from = pts_secs;
+            }
         }
         self.current = Some(PendingPicture {
             sps: Arc::clone(sps),
@@ -1136,6 +1162,18 @@ impl VaapiH264Decoder {
         Ok(())
     }
 
+    /// A surface no picture is on that is still needed.
+    fn free_surface(&mut self) -> Result<VASurfaceID> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| hw_err("no VA session for picture"))?;
+        let in_use: Vec<u32> = self.dpb.ids_in_use().collect();
+        self.zc
+            .pick_free(&session.surfaces, |s| in_use.contains(&s))
+            .ok_or_else(|| hw_err("no free VA surface (DPB larger than the surface pool)"))
+    }
+
     fn finish_picture(&mut self, frames: &mut Vec<Decoded>) -> Result<()> {
         let Some(pic) = self.current.take() else {
             return Ok(());
@@ -1143,16 +1181,7 @@ impl VaapiH264Decoder {
         if pic.skip || pic.slices.is_empty() {
             return Ok(());
         }
-        let surface = {
-            let session = self
-                .session
-                .as_ref()
-                .ok_or_else(|| hw_err("no VA session for picture"))?;
-            let in_use: Vec<u32> = self.dpb.ids_in_use().collect();
-            self.zc
-                .pick_free(&session.surfaces, |s| in_use.contains(&s))
-                .ok_or_else(|| hw_err("no free VA surface (DPB larger than the surface pool)"))?
-        };
+        let surface = self.free_surface()?;
         if self.seek_held.as_ref().is_some_and(|h| h.id == surface) {
             self.seek_held = None;
         }
@@ -1167,6 +1196,9 @@ impl VaapiH264Decoder {
     /// Output a picture bumped from the DPB, unless the seek floor says
     /// nobody will display it (then skip the sync / export / readback).
     fn output(&mut self, pic: DpbPicture, frames: &mut Vec<Decoded>) -> Result<()> {
+        if self.refresh.is_some_and(|r| pic.pts_secs < r.shown_from) {
+            return Ok(());
+        }
         if !self.seek.should_emit(pic.pts_secs) {
             self.seek.note_skipped_export();
             self.seek_held = Some(pic);
@@ -1655,17 +1687,18 @@ impl VaapiH264Decoder {
     /// VUI and SEI HDR metadata over the track's values.
     fn picture_color(&self, s: &Session) -> PictureColor {
         ColorSignal {
-            hdr_metadata: self.sei_hdr,
+            hdr_metadata: self.light.metadata,
             ..s.signal
         }
         .or(&self.track_signal)
         .resolve(s.guess_space)
     }
 
-    /// Record the static HDR metadata of an SEI NAL unit (header + EBSP).
+    /// Take what an SEI NAL unit (header + EBSP) says of the stream's light
+    /// and of where it can be entered.
     fn handle_sei(&mut self, raw: &[u8]) {
-        let hdr = bitstream::sei_hdr_metadata_from_ebsp(&raw[1..]);
-        self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+        self.light.take_sei(&raw[1..]);
+        self.recovery_point = recovery_frame_cnt(&raw[1..]).or(self.recovery_point);
     }
 
     /// Whether frames are read back with `vaDeriveImage` (false once the
@@ -1711,9 +1744,15 @@ impl VideoDecoder for VaapiH264Decoder {
         self.dpb.clear();
         self.need_keyframe = true;
         self.recovery_poc = None;
+        self.refresh = None;
         self.seek.set(None);
         self.seek_held = None;
         Ok(())
+    }
+
+    /// Its pictures come once the stream has mended itself.
+    fn refreshing(&self) -> bool {
+        self.refresh.is_some_and(|r| r.shown_from.is_infinite())
     }
 
     /// Its pictures are shown like any other.
@@ -1752,7 +1791,8 @@ impl VideoDecoder for VaapiH264Decoder {
 impl VaapiH264Decoder {
     fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
         let mut frames = Vec::new();
-        let nals = self.split(&packet.data)?;
+        let nals = packet_nals(&packet.data, self.nal_length_size)?;
+        self.recovery_point = None;
         for raw in nals {
             let header = match bitstream::NalHeader::parse(raw) {
                 Ok(h) => h,
@@ -1791,7 +1831,10 @@ impl VaapiH264Decoder {
     fn drain(&mut self) -> Result<Vec<Decoded>> {
         let mut frames = Vec::new();
         self.finish_picture(&mut frames)?;
-        let rest = self.dpb.flush();
+        let mut rest = self.dpb.flush();
+        if let Some(refresh) = self.refresh.take() {
+            rest.retain(|p| !(p.pts_secs < refresh.shown_from));
+        }
         // A seek past the last picture: the newest withheld one is all
         // there is to show (its surface was not reused since).
         if let Some(held) = self.seek_held.take().filter(|_| rest.is_empty()) {

@@ -27,8 +27,8 @@ use libloading::Library;
 
 use crate::bitstream::{self, ColorSignal, PictureColor};
 use crate::{
-    ColorRange, ColorSpace, PixelFormat, PlayerError, Result, TransferFunction, VideoCodec,
-    VideoDecoder, VideoFrame, VideoTrackInfo,
+    ColorSpace, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
+    VideoTrackInfo,
 };
 
 pub use dav1d::Dav1dDecoder;
@@ -43,12 +43,7 @@ pub use vpx::VpxDecoder;
 /// is decoded and tagged [`ColorSpace::DolbyVisionIpt`] / PQ / full range
 /// like the VA-API path does.
 pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    if track.dolby_vision_profile == Some(5) && track.codec != VideoCodec::Hevc {
-        return Err(PlayerError::UnsupportedCodec(format!(
-            "Dolby Vision Profile 5 on {:?} is not supported",
-            track.codec
-        )));
-    }
+    crate::hwdec::check_dolby_vision(track)?;
     let backends: &[Opener] = match track.codec {
         VideoCodec::H264 => &[open_libavcodec, open_openh264],
         VideoCodec::Hevc => &[open_libavcodec, open_de265],
@@ -438,15 +433,14 @@ fn signal_from_h273(matrix: u8, transfer: u8, full_range: bool) -> ColorSignal {
 /// Final picture description: bitstream values over the container's, then
 /// defaults; Dolby Vision Profile 5 is always full-range IPT-PQ-c2.
 fn resolve_color(bitstream: &ColorSignal, track: &VideoTrackInfo, height: u32) -> PictureColor {
-    let mut color = bitstream
+    let color = bitstream
         .or(&ColorSignal::from_track(track))
         .resolve(guess_color_space(height));
-    if track.dolby_vision_profile == Some(5) {
-        color.color_space = ColorSpace::DolbyVisionIpt;
-        color.transfer = TransferFunction::Pq;
-        color.color_range = ColorRange::Full;
+    if track.dolby_vision_ipt() {
+        color.dolby_vision_ipt()
+    } else {
+        color
     }
-    color
 }
 
 /// The colour and HDR metadata in force at each packet, by its time: a
@@ -1274,24 +1268,6 @@ fn make_frame(
     }
 }
 
-// ---------------------------------------------------------------------------
-// NAL unit framing shared by the H.264 and HEVC backends
-// ---------------------------------------------------------------------------
-
-/// NAL units of one packet: length-prefixed when the track has a
-/// configuration record (or a NAL length size), Annex B otherwise or when
-/// the length walk fails on data that starts with a start code.
-fn packet_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
-    if nal_length_size == 0 {
-        return Ok(bitstream::split_annexb_nals(data));
-    }
-    match bitstream::split_avcc_nals(data, nal_length_size) {
-        Ok(nals) => Ok(nals),
-        Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-        Err(e) => Err(e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Unit tests for the packers, plus live tests that encode short clips
@@ -1305,7 +1281,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::{Packet, TrackKind};
+    use crate::{ColorRange, Packet, TrackKind, TransferFunction};
 
     // ---- packing -------------------------------------------------------
 
@@ -1761,6 +1737,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 
@@ -2818,6 +2795,36 @@ mod tests {
             "sw-hevc (libavcodec)",
             PixelFormat::Nv12,
         );
+    }
+
+    /// Some Matroska files have Annex B parameter sets where the `avcC` or
+    /// `hvcC` record belongs, and packets like them.
+    #[test]
+    fn live_annexb_parameter_sets_in_place_of_the_record() {
+        type Open = (Opener, &'static str, bool);
+        let h264: [Open; 2] = [
+            (open_libavcodec, "sw-h264 (libavcodec)", libavcodec::supports(&VideoCodec::H264)),
+            (open_openh264, "sw-h264 (openh264)", openh264::available()),
+        ];
+        let hevc: [Open; 2] = [
+            (open_libavcodec, "sw-hevc (libavcodec)", libavcodec::supports(&VideoCodec::Hevc)),
+            (open_de265, "sw-hevc (libde265)", de265::available()),
+        ];
+        for (args, openers) in [(x264_args(), h264), (x265_args(), hevc)] {
+            let mut files = TempFiles(Vec::new());
+            let Some(mut clip) = make_clip(&args, "yuv420p", 0.5, &mut files) else {
+                skip("no encoder");
+                continue;
+            };
+            clip.track.extra_data = bitstream::TrackUnits::of(&clip.track).unwrap().annexb(|_| true);
+            clip.track.nal_length_size = 0;
+            for p in &mut clip.packets {
+                p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();
+            }
+            for (open, name, _) in openers.iter().filter(|o| o.2) {
+                check_clip(&clip, *open, name, PixelFormat::Nv12);
+            }
+        }
     }
 
     #[test]

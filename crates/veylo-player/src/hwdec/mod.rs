@@ -209,16 +209,17 @@ fn vaapi_codecs(profiles: &[String]) -> Vec<&'static str> {
     .collect()
 }
 
-/// Reject Dolby Vision Profile 5 on anything but HEVC. Profile 5 is an
-/// HEVC-only profile whose base layer codes IPT-PQ-c2 (no backward-
-/// compatible layer); the HEVC decoders decode it and tag the frames
-/// [`crate::ColorSpace::DolbyVisionIpt`] so the renderer reshapes IPT-PQ-c2
-/// to BT.2020. Profiles 7 and 8 carry an HDR10 / SDR / HLG compatible base
-/// layer and decode normally with every codec.
+/// Reject a picture in Dolby Vision's own colours
+/// ([`VideoTrackInfo::dolby_vision_ipt`]) on anything but HEVC, whose
+/// decoders tag the frames [`crate::ColorSpace::DolbyVisionIpt`] so that the
+/// renderer reshapes IPT-PQ-c2 to BT.2020 by the metadata beside them: that
+/// of AV1 (profile 10.0) is not read. Every other profile carries an HDR10 /
+/// SDR / HLG compatible base layer and decodes normally with every codec.
 pub fn check_dolby_vision(track: &VideoTrackInfo) -> Result<()> {
-    if track.dolby_vision_profile == Some(5) && track.codec != VideoCodec::Hevc {
+    if track.dolby_vision_ipt() && track.codec != VideoCodec::Hevc {
         return Err(PlayerError::UnsupportedCodec(format!(
-            "Dolby Vision Profile 5 on {:?} is not supported",
+            "Dolby Vision Profile {} without another picture on {:?} is not supported",
+            track.dolby_vision_profile.unwrap_or_default(),
             track.codec
         )));
     }
@@ -346,6 +347,7 @@ mod portable_tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: dv,
+            dolby_vision_base: None,
         }
     }
 
@@ -362,6 +364,25 @@ mod portable_tests {
             assert!(check_dolby_vision(&track(codec.clone(), Some(8))).is_ok());
             assert!(check_dolby_vision(&track(codec, None)).is_ok());
         }
+    }
+
+    /// AV1 in Dolby Vision whose record says that nothing else shows it.
+    #[test]
+    fn dolby_vision_without_another_picture_is_refused_on_av1() {
+        let record = |base: u8| [1, 0, 10 << 1, (9 << 3) | 0b101, base << 4];
+        for (base, fine) in [(0, false), (1, true), (4, true)] {
+            let mut t = track(VideoCodec::Av1, crate::demux::dovi_profile(&record(base)));
+            t.dolby_vision_base = crate::demux::dovi_base(&record(base));
+            assert_eq!(t.dolby_vision_profile, Some(10));
+            assert_eq!(check_dolby_vision(&t).is_ok(), fine, "10.{base}");
+            assert_eq!(t.dolby_vision_ipt(), !fine);
+        }
+        // A manifest that names the profile alone: taken at its word.
+        assert!(check_dolby_vision(&track(VideoCodec::Av1, Some(10))).is_ok());
+        // Stereo HEVC goes the way of profile 5.
+        let mut t = track(VideoCodec::Hevc, Some(20));
+        t.dolby_vision_base = Some(0);
+        assert!(t.dolby_vision_ipt() && check_dolby_vision(&t).is_ok());
     }
 
     #[test]

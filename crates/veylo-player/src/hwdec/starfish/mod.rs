@@ -40,7 +40,7 @@ use self::payload::{LoadParams, Sound};
 use self::sim::Player;
 use self::timeline::{Reorder, Timeline};
 use crate::bitstream::dovi_rpu::{self, SingleLayer};
-use crate::bitstream::{self, hevc::HvccConfig, AvccConfig};
+use crate::bitstream::{self, TrackUnits};
 use crate::decoders::{CodecDecode, DecodeCaps};
 use crate::hwdec::direct_output::{self as policy, DirectSignal};
 use crate::{
@@ -934,6 +934,8 @@ struct NalStream {
     /// The temporal layers an HEVC stream has.
     layers: u8,
     transfer: Option<TransferFunction>,
+    /// What its messages say of its light, newest one per field.
+    light: HdrMetadata,
     /// The size of its pictures by the parameter sets.
     size: Option<(u32, u32)>,
     /// The Dolby Vision units go along (else the HDR10 base layer alone).
@@ -943,39 +945,22 @@ struct NalStream {
 const HEVC_VPS: u8 = 32;
 const HEVC_SPS: u8 = 33;
 const HEVC_PPS: u8 = 34;
+const HEVC_PREFIX_SEI: u8 = 39;
+const HEVC_SUFFIX_SEI: u8 = 40;
 /// Dolby Vision's metadata and enhancement-layer units.
 const HEVC_DOLBY: [u8; 2] = [62, 63];
 
 impl NalStream {
     fn of(track: &VideoTrackInfo) -> Result<Self> {
-        let hevc = track.codec == VideoCodec::Hevc;
-        let extra = &track.extra_data;
+        let units = TrackUnits::of(track)?;
         let mut s = Self {
-            hevc,
-            length_size: match track.nal_length_size {
-                n @ (1 | 2 | 4) => n,
-                _ => 0,
-            },
+            hevc: track.codec == VideoCodec::Hevc,
+            length_size: units.nal_length_size,
+            ten_bit: units.ten_bit,
             ..Self::default()
         };
-        if extra.is_empty() {
-            return Ok(s);
-        }
-        if bitstream::looks_like_annexb(extra) {
-            s.adopt_sets(&bitstream::split_annexb_nals(extra));
-        } else if hevc {
-            let cfg = HvccConfig::parse(extra)?;
-            s.length_size = cfg.nal_length_size;
-            let sets = cfg.parameter_sets();
-            s.adopt_sets(&sets.iter().map(Vec::as_slice).collect::<Vec<_>>());
-            s.ten_bit |= cfg.bit_depth_luma_minus8 > 0 || cfg.general_profile_idc == 2;
-        } else {
-            let cfg = AvccConfig::parse(extra)?;
-            s.length_size = cfg.nal_length_size;
-            let sets: Vec<&[u8]> = cfg.sps.iter().chain(&cfg.pps).map(Vec::as_slice).collect();
-            s.adopt_sets(&sets);
-            s.ten_bit |= matches!(cfg.profile_indication, 110 | 122 | 244);
-        }
+        s.adopt_sets(&units.units());
+        s.note_light(&units.units());
         Ok(s)
     }
 
@@ -1022,15 +1007,27 @@ impl NalStream {
         self.parameter_sets = bitstream::avcc_to_annexb_from(&sets);
     }
 
+    /// Notes what the messages among `nals` say of the stream's light. A
+    /// transfer that they prefer holds for the sequence they came with.
+    fn note_light(&mut self, nals: &[&[u8]]) {
+        if nals.iter().any(|n| self.is_sps(n)) {
+            self.light.preferred_transfer = None;
+        }
+        for nal in nals {
+            let ebsp = match (self.hevc, self.kind(nal)) {
+                (true, HEVC_PREFIX_SEI | HEVC_SUFFIX_SEI) => nal.get(2..),
+                (false, 6) => nal.get(1..),
+                _ => None,
+            };
+            if let Some(ebsp) = ebsp {
+                let said = bitstream::sei_hdr_metadata_from_ebsp(ebsp);
+                self.light = said.merge_fallback(&self.light);
+            }
+        }
+    }
+
     fn split<'a>(&self, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
-        if self.length_size == 0 {
-            return Ok(bitstream::split_annexb_nals(data));
-        }
-        match bitstream::split_avcc_nals(data, self.length_size) {
-            Ok(nals) => Ok(nals),
-            Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-            Err(e) => Err(e),
-        }
+        bitstream::packet_nals(data, self.length_size)
     }
 
     fn random_access(&self, nals: &[&[u8]]) -> bool {
@@ -1188,7 +1185,7 @@ impl StarfishDecoder {
             ))
         })?;
         let dolby = dolby_profile(track);
-        if track.dolby_vision_profile == Some(5) && dolby.is_none() {
+        if track.dolby_vision_ipt() && dolby.is_none() {
             // Its colours are its own: green and purple without it.
             return Err(PlayerError::UnsupportedCodec(
                 "the television does not show Dolby Vision".into(),
@@ -1203,6 +1200,7 @@ impl StarfishDecoder {
             _ => None,
         };
         refuse_ten_bit_h264(track, nals.as_ref())?;
+        let light = nals.as_ref().map(|n| n.light).unwrap_or_default();
         let events = Arc::new(Events::default());
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner::new(track, Arc::clone(&events))),
@@ -1219,7 +1217,7 @@ impl StarfishDecoder {
                 && track.dolby_vision_profile == Some(7)
                 && shows_dolby())
             .then(SingleLayer::default),
-            hdr: track.hdr_metadata,
+            hdr: light.merge_fallback(&track.hdr_metadata),
             reorder: Reorder::default(),
             unit: Vec::new(),
             made: None,
@@ -1235,13 +1233,17 @@ impl StarfishDecoder {
         })
     }
 
-    /// The stream's transfer: what its parameter sets say, else the container.
+    /// The stream's transfer: the one its messages prefer, else what its
+    /// parameter sets say, else the container.
     fn transfer(&self) -> TransferFunction {
-        if self.track.dolby_vision_profile == Some(5) {
+        if self.track.dolby_vision_ipt() {
             return TransferFunction::Pq;
         }
         let hdr = |t: &TransferFunction| *t != TransferFunction::Sdr;
-        let signalled = self.nals.as_ref().and_then(|n| n.transfer);
+        let signalled = self
+            .nals
+            .as_ref()
+            .and_then(|n| n.light.preferred_transfer.or(n.transfer));
         signalled
             .filter(hdr)
             .or(self.track.transfer.filter(hdr))
@@ -1519,13 +1521,8 @@ impl StarfishDecoder {
                         self.restart = true;
                     }
                 }
-                if stream.hevc {
-                    for nal in &nals {
-                        if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
-                            self.hdr = h.merge_fallback(&self.hdr);
-                        }
-                    }
-                }
+                stream.note_light(&nals);
+                self.hdr = stream.light.merge_fallback(&self.track.hdr_metadata);
                 refuse_ten_bit_h264(&self.track, self.nals.as_ref())?;
             }
         }
@@ -1585,7 +1582,7 @@ impl StarfishDecoder {
             } else {
                 PixelFormat::Nv12
             },
-            color_space: if t.dolby_vision_profile == Some(5) {
+            color_space: if t.dolby_vision_ipt() {
                 ColorSpace::DolbyVisionIpt
             } else {
                 t.color_space.unwrap_or_else(|| {

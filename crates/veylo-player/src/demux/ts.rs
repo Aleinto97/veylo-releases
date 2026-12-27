@@ -912,31 +912,7 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
 /// point message (payload type 6). Encoders may put it behind others, such
 /// as the buffering period, in one NAL unit.
 fn sei_has_recovery_point(ebsp: &[u8]) -> bool {
-    /// A payload type or size: a run of 0xFF bytes and the first other one.
-    fn number(b: &[u8], at: &mut usize) -> Option<usize> {
-        let mut v = 0usize;
-        loop {
-            let x = *b.get(*at)?;
-            *at += 1;
-            v = v.saturating_add(usize::from(x));
-            if x != 0xFF {
-                return Some(v);
-            }
-        }
-    }
-    // Sizes count the bytes before emulation prevention was added.
-    let b = bitstream::rbsp_from_ebsp(ebsp);
-    let mut at = 0;
-    while let Some(kind) = number(&b, &mut at) {
-        if kind == 6 {
-            return true;
-        }
-        let Some(size) = number(&b, &mut at) else {
-            break;
-        };
-        at = at.saturating_add(size);
-    }
-    false
+    bitstream::h264::recovery_frame_cnt(ebsp).is_some()
 }
 
 /// Display size from the first SPS of an Annex-B access unit, or from its
@@ -1581,6 +1557,7 @@ impl TsDemuxer {
                 sar: (1, 1),
                 rotation_deg: 0,
                 dolby_vision_profile: dovi_profile_for(&streams, *pid),
+                dolby_vision_base: None,
             }
         });
         d.info.audio_tracks = d
@@ -4107,7 +4084,7 @@ mod tests {
         let mut sei = vec![0xFFu8; 20_000];
         sei.push(0x00);
         assert!(!sei_has_recovery_point(&sei));
-        assert!(sei_has_recovery_point(&[6]));
+        assert!(sei_has_recovery_point(&[6, 1, 0xC0]));
     }
     #[test]
     fn damaged_streams_do_not_panic_or_balloon() {

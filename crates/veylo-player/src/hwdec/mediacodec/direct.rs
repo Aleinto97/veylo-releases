@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    guess_color_space, hwdec, others_open, surface_out, surface_refused_for, system_property,
+    hwdec, others_open, surface_out, surface_refused_for, system_property,
     visible_rect, AMediaCodec, AMediaCodecBufferInfo, Api, Codec, MediaCodecDecoder,
     OperatingRateRefused, Out, AMEDIA_OK, API_ALLOW_FRAME_DROP, BUFFER_FLAG_CODEC_CONFIG,
     BUFFER_FLAG_END_OF_STREAM, COLOR_FORMAT_SURFACE,
@@ -32,7 +32,7 @@ use crate::hwdec::direct_output::{
     TakenWindow, VideoOutputPref,
 };
 use crate::{
-    ColorRange, ColorSpace, DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction,
+    DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction,
     ZeroCopyFrame,
 };
 
@@ -301,11 +301,14 @@ impl MediaCodecDecoder {
     /// what the parameter sets signal, else what the container says (HDR
     /// wins where they disagree, as in the engine's own merge). A container
     /// that says nothing about colour must not make an HDR stream count as
-    /// SDR when its output is chosen.
+    /// SDR when its output is chosen. A message of the stream's own that
+    /// prefers another one is above both.
     fn stream_transfer(&self) -> TransferFunction {
         let hdr = |t: &TransferFunction| *t != TransferFunction::Sdr;
         let signalled = self.csd.as_ref().and_then(|c| c.transfer);
-        signalled
+        self.sei_hdr
+            .preferred_transfer
+            .or(signalled)
             .filter(hdr)
             .or(self.track.transfer.filter(hdr))
             .or(signalled)
@@ -350,12 +353,18 @@ impl MediaCodecDecoder {
             omx_decoder: first
                 .as_deref()
                 .is_some_and(|n| n.starts_with("OMX.") && !n.starts_with("OMX.google.")),
-            dolby_vision_ipt: self.track.dolby_vision_profile == Some(5),
+            dolby_vision_ipt: self.track.dolby_vision_ipt(),
             dv_native: self.dv_target().is_some(),
             transfer,
             display_shows_transfer: policy::display_shows(transfer),
             system_tone_maps: false,
-            gl_processing: policy::gl_processing_wanted(),
+            // (The system goes by the parameter sets: it would show the HLG of
+            // a broadcast, named in a message alone, as SDR.)
+            gl_processing: policy::gl_processing_wanted()
+                || self.sei_hdr.preferred_transfer.is_some_and(|t| {
+                    t != TransferFunction::Sdr
+                        && self.csd.as_ref().and_then(|c| c.transfer) != Some(t)
+                }),
             rotated: !self.track.rotation_deg.is_multiple_of(360),
         }
     }
@@ -695,16 +704,7 @@ impl MediaCodecDecoder {
                 .unwrap_or((width, height)),
             None => (width, height),
         };
-        let mut color = self
-            .signal
-            .or(&self.track_signal)
-            .resolve(guess_color_space(vis_h));
-        color.hdr_metadata = self.sei_hdr.merge_fallback(&self.track.hdr_metadata);
-        if self.track.dolby_vision_profile == Some(5) {
-            color.color_space = ColorSpace::DolbyVisionIpt;
-            color.transfer = TransferFunction::Pq;
-            color.color_range = ColorRange::Full;
-        }
+        let color = self.picture_color(vis_h);
         let (format, fourcc) = if self.ten_bit {
             (PixelFormat::P010, crate::hwdec::DRM_FORMAT_P010)
         } else {

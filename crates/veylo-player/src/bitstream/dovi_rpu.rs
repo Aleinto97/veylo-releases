@@ -396,7 +396,7 @@ impl RpuParser {
         w.align();
         let mut rpu = w.into_bytes();
         // The prefix is not part of what is summed.
-        let crc = crc32_mpeg2(&rpu[1..]);
+        let crc = crc32_mpeg2(u32::MAX, &rpu[1..]);
         rpu.extend_from_slice(&crc.to_be_bytes());
         rpu.push(0x80);
         let mut out = vec![62 << 1, 1];
@@ -510,29 +510,25 @@ fn rpu_payload(data: &[u8]) -> Result<Vec<u8>> {
     if bytes.first() == Some(&RPU_PREFIX) {
         bytes.remove(0);
     }
-    // `rpu_data_crc32` and the 0x80 terminator byte end the RPU;
-    // trailing zero bytes may follow in an Annex B stream.
-    while bytes.last() == Some(&0) {
-        bytes.pop();
+    // `rpu_data_crc32` and a byte of 0x80 end the RPU. Behind them the unit
+    // may be padded, by some encoders with other bytes than zeros: the end is
+    // where the checksum fits, which over the data and itself is 0.
+    let (mut crc, mut body) = (u32::MAX, None);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0x80 && crc == 0 && i >= 4 + 3 {
+            body = Some(i - 4);
+        }
+        crc = crc32_mpeg2(crc, &[b]);
     }
-    if bytes.pop() != Some(0x80) {
-        return Err(err("Dolby Vision RPU without its 0x80 terminator"));
-    }
-    if bytes.len() < 4 + 3 {
-        return Err(err("Dolby Vision RPU too short"));
-    }
-    let body = bytes.len() - 4;
-    let stored = u32::from_be_bytes(bytes[body..].try_into().unwrap());
-    if crc32_mpeg2(&bytes[..body]) != stored {
-        return Err(err("Dolby Vision RPU CRC mismatch"));
-    }
+    let body = body.ok_or_else(|| err("Dolby Vision RPU cut short or damaged"))?;
     bytes.truncate(body);
     Ok(bytes)
 }
 
-/// CRC-32/MPEG-2: polynomial 0x04C11DB7, MSB first, initial value all
-/// ones, no final XOR (the `rpu_data_crc32` checksum).
-fn crc32_mpeg2(data: &[u8]) -> u32 {
+/// CRC-32/MPEG-2 (the `rpu_data_crc32` checksum) of `data` after what gave
+/// `crc`: polynomial 0x04C11DB7, MSB first, initial value all ones, no final
+/// XOR.
+fn crc32_mpeg2(crc: u32, data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut t = [0u32; 256];
@@ -549,7 +545,7 @@ fn crc32_mpeg2(data: &[u8]) -> u32 {
         }
         t
     });
-    data.iter().fold(u32::MAX, |crc, &b| {
+    data.iter().fold(crc, |crc, &b| {
         (crc << 8) ^ table[((crc >> 24) ^ u32::from(b)) as usize]
     })
 }
@@ -744,10 +740,22 @@ fn dm_to_profile81(r: &mut BitReader, w: &mut BitWriter) -> Result<()> {
     w.put(0, 2);
     w.copy(r, 2 + 2 + 12 + 12 + 10)?;
     copy_ext_blocks(r, w)?;
-    if r.bits_left() >= 8 {
+    if second_list_follows(r) {
         copy_ext_blocks(r, w)?;
     }
     Ok(())
+}
+
+/// Whether what is left before the checksum is another list of extension
+/// blocks: zeros are padding, which some encoders make a whole byte of where
+/// there was nothing to pad.
+fn second_list_follows(r: &BitReader) -> bool {
+    // A count, a length and a level at least.
+    if r.bits_left() < 12 {
+        return false;
+    }
+    let mut rest = r.clone();
+    std::iter::from_fn(|| rest.read_bit().ok()).any(|bit| bit)
 }
 
 /// One `ext_metadata_block` list as it is ([`parse_ext_blocks`]), aligned
@@ -802,9 +810,8 @@ fn parse_dm(r: &mut BitReader) -> Result<DmData> {
     dm.source_max_pq = r.read_bits(12)? as u16;
     dm.source_diagonal = r.read_bits(10)? as u16;
     parse_ext_blocks(r, &mut dm)?;
-    // CM v4.0 blocks follow in a second list; a v2.9 RPU ends here (only
-    // alignment bits were left before the CRC).
-    if r.bits_left() >= 8 {
+    // CM v4.0 blocks follow in a second list; a v2.9 RPU ends here.
+    if second_list_follows(r) {
         parse_ext_blocks(r, &mut dm)?;
     }
     Ok(dm)
@@ -1145,27 +1152,11 @@ fn pq_to_nits(signal: f32) -> f32 {
 // Packets -> frames
 // ---------------------------------------------------------------------------
 
-/// The RPU NAL unit of one HEVC access unit, if it carries one:
-/// length-prefixed NAL units when `nal_length_size` is 1, 2 or 4 (falling
-/// back to Annex B when the data starts with a start code and the length
-/// walk fails), Annex B otherwise.
+/// The RPU NAL unit of one HEVC access unit, if it carries one.
 pub fn find_rpu_nal(data: &[u8], nal_length_size: u8) -> Option<&[u8]> {
-    let is_rpu = |nal: &[u8]| nal.len() > 2 && (nal[0] >> 1) & 0x3f == 62 && nal[0] & 0x80 == 0;
-    let mut found = None;
-    if matches!(nal_length_size, 1 | 2 | 4) {
-        if let Ok(nals) = super::split_avcc_nals(data, nal_length_size) {
-            return nals.into_iter().find(|n| is_rpu(n));
-        }
-        if !super::looks_like_annexb(data) {
-            return None;
-        }
-    }
-    super::for_each_annexb_nal(data, |nal| {
-        if found.is_none() && is_rpu(nal) {
-            found = Some(nal);
-        }
-    });
-    found
+    let is_rpu = |nal: &&[u8]| nal_kind(nal) == Some(62) && nal[0] & 0x80 == 0;
+    let nals = super::packet_nals(data, nal_length_size).ok()?;
+    nals.into_iter().find(is_rpu)
 }
 
 /// Whether an access unit carries an RPU.

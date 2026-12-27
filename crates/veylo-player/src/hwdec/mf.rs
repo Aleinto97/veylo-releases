@@ -67,7 +67,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
 use crate::bitstream::{
-    self, av1::Av1Config, hevc::HvccConfig, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate,
+    self, av1::Av1Config, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, TrackUnits,
 };
 use crate::decoders::{CodecDecode, DecodeCaps};
 use crate::{
@@ -621,6 +621,8 @@ pub struct MfVideoDecoder {
     dolby_vision_p5: bool,
     want_10bit: bool,
     nal_length_size: u8,
+    /// Static HDR metadata of the SEI messages, newest message per field.
+    sei_hdr: HdrMetadata,
     /// Annex B parameter sets sent before the first packet and after every
     /// reset (H.264 SPS/PPS, HEVC VPS/SPS/PPS).
     headers: Vec<u8>,
@@ -640,26 +642,6 @@ pub struct MfVideoDecoder {
     keyframe_seen: bool,
     /// Access units not sent before the current seek floor.
     skipped_decodes: u32,
-}
-
-/// One packet's payload as the MFT wants it, before the copy into the MF
-/// buffer.
-enum Body<'a> {
-    /// Sent as they are (Annex B, VP9, AV1, or a rewritten copy).
-    Bytes(Cow<'a, [u8]>),
-    /// 4-byte length-prefixed NAL units that [`bitstream::walk_avcc4`]
-    /// accepted: copied once into the locked buffer, lengths overwritten
-    /// by start codes there.
-    Len4(&'a [u8]),
-}
-
-impl Body<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Body::Bytes(b) => b.len(),
-            Body::Len4(b) => b.len(),
-        }
-    }
 }
 
 // SAFETY: the MFT, its D3D11 device and manager are free-threaded COM
@@ -801,12 +783,10 @@ impl MfVideoDecoder {
                 track_w: track.width,
                 track_h: track.height,
                 track_signal: ColorSignal::from_track(track),
-                dolby_vision_p5: track.dolby_vision_profile == Some(5),
+                dolby_vision_p5: track.dolby_vision_ipt(),
                 want_10bit,
-                nal_length_size: match track.nal_length_size {
-                    1 | 2 | 4 => track.nal_length_size,
-                    _ => 4,
-                },
+                nal_length_size: track.nal_length_size,
+                sei_hdr: HdrMetadata::default(),
                 headers: Vec::new(),
                 send_headers: true,
                 out_buffer: None,
@@ -890,41 +870,54 @@ impl MfVideoDecoder {
         }
     }
 
-    /// Parameter sets from the configuration record, as Annex B.
+    /// What the container says of an H.264 or HEVC stream: its parameter
+    /// sets, as Annex B, and how its packets are put together.
     fn parse_config(&mut self, track: &VideoTrackInfo) {
-        let extra = &track.extra_data;
-        if extra.is_empty() || bitstream::looks_like_annexb(extra) {
-            // Annex B extradata (TS, some MKV): already in-band or usable as is.
-            if bitstream::looks_like_annexb(extra) {
-                self.headers = extra.clone();
-                if let Some(gate) = self.pre_roll.as_mut() {
-                    gate.observe_config(bitstream::split_annexb_nals(extra));
-                }
-            }
+        if !matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc) {
             return;
         }
-        let sets: Vec<Vec<u8>> = match track.codec {
-            VideoCodec::H264 => match AvccConfig::parse(extra) {
-                Ok(cfg) => {
-                    self.nal_length_size = cfg.nal_length_size;
-                    cfg.sps.into_iter().chain(cfg.pps).collect()
-                }
-                Err(_) => Vec::new(),
-            },
-            VideoCodec::Hevc => match HvccConfig::parse(extra) {
-                Ok(cfg) => {
-                    self.nal_length_size = cfg.nal_length_size;
-                    cfg.parameter_sets()
-                }
-                Err(_) => Vec::new(),
-            },
-            _ => Vec::new(),
+        let units = match TrackUnits::of(track) {
+            Ok(units) => units,
+            Err(e) => {
+                log::warn!("mf: configuration record ignored ({e})");
+                return;
+            }
         };
-        let refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+        self.nal_length_size = units.nal_length_size;
         if let Some(gate) = self.pre_roll.as_mut() {
-            gate.observe_config(refs.iter().copied());
+            gate.observe_config(units.units());
         }
-        self.headers = bitstream::avcc_to_annexb_from(&refs);
+        for nal in &units.nals {
+            self.take_light(nal);
+        }
+        let hevc = track.codec == VideoCodec::Hevc;
+        self.headers = units.annexb(|nal| match nal.first() {
+            Some(b) if hevc => matches!((b >> 1) & 0x3f, 32..=34),
+            Some(b) => matches!(b & 0x1f, 7 | 8),
+            None => false,
+        });
+    }
+
+    /// Notes what a unit says of the stream's light: the decoder's output
+    /// type leaves some of it out.
+    fn take_light(&mut self, nal: &[u8]) {
+        let Some(&first) = nal.first() else {
+            return;
+        };
+        let message = match (&self.codec, first & 0x1f, (first >> 1) & 0x3f) {
+            (VideoCodec::H264, 7, _) | (VideoCodec::Hevc, _, 33) => {
+                // (The message comes again behind it, if it still holds.)
+                self.sei_hdr.preferred_transfer = None;
+                return;
+            }
+            (VideoCodec::H264, 6, _) => nal.get(1..),
+            (VideoCodec::Hevc, _, 39 | 40) => nal.get(2..),
+            _ => None,
+        };
+        if let Some(ebsp) = message {
+            let hdr = bitstream::sei_hdr_metadata_from_ebsp(ebsp);
+            self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+        }
     }
 
     fn set_input_type(&self, track: &VideoTrackInfo, subtype: GUID) -> Result<()> {
@@ -1087,27 +1080,17 @@ impl MfVideoDecoder {
     /// B) or 4-byte length-prefixed (rewritten in the MF buffer), so only
     /// the copy into the MF buffer remains. `None` when a seek pre-roll
     /// drops the access unit.
-    fn input_bytes<'a>(&mut self, packet: &'a Packet) -> Result<Option<(bool, Body<'a>)>> {
+    fn input_bytes<'a>(&mut self, packet: &'a Packet) -> Result<Option<(bool, AnnexB<'a>)>> {
         match self.codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
                 let mut scan = AuScan::default();
-                let body = if bitstream::looks_like_annexb(&packet.data) {
+                let body = AnnexB::of(&packet.data, self.nal_length_size)?;
+                body.for_each(|nal| {
                     if let Some(gate) = self.pre_roll.as_mut() {
-                        bitstream::for_each_annexb_nal(&packet.data, |n| gate.scan(&mut scan, n));
+                        gate.scan(&mut scan, nal);
                     }
-                    Body::Bytes(Cow::Borrowed(packet.data.as_slice()))
-                } else if self.nal_length_size == 4 && bitstream::walk_avcc4(&packet.data, |_| {}) {
-                    if let Some(gate) = self.pre_roll.as_mut() {
-                        bitstream::walk_avcc4(&packet.data, |n| gate.scan(&mut scan, n));
-                    }
-                    Body::Len4(&packet.data)
-                } else {
-                    let annexb = bitstream::avcc_to_annexb(&packet.data, self.nal_length_size)?;
-                    if let Some(gate) = self.pre_roll.as_mut() {
-                        bitstream::for_each_annexb_nal(&annexb, |n| gate.scan(&mut scan, n));
-                    }
-                    Body::Bytes(Cow::Owned(annexb))
-                };
+                    self.take_light(nal);
+                });
                 let headers = self.send_headers && !self.headers.is_empty();
                 self.send_headers = false;
                 if !headers
@@ -1122,7 +1105,7 @@ impl MfVideoDecoder {
             }
             _ => Ok(Some((
                 false,
-                Body::Bytes(Cow::Borrowed(packet.data.as_slice())),
+                AnnexB::Bytes(Cow::Borrowed(packet.data.as_slice())),
             ))),
         }
     }
@@ -1155,7 +1138,7 @@ impl MfVideoDecoder {
 
     /// One input sample: `prefix` then `body`, copied straight into the
     /// locked MF buffer.
-    fn make_sample(&self, prefix: &[u8], body: &Body<'_>, packet: &Packet) -> Result<IMFSample> {
+    fn make_sample(&self, prefix: &[u8], body: &AnnexB<'_>, packet: &Packet) -> Result<IMFSample> {
         let total = prefix.len() + body.len();
         let len =
             u32::try_from(total).map_err(|_| PlayerError::HwDec("packet too large".into()))?;
@@ -1169,14 +1152,7 @@ impl MfVideoDecoder {
                 .map_err(|e| hwdec_err("IMFMediaBuffer::Lock", e))?;
             let dst = std::slice::from_raw_parts_mut(ptr, total);
             dst[..prefix.len()].copy_from_slice(prefix);
-            match body {
-                Body::Bytes(b) => dst[prefix.len()..].copy_from_slice(b),
-                Body::Len4(b) => {
-                    dst[prefix.len()..].copy_from_slice(b);
-                    let rewritten = bitstream::avcc4_to_annexb_in_place(&mut dst[prefix.len()..]);
-                    debug_assert!(rewritten, "walk_avcc4 accepted the packet");
-                }
-            }
+            body.write(&mut dst[prefix.len()..]);
             let _ = buffer.Unlock();
             buffer
                 .SetCurrentLength(len)
@@ -1881,13 +1857,16 @@ impl MfVideoDecoder {
         } else {
             ColorSpace::Bt709
         };
-        let mut color = out.signal.or(&self.track_signal).resolve(guess);
+        let said = ColorSignal {
+            hdr_metadata: self.sei_hdr,
+            ..Default::default()
+        };
+        let color = out.signal.or(&said).or(&self.track_signal).resolve(guess);
         if self.dolby_vision_p5 {
-            color.color_space = ColorSpace::DolbyVisionIpt;
-            color.transfer = TransferFunction::Pq;
-            color.color_range = ColorRange::Full;
+            color.dolby_vision_ipt()
+        } else {
+            color
         }
-        color
     }
 }
 
@@ -2138,7 +2117,7 @@ fn output_signal(mt: &IMFMediaType) -> ColorSignal {
 /// Whether the stream is (or is likely) 10-bit: HDR / BT.2020 signalling,
 /// Dolby Vision Profile 5, or a 10-bit configuration record.
 fn wants_10bit(track: &VideoTrackInfo) -> bool {
-    if track.dolby_vision_profile == Some(5)
+    if track.dolby_vision_ipt()
         || matches!(
             track.transfer,
             Some(TransferFunction::Pq | TransferFunction::Hlg)
@@ -2148,8 +2127,7 @@ fn wants_10bit(track: &VideoTrackInfo) -> bool {
         return true;
     }
     match track.codec {
-        VideoCodec::Hevc => HvccConfig::parse(&track.extra_data)
-            .is_ok_and(|c| c.bit_depth_luma_minus8 > 0 || c.general_profile_idc == 2),
+        VideoCodec::Hevc => TrackUnits::of(track).is_ok_and(|units| units.ten_bit),
         VideoCodec::Av1 => Av1Config::parse(&track.extra_data).is_ok_and(|c| c.bit_depth() > 8),
         // ISO-BMFF vpcC (version 1): bitDepth in the high nibble of byte 6.
         VideoCodec::Vp9 => {

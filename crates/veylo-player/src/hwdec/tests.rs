@@ -168,6 +168,7 @@ fn track(w: u32, h: u32, extra_data: Vec<u8>, nal_length_size: u8) -> VideoTrack
         sar: (1, 1),
         rotation_deg: 0,
         dolby_vision_profile: None,
+        dolby_vision_base: None,
     }
 }
 
@@ -555,6 +556,59 @@ fn recovers_at_open_gop_i_frame() {
         "frames after the recovery point are contiguous to the end"
     );
     assert_frames_match("open-gop-seek", &got, &want[first..], w, h);
+}
+
+/// A stream without whole intra pictures but the first: a column of intra
+/// blocks moves over the P pictures, and an SEI recovery point says from
+/// where on they are right. A start there shows them from then on, and
+/// nothing before.
+#[test]
+fn starts_where_a_stream_refreshes_itself() {
+    if !ready() {
+        return;
+    }
+    for bframes in [0, 2] {
+        let (w, h) = (320, 240);
+        let mut files = TempFiles(Vec::new());
+        let x264 = format!("aud=1:intra-refresh=1:keyint=30:min-keyint=30:bframes={bframes}");
+        let args = ["-profile:v", "high", "-x264-params", &x264];
+        let (stream, want) = make_clip(w, h, 3.0, &args, &mut files);
+        let aus = access_units(&stream);
+        let recovers = |au: &Vec<&[u8]>| {
+            let sei = au.iter().filter(|n| n[0] & 0x1f == 6);
+            sei.filter_map(|n| bitstream::h264::recovery_frame_cnt(&n[1..])).next()
+        };
+        let found = aus.iter().enumerate().skip(1).find_map(|(i, au)| Some((i, recovers(au)?)));
+        let Some((start, count)) = found.filter(|_| aus.iter().skip(1).all(|au| !is_idr(au))) else {
+            skip("encoder does not refresh bit by bit");
+            return;
+        };
+        let packets: Vec<Packet> = aus
+            .iter()
+            .enumerate()
+            .map(|(i, au)| packet(bitstream::avcc_to_annexb_from(au), i, recovers(au).is_some()))
+            .collect();
+        let Some(mut dec) = open_decoder(&track(w, h, Vec::new(), 0)) else {
+            return;
+        };
+        dec.decode(&packets[0]).unwrap();
+        dec.reset().unwrap();
+        let mut got = dec.decode(&packets[start]).unwrap();
+        assert!(got.is_empty() && dec.refreshing());
+        for p in &packets[start + 1..] {
+            got.extend(dec.decode(p).unwrap());
+        }
+        assert!(!dec.refreshing());
+        got.extend(dec.flush().unwrap());
+        let first = want.iter().position(|f| *f == nv12_bytes(&got[0]));
+        let first = first.expect("the first picture shown is one of the film's");
+        assert!(first >= start + count as usize, "{first} from {start} on, {count} later");
+        // (The count is of reference pictures: up to so many others are between two.)
+        let most = count as usize * (1 + bframes) + 3;
+        assert!(first <= start + most, "{first} from {start} on, {count} later");
+        assert_eq!(first + got.len(), want.len());
+        assert_frames_match("refresh", &got, &want[first..], w, h);
+    }
 }
 
 /// Both readback paths (vaDeriveImage and vaCreateImage + vaGetImage)
@@ -1107,6 +1161,38 @@ fn hevc_recovers_at_open_gop_cra() {
     );
 }
 
+/// One picture in the middle of a long group is lost: only what is made
+/// from it is off, and the film goes on.
+#[test]
+fn hevc_a_lost_picture_does_not_stop_the_film() {
+    if !hevc_ready() {
+        return;
+    }
+    let (w, h) = (320, 240);
+    let mut files = TempFiles(Vec::new());
+    let (stream, want) = make_hevc_clip(
+        w,
+        h,
+        2.0,
+        false,
+        "bframes=0:keyint=60:min-keyint=60:scenecut=0",
+        None,
+        &mut files,
+    );
+    let mut packets = annexb_packets(&hevc_access_units(&stream));
+    let Some(mut dec) = open_decoder(&hevc_track(w, h, Vec::new(), 0)) else {
+        return;
+    };
+    packets.remove(5);
+    let got = decode_all(dec.as_mut(), &packets);
+    assert_eq!(got.len(), want.len() - 1);
+    for (i, frame) in got.iter().take(5).enumerate() {
+        assert!(frame_bytes(frame) == want[i], "picture {i} came before the loss");
+    }
+    let after = &frame_bytes(&got[5]);
+    assert!(after != &want[6], "it was made from another picture");
+}
+
 /// 8-bit stream signalling BT.2020 / HLG: the VUI reaches the frames.
 /// Also checks both readback paths and the hvcC record built from the
 /// Annex B parameter sets with length-prefixed packets.
@@ -1330,7 +1416,7 @@ fn dolby_vision_ipt_colour_overrides_the_vui() {
         sar: (4, 3),
         rotation_deg: 90,
     };
-    let dv = super::vaapi_hevc::dolby_vision_ipt_color(vui);
+    let dv = vui.dolby_vision_ipt();
     assert_eq!(
         (dv.color_space, dv.transfer, dv.color_range),
         (

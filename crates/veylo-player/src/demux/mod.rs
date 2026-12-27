@@ -429,6 +429,12 @@ pub(crate) fn dovi_profile(record: &[u8]) -> Option<u8> {
     record.get(2).map(|b| (b >> 1) & 0x7F)
 }
 
+/// What the base layer is without Dolby Vision, from the same record body
+/// (`dv_bl_signal_compatibility_id`, the four bits after the layers).
+pub(crate) fn dovi_base(record: &[u8]) -> Option<u8> {
+    record.get(4).map(|b| b >> 4)
+}
+
 /// Video codec and Dolby Vision profile of one RFC 6381 codec string
 /// naming a Dolby Vision sample entry (`dvh1.05.06`: profile 5, level 6;
 /// `dav1.10.09`; `dvav.09.05`). Dolby Vision plays through its base layer,
@@ -475,14 +481,22 @@ pub(crate) fn reduce_ratio(num: u64, den: u64) -> (u32, u32) {
     (n.max(1) as u32, d.max(1) as u32)
 }
 
-/// NAL length prefix size from an `avcC` record (defaults to 4).
+/// NAL length prefix size from an `avcC` record: 4 without one, 0 (start
+/// codes) where Annex B parameter sets stand in its place.
 pub(crate) fn avcc_nal_length_size(avcc: &[u8]) -> u8 {
-    avcc.get(4).map_or(4, |b| (b & 0x03) + 1)
+    record_length_size(avcc, 4)
 }
 
-/// NAL length prefix size from an `hvcC` record (defaults to 4).
+/// NAL length prefix size from an `hvcC` record, likewise.
 pub(crate) fn hvcc_nal_length_size(hvcc: &[u8]) -> u8 {
-    hvcc.get(21).map_or(4, |b| (b & 0x03) + 1)
+    record_length_size(hvcc, 21)
+}
+
+fn record_length_size(record: &[u8], at: usize) -> u8 {
+    if crate::bitstream::looks_like_annexb(record) {
+        return 0;
+    }
+    record.get(at).map_or(4, |b| (b & 0x03) + 1)
 }
 
 /// Parsed FLAC STREAMINFO essentials.
@@ -936,6 +950,10 @@ mod tests {
     fn nal_length_sizes() {
         assert_eq!(avcc_nal_length_size(&[1, 0x64, 0, 0x1F, 0xFF]), 4);
         assert_eq!(avcc_nal_length_size(&[1, 0x64, 0, 0x1F, 0xFD]), 2);
+        assert_eq!(avcc_nal_length_size(&[]), 4);
+        // Annex B parameter sets, as some Matroska files have them.
+        assert_eq!(avcc_nal_length_size(&[0, 0, 0, 1, 0x67, 0x64]), 0);
+        assert_eq!(hvcc_nal_length_size(&[&[0, 0, 1, 0x40][..], &[9; 30]].concat()), 0);
         let mut hvcc = [0u8; 23];
         hvcc[21] = 0x0F;
         assert_eq!(hvcc_nal_length_size(&hvcc), 4);

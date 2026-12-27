@@ -5722,7 +5722,7 @@ impl Worker {
         if !silent {
             self.silent_hw.restart();
         } else if watched
-            && self.video_dec.is_some()
+            && self.video_dec.as_ref().is_some_and(|d| !d.refreshing())
             && self
                 .silent_hw
                 .on_silent_packet(packet.is_keyframe, shown, Instant::now())
@@ -7279,6 +7279,7 @@ mod tests {
                     sar: (1, 1),
                     rotation_deg: 0,
                     dolby_vision_profile: None,
+                    dolby_vision_base: None,
                 }),
                 audio: Some(audio(2)),
                 audio_tracks: vec![audio(2), audio(4)],
@@ -9840,6 +9841,7 @@ mod tests {
             sar: (64, 45),
             rotation_deg: 90,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         };
         let mut plain = cpu_frame(0.0);
         plain.color_range = crate::ColorRange::Limited;
@@ -11512,6 +11514,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 

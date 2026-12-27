@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{
-    avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
+    avcc_nal_length_size, capped_len, dovi_base, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
     hvcc_nal_length_size, make_aac_config, reduce_ratio,
 };
 use crate::{
@@ -549,6 +549,7 @@ struct TrackEntry {
     display_unit: u64,
     colour: Colour,
     dolby_vision_profile: Option<u8>,
+    dolby_vision_base: Option<u8>,
     /// Frame content encodings, in decoding order.
     encodings: Vec<Encoding>,
     unsupported_encoding: bool,
@@ -801,7 +802,10 @@ fn parse_track_entry(b: &[u8]) -> TrackEntry {
                 // Early muxers named the mapping without a `BlockAddIDType`.
                 let named_dovi = kind == 0 && dovi_mapping_name(name);
                 if kind == DVCC || kind == DVVC || kind == DVWC || named_dovi {
-                    t.dolby_vision_profile = dovi_profile(extra).or(t.dolby_vision_profile);
+                    if let Some(profile) = dovi_profile(extra) {
+                        t.dolby_vision_profile = Some(profile);
+                        t.dolby_vision_base = dovi_base(extra);
+                    }
                 }
             }
             CONTENT_ENCODINGS => {
@@ -1536,6 +1540,7 @@ impl MkvDemuxer {
                 sar: track_sar(&t),
                 rotation_deg: 0,
                 dolby_vision_profile: t.dolby_vision_profile,
+                dolby_vision_base: t.dolby_vision_base,
             });
             video = Some(Selected {
                 number: t.number,

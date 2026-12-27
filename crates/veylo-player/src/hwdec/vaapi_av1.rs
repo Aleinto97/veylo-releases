@@ -20,15 +20,14 @@ use super::vaapi_hevc::readback_name;
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::av1::Av1ColorConfig;
 use crate::bitstream::av1::{
-    parse_metadata_hdr, split_obus, Av1Config, Av1FrameHeader, Av1Parser, Av1SequenceHeader,
-    Av1TileGroup, KEY_FRAME, LAST_FRAME, MAX_SEGMENTS, NUM_REF_FRAMES, OBU_FRAME, OBU_FRAME_HEADER,
+    split_obus, Av1Config, Av1FrameHeader, Av1Parser, Av1SequenceHeader, Av1TileGroup, KEY_FRAME, LAST_FRAME, MAX_SEGMENTS, NUM_REF_FRAMES, OBU_FRAME, OBU_FRAME_HEADER,
     OBU_METADATA, OBU_REDUNDANT_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER,
     OBU_TILE_GROUP, REFS_PER_FRAME,
 };
-use crate::bitstream::{ColorSignal, PictureColor};
+use crate::bitstream::{ColorSignal, PictureColor, StreamLight};
 use crate::{
-    HdrMetadata, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
-    VideoTrackInfo, ZeroCopyFrame,
+    Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
+    ZeroCopyFrame,
 };
 
 /// VA objects for one profile / bit depth / maximum frame size.
@@ -408,8 +407,11 @@ pub struct VaapiAv1Decoder {
     available_profiles: Vec<VAProfile>,
     /// Container-level colour, HDR metadata, aspect ratio and rotation.
     track_signal: ColorSignal,
-    /// HDR metadata from `OBU_METADATA` (CLL / MDCV), newest per field.
-    obu_hdr: HdrMetadata,
+    /// What the metadata OBUs said so far.
+    light: StreamLight,
+    /// The biggest layer yet of the temporal unit being read, where the
+    /// stream has several: only the last one is shown (7.18.1).
+    layer: Option<OutPicture>,
     zc: ZeroCopy,
     display: Display,
 }
@@ -460,7 +462,8 @@ impl VaapiAv1Decoder {
             skipped_decodes: 0,
             available_profiles,
             track_signal: ColorSignal::from_track(track),
-            obu_hdr: HdrMetadata::default(),
+            light: StreamLight::default(),
+            layer: None,
             zc,
             display,
         };
@@ -501,11 +504,11 @@ impl VaapiAv1Decoder {
                 Ok(false) => {}
                 Err(e) => log::warn!("ignoring AV1 sequence header: {e}"),
             },
-            OBU_METADATA => match parse_metadata_hdr(payload) {
-                Ok(Some(hdr)) => self.obu_hdr = hdr.merge_fallback(&self.obu_hdr),
-                Ok(None) => {}
-                Err(e) => log::debug!("ignoring AV1 metadata OBU: {e}"),
-            },
+            OBU_METADATA => {
+                if let Err(e) = self.light.take_av1(payload) {
+                    log::debug!("ignoring AV1 metadata OBU: {e}");
+                }
+            }
             _ => {}
         }
     }
@@ -525,6 +528,7 @@ impl VaapiAv1Decoder {
         }
         self.slots = [None; NUM_REF_FRAMES];
         self.pending = None;
+        self.layer = None;
         // Exported dma-bufs keep their own storage; nothing to hold back.
         self.zc.release_all();
         // A new session (size, bit depth, fourcc) can favour the other
@@ -650,9 +654,11 @@ impl VaapiAv1Decoder {
             .ok_or_else(|| hw_err("no VA session for the AV1 frame"))?;
         let slots = &self.slots;
         let pending_target = self.pending.as_ref().and_then(|p| p.target);
+        let layer = self.layer.map(|l| l.surface);
         self.zc
             .pick_free(&session.surfaces, |s| {
                 Some(s) == also_busy
+                    || Some(s) == layer
                     || slots
                         .iter()
                         .flatten()
@@ -671,7 +677,7 @@ impl VaapiAv1Decoder {
             .map(|s| s.color.color_signal())
             .unwrap_or_default();
         ColorSignal {
-            hdr_metadata: self.obu_hdr,
+            hdr_metadata: self.light.metadata,
             ..seq_signal
         }
         .or(&self.track_signal)
@@ -717,11 +723,7 @@ impl VaapiAv1Decoder {
                 return Ok(());
             }
             self.parser.finish_frame(&hdr);
-            if !below_seek_floor(self.seek_floor, pts_secs) {
-                let pic = self.out_picture(&slot, pts_secs);
-                out.push(self.emit(pic)?);
-            }
-            return Ok(());
+            return self.show(&slot, pts_secs, out);
         }
         let mut pending = PendingFrame {
             hdr,
@@ -848,8 +850,27 @@ impl VaapiAv1Decoder {
         }
         // Every frame is decoded even before the seek floor (references,
         // CDFs and motion fields carry over); only output is skipped.
-        if hdr.show_frame && !below_seek_floor(self.seek_floor, frame.pts_secs) {
-            let pic = self.out_picture(&target, frame.pts_secs);
+        if hdr.show_frame {
+            self.show(&target, frame.pts_secs, out)?;
+        }
+        Ok(())
+    }
+
+    /// Hands a picture out, unless nobody sees it; one of several layers
+    /// waits for the end of its temporal unit.
+    fn show(
+        &mut self,
+        slot: &SlotSurfaces,
+        pts_secs: f64,
+        out: &mut Vec<Decoded>,
+    ) -> Result<()> {
+        if below_seek_floor(self.seek_floor, pts_secs) {
+            return Ok(());
+        }
+        let pic = self.out_picture(slot, pts_secs);
+        if self.parser.seq.as_ref().is_some_and(|s| s.spatial_layers() > 1) {
+            self.layer = Some(pic);
+        } else {
             out.push(self.emit(pic)?);
         }
         Ok(())
@@ -985,6 +1006,9 @@ impl VaapiAv1Decoder {
                 OBU_TILE_GROUP => self.tile_group(obu.payload, &mut out)?,
                 _ => {}
             }
+        }
+        if let Some(layer) = self.layer.take() {
+            out.push(self.emit(layer)?);
         }
         Ok(out)
     }
@@ -1272,6 +1296,7 @@ impl VideoDecoder for VaapiAv1Decoder {
         self.parser.reset();
         self.slots = [None; NUM_REF_FRAMES];
         self.pending = None;
+        self.layer = None;
         self.need_keyframe = true;
         self.seek_floor = None;
         Ok(())

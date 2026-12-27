@@ -72,7 +72,9 @@ use crate::bitstream::av1::Av1Config;
 use crate::bitstream::dovi_rpu;
 use crate::bitstream::hevc::HvccConfig;
 use crate::decoders::AndroidDecoder;
-use crate::bitstream::{self, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
+use crate::bitstream::{
+    self, packet_nals, AuScan, ColorSignal, NalCodec, PictureColor, PreRollGate, TrackUnits,
+};
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
     TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
@@ -774,7 +776,6 @@ const H264_NAL_PPS: u8 = 8;
 const HEVC_NAL_VPS: u8 = 32;
 const HEVC_NAL_SPS: u8 = 33;
 const HEVC_NAL_PPS: u8 = 34;
-const HEVC_NAL_PREFIX_SEI: u8 = 39;
 
 fn h264_type(nal: &[u8]) -> u8 {
     nal.first().map_or(0, |b| b & 0x1f)
@@ -866,45 +867,14 @@ fn csd_from_nals(kind: Kind, nals: &[&[u8]]) -> Option<Csd> {
 /// parameter sets arrive in band.
 fn csd_from_track(kind: Kind, track: &VideoTrackInfo) -> Result<(Option<Csd>, u8)> {
     let extra = &track.extra_data;
-    let track_nls = match track.nal_length_size {
-        n @ (1 | 2 | 4) => n,
-        _ => 0,
-    };
     match kind {
-        Kind::H264 | Kind::Hevc if extra.is_empty() => Ok((None, track_nls)),
-        Kind::H264 | Kind::Hevc if bitstream::looks_like_annexb(extra) => {
-            // Some Matroska muxers store Annex B parameter sets.
-            let nals = bitstream::split_annexb_nals(extra);
-            Ok((csd_from_nals(kind, &nals), track_nls))
-        }
-        Kind::H264 => {
-            let cfg = AvccConfig::parse(extra)?;
-            let nals: Vec<&[u8]> = cfg
-                .sps
-                .iter()
-                .chain(cfg.pps.iter())
-                .map(Vec::as_slice)
-                .collect();
-            let mut csd = csd_from_nals(kind, &nals);
+        Kind::H264 | Kind::Hevc => {
+            let units = TrackUnits::of(track)?;
+            let mut csd = csd_from_nals(kind, &units.units());
             if let Some(csd) = csd.as_mut() {
-                csd.ten_bit |= matches!(cfg.profile_indication, 110 | 122 | 244);
+                csd.ten_bit |= units.ten_bit;
             }
-            Ok((csd, cfg.nal_length_size))
-        }
-        Kind::Hevc => {
-            let cfg = HvccConfig::parse(extra)?;
-            let mut nals: Vec<Vec<u8>> = cfg.parameter_sets();
-            for array in &cfg.arrays {
-                if array.nal_unit_type == HEVC_NAL_PREFIX_SEI {
-                    nals.extend(array.nalus.iter().cloned());
-                }
-            }
-            let refs: Vec<&[u8]> = nals.iter().map(Vec::as_slice).collect();
-            let mut csd = csd_from_nals(kind, &refs);
-            if let Some(csd) = csd.as_mut() {
-                csd.ten_bit |= cfg.bit_depth_luma_minus8 > 0 || cfg.general_profile_idc == 2;
-            }
-            Ok((csd, cfg.nal_length_size))
+            Ok((csd, units.nal_length_size))
         }
         Kind::Av1 => {
             let csd = match Av1Config::parse(extra) {
@@ -923,26 +893,12 @@ fn csd_from_track(kind: Kind, track: &VideoTrackInfo) -> Result<(Option<Csd>, u8
 
 /// Whether the stream wants a 10-bit capable decoder (and P010 output).
 fn wants_ten_bit(track: &VideoTrackInfo, csd: Option<&Csd>) -> bool {
-    track.dolby_vision_profile == Some(5)
+    track.dolby_vision_ipt()
         || matches!(
             track.transfer,
             Some(TransferFunction::Pq | TransferFunction::Hlg)
         )
         || csd.is_some_and(|c| c.ten_bit)
-}
-
-/// NAL units of one packet: length-prefixed when the stream has a NAL
-/// length size, Annex B otherwise or when the length walk fails on data
-/// that starts with a start code.
-fn packet_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
-    if nal_length_size == 0 {
-        return Ok(bitstream::split_annexb_nals(data));
-    }
-    match bitstream::split_avcc_nals(data, nal_length_size) {
-        Ok(nals) => Ok(nals),
-        Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-        Err(e) => Err(e),
-    }
 }
 
 /// The access unit holds a random access point (IDR / IRAP picture).
@@ -2409,6 +2365,21 @@ impl MediaCodecDecoder {
         }
     }
 
+    /// The colours of a picture of `height` rows: what the codec says of its
+    /// output, the stream's own messages over that, then the container.
+    fn picture_color(&self, height: u32) -> PictureColor {
+        let signal = ColorSignal {
+            hdr_metadata: self.sei_hdr,
+            ..self.signal
+        };
+        let color = signal.or(&self.track_signal).resolve(guess_color_space(height));
+        if self.track.dolby_vision_ipt() {
+            color.dolby_vision_ipt()
+        } else {
+            color
+        }
+    }
+
     /// Reads what a packet says about its stream before a decoder is chosen
     /// for it. `false`: nothing can begin with it, and it is left out.
     fn begins_with(&mut self, packet: &Packet) -> bool {
@@ -2433,6 +2404,10 @@ impl MediaCodecDecoder {
         }
         if self.codec.is_none() {
             self.direct.rpu = dovi_rpu::has_rpu(nals);
+        }
+        if nals.iter().any(|n| hevc_type(n) == HEVC_NAL_SPS) {
+            // (The message comes again behind it, if it still holds.)
+            self.sei_hdr.preferred_transfer = None;
         }
         for nal in nals {
             if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
@@ -2954,16 +2929,7 @@ impl MediaCodecDecoder {
                 if ten_bit { 10 } else { 8 }
             );
         }
-        let mut color = self
-            .signal
-            .or(&self.track_signal)
-            .resolve(guess_color_space(vis_h));
-        color.hdr_metadata = self.sei_hdr.merge_fallback(&self.track.hdr_metadata);
-        if self.track.dolby_vision_profile == Some(5) {
-            color.color_space = ColorSpace::DolbyVisionIpt;
-            color.transfer = TransferFunction::Pq;
-            color.color_range = ColorRange::Full;
-        }
+        let color = self.picture_color(vis_h);
         let (format, fourcc) = if ten_bit {
             (PixelFormat::P010, super::DRM_FORMAT_P010)
         } else {
@@ -3103,16 +3069,7 @@ impl MediaCodecDecoder {
         let buf = unsafe { std::slice::from_raw_parts(ptr.cast_const(), cap) };
         let (format, y_plane, y_stride, uv_plane, uv_stride) = pack_frame(&buf[offset..], &planes)?;
         let height = planes.visible.height as u32;
-        let mut color = self
-            .signal
-            .or(&self.track_signal)
-            .resolve(guess_color_space(height));
-        color.hdr_metadata = self.sei_hdr.merge_fallback(&self.track.hdr_metadata);
-        if self.track.dolby_vision_profile == Some(5) {
-            color.color_space = ColorSpace::DolbyVisionIpt;
-            color.transfer = TransferFunction::Pq;
-            color.color_range = ColorRange::Full;
-        }
+        let color = self.picture_color(height);
         frames.push(Out::Cpu(VideoFrame {
             width: planes.visible.width as u32,
             height,
@@ -3420,7 +3377,7 @@ impl MediaCodecDecoder {
     fn reader_possible(&self) -> bool {
         android_image::gpu_import_allowed()
             && !self.surface_refused
-            && (self.track.dolby_vision_profile != Some(5) || android_image::yuv_target_supported())
+            && (!self.track.dolby_vision_ipt() || android_image::yuv_target_supported())
     }
 
     /// Whether zero-copy output is wanted and still possible, and a switch
@@ -3632,6 +3589,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 
