@@ -8,7 +8,8 @@
 //!
 //! On eframe's wgpu renderer (Direct3D 12, Vulkan, Metal; see `gpu.rs`) the
 //! picture goes through the player's wgpu colour pipeline instead
-//! (`presenter_wgpu.rs`): CPU pictures uploaded, the same colour handling.
+//! (`presenter_wgpu.rs`): CPU pictures uploaded, on Metal the decoder's
+//! read in place, the same colour handling.
 //!
 //! Where neither can draw (GLX without the wgpu renderer, no GPU pipeline at
 //! all) the presenter still takes frames and hands CPU pictures out as RGBA8
@@ -176,6 +177,12 @@ impl Renderer {
     fn warm_up(&mut self, _: TransferFunction) -> Result<(), String> {
         match *self {}
     }
+    fn release_pictures(&mut self) {
+        match *self {}
+    }
+    fn release_textures(&mut self) {
+        match *self {}
+    }
 }
 
 /// The renderer and the thread its GL context is current on.
@@ -223,6 +230,8 @@ struct Inner {
     /// The last draw was a paused picture tone-mapped before its dynamic
     /// peak came back: one more draw picks it up.
     redraw_wanted: bool,
+    /// The film is over: its textures go on the next frame, on the GL thread.
+    resting: bool,
     fallback_seq: u64,
     /// The system video layer and what it shows.
     #[cfg(target_os = "macos")]
@@ -289,8 +298,11 @@ impl Inner {
 #[derive(Clone)]
 pub struct VideoPresenter {
     inner: Arc<Mutex<Inner>>,
-    /// The next open asks for CPU pictures: zero-copy ones could not be drawn.
-    dmabuf_skip: Arc<std::sync::atomic::AtomicBool>,
+    /// Which film's pictures are taken: its number, from [`Self::reset_for_new_session`].
+    film: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether the next open asks for CPU pictures because zero-copy ones could not be drawn
+    /// ([`Copies`]).
+    copies: Arc<std::sync::atomic::AtomicU8>,
     software_gl: bool,
     dmabuf: bool,
     has_renderer: bool,
@@ -307,6 +319,18 @@ pub struct VideoPresenter {
     /// Android: HDR pictures the GPU draws go on the video layer (`presenter_android_hdr.rs`).
     #[cfg(target_os = "android")]
     hdr_layer: Arc<android_hdr::HdrLayer>,
+}
+
+/// What is known of drawing decoder pictures where they are, once that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copies {
+    No = 0,
+    /// The next open asks for CPU pictures.
+    NextOpen = 1,
+    /// This one did.
+    Tried = 2,
+    /// Which helped.
+    Always = 3,
 }
 
 /// The presenter of the open window, for the picture test (`picture_test.rs`).
@@ -357,7 +381,8 @@ impl VideoPresenter {
             thread: std::thread::current().id(),
         });
         Self {
-            dmabuf_skip: Arc::default(),
+            copies: Arc::default(),
+            film: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 renderer,
                 #[cfg(not(target_os = "android"))]
@@ -370,6 +395,7 @@ impl VideoPresenter {
                 settings: VideoRenderSettings::default(),
                 warm_up: None,
                 redraw_wanted: false,
+                resting: false,
                 fallback_seq: 0,
                 #[cfg(target_os = "macos")]
                 mac: mac_path::MacOutput::none(),
@@ -650,11 +676,15 @@ impl VideoPresenter {
     /// (there is none, or it failed), and the interface's renderer draws it.
     #[cfg(windows)]
     #[allow(clippy::result_large_err)] // the picture comes back as it was handed over
-    fn submit_under(&self, frame: EngineFrame) -> Result<bool, EngineFrame> {
+    fn submit_under(
+        &self,
+        frame: EngineFrame,
+        current: &dyn Fn() -> bool,
+    ) -> Result<bool, EngineFrame> {
         let Some(layer) = self.under.as_ref() else {
             return Err(frame);
         };
-        match layer.submit(frame) {
+        match layer.submit(frame, current) {
             under_path::Shown::Drawn { first, zero_copy } => {
                 let mut inner = self.lock();
                 let c = &mut inner.counters;
@@ -689,11 +719,13 @@ impl VideoPresenter {
         let synced = {
             let mut inner = self.lock();
             let inner = &mut *inner;
+            let takes_buffers = inner.wgpu.as_ref().is_some_and(|w| w.takes_buffers());
             inner.mac.sync(
                 (size.x, size.y),
                 &inner.settings,
                 &mut inner.frame,
                 &mut inner.fresh,
+                takes_buffers,
                 &mut inner.counters,
             )
         };
@@ -704,12 +736,11 @@ impl VideoPresenter {
         drop(synced);
     }
 
-    /// How the player screen wants the layer's picture: its fit mode, and whether every
-    /// picture should wake the UI (subtitles on: they change with the pictures). Returns
-    /// whether the fit changed (one more frame places the layer).
+    /// How the player screen wants the layer's picture: its fit mode. Returns whether that
+    /// changed (one more frame places the layer).
     #[cfg(target_os = "macos")]
-    pub fn set_under_layer_view(&self, fit: FitMode, frame_wakes: bool) -> bool {
-        self.lock().mac.set_view(fit, frame_wakes)
+    pub fn set_under_layer_view(&self, fit: FitMode) -> bool {
+        self.lock().mac.set_view(fit)
     }
 
     /// What the video output is, in words: the path, zero-copy or copied, HDR or tone-mapped,
@@ -734,6 +765,17 @@ impl VideoPresenter {
         });
         #[cfg(target_os = "macos")]
         return Some(presenter.lock().mac.display_summary());
+    }
+
+    /// Whether the display under the window shows HDR now, and the picture would go there as it is.
+    /// `None` before the window exists.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn shows_hdr() -> Option<bool> {
+        let presenter = Self::current()?;
+        #[cfg(windows)]
+        return Some(presenter.under.as_ref().is_some_and(|l| l.shows_hdr()));
+        #[cfg(target_os = "macos")]
+        return Some(presenter.lock().mac.shows_hdr());
     }
 
     /// Whether the picture leaves as HDR right now (never where the output is always SDR).
@@ -762,14 +804,39 @@ impl VideoPresenter {
     /// Zero-copy pictures of this source could not be drawn: the next open (a retry) asks the
     /// engine for CPU pictures instead, once.
     pub fn skip_dmabuf_once(&self) {
-        self.dmabuf_skip
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.set_copies(Copies::NextOpen);
     }
 
-    /// Whether this open should leave zero-copy out ([`Self::skip_dmabuf_once`]); clears it.
+    /// Whether this open should leave zero-copy out ([`Self::skip_dmabuf_once`]).
     pub fn take_dmabuf_skip(&self) -> bool {
-        self.dmabuf_skip
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        let now = self.copies();
+        self.set_copies(match now {
+            Copies::NextOpen => Copies::Tried,
+            Copies::Tried => Copies::No,
+            other => other,
+        });
+        matches!(now, Copies::NextOpen | Copies::Always)
+    }
+
+    /// A film opened with CPU pictures is on the screen. Where that was tried because zero-copy
+    /// ones could not be drawn, no film needs to fail first any more.
+    pub fn copies_drew(&self) {
+        if self.copies() == Copies::Tried {
+            eprintln!("veylo: decoder pictures cannot be drawn here: they are copied from now on");
+            self.set_copies(Copies::Always);
+        }
+    }
+
+    fn copies(&self) -> Copies {
+        match self.copies.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Copies::NextOpen,
+            2 => Copies::Tried,
+            3 => Copies::Always,
+            _ => Copies::No,
+        }
+    }
+    fn set_copies(&self, to: Copies) {
+        (self.copies).store(to as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether eframe's GL is a software rasteriser (llvmpipe, ...).
@@ -847,16 +914,28 @@ impl VideoPresenter {
         if inner.renderer.is_some() {
             inner.warm_up = Some(transfer);
         }
-        // One pipeline serves every transfer: build it before the first picture.
+        // One pipeline serves every transfer: build it before the first picture, on the interface's
+        // own thread. Not where a layer under the interface takes the pictures: should it refuse
+        // one, the pipeline is built then.
+        #[cfg(windows)]
+        let layered = self.under.as_ref().is_some_and(|layer| layer.usable());
+        #[cfg(target_os = "macos")]
+        let layered = inner.mac.prefers_layer();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+        let layered = false;
         #[cfg(not(target_os = "android"))]
-        if let Some(w) = inner.wgpu.as_mut() {
+        if let Some(w) = inner.wgpu.as_mut().filter(|_| !layered) {
             w.want_build();
         }
     }
 
     /// Drops the held picture (its decoder surface returns at once), forgets
-    /// the dynamic peak history and zeroes the counters.
-    pub fn reset_for_new_session(&self) {
+    /// the dynamic peak history and zeroes the counters. Returns the new
+    /// film's number: pictures of any other are refused from here on.
+    pub fn reset_for_new_session(&self) -> u64 {
+        // First of all: whoever looks at it does so with the lock below, so what the film before
+        // still hands over is refused, or goes with the rest.
+        let film = 1 + (self.film).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         #[cfg(windows)]
         if let Some(layer) = self.under.as_ref() {
             layer.end_session();
@@ -870,6 +949,9 @@ impl VideoPresenter {
             inner.counters = PresenterCounters::default();
             if let Some(p) = inner.renderer.as_mut() {
                 p.renderer.reset_dynamic_peak();
+                // The decoder's memory now (any thread may do that), the rest with the next frame.
+                p.renderer.release_pictures();
+                inner.resting = true;
             }
             #[cfg(not(target_os = "android"))]
             if let Some(w) = inner.wgpu.as_mut() {
@@ -883,6 +965,7 @@ impl VideoPresenter {
             old
         };
         drop(old);
+        film
     }
 
     pub fn counters(&self) -> PresenterCounters {
@@ -916,6 +999,34 @@ impl VideoPresenter {
         drop(old);
     }
 
+    /// Once after a film: what lets its textures go, as something to paint. Only a frame that is
+    /// being painted has the GL context.
+    pub fn rest(&self, rect: egui::Rect) -> Option<egui::PaintCallback> {
+        if !std::mem::take(&mut self.lock().resting) {
+            return None;
+        }
+        let inner = self.inner.clone();
+        let release = egui_glow::CallbackFn::new(move |_, _| {
+            let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+            // (Another film may have begun meanwhile.)
+            if inner.frame.is_none() {
+                if let Some(renderer) = inner.renderer.as_mut().and_then(Pinned::on_gl_thread) {
+                    renderer.release_textures();
+                }
+            }
+        });
+        Some(egui::PaintCallback {
+            rect,
+            callback: Arc::new(release),
+        })
+    }
+
+    /// Whether a picture of this film has been on the screen. (One that is only held may yet be
+    /// refused by the renderer: then the film opens again another way.)
+    pub fn has_shown(&self) -> bool {
+        self.under_layer_active() || self.counters().uploaded > 0
+    }
+
     /// Whether a picture is held (drawn on every repaint).
     pub fn has_frame(&self) -> bool {
         if self.under_layer_active() {
@@ -943,16 +1054,18 @@ impl VideoPresenter {
     /// frame thread). The picture held so far is dropped now, so a
     /// zero-copy one gives its surface back to the decoder at once. Returns
     /// whether the slot was empty or held an already drawn picture (i.e.
-    /// a repaint should be requested).
-    pub fn submit_frame(&self, frame: EngineFrame) -> bool {
+    /// a repaint should be requested). `film`: whose it is; one of a film
+    /// that is over is not taken.
+    pub fn submit_frame(&self, frame: EngineFrame, film: u64) -> bool {
+        let current = || self.film.load(std::sync::atomic::Ordering::Acquire) == film;
         #[cfg(windows)]
-        let frame = match self.submit_under(frame) {
+        let frame = match self.submit_under(frame, &current) {
             Ok(wake) => return wake,
             Err(frame) => frame,
         };
         // Android: an HDR picture goes on the video layer as HDR when the display shows it.
         #[cfg(target_os = "android")]
-        let frame = match self.hdr_layer.submit(frame) {
+        let frame = match self.hdr_layer.submit(frame, &current) {
             android_hdr::Shown::Drawn { first, zero_copy } => {
                 let stale = {
                     let mut inner = self.lock();
@@ -973,12 +1086,16 @@ impl VideoPresenter {
             }
             android_hdr::Shown::Refused(frame) => frame,
         };
-        // macOS: the system video layer takes the pictures it can show as they are; the rest
-        // comes back for the GPU path, copied out of its pixel buffer.
+        // macOS: the system video layer takes the pictures it can show as they are. The rest comes
+        // back for the GPU path, which reads a decoder's picture where it lies: nothing is done for
+        // one that is never drawn.
         #[cfg(target_os = "macos")]
         let frame = {
-            let (offer, stale) = {
+            let (offer, stale, copies) = {
                 let mut inner = self.lock();
+                if !current() {
+                    return false;
+                }
                 let inner = &mut *inner;
                 let offer = inner.mac.offer(frame, &inner.settings, &mut inner.counters);
                 let stale = match offer {
@@ -989,7 +1106,8 @@ impl VideoPresenter {
                     }
                     mac_path::Offer::Gpu(_) => None,
                 };
-                (offer, stale)
+                let takes_buffers = inner.wgpu.as_ref().is_some_and(|w| w.takes_buffers());
+                (offer, stale, !takes_buffers)
             };
             drop(stale);
             match offer {
@@ -998,7 +1116,7 @@ impl VideoPresenter {
                     drop(replaced);
                     return wake;
                 }
-                mac_path::Offer::Gpu(frame) => match mac_path::to_cpu(frame) {
+                mac_path::Offer::Gpu(frame) if copies => match mac_path::to_cpu(frame) {
                     Ok(frame) => frame,
                     Err(e) => {
                         let mut inner = self.lock();
@@ -1010,14 +1128,20 @@ impl VideoPresenter {
                         return false;
                     }
                 },
+                mac_path::Offer::Gpu(frame) => frame,
             }
         };
         let (old, wake) = {
             let mut inner = self.lock();
-            if !self.has_renderer && matches!(frame, EngineFrame::ZeroCopy(_)) {
+            if !current() {
+                (Some(frame), false)
+            } else if !self.has_renderer && matches!(frame, EngineFrame::ZeroCopy(_)) {
                 inner.counters.unsupported += 1;
                 (Some(frame), false)
             } else {
+                // (Together with the picture: the layer's stays until this one covers it.)
+                #[cfg(target_os = "macos")]
+                inner.mac.leave_layer();
                 let was_fresh = std::mem::replace(&mut inner.fresh, true);
                 if was_fresh && inner.frame.is_some() {
                     inner.counters.coalesced += 1;
@@ -1124,15 +1248,6 @@ impl VideoPresenter {
             rgba,
             display_aspect: aspect,
         })
-    }
-
-    /// [`Self::take_fallback_rgba`] at [`FALLBACK_MAX_WIDTH`], as
-    /// `(width, height, rgba)`.
-    // No caller: the player takes `FallbackPicture`s directly. Kept as the plain-tuple form.
-    #[allow(dead_code)]
-    pub fn fallback_cpu_rgba(&self) -> Option<(usize, usize, Vec<u8>)> {
-        self.take_fallback_rgba(FALLBACK_MAX_WIDTH)
-            .map(|p| (p.width, p.height, p.rgba))
     }
 
     /// Drops the GL renderer on the GL thread while its context is current
@@ -1270,9 +1385,9 @@ mod tests {
     #[test]
     fn fallback_counts_uploads_and_coalescing() {
         let p = VideoPresenter::new_unavailable();
-        assert!(p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 16, 128, 128))));
+        assert!(p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 16, 128, 128)), 0));
         // A second picture before the UI took the first: coalesced, no wake.
-        assert!(!p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 235, 128, 128))));
+        assert!(!p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 235, 128, 128)), 0));
         assert_eq!(p.counters().coalesced, 1);
         let pic = p.take_fallback_rgba(64).expect("new picture");
         assert_eq!((pic.width, pic.height), (4, 4));
@@ -1286,7 +1401,7 @@ mod tests {
             (1, 1, 1, 0)
         );
         // The slot was drained: the next picture wakes the UI again.
-        assert!(p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 16, 128, 128))));
+        assert!(p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 16, 128, 128)), 0));
         let pic = p.take_fallback_rgba(64).unwrap();
         assert_eq!(pic.seq, 2);
         assert_eq!(&pic.rgba[..4], &[0, 0, 0, 255]);
@@ -1300,7 +1415,7 @@ mod tests {
         let p = VideoPresenter::new_unavailable();
         let mut f = nv12(8, 4, 126, 128, 128);
         f.sar = (2, 1);
-        p.submit_frame(EngineFrame::Cpu(f));
+        p.submit_frame(EngineFrame::Cpu(f), 0);
         let pic = p.take_fallback_rgba(4).unwrap();
         assert_eq!((pic.width, pic.height), (4, 2));
         assert_eq!(pic.rgba.len(), 4 * 2 * 4);
@@ -1326,7 +1441,7 @@ mod tests {
         f.y_plane.truncate(3);
         assert!(cpu_path::frame_to_rgba(&f, 16, &VideoRenderSettings::default()).is_none());
         let p = VideoPresenter::new_unavailable();
-        p.submit_frame(EngineFrame::Cpu(f));
+        p.submit_frame(EngineFrame::Cpu(f), 0);
         assert!(p.take_fallback_rgba(16).is_none());
         assert_eq!(p.counters().import_failures, 1);
     }
@@ -1348,5 +1463,27 @@ mod tests {
         p.clone().skip_dmabuf_once();
         assert!(p.take_dmabuf_skip());
         assert!(!p.take_dmabuf_skip());
+    }
+
+    /// Regression: a film whose pictures could not be drawn counted as shown, so it was never
+    /// opened again another way; and one that needed that needed it for every film.
+    #[test]
+    fn copies_that_draw_are_asked_for_from_then_on() {
+        let p = VideoPresenter::new_unavailable();
+        assert!(!p.has_shown());
+        assert!(!p.take_dmabuf_skip());
+        // Tried, and it did not help: the next film has its chance.
+        p.skip_dmabuf_once();
+        assert!(p.take_dmabuf_skip());
+        assert!(!p.take_dmabuf_skip());
+        // A film that never needed it says nothing.
+        p.copies_drew();
+        assert!(!p.take_dmabuf_skip());
+        p.skip_dmabuf_once();
+        assert!(p.take_dmabuf_skip());
+        p.copies_drew();
+        for _ in 0..3 {
+            assert!(p.take_dmabuf_skip());
+        }
     }
 }

@@ -264,7 +264,7 @@ fn a_season_counts_as_what_one_of_its_episodes_is() {
     assert!(own.pack);
     assert_eq!(gb(&own, Some(10)), Some(80));
     assert_eq!(
-        picture_class(&own, episode_size(&own, Some(10)).unwrap()),
+        picture_class(&own, episode_size(&own, Some(10)).unwrap(), None),
         5
     );
 }
@@ -691,11 +691,11 @@ fn a_notice_is_no_answer_to_be_remembered() {
             &AutoplayContext::default(),
         ))
     };
-    assert_eq!(pick().debrid.as_deref(), Some("downloading"));
+    assert_eq!(pick().debrid.as_deref(), Some(NOTICE));
     let asked = came.load(Ordering::SeqCst);
-    assert!(asked >= 3, "asked again: {asked}");
+    assert_eq!(asked, 2, "asked again, once: it does not say that it comes");
     std::thread::sleep(FETCHING_PAUSE);
-    assert_eq!(pick().debrid.as_deref(), Some("downloading"));
+    assert_eq!(pick().debrid.as_deref(), Some(NOTICE));
     assert!(
         came.load(Ordering::SeqCst) > asked,
         "it may be there by now"
@@ -734,6 +734,255 @@ fn a_notice_is_no_episode_either() {
     let pick = run(pick_source_with(list, &ctx));
     assert!(pick.best.unwrap().filename.contains("EPISODE"));
     assert!(pick.rest.is_empty(), "{:?}", names(&pick.rest));
+}
+
+/// A service that is fetching the file, and a second one that refuses: the first is waited for.
+#[test]
+fn a_refusal_of_a_copy_does_not_call_off_the_fetching() {
+    let first = Mutex::new(None::<std::time::Instant>);
+    let (port, _) = serve(move |request, stream| {
+        let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+        let to = |clip: &str| {
+            format!("HTTP/1.1 302 Found\r\nLocation: /videos/{clip}.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        if path.starts_with("/videos/") {
+            let _ = stream.write_all(&answer("200 OK", "video/mp4", &[0; 9000]));
+            return;
+        }
+        if path == "/b" {
+            let _ = stream.write_all(to("failed_access_v2").as_bytes());
+            return;
+        }
+        let since = *(first.lock().unwrap()).get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < Duration::from_millis(900) {
+            let _ = stream.write_all(to("downloading_v2").as_bytes());
+            return;
+        }
+        let body = mkv("eng", 7200., false);
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-{}/20000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - 1,
+            body.len()
+        );
+        let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+    });
+    let copy = |path: &str, tag: &str| {
+        let mut one = stream(port, path, "Film.2020.2160p.HDR.WEB-DL-A.mkv", 20.);
+        one["name"] = json!(format!("[{tag}+] Add-on"));
+        source_of(&format!("addon {port}"), &one)
+    };
+    let list = vec![copy("/a", "RD"), copy("/b", "AD")];
+    assert_eq!(group_releases(&list, None).len(), 1);
+    let pick = run(pick_source_with(list, &AutoplayContext::default()));
+    assert!(pick.best.is_some(), "{:?}", pick.debrid);
+}
+
+/// What the service lacks, as the add-on says: asked for only where nothing it has is left, and no
+/// more than two of them, for each is fetched into the viewer's account.
+#[test]
+fn what_would_have_to_be_fetched_comes_last() {
+    let (port, asked) = debrid();
+    let film = |ready: u64, gb: u64, name: &str, mark: &str| {
+        let mut one = stream(
+            port,
+            &format!("/{ready}/eng/{}/{name}", gb * 1000),
+            name,
+            gb as f64,
+        );
+        one["name"] = json!(format!("[{mark}] Torrentio\n2160p"));
+        source_of(&format!("addon {port}"), &one)
+    };
+    for mark in ["RD download", "RD⏳", "RD⬇️"] {
+        assert!(film(0, 40, "a.mkv", mark).uncached, "{mark}");
+    }
+    assert!(!film(0, 40, "a.mkv", "RD+").uncached && !film(0, 40, "a.mkv", "RD⚡").uncached);
+    let mut list: Vec<Source> = (0..6)
+        .map(|i| {
+            let name = format!("Film.2020.2160p.HDR.WEB-DL-U{i}.mkv");
+            film(NEVER, 60 - i, &name, "RD download")
+        })
+        .collect();
+    let ready = "Film.2020.2160p.HDR.WEB-DL-READY.mkv";
+    list.push(film(0, 20, ready, "RD+"));
+    let ctx = AutoplayContext::default();
+    let order = play_order_with_ctx(&list, &ctx);
+    assert_eq!(order[0].filename, ready);
+    let pick = run(pick_source_with(order, &ctx));
+    assert_eq!(pick.best.unwrap().filename, ready);
+    // Nothing else is there: the best two are asked for, again and again.
+    list.pop();
+    let pick = run(pick_source_with(play_order_with_ctx(&list, &ctx), &ctx));
+    assert_eq!(pick.debrid.as_deref(), Some(FETCHING));
+    let asked = asked.lock().unwrap();
+    let begun: HashSet<&String> = asked.iter().filter(|a| a.contains("-U")).collect();
+    assert_eq!(begun.len(), 2, "{asked:?}");
+}
+
+// ------------------------------------------------------------------ streams of the web
+
+/// A film as a playlist, whose add-on says how large the film is.
+#[test]
+fn a_playlist_is_not_measured_by_the_films_size() {
+    let (port, _) = serve(|_, stream| {
+        let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Range: bytes 0-0/300\r\nContent-Length: 1\r\nConnection: close\r\n\r\n#";
+        let _ = stream.write_all(head.as_bytes());
+    });
+    let film = link(port, "/master.m3u8", "Film.2020.2160p.WEB-DL.mkv", 1.2);
+    let found = run(probe_one(film.clone(), None)).unwrap();
+    assert!(found.ok && found.debrid.is_none(), "{found:?}");
+    let pick = run(pick_source_with(vec![film], &AutoplayContext::default()));
+    let best = pick.best.unwrap();
+    assert_eq!(
+        best.size_bytes,
+        Some(1_200_000_000),
+        "the film's, as it was said"
+    );
+    // And one that nobody stated stays unknown.
+    let bare = json!({"title": "Film 1080p", "url": format!("http://127.0.0.1:{port}/b.m3u8")});
+    let bare = source_of(&format!("addon {port}"), &bare);
+    let pick = run(pick_source_with(vec![bare], &AutoplayContext::default()));
+    assert_eq!(pick.best.unwrap().size_bytes, None);
+}
+
+#[test]
+fn links_that_share_no_more_than_a_bare_name_are_no_copies() {
+    let web = |host: u8, name: &str, title: &str| {
+        let hints = json!({ "filename": name });
+        source_of(
+            "Web",
+            &json!({"title": title, "url": format!("https://h{host}.invalid/x"), "behaviorHints": hints}),
+        )
+    };
+    let bare: Vec<Source> = (0..3).map(|h| web(h, "master.m3u8", "Film")).collect();
+    assert_eq!(group_releases(&bare, None).len(), 3);
+    let named: Vec<Source> = (0..3)
+        .map(|h| web(h, "", "Film.2020.1080p.WEB-DL.mkv"))
+        .collect();
+    assert_eq!(group_releases(&named, None).len(), 1);
+    // One name in two resolutions is two releases.
+    let two = [
+        web(1, "Film.2020.mkv", "Film 2160p"),
+        web(2, "Film.2020.mkv", "Film 1080p"),
+    ];
+    assert_eq!(group_releases(&two, None).len(), 2);
+}
+
+/// Only a large file from far away says how fast the line is.
+#[test]
+fn a_small_host_is_no_measure_of_the_line() {
+    let at = |url: &str, gb: f64| {
+        let hints = json!({"videoSize": (gb * 1e9) as u64});
+        source_of(
+            "A",
+            &json!({"title": "Film 2160p", "url": url, "behaviorHints": hints}),
+        )
+    };
+    assert!(measures_the_line(&at("https://cdn.invalid/film", 20.)));
+    assert!(!measures_the_line(&at("https://cdn.invalid/film", 0.4)));
+    assert!(!measures_the_line(&at(
+        "http://192.168.1.20:8096/film",
+        20.
+    )));
+    let mut unknown = at("https://cdn.invalid/film", 20.);
+    unknown.size_bytes = None;
+    assert!(!measures_the_line(&unknown));
+    let mut led_home = at("https://cdn.invalid/film", 20.);
+    led_home.address = Some("http://10.0.0.2/film".into());
+    assert!(!measures_the_line(&led_home));
+}
+
+/// The address a link led to is where the film is opened; the link stays with it, to be asked again.
+#[test]
+fn the_add_ons_link_is_kept_beside_the_address_it_led_to() {
+    let (port, _) = serve(|request, stream| {
+        if request.contains(" /link") {
+            let to = "HTTP/1.1 302 Found\r\nLocation: /The Film.mkv?sig=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(to.as_bytes());
+            return;
+        }
+        let body = mkv("eng", 7200., false);
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-{}/20000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - 1,
+            body.len()
+        );
+        let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+    });
+    let mut film = link(port, "/link", "Film.2020.2160p.WEB-DL.mkv", 20.);
+    film.headers = vec![("Authorization".into(), "x".into())];
+    let pick = run(pick_source_with(
+        vec![film.clone()],
+        &AutoplayContext::default(),
+    ));
+    let best = pick.best.unwrap();
+    assert_eq!((&best.url, &best.headers), (&film.url, &film.headers));
+    assert!(best.opens_at().ends_with("/The%20Film.mkv?sig=1"));
+}
+
+/// An address in the viewer's home that an add-on on the internet names: Play lets it be, who
+/// chooses by hand sees what it is.
+#[test]
+fn nobody_in_the_internet_has_play_knock_at_the_routers_door() {
+    let film = |url: &str| source_of("A", &json!({"title": "Film 2020 2160p", "url": url}));
+    let router = film("http://192.168.1.1/film.mkv");
+    assert!(leads_home("https://addon.invalid/manifest.json", &router));
+    assert!(leads_home(
+        "https://addon.invalid/manifest.json",
+        &film("http://127.0.0.1:9/film.mkv")
+    ));
+    assert!(!leads_home(
+        "http://192.168.1.5:7000/manifest.json",
+        &film("http://192.168.1.5:7000/x")
+    ));
+    assert!(!leads_home(
+        "https://addon.invalid/manifest.json",
+        &film("https://cdn.invalid/x")
+    ));
+    let mut list = vec![router];
+    list[0].at_home = true;
+    let ctx = AutoplayContext::simple("Film", Some(2020), None);
+    assert!(classify_and_order(&mut list.clone(), &ctx).is_empty());
+    classify_manual_sources_with(&mut list, &ctx);
+    assert_eq!(list[0].doubt(), Some("In your home network"));
+}
+
+/// The chooser hides nothing that an add-on offers for a title; it says what it doubts.
+#[test]
+fn who_chooses_by_hand_sees_what_play_refuses() {
+    let hints = |name: &str| json!({"filename": name, "videoSize": 9_000_000_000u64});
+    let one = |i: u8, name: &str| {
+        source_of(
+            "A",
+            &json!({"title": name, "url": format!("https://x.invalid/{i}"), "behaviorHints": hints(name)}),
+        )
+    };
+    let mut list = vec![
+        one(1, "Judy.BDRemux.1080p.mkv"),
+        source_of(
+            "B",
+            &json!({"title": "Original Audio", "name": "4K", "url": "https://x.invalid/2"}),
+        ),
+        one(3, "Digger.2026.1080p.WEB.mkv"),
+    ];
+    let ctx = AutoplayContext::simple("Digger", Some(2026), None);
+    classify_manual_sources_with(&mut list, &ctx);
+    let told: Vec<_> = list.iter().map(|s| (s.url.as_str(), s.doubt())).collect();
+    assert_eq!(
+        told,
+        [
+            ("https://x.invalid/3", None),
+            ("https://x.invalid/2", None),
+            ("https://x.invalid/1", Some("May be another title")),
+        ]
+    );
+    // Play takes the one that names nothing when there is no other, and the wrong one never.
+    let order = classify_and_order(&mut list, &ctx);
+    let order: Vec<_> = order
+        .iter()
+        .filter(|s| !s.off_title)
+        .map(|s| s.url.as_str())
+        .collect();
+    assert_eq!(order, ["https://x.invalid/3", "https://x.invalid/2"]);
 }
 
 // ------------------------------------------------------------------ waits and words
@@ -776,6 +1025,58 @@ fn a_link_that_says_nothing_does_not_hold_the_other_add_ons_up() {
     assert!(took < Duration::from_millis(4500), "{took:?}");
 }
 
+/// Who chooses by hand does not wait for the slowest add-on, and what Play was told is there at once.
+#[test]
+fn the_list_fills_as_the_add_ons_answer() {
+    let kind = "as-they-come";
+    let one = |i: u8| {
+        json!([stream(
+            1,
+            &format!("/{i}"),
+            &format!("Film.2020.1080p.WEB-DL-{i}.mkv"),
+            3.
+        )])
+    };
+    let media = json!({"id": "x", "type": kind, "name": "Film", "releaseInfo": "2020"});
+    let media = Media::from_json(&media, "https://a.invalid/manifest.json").unwrap();
+    run(async {
+        install(kind, Duration::ZERO, Some(one(1))).await;
+        install(kind, Duration::from_millis(1500), Some(one(2))).await;
+        let started = std::time::Instant::now();
+        let mut told = Vec::new();
+        let found = sources_as_they_come(&media, "x", |list| {
+            told.push((started.elapsed(), list.len()));
+        });
+        let (list, failed) = found.await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1500) && failed.is_empty());
+        assert_eq!(names(&list).len(), 2);
+        let (first, found) = told[0];
+        assert!(
+            first < Duration::from_millis(1200) && found == 1,
+            "{told:?}"
+        );
+        // Play asks, and the sheet has its answer without asking anybody.
+        assert_eq!(play_sources(kind, "x", None).await.0.len(), 2);
+        let started = std::time::Instant::now();
+        let again = sources_as_they_come(&media, "x", |_| {}).await.unwrap();
+        assert!(again.0.len() == 2 && started.elapsed() < Duration::from_millis(1000));
+    });
+}
+
+#[test]
+fn few_lists_are_kept_and_a_film_leaves_only_its_own() {
+    let kind = "kept-lists";
+    run(async {
+        let one = json!([stream(1, "/a", "Film.2020.1080p.WEB-DL.mkv", 3.)]);
+        install(kind, Duration::ZERO, Some(one)).await;
+        for id in ["1", "2", "3", "4", "5"] {
+            assert_eq!(play_sources(kind, id, None).await.0.len(), 1);
+        }
+    });
+    assert!(kept_sources(kind, "1").is_none());
+    assert!(AHEAD.get().unwrap().lock().unwrap().len() <= MOST_AHEAD);
+}
+
 #[test]
 fn add_ons_that_are_down_have_not_said_that_there_is_nothing() {
     let say = |kind: &'static str, streams: Option<Value>| {
@@ -809,9 +1110,30 @@ fn names_are_read_for_what_they_say() {
         ("Film.2024.2160p.UHD.BluRay.REMUX-GRP.mkv", "4K"),
         ("Film.2024.UHD.BluRay.REMUX-GRP.mkv", "4K"),
         ("Film.2024.4K.WEB-DL-GRP.mkv", "4K"),
+        ("Film.1966.4K.Remaster.1080p.BluRay-GRP.mkv", "1080p"),
+        ("Film 4K 2160p", "4K"),
+        ("Film_2024_2160p_WEB.mkv", "4K"),
     ] {
         assert_eq!(of(name).quality, Some(quality), "{name}");
     }
+    // Between underscores as well.
+    assert!(is_cinema_copy("Nosferatu_2024_1080p_TS.mkv"));
+    assert_eq!(codec_in("Dune_2021_x265_1080p"), Some(Codec::Hevc));
+    assert_eq!(find_hdr("Dune_2021_HDR10+_2160p"), Some("HDR10+"));
+    assert_eq!(source_tier("Dune_2021_REMUX_2160p"), Some(4));
+    // What comes along with a season says nothing of its episodes.
+    let pack = "[Group] Attack on Titan (S01-S04 + OVA + NCOP/NCED) [BD 1080p]";
+    let mut list = vec![source_of(
+        "A",
+        &json!({"title": format!("{pack}\nAttack on Titan - S01E01.mkv"), "url": "https://x.invalid/a",
+        "behaviorHints": {"filename": "Attack on Titan - S01E01.mkv"}}),
+    )];
+    let ctx = AutoplayContext {
+        episode_code: Some((1, 1)),
+        ..AutoplayContext::simple("Attack on Titan", Some(2013), None)
+    };
+    classify_sources(&mut list, &ctx);
+    assert!(list.len() == 1 && !list[0].off_title);
     // A channel, not two pictures side by side.
     assert!(!is_3d(
         "Alone.Australia.S01E01.1080p.SBS.WEB-DL.AAC2.0.H.264-GRP.mkv"

@@ -14,12 +14,11 @@ use crate::{lang::say, picks_rules::Style};
 use anyhow::{anyhow, Context, Result};
 use rustmedia_core::Core;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::runtime::Runtime;
@@ -46,7 +45,9 @@ mod answers;
 mod aside;
 mod decodes;
 mod downloads;
+mod files;
 mod home_snapshot;
+mod libraries;
 mod line;
 mod local;
 mod metadata;
@@ -64,6 +65,7 @@ pub use account::*;
 pub use aside::*;
 pub use decodes::*;
 pub use downloads::*;
+pub use files::*;
 pub use home_snapshot::*;
 pub use line::*;
 pub(crate) use local::*;
@@ -80,9 +82,10 @@ pub use trail::*;
 pub(crate) const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 /// Kitsu stays installed only so anime already in your Library keeps opening (its titles have
 /// Kitsu ids); it is no longer shown or browsed: Home, Search, Picks and Settings skip it.
-const KITSU_HOST: &str = "anime-kitsu.strem.fun";
+pub(crate) const KITSU_HOST: &str = "anime-kitsu.strem.fun";
+/// (By its host: another add-on may have these words in its path, and must stay in sight.)
 pub fn retired_addon(manifest_url: &str) -> bool {
-    manifest_url.contains(KITSU_HOST)
+    crate::addons::host_of(manifest_url) == KITSU_HOST
 }
 const HISTORY_LIMIT: usize = 12;
 
@@ -91,7 +94,6 @@ struct Backend {
     proxy: rustmedia_media_proxy::MediaProxy,
     data_dir: PathBuf,
     http: reqwest::Client,
-    accents: OnceLock<Mutex<AccentCache>>,
 }
 
 static RUNTIME: OnceLock<&'static Runtime> = OnceLock::new();
@@ -186,6 +188,7 @@ pub fn init() -> Result<()> {
     if BACKEND.get().is_some() {
         return Ok(());
     }
+    veylo_player::set_language_of_name(crate::tracks::language_of_name);
     let runtime = runtime()?;
     let dir = data_dir();
     std::fs::create_dir_all(&dir).context("Couldn't create the data folder")?;
@@ -194,6 +197,10 @@ pub fn init() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
+    // The log that versions until 0.25 left here.
+    let _ = std::fs::remove_file(dir.join("dev-log.txt"));
+    #[cfg(target_os = "android")]
+    std::thread::spawn(crate::android::remove_old_models);
     // Some Android builds (Huawei) hide app logs: keep the last panic in the app's own folder.
     let panic_file = dir.join("last-panic.txt");
     // The panic message and backtrace can carry anything a failed call printed (a `reqwest::Error`
@@ -248,7 +255,6 @@ pub fn init() -> Result<()> {
             proxy,
             data_dir: dir,
             http,
-            accents: OnceLock::new(),
         })
         .map_err(|_| anyhow!("Backend already started"))?;
     // Signed in: your devices' changes come in, and this one's go out, from launch on.
@@ -306,12 +312,24 @@ pub(crate) async fn on_runtime<T: Send + 'static>(
         .map_err(|e| anyhow!("Background task failed: {e}"))
 }
 
+/// Like `on_runtime`, for work that only reads: when whoever waits for it gives up, it stops, and
+/// with it the requests it has out. (What writes must run to its end: `on_runtime`.)
+pub(crate) async fn while_wanted<T: Send + 'static>(
+    f: impl Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    let runtime = RUNTIME.get().context("Backend not started")?;
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn_on(f, runtime.handle());
+    let done = task.join_next().await.context("Background task missing")?;
+    done.map_err(|e| anyhow!("Background task failed: {e}"))
+}
+
 pub(crate) async fn exec(request: Value) -> Result<Value> {
     on_runtime(async move { backend().core.execute(request).await }).await?
 }
-
-pub async fn sleep(ms: u64) {
-    let _ = on_runtime(tokio::time::sleep(Duration::from_millis(ms))).await;
+/// A question to the core that nobody needs answered once its asker is gone.
+pub(crate) async fn look(request: Value) -> Result<Value> {
+    while_wanted(async move { backend().core.execute(request).await }).await?
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,6 +349,12 @@ pub struct Media {
     /// Saved to the Library by hand.
     pub saved: bool,
     pub video_watched: bool,
+    /// It stands in a video that was watched before: it is being watched again.
+    pub again: bool,
+    /// Its last video was watched again, days after the first time, to its end or not.
+    pub anew: bool,
+    /// Episodes of it that were watched, or marked so.
+    pub seen_videos: i64,
     pub position_ms: i64,
     pub duration_ms: i64,
     pub last_video_id: Option<String>,
@@ -347,6 +371,11 @@ pub(crate) fn s(v: &Value, key: &str) -> String {
 
 impl Media {
     pub fn from_json(v: &Value, origin: &str) -> Option<Self> {
+        Self::from_value(v.clone(), origin)
+    }
+    /// [`Media::from_json`] of a value nobody else needs: a series' whole episode list is in it.
+    pub fn from_value(raw: Value, origin: &str) -> Option<Self> {
+        let v = &raw;
         let id = Some(s(v, "id"))
             .filter(|x| !x.is_empty())
             .or_else(|| Some(s(v, "_id")).filter(|x| !x.is_empty()))?;
@@ -366,16 +395,14 @@ impl Media {
             background: s(v, "background"),
             description: s(v, "description"),
             year: s(v, "releaseInfo"),
-            genres: v
-                .get("genres")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // (`raw` keeps them as they came.)
+            genres: crate::picks_rules::tidy_genres(
+                v["genres"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            ),
             reason: s(v, "reason"),
             liked: v.get("liked").and_then(Value::as_i64).unwrap_or(0),
             watched: v.get("watched").and_then(Value::as_bool).unwrap_or(false),
@@ -387,13 +414,33 @@ impl Media {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             position_ms: v.get("position_ms").and_then(Value::as_i64).unwrap_or(0),
+            again: v["again"] == true,
+            anew: v["anew"] == true,
+            seen_videos: v["seen_videos"].as_i64().unwrap_or(0),
             duration_ms: v.get("duration_ms").and_then(Value::as_i64).unwrap_or(0),
             last_video_id: Some(s(v, "video_id")).filter(|x| !x.is_empty()),
-            raw: v.clone(),
+            raw,
         })
     }
     pub fn key(&self) -> String {
         format!("{}|{}|{}", self.kind, self.id, self.addon_url)
+    }
+    /// This title, standing as `other`, a newer copy of it, does: saved, liked, watched, and
+    /// where it was left.
+    pub fn standing_as(&self, other: &Media) -> Media {
+        Media {
+            liked: other.liked,
+            watched: other.watched,
+            saved: other.saved,
+            video_watched: other.video_watched,
+            again: other.again,
+            anew: other.anew,
+            seen_videos: other.seen_videos,
+            position_ms: other.position_ms,
+            duration_ms: other.duration_ms,
+            last_video_id: other.last_video_id.clone(),
+            ..self.clone()
+        }
     }
     /// Wide artwork when the add-on supplies it, else the poster.
     pub fn backdrop(&self) -> &str {
@@ -814,22 +861,68 @@ pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
     Ok(out)
 }
 
-/// The library op answers `{"items": [...]}`, not catalog-style `metas`.
+/// What is somebody's own: saved, liked, watched or begun. A series every episode of which that
+/// is out was watched counts as watched.
 pub async fn library() -> Result<Vec<Media>> {
-    let v = exec(json!({"op":"library"})).await?;
-    Ok(v["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| Media::from_json(m, ""))
-        .collect())
+    let mut v = exec(json!({"op":"library"})).await?;
+    let mut items: Vec<Media> = (v["items"].as_array_mut().into_iter().flatten())
+        .filter_map(|m| Media::from_value(m.take(), ""))
+        .collect();
+    let now = now_secs();
+    for m in &mut items {
+        if m.kind == "movie" || m.seen_videos == 0 {
+            continue;
+        }
+        // Which ones were is only asked when there are enough of them.
+        let episodes = known_episodes(m);
+        let out = crate::picks_rules::regular_episodes(&episodes, now).len() as i64;
+        m.watched = out > 0
+            && m.seen_videos >= out
+            && crate::picks_rules::series_complete(&episodes, &watched_episodes(m).await, now);
+    }
+    Ok(items)
 }
 
-/// Started, not finished: the Continue watching shelf and the marquee's first choice.
-pub fn in_progress(m: &Media) -> bool {
+/// Where a video stands in the store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoPlace {
+    /// Where it was left, and how long it is (ms).
+    pub at: i64,
+    pub of: i64,
+    pub watched: bool,
+    /// It was watched before, and is under way once more.
+    pub again: bool,
+}
+impl VideoPlace {
+    fn read(v: &Value) -> Self {
+        Self {
+            at: v["position_ms"].as_i64().unwrap_or(0),
+            of: v["duration_ms"].as_i64().unwrap_or(0),
+            watched: v["watched"] == true,
+            again: v["again"] == true,
+        }
+    }
+    /// Where Play starts it (seconds).
+    pub fn start(self) -> f64 {
+        crate::player::start_position(self.at, self.of, self.watched && !self.again)
+    }
+}
+/// Where the video a title was last watched in stands.
+pub fn place_of(m: &Media) -> VideoPlace {
     // A series may have been marked complete before another season arrived. Its current
     // episode's completion state controls resume, rather than that older title-level flag.
-    m.position_ms > 0 && !m.video_watched && (m.kind != "movie" || !m.watched)
+    VideoPlace {
+        at: m.position_ms,
+        of: m.duration_ms,
+        watched: m.video_watched || m.kind == "movie" && m.watched,
+        again: m.again,
+    }
+}
+
+/// Started, not finished: the Continue watching shelf and the marquee's first choice. The same
+/// rule as Play's own, so that what is offered to go on is what goes on.
+pub fn in_progress(m: &Media) -> bool {
+    place_of(m).start() > 0.
 }
 
 pub fn progress_fraction(m: &Media) -> f64 {
@@ -899,6 +992,36 @@ enum ProgressWrite {
 }
 static PROGRESS: OnceLock<tokio::sync::mpsc::UnboundedSender<ProgressWrite>> = OnceLock::new();
 
+/// Writes what is queued, and then, as far as there is time for it, sends it to the other devices:
+/// for an end that asks nobody. Waits for it this long at most.
+#[cfg_attr(not(any(target_os = "android", feature = "webos")), allow(dead_code))]
+pub(crate) fn save_before_the_end(limit: Duration) {
+    let (done, saved) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("veylo-save".into())
+        .spawn(move || {
+            // Settings first: they never wait for a busy database.
+            flush_writes();
+            if let Ok(runtime) = runtime() {
+                runtime.block_on(flush_progress());
+                let _ = done.send(());
+                // The rest of the time there is, for the device the film goes on with.
+                runtime.block_on(sync_before_leaving(limit));
+            }
+            let _ = done.send(());
+        });
+    if started.is_ok() {
+        let end = std::time::Instant::now() + limit;
+        // Saved, then sent.
+        for _ in 0..2 {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if saved.recv_timeout(left).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Playback completion refreshes Picks only after all preceding progress writes are stored.
 pub(crate) async fn flush_progress() {
     if let Some(queue) = PROGRESS.get() {
@@ -909,22 +1032,32 @@ pub(crate) async fn flush_progress() {
     }
 }
 
-/// Save where playback is and how much was really played since the last report (`watched_ms`):
-/// the core marks a film or episode watched from that (80% played and 90% reached), never from
-/// a seek. Reports are written one after another, in order, on the core runtime. `with_meta`
-/// sends the title's metadata (the player's first and last report); the others only merge.
-/// `sync` for a moment that matters (paused, closed, handed over): the reports in between go
-/// with the regular sync, which runs every two minutes anyway.
+/// What the player reports of the video it plays.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Progress {
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    /// Really played since the last report.
+    pub watched_ms: i64,
+    /// Where its credits begin, when somebody knows.
+    pub credits_ms: Option<i64>,
+}
+
+/// Save where playback is and how much was really played since the last report: the core marks a
+/// film or episode watched from that (four fifths played, and nine tenths or the credits
+/// reached), never from a seek. Reports are written one after another, in order, on the core
+/// runtime. `with_meta` sends the title's metadata (the player's first and last report); the
+/// others only merge. `sync` for a moment that matters (paused, closed, handed over): the reports
+/// in between go with the regular sync, which runs every two minutes anyway.
 pub fn record_progress(
-    media: Media,
+    media: &Media,
     video_id: Option<String>,
-    position_ms: i64,
-    duration_ms: i64,
-    watched_ms: i64,
+    progress: Progress,
     with_meta: bool,
     sync: bool,
 ) {
     let Some(runtime) = RUNTIME.get() else { return };
+    let duration_ms = progress.duration_ms;
     if duration_ms <= 0 {
         return;
     }
@@ -947,7 +1080,9 @@ pub fn record_progress(
         tx
     });
     let mut req = json!({"op":"progress","type":media.kind,"id":media.id,"addon_url":media.addon_url,
-        "position_ms":position_ms.max(0),"duration_ms":duration_ms,"watched_add_ms":watched_ms.clamp(0, duration_ms),
+        "position_ms":progress.position_ms.max(0),"duration_ms":duration_ms,
+        "watched_add_ms":progress.watched_ms.clamp(0, duration_ms),
+        "credits_ms":progress.credits_ms.unwrap_or(0).max(0),"quiet":true,
         "meta": if with_meta { media.raw.clone() } else { json!({}) }});
     if let Some(v) = &video_id {
         req["video_id"] = json!(v);
@@ -965,6 +1100,17 @@ pub async fn set_episodes_watched(
         return Ok(());
     }
     exec(json!({"op":"mark_videos","type":media.kind,"id":media.id,"addon_url":media.addon_url,"watched":watched,"video_ids":video_ids,"meta":media.raw})).await?;
+    sync_soon();
+    Ok(())
+}
+
+/// Off Continue watching: where it stands in what is under way goes, and nothing else. What was
+/// watched of it stays watched.
+pub async fn leave(media: &Media) -> Result<()> {
+    flush_progress().await;
+    trail_forget(media);
+    exec(json!({"op":"leave","type":media.kind,"id":media.id,"addon_url":media.addon_url,"quiet":true}))
+        .await?;
     sync_soon();
     Ok(())
 }
@@ -1085,6 +1231,8 @@ pub struct TitleMeta {
     pub description: String,
     /// Original and alternate titles when provided by the add-on or BetterPosters.
     pub alt_titles: Vec<String>,
+    /// Everybody who was asked has answered. (Else what is missing may come a moment later.)
+    pub whole: bool,
 }
 
 impl TitleMeta {
@@ -1229,6 +1377,11 @@ pub fn known_episodes(m: &Media) -> Vec<Episode> {
 
 /// Title details kept this long: a catalog's metadata (ratings, new episodes) moves on.
 const TITLE_META_TTL: Duration = Duration::from_secs(30 * 60);
+/// Those a service was missing from are asked for again after this.
+const TITLE_META_PART_TTL: Duration = Duration::from_secs(5);
+/// How long the add-on's details wait for the words and the credits of the others, which join
+/// them later when they take longer.
+const TITLE_META_GRACE: Duration = Duration::from_millis(900);
 static TITLE_META_CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, TitleMeta)>>> =
     OnceLock::new();
 
@@ -1279,14 +1432,39 @@ pub fn cached_title_meta(media: &Media) -> Option<TitleMeta> {
 }
 
 pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
-    if let Some(hit) = cached_title_meta(media) {
+    if let Some(hit) = TITLE_META_CACHE.get().and_then(|c| {
+        let cache = c.lock().ok()?;
+        let (at, meta) = cache.get(&media.key())?;
+        let ttl = if meta.whole {
+            TITLE_META_TTL
+        } else {
+            TITLE_META_PART_TTL
+        };
+        (at.elapsed() < ttl).then(|| meta.clone())
+    }) {
         return Ok(hit);
     }
     let request =
         exec(json!({"op":"meta","type":media.kind,"id":media.id,"addon_url":media.addon_url}));
-    // Fetch add-on meta and BetterPosters overlay concurrently — do not block title details on
-    // slower artwork/TVmaze/TMDB calls (which `use_title_artwork` loads independently).
-    let (addon, bp, words) = tokio::join!(request, bp_meta(media), local_words(media));
+    // The add-on's details and what is laid over them are asked for together; the page does not
+    // wait for the slowest of three services, only a moment longer than for the add-on.
+    let (told_bp, told_words) = (OnceLock::new(), OnceLock::new());
+    let others = async {
+        tokio::join!(async { drop(told_bp.set(bp_meta(media).await)) }, async {
+            drop(told_words.set(local_words(media).await))
+        },)
+    };
+    let (addon, _) = with_grace(request, others, TITLE_META_GRACE).await;
+    let bp = match (told_bp.get(), &addon) {
+        (Some(told), _) => told.clone(),
+        // The add-on has nothing: then the other is waited for.
+        (None, Err(_)) => bp_meta(media).await,
+        (None, Ok(_)) => None,
+    };
+    let words = told_words.get().cloned().flatten();
+    let whole = addon.is_ok()
+        && (bp.is_some() || !bp_has(media))
+        && (words.is_some() || !words_wanted(media));
     let meta = match (addon, bp) {
         (Ok(mut v), bp) => {
             let own = match v.get_mut("meta") {
@@ -1367,6 +1545,7 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
         episodes,
         description: s(meta, "description"),
         alt_titles,
+        whole,
     };
     if let Ok(mut c) = TITLE_META_CACHE.get_or_init(Default::default).lock() {
         cache_insert(
@@ -1379,13 +1558,25 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
     Ok(out)
 }
 
-/// What the store knows about a title opened from anywhere (a catalog shelf, Search, Picks):
-/// saved, watched, liked and progress come from there, the rest from the add-on.
-pub async fn stored(media: &Media) -> Option<Media> {
-    let v = exec(json!({"op":"item","type":media.kind,"id":media.id,"addon_url":media.addon_url}))
-        .await
-        .ok()?;
-    Media::from_json(&v["item"], &media.addon_url)
+/// The title a link from outside names, when its kind and id mean something to the catalogue.
+pub async fn title_by_id(kind: &str, id: &str) -> Option<Media> {
+    let ask = json!({"op":"meta","type":kind,"id":id,"addon_url":CINEMETA});
+    let mut said = exec(ask).await.ok()?;
+    let own = match said.get_mut("meta") {
+        Some(meta) => meta.take(),
+        None => said,
+    };
+    Media::from_value(own, CINEMETA)
+}
+
+/// The title as the store has it now, once everything reported has been written: what a copy
+/// held on screen was made before may have changed since. The copy itself when it is not there.
+pub async fn as_stored(media: &Media) -> Media {
+    flush_progress().await;
+    let ask = json!({"op":"item","type":media.kind,"id":media.id,"addon_url":media.addon_url});
+    let stored = exec(ask).await.ok();
+    let stored = stored.and_then(|mut v| Media::from_value(v["item"].take(), &media.addon_url));
+    stored.unwrap_or_else(|| media.clone())
 }
 
 /// Save a title to the Library, or take it out (its history stays).
@@ -1395,14 +1586,8 @@ pub async fn set_saved(media: &Media, saved: bool) -> Result<()> {
     Ok(())
 }
 
-/// Clear the on-disk subtitle cache.
-pub async fn clear_subtitle_cache() -> Result<()> {
-    exec(json!({"op":"clear_subtitle_cache"})).await?;
-    Ok(())
-}
-
-/// Per-episode playback map for one series: `video_id -> (position_ms, duration_ms, watched)`.
-pub async fn episode_playback_map(media: &Media) -> HashMap<String, (i64, i64, bool)> {
+/// Where each episode of a series stands, by its id.
+pub async fn episode_playback_map(media: &Media) -> HashMap<String, VideoPlace> {
     let Ok(v) = exec(
         json!({"op":"playback_all","type":media.kind,"id":media.id,"addon_url":media.addon_url}),
     )
@@ -1414,26 +1599,24 @@ pub async fn episode_playback_map(media: &Media) -> HashMap<String, (i64, i64, b
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|e| {
-            let vid = e["video_id"].as_str()?.to_owned();
-            let pos = e["position_ms"].as_i64().unwrap_or(0);
-            let dur = e["duration_ms"].as_i64().unwrap_or(0);
-            let watched = e["watched"].as_bool().unwrap_or(false);
-            Some((vid, (pos, dur, watched)))
-        })
+        .filter_map(|e| Some((e["video_id"].as_str()?.to_owned(), VideoPlace::read(e))))
         .collect()
 }
 
-/// Live SQLite resume state for a single video/episode: `(position_ms, duration_ms, watched)`.
-pub async fn single_episode_playback(media: &Media, video_id: &str) -> (i64, i64, bool) {
-    let Ok(v) = exec(json!({
+/// Where a video of a title stands, once everything reported has been written.
+pub async fn video_place(media: &Media, video_id: &str) -> VideoPlace {
+    if media.kind == "movie" {
+        // (A film may have been marked, or brought by an import, without a record of its video.)
+        return place_of(&as_stored(media).await);
+    }
+    flush_progress().await;
+    let ask = json!({
         "op":"playback","type":media.kind,"id":media.id,"addon_url":media.addon_url,"video_id":video_id
-    })).await else { return (0, 0, false) };
-    (
-        v["position_ms"].as_i64().unwrap_or(0),
-        v["duration_ms"].as_i64().unwrap_or(0),
-        v["watched"].as_bool().unwrap_or(false),
-    )
+    });
+    exec(ask)
+        .await
+        .map(|v| VideoPlace::read(&v))
+        .unwrap_or_default()
 }
 
 /// A movie franchise / collection shelf shown on a TitlePage.
@@ -1452,28 +1635,21 @@ pub async fn collection_parts(m: &Media) -> Option<CollectionShelf> {
     if let Some(shelf) = wikidata_collection_parts(m).await {
         return Some(shelf);
     }
-    // Fallback: check core's local franchise collections.
-    let v = exec(json!({"op":"collections"})).await.ok()?;
-    for col in v["collections"].as_array()? {
-        if col["kind"].as_str() != Some("addon_curated_franchise") {
-            continue;
-        }
-        let items = metas(col, "");
-        if items.len() >= 2 && items.iter().any(|x| x.key() == m.key() || x.id == m.id) {
-            return Some(CollectionShelf {
-                name: s(col, "name"),
-                parts: items,
-            });
-        }
-    }
-    None
+    // Else as the title's own add-on groups them, where it does.
+    let ask = json!({"op":"franchise","type":m.kind,"id":m.id,"addon_url":m.addon_url});
+    let v = exec(ask).await.ok()?;
+    let parts = metas(&v, &m.addon_url);
+    (parts.len() >= 2).then(|| CollectionShelf {
+        name: s(&v, "name"),
+        parts,
+    })
 }
 
 /// Titles like `m`, nearest first. The index inside the app has worked them out from what each is
 /// about, its genres, people, time and country (`atlas.rs`); one newer than the index is placed by
 /// what its page says. The row answers for the title on the page, so the viewer's taste neither
-/// reorders it nor adds to it: it only leaves out what they disliked.
-pub async fn similar_titles(m: &Media) -> Vec<Media> {
+/// reorders it nor adds to it: it only leaves out what they disliked (`disliked`: IMDb ids).
+pub async fn similar_titles(m: &Media, disliked: &HashSet<String>) -> Vec<Media> {
     use crate::atlas::{like, title_of, Clues, ENOUGH};
     let near = |m: Media, clues: Clues| async move {
         on_runtime(async move { tokio::task::spawn_blocking(move || like(&m, &clues)).await })
@@ -1497,20 +1673,18 @@ pub async fn similar_titles(m: &Media) -> Vec<Media> {
         };
         list = near(m.clone(), clues).await;
     }
-    let disliked: HashSet<String> = library()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| m.liked < 0)
-        .filter_map(|m| imdb_of(&m))
-        .collect();
     list.retain(|m| !disliked.contains(&m.id));
     list
+}
+/// The IMDb ids of the titles somebody said are not for them.
+pub fn disliked_among<'a>(library: impl IntoIterator<Item = &'a Media>) -> HashSet<String> {
+    let disliked = library.into_iter().filter(|m| m.liked < 0);
+    disliked.filter_map(imdb_of).collect()
 }
 
 /// On-device semantic / "Vibe" search using `bge-small-en-v1.5` query embeddings against the
 /// local catalog, library, and Picks pools (zero cloud calls).
-pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
+pub async fn semantic_search(query: String) -> Result<Vec<Arc<Media>>> {
     if crate::picks_ai::failed() {
         anyhow::bail!("Local AI model is unavailable on this device");
     }
@@ -1525,23 +1699,12 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
         .chain(picks_res.map(|p| p.items).unwrap_or_default())
         .chain(seeds)
     {
-        if m.liked < 0 {
-            continue;
-        }
-        if seen.insert(m.key()) {
-            pool.push(m);
+        if m.liked >= 0 && seen.insert(m.key()) {
+            pool.push(Arc::new(m));
         }
     }
     // Embed up to 48 unembedded titles from the pool quickly so cold caches still return great matches.
-    let missing: Vec<Media> = pool
-        .iter()
-        .filter(|m| crate::picks_ai::embedding(m).is_none() && !m.description.is_empty())
-        .take(48)
-        .cloned()
-        .collect();
-    for m in missing {
-        let _ = crate::picks_ai::embed(&m).await;
-    }
+    crate::picks_ai::embed_now(pool.clone(), 48).await;
     let ranked = on_runtime(async move {
         tokio::task::spawn_blocking(move || {
             rank_vibe(pool, &q_emb, crate::brain::load(0), &library)
@@ -1556,13 +1719,13 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
 /// The titles whose synopsis fits the words `q_emb` stands for, best first, leaning a little to
 /// the viewer's lasting taste (their library's likes, dislikes and finishes with it).
 fn rank_vibe(
-    pool: Vec<Media>,
+    pool: Vec<Arc<Media>>,
     q_emb: &[f32],
     mut taste: crate::brain::Brain,
     library: &[Media],
-) -> Vec<Media> {
+) -> Vec<Arc<Media>> {
     taste.set_facts(crate::brain::facts(library));
-    let mut scored: Vec<(f64, Media)> = pool
+    let mut scored: Vec<(f64, Arc<Media>)> = pool
         .into_iter()
         .filter_map(|m| {
             let emb = crate::picks_ai::embedding(&m)?;
@@ -1594,7 +1757,10 @@ pub struct Picks {
 pub async fn picks() -> Result<Picks> {
     let v = exec(json!({"op":"recommendations","limit":100,"exclude_liked":true})).await?;
     Ok(Picks {
-        items: metas(&v, "").into_iter().filter(|m| m.liked == 0).collect(),
+        items: metas(&v, "")
+            .into_iter()
+            .filter(|m| m.liked == 0 && !retired_addon(&m.addon_url))
+            .collect(),
     })
 }
 
@@ -1610,54 +1776,6 @@ pub async fn feedback(media: &Media, value: i64) -> Result<()> {
     Ok(())
 }
 
-/// For a later film in a collection: the first released part you have not watched, when it
-/// comes before this one (a Cinemeta title, ready for Picks). None when this film is where to
-/// start, or for anything that is not part of a collection. Powered keylessly via Wikidata `P179`.
-pub async fn earlier_part(m: &Media, watched: &HashSet<String>) -> Option<Media> {
-    if m.kind != "movie" {
-        return None;
-    }
-    let own_imdb = imdb_of(m)?;
-    let shelf = wikidata_collection_parts(m).await?;
-    let at = shelf.parts.iter().position(|p| p.id == own_imdb)?;
-    for part in shelf.parts.into_iter().take(at) {
-        let key = crate::picks_rules::title_key(&part);
-        if watched.contains(&part.id) || watched.contains(&key) {
-            continue;
-        }
-        return Some(part);
-    }
-    None
-}
-
-/// Whether a title can stand in a duel: a poster to show and a trailer to watch.
-pub async fn duel_ready(m: &Media) -> Option<Media> {
-    if posters(m).is_empty() {
-        return None;
-    }
-    let meta = title_meta(m).await.ok()?;
-    if meta.trailers.is_empty() {
-        return None;
-    }
-    let mut ready = m.clone();
-    for genre in meta.genres {
-        if !ready.genres.contains(&genre) {
-            ready.genres.push(genre);
-        }
-    }
-    ready = crate::picks_rules::tidy(ready);
-    ready.raw["genres"] = json!(ready.genres);
-    if let Some(art) = artwork(&ready).await.filter(|a| !a.genres.is_empty()) {
-        crate::picks_rules::settle_style(
-            &mut ready,
-            art.genres
-                .iter()
-                .any(|g| g.eq_ignore_ascii_case("Animation")),
-        );
-    }
-    Some(ready)
-}
-
 // ---------------------------------------------------------------- search
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1667,33 +1785,52 @@ pub struct SearchOutcome {
     pub catalogs: usize,
 }
 
-pub async fn search(query: String) -> Result<SearchOutcome> {
-    let v = exec(json!({"op":"search","query":query})).await?;
-    let mut out = SearchOutcome::default();
-    let mut seen = HashSet::new();
-    for group in v
-        .get("groups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if retired_addon(&s(group, "addon_url")) {
-            continue;
-        }
-        out.catalogs += 1;
+/// The titles of one search as the add-ons answer, one after the other: the first to list a title
+/// keeps it.
+#[derive(Default)]
+struct Gathered {
+    out: SearchOutcome,
+    seen: HashSet<String>,
+}
+impl Gathered {
+    fn take(&mut self, query: &str, group: &Value) {
+        self.out.catalogs += 1;
         let addon = s(group, "addon_name");
-        if group.get("error").is_some() && !out.failed.contains(&addon) {
-            out.failed.push(addon.clone());
+        if group.get("error").is_some() && !self.out.failed.contains(&addon) {
+            self.out.failed.push(addon.clone());
         }
-        // The first add-on to list a title keeps it.
         for m in metas(group, &s(group, "addon_url")) {
-            if seen.insert(m.key()) {
-                out.results.push((addon.clone(), m));
+            if self.seen.insert(m.key()) {
+                self.out.results.push((addon.clone(), m));
             }
         }
+        self.out.results = rank_search_results(query, std::mem::take(&mut self.out.results));
     }
-    out.results = rank_search_results(&query, out.results);
-    Ok(out)
+}
+
+/// Asks every add-on with a searchable catalog. `so_far` hears of what there is each time one of
+/// them has answered with something: a slow one holds nobody else's titles back. Giving the
+/// search up stops its requests.
+pub async fn search(
+    query: String,
+    so_far: impl Fn(SearchOutcome) + Send + Sync + 'static,
+) -> Result<SearchOutcome> {
+    while_wanted(async move {
+        let gathered = Mutex::new(Gathered::default());
+        let ask = json!({"query": query, "skip": [KITSU_HOST]});
+        let each = |group: &Value| {
+            let Ok(mut g) = gathered.lock() else { return };
+            let before = g.out.results.len();
+            g.take(&query, group);
+            if g.out.results.len() > before {
+                so_far(g.out.clone());
+            }
+        };
+        backend().core.search(&ask, each).await?;
+        let all = gathered.into_inner().unwrap_or_else(|p| p.into_inner());
+        Ok(all.out)
+    })
+    .await?
 }
 
 /// Parse runtime text ("112 min", "1h 52m", "1 hr 52 min", "1:52", "173") into seconds.
@@ -1780,10 +1917,14 @@ pub fn autoplay_context_for_media(
 ) -> AutoplayContext {
     let meta = cached_title_meta(media);
     let art = cached_title_artwork(media).or_else(|| cached_artwork(media));
-    let mut names = vec![
+    // (What the interface calls it is what everyone here does.)
+    let shown = media.title().trim().to_owned();
+    let shown = Some(shown).filter(|t| !t.eq_ignore_ascii_case(media.name.trim()));
+    let mut names: Vec<String> = shown.iter().cloned().collect();
+    names.extend([
         s(&media.raw, "original_title"),
         s(&media.raw, "original_name"),
-    ];
+    ]);
     names.extend(meta.iter().flat_map(|m| m.alt_titles.clone()));
     names.extend(art.iter().flat_map(|a| a.alt_titles.clone()));
 
@@ -1835,6 +1976,7 @@ pub fn autoplay_context_for_media(
 
     let mut ctx = AutoplayContext {
         titles: vec![media.name.clone()],
+        shown_title: shown,
         imdb,
         // A film's year, a show's first-air year: both tell same-named titles apart.
         year: media.first_year(),
@@ -1947,22 +2089,28 @@ pub fn rank_search_results(query: &str, mut results: Vec<(String, Media)>) -> Ve
 /// One title you watched or started, and when you last did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
-    pub media: Media,
+    pub media: std::sync::Arc<Media>,
     pub at: i64,
+    /// When something of it was last played (0: it was only ever marked).
+    pub played: i64,
     pub episode: Option<String>,
 }
 
 /// Everything watched or started, latest first (the core's history, with when you last watched).
 pub async fn viewing_history() -> Result<Vec<Seen>> {
-    recent_viewing(600).await
+    recent_viewing(usize::MAX).await
 }
 
 /// The latest `limit` entries of `viewing_history` (fewer when some are add-on bookkeeping rows).
 pub async fn recent_viewing(limit: usize) -> Result<Vec<Seen>> {
-    let v = exec(json!({"op":"history","limit":limit})).await?;
+    let mut v = exec(json!({"op":"history","limit":limit})).await?;
     let mut out = Vec::new();
-    for item in v["items"].as_array().into_iter().flatten() {
-        let Some(media) = Media::from_json(item, "") else {
+    for item in v["items"].as_array_mut().into_iter().flatten() {
+        let (at, played) = (
+            item["seen"].as_i64().unwrap_or(0),
+            item["played"].as_i64().unwrap_or(0),
+        );
+        let Some(media) = Media::from_value(item.take(), "") else {
             continue;
         };
         if media.kind == "other" {
@@ -1974,8 +2122,9 @@ pub async fn recent_viewing(limit: usize) -> Result<Vec<Seen>> {
             .and_then(episode_label)
             .filter(|_| media.kind != "movie");
         out.push(Seen {
-            at: item["seen"].as_i64().unwrap_or(0),
-            media,
+            at,
+            played,
+            media: std::sync::Arc::new(media),
             episode,
         });
     }
@@ -2050,8 +2199,55 @@ fn month_short(m: u32) -> String {
     }
 }
 
-/// "Today", "Yesterday", a weekday within the week, else "12 Oct".
+/// How far this device's own clock is from Greenwich's at a moment (seconds).
+pub fn local_offset(at: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let at = at as libc::time_t;
+        // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let known = unsafe { !libc::localtime_r(&at, &mut tm).is_null() };
+        if known {
+            tm.tm_gmtoff as i64
+        } else {
+            0
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let _ = at;
+        // SAFETY: plain system calls.
+        let (here, there) = unsafe { (GetLocalTime(), GetSystemTime()) };
+        let secs = |t: &windows::Win32::Foundation::SYSTEMTIME| {
+            i64::from(t.wHour) * 3600 + i64::from(t.wMinute) * 60 + i64::from(t.wSecond)
+        };
+        // A day apart at most, whichever way the date line goes; in quarters of an hour.
+        let off = secs(&here) - secs(&there)
+            + 86_400
+                * (i64::from(here.wDay != there.wDay)
+                    * if (here.wMonth, here.wDay) > (there.wMonth, there.wDay)
+                        && !(here.wMonth == 12 && there.wMonth == 1)
+                        || (here.wMonth == 1 && there.wMonth == 12)
+                    {
+                        1
+                    } else {
+                        -1
+                    });
+        (off as f64 / 900.).round() as i64 * 900
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = at;
+        0
+    }
+}
+
+/// "Today", "Yesterday", a weekday within the week, else "12 Oct": days as they are here.
 pub fn when_label(at: i64, now: i64) -> String {
+    day_name(at + local_offset(at), now + local_offset(now))
+}
+fn day_name(at: i64, now: i64) -> String {
     let (day_at, day_now) = (at.div_euclid(86_400), now.div_euclid(86_400));
     match day_now - day_at {
         0 => tr!("Today").into(),
@@ -2071,231 +2267,6 @@ pub fn when_label(at: i64, now: i64) -> String {
             format!("{d} {}", month_short(m))
         }
     }
-}
-
-/// IMDb (or add-on) ids of titles you finished, whichever add-on they were watched from.
-/// Films count once finished; a series counts only when every released regular episode is
-/// watched. Unfinished series stay available with Resume. Also match by title/year.
-pub async fn watched_ids() -> HashSet<String> {
-    let history = viewing_history().await.unwrap_or_default();
-    // Bound concurrency so large watch histories don't stampede SQLite and metadata add-ons.
-    let finished = on_runtime(async move {
-        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-        let mut checks = tokio::task::JoinSet::new();
-        for item in history {
-            let gate = gate.clone();
-            checks.spawn(async move {
-                let _permit = gate.acquire_owned().await;
-                let m = item.media;
-                finished_title(&m).await.then_some(m)
-            });
-        }
-        let mut finished = Vec::new();
-        while let Some(done) = checks.join_next().await {
-            if let Ok(Some(m)) = done {
-                finished.push(m);
-            }
-        }
-        finished
-    })
-    .await
-    .unwrap_or_default();
-    finished
-        .into_iter()
-        .flat_map(|m| {
-            [
-                Some(m.id.clone()),
-                imdb_of(&m),
-                Some(crate::picks_rules::title_key(&m)),
-            ]
-        })
-        .flatten()
-        .collect()
-}
-
-/// A film you watched, or a series with every released regular episode watched.
-async fn finished_title(m: &Media) -> bool {
-    if m.kind == "movie" {
-        return m.watched;
-    }
-    let seen = watched_episodes(m).await;
-    if seen.is_empty() {
-        return m.watched;
-    }
-    // Metadata is normally cached by the prior playback/title page. If unavailable, keep
-    // the series visible rather than inferring that one finished episode completes it.
-    let mut episodes = episodes_from_meta(&m.raw);
-    if episodes.is_empty() {
-        episodes = title_meta(m).await.map(|m| m.episodes).unwrap_or_default();
-    }
-    crate::picks_rules::series_complete(&episodes, &seen, now_secs())
-        || (episodes.is_empty() && m.watched)
-}
-
-// ---------------------------------------------------------------- accent
-
-type AccentCache = HashMap<String, Option<String>>;
-const ACCENT_CACHE_FILE: &str = "artwork-accents-v1.json";
-const ACCENT_CACHE_LIMIT: usize = 2_000;
-
-fn accent_cache() -> &'static Mutex<AccentCache> {
-    let b = backend();
-    b.accents.get_or_init(|| {
-        let cache = std::fs::read(b.data_dir.join(ACCENT_CACHE_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<AccentCache>(&bytes).ok())
-            .filter(|cache| cache.len() <= ACCENT_CACHE_LIMIT)
-            .unwrap_or_default();
-        Mutex::new(cache)
-    })
-}
-
-/// The accent a title lends the interface, as CSS hex; None keeps Bone.
-pub async fn accent(url: String) -> Option<String> {
-    if url.is_empty() {
-        return None;
-    }
-    // Artwork URLs come from add-ons and metadata services: only a public https address is fetched
-    // (never a loopback, private-network or link-local host an add-on could aim this at).
-    if !is_public_https_url(&url) {
-        return None;
-    }
-    // Artwork routes can contain provider credentials. Persist the digest and the color only.
-    let key = crate::hex(&Sha256::digest(url.as_bytes()));
-    if let Some(hit) = accent_cache().lock().ok()?.get(&key).cloned() {
-        return hit;
-    }
-    // 48×48 pixels are all that is read: TMDB's small size is a tenth of the download.
-    let url = small_tmdb_image(&url).unwrap_or(url);
-    // Distinguish a decoded greyscale image (Ok(None) -> cacheable) from a transient network error (Err -> retry later).
-    let computed: std::result::Result<Option<String>, ()> = on_runtime(async move {
-        const LIMIT: usize = 12_000_000;
-        let mut response = backend()
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|_| ())?
-            .error_for_status()
-            .map_err(|_| ())?;
-        if response.content_length().is_some_and(|n| n > LIMIT as u64) {
-            return Ok(None);
-        }
-        // Read at most LIMIT bytes whatever the server says, and decode within a memory budget.
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-            if bytes.len() + chunk.len() > LIMIT {
-                return Ok(None);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        // Offload CPU-intensive image decoding & thumbnailing off the Tokio async I/O workers.
-        // An image that can't be decoded is a final answer (no accent), not a reason to download
-        // and fail again on every screen; only a task that died (a panic) is retried.
-        tokio::task::spawn_blocking(move || {
-            let decoded = (|| {
-                let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-                    .with_guessed_format()
-                    .ok()?;
-                let mut limits = image::Limits::default();
-                limits.max_alloc = Some(
-                    if cfg!(target_pointer_width = "32") {
-                        64
-                    } else {
-                        256
-                    } * 1024
-                        * 1024,
-                );
-                limits.max_image_width = Some(12_000);
-                limits.max_image_height = Some(12_000);
-                reader.limits(limits);
-                reader.decode().ok()
-            })();
-            let decoded = decoded?;
-            let img = decoded.thumbnail(48, 48).to_rgba8();
-            let pixels: Vec<[u8; 4]> = img.pixels().map(|p| p.0).collect();
-            Some(artwork_accent(&pixels).map(|(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}")))
-        })
-        .await
-        .map_err(|_| ())
-        .map(|decoded| decoded.unwrap_or(None))
-    })
-    .await
-    .ok()
-    .unwrap_or(Err(()));
-    if let Ok(val) = computed {
-        if let Ok(mut cache) = accent_cache().lock() {
-            cache_insert(&mut cache, ACCENT_CACHE_LIMIT, key, val.clone());
-            if let Ok(text) = serde_json::to_string(&*cache) {
-                write_soon(backend().data_dir.join(ACCENT_CACHE_FILE), text);
-            }
-        }
-        val
-    } else {
-        None
-    }
-}
-
-/// Whether `raw` is an https URL to a public host: not a loopback, private, link-local or
-/// carrier-grade-NAT address, not "localhost" or an internal single-label / `.local` name.
-pub(super) fn is_public_https_url(raw: &str) -> bool {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    fn public_v4(ip: Ipv4Addr) -> bool {
-        let o = ip.octets();
-        !(ip.is_private()
-            || ip.is_loopback()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || ip.is_documentation()
-            || o[0] == 0
-            || (o[0] == 100 && (64..128).contains(&o[1])))
-    }
-    fn public_v6(ip: Ipv6Addr) -> bool {
-        if let Some(v4) = ip.to_ipv4_mapped() {
-            return public_v4(v4);
-        }
-        let first = ip.segments()[0];
-        !(ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || first & 0xfe00 == 0xfc00
-            || first & 0xffc0 == 0xfe80)
-    }
-    let Ok(u) = url::Url::parse(raw) else {
-        return false;
-    };
-    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
-        return false;
-    }
-    match u.host() {
-        Some(url::Host::Domain(d)) => {
-            let d = d.trim_end_matches('.').to_ascii_lowercase();
-            d.contains('.')
-                && d != "localhost"
-                && ![
-                    "localhost",
-                    "local",
-                    "internal",
-                    "lan",
-                    "home",
-                    "localdomain",
-                ]
-                .iter()
-                .any(|s| d.ends_with(&format!(".{s}")))
-        }
-        Some(url::Host::Ipv4(ip)) => public_v4(ip),
-        Some(url::Host::Ipv6(ip)) => public_v6(ip),
-        None => false,
-    }
-}
-
-/// The same TMDB image at 300 px wide (TMDB serves every image at that size), for reading colours.
-fn small_tmdb_image(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://image.tmdb.org/t/p/")?;
-    let (size, path) = rest.split_once('/')?;
-    (size != "w300").then(|| format!("https://image.tmdb.org/t/p/w300/{path}"))
 }
 
 /// Port of ArtworkAccent.kt: the most vivid well-lit colour, lifted until black
@@ -2350,27 +2321,6 @@ fn luminance(r: f64, g: f64, b: f64) -> f64 {
 #[cfg(test)]
 mod review_tests {
     #[test]
-    fn artwork_fetches_only_public_https_hosts() {
-        use super::is_public_https_url as ok;
-        assert!(ok("https://image.tmdb.org/t/p/w300/a.jpg"));
-        assert!(ok("https://8.8.8.8/a.jpg"));
-        assert!(!ok("http://image.tmdb.org/a.jpg"));
-        assert!(!ok("https://localhost/a.jpg"));
-        assert!(!ok("https://127.0.0.1/a.jpg"));
-        assert!(!ok("https://192.168.1.5/a.jpg"));
-        assert!(!ok("https://10.0.0.1/a.jpg"));
-        assert!(!ok("https://169.254.169.254/latest"));
-        assert!(!ok("https://100.64.0.1/a.jpg"));
-        assert!(!ok("https://[::1]/a.jpg"));
-        assert!(!ok("https://[fd00::1]/a.jpg"));
-        assert!(!ok("https://[::ffff:10.0.0.1]/a.jpg"));
-        assert!(!ok("https://nas/a.jpg"));
-        assert!(!ok("https://printer.local/a.jpg"));
-        assert!(!ok("https://user:pw@image.tmdb.org/a.jpg"));
-        assert!(!ok("file:///etc/passwd"));
-    }
-
-    #[test]
     fn imdb_ids_in_urls_are_always_well_formed() {
         use super::*;
         let mk = |id: &str, raw_imdb: Option<&str>| {
@@ -2396,29 +2346,6 @@ mod review_tests {
             Some("tt0944947")
         );
         assert_eq!(imdb_of(&mk("kitsu:5", Some("tt9#x"))), None);
-        assert!(posters(&mk("tt1&x=y", None))
-            .iter()
-            .all(|u| !u.contains("tt1&x=y")));
-    }
-
-    #[test]
-    fn accents_read_tmdb_images_small() {
-        assert_eq!(
-            super::small_tmdb_image("https://image.tmdb.org/t/p/w1280/abc.jpg").as_deref(),
-            Some("https://image.tmdb.org/t/p/w300/abc.jpg")
-        );
-        assert_eq!(
-            super::small_tmdb_image("https://image.tmdb.org/t/p/original/abc.jpg").as_deref(),
-            Some("https://image.tmdb.org/t/p/w300/abc.jpg")
-        );
-        assert_eq!(
-            super::small_tmdb_image("https://image.tmdb.org/t/p/w300/abc.jpg"),
-            None
-        );
-        assert_eq!(
-            super::small_tmdb_image("https://images.metahub.space/background/medium/tt1/img"),
-            None
-        );
     }
 
     use super::*;
@@ -2573,19 +2500,6 @@ mod subtitle_tests {
     }
 
     #[test]
-    fn search_by_language_name_or_code() {
-        let br = sub("1", "pob");
-        assert_eq!(br.language, "Portuguese (Brazil)");
-        for q in ["", "port", "Brazil", "pob", "  PORTUGUESE "] {
-            assert!(subtitle_matches(&br, q), "{q}");
-        }
-        for q in ["ita", "razil", "po b"] {
-            assert!(!subtitle_matches(&br, q), "{q}");
-        }
-        assert!(subtitle_matches(&sub("2", "ita"), "it"));
-    }
-
-    #[test]
     fn keeps_the_release_name_and_skips_files_without_a_link() {
         let s = subtitle_of(&json!({"id": "9", "url": "https://subs.example/9", "lang": "eng", "subtitleFileName": "Film.2019.1080p.srt"})).unwrap();
         assert_eq!(s.release.as_deref(), Some("Film.2019.1080p.srt"));
@@ -2610,15 +2524,15 @@ mod tests {
                 "description": format!("A synopsis long enough to be embedded, of {name}.")});
             Media::from_json(&raw, "fixture").unwrap()
         };
-        let list = vec![film("Near a", "Horror"), film("Near b", "Comedy")];
+        let list = [film("Near a", "Horror"), film("Near b", "Comedy")].map(Arc::new);
         let mut embedding = vec![0f32; crate::picks_ai::DIM];
         embedding[0] = 1.;
         for m in &list {
             crate::picks_ai::cache_test_embedding(m, embedding.clone());
         }
-        let names = |v: Vec<Media>| v.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let names = |v: Vec<Arc<Media>>| v.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
         let taste = crate::brain::Brain::default;
-        let vibe = |lib: &[Media]| names(rank_vibe(list.clone(), &embedding, taste(), lib));
+        let vibe = |lib: &[Media]| names(rank_vibe(list.to_vec(), &embedding, taste(), lib));
         assert_eq!(vibe(&[]), ["Near a", "Near b"]);
         let mut disliked = film("Disliked", "Horror");
         disliked.liked = -1;
@@ -3324,7 +3238,7 @@ mod tests {
     }
 
     #[test]
-    fn play_order_matches_the_android_app() {
+    fn play_order_weighs_size_resolution_and_hdr() {
         let src =
             |title: &str| source_of("A", &json!({"title": title, "url": "https://x.invalid/a"}));
         let list = [
@@ -3341,14 +3255,14 @@ mod tests {
             .into_iter()
             .map(|s| s.label.trim().to_owned())
             .collect();
-        // HDR first, size before HDR10+; DV-only stays last; torrents never.
+        // Size before HDR10+, which Dolby Vision alone becomes; torrents never.
         assert_eq!(
             order,
             [
+                "Film.2160p.DV.WEB-DL 💾 30 GB",
                 "Film.2160p.HDR.REMUX 💾 20.5 GB",
                 "Film.2160p.HDR10+.WEB-DL.HEVC 💾 20 GB",
-                "Film.1080p.BluRay.x264 💾 40 GB",
-                "Film.2160p.DV.WEB-DL 💾 30 GB"
+                "Film.1080p.BluRay.x264 💾 40 GB"
             ]
         );
         let pack = source_of(
@@ -3412,9 +3326,12 @@ mod tests {
             None,
         )
         .into_iter()
-        .map(|s| s.url)
+        .map(|s| s.label.trim().to_owned())
         .collect();
-        assert_eq!(order, [plus.url, real.url, fake.url, dv5.url]);
+        assert_eq!(
+            order,
+            [dv5, plus, real, fake].map(|s| s.label.trim().to_owned())
+        );
         // 2.5 GB over two hours is under 3 Mb/s: a 4K that competes as a 1080p, against a bigger 1080p.
         let thin = with_picture(
             src("Film 2025 2160p WEB-DL 2.5 GB"),
@@ -3490,12 +3407,13 @@ mod tests {
     }
 
     #[test]
-    fn hdr_then_size_then_hdr_format() {
+    fn hdr_counts_for_twice_the_size() {
         let src =
             |title: &str| source_of("A", &json!({"title": title, "url": "https://x.invalid/a"}));
         let list = [
             src("Film 2160p HDR10+ WEB-DL 20 GB"),
             src("Film 2160p REMUX 60 GB"),
+            src("Film 2160p WEB-DL 36 GB"),
             src("Film 2160p HDR10+ WEB-DL"),
             src("Film 2160p HDR10+ REMUX 60 GB"),
         ];
@@ -3507,9 +3425,11 @@ mod tests {
             order,
             [
                 "Film 2160p HDR10+ REMUX 60 GB",
+                "Film 2160p REMUX 60 GB",
                 "Film 2160p HDR10+ WEB-DL 20 GB",
-                "Film 2160p HDR10+ WEB-DL",
-                "Film 2160p REMUX 60 GB"
+                "Film 2160p WEB-DL 36 GB",
+                // (Of unknown size it counts as a small one.)
+                "Film 2160p HDR10+ WEB-DL"
             ]
         );
     }
@@ -3581,30 +3501,14 @@ mod tests {
             order,
             [
                 Some(50_000_000_000),
-                Some(5_000_000_000),
-                Some(90_000_000_000)
+                Some(90_000_000_000),
+                Some(5_000_000_000)
             ]
         );
         assert_eq!(
             play_order_for(std::slice::from_ref(&sdr), None, None),
             [sdr]
         );
-    }
-
-    #[test]
-    fn better_posters_first_then_the_addon_poster() {
-        let m = Media::from_json(&json!({"id":"tt6262770","name":"Tenzing","type":"movie","poster":"https://images.example/p.jpg"}), "a").unwrap();
-        assert_eq!(
-            posters(&m),
-            [
-                "https://btttr.cc/poster-q/imdb/poster-default/tt6262770.jpg",
-                "https://images.example/p.jpg",
-                "https://images.metahub.space/poster/large/tt6262770/img",
-                "https://images.metahub.space/poster/medium/tt6262770/img",
-            ]
-        );
-        let k = Media::from_json(&json!({"id":"kitsu:1","name":"Anime","type":"anime","poster":"https://images.example/k.jpg"}), "a").unwrap();
-        assert_eq!(posters(&k), ["https://images.example/k.jpg"]);
     }
 
     #[test]

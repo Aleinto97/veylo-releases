@@ -358,13 +358,16 @@ def apk(path, abi, version, code, badging_file, xmltree_file, licences, debuggab
         fail(f"{name}: the manifest has no <application>")
     problems = []
     perms = {n["attrs"].get("name") for n in nodes if n["tag"] == "uses-permission"}
-    for p in ("android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES"):
+    for p in ("android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.ACCESS_NETWORK_STATE"):
         if p not in perms:
             problems.append(f"no {p}")
     if truthy(app["attrs"].get("debuggable")) != debuggable:
         problems.append("debuggable" if not debuggable else "not debuggable (test build)")
     if app["attrs"].get("allowBackup", "").lower() not in ("false", "0x0", "0"):
         problems.append("allowBackup is not false (the store holds keys)")
+    if "dataExtractionRules" not in app["attrs"]:
+        problems.append("no android:dataExtractionRules (Android 12+ copies the store to the next phone)")
     if "banner" not in app["attrs"]:
         problems.append("no android:banner (Android TV launcher row)")
     if app["attrs"].get("extractNativeLibs", "").lower() not in ("false", "0x0", "0"):

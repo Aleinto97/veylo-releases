@@ -337,6 +337,13 @@ impl SubtitleCache {
         self.read_with_policy(url, true)
     }
     pub fn read_with_policy(&self, url: &str, allow_http: bool) -> Option<(Vec<u8>, PathBuf)> {
+        self.read_kept(url, allow_http, true)
+    }
+    /// The copy kept of this subtitle whatever its age: for when it cannot be asked for again.
+    pub fn read_stale(&self, url: &str, allow_http: bool) -> Option<(Vec<u8>, PathBuf)> {
+        self.read_kept(url, allow_http, false)
+    }
+    fn read_kept(&self, url: &str, allow_http: bool, fresh: bool) -> Option<(Vec<u8>, PathBuf)> {
         // No prune here: freshness is checked per file below, and the budget is
         // enforced by store()/stats(). A lookup must not scan the directory.
         let _lock = self.lock.lock().ok()?;
@@ -358,7 +365,7 @@ impl SubtitleCache {
             let legacy = stored_url == url;
             if (stored_url != hashed && !legacy)
                 || (used_http && !allow_http)
-                || !Self::is_fresh(expires)
+                || (fresh && !Self::is_fresh(expires))
             {
                 continue;
             }

@@ -87,7 +87,7 @@ impl App {
             // Stable: the pool's own order among titles as near as each other.
             near.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
             out.push((
-                tr!("Because you liked {}", liked.name),
+                tr!("Because you liked {}", liked.title()),
                 near.into_iter().map(|(_, m)| m).take(20).collect(),
                 4,
             ));
@@ -174,7 +174,7 @@ impl App {
                 let m = rate.films[i].clone();
                 if v != 0 {
                     // A vote still on its way is taken back once it lands (press again).
-                    if self.pending.contains(&m.key()) {
+                    if self.pending.contains_key(&m.key()) {
                         return;
                     }
                     if self.known(&m).liked == i64::from(v) {
@@ -385,7 +385,8 @@ impl App {
                 let c = at_px(centre + dir as f32 * side, y);
                 let hit = Rect::from_center_size(c, Vec2::splat(VOTE * u));
                 let resp = ui.interact(hit, Id::unique(("tv-rate-vote", dir)), Sense::click());
-                let lit = flash(dir).max(if resp.hovered() { 0.25 } else { 0. });
+                let over = resp.hovered() && self.tv_pointing(&ctx);
+                let lit = flash(dir).max(if over { 0.25 } else { 0. });
                 vote_orb(&p, c, icon, label, lit, ready, u);
                 if let Some((_, _, t0)) = leaving.filter(|(_, d, _)| *d == 1 && dir == 1) {
                     if !still && now - t0 < 0.8 {

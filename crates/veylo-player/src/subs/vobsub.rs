@@ -284,6 +284,9 @@ pub fn decode_spu(data: &[u8], header: &VobSubHeader) -> Option<SpuDisplay> {
     let mut start: Option<f64> = None;
     let mut stop: Option<f64> = None;
     let mut forced = false;
+    // A line may be faded in and out, or change its colours, with a sequence
+    // for each step: it is drawn as it stands when it is seen best.
+    let mut clearest: Option<(u32, [u8; 4], [u8; 4])> = None;
 
     let mut dcsq = first_dcsq;
     for _ in 0..MAX_DCSQ {
@@ -351,6 +354,11 @@ pub fn decode_spu(data: &[u8], header: &VobSubHeader) -> Option<SpuDisplay> {
                 _ => break,
             }
         }
+        let contrast = alpha.iter().map(|a| u32::from(*a)).sum();
+        let shown = start.is_some() && stop.is_none();
+        if shown && clearest.is_none_or(|(most, ..)| contrast > most) {
+            clearest = Some((contrast, colours, alpha));
+        }
         // The last sequence points at itself.
         if next <= dcsq {
             break;
@@ -358,6 +366,9 @@ pub fn decode_spu(data: &[u8], header: &VobSubHeader) -> Option<SpuDisplay> {
         dcsq = next;
     }
 
+    if let Some((_, best_colours, best_alpha)) = clearest {
+        (colours, alpha) = (best_colours, best_alpha);
+    }
     let (x1, x2, y1, y2) = area?;
     let (top, bottom) = offsets?;
     if x2 < x1 || y2 < y1 {
@@ -411,15 +422,27 @@ fn to_bitmap(
     }
     let Bbox { x0, y0, x1, y1 } = bbox;
     let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+    // Without the disc's colours: the letters are what there is most of, in
+    // white, and the rest is their rim.
+    let letters = (!header.has_palette).then(|| {
+        let mut count = [0usize; 4];
+        for row in y0..=y1 {
+            for &p in &pixels[row * w + x0..=row * w + x1] {
+                count[usize::from(p & 3)] += usize::from(alpha[usize::from(p & 3)]);
+            }
+        }
+        (0..4).max_by_key(|&p| count[p]).unwrap_or(1)
+    });
     // The four possible pixels, packed little-endian RGBA.
     let lut: [u32; 4] = std::array::from_fn(|p| {
         let a = alpha[p];
-        if a == 0 {
-            0
-        } else {
-            let [r, g, b] = header.palette[usize::from(colours[p] & 0x0F)];
-            u32::from_le_bytes([r, g, b, a * 17])
-        }
+        let [r, g, b] = match letters {
+            _ if a == 0 => return 0,
+            Some(letters) if p == letters => [255; 3],
+            Some(_) => [0; 3],
+            None => header.palette[usize::from(colours[p] & 0x0F)],
+        };
+        u32::from_le_bytes([r, g, b, a * 17])
     });
     let mut rgba = vec![0u8; cw * ch * 4];
     for (row, out) in (y0..=y1).zip(rgba.chunks_exact_mut(cw * 4)) {
@@ -627,6 +650,16 @@ impl VobSubDecoder {
         } else {
             None
         }
+    }
+
+    /// Bytes of the pictures held.
+    pub(crate) fn held(&self) -> usize {
+        self.events.iter().map(event_bytes).sum()
+    }
+
+    /// Drops what was over before `time_secs`.
+    pub(crate) fn drop_before(&mut self, time_secs: f64) {
+        self.events.retain(|e| e.end_secs >= time_secs);
     }
 
     /// The timeline, sorted by start time.
@@ -1271,6 +1304,67 @@ pub(crate) mod tests {
         Some((x0, y0, x1 - x0 + 1, y1 - y0 + 1, rgba))
     }
 
+    /// Regression: a line that is faded out was drawn with the contrast of the last step, none.
+    #[test]
+    fn a_line_that_fades_is_drawn_as_it_stands() {
+        let spec = SpuSpec::sample();
+        let mut spu = SpuSpec {
+            stop_ticks: None,
+            ..spec
+        }
+        .build();
+        // The first sequence of commands leads to more: half the contrast, none, and the end.
+        let first = usize::from(u16::from_be_bytes([spu[2], spu[3]]));
+        let at = spu.len();
+        spu[first + 2..first + 4].copy_from_slice(&(at as u16).to_be_bytes());
+        let steps: [(u16, &[u8]); 3] = [
+            (150, &[0x04, 0x77, 0x70, 0xFF]),
+            (160, &[0x04, 0x00, 0x00, 0xFF]),
+            (170, &[0x02, 0xFF]),
+        ];
+        for (i, (delay, commands)) in steps.iter().enumerate() {
+            let here = spu.len();
+            let next = if i + 1 < steps.len() {
+                here + 4 + commands.len()
+            } else {
+                here
+            };
+            spu.extend(delay.to_be_bytes());
+            spu.extend((next as u16).to_be_bytes());
+            spu.extend(*commands);
+        }
+        let size = spu.len() as u16;
+        spu[..2].copy_from_slice(&size.to_be_bytes());
+        let header = parse_idx_header(IDX_HEADER);
+        let faded = decode_spu(&spu, &header).unwrap();
+        let still = decode_spu(&sample_spu(), &header).unwrap();
+        assert_eq!(faded.bitmap.expect("seen").rgba, still.bitmap.unwrap().rgba);
+        assert!(faded.end_secs.unwrap() > 1.5);
+    }
+
+    /// Regression: without the disc's colours letters came black in black.
+    #[test]
+    fn letters_without_the_colours_of_the_disc_are_white() {
+        let mut spec = SpuSpec::sample();
+        // Two rows of letters in their rim.
+        let row = |inner| {
+            std::iter::once(1)
+                .chain([inner; 10])
+                .chain([1])
+                .collect::<Vec<u8>>()
+        };
+        spec.rows = vec![row(1), row(2), row(2), row(1)];
+        spec.alpha = [0, 15, 15, 15];
+        let line = decode_spu(&spec.build(), &VobSubHeader::default()).unwrap();
+        let bitmap = line.bitmap.unwrap();
+        let pixel = |x: usize, y: usize| &bitmap.rgba[(y * bitmap.width as usize + x) * 4..][..4];
+        assert_eq!(pixel(5, 1), pixel(5, 2));
+        let (rim, letters) = (pixel(0, 0), pixel(5, 1));
+        assert_ne!(rim, letters);
+        assert!([rim, letters].contains(&&[255, 255, 255, 255][..]));
+        assert!([rim, letters].contains(&&[0, 0, 0, 255][..]));
+    }
+
     #[test]
     fn run_level_bbox_and_lut_match_the_per_pixel_original() {
         let mut state = 0xC0FFEEu64;
@@ -1280,7 +1374,10 @@ pub(crate) mod tests {
                 .wrapping_add(1442695040888963407);
             (state >> 33) % n
         };
-        let mut header = VobSubHeader::default();
+        let mut header = VobSubHeader {
+            has_palette: true,
+            ..VobSubHeader::default()
+        };
         for (i, c) in header.palette.iter_mut().enumerate() {
             *c = [(i * 16) as u8, (255 - i * 11) as u8, (i * 7 + 3) as u8];
         }

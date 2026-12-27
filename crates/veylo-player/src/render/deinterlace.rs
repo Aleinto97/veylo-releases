@@ -22,8 +22,8 @@
 //! Then, as films are sent in interlaced streams too, [`CombMeter`]: does
 //! this picture show the comb lines of two moments woven together?
 
-use crate::bitstream::h264::{ParsedNal, Sps};
-use crate::bitstream::AvccConfig;
+use crate::bitstream::h264::{ParsedNal, Sps, NAL_SPS};
+use crate::bitstream::TrackUnits;
 use crate::{PixelFormat, VideoCodec, VideoFrame, VideoTrackInfo};
 
 /// Spatial deinterlacing mode.
@@ -51,8 +51,8 @@ pub fn interlace_hint(track: &VideoTrackInfo) -> Option<FieldOrder> {
     if track.codec != VideoCodec::H264 || track.extra_data.is_empty() {
         return None;
     }
-    let config = AvccConfig::parse(&track.extra_data).ok()?;
-    let interlaced = config.sps.iter().any(|nal| codes_fields(nal) == Some(true));
+    let units = TrackUnits::of(track).ok()?;
+    let interlaced = units.nals.iter().any(|nal| codes_fields(nal) == Some(true));
     interlaced.then_some(FieldOrder::TopFieldFirst)
 }
 
@@ -68,10 +68,12 @@ pub fn interlace_hint_in_band(access_unit: &[u8]) -> Option<Option<FieldOrder>> 
     hint
 }
 
-/// Whether an H.264 SPS lets pictures be coded as fields.
-fn codes_fields(sps: &[u8]) -> Option<bool> {
-    let nal = ParsedNal::new(sps).ok()?;
-    Some(!Sps::parse(&nal.rbsp).ok()?.frame_mbs_only_flag)
+/// Whether an H.264 SPS lets pictures be coded as fields; `None` for other
+/// units.
+fn codes_fields(nal: &[u8]) -> Option<bool> {
+    let nal = ParsedNal::new(nal).ok()?;
+    let sps = (nal.header.nal_unit_type == NAL_SPS).then_some(&nal.rbsp)?;
+    Some(!Sps::parse(sps).ok()?.frame_mbs_only_flag)
 }
 
 /// Tells pictures that weave two moments together (interlaced video) from
@@ -380,7 +382,7 @@ fn deinterlace_plane(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ColorRange, ColorSpace, HdrMetadata, TransferFunction};
 
@@ -744,7 +746,7 @@ mod tests {
 
     /// An avcC record around one Baseline SPS (32x16, POC type 2) whose
     /// `frame_mbs_only_flag` is `progressive`.
-    fn avcc(progressive: bool) -> Vec<u8> {
+    pub(crate) fn avcc(progressive: bool) -> Vec<u8> {
         let tail: &[u8] = if progressive {
             &[0xDA, 0x2E, 0x40]
         } else {
@@ -779,6 +781,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         };
         assert_eq!(interlace_hint(&track), Some(FieldOrder::TopFieldFirst));
         track.extra_data = avcc(true);

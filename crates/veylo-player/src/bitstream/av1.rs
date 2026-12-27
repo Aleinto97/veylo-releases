@@ -31,6 +31,7 @@ pub const OBU_PADDING: u8 = 15;
 pub const METADATA_TYPE_HDR_CLL: u64 = 1;
 pub const METADATA_TYPE_HDR_MDCV: u64 = 2;
 pub const METADATA_TYPE_ITUT_T35: u64 = 4;
+pub const METADATA_TYPE_TIMECODE: u64 = 5;
 
 // Frame types (6.8.2).
 pub const KEY_FRAME: u8 = 0;
@@ -395,9 +396,10 @@ pub fn parse_metadata_hdr(payload: &[u8]) -> Result<Option<HdrMetadata>> {
     let (metadata_type, n) = read_leb128(payload)?;
     let mut r = BitReader::new(&payload[n..]);
     match metadata_type {
+        // (0 is "unknown" in CTA-861.3.)
         METADATA_TYPE_HDR_CLL => Ok(Some(HdrMetadata {
-            max_cll: Some(r.read_bits(16)?),
-            max_fall: Some(r.read_bits(16)?),
+            max_cll: Some(r.read_bits(16)?).filter(|&v| v > 0),
+            max_fall: Some(r.read_bits(16)?).filter(|&v| v > 0),
             ..Default::default()
         })),
         METADATA_TYPE_HDR_MDCV => {
@@ -553,6 +555,7 @@ impl Av1ColorConfig {
             } else {
                 ColorRange::Limited
             }),
+            chroma_location: Some(crate::ChromaLocation::from_av1(self.chroma_sample_position)),
             ..Default::default()
         }
     }
@@ -759,6 +762,13 @@ impl Av1SequenceHeader {
     pub fn in_operating_point(&self, temporal_id: u8, spatial_id: u8) -> bool {
         let idc = self.operating_points.first().map_or(0, |op| op.idc);
         idc == 0 || ((idc >> temporal_id) & 1 == 1 && (idc >> (u32::from(spatial_id) + 8)) & 1 == 1)
+    }
+
+    /// How many spatial layers that operating point has: each is a picture
+    /// of its own in a temporal unit, and only the highest is to be shown.
+    pub fn spatial_layers(&self) -> u32 {
+        let idc = self.operating_points.first().map_or(0, |op| op.idc);
+        (idc >> 8).count_ones().max(1)
     }
 }
 
@@ -1078,6 +1088,10 @@ impl Av1TileGroup {
     pub fn parse(data: &[u8], hdr: &Av1FrameHeader) -> Result<Self> {
         let ti = &hdr.tile_info;
         let num_tiles = ti.num_tiles();
+        if num_tiles == 0 {
+            // (The header of a picture shown again has none.)
+            return Err(err("AV1 tile group for a frame without tiles"));
+        }
         let mut r = BitReader::new(data);
         let mut flag = false;
         if num_tiles > 1 {
@@ -1210,8 +1224,9 @@ pub fn frame_header_refresh_flags(
 /// holds at least one frame, every frame header refreshes no reference
 /// slot (see [`frame_header_refresh_flags`]), and besides frame headers,
 /// frames and tile groups it carries only temporal delimiters, redundant
-/// frame headers and padding (a sequence header, metadata or tile list
-/// keeps it).
+/// frame headers, padding, and metadata of its own picture (HDR10+, Dolby
+/// Vision, a time code). A sequence header, a tile list or metadata that
+/// holds on (light levels, scalability) keeps it.
 pub fn temporal_unit_is_disposable(seq: &Av1SequenceHeader, data: &[u8]) -> bool {
     let Ok(obus) = split_obus(data) else {
         return false;
@@ -1228,6 +1243,10 @@ pub fn temporal_unit_is_disposable(seq: &Av1SequenceHeader, data: &[u8]) -> bool
                 frames += 1;
             }
             OBU_TEMPORAL_DELIMITER | OBU_TILE_GROUP | OBU_REDUNDANT_FRAME_HEADER | OBU_PADDING => {}
+            OBU_METADATA
+                if read_leb128(obu.payload).is_ok_and(|(kind, _)| {
+                    matches!(kind, METADATA_TYPE_ITUT_T35 | METADATA_TYPE_TIMECODE)
+                }) => {}
             _ => return false,
         }
     }
@@ -3560,5 +3579,53 @@ pub(crate) mod tests {
             let _ = parse_metadata_dynamic_hdr(&b);
             true
         });
+    }
+
+    /// What a message says of the picture it comes with goes with it.
+    #[test]
+    fn metadata_of_one_picture_lets_a_seek_skip_it() {
+        let seq = Av1SequenceHeader::parse(&write_sequence_header(false, true)).unwrap();
+        let unit = |refresh: u64, metadata: Option<&[u8]>| {
+            let mut w = BitWriter::new();
+            // An inter frame that is shown, not error resilient.
+            w.f(false)
+                .u(2, 1)
+                .f(true)
+                .f(false)
+                .f(false)
+                .f(false)
+                .f(false);
+            w.u(7, 3).u(3, 0).f(false).u(8, refresh);
+            let mut unit = Vec::new();
+            write_obu(OBU_TEMPORAL_DELIMITER, None, &[], &mut unit);
+            if let Some(metadata) = metadata {
+                write_obu(OBU_METADATA, None, metadata, &mut unit);
+            }
+            write_obu(OBU_FRAME, None, &w.trailing(), &mut unit);
+            unit
+        };
+        let t35 = [4, 0xb5, 0, 0x3c, 0, 1, 4, 0, 0x80];
+        assert!(temporal_unit_is_disposable(&seq, &unit(0, None)));
+        assert!(temporal_unit_is_disposable(&seq, &unit(0, Some(&t35))));
+        assert!(temporal_unit_is_disposable(
+            &seq,
+            &unit(0, Some(&[5, 0, 0x80]))
+        ));
+        // What holds on, and a picture others are made from.
+        for lasting in [&[1, 3, 0x20, 0, 100][..], &[2, 0], &[3, 0], &[]] {
+            assert!(!temporal_unit_is_disposable(&seq, &unit(0, Some(lasting))));
+        }
+        assert!(!temporal_unit_is_disposable(&seq, &unit(1, Some(&t35))));
+    }
+
+    #[test]
+    fn spatial_layers_of_the_operating_point() {
+        let mut seq = Av1SequenceHeader::parse(&write_sequence_header(false, true)).unwrap();
+        for (idc, layers) in [(0x103, 1), (0x301, 2), (0x703, 3), (0, 1)] {
+            seq.operating_points[0].idc = idc;
+            assert_eq!(seq.spatial_layers(), layers, "{idc:#x}");
+        }
+        seq.operating_points.clear();
+        assert_eq!(seq.spatial_layers(), 1);
     }
 }

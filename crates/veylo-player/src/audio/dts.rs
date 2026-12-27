@@ -680,6 +680,10 @@ pub struct DtsDecoder {
     joint_src: Vec<i32>,
     /// Scratch: one channel's subband samples as `[block][band]`.
     blocks: Vec<f32>,
+    /// Head and channel count of the last frame that decoded.
+    last: Option<(FrameHeader, usize)>,
+    /// Frames of the last packet that decoded.
+    decoded: usize,
     frames_decoded: u64,
     errors: u64,
 }
@@ -711,6 +715,8 @@ impl DtsDecoder {
             planes: vec![Vec::new(); SPEAKERS],
             joint_src: Vec::new(),
             blocks: Vec::new(),
+            last: None,
+            decoded: 0,
             frames_decoded: 0,
             errors: 0,
         }
@@ -725,14 +731,25 @@ impl DtsDecoder {
         for s in &mut self.synth {
             *s = Synth::new();
         }
+        self.last = None;
+    }
+
+    /// Nothing in the last packet could be decoded.
+    pub fn concealed(&self) -> bool {
+        self.decoded == 0
     }
 
     /// Decode one DTS packet: every core frame in it (normally one) becomes
     /// an [`AudioFrame`]; extension data after each core frame (XCH, XXCH,
     /// X96, the DTS-HD substream) is ignored. Corrupt or truncated packets
-    /// are logged and yield no frames.
+    /// are logged; after a good one the sound fades out over their time, so
+    /// that what follows them is not early.
     pub fn decode(&mut self, data: &[u8], pts_secs: f64) -> Result<Vec<AudioFrame>> {
+        self.decoded = 0;
         let mut frames = Vec::new();
+        if data.is_empty() {
+            return Ok(frames);
+        }
         let Some((mut pos, packing)) = find_sync(data) else {
             if data.len() >= 4 && data[..4] == [0x64, 0x58, 0x20, 0x25] {
                 log::warn!("dts: packet has no core substream (DTS-HD only); skipped");
@@ -740,6 +757,7 @@ impl DtsDecoder {
                 log::warn!("dts: no core sync word in {}-byte packet", data.len());
             }
             self.errors += 1;
+            frames.extend(self.conceal(pts_secs));
             return Ok(frames);
         };
         let mut pts = pts_secs;
@@ -757,6 +775,7 @@ impl DtsDecoder {
             match result {
                 Ok((frame, frame_size)) => {
                     self.frames_decoded += 1;
+                    self.decoded += 1;
                     pts += (frame.samples.len() / usize::from(frame.channels).max(1)) as f64
                         / f64::from(frame.sample_rate);
                     frames.push(frame);
@@ -764,12 +783,27 @@ impl DtsDecoder {
                 }
                 Err(e) => {
                     self.errors += 1;
-                    log::warn!("dts: skipping undecodable frame at {pts:.3}s: {e}");
+                    log::warn!("dts: undecodable frame at {pts:.3}s: {e}");
+                    frames.extend(self.conceal(pts));
                     break;
                 }
             }
         }
         Ok(frames)
+    }
+
+    /// What stands in for a lost frame, as long as the one before it: nothing
+    /// new goes into the filter banks and what they hold rings out. `None`
+    /// before the first good frame.
+    fn conceal(&mut self, pts: f64) -> Option<AudioFrame> {
+        let (h, nchannels) = self.last.clone()?;
+        self.prepare_buffers(h.npcmblocks, false);
+        for band in &mut self.subband {
+            band.fill(0);
+        }
+        self.lfe[LFE_HISTORY..].fill(0);
+        self.synthesize(&h, nchannels);
+        Some(pcm_to_frame(&h, &mut self.planes, pts))
     }
 
     /// Decode one core frame from the normalised stream. Returns the PCM and
@@ -788,8 +822,11 @@ impl DtsDecoder {
         let mut side = Side::new();
         self.parse_frame_data(&mut bits, &h, &mut side)?;
 
-        self.synthesize(&h, &side);
-        Ok((pcm_to_frame(&h, &mut self.planes, pts), h.frame_size))
+        self.synthesize(&h, side.nchannels);
+        let frame = pcm_to_frame(&h, &mut self.planes, pts);
+        let size = h.frame_size;
+        self.last = Some((h, side.nchannels));
+        Ok((frame, size))
     }
 
     fn prepare_buffers(&mut self, npcmblocks: usize, predictor_history: bool) {
@@ -969,7 +1006,7 @@ impl DtsDecoder {
 
     /// Run the filter banks into `self.planes`: one plane per DTS speaker
     /// (empty when the speaker is absent).
-    fn synthesize(&mut self, h: &FrameHeader, s: &Side) {
+    fn synthesize(&mut self, h: &FrameHeader, nchannels: usize) {
         let nsamples = h.npcmblocks * PCMBLOCK_SAMPLES;
         let mut planes = std::mem::take(&mut self.planes);
         planes.resize_with(SPEAKERS, Vec::new);
@@ -983,7 +1020,7 @@ impl DtsDecoder {
         };
         let scale = 1.0 / (1 << 17) as f32;
 
-        for ch in 0..s.nchannels {
+        for ch in 0..nchannels {
             let spkr = PRM_CH_TO_SPKR[h.amode][ch];
             let mut pcm = std::mem::take(&mut planes[spkr]);
             pcm.clear();
@@ -1141,13 +1178,10 @@ fn parse_coding_header(bits: &mut Bits, h: &FrameHeader, s: &mut Side) -> Decode
         }
     }
     for ch in 0..n {
+        // May lie past the active subbands (of a joint channel, say): what
+        // is sent for those in between is read all the same (5.4.1) and
+        // comes to nothing. 32 at most, as many as there are.
         s.vq_start[ch] = bits.get(5) as usize + 1;
-        // VQ-coded bands are a top slice of the active ones: a start past
-        // them would read allocation and scale factors for bands that do
-        // not exist.
-        if s.vq_start[ch] > s.nsubbands[ch] {
-            return Err("high frequency VQ start past the active subbands");
-        }
     }
     for ch in 0..n {
         let j = bits.get(3) as usize;
@@ -1702,37 +1736,104 @@ mod tests {
     }
 
     #[test]
-    fn vq_start_past_the_active_subbands_is_rejected() {
-        // nsubframes, nchannels (mono, amode 0), nsubbands, vq_start, then
-        // zeros: big-endian bit packing.
-        let header = |nsubbands: u32, vq_start: u32| {
-            let fields = [(0u32, 4u32), (0, 3), (nsubbands - 2, 5), (vq_start - 1, 5)];
-            let mut acc = 0u64;
-            let mut n = 0;
-            for (v, bits) in fields {
-                acc = (acc << bits) | u64::from(v);
-                n += bits;
+    fn vq_start_past_the_active_subbands_is_read() {
+        // A silent mono frame of eight blocks: 10 active subbands, and bit
+        // allocations (none) for 11.
+        let fields = [
+            (SYNC_CORE_BE, 32u32),
+            (1, 1),
+            (31, 5),
+            (0, 1),
+            (7, 7),
+            (95, 14), // 96 bytes
+            (0, 6),   // mono
+            (13, 4),  // 48 kHz
+            (10, 5),
+            (0, 1 + 1 + 1 + 1 + 1 + 3 + 1 + 1 + 2 + 1), // up to the predictor's history
+            (1, 1),
+            (7, 4),
+            (0, 2 + 3 + 1 + 1 + 4),
+            (0, 4),  // one subframe
+            (0, 3),  // one channel
+            (8, 5),  // 10 subbands
+            (10, 5), // VQ from 11 on
+            (0, 3 + 2),
+            (5, 3), // scale factors of 6 bits
+            (5, 3), // allocations of 4 bits
+        ];
+        let bits: Vec<u8> = fields
+            .iter()
+            .flat_map(|&(v, n)| (0..n).rev().map(move |i| (v >> i & 1) as u8))
+            .collect();
+        let mut frame = vec![0u8; 96];
+        for (i, bit) in bits.iter().enumerate() {
+            frame[i / 8] |= bit << (7 - i % 8);
+        }
+        // The rest is zeros, but for the sync word after the samples.
+        let mut r = Bits::new(&frame);
+        let h = parse_frame_header(&mut r).unwrap();
+        let mut side = Side::new();
+        parse_coding_header(&mut r, &h, &mut side).unwrap();
+        assert_eq!((side.nsubbands[0], side.vq_start[0]), (10, 11));
+        parse_subframe_header(&mut r, &h, &mut side).unwrap();
+        for i in r.pos..r.pos + 16 {
+            frame[i / 8] |= 1 << (7 - i % 8);
+        }
+        let mut dec = DtsDecoder::new();
+        let out = dec.decode(&frame, 0.0).unwrap();
+        assert!(!dec.concealed());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].samples, vec![0.0; 256]);
+    }
+
+    #[test]
+    fn a_lost_frame_rings_out_and_keeps_its_time() {
+        if !ffmpeg_ok() {
+            eprintln!("skipping: {FFMPEG} with the dca encoder is not available");
+            return;
+        }
+        let dir = tmp_dir("lost");
+        let dts = encode(
+            &dir,
+            &["0.6*cos(2*PI*60*t)", "0.6*sin(2*PI*50*t)"],
+            "stereo",
+            48000,
+            0.5,
+            &[],
+        );
+        let data = std::fs::read(&dts).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let packets = split_frames(&data);
+        for damage in ["the samples", "the length", "the head"] {
+            let mut dec = DtsDecoder::new();
+            assert!(dec.decode(&[1; 200], 0.0).unwrap().is_empty());
+            let mut before = Vec::new();
+            for p in &packets[..20] {
+                before = dec.decode(p, 0.0).unwrap()[0].samples.clone();
+                assert!(!dec.concealed());
             }
-            acc <<= 64 - n;
-            let mut bytes = acc.to_be_bytes().to_vec();
-            bytes.extend([0u8; 64]);
-            bytes
-        };
-        let h = FrameHeader::default();
-        let parse = |data: &[u8]| {
-            let mut side = Side::new();
-            parse_coding_header(&mut Bits::new(data), &h, &mut side)
-        };
-        assert_eq!(
-            parse(&header(10, 11)),
-            Err("high frequency VQ start past the active subbands")
-        );
-        // At or below the active count it parses on (and fails later, if
-        // at all, for another reason).
-        assert_ne!(
-            parse(&header(10, 10)),
-            Err("high frequency VQ start past the active subbands")
-        );
+            let mut bad = packets[20].to_vec();
+            match damage {
+                "the samples" => {
+                    let half = bad.len() / 2;
+                    bad[half..].fill(0);
+                }
+                "the length" => bad.truncate(40),
+                _ => bad[0] = 0,
+            }
+            let out = dec.decode(&bad, 3.0).unwrap();
+            assert!(dec.concealed(), "{damage}");
+            assert_eq!(out.len(), 1, "{damage}");
+            assert_eq!((out[0].channels, out[0].pts_secs), (2, 3.0));
+            let faded = &out[0].samples;
+            assert_eq!(faded.len(), before.len(), "{damage}");
+            for ch in 0..2 {
+                let step = faded[ch] - before[before.len() - 2 + ch];
+                assert!(step.abs() < 0.03, "{damage}: a step of {step}");
+            }
+            assert!(!dec.decode(packets[21], 4.0).unwrap().is_empty());
+            assert!(!dec.concealed(), "{damage}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! OK to bring up an arrow at the focused control, steer it with the D-pad (slow at first
 //! for precision, faster the longer a direction is held), press OK to click where it
 //! points. Back, another long OK or ten seconds without input put it away, and the remote
-//! goes on from the control under it.
+//! goes on from the control under it, as it does once a television's own pointer goes.
 //!
 //! Everything here is input rewriting in `raw_input_hook`: the arrow is egui's own pointer
 //! (`PointerMoved`, `PointerButton`, `MouseWheel`), so every widget hovers and clicks as it
@@ -38,13 +38,27 @@ const DIRS: [(Key, Vec2); 4] = [
     (Key::ArrowDown, vec2(0., 1.)),
 ];
 
+/// What holding OK does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::app) enum Hold {
+    /// Brings up the arrow.
+    #[default]
+    Arrow,
+    /// Is the MENU key: the television has a pointer of its own.
+    Menu,
+    /// The same television, and nothing here has a menu: it is an OK like any other.
+    Ok,
+}
 #[derive(Default)]
 pub(in crate::app) struct Pointer {
     /// Pointer mode is on.
     pub on: bool,
-    /// Holding OK is the MENU key instead: the television has a pointer of its own.
-    pub menu: bool,
+    pub hold: Hold,
     pos: Pos2,
+    /// A pointer is over the page, and has been moved since the last key.
+    near: bool,
+    /// The television's own pointer has been pressing here since this time.
+    press: Option<(Pos2, f64)>,
     /// OK went down at this time and is held back until it comes up (or turns long).
     ok_since: Option<f64>,
     /// This press of OK already switched pointer mode: its release does nothing.
@@ -55,9 +69,13 @@ pub(in crate::app) struct Pointer {
     last_frame: f64,
     /// A click went down last frame: it comes up this one.
     release: bool,
-    /// Pointer mode just ended here: the page focuses whatever is under it.
+    /// The arrow went: nothing is under it any more, once its last click is over.
+    gone: bool,
+    /// The pointer just went from here: the remote goes on with whatever was under it.
     pub dropped_at: Option<Pos2>,
 }
+/// How far a pointer that presses may stray, in 1080p pixels.
+const STRAYS: f32 = 24.;
 /// How fast a direction held for `t` seconds moves the arrow, in 1080p pixels a second.
 pub(in crate::app) fn speed(t: f64) -> f32 {
     if t < WAIT {
@@ -81,6 +99,9 @@ impl Pointer {
         let mut switched = false;
         if std::mem::take(&mut self.release) {
             out.push(button(self.pos, false));
+        }
+        if std::mem::take(&mut self.gone) {
+            out.push(Event::PointerGone);
         }
         let mut moved = false;
         for e in raw.events.drain(..) {
@@ -154,25 +175,59 @@ impl Pointer {
                         out.push(e);
                     }
                 }
+                Event::Key {
+                    key, pressed: true, ..
+                } if self.near && DIRS.iter().any(|(k, _)| *k == key) => {
+                    // From the pointer to the keys: they go on from what it was over.
+                    self.near = false;
+                    self.dropped_at = Some(self.pos);
+                    out.push(e);
+                }
                 Event::PointerMoved(p) => {
                     // A real mouse or an air mouse: the arrow is wherever it went.
                     self.pos = p;
+                    self.near = true;
+                    let strayed = |(from, _): &(Pos2, f64)| from.distance(p) > STRAYS * unit;
+                    self.press = self.press.filter(|from| !strayed(from));
+                    out.push(e);
+                }
+                Event::PointerGone => {
+                    if std::mem::take(&mut self.near) {
+                        self.dropped_at = Some(self.pos);
+                    }
+                    self.press = None;
+                    out.push(e);
+                }
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } => {
+                    self.press = (pressed && self.hold == Hold::Menu).then_some((pos, now));
                     out.push(e);
                 }
                 other => out.push(other),
             }
         }
-        if let Some(t) = self.ok_since {
+        if let Some((pos, since)) = self.press {
+            if now - since >= LONG {
+                self.press = None;
+                // It has been the menu's press: coming up it must not open the card as well, and
+                // a press that strayed is no click.
+                let aside = pos + Vec2::splat(4. * STRAYS * unit);
+                out.extend([aside, self.pos].map(Event::PointerMoved));
+                out.extend(menu());
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(LONG - (now - since)));
+            }
+        }
+        if let Some(t) = self.ok_since.filter(|_| self.hold != Hold::Ok) {
             if !self.long_done && now - t >= LONG {
                 self.long_done = true;
-                if self.menu {
-                    out.extend([true, false].map(|pressed| Event::Key {
-                        key: crate::MENU_KEY,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: Modifiers::NONE,
-                    }));
+                if self.hold == Hold::Menu {
+                    out.extend(menu());
                     ctx.request_repaint();
                     raw.events = out;
                     self.last_frame = now;
@@ -249,17 +304,37 @@ impl Pointer {
                 ));
             }
         }
+        if self.gone {
+            if self.release {
+                ctx.request_repaint();
+            } else {
+                self.gone = false;
+                out.push(Event::PointerGone);
+            }
+        }
         self.last_frame = now;
         raw.events = out;
         switched
+    }
+    /// Something else has the screen: whatever was held on the page is not held for it any more,
+    /// and a click under way comes up.
+    pub(in crate::app) fn forget(&mut self, events: &mut Vec<Event>) {
+        self.ok_since = None;
+        self.press = None;
+        self.held = Default::default();
+        if std::mem::take(&mut self.release) {
+            events.insert(0, button(self.pos, false));
+        }
     }
     fn off(&mut self) {
         if !self.on {
             return;
         }
         self.on = false;
+        self.near = false;
         self.held = Default::default();
         self.dropped_at = Some(self.pos);
+        self.gone = true;
     }
     /// The arrow, over everything.
     pub(in crate::app) fn paint(&self, ctx: &Context, unit: f32) {
@@ -295,6 +370,16 @@ impl Pointer {
             Stroke::new(2. * unit.max(0.5), C::from_rgb(12, 12, 14)),
         ));
     }
+}
+/// The MENU key, pressed and let go.
+fn menu() -> [Event; 2] {
+    [true, false].map(|pressed| Event::Key {
+        key: crate::MENU_KEY,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    })
 }
 fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
@@ -350,7 +435,7 @@ mod tests {
     fn a_held_ok_is_menu_where_the_television_has_its_own_pointer() {
         let ctx = Context::default();
         let mut p = Pointer {
-            menu: true,
+            hold: Hold::Menu,
             ..Default::default()
         };
         assert!(frame(&mut p, &ctx, 0., vec![key(Key::Enter, true)])
@@ -425,8 +510,91 @@ mod tests {
             .any(|e| matches!(e, Event::PointerButton { pressed: false, .. })));
         let (switched, out) = frame(&mut p, &ctx, 0.3, vec![key(Key::Escape, true)]);
         assert!(switched && !p.on);
-        assert!(out.is_empty(), "Back went to the arrow, not the page");
+        // Back went to the arrow, not the page, and nothing is lit where it was (regression: the
+        // button there stayed lit for good).
+        assert_eq!(out, [Event::PointerGone]);
         assert_eq!(p.dropped_at, Some(pos2(500., 400.)));
+    }
+    /// Regression: a slow press of Play on an LG was thrown away, for nothing there has a menu.
+    #[test]
+    fn a_held_ok_is_an_ok_where_nothing_has_a_menu() {
+        let ctx = Context::default();
+        let mut p = Pointer {
+            hold: Hold::Ok,
+            ..Default::default()
+        };
+        frame(&mut p, &ctx, 0., vec![key(Key::Enter, true)]);
+        assert!(frame(&mut p, &ctx, LONG + 0.1, vec![]).1.is_empty());
+        let (_, out) = frame(&mut p, &ctx, 1.5, vec![key(Key::Enter, false)]);
+        assert_eq!(out, [key(Key::Enter, true), key(Key::Enter, false)]);
+    }
+    /// The Magic Remote's OK clicks: held on a card it is the card's menu, and then no click.
+    #[test]
+    fn a_click_held_on_a_card_is_its_menu() {
+        let ctx = Context::default();
+        let mut p = Pointer {
+            hold: Hold::Menu,
+            ..Default::default()
+        };
+        let on = pos2(700., 700.);
+        frame(
+            &mut p,
+            &ctx,
+            0.,
+            vec![Event::PointerMoved(on), button(on, true)],
+        );
+        let (_, out) = frame(&mut p, &ctx, LONG + 0.1, vec![]);
+        assert_eq!(out[2..], menu());
+        assert!(
+            matches!(out[..2], [Event::PointerMoved(a), Event::PointerMoved(b)] if a.distance(on) > 60. && b == on)
+        );
+        let (_, out) = frame(&mut p, &ctx, 1.2, vec![button(on, false)]);
+        assert_eq!(out, [button(on, false)]);
+        // Moved along while it presses, it is no press on that card.
+        frame(&mut p, &ctx, 2., vec![button(on, true)]);
+        frame(
+            &mut p,
+            &ctx,
+            2.2,
+            vec![Event::PointerMoved(on + vec2(80., 0.))],
+        );
+        assert!(frame(&mut p, &ctx, 3., vec![]).1.is_empty());
+    }
+    #[test]
+    fn the_keys_go_on_from_what_the_pointer_was_over() {
+        let ctx = Context::default();
+        let mut p = Pointer::default();
+        let on = pos2(700., 700.);
+        frame(&mut p, &ctx, 0., vec![Event::PointerMoved(on)]);
+        assert_eq!(p.dropped_at, None);
+        frame(&mut p, &ctx, 0.1, vec![key(Key::ArrowRight, true)]);
+        assert_eq!(p.dropped_at.take(), Some(on));
+        // Once: the next arrow is only an arrow, and a pointer that goes was not in hand.
+        frame(
+            &mut p,
+            &ctx,
+            0.2,
+            vec![key(Key::ArrowRight, true), Event::PointerGone],
+        );
+        assert_eq!(p.dropped_at, None);
+        frame(&mut p, &ctx, 0.3, vec![Event::PointerMoved(on)]);
+        frame(&mut p, &ctx, 0.4, vec![Event::PointerGone]);
+        assert_eq!(p.dropped_at, Some(on));
+    }
+    /// Regression: an OK that went down on the page and came up in the player was still held when
+    /// the film was over: the arrow came up by itself.
+    #[test]
+    fn an_ok_the_player_took_is_forgotten() {
+        let ctx = Context::default();
+        let mut p = Pointer::default();
+        frame(&mut p, &ctx, 1., vec![key(Key::Enter, true)]);
+        p.forget(&mut vec![]);
+        assert!(!frame(&mut p, &ctx, 100., vec![]).0 && !p.on);
+        // A click that was under way is let go.
+        p.release = true;
+        let mut events = vec![];
+        p.forget(&mut events);
+        assert_eq!(events, [button(p.pos, false)]);
     }
     #[test]
     fn the_arrow_starts_slow_and_speeds_up_while_held() {

@@ -36,7 +36,7 @@ pub(super) struct Saying {
     from: f64,
     until: f64,
     /// Their track, as an index into the list; none of a file.
-    track: Option<usize>,
+    pub track: Option<usize>,
     pub subs: SubtitleEngine,
 }
 

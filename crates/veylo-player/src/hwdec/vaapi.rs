@@ -6,6 +6,7 @@
 
 #![allow(non_upper_case_globals)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fs::File;
@@ -14,62 +15,22 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::ffi::{self, *};
+use super::readback::{Picture, Reader};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::h264::{
-    ParsedNal, Pps, SliceHeader, Sps, NAL_END_SEQUENCE, NAL_END_STREAM, NAL_PPS, NAL_SEI,
-    NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
+    recovery_frame_cnt, ParsedNal, Pps, SliceHeader, Sps, NAL_END_SEQUENCE, NAL_END_STREAM,
+    NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
 };
 use crate::bitstream::h264_dpb::{CurrentPicture, Dpb, DpbPicture, Reference, NON_EXISTING};
-use crate::bitstream::{self, AvccConfig, ColorSignal, PictureColor};
+use crate::bitstream::{self, packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits};
 use crate::decoders::{CodecDecode, DecodeCaps, MaxPicture};
 use crate::{
-    ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder,
-    VideoFrame, VideoTrackInfo, ZeroCopyFrame,
+    ColorSpace, Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
+    VideoTrackInfo, ZeroCopyFrame,
 };
 
 pub(super) fn hw_err(msg: impl Into<String>) -> PlayerError {
     PlayerError::HwDec(msg.into())
-}
-
-/// Copy `rows` rows of `row_bytes` from a mapped VA image plane (`src`
-/// starts at the first visible byte; rows are `pitch` apart) into a
-/// pooled buffer the [`VideoFrame`] hands back on drop. Unpadded planes
-/// are one bulk copy.
-pub(super) fn copy_plane(src: &[u8], pitch: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
-    let total = rows
-        .checked_mul(row_bytes)
-        .expect("plane byte size overflows usize");
-    let mut out = crate::pool::take_plane_empty(total);
-    if total == 0 {
-        return out;
-    }
-    assert!(pitch >= row_bytes, "VA plane pitch smaller than row width");
-    let need = (rows - 1)
-        .checked_mul(pitch)
-        .and_then(|o| o.checked_add(row_bytes))
-        .expect("source plane span overflows usize");
-    assert!(src.len() >= need, "source plane shorter than expected");
-    assert!(out.capacity() >= total, "output plane capacity too small");
-    if pitch == row_bytes {
-        out.extend_from_slice(&src[..total]);
-    } else {
-        let dst = out.as_mut_ptr();
-        // SAFETY: `out.capacity() >= total` and `src.len() >= (rows - 1) * pitch + row_bytes`
-        // with `pitch >= row_bytes` were just asserted; `out` is a fresh/pooled heap
-        // allocation that cannot overlap `src`. After copying every row, all `total`
-        // bytes are initialized.
-        unsafe {
-            for row in 0..rows {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(row * pitch),
-                    dst.add(row * row_bytes),
-                    row_bytes,
-                );
-            }
-            out.set_len(total);
-        }
-    }
-    out
 }
 
 /// Non-reference pictures presented more than this before the seek floor
@@ -164,8 +125,38 @@ pub(crate) struct Display {
     pub device_path: String,
     pub major: i32,
     pub minor: i32,
+    flaws: Cell<Flaws>,
     // Keeps the display initialised while this handle lives.
     _shared: Arc<SharedDisplay>,
+}
+
+/// Pictures in a row the driver called damaged. `vaSyncSurface` answers
+/// `VA_STATUS_ERROR_DECODING_ERROR` for one whose data breaks off or makes no
+/// sense (Intel's driver, a television recording): the next one decodes. A
+/// decoder that hangs or was reset gives the same answer, only late, or for
+/// every picture from then on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Flaws(u32);
+
+impl Flaws {
+    const MOST: u32 = 5;
+    /// A driver that waited this long for the hardware gave up on it.
+    const HUNG: Duration = Duration::from_millis(300);
+
+    /// Whether the picture `vaSyncSurface` answered `status` for is shown.
+    fn shown(&mut self, status: VAStatus, took: Duration) -> bool {
+        if status == VA_STATUS_SUCCESS {
+            self.0 = 0;
+            return true;
+        }
+        self.0 += 1;
+        let flaw =
+            status == VA_STATUS_ERROR_DECODING_ERROR && took < Self::HUNG && self.0 < Self::MOST;
+        if flaw {
+            log::warn!("VA-API: a damaged picture");
+        }
+        flaw
+    }
 }
 
 /// The process's VA display: `vaInitialize` (loading and setting up the
@@ -269,6 +260,22 @@ impl Display {
         )))
     }
 
+    /// Waits until the picture on `surface` is decoded. A flaw in one is no
+    /// failure of the decoder (see [`Flaws`]): the surface holds what the
+    /// hardware could make of it, and that is shown.
+    pub(super) fn sync(&self, surface: VASurfaceID) -> Result<()> {
+        let began = Instant::now();
+        // SAFETY: a live display and a surface of its.
+        let status = unsafe { (self.api.vaSyncSurface)(self.dpy, surface) };
+        let mut flaws = self.flaws.get();
+        let shown = flaws.shown(status, began.elapsed());
+        self.flaws.set(flaws);
+        if shown {
+            return Ok(());
+        }
+        self.check(status, "vaSyncSurface")
+    }
+
     fn open_path(api: &Arc<VaApi>, path: &str) -> Result<SharedDisplay> {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -311,12 +318,14 @@ impl Display {
             device_path: shared.device_path.clone(),
             major: shared.major,
             minor: shared.minor,
+            flaws: Cell::default(),
             _shared: shared,
         }
     }
 
-    /// The process's display: `/dev/dri/renderD128`, else the first render
-    /// node that initialises, opened by the first call and shared after.
+    /// The process's display: the card that draws, `/dev/dri/renderD128`, else
+    /// the first render node, of those that initialise and decode, opened by
+    /// the first call and shared after.
     /// A failed open is retried by the next call.
     pub(crate) fn open() -> Result<Self> {
         // Held across the open so concurrent first calls initialise once.
@@ -326,12 +335,12 @@ impl Display {
         if let Some(display) = shared.as_ref() {
             return Ok(Self::from_shared(display.clone()));
         }
-        let display = Arc::new(Self::open_first()?);
+        let display = Self::open_first()?;
         *shared = Some(display.clone());
         Ok(Self::from_shared(display))
     }
 
-    fn open_first() -> Result<SharedDisplay> {
+    fn open_first() -> Result<Arc<SharedDisplay>> {
         let api = api()?;
         let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
             .map(|rd| {
@@ -342,26 +351,40 @@ impl Display {
                     .collect()
             })
             .unwrap_or_default();
-        nodes.sort();
-        if let Some(i) = nodes.iter().position(|n| n == "/dev/dri/renderD128") {
-            let first = nodes.remove(i);
-            nodes.insert(0, first);
-        }
-        let mut errors = Vec::new();
-        for node in &nodes {
-            match Self::open_path(&api, node) {
-                Ok(d) => return Ok(d),
-                Err(e) => errors.push(format!("{node}: {e}")),
+        let drawing = super::drawing_card();
+        nodes.sort_by_key(|n| {
+            let first = "/dev/dri/renderD128";
+            (Some(n) != drawing.as_ref(), n != first, n.clone())
+        });
+        let opened = first_that_decodes(&nodes, |node| {
+            let shared = Arc::new(Self::open_path(&api, node)?);
+            let decodes = Self::from_shared(Arc::clone(&shared)).decodes_films();
+            Ok((shared, decodes))
+        });
+        opened.map_err(|errors| {
+            if errors.is_empty() {
+                hw_err("no DRM render node found under /dev/dri")
+            } else {
+                let errors = errors.join("; ");
+                hw_err(format!("no usable VA-API render node ({errors})"))
             }
-        }
-        if errors.is_empty() {
-            Err(hw_err("no DRM render node found under /dev/dri"))
-        } else {
-            Err(hw_err(format!(
-                "no usable VA-API render node ({})",
-                errors.join("; ")
-            )))
-        }
+        })
+    }
+
+    /// Whether this card has a decoder for a codec films come in: Mesa's
+    /// driver starts on every card, and lists none on some.
+    fn decodes_films(&self) -> bool {
+        let film = |p: VAProfile| {
+            let name = profile_name(p);
+            ["H264", "HEVC", "VP9", "AV1"]
+                .iter()
+                .any(|codec| name.contains(codec))
+        };
+        let profiles = self.profiles().unwrap_or_default();
+        profiles.into_iter().filter(|p| film(*p)).any(|p| {
+            self.entrypoints(p)
+                .is_ok_and(|e| e.contains(&VAEntrypointVLD))
+        })
     }
 
     pub(crate) fn vendor(&self) -> String {
@@ -434,10 +457,6 @@ impl Display {
         ))
     }
 
-    fn nv12_format(&self) -> VAImageFormat {
-        self.image_format(VA_FOURCC_NV12, 12)
-    }
-
     /// The driver's `VAImageFormat` for `fourcc`, else a plain LSB-first one.
     pub(super) fn image_format(&self, fourcc: u32, bits_per_pixel: u32) -> VAImageFormat {
         unsafe {
@@ -463,6 +482,26 @@ impl Display {
             ..Default::default()
         }
     }
+}
+
+/// The first of `nodes` that opens and decodes, else the first that opens;
+/// with none, why each did not.
+fn first_that_decodes<D>(
+    nodes: &[String],
+    open: impl Fn(&str) -> Result<(D, bool)>,
+) -> std::result::Result<D, Vec<String>> {
+    let (mut idle, mut errors) = (None, Vec::new());
+    for node in nodes {
+        match open(node) {
+            Ok((display, true)) => return Ok(display),
+            Ok((display, false)) => {
+                log::info!("hwdec: {node} decodes nothing");
+                idle.get_or_insert(display);
+            }
+            Err(e) => errors.push(format!("{node}: {e}")),
+        }
+    }
+    idle.ok_or(errors)
 }
 
 /// What [`super::probe_vaapi`] reports.
@@ -506,6 +545,7 @@ pub(crate) fn decodes() -> Result<DecodeCaps> {
             av1.filter(|(_, ten_bit)| *ten_bit).map(|(limit, _)| limit),
         ),
         older: CodecDecode::default(),
+        vc1: CodecDecode::default(),
     })
 }
 
@@ -575,101 +615,23 @@ struct PendingPicture {
     skip: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Readback {
-    /// Try `vaDeriveImage` (zero-copy map of the surface).
-    Derive,
-    /// `vaCreateImage` + `vaGetImage` copy (drivers without derive support).
-    GetImage,
-}
-
-/// Frames timed per readback path before [`ReadbackTrial`] picks one.
-pub(super) const READBACK_TRIAL_FRAMES: usize = 4;
-
-/// Times the two CPU readback paths on a decoder's first frames and keeps
-/// the faster. `vaDeriveImage` maps the surface itself, which some drivers
-/// back with uncached (write-combined) or tiled memory that CPU reads crawl
-/// through, while `vaGetImage` first has the GPU copy the picture into a
-/// cacheable linear image. Both give the same pixels, so the trial frames
-/// look no different.
-#[derive(Debug, Clone, Default)]
-pub(super) struct ReadbackTrial {
-    derive: Vec<Duration>,
-    get_image: Vec<Duration>,
-    done: bool,
-}
-
-impl ReadbackTrial {
-    /// The path to time on the next frame; `None` once decided.
-    /// Alternates, derive first, so both see the same warm-up and content.
-    pub(super) fn next(&self) -> Option<Readback> {
-        if self.done {
-            None
-        } else if self.derive.len() <= self.get_image.len() {
-            Some(Readback::Derive)
-        } else {
-            Some(Readback::GetImage)
-        }
-    }
-
-    /// `path` read a frame back in `took`. Once both paths have
-    /// [`READBACK_TRIAL_FRAMES`] samples, returns the one to keep: the copy
-    /// only when clearly (10%) faster, since mapping costs no GPU blit and
-    /// no extra image memory.
-    pub(super) fn record(&mut self, path: Readback, took: Duration) -> Option<Readback> {
-        if self.done {
-            return None;
-        }
-        match path {
-            Readback::Derive => self.derive.push(took),
-            Readback::GetImage => self.get_image.push(took),
-        }
-        if self.derive.len() < READBACK_TRIAL_FRAMES || self.get_image.len() < READBACK_TRIAL_FRAMES
-        {
-            return None;
-        }
-        self.done = true;
-        let (derive, get_image) = (typical(&mut self.derive), typical(&mut self.get_image));
-        Some(if get_image.as_secs_f64() < derive.as_secs_f64() * 0.9 {
-            Readback::GetImage
-        } else {
-            Readback::Derive
-        })
-    }
-
-    /// Stop timing: one path failed or was forced.
-    pub(super) fn stop(&mut self) {
-        self.done = true;
-    }
-
-    /// The median time per path so far, `(derive, get_image)`.
-    pub(super) fn medians(&self) -> (Duration, Duration) {
-        (
-            typical(&mut self.derive.clone()),
-            typical(&mut self.get_image.clone()),
-        )
-    }
-}
-
-/// Median of `samples` (mean of the middle two for an even count), so one
-/// preempted frame or a first-use page fault does not decide.
-fn typical(samples: &mut [Duration]) -> Duration {
-    samples.sort_unstable();
-    match samples.len() {
-        0 => Duration::ZERO,
-        n if n % 2 == 1 => samples[n / 2],
-        n => (samples[n / 2 - 1] + samples[n / 2]) / 2,
-    }
+/// Decoding began at a recovery point (D.2.8) of a stream without whole
+/// intra pictures: each picture mends a part of what the next ones are made
+/// from, and all of them are right from the `count`th frame on. Those before
+/// it are decoded, not shown.
+#[derive(Debug, Clone, Copy)]
+struct Refresh {
+    /// The `frame_num` decoding began at.
+    began: u32,
+    count: u32,
+    /// Where the pictures are right, by time: infinite until it is reached.
+    shown_from: f64,
 }
 
 /// Hardware H.264 decoder over VA-API.
 pub struct VaapiH264Decoder {
     session: Option<Session>,
-    nv12_image: Option<VAImage>,
-    /// The CPU readback path in use (the one decided, or tried last).
-    readback: Readback,
-    /// Picks between the paths on the first frames read back.
-    trial: ReadbackTrial,
+    reader: Reader,
     name: String,
     /// 0 = Annex B input, otherwise the AVCC length-prefix size.
     nal_length_size: u8,
@@ -680,8 +642,12 @@ pub struct VaapiH264Decoder {
     pps_cache: HashMap<u32, Arc<Pps>>,
     dpb: Dpb,
     current: Option<PendingPicture>,
-    /// Skip pictures until an IDR or I picture (start / after a seek).
+    /// Skip pictures until an IDR or I picture, or a recovery point (start /
+    /// after a seek).
     need_keyframe: bool,
+    /// `recovery_frame_cnt`, if the access unit being read has one.
+    recovery_point: Option<u32>,
+    refresh: Option<Refresh>,
     /// POC of a non-IDR recovery keyframe: earlier-POC (leading) pictures
     /// reference data before the seek point and are dropped.
     recovery_poc: Option<i32>,
@@ -695,9 +661,11 @@ pub struct VaapiH264Decoder {
     /// Container-level colour, HDR metadata, aspect ratio and rotation:
     /// the fallback for everything the bitstream does not signal.
     track_signal: ColorSignal,
-    /// Static HDR metadata from SEI (`mastering_display_colour_volume`,
-    /// `content_light_level_info`), newest message per field.
-    sei_hdr: HdrMetadata,
+    /// What the SEI messages said so far.
+    light: StreamLight,
+    /// The colours of the picture on each surface: it is output later, when
+    /// another sequence's may be in force.
+    colors: HashMap<VASurfaceID, PictureColor>,
     zc: ZeroCopy,
     display: Display,
 }
@@ -732,47 +700,44 @@ impl VaapiH264Decoder {
                 display.vendor()
             )));
         }
+        let units = TrackUnits::of(track)?;
+        let zc = ZeroCopy::on(&display.device_path);
         let name = format!("vaapi-h264 ({}, {})", display.device_path, display.vendor());
         let mut dec = Self {
             session: None,
-            nv12_image: None,
-            readback: Readback::Derive,
-            trial: ReadbackTrial::default(),
+            reader: Reader::default(),
             name,
-            nal_length_size: 0,
+            nal_length_size: units.nal_length_size,
             sps: HashMap::new(),
             pps_raw: HashMap::new(),
             pps_cache: HashMap::new(),
             dpb: Dpb::new(),
             current: None,
             need_keyframe: true,
+            recovery_point: None,
+            refresh: None,
             recovery_poc: None,
             seek: SeekFloor::default(),
             seek_held: None,
             available_profiles,
             track_signal: ColorSignal::from_track(track),
-            sei_hdr: HdrMetadata::default(),
-            zc: ZeroCopy::new(),
+            light: StreamLight::default(),
+            colors: HashMap::new(),
+            zc,
             display,
         };
-        if !track.extra_data.is_empty() {
-            let cfg = AvccConfig::parse(&track.extra_data)?;
-            dec.nal_length_size = cfg.nal_length_size;
-            for nal in cfg.sps.iter().chain(cfg.pps.iter()) {
-                if let Err(e) = dec.handle_parameter_set(nal) {
-                    log::warn!("avcC parameter set ignored: {e}");
-                }
+        for nal in &units.nals {
+            if let Err(e) = dec.handle_parameter_set(nal) {
+                log::warn!("H.264 parameter set of the container ignored: {e}");
             }
-            // Reject an unsupported stream before consuming its first keyframe.
-            // A short High 10 clip can otherwise reach EOF before runtime fallback.
-            // Mixed configurations still choose a profile per active SPS.
-            if let Some(first) = dec.sps.values().next() {
-                if !dec.sps.values().any(|sps| dec.choose_profile(sps).is_ok()) {
-                    dec.choose_profile(first)?;
-                }
+        }
+        // Reject an unsupported stream before consuming its first keyframe.
+        // A short High 10 clip can otherwise reach EOF before runtime fallback.
+        // Mixed configurations still choose a profile per active SPS.
+        if let Some(first) = dec.sps.values().next() {
+            if !dec.sps.values().any(|sps| dec.choose_profile(sps).is_ok()) {
+                dec.choose_profile(first)?;
             }
-        } else if (1..=4).contains(&track.nal_length_size) && track.nal_length_size != 3 {
-            dec.nal_length_size = track.nal_length_size;
         }
         Ok(dec)
     }
@@ -785,17 +750,6 @@ impl VaapiH264Decoder {
         self.display.dpy
     }
 
-    fn split<'a>(&self, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
-        if self.nal_length_size == 0 {
-            return Ok(bitstream::split_annexb_nals(data));
-        }
-        match bitstream::split_avcc_nals(data, self.nal_length_size) {
-            Ok(n) => Ok(n),
-            Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-            Err(e) => Err(e),
-        }
-    }
-
     fn handle_parameter_set(&mut self, raw: &[u8]) -> Result<()> {
         let nal = ParsedNal::new(raw)?;
         match nal.header.nal_unit_type {
@@ -803,6 +757,7 @@ impl VaapiH264Decoder {
                 let sps = Sps::parse(&nal.rbsp)?;
                 self.sps.insert(sps.seq_parameter_set_id, Arc::new(sps));
                 self.pps_cache.clear();
+                self.light.new_sequence();
             }
             NAL_PPS => {
                 let (pps_id, _) = Pps::peek_ids(&nal.rbsp)?;
@@ -876,12 +831,10 @@ impl VaapiH264Decoder {
     }
 
     fn destroy_session(&mut self) {
+        self.reader.end_session(&self.display);
         let api = self.display.api.clone();
         let dpy = self.dpy();
         unsafe {
-            if let Some(img) = self.nv12_image.take() {
-                (api.vaDestroyImage)(dpy, img.image_id);
-            }
             if let Some(mut s) = self.session.take() {
                 (api.vaDestroyContext)(dpy, s.context);
                 (api.vaDestroySurfaces)(dpy, s.surfaces.as_mut_ptr(), s.surfaces.len() as c_int);
@@ -891,6 +844,7 @@ impl VaapiH264Decoder {
         // Exported dma-bufs keep their own storage; nothing to hold back.
         self.zc.release_all();
         self.seek_held = None;
+        self.colors.clear();
     }
 
     /// Make sure VA config/context/surfaces match `sps`. A configuration
@@ -1070,7 +1024,8 @@ impl VaapiH264Decoder {
         pts_secs: f64,
         frames: &mut Vec<Decoded>,
     ) -> Result<()> {
-        let keyframe = sh.is_idr() || sh.slice_type.is_intra();
+        let intra = sh.is_idr() || sh.slice_type.is_intra();
+        let refresh = self.recovery_point.filter(|_| !intra);
         // 7.4.1: nal_ref_idc == 0 pictures are never references and leave
         // the POC / frame_num history alone (h264_dpb only updates
         // prev_poc_* and prev_ref_frame_num for references; the FrameNumOffset
@@ -1081,7 +1036,7 @@ impl VaapiH264Decoder {
         if seek_skip {
             self.seek.note_skipped_decode();
         }
-        if self.need_keyframe && !keyframe || seek_skip {
+        if self.need_keyframe && !intra && refresh.is_none() || seek_skip {
             self.current = Some(PendingPicture {
                 sps: Arc::clone(sps),
                 pps: Arc::clone(pps),
@@ -1111,9 +1066,21 @@ impl VaapiH264Decoder {
             self.output(p, frames)?;
         }
         let mut skip = false;
-        if self.need_keyframe {
+        if let Some(count) = refresh.filter(|_| self.need_keyframe) {
             self.need_keyframe = false;
-            if !sh.is_idr() {
+            self.refresh = Some(Refresh {
+                began: cur.frame_num,
+                count,
+                shown_from: f64::INFINITY,
+            });
+            // Whatever is on it: nothing made from it is shown.
+            let surface = self.free_surface()?;
+            self.dpb.stand_in(surface, &cur);
+        } else if self.need_keyframe {
+            self.need_keyframe = false;
+            // (An MMCO 5 makes this picture POC 0 when it is done, and what
+            // follows counts from there: nothing leads it.)
+            if !sh.is_idr() && !sh.has_mmco5() {
                 self.recovery_poc = Some(cur.poc());
             }
         } else if self.recovery_poc.is_some_and(|k| cur.poc() < k) {
@@ -1122,6 +1089,14 @@ impl VaapiH264Decoder {
                 cur.poc()
             );
             skip = true;
+        }
+        if let Some(refresh) = self.refresh.as_mut() {
+            let most = sps.max_frame_num();
+            let gone = (cur.frame_num + most - refresh.began) % most;
+            let mended = intra || cur.is_reference() && gone >= refresh.count;
+            if mended && refresh.shown_from.is_infinite() {
+                refresh.shown_from = pts_secs;
+            }
         }
         self.current = Some(PendingPicture {
             sps: Arc::clone(sps),
@@ -1134,6 +1109,18 @@ impl VaapiH264Decoder {
         Ok(())
     }
 
+    /// A surface no picture is on that is still needed.
+    fn free_surface(&mut self) -> Result<VASurfaceID> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| hw_err("no VA session for picture"))?;
+        let in_use: Vec<u32> = self.dpb.ids_in_use().collect();
+        self.zc
+            .pick_free(&session.surfaces, |s| in_use.contains(&s))
+            .ok_or_else(|| hw_err("no free VA surface (DPB larger than the surface pool)"))
+    }
+
     fn finish_picture(&mut self, frames: &mut Vec<Decoded>) -> Result<()> {
         let Some(pic) = self.current.take() else {
             return Ok(());
@@ -1141,20 +1128,15 @@ impl VaapiH264Decoder {
         if pic.skip || pic.slices.is_empty() {
             return Ok(());
         }
-        let surface = {
-            let session = self
-                .session
-                .as_ref()
-                .ok_or_else(|| hw_err("no VA session for picture"))?;
-            let in_use: Vec<u32> = self.dpb.ids_in_use().collect();
-            self.zc
-                .pick_free(&session.surfaces, |s| in_use.contains(&s))
-                .ok_or_else(|| hw_err("no free VA surface (DPB larger than the surface pool)"))?
-        };
+        let surface = self.free_surface()?;
         if self.seek_held.as_ref().is_some_and(|h| h.id == surface) {
             self.seek_held = None;
         }
         self.submit(&pic, surface)?;
+        if let Some(s) = self.session.as_ref() {
+            let color = self.picture_color(s);
+            self.colors.insert(surface, color);
+        }
         let out = self.dpb.end_picture(pic.cur, surface, pic.pts_secs);
         for p in out {
             self.output(p, frames)?;
@@ -1165,6 +1147,9 @@ impl VaapiH264Decoder {
     /// Output a picture bumped from the DPB, unless the seek floor says
     /// nobody will display it (then skip the sync / export / readback).
     fn output(&mut self, pic: DpbPicture, frames: &mut Vec<Decoded>) -> Result<()> {
+        if self.refresh.is_some_and(|r| pic.pts_secs < r.shown_from) {
+            return Ok(());
+        }
         if !self.seek.should_emit(pic.pts_secs) {
             self.seek.note_skipped_export();
             self.seek_held = Some(pic);
@@ -1414,271 +1399,66 @@ impl VaapiH264Decoder {
     /// Output `pic` as a DMA-BUF (during `decode_dmabuf`) or a CPU copy.
     /// Exports carry the cropped size and the crop's top-left corner.
     fn emit(&mut self, pic: &DpbPicture) -> Result<Decoded> {
+        let s = self
+            .session
+            .as_ref()
+            .ok_or_else(|| hw_err("no VA session"))?;
+        let color = self.colors.get(&pic.id).copied();
+        let color = color.unwrap_or_else(|| self.picture_color(s));
         if self.zc.active {
-            let s = self
-                .session
-                .as_ref()
-                .ok_or_else(|| hw_err("no VA session"))?;
             let info = ExportInfo {
                 display_width: s.width,
                 display_height: s.height,
                 pts_secs: pic.pts_secs,
                 format: PixelFormat::Nv12,
-                color: self.picture_color(s),
+                color,
                 crop_origin: (s.crop_left, s.crop_top),
-                chroma_location: crate::ChromaLocation::default(),
             };
-            return Ok(Decoded::DmaBuf(self.zc.export(
-                &self.display,
-                pic.id,
-                info,
-            )?));
+            let frame = self.zc.export(&self.display, pic.id, info)?;
+            return Ok(Decoded::DmaBuf(frame));
         }
-        self.read_frame(pic).map(Decoded::Frame)
-    }
-
-    /// Sync `pic`'s surface and copy it out as an NV12 [`VideoFrame`],
-    /// timing the readback paths on the first frames (see [`ReadbackTrial`]).
-    fn read_frame(&mut self, pic: &DpbPicture) -> Result<VideoFrame> {
-        let surface = pic.id;
-        let dpy = self.dpy();
-        let api = self.display.api.clone();
-        unsafe {
-            self.display
-                .check((api.vaSyncSurface)(dpy, surface), "vaSyncSurface")?;
-        }
-        let path = self.trial.next().unwrap_or(self.readback);
-        if path == Readback::GetImage && self.trial.next().is_some() {
-            // Creating the image is a one-time cost, not the path's.
-            if let Err(e) = self.ensure_nv12_image() {
-                log::info!("vaCreateImage failed ({e}), keeping vaDeriveImage");
-                self.trial.stop();
-                self.readback = Readback::Derive;
-                return self.read_derived_or_copied(surface, pic.pts_secs);
-            }
-        }
-        let started = Instant::now();
-        let frame = match path {
-            Readback::Derive => match self.derive_frame(surface, pic.pts_secs)? {
-                Some(frame) => frame,
-                None => {
-                    self.trial.stop();
-                    self.readback = Readback::GetImage;
-                    return self.get_image_frame(surface, pic.pts_secs);
-                }
-            },
-            Readback::GetImage => match self.get_image_frame(surface, pic.pts_secs) {
-                Ok(frame) => frame,
-                Err(e) if self.trial.next().is_some() => {
-                    // Mid-trial: derive already worked, keep it.
-                    log::info!("vaGetImage failed ({e}), keeping vaDeriveImage");
-                    self.trial.stop();
-                    self.readback = Readback::Derive;
-                    return self.read_derived_or_copied(surface, pic.pts_secs);
-                }
-                Err(e) => return Err(e),
-            },
+        let picture = Picture {
+            surface: pic.id,
+            fourcc: VA_FOURCC_NV12,
+            coded: (s.coded_width, s.coded_height),
+            origin: (s.crop_left, s.crop_top),
+            size: (s.width, s.height),
+            pts_secs: pic.pts_secs,
+            color,
         };
-        self.readback = path;
-        if let Some(keep) = self.trial.record(path, started.elapsed()) {
-            let (derive, get_image) = self.trial.medians();
-            log::info!(
-                "VA readback: vaDeriveImage {:.2} ms, vaGetImage {:.2} ms per frame: keeping {}",
-                derive.as_secs_f64() * 1e3,
-                get_image.as_secs_f64() * 1e3,
-                match keep {
-                    Readback::Derive => "vaDeriveImage",
-                    Readback::GetImage => "vaGetImage",
-                }
-            );
-            self.readback = keep;
-        }
-        Ok(frame)
+        self.reader
+            .read(&self.display, &picture)
+            .map(Decoded::Frame)
     }
 
-    /// Read back through `vaDeriveImage`, or `vaGetImage` for good if the
-    /// driver cannot derive an NV12 image.
-    fn read_derived_or_copied(
-        &mut self,
-        surface: VASurfaceID,
-        pts_secs: f64,
-    ) -> Result<VideoFrame> {
-        if let Some(frame) = self.derive_frame(surface, pts_secs)? {
-            return Ok(frame);
-        }
-        self.readback = Readback::GetImage;
-        self.get_image_frame(surface, pts_secs)
-    }
-
-    /// Map `surface` with `vaDeriveImage` and copy it out; `Ok(None)` when
-    /// the driver cannot derive an NV12 image (logged once per decoder:
-    /// the caller then moves to `vaGetImage`).
-    fn derive_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<Option<VideoFrame>> {
-        let dpy = self.dpy();
-        let api = self.display.api.clone();
-        let mut image = VAImage::default();
-        let status = unsafe { (api.vaDeriveImage)(dpy, surface, &mut image) };
-        if status == VA_STATUS_SUCCESS && image.format.fourcc == VA_FOURCC_NV12 {
-            let frame = self.copy_image(&image, pts_secs);
-            unsafe {
-                (api.vaDestroyImage)(dpy, image.image_id);
-            }
-            return frame.map(Some);
-        }
-        if status == VA_STATUS_SUCCESS {
-            unsafe {
-                (api.vaDestroyImage)(dpy, image.image_id);
-            }
-            log::info!(
-                "vaDeriveImage gave fourcc {:#x}, using vaGetImage",
-                image.format.fourcc
-            );
-        } else {
-            log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
-        }
-        Ok(None)
-    }
-
-    /// The session's NV12 image for `vaGetImage`, created on first use.
-    fn ensure_nv12_image(&mut self) -> Result<VAImage> {
-        if let Some(img) = self.nv12_image {
-            return Ok(img);
-        }
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| hw_err("no VA session"))?;
-        let dpy = self.dpy();
-        let api = self.display.api.clone();
-        let mut format = self.display.nv12_format();
-        let mut image = VAImage::default();
-        unsafe {
-            self.display.check(
-                (api.vaCreateImage)(
-                    dpy,
-                    &mut format,
-                    session.coded_width as c_int,
-                    session.coded_height as c_int,
-                    &mut image,
-                ),
-                "vaCreateImage",
-            )?;
-        }
-        self.nv12_image = Some(image);
-        Ok(image)
-    }
-
-    /// Copy `surface` into the session image with `vaGetImage`, then out.
-    fn get_image_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<VideoFrame> {
-        let image = self.ensure_nv12_image()?;
-        let dpy = self.dpy();
-        let api = self.display.api.clone();
-        unsafe {
-            self.display.check(
-                (api.vaGetImage)(
-                    dpy,
-                    surface,
-                    0,
-                    0,
-                    image.width as c_uint,
-                    image.height as c_uint,
-                    image.image_id,
-                ),
-                "vaGetImage",
-            )?;
-        }
-        self.copy_image(&image, pts_secs)
-    }
-
-    fn copy_image(&self, image: &VAImage, pts_secs: f64) -> Result<VideoFrame> {
-        let s = self
-            .session
-            .as_ref()
-            .ok_or_else(|| hw_err("no VA session"))?;
-        if image.num_planes < 2 {
-            return Err(hw_err(format!(
-                "NV12 image has {} planes",
-                image.num_planes
-            )));
-        }
-        let (w, h) = (s.width as usize, s.height as usize);
-        let (cl, ct) = (s.crop_left as usize & !1, s.crop_top as usize & !1);
-        let (yp, uvp) = (image.pitches[0] as usize, image.pitches[1] as usize);
-        let (yo, uvo) = (image.offsets[0] as usize, image.offsets[1] as usize);
-        let uv_w = w.div_ceil(2) * 2;
-        let uv_h = h.div_ceil(2);
-        let size = image.data_size as usize;
-        let y_end = yo + (ct + h - 1) * yp + cl + w;
-        let uv_end = uvo + (ct / 2 + uv_h - 1) * uvp + cl + uv_w;
-        if (cl + w) > yp || (cl + uv_w) > uvp || y_end > size || uv_end > size {
-            return Err(hw_err(format!(
-                "VA image layout too small: pitches {yp}/{uvp}, offsets {yo}/{uvo}, size {size} for {w}x{h}"
-            )));
-        }
-        let api = self.api();
-        let dpy = self.dpy();
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            self.display
-                .check((api.vaMapBuffer)(dpy, image.buf, &mut ptr), "vaMapBuffer")?;
-        }
-        if ptr.is_null() {
-            unsafe {
-                (api.vaUnmapBuffer)(dpy, image.buf);
-            }
-            return Err(hw_err("vaMapBuffer returned a null pointer"));
-        }
-        // SAFETY: the driver mapped `data_size` bytes at `ptr` until unmap;
-        // every row read below was bounds-checked against data_size.
-        let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        let y_plane = copy_plane(&data[yo + ct * yp + cl..], yp, h, w);
-        let uv_plane = copy_plane(&data[uvo + ct / 2 * uvp + cl..], uvp, uv_h, uv_w);
-        unsafe {
-            (api.vaUnmapBuffer)(dpy, image.buf);
-        }
-        Ok(zerocopy::video_frame(
-            s.width,
-            s.height,
-            pts_secs,
-            PixelFormat::Nv12,
-            &self.picture_color(s),
-            y_plane,
-            w as u32,
-            uv_plane,
-            uv_w as u32,
-        ))
-    }
-
-    /// Colour description of pictures decoded in session `s`: the SPS's
-    /// VUI and SEI HDR metadata over the track's values.
+    /// Colour description of a picture decoded now in session `s`: the
+    /// SPS's VUI and SEI HDR metadata over the track's values.
     fn picture_color(&self, s: &Session) -> PictureColor {
         ColorSignal {
-            hdr_metadata: self.sei_hdr,
+            hdr_metadata: self.light.metadata,
             ..s.signal
         }
         .or(&self.track_signal)
         .resolve(s.guess_space)
     }
 
-    /// Record the static HDR metadata of an SEI NAL unit (header + EBSP).
+    /// Take what an SEI NAL unit (header + EBSP) says of the stream's light
+    /// and of where it can be entered.
     fn handle_sei(&mut self, raw: &[u8]) {
-        let hdr = bitstream::sei_hdr_metadata_from_ebsp(&raw[1..]);
-        self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+        self.light.take_sei(&raw[1..]);
+        self.recovery_point = recovery_frame_cnt(&raw[1..]).or(self.recovery_point);
     }
 
-    /// Whether frames are read back with `vaDeriveImage` (false once the
-    /// driver forced the `vaCreateImage` + `vaGetImage` copy path, or the
-    /// first frames found that copy faster; during that trial, the path
-    /// the last frame used).
+    /// Whether frames are read back with `vaDeriveImage`
+    /// (see [`super::readback`]).
     pub fn uses_derive_image(&self) -> bool {
-        self.readback == Readback::Derive
+        self.reader.derives()
     }
 
     /// Always read back through `vaGetImage` (test hook for the fallback).
     #[cfg(test)]
     pub(crate) fn force_get_image(&mut self) {
-        self.trial.stop();
-        self.readback = Readback::GetImage;
+        self.reader.force_get_image();
     }
 
     /// The VA profile in use, once the first SPS configured a session.
@@ -1709,9 +1489,19 @@ impl VideoDecoder for VaapiH264Decoder {
         self.dpb.clear();
         self.need_keyframe = true;
         self.recovery_poc = None;
+        self.refresh = None;
         self.seek.set(None);
         self.seek_held = None;
         Ok(())
+    }
+
+    fn seek_floor_margin(&self) -> f64 {
+        SEEK_EMIT_MARGIN_SECS
+    }
+
+    /// Its pictures come once the stream has mended itself.
+    fn refreshing(&self) -> bool {
+        self.refresh.is_some_and(|r| r.shown_from.is_infinite())
     }
 
     /// Its pictures are shown like any other.
@@ -1750,7 +1540,8 @@ impl VideoDecoder for VaapiH264Decoder {
 impl VaapiH264Decoder {
     fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
         let mut frames = Vec::new();
-        let nals = self.split(&packet.data)?;
+        let nals = packet_nals(&packet.data, self.nal_length_size)?;
+        self.recovery_point = None;
         for raw in nals {
             let header = match bitstream::NalHeader::parse(raw) {
                 Ok(h) => h,
@@ -1789,7 +1580,11 @@ impl VaapiH264Decoder {
     fn drain(&mut self) -> Result<Vec<Decoded>> {
         let mut frames = Vec::new();
         self.finish_picture(&mut frames)?;
-        let rest = self.dpb.flush();
+        let mut rest = self.dpb.flush();
+        if let Some(refresh) = self.refresh.take() {
+            // (A picture without a time of its own stays.)
+            rest.retain(|p| p.pts_secs >= refresh.shown_from || p.pts_secs.is_nan());
+        }
         // A seek past the last picture: the newest withheld one is all
         // there is to show (its surface was not reused since).
         if let Some(held) = self.seek_held.take().filter(|_| rest.is_empty()) {
@@ -2111,96 +1906,51 @@ pub(super) mod seek_tests {
 }
 
 #[cfg(test)]
-mod readback_tests {
-    use super::{typical, Readback, ReadbackTrial, READBACK_TRIAL_FRAMES};
-    use std::time::Duration;
+mod display_tests {
+    use super::*;
 
-    fn ms(v: u64) -> Duration {
-        Duration::from_millis(v)
-    }
-
-    /// Run a whole trial with per-path times; returns the order tried and
-    /// the path kept.
-    fn run(derive: &[u64], get_image: &[u64]) -> (Vec<Readback>, Option<Readback>) {
-        let mut t = ReadbackTrial::default();
-        let (mut d, mut g) = (derive.iter(), get_image.iter());
-        let mut order = Vec::new();
-        let mut keep = None;
-        while let Some(path) = t.next() {
-            order.push(path);
-            let took = match path {
-                Readback::Derive => *d.next().unwrap(),
-                Readback::GetImage => *g.next().unwrap(),
-            };
-            if let Some(k) = t.record(path, ms(took)) {
-                assert!(keep.is_none(), "decided twice");
-                keep = Some(k);
-            }
+    #[test]
+    fn a_damaged_picture_is_no_dead_decoder() {
+        let (quick, fine) = (Duration::from_millis(3), VA_STATUS_SUCCESS);
+        let damaged = VA_STATUS_ERROR_DECODING_ERROR;
+        let mut flaws = Flaws::default();
+        assert!(flaws.shown(fine, quick));
+        // One here and there: shown with whatever the hardware made of it.
+        for _ in 0..20 {
+            assert!(flaws.shown(damaged, quick));
+            assert!(flaws.shown(damaged, quick));
+            assert!(flaws.shown(fine, quick));
         }
-        // Decided for good: nothing more is timed.
-        assert_eq!(t.next(), None);
-        assert_eq!(t.record(Readback::Derive, ms(1)), None);
-        (order, keep)
+        // Nothing but damage: the decoder.
+        let shown = (0..10).filter(|_| flaws.shown(damaged, quick)).count();
+        assert_eq!(shown, Flaws::MOST as usize - 1);
+        // Hardware that hung and was given up on, and any other error.
+        let mut flaws = Flaws::default();
+        assert!(!flaws.shown(damaged, Duration::from_secs(2)));
+        let mut flaws = Flaws::default();
+        assert!(!flaws.shown(VA_STATUS_ERROR_OPERATION_FAILED, quick));
     }
 
     #[test]
-    fn alternates_then_keeps_the_faster_path() {
-        // A mapped surface in write-combined memory: 9 ms against 3 ms.
-        let (order, keep) = run(&[9, 9, 9, 9], &[3, 3, 3, 3]);
-        assert_eq!(order.len(), 2 * READBACK_TRIAL_FRAMES);
-        assert!(order
-            .chunks(2)
-            .all(|p| p == [Readback::Derive, Readback::GetImage]));
-        assert_eq!(keep, Some(Readback::GetImage));
-        // Cached mapping: derive wins.
-        assert_eq!(run(&[2, 2, 2, 2], &[4, 4, 4, 4]).1, Some(Readback::Derive));
-    }
-
-    #[test]
-    fn mapping_stays_unless_the_copy_is_clearly_faster() {
-        // 5% faster is not worth a GPU blit and an extra image.
-        assert_eq!(
-            run(&[20, 20, 20, 20], &[19, 19, 19, 19]).1,
-            Some(Readback::Derive)
-        );
-        // 15% is.
-        assert_eq!(
-            run(&[20, 20, 20, 20], &[17, 17, 17, 17]).1,
-            Some(Readback::GetImage)
-        );
-        // A tie keeps the mapping.
-        assert_eq!(run(&[5, 5, 5, 5], &[5, 5, 5, 5]).1, Some(Readback::Derive));
-    }
-
-    #[test]
-    fn one_slow_frame_does_not_decide() {
-        // A preempted or page-faulting first frame on either side.
-        assert_eq!(run(&[60, 2, 2, 2], &[3, 3, 3, 3]).1, Some(Readback::Derive));
-        assert_eq!(
-            run(&[9, 9, 9, 9], &[40, 3, 3, 3]).1,
-            Some(Readback::GetImage)
-        );
-    }
-
-    #[test]
-    fn a_stopped_trial_times_nothing() {
-        let mut t = ReadbackTrial::default();
-        assert_eq!(t.next(), Some(Readback::Derive));
-        assert_eq!(t.record(Readback::Derive, ms(3)), None);
-        assert_eq!(t.next(), Some(Readback::GetImage));
-        t.stop();
-        assert_eq!(t.next(), None);
-        assert_eq!(t.record(Readback::GetImage, ms(1)), None);
-    }
-
-    #[test]
-    fn typical_is_the_median() {
-        assert_eq!(typical(&mut []), Duration::ZERO);
-        assert_eq!(typical(&mut [ms(7)]), ms(7));
-        assert_eq!(typical(&mut [ms(9), ms(1), ms(5)]), ms(5));
-        assert_eq!(
-            typical(&mut [ms(40), ms(2), ms(4), ms(3)]),
-            Duration::from_micros(3500)
-        );
+    fn the_card_that_decodes_is_the_one_asked() {
+        let nodes = ["128", "129", "130"].map(String::from);
+        let pick = |answers: [Option<bool>; 3]| {
+            first_that_decodes(&nodes, |node| {
+                let i = nodes.iter().position(|n| n == node).unwrap();
+                match answers[i] {
+                    Some(decodes) => Ok((node.to_owned(), decodes)),
+                    None => Err(hw_err("no driver")),
+                }
+            })
+        };
+        assert_eq!(pick([Some(true), Some(true), None]).unwrap(), "128");
+        // A driver that starts and lists nothing (nouveau).
+        assert_eq!(pick([Some(false), Some(true), None]).unwrap(), "129");
+        assert_eq!(pick([None, Some(false), Some(true)]).unwrap(), "130");
+        // None decodes: the first that starts can still say so.
+        assert_eq!(pick([None, Some(false), Some(false)]).unwrap(), "129");
+        let why = pick([None, None, None]).unwrap_err();
+        assert_eq!(why.len(), 3);
+        assert!(why[0].starts_with("128: "));
     }
 }

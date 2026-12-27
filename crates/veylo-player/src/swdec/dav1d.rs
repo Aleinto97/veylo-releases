@@ -15,7 +15,7 @@ use super::{
     below_seek_floor, decode_error, library_error, load_library, make_frame, pack, planar_from_raw,
     pts_to_us, resolve_color, signal_from_h273, symbol, threads_for_track, us_to_pts, Chroma,
 };
-use crate::bitstream::{self, av1, ColorSignal};
+use crate::bitstream::{self, av1, ColorSignal, DynamicHdrMetadata, StreamLight};
 use crate::{HdrMetadata, Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
 
 /// `DAV1D_ERR(EAGAIN)`.
@@ -88,6 +88,35 @@ struct Dav1dMasteringDisplay {
     min_luminance: u32,
 }
 
+/// One ITU-T T.35 metadata OBU.
+#[repr(C)]
+struct Dav1dT35 {
+    country_code: u8,
+    country_code_extension: u8,
+    payload_size: usize,
+    payload: *const u8,
+}
+
+impl Dav1dT35 {
+    /// What it says of the scene, if it is HDR10+ (or Dolby Vision).
+    ///
+    /// # Safety
+    /// `payload` must point to `payload_size` bytes.
+    unsafe fn dynamic_hdr(&self) -> Option<DynamicHdrMetadata> {
+        if self.payload.is_null() {
+            return None;
+        }
+        // SAFETY: by this function's contract.
+        let payload = unsafe { std::slice::from_raw_parts(self.payload, self.payload_size) };
+        let mut whole = vec![self.country_code];
+        if self.country_code == 0xff {
+            whole.push(self.country_code_extension);
+        }
+        whole.extend_from_slice(payload);
+        bitstream::parse_t35_payload(&whole)
+    }
+}
+
 #[repr(C)]
 struct Dav1dPicture {
     seq_hdr: *const Dav1dSequenceHeaderPrefix,
@@ -98,7 +127,7 @@ struct Dav1dPicture {
     m: Dav1dDataProps,
     content_light: *const Dav1dContentLightLevel,
     mastering_display: *const Dav1dMasteringDisplay,
-    itut_t35: *const c_void,
+    itut_t35: *const Dav1dT35,
     n_itut_t35: usize,
     reserved: [usize; 4],
     frame_hdr_ref: *mut c_void,
@@ -222,8 +251,8 @@ pub struct Dav1dDecoder {
     /// sent before the first packet and again after every reset.
     config_obus: Vec<u8>,
     config_pending: bool,
-    /// Last static HDR metadata seen in metadata OBUs.
-    hdr: HdrMetadata,
+    /// What the metadata OBUs said up to the last picture.
+    light: StreamLight,
     seek_floor: Option<f64>,
     /// The latest sequence header, for reading frame headers.
     seq: Option<av1::Av1SequenceHeader>,
@@ -293,7 +322,7 @@ impl Dav1dDecoder {
             track: track.clone(),
             config_pending: !config_obus.is_empty(),
             config_obus: Vec::new(),
-            hdr: HdrMetadata::default(),
+            light: StreamLight::default(),
             seek_floor: None,
             seq: None,
             keyframe_seen: false,
@@ -394,20 +423,29 @@ impl Dav1dDecoder {
         let pts = us_to_pts(pic.m.timestamp);
         // SAFETY: optional metadata pointers are null or valid while `pic` is.
         unsafe {
+            let mut said = HdrMetadata::default();
             if let Some(cll) = pic.content_light.as_ref() {
-                self.hdr.max_cll = Some(u32::from(cll.max_content_light_level));
-                self.hdr.max_fall = Some(u32::from(cll.max_frame_average_light_level));
+                // (0 is "unknown" in CTA-861.3.)
+                let known = |v: u16| Some(u32::from(v)).filter(|&v| v > 0);
+                said.max_cll = known(cll.max_content_light_level);
+                said.max_fall = known(cll.max_frame_average_light_level);
             }
             if let Some(md) = pic.mastering_display.as_ref() {
                 if md.max_luminance > 0 {
                     let xy = |v: u16| f32::from(v) / 65536.0;
-                    (self.hdr.mastering_primaries, self.hdr.mastering_white_point) =
+                    (said.mastering_primaries, said.mastering_white_point) =
                         crate::bitstream::mastering_chromaticity(
                             md.primaries.map(|p| [xy(p[0]), xy(p[1])]),
                             [xy(md.white_point[0]), xy(md.white_point[1])],
                         );
-                    self.hdr.mastering_max_luminance = Some(md.max_luminance as f32 / 256.0);
-                    self.hdr.mastering_min_luminance = Some(md.min_luminance as f32 / 16384.0);
+                    said.mastering_max_luminance = Some(md.max_luminance as f32 / 256.0);
+                    said.mastering_min_luminance = Some(md.min_luminance as f32 / 16384.0);
+                }
+            }
+            self.light.note(&said);
+            if !pic.itut_t35.is_null() {
+                for t35 in std::slice::from_raw_parts(pic.itut_t35, pic.n_itut_t35) {
+                    self.light.note_scene(t35.dynamic_hdr());
                 }
             }
         }
@@ -441,8 +479,9 @@ impl Dav1dDecoder {
             signal = signal_from_h273(seq.mtrx as u8, seq.trc as u8, full);
             // AV1 always codes color_range.
             signal.color_range = Some(bitstream::color_range_from_flag(full));
+            signal.chroma_location = Some(crate::ChromaLocation::from_av1(seq.chr as u8));
         }
-        signal.hdr_metadata = self.hdr;
+        signal.hdr_metadata = self.light.metadata;
         let color = resolve_color(&signal, &self.track, height as u32);
         Ok(Some(make_frame(
             packed,

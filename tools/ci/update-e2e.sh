@@ -1,77 +1,130 @@
 #!/usr/bin/env bash
-# The updater, end to end, on the INSTALLED Linux or macOS copy: a local fake "latest release" one
-# patch version up (the same package with a new .veylo-bundle / Info.plist version) is served by
-# tools/ci/fake-release.py; `veylo --update-now` must find it, download it, check its SHA-256 and
-# apply it in place, the way the Update button does.
+# The updater, end to end, on the INSTALLED Linux or macOS copy: local fake "latest releases" served
+# by tools/ci/fake-release.py, which `veylo --update-now` finds, downloads, checks (signature and
+# SHA-256) and puts in place the way the Update button does. Two of them:
+#
+#   1. the same package one patch version up: it must be in place, running, and the old copy gone;
+#   2. one more version up whose program starts and ends at once: the copy before it must be back,
+#      and know why.
 #
 #   tools/ci/update-e2e.sh <installed executable> <release asset the package came from>
 #
-# Needs the app's test hook (VEYLO_UPDATE_FEED, loopback only, and --update-now). Until the app has
-# it, the check says so and passes.
+# Needs a display (Linux: under xvfb-run): an update counts once the new copy has shown its window.
 set -euo pipefail
+unset WAYLAND_DISPLAY   # (xvfb-run's display is the one meant, also on somebody's desktop)
 exe=$(readlink -f "$1") asset=$(readlink -f "$2")
 here=$(cd "$(dirname "$0")" && pwd)
-if ! grep -qa VEYLO_UPDATE_FEED "$exe"; then
-    echo "::notice::The app has no VEYLO_UPDATE_FEED hook yet: updater end-to-end test skipped."
-    exit 0
-fi
 work=$(mktemp -d)
+data="$work/data" name=$(basename "$asset")
+mkdir -p "$data"
 server=
-cleanup() { [ -n "$server" ] && kill "$server" 2>/dev/null; rm -rf "$work"; }
+fail() { echo "::error::$*"; exit 1; }
+cleanup() {
+    [ -n "$server" ] && kill "$server" 2>/dev/null
+    # The copy the apply script started (ours only: matched by its full path).
+    pkill -f "^$exe" 2>/dev/null
+    rm -rf "$work"
+}
 trap cleanup EXIT
-name=$(basename "$asset")
 case "$(uname -s)" in
     Darwin)
-        app=$(cd "$(dirname "$exe")/../.." && pwd)          # .../Veylo.app
-        plist="$app/Contents/Info.plist"
-        current=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
-        installed_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist"; } ;;
+        dest=$(cd "$(dirname "$exe")/../.." && pwd)          # .../Veylo.app
+        plist="$dest/Contents/Info.plist"
+        version_in() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null || true; } ;;
     *)
-        dir=$(dirname "$exe")
-        current=$(tr -d '[:space:]' <"$dir/.veylo-bundle")
-        installed_version() { tr -d '[:space:]' <"$dir/.veylo-bundle"; } ;;
+        dest=$(dirname "$exe")
+        version_in() { tr -d '[:space:]' <"$dest/.veylo-bundle" 2>/dev/null || true; } ;;
 esac
-IFS=. read -r major minor patch <<<"${current%%-*}"
-next="$major.$minor.$((patch + 1))"
-echo "Installed $current; serving a fake v$next"
+first=$(version_in)
+IFS=. read -r major minor patch <<<"${first%%-*}"
 
-# The same package, one patch version up.
-mkdir -p "$work/pkg" "$work/serve"
-case "$name" in
-    *.tar.gz)
-        tar -xzf "$asset" -C "$work/pkg"
-        echo "$next" >"$work/pkg/veylo/.veylo-bundle"
-        tar -czf "$work/serve/$name" -C "$work/pkg" veylo ;;
-    *.zip)
-        (cd "$work/pkg" && ditto -x -k "$asset" .)
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $next" "$work/pkg/Veylo.app/Contents/Info.plist"
-        codesign --force --deep --sign - "$work/pkg/Veylo.app"
-        (cd "$work/pkg" && ditto -c -k --keepParent Veylo.app "$work/serve/$name") ;;
-    *) echo "::error::unknown asset type $name"; exit 1 ;;
-esac
+# The package as version $1; with $2 = broken, one whose program prints that version and does no more.
+make_package() {
+    local pkg="$work/pkg-$1" serve="$work/serve-$1" program
+    rm -rf "$pkg" "$serve"
+    mkdir -p "$pkg" "$serve"
+    case "$name" in
+        *.tar.gz)
+            tar -xzf "$asset" -C "$pkg"
+            echo "$1" >"$pkg/veylo/.veylo-bundle"
+            program="$pkg/veylo/veylo" ;;
+        *.zip)
+            ditto -x -k "$asset" "$pkg"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $1" "$pkg/Veylo.app/Contents/Info.plist"
+            program="$pkg/Veylo.app/Contents/MacOS/$(basename "$exe")" ;;
+        *) fail "unknown asset type $name" ;;
+    esac
+    if [ "$2" = broken ]; then
+        printf '#!/bin/sh\n[ "$1" = --version ] && echo "veylo %s" && exit 0\nexit 1\n' "$1" >"$program"
+        chmod +x "$program"
+    fi
+    case "$name" in
+        *.tar.gz) tar -czf "$serve/$name" -C "$pkg" veylo ;;
+        *.zip)
+            codesign --force --deep --sign - "$pkg/Veylo.app"
+            ditto -c -k --keepParent "$pkg/Veylo.app" "$serve/$name" ;;
+    esac
+    rm -rf "$pkg"
+}
 
-python3 "$here/fake-release.py" --tag "v$next" "$work/serve/$name" >"$work/server.out" 2>"$work/server.log" &
-server=$!
-for _ in $(seq 1 50); do grep -q '^port=' "$work/server.out" 2>/dev/null && break; sleep 0.1; done
-port=$(sed -n 's/^port=//p' "$work/server.out")
-[ -n "$port" ] || { echo "::error::fake release server did not start"; cat "$work/server.log"; exit 1; }
+# Serves version $1 and has the installed copy update itself to it.
+update_to() {
+    : >"$work/server.out"
+    python3 "$here/fake-release.py" --tag "v$1" "$work/serve-$1/$name" >"$work/server.out" 2>"$work/server.log" &
+    server=$!
+    for _ in $(seq 1 100); do grep -q '^port=' "$work/server.out" 2>/dev/null && break; sleep 0.1; done
+    local port key code=0 upid
+    port=$(sed -n 's/^port=//p' "$work/server.out") key=$(sed -n 's/^key=//p' "$work/server.out")
+    [ -n "$port" ] && [ -n "$key" ] || { cat "$work/server.log"; fail "the fake release server did not start"; }
+    VEYLO_UPDATE_FEED="http://127.0.0.1:$port" VEYLO_UPDATE_KEY="$key" VEYLO_DX_DATA="$data" VEYLO_NO_DIALOG=1 \
+        "$exe" --update-now >"$work/update.log" 2>&1 &
+    upid=$!
+    for _ in $(seq 1 120); do kill -0 "$upid" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$upid" 2>/dev/null; then
+        kill "$upid"; cat "$work/update.log"; fail "--update-now was still running after 120 s"
+    fi
+    wait "$upid" || code=$?
+    cat "$work/update.log"
+    echo "--- fake release server"; cat "$work/server.log"
+    kill "$server" 2>/dev/null; server=
+    [ "$code" = 0 ] || fail "--update-now exited $code"
+    grep -q "update: applying $1" "$work/update.log" || fail "--update-now did not apply v$1"
+}
+# Until the script that takes over after Veylo is through: it takes its folder with it.
+applied() {
+    for _ in $(seq 1 180); do
+        [ -z "$(ls -d "$data"/updates/veylo-* 2>/dev/null)" ] && return
+        sleep 1
+    done
+    ls -la "$data/updates"; fail "the apply script did not end"
+}
+# (On macOS a program is started without waiting for it.)
+running() {
+    for _ in $(seq 1 40); do
+        pgrep -f "^$exe" >/dev/null && return
+        sleep 0.5
+    done
+    return 1
+}
 
-mkdir -p "$work/data"
-set +e
-VEYLO_UPDATE_FEED="http://127.0.0.1:$port" VEYLO_DX_DATA="$work/data" "$exe" --update-now >"$work/update.log" 2>&1 &
-upid=$!
-for _ in $(seq 1 120); do kill -0 "$upid" 2>/dev/null || break; sleep 1; done
-kill -0 "$upid" 2>/dev/null && { kill "$upid"; echo "::error::--update-now still running after 120 s"; cat "$work/update.log"; exit 1; }
-wait "$upid"; code=$?
-set -e
-cat "$work/update.log"
-echo "--- fake release server"; cat "$work/server.log"
-[ "$code" = 0 ] || { echo "::error::--update-now exited $code"; exit 1; }
-grep -q "update: applying $next" "$work/update.log" || { echo "::error::--update-now did not apply v$next"; exit 1; }
-# The apply script runs after the app exits, then relaunches it.
-for _ in $(seq 1 60); do [ "$(installed_version)" = "$next" ] && break; sleep 1; done
-[ "$(installed_version)" = "$next" ] || { echo "::error::the installed copy is still $(installed_version), not $next"; exit 1; }
-"$here/version-check.sh" "$exe" >/dev/null 2>&1 || "$exe" --version >/dev/null || { echo "::error::the updated copy does not run"; exit 1; }
-# Close the copy the apply script relaunched (ours only: matched by its full path).
-pkill -f "^$exe" 2>/dev/null || true
-echo "Updater end-to-end: $current -> $next applied in place."
+second="$major.$minor.$((patch + 1))" third="$major.$minor.$((patch + 2))"
+echo "== $first -> $second, a good one"
+make_package "$second" good
+update_to "$second"
+applied
+[ "$(version_in)" = "$second" ] || fail "the installed copy is $(version_in), not $second"
+[ ! -e "$dest.old" ] || fail "the old copy is still there"
+[ ! -e "$data/updates/not-here" ] || fail "the new copy did not start here"
+running || fail "the updated copy is not running"
+"$exe" --version >/dev/null || fail "the updated copy does not run"
+pkill -f "^$exe"; sleep 2
+
+echo "== $second -> $third, which ends as soon as it starts"
+make_package "$third" broken
+update_to "$third"
+applied
+[ "$(version_in)" = "$second" ] || fail "after a copy that does not start, $(version_in) is there and not $second"
+running || fail "the copy that came back is not running"
+# (The one that came back reads the note, and says it in the window.)
+[ ! -e "$dest.old" ] || fail "a second copy was left beside it"
+echo "Updater end to end: $first -> $second in place, $third taken back."

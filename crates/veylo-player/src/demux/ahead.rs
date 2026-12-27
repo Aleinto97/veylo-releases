@@ -1,5 +1,5 @@
-//! A source read on a thread of its own, for one whose reads may wait for the
-//! network.
+//! A source read on a thread of its own: its reads may wait for the network,
+//! or for a drive to wake up.
 //!
 //! The engine's thread decodes, hands the pictures over in time and keeps the
 //! sound going. A read that waits there holds all of that up, however much was
@@ -19,14 +19,32 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
+use super::Reserve;
 use crate::io::CancelToken;
 use crate::{Demuxer, MediaInfo, Packet, PlayerError, Result};
 
-/// The packets read ahead of the engine at most, and their bytes. No reserve
-/// for a slow line (that is the HTTP cache and what the engine holds): enough
-/// for the engine to find one whenever the source has some.
-const AHEAD_PACKETS: usize = 32;
-const AHEAD_BYTES: usize = 4 << 20;
+/// The packets read ahead of the engine at most, and their bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Most {
+    packets: usize,
+    bytes: usize,
+}
+
+impl Most {
+    /// No reserve for a slow line (that is the HTTP cache and what the engine
+    /// holds): enough for the engine to find one whenever the source has some.
+    pub const NETWORK: Self = Self {
+        packets: 32,
+        bytes: 4 << 20,
+    };
+    /// Some seconds: a drive that went to sleep takes that long to be there
+    /// again, and a share over Wi-Fi has bad moments.
+    pub const FILE: Self = Self {
+        packets: 512,
+        bytes: 16 << 20,
+    };
+}
+
 /// How long dropping it waits for a read under way. One that will not give up
 /// is left to end alone.
 const LEAVE_WAIT: Duration = Duration::from_millis(150);
@@ -39,6 +57,13 @@ struct State {
     /// What follows the packets: the end of the stream, or an error.
     end: Option<Result<()>>,
     live: bool,
+    /// See [`Demuxer::live_begin`] and [`Demuxer::live_end`].
+    live_span: [Option<f64>; 2],
+    /// See [`Demuxer::quality`] and [`Demuxer::holes`].
+    quality: Option<u64>,
+    holes: Vec<(f64, f64)>,
+    /// How long the film is, as far as the source knows now.
+    length: f64,
     /// Asked for packets since the last seek: the thread reads on.
     reading: bool,
     /// The source is wanted back, or was taken back.
@@ -47,6 +72,7 @@ struct State {
     lost_place: bool,
     /// The engine found nothing and waits to be told.
     awaited: bool,
+    most: Most,
     /// The thread rests until half of what it may hold was taken.
     full: bool,
     stop: bool,
@@ -56,7 +82,17 @@ struct State {
 
 impl State {
     fn half_empty(&self) -> bool {
-        self.packets.len() <= AHEAD_PACKETS / 2 && self.bytes <= AHEAD_BYTES / 2
+        self.packets.len() <= self.most.packets / 2 && self.bytes <= self.most.bytes / 2
+    }
+
+    /// The source comes back, with what it knows by now.
+    fn put_back(&mut self, source: Box<dyn Demuxer>) {
+        self.live = source.is_live();
+        self.live_span = [source.live_begin(), source.live_end()];
+        self.quality = source.quality();
+        self.holes = source.holes();
+        self.length = source.info().duration_secs;
+        self.source = Some(source);
     }
 }
 
@@ -99,6 +135,13 @@ fn lost() -> PlayerError {
 }
 
 fn read_on(shared: &Shared) {
+    // A new thread has the priority of the one that made it, here the player's own, raised one: the
+    // network and all it starts are not to go before the interface.
+    #[cfg(target_os = "android")]
+    // SAFETY: a plain system call; 0 is this thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+    }
     let _gone = Gone(shared);
     let mut st = shared.lock();
     loop {
@@ -106,8 +149,8 @@ fn read_on(shared: &Shared) {
             return;
         }
         st.full = st.full && !st.half_empty()
-            || st.packets.len() >= AHEAD_PACKETS
-            || st.bytes >= AHEAD_BYTES;
+            || st.packets.len() >= st.most.packets
+            || st.bytes >= st.most.bytes;
         let wanted = st.reading && !st.held && !st.lost_place && st.end.is_none() && !st.full;
         let Some(mut source) = wanted.then(|| st.source.take()).flatten() else {
             st = shared.wait(st);
@@ -118,8 +161,7 @@ fn read_on(shared: &Shared) {
         let read = source.next_packet();
         let given_up = CancelToken::end_ahead();
         st = shared.lock();
-        st.live = source.is_live();
-        st.source = Some(source);
+        st.put_back(source);
         match read {
             _ if given_up => st.lost_place = true,
             Ok(Some(packet)) => {
@@ -141,18 +183,30 @@ pub(crate) struct ReadAhead {
     shared: Arc<Shared>,
     arrivals: Receiver<()>,
     info: MediaInfo,
+    begins: f64,
+    reserves: Vec<Arc<Reserve>>,
     started: bool,
 }
 
 impl ReadAhead {
     /// `cancel` is the playback's token, which the source's own waits look at.
-    pub(crate) fn around(source: Box<dyn Demuxer>, cancel: CancelToken) -> Box<dyn Demuxer> {
+    pub(crate) fn around(
+        source: Box<dyn Demuxer>,
+        cancel: CancelToken,
+        most: Most,
+    ) -> Box<dyn Demuxer> {
         let (arrived, arrivals) = crossbeam_channel::bounded(1);
         Box::new(Self {
             info: source.info().clone(),
+            begins: source.begins_at(),
+            reserves: source.reserves(),
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     live: source.is_live(),
+                    live_span: [source.live_begin(), source.live_end()],
+                    quality: source.quality(),
+                    holes: source.holes(),
+                    length: source.info().duration_secs,
                     source: Some(source),
                     packets: VecDeque::new(),
                     bytes: 0,
@@ -161,6 +215,7 @@ impl ReadAhead {
                     held: false,
                     lost_place: false,
                     awaited: false,
+                    most,
                     full: false,
                     stop: false,
                     gone: false,
@@ -191,9 +246,7 @@ impl ReadAhead {
             return Err(lost());
         };
         let done = job(source.as_mut());
-        let mut st = self.shared.lock();
-        st.live = source.is_live();
-        st.source = Some(source);
+        self.shared.lock().put_back(source);
         done
     }
 }
@@ -221,6 +274,7 @@ impl Demuxer for ReadAhead {
         let was_held = std::mem::take(&mut st.held);
         let was_reading = std::mem::replace(&mut st.reading, true);
         if let Some(packet) = st.packets.pop_front() {
+            self.info.duration_secs = st.length;
             st.bytes -= packet.data.len();
             let wake = was_held || !was_reading || st.full && st.half_empty();
             drop(st);
@@ -288,6 +342,30 @@ impl Demuxer for ReadAhead {
 
     fn is_live(&self) -> bool {
         self.shared.lock().live
+    }
+
+    fn begins_at(&self) -> f64 {
+        self.begins
+    }
+
+    fn live_begin(&self) -> Option<f64> {
+        self.shared.lock().live_span[0]
+    }
+
+    fn live_end(&self) -> Option<f64> {
+        self.shared.lock().live_span[1]
+    }
+
+    fn holes(&self) -> Vec<(f64, f64)> {
+        self.shared.lock().holes.clone()
+    }
+
+    fn quality(&self) -> Option<u64> {
+        self.shared.lock().quality
+    }
+
+    fn reserves(&self) -> Vec<Arc<Reserve>> {
+        self.reserves.clone()
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
@@ -367,7 +445,7 @@ mod tests {
 
         fn ahead(self) -> Box<dyn Demuxer> {
             let cancel = self.cancel.clone();
-            ReadAhead::around(Box::new(self), cancel)
+            ReadAhead::around(Box::new(self), cancel, Most::NETWORK)
         }
     }
 
@@ -445,13 +523,13 @@ mod tests {
         assert_eq!(reads.load(Ordering::Acquire), 0, "nobody asked yet");
         assert_eq!(number(d.next_packet().unwrap()), Some(0));
         eventually("fills up", || {
-            reads.load(Ordering::Acquire) >= AHEAD_PACKETS
+            reads.load(Ordering::Acquire) >= Most::NETWORK.packets
         });
         std::thread::sleep(Duration::from_millis(20));
-        assert!(reads.load(Ordering::Acquire) <= AHEAD_PACKETS + 2);
+        assert!(reads.load(Ordering::Acquire) <= Most::NETWORK.packets + 2);
         // Not one read for every packet taken: it rests until half are gone.
         let full = reads.load(Ordering::Acquire);
-        for _ in 0..AHEAD_PACKETS / 2 - 2 {
+        for _ in 0..Most::NETWORK.packets / 2 - 2 {
             d.next_packet().unwrap();
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -558,7 +636,8 @@ mod tests {
                 Ok(())
             }
         }
-        let mut d = ReadAhead::around(Box::new(Dies(MediaInfo::default())), CancelToken::new());
+        let dies = Box::new(Dies(MediaInfo::default()));
+        let mut d = ReadAhead::around(dies, CancelToken::new(), Most::NETWORK);
         assert!(d.next_packet().is_err());
         assert!(d.next_packet().is_err() && d.seek(1.0).is_err());
     }

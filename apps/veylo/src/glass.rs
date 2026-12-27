@@ -1007,6 +1007,24 @@ pub(crate) fn keys_taken(ctx: &Context, events: &[egui::Event]) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Keys));
     }
 }
+/// Whether `key` was pressed, taking it: for what a key held down must not do again and again.
+pub(crate) fn pressed_once(i: &mut egui::InputState, key: Key) -> bool {
+    let mut fresh = false;
+    i.events.retain(|e| match e {
+        egui::Event::Key {
+            key: k,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if *k == key && modifiers.is_none() => {
+            fresh |= !repeat;
+            false
+        }
+        _ => true,
+    });
+    fresh
+}
 /// An arrow or Tab press, without a touch in the same frame (a touch scroller's keys are not
 /// a remote).
 fn arrow_pressed(events: &[egui::Event]) -> bool {
@@ -1170,7 +1188,7 @@ pub(crate) fn safe(ctx: &Context) -> Rect {
     let bars = system_insets(ctx);
     Rect::from_min_max(
         screen.min + vec2(0., 92. + bars.top),
-        screen.max - vec2(0., 76. + bars.bottom),
+        screen.max - vec2(0., 76. + bars.bottom.max(bars.keyboard)),
     )
 }
 /// Keyboard and remote focus never leaves the screen: a widget focused outside the
@@ -1594,6 +1612,47 @@ pub(crate) fn counted(ui: &mut Ui, label: &str, count: usize, on: bool) -> bool 
     }
     activate(resp)
 }
+/// How far something has come up that is `on` (0 to 1), in so many seconds; at once where nothing
+/// moves.
+pub(crate) fn come_up(ctx: &Context, id: Id, on: bool, secs: f32) -> f32 {
+    if still(ctx) {
+        f32::from(u8::from(on))
+    } else {
+        ctx.animate_bool_with_time(id, on, secs)
+    }
+}
+// "Are you sure?" on a computer or a phone (a television asks in the middle of its screen): the
+// first press arms a control, which turns red, and the second one does it. One thing at a time is
+// armed, by its name; Escape takes it back, and so does going anywhere else.
+const ARMED: &str = "veylo-armed";
+/// The second press does nothing before this (seconds): it is still the first one, twice.
+const STEADY: f64 = 0.4;
+/// What is armed.
+pub(crate) fn armed(ctx: &Context) -> Option<String> {
+    let kept = ctx.data(|d| d.get_temp::<(String, f64)>(Id::unique(ARMED)));
+    kept.map(|(what, _)| what)
+}
+/// Arms `what`, or nothing.
+pub(crate) fn arm(ctx: &Context, what: Option<String>) {
+    let id = Id::unique(ARMED);
+    match what {
+        Some(what) if armed(ctx).as_ref() == Some(&what) => {}
+        Some(what) => {
+            let now = ctx.input(|i| i.time);
+            ctx.data_mut(|d| d.insert_temp(id, (what, now)));
+        }
+        None => ctx.data_mut(|d| {
+            d.remove_temp::<(String, f64)>(id);
+        }),
+    }
+}
+/// The second press of what is armed, once it can be one.
+pub(crate) fn sure(response: Response) -> bool {
+    let ctx = response.ctx.clone();
+    let since = ctx.data(|d| d.get_temp::<(String, f64)>(Id::unique(ARMED)));
+    let now = ctx.input(|i| i.time);
+    activate(response) && since.is_none_or(|(_, at)| now - at >= STEADY)
+}
 /// The second step of a destructive action: a small pill in solid red with white type.
 pub(crate) fn confirm(ui: &mut Ui, label: &str) -> Response {
     let text = ui
@@ -1638,6 +1697,13 @@ pub(crate) fn tag(ui: &mut Ui, text: &str) {
 }
 /// Text fields are pills, as tall as the Flutter client's.
 pub(crate) const FIELD_HEIGHT: f32 = 40.;
+/// Whether Enter has just ended the typing in this [`field`]. (Not the OK that opens a
+/// television's: what stands in it would be sent as it is.)
+pub(crate) fn entered(ui: &Ui, field: &Response) -> bool {
+    let last = ui.data(|d| d.get_temp::<(u64, Id)>(Id::unique(ENTERED)));
+    last == Some((ui.ctx().cumulative_frame_nr(), field.id))
+}
+const ENTERED: &str = "field-entered";
 /// A text field as a glass pill: an optional icon before the words and, with `clear`
 /// named and something typed, an orb that empties it. The pearl edge is its focus ring.
 /// Returns the field and whether it was just cleared.
@@ -1697,6 +1763,10 @@ pub(crate) fn field(
                 .desired_width(edit.width())
                 .hint_text(RichText::new(hint).size(14.).color(GREY)),
         );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(Id::unique(ENTERED), (frame, resp.id)));
+        }
         if resp.has_focus() {
             // One line has no use for up and down: they travel on to the next control.
             let filter = EventFilter {

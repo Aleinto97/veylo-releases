@@ -11,16 +11,16 @@
 //! player has nothing queued and the chunk is silence.
 //!
 //! Stereo by default; 5.1 and 7.1 open with an explicit WAVE / SMPTE
-//! channel map (`FL FR FC LFE RL RR [SL SR]`), optionally on a named sink.
-//! A failed write (sink unplugged, server restarted) drops the connection
-//! and reconnects with a bounded exponential backoff; a named sink that does
-//! not come back gives way to the default one.
+//! channel map (`FL FR FC LFE RL RR [SL SR]`). A failed write (sink
+//! unplugged, server restarted) drops the connection and reconnects with a
+//! bounded exponential backoff. A longer pause gives the connection up too,
+//! so that the sink can rest, headphones included.
 //!
 //! No build-time C library: the five functions are resolved with
 //! `libloading`, so a system without libpulse simply falls back to cpal.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -54,8 +54,9 @@ const HISTORY_SECS: f64 = 0.150;
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 /// Longest pause between reconnect attempts.
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
-/// Failed attempts on a named sink before falling back to the default sink.
-const NAMED_SINK_ATTEMPTS: u32 = 5;
+/// Paused for this long, the connection goes: a stream that only stands there
+/// keeps the sink awake (and there is no way to cork it).
+const REST_AFTER: Duration = Duration::from_millis(super::REST_AFTER_MS);
 
 /// `PA_CHANNELS_MAX` from `<pulse/sample.h>`.
 const PA_CHANNELS_MAX: usize = 32;
@@ -155,8 +156,6 @@ struct ConnParams {
     spec: PaSampleSpec,
     attr: PaBufferAttr,
     map: Option<PaChannelMap>,
-    /// Named sink, or `None` for the default sink.
-    device: Option<CString>,
 }
 
 /// Opaque `pa_simple`.
@@ -190,7 +189,7 @@ struct Api {
     flush: FlushFn,
     free: FreeFn,
     strerror: Option<StrErrorFn>,
-    _lib: libloading::Library,
+    _lib: Option<libloading::Library>,
 }
 
 impl Api {
@@ -216,7 +215,7 @@ impl Api {
                 flush,
                 free,
                 strerror,
-                _lib: lib,
+                _lib: Some(lib),
             })
         }
     }
@@ -245,12 +244,9 @@ struct Conn {
 unsafe impl Send for Conn {}
 
 impl Conn {
-    fn open(api: &Arc<Api>, params: &ConnParams, use_device: bool) -> Result<Self> {
+    /// To the default sink, whichever that is.
+    fn open(api: &Arc<Api>, params: &ConnParams) -> Result<Self> {
         let mut err: c_int = 0;
-        let device = match (&params.device, use_device) {
-            (Some(d), true) => d.as_ptr(),
-            _ => ptr::null(),
-        };
         let map = params
             .map
             .as_ref()
@@ -262,7 +258,7 @@ impl Conn {
                 ptr::null(),
                 APP_NAME.as_ptr(),
                 PA_STREAM_PLAYBACK,
-                device,
+                ptr::null(),
                 STREAM_NAME.as_ptr(),
                 &params.spec,
                 map,
@@ -539,48 +535,26 @@ pub(super) struct PulseStream {
 }
 
 impl PulseStream {
-    /// Connect synchronously (an error here means "use another backend"),
-    /// then start the output thread calling `render(buf, latency_secs)` for
-    /// each interleaved f32 chunk, where `latency_secs` is how long until the
-    /// chunk's first sample is audible. `render` returns `false` when the
-    /// chunk is pause silence outside the timeline (nothing consumed), which
-    /// a pause's rewind must not write again.
-    #[allow(dead_code)]
+    /// Connect synchronously (an error here means "use another backend") for
+    /// `channels` of 2, 6 (5.1) or 8 (7.1) in the WAVE order, then start the
+    /// output thread calling `render(buf, latency_secs)` for each interleaved
+    /// f32 chunk, where `latency_secs` is how long until the chunk's first
+    /// sample is audible. `render` returns `false` when the chunk is pause
+    /// silence outside the timeline (nothing consumed), which a pause's rewind
+    /// must not write again.
     pub(super) fn open<F>(rate: u32, channels: u8, render: F) -> Result<Self>
-    where
-        F: FnMut(&mut [f32], f64) -> bool + Send + 'static,
-    {
-        Self::open_on(rate, channels, None, render)
-    }
-
-    /// [`open`](Self::open) with `channels` of 2, 6 (5.1) or 8 (7.1) in the
-    /// WAVE order, on the sink named `device` (`None`: the default sink).
-    pub(super) fn open_on<F>(
-        rate: u32,
-        channels: u8,
-        device: Option<&str>,
-        render: F,
-    ) -> Result<Self>
     where
         F: FnMut(&mut [f32], f64) -> bool + Send + 'static,
     {
         let rate = rate.clamp(8_000, 192_000);
         let channels = channels.clamp(1, PA_CHANNELS_MAX as u8);
         let api = Arc::new(Api::load()?);
-        let device =
-            match device.filter(|d| !d.is_empty()) {
-                Some(d) => Some(CString::new(d).map_err(|_| {
-                    PlayerError::Audio("pulse: sink name contains a NUL byte".into())
-                })?),
-                None => None,
-            };
         let params = ConnParams {
             spec: sample_spec(rate, channels),
             attr: buffer_attr(rate, channels),
             map: channel_map(channels),
-            device,
         };
-        let conn = Conn::open(&api, &params, true)?;
+        let conn = Conn::open(&api, &params)?;
         let control: Shared = Arc::new((Mutex::new(Control::default()), Condvar::new()));
         let thread_control = Arc::clone(&control);
         let near_underruns = Arc::new(AtomicU64::new(0));
@@ -589,7 +563,16 @@ impl PulseStream {
             .name("veylo-pulse-out".into())
             .spawn(move || {
                 let _exit = ExitFlag(Arc::clone(&thread_control));
-                output_loop(conn, &api, &params, &thread_control, &thread_near, render);
+                let near = &thread_near;
+                output_loop(
+                    conn,
+                    &api,
+                    &params,
+                    &thread_control,
+                    near,
+                    REST_AFTER,
+                    render,
+                );
             })?;
         Ok(Self {
             control,
@@ -675,6 +658,7 @@ fn output_loop<F>(
     params: &ConnParams,
     control: &Shared,
     near_underruns: &AtomicU64,
+    rest_after: Duration,
     mut render: F,
 ) where
     F: FnMut(&mut [f32], f64) -> bool,
@@ -692,6 +676,8 @@ fn output_loop<F>(
     let mut failures = 0u32;
     let mut last_flush_gen = 0u64;
     let mut flushed_for_pause = false;
+    // The connection was given up for a pause: what that kept still plays.
+    let mut rested = false;
     let rate = params.spec.rate;
     let mut rewind = Rewind::new(rate, params.spec.channels);
     loop {
@@ -723,10 +709,24 @@ fn output_loop<F>(
                 flushed_for_pause = true;
                 continue;
             }
-            let _c = control
+            let waits = |c: &mut Control| c.paused && !c.shutdown;
+            if conn.is_none() {
+                let _c = control
+                    .1
+                    .wait_while(c, waits)
+                    .unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
+            let (c, waited) = control
                 .1
-                .wait_while(c, |c| c.paused && !c.shutdown)
+                .wait_timeout_while(c, rest_after, waits)
                 .unwrap_or_else(|p| p.into_inner());
+            drop(c);
+            if waited.timed_out() {
+                log::debug!("pulse: paused for a while; the sink may rest");
+                conn = None;
+                rested = true;
+            }
             continue;
         }
         flushed_for_pause = false;
@@ -736,26 +736,26 @@ fn output_loop<F>(
 
         let Some(stream) = conn.as_mut() else {
             // Reconnect after a failure with a growing (bounded) backoff,
-            // until shutdown. A named sink that stays gone (USB headset
-            // unplugged) gives way to the default sink.
-            let use_device = params.device.is_some() && failures < NAMED_SINK_ATTEMPTS;
-            match Conn::open(api, params, use_device) {
+            // until shutdown.
+            match Conn::open(api, params) {
                 Ok(c) => {
-                    let sink = if use_device {
-                        "the chosen sink"
-                    } else {
-                        "the default sink"
-                    };
-                    log::info!("audio output: pulse reconnected to {sink} after {failures} failed attempts");
                     conn = Some(c);
-                    failures = 0;
                     writes = 0;
-                    // What the old connection held is gone: start clean.
-                    last_flush_gen = lock(control).flush_gen;
-                    rewind.clear();
+                    let sought = flush || lock(control).flush_gen != last_flush_gen;
+                    if !std::mem::take(&mut rested) || sought {
+                        log::info!(
+                            "audio output: pulse reconnected after {failures} failed attempts"
+                        );
+                        // What the old connection held is gone: start clean.
+                        last_flush_gen = lock(control).flush_gen;
+                        rewind.clear();
+                    }
+                    failures = 0;
                 }
                 Err(e) => {
                     failures = failures.saturating_add(1);
+                    // (The film goes on meanwhile.)
+                    rested = false;
                     if failures == 1 || failures.is_power_of_two() {
                         log::warn!("audio output: pulse reconnect attempt {failures} failed: {e}");
                     }
@@ -1152,5 +1152,116 @@ mod tests {
         drop(stream);
         let took = t.elapsed();
         assert!(took < Duration::from_millis(200), "drop took {took:?}");
+    }
+
+    /// A server that takes everything at its own pace and holds 20 ms of it.
+    mod server {
+        use super::super::*;
+        pub static OPENED: AtomicU64 = AtomicU64::new(0);
+        pub static CLOSED: AtomicU64 = AtomicU64::new(0);
+        pub static HOLDS: AtomicU64 = AtomicU64::new(0);
+        pub static WRITTEN: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn new(
+            _: *const c_char,
+            _: *const c_char,
+            _: c_int,
+            _: *const c_char,
+            _: *const c_char,
+            _: *const PaSampleSpec,
+            _: *const PaChannelMap,
+            _: *const PaBufferAttr,
+            _: *mut c_int,
+        ) -> *mut PaSimple {
+            OPENED.fetch_add(1, Ordering::SeqCst);
+            ptr::NonNull::dangling().as_ptr()
+        }
+        unsafe extern "C" fn write(
+            _: *mut PaSimple,
+            data: *const c_void,
+            bytes: usize,
+            _: *mut c_int,
+        ) -> c_int {
+            // SAFETY: the samples of one chunk, as `Conn::write` hands them.
+            let samples = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), bytes / 4) };
+            WRITTEN.lock().unwrap().extend_from_slice(samples);
+            HOLDS.store(20_000, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            0
+        }
+        unsafe extern "C" fn latency(_: *mut PaSimple, _: *mut c_int) -> u64 {
+            HOLDS.load(Ordering::SeqCst)
+        }
+        unsafe extern "C" fn flush(_: *mut PaSimple, _: *mut c_int) -> c_int {
+            HOLDS.store(0, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn free(_: *mut PaSimple) {
+            CLOSED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub fn api() -> Arc<Api> {
+            Arc::new(Api {
+                new,
+                write,
+                get_latency: latency,
+                flush,
+                free,
+                strerror: None,
+                _lib: None,
+            })
+        }
+    }
+
+    #[test]
+    fn a_long_pause_lets_the_sink_rest_and_loses_nothing() {
+        let params = ConnParams {
+            spec: sample_spec(48_000, 1),
+            attr: buffer_attr(48_000, 1),
+            map: None,
+        };
+        let api = server::api();
+        let conn = Conn::open(&api, &params).unwrap();
+        let control: Shared = Arc::new((Mutex::new(Control::default()), Condvar::new()));
+        let shared = Arc::clone(&control);
+        let thread = std::thread::spawn(move || {
+            let (near, rest) = (AtomicU64::new(0), Duration::from_millis(40));
+            let mut next = 0.0;
+            output_loop(conn, &api, &params, &shared, &near, rest, |buf, _| {
+                for s in buf {
+                    *s = next;
+                    next += 1.0;
+                }
+                true
+            });
+        });
+        let until = |what: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !what() {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let pause = |paused: bool| {
+            lock(&control).paused = paused;
+            control.1.notify_all();
+        };
+        let written = || server::WRITTEN.lock().unwrap().len();
+        until(&|| written() > 5000);
+        pause(true);
+        until(&|| server::CLOSED.load(Ordering::SeqCst) == 1);
+        let heard = written();
+        assert_eq!(server::OPENED.load(Ordering::SeqCst), 1);
+        // It goes on with what the pause threw away.
+        pause(false);
+        until(&|| written() > heard + 5000);
+        assert_eq!(server::OPENED.load(Ordering::SeqCst), 2);
+        lock(&control).shutdown = true;
+        control.1.notify_all();
+        thread.join().unwrap();
+        let all = server::WRITTEN.lock().unwrap();
+        let dropped = 960; // 20 ms
+        assert_eq!(all[heard], (heard - dropped) as f32);
+        assert!(all[heard..].windows(2).all(|w| w[1] == w[0] + 1.0));
     }
 }

@@ -2,6 +2,7 @@
 //! black, a block of information on the left, and one list the remote moves through), so they
 //! share how the remote is read and how the common parts are drawn:
 //!
+//! - [`Remote`]: the keys as they were pressed: repeats known, one thing after the other.
 //! - [`Keys`]: the remote taken from egui on a page that moves its own focus.
 //! - [`TvPanel`]: the drawer on the right where every choice opens (never a dropdown).
 //! - [`big_row`], [`orb`], [`season_row`], [`episode_card`]: the ten-foot controls.
@@ -50,57 +51,44 @@ impl TvKey {
 #[derive(Default)]
 pub(in crate::app) struct Keys {
     claimed: bool,
+    /// What the remote is on has actions of its own, which holding OK (or MENU) opens.
+    menu: bool,
     /// The presses and whether each is the key held down repeating.
     presses: Vec<(TvKey, bool)>,
     pass: u64,
-    /// The keys down now.
-    down: std::collections::HashSet<TvKey>,
 }
 impl Keys {
     /// This frame's page reads the remote itself.
     pub fn claim(&mut self) {
         self.claimed = true;
     }
+    /// What the remote is on has a menu.
+    pub fn has_menu(&mut self) {
+        self.menu = true;
+    }
+    /// Whether what the remote was on last frame had a menu, asked once a frame.
+    pub fn take_menu(&mut self) -> bool {
+        std::mem::take(&mut self.menu)
+    }
     /// Take the claimed keys out of the frame's input. Returns whether any was taken.
     pub fn hook(&mut self, ctx: &Context, raw: &mut RawInput) -> bool {
-        // Which keys are down, followed whether claimed or not: egui marks a held key's
-        // repeats only after this hook has run (egui-winit sends every press as new).
-        let mut repeats = Vec::with_capacity(raw.events.len());
-        for e in &raw.events {
-            if let Event::Key {
-                key,
-                pressed,
-                modifiers,
-                ..
-            } = e
-            {
-                if let Some(k) = TvKey::of(*key).filter(|_| modifiers.is_none()) {
-                    if *pressed {
-                        repeats.push(!self.down.insert(k));
-                    } else {
-                        self.down.remove(&k);
-                    }
-                }
-            }
-        }
+        self.presses.clear();
         if !std::mem::take(&mut self.claimed) {
-            self.presses.clear();
             return false;
         }
-        let mut repeats = repeats.into_iter();
-        let mut presses = Vec::new();
         let mut taken = false;
         raw.events.retain(|e| match e {
             Event::Key {
                 key,
                 pressed,
+                repeat,
                 modifiers,
                 ..
             } if modifiers.is_none() => match TvKey::of(*key) {
                 Some(k) => {
                     taken = true;
                     if *pressed {
-                        presses.push((k, repeats.next().unwrap_or(false)));
+                        self.presses.push((k, *repeat));
                     }
                     false
                 }
@@ -108,7 +96,6 @@ impl Keys {
             },
             _ => true,
         });
-        self.presses = presses;
         self.pass = ctx.cumulative_pass_nr();
         if taken {
             ctx.request_repaint();
@@ -127,7 +114,8 @@ impl Keys {
             .filter_map(|(k, repeat)| (!repeat).then_some(k))
             .collect()
     }
-    fn take_all(&mut self, ctx: &Context) -> Vec<(TvKey, bool)> {
+    /// The presses taken for this pass, each with whether it is a held key's repeat.
+    pub fn take_all(&mut self, ctx: &Context) -> Vec<(TvKey, bool)> {
         let presses = std::mem::take(&mut self.presses);
         if self.pass == ctx.cumulative_pass_nr() {
             presses
@@ -137,32 +125,85 @@ impl Keys {
     }
 }
 
-/// Drops the repeats of a held Back (as Escape). egui-winit sends them as new presses.
+/// The remote's keys before anything reads them: which are down, so that a held one's repeats are
+/// known for what they are (egui-winit sends them as new presses), and one thing after the other.
 #[derive(Default)]
-pub(in crate::app) struct BackKey {
-    /// Back is down, and when it last said so.
-    down: Option<f64>,
+pub(in crate::app) struct Remote {
+    /// The keys that are down, and when each last said so.
+    down: std::collections::HashMap<Key, f64>,
+    /// Pressed after what this frame does: the next one's.
+    later: Vec<Event>,
 }
-impl BackKey {
+/// Does something where the remote is, instead of moving it.
+fn acts(key: Key) -> bool {
+    matches!(key, Key::Enter | Key::Escape) || key == crate::MEDIA_PLAY || key == crate::MENU_KEY
+}
+impl Remote {
     /// A repeat comes sooner than this after the one before (Android's first after 400 ms,
     /// X11's after 660). Later, the release was lost on the way and it is a new press.
     const REPEAT: f64 = 0.9;
-    /// Runs in `raw_input_hook`, before anything reads the keys.
-    pub fn hook(&mut self, now: f64, events: &mut Vec<Event>) {
-        events.retain(|e| match e {
+    /// Marks the presses that are a held key repeating. A key that acts does so once however
+    /// long it is held: a Back held a moment must not walk out of the player, the page and the app.
+    /// Runs in `raw_input_hook` whatever is on the screen, before anything takes a key.
+    pub fn follow(&mut self, now: f64, events: &mut Vec<Event>) {
+        events.retain_mut(|e| match e {
             Event::Key {
-                key: Key::Escape,
+                key,
                 pressed,
+                repeat,
                 ..
             } => {
-                let was = self.down.take();
+                let was = self.down.remove(key);
+                *repeat = *pressed && was.is_some_and(|t| now - t < Self::REPEAT);
                 if *pressed {
-                    self.down = Some(now);
+                    self.down.insert(*key, now);
                 }
-                !(*pressed && was.is_some_and(|t| now - t < Self::REPEAT))
+                !(*repeat && acts(*key))
             }
             _ => true,
         });
+    }
+    /// A frame moves the remote or acts where it is, never both: a slow one gathers a whole run
+    /// of presses (Right and OK, OK twice), and each is meant for what the one before it left.
+    /// What comes after waits for the next frame. Returns whether anything does.
+    pub fn in_turn(&mut self, events: &mut Vec<Event>) -> bool {
+        let mut all = std::mem::take(&mut self.later);
+        all.append(events);
+        let (mut moved, mut acted) = (false, false);
+        let end = all.iter().position(|e| {
+            let Event::Key {
+                key, pressed: true, ..
+            } = e
+            else {
+                return false;
+            };
+            let acts = acts(*key);
+            if acted || acts && moved {
+                return true;
+            }
+            (moved, acted) = (moved || !acts, acts);
+            false
+        });
+        if let Some(end) = end {
+            self.later = all.split_off(end);
+        }
+        *events = all;
+        !self.later.is_empty()
+    }
+    /// These wait for the next frame, before what waits already.
+    pub fn wait(&mut self, events: Vec<Event>) {
+        self.later.splice(0..0, events);
+    }
+    /// Something else has the screen: what was pressed on the page means nothing there. Only what
+    /// was let go is still said, or it would seem held for ever.
+    pub fn forget(&mut self, events: &mut Vec<Event>) {
+        let let_go = |e: &Event| {
+            matches!(
+                e,
+                Event::Key { pressed: false, .. } | Event::PointerButton { pressed: false, .. }
+            )
+        };
+        events.splice(0..0, self.later.drain(..).filter(let_go));
     }
 }
 
@@ -293,7 +334,8 @@ pub(in crate::app) fn big_row(p: &Painter, r: Rect, row: &Row, lit: f32, lamp: C
 }
 /// The drawer on the right where a TV page's choices open: a title, a line under it and big
 /// rows. Up and Down move (the list slides under a still focus once it is longer than the
-/// drawer), OK chooses, Back closes it (the app's Back chain drops the panel).
+/// drawer), OK chooses, Back closes it (the app's Back chain drops the panel), as a click beside
+/// it does.
 pub(in crate::app) struct TvPanel {
     pub title: String,
     pub note: String,
@@ -308,8 +350,8 @@ pub(in crate::app) struct TvPanel {
 #[derive(Debug, PartialEq)]
 pub(in crate::app) enum PanelOut {
     Chosen(usize),
-    Left,
-    Right,
+    /// A click beside the drawer: it goes, and nothing else happens.
+    Closed,
 }
 /// The drawer's width, in 1080p pixels.
 pub(in crate::app) const PANEL_W: f32 = 760.;
@@ -348,8 +390,6 @@ impl TvPanel {
                 TvKey::Ok if self.rows.get(self.at).is_some_and(|r| r.enabled) => {
                     out = Some(PanelOut::Chosen(self.at));
                 }
-                TvKey::Left => out = Some(PanelOut::Left),
-                TvKey::Right => out = Some(PanelOut::Right),
                 _ => {}
             }
         }
@@ -381,6 +421,12 @@ impl TvPanel {
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
+                // The page beneath takes no pointer, nor does the drawer between its rows.
+                let beside = chrome::scrim(ui, screen, "tv-panel-scrim");
+                let _ = ui.interact(drawer, id.with("drawer"), Sense::click());
+                if beside.clicked() {
+                    out = Some(PanelOut::Closed);
+                }
                 let p = ui.painter();
                 // The page steps back behind a scrim; the drawer is near-black glass.
                 p.rect_filled(screen, 0., C::from_black_alpha((150. * t) as u8));
@@ -467,7 +513,7 @@ impl TvPanel {
                     if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                         self.at = i;
                     }
-                    let lit = ctx.animate_bool_with_time(id.with(("lit", i)), i == at, 0.1);
+                    let lit = come_up(ctx, id.with(("lit", i)), i == at, 0.1);
                     big_row(&lp, r, row, lit, lamp, u);
                     if resp.clicked_by(PointerButton::Primary) && row.enabled {
                         out = Some(PanelOut::Chosen(i));
@@ -766,15 +812,8 @@ mod tests {
     fn keys_are_taken_only_when_claimed_and_only_for_their_pass() {
         let ctx = Context::default();
         let mut k = Keys::default();
-        let press = |key| Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
         let mut raw = RawInput {
-            events: vec![press(Key::ArrowDown), press(Key::Escape)],
+            events: vec![key(Key::ArrowDown, true), key(Key::Escape, true)],
             ..Default::default()
         };
         assert!(!k.hook(&ctx, &mut raw));
@@ -786,19 +825,21 @@ mod tests {
         assert_eq!(k.take(&ctx), vec![TvKey::Down]);
         assert!(k.take(&ctx).is_empty());
     }
-    #[test]
-    fn a_held_back_is_one_press() {
-        let key = |pressed| Event::Key {
-            key: Key::Escape,
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
             physical_key: None,
             pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
-        };
-        let mut back = BackKey::default();
+        }
+    }
+    #[test]
+    fn a_held_back_is_one_press() {
+        let mut remote = Remote::default();
         let mut presses = |at: f64, events: &[bool]| {
-            let mut events: Vec<Event> = events.iter().map(|p| key(*p)).collect();
-            back.hook(at, &mut events);
+            let mut events: Vec<Event> = events.iter().map(|p| key(Key::Escape, *p)).collect();
+            remote.follow(at, &mut events);
             let down = |e: &&Event| matches!(e, Event::Key { pressed: true, .. });
             events.iter().filter(down).count()
         };
@@ -815,49 +856,114 @@ mod tests {
         assert_eq!(presses(4., &[true]), 1);
     }
     #[test]
-    fn a_held_key_repeats_are_left_out_of_fresh_presses() {
+    fn a_held_keys_repeats_are_left_out_of_fresh_presses() {
         let ctx = Context::default();
-        let mut k = Keys::default();
-        let key = |key, pressed| Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        let frame = |k: &mut Keys, events: Vec<Event>| {
-            k.claim();
-            k.hook(
-                &ctx,
-                &mut RawInput {
-                    events,
-                    ..Default::default()
-                },
-            );
+        let (mut remote, mut k) = (Remote::default(), Keys::default());
+        let mut now = 0.;
+        // One frame; `ours` when the page claimed the remote, else the menu takes every key.
+        let mut frame = |ours: bool, mut events: Vec<Event>| {
+            now += 0.05;
+            remote.follow(now, &mut events);
+            if ours {
+                k.claim();
+            } else {
+                events.clear();
+            }
+            let mut raw = RawInput {
+                events,
+                ..Default::default()
+            };
+            k.hook(&ctx, &mut raw);
             k.take_fresh(&ctx)
         };
+        let (down, up) = (
+            || key(Key::ArrowRight, true),
+            || key(Key::ArrowRight, false),
+        );
         // Held: the first press counts, the repeats do not.
-        assert_eq!(
-            frame(&mut k, vec![key(Key::ArrowRight, true)]),
-            vec![TvKey::Right]
-        );
-        assert!(frame(&mut k, vec![key(Key::ArrowRight, true)]).is_empty());
-        // Down even while nobody claimed the keys: still a repeat.
-        k.hook(
-            &ctx,
-            &mut RawInput {
-                events: vec![key(Key::ArrowRight, true)],
-                ..Default::default()
-            },
-        );
-        assert!(frame(&mut k, vec![key(Key::ArrowRight, true)]).is_empty());
+        assert_eq!(frame(true, vec![down()]), vec![TvKey::Right]);
+        assert!(frame(true, vec![down()]).is_empty());
+        // Down even while something else took the keys: still a repeat.
+        assert!(frame(false, vec![down()]).is_empty());
+        assert!(frame(true, vec![down()]).is_empty());
         // Let go and pressed again: new.
-        assert_eq!(
-            frame(
-                &mut k,
-                vec![key(Key::ArrowRight, false), key(Key::ArrowRight, true)]
-            ),
-            vec![TvKey::Right]
-        );
+        assert_eq!(frame(true, vec![up(), down()]), vec![TvKey::Right]);
+        // Regression: let go while the menu had the keys, the next press was taken for a repeat.
+        assert!(frame(false, vec![up()]).is_empty());
+        assert_eq!(frame(true, vec![down()]), vec![TvKey::Right]);
+    }
+    /// Regression: OK pressed twice in a slow frame typed one letter, and OK and Right in one
+    /// pressed the button that Right had gone to.
+    #[test]
+    fn a_frame_moves_or_acts_and_the_rest_waits_its_turn() {
+        let mut remote = Remote::default();
+        let ok = || [key(Key::Enter, true), key(Key::Enter, false)];
+        let right = || key(Key::ArrowRight, true);
+        let mut all = vec![right(), right()];
+        all.extend(ok());
+        all.extend(ok());
+        all.push(right());
+        let mut frames = vec![];
+        loop {
+            let more = remote.in_turn(&mut all);
+            frames.push(std::mem::take(&mut all));
+            if !more {
+                break;
+            }
+        }
+        let [moves, one, two, last] = &frames[..] else {
+            panic!("{frames:?}");
+        };
+        assert_eq!((moves, last), (&vec![right(), right()], &vec![right()]));
+        assert_eq!((&one[..], &two[..]), (&ok()[..], &ok()[..]));
+        // The player took the screen meanwhile: nothing is pressed there, nothing stays held.
+        let mut all: Vec<Event> = ok()
+            .into_iter()
+            .chain([right(), key(Key::ArrowRight, false)])
+            .collect();
+        assert!(remote.in_turn(&mut all));
+        all.clear();
+        remote.forget(&mut all);
+        assert_eq!(all, [key(Key::ArrowRight, false)]);
+        assert!(!remote.in_turn(&mut all));
+    }
+    /// Regression: a click between two rows of a drawer pressed the switch that lay under it.
+    #[test]
+    fn a_drawer_keeps_the_pointer_from_its_page() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let mut panel = TvPanel::new("Pick", vec![Row::new("One")]);
+        // A click there: whether the page's button took it, and what the drawer says.
+        let mut click = |at: Pos2| {
+            let (mut under, mut out) = (false, None);
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![Event::PointerMoved(at)];
+                events.extend(pressed.map(|pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }));
+                let input = RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                crate::run_headless(&ctx, input, |ui| {
+                    under |= ui
+                        .interact(screen, Id::unique("page"), Sense::click())
+                        .clicked();
+                    let said = panel.show(ui.ctx(), Id::unique("drawer"), &[], WHITE);
+                    out = said.or(out.take());
+                });
+            }
+            (under, out)
+        };
+        click(pos2(100., 900.));
+        // On the drawer, under its one row; on its row; beside it.
+        assert_eq!(click(pos2(1600., 900.)), (false, None));
+        assert_eq!(click(pos2(1600., 200.)), (false, Some(PanelOut::Chosen(0))));
+        assert_eq!(click(pos2(100., 900.)), (false, Some(PanelOut::Closed)));
     }
 }

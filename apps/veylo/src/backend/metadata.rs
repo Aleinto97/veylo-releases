@@ -8,37 +8,6 @@ use super::*;
 pub(super) static BETTER_POSTERS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// Poster images in order of preference: BetterPosters (by IMDb id, rating, genre and
-/// 4K/1080p/Dolby quality badges), then the add-on's own poster (Cinemeta for most titles),
-/// then the backdrop. A failing image moves on to the next one.
-pub fn posters(m: &Media) -> Vec<String> {
-    // Only a well-formed IMDb id ("tt" and digits) is ever put into an image URL.
-    let imdb = imdb_of(m);
-    let mut out = Vec::new();
-    if BETTER_POSTERS.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Some(id) = &imdb {
-            out.push(format!(
-                "https://btttr.cc/poster-q/imdb/poster-default/{id}.jpg"
-            ));
-        }
-    }
-    out.push(m.poster.clone());
-    // Cinemeta's image service has a poster for nearly every IMDb title; try high-res first.
-    if let Some(id) = &imdb {
-        out.push(format!(
-            "https://images.metahub.space/poster/large/{id}/img"
-        ));
-        out.push(format!(
-            "https://images.metahub.space/poster/medium/{id}/img"
-        ));
-    }
-    out.push(m.background.clone());
-    out.retain(|u| !u.is_empty());
-    let mut seen = HashSet::new();
-    out.retain(|u| seen.insert(u.clone()));
-    out
-}
-
 // ---------------------------------------------------------------- BetterPosters
 
 /// BetterPosters (btttr.cc) is a public Stremio add-on: Trakt and TMDB charts, metadata and the
@@ -61,6 +30,12 @@ pub(super) const BP_CHARTS: [(&str, &str, &str); 7] = [
 ];
 pub(super) fn bp_ranked(id: &str) -> bool {
     id.starts_with("tmdb-today")
+}
+/// Whether the shelf of this name is one of the Top 10 ones.
+pub fn is_top_ten(name: &str) -> bool {
+    BP_CHARTS
+        .iter()
+        .any(|(_, id, title)| *title == name && bp_ranked(id))
 }
 
 pub fn better_posters_on() -> bool {
@@ -97,20 +72,26 @@ pub(super) fn bp_titles(v: &Value, origin: &str) -> Vec<Media> {
         .collect()
 }
 
+/// Whether BetterPosters is asked about a title at all.
+pub(super) fn bp_has(m: &Media) -> bool {
+    better_posters_on() && matches!(m.kind.as_str(), "movie" | "series") && imdb_of(m).is_some()
+}
 /// BetterPosters' details of a film or series with an IMDb id (under `meta`).
 pub(super) async fn bp_meta(m: &Media) -> Option<Answer> {
-    if !better_posters_on() || !matches!(m.kind.as_str(), "movie" | "series") {
-        return None;
-    }
-    let id = imdb_of(m)?;
+    let id = imdb_of(m).filter(|_| bp_has(m))?;
     // A new title's rating changes from day to day.
     let rule = if ratings::is_new(m) {
         answers::AIRING
     } else {
         answers::TITLE
     };
-    let said = answers::answer(format!("{BP_BASE}/meta/{}/{id}.json", m.kind), rule).await?;
-    said["meta"].is_object().then_some(said)
+    let address = format!("{BP_BASE}/meta/{}/{id}.json", m.kind);
+    answers::answer_that(address, rule, names_a_title).await
+}
+
+/// Details of a title begin with what it is called.
+fn names_a_title(v: &Value) -> bool {
+    filled(&v["meta"]["name"])
 }
 
 pub(super) fn filled(v: &Value) -> bool {
@@ -524,8 +505,7 @@ pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Answer> {
     } else {
         answers::TITLE
     };
-    let said = answers::answer(elfhosted_address(kind, imdb)?, rule).await?;
-    said["meta"].is_object().then_some(said)
+    answers::answer_that(elfhosted_address(kind, imdb)?, rule, names_a_title).await
 }
 
 /// The most titles of a kind taken from one of TMDB's answers.
@@ -567,8 +547,8 @@ async fn tmdb_title(kind: &'static str, imdb: String, mut entry: Value) -> Optio
     if let Some(entry) = entry.as_object_mut() {
         entry.remove("description");
     }
-    let ask = json!({"op":"meta","type":kind,"id":imdb,"addon_url":CINEMETA});
-    let known = match tokio::time::timeout(Duration::from_secs(4), exec(ask)).await {
+    let ask = json!({"op":"meta","type":kind,"id":imdb,"addon_url":CINEMETA,"background":true});
+    let known = match tokio::time::timeout(Duration::from_secs(4), look(ask)).await {
         Ok(Ok(v)) => v.get("meta").filter(|m| !s(m, "name").is_empty()).cloned(),
         _ => None,
     };
@@ -790,32 +770,17 @@ pub async fn elfhosted_artwork(m: &Media) -> Option<Artwork> {
     Some(art)
 }
 
-/// Free keyless artwork for a title across the whole app (Home, Library, Picks, Related):
-/// BetterPosters (and TVmaze untouched originals for series) come first; keyless ElfHosted runs
-/// in parallel and fills any gaps (cast portraits, logos, backdrops, trailers, runtime).
-pub async fn artwork(m: &Media) -> Option<Artwork> {
-    let (bp, elf) = tokio::join!(bp_artwork(m), elfhosted_artwork(m));
-    let bp = in_words(bp, elf.as_ref());
-    let free = match bp {
-        Some(art) if art.backdrop.is_some() => Some(art),
-        other => match tvmaze_backdrop_artwork(m).await {
-            Some(tv) => Some(with_extras(other.unwrap_or_default(), tv)),
-            None => other,
-        },
-    };
-    match (free, elf) {
-        (Some(f), Some(e)) => Some(with_extras(f, e)),
-        (Some(f), None) => Some(f),
-        (None, Some(e)) => Some(e),
-        (None, None) => None,
-    }
-}
-
 /// Hero artwork kept per title: when it was made, and whether it is degraded (a source was
 /// down, or there was no backdrop yet). Complete artwork is kept 30 minutes; a degraded one
 /// only 90 seconds, so a slow or failed source is asked again soon.
 type ArtEntry = (std::time::Instant, bool, Artwork);
 static TITLE_ART_CACHE: OnceLock<Mutex<HashMap<String, ArtEntry>>> = OnceLock::new();
+/// What was put together with BetterPosters on (or off) is not for the other choice.
+pub(super) fn clear_title_artwork_cache() {
+    if let Some(Ok(mut c)) = TITLE_ART_CACHE.get().map(|c| c.lock()) {
+        c.clear();
+    }
+}
 const TITLE_ART_TTL: Duration = Duration::from_secs(30 * 60);
 const TITLE_ART_DEGRADED_TTL: Duration = Duration::from_secs(90);
 
@@ -865,7 +830,7 @@ const WORDS_WAIT: Duration = Duration::from_millis(1200);
 /// How long the words that are here wait for the rating of a new title.
 const RATING_WAIT: Duration = Duration::from_millis(250);
 /// What `first` gives, and what `second`, asked at the same time, gives by then or a little later.
-async fn with_grace<A, B>(
+pub(super) async fn with_grace<A, B>(
     first: impl Future<Output = A>,
     second: impl Future<Output = B>,
     grace: Duration,
@@ -910,10 +875,13 @@ async fn in_words_first(m: &Media) -> (Option<Artwork>, Option<Artwork>, bool) {
 
 /// Fast title hero artwork: BetterPosters and keyless ElfHosted, without waiting on slower
 /// TVmaze/AniList/Wikidata calls. Their answers are kept on disk, so a title seen before has it in
-/// a few milliseconds.
-pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
-    if let Some(hit) = cached_title_artwork(m) {
-        return Some(hit);
+/// a few milliseconds. False beside it: a service that was asked did not answer, or there is no
+/// picture yet, and it is worth asking again in a while.
+pub async fn title_artwork_fast(m: &Media) -> (Option<Artwork>, bool) {
+    if let Some(Ok(kept)) = TITLE_ART_CACHE.get().map(|c| c.lock()) {
+        if let Some((_, degraded, art)) = kept.get(&m.key()).filter(|e| art_entry_fresh(e)) {
+            return (Some(art.clone()), !degraded);
+        }
     }
     let (bp, elf, asked) = in_words_first(m).await;
     // One source missing (when BetterPosters was asked, it is expected to answer) is a degraded
@@ -957,7 +925,9 @@ pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
             );
         }
     }
-    out
+    // (A title none of them can know, one of another kind than theirs, is not asked for again.)
+    let known = imdb_of(m).is_some();
+    (out, !(degraded && known))
 }
 
 /// Popular, well-rated titles for a genre, type, style and years, as Cinemeta titles (IMDb ids)
@@ -998,11 +968,28 @@ pub(super) fn tvmaze_genres(s: &Value) -> Vec<String> {
     genres
 }
 
+/// Pictures for those of these episodes that are out and that the catalogue has none for, by their
+/// ids.
+pub async fn missing_stills(m: &Media, episodes: Vec<super::Episode>) -> HashMap<String, String> {
+    let now = super::now_secs();
+    let bare = |e: &&super::Episode| e.thumbnail.is_empty() && crate::picks_rules::aired(e, now);
+    let bare: Vec<_> = episodes.iter().filter(bare).collect();
+    let seasons: std::collections::BTreeSet<i64> = bare.iter().map(|e| e.season).collect();
+    let mut found = HashMap::new();
+    // (Each service tells of all the seasons at once: the first of them asks for the rest too.)
+    for season in seasons {
+        let stills = season_stills(m, season).await;
+        let of_season = bare.iter().filter(|e| e.season == season);
+        found
+            .extend(of_season.filter_map(|e| Some((e.id.clone(), stills.get(&e.number)?.clone()))));
+    }
+    found
+}
 /// Episode stills for one season: episode number -> high-resolution image URL.
 /// Free keyless sources ALWAYS come first: TVmaze untouched originals (all series), then
 /// ARM + ani.zip TVDB screencaps (for animated series), then keyless ElfHosted stills for any
 /// remaining missing episodes.
-pub async fn season_stills(m: &Media, season: i64) -> HashMap<i64, String> {
+async fn season_stills(m: &Media, season: i64) -> HashMap<i64, String> {
     let (mut out, anime) = tokio::join!(tvmaze_stills(m, season), anime_stills(m, season));
     for (ep, url) in anime {
         out.entry(ep).or_insert(url);

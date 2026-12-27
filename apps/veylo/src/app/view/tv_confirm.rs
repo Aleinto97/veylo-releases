@@ -107,11 +107,7 @@ impl App {
         if self.tv.confirm.is_none() {
             return;
         }
-        let keys = if self.tv.pointer.on {
-            vec![]
-        } else {
-            self.tv.keys.take_fresh(ctx)
-        };
+        let keys = self.tv.keys.take_fresh(ctx);
         self.tv.keys.claim();
         let Some(c) = self.tv.confirm.as_mut() else {
             return;
@@ -124,7 +120,7 @@ impl App {
         let screen = ctx.content_rect();
         let u = unit(ctx);
         let ask = c.ask.clone();
-        let at = c.at;
+        let mut at = c.at;
         egui::Area::new(Id::unique("tv-confirm"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
@@ -172,13 +168,12 @@ impl App {
                     let r =
                         Rect::from_min_size(pos2(x + i as f32 * (w + gap), y), vec2(w, button_h));
                     let resp = ui.interact(r, Id::unique(("tv-confirm-button", i)), Sense::click());
-                    let on = at == i;
-                    let hot = resp.hovered();
-                    let fill = if on {
-                        WHITE
-                    } else {
-                        white(if hot { 0.16 } else { 0.08 })
-                    };
+                    // A pointer that moves takes the light with it, as in the drawers.
+                    if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                        at = i;
+                    }
+                    let on = c.at == i;
+                    let fill = if on { WHITE } else { white(0.08) };
                     p.rect_filled(r, button_h / 2., fill);
                     let ink = match (on, i) {
                         (true, _) => C::BLACK,
@@ -201,6 +196,10 @@ impl App {
                 }
                 tv_light::show(&p, u, 1.);
             });
+        if at != c.at {
+            c.at = at;
+            ctx.request_repaint();
+        }
         if let Some(yes) = out {
             self.tv.confirm = None;
             answer(ctx, &ask.key, yes);

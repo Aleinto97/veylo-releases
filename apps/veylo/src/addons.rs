@@ -26,8 +26,7 @@ pub struct Language {
 }
 
 impl Language {
-    /// Whether a source's label says it has this audio (flag, name or release tag). Subtitle
-    /// languages and commentary / audio-description tags do not count (e.g. "Sub ITA", "ENG Commentary").
+    /// Whether a source's label says it has this audio: see [`sound_in`].
     pub fn matches(&self, label: &str) -> bool {
         self.is_among(languages_in(label))
     }
@@ -55,21 +54,109 @@ fn language_names() -> &'static HashMap<String, u64> {
         for (i, l) in LANGUAGES.iter().enumerate() {
             let more = MORE.iter().filter(|(key, _)| *key == l.key).map(|m| m.1);
             for name in l.tags.iter().copied().chain([l.flag]).chain(more) {
-                *names.entry(name.to_ascii_lowercase()).or_insert(0) |= 1 << i;
+                *names.entry(name.to_lowercase()).or_insert(0) |= 1 << i;
             }
         }
         names
     })
 }
 
+/// What a release's label says of its sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sound {
+    /// The languages it names: see [`Language::is_among`].
+    pub languages: u64,
+    /// It has several, as it says.
+    pub several: bool,
+}
+
 /// Every audio language a source's label names: see [`Language::matches`] and
 /// [`Language::is_among`].
 pub fn languages_in(label: &str) -> u64 {
-    const SKIP_BEFORE: &[&str] = &[
+    sound_in(label).languages
+}
+
+/// What stands before the languages of the subtitles, or after them.
+fn is_subtitles(word: &str) -> bool {
+    const WORDS: [&str; 8] = [
         "sub",
         "subs",
         "subbed",
+        "subtitle",
         "subtitles",
+        "subtitled",
+        "sottotitoli",
+        "softsubs",
+    ];
+    WORDS.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+/// One word of a line: where it stands, and the languages it names.
+struct Named {
+    from: usize,
+    to: usize,
+    languages: u64,
+}
+/// Takes the languages away from the words that tell of the subtitles in `line`: those after "sub"
+/// ("SUB.iTA.ENG", "[Multiple Subtitle] [ENG][ITA]"), all in the brackets with it ("[Sub Rus Eng]",
+/// "Sub (Rus Eng)"), and one before it that belongs to nothing else ("[Eng-Subs]", "KOR.Eng.Subs").
+/// As a rule the one before is the sound: "ITA.ENG.SUBS", "Eng Sub Ita".
+fn leave_subtitles_out(line: &str, words: &mut [Named]) {
+    const OPEN: [char; 3] = ['[', '(', '{'];
+    const CLOSE: [char; 3] = [']', ')', '}'];
+    // What stands among languages and is none: "POR-BR", "Eng (forced)".
+    const AMONG: [&str; 7] = ["br", "la", "forced", "full", "sdh", "cc", "and"];
+    let gap = |a: usize, b: usize| line.get(a..b).unwrap_or_default();
+    // How a word is written: "ITA" (or "iTA"), "Ita", "ita".
+    let style = |w: &str| {
+        let upper = w.chars().filter(|c| c.is_uppercase()).count();
+        (upper * 2 > w.chars().count(), upper > 0)
+    };
+    for i in 0..words.len() {
+        let (from, to) = (words[i].from, words[i].to);
+        if !is_subtitles(&line[from..to]) {
+            continue;
+        }
+        let before = gap(i.checked_sub(1).map_or(0, |b| words[b].to), from);
+        let after = gap(to, words.get(i + 1).map_or(line.len(), |w| w.from));
+        let one = i.checked_sub(1).filter(|b| words[*b].languages != 0);
+        let earlier = one.and_then(|b| b.checked_sub(1)).map(|e| &words[e]);
+        let lead = one.map_or("", |b| gap(earlier.map_or(0, |e| e.to), words[b].from));
+        // "[Eng-Subs]", "ITA (ENG SUBS)": nothing after that belongs to it.
+        if let Some(b) = one.filter(|_| lead.ends_with(OPEN) && after.contains(CLOSE)) {
+            words[b].languages = 0;
+            continue;
+        }
+        let inside = (before.ends_with(OPEN) || after.contains(OPEN)) && !after.contains(CLOSE);
+        let mut end = i + 1;
+        while let Some(w) = words.get(end) {
+            let word = &line[w.from..w.to];
+            let here = if inside {
+                end == i + 1 || !gap(words[end - 1].to, w.from).contains(CLOSE)
+            } else {
+                w.languages != 0 || AMONG.iter().any(|a| word.eq_ignore_ascii_case(a))
+            };
+            if !here {
+                break;
+            }
+            end += 1;
+        }
+        let told = words[i + 1..end].iter().any(|w| w.languages != 0);
+        let other = one.is_some_and(|b| {
+            let own = style(&line[words[b].from..words[b].to]);
+            let apart = |e: &Named| e.languages != 0 && style(&line[e.from..e.to]) != own;
+            earlier.is_some_and(apart) && style(&line[from..to]) == own && !before.contains('+')
+        });
+        words[i + 1..end].iter_mut().for_each(|w| w.languages = 0);
+        if let Some(b) = one.filter(|_| other && !told) {
+            words[b].languages = 0;
+        }
+    }
+}
+
+/// What a label says of the sound, by languages and flags. The subtitles' languages, a commentary's
+/// and those of a description for the blind are none of it.
+pub fn sound_in(label: &str) -> Sound {
+    const OTHER: &[&str] = &[
         "commentary",
         "commento",
         "comentario",
@@ -79,32 +166,16 @@ pub fn languages_in(label: &str) -> u64 {
         "audiodescription",
         "audiodescrizione",
     ];
-    const SKIP_AFTER: &[&str] = &[
-        "commentary",
-        "commento",
-        "comentario",
-        "commentaire",
-        "kommentar",
-        "descriptive",
-        "ad",
-        "dvs",
-    ];
+    const SKIP_AFTER: &[&str] = &["ad", "dvs"];
     const SKIP_ROLE: &[&str] = &["director", "directors", "cast", "crew", "audio"];
-    const SKIP_NOUN: &[&str] = &[
-        "commentary",
-        "commento",
-        "comentario",
-        "commentaire",
-        "kommentar",
-        "description",
-        "descriptive",
-    ];
-    // (No tag and no flag is longer.)
+    // (No tag in Latin letters without marks is longer.)
     const LONGEST: usize = 12;
     let names = language_names();
     let is_any = |arr: &[&str], w: &str| arr.iter().any(|s| w.eq_ignore_ascii_case(s));
-    let mut found = 0;
+    let mut out = Sound::default();
+    let mut words: Vec<Named> = Vec::new();
     for line in label.lines() {
+        // (Add-ons list the sound's flags, then "Subs" and those of the subtitles.)
         let audio = line.find("Subs").map_or(line, |i| &line[..i]);
         // A flag is two letters of its own kind.
         let mut chars = audio.char_indices().peekable();
@@ -115,42 +186,68 @@ pub fn languages_in(label: &str) -> u64 {
                 _ if c == '💃' => at + c.len_utf8(),
                 _ => continue,
             };
-            found |= names.get(&audio[at..end]).copied().unwrap_or(0);
+            out.languages |= names.get(&audio[at..end]).copied().unwrap_or(0);
             if letter(c) {
                 chars.next();
             }
         }
-        let mut words = (audio.split(|c: char| !c.is_alphanumeric()))
-            .filter(|w| !w.is_empty())
-            .peekable();
-        let mut before = "";
-        while let Some(word) = words.next() {
-            let mut small = [0u8; LONGEST];
-            let name = (small.get_mut(..word.len())).and_then(|small| {
-                small.copy_from_slice(word.as_bytes());
-                small.make_ascii_lowercase();
-                names.get(std::str::from_utf8(small).ok()?).copied()
-            });
-            if let Some(bits) = name.filter(|_| !is_any(SKIP_BEFORE, before)) {
-                let mut after = words.clone();
-                let (next, next_but_one) = (after.next(), after.next());
-                let skipped = next.is_some_and(|n| is_any(SKIP_AFTER, n))
-                    || next.is_some_and(|n| is_any(SKIP_ROLE, n))
-                        && next_but_one.is_some_and(|n| is_any(SKIP_NOUN, n));
-                if !skipped {
-                    found |= bits;
+        words.clear();
+        let mut from = None;
+        let ends = line.char_indices().chain([(line.len(), ' ')]);
+        for (at, c) in ends {
+            match (from, c.is_alphanumeric()) {
+                (None, true) => from = Some(at),
+                (Some(start), false) => {
+                    let word = &line[start..at];
+                    let mut small = [0u8; LONGEST];
+                    let languages = match small.get_mut(..word.len()) {
+                        _ if !word.is_ascii() => names.get(&word.to_lowercase()).copied(),
+                        Some(small) => {
+                            small.copy_from_slice(word.as_bytes());
+                            small.make_ascii_lowercase();
+                            let small = std::str::from_utf8(small).ok();
+                            small.and_then(|w| names.get(w).copied())
+                        }
+                        None => None,
+                    };
+                    words.push(Named {
+                        from: start,
+                        to: at,
+                        languages: languages.unwrap_or(0),
+                    });
+                    from = None;
                 }
+                _ => {}
             }
-            before = word;
+        }
+        leave_subtitles_out(line, &mut words);
+        let word = |i: usize| words.get(i).map_or("", |w| &line[w.from..w.to]);
+        for (i, languages) in words.iter().map(|w| w.languages).enumerate() {
+            let before = || i.checked_sub(1).map_or("", word);
+            // "MULTi", "Dual Audio", but not "Multi-Subs" or "sub MULTI".
+            if is_any(&["multi", "dual", "multiaudio", "dualaudio"], word(i)) {
+                out.several |= !is_subtitles(word(i + 1)) && !is_subtitles(before());
+                continue;
+            }
+            if languages == 0 || is_any(OTHER, before()) {
+                continue;
+            }
+            let (next, next_but_one) = (word(i + 1), word(i + 2));
+            let role = is_any(SKIP_ROLE, next)
+                && (is_any(OTHER, next_but_one)
+                    || next_but_one.eq_ignore_ascii_case("description"));
+            if !(is_any(OTHER, next) || is_any(SKIP_AFTER, next) || role) {
+                out.languages |= languages;
+            }
         }
     }
-    found
+    out
 }
 
 /// Whether a word of a release name is a language tag ("ITA", "iTALiAN"), whatever the language.
 pub fn is_language_word(word: &str) -> bool {
     let is_name = |w: &str| language_names().contains_key(w);
-    is_name(word) || is_name(&word.to_ascii_lowercase())
+    is_name(word) || is_name(&word.to_lowercase())
 }
 
 /// The key of the language releases call so ("ita", "pl"), in small letters.
@@ -182,7 +279,7 @@ pub const LANGUAGES: &[Language] = &[
         "spanish",
         "Spanish",
         "🇪🇸",
-        ["SPA", "ESP", "SPANISH", "CASTELLANO", "ESPANOL"],
+        ["SPA", "ESP", "SPANISH", "CASTELLANO", "ESPANOL", "ESPAÑOL"],
         ["es", "spa"]
     ),
     lang!(
@@ -215,99 +312,105 @@ pub const LANGUAGES: &[Language] = &[
         "german",
         "German",
         "🇩🇪",
-        ["GER", "DEU", "GERMAN"],
+        ["GER", "DEU", "GERMAN", "DEUTSCH"],
         ["de", "ger", "deu"]
     ),
     lang!(
         "portuguese",
         "Portuguese",
         "🇵🇹",
-        ["POR", "PORTUGUESE", "DUBLADO"],
+        ["POR", "PORTUGUESE", "DUBLADO", "PORTUGUES", "PORTUGUÊS"],
         ["pt", "por", "pt-br", "pob"]
     ),
     lang!(
         "dutch",
         "Dutch",
         "🇳🇱",
-        ["DUT", "NLD", "DUTCH"],
+        ["DUT", "NLD", "DUTCH", "NEDERLANDS"],
         ["nl", "dut", "nld"]
     ),
     lang!(
         "polish",
         "Polish",
         "🇵🇱",
-        ["POL", "POLISH", "PL"],
+        ["POL", "POLISH", "PL", "POLSKI"],
         ["pl", "pol"]
     ),
     lang!(
         "russian",
         "Russian",
         "🇷🇺",
-        ["RUS", "RUSSIAN"],
+        ["RUS", "RUSSIAN", "РУССКИЙ"],
         ["ru", "rus"]
     ),
     lang!(
         "ukrainian",
         "Ukrainian",
         "🇺🇦",
-        ["UKR", "UKRAINIAN"],
+        ["UKR", "UKRAINIAN", "УКРАЇНСЬКА"],
         ["uk", "ukr"]
     ),
     lang!(
         "turkish",
         "Turkish",
         "🇹🇷",
-        ["TUR", "TURKISH"],
+        ["TUR", "TURKISH", "TÜRKÇE"],
         ["tr", "tur"]
     ),
     lang!(
         "greek",
         "Greek",
         "🇬🇷",
-        ["GRE", "GREEK"],
+        ["GRE", "GREEK", "ΕΛΛΗΝΙΚΆ"],
         ["el", "gre", "ell"]
     ),
     lang!(
         "swedish",
         "Swedish",
         "🇸🇪",
-        ["SWE", "SWEDISH"],
+        ["SWE", "SWEDISH", "SVENSKA"],
         ["sv", "swe"]
     ),
-    lang!("danish", "Danish", "🇩🇰", ["DAN", "DANISH"], ["da", "dan"]),
+    lang!(
+        "danish",
+        "Danish",
+        "🇩🇰",
+        ["DAN", "DANISH", "DANSK"],
+        ["da", "dan"]
+    ),
     lang!(
         "norwegian",
         "Norwegian",
         "🇳🇴",
-        ["NOR", "NORWEGIAN"],
+        ["NOR", "NORWEGIAN", "NORSK"],
         ["no", "nor", "nob", "nb"]
     ),
     lang!(
         "finnish",
         "Finnish",
         "🇫🇮",
-        ["FIN", "FINNISH"],
+        ["FIN", "FINNISH", "SUOMI"],
         ["fi", "fin"]
     ),
     lang!(
         "czech",
         "Czech",
         "🇨🇿",
-        ["CZE", "CES", "CZECH"],
+        ["CZE", "CES", "CZECH", "ČEŠTINA"],
         ["cs", "cze", "ces"]
     ),
     lang!(
         "hungarian",
         "Hungarian",
         "🇭🇺",
-        ["HUN", "HUNGARIAN"],
+        ["HUN", "HUNGARIAN", "MAGYAR"],
         ["hu", "hun"]
     ),
     lang!(
         "romanian",
         "Romanian",
         "🇷🇴",
-        ["ROM", "RON", "ROMANIAN"],
+        ["ROM", "RON", "ROMANIAN", "ROMÂNĂ"],
         ["ro", "rum", "ron"]
     ),
     lang!("arabic", "Arabic", "🇸🇦", ["ARA", "ARABIC"], ["ar", "ara"]),
@@ -317,15 +420,21 @@ pub const LANGUAGES: &[Language] = &[
         "japanese",
         "Japanese",
         "🇯🇵",
-        ["JAP", "JPN", "JAPANESE"],
+        ["JAP", "JPN", "JAPANESE", "日本語"],
         ["ja", "jpn"]
     ),
-    lang!("korean", "Korean", "🇰🇷", ["KOR", "KOREAN"], ["ko", "kor"]),
+    lang!(
+        "korean",
+        "Korean",
+        "🇰🇷",
+        ["KOR", "KOREAN", "한국어"],
+        ["ko", "kor"]
+    ),
     lang!(
         "chinese",
         "Chinese",
         "🇨🇳",
-        ["CHI", "CHN", "CHINESE", "MANDARIN"],
+        ["CHI", "CHN", "CHINESE", "MANDARIN", "中文"],
         ["zh", "chi", "zho"]
     ),
 ];
@@ -341,8 +450,9 @@ pub fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// (By its host: another add-on may have these words in its path, and must stay removable.)
 fn is_cinemeta(url: &str) -> bool {
-    url.contains("v3-cinemeta.strem.io")
+    host_of(url) == "v3-cinemeta.strem.io"
 }
 
 // ---------------------------------------------------------------- local seen-version record
@@ -434,6 +544,10 @@ pub struct Row {
 }
 
 impl Row {
+    /// It is the add-on this link installs.
+    pub fn is_at(&self, manifest_url: &str) -> bool {
+        self.url == manifest_url
+    }
     /// Custom user-installed add-ons can be removed; Cinemeta is the built-in metadata core.
     pub fn removable(&self) -> bool {
         !is_cinemeta(&self.url)
@@ -454,13 +568,6 @@ impl Row {
             return None;
         }
         derive_configure_url(&self.url)
-    }
-
-    /// Open this add-on's `/configure` page in the system browser on explicit user tap.
-    pub fn open_configure(&self) {
-        if let Some(url) = self.configure_url() {
-            crate::open_external(&url);
-        }
     }
 }
 
@@ -491,10 +598,45 @@ fn seen_key(addon: &Value) -> String {
     format!("{}@{}", s(addon, "id"), host_of(&s(addon, "manifest_url")))
 }
 
+/// The add-ons installed from this device or the home network: theirs may be addresses there.
+static NEAR: std::sync::RwLock<Vec<url::Url>> = std::sync::RwLock::new(Vec::new());
+/// Whether a picture may be fetched from this address: anywhere in the internet, but on this device
+/// or in the home network only where an add-on of the viewer's own is there too. (A catalogue
+/// could else have the app knock at the router's door.)
+pub fn may_show(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    veylo_http::place_of(&url) == veylo_http::Place::Public
+        || (NEAR.read()).is_ok_and(|near| near.iter().any(|own| veylo_http::may_name(own, &url)))
+}
+
+/// The version of an add-on to say something of, and whether it is seen for the first time. What came
+/// with Veylo follows its own versions: the description it is first there with is older than all of
+/// them, and nobody is to be told so at the first start.
+fn to_announce(store: &Store, addon: &Value) -> (Option<String>, bool) {
+    if is_cinemeta(&s(addon, "manifest_url")) {
+        return (None, false);
+    }
+    let version = s(addon, "version");
+    match store.seen.get(&seen_key(addon)) {
+        Some(seen) => (newer(&version, seen).then_some(version), false),
+        None => (None, true),
+    }
+}
+
 /// Installed add-ons with their versions; the first sighting of an add-on is recorded silently,
 /// later a higher version shows as an update until you apply it.
 pub async fn overview() -> Overview {
     let addons = installed().await;
+    if let Ok(mut near) = NEAR.write() {
+        let urls = addons
+            .iter()
+            .filter_map(|a| url::Url::parse(&s(a, "manifest_url")).ok());
+        *near = urls
+            .filter(|u| veylo_http::place_of(u) != veylo_http::Place::Public)
+            .collect();
+    }
     let mut store = load();
     let mut changed = false;
     let mut rows = Vec::new();
@@ -504,16 +646,11 @@ pub async fn overview() -> Overview {
             continue;
         }
         let version = s(a, "version");
-        let key = seen_key(a);
-        let update = match store.seen.get(&key) {
-            Some(seen) if newer(&version, seen) => Some(version.clone()),
-            Some(_) => None,
-            None => {
-                store.seen.insert(key, version.clone());
-                changed = true;
-                None
-            }
-        };
+        let (update, first) = to_announce(&store, a);
+        if first {
+            store.seen.insert(seen_key(a), version.clone());
+            changed = true;
+        }
         let offers = a["resources"]
             .as_array()
             .into_iter()
@@ -548,14 +685,17 @@ pub async fn overview() -> Overview {
     }
 }
 
-/// Ask every installed add-on for its manifest again (new versions), then count updates.
-pub async fn check_updates() -> usize {
-    check().await.0
+/// Ask every installed add-on (but the one that is no longer browsed) for its manifest again.
+async fn ask_again() -> Option<Value> {
+    exec(json!({"op":"refresh_addons","skip":[backend::KITSU_HOST]}))
+        .await
+        .ok()
 }
 
-/// The check, with what to tell you: updates found, and add-ons that didn't answer.
+/// The check for new versions, with what to tell you: updates found, and add-ons that didn't
+/// answer.
 pub async fn check() -> (usize, String) {
-    let refreshed = exec(json!({"op":"refresh_addons"})).await.ok();
+    let refreshed = ask_again().await;
     let unreachable: Vec<String> = refreshed
         .iter()
         .flat_map(|v| v["results"].as_array().cloned().unwrap_or_default())
@@ -594,11 +734,62 @@ pub async fn remove(row: &Row) -> Result<()> {
     Ok(())
 }
 
-/// Extract a Stremio manifest URL from an OS deep link (`stremio://...` or `veylo://install?url=...`).
+/// What a link from outside asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The add-on at this https manifest.
+    Addon(String),
+    /// A title's page, by its type and id.
+    Title(String, String),
+    /// These words in Search.
+    Search(String),
+}
+
+/// What an OS deep link asks for: an add-on (`stremio://...` or `veylo://install?url=...`), or one
+/// of Stremio's own pages (`stremio:///detail/movie/tt0111161`, `stremio:///search?search=...`).
 /// Only https manifests: any web page can fire a deep link, so the plain-http local add-ons a
 /// pasted link may name (`http://127.0.0.1:7000/...`) are never installed from one.
-pub fn parse_deep_link(raw: &str) -> Option<String> {
-    deep_link_manifest(raw).filter(|url| url.starts_with("https://"))
+pub fn parse_deep_link(raw: &str) -> Option<Link> {
+    if let Some(page) = raw.trim().strip_prefix("stremio:///") {
+        return stremio_page(page);
+    }
+    deep_link_manifest(raw)
+        .filter(|url| url.starts_with("https://"))
+        .map(Link::Addon)
+}
+
+/// The link to a title's page, as [`parse_deep_link`] takes it.
+#[cfg(not(target_os = "android"))]
+pub fn title_link(kind: &str, id: &str) -> Option<String> {
+    let mut page = url::Url::parse("https://page.invalid").ok()?;
+    page.path_segments_mut().ok()?.extend(["detail", kind, id]);
+    Some(format!("stremio://{}", page.path()))
+}
+
+/// Stremio's documented links into its own pages; those Veylo has no page for are left alone.
+fn stremio_page(page: &str) -> Option<Link> {
+    let url = url::Url::parse(&format!("https://page.invalid/{page}")).ok()?;
+    let parts: Vec<String> = (url.path_segments()?)
+        .map(|p| {
+            let p = format!("p={}", p.replace('+', "%2B"));
+            let mut pairs = url::form_urlencoded::parse(p.as_bytes());
+            pairs
+                .next()
+                .map_or_else(String::new, |(_, v)| v.into_owned())
+        })
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["detail", kind @ ("movie" | "series"), id, ..] if !id.is_empty() && id.len() < 200 => {
+            Some(Link::Title((*kind).to_owned(), (*id).to_owned()))
+        }
+        ["search", ..] => {
+            let words = url.query_pairs().find(|(k, _)| k == "search")?.1;
+            let words: String = words.trim().chars().take(200).collect();
+            (!words.is_empty()).then_some(Link::Search(words))
+        }
+        _ => None,
+    }
 }
 
 fn deep_link_manifest(raw: &str) -> Option<String> {
@@ -649,19 +840,15 @@ pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
     } else {
         trimmed.to_owned()
     };
-    let mut parsed = url::Url::parse(&normalized)
-        .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
-    let host = parsed.host_str().unwrap_or_default();
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let wrong = || anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL."));
+    let parsed = url::Url::parse(&normalized).map_err(|_| wrong())?;
+    let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
         tr!("Add-on links must start with https:// (or stremio://).")
     );
-    if !parsed.path().ends_with("/manifest.json") {
-        let base = parsed.path().trim_end_matches('/').to_owned();
-        parsed.set_path(&format!("{base}/manifest.json"));
-    }
-    Ok(parsed.into())
+    // The rest is the core's rule: what it would install is what is compared and shown here.
+    rustmedia_core::normalize_link(&normalized, false).map_err(|_| wrong())
 }
 
 /// Fetch basic public metadata (name, description, version, resources) of a manifest URL before
@@ -674,6 +861,14 @@ pub struct ManifestPreview {
     pub version: String,
     pub description: String,
     pub offers: String,
+    /// It has to be configured on this page of its own before it can be installed.
+    pub set_up: Option<String>,
+}
+/// The page where an add-on that finds nothing before it was configured is configured.
+fn set_up_page(manifest: &Value, url: &str) -> Option<String> {
+    (manifest["behaviorHints"]["configurationRequired"] == true)
+        .then(|| derive_configure_url(url))
+        .flatten()
 }
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -702,12 +897,6 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
             .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
         let mut resp = None;
         for hop in 0..=3 {
-            let h = current.host_str().unwrap_or_default();
-            let local = matches!(h, "localhost" | "127.0.0.1" | "::1");
-            ensure!(
-                current.scheme() == "https" || (current.scheme() == "http" && local),
-                tr!("Add-on links must stay on https://.")
-            );
             let r = client
                 .get(current.clone())
                 .send()
@@ -722,9 +911,14 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
                     .ok_or_else(|| {
                         anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
                     })?;
-                current = current.join(loc).map_err(|_| {
+                let next = current.join(loc).map_err(|_| {
                     anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
                 })?;
+                ensure!(
+                    veylo_http::may_follow(&current, &next),
+                    tr!("Add-on links must stay on https://.")
+                );
+                current = next;
                 continue;
             }
             resp = Some(r);
@@ -775,6 +969,7 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
         .collect::<Vec<_>>()
         .join(", ");
     Ok(ManifestPreview {
+        set_up: set_up_page(&v, &url),
         url,
         host,
         name,
@@ -790,10 +985,12 @@ pub async fn install_custom(raw: String) -> Result<String> {
     let _one = CHANGING.lock().await;
     let addon = exec(json!({"op":"install_addon","url":url}))
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(tr!(
-                "That add-on couldn't be installed. Check the link and your connection."
-            ))
+        .map_err(|e| {
+            anyhow::anyhow!(if e.to_string() == rustmedia_core::NEEDS_SETUP {
+                tr!("This add-on has to be set up first, on its own page. Then install the link it gives you.")
+            } else {
+                tr!("That add-on couldn't be installed. Check the link and your connection.")
+            })
         })?;
     let mut store = load();
     mark_seen(&mut store, &addon);
@@ -969,13 +1166,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
             .unwrap_or_default();
         let mut urls = Vec::new();
         for item in list {
-            if let Some(u) = item["transportUrl"].as_str() {
-                if let Ok(norm) = normalize_custom_addon_url(u) {
-                    if !is_cinemeta(&norm) {
-                        urls.push(norm);
-                    }
-                }
-            }
+            urls.extend(item["transportUrl"].as_str().and_then(from_account));
         }
         Ok::<Vec<String>, anyhow::Error>(urls)
     })
@@ -990,6 +1181,18 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
     import_bundle(&bundle).await
 }
 
+/// A link of a Stremio account's list that means something here: not Stremio's own server on
+/// the same computer (`127.0.0.1:11470/local-addon`), nor its add-ons of an older kind, which have
+/// no manifest. Counted as failed, they made one look for an add-on that is missing.
+fn from_account(link: &str) -> Option<String> {
+    let own = url::Url::parse(link).is_ok_and(|u| rustmedia_core::is_loopback(&u));
+    let modern = link.split('?').next()?.ends_with("/manifest.json");
+    let url = normalize_custom_addon_url(link)
+        .ok()
+        .filter(|_| modern && !own)?;
+    (!is_cinemeta(&url) && !backend::retired_addon(&url)).then_some(url)
+}
+
 // ---------------------------------------------------------------- generic add-on directory reader
 
 #[derive(Clone, Debug, PartialEq)]
@@ -999,7 +1202,12 @@ pub struct DirectoryEntry {
     pub description: String,
     pub offers: String,
     pub manifest_url: String,
-    pub installed: bool,
+}
+impl DirectoryEntry {
+    /// Where it would be installed from: the rest of an entry is the directory's own words.
+    pub fn host(&self) -> String {
+        host_of(&self.manifest_url)
+    }
 }
 
 /// Read any user-supplied Stremio add-on directory JSON URL (e.g. a community catalog list or
@@ -1008,8 +1216,7 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
     let trimmed = raw_url.trim().to_owned();
     let parsed = url::Url::parse(&trimmed)
         .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid directory URL.")))?;
-    let host = parsed.host_str().unwrap_or_default();
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
         tr!("Directory URLs must start with https://.")
@@ -1025,16 +1232,14 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
             resp.status().is_success(),
             tr!("That directory server returned an error.")
         );
-        resp.json::<Value>()
-            .await
-            .map_err(|_| anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory.")))
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let sent = veylo_http::packed::read(resp, LIMIT).await;
+        let text = sent.and_then(|s| s.open(LIMIT));
+        text.filter(|t| !veylo_http::packed::is_overgrown(t))
+            .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
+            .ok_or_else(|| anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory.")))
     })
     .await??;
-    let here: HashSet<String> = installed()
-        .await
-        .iter()
-        .map(|a| s(a, "manifest_url"))
-        .collect();
     let arr = v
         .as_array()
         .or_else(|| v["addons"].as_array())
@@ -1052,7 +1257,8 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
         let Ok(manifest_url) = normalize_custom_addon_url(raw) else {
             continue;
         };
-        if is_cinemeta(&manifest_url) {
+        // (A list from outside may name no add-on on this device, like a link from outside.)
+        if is_cinemeta(&manifest_url) || !manifest_url.starts_with("https://") {
             continue;
         }
         let m = if item["manifest"].is_object() {
@@ -1080,7 +1286,6 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
             version: s(m, "version"),
             description: s(m, "description").chars().take(180).collect(),
             offers,
-            installed: here.contains(&manifest_url),
             manifest_url,
         });
     }
@@ -1242,9 +1447,18 @@ pub async fn install_pending(pending: &[String]) -> Vec<String> {
     failed
 }
 
-/// At start: check for new versions on user-installed add-ons (never auto-installs anything).
-pub async fn startup() -> usize {
-    check_updates().await
+/// Once per launch: every add-on is asked for its manifest again. True when one of them has other
+/// shelves than before: a new catalogue, or the full set in place of the few a new installation
+/// begins with. (A new version is only announced; `overview` says so.)
+pub async fn startup() -> bool {
+    let shelves = |all: &[Value]| -> Vec<(String, Value)> {
+        all.iter()
+            .map(|a| (s(a, "manifest_url"), a["catalogs"].clone()))
+            .collect()
+    };
+    let before = shelves(&installed().await);
+    ask_again().await;
+    shelves(&installed().await) != before
 }
 
 #[cfg(test)]
@@ -1293,11 +1507,92 @@ mod tests {
     }
 
     #[test]
+    fn the_subtitles_languages_are_not_the_sounds() {
+        let of = |label: &str| {
+            let sound = sound_in(label);
+            let named = LANGUAGES.iter().filter(|l| l.is_among(sound.languages));
+            let named: Vec<&str> = named.map(|l| l.key).collect();
+            (named.join(" "), sound.several)
+        };
+        // (Names of real releases, or parts of them.)
+        for (label, languages) in [
+            ("Film.2020.KOR.Eng.Subs.1080p", "korean"),
+            ("La vita AC3 5.1 ITA 1080p H265 sub ita.eng", "italian"),
+            (
+                "Il Padrino ITA.ENG 2160p H265 HDR10 sub ita.eng",
+                "english italian",
+            ),
+            (
+                "Dune.2021.720p.AC3.ITA.ENG.SUBS.TheEmojiCrew",
+                "english italian",
+            ),
+            ("Show S01 720p.iTA.ENG.SUBS.HEVC", "english italian"),
+            (
+                "Attack on Titan S02 [720p Ita Eng Jap SubS][MirCrew]",
+                "english italian japanese",
+            ),
+            ("Nuovo Cinema Paradiso (1988) - ITA (ENG SUBS)", "italian"),
+            ("[Judas] Show (Season 2) [BD 1080p][Eng-Subs] (Batch)", ""),
+            ("Nosferatu.2024.WEBDL Eng Sub Ita x265", "english"),
+            ("Show [RUS(int) JAP+Sub] [2023 WEB-DL]", "russian japanese"),
+            (
+                "The Godfather [1972] Sub (Rus Eng) + Original Eng",
+                "english",
+            ),
+            (
+                "Show S01 [BD 1080p] [DUAL JAP PT-BR] [SUB PT-BR ENG]",
+                "japanese",
+            ),
+            ("Spirited Away [Sub - English Arabic] ITA", "italian"),
+            (
+                "[Erai-raws] Show - 01 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][ITA][RUS]",
+                "",
+            ),
+        ] {
+            assert_eq!(of(label).0, languages, "{label}");
+        }
+        for (label, several) in [
+            ("Film.2020.MULTi.1080p", true),
+            ("Show [Dual-Audio][Multi-Subs]", true),
+            ("Show [1080p][Multi-Subs]", false),
+            ("Show.Multi.Sub.1080p", false),
+            ("My Neighbor Totoro [ac3 ITA ENG sub MULTI 7]", false),
+        ] {
+            assert_eq!(of(label).1, several, "{label}");
+        }
+    }
+
+    #[test]
     fn query_bearing_addon_urls_preserve_query_on_normalize_and_configure() {
         let u = normalize_custom_addon_url("https://addon.example/base?token=abc").unwrap();
         assert_eq!(u, "https://addon.example/base/manifest.json?token=abc");
         let cfg = derive_configure_url(&u).unwrap();
         assert_eq!(cfg, "https://addon.example/base/configure?token=abc");
+    }
+
+    /// Regression: whoever started Veylo for the first time was told of an update of the add-on that
+    /// comes with it.
+    #[test]
+    fn a_new_version_is_told_of_what_the_viewer_installed() {
+        let addon =
+            |url: &str, version: &str| json!({"id": "x", "manifest_url": url, "version": version});
+        let (cinemeta, own) = (
+            "https://v3-cinemeta.strem.io/manifest.json",
+            "https://addon.example/manifest.json",
+        );
+        let mut store = Store::default();
+        store
+            .seen
+            .insert(seen_key(&addon(cinemeta, "3.0.0")), "3.0.0".into());
+        assert_eq!(
+            to_announce(&store, &addon(cinemeta, "3.0.14")),
+            (None, false)
+        );
+        assert_eq!(to_announce(&store, &addon(own, "1.0.0")), (None, true));
+        mark_seen(&mut store, &addon(own, "1.0.0"));
+        assert_eq!(to_announce(&store, &addon(own, "1.0.0")), (None, false));
+        let newer = Some("1.1.0".to_owned());
+        assert_eq!(to_announce(&store, &addon(own, "1.1.0")), (newer, false));
     }
 
     #[test]
@@ -1325,18 +1620,26 @@ mod tests {
         assert!(normalize_custom_addon_url("http://remote.example.com/manifest.json").is_err());
         assert!(normalize_custom_addon_url("not-a-url").is_err());
 
+        let addon_of = |raw: &str| match parse_deep_link(raw) {
+            Some(Link::Addon(url)) => Some(url),
+            _ => None,
+        };
         assert_eq!(
-            parse_deep_link("stremio://addons.example/my-addon/manifest.json").as_deref(),
+            addon_of("stremio://addons.example/my-addon/manifest.json").as_deref(),
             Some("https://addons.example/my-addon/manifest.json")
         );
         assert_eq!(
-            parse_deep_link(
-                "veylo://install?url=https%3A%2F%2Faddons.example%2Fcfg%2Fmanifest.json"
-            )
-            .as_deref(),
+            addon_of("veylo://install?url=https%3A%2F%2Faddons.example%2Fcfg%2Fmanifest.json")
+                .as_deref(),
             Some("https://addons.example/cfg/manifest.json")
         );
         assert_eq!(parse_deep_link("https://example.com/not-a-deep-link"), None);
+        #[cfg(not(target_os = "android"))]
+        for id in ["tt0111161", "kitsu:1/2", "a b+c?d#e"] {
+            let link = title_link("series", id).unwrap();
+            let same = Link::Title("series".into(), id.into());
+            assert_eq!(parse_deep_link(&link), Some(same), "{link}");
+        }
         assert_eq!(
             parse_deep_link("veylo://install?url=http%3A%2F%2F127.0.0.1%3A7000%2Fmanifest.json"),
             None
@@ -1471,5 +1774,20 @@ mod tests {
             assert_eq!(handoff(&here, &[], &store), gone);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_catalogue_does_not_send_the_app_into_the_home_for_a_picture() {
+        assert!(may_show("https://image.tmdb.org/t/p/w300/a.jpg"));
+        assert!(may_show("http://pictures.example/a.jpg"));
+        for near in [
+            "http://192.168.1.1/a.jpg",
+            "https://127.0.0.1:1/a.jpg",
+            "https://nas.local/a.jpg",
+            "file:///etc/passwd",
+            "trail:1",
+        ] {
+            assert!(!may_show(near), "{near}");
+        }
     }
 }

@@ -1,14 +1,15 @@
-//! Pure-Rust AAC-LC decoder (ISO/IEC 14496-3 subpart 4, 13818-7).
+//! Pure-Rust AAC-LC and HE-AAC decoder (ISO/IEC 14496-3 subparts 4 and 8,
+//! 13818-7).
 //!
 //! Reads raw data blocks (the AudioSpecificConfig from the container) and
 //! ADTS frames, told apart per packet: section, scalefactor, pulse, TNS and
 //! spectral data, M/S and intensity stereo, perceptual noise substitution,
 //! both window shapes and all four window sequences, mono to 7.1 and any
-//! program config element. HE-AAC (v1 and v2, however signalled) plays its
-//! AAC-LC core at the core's rate: spectral band replication and parametric
-//! stereo are not reconstructed, so it lacks the top octave. Main, SSR, LTP,
-//! the error-resilient profiles and 960-sample frames are refused.
-//! Coupling channels (practically unused) are parsed and left out.
+//! program config element. HE-AAC (v1 and v2, however signalled) comes out
+//! at twice its core's rate, with spectral band replication ([`sbr`]) and
+//! parametric stereo ([`ps`]). Main, SSR, LTP, the error-resilient profiles
+//! and 960-sample frames are refused. Coupling channels (practically unused)
+//! are parsed and left out.
 //!
 //! Output is interleaved f32 in the WAV / SMPTE order the
 //! [`crate::audio::mix::Remixer`] assumes for a channel count; a layout
@@ -23,6 +24,13 @@
 // standard's pseudo-code does; indexing reads best.
 #![allow(clippy::needless_range_loop)]
 
+mod ps;
+mod qmf;
+mod sbr;
+// (Numbers as the standard's own code has them, many to a line.)
+#[rustfmt::skip]
+#[allow(clippy::excessive_precision)]
+mod sbr_tables;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -31,6 +39,7 @@ use std::sync::OnceLock;
 
 use super::ac3::Imdct;
 use crate::{AudioFrame, PlayerError, Result};
+use sbr::Sbr;
 use tables::{Bands, Book, BANDS};
 
 /// Samples per channel of one raw data block.
@@ -372,6 +381,10 @@ struct Config {
     /// `channelConfiguration`; 0 = a program config element.
     channel_config: u8,
     program: Option<ProgramConfig>,
+    /// HE-AAC, or expressly not; `None`: the stream may still turn out to be.
+    replicated: Option<bool>,
+    /// HE-AAC v2: stereo out of one channel.
+    parametric: bool,
 }
 
 /// The sampling frequency index whose tables an arbitrary rate uses
@@ -390,6 +403,8 @@ impl Config {
             rate_index: rate_index_for(sample_rate),
             channel_config,
             program: None,
+            replicated: None,
+            parametric: false,
         }
     }
 
@@ -413,7 +428,8 @@ impl Config {
         let channel_config = br.get(4) as u8;
         // Explicit HE-AAC (5: SBR, 29: SBR and PS): the output rate and the
         // core's own type follow; the rate read above is the core's.
-        if kind == 5 || kind == 29 {
+        let (replicated, parametric) = (kind == 5 || kind == 29, kind == 29);
+        if replicated {
             frequency(&mut br)?;
             kind = object_type(&mut br);
         }
@@ -437,6 +453,23 @@ impl Config {
         if channel_config == 0 && br.left() > 0 {
             // Missing or damaged, the stream may still carry its own.
             config.program = ProgramConfig::parse(&mut br).ok();
+        }
+        (config.replicated, config.parametric) = (replicated.then_some(true), parametric);
+        // Or in a way that decoders of AAC-LC take for padding.
+        while !replicated && br.left() >= 16 {
+            if br.clone().get(11) != 0x2B7 {
+                br.skip(1);
+                continue;
+            }
+            br.skip(11);
+            if object_type(&mut br) == 5 {
+                let on = br.flag();
+                config.replicated = Some(on);
+                if on && frequency(&mut br).is_ok() && br.left() >= 12 {
+                    config.parametric = br.get(11) == 0x548 && br.flag();
+                }
+            }
+            break;
         }
         Ok(config)
     }
@@ -1300,6 +1333,12 @@ pub struct AacDecoder {
     channels: Vec<Box<Channel>>,
     /// Coupling channels are read into this and dropped.
     coupling: Box<Channel>,
+    /// The output has twice the core's rate.
+    doubled: bool,
+    /// The frame at hand has data for the upper bands.
+    found: bool,
+    /// What doubles it, per element (and whether that is a pair).
+    sbr: Vec<(bool, Sbr)>,
     long: Imdct,
     short: Imdct,
     random: u32,
@@ -1337,6 +1376,9 @@ impl AacDecoder {
         };
         Ok(Self {
             program: config.program.clone(),
+            doubled: config.replicated == Some(true),
+            found: false,
+            sbr: Vec::new(),
             config,
             elements: Elements::NONE,
             layout: Layout::default(),
@@ -1358,6 +1400,9 @@ impl AacDecoder {
             c.overlap.fill(0.0);
             c.shape = 0;
         }
+        for (_, sbr) in &mut self.sbr {
+            sbr.reset();
+        }
     }
 
     /// Nothing in the last packet could be decoded.
@@ -1373,6 +1418,11 @@ impl AacDecoder {
         while let Some(h) = AdtsHeader::parse(rest) {
             if h.object_type != 2 {
                 return Err(PlayerError::UnsupportedCodec("Aac: not AAC-LC".into()));
+            }
+            if self.config.rate_index != h.rate_index {
+                // Another programme, HE-AAC or not.
+                self.doubled = false;
+                self.sbr.clear();
             }
             self.config.sample_rate = RATES[h.rate_index];
             self.config.rate_index = h.rate_index;
@@ -1398,10 +1448,13 @@ impl AacDecoder {
         let t = tables();
         let mut block = Bits::new(&br.buf[(br.pos / 8).min(br.buf.len())..]);
         let start = br.pos;
+        self.found = false;
         let parsed = self.parse_block(&mut block, t);
         br.pos = start + block.pos;
         let decoded = parsed.and_then(|elements| self.adopt(elements));
         self.decoded += usize::from(decoded.is_ok());
+        // (Not on the word of a frame that is damaged.)
+        self.doubled |= self.found && decoded.is_ok();
         if let Err(why) = decoded {
             if !std::mem::replace(&mut self.warned, true) {
                 log::warn!("audio: AAC frame at {pts_secs:.3}s concealed: {why}");
@@ -1417,6 +1470,9 @@ impl AacDecoder {
                 self.set_layout(elements);
             }
             // No spectrum: what the previous frame left fades out.
+            for (_, sbr) in &mut self.sbr {
+                sbr.lost();
+            }
             for c in &mut self.channels {
                 c.info = WindowInfo {
                     shape: c.shape,
@@ -1428,19 +1484,43 @@ impl AacDecoder {
         for c in &mut self.channels {
             c.synthesise(t, &mut self.long, &mut self.short);
         }
-        let n = self.layout.channels;
-        let mut samples = vec![0.0f32; FRAME * n];
-        for &(source, slot, gain) in &self.layout.routes {
-            for (frame, &x) in samples
-                .chunks_exact_mut(n)
-                .zip(self.channels[source].out.iter())
-            {
+        // Each channel's sound, in the order they are coded in.
+        let (mut planes, mut rate): (Vec<&[f32]>, u32) = (Vec::new(), self.config.sample_rate);
+        let mut routes = self.layout.routes.as_slice();
+        let mut n = self.layout.channels;
+        if self.doubled {
+            rate *= 2;
+            let mut core = self.channels.iter().map(|c| &c.out[..]);
+            for (i, element) in self.elements.as_slice().iter().enumerate() {
+                let pair = element.0 == Element::Pair;
+                let sbr = replicator(&mut self.sbr, i, pair);
+                if self.config.parametric && self.elements.len == 1 {
+                    sbr.expect_stereo();
+                }
+                sbr.run(core.by_ref().take(1 + usize::from(pair)));
+            }
+            for (pair, sbr) in &self.sbr {
+                planes.extend(sbr.out[..1 + usize::from(*pair)].iter().map(Vec::as_slice));
+            }
+            if let ([(false, sbr)], 1) = (self.sbr.as_slice(), n) {
+                if sbr.is_stereo() {
+                    planes.push(&sbr.out[1]);
+                    routes = &[(0, 0, 1.0), (1, 1, 1.0)];
+                    n = 2;
+                }
+            }
+        } else {
+            planes.extend(self.channels.iter().map(|c| &c.out[..]));
+        }
+        let mut samples = vec![0.0f32; planes.first().map_or(0, |p| p.len()) * n];
+        for &(source, slot, gain) in routes {
+            for (frame, &x) in samples.chunks_exact_mut(n).zip(planes[source]) {
                 frame[slot] += x * gain;
             }
         }
         frames.push(AudioFrame {
             pts_secs,
-            sample_rate: self.config.sample_rate,
+            sample_rate: rate,
             channels: n as u16,
             samples,
         });
@@ -1495,10 +1575,16 @@ impl AacDecoder {
                         count += br.get(8) as usize;
                         count -= 1;
                     }
-                    br.skip(count * 8);
-                    if br.over() {
+                    let end = br.pos + count * 8;
+                    if end > br.buf.len() * 8 {
                         return Err("truncated fill element");
                     }
+                    if let Some(&(kind, _)) = elements.as_slice().last() {
+                        if kind != Element::Lfe && count > 0 {
+                            self.extension(br.clone(), end, elements.len - 1, kind);
+                        }
+                    }
+                    br.pos = end;
                     continue;
                 }
                 _ => {
@@ -1560,6 +1646,27 @@ impl AacDecoder {
             return Err("no channels");
         }
         Ok(elements)
+    }
+
+    /// `extension_payload()` of the fill element after element number `at`:
+    /// spectral band replication, if that is what it is.
+    fn extension(&mut self, mut br: Bits, end: usize, at: usize, kind: Element) {
+        const SBR: u32 = 13;
+        const SBR_CHECKED: u32 = 14;
+        let what = br.get(4);
+        let rate = 2 * self.config.sample_rate;
+        if !matches!(what, SBR | SBR_CHECKED)
+            || self.config.replicated == Some(false)
+            || rate > 96_000
+        {
+            return;
+        }
+        self.found = true;
+        br.buf = &br.buf[..end.div_ceil(8)];
+        let sbr = replicator(&mut self.sbr, at, kind == Element::Pair);
+        if let Err(why) = sbr.parse(&mut br, what == SBR_CHECKED, rate) {
+            log::debug!("audio: HE-AAC frame without its upper bands: {why}");
+        }
     }
 
     /// `coupling_channel_element()`, read only to find its end.
@@ -1632,6 +1739,19 @@ impl AacDecoder {
         for c in &mut self.channels {
             c.overlap.fill(0.0);
         }
+        self.sbr.truncate(list.len());
         log::debug!("audio: AAC {:?} -> {} channels", list, self.layout.channels);
     }
+}
+
+/// What doubles the rate of element number `at`.
+fn replicator(all: &mut Vec<(bool, Sbr)>, at: usize, pair: bool) -> &mut Sbr {
+    while all.len() <= at {
+        all.push((pair, Sbr::new(pair)));
+    }
+    let (kind, sbr) = &mut all[at];
+    if *kind != pair {
+        (*kind, *sbr) = (pair, Sbr::new(pair));
+    }
+    sbr
 }

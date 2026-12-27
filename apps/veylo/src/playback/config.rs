@@ -3,12 +3,15 @@
 
 use std::path::PathBuf;
 
+use eframe::egui;
 use veylo_player::audio::AudioDspSettings;
+use veylo_player::demux::StreamHints;
 use veylo_player::engine::EngineConfig;
 use veylo_player::render::{HdrToneMapMode, OutputGamut, VideoRenderSettings};
 use veylo_player::AudioTrackInfo;
 
-use crate::backend::Settings;
+use crate::backend::{self, Settings};
+use crate::tracks::is_extra_audio_name;
 
 use veylo_player::io::http::MAX_PARALLEL_CONNECTIONS;
 
@@ -71,34 +74,6 @@ pub const START_LEAD_SECS: f64 = if cfg!(feature = "webos") { 0.75 } else { 1.5 
 const _: () =
     assert!(PARALLEL_CONNECTIONS >= 2 && PARALLEL_CONNECTIONS <= MAX_PARALLEL_CONNECTIONS);
 
-/// HTTP block size the engine streams with, and how many of them it keeps ahead in RAM (its
-/// `HttpConfig` defaults).
-const HTTP_BLOCK_BYTES: u64 = 256 * 1024;
-const RAM_AHEAD_BLOCKS: u64 = 192;
-/// The most the engine streams past the RAM window onto the disk ring.
-const MAX_DISK_AHEAD_BYTES: u64 = 256 * HTTP_BLOCK_BYTES;
-
-/// Bytes the engine can hold ahead of the reader for one HTTP source: the RAM look-ahead plus
-/// the disk look-ahead (half the ring, capped), as `HttpRangeReader::open` sizes them.
-pub fn stream_lead_bytes(disk_cache: bool) -> u64 {
-    let ram = RAM_AHEAD_BLOCKS * HTTP_BLOCK_BYTES;
-    let disk = if disk_cache {
-        let slots = DISK_CACHE_BYTES / HTTP_BLOCK_BYTES;
-        (slots / 2).min(slots.saturating_sub(RAM_AHEAD_BLOCKS)) * HTTP_BLOCK_BYTES
-    } else {
-        0
-    };
-    ram + disk.min(MAX_DISK_AHEAD_BYTES)
-}
-
-/// Seconds of playback that lead covers at `mbit_per_sec`.
-pub fn lead_secs(lead_bytes: u64, mbit_per_sec: f64) -> f64 {
-    if !(mbit_per_sec.is_finite() && mbit_per_sec > 0.) {
-        return f64::INFINITY;
-    }
-    lead_bytes as f64 * 8. / (mbit_per_sec * 1_000_000.)
-}
-
 /// One open's playback options. `Debug` never prints the audio link or header values.
 #[derive(Clone)]
 pub struct PlaybackConfig {
@@ -114,8 +89,6 @@ pub struct PlaybackConfig {
     pub parallel_http: bool,
     /// Play 5.1 / 7.1 as discrete channels instead of a stereo downmix.
     pub prefer_multichannel: bool,
-    /// Output device id from [`veylo_player::audio::list_output_devices`]; `None` is the default.
-    pub audio_device: Option<String>,
     /// The sound's settings ([`audio_dsp`]).
     pub audio_dsp: AudioDspSettings,
     /// A separate audio stream played with the picture. Never logged.
@@ -124,8 +97,14 @@ pub struct PlaybackConfig {
     pub external_sub: Option<PathBuf>,
     /// Request headers for HTTP sources. Never logged.
     pub headers: Vec<(String, String)>,
+    /// Where the source's link led when it was checked. Never logged.
+    pub start_at: Option<String>,
+    /// It decodes nothing before it has the screen ([`EngineConfig::at_rest`]).
+    pub at_rest: bool,
     /// Where to start, in seconds.
     pub start_secs: f64,
+    /// What a stream with several qualities is chosen by ([`stream_hints`]).
+    pub stream: StreamHints,
 }
 
 impl Default for PlaybackConfig {
@@ -137,12 +116,14 @@ impl Default for PlaybackConfig {
             memory: 0,
             parallel_http: true,
             prefer_multichannel: false,
-            audio_device: None,
             audio_dsp: AudioDspSettings::default(),
             audio_url: None,
             external_sub: None,
             headers: Vec::new(),
+            start_at: None,
+            at_rest: false,
             start_secs: 0.0,
+            stream: StreamHints::default(),
         }
     }
 }
@@ -156,7 +137,6 @@ impl std::fmt::Debug for PlaybackConfig {
             .field("memory", &self.memory)
             .field("parallel_http", &self.parallel_http)
             .field("prefer_multichannel", &self.prefer_multichannel)
-            .field("audio_device", &self.audio_device)
             .field("audio_dsp", &self.audio_dsp)
             .field("audio_url", &self.audio_url.as_ref().map(|_| "<set>"))
             .field("external_sub", &self.external_sub.is_some())
@@ -168,16 +148,43 @@ impl std::fmt::Debug for PlaybackConfig {
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("start_at", &self.start_at.is_some())
             .field("start_secs", &self.start_secs)
+            .field("stream", &self.stream)
             .finish()
     }
 }
 
-/// The engine config for `source` with `opts`. Blank device / audio-link strings count as unset,
-/// and a negative or non-finite start position starts from the beginning.
+/// What a stream with several qualities is chosen by: what this device decodes (`hardware`: with
+/// its hardware too), its line, and its screen. What a television shows may be larger than what
+/// the app draws on, so there every quality counts.
+pub fn stream_hints(hardware: bool, ctx: &egui::Context) -> StreamHints {
+    // (Asked before: `input` has the context's one lock while its closure runs.)
+    let zoom = ctx.zoom_factor();
+    let screen = ctx.input(|i| {
+        let size = i.viewport().monitor_size?;
+        let points = i.viewport().native_pixels_per_point? * zoom;
+        Some((size * points).round())
+    });
+    let screen = screen.filter(|s| !crate::is_tv() && s.min_elem() >= 1.0);
+    StreamHints {
+        decodes: backend::decode_caps().map(|caps| match hardware {
+            true => caps,
+            false => caps.software_only(),
+        }),
+        line_bps: backend::connection_mbps().map(|mbps| mbps * 1e6),
+        screen: screen.map(|s| (s.x as u32, s.y as u32)),
+        ..StreamHints::default()
+    }
+}
+
+/// The engine config for `source` with `opts`. A blank audio link counts as unset, and a negative
+/// or non-finite start position starts from the beginning.
 pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfig {
     let mut config = EngineConfig::new(source.trim());
     config.headers = opts.headers.clone();
+    config.start_at = opts.start_at.clone();
+    config.at_rest = opts.at_rest;
     config.start_secs = if opts.start_secs.is_finite() && opts.start_secs > 0.0 {
         opts.start_secs
     } else {
@@ -195,10 +202,12 @@ pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfi
     };
     config.start_lead_secs = START_LEAD_SECS;
     config.prefer_multichannel = opts.prefer_multichannel;
-    config.audio_device = non_blank(opts.audio_device.as_deref());
     config.audio_dsp = opts.audio_dsp;
     config.audio_url = non_blank(opts.audio_url.as_deref());
     config.external_sub = opts.external_sub.clone();
+    config.stream = opts.stream.clone();
+    // Which ones to show is decided by language, once the tracks are known.
+    config.first_subtitles = false;
     // The app's cache home (`<root>/veylo/stream-cache`); `None` lets the engine pick its default.
     config.cache_dir = veylo_player::io::cache_root();
     config
@@ -210,26 +219,24 @@ fn non_blank(s: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The tone-mapping curve a saved `rust_hdr_tone_map` names. `passthrough` sends the PQ / HLG
-/// signal out untouched, which only looks right on a surface in HDR; the
-/// player's egui surface is always SDR (`hdr_surface` false), so there it falls back to the
-/// default spline instead of showing a washed-out picture.
-pub fn tone_map(saved: &str, hdr_surface: bool) -> HdrToneMapMode {
+/// The tone-mapping curve a saved `rust_hdr_tone_map` names.
+pub fn tone_map(saved: &str) -> HdrToneMapMode {
     match saved.trim() {
         "bt2390" => HdrToneMapMode::Bt2390,
         "hable" => HdrToneMapMode::Hable,
         "reinhard" => HdrToneMapMode::Reinhard,
-        "passthrough" if hdr_surface => HdrToneMapMode::Passthrough,
         _ => HdrToneMapMode::Spline,
     }
 }
 
-/// The SDR output gamut a saved `rust_output_gamut` names. `auto` is Display P3 only on a
-/// screen known to be wide-gamut (`wide_screen`), Rec.709 otherwise.
-pub fn output_gamut(saved: &str, wide_screen: bool) -> OutputGamut {
+/// Whether the system converts the colours of every window for its screen, from the Rec.709 ones it
+/// takes them for: numbers for a wider screen would come out paler there, not richer.
+pub const SYSTEM_MANAGES_COLOURS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// The SDR output gamut a saved `rust_output_gamut` names.
+pub fn output_gamut(saved: &str) -> OutputGamut {
     match saved.trim() {
         "p3" => OutputGamut::DisplayP3,
-        "auto" if wide_screen => OutputGamut::DisplayP3,
         _ => OutputGamut::Bt709,
     }
 }
@@ -237,19 +244,17 @@ pub fn output_gamut(saved: &str, wide_screen: bool) -> OutputGamut {
 /// `base` with the picture settings the Settings screen saves (HDR curve and target, dynamic
 /// peak, contrast recovery, perceptual gamut, output gamut, sharpening, debanding) put in,
 /// clamped. Picture levels, scaling, zoom and pan of `base` are kept.
-pub fn render_settings(
-    base: VideoRenderSettings,
-    s: &Settings,
-    hdr_surface: bool,
-    wide_screen: bool,
-) -> VideoRenderSettings {
+pub fn render_settings(base: VideoRenderSettings, s: &Settings) -> VideoRenderSettings {
     VideoRenderSettings {
-        hdr_tone_map: tone_map(&s.rust_hdr_tone_map, hdr_surface),
+        hdr_tone_map: tone_map(&s.rust_hdr_tone_map),
         hdr_target_nits: s.rust_hdr_target_nits,
         dynamic_peak: s.rust_dynamic_peak,
         contrast_recovery: s.rust_contrast_recovery,
         perceptual_gamut: s.rust_perceptual_gamut,
-        output_gamut: output_gamut(&s.rust_output_gamut, wide_screen),
+        output_gamut: match SYSTEM_MANAGES_COLOURS {
+            true => OutputGamut::Bt709,
+            false => output_gamut(&s.rust_output_gamut),
+        },
         sharpness: s.rust_sharpness,
         deband: s.rust_deband,
         ..base
@@ -269,49 +274,122 @@ pub fn audio_dsp(s: &Settings) -> AudioDspSettings {
     .sanitized()
 }
 
+/// How a track says that it is in a language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Speaks {
+    Not,
+    /// As it is spoken elsewhere: "Castellano" where Latin American Spanish is wanted.
+    Otherwise,
+    /// By a code that says no more ("spa").
+    Plainly,
+    /// By its name or its region too.
+    ByName,
+}
+fn speaks(lang_tag: &str, title: &str, language: &str) -> Speaks {
+    let Some(l) = crate::addons::language(language) else {
+        return Speaks::Not;
+    };
+    if l.matches(title) {
+        return Speaks::ByName;
+    }
+    let tag = lang_tag.trim().to_ascii_lowercase().replace('_', "-");
+    let (primary, region) = match tag.split_once('-') {
+        Some((primary, _)) => (primary, true),
+        None => (tag.as_str(), false),
+    };
+    let has = |l: &crate::addons::Language, code: &str| !code.is_empty() && l.codes.contains(&code);
+    if region && has(l, &tag) {
+        return Speaks::ByName;
+    }
+    if !has(l, &tag) && !has(l, primary) {
+        return Speaks::Not;
+    }
+    // Two of the languages offered share a code: Spanish here and there.
+    let shares = |o: &&crate::addons::Language| o.key != l.key && has(o, primary);
+    let mut others = crate::addons::LANGUAGES.iter().filter(shares);
+    let elsewhere = others.any(|o| o.matches(title) || region && has(o, &tag));
+    let regions = l.codes.iter().any(|c| c.contains('-')) && has(l, primary);
+    let shared = crate::addons::LANGUAGES.iter().any(|o| shares(&o));
+    if elsewhere || region && regions && shared {
+        Speaks::Otherwise
+    } else {
+        Speaks::Plainly
+    }
+}
+
 /// Whether a container language tag (`"ita"`, `"en-US"`) or a track title names `language`
 /// (a key of `addons::LANGUAGES`).
 pub fn track_speaks(lang_tag: &str, title: &str, language: &str) -> bool {
-    let Some(l) = crate::addons::language(language) else {
-        return false;
-    };
-    let tag = lang_tag.trim().to_ascii_lowercase();
-    if !tag.is_empty() {
-        let primary = tag.split(['-', '_']).next().unwrap_or_default();
-        if l.codes.iter().any(|c| *c == tag || *c == primary) {
-            return true;
-        }
-    }
-    l.matches(title)
+    speaks(lang_tag, title, language) != Speaks::Not
 }
 
 /// The audio track to switch to so playback speaks the preferred `language` (Settings' stream
-/// language): `None` when the selected track already does, or no track does. Commentary and
-/// audio-description tracks never win (their titles do not count as the language).
+/// language): `None` when the selected track already does as well as any, or no track does.
+/// Commentary and audio-description tracks never win.
 pub fn preferred_audio_track(
     tracks: &[AudioTrackInfo],
     selected: Option<u32>,
     language: &str,
 ) -> Option<u32> {
-    let speaks =
-        |t: &AudioTrackInfo| track_speaks(&t.lang, &t.title, language) && !extra_audio(&t.title);
-    if tracks
-        .iter()
-        .any(|t| Some(t.track_id) == selected && speaks(t))
-    {
+    let how = |t: &AudioTrackInfo| match is_extra_audio_name(&t.title) {
+        true => Speaks::Not,
+        false => speaks(&t.lang, &t.title, language),
+    };
+    let best = tracks.iter().map(how).max().filter(|s| *s != Speaks::Not)?;
+    let mut ours = tracks.iter().filter(|t| how(t) == best);
+    if ours.clone().any(|t| Some(t.track_id) == selected) {
         return None;
     }
-    let pick = tracks
+    let first = |t: &&AudioTrackInfo| (t.default, std::cmp::Reverse(t.track_id));
+    ours.by_ref().max_by_key(first).map(|t| t.track_id)
+}
+
+/// The track in the very language somebody chose for this title before, by the tag it had.
+pub fn track_tagged(tracks: &[AudioTrackInfo], selected: Option<u32>, tag: &str) -> Option<u32> {
+    let own = |t: &&AudioTrackInfo| same_tag(&t.lang, tag) && !is_extra_audio_name(&t.title);
+    let mut ours = tracks.iter().filter(own);
+    if ours.clone().any(|t| Some(t.track_id) == selected) {
+        return None;
+    }
+    let first = |t: &&AudioTrackInfo| (t.default, std::cmp::Reverse(t.track_id));
+    ours.by_ref().max_by_key(first).map(|t| t.track_id)
+}
+/// What to do for the subtitles somebody chose for this title before, by the tag they had: the
+/// film's own track with every line, else one from the web in that language.
+pub fn subtitles_tagged(
+    tracks: &[veylo_player::SubtitleTrackInfo],
+    tag: &str,
+) -> (SubtitlePlan, Option<&'static crate::addons::Language>) {
+    let own = |t: &&veylo_player::SubtitleTrackInfo| {
+        same_tag(&t.lang, tag)
+            && !(t.forced || is_forced_name(&t.title) || is_extra_audio_name(&t.title))
+            && !is_subsetted_ass_track(t)
+    };
+    let rank = |t: &&veylo_player::SubtitleTrackInfo| {
+        let text = !is_image_subtitle(&t.codec);
+        let last = std::cmp::Reverse(t.track_id);
+        (text, !names_sounds(&t.title), t.default, last)
+    };
+    let language = crate::addons::LANGUAGES
         .iter()
-        .filter(|t| speaks(t))
-        .max_by_key(|t| (t.default, std::cmp::Reverse(t.track_id)))?;
-    (Some(pick.track_id) != selected).then_some(pick.track_id)
+        .find(|l| track_speaks(tag, "", l.key));
+    let plan = match tracks.iter().filter(own).max_by_key(rank) {
+        Some(t) => SubtitlePlan::Embedded(t.track_id),
+        None if language.is_some() => SubtitlePlan::Download,
+        None => SubtitlePlan::Nothing,
+    };
+    (plan, language)
+}
+/// Whether two language tags are one language: "jpn" is "ja", "en-US" is "eng".
+pub fn same_tag(a: &str, b: &str) -> bool {
+    let name = |tag: &str| crate::engine::language_name(tag.trim());
+    !name(a).is_empty() && name(a) == name(b)
 }
 
 /// What automatic subtitle selection should do once a stream's tracks are known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtitlePlan {
-    /// Leave subtitles untouched (audio tracks are missing or untagged).
+    /// None: the audio tracks are missing or untagged, and nothing says that any are needed.
     Nothing,
     /// Turn subtitles off (no audio language preference).
     Off,
@@ -326,23 +404,51 @@ pub enum SubtitlePlan {
     DownloadForced,
 }
 
-/// Whether a subtitle track title or online release label marks a forced / foreign-parts track.
+/// Whether a subtitle track's title marks one with the foreign parts only ("Forced", "Forzati").
 pub fn is_forced_name(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if lower.contains("foreign parts")
-        || lower.contains("non-english")
-        || lower.contains("non english")
-        || lower.contains("signs & songs")
-        || lower.contains("signs and songs")
-    {
-        return true;
-    }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "forced" | "foreign"))
+    let text = text.to_lowercase();
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    is_forced(&words)
+}
+fn is_forced(words: &[&str]) -> bool {
+    const PARTS: [&str; 5] = ["parts", "audio", "language", "dialogue", "only"];
+    let word = |w: &&str| {
+        matches!(*w, "forced" | "forcé" | "forcés")
+            || ["forzat", "forzad", "forçad", "erzwungen"]
+                .iter()
+                .any(|s| w.starts_with(s))
+    };
+    let pair = |w: &[&str]| match w {
+        ["foreign", of] => PARTS.contains(of),
+        ["non", "english"] | ["signs", "songs"] => true,
+        _ => false,
+    };
+    let signs = |w: &[&str]| w == ["signs", "and", "songs"];
+    words.iter().any(word) || words.windows(2).any(pair) || words.windows(3).any(signs)
+}
+/// The same of a release, which has the film's own name first: every line of "Forced Vengeance"
+/// is in its subtitles.
+pub fn is_forced_release(release: &str, titles: &[String]) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let text = text.to_lowercase();
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        words.filter(|w| !w.is_empty()).map(str::to_owned).collect()
+    };
+    let name = words(release);
+    let begins = titles
+        .iter()
+        .map(|t| words(t))
+        .filter(|t| name.starts_with(t));
+    let own = begins.map(|t| t.len()).max().unwrap_or(0);
+    let rest: Vec<&str> = name[own..].iter().map(String::as_str).collect();
+    is_forced(&rest)
+}
+/// Subtitles for who does not hear: the sounds are in them too.
+pub fn names_sounds(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    let mut words = title.split(|c: char| !c.is_ascii_alphanumeric());
+    words.any(|w| matches!(w, "sdh" | "cc" | "hi" | "hearing" | "udenti"))
 }
 
 /// Decides subtitles from the preferred audio language (Settings' `stream_language`) and optional
@@ -351,10 +457,13 @@ pub fn is_forced_name(text: &str) -> bool {
 /// - Main audio already speaks `audio_language`: pick an embedded forced subtitle track in the
 ///   target language if present (preferring text over bitmap), else turn subtitles off and look
 ///   online for a forced track (`DownloadForced`).
-/// - Main audio is empty or contains an untagged track (`""`, `"und"`, ...): leave subtitles alone.
+/// - Main audio is empty or contains an untagged track (`""`, `"und"`, ...): nobody knows whether
+///   any are needed. On if a full track in the target language is the file's own default, or a
+///   subtitle language was chosen; else left off.
 /// - Otherwise (every main audio track is tagged in a different language): enable a full
 ///   (non-forced) embedded subtitle in `subtitle_language.or(audio_language)`, preferring text over
-///   bitmap tracks, else ask for an online subtitle download (`Download`).
+///   bitmap tracks and plain ones over those that name the sounds, else ask for an online subtitle
+///   download (`Download`).
 pub fn auto_subtitle_plan(
     audio_tracks: &[AudioTrackInfo],
     subtitle_tracks: &[veylo_player::SubtitleTrackInfo],
@@ -366,20 +475,27 @@ pub fn auto_subtitle_plan(
     };
     let main_audio: Vec<&AudioTrackInfo> = audio_tracks
         .iter()
-        .filter(|t| !extra_audio(&t.title))
+        .filter(|t| !is_extra_audio_name(&t.title))
         .collect();
-    if main_audio.is_empty() {
-        return SubtitlePlan::Nothing;
-    }
     let target = subtitle_language
         .and_then(crate::addons::language)
         .unwrap_or(audio_lang);
     let rank = |t: &&veylo_player::SubtitleTrackInfo| {
         (
             !is_image_subtitle(&t.codec),
+            speaks(&t.lang, &t.title, target.key),
+            !names_sounds(&t.title),
             t.default,
             std::cmp::Reverse(t.track_id),
         )
+    };
+    let full = || {
+        let ours = subtitle_tracks.iter().filter(|t| {
+            !is_subsetted_ass_track(t)
+                && !(t.forced || is_forced_name(&t.title) || is_extra_audio_name(&t.title))
+                && track_speaks(&t.lang, &t.title, target.key)
+        });
+        ours.max_by_key(rank)
     };
     if main_audio
         .iter()
@@ -398,24 +514,29 @@ pub fn auto_subtitle_plan(
             None => SubtitlePlan::DownloadForced,
         };
     }
-    if main_audio
-        .iter()
-        .any(|t| unknown_audio_language(&t.lang, &t.title))
-    {
-        return SubtitlePlan::Nothing;
+    let unknown = |t: &&AudioTrackInfo| unknown_audio_language(&t.lang, &t.title);
+    if main_audio.is_empty() || main_audio.iter().any(unknown) {
+        let meant = full().filter(|t| t.default || subtitle_language.is_some());
+        return meant.map_or(SubtitlePlan::Nothing, |t| {
+            SubtitlePlan::Embedded(t.track_id)
+        });
     }
-    let pick = subtitle_tracks
-        .iter()
-        .filter(|t| {
-            !is_subsetted_ass_track(t)
-                && !(t.forced || is_forced_name(&t.title))
-                && track_speaks(&t.lang, &t.title, target.key)
-        })
-        .max_by_key(rank);
-    match pick {
+    match full() {
         Some(t) => SubtitlePlan::Embedded(t.track_id),
         None => SubtitlePlan::Download,
     }
+}
+
+/// Many discs mark the pictures of their subtitles that are to be seen without subtitles too: what
+/// is said in a foreign language. The track in this language they may be in, where it has no track
+/// of its own for them.
+pub fn may_mark_forced(tracks: &[veylo_player::SubtitleTrackInfo], language: &str) -> Option<u32> {
+    let full = |t: &&veylo_player::SubtitleTrackInfo| {
+        is_image_subtitle(&t.codec)
+            && !(t.forced || is_forced_name(&t.title) || is_extra_audio_name(&t.title))
+            && track_speaks(&t.lang, &t.title, language)
+    };
+    tracks.iter().find(full).map(|t| t.track_id)
 }
 
 fn is_subsetted_ass_track(t: &veylo_player::SubtitleTrackInfo) -> bool {
@@ -443,45 +564,37 @@ fn unknown_audio_language(lang_tag: &str, title: &str) -> bool {
     crate::addons::languages_in(title) == 0
 }
 
-/// The embedded subtitle track to switch to so the captions already on screen are in the
-/// preferred subtitle `language` (Settings). Never turns captions on by itself: `None` while
-/// they are off, on an external file, when the selected track already matches, or when no
-/// full (not forced) track speaks the language.
-#[cfg(test)]
-pub fn preferred_subtitle_track(
-    tracks: &[veylo_player::SubtitleTrackInfo],
-    selected: Option<u32>,
-    enabled: bool,
-    language: &str,
-) -> Option<u32> {
-    let selected = selected.filter(|_| enabled)?;
-    let speaks = |t: &veylo_player::SubtitleTrackInfo| track_speaks(&t.lang, &t.title, language);
-    if tracks.iter().any(|t| t.track_id == selected && speaks(t)) {
-        return None;
-    }
-    tracks
-        .iter()
-        .filter(|t| !t.forced && speaks(t))
-        .max_by_key(|t| (t.default, std::cmp::Reverse(t.track_id)))
-        .map(|t| t.track_id)
-}
-
-/// A commentary or audio-description track: never picked by language alone.
-pub fn extra_audio(title: &str) -> bool {
-    let t = title.to_ascii_lowercase();
-    [
-        "commentary",
-        "description",
-        "descriptive",
-        "audio description",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HTTP block size the engine streams with, and how many of them it keeps ahead in RAM (its
+    /// `HttpConfig` defaults).
+    const HTTP_BLOCK_BYTES: u64 = 256 * 1024;
+    const RAM_AHEAD_BLOCKS: u64 = 192;
+    /// The most the engine streams past the RAM window onto the disk ring.
+    const MAX_DISK_AHEAD_BYTES: u64 = 256 * HTTP_BLOCK_BYTES;
+
+    /// Bytes the engine can hold ahead of the reader for one HTTP source: the RAM look-ahead plus
+    /// the disk look-ahead (half the ring, capped), as `HttpRangeReader::open` sizes them.
+    fn stream_lead_bytes(disk_cache: bool) -> u64 {
+        let ram = RAM_AHEAD_BLOCKS * HTTP_BLOCK_BYTES;
+        let disk = if disk_cache {
+            let slots = DISK_CACHE_BYTES / HTTP_BLOCK_BYTES;
+            (slots / 2).min(slots.saturating_sub(RAM_AHEAD_BLOCKS)) * HTTP_BLOCK_BYTES
+        } else {
+            0
+        };
+        ram + disk.min(MAX_DISK_AHEAD_BYTES)
+    }
+
+    /// Seconds of playback that lead covers at `mbit_per_sec`.
+    fn lead_secs(lead_bytes: u64, mbit_per_sec: f64) -> f64 {
+        if !(mbit_per_sec.is_finite() && mbit_per_sec > 0.) {
+            return f64::INFINITY;
+        }
+        lead_bytes as f64 * 8. / (mbit_per_sec * 1_000_000.)
+    }
 
     #[test]
     fn defaults_match_the_settings_defaults() {
@@ -498,7 +611,7 @@ mod tests {
         assert_eq!(c.start_secs, 0.0);
         assert_eq!(c.start_lead_secs, START_LEAD_SECS);
         assert_eq!(c.cache_dir, veylo_player::io::cache_root());
-        assert!(c.audio_device.is_none() && c.audio_url.is_none() && c.external_sub.is_none());
+        assert!(c.audio_url.is_none() && c.external_sub.is_none());
     }
 
     #[test]
@@ -522,7 +635,6 @@ mod tests {
     #[test]
     fn passes_streams_headers_and_start() {
         let opts = PlaybackConfig {
-            audio_device: Some("  sink-1 ".into()),
             audio_url: Some("https://example.invalid/a.m4a".into()),
             external_sub: Some(PathBuf::from("/tmp/x.srt")),
             headers: vec![("Authorization".into(), "Bearer secret".into())],
@@ -531,7 +643,6 @@ mod tests {
         };
         let c = build_engine_config("  /media/a.mkv ".into(), &opts);
         assert_eq!(c.source, "/media/a.mkv");
-        assert_eq!(c.audio_device.as_deref(), Some("sink-1"));
         assert_eq!(
             c.audio_url.as_deref(),
             Some("https://example.invalid/a.m4a")
@@ -548,13 +659,11 @@ mod tests {
     fn blank_strings_and_bad_starts_are_unset() {
         for start in [-3.0, f64::NAN, f64::INFINITY] {
             let opts = PlaybackConfig {
-                audio_device: Some("   ".into()),
                 audio_url: Some(String::new()),
                 start_secs: start,
                 ..PlaybackConfig::default()
             };
             let c = build_engine_config("a.mkv".into(), &opts);
-            assert!(c.audio_device.is_none());
             assert!(c.audio_url.is_none());
             assert_eq!(c.start_secs, 0.0);
         }
@@ -592,6 +701,23 @@ mod tests {
             build_engine_config("a".into(), &off).parallel_connections,
             1
         );
+    }
+
+    #[test]
+    fn a_stream_is_chosen_for_the_screen_it_is_seen_on() {
+        let ctx = egui::Context::default();
+        assert_eq!(stream_hints(true, &ctx).screen, None, "nobody told yet");
+        let mut input = egui::RawInput::default();
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.monitor_size = Some(egui::vec2(1280., 720.));
+        window.native_pixels_per_point = Some(1.5);
+        let mut frame = ctx.run_ui(input, |ui| {
+            // While a frame is drawn, and from another thread, as a film is opened.
+            let ctx = ui.ctx().clone();
+            let there = std::thread::spawn(move || stream_hints(true, &ctx).screen);
+            assert_eq!(there.join().unwrap(), Some((1920, 1080)));
+        });
+        frame.textures_delta.clear();
     }
 
     #[test]
@@ -710,10 +836,14 @@ mod tests {
             high_quality_scaling: true,
             ..VideoRenderSettings::default()
         };
-        let v = render_settings(base, &s, false, false);
+        let v = render_settings(base, &s);
+        let wide = match SYSTEM_MANAGES_COLOURS {
+            true => OutputGamut::Bt709,
+            false => OutputGamut::DisplayP3,
+        };
         assert_eq!(
             (v.hdr_tone_map, v.output_gamut),
-            (HdrToneMapMode::Hable, OutputGamut::DisplayP3)
+            (HdrToneMapMode::Hable, wide)
         );
         assert_eq!(
             (
@@ -728,13 +858,8 @@ mod tests {
         // Picture levels and scaling the session set stay.
         assert_eq!(v.brightness, 0.1);
         assert!(v.high_quality_scaling);
-        // The defaults: spline, Rec.709 on a screen not known to be wide.
-        let d = render_settings(
-            VideoRenderSettings::default(),
-            &Settings::default(),
-            false,
-            false,
-        );
+        // The defaults: spline, Rec.709.
+        let d = render_settings(VideoRenderSettings::default(), &Settings::default());
         assert_eq!(
             (d.hdr_tone_map, d.output_gamut),
             (HdrToneMapMode::Spline, OutputGamut::Bt709)
@@ -747,17 +872,16 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_needs_an_hdr_surface() {
-        assert_eq!(tone_map("passthrough", true), HdrToneMapMode::Passthrough);
-        // The SDR surface never shows the raw PQ signal.
-        assert_eq!(tone_map("passthrough", false), HdrToneMapMode::Spline);
-        assert_eq!(tone_map("bt2390", false), HdrToneMapMode::Bt2390);
-        assert_eq!(tone_map("reinhard", false), HdrToneMapMode::Reinhard);
-        assert_eq!(tone_map("aces", false), HdrToneMapMode::Spline);
-        assert_eq!(output_gamut("auto", true), OutputGamut::DisplayP3);
-        assert_eq!(output_gamut("auto", false), OutputGamut::Bt709);
-        assert_eq!(output_gamut("bt709", true), OutputGamut::Bt709);
-        assert_eq!(output_gamut("rec2020", true), OutputGamut::Bt709);
+    fn every_choice_does_something_of_its_own() {
+        let curves = crate::player::TONE_MAPS.map(|(k, _)| tone_map(k));
+        for (i, curve) in curves.iter().enumerate() {
+            assert!(!curves[..i].contains(curve), "{curve:?} twice");
+        }
+        // One kept from a version that had others.
+        assert_eq!(tone_map("passthrough"), HdrToneMapMode::Spline);
+        let gamuts = crate::player::OUTPUT_GAMUTS.map(|(k, _)| output_gamut(k));
+        assert_eq!(gamuts, [OutputGamut::Bt709, OutputGamut::DisplayP3]);
+        assert_eq!(output_gamut("auto"), OutputGamut::Bt709);
     }
 
     #[test]
@@ -809,40 +933,6 @@ mod tests {
         ];
         assert_eq!(preferred_audio_track(&titled, Some(1), "english"), Some(2));
         assert_eq!(preferred_audio_track(&[], None, "english"), None);
-    }
-
-    #[test]
-    fn the_preferred_subtitle_language_never_turns_captions_on() {
-        let tracks = [
-            sub(1, "eng", false),
-            sub(2, "ita", true),
-            sub(3, "ita", false),
-        ];
-        assert_eq!(
-            preferred_subtitle_track(&tracks, Some(1), true, "italian"),
-            Some(3)
-        );
-        assert_eq!(
-            preferred_subtitle_track(&tracks, Some(1), false, "italian"),
-            None
-        );
-        assert_eq!(
-            preferred_subtitle_track(&tracks, None, true, "italian"),
-            None
-        );
-        assert_eq!(
-            preferred_subtitle_track(&tracks, Some(3), true, "italian"),
-            None
-        );
-        // Only a forced track speaks it: captions stay as they are.
-        assert_eq!(
-            preferred_subtitle_track(&tracks[..2], Some(1), true, "italian"),
-            None
-        );
-        assert_eq!(
-            preferred_subtitle_track(&tracks, Some(3), true, "english"),
-            Some(1)
-        );
     }
 
     #[test]
@@ -921,12 +1011,18 @@ mod tests {
             auto_subtitle_plan(&eng_audio, &[spa_sub], Some("italian"), Some("spanish")),
             SubtitlePlan::Embedded(6)
         );
-        // Untagged audio leaves subtitles untouched.
+        // With untagged audio nobody knows: only what the file itself puts first, or somebody who
+        // chose a language for subtitles, turns any on.
         let und = [audio(1, "und", "", true)];
-        assert_eq!(
-            auto_subtitle_plan(&und, std::slice::from_ref(&srt_ita), Some("italian"), None),
-            SubtitlePlan::Nothing
-        );
+        let only = std::slice::from_ref(&srt_ita);
+        let plan = |subs, chosen| auto_subtitle_plan(&und, subs, Some("italian"), chosen);
+        assert_eq!(plan(only, None), SubtitlePlan::Nothing);
+        assert_eq!(plan(only, Some("italian")), SubtitlePlan::Embedded(2));
+        assert_eq!(plan(only, Some("german")), SubtitlePlan::Nothing);
+        let mut own = srt_ita.clone();
+        own.default = true;
+        let two = [sub(4, "eng", false), own];
+        assert_eq!(plan(&two, None), SubtitlePlan::Embedded(2));
         // Commentary in the preferred language does not count as main audio.
         let commentary = [
             audio(1, "eng", "English 5.1", true),
@@ -947,6 +1043,26 @@ mod tests {
         assert!(is_forced_name("Foreign Parts Only"));
         assert!(is_forced_name("Signs & Songs"));
         assert!(!is_forced_name("Air Force One 1080p BluRay"));
+        for title in [
+            "Italiano (Forzati)",
+            "Français (forcé)",
+            "Español forzados",
+            "Erzwungen",
+        ] {
+            assert!(is_forced_name(title), "{title}");
+        }
+        assert!(!is_forced_name("Foreign Correspondent"));
+        // A film's own name says nothing about its subtitles.
+        let film = ["Forced Vengeance".to_owned(), "Forza d'urto".to_owned()];
+        assert!(!is_forced_release(
+            "Forced.Vengeance.1982.1080p.BluRay",
+            &film
+        ));
+        assert!(is_forced_release(
+            "Forced.Vengeance.1982.FORCED.1080p.BluRay",
+            &film
+        ));
+        assert!(is_forced_release("Another.1982.FORCED", &film));
         assert!(!is_forced_name("English SDH"));
 
         // Font-subsetted ASS forced tracks are skipped in favour of PGS or online download.
@@ -975,5 +1091,83 @@ mod tests {
             ),
             SubtitlePlan::EmbeddedForced(8)
         );
+    }
+
+    /// Regression: captions for the deaf were taken for the plain ones when they came first.
+    #[test]
+    fn plain_subtitles_come_before_those_that_name_the_sounds() {
+        let titled = |id: u32, title: &str| {
+            let mut s = sub(id, "ita", false);
+            s.title = title.into();
+            s
+        };
+        let eng = [audio(1, "eng", "", true)];
+        let plan = |subs: &[veylo_player::SubtitleTrackInfo]| {
+            auto_subtitle_plan(&eng, subs, Some("italian"), None)
+        };
+        let sounds = titled(1, "Italian SDH");
+        assert_eq!(
+            plan(&[sounds.clone(), titled(2, "Italian")]),
+            SubtitlePlan::Embedded(2)
+        );
+        assert_eq!(
+            plan(&[sounds]),
+            SubtitlePlan::Embedded(1),
+            "better than none"
+        );
+        // What the director says is not what is said in the film.
+        assert_eq!(
+            plan(&[titled(1, "Commento del regista")]),
+            SubtitlePlan::Download
+        );
+    }
+
+    /// Regression: a commentary in the wanted language became the film's sound, and with it went
+    /// the subtitles.
+    #[test]
+    fn a_commentary_is_never_the_films_sound() {
+        let tracks = [
+            audio(1, "eng", "", true),
+            audio(2, "ita", "Commento del regista", false),
+        ];
+        assert_eq!(preferred_audio_track(&tracks, Some(1), "italian"), None);
+        let subs = [sub(1, "ita", false)];
+        let plan = auto_subtitle_plan(&tracks, &subs, Some("italian"), None);
+        assert_eq!(plan, SubtitlePlan::Embedded(1));
+        assert_eq!(track_tagged(&tracks, Some(1), "it"), None);
+        // The language somebody chose before, whichever way the next file writes it.
+        let next = [audio(1, "it", "", true), audio(2, "ja", "", false)];
+        assert_eq!(track_tagged(&next, Some(1), "jpn"), Some(2));
+        assert_eq!(track_tagged(&next, Some(2), "jpn"), None);
+        assert!(same_tag("en-US", "eng") && !same_tag("", "") && !same_tag("ita", "eng"));
+    }
+
+    /// Regression: with both in a file nobody could have the Latin American sound.
+    #[test]
+    fn spanish_from_here_and_from_there_are_told_apart() {
+        let two = [
+            audio(1, "spa", "Castellano", true),
+            audio(2, "spa", "Latino", false),
+        ];
+        assert_eq!(preferred_audio_track(&two, Some(1), "latino"), Some(2));
+        assert_eq!(preferred_audio_track(&two, Some(2), "spanish"), Some(1));
+        assert_eq!(preferred_audio_track(&two, Some(1), "spanish"), None);
+        let tagged = [audio(1, "es-ES", "", true), audio(2, "es-419", "", false)];
+        assert_eq!(preferred_audio_track(&tagged, Some(1), "latino"), Some(2));
+        assert_eq!(preferred_audio_track(&tagged, Some(2), "spanish"), Some(1));
+        // One that does not say which is better than the wrong one, and that better than none.
+        let one = [
+            audio(1, "eng", "", true),
+            audio(2, "spa", "Castellano", false),
+        ];
+        assert_eq!(preferred_audio_track(&one, Some(1), "latino"), Some(2));
+        let plain = [
+            audio(1, "spa", "Castellano", true),
+            audio(2, "spa", "", false),
+        ];
+        assert_eq!(preferred_audio_track(&plain, Some(1), "latino"), Some(2));
+        // Languages that share nothing are as before.
+        assert!(track_speaks("en-US", "", "english") && track_speaks("pt-BR", "", "portuguese"));
+        assert_eq!(speaks("en-US", "", "english"), Speaks::Plainly);
     }
 }

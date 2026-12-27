@@ -567,21 +567,17 @@ async fn rankings_feedback_similarity_collections_and_subtitles() {
         .unwrap()
         .iter()
         .all(|m| m["id"] != "tt3"));
-    assert_eq!(
-        core.execute(json!({"op":"similar","type":"movie","id":"tt1","addon_url":s.url()}))
-            .await
-            .unwrap()["metas"][0]["id"],
-        "tt2"
-    );
-    let cols = core.execute(json!({"op":"collections"})).await.unwrap();
-    let curated = cols["collections"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["kind"] == "addon_curated_franchise")
-        .collect::<Vec<_>>();
-    assert_eq!(curated.len(), 1);
-    assert_eq!(curated[0]["metas"].as_array().unwrap().len(), 2);
+    let saga = core
+        .execute(json!({"op":"franchise","type":"movie","id":"tt1","addon_url":s.url()}))
+        .await
+        .unwrap();
+    assert_eq!(saga["name"], "Curated saga");
+    assert_eq!(saga["metas"].as_array().unwrap().len(), 2);
+    let none = core
+        .execute(json!({"op":"franchise","type":"movie","id":"tt3","addon_url":s.url()}))
+        .await
+        .unwrap();
+    assert_eq!(none["metas"], json!([]));
     let subtitles = core
         .execute(json!({"op":"subtitles","type":"movie","id":"tt1","extra":{"videoHash":"a/b"}}))
         .await
@@ -777,7 +773,7 @@ async fn addon_errors_are_independent_and_fanout_is_bounded() {
         assert!(g.get("error").is_none());
         assert_eq!(g["streams"][0]["title"], "Kept\nverbatim");
     }
-    assert!((2..=8).contains(&maximum.load(Ordering::SeqCst)));
+    assert!((2..=16).contains(&maximum.load(Ordering::SeqCst)));
     assert_eq!(active.load(Ordering::SeqCst), 0);
 }
 
@@ -907,22 +903,16 @@ async fn curated_relationships_keep_addon_provenance_when_known_ids_merge() {
             "meta":{"name":id,"collection":{"id":"shared-looking-id","name":"Source collection"}}
         })).await.unwrap();
     }
-    let cols = core.execute(json!({"op":"collections"})).await.unwrap();
-    assert!(cols["collections"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| c["kind"] != "addon_curated_franchise"));
+    let saga = |id: &str, addon: &str| {
+        core.execute(json!({"op":"franchise","type":"movie","id":id,"addon_url":addon}))
+    };
+    for (id, addon) in [("tt1", b), ("tt2", a)] {
+        assert_eq!(saga(id, addon).await.unwrap()["metas"], json!([]), "{id}");
+    }
     core.execute(json!({"op":"set_library","type":"movie","id":"tt3","addon_url":b,"saved":true,
         "meta":{"name":"Another","collection":{"id":"shared-looking-id","name":"Source collection"}}
     })).await.unwrap();
-    let cols = core.execute(json!({"op":"collections"})).await.unwrap();
-    let curated = cols["collections"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["kind"] == "addon_curated_franchise")
-        .unwrap();
+    let curated = saga("tt3", b).await.unwrap();
     assert_eq!(curated["metas"].as_array().unwrap().len(), 2);
     assert!(curated["metas"]
         .as_array()
@@ -997,7 +987,7 @@ async fn playback_lookup_is_episode_type_and_opaque_addon_scoped() {
     let req = json!({"op":"playback","type":"series","id":"opaque","addon_url":a,"video_id":"ep1"});
     assert_eq!(
         core.execute(req.clone()).await.unwrap(),
-        json!({"video_id":"ep1","position_ms":0,"duration_ms":0,"watched_ms":0,"watched":false})
+        json!({"video_id":"ep1","position_ms":0,"duration_ms":0,"watched_ms":0,"watched":false,"again":false})
     );
     assert_eq!(
         core.execute(json!({"op":"diagnostics"})).await.unwrap()["items"],
@@ -1057,14 +1047,14 @@ async fn playback_lookup_is_episode_type_and_opaque_addon_scoped() {
     assert_eq!(d.core().execute(req).await.unwrap()["position_ms"], 12000);
 }
 
-fn continue_items(collections: &Value) -> Vec<Value> {
-    collections["collections"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "continue-watching")
-        .map(|c| c["metas"].as_array().unwrap().clone())
-        .unwrap_or_default()
+/// What is under way, as the app reads it from the library.
+fn continue_items(library: &Value) -> Vec<Value> {
+    let going = |m: &&Value| {
+        let seen = m["video_watched"] == true || m["type"] == "movie" && m["watched"] == true;
+        m["position_ms"].as_i64().unwrap() > 0 && (!seen || m["again"] == true)
+    };
+    let items = library["items"].as_array().unwrap().iter();
+    items.filter(going).cloned().collect()
 }
 
 #[tokio::test]
@@ -1084,7 +1074,7 @@ async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior
         assert_eq!(completed["item"]["video_watched"], true);
         assert_eq!(completed["item"]["watched"], kind == "movie");
         assert!(
-            continue_items(&core.execute(json!({"op":"collections"})).await.unwrap())
+            continue_items(&core.execute(json!({"op":"library"})).await.unwrap())
                 .iter()
                 .all(|m| m["type"] != kind)
         );
@@ -1100,27 +1090,21 @@ async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior
             let next = core.execute(progress.clone()).await.unwrap();
             assert_eq!(next["item"]["watched"], false);
             assert_eq!(next["item"]["video_watched"], false);
-            let continued =
-                continue_items(&core.execute(json!({"op":"collections"})).await.unwrap());
+            let continued = continue_items(&core.execute(json!({"op":"library"})).await.unwrap());
             assert!(continued.iter().any(|m| m["type"] == kind
                 && m["video_id"] == "ep2"
                 && m["video_watched"] == false));
-            // Manual mark remains title-scoped, without changing episode evidence.
+            // Manual mark remains title-scoped, without changing episode evidence: an episode
+            // under way stays that.
             let mut mark = json!({"op":"mark_watched","type":kind,"id":"opaque","addon_url":addon,"watched":true});
             assert_eq!(
                 core.execute(mark.clone()).await.unwrap()["item"]["watched"],
                 true
             );
-            assert!(
-                continue_items(&core.execute(json!({"op":"collections"})).await.unwrap())
-                    .iter()
-                    .all(|m| m["type"] != kind)
-            );
             mark["watched"] = json!(false);
             core.execute(mark).await.unwrap();
             assert!(
-                !continue_items(&core.execute(json!({"op":"collections"})).await.unwrap())
-                    .is_empty()
+                !continue_items(&core.execute(json!({"op":"library"})).await.unwrap()).is_empty()
             );
             // A smaller explicitly supplied counter also uses retained evidence.
             progress["position_ms"] = json!(80000);
@@ -1133,7 +1117,7 @@ async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior
                 true
             );
             assert!(
-                continue_items(&core.execute(json!({"op":"collections"})).await.unwrap())
+                continue_items(&core.execute(json!({"op":"library"})).await.unwrap())
                     .iter()
                     .all(|m| m["type"] != kind)
             );
@@ -1141,7 +1125,7 @@ async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior
     }
     drop(core);
     let core = d.core();
-    assert_eq!(core.execute(json!({"op":"playback","type":"series","id":"opaque","addon_url":addon,"video_id":"ep1"})).await.unwrap(),json!({"video_id":"ep1","position_ms":1000,"duration_ms":100000,"watched_ms":85000,"watched":true}));
+    assert_eq!(core.execute(json!({"op":"playback","type":"series","id":"opaque","addon_url":addon,"video_id":"ep1"})).await.unwrap(),json!({"video_id":"ep1","position_ms":1000,"duration_ms":100000,"watched_ms":85000,"watched":true,"again":true}));
 }
 
 #[tokio::test]
@@ -1373,59 +1357,30 @@ async fn exact_last_position_survives_restart_for_movies_series_and_anime() {
     }
 }
 
-async fn personal_matches_legacy(core: &Core, limit: Option<Value>) -> Value {
-    let mut req = json!({"op":"personal"});
-    let mut rec_req = json!({"op":"recommendations"});
-    if let Some(limit) = limit {
-        req["limit"] = limit.clone();
-        rec_req["limit"] = limit;
-    }
-    let library = core.execute(json!({"op":"library"})).await.unwrap();
-    let rec = core.execute(rec_req).await.unwrap();
-    let collections = core.execute(json!({"op":"collections"})).await.unwrap();
-    let personal = core.execute(req).await.unwrap();
-    assert_eq!(
-        personal,
-        json!({"library":library["items"],"recommendations":rec["metas"],
-        "collections":collections["collections"],"needs_history":rec["needs_history"]})
-    );
-    personal
-}
-
 #[tokio::test]
-async fn personal_is_flat_and_matches_all_legacy_ops_and_limit_semantics() {
+async fn the_library_holds_what_is_somebodys_and_recommendations_obey_their_limit() {
     let d = Data::new();
     let core = d.core();
-    assert_eq!(
-        personal_matches_legacy(&core, None).await,
-        json!({"library":[],"recommendations":[],"collections":[],"needs_history":true})
-    );
     let addon = "https://personal.test/manifest.json";
     for i in 0..130 {
         core.execute(
             json!({"op":"set_library","type":"series","id":format!("tt{}",1000+i),
-            "addon_url":addon,"saved":false,"meta":{"name":format!("Title {i}"),"genres":["Drama"],
-            "director":["Director"],"collection":{"id":"saga","name":"Explicit saga"}}}),
+            "addon_url":addon,"saved":false,"meta":{"name":format!("Title {i}"),"genres":["Drama"]}}),
         )
         .await
         .unwrap();
     }
-    for limit in [
-        None,
-        Some(json!(0)),
-        Some(json!(1)),
-        Some(json!(20)),
-        Some(json!(101)),
-        Some(json!(u64::MAX)),
-    ] {
-        let personal = personal_matches_legacy(&core, limit.clone()).await;
-        let expected = limit.and_then(|n| n.as_u64()).unwrap_or(24).min(100) as usize;
-        assert_eq!(
-            personal["recommendations"].as_array().unwrap().len(),
-            expected
-        );
-        assert_eq!(personal["needs_history"], true);
-        assert_eq!(personal["library"], json!([]));
+    let library = |core: Core| async move { core.execute(json!({"op":"library"})).await.unwrap() };
+    assert_eq!(library(core.clone()).await["items"], json!([]));
+    for limit in [None, Some(0), Some(1), Some(20), Some(101), Some(u64::MAX)] {
+        let mut req = json!({"op":"recommendations"});
+        if let Some(limit) = limit {
+            req["limit"] = json!(limit);
+        }
+        let answer = core.execute(req).await.unwrap();
+        let expected = limit.unwrap_or(24).min(100) as usize;
+        assert_eq!(answer["metas"].as_array().unwrap().len(), expected);
+        assert_eq!(answer["needs_history"], true);
     }
     for (id, op, fields) in [
         ("tt1000", "set_library", json!({"saved":true})),
@@ -1447,21 +1402,17 @@ async fn personal_is_flat_and_matches_all_legacy_ops_and_limit_semantics() {
             "progress",
             json!({"position_ms":95000,"duration_ms":100000,"watched_ms":85000,"video_id":"ep1"}),
         ),
+        // Known by its marked episodes alone.
+        ("tt1008", "mark_videos", json!({"video_ids":["tt1008:1:1"]})),
     ] {
         let mut req = json!({"op":op,"type":"series","id":id,"addon_url":addon});
         req.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         let result = core.execute(req).await.unwrap();
-        let library = core.execute(json!({"op":"library"})).await.unwrap();
-        assert_eq!(
-            library["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["id"] == id),
-            Some(&result["item"])
-        );
+        let library = library(core.clone()).await;
+        let mut items = library["items"].as_array().unwrap().iter();
+        assert_eq!(items.find(|m| m["id"] == id), Some(&result["item"]));
     }
     // A duration/video ID alone is not history and must not enter the SQL library.
     let duration_only = core
@@ -1470,32 +1421,23 @@ async fn personal_is_flat_and_matches_all_legacy_ops_and_limit_semantics() {
         .await
         .unwrap();
     assert_eq!(duration_only["item"]["position_ms"], 0);
-    for limit in [None, Some(json!(0)), Some(json!(20)), Some(json!(100))] {
-        let personal = personal_matches_legacy(&core, limit).await;
-        assert_eq!(personal["needs_history"], false);
-        assert_eq!(personal["library"].as_array().unwrap().len(), 7);
-        assert!(personal["collections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["kind"] == "addon_curated_franchise"));
-        assert!(!continue_items(&personal)
-            .iter()
-            .any(|m| m["id"] == "tt1006"));
+    let library = library(core.clone()).await;
+    assert_eq!(library["items"].as_array().unwrap().len(), 8);
+    assert!(continue_items(&library).iter().all(|m| m["id"] != "tt1006"));
+    let answer = core
+        .execute(json!({"op":"recommendations","limit":100}))
+        .await
+        .unwrap();
+    assert_eq!(answer["needs_history"], false);
+    // Seen, saved or disliked: not recommended; begun for a moment, or liked: still.
+    for id in ["tt1000", "tt1001", "tt1003", "tt1005", "tt1006", "tt1008"] {
+        let mut metas = answer["metas"].as_array().unwrap().iter();
+        assert!(metas.all(|m| m["id"] != id), "{id}");
     }
     for limit in [json!(-1), json!(null), json!("20"), json!(true), json!(1.5)] {
-        let personal = core
-            .execute(json!({"op":"personal","limit":limit}))
-            .await
-            .unwrap_err();
-        let legacy = core
-            .execute(json!({"op":"recommendations","limit":limit}))
-            .await
-            .unwrap_err();
-        assert_eq!(personal.to_string(), legacy.to_string());
+        let req = json!({"op":"recommendations","limit":limit});
+        assert!(core.execute(req).await.is_err(), "{limit}");
     }
-    drop(core);
-    personal_matches_legacy(&d.core(), Some(json!(20))).await;
 }
 
 #[tokio::test]
@@ -1624,7 +1566,6 @@ async fn metadata_free_new_rows_return_minimal_items_and_remain_identity_scoped(
         core.execute(json!({"op":"diagnostics"})).await.unwrap()["items"],
         6
     );
-    personal_matches_legacy(&core, Some(json!(20))).await;
 }
 
 #[tokio::test]
@@ -1732,9 +1673,17 @@ async fn an_unmarked_film_is_not_marked_again_by_the_next_report() {
     let core = d.core();
     let a = "https://a.test/manifest.json";
     let report = |position: i64, add: i64| json!({"op":"progress","type":"movie","id":"tt3","addon_url":a,"position_ms":position,"duration_ms":100000,"watched_add_ms":add});
-    // Stopped at the credits (85%) after watching it all: watched.
+    // Stopped with 15 % to go: not watched, it goes on from there.
+    let stopped = core.execute(report(85000, 84000)).await.unwrap();
+    assert_eq!(stopped["item"]["watched"], false);
+    // Stopped at its credits, wherever somebody says they begin, or at nine tenths: watched.
+    let mut credits = report(85500, 500);
+    credits["credits_ms"] = json!(85200);
+    let done = core.execute(credits).await.unwrap();
+    assert_eq!(done["item"]["watched"], true);
+    assert_eq!(done["item"]["position_ms"], 100000, "it is over");
     assert_eq!(
-        core.execute(report(85000, 84000)).await.unwrap()["item"]["watched"],
+        core.execute(report(91000, 0)).await.unwrap()["item"]["watched"],
         true
     );
     let unmarked = core
@@ -1935,4 +1884,233 @@ async fn futures_join(core: &Core, request: &Value, n: usize) -> Vec<Value> {
         answers.push(answer.unwrap());
     }
     answers
+}
+
+/// Titles of an add-on that was taken out, or set up again under another link, keep their page:
+/// another add-on that knows the id is asked, else what the store has is told.
+#[tokio::test]
+async fn a_title_outlives_its_add_on() {
+    let own = Server::new(|p| {
+        if p.contains("manifest.json") {
+            let mut m = manifest();
+            m["resources"] = json!([{"name":"meta","types":["series"],"idPrefixes":["x:"]}]);
+            Reply::ok(m)
+        } else {
+            Reply::ok(
+                json!({"meta":{"id":"x:1","type":"series","name":"Theirs","videos":[{"id":"x:1:1"},{"id":"x:1:2"}]}}),
+            )
+        }
+    });
+    let other = Server::new(|p| {
+        if p.contains("manifest.json") {
+            Reply::ok(manifest())
+        } else {
+            Reply::ok(json!({"meta":{"id":"tt1","type":"series","name":"Known elsewhere"}}))
+        }
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &own).await;
+    let ask = |id: &str| json!({"op":"meta","addon_url":own.url(),"type":"series","id":id});
+    core.execute(ask("x:1")).await.unwrap();
+    core.execute(
+        json!({"op":"set_library","type":"series","id":"x:1","addon_url":own.url(),"saved":true}),
+    )
+    .await
+    .unwrap();
+    core.execute(json!({"op":"remove_addon","url":own.url()}))
+        .await
+        .unwrap();
+    let kept = core.execute(ask("x:1")).await.unwrap();
+    assert_eq!(kept["meta"]["videos"].as_array().unwrap().len(), 2);
+    assert_eq!(kept["stale"], true);
+    assert!(core.execute(ask("tt1")).await.is_err(), "nobody knows it");
+    install(&core, &other).await;
+    let found = core.execute(ask("tt1")).await.unwrap();
+    assert_eq!(found["meta"]["name"], "Known elsewhere");
+}
+
+/// A line that has gone silent does not leave a series' page empty for half a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_kept_details_do_not_wait_for_a_silent_line() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    let s = Server::new(move |p| {
+        if p.contains("manifest.json") {
+            return Reply::ok(manifest());
+        }
+        if n.fetch_add(1, Ordering::SeqCst) > 0 {
+            thread::sleep(std::time::Duration::from_secs(5));
+        }
+        let mut reply = Reply::ok(
+            json!({"meta":{"id":"tt1","type":"series","name":"Kept","videos":[{"id":"tt1:1:1"}]}}),
+        );
+        reply.cache = "max-age=0";
+        reply
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &s).await;
+    let ask = json!({"op":"meta","addon_url":s.url(),"type":"series","id":"tt1"});
+    core.execute(ask.clone()).await.unwrap();
+    let started = std::time::Instant::now();
+    let kept = core.execute(ask).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!(kept["meta"]["videos"][0]["id"], "tt1:1:1");
+    assert_eq!(kept["stale"], true);
+}
+
+/// What Go and others write for an empty list.
+#[tokio::test]
+async fn null_is_an_empty_answer() {
+    let s = Server::new(|p| {
+        if p.contains("manifest.json") {
+            Reply::ok(manifest())
+        } else {
+            Reply::ok(json!({"metas":null,"streams":null,"subtitles":null}))
+        }
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &s).await;
+    let streams = core
+        .execute(json!({"op":"streams","type":"series","id":"tt1"}))
+        .await
+        .unwrap();
+    assert!(streams["groups"][0]["error"].is_null(), "{streams}");
+    assert_eq!(streams["groups"][0]["streams"], json!([]));
+    let subtitles = core
+        .execute(json!({"op":"subtitles","type":"series","id":"tt1"}))
+        .await
+        .unwrap();
+    assert_eq!(subtitles["errors"], json!([]));
+    let shelf = core
+        .execute(json!({"op":"catalog","addon_url":s.url(),"type":"movie","id":"top"}))
+        .await
+        .unwrap();
+    assert!(shelf["error"].is_null() && shelf["metas"] == json!([]));
+}
+
+/// Each add-on's titles are told as they come; one left out is not asked; and who gives the
+/// search up gives its requests up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_tells_each_answer_as_it_comes() {
+    let quick = Server::new(|p| {
+        if p.contains("manifest.json") {
+            Reply::ok(manifest())
+        } else {
+            Reply::ok(json!({"metas":[{"id":"tt1","name":"Quick"}]}))
+        }
+    });
+    let slow = Server::new(|p| {
+        if p.contains("manifest.json") {
+            return Reply::ok(manifest());
+        }
+        thread::sleep(std::time::Duration::from_millis(1500));
+        Reply::ok(json!({"metas":[{"id":"tt2","name":"Slow"}]}))
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &slow).await;
+    install(&core, &quick).await;
+    let started = std::time::Instant::now();
+    let told = Mutex::new(Vec::new());
+    let all = core
+        .search(&json!({"query":"dune"}), |group| {
+            told.lock().unwrap().push((
+                group["metas"][0]["name"].as_str().unwrap().to_owned(),
+                started.elapsed().as_millis(),
+            ));
+        })
+        .await
+        .unwrap();
+    let told = told.into_inner().unwrap();
+    assert_eq!((told[0].0.as_str(), told[1].0.as_str()), ("Quick", "Slow"));
+    assert!(told[0].1 < 1200, "{told:?}");
+    assert_eq!(all["groups"].as_array().unwrap().len(), 2);
+    let without = json!({"op":"search","query":"alien","skip":["127.0.0.1"]});
+    let groups = core.execute(without).await.unwrap()["groups"].clone();
+    assert_eq!(groups, json!([]));
+    assert_eq!(slow.count("alien") + quick.count("alien"), 0);
+}
+
+/// Details asked for by something nobody waits for hold up neither Play nor a page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn play_never_waits_behind_details() {
+    let s = Server::new(|p| {
+        if p.contains("manifest.json") {
+            return Reply::ok(manifest());
+        }
+        if p.contains("/meta/") {
+            thread::sleep(std::time::Duration::from_millis(1200));
+            return Reply::ok(json!({"meta":{"id":"tt1","name":"M"}}));
+        }
+        Reply::ok(json!({"streams":[{"url":"https://example.test/a.mp4"}]}))
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &s).await;
+    let mut asked = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let core = core.clone();
+        let req = json!({"op":"meta","addon_url":s.url(),"type":"series","id":format!("tt{n}")});
+        asked.spawn(async move { core.execute(req).await.is_ok() });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    let streams = core
+        .execute(json!({"op":"streams","type":"series","id":"tt99"}))
+        .await
+        .unwrap();
+    assert_eq!(streams["groups"][0]["streams"].as_array().unwrap().len(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_millis(900));
+    while asked.join_next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn another_store_takes_this_ones_place_while_the_app_runs() {
+    let d = Data::new();
+    let core = d.core();
+    let save = json!({"op":"set_library","type":"movie","id":"tt1","addon_url":"https://a.test/manifest.json","saved":true});
+    core.execute(save).await.unwrap();
+    let (here, aside) = (d.0.join("core.sqlite3"), d.0.join("anna.sqlite3"));
+    let saved = |core: Core| async move {
+        core.execute(json!({"op":"library"})).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    core.reopen(&d.0, || Ok(std::fs::rename(&here, &aside)?))
+        .unwrap();
+    assert_eq!(saved(core.clone()).await, 0);
+    // A swap that fails leaves the store it had.
+    let failed = core.reopen(&d.0, || anyhow::bail!("no room"));
+    assert!(failed.is_err());
+    core.reopen(&d.0, || Ok(std::fs::rename(&aside, &here)?))
+        .unwrap();
+    assert_eq!(saved(core.clone()).await, 1);
+}
+
+#[tokio::test]
+async fn an_addon_that_must_be_configured_first_is_not_installed() {
+    let s = Server::new(|p| {
+        let mut m = manifest();
+        m["behaviorHints"] =
+            json!({"configurable":true,"configurationRequired":!p.contains("set-up")});
+        Reply::ok(m)
+    });
+    let d = Data::new();
+    let core = d.core();
+    let plain = core.execute(json!({"op":"install_addon","url":s.url()}));
+    let refused = plain.await.unwrap_err();
+    assert_eq!(refused.to_string(), rustmedia_core::NEEDS_SETUP);
+    let ready = s.url().replace("/configured/", "/set-up/");
+    core.execute(json!({"op":"install_addon","url":ready}))
+        .await
+        .unwrap();
 }

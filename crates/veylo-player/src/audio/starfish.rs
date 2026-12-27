@@ -48,10 +48,15 @@ struct Own {
     sound: Option<Sound>,
     /// Packets not handed over yet: when, how long and what.
     packets: VecDeque<(f64, f64, Vec<u8>)>,
+    /// Packets in a row that are not what the television was promised.
+    refused: u32,
 }
 
 /// Packets kept at most, far more than are ever decoded ahead.
 const PACKETS_MAX: usize = 2048;
+/// Refused packets in a row (half a second) after which the track goes as
+/// Veylo decodes it: one is damage, all of them another format.
+const REFUSED_MOST: u32 = 16;
 
 /// What the television decodes of the stream's own sound.
 fn sound_of(track: &AudioTrackInfo) -> Option<Sound> {
@@ -64,6 +69,43 @@ fn sound_of(track: &AudioTrackInfo) -> Option<Sound> {
             channels: track.channels,
         }),
         _ => None,
+    }
+}
+
+impl Own {
+    /// Takes a packet of the track for the television.
+    fn take(&mut self, packet: &Packet) {
+        let Some(sound) = self.sound else {
+            return;
+        };
+        let info = ac3::packet_info(&packet.data)
+            .filter(|i| packet.pts_secs.is_finite() && i.sample_rate == PCM_RATE);
+        let Some(info) = info else {
+            // Cut or damaged: Veylo's decoder copes with that, a gap here.
+            self.refused += 1;
+            if self.refused >= REFUSED_MOST {
+                log::warn!("audio output: the television cannot take this track, sent as PCM");
+                self.sound = None;
+                self.packets.clear();
+            }
+            return;
+        };
+        self.refused = 0;
+        // The sound of a disc in 7.1 is Dolby Digital Plus by name: 5.1 in
+        // Dolby Digital, and an extension that the television would take for
+        // another stream. The 5.1 is whole by itself.
+        let data = if info.eac3 {
+            packet.data.to_vec()
+        } else {
+            self.sound = Some(Sound::Ac3);
+            ac3::ac3_alone(&packet.data)
+        };
+        if self.sound != Some(sound) {
+            self.packets.clear();
+        }
+        if self.packets.len() < PACKETS_MAX {
+            self.packets.push_back((packet.pts_secs, info.secs, data));
+        }
     }
 }
 
@@ -131,9 +173,10 @@ impl StarfishStream {
     pub(super) fn set_track(&self, track: &AudioTrackInfo) {
         let mut own = self.control.own();
         own.sound = sound_of(track);
+        own.refused = 0;
         own.packets.clear();
         // At once: the pipeline is about to load for it.
-        self.feeder.set_sound(chosen(&self.inner, &own));
+        self.feeder.set_sound(chosen(&self.inner, &own), true);
         drop(own);
         self.control.wake();
     }
@@ -141,15 +184,11 @@ impl StarfishStream {
     /// A packet of that track, on its way to Veylo's own decoder.
     pub(super) fn push_packet(&self, packet: &Packet) {
         let mut own = self.control.own();
-        if own.sound.is_none() || own.packets.len() >= PACKETS_MAX {
-            return;
-        }
-        match ac3::packet_info(&packet.data) {
-            Some(info) if packet.pts_secs.is_finite() && info.sample_rate == PCM_RATE => own
-                .packets
-                .push_back((packet.pts_secs, info.secs, packet.data.to_vec())),
-            // Cut or damaged: Veylo's decoder copes with that, a gap here.
-            _ => {}
+        let before = own.sound;
+        own.take(packet);
+        if own.sound != before {
+            // Mostly before the pipeline loads; else it loads again.
+            self.feeder.set_sound(chosen(&self.inner, &own), false);
         }
     }
 
@@ -234,7 +273,7 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
         let sound = {
             let own = control.own();
             let sound = chosen(inner, &own);
-            feeder.set_sound(sound);
+            feeder.set_sound(sound, false);
             sound
         };
         if inner.paused.load(Ordering::Acquire) {
@@ -356,5 +395,65 @@ mod tests {
             }
         }
         assert!(Sound::Pcm.silence().is_none());
+    }
+
+    fn packet(pts_secs: f64, data: &[u8]) -> Packet {
+        Packet {
+            track_id: 1,
+            kind: crate::TrackKind::Audio,
+            pts_secs,
+            dts_secs: pts_secs,
+            duration_secs: 0.032,
+            is_keyframe: true,
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_disc_71_goes_as_its_dolby_digital() {
+        let ac3 = Sound::Ac3.silence().unwrap();
+        let eac3 = Sound::Eac3 { channels: 6 }.silence().unwrap();
+        let mut extension = eac3.to_vec();
+        extension[2] = (extension[2] & 0x3f) | 0x40;
+        let mut own = Own {
+            sound: Some(Sound::Eac3 { channels: 8 }),
+            ..Own::default()
+        };
+        for i in 0..10 {
+            let disc = [ac3, &extension].concat();
+            own.take(&packet(f64::from(i) * 0.032, &disc));
+        }
+        assert_eq!(own.sound, Some(Sound::Ac3));
+        assert_eq!(own.packets.len(), 10);
+        assert!(own.packets.iter().all(|p| p.2 == ac3));
+        // The Dolby Digital Plus of a stream stays whole.
+        let mut own = Own {
+            sound: Some(Sound::Eac3 { channels: 8 }),
+            ..Own::default()
+        };
+        let stream = [eac3, &extension].concat();
+        own.take(&packet(0.0, &stream));
+        assert_eq!(own.sound, Some(Sound::Eac3 { channels: 8 }));
+        assert_eq!(own.packets[0].2, stream);
+    }
+
+    #[test]
+    fn a_track_the_television_cannot_take_goes_as_pcm() {
+        let ac3 = Sound::Ac3.silence().unwrap();
+        let mut own = Own {
+            sound: Some(Sound::Ac3),
+            ..Own::default()
+        };
+        // Damage here and there is a gap.
+        for _ in 0..3 * REFUSED_MOST {
+            own.take(&packet(0.0, &ac3[..500]));
+            own.take(&packet(0.0, ac3));
+        }
+        assert_eq!(own.sound, Some(Sound::Ac3));
+        for _ in 0..REFUSED_MOST {
+            own.take(&packet(0.0, &[7; 1000]));
+        }
+        assert_eq!(own.sound, None);
+        assert!(own.packets.is_empty());
     }
 }

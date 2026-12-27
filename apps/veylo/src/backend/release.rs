@@ -48,9 +48,14 @@ impl Text {
                 (from, joined) = (from + 1, false);
             } else if !c.is_ascii() && (c.is_alphanumeric() || is_combining_mark(c)) {
                 let mut one = [0; 4];
-                for l in c.to_lowercase() {
-                    let plain = l.encode_utf8(&mut one).nfd();
-                    folded.extend(plain.filter(|p| !is_combining_mark(*p)));
+                match crate::atlas::spelled(c) {
+                    Some(plain) => folded.push_str(plain),
+                    None => {
+                        for l in c.to_lowercase() {
+                            let plain = l.encode_utf8(&mut one).nfd();
+                            folded.extend(plain.filter(|p| !is_combining_mark(*p)));
+                        }
+                    }
                 }
                 if folded.len() == from {
                     continue;
@@ -106,7 +111,27 @@ impl Text {
     /// Whether these words stand at `at`.
     fn says(&self, at: usize, words: &[String]) -> bool {
         at + words.len() <= self.len()
-            && (0..words.len()).all(|k| is_word(self.word(at + k), &words[k]))
+            && (0..words.len()).all(|k| {
+                is_word(self.word(at + k), &words[k])
+                    || k > 0 && self.counts_alike(at + k, words, k)
+            })
+    }
+    /// The same number, one in figures and one not: "Creed 2" for "Creed II", "Part Two".
+    fn counts_alike(&self, i: usize, words: &[String], k: usize) -> bool {
+        let last = k + 1 == words.len();
+        let want = numeral(&words[k], &words[k - 1], last);
+        want.is_some() && want == numeral(self.word(i), self.word(i - 1), last)
+    }
+    /// Where these words end that begin at `at`: written as they are, or some of them in one, as
+    /// releases do with initials and hyphens ("Chicago.PD", "Spiderman").
+    fn end_of(&self, at: usize, words: &[String], whole: &str) -> Option<usize> {
+        if self.says(at, words) {
+            return Some(at + words.len());
+        }
+        // (Two letters may be the beginning of anything: "The.OC" says at least that it is a name.)
+        let named = || at > 0 && self.word(at - 1) == "the";
+        let end = self.name_end(at, whole)?;
+        (whole.len() >= 4 || whole.len() > 1 && named()).then_some(end)
     }
     fn says_anywhere(&self, words: &[String]) -> bool {
         (0..self.len()).any(|i| self.says(i, words))
@@ -125,18 +150,18 @@ impl Text {
     /// Whether an episode's name (its words in one) stands somewhere, however its apostrophes were
     /// written: "We.re.Back", "Were Back".
     fn has_name(&self, name: &str) -> bool {
-        !name.is_empty() && (0..self.len()).any(|i| self.name_at(i, name))
+        !name.is_empty() && (0..self.len()).any(|i| self.name_end(i, name).is_some())
     }
-    fn name_at(&self, i: usize, name: &str) -> bool {
+    /// The word after a name (its words in one) that begins at word `i`.
+    fn name_end(&self, i: usize, name: &str) -> Option<usize> {
         let mut rest = name;
-        for word in (i..self.len()).map(|i| self.word(i)) {
-            match rest.strip_prefix(word) {
-                Some("") => return true,
-                Some(more) => rest = more,
-                None => return false,
+        for at in i..self.len() {
+            rest = rest.strip_prefix(self.word(at))?;
+            if rest.is_empty() {
+                return Some(at + 1);
             }
         }
-        false
+        None
     }
     /// Where a name begins at word `i`: after "[site]" and "www.site - ", without its "the".
     fn start(&self, i: usize) -> usize {
@@ -197,11 +222,35 @@ fn is_word(got: &str, want: &str) -> bool {
         };
         got == want || reads.as_bytes().contains(&want)
     };
+    // "Vol. 2" is "Volume 2".
+    let shortened = || {
+        let one = |w: &str| match w {
+            "vol" | "volume" => 1,
+            "pt" | "part" | "parte" => 2,
+            _ => 0,
+        };
+        one(got) > 0 && one(got) == one(want)
+    };
     got == want
         || got.len() == want.len()
             && got.bytes().any(|b| b.is_ascii_alphabetic())
             && got.bytes().zip(want.bytes()).all(letter)
         || counted()
+        || shortened()
+}
+/// The number a word stands for that is not the first of its name: "2", "two", "ii". "I", "V" and
+/// "X" are other words as well: numbers after one like "Part", the last two also at the end.
+fn numeral(word: &str, before: &str, last: bool) -> Option<i64> {
+    let roman = || {
+        let at = ROMAN.iter().position(|r| *r == word)?;
+        let counts = match word {
+            "i" => crate::atlas::PARTS.contains(&before),
+            "v" | "x" => last || crate::atlas::PARTS.contains(&before),
+            _ => true,
+        };
+        counts.then_some(at as i64 + 1)
+    };
+    count(word).or_else(roman)
 }
 
 fn number(word: &str, most_digits: usize) -> Option<i64> {
@@ -339,9 +388,13 @@ fn is_picture_size(word: &str) -> bool {
 }
 /// What may follow a language straight after the title, besides [`is_release_word`].
 fn is_audio_or_file_word(word: &str) -> bool {
+    matches!(word, "md" | "ld" | "sub" | "subs") || is_video_ending(word)
+}
+/// How the name of a film's file ends.
+fn is_video_ending(word: &str) -> bool {
     matches!(
         word,
-        "md" | "ld" | "sub" | "subs" | "mkv" | "mp4" | "m4v" | "avi" | "ts"
+        "mkv" | "mp4" | "m4v" | "avi" | "ts" | "m2ts" | "mts" | "mov" | "webm" | "wmv" | "mpg"
     )
 }
 /// Who a series was made for, or who shows it: "House of the Dragon HBO S01".
@@ -461,6 +514,10 @@ fn place(word: &str) -> Option<i64> {
         None => (WORDS.iter().position(|w| w.contains(&word))).map(|i| i as i64 + 1),
     }
 }
+/// The same, and it cannot be a mere number: "4th", "3a", "terza".
+fn ordinal(word: &str) -> Option<i64> {
+    place(word).filter(|_| !word.bytes().all(|b| b.is_ascii_digit()))
+}
 /// "Season 2", "Season Two", "Stagione due".
 fn count(word: &str) -> Option<i64> {
     const WORDS: [[&str; 2]; 12] = [
@@ -491,6 +548,12 @@ fn episode_tag(word: &str) -> Option<(i64, i64)> {
     };
     Some((first, last.max(first)))
 }
+/// The number of an episode where word `i` is what comes before one: "Ep 01", "Episodio 3". ("e" is
+/// Italian for "and": "Stagione 1 e 2".)
+fn after_episode_name(name: &Text, i: usize) -> Option<&str> {
+    let (word, next) = (name.word(i), name.word(i + 1));
+    (is_episode_name(word) && (word != "e" || next.len() > 1)).then_some(next)
+}
 fn is_version(word: &str) -> bool {
     word.strip_prefix('v')
         .is_some_and(|n| number(n, 1).is_some())
@@ -500,10 +563,19 @@ fn numbered(word: &str) -> Option<i64> {
     let (n, rest) = leading(word, 3)?;
     (rest.is_empty() || is_version(rest)).then_some(n)
 }
+/// "1085", of a show that counts all its episodes from the first on. (What is higher is a year.)
+fn thousand(word: &str) -> Option<i64> {
+    let (n, rest) = leading(word, 4)?;
+    ((1000..1900).contains(&n) && (rest.is_empty() || is_version(rest))).then_some(n)
+}
 /// "1x02", but no "2x264", "5x1" (a sound) and "16x9".
 fn cross(word: &str) -> Option<(i64, i64)> {
+    short_cross(word).filter(|_| word.len() - word.find('x').unwrap_or(0) > 2)
+}
+/// "1x2" as well, where nothing else is meant: after a dash, or after the title.
+fn short_cross(word: &str) -> Option<(i64, i64)> {
     let (season, rest) = leading(word, 2)?;
-    let episode = number(rest.strip_prefix('x')?, 3).filter(|_| rest.len() > 2)?;
+    let episode = number(rest.strip_prefix('x')?, 3)?;
     (!is_no_episode(episode)).then_some((season, episode))
 }
 /// A codec's or a picture's number.
@@ -546,9 +618,16 @@ impl Told {
             if rest.is_empty() {
                 return self.season(name, season, next);
             }
-        } else if let Some((season, first)) = cross(word) {
+        } else if let Some((season, first)) =
+            cross(word).or_else(|| short_cross(word).filter(|_| dash(name, i) == Some(false)))
+        {
             return self.episodes(name, season, first, first, next);
         } else if is_season_name(word) {
+            // "4th Season - 08", "Terza stagione": what follows is the episode.
+            let ordinal = i.checked_sub(1).and_then(|b| ordinal(name.word(b)));
+            if let Some(season) = ordinal.filter(|n| *n < 100) {
+                return self.season(name, season, next);
+            }
             // "1 сезон 2 серия", "2a stagione 1 puntata": each number is in front.
             let in_front = is_episode_name(name.word(next + 1))
                 && number(name.word(next + 2), 3).is_none()
@@ -562,13 +641,15 @@ impl Told {
             self.seasons
                 .extend(season.map(|n| (if several { 1 } else { n }, n)));
         } else if word == "cap" {
-            // "[Cap.205]": season 2, episode 5.
-            if let Some(n) = number(name.word(next), 4).filter(|n| *n > 100) {
+            // "[Cap.205]": season 2, episode 5. ("About Red Cap (1977)" is a film.)
+            let (told, tagged) = (name.word(next), name.gap(i).contains('['));
+            let fits = told.len() == 3 || tagged && year_of(told).is_none();
+            if let Some(n) = number(told, 4).filter(|n| *n > 100 && fits) {
                 self.episodes.push((n / 100, n % 100, n % 100));
                 return next + 1;
             }
         } else if is_episode_name(word) {
-            if let Some(n) = numbered(name.word(next)) {
+            if let Some(n) = after_episode_name(name, i).and_then(numbered) {
                 if self.episode.is_none() {
                     let digit = |b: &usize| number(name.word(*b), 2).is_some_and(|n| n > 0);
                     self.in_front = i.checked_sub(1).filter(digit);
@@ -587,24 +668,41 @@ impl Told {
         }
         next
     }
-    /// The last episode where word `i` is the end of "E01-05", "E01-E05" or "E01 - E05". (" - 24
-    /// Hours" is a name.)
-    fn last(name: &Text, season: Option<i64>, first: i64, i: usize) -> Option<i64> {
-        let word = name.word(i);
-        let tight = dash(name, i)?;
+    /// The last episode where word `i` is the end of "E01-05", "E01-E05" or "E01 - E05", or goes on
+    /// with the next one ("E01.E02", "1x01+02", "E01 & E02"), and the word after it. (" - 24 Hours"
+    /// is a name.)
+    fn last(name: &Text, season: Option<i64>, first: i64, i: usize) -> Option<(i64, usize)> {
+        let at = i + usize::from(name.word(i) == "and");
+        let (word, gap) = (name.word(at), name.gap(at));
         let same = (word.strip_prefix('s'))
             .and_then(|w| leading(w, 2))
             .filter(|(s, _)| Some(*s) == season);
         let tag = same.map_or(word, |(_, rest)| rest);
-        let bare = || number(word, 3).filter(|_| tight);
-        let end = episode_tag(tag).map(|(_, end)| end).or_else(bare)?;
-        (end > first && end - first <= 300).then_some(end)
+        let tagged = || episode_tag(tag).map(|(_, end)| end);
+        let bare = || number(word, 3);
+        let end = match dash(name, at) {
+            Some(true) => tagged().or_else(bare)?,
+            Some(false) => tagged()?,
+            None if gap.trim() == "+" => tagged().or_else(bare)?,
+            None if at > i || gap == "." => tagged()?,
+            None => return None,
+        };
+        let on = dash(name, at).is_some() || end == first + 1;
+        (on && end > first && end - first <= 300).then_some((end, at + 1))
+    }
+    /// The same for as many as there are: "S01E01-E02-E03".
+    fn all_of(name: &Text, season: Option<i64>, last: i64, i: usize) -> (i64, usize) {
+        let (mut last, mut at) = (last, i);
+        while let Some((end, next)) = Self::last(name, season, last, at) {
+            (last, at) = (end, next);
+        }
+        (last, at)
     }
     /// Episodes `first` to `last` of a season were told, and word `i` comes next.
     fn episodes(&mut self, name: &Text, season: i64, first: i64, last: i64, i: usize) -> usize {
-        let end = Self::last(name, Some(season), first, i).filter(|end| *end > last);
-        self.episodes.push((season, first, end.unwrap_or(last)));
-        i + usize::from(end.is_some())
+        let (last, next) = Self::all_of(name, Some(season), last, i);
+        self.episodes.push((season, first, last));
+        next
     }
     /// And without their season.
     fn episode(&mut self, name: &Text, first: i64, last: i64, i: usize) -> usize {
@@ -613,9 +711,14 @@ impl Told {
             let end = number(name.word(i), 2).filter(|_| dash(name, i) == Some(false));
             end.filter(|end| *end == first + 1)
         };
-        let end = Self::last(name, None, first, i).or_else(spaced);
-        self.episode.get_or_insert((first, end.unwrap_or(last)));
-        i + usize::from(end.is_some())
+        let (mut end, mut next) = Self::all_of(name, None, last, i);
+        if next == i {
+            if let Some(second) = spaced() {
+                (end, next) = (second, i + 1);
+            }
+        }
+        self.episode.get_or_insert((first, end));
+        next
     }
     /// A season was told, and word `i` comes next: its episode, another season, or neither.
     fn season(&mut self, name: &Text, season: i64, i: usize) -> usize {
@@ -624,7 +727,7 @@ impl Told {
         if let Some((first, last)) = episode_tag(word) {
             return self.episodes(name, season, first, last, i + 1);
         }
-        if let Some(first) = number(name.word(i + 1), 4).filter(|_| is_episode_name(word)) {
+        if let Some(first) = after_episode_name(name, i).and_then(|n| number(n, 4)) {
             // ("S01 Episodes 01-07": all of them.)
             return self.episodes(name, season, first, first, i + 2);
         }
@@ -640,11 +743,16 @@ impl Told {
                 return i + to + 1;
             }
         }
-        // "Season 1,2,3,4,5", "Season 1+2+3"
+        // "Season 1,2,3,4,5", "Season 1+2+3", "Stagione 1 e 2", "Seasons 1 & 2"
         let mut end = season;
         let mut at = i;
-        while number(name.word(at), 2) == Some(end + 1) && name.gap(at).contains([',', '+']) {
-            (end, at) = (end + 1, at + 1);
+        loop {
+            let and = usize::from(matches!(name.word(at), "e" | "and"));
+            let next = number(name.word(at + and), 2);
+            if next != Some(end + 1) || and == 0 && !name.gap(at).contains([',', '+']) {
+                break;
+            }
+            (end, at) = (end + 1, at + and + 1);
         }
         // "S02 - 01", "S05 01", "s04.12": an episode without its letter.
         let spaced = dash == Some(false) || word.starts_with('0') || name.gap(i) == ".";
@@ -732,22 +840,31 @@ impl<'a> Names<'a> {
     fn torrent(&self) -> impl Iterator<Item = &Text> {
         self.lines.iter().filter(|l| l.1).map(|l| &l.0)
     }
+    /// The years its own name tells, but for a number that belongs to a title.
+    pub fn years(&self, asked: &Asked) -> Vec<i32> {
+        let words = 0..self.own.len();
+        words
+            .filter_map(|i| asked.year_told(&self.own, i))
+            .collect()
+    }
     /// It is named as an episode (`S01E02`, `1x02`): not a film.
     pub fn is_episode(&self) -> bool {
         let first = self.lines.first().map(|l| &l.0);
         ([&self.own].into_iter().chain(first)).any(|t| !Told::of(t).episodes.is_empty())
     }
 }
-/// An anime's number: "[Group] Show - 06 (1080p)", "Show_06_[2160p]".
-fn bare_number(file: &str) -> Option<i64> {
+/// An anime's number: "[Group] Show - 06 (1080p)", "Show_06_[2160p]"; with `thousands` also that of
+/// a show that counts so far.
+fn bare_number(file: &str, thousands: bool) -> Option<i64> {
     static_re!(
         anime_ep_tag,
-        r"(?i)(?:[ _-]-[ _-]|_)(\d{2,3})(?:v\d)?(?:[ _\-\[\(]|$)"
+        r"(?i)(?:[ _-]-[ _-]|_)(\d{2,4})(?:v\d)?(?:[ _\-\[\(]|$)"
     );
     let name = without_video_ext(file);
+    let most = if thousands { 1899 } else { 500 };
     let mut numbers = (anime_ep_tag().captures_iter(name.trim_end()))
         .filter_map(|c| c[1].parse::<i64>().ok())
-        .filter(|n| (1..=500).contains(n) && !is_no_episode(*n));
+        .filter(|n| (1..=most).contains(n) && !is_no_episode(*n));
     numbers.next()
 }
 
@@ -772,15 +889,17 @@ pub(super) struct Asked {
     seasons: Vec<(i64, i64)>,
     /// Its numbers may count on from the first season's, as those of anime do.
     counts_on: bool,
-    /// An anime catalogue's entry, and the second part of a season in one ("Season 3 Part 2").
+    /// An anime catalogue's entry, and which later part of a season it is ("Season 3 Part 2").
     anime: bool,
-    part: bool,
+    part: Option<i64>,
+    /// Which number of the season the episode asked for has, in such a part: see [`Self::place_part`].
+    part_number: Option<i64>,
     country: String,
     spoken: Option<String>,
     /// The names of the episode asked for.
     own_names: Vec<Name>,
-    /// Those of the others, each in one word.
-    other_names: Vec<String>,
+    /// Those of the others, each in one word, by its first letter: a long series has hundreds.
+    other_names: HashMap<char, Vec<String>>,
 }
 /// An episode's name.
 struct Name {
@@ -792,9 +911,13 @@ struct Name {
 }
 struct Title {
     words: Vec<String>,
+    /// In one word, for releases that write it so.
+    whole: String,
     /// It could be another film's ("Judy" for "Digger", which is not the title on screen), or is
     /// ("The Lion King"): it counts with the year only.
     needs_year: bool,
+    /// Another one is known to go by it.
+    shared: bool,
 }
 /// An alias of so many words is no other film's by chance.
 const LONG_ALIAS: usize = 3;
@@ -834,15 +957,15 @@ fn without_article(words: &[String]) -> Option<&[String]> {
     (rest.len() > 1 && ARTICLES.contains(&first.as_str())).then_some(rest)
 }
 /// An anime catalogue has an entry for every season, and some for a part of one: "Attack on Titan
-/// Season 3 Part 2". The title, the season, and whether it is a later part.
-fn with_season(words: &[String]) -> Option<(&[String], i64, bool)> {
+/// Season 3 Part 2". The title, the season, and which part it is, if a later one.
+fn with_season(words: &[String]) -> Option<(&[String], i64, Option<i64>)> {
     let before = |words: &[String]| words.len().checked_sub(2).filter(|at| *at > 0);
     let mut words = words;
-    let mut part = false;
+    let mut part = None;
     if let Some(at) = before(words) {
         let which = number(&words[at + 1], 1).filter(|n| *n > 1);
         if matches!(words[at].as_str(), "part" | "cour") && which.is_some() {
-            (words, part) = (&words[..at], true);
+            (words, part) = (&words[..at], which);
         }
     }
     let season = before(words).and_then(|at| {
@@ -855,7 +978,7 @@ fn with_season(words: &[String]) -> Option<(&[String], i64, bool)> {
     });
     match season {
         Some((title, season)) => Some((title, season, part)),
-        None => part.then_some((words, 1, true)),
+        None => part.map(|_| (words, 1, part)),
     }
 }
 const ROMAN: [&str; 10] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
@@ -884,20 +1007,27 @@ impl Asked {
                 seasons.push((season, n as i64));
             }
         }
-        let (mut part, mut later) = (false, false);
+        let (mut part, mut later) = (None, false);
         let mut titles: Vec<Title> = Vec::new();
+        let is_shared = |name: &String| ctx.shared_titles.contains(name);
+        let shares = std::cell::Cell::new(false);
         let mut add = |words: &[String], needs_year: bool| {
             if !words.is_empty() && !titles.iter().any(|t| t.words == words) {
                 titles.push(Title {
                     words: words.to_vec(),
+                    whole: words.concat(),
                     needs_year,
+                    shared: shares.get(),
                 });
             }
         };
         for (i, name) in ctx.titles.iter().enumerate() {
             let words = title_words(name);
+            shares.set(is_shared(name));
             // (Seldom does a series tell its year, and the one on screen is what everyone calls it.)
-            let shared = ctx.shared_titles.contains(name) && (i > 0 || !series);
+            let shown = ctx.shown_title.as_ref();
+            let on_screen = i == 0 || shown.is_some_and(|t| t.eq_ignore_ascii_case(name));
+            let shared = is_shared(name) && !(series && on_screen);
             let needs_year = shared || !series && i > 0 && words.len() < LONG_ALIAS;
             add(&words, needs_year);
             // "Ocean.s.Eleven", "L.attacco.dei.giganti"
@@ -921,7 +1051,7 @@ impl Asked {
             }
             if let Some((title, season, is_part)) = with_season(&words).filter(|_| ctx.anime) {
                 add(title, shared);
-                (part, later) = (part || is_part, later || season > 1 || is_part);
+                (part, later) = (part.or(is_part), later || season > 1 || is_part.is_some());
                 if let Some((asked, _)) = want.as_mut() {
                     let own = seasons.iter_mut().filter(|(s, _)| s == asked);
                     own.for_each(|(s, _)| *s = season);
@@ -986,8 +1116,18 @@ impl Asked {
                 (own_names.iter().map(|n| &n.words)).chain(titles.iter().map(|t| &t.words));
             telling(w) && !same.any(|own| within(own, w))
         });
+        let mut other_names: HashMap<char, Vec<String>> = HashMap::new();
+        for name in others.map(|w| w.concat()) {
+            let same = name
+                .chars()
+                .next()
+                .map(|first| other_names.entry(first).or_default());
+            if let Some(same) = same.filter(|same| !same.contains(&name)) {
+                same.push(name);
+            }
+        }
         Self {
-            other_names: others.map(|w| w.concat()).collect(),
+            other_names,
             titles,
             beginnings,
             years,
@@ -999,6 +1139,7 @@ impl Asked {
             counts_on: ctx.anime || ctx.original_language.as_deref() == Some("japanese"),
             anime: ctx.anime,
             part,
+            part_number: None,
             country: ctx.country.clone(),
             spoken: ctx.original_language.clone(),
             own_names,
@@ -1028,13 +1169,23 @@ impl Asked {
     fn is_seasons_year(&self, got: i32) -> bool {
         (self.aired).is_some_and(|(first, last)| (first..=last).contains(&got))
     }
-    /// Whether any of the years from word `from` on fits; `None` without one. (The episode's own name
-    /// may have one: "To You, in 2000 Years".)
+    /// A year that word `i` tells, unless it belongs to a name: "Blade Runner 2049", or an episode's
+    /// ("To You, in 2000 Years").
+    fn year_told(&self, name: &Text, i: usize) -> Option<i32> {
+        let word = name.word(i);
+        let year = year_of(word)?;
+        let of_title = || {
+            self.titles
+                .iter()
+                .any(|t| t.words.iter().any(|w| w == word))
+        };
+        let own = self.own_words().any(|own| own == word) || !self.year_fits(year) && of_title();
+        (!own).then_some(year)
+    }
+    /// Whether any of the years from word `from` on fits; `None` without one.
     fn years_fit(&self, name: &Text, from: usize) -> Option<bool> {
-        let words = (from..name.len()).map(|i| name.word(i));
-        let own = |word: &&str| self.own_words().any(|own| own == *word);
-        let words = words.filter(|word| !own(word));
-        let mut years = words.filter_map(year_of).peekable();
+        let mut years = (from..name.len()).filter_map(|i| self.year_told(name, i));
+        let mut years = years.by_ref().peekable();
         years.peek()?;
         Some(years.any(|y| self.year_fits(y)))
     }
@@ -1045,11 +1196,16 @@ impl Asked {
     /// Strangers) 2016".
     fn title_at(&self, name: &Text, at: usize) -> Option<usize> {
         let from = name.without_the(at);
-        let says = |t: &&Title| {
-            name.says(from, &t.words) || !self.series() && name.nearly_says(from, &t.words)
+        let slipped = |t: &Title| {
+            let said = !self.series() && name.nearly_says(from, &t.words);
+            said.then_some(from + t.words.len())
         };
-        let here = self.titles.iter().filter(says);
-        here.map(|t| from + t.words.len()).max()
+        let end = |t| Self::end_of(name, from, t).or_else(|| slipped(t));
+        self.titles.iter().filter_map(end).max()
+    }
+    /// Where this title ends if it stands at word `at`.
+    fn end_of(name: &Text, at: usize, t: &Title) -> Option<usize> {
+        name.end_of(at, &t.words, &t.whole)
     }
     /// The word after the title, or all of them, that a name begins with.
     fn after_title(&self, name: &Text) -> Option<usize> {
@@ -1091,6 +1247,12 @@ impl Asked {
         let Some(next) = name.get(at) else {
             return false;
         };
+        // "Il buono, il brutto, il cattivo.mkv": a film's file, where the name is no other film's.
+        // (Without an ending it may be the folder of a series.)
+        let ends = name.len() == at + 1 && name.gap(at).bytes().all(|b| b == b'.');
+        if !self.series() && ends && is_video_ending(next) {
+            return is_dated(at);
+        }
         if let Some(year) = year_of(next) {
             let one = self.series() || !is_span_of_years(name, at);
             return name.len() > at + 1 && self.year_fits(year) && one;
@@ -1101,8 +1263,12 @@ impl Asked {
             return year.is_some_and(|y| !self.years.is_empty() && self.year_fits(y));
         }
         if self.series() {
+            // ("3a Stagione", "Terza stagione"; "Sword Art Online II S02E03")
+            let after = name.word(at + 1);
             if is_season_name(next)
                 || is_episode_name(next)
+                || place(next).is_some() && is_season_name(after)
+                || Self::roman_season(next).is_some() && tells_episode(after)
                 || self.is_own_episode(name, at)
                 || self.numbered_season(name, at).is_some()
             {
@@ -1112,9 +1278,11 @@ impl Asked {
                 return own;
             }
         }
-        // ("The Complete Series")
+        // ("The Complete Series". Of a film "Series" is more of its name: "The Divergent Series:
+        // Insurgent".)
         let tag = name.without_the(at);
-        let release = is_release_word(name.word(tag)) || is_cut(name, tag);
+        let named = !self.series() && name.word(tag) == "series";
+        let release = !named && is_release_word(name.word(tag)) || is_cut(name, tag);
         (release || self.language_then_release(name, at)) && is_dated(at)
     }
     /// "iTALiAN.1080p": a language straight after the title belongs to the release only when
@@ -1156,7 +1324,7 @@ impl Asked {
             let (first, last) = self.numbers_at(name, at)?;
             Some((first..=last).any(|n| self.is_number(n, false) || self.is_number(n, true)))
         };
-        let named = |own: &Name| name.name_at(name.without_the(at), &own.whole);
+        let named = |own: &Name| name.name_end(name.without_the(at), &own.whole).is_some();
         self.series() && (numbered() == Some(true) || self.own_names.iter().any(named))
     }
     fn own_words(&self) -> impl Iterator<Item = &String> {
@@ -1171,13 +1339,17 @@ impl Asked {
     /// to stand apart, or the title may end with it.
     fn numbers_at(&self, name: &Text, at: usize) -> Option<(i64, i64)> {
         let (word, gap) = (name.word(at), name.gap(at));
-        let first = numbered(word).filter(|n| !is_no_episode(*n))?;
+        let first = self.number_of(word).filter(|n| !is_no_episode(*n))?;
         if number(word, 1).is_some() && !gap.contains(" - ") && !gap.contains('#') {
             return None;
         }
         let to = dash(name, at + 1) == Some(true) || name.gap(at + 1).contains('~');
         let end = number(name.word(at + 1), 3).filter(|n| to && *n > first);
         Some((first, end.unwrap_or(first)))
+    }
+    /// The number of an episode: with four digits where a show counts all of them.
+    fn number_of(&self, word: &str) -> Option<i64> {
+        numbered(word).or_else(|| thousand(word).filter(|_| self.counts_on))
     }
     /// The name has one of the titles at word `at`; `strict`: and right after it the film's year.
     fn begins_at(&self, name: &Text, at: usize, strict: bool) -> bool {
@@ -1187,10 +1359,10 @@ impl Asked {
         }
         let named = self.titles.iter().any(|t| {
             let needs_year = (t.needs_year || !self.series() && strict) && dated;
-            let end = at + t.words.len();
-            name.says(at, &t.words) && self.goes_on(name, end, needs_year)
+            let slipped = || !self.series() && name.nearly_says(at, &t.words);
+            Self::end_of(name, at, t).is_some_and(|end| self.goes_on(name, end, needs_year))
                 || self.has_year_in_it(name, at, &t.words)
-                || !self.series() && name.nearly_says(at, &t.words) && self.goes_on(name, end, true)
+                || slipped() && self.goes_on(name, at + t.words.len(), true)
         });
         let begun = |words: &Vec<String>| {
             let end = at + words.len();
@@ -1258,13 +1430,15 @@ impl Asked {
             Some(year) => {
                 self.year_fits(year) && name.len() > end + 1 && !is_span_of_years(name, end)
             }
+            // (Of a film "Series" is more of its name.)
             None => {
-                (is_release_word(word) || is_audio_or_file_word(word))
+                (is_release_word(word) && word != "series" || is_audio_or_file_word(word))
                     && (year_first || self.years_fit(name, end) == Some(true))
             }
         };
-        let whole =
-            |t: &Title| (from..end).any(|i| i + t.words.len() <= end && name.says(i, &t.words));
+        let whole = |t: &Title| {
+            (from..end).any(|i| Self::end_of(name, i, t).is_some_and(|last| last <= end))
+        };
         ends && self.titles.iter().any(whole)
     }
     /// A translated title may come first: "Kód 3 - Code 3 (2024)", "Код 3 / Code 3 (2025)", "Ying
@@ -1362,10 +1536,14 @@ impl Asked {
         // ("Judy.BDRemux.1080p" under "Digger (2026)"). Both may be in one: "Kód 3 - Code 3 (2024)".
         let mut lead = None;
         if !names.file.is_empty() && !self.years.is_empty() {
-            // (An episode's own name may be a year.)
-            let words = (own.start(0)..own.len()).map(|i| own.word(i));
-            let words = words.take_while(|w| !tells_episode(w) && !is_episode_name(w));
-            let mut years = words.skip(1).filter_map(year_of).peekable();
+            // (An episode's own name may be a year, and a film's may have a number like one.)
+            let tells = |i: &usize| {
+                let word = own.word(*i);
+                tells_episode(word) || is_episode_name(word)
+            };
+            let words = (own.start(0)..own.len()).take_while(|i| !tells(i));
+            let years = words.skip(1).filter_map(|i| self.year_told(own, i));
+            let mut years = years.peekable();
             if years.peek().is_some() && !years.any(|y| self.year_fits(y)) {
                 return false;
             }
@@ -1385,9 +1563,57 @@ impl Asked {
     /// of that name it is.
     pub fn lacks_its_year(&self, names: &Names) -> bool {
         let (name, at) = (&names.own, names.own.start(0));
-        let named =
-            |t: &Title| name.says(at, &t.words) && self.goes_on(name, at + t.words.len(), false);
+        let end = |t: &Title| Self::end_of(name, at, t);
+        let named = |t: &Title| end(t).is_some_and(|end| self.goes_on(name, end, false));
         self.years_fit(name, 0).is_none() && self.titles.iter().any(named)
+    }
+    /// The names of a release say no more than an add-on needs to list a link: the title that was
+    /// asked for or the language of the sound ("Original Audio"), and nothing of a file, a year or an
+    /// episode that is another. It is what the add-on takes it for, as nobody else can tell.
+    fn says_nothing(&self, names: &Names) -> bool {
+        let blank = |file: &Text| (0..file.len()).all(|i| is_blank(file.word(i)));
+        if !names.file.is_empty() && !blank(&names.own) {
+            return false;
+        }
+        // (A year is a release's: "Barbie 2023 1080p".)
+        let nothing_told = |line: &Text| {
+            let dated = (0..line.len()).any(|i| self.year_told(line, i).is_some());
+            Told::of(line) == Told::default() && (!dated || self.is_only_title(line))
+        };
+        let mut lines = names.lines.iter().map(|l| &l.0);
+        let Some(first) = lines.next() else {
+            return names
+                .name
+                .lines()
+                .all(|line| nothing_told(&Text::new(line)));
+        };
+        self.is_only_title(first) && lines.all(nothing_told)
+    }
+    /// Nothing but one of the titles, with its year at most, or what the sound is.
+    fn is_only_title(&self, line: &Text) -> bool {
+        let at = line.start(0);
+        let after = self.title_at(line, at).map(|end| {
+            let dated = year_of(line.word(end)).is_some_and(|y| self.year_fits(y));
+            end + usize::from(dated)
+        });
+        let sound = || line.len() > 0 && line.all().all(is_about_sound);
+        after == Some(line.len()) || sound()
+    }
+    /// It goes by a name that is another one's too, and does not say which of them it is.
+    fn is_namesake(&self, names: &Names) -> bool {
+        let (own, at) = (&names.own, names.own.start(0));
+        let mut by = self
+            .titles
+            .iter()
+            .filter(|t| Self::end_of(own, at, t).is_some())
+            .peekable();
+        let told = |t: &Text| self.years_fit(t, 0) == Some(true);
+        self.series()
+            && by.peek().is_some()
+            && by.all(|t| t.shared)
+            && !told(own)
+            && !names.torrent().any(told)
+            && !(at..own.len()).any(|i| self.is_its_country(own, i) == Some(true))
     }
     /// A season follows the title where a film is asked for: "Perfect Strangers Season 2 Complete".
     fn is_series(&self, name: &Text) -> bool {
@@ -1420,16 +1646,18 @@ impl Asked {
         };
         let starts_name =
             |i: usize| starts_part(i) || i > 0 && text.word(i - 1) == "the" && starts_part(i - 1);
-        let mut titles: Vec<&[String]> = (self.titles.iter().map(|t| &t.words[..]))
-            .chain(self.own_names.iter().map(|n| &n.words[..]))
+        let mut titles: Vec<(&[String], &str)> = (self.titles.iter())
+            .map(|t| (&t.words[..], &t.whole[..]))
+            .chain(self.own_names.iter().map(|n| (&n.words[..], &n.whole[..])))
             .collect();
-        titles.sort_by_key(|t| std::cmp::Reverse(t.len()));
-        for title in titles {
+        titles.sort_by_key(|(words, _)| std::cmp::Reverse(words.len()));
+        for (words, whole) in titles {
             let mut i = 0;
-            while i + title.len() <= text.len() {
-                let here = i..i + title.len();
-                let free = !taken[here.clone()].contains(&true);
-                if free && text.says(i, title) && (title.len() > 1 || starts_name(i)) {
+            while i < text.len() {
+                let here = text.end_of(i, words, whole).map(|end| i..end);
+                let free = |here: &std::ops::Range<usize>| !taken[here.clone()].contains(&true);
+                let here = here.filter(|here| free(here) && (here.len() > 1 || starts_name(i)));
+                if let Some(here) = here {
                     let (first, last) = (text.words[here.start], text.words[here.end - 1]);
                     out.push(first.raw.0 as usize..last.raw.1 as usize);
                     i = here.end;
@@ -1446,19 +1674,32 @@ impl Asked {
     // -------------------------------------------------------------- the episode
 
     /// The season some write as a mere number at word `at` after the title, and its episodes:
-    /// "Gomorra 5 Ep 1", "[Group] Show 2 - 05".
+    /// "Gomorra 5 Ep 1", "[Group] Show 2 - 05", "Overlord IV - 05", "Suburra 3x7".
     fn numbered_season(&self, name: &Text, at: usize) -> Option<(i64, i64, i64)> {
         let word = name.word(at);
+        if !self.series() {
+            return None;
+        }
+        if let Some((season, episode)) = short_cross(word) {
+            return Some((season, episode, episode));
+        }
         let apart = word.starts_with('0') || name.gap(at).contains('-');
-        let season = number(word, 2).filter(|_| self.series() && !apart)?;
+        let season = number(word, 2).or_else(|| Self::roman_season(word));
+        let season = season.filter(|_| !apart)?;
         let next = name.word(at + 1);
         if is_episode_name(next) {
             let told = Told::of(name);
-            let (first, last) = told.episode.filter(|_| told.in_front == Some(at))?;
+            let digits = number(word, 2).is_none() || told.in_front == Some(at);
+            let (first, last) = told.episode.filter(|_| digits)?;
             return Some((season, first, last));
         }
         let after = numbered(next).filter(|n| !is_no_episode(*n) && number(next, 1).is_none())?;
         (dash(name, at + 1) == Some(false)).then_some((season, after, after))
+    }
+    /// A season after a title in Roman numerals: "Sword Art Online II".
+    fn roman_season(word: &str) -> Option<i64> {
+        let at = ROMAN.iter().position(|r| *r == word).filter(|at| *at > 0);
+        at.map(|at| at as i64 + 1)
     }
     /// What a name tells, with a season that is a mere number.
     fn told(&self, name: &Text) -> Told {
@@ -1474,6 +1715,18 @@ impl Asked {
     }
     /// What a release tells of what was asked for. `pack`: its label has a season's name.
     pub fn read(&self, names: &Names, pack: bool) -> Reading {
+        let mut told = self.read_names(names, pack);
+        let doubted = matches!(
+            told.refused,
+            Some(Refused::Title | Refused::Film | Refused::Episode)
+        );
+        if doubted && self.says_nothing(names) {
+            (told.refused, told.unnamed) = (None, true);
+        }
+        told.namesake = told.refused.is_none() && self.is_namesake(names);
+        told
+    }
+    fn read_names(&self, names: &Names, pack: bool) -> Reading {
         let Some(want) = self.want else {
             let refused = if names.is_episode() || self.is_series(&names.own) {
                 Some(Refused::Series)
@@ -1502,7 +1755,28 @@ impl Asked {
             refused,
             several,
             episodes,
+            ..Default::default()
         }
+    }
+    /// The second part of a season goes on where the first ended, and no catalogue says where that
+    /// was ("Season 3 Part 2" begins with S03E13). What was offered for the episode tells: the number
+    /// most of the files have, else the lowest.
+    pub fn place_part<'n>(&mut self, offered: impl Iterator<Item = &'n Names<'n>>) {
+        let Some((season, want)) = self.want.filter(|_| self.part.is_some()) else {
+            return;
+        };
+        let mut told: std::collections::BTreeMap<i64, usize> = Default::default();
+        for names in offered {
+            let own = self.told(&names.own);
+            let one = |(s, first, last): &(i64, i64, i64)| *s == season && first == last;
+            for (_, n, _) in own.episodes.iter().filter(|e| one(e) && e.1 > want) {
+                *told.entry(*n).or_default() += 1;
+            }
+        }
+        let most = told
+            .iter()
+            .max_by_key(|(n, files)| (**files, std::cmp::Reverse(**n)));
+        self.part_number = most.map(|(n, _)| *n);
     }
     /// Whether a number is the one of the episode asked for. `season`: its season is told, and it is
     /// this one. Then it counts from its first episode, or on from the show's (anime).
@@ -1514,20 +1788,37 @@ impl Asked {
         if let Some(before) = before.filter(|_| !season) {
             return n == before + want;
         }
+        if self.part.is_some() {
+            let known = self.part_number.filter(|_| season);
+            return known.map_or(n > want, |its| n == its);
+        }
         let beyond = self.count(want_season).is_some_and(|episodes| n > episodes);
         let on = match before {
             Some(before) => before > 0 && n == before + want,
             // (A catalogue of seasons does not say how many episodes came before.)
             None => self.anime,
         };
-        n == want || self.part && n > want || beyond && on
+        n == want || beyond && on
     }
     fn is_the_one(&self, (season, first, last): &(i64, i64, i64)) -> bool {
-        let Some((want_season, want)) = self.want.filter(|w| w.0 == *season) else {
+        let Some((want_season, want)) = self.want else {
             return false;
         };
-        let counted_on = || self.counts_on && first == last && self.is_number(*first, true);
-        want_season == *season && (*first..=*last).contains(&want) || counted_on()
+        let one = first == last && self.counts_on;
+        if want_season != *season {
+            // "One.Piece.S01E1085": more than that season has, so it is the show's.
+            let beyond = self
+                .count(*season)
+                .is_some_and(|episodes| *first > episodes);
+            return one
+                && beyond
+                && self.is_number(*first, false)
+                && self.before(want_season).is_some();
+        }
+        if self.part.is_some() {
+            return (self.part_number).map_or(*last > want, |its| (*first..=*last).contains(&its));
+        }
+        (*first..=*last).contains(&want) || one && self.is_number(*first, true)
     }
     /// The number a file goes by without its season: "Ep 01", "Show - 01v2", "01. Pilot".
     fn numbers_in(&self, names: &Names, told: &Told) -> Option<(i64, i64)> {
@@ -1541,10 +1832,12 @@ impl Asked {
         };
         let in_front = || {
             let at = own.start(0);
-            let n = numbered(own.word(at)).filter(|_| self.title_at(own, at).is_none())?;
+            let n = self
+                .number_of(own.word(at))
+                .filter(|_| self.title_at(own, at).is_none())?;
             (own.len() > at + 1).then_some((n, n))
         };
-        let anywhere = || bare_number(names.file).map(|n| (n, n));
+        let anywhere = || bare_number(names.file, self.counts_on).map(|n| (n, n));
         (told.episode)
             .or_else(after_title)
             .or_else(in_front)
@@ -1566,7 +1859,7 @@ impl Asked {
         // the first of the second is a third's in "Money.Heist.S02E01.We.re.Back".)
         let text = &names.own;
         let its_name = self.has_own_name(text, false);
-        if !its_name && self.other_names.iter().any(|name| text.has_name(name)) {
+        if !its_name && self.names_another(text) {
             return true;
         }
         if !own.episodes.is_empty() {
@@ -1617,11 +1910,28 @@ impl Asked {
             // "Gomorra Stagione Finale Ep 1 (2021)", "Ep 01 - Live Free or Die"
             None => years(text) || names.torrent().any(years) || self.has_own_name(text, true),
         };
-        let fits = (first..=last).any(|n| self.is_number(n, season));
+        // ("Season 3 Part 2 - 01": it counts from there.)
+        let of_part = |i: usize| {
+            let said = matches!(text.word(i), "part" | "cour" | "pt");
+            said && self.part.is_some() && numeral(text.word(i + 1), "part", false) == self.part
+        };
+        let of_part = (0..text.len()).any(of_part);
+        let fits = (first..=last).any(|n| match of_part {
+            true => n == want.1,
+            false => self.is_number(n, season),
+        });
         // One number for several seasons may be that of any, unless the file goes by the title and
         // counts on, or by the episode's name.
         let several = !season && (nearest.is_some() || told().next().is_some());
         !fits || several && !its_name && !self.names(text)
+    }
+    /// It has the name of one of the other episodes.
+    fn names_another(&self, text: &Text) -> bool {
+        (0..text.len()).any(|i| {
+            let first = text.word(i).chars().next();
+            let alike = first.and_then(|first| self.other_names.get(&first));
+            alike.is_some_and(|names| names.iter().any(|n| text.name_end(i, n).is_some()))
+        })
     }
     /// It is obviously a film where an episode is wanted: a year in its name, and no word of a
     /// season, an episode or the day it was on the air.
@@ -1685,6 +1995,59 @@ impl Asked {
     }
 }
 
+/// A word of a file's name that says nothing of what is in it: "master.m3u8", "video.mp4".
+fn is_blank(word: &str) -> bool {
+    matches!(
+        word,
+        "video"
+            | "movie"
+            | "film"
+            | "stream"
+            | "index"
+            | "master"
+            | "main"
+            | "playlist"
+            | "manifest"
+            | "play"
+            | "media"
+            | "hls"
+            | "dash"
+            | "m3u8"
+            | "mpd"
+    ) || is_video_ending(word)
+        || is_release_word(word) && !tells_episode(word)
+}
+/// A word of a link's sound, or of who may hear it: "Original Audio [FREE]", "Áudio Português",
+/// "Türkçe Ses", "Audio Castellano + Subs".
+fn is_about_sound(word: &str) -> bool {
+    matches!(
+        word,
+        "audio"
+            | "original"
+            | "originale"
+            | "sound"
+            | "ses"
+            | "dub"
+            | "dubbed"
+            | "dublado"
+            | "doblado"
+            | "doppiato"
+            | "sub"
+            | "subs"
+            | "subbed"
+            | "subtitles"
+            | "legendado"
+            | "subtitulado"
+            | "and"
+            | "free"
+            | "trial"
+            | "portugues"
+            | "turkce"
+            | "espanol"
+            | "deutsch"
+            | "polski"
+    ) || crate::addons::is_language_word(word)
+}
 /// What word `i` of a name says is none of the episodes: "Extras", "OVA", "NCOP1", "Movie".
 fn is_extra_word(name: &Text, i: usize) -> bool {
     let word = name.word(i);
@@ -1719,7 +2082,7 @@ fn is_added(name: &Text, i: usize) -> bool {
 
 /// Why a release is not what was asked for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Refused {
+pub enum Refused {
     /// It has another title, or none.
     Title,
     /// An episode, where a film is asked for.
@@ -1735,6 +2098,10 @@ pub(super) enum Refused {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Reading {
     pub refused: Option<Refused>,
+    /// Nothing says that it is it, nor that it is not: see [`Asked::says_nothing`].
+    pub unnamed: bool,
+    /// Another series has this name too, and nothing says which of them it is.
+    pub namesake: bool,
     /// Its name is that of several episodes.
     pub several: bool,
     /// For how many episodes the size of the whole counts, where that is known.
@@ -2621,6 +2988,379 @@ mod tests {
         assert_eq!(
             episodes("Breaking.Bad.S01E01.mkv", "Breaking Bad S01E01-04 1080p"),
             Some(4)
+        );
+    }
+
+    #[test]
+    fn a_link_that_names_nothing_is_what_the_add_on_says_it_is() {
+        let nameless = |ctx: &AutoplayContext, file: &str, about: &str| {
+            let told = read(ctx, file, about);
+            assert!(told.refused.is_none() || !told.unnamed);
+            told.unnamed
+        };
+        let film = film(&["Oppenheimer"], 2023, None);
+        let first = breaking_bad((1, 1), "Pilot");
+        // (What web add-ons write.)
+        for about in [
+            "Original Audio\nREAL DEBRID - Notorrent",
+            "Audio Latino [FREE TRIAL] \nVidPlay - Notorrent",
+            "Áudio Português\nVidPlay",
+            "Türkçe Ses\nVidPlay",
+            "",
+        ] {
+            assert!(
+                nameless(&film, "", about) && nameless(&first, "", about),
+                "{about}"
+            );
+        }
+        assert!(nameless(
+            &film,
+            "",
+            "Oppenheimer (2023)\n💾 1.2 GB 🔗 SuperVideo"
+        ));
+        assert!(nameless(&film, "master.m3u8", "Oppenheimer\nBingr · HLS"));
+        assert!(nameless(&first, "index.m3u8", "Breaking Bad\nBingr · HLS"));
+        for (file, about) in [
+            ("", "Judy.BDRemux.1080p"),
+            ("", "Judy"),
+            ("", "OTHER VERSION"),
+            ("", "Original Audio\nBarbie 2023 1080p"),
+            ("", "Oppenheimer (1981)"),
+            ("Judy.mkv", "Original Audio"),
+            ("00002.m2ts", "Oppenheimer"),
+        ] {
+            assert!(!nameless(&film, file, about), "{file} | {about}");
+            assert_eq!(read(&film, file, about).refused, Some(Refused::Title));
+        }
+        // An episode, and which one is not said.
+        assert!(!nameless(&first, "", "Breaking Bad S01E04"));
+    }
+
+    #[test]
+    fn a_films_file_may_be_called_by_its_title_alone() {
+        let titles = [
+            "The Good, the Bad and the Ugly",
+            "Il buono, il brutto, il cattivo",
+        ];
+        takes(
+            &film(&titles, 1966, None),
+            &[
+                ("Il buono, Il brutto, il cattivo.mkv", ""),
+                ("[Group] The Good, the Bad and the Ugly.mkv", ""),
+            ],
+        );
+        takes(
+            &film(&["Your Name.", "Kimi no Na wa."], 2016, None),
+            &[("Kimi no Na wa..mkv", "")],
+        );
+        let mut dune = film(&["Dune"], 2021, None);
+        dune.shared_titles = vec!["Dune".into()];
+        refuses(&dune, Refused::Title, &[("Dune.mkv", "")]);
+        // A folder of the sitcom.
+        let ctx = film(&["Perfect Strangers"], 2016, None);
+        assert!(read(&ctx, "", "Perfect Strangers").unnamed);
+        refuses(&ctx, Refused::Title, &[("Perfect Strangers 720", "")]);
+    }
+
+    #[test]
+    fn a_sequels_number_may_be_written_in_any_way() {
+        for (title, year, files) in [
+            (
+                "Creed II",
+                2018,
+                ["Creed.2.2018.1080p.mkv", "Creed.Two.2018.1080p.mkv"],
+            ),
+            (
+                "Rocky IV",
+                1985,
+                ["Rocky.4.1985.1080p.mkv", "Rocky.IV.1985.1080p.mkv"],
+            ),
+            (
+                "Rocky V",
+                1990,
+                ["Rocky.5.1990.1080p.mkv", "Rocky.V.1990.1080p.mkv"],
+            ),
+            (
+                "The Godfather Part II",
+                1974,
+                [
+                    "The.Godfather.Part.2.1974.1080p.mkv",
+                    "The.Godfather.Pt.II.1974.1080p.mkv",
+                ],
+            ),
+            (
+                "Harry Potter and the Deathly Hallows: Part 2",
+                2011,
+                [
+                    "Harry.Potter.and.the.Deathly.Hallows.Part.II.2011.1080p.mkv",
+                    "Harry.Potter.and.the.Deathly.Hallows.Part.Two.2011.1080p.mkv",
+                ],
+            ),
+            (
+                "Kill Bill: Vol. 2",
+                2004,
+                [
+                    "Kill.Bill.Volume.2.2004.1080p.mkv",
+                    "Kill.Bill.Vol.II.2004.1080p.mkv",
+                ],
+            ),
+        ] {
+            takes(&film(&[title], year, None), &files.map(|f| (f, "")));
+        }
+        refuses(
+            &film(&["Rocky II"], 1979, None),
+            Refused::Title,
+            &[
+                ("Rocky.III.1979.1080p.mkv", ""),
+                ("Rocky.3.1979.1080p.mkv", ""),
+            ],
+        );
+        // Letters that are none.
+        refuses(
+            &film(&["American History X"], 1998, None),
+            Refused::Title,
+            &[("American.History.1998.1080p.mkv", "")],
+        );
+        refuses(
+            &film(&["I, Robot"], 2004, None),
+            Refused::Title,
+            &[("1.Robot.2004.1080p.mkv", "")],
+        );
+    }
+
+    #[test]
+    fn a_season_may_be_a_roman_numeral_or_a_place() {
+        let seasons = [(25, 2012), (24, 2014), (24, 2018), (23, 2020)];
+        let sword = |want| show(&["Sword Art Online"], want, "", &seasons, "Japan");
+        takes(
+            &sword((2, 3)),
+            &[
+                ("[Group] Sword Art Online II - 03 [1080p].mkv", ""),
+                ("Sword.Art.Online.II.S02E03.1080p.mkv", ""),
+                (
+                    "[Erai-raws] Sword Art Online 2nd Season - 03 [1080p].mkv",
+                    "",
+                ),
+            ],
+        );
+        refuses(
+            &sword((1, 3)),
+            Refused::Episode,
+            &[
+                ("[Group] Sword Art Online II - 03 [1080p].mkv", ""),
+                (
+                    "[Erai-raws] Sword Art Online 2nd Season - 03 [1080p].mkv",
+                    "",
+                ),
+            ],
+        );
+        takes(
+            &sword((4, 8)),
+            &[
+                (
+                    "[Erai-raws] Sword Art Online 4th Season - 08 [1080p][Multiple Subtitle].mkv",
+                    "",
+                ),
+                ("Sword.Art.Online.4th.Season.1080p.WEB", ""),
+            ],
+        );
+        takes(
+            &gomorrah((3, 7)),
+            &[
+                ("Gomorra 3a Stagione - 07 - 1080p.mkv", ""),
+                ("Gomorra - Terza stagione - Ep 07 1080p.mkv", ""),
+                ("Gomorra 3a Stagione Completa 1080p ITA", ""),
+                ("Gomorra 3x7 1080p.mkv", ""),
+                ("Gomorra - 3x7.mkv", ""),
+            ],
+        );
+        refuses(
+            &gomorrah((2, 7)),
+            Refused::Episode,
+            &[
+                ("Gomorra - Terza stagione - Ep 07 1080p.mkv", ""),
+                ("Gomorra 3x7 1080p.mkv", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_title_may_be_written_in_one_word() {
+        let police = show(
+            &["Chicago P.D."],
+            (1, 2),
+            "",
+            &[(15, 2014)],
+            "United States",
+        );
+        takes(
+            &police,
+            &[
+                ("Chicago.PD.S01E02.1080p.WEB.h264-GRP.mkv", ""),
+                ("Chicago.P.D.S01E02.1080p.WEB.h264-GRP.mkv", ""),
+            ],
+        );
+        refuses(
+            &police,
+            Refused::Title,
+            &[("Chicago.Fire.S01E02.1080p.mkv", "")],
+        );
+        takes(
+            &show(&["The O.C."], (1, 2), "", &[(27, 2003)], "United States"),
+            &[("The.OC.S01E02.1080p.mkv", "")],
+        );
+        takes(
+            &show(&["M*A*S*H"], (1, 2), "", &[(24, 1972)], "United States"),
+            &[("MASH.S01E02.1080p.mkv", "")],
+        );
+        takes(
+            &film(&["Spider-Man: No Way Home"], 2021, None),
+            &[("Spiderman.No.Way.Home.2021.1080p.mkv", "")],
+        );
+        takes(
+            &film(&["L.A. Confidential"], 1997, None),
+            &[("LA.Confidential.1997.1080p.mkv", "")],
+        );
+    }
+
+    #[test]
+    fn a_long_show_counts_its_episodes_past_a_thousand() {
+        // (One Piece: the twenty-first season has the episodes from 951 on.)
+        let mut ctx = show(&["One Piece"], (21, 135), "", &[(48, 1999); 21], "Japan");
+        ctx.original_language = Some("japanese".into());
+        let mut seasons = vec![(1, 48)];
+        seasons.extend((2..=20).map(|s| (s, 47)));
+        seasons.push((20, 9));
+        seasons.push((21, 197));
+        ctx.seasons = seasons;
+        let before: usize = ctx
+            .seasons
+            .iter()
+            .filter(|(s, _)| *s < 21)
+            .map(|(_, n)| n)
+            .sum();
+        assert_eq!(before, 950);
+        // (One count a season.)
+        ctx.seasons.retain(|(s, n)| !(*s == 20 && *n == 9));
+        ctx.seasons
+            .iter_mut()
+            .filter(|(s, _)| *s == 20)
+            .for_each(|(_, n)| *n = 56);
+        takes(
+            &ctx,
+            &[
+                ("[SubsPlease] One Piece - 1085 (1080p) [F02B9CEE].mkv", ""),
+                ("One.Piece.S01E1085.1080p.CR.WEB-DL.mkv", ""),
+                ("One.Piece.E1085.1080p.WEB.mkv", ""),
+                ("One.Piece.S21E135.1080p.WEB.mkv", ""),
+            ],
+        );
+        refuses(
+            &ctx,
+            Refused::Episode,
+            &[
+                ("[SubsPlease] One Piece - 1086 (1080p) [F02B9CEE].mkv", ""),
+                ("One.Piece.S01E1086.1080p.CR.WEB-DL.mkv", ""),
+                ("One.Piece.S01E07.1080p.mkv", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn numbers_and_letters_of_a_title_are_its_own() {
+        takes(
+            &film(&["Blade Runner 2049"], 2017, None),
+            &[(
+                "Blade Runner 2049 4K2160.www.site.com.mkv",
+                "Blade Runner 2049 [BDremux 1080p][DTS-HD 5.1]",
+            )],
+        );
+        takes(
+            &show(
+                &["Jo Nesbø's Detective Hole"],
+                (1, 2),
+                "",
+                &[(9, 2026)],
+                "Norway",
+            ),
+            &[("Jo.Nesbos.Detective.Hole.S01E02.1080p.mkv", "")],
+        );
+        takes(
+            &film(&["Lux Æterna"], 2019, None),
+            &[("Lux.Aeterna.2019.1080p.mkv", "")],
+        );
+        let told = |name: &str| Told::of(&Text::new(name));
+        let and = told("Suburra Stagione 1 e 2 1080p ITA");
+        assert_eq!((and.seasons, and.episode), (vec![(1, 2)], None));
+        for (name, last) in [
+            ("X.S01E01.E02.1080p", 2),
+            ("X.1x01+02.1080p", 2),
+            ("X S01E01 & E02", 2),
+            ("X.S01E01-E02-E03", 3),
+            ("X.S01E01.5.1", 1),
+        ] {
+            assert_eq!(told(name).episodes, [(1, 1, last)], "{name}");
+        }
+        assert_eq!(told("Suburra - 1x2.mkv").episodes, [(1, 2, 2)]);
+        assert_eq!(told("About Red Cap (1977)"), Told::default());
+        assert_eq!(told("Film.2020.DTS.5x1.1080p"), Told::default());
+        refuses(
+            &film(&["Divergent"], 2014, None),
+            Refused::Title,
+            &[("The.Divergent.Series.Insurgent.2015.1080p.mkv", "")],
+        );
+    }
+
+    #[test]
+    fn a_name_two_shows_have_counts_in_either_language() {
+        let titles = ["Avatar: The Last Airbender", "Avatar - La leggenda di Aang"];
+        let mut ctx = show(&titles, (1, 2), "", &[(8, 2024)], "United States");
+        ctx.shared_titles = titles.map(str::to_owned).to_vec();
+        ctx.shown_title = Some(titles[1].into());
+        let english = "Avatar.The.Last.Airbender.S01E02.1080p.WEB.mkv";
+        let italian = "Avatar.La.leggenda.di.Aang.S01E02.iTA.1080p.WEB.mkv";
+        for file in [english, italian] {
+            let told = read(&ctx, file, "");
+            assert_eq!((told.refused, told.namesake), (None, true), "{file}");
+        }
+        // Its year tells it from the cartoon, or that it is that one.
+        let dated = read(&ctx, "Avatar.The.Last.Airbender.2024.S01E02.1080p.mkv", "");
+        assert_eq!((dated.refused, dated.namesake), (None, false));
+        let cartoon = [("Avatar.The.Last.Airbender.2005.S01E02.1080p.mkv", "")];
+        refuses(&ctx, Refused::Title, &cartoon);
+    }
+
+    #[test]
+    fn what_is_offered_tells_where_a_part_of_a_season_begins() {
+        let mut ctx = film(&["Attack on Titan Season 3 Part 2"], 2019, None);
+        ctx.episode_code = Some((1, 1));
+        ctx.pack_episodes = Some(10);
+        ctx.anime = true;
+        let offered: Vec<Source> = (13..=22)
+            .map(|n| release(&format!("Attack.on.Titan.S03E{n}.1080p.mkv"), ""))
+            .collect();
+        let accepted = |offered: &[Source]| {
+            let mut asked = Asked::new(&ctx);
+            let names: Vec<Names> = offered.iter().map(Names::of).collect();
+            asked.place_part(names.iter());
+            let fits = |n: &&Names| asked.read(n, false).refused.is_none();
+            let kept = names.iter().filter(fits).map(|n| n.file.to_owned());
+            kept.collect::<Vec<_>>()
+        };
+        assert_eq!(accepted(&offered), ["Attack.on.Titan.S03E13.1080p.mkv"]);
+        // Most of what an add-on offers for an episode is that one.
+        let mut mixed = offered.clone();
+        mixed.extend((0..3).map(|_| release("[Group] Attack on Titan S3 - 14.mkv", "")));
+        assert!(accepted(&mixed).iter().all(|f| f.contains("14")));
+        // The first part's are none of them, but some count from where the part begins.
+        let first = [
+            release("Attack.on.Titan.S03E01.1080p.mkv", ""),
+            release("[Group] Attack on Titan S3 - 01.mkv", ""),
+            release("[Group] Attack on Titan Season 3 Part 2 - 01.mkv", ""),
+        ];
+        assert_eq!(
+            accepted(&first),
+            ["[Group] Attack on Titan Season 3 Part 2 - 01.mkv"]
         );
     }
 }

@@ -9,7 +9,7 @@ use crate::{
         appearance::Appearance,
         choices::{ClipChoices, EpisodeChoices, SourceChoices},
         opening::{self, Effort},
-        Lineup, PlayerAction, Session,
+        Lineup, Link, PlayerAction, Session,
     },
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -21,6 +21,8 @@ use std::{
 };
 type Film = Arc<Media>;
 type Films = Vec<Film>;
+/// Home's shelves by their place: the name of each and its titles.
+type Rows = BTreeMap<usize, (String, Films)>;
 mod finder;
 mod going;
 mod places;
@@ -49,17 +51,25 @@ enum Msg {
     /// The episodes the series one follows go on with, for this look at the library.
     NextUp(u64, std::collections::HashMap<String, going::NextUp>),
     Row(u64, usize, String, Films),
+    /// The service of this shelf did not answer: what was there of it stays.
+    RowFailed(u64, usize, String),
     /// The shelves the last launch saved, shown until the live ones arrive.
     SavedRows(u64, Vec<(usize, String, Films)>),
     /// Every live shelf of this load has answered (or failed).
     RowsDone(u64),
-    /// A library reload: which one, the library, the history and the last title played.
-    Library(u64, Films, Vec<backend::Seen>, Option<Film>),
-    Picks(u64, Films, Box<brain::Brain>),
+    /// A library reload: which one, the library, the history and the last title played. None: the
+    /// store could not be read, and what is on screen stays.
+    Library(u64, Option<(Films, Vec<backend::Seen>, Option<Film>)>),
+    /// The films ranked, and the taste that did it; none when it could not.
+    Picks(u64, Option<Box<(Films, brain::Brain)>>),
+    /// The model has read titles that count since: a ranking now says more.
+    PicksRead(u64),
     /// A projection fitted to the titles embedded since that ranking.
     PicksSpace(u64, Box<brain::Space>),
-    MoodApplied(String, Option<Vec<f32>>),
-    /// The catalogs' answer to a search; `true` when TMDB is still being asked.
+    MoodApplied(String, Option<crate::picks_ai::Vector>),
+    /// What the catalogs found so far for a search that goes on.
+    SoFar(u64, Films),
+    /// The catalogs' answer to a search; `true` when TMDB is asked too.
     Results(u64, Result<(Films, Vec<String>), ()>, bool),
     /// What TMDB adds to it.
     Wider(u64, Films),
@@ -75,23 +85,44 @@ enum Msg {
     Update(crate::updater::Release),
     /// Install answered (the desktop app quits instead when the helper took over).
     UpdateDone(Result<crate::updater::Outcome, String>),
+    /// Its file is here, or why it is not.
+    UpdateFetched(Result<crate::updater::Ready, String>),
     /// A `stremio://` or `veylo://` add-on link's manifest, read for the confirmation dialog.
     LinkPreview(String, Result<addons::ManifestPreview, String>),
     /// The add-on from a link was installed (`Ok`) or why not.
     LinkInstalled(String, Result<(), String>),
-    Detail(String, Box<TitleMeta>),
-    Extra(String, Box<Option<backend::Artwork>>),
+    /// A title's details; None when nobody could be asked.
+    Detail(String, Option<Box<TitleMeta>>),
+    /// Pictures for the episodes the catalogue has none for, by their ids.
+    Stills(String, std::collections::HashMap<String, String>),
+    Scores(String, backend::Scores),
+    /// A title's artwork, and whether everybody who has some of it answered.
+    Extra(String, Box<Option<backend::Artwork>>, bool),
     Depth(String, Box<Depth>),
     Similar(String, Films),
-    Sources(u64, Vec<backend::Source>),
+    /// A title's sources to choose from, and the add-ons that did not answer; None: nobody could
+    /// be asked.
+    Sources(u64, Option<(Vec<backend::Source>, Vec<String>)>),
+    /// Those of the add-ons that have answered, while others have not.
+    SourcesSoFar(u64, Vec<backend::Source>),
     /// The source being opened did not play and the title's next one is tried.
     OpeningNext(u64),
     /// The service behind the source chosen has yet to fetch the file: it is asked again.
     StillFetching(u64),
-    Playing(u64, Result<(Box<Session>, Launch), String>),
+    Playing(u64, Result<(Box<Session>, Launch), Refusal>),
+    /// Play found out what a series goes on with: the episode, and its name.
+    Chosen(u64, String, String),
+    /// There is nothing more of the series to play: every episode that is out was seen.
+    NothingNext(u64, Film),
+    /// The episodes of a series that was opened before they were known.
+    Episodes(String, EpisodeChoices),
+    /// The title a link from outside named, or None when nobody knows it.
+    Linked(Option<Film>),
+    /// The add-ons were asked for their manifests at launch: true when their shelves changed.
+    Refreshed(bool),
     /// The theatre's clip can't be played, which says nothing about the title's other clips.
     ClipUnavailable(u64, String),
-    Changed(Film, bool),
+    Changed(Film, Change, bool),
     Forgotten(bool),
     /// The source chosen for the film being opened (its number): what it says of itself.
     Found(u64, String),
@@ -99,7 +130,8 @@ enum Msg {
     Note(&'static str),
     Providers(u64, Vec<addons::Row>),
     ProvidersChecked(u64, Vec<addons::Row>, String),
-    Installed(bool),
+    /// The add-on of this link, typed or pasted, was installed (`Ok`), or why it was not.
+    Installed(String, Result<(), String>),
     BundleExported(Result<(usize, String), String>),
     BundleImported(Result<(usize, usize), String>),
     DirectoryLoaded(Result<Vec<addons::DirectoryEntry>, String>),
@@ -110,8 +142,11 @@ enum Msg {
     // --- per-episode watched state (see `watched.rs`) ---
     /// The series key, the store's watched episodes, and the ticket `Seen::begin` gave.
     Seen(String, HashSet<String>, watched::Ticket),
-    /// Per-episode playback positions `(position_ms, duration_ms, watched)` for the open series.
-    EpisodeProgress(String, std::collections::HashMap<String, (i64, i64, bool)>),
+    /// Where each episode of the open series stands.
+    EpisodeProgress(
+        String,
+        std::collections::HashMap<String, backend::VideoPlace>,
+    ),
     /// Episodes marked in the store: the series key, which, watched or not, whether it
     /// worked, and the write number `Seen::set` gave.
     Marked(String, Vec<String>, bool, bool, u64),
@@ -120,12 +155,22 @@ enum Msg {
 /// source of the same video. Kept in memory only; never logged or shown.
 #[derive(Clone)]
 struct Launch {
-    url: String,
-    /// The sound's own link, when `url` is the picture alone (a YouTube trailer's fallback).
-    audio_url: Option<String>,
-    headers: Vec<(String, String)>,
+    link: Link,
     title: String,
     source: Option<(Film, String)>,
+}
+/// Why nothing plays, and the last of the title's sources that was tried.
+struct Refusal {
+    why: String,
+    reached: Option<usize>,
+}
+impl<T: Into<String>> From<T> for Refusal {
+    fn from(why: T) -> Self {
+        Self {
+            why: why.into(),
+            reached: None,
+        }
+    }
 }
 const STREAMS_ONLY: &str = word!("This source streams only and can\u{2019}t be downloaded.");
 /// What an open needs off the UI thread.
@@ -151,12 +196,10 @@ impl Opener {
         let opened = tokio::task::spawn_blocking(move || {
             let mut launch = launch;
             let mut tried_others = false;
-            let held = lineup.held;
+            let (held, length) = (lineup.held, lineup.length);
             let session = |l: &Launch, source: Option<&backend::Source>, cancel| {
                 let opened = Session::open(
-                    l.url.clone(),
-                    l.audio_url.clone(),
-                    l.headers.clone(),
+                    l.link.clone(),
                     l.title.clone(),
                     l.source.clone(),
                     start,
@@ -166,8 +209,8 @@ impl Opener {
                     cancel,
                 );
                 let mut session = opened?;
-                let notice = source.and_then(|s| session.notice(backend::notice_below(s)));
-                if let Some(notice) = notice {
+                let least = source.map_or(0, backend::notice_below);
+                if let Some(notice) = session.notice(least, length) {
                     return Err(notice.into());
                 }
                 if held {
@@ -181,9 +224,7 @@ impl Opener {
                     &effort,
                     &self.ticket,
                     |source, cancel| {
-                        launch.url = source.url.clone();
-                        launch.audio_url = None;
-                        launch.headers = source.headers.clone();
+                        launch.link = Link::of(source);
                         session(&launch, Some(source), cancel)
                     },
                     Session::audio_tracks,
@@ -194,7 +235,7 @@ impl Opener {
                 ),
                 None => {
                     let source = lineup.sources.current_source();
-                    let source = source.filter(|s| s.url == launch.url);
+                    let source = source.filter(|s| s.url == launch.link.url);
                     opening::open_when_ready(
                         &self.ticket,
                         backend::FETCHING_PAUSE,
@@ -208,15 +249,93 @@ impl Opener {
                     p.set_lineup(lineup);
                     Ok((Box::new(p), launch))
                 }
-                Err(_) if tried_others => Err(tr!("None of the sources tried could be opened.")),
-                Err(e) => Err(opening::reason(&e).unwrap_or(failed)),
+                Err(e) => Err(Refusal {
+                    why: match opening::reason(&e) {
+                        _ if tried_others => tr!("None of the sources tried could be opened."),
+                        said => said.unwrap_or(failed),
+                    }
+                    .into(),
+                    reached: lineup.sources.current(),
+                }),
             }
         })
         .await
-        .unwrap_or(Err(failed));
-        Msg::Playing(id, opened.map_err(Into::into))
+        .unwrap_or_else(|_| Err(failed.into()));
+        Msg::Playing(id, opened)
     }
 }
+/// The episode a series goes on with, as far as that can be told.
+enum Follows {
+    /// This one, and the list it was found in when that is newer than the one there was.
+    Video(String, Option<EpisodeChoices>),
+    /// Every episode that is out was seen.
+    Nothing,
+    /// Nobody could be asked for its episodes.
+    Unknown,
+}
+/// What the series `m` goes on with, by the list at hand; what that one does not know is asked of
+/// the title's add-on, for another episode may have come out since.
+async fn what_follows(m: &Media, at_hand: Option<&EpisodeChoices>) -> Follows {
+    use crate::picks_rules::{goes_on, GoesOn};
+    let seen = backend::watched_episodes(m).await;
+    let now = backend::now_secs();
+    let next = |list: &[backend::Episode]| match goes_on(m, list, &seen, now) {
+        GoesOn::Resume(video) => Some(video),
+        GoesOn::Play { episode, .. } => Some(episode.id.clone()),
+        GoesOn::Done | GoesOn::Unknown => None,
+    };
+    if let Some(video) = next(at_hand.map_or(&[], EpisodeChoices::list)) {
+        return Follows::Video(video, None);
+    }
+    let Ok(meta) = backend::title_meta(m).await else {
+        return Follows::Unknown;
+    };
+    match next(&meta.episodes) {
+        Some(video) => {
+            let list = EpisodeChoices::new(&meta.episodes, &video);
+            Follows::Video(video, Some(list))
+        }
+        None if meta.episodes.is_empty() => Follows::Unknown,
+        None => Follows::Nothing,
+    }
+}
+
+/// What a download of `video` is called beside its title: which episode it is, or a film's year.
+fn download_words(m: &Media, video: &str, page: Option<&TitleMeta>) -> String {
+    if !is_episodic(&m.kind) {
+        return m.year.clone();
+    }
+    let listed = page.and_then(|t| t.episodes.iter().find(|e| e.id == video));
+    let tag = listed
+        .map(backend::Episode::label)
+        .or_else(|| backend::episode_label(video));
+    match (
+        tag,
+        listed.map(|e| e.title.trim()).filter(|t| !t.is_empty()),
+    ) {
+        (Some(tag), Some(title)) => format!("{tag} \u{b7} {title}"),
+        (Some(tag), None) => tag,
+        (None, _) => m.year.clone(),
+    }
+}
+
+/// A file as the player opens it: its path, or for one whose name is in no encoding text can hold
+/// (an old disk's `caf\xe9.mkv`) the system's own name for the file held open.
+fn local_address(path: &std::path::Path) -> Option<String> {
+    if let Some(path) = path.to_str() {
+        return Some(path.to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::IntoRawFd;
+        // Held for as long as the app runs: the player may open it again at any time.
+        let file = std::fs::File::open(path).ok()?.into_raw_fd();
+        Some(format!("/proc/self/fd/{file}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// One YouTube trailer or clip of a title, as the film page lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrailerClip {
@@ -365,12 +484,40 @@ pub(crate) struct Depth {
 /// Everything the free sources know about one film beyond its catalog entry.
 #[derive(Default)]
 pub(crate) struct Extra {
+    /// The critics' scores, and whether they were asked for (a card in Picks shows only these of
+    /// all that `depth` holds).
+    pub scores: Option<backend::Scores>,
+    scored: bool,
     /// Logo, tagline, cast portraits, crew, certificate, trailers, stills. `None` until it
     /// arrives; `Some(None)` when no source knows the title.
     /// Shared, so a frame that draws the film page borrows it instead of copying it.
     pub art: Option<Option<Arc<backend::Artwork>>>,
     pub depth: Option<Arc<Depth>>,
     deep: bool,
+    /// When an answer came that somebody was missing from: it is asked for again after a while.
+    part: Option<Instant>,
+}
+/// How long an answer that lacks something is good for: a service that was down, a set whose
+/// network was still coming up, is no reason to go without a logo until the app ends.
+const ASK_AGAIN: Duration = Duration::from_secs(90);
+impl Extra {
+    fn due(&self, now: Instant) -> bool {
+        (self.part).is_some_and(|at| now.duration_since(at) >= ASK_AGAIN)
+    }
+    /// The artwork sources answered: what they lack this time and had before stays, and so does
+    /// what the slower ones have added since.
+    fn take(&mut self, art: Option<backend::Artwork>) {
+        let had = self.art.take().flatten();
+        let art = match (art, had) {
+            (Some(new), Some(had)) => Some(backend::with_extras(new, Arc::unwrap_or_clone(had))),
+            (new, had) => new.or(had.map(Arc::unwrap_or_clone)),
+        };
+        self.art = Some(art.map(Arc::new));
+    }
+}
+/// How long after the `n`th time in vain the details of the title on the page are asked for again.
+fn ask_again_in(n: u32) -> Duration {
+    Duration::from_secs(60.min(6 << n.min(4)))
 }
 /// What a full artwork cache keeps: the film on the page, and answers still on their way
 /// (dropping those would only ask for the same thing again next frame).
@@ -387,6 +534,46 @@ fn film_key<'a>(buf: &'a mut String, m: &Media) -> &'a str {
 }
 /// Home's place for the "From the archive" shelf, after the catalogues' (at most 16).
 const ARCHIVE_ROW: usize = 90;
+/// One ranking of `rec` (what the store suggests) and `pool` (what the shelves show) by the taste:
+/// the one in use, else as it was written down. No model runs here.
+async fn ranked_picks(
+    library: Films,
+    rec: Films,
+    pool: Films,
+    taste: Option<brain::Brain>,
+    session: u64,
+) -> Option<(Films, brain::Brain)> {
+    let taste = tokio::task::spawn_blocking(move || {
+        let mut taste = taste.unwrap_or_else(|| brain::load(session));
+        taste.refresh_anchors();
+        taste
+    });
+    let mut taste = taste.await.ok()?;
+    if let Some(space) = brain::refresh_space(taste.space.clone(), taste.titles()).await {
+        taste.set_space(Some(space));
+    }
+    let ranked = tokio::task::spawn_blocking(move || {
+        let all = library.iter().chain(&rec).chain(&pool);
+        taste.refresh_items(all.map(|m| &**m));
+        taste.set_facts(brain::facts(library.iter().map(|m| &**m)));
+        let done = library.iter().filter(|m| m.liked != 0 || m.watched);
+        let mut seen: HashSet<String> = done.map(|m| brain::id(m)).collect();
+        let fresh = rec.iter().chain(&pool).filter(|m| m.liked >= 0);
+        let fresh: Films = fresh
+            .filter(|m| seen.insert(brain::id(m)))
+            .cloned()
+            .collect();
+        let mut ranked = taste.ranked(&fresh);
+        ranked.truncate(90);
+        for m in &mut ranked {
+            if let Some(reason) = taste.home_reason(m) {
+                Arc::make_mut(m).reason = reason;
+            }
+        }
+        (ranked, taste)
+    });
+    ranked.await.ok()
+}
 fn films(items: Vec<Media>) -> Films {
     items.into_iter().map(Arc::new).collect()
 }
@@ -435,6 +622,56 @@ fn play_video_ahead(f: &Media) -> Option<String> {
 pub(crate) fn setup_fonts_for_tests(ctx: &egui::Context) {
     view::setup(ctx);
 }
+/// Who has answered the words in Search: nothing found is said once everybody has.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Asked {
+    catalogs: bool,
+    tmdb: bool,
+}
+impl Asked {
+    /// Whether anybody may still bring something to a page with nothing on it. `wider`: TMDB is
+    /// asked too.
+    fn waits(self, wider: bool, empty: bool) -> bool {
+        !self.catalogs || wider && !self.tmdb && empty
+    }
+}
+
+/// How long after a load nobody answered Home is loaded again.
+const NOBODY: Duration = Duration::from_secs(60);
+/// Whether Home is to be loaded again behind what it shows: hours old, or never answered by
+/// anybody (a set whose network was still coming up).
+fn stale(loaded: Option<(Instant, usize)>, now: Instant) -> bool {
+    const OLD: Duration = Duration::from_secs(4 * 3600);
+    loaded.is_some_and(|(at, live)| {
+        now.saturating_duration_since(at) >= if live == 0 { NOBODY } else { OLD }
+    })
+}
+
+/// Home once every service has answered or failed: an `old` shelf no live one replaced is gone
+/// (its catalogue was removed, or is empty now), but one whose service only failed to answer is
+/// there again as it was `before`.
+fn settle(rows: &mut Rows, old: HashSet<usize>, before: &Rows, failed: &[(usize, String)]) {
+    rows.retain(|i, _| !old.contains(i));
+    for (i, name) in failed {
+        if let Some(was) = before.values().find(|(n, _)| n == name) {
+            rows.entry(*i).or_insert_with(|| was.clone());
+        }
+    }
+}
+
+/// How long Picks still waits before it is ranked again, `since` what it is made of last changed;
+/// None: until the shelves have settled, or the film is over (each of them asks for a frame).
+fn rank_wait(since: Duration, rows_done: bool, busy: bool) -> Option<Duration> {
+    /// While shelves are still coming in, one that hangs is not waited for longer than this.
+    const LATE: Duration = Duration::from_secs(6);
+    let wait = if rows_done {
+        Duration::from_millis(330)
+    } else {
+        LATE
+    };
+    (!busy).then(|| wait.saturating_sub(since))
+}
+
 pub(crate) fn is_episodic(kind: &str) -> bool {
     kind == "series" || kind == "anime"
 }
@@ -466,7 +703,7 @@ pub struct App {
     rx: Receiver<Msg>,
     art: art::Cache,
     page: Page,
-    rows: BTreeMap<usize, (String, Films)>,
+    rows: Rows,
     /// What the viewer kept, liked or watched (its revision moves with every change).
     library: Revised<Films>,
     /// Full viewing history with timestamps (newest first) for Library's "This week" & months.
@@ -483,6 +720,7 @@ pub struct App {
     library_order: usize,
     /// Library's lists, kept until what they are made of changes.
     library_lists: Option<Arc<view::collection::LibraryLists>>,
+    downloads: view::collection::DownloadsHere,
     search_films: bool,
     search_short: bool,
     catalog_id: u64,
@@ -553,9 +791,23 @@ pub struct App {
     search_failed_addons: Vec<String>,
     /// Keyboard shortcuts overlay (`?` or top-bar Keyboard orb).
     shortcuts_open: bool,
+    /// Words opened in full over the page.
+    in_full: Option<view::InFull>,
+    /// How much of the window the on-screen keyboard covered last frame.
+    keyboard: f32,
+    /// A text field had the focus in the frame before.
+    typed: bool,
+    /// The number of this visit of a title's page: each has its own place on it.
+    visit: u64,
+    /// The pages' pictures were let go for the film that plays.
+    rested: bool,
     /// Available app update from GitHub public releases, and where its pill is.
     update: Option<crate::updater::Release>,
     update_step: crate::updater::Step,
+    /// The update that waits until no film is on.
+    update_ready: Option<crate::updater::Ready>,
+    /// The version that was put in place last time and did not start.
+    update_failed: Option<String>,
     /// An add-on link Veylo was opened with, waiting for the viewer to confirm.
     addon_link: Option<view::addon_link::AddonLink>,
     rank_id: u64,
@@ -565,6 +817,8 @@ pub struct App {
     launch: Option<Launch>,
     /// Picture levels and caption style, kept from one session to the next.
     look: Appearance,
+    /// How loud the player was left, and whether it was muted.
+    loudness: Option<(f64, bool)>,
     /// The in-app trailer theatre, while a title's trailers are loading, failed or playing.
     theatre: Option<Theatre>,
     opening: bool,
@@ -575,6 +829,10 @@ pub struct App {
     open_ticket: OpenTicket,
     source_id: u64,
     sources: Option<(String, Option<Vec<backend::Source>>)>,
+    /// Some add-ons have yet to answer.
+    more_sources: bool,
+    /// Who did not answer when those were asked for (none named: nobody could be asked).
+    silent: Option<Vec<String>>,
     play_id: u64,
     hardware: bool,
     link: String,
@@ -582,8 +840,13 @@ pub struct App {
     directory_entries: Vec<addons::DirectoryEntry>,
     path: String,
     history: backend::History,
+    /// The ranking under way, and whether another was asked for meanwhile.
     ranking: Option<tokio::task::JoinHandle<()>>,
-    pending: HashSet<String>,
+    rank_again: bool,
+    /// What the last one still does behind the screen (see `rank`).
+    warming: Option<tokio::task::JoinHandle<()>>,
+    /// The titles a change of which is being stored, and what else was asked of them meanwhile.
+    pending: std::collections::HashMap<String, std::collections::VecDeque<Change>>,
     filter: usize,
     channel: Option<usize>,
     reduce_motion: bool,
@@ -596,6 +859,9 @@ pub struct App {
     /// Home has loaded since launch.
     saved_rows: HashSet<usize>,
     live_rows: usize,
+    /// What Home showed when this load began, and the shelves whose service did not answer it.
+    before: Rows,
+    failed_rows: Vec<(usize, String)>,
     /// The Home load under way (aborted when another replaces it).
     shelf_load: Option<tokio::task::JoinHandle<()>>,
     rows_done: bool,
@@ -604,8 +870,23 @@ pub struct App {
     anchor: Option<Film>,
     /// Watched episodes of the series on the page.
     seen: watched::Seen,
-    /// Per-episode playback map `(position_ms, duration_ms, watched)` for the open series.
-    episode_progress: (String, std::collections::HashMap<String, (i64, i64, bool)>),
+    /// The series marked as watched with one press in this run, and what of them had been before.
+    marked_whole: std::collections::HashMap<String, HashSet<String>>,
+    /// Where each episode of the open series stands.
+    episode_progress: (
+        String,
+        std::collections::HashMap<String, backend::VideoPlace>,
+    ),
+    /// The episodes that came for a video before its player did.
+    late_episodes: Option<(String, EpisodeChoices)>,
+    /// How often the details of the title on the page were asked for in vain.
+    unanswered: u32,
+    /// The last load of the shelves: when it was over, and how many of them answered.
+    loaded: Option<(Instant, usize)>,
+    /// The add-ons were asked for their manifests once in this launch.
+    asked_addons: bool,
+    /// Who has answered the search on its way.
+    asked: Asked,
     /// Account & Sync state (Google Sign-In, QR phone-link, E2EE recovery key).
     account: crate::account::AccountState,
     /// Touch scrolling on the pages (see `touch`).
@@ -618,12 +899,15 @@ pub struct App {
     spoken: crate::lang::Lang,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        presenter: crate::presenter::VideoPresenter,
+    ) -> Self {
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::instance::open();
         view::setup(&cc.egui_ctx);
         let (tx, rx) = crossbeam_channel::unbounded();
         let jobs = Jobs(tx, cc.egui_ctx.clone());
-        // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
-        let presenter = crate::presenter::VideoPresenter::init(cc);
         #[cfg(target_os = "android")]
         {
             crate::video_layer_android::init(&cc.egui_ctx);
@@ -651,8 +935,9 @@ impl App {
             last_played: None,
             picks_saved_only: false,
             library_query: String::new(),
-            library_order: 0,
+            library_order: backend::shared_settings().library_order,
             library_lists: None,
+            downloads: Default::default(),
             search_films: false,
             search_short: false,
             catalog_id: 0,
@@ -660,9 +945,7 @@ impl App {
             accent: crate::light::LAMP,
             wash: None,
             picks: vec![],
-            duel: view::discovery::Duel::with_hide_watched(
-                backend::load_settings().picks_hide_watched,
-            ),
+            duel: Default::default(),
             reading: Default::default(),
             brain: None,
             picks_session: brain::new_night(),
@@ -701,14 +984,22 @@ impl App {
             search_debounce: None,
             search_failed_addons: vec![],
             shortcuts_open: false,
+            in_full: None,
+            keyboard: 0.,
+            typed: false,
+            visit: 0,
+            rested: false,
             update: None,
             update_step: crate::updater::Step::Offer,
-            addon_link: crate::take_launch_link().map(view::addon_link::AddonLink::new),
+            update_ready: None,
+            update_failed: crate::updater::came_back(),
+            addon_link: None,
             rank_id: 0,
             toast: None,
             player: None,
             launch: None,
-            look: Appearance::default(),
+            look: Appearance::from_settings(&backend::load_settings()),
+            loudness: None,
             theatre: None,
             opening: false,
             opening_next: false,
@@ -716,6 +1007,8 @@ impl App {
             open_ticket: OpenTicket::default(),
             source_id: 0,
             sources: None,
+            more_sources: false,
+            silent: None,
             play_id: 0,
             hardware: backend::load_settings().hwdec_mode != "no",
             link: String::new(),
@@ -724,6 +1017,8 @@ impl App {
             path: String::new(),
             history: backend::load_history(),
             ranking: None,
+            rank_again: false,
+            warming: None,
             pending: Default::default(),
             filter: 0,
             channel: None,
@@ -736,28 +1031,39 @@ impl App {
             loading_since: Instant::now(),
             saved_rows: HashSet::new(),
             live_rows: 0,
+            before: Rows::new(),
+            failed_rows: vec![],
             shelf_load: None,
             rows_done: false,
             home_loaded: false,
             selection: None,
             anchor: None,
             seen: Default::default(),
+            marked_whole: Default::default(),
             episode_progress: (String::new(), Default::default()),
+            late_episodes: None,
+            unanswered: 0,
+            loaded: None,
+            asked_addons: false,
+            asked: Asked::default(),
             account: crate::account::AccountState::new(&cc.egui_ctx),
             touch: Default::default(),
             wheel: Default::default(),
             tv: Default::default(),
             spoken: crate::lang::current(),
         };
-        if let Some(path) = std::env::args()
+        // (Any name a file may have, in whatever encoding.)
+        if let Some(path) = std::env::args_os()
             .nth(1)
-            .filter(|s| std::path::Path::new(s).is_file())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
         {
-            a.local(path);
+            a.local(&path);
         }
         backend::resume_downloads();
         backend::learn_decoders();
         a.refresh();
+        a.take_link();
         // The search index is made ready once Home has had the processor to itself.
         if let Ok(runtime) = backend::runtime() {
             runtime.spawn(async {
@@ -787,7 +1093,57 @@ impl App {
         }
         a
     }
+    /// The link Veylo was opened with, or that reached it while it runs; not over another one that
+    /// is still being asked about.
+    fn take_link(&mut self) {
+        if self.addon_link.is_none() {
+            if let Some(link) = crate::take_launch_link() {
+                self.follow_link(link);
+            }
+        }
+    }
+    /// What a link from outside asks for.
+    fn follow_link(&mut self, link: addons::Link) {
+        match link {
+            addons::Link::Addon(url) => {
+                self.addon_link = Some(view::addon_link::AddonLink::new(url));
+            }
+            addons::Link::Title(kind, id) => self.jobs.run(async move {
+                Msg::Linked(backend::title_by_id(&kind, &id).await.map(Arc::new))
+            }),
+            addons::Link::Search(words) => {
+                self.nav(Page::Search);
+                self.query = words;
+                self.search();
+            }
+        }
+    }
+    /// Home is old, or nobody answered when it was loaded: its shelves are asked for again behind
+    /// the ones on show. What the viewer chose on them (a mood, the film on the stage) stays.
+    fn freshen(&mut self) {
+        let away = self.player.is_some() || self.opening || self.shelf_load_runs();
+        if !away && stale(self.loaded, Instant::now()) {
+            self.loaded = None;
+            self.load_shelves();
+            self.reload_library();
+        }
+    }
+    fn shelf_load_runs(&self) -> bool {
+        !self.rows_done
+    }
     fn refresh(&mut self) {
+        self.channel = None;
+        self.programme = None;
+        self.selection = None;
+        self.picks.clear();
+        // (The same night: what was said and kept in Picks stays.)
+        self.feature = 0;
+        self.drop_ranking();
+        self.load_shelves();
+        self.reload_library();
+    }
+    /// Asks for every shelf of Home.
+    fn load_shelves(&mut self) {
         self.loading_since = Instant::now();
         self.catalog_id += 1;
         let generation = self.catalog_id;
@@ -795,6 +1151,8 @@ impl App {
         // when every catalogue has: see `RowsDone`), so Home does not go blank on a provider
         // change or an account sync.
         self.saved_rows = self.rows.keys().copied().collect();
+        self.before = self.rows.clone();
+        self.failed_rows.clear();
         self.live_rows = 0;
         self.rows_done = false;
         // Until a live Home has loaded (an account sync can start a second load at launch), the
@@ -811,19 +1169,6 @@ impl App {
                 Msg::SavedRows(generation, rows)
             });
         }
-        self.channel = None;
-        self.programme = None;
-        self.selection = None;
-        self.picks.clear();
-        // The same night: the moods stay on (the taste reloaded below keeps them too).
-        self.duel.restart();
-        self.feature = 0;
-        self.rank_id += 1;
-        if let Some(task) = self.ranking.take() {
-            task.abort();
-        }
-        self.rank_at = None;
-        self.reload_library();
         self.jobs
             .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
         let jobs = self.jobs.clone();
@@ -870,11 +1215,14 @@ impl App {
                         };
                         Some(permit)
                     };
-                    if let Ok(mut items) = backend::catalog(row).await {
-                        items.truncate(50);
-                        if !items.is_empty() {
-                            j.post(Msg::Row(generation, i, name, films(items)));
+                    match backend::catalog(row).await {
+                        Ok(mut items) => {
+                            items.truncate(50);
+                            if !items.is_empty() {
+                                j.post(Msg::Row(generation, i, name, films(items)));
+                            }
                         }
+                        Err(_) => j.post(Msg::RowFailed(generation, i, name)),
                     }
                 });
             }
@@ -893,27 +1241,47 @@ impl App {
         self.answer = Default::default();
         self.staged = Default::default();
         backend::forget_worded();
+        self.look_up();
         if let Some(m) = self.detail.clone() {
-            self.jobs.run(async move {
-                let meta = backend::title_meta(&m).await.unwrap_or_default();
-                Msg::Detail(m.key(), Box::new(meta))
-            });
+            self.ask_details(m, Duration::ZERO);
         }
+    }
+    /// The words typed have their whole answer on the page.
+    fn answered_whole(&self) -> bool {
+        self.asked.catalogs && self.submitted == self.query.trim()
+    }
+    /// Asks for the details of `m`, after a while.
+    fn ask_details(&self, m: Film, after: Duration) {
+        self.jobs.run(async move {
+            tokio::time::sleep(after).await;
+            Msg::Detail(m.key(), backend::title_meta(&m).await.ok().map(Box::new))
+        });
     }
     fn reload_library(&self) {
         let asked = self.library_asked.get() + 1;
         self.library_asked.set(asked);
         self.jobs.run(async move {
             backend::flush_progress().await;
-            let (library, history) = tokio::join!(backend::library(), backend::viewing_history(),);
-            let history = history.unwrap_or_default();
-            let last_played = history.first().map(|s| Arc::new(s.media.clone()));
-            Msg::Library(
-                asked,
-                films(library.unwrap_or_default()),
-                history,
-                last_played,
-            )
+            let read = tokio::join!(backend::library(), backend::viewing_history());
+            let (Ok(library), Ok(mut history)) = read else {
+                return Msg::Library(asked, None);
+            };
+            let library = films(library);
+            // One copy of each title is held, the library's: the history says when.
+            let kept: std::collections::HashMap<_, _> = library
+                .iter()
+                .map(|m| ((m.kind.as_str(), m.id.as_str()), m))
+                .collect();
+            for s in &mut history {
+                let own = kept.get(&(s.media.kind.as_str(), s.media.id.as_str()));
+                if let Some(own) = own.copied().cloned() {
+                    s.media = own;
+                }
+            }
+            // (Marking something watched is not playing it.)
+            let last = history.iter().filter(|s| s.played > 0);
+            let last_played = last.max_by_key(|s| s.played).map(|s| s.media.clone());
+            Msg::Library(asked, Some((library, history, last_played)))
         });
     }
     /// A library reload asked for earlier is still out.
@@ -925,99 +1293,73 @@ impl App {
         self.jobs
             .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
     }
+    /// The ranking under way, and what the last one still does, are of use to nobody any more.
+    fn drop_ranking(&mut self) {
+        self.rank_id += 1;
+        for task in [self.ranking.take(), self.warming.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+        self.rank_at = None;
+        self.rank_again = false;
+    }
+    /// Ranks Picks anew. One ranking at a time: what is asked for meanwhile comes right after it,
+    /// for a ranking under way cannot be stopped, only left to work for nobody.
     fn rank(&mut self) {
+        if self.ranking.is_some() {
+            self.rank_again = true;
+            return;
+        }
+        if let Some(task) = self.warming.take() {
+            task.abort();
+        }
         self.rank_id += 1;
         let id = self.rank_id;
-        let library = self.library.clone();
+        let library: Films = self.library.iter().cloned().collect();
         let pool: Films = self
             .rows
             .values()
             .flat_map(|(_, list)| list.iter().take(32).cloned())
             .collect();
-        if let Some(old) = self.ranking.take() {
-            old.abort();
-        }
-        let session = self.picks_session;
+        let (session, taste) = (self.picks_session, self.brain.clone());
         let jobs = self.jobs.clone();
         self.ranking = Some(backend::runtime().unwrap().spawn(async move {
             let rec = films(backend::picks().await.map(|p| p.items).unwrap_or_default());
-            // Warm a bounded portion of the recommendation pool. Reuse cached
-            // vectors, and never run model inference on the event loop. The rest of the pool
-            // follows below, once this ranking is on screen.
-            let has_taste = library.iter().any(|m| m.liked != 0 || m.watched);
-            if has_taste {
-                for m in library
-                    .iter()
-                    .filter(|m| m.liked != 0 || m.watched)
-                    .take(16)
-                    .chain(pool.iter().take(32))
-                {
-                    if crate::picks_ai::failed() {
-                        break;
-                    }
-                    let _ = crate::picks_ai::embed(m).await;
-                }
-            }
-            let anchors = if crate::picks_ai::failed() {
-                Vec::new()
-            } else {
-                brain::anchors().await
-            };
-            let Ok(mut taste) = tokio::task::spawn_blocking(move || brain::load(session)).await
-            else {
+            let made =
+                ranked_picks(library.clone(), rec.clone(), pool.clone(), taste, session).await;
+            let known = made
+                .as_ref()
+                .map(|(_, taste)| (taste.space.clone(), taste.titles()));
+            jobs.post(Msg::Picks(id, made.map(Box::new)));
+            // The model reads behind the screen (see `picks_ai::warm`), first what the taste is
+            // made of and the top of each shelf: with those read the ranking is worth making
+            // again. A title without an embedding follows no mood; what else is read counts from
+            // the next vote, mood or ranking on, and the films on screen stay where they are.
+            let tv = crate::is_tv();
+            let says = |m: &&Film| brain::says(m);
+            if tv && !library.iter().any(|m| brain::says(m)) {
                 return;
-            };
-            if !anchors.is_empty() {
-                taste.set_anchors(anchors);
             }
-            if let Some(space) =
-                brain::refresh_space(taste.space.clone(), taste.item_embeddings()).await
-            {
-                taste.set_space(Some(space));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let first = library.iter().filter(says).take(16);
+            let first: Films = first.chain(pool.iter().take(32)).cloned().collect();
+            if crate::picks_ai::warm(first, 48).await > 0 {
+                jobs.post(Msg::PicksRead(id));
+                return;
             }
-            let kept = library
-                .iter()
-                .filter(|m| m.liked != 0 || m.watched || m.saved);
+            // (A television has no moods to tap.)
+            if !tv {
+                crate::picks_ai::warm_moods().await;
+            }
+            let kept = library.iter().filter(says);
             let rest: Films = kept.chain(&rec).chain(&pool).cloned().collect();
-            let Ok((ranked, taste)) = tokio::task::spawn_blocking(move || {
-                let lib: Vec<_> = library.iter().map(|m| (**m).clone()).collect();
-                taste.refresh_items(lib.iter().chain(rec.iter().chain(&pool).map(|m| &**m)));
-                taste.set_facts(brain::facts(&lib));
-                let mut seen: HashSet<_> = lib
-                    .iter()
-                    .filter(|m| m.liked != 0 || m.watched)
-                    .map(|m| (m.kind.clone(), m.id.clone()))
-                    .collect();
-                let candidates: Vec<_> = rec
-                    .iter()
-                    .chain(&pool)
-                    .map(|m| (**m).clone())
-                    .filter(|m| m.liked >= 0 && seen.insert((m.kind.clone(), m.id.clone())))
-                    .collect();
-                let mut ranked = taste.ranked(&candidates);
-                ranked.truncate(90);
-                for m in &mut ranked {
-                    if let Some(reason) = taste.home_reason(m) {
-                        m.reason = reason;
-                    }
-                }
-                (films(ranked), taste)
-            })
-            .await
-            else {
-                return;
-            };
-            let space = taste.space.clone();
-            jobs.post(Msg::Picks(id, ranked, Box::new(taste)));
-            // A title without an embedding follows no mood. What is embedded here counts from
-            // the next vote, mood or ranking on; the films on screen stay where they are.
-            if has_taste || !crate::is_tv() {
-                crate::picks_ai::warm(rest).await;
-            }
-            // Moods need a projection fitted to all that: at once where there are moods to tap
-            // (a television has none), else at the next ranking.
-            if !crate::is_tv() {
-                if let Some(space) = brain::refresh_space(space, Vec::new()).await {
+            crate::picks_ai::warm(rest, if tv { 32 } else { 240 }).await;
+            // Moods need a projection fitted to all that: at once where there are moods to tap,
+            // else at the next ranking.
+            if let Some((space, titles)) = known.filter(|_| !tv) {
+                if let Some(space) = brain::refresh_space(space, titles).await {
                     jobs.post(Msg::PicksSpace(id, Box::new(space)));
                 }
             }
@@ -1029,7 +1371,7 @@ impl App {
         match self.brain.as_mut() {
             Some(b) => {
                 let event = b.take(&lesson);
-                brain::persist(b, Some(&event));
+                brain::persist(b, &event);
             }
             None => self.untaught.push((self.picks_session, lesson)),
         }
@@ -1041,14 +1383,17 @@ impl App {
     fn has_addon_updates(&self) -> bool {
         self.providers.iter().any(|r| r.update.is_some())
     }
+    /// Nothing is synced until this is settled: the key is missing, or whose library is here is
+    /// still to be said.
     fn has_account_attention(&self) -> bool {
-        self.account.snap.key_needed
+        self.account.snap.key_needed || self.account.snap.library_question
     }
     fn has_app_update(&self) -> bool {
         self.update.is_some()
     }
-    /// Android hands two things over through the activity: an add-on link that reaches the
-    /// running app, and an installer that refused an update after the hand-off. Asked when the
+    /// Android hands three things over through the activity: an add-on link that reaches the
+    /// running app, a file that was picked, and an installer that refused an update after the
+    /// hand-off. Asked when the
     /// window regains focus (back from the installer or a browser) and every few seconds of frames.
     #[cfg(target_os = "android")]
     fn poll_android(&mut self, ctx: &Context) {
@@ -1065,10 +1410,9 @@ impl App {
         }
         *last = Some(Instant::now());
         drop(last);
-        if self.addon_link.is_none() {
-            if let Some(url) = crate::take_launch_link() {
-                self.addon_link = Some(view::addon_link::AddonLink::new(url));
-            }
+        self.take_link();
+        if let Some(path) = crate::android::picked_file() {
+            self.import_history(path);
         }
         // Test builds only: `veylo://debug-play?url=...` opens one stream in the player.
         if let Some(target) = crate::video_layer_android::take_debug_play() {
@@ -1076,8 +1420,8 @@ impl App {
         }
         use crate::updater::Step;
         if self.update.is_some() && matches!(self.update_step, Step::Working | Step::Later) {
-            if let Some(error) = crate::android::update_error() {
-                self.update_step = Step::Failed(error);
+            if let Some(end) = crate::android::update_error() {
+                self.update_step = end.map_or(Step::Offer, Step::Failed);
             }
         }
     }
@@ -1097,16 +1441,35 @@ impl App {
         let Some(release) = self.update.clone() else {
             return;
         };
-        if self.update_step == crate::updater::Step::Working {
+        if self.update_step == crate::updater::Step::Working || cfg!(feature = "webos") {
             return;
+        }
+        if let Some(ready) = self.update_ready.take() {
+            return self.apply_update(ready);
         }
         self.update_step = crate::updater::Step::Working;
         self.jobs.run(async move {
-            Msg::UpdateDone(
-                crate::updater::install(release)
-                    .await
-                    .map_err(|e| backend::redact_diagnostic(&e.to_string())),
-            )
+            let fetched = crate::updater::fetch(release).await;
+            Msg::UpdateFetched(fetched.map_err(|e| backend::redact_diagnostic(&e.to_string())))
+        });
+    }
+    /// The update is here. It closes Veylo (or covers it with the installer's question), so one that
+    /// comes during a film waits: until its button is pressed, or Veylo is closed.
+    fn update_fetched(&mut self, fetched: Result<crate::updater::Ready, String>) {
+        match fetched {
+            Ok(ready) if self.player.is_some() || self.opening => {
+                self.update_step = crate::updater::Step::Ready;
+                self.update_ready = Some(ready);
+            }
+            Ok(ready) => self.apply_update(ready),
+            Err(why) => self.update_step = crate::updater::Step::Failed(why),
+        }
+    }
+    fn apply_update(&mut self, ready: crate::updater::Ready) {
+        self.update_step = crate::updater::Step::Working;
+        self.jobs.run(async move {
+            let applied = crate::updater::apply(ready).await;
+            Msg::UpdateDone(applied.map_err(|e| backend::redact_diagnostic(&e.to_string())))
         });
     }
     fn has_settings_dot(&self) -> bool {
@@ -1130,13 +1493,24 @@ impl App {
             return;
         }
         self.look_up();
+        self.asked = Asked::default();
+        // One letter names nothing, and on a television each letter is a pause in the typing: the
+        // index inside the app has an answer to it, the add-ons are not asked.
+        if query.chars().count() < 2 && !self.vibe {
+            self.submitted = query;
+            self.asked.catalogs = true;
+            self.searching = false;
+            return;
+        }
         // Keep stale results visible (dimmed) while refining a live query; only replace
         // them when the new answer lands.
         self.searching = true;
         if record_history {
-            backend::remember_query(&mut self.history, &query);
+            backend::remember_query(&mut self.history, &query, self.vibe);
         }
         let vibe = self.vibe;
+        // (Worked out with the index's answer to these words, when that one is here.)
+        let beyond = self.beyond(&query);
         let jobs = self.jobs.clone();
         self.search_job = Some(backend::runtime().unwrap().spawn(async move {
             let mut wider = false;
@@ -1144,43 +1518,62 @@ impl App {
                 // The model on this device reads English: a prompt of ours goes to it in English.
                 backend::semantic_search(crate::lang::english(&query).to_owned())
                     .await
-                    .map(|list| (films(list), Vec::new()))
+                    .map(|list| (list, Vec::new()))
             } else {
-                let words = query.clone();
-                let beyond = tokio::task::spawn_blocking(move || finder::Beyond::of(&words))
-                    .await
-                    .unwrap_or_default();
+                let beyond = match beyond {
+                    Some(known) => known,
+                    None => {
+                        let words = query.clone();
+                        tokio::task::spawn_blocking(move || finder::Beyond::typed(&words))
+                            .await
+                            .unwrap_or_default()
+                    }
+                };
                 wider = beyond.unsure;
+                // Slower than the catalogs, so their answer does not wait for it; given up with
+                // this search, as everything in here is.
+                let mut beside = tokio::task::JoinSet::new();
                 if wider {
-                    // Slower than the catalogs, so their answer does not wait for it.
                     let (jobs, words) = (jobs.clone(), query.clone());
-                    tokio::spawn(async move {
+                    beside.spawn(async move {
                         let more = films(backend::tmdb_search(words).await);
                         jobs.post(Msg::Wider(id, more));
                     });
                 }
-                let mut answer = backend::search(query.clone()).await;
+                let ranked = {
+                    let query = query.clone();
+                    move |results| -> Films {
+                        let ranked = backend::rank_search_results(&query, results);
+                        ranked.into_iter().map(|(_, m)| Arc::new(m)).collect()
+                    }
+                };
+                // Each add-on's titles are shown as they come.
+                let so_far = || {
+                    let (jobs, ranked) = (jobs.clone(), ranked.clone());
+                    move |some: backend::SearchOutcome| {
+                        jobs.post(Msg::SoFar(id, ranked(some.results)));
+                    }
+                };
+                let mut answer = backend::search(query.clone(), so_far()).await;
                 // A misspelt name means nothing to a catalog: it is asked for the right one.
                 if let Some(read) = beyond.read_as {
                     if answer.as_ref().is_ok_and(|a| a.results.is_empty()) {
-                        answer = backend::search(read).await;
+                        answer = backend::search(read, so_far()).await;
                     }
                 }
-                answer.map(|r| {
-                    let failed = r.failed;
-                    let ranked: Vec<Media> = backend::rank_search_results(&query, r.results)
-                        .into_iter()
-                        .map(|(_, m)| m)
-                        .collect();
-                    (films(ranked), failed)
-                })
+                let answer = answer.map(|r| (ranked(r.results), r.failed));
+                jobs.post(Msg::Results(id, answer.map_err(|_| ()), wider));
+                while beside.join_next().await.is_some() {}
+                return;
             };
             jobs.post(Msg::Results(id, result.map_err(|_| ()), wider));
         }));
     }
     fn open(&mut self, m: Film) {
-        self.wheel.reset();
+        self.settle_page();
+        self.visit += 1;
         if self.page == Page::Search {
+            self.keep_words();
             backend::remember_item(&mut self.history, &m);
         }
         self.sources = None;
@@ -1189,6 +1582,7 @@ impl App {
         self.similar = Default::default();
         self.detail = Some(m.clone());
         self.jump_episodes = false;
+        self.unanswered = 0;
         self.load_seen();
         // With browsing prefetch on (Settings), the add-ons are asked for what Play would play
         // now, so Play joins a list already on its way.
@@ -1199,15 +1593,12 @@ impl App {
             let film = m.clone();
             rt.spawn(async move { backend::learn_localized_titles(&film).await });
         }
-        let n = m.clone();
+        self.ask_details(m.clone(), Duration::ZERO);
+        // (What was disliked is known here: the store is not read through for it.)
+        let disliked = backend::disliked_among(self.library.iter().map(|m| &**m));
         self.jobs.run(async move {
-            Msg::Detail(
-                n.key(),
-                Box::new(backend::title_meta(&n).await.unwrap_or_default()),
-            )
+            Msg::Similar(m.key(), films(backend::similar_titles(&m, &disliked).await))
         });
-        self.jobs
-            .run(async move { Msg::Similar(m.key(), films(backend::similar_titles(&m).await)) });
     }
     /// Call each frame a poster is under the hand or the remote: once it has rested there for
     /// [`DWELL`], its page's details and artwork are fetched ahead, so opening it paints at once.
@@ -1229,11 +1620,18 @@ impl App {
             let kept = backend::cached_title_meta(m).map(Arc::new);
             self.staged = (m.key(), kept.clone());
             if kept.is_none() {
-                let m = m.clone();
-                self.jobs.run(async move {
-                    let meta = backend::title_meta(&m).await.unwrap_or_default();
-                    Msg::Stage(m.key(), Box::new(meta))
-                });
+                let (jobs, m) = (self.jobs.clone(), m.clone());
+                if let Ok(runtime) = backend::runtime() {
+                    runtime.spawn(async move {
+                        // (Nobody there: once or twice more, for a set that is just waking up.)
+                        for pause in [0, 4, 20] {
+                            tokio::time::sleep(Duration::from_secs(pause)).await;
+                            if let Ok(meta) = backend::title_meta(&m).await {
+                                return jobs.post(Msg::Stage(m.key(), Box::new(meta)));
+                            }
+                        }
+                    });
+                }
             }
         }
         self.staged.1.clone()
@@ -1251,7 +1649,16 @@ impl App {
     }
     /// [`App::extra`], as a handle the caller can keep while it draws with `&mut self`.
     fn extra_shared(&mut self, m: &Film) -> Option<Arc<backend::Artwork>> {
-        if let Some(e) = self.extras.get(film_key(&mut self.key_buf, m)) {
+        if let Some(e) = self.extras.get_mut(film_key(&mut self.key_buf, m)) {
+            if e.due(Instant::now()) {
+                // Somebody was missing: asked again, behind what there is.
+                e.part = None;
+                let n = m.clone();
+                self.jobs.run(async move {
+                    let (art, whole) = backend::title_artwork_fast(&n).await;
+                    Msg::Extra(n.key(), Box::new(art), whole)
+                });
+            }
             return e.art.clone().flatten();
         }
         // A long browsing session should not grow without bound.
@@ -1262,8 +1669,10 @@ impl App {
         let key = m.key();
         self.extras.insert(key.clone(), Extra::default());
         let n = m.clone();
-        self.jobs
-            .run(async move { Msg::Extra(key, Box::new(backend::title_artwork_fast(&n).await)) });
+        self.jobs.run(async move {
+            let (art, whole) = backend::title_artwork_fast(&n).await;
+            Msg::Extra(key, Box::new(art), whole)
+        });
         None
     }
     /// True once the artwork sources have answered for this film, found or not.
@@ -1339,18 +1748,35 @@ impl App {
         }
         entry.depth.clone()
     }
+    /// The critics' scores alone: one question, where a title's page asks five services.
+    fn scores(&mut self, m: &Film) -> Option<backend::Scores> {
+        self.extra_shared(m);
+        let entry = self.extras.get_mut(film_key(&mut self.key_buf, m))?;
+        if let Some(depth) = &entry.depth {
+            return Some(depth.scores);
+        }
+        if !std::mem::replace(&mut entry.scored, true) {
+            let (key, m) = (m.key(), m.clone());
+            self.jobs
+                .run(async move { Msg::Scores(key, backend::review_scores(&m).await) });
+        }
+        entry.scores
+    }
+    /// The library's copy of a title, if it holds one.
+    fn kept(&self, kind: &str, id: &str) -> Option<&Film> {
+        self.lookup.get(kind)?.get(id)
+    }
     fn known(&self, m: &Film) -> Film {
-        self.lookup
-            .get(&m.kind)
-            .and_then(|kind| kind.get(&m.id))
-            .unwrap_or(m)
-            .clone()
+        self.kept(&m.kind, &m.id).unwrap_or(m).clone()
     }
     fn change(&mut self, m: &Film, action: Change) {
         let mut item = (*self.known(m)).clone();
-        if !self.pending.insert(item.key()) {
+        // One change of a title at a time: what is asked for meanwhile comes right after it.
+        if let Some(waiting) = self.pending.get_mut(&item.key()) {
+            waiting.push_back(action);
             return;
         }
+        self.pending.insert(item.key(), Default::default());
         self.jobs.run(async move {
             let res = match action {
                 Change::Like | Change::Dislike => {
@@ -1364,10 +1790,12 @@ impl App {
                 }
                 Change::Watched => {
                     item.watched = !item.watched;
+                    // (Marked, it is over; unmarked, its end is no place to go on from.)
+                    item.again = false;
                     backend::set_watched(&item, item.watched).await
                 }
             };
-            Msg::Changed(Arc::new(item), res.is_ok())
+            Msg::Changed(Arc::new(item), action, res.is_ok())
         });
     }
     /// Remove `m` from Continue Watching and viewing history (keeps saved/liked intact if any,
@@ -1377,10 +1805,7 @@ impl App {
         // Optimistically drop from local viewing history and clear in-progress state right away.
         self.viewing_history.retain(|s| !same(&s.media, &item));
         if self.last_played.as_ref().is_some_and(|l| same(l, &item)) {
-            self.last_played = self
-                .viewing_history
-                .first()
-                .map(|s| Arc::new(s.media.clone()));
+            self.last_played = self.viewing_history.first().map(|s| s.media.clone());
         }
         let mut updated = Vec::with_capacity(self.library.len());
         for f in &self.library {
@@ -1389,6 +1814,7 @@ impl App {
                     let mut copy = (**f).clone();
                     copy.watched = false;
                     copy.video_watched = false;
+                    (copy.again, copy.anew, copy.seen_videos) = (false, false, 0);
                     copy.position_ms = 0;
                     copy.duration_ms = 0;
                     copy.last_video_id = None;
@@ -1532,14 +1958,17 @@ impl App {
                 Err(e) if e.is::<crate::youtube::Unavailable>() => {
                     return Msg::ClipUnavailable(id, trailer_error(&e))
                 }
-                Err(e) => return Msg::Playing(id, Err(trailer_error(&e))),
+                Err(e) => return Msg::Playing(id, Err(trailer_error(&e).into())),
             };
             // Best first; a stream that will not open hands over to the next one.
             for stream in resolved.streams {
                 let launch = Launch {
-                    url: stream.url,
-                    audio_url: stream.audio_url,
-                    headers: stream.headers,
+                    link: Link {
+                        url: stream.url,
+                        address: None,
+                        audio_url: stream.audio_url,
+                        headers: stream.headers,
+                    },
                     title: title.clone(),
                     source: None,
                 };
@@ -1549,16 +1978,7 @@ impl App {
                 let session = tokio::task::spawn_blocking(move || {
                     ticket.open(|cancel| {
                         Session::open(
-                            l.url,
-                            l.audio_url,
-                            l.headers,
-                            l.title,
-                            None,
-                            0.,
-                            hardware,
-                            &presenter,
-                            ctx_ui,
-                            cancel,
+                            l.link, l.title, None, 0., hardware, &presenter, ctx_ui, cancel,
                         )
                     })
                 })
@@ -1588,38 +2008,85 @@ impl App {
             jobs.post(job.await);
         }));
     }
+    /// Why there may be more sources than those shown, or some although there are none.
+    fn silence(&self) -> Option<String> {
+        let names = self.silent.as_ref()?;
+        Some(if names.is_empty() {
+            tr!("Your providers did not answer. Check your connection, or try again in a moment.")
+                .to_owned()
+        } else {
+            let names = names.join(", ");
+            tr!("{names} did not answer.")
+        })
+    }
     fn choose_source(&mut self, media: Film, video: String) {
         self.source_id += 1;
         let id = self.source_id;
         self.sources = Some((video.clone(), None));
+        (self.silent, self.more_sources) = (None, true);
+        let jobs = self.jobs.clone();
         self.jobs.run(async move {
-            let (found, ()) = tokio::join!(
-                backend::sources(&media.kind, &video),
-                backend::learn_localized_titles(&media)
-            );
-            let (mut list, _) = found.unwrap_or_default();
-            backend::classify_manual_sources(&mut list, &media, &video);
-            list.retain(|s| {
-                s.kind == backend::SourceKind::Direct
-                    && !s.off_title
-                    && (s.url.starts_with("https://") || s.url.starts_with("http://"))
-            });
-            Msg::Sources(id, list)
+            // (Nothing here opens a torrent, or a page for a browser.)
+            let direct = |mut list: Vec<backend::Source>| {
+                list.retain(|s| s.kind == backend::SourceKind::Direct);
+                list
+            };
+            let so_far = |list| {
+                let list = direct(list);
+                if !list.is_empty() {
+                    jobs.post(Msg::SourcesSoFar(id, list));
+                }
+            };
+            let found = backend::sources_as_they_come(&media, &video, so_far).await;
+            Msg::Sources(id, found.ok().map(|(list, failed)| (direct(list), failed)))
         });
     }
-    fn local(&mut self, path: String) {
-        if !std::path::Path::new(&path).is_file() {
+    /// The sheet's list as it is by now. A remote stays on the source it stands on.
+    fn list_sources(&mut self, list: Vec<backend::Source>) {
+        let Some((_, items)) = &mut self.sources else {
+            return;
+        };
+        if let Some((panel, old)) = self.tv.sources.as_mut().zip(items.as_ref()) {
+            let on = old.get(panel.at).filter(|_| panel.at > 0);
+            let at = on.and_then(|on| list.iter().position(|s| s.url == on.url));
+            panel.at = at.unwrap_or(panel.at);
+        }
+        *items = Some(list);
+    }
+    fn local(&mut self, path: &std::path::Path) {
+        if backend::is_history(path) && path.is_file() {
+            return self.import_history(path.to_owned());
+        }
+        let Some(address) = local_address(path).filter(|_| path.is_file()) else {
             self.notify(tr!("Choose an existing video file."));
             return;
+        };
+        let title = path.file_stem().unwrap_or_default();
+        let beside = backend::subtitles_beside(path);
+        self.open_file(address, title.to_string_lossy().into_owned(), beside);
+    }
+    /// A file given to the window while something plays: subtitles for it. (Another film waits
+    /// until this one is left.)
+    fn given(&mut self, path: &std::path::Path) {
+        match self.player.as_mut() {
+            Some(p) if backend::is_subtitles(path) => p.show_file(path.to_owned()),
+            Some(_) => {}
+            None => self.local(path),
         }
-        let title = std::path::Path::new(&path)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        self.open_video(path, title);
+    }
+    /// Reads a history in from a file: one this app wrote, Trakt's or IMDb's.
+    fn import_history(&mut self, path: std::path::PathBuf) {
+        self.notify(tr!("Reading your history\u{2026}"));
+        self.jobs.run(async move {
+            let done = backend::import_history_file(path).await;
+            Msg::HistoryImported(done.map_err(|e| backend::redact_diagnostic(&e.to_string())))
+        });
     }
     fn open_video(&mut self, path: String, title: String) {
+        self.open_file(path, title, None);
+    }
+    /// `captions`: the subtitles that lie beside it.
+    fn open_file(&mut self, path: String, title: String, captions: Option<std::path::PathBuf>) {
         // A trailer of the film on the page brings its other clips along.
         let mut clips = self
             .meta
@@ -1630,9 +2097,7 @@ impl App {
             clips = ClipChoices::default();
         }
         let launch = Launch {
-            url: path,
-            audio_url: None,
-            headers: vec![],
+            link: Link::to(path),
             title,
             source: None,
         };
@@ -1641,6 +2106,7 @@ impl App {
             0.,
             Lineup {
                 clips,
+                captions,
                 ..Lineup::default()
             },
             None,
@@ -1666,8 +2132,22 @@ impl App {
         }
         self.begin_open(opener.open(launch, start, lineup, others, failed));
     }
+    /// Plays a finished download as its title's page would: from where it was left, with its place
+    /// kept, its next episode and its subtitles. (Play finds the file by itself.)
+    fn play_download(&mut self, d: &backend::DownloadEntry) {
+        let m = self.known(&Arc::new(d.media.clone()));
+        self.play_with(&m, Some(d.video_id.clone()), None, None);
+    }
     fn play(&mut self, m: &Film, episode: Option<String>, download: bool) {
         self.play_source(m, episode, download, None);
+    }
+    /// Plays what the page on show offers. Chosen from Picks, or on the page of a title opened
+    /// there, it is the strongest yes there is; said once a night for each title.
+    fn play_here(&mut self, m: &Film, episode: Option<String>) {
+        if self.page == Page::Picks && self.duel.plays(m) {
+            self.teach(brain::Lesson::Play(m.clone()));
+        }
+        self.play(m, episode, false);
     }
     fn play_source(
         &mut self,
@@ -1690,8 +2170,9 @@ impl App {
             .or_else(|| m.last_video_id.clone())
             .unwrap_or_else(|| m.id.clone());
         self.notify(tr!("Finding a source to download\u{2026}"));
+        let words = download_words(&m, &video, self.meta.as_deref());
         self.jobs.run(async move {
-            if backend::find_download(&m.key(), &video).is_some() {
+            if backend::find_download(&m, &video).is_some() {
                 return Msg::Note(tr!("Already available in Downloads."));
             }
             let source = match selected {
@@ -1712,22 +2193,27 @@ impl App {
             if source.kind != backend::SourceKind::Direct {
                 return Msg::Note(backend::no_source_message(None));
             }
-            if backend::streams_only(&source.url) {
+            if backend::streams_only(source.opens_at()) {
                 return Msg::Note(STREAMS_ONLY);
             }
+            let least = backend::notice_below(&source);
             let started = backend::start_download(
                 (*m).clone(),
                 video,
                 m.name.clone(),
-                m.year.clone(),
+                words,
                 source.url,
                 source.headers,
                 Some(source.filename),
+                least,
             );
-            Msg::Note(if started.is_ok() {
-                tr!("Download started.")
-            } else {
-                tr!("Download unavailable.")
+            Msg::Note(match started {
+                Ok(backend::Started::New) if backend::on_metered_line() => {
+                    tr!("Download started, over mobile data.")
+                }
+                Ok(backend::Started::New) => tr!("Download started."),
+                Ok(backend::Started::Already) => tr!("This title is being downloaded already."),
+                Err(_) => tr!("Download unavailable."),
             })
         });
     }
@@ -1753,11 +2239,9 @@ impl App {
     ) {
         let m = self.known(m);
         let episodic = is_episodic(&m.kind);
-        let mut advance_next = episodic && episode.is_none() && m.video_watched;
-        if episodic && episode.is_none() && m.last_video_id.is_none() {
-            self.open(m);
-            return;
-        }
+        // Which episode a series goes on with is decided below, from what the store says by then.
+        let decides = episodic && episode.is_none();
+        let advance_next = decides && m.video_watched && !m.again;
         let mut video = episode
             .or_else(|| m.last_video_id.clone())
             .unwrap_or_else(|| m.id.clone());
@@ -1768,12 +2252,17 @@ impl App {
                 .filter(|(v, _)| *v == video)
                 .and_then(|(_, list)| list.clone())
         });
-        // The page's episode list, when the series is the one on the page.
+        // The page's episode list, when the series is the one on the page; else as it was when
+        // the series was last watched.
         let known_episodes = episodes.or_else(|| {
-            let meta = self.meta.as_ref()?;
+            let meta = self.meta.as_ref();
             let on_page = self.detail.as_ref().is_some_and(|d| same(d, &m));
-            (on_page && !meta.episodes.is_empty())
-                .then(|| EpisodeChoices::new(&meta.episodes, &video))
+            let list = match meta.filter(|t| on_page && !t.episodes.is_empty()) {
+                Some(meta) => meta.episodes.clone(),
+                None if episodic => backend::known_episodes(&m),
+                None => vec![],
+            };
+            (!list.is_empty()).then(|| EpisodeChoices::new(&list, &video))
         });
         let recalled = match at {
             None => self.recalled(&m, &video, advance_next, known_episodes.as_ref()),
@@ -1791,25 +2280,28 @@ impl App {
         self.slept = slept;
         // Told, or chosen among what was: the film waits until that is over.
         let held = at.is_some() || recalled.is_some();
+        let mut decides = decides && at.is_none();
         if let Some(last) = recalled.as_ref().filter(|r| !r.before) {
             // Its last moment told is where it goes on: that one becomes the film.
             if let Some(last) = last.prints.last() {
-                (video, at, advance_next) = (last.video.clone(), Some(last.at), false);
+                (video, at, decides) = (last.video.clone(), Some(last.at), false);
             }
         }
         self.cancel_open();
+        self.late_episodes = None;
         let id = self.play_id;
         let opener = self.opener();
         self.opening = true;
-        // Which episode it is, as far as that is known; the one after a watched one is not yet.
+        // Which episode it is, as far as that is known; what follows a watched one is not yet.
+        let sure = !decides || backend::in_progress(&m);
         let named = known_episodes.as_ref().and_then(|e| e.line_of(&video));
         let line = named
             .or_else(|| backend::episode_label(&video).filter(|_| episodic))
-            .filter(|_| !advance_next)
+            .filter(|_| sure)
             .unwrap_or_else(|| tr!("Finding the best source").to_owned());
         let line = recalled.as_ref().map_or(line, recall::Recall::line);
         let mut lights = view::Lights::new(Some(m.clone()), m.title().into_owned(), line);
-        if !advance_next {
+        if sure {
             // (Else it is another one, not known yet.)
             lights.opens = (video.clone(), at.unwrap_or(0));
         }
@@ -1819,43 +2311,47 @@ impl App {
         self.lights = Some(lights);
         let jobs = self.jobs.clone();
         self.begin_open(async move {
-            let mut episodes = match known_episodes {
-                Some(mut e) => {
-                    e.mark_current(&video);
-                    Some(e)
-                }
-                None if advance_next => backend::title_meta(&m)
-                    .await
-                    .ok()
-                    .map(|t| EpisodeChoices::new(&t.episodes, &video)),
-                None => None,
-            };
+            let mut episodes = known_episodes;
             let mut video = video;
-            if advance_next {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
-                if let Some(next) = episodes.as_ref().and_then(|e| e.next(now)) {
-                    video = next.video_id;
-                    if let Some(e) = episodes.as_mut() {
-                        e.mark_current(&video);
+            if decides {
+                // As the store has it now, everything the player reported written: the copy on
+                // screen may be from before the episode that was just left.
+                let now = m.standing_as(&backend::as_stored(&m).await);
+                match what_follows(&now, episodes.as_ref()).await {
+                    Follows::Video(next, list) => {
+                        video = next;
+                        episodes = list.or(episodes);
+                    }
+                    Follows::Nothing => return Msg::NothingNext(id, m),
+                    Follows::Unknown => {
+                        let why = tr!("The episodes could not be loaded. Try again.");
+                        return Msg::Playing(id, Err(why.into()));
                     }
                 }
+                let line = episodes.as_ref().and_then(|e| e.line_of(&video));
+                let line = line.or_else(|| backend::episode_label(&video));
+                jobs.post(Msg::Chosen(id, video.clone(), line.unwrap_or_default()));
             }
-            let local = backend::find_download(&m.key(), &video);
+            if let Some(e) = episodes.as_mut() {
+                e.mark_current(&video);
+            }
+            let local = backend::find_download(&m, &video);
             let mut sources = SourceChoices::default();
             let mut why = backend::no_source_message(None);
             let mut others = None;
-            let (path, headers) = if let Some(d) = local.filter(|_| selected.is_none()) {
-                (d.path.to_string_lossy().to_string(), vec![])
+            let (mut captions, mut runs) = (None, None);
+            let link = if let Some(d) = local.filter(|_| selected.is_none()) {
+                captions = d.captions.clone();
+                Link::to(d.path.to_string_lossy())
             } else {
                 let source = if selected.is_some() {
                     if let Some(list) = manual {
-                        sources = SourceChoices::from_sources(list);
+                        sources = SourceChoices::from_chosen(list, selected.as_ref());
                     }
                     selected
                 } else {
                     let ctx = backend::autoplay_context_for_media(&m, &video, None);
+                    runs = ctx.expected_seconds.filter(|_| !episodic);
                     let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
                     sources = SourceChoices::from_pick(&pick);
                     why = backend::no_source_message(pick.debrid.as_deref());
@@ -1873,42 +2369,40 @@ impl App {
                 let language = backend::stream_language();
                 jobs.post(Msg::Found(id, opening::said(&src, language.as_deref())));
                 sources.mark_current(&src.url);
-                (src.url, src.headers)
+                Link::of(&src)
             };
-            let (resume, duration, watched) = if episodic {
-                backend::single_episode_playback(&m, &video).await
-            } else {
-                (m.position_ms, m.duration_ms, m.watched)
-            };
-            let start = match at {
-                Some(at) => at as f64 / 1000.,
-                None if watched && !episodic => 0.,
-                None => crate::player::start_position(resume, duration, watched),
-            };
-            let episodes = match episodes {
-                Some(mut e) => {
-                    e.mark_current(&video);
-                    e
-                }
-                None if episodic => backend::title_meta(&m)
-                    .await
-                    .map(|t| EpisodeChoices::new(&t.episodes, &video))
-                    .unwrap_or_default(),
-                None => EpisodeChoices::default(),
-            };
+            // Films and episodes alike from the store, never from the copy on screen: Play
+            // pressed right after leaving a film goes on from there.
+            let place = backend::video_place(&m, &video).await;
+            let start = at.map_or_else(|| place.start(), |at| at as f64 / 1000.);
+            if episodic && episodes.is_none() {
+                // The film does not wait for the player's list of episodes: it joins it.
+                let (jobs, m, video) = (jobs.clone(), m.clone(), video.clone());
+                jobs.clone().run(async move {
+                    let meta = backend::title_meta(&m).await.unwrap_or_default();
+                    let list = EpisodeChoices::new(&meta.episodes, &video);
+                    Msg::Episodes(video, list)
+                });
+            }
             let lineup = Lineup {
                 sources,
-                episodes,
+                episodes: episodes.unwrap_or_default(),
                 clips: ClipChoices::default(),
-                resumed_from: crate::player::resumable(start, duration as f64 / 1000.)
+                resumed_from: crate::player::resumable(start, place.of as f64 / 1000.)
                     .then_some(start),
                 held,
                 slept: offers,
+                // As it was when it was played, else half of what its page says, which may mean
+                // another cut of it.
+                length: match place.of {
+                    ms if ms > 0 => ms as f64 / 1000.,
+                    _ => runs.unwrap_or(0.) / 2.,
+                },
+                captions,
+                steps: 0,
             };
             let launch = Launch {
-                url: path,
-                audio_url: None,
-                headers,
+                link,
                 title: m.title().into_owned(),
                 source: Some((m, video)),
             };
@@ -1950,10 +2444,9 @@ impl App {
         } else if video != trail.video && follows().is_some() {
             recall::Next::After(&trail.video)
         } else {
-            let at = crate::player::start_position(m.position_ms, m.duration_ms, m.watched);
             let last = m.last_video_id.as_deref().unwrap_or(&m.id) == video;
             // Under way, or slept through to its end.
-            if !(last && backend::in_progress(m) && at > 0. || trail.asleep) {
+            if !(last && backend::in_progress(m) || trail.asleep) {
                 return None;
             }
             recall::Next::Here(video, m.position_ms)
@@ -1987,12 +2480,35 @@ impl App {
             });
         }
     }
+    /// Nothing learned about the viewer is held any more (its files are gone, or another's).
+    pub(in crate::app) fn forget_taste(&mut self) {
+        self.brain = None;
+        // (One that is being made has what was learned in it.)
+        self.drop_ranking();
+        self.untaught.clear();
+        self.duel.reset();
+        self.programme = None;
+    }
+    /// The film that was opened is given up before any of it was seen: nothing of it is noted.
+    pub(in crate::app) fn give_up_film(&mut self) {
+        if let Some(p) = self.player.as_mut() {
+            p.unseen();
+        }
+        self.player_action(PlayerAction::Close);
+    }
     /// Carries out what the viewer asked for inside the player.
     fn player_action(&mut self, action: PlayerAction) {
         match action {
+            PlayerAction::CancelOpen => {
+                self.cancel_open();
+                if let Some(p) = self.player.as_mut() {
+                    p.open_cancelled();
+                }
+            }
             PlayerAction::Close => {
                 if let Some(p) = self.player.take() {
                     self.look = p.appearance();
+                    self.keep_loudness(&p);
                 }
                 self.launch = None;
                 self.theatre = None;
@@ -2021,15 +2537,13 @@ impl App {
                 self.lights = Some(lights);
             }
             PlayerAction::Retry { at } => {
-                let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
+                let (Some(mut launch), Some(p)) = (self.launch.clone(), self.player.as_ref())
+                else {
                     return;
                 };
-                let lineup = Lineup {
-                    resumed_from: None,
-                    slept: false,
-                    held: p.held(),
-                    ..p.lineup().clone()
-                };
+                // (Where its link led is what may have gone wrong.)
+                launch.link.address = None;
+                let lineup = p.lineup_again();
                 self.start_session(
                     launch,
                     at,
@@ -2042,17 +2556,10 @@ impl App {
                 let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
                     return;
                 };
-                let mut lineup = Lineup {
-                    resumed_from: None,
-                    slept: false,
-                    held: p.held(),
-                    ..p.lineup().clone()
-                };
+                let mut lineup = p.lineup_again();
                 lineup.sources.mark_current(&choice.source.url);
                 let launch = Launch {
-                    url: choice.source.url,
-                    audio_url: None,
-                    headers: choice.source.headers,
+                    link: Link::of(&choice.source),
                     ..launch
                 };
                 let others = others.then(|| Effort {
@@ -2076,7 +2583,7 @@ impl App {
                     Some((media, _)) => {
                         self.play_with(&media, Some(ep.video_id), None, Some(episodes))
                     }
-                    None => self.in_player_failure("This episode could not be opened."),
+                    None => self.in_player_failure(tr!("This episode could not be opened."), None),
                 }
             }
             PlayerAction::PlayClip(clip) if crate::youtube::clip_id(&clip.url).is_some() => {
@@ -2087,7 +2594,7 @@ impl App {
                     .and_then(|t| t.index_of_link(&clip.url))
                 {
                     Some(index) => self.open_theatre_clip(index),
-                    None => self.in_player_failure("This clip could not be opened."),
+                    None => self.in_player_failure(tr!("This clip could not be opened."), None),
                 }
             }
             PlayerAction::PlayClip(clip) => {
@@ -2108,9 +2615,7 @@ impl App {
                     .unwrap_or_default()
                     .to_owned();
                 let launch = Launch {
-                    url: clip.url,
-                    audio_url: None,
-                    headers: vec![],
+                    link: Link::to(clip.url),
                     title: format!("{base} · {}", clip.label),
                     source: None,
                 };
@@ -2124,10 +2629,22 @@ impl App {
             }
         }
     }
+    /// How loud it was left is how loud the next film begins. (A television's own remote does that.)
+    fn keep_loudness(&mut self, p: &Session) {
+        let loudness = p.loudness().filter(|_| !crate::is_tv());
+        self.loudness = loudness.or(self.loudness);
+        if let Some((volume, _)) = loudness {
+            let volume = (volume * 100.).round() / 100.;
+            if (backend::load_settings().player_volume - volume).abs() > 0.005 {
+                backend::update_settings(|s| s.player_volume = volume);
+            }
+        }
+    }
     /// A failure to open something asked for inside the player: shown there, not as a toast.
-    fn in_player_failure(&mut self, message: &str) {
+    /// `reached`: the last of the title's sources that was tried.
+    fn in_player_failure(&mut self, message: &str, reached: Option<usize>) {
         match self.player.as_mut() {
-            Some(p) => p.open_failed(message),
+            Some(p) => p.open_failed(message, reached),
             None => self.notify(message.to_owned()),
         }
     }
@@ -2144,7 +2661,7 @@ impl App {
                     t.phase = TheatrePhase::Failed(why);
                 }
             },
-            None => self.in_player_failure(&why),
+            None => self.in_player_failure(&why, None),
         }
     }
     fn events(&mut self) {
@@ -2152,8 +2669,8 @@ impl App {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Msg::Row(generation, i, name, items) if generation == self.catalog_id => {
-                    self.programme = None;
                     if !items.is_empty() {
+                        self.programme = None;
                         let from_store = name == backend::NEW_DIGITAL_RELEASES;
                         self.rows.insert(i, (name, items));
                         self.saved_rows.remove(&i);
@@ -2165,12 +2682,18 @@ impl App {
                         self.rank_at = Some(Instant::now());
                     }
                 }
+                Msg::RowFailed(generation, i, name) if generation == self.catalog_id => {
+                    self.failed_rows.push((i, name));
+                }
                 Msg::SavedRows(generation, rows) if generation == self.catalog_id => {
                     // Too late: every live shelf already answered.
                     if self.rows_done && self.live_rows > 0 {
                         continue;
                     }
                     for (i, name, items) in rows {
+                        self.before
+                            .entry(i)
+                            .or_insert((name.clone(), items.clone()));
                         if let std::collections::btree_map::Entry::Vacant(e) = self.rows.entry(i) {
                             e.insert((name, items));
                             self.saved_rows.insert(i);
@@ -2183,29 +2706,41 @@ impl App {
                 }
                 Msg::RowsDone(generation) if generation == self.catalog_id => {
                     self.rows_done = true;
-                    // Offline, the saved shelves stay. Online, a saved shelf no live one replaced
-                    // is gone (its catalogue was removed or is empty now), and what loaded is
-                    // saved for the next launch.
+                    self.loaded = Some((Instant::now(), self.live_rows));
                     if self.live_rows > 0 {
                         self.home_loaded = true;
-                        if !self.saved_rows.is_empty() {
-                            for i in self.saved_rows.drain() {
-                                self.rows.remove(&i);
-                            }
+                        if !self.saved_rows.is_empty() || !self.failed_rows.is_empty() {
+                            let old = std::mem::take(&mut self.saved_rows);
+                            settle(&mut self.rows, old, &self.before, &self.failed_rows);
                             self.programme = None;
                             self.rank_at = Some(Instant::now());
                         }
-                        let rows: Vec<(usize, &str, &[Film])> = self
-                            .rows
-                            .iter()
-                            .map(|(i, (name, items))| (*i, name.as_str(), items.as_slice()))
-                            .collect();
-                        backend::save_home_rows(&rows);
+                        // What loaded is what the next launch shows.
+                        let rows = self.rows.clone();
+                        if let Ok(runtime) = backend::runtime() {
+                            runtime.spawn_blocking(move || backend::save_home_rows(rows));
+                        }
+                    } else {
+                        // Nobody answered: once the network is there, somebody may.
+                        self.jobs.1.request_repaint_after(NOBODY);
+                    }
+                    self.before.clear();
+                    if !std::mem::replace(&mut self.asked_addons, true) {
+                        self.jobs
+                            .run(async { Msg::Refreshed(addons::startup().await) });
+                    }
+                }
+                Msg::Refreshed(changed) => {
+                    if changed {
+                        self.load_shelves();
                     }
                 }
                 // Only the newest reload: an older one that answers late would undo what came
                 // after it (a change saved meanwhile, a title forgotten).
-                Msg::Library(asked, list, history, last_played)
+                Msg::Library(asked, None) => {
+                    self.library_applied = self.library_applied.max(asked);
+                }
+                Msg::Library(asked, Some((list, history, last_played)))
                     if asked == self.library_asked.get() =>
                 {
                     self.library_applied = asked;
@@ -2242,7 +2777,14 @@ impl App {
                 {
                     self.episode_progress = (k, map);
                 }
-                Msg::Picks(id, list, taste) if id == self.rank_id => {
+                Msg::Picks(id, made) if id == self.rank_id => {
+                    self.warming = self.ranking.take();
+                    if std::mem::take(&mut self.rank_again) {
+                        self.rank_at = Some(Instant::now());
+                    }
+                    let Some((list, mut taste)) = made.map(|made| *made) else {
+                        continue;
+                    };
                     if self.page == Page::Picks
                         && self.feature == 0
                         && self.anchor.is_none()
@@ -2250,7 +2792,6 @@ impl App {
                     {
                         self.selection = None;
                     }
-                    let mut taste = *taste;
                     // What was said while it was being made.
                     if let Some(old) = self.brain.take() {
                         taste.carry_on(old);
@@ -2258,12 +2799,15 @@ impl App {
                     for (night, lesson) in std::mem::take(&mut self.untaught) {
                         taste.set_session(night);
                         let event = taste.take(&lesson);
-                        brain::persist(&mut taste, Some(&event));
+                        brain::persist(&mut taste, &event);
                     }
                     taste.set_session(self.picks_session);
                     self.brain = Some(taste);
                     self.programme = None;
                     self.picks = list;
+                }
+                Msg::PicksRead(id) if id == self.rank_id => {
+                    self.rank_at = Some(Instant::now());
                 }
                 Msg::PicksSpace(id, space) if id == self.rank_id => {
                     if let Some(b) = self.brain.as_mut() {
@@ -2273,6 +2817,8 @@ impl App {
                 // Not for a mood turned off (or a night cleared) while its words were embedded:
                 // the taste would rank by a mood no chip shows.
                 Msg::MoodApplied(label, emb) if self.duel.mood_at(&label).is_some() => {
+                    // The films for that mood, not the pair it found.
+                    self.duel.deal();
                     match emb {
                         Some(_) => self.teach(brain::Lesson::Mood(label, emb)),
                         // Words that could not be embedded steer by the words alone
@@ -2280,7 +2826,12 @@ impl App {
                         None => self.programme = None,
                     }
                 }
+                Msg::SoFar(id, list) if id == self.search_id && !self.vibe => {
+                    self.submitted = self.query.trim().to_owned();
+                    self.catalogs_so_far(list);
+                }
                 Msg::Results(id, result, wider) if id == self.search_id => {
+                    self.asked.catalogs = true;
                     self.searching = false;
                     match result {
                         Ok((list, failed)) => {
@@ -2288,7 +2839,7 @@ impl App {
                             self.catalogs_answered(list);
                             self.search_failed_addons = failed;
                             // Nothing found is not said while TMDB may still have it.
-                            self.searching = wider && self.results.is_empty();
+                            self.searching = self.asked.waits(wider, self.results.is_empty());
                         }
                         // The index has answered already: the catalogs are not missed.
                         Err(_) if !self.vibe && !self.answer.is_empty() => {
@@ -2307,9 +2858,9 @@ impl App {
                     }
                 }
                 Msg::Wider(id, list) if id == self.search_id && !self.vibe => {
+                    self.asked.tmdb = true;
                     self.tmdb_answered(list);
-                    // The catalogs have answered these words already.
-                    if self.submitted == self.query.trim() {
+                    if self.asked.catalogs {
                         self.searching = false;
                     }
                 }
@@ -2322,9 +2873,19 @@ impl App {
                 Msg::Update(release) => {
                     if crate::updater::offer_found(&mut self.update, &mut self.update_step, release)
                     {
-                        self.tell_update();
+                        let version = self.update.as_ref().map(|r| &r.version);
+                        match self
+                            .update_failed
+                            .take_if(|failed| Some(&*failed) == version)
+                        {
+                            Some(failed) => {
+                                self.update_step = crate::updater::did_not_start(&failed);
+                            }
+                            None => self.tell_update(),
+                        }
                     }
                 }
+                Msg::UpdateFetched(fetched) => self.update_fetched(fetched),
                 Msg::UpdateDone(result) => {
                     self.update_step = crate::updater::Step::after(result);
                 }
@@ -2349,8 +2910,15 @@ impl App {
                         }
                     }
                 }
-                Msg::Extra(k, art) => {
-                    self.extras.entry(k).or_default().art = Some(art.map(Arc::new));
+                Msg::Extra(k, art, whole) => {
+                    let entry = self.extras.entry(k).or_default();
+                    entry.take(*art);
+                    entry.part = (!whole).then(Instant::now);
+                }
+                Msg::Scores(k, scores) => {
+                    if let Some(entry) = self.extras.get_mut(&k) {
+                        entry.scores = Some(scores);
+                    }
                 }
                 Msg::Depth(k, mut depth) => {
                     // The film's entry was dropped while this was on its way (the cache was
@@ -2371,19 +2939,48 @@ impl App {
                     }
                     entry.depth = Some(Arc::new(*depth));
                 }
-                Msg::Detail(k, meta) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
-                    // A series not under way plays an episode only its details name: ask
-                    // ahead for that one now (`open` already did for the rest).
-                    if let Some(m) = self.detail.clone() {
+                Msg::Detail(k, meta) => {
+                    let Some(m) = self.detail.clone().filter(|m| m.key() == k) else {
+                        continue;
+                    };
+                    let whole = meta.as_ref().is_some_and(|t| t.whole);
+                    if !whole {
+                        // Nobody could be asked, or somebody was missing: once more in a while,
+                        // for as long as the page is open.
+                        self.ask_details(m.clone(), ask_again_in(self.unanswered));
+                        self.unanswered += 1;
+                    }
+                    // What is there stays until something as good comes.
+                    let had = self.meta.as_ref().is_some_and(|t| t.whole);
+                    let Some(meta) = meta.filter(|_| whole || !had) else {
+                        continue;
+                    };
+                    if is_episodic(&m.kind) {
+                        // A series not under way plays an episode only its details name: ask
+                        // ahead for that one now (`open` already did for the rest).
                         let f = self.known(&m);
-                        if is_episodic(&m.kind) && play_video_ahead(&f).is_none() {
-                            if let (_, Some(video)) = view::series_primary_cta(&m, &f, Some(&*meta))
-                            {
+                        if play_video_ahead(&f).is_none() {
+                            let seen = self.seen.of(&k);
+                            let (_, video) = view::series_primary_cta(&m, &f, Some(&meta), seen);
+                            if let Some(video) = video {
                                 backend::prefetch_sources(&m.kind, &video);
                             }
                         }
+                        let episodes = meta.episodes.clone();
+                        self.jobs.run(async move {
+                            Msg::Stills(k, backend::missing_stills(&m, episodes).await)
+                        });
                     }
-                    self.meta = Some(Arc::from(meta))
+                    self.meta = Some(Arc::from(meta));
+                }
+                Msg::Stills(k, pictures) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
+                    if let Some(meta) = self.meta.as_mut().filter(|_| !pictures.is_empty()) {
+                        for e in &mut Arc::make_mut(meta).episodes {
+                            if let Some(picture) = pictures.get(&e.id) {
+                                e.thumbnail.clone_from(picture);
+                            }
+                        }
+                    }
                 }
                 Msg::Similar(k, list) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
                     // The remote may stand on this row: one Back brought back stays as it was.
@@ -2391,11 +2988,15 @@ impl App {
                         self.similar = Arc::new(list)
                     }
                 }
-                Msg::Sources(id, list) if id == self.source_id => {
-                    if let Some((_, items)) = &mut self.sources {
-                        *items = Some(list);
-                    }
+                Msg::Sources(id, found) if id == self.source_id => {
+                    let (list, failed) = match found {
+                        Some((list, failed)) => (list, (!failed.is_empty()).then_some(failed)),
+                        None => (vec![], Some(vec![])),
+                    };
+                    (self.silent, self.more_sources) = (failed, false);
+                    self.list_sources(list);
                 }
+                Msg::SourcesSoFar(id, list) if id == self.source_id => self.list_sources(list),
                 Msg::Found(id, line) if id == self.play_id && self.opening => {
                     if let Some(l) = self.lights.as_mut() {
                         l.at(view::LightStep::Found);
@@ -2419,6 +3020,33 @@ impl App {
                         p.waits_for(tr!("The source is still preparing the file…"));
                     }
                 }
+                Msg::Chosen(id, video, line) if id == self.play_id && self.opening => {
+                    if let Some(l) = self.lights.as_mut() {
+                        l.opens = (video, 0);
+                        l.say(line);
+                    }
+                }
+                Msg::NothingNext(id, m) if id == self.play_id => {
+                    // (The dark room opens on the page by itself.)
+                    self.cancel_open();
+                    // That page has all of them, to be watched again.
+                    if !self.detail.as_ref().is_some_and(|d| same(d, &m)) {
+                        self.open(m);
+                    }
+                    self.notify(tr!("You have seen every episode that is out."));
+                }
+                Msg::Episodes(video, list) => {
+                    let plays = |p: &Session| p.source.as_ref().is_some_and(|(_, v)| *v == video);
+                    match self.player.as_mut().filter(|p| plays(p)) {
+                        Some(p) => p.set_episodes(list),
+                        None => self.late_episodes = Some((video, list)),
+                    }
+                }
+                Msg::Linked(Some(m)) => {
+                    self.trail.clear();
+                    self.open(m);
+                }
+                Msg::Linked(None) => self.notify(tr!("That title could not be found.")),
                 Msg::ClipUnavailable(id, why) if id == self.play_id => self.clip_unavailable(why),
                 Msg::Playing(id, r) if id == self.play_id => {
                     self.play_job = None;
@@ -2440,6 +3068,10 @@ impl App {
                                 self.look = old.appearance();
                             } else {
                                 p.light = self.accent;
+                                if !crate::is_tv() {
+                                    let left = || (backend::load_settings().player_volume, false);
+                                    p.set_loudness(self.loudness.unwrap_or_else(left));
+                                }
                             }
                             p.set_appearance(self.look);
                             // Out of the dark comes the film alone: the controls wait for a key.
@@ -2447,7 +3079,17 @@ impl App {
                             if let Some(l) = self.lights.as_mut() {
                                 l.arrived();
                             }
+                            let video = p.source.as_ref().map(|(_, video)| video.as_str());
+                            let late = self.late_episodes.take();
+                            if let Some((_, list)) = late.filter(|(v, _)| Some(v.as_str()) == video)
+                            {
+                                p.set_episodes(list);
+                            }
+                            if let Some((m, video)) = &p.source {
+                                backend::keep_sources_of(&m.kind, video);
+                            }
                             self.launch = Some(launch);
+                            p.go(&self.jobs.1);
                             self.player = Some(p);
                             if let Some(t) = self.theatre.as_mut() {
                                 t.phase = TheatrePhase::Playing;
@@ -2457,18 +3099,19 @@ impl App {
                         Err(e) => match self.theatre.as_mut().filter(|_| self.player.is_none()) {
                             Some(t) => {
                                 backend::report_playback_failure("trailer_not_opened");
-                                t.phase = TheatrePhase::Failed(e);
+                                t.phase = TheatrePhase::Failed(e.why);
                             }
-                            None => self.in_player_failure(&e),
+                            None => self.in_player_failure(&e.why, e.reached),
                         },
                     }
                 }
 
-                Msg::Changed(m, ok) => {
-                    self.pending.remove(&m.key());
+                Msg::Changed(m, change, ok) => {
+                    let mut waiting = self.pending.remove(&m.key()).unwrap_or_default();
                     if ok {
-                        // A reload asked before this change was stored may answer without it.
-                        if self.library_loading() {
+                        // A reload asked before this change was stored may answer without it; and
+                        // the history, which the Library shows, has to hear of what was watched.
+                        if self.library_loading() || change == Change::Watched {
                             self.reload_library();
                         }
                         self.library.retain(|n| !same(n, &m));
@@ -2478,13 +3121,22 @@ impl App {
                             .insert(m.id.clone(), m.clone());
                         self.programme = None;
                         self.library.insert(0, m.clone());
-                        if m.liked < 0 && self.detail.is_none() {
-                            self.selection = None;
-                            self.feature = 0;
+                        if m.liked < 0 {
+                            self.duel.drop_title(&m);
+                            if self.detail.is_none() {
+                                self.selection = None;
+                                self.feature = 0;
+                            }
                         }
                         self.rank_at = Some(Instant::now());
                     } else {
                         self.notify(tr!("Could not save this change."))
+                    }
+                    if let Some(next) = waiting.pop_front() {
+                        self.change(&m, next);
+                        if let Some(queue) = self.pending.get_mut(&m.key()) {
+                            *queue = waiting;
+                        }
                     }
                 }
                 Msg::Providers(generation, rows) if generation == self.catalog_id => {
@@ -2522,6 +3174,9 @@ impl App {
                 },
                 Msg::BundleImported(res) => match res {
                     Ok((ok, failed)) => {
+                        if failed == 0 {
+                            view::collection::imported(&self.jobs.1);
+                        }
                         let msg = if ok > 0 && failed > 0 {
                             tr!("Imported {ok} add-ons ({failed} could not be installed).")
                         } else if ok == 1 {
@@ -2553,17 +3208,7 @@ impl App {
                     Err(e) => self.notify(e),
                 },
                 Msg::HistoryExported(res) => match res {
-                    Ok(text) => {
-                        if crate::account::copy_to_clipboard(
-                            &self.jobs.1,
-                            "Veylo watch history",
-                            &text,
-                        ) {
-                            self.notify(tr!("Watch history copied to clipboard."));
-                        } else {
-                            self.notify(tr!("Could not copy watch history to clipboard."));
-                        }
-                    }
+                    Ok(place) => self.notify(tr!("Your history is saved in {place}")),
                     Err(e) => self.notify(e),
                 },
                 Msg::HistoryImported(res) => match res {
@@ -2609,16 +3254,17 @@ impl App {
                     self.load_seen();
                     self.reload_library();
                 }
-                Msg::Installed(ok) => {
-                    self.notify(if ok {
-                        tr!("Provider installed.")
-                    } else {
-                        tr!("Could not install this provider.")
-                    });
-                    if ok {
+                Msg::Installed(link, result) => match result {
+                    Ok(()) => {
+                        // (What was typed since then stays.)
+                        if self.link.trim() == link {
+                            self.link.clear();
+                        }
+                        self.notify(tr!("Provider installed."));
                         self.refresh()
                     }
-                }
+                    Err(why) => self.notify(why),
+                },
                 _ => (),
             }
         }
@@ -2629,7 +3275,7 @@ impl App {
             } else if typed_at.elapsed() >= delay {
                 let pending = pending.clone();
                 self.search_debounce = None;
-                if pending == self.query.trim() && pending != self.submitted {
+                if pending == self.query.trim() && !self.answered_whole() {
                     self.search_inner(false);
                 }
             } else {
@@ -2639,13 +3285,17 @@ impl App {
             }
         }
         if let Some(at) = self.rank_at {
-            if at.elapsed() > Duration::from_millis(330) {
-                self.rank_at = None;
-                self.rank()
-            } else {
-                self.jobs
-                    .1
-                    .request_repaint_after(Duration::from_millis(350))
+            // Not beside a film, nor while titles are rated one after the other: what it would
+            // show is on no screen until that is over.
+            let rating = self.tv.rate.is_some() && self.on(Page::Picks);
+            let busy = self.player.is_some() || self.opening || rating;
+            match rank_wait(at.elapsed(), self.rows_done, busy) {
+                Some(Duration::ZERO) => {
+                    self.rank_at = None;
+                    self.rank()
+                }
+                Some(left) => self.jobs.1.request_repaint_after(left),
+                None => {}
             }
         }
     }
@@ -2675,7 +3325,9 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        let key = m.key();
+        // (The page may know it from another add-on than the library.)
+        let page = self.detail.as_ref().filter(|d| same(d, m));
+        let key = page.unwrap_or(m).key();
         let write = self.seen.set(&key, &ids, watched);
         let media = (*self.known(m)).clone();
         self.jobs.run(async move {
@@ -2687,10 +3339,38 @@ impl App {
             Msg::Marked(key, ids, watched, ok, write)
         });
     }
+    /// "Mark series watched": every episode that is out, or, once they all are, back to what was
+    /// watched before that press (all of them cleared, if none was).
+    fn mark_series(&mut self, m: &Film) {
+        let list = self.meta.as_deref().map_or(&[][..], |t| &t.episodes);
+        let regular = watched::Regular::new(list, backend::now_secs());
+        if regular.aired.is_empty() {
+            self.notify(regular.nothing());
+            return;
+        }
+        let key = m.key();
+        let seen = self.seen.of(&key).cloned().unwrap_or_default();
+        let (ids, watched) = if regular.all_in(&seen) {
+            let before = self.marked_whole.remove(&key).unwrap_or_default();
+            let (mut ids, watched) = regular.press(true);
+            ids.retain(|id| !before.contains(id));
+            (ids, watched)
+        } else {
+            self.marked_whole.insert(key, seen);
+            regular.press(false)
+        };
+        self.mark_episodes(m, ids, watched);
+    }
     // --- end per-episode watched state ---
-    fn nav(&mut self, page: Page) {
-        // A notch still gliding in does not scroll the new page.
+    /// Another page comes: what glided on the one before, or waited there for a second press,
+    /// does not go on in it.
+    fn settle_page(&mut self) {
         self.wheel.reset();
+        self.touch.stop();
+        view::disarm(&self.jobs.1);
+    }
+    fn nav(&mut self, page: Page) {
+        self.settle_page();
         if self.opening {
             self.cancel_open();
         }
@@ -2742,10 +3422,12 @@ impl eframe::App for App {
             }
         }
         if crate::is_tv() {
-            // One press of Back is one step: held a moment long it must not walk out of the
-            // player, the page and the app.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            self.tv.back.hook(now, &mut raw_input.events);
+            self.tv.remote.follow(now, &mut raw_input.events);
+            if self.player.is_some() || self.lights.as_ref().is_some_and(view::Lights::covers) {
+                self.tv.pointer.forget(&mut raw_input.events);
+                self.tv.remote.forget(&mut raw_input.events);
+            }
         }
         if self.player.is_some() {
             self.wheel.reset();
@@ -2770,9 +3452,11 @@ impl eframe::App for App {
             self.motion.hurry();
         }
         // The moments told have the keys and the pointer, whatever is under them.
-        let told = self.lights.as_mut().filter(|l| l.tells());
-        if let Some(prints) = told.and_then(view::Lights::prints) {
-            prints.hook(&mut raw_input.events);
+        if let Some(l) = self.lights.as_mut().filter(|l| l.covers()) {
+            match l.prints() {
+                Some(prints) => prints.hook(&mut raw_input.events),
+                None => l.hook(&mut raw_input.events),
+            }
         }
         let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
         if self.player.is_none() && dark {
@@ -2783,10 +3467,16 @@ impl eframe::App for App {
                 _ => true,
             });
         } else if crate::is_tv() && self.player.is_none() {
-            // Pointer mode first (it holds OK back to tell a long press from a click), then
-            // the spine, then the Channels screen, then the pages' own Up/Down.
+            // Pointer mode first (it holds OK back to tell a long press from a click), then one
+            // thing after the other: the spine, the page that moves its own focus (it claimed the
+            // remote while it drew), Settings' rows.
             let screen = ctx.content_rect();
-            self.tv.pointer.menu = cfg!(feature = "webos");
+            let menu = self.tv.keys.take_menu();
+            self.tv.pointer.hold = match cfg!(feature = "webos") {
+                false => view::Hold::Arrow,
+                true if menu => view::Hold::Menu,
+                true => view::Hold::Ok,
+            };
             if self
                 .tv
                 .pointer
@@ -2794,37 +3484,48 @@ impl eframe::App for App {
             {
                 ctx.request_repaint();
             }
+            if self.tv.remote.in_turn(&mut raw_input.events) {
+                ctx.request_repaint();
+            }
             // What pointer mode left are the remote's own presses: keys are in hand.
             crate::glass::keys_taken(ctx, &raw_input.events);
-            let overlay = self.tv_overlay(ctx);
-            self.tv_spine_keys(ctx, raw_input, overlay);
-            if !self.tv.spine.open && !overlay {
-                self.tv.channels.hook(ctx, raw_input);
-            }
-            // A page that moves its own focus claimed the remote while it drew.
+            self.tv_spine_keys(ctx, raw_input);
             self.tv.keys.hook(ctx, raw_input);
-            view::swallow_vertical(ctx, raw_input);
+            view::swallow_travel(ctx, raw_input);
         }
     }
     /// Also called while the window is hidden, unlike `ui`.
-    #[cfg(any(windows, target_os = "linux"))]
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_os = "android"))]
+        if crate::gpu::device_lost() {
+            return self.start_anew();
+        }
+        #[cfg(target_os = "macos")]
+        crate::links_macos::wakes(ctx);
+        #[cfg(any(windows, target_os = "linux"))]
         use crate::instance::{self, Request};
         // Veylo was started again: this copy opens what that one was given, in front.
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(request) = instance::take(ctx) {
             match request {
                 Request::Show => {}
                 Request::Link(raw) => {
-                    if let Some(url) = addons::parse_deep_link(&raw) {
-                        crate::keep_launch_link(url);
+                    if let Some(link) = addons::parse_deep_link(&raw) {
+                        crate::keep_launch_link(link);
                     }
                 }
-                Request::File(path) => self.local(path.to_string_lossy().into_owned()),
+                Request::File(path) => self.local(&path),
             }
             instance::raise(ctx);
         }
-        if self.addon_link.is_none() {
-            self.addon_link = crate::take_launch_link().map(view::addon_link::AddonLink::new);
+        #[cfg(not(target_os = "android"))]
+        self.take_link();
+        // A film goes on behind another window, and at its end the next episode begins there.
+        if self.player.is_some() || self.opening {
+            self.events();
+        }
+        if let Some(action) = self.player.as_mut().and_then(|p| p.hidden(ctx)) {
+            self.player_action(action);
         }
     }
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2859,7 +3560,15 @@ impl eframe::App for App {
                 }
             }
         }
+        // (Drawn for the third time, it is on the screen.)
+        #[cfg(not(target_os = "android"))]
+        if ctx.cumulative_frame_nr() >= 3 {
+            crate::updater::shown();
+        }
         self.events();
+        if backend::take_download_trouble() {
+            self.notify(tr!("Couldn\u{2019}t delete that download."));
+        }
         if self.spoken != crate::lang::current() {
             self.spoken = crate::lang::current();
             self.relabel();
@@ -2869,9 +3578,24 @@ impl eframe::App for App {
             self.open_video(target, "Test clip".into());
         }
         crate::picks_ai::hold(self.player.is_some() || self.opening);
+        // A set's memory is the film's for as long as it plays (see `art::Cache::let_go`).
+        let small = crate::is_tv() || cfg!(target_os = "android");
+        let plays = self.player.is_some() && self.lights.is_none();
+        if small && plays && !std::mem::replace(&mut self.rested, plays) {
+            self.art.let_go();
+            self.left_at.clear();
+        }
+        self.rested &= plays;
         #[cfg(target_os = "android")]
         self.poll_android(ctx);
         let account_update = self.account.poll();
+        if account_update.viewer {
+            // Another viewer's library took this one's place: their taste and searches too.
+            self.history = backend::load_history();
+            self.forget_taste();
+            self.next_up.clear();
+            self.last_played = None;
+        }
         if account_update.config {
             // Synced add-ons (including RD-configured ones) or settings arrived: reload providers,
             // catalogs, library and watched episodes right away.
@@ -2883,15 +3607,31 @@ impl eframe::App for App {
             self.reload_providers();
             self.load_seen();
         }
+        if let Some(path) =
+            ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            self.given(&path);
+        }
         if self.player.is_none() {
-            if let Some(path) =
-                ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
-            {
-                self.local(path.to_string_lossy().to_string());
+            self.freshen();
+        }
+        // What the last film left in the graphics memory goes, now that it is over.
+        if self.player.is_none() {
+            let corner = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.));
+            if let Some(rest) = self.presenter.rest(corner) {
+                root.painter().add(rest);
             }
         }
         // In the dark the page is not there: nothing of it is drawn, and nothing takes a key.
         let dark = self.lights.as_ref().is_some_and(view::Lights::covers);
+        // Nor in the last frame before Veylo leaves a television's screen.
+        #[cfg(target_os = "android")]
+        let dark = if crate::android::leaves() && self.player.is_none() {
+            self.art.let_all_go();
+            true
+        } else {
+            dark
+        };
         // A picture on a layer of its own under the window shows through a transparent panel.
         let under_layer = self.player.is_some() && self.presenter.under_layer_active();
         CentralPanel::default()
@@ -2938,15 +3678,52 @@ impl eframe::App for App {
         [0., 0., 0., 1.]
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        self.leave();
+        #[cfg(not(target_os = "android"))]
+        if let Some(ready) = self.update_ready.take() {
+            crate::updater::apply_on_exit(&ready);
+        }
+        // The GL renderer goes while eframe's context is still current.
+        self.presenter.destroy_gl();
+    }
+}
+impl App {
+    /// The graphics driver was replaced or fell over: Veylo starts anew, on the page of the film
+    /// that was on.
+    #[cfg(not(target_os = "android"))]
+    fn start_anew(&mut self) {
+        let on = self.launch.take().filter(|_| self.player.is_some());
+        let (mut link, mut file) = (None, None);
+        match on {
+            Some(Launch {
+                source: Some((m, _)),
+                ..
+            }) => {
+                link = addons::title_link(&m.kind, &m.id);
+            }
+            Some(other) => {
+                file = Some(std::path::PathBuf::from(other.link.url)).filter(|path| path.is_file());
+            }
+            None => {}
+        }
+        self.leave();
+        crate::start_anew(link, file);
+    }
+    /// Everything is written that is to be there next time.
+    fn leave(&mut self) {
+        let leaves_film = self.player.is_some();
         #[cfg(any(windows, target_os = "linux"))]
         crate::instance::close();
         self.player = None;
         crate::player::moments::settle(Duration::from_millis(1500));
-        // The GL renderer goes while eframe's context is still current.
-        self.presenter.destroy_gl();
-        backend::runtime()
-            .unwrap()
-            .block_on(backend::flush_progress());
+        backend::runtime().unwrap().block_on(async {
+            backend::flush_progress().await;
+            if leaves_film {
+                backend::sync_soon();
+            }
+            // The device the film goes on with should find it where it was left here.
+            backend::sync_before_leaving(Duration::from_secs(2)).await;
+        });
         backend::flush_writes();
     }
 }
@@ -3161,5 +3938,130 @@ mod tests {
             Media::from_json(&serde_json::json!({"id": "tt1", "type": "movie"}), "test").unwrap();
         assert_eq!(film_key(&mut buf, &other), other.key());
         assert_eq!(buf.as_ptr(), at, "the scratch buffer is written in place");
+    }
+
+    fn film_of(v: serde_json::Value) -> Film {
+        Arc::new(Media::from_json(&v, "https://example.invalid/manifest.json").unwrap())
+    }
+
+    /// Regression: when TMDB answered before the slowest catalogue and nobody had anything, Search
+    /// said "Searching" for ever.
+    #[test]
+    fn a_search_waits_for_who_has_not_answered() {
+        let asked = |catalogs, tmdb| Asked { catalogs, tmdb };
+        assert!(asked(false, true).waits(true, true));
+        assert!(asked(true, false).waits(true, true));
+        assert!(!asked(true, true).waits(true, true));
+        // TMDB is not asked, or there is something to show already.
+        assert!(!asked(true, false).waits(false, true));
+        assert!(!asked(true, false).waits(true, false));
+    }
+
+    #[test]
+    fn home_is_asked_for_again_when_it_is_old_or_nobody_answered() {
+        let now = Instant::now() + Duration::from_secs(10 * 3600);
+        let ago = |secs| now - Duration::from_secs(secs);
+        assert!(!stale(None, now), "still loading");
+        assert!(!stale(Some((ago(3600), 9)), now));
+        assert!(stale(Some((ago(5 * 3600), 9)), now));
+        assert!(stale(Some((ago(61), 0)), now));
+        assert!(!stale(Some((ago(20), 0)), now));
+    }
+
+    #[test]
+    fn a_shelf_whose_service_failed_stays_as_it_was() {
+        let row = |name: &str, id: &str| {
+            let film = film_of(serde_json::json!({"id": id, "type": "movie"}));
+            (name.to_owned(), vec![film])
+        };
+        let before = Rows::from([
+            (0, row("Popular", "tt1")),
+            (1, row("New episodes", "tt2")),
+            (2, row("Gone", "tt3")),
+        ]);
+        // The first came anew; an add-on put in at the top has moved the other one down.
+        let mut rows = before.clone();
+        rows.insert(0, row("Another add-on", "tt4"));
+        rows.insert(1, row("Popular", "tt5"));
+        let failed = [(2, "New episodes".to_owned()), (3, "Never seen".to_owned())];
+        settle(&mut rows, HashSet::from([2]), &before, &failed);
+        let names: Vec<_> = rows.values().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Another add-on", "Popular", "New episodes"]);
+        assert_eq!(rows[&1].1[0].id, "tt5", "the live one");
+        assert_eq!(rows[&2].1[0].id, "tt2", "the one from before");
+    }
+
+    #[test]
+    fn picks_are_ranked_once_things_have_settled_and_nothing_plays() {
+        let ms = Duration::from_millis;
+        assert_eq!(rank_wait(ms(400), true, false), Some(Duration::ZERO));
+        assert_eq!(rank_wait(ms(100), true, false), Some(ms(230)));
+        // Shelves are still coming in: not at every one of them, but not never either.
+        assert!(rank_wait(ms(400), false, false) > Some(Duration::ZERO));
+        assert_eq!(rank_wait(ms(7000), false, false), Some(Duration::ZERO));
+        assert_eq!(rank_wait(ms(7000), true, true), None, "a film is on");
+    }
+
+    #[test]
+    fn artwork_that_lacks_something_is_asked_for_again_and_loses_nothing() {
+        let now = Instant::now();
+        let mut e = Extra {
+            art: Some(None),
+            part: Some(now),
+            ..Default::default()
+        };
+        assert!(!e.due(now + ASK_AGAIN / 2) && e.due(now + ASK_AGAIN));
+        let art = |logo: Option<&str>, tagline: Option<&str>| backend::Artwork {
+            logo: logo.map(str::to_owned),
+            tagline: tagline.map(str::to_owned),
+            ..Default::default()
+        };
+        e.take(Some(art(None, Some("In space"))));
+        e.take(Some(art(Some("logo"), None)));
+        let kept = e.art.clone().unwrap().unwrap();
+        assert_eq!(kept.logo.as_deref(), Some("logo"));
+        assert_eq!(kept.tagline.as_deref(), Some("In space"));
+        // Nobody answered this time: what is there stays.
+        e.take(None);
+        assert!(e.art.unwrap().unwrap().logo.is_some());
+        assert!(ask_again_in(0) < ask_again_in(2) && ask_again_in(40) == Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_downloaded_episode_says_which_one_it_is() {
+        let show = serde_json::json!({"id": "tt0386676", "type": "series", "releaseInfo": "2005"});
+        let show = film_of(show);
+        assert_eq!(download_words(&show, "tt0386676:2:4", None), "S2 E4");
+        let meta = TitleMeta {
+            episodes: vec![backend::Episode {
+                id: "tt0386676:2:4".into(),
+                season: 2,
+                number: 4,
+                title: "The Fire".into(),
+                original_title: String::new(),
+                thumbnail: String::new(),
+                overview: String::new(),
+                released: String::new(),
+            }],
+            ..Default::default()
+        };
+        let words = download_words(&show, "tt0386676:2:4", Some(&meta));
+        assert_eq!(words, "S2 E4 \u{b7} The Fire");
+        let film =
+            film_of(serde_json::json!({"id": "tt1", "type": "movie", "releaseInfo": "1999"}));
+        assert_eq!(download_words(&film, "tt1", None), "1999");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_with_a_name_that_is_no_text_opens() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.mkv"));
+        std::fs::write(&odd, b"film").unwrap();
+        let address = local_address(&odd).unwrap();
+        assert_eq!(std::fs::read(&address).unwrap(), b"film");
+        let plain = dir.path().join("film.mkv");
+        assert_eq!(local_address(&plain).as_deref(), plain.to_str());
     }
 }

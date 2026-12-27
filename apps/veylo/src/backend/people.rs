@@ -87,7 +87,7 @@ pub(super) fn in_address(words: &str) -> String {
         })
         .collect()
 }
-async fn summary(wiki: &str, title: &str) -> Option<Value> {
+async fn summary(wiki: &str, title: &str) -> Option<std::sync::Arc<Value>> {
     if title.trim().is_empty() {
         return None;
     }
@@ -191,6 +191,7 @@ async fn credits(item: u32) -> Option<Value> {
 /// The titles directed and the ones acted in, each once.
 fn parse_credits(rows: &Value) -> (Vec<Media>, Vec<Media>) {
     let mut lists: [Vec<Media>; 2] = Default::default();
+    let mut names = vec![];
     for r in rows.as_array().into_iter().flatten() {
         let imdb = field(r, "imdb");
         if imdb_number(imdb).is_none_or(crate::atlas::left_out) {
@@ -203,7 +204,7 @@ fn parse_credits(rows: &Value) -> (Vec<Media>, Vec<Media>) {
         let Some(name) = name.filter(|_| list.iter().all(|m| m.id != imdb)) else {
             continue;
         };
-        learn(imdb, field(r, "it"));
+        names.push((imdb, field(r, "it")));
         let year: String = field(r, "date").chars().take(4).collect();
         let entry = json!({
             "id": imdb,
@@ -215,6 +216,7 @@ fn parse_credits(rows: &Value) -> (Vec<Media>, Vec<Media>) {
         });
         list.extend(Media::from_json(&entry, CINEMETA));
     }
+    learn_all(names);
     let [directed, acted] = lists;
     (directed, acted)
 }
@@ -301,7 +303,6 @@ pub async fn popular_in(genre: &str) -> (Vec<Media>, Vec<Media>) {
         v.map(|v| metas(&v, CINEMETA))
             .unwrap_or_default()
             .into_iter()
-            .map(crate::picks_rules::tidy)
             .filter(|m| !imdb_number(&m.id).is_some_and(crate::atlas::left_out))
             .take(40)
             .collect()

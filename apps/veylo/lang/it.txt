@@ -346,14 +346,14 @@ Version {}
 = Versione {}
 Install add-on?
 = Installare l’add-on?
-An external link asked Veylo to add an add-on from {}.
-= Un link esterno ha chiesto a Veylo di aggiungere un add-on da {}.
+An external link asked Veylo to add an add-on from {host}.
+= Un link esterno ha chiesto a Veylo di aggiungere un add-on da {host}.
 Inspect the add-on before deciding whether to install it.
 = Esamina l’add-on prima di decidere se installarlo.
-Reading the add-on from {}…
-= Leggo l’add-on da {}…
-Host: {}
-= Host: {}
+Reading the add-on from {host}…
+= Leggo l’add-on da {host}…
+Host: {host}
+= Host: {host}
 Inspect add-on
 = Esamina l’add-on
 Install
@@ -660,8 +660,6 @@ Subtitle language
 = Lingua dei sottotitoli
 The language to look for first when you search for subtitles.
 = La lingua da cercare per prima quando cerchi i sottotitoli.
-Couldn’t save the subtitle language.
-= Non è stato possibile salvare la lingua dei sottotitoli.
 Cap Smart Play stream bitrate. Auto matches your connection (recently ~{:.0} Mbps).
 = Limita il bitrate delle fonti scelte da Riproduci. Auto si adatta alla tua connessione (di recente ~{:.0} Mbps).
 Cap Smart Play stream bitrate. Auto matches your connection speed.
@@ -698,10 +696,6 @@ Keeps a few small frames of what you watch on this device: Continue watching sho
 = Conserva su questo dispositivo alcuni piccoli fotogrammi di ciò che guardi: in Continua a guardare vedi quello a cui ti sei fermato e, dopo qualche giorno, le ultime scene tornano mentre il film si apre.
 Hardware video decoding
 = Decodifica video hardware
-Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding.
-= Auto usa la GPU senza copie; Copia riporta i fotogrammi in memoria; No decodifica via software.
-Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.
-= Auto usa la GPU senza copie; Copia riporta i fotogrammi in memoria; No decodifica via software. Premi I durante la riproduzione per controllare.
 SSD ring cache
 = Cache su disco
 Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking.
@@ -760,8 +754,6 @@ Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping.
 = Porta i colori HDR fuori gamma in Oklab, seguendo la percezione, invece di tagliarli.
 SDR colour gamut
 = Gamma dei colori SDR
-Auto uses Display P3 on a wide-gamut screen.
-= Auto usa Display P3 su uno schermo ad ampia gamma.
 CAS sharpness
 = Nitidezza CAS
 Contrast Adaptive Sharpening filter during video playback.
@@ -802,14 +794,10 @@ View
 = Vedi
 Watch history export & import
 = Esporta e importa la cronologia
-Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.
-= Esporta la cronologia in JSON, o importala da JSON di Veylo, JSON di Trakt o CSV di IMDb.
 Export
 = Esporta
 Import
 = Importa
-Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:
-= Incolla un’esportazione JSON di Veylo, il JSON dei visti di Trakt o il CSV dei voti di IMDb:
 Paste JSON or CSV here…
 = Incolla qui JSON o CSV…
 Paste
@@ -1808,6 +1796,18 @@ Already available in Downloads.
 = È già nei Download.
 Download started.
 = Download iniziato.
+Download started, over mobile data.
+= Download avviato, con i dati mobili.
+This title is being downloaded already.
+= Questo titolo è già in download.
+Continue now
+= Continua adesso
+Paused while the film loads
+= In pausa mentre il film si carica
+Waiting for Wi-Fi
+= In attesa del Wi-Fi
+Downloaded episodes
+= Episodi scaricati
 Download unavailable.
 = Download non disponibile.
 This source could not be opened.
@@ -1852,10 +1852,6 @@ Loaded {n} add-on from directory.
 = {n} add-on caricato dall’elenco.
 Loaded {n} add-ons from directory.
 = {n} add-on caricati dall’elenco.
-Watch history copied to clipboard.
-= Cronologia copiata negli appunti.
-Could not copy watch history to clipboard.
-= Non è stato possibile copiare la cronologia negli appunti.
 Nothing new to import: your history already has it all.
 = Niente di nuovo da importare: la cronologia ha già tutto.
 Imported {n} title into your history.
@@ -1870,8 +1866,6 @@ Provider updated.
 = Provider aggiornato.
 Could not update this provider.
 = Non è stato possibile aggiornare questo provider.
-Could not install this provider.
-= Non è stato possibile installare questo provider.
 No playable source. Add a provider in Settings.
 = Nessuna fonte da riprodurre. Aggiungi un provider nelle Impostazioni.
 Your providers did not answer. Check your connection, or try again in a moment.
@@ -1904,6 +1898,8 @@ The hardware video decoder failed.
 = Il decoder video hardware ha fallito.
 The stream could not be opened.
 = Non è stato possibile aprire lo stream.
+This file stops here: the rest of it is missing.
+= Il file finisce qui: il resto manca.
 Playback stopped because of an error.
 = La riproduzione si è fermata per un errore.
 YouTube returned {status}: {reason}
@@ -2136,8 +2132,6 @@ Cancelled
 = Annullato
 Download redirected to an unsupported address
 = Il download rimanda a un indirizzo non supportato
-Download redirect left HTTPS
-= Il download rimanda fuori da HTTPS
 Download redirected to a local address
 = Il download rimanda a un indirizzo locale
 Invalid download URL
@@ -2152,8 +2146,8 @@ The download source is not answering (HTTP {status})
 = La fonte del download non risponde (HTTP {status})
 Download failed (HTTP {status})
 = Download non riuscito (HTTP {status})
-Download source returned partial or unexpected status (HTTP {})
-= La fonte ha dato una risposta parziale o inattesa (HTTP {})
+Download source returned partial or unexpected status (HTTP {status})
+= La fonte ha dato una risposta parziale o inattesa (HTTP {status})
 Connection interrupted
 = Connessione interrotta
 Download returned no data
@@ -2208,6 +2202,24 @@ This sign-in method isn't turned on for Veylo's accounts yet.
 = Questo tipo di accesso non è ancora attivo per gli account di Veylo.
 Couldn't reach Veylo's accounts. Check your connection and try again.
 = Gli account di Veylo non rispondono. Controlla la connessione e riprova.
+Veylo's accounts are busy. Try again in a moment.
+= Il servizio degli account di Veylo è occupato. Riprova tra un momento.
+First say what becomes of the library on this device.
+= Prima scegli che cosa fare della libreria su questo dispositivo.
+Whose library is this?
+= Di chi è questa libreria?
+The library and add-ons on this device belong to another account. Keep them apart and yours takes their place here (theirs is back when they sign in again), or add them to your account and to all your devices.
+= La libreria e gli add-on su questo dispositivo sono di un altro account. Tienili separati e qui arriva la tua (la loro torna quando rientrano), oppure aggiungili al tuo account e a tutti i tuoi dispositivi.
+Keep apart
+= Tieni separate
+Add to mine
+= Aggiungi alla mia
+Your own library is here now.
+= Ora qui c’è la tua libreria.
+Checking your key…
+= Verifico la chiave…
+Your key is still to be checked against your account. It can be shown and handed on once this device has synced.
+= La chiave va ancora confrontata con il tuo account. Si potrà vedere e trasferire dopo la prima sincronizzazione di questo dispositivo.
 Google sign-in isn't set up in this build
 = In questa versione l’accesso con Google non è configurato
 Not signed in
@@ -2410,3 +2422,145 @@ Dolby surround is on. Any change here makes it stereo.
 = Il surround Dolby è attivo. Qualsiasi modifica qui lo rende stereo.
 In stereo now. Dolby surround needs normal speed, volume at 100% and everything here off.
 = Ora in stereo. Il surround Dolby vuole velocità normale, volume al 100% e tutto il resto qui spento.
+All watched
+= Tutto visto
+You have seen every episode that is out.
+= Hai già visto tutti gli episodi usciti.
+That title could not be found.
+= Quel titolo non è stato trovato.
+The episodes could not be loaded. Try again.
+= Non è stato possibile caricare gli episodi. Riprova.
+This add-on has to be set up first, on its own page. Then install the link it gives you.
+= Questo add-on va prima configurato sulla sua pagina. Poi installa il link che ti dà.
+Show {rest} more
+= Mostra altri {rest}
+Open its page
+= Apri la sua pagina
+Read it all
+= Leggi tutto
+The episodes could not be loaded.
+= Non è stato possibile caricare gli episodi.
+The details of this title could not be loaded.
+= Non è stato possibile caricare i dettagli di questo titolo.
+{names} did not answer.
+= {names}: nessuna risposta.
+Now: {now}.
+= Ora: {now}.
+Off decodes films on the processor, for a graphics driver that shows them wrong. It takes a fast computer.
+= Spento, i film li decodifica il processore: serve quando il driver grafico li mostra male. Ci vuole un computer veloce.
+Rec.709 suits most screens. Display P3 is for a wide-gamut screen that nothing else manages the colours of.
+= Rec.709 va bene per quasi tutti gli schermi. Display P3 è per uno schermo ad ampio gamut di cui nessun altro gestisce i colori.
+Waiting for its turn
+= In attesa del suo turno
+Point your phone’s camera at the code to open this page there.
+= Inquadra il codice con la fotocamera del telefono per aprire questa pagina lì.
+{count} link
+= {count} link
+{count} links
+= {count} link
+HDR videos are tone-mapped to SDR: the display was not found.
+= I video HDR vengono convertiti in SDR: lo schermo non è stato trovato.
+HDR videos are tone-mapped to SDR. Turn on Use HDR in the Windows display settings to play them in HDR10.
+= I video HDR vengono convertiti in SDR. Attiva «Usa HDR» nelle impostazioni dello schermo di Windows per vederli in HDR10.
+HDR videos play in HDR10 (display peak {:.0} nits).
+= I video HDR vengono mostrati in HDR10 (picco dello schermo {:.0} nit).
+HDR videos play in HDR10.
+= I video HDR vengono mostrati in HDR10.
+HDR videos are tone-mapped to SDR: {why}.
+= I video HDR vengono convertiti in SDR: {why}.
+HDR videos play in HDR, up to {:.1}x SDR white on this screen.
+= I video HDR vengono mostrati in HDR, fino a {:.1} volte il bianco SDR su questo schermo.
+the OpenGL renderer draws the picture itself
+= è il motore OpenGL a disegnare l’immagine
+the window's surface is not see-through
+= la superficie della finestra non è trasparente
+the system video layer could not be made
+= non è stato possibile creare il livello video del sistema
+Downloading {percent}%
+= Download in corso: {percent}%
+Download stopped
+= Download interrotto
+Stop the download
+= Interrompi il download
+Try the download again
+= Riprova il download
+Forget the download
+= Togli il download
+Stop this download?
+= Interrompere questo download?
+What is here of {name} so far goes with it.
+= Quello che è già arrivato di {name} si cancella.
+Stop
+= Interrompi
+On this device
+= Su questo dispositivo
+match
+= affine
+Couldn't write the file
+= Non si riesce a scrivere il file
+Couldn't read the file
+= Non si riesce a leggere il file
+That file is too large.
+= Quel file è troppo grande.
+Reading your history…
+= Leggo la cronologia…
+Your history is saved in {place}
+= La cronologia è salvata in {place}
+Save your history as a file, or bring one in: Veylo’s own JSON, Trakt’s, or IMDb’s CSV.
+= Salva la cronologia in un file, o portane una qui: il JSON di Veylo o di Trakt, o il CSV di IMDb.
+Choose the file, or paste what is in it:
+= Scegli il file, o incolla quello che contiene:
+Drop the file on this window, or paste its path or what is in it:
+= Trascina il file in questa finestra, o incolla il suo percorso o quello che contiene:
+{size} of text pasted.
+= {size} di testo incollati.
+Choose a file
+= Scegli un file
+Android has no file picker here.
+= Qui Android non ha un selettore di file.
+This source has only a short clip in the film’s place.
+= Questa fonte ha solo una breve clip al posto del film.
+The file beside the film
+= Il file accanto al film
+The graphics driver stopped working. Start Veylo again; should it happen more often, install the latest driver.
+= Il driver della scheda grafica ha smesso di funzionare. Riavvia Veylo; se succede spesso, installa il driver più recente.
+May be another title
+= Forse è un altro titolo
+May be another episode
+= Forse è un altro episodio
+May be an extra
+= Forse è un extra
+In your home network
+= Nella tua rete di casa
+The service sent a notice instead of the film. Check your account with it, or choose another source.
+= Il servizio ha mandato un avviso al posto del film. Controlla il tuo account, o scegli un’altra fonte.
+The only sources are in your home network. Use "Choose a source" on its page.
+= Le uniche fonti sono nella tua rete di casa. Usa «Scegli una fonte» nella sua pagina.
+Veylo {version} is ready
+= Veylo {version} è pronto
+Restart
+= Riavvia
+Veylo {version} is out: install it from your computer, as you did this one
+= È uscito Veylo {version}: installalo dal computer, come questo
+Veylo {version} did not start on this device: the one before it is back
+= Veylo {version} non si è avviato su questo dispositivo: è tornato quello di prima
+Sign out everywhere else
+= Esci da tutti gli altri dispositivi
+Sign out everywhere else?
+= Uscire da tutti gli altri dispositivi?
+For a television you gave away or a computer you lost: ends this account on every other device. You sign in here once more for it, and your Recovery Key is a new one.
+= Per un televisore che hai dato via o un computer che hai perso: chiude questo account su ogni altro dispositivo. Per farlo accedi qui ancora una volta, e la tua Chiave di recupero cambia.
+Signing out…
+= Uscita…
+Sign out others
+= Esci dagli altri
+Every other device with this account is signed out. You sign in here once more for it.
+= Ogni altro dispositivo con questo account viene disconnesso. Per farlo accedi qui ancora una volta.
+This device was signed out from another one. Your library stays here.
+= Questo dispositivo è stato disconnesso da un altro. La tua libreria resta qui.
+Every other device is signed out. Your Recovery Key is a new one: keep a copy of it.
+= Ogni altro dispositivo è disconnesso. La Chiave di recupero è nuova: tienine una copia.
+That sign-in is another device's. Sign out, then sign in here with Google or your email, and try again.
+= Quell’accesso è di un altro dispositivo. Esci, poi accedi qui con Google o con la tua email e riprova.
+Sign in once more: then every other device is signed out.
+= Accedi ancora una volta: poi ogni altro dispositivo viene disconnesso.

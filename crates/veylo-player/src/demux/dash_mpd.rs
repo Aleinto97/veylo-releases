@@ -24,6 +24,7 @@
 //!   `<Initialization sourceURL range/>`, `<SegmentURL media mediaRange/>`,
 //!   `<SegmentTimeline>`.
 
+use crate::xml::{local_name, XmlEvent, XmlScanner};
 use crate::{PlayerError, Result};
 
 /// Maximum accepted MPD document size (4 MiB).
@@ -79,6 +80,10 @@ pub struct DashAdaptationSet {
     /// `(schemeIdUri, value)` of each `SupplementalProperty` /
     /// `EssentialProperty` child.
     pub properties: Vec<(String, String)>,
+    /// `(schemeIdUri, value)` of each `Role` and `Accessibility` child.
+    pub roles: Vec<(String, String)>,
+    /// Its name, for people (`<Label>`).
+    pub label: Option<String>,
     pub base_urls: Vec<String>,
     pub segment_template: Option<DashSegmentTemplate>,
     pub segment_list: Option<DashSegmentList>,
@@ -264,12 +269,11 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                                 };
                             }
                             "mediaPresentationDuration" => {
-                                m.media_presentation_duration =
-                                    Some(parse_iso8601_duration(v).ok_or_else(|| {
-                                        PlayerError::Demux(format!(
-                                            "invalid mediaPresentationDuration: {v}"
-                                        ))
-                                    })?);
+                                // (The segments tell it too.)
+                                m.media_presentation_duration = parse_iso8601_duration(v);
+                                if m.media_presentation_duration.is_none() {
+                                    log::warn!("dash: a length that cannot be read: {v:?}");
+                                }
                             }
                             _ => {}
                         }
@@ -364,7 +368,7 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                     }
                     (
                         Some(FrameKind::AdaptationSet | FrameKind::Representation),
-                        "SupplementalProperty" | "EssentialProperty",
+                        "SupplementalProperty" | "EssentialProperty" | "Role" | "Accessibility",
                     ) => {
                         let get = |name: &str| {
                             attrs
@@ -373,7 +377,14 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                                 .map_or_else(String::new, |(_, v)| v.clone())
                         };
                         let property = (get("schemeIdUri"), get("value"));
+                        let is_role = matches!(local, "Role" | "Accessibility");
                         match stack.last_mut() {
+                            Some(Frame::AdaptationSet(a)) if is_role => {
+                                if a.roles.len() < 64 {
+                                    a.roles.push(property);
+                                }
+                            }
+                            _ if is_role => {}
                             Some(Frame::AdaptationSet(a)) if a.properties.len() < 64 => {
                                 a.properties.push(property);
                             }
@@ -440,6 +451,7 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                         ),
                         "BaseURL",
                     ) => Frame::BaseUrl(String::new()),
+                    (Some(FrameKind::AdaptationSet), "Label") => Frame::Label(String::new()),
                     _ => Frame::Other(local.to_string()),
                 };
 
@@ -450,7 +462,7 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                 }
             }
             XmlEvent::Text(text) => {
-                if let Some(Frame::BaseUrl(buf)) = stack.last_mut() {
+                if let Some(Frame::BaseUrl(buf) | Frame::Label(buf)) = stack.last_mut() {
                     buf.push_str(&text);
                 }
             }
@@ -533,6 +545,8 @@ pub fn parse_iso8601_duration(input: &str) -> Option<f64> {
 
         let unit = chars.next()?;
         let factor = match (in_time, unit) {
+            // How long a year is depends on the year; none are none.
+            (false, b'Y' | b'y' | b'M' | b'm') if value == 0.0 => 0.0,
             (false, b'W' | b'w') => 7.0 * 86_400.0,
             (false, b'D' | b'd') => 86_400.0,
             (true, b'H' | b'h') => 3_600.0,
@@ -793,7 +807,8 @@ pub fn expand_segments_relative(
     }
 
     let seg_dur_secs = seg_dur as f64 / timescale;
-    let count = (total_secs / seg_dur_secs).ceil() as usize;
+    // (A length that is a hair more than its segments brings no other one.)
+    let count = (total_secs / seg_dur_secs - 1e-6).ceil().max(1.0) as usize;
     let count = count.min(MAX_EXPANDED_SEGMENTS);
 
     for i in 0..count {
@@ -1132,6 +1147,7 @@ enum Frame {
     SegmentBase(DashSegmentBase),
     SegmentList(DashSegmentList),
     BaseUrl(String),
+    Label(String),
     Other(String),
 }
 
@@ -1147,7 +1163,7 @@ impl Frame {
             Frame::SegmentBase(_) => FrameKind::SegmentBase,
             Frame::SegmentList(_) => FrameKind::SegmentList,
             Frame::BaseUrl(_) => FrameKind::BaseUrl,
-            Frame::Other(_) => FrameKind::Other,
+            Frame::Label(_) | Frame::Other(_) => FrameKind::Other,
         }
     }
 
@@ -1162,6 +1178,7 @@ impl Frame {
             Frame::SegmentBase(_) => "SegmentBase",
             Frame::SegmentList(_) => "SegmentList",
             Frame::BaseUrl(_) => "BaseURL",
+            Frame::Label(_) => "Label",
             Frame::Other(name) => name.as_str(),
         }
     }
@@ -1216,238 +1233,14 @@ fn attach_frame(stack: &mut [Frame], manifest: &mut Option<DashManifest>, frame:
                 }
             }
         }
+        Frame::Label(label) => {
+            let label = label.trim();
+            if let (Some(Frame::AdaptationSet(a)), false) = (stack.last_mut(), label.is_empty()) {
+                a.label.get_or_insert_with(|| label.to_string());
+            }
+        }
         Frame::SegmentTimeline | Frame::Other(_) => {}
     }
-}
-
-fn local_name(name: &str) -> &str {
-    name.rsplit_once(':').map_or(name, |(_, local)| local)
-}
-
-enum XmlEvent {
-    Start {
-        name: String,
-        attrs: Vec<(String, String)>,
-        self_closing: bool,
-    },
-    End(String),
-    Text(String),
-}
-
-struct XmlScanner<'a> {
-    input: &'a str,
-    pos: usize,
-}
-
-impl<'a> XmlScanner<'a> {
-    fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
-    }
-
-    fn remaining(&self) -> &'a str {
-        &self.input[self.pos..]
-    }
-
-    fn next_event(&mut self) -> Result<Option<XmlEvent>> {
-        loop {
-            let rem = self.remaining();
-            if rem.is_empty() {
-                return Ok(None);
-            }
-            if !rem.starts_with('<') {
-                let next_lt = rem.find('<').unwrap_or(rem.len());
-                let raw = &rem[..next_lt];
-                self.pos += next_lt;
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                return Ok(Some(XmlEvent::Text(unescape_xml(raw))));
-            }
-
-            if let Some(rest) = rem.strip_prefix("<!--") {
-                let end = rest
-                    .find("-->")
-                    .ok_or_else(|| PlayerError::Demux("unterminated XML comment".into()))?;
-                self.pos += 4 + end + 3;
-                continue;
-            }
-            if let Some(rest) = rem.strip_prefix("<![CDATA[") {
-                let end = rest
-                    .find("]]>")
-                    .ok_or_else(|| PlayerError::Demux("unterminated CDATA section".into()))?;
-                let text = rest[..end].to_string();
-                self.pos += 9 + end + 3;
-                return Ok(Some(XmlEvent::Text(text)));
-            }
-            if let Some(rest) = rem.strip_prefix("<?") {
-                let end = rest
-                    .find("?>")
-                    .ok_or_else(|| PlayerError::Demux("unterminated XML declaration".into()))?;
-                self.pos += 2 + end + 2;
-                continue;
-            }
-            if let Some(rest) = rem.strip_prefix("<!") {
-                // Skip simple declarations such as <!DOCTYPE ...> without expanding entities.
-                let end = rest
-                    .find('>')
-                    .ok_or_else(|| PlayerError::Demux("unterminated XML declaration".into()))?;
-                self.pos += 2 + end + 1;
-                continue;
-            }
-            if rem.starts_with("</") {
-                self.pos += 2;
-                self.skip_ws();
-                let name = self.read_name()?;
-                self.skip_ws();
-                if !self.consume('>') {
-                    return Err(PlayerError::Demux(format!(
-                        "expected '>' after closing tag </{name}>"
-                    )));
-                }
-                return Ok(Some(XmlEvent::End(name)));
-            }
-
-            // Start or self-closing tag.
-            self.pos += 1;
-            let name = self.read_name()?;
-            let mut attrs = Vec::new();
-            let self_closing = loop {
-                self.skip_ws();
-                let r = self.remaining();
-                if r.is_empty() {
-                    return Err(PlayerError::Demux(format!(
-                        "unterminated start tag <{name}>"
-                    )));
-                }
-                if r.starts_with("/>") {
-                    self.pos += 2;
-                    break true;
-                }
-                if r.starts_with('>') {
-                    self.pos += 1;
-                    break false;
-                }
-                let attr_name = self.read_name()?;
-                self.skip_ws();
-                if !self.consume('=') {
-                    return Err(PlayerError::Demux(format!(
-                        "expected '=' after attribute {attr_name} in <{name}>"
-                    )));
-                }
-                self.skip_ws();
-                let attr_val = self.read_attr_value()?;
-                attrs.push((attr_name, attr_val));
-            };
-
-            return Ok(Some(XmlEvent::Start {
-                name,
-                attrs,
-                self_closing,
-            }));
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        let rem = self.remaining();
-        let skipped = rem
-            .find(|c: char| !matches!(c, ' ' | '\t' | '\r' | '\n'))
-            .unwrap_or(rem.len());
-        self.pos += skipped;
-    }
-
-    fn consume(&mut self, ch: char) -> bool {
-        if self.remaining().starts_with(ch) {
-            self.pos += ch.len_utf8();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn read_name(&mut self) -> Result<String> {
-        let rem = self.remaining();
-        let len = rem
-            .find(|c: char| c.is_whitespace() || matches!(c, '>' | '/' | '=' | '<' | '"' | '\''))
-            .unwrap_or(rem.len());
-        if len == 0 {
-            return Err(PlayerError::Demux(
-                "expected XML tag or attribute name".into(),
-            ));
-        }
-        let name = rem[..len].to_string();
-        self.pos += len;
-        Ok(name)
-    }
-
-    fn read_attr_value(&mut self) -> Result<String> {
-        let rem = self.remaining();
-        let quote = rem
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\''))
-            .ok_or_else(|| PlayerError::Demux("expected quoted XML attribute value".into()))?;
-        let after_quote = &rem[quote.len_utf8()..];
-        let end = after_quote
-            .find(quote)
-            .ok_or_else(|| PlayerError::Demux("unterminated XML attribute value".into()))?;
-        let raw = &after_quote[..end];
-        self.pos += quote.len_utf8() + end + quote.len_utf8();
-        Ok(unescape_xml(raw))
-    }
-}
-
-fn unescape_xml(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        let Some(semi) = after.find(';') else {
-            out.push('&');
-            out.push_str(after);
-            return out;
-        };
-        let entity = &after[..semi];
-        rest = &after[semi + 1..];
-        match entity {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            e if e.starts_with("#x") || e.starts_with("#X") => {
-                if let Some(ch) = u32::from_str_radix(&e[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                {
-                    out.push(ch);
-                } else {
-                    out.push('&');
-                    out.push_str(entity);
-                    out.push(';');
-                }
-            }
-            e if e.starts_with('#') => {
-                if let Some(ch) = e[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                    out.push(ch);
-                } else {
-                    out.push('&');
-                    out.push_str(entity);
-                    out.push(';');
-                }
-            }
-            _ => {
-                out.push('&');
-                out.push_str(entity);
-                out.push(';');
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -1608,6 +1401,7 @@ mod tests {
         assert_eq!(parse_iso8601_duration("10S"), None);
         assert_eq!(parse_iso8601_duration("PT10X"), None);
         assert_eq!(parse_iso8601_duration("P1Y"), None);
+        assert_eq!(parse_iso8601_duration("P0Y0M0DT1H30M0S"), Some(5400.0));
     }
 
     #[test]
@@ -1646,7 +1440,6 @@ mod tests {
             "<MPD><Period id=\"unterminated",
             "<MPD><Period id></Period></MPD>",
             "<MPD type=\"invalid\"/>",
-            "<MPD mediaPresentationDuration=\"nope\"/>",
             "<MPD><Period><AdaptationSet><SegmentTemplate><SegmentTimeline><S d=\"abc\"/></SegmentTimeline></SegmentTemplate></AdaptationSet></Period></MPD>",
             "</MPD>",
         ];
@@ -1767,5 +1560,54 @@ mod tests {
         // Byte ranges must be well formed.
         assert_eq!(parse_byte_range("10-9"), None);
         assert_eq!(parse_byte_range("5-5"), Some((5, 1)));
+    }
+
+    #[test]
+    fn a_length_a_hair_over_brings_no_segment_more() {
+        let of = |length: &str, duration: u32| {
+            let xml = format!(
+                r#"<MPD mediaPresentationDuration="{length}"><Period><AdaptationSet>
+                <Representation id="v" bandwidth="1"><SegmentTemplate media="$Number$"
+                timescale="1000" duration="{duration}"/></Representation>
+                </AdaptationSet></Period></MPD>"#
+            );
+            let m = parse_mpd(&xml).unwrap();
+            let p = &m.periods[0];
+            let (a, r) = (
+                &p.adaptation_sets[0],
+                &p.adaptation_sets[0].representations[0],
+            );
+            expand_segments(&m, p, a, r).len()
+        };
+        assert_eq!(of("PT600.6S", 2002), 300);
+        assert_eq!(of("PT600.7S", 2002), 301);
+        assert_eq!(of("PT0.5S", 2000), 1);
+    }
+
+    #[test]
+    fn damaged_manifests_do_not_panic_or_balloon() {
+        let timeline = r#"<MPD type="dynamic" mediaPresentationDuration="PT20S"><Period>
+            <AdaptationSet contentType="video"><Representation id="v" bandwidth="800000">
+            <SegmentTemplate timescale="90000" initialization="i.mp4" media="$Time$.m4s">
+            <SegmentTimeline><S t="0" d="180000" r="4"/><S d="90000"/></SegmentTimeline>
+            </SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        for (what, xml) in [
+            ("numbered segments", VOD_SEGMENT_TEMPLATE_MPD),
+            ("timed segments", timeline),
+        ] {
+            crate::robust::hammer(what, xml.as_bytes(), |bytes| {
+                let Ok(mpd) = parse_mpd(&String::from_utf8_lossy(&bytes)) else {
+                    return false;
+                };
+                for period in &mpd.periods {
+                    for set in &period.adaptation_sets {
+                        for one in &set.representations {
+                            let _ = expand_segments(&mpd, period, set, one);
+                        }
+                    }
+                }
+                true
+            });
+        }
     }
 }

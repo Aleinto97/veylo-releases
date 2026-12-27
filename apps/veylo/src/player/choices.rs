@@ -38,6 +38,8 @@ impl std::fmt::Debug for SourceChoice {
 pub struct SourceChoices {
     list: Vec<Source>,
     current: Option<usize>,
+    /// The rows up to this one were tried, and did not open.
+    tried: Option<usize>,
 }
 
 impl std::fmt::Debug for SourceChoices {
@@ -53,7 +55,7 @@ impl SourceChoices {
     /// Play's choice first, then the rest in its order; the best one is current.
     pub fn from_pick(pick: &Pick) -> Self {
         let mut out = Self::from_sources(pick.best.iter().chain(&pick.rest).cloned());
-        if pick.best.as_ref().is_some_and(direct_http) {
+        if pick.best.as_ref().is_some_and(is_direct) {
             out.current = Some(0);
         }
         out
@@ -62,15 +64,25 @@ impl SourceChoices {
     /// A list in the order given (the manual chooser's), none current yet. Only on-title,
     /// direct http(s) links stay; a link listed twice keeps its first entry and headers.
     pub fn from_sources(list: impl IntoIterator<Item = Source>) -> Self {
+        Self::from_chosen(list, None)
+    }
+
+    /// The same, and among them the one chosen by hand, whatever it is taken for: the viewer knows
+    /// better.
+    pub fn from_chosen(list: impl IntoIterator<Item = Source>, chosen: Option<&Source>) -> Self {
         let mut seen = std::collections::HashSet::new();
+        let is_it = |s: &Source| chosen.is_some_and(|c| c.url == s.url && c.headers == s.headers);
+        let may_play = |s: &Source| is_direct(s) && (!(s.off_title || s.at_home) || is_it(s));
+        // (Two add-ons may name one file: their links lead to the same address.)
         let list = list
             .into_iter()
-            .filter(direct_http)
-            .filter(|s| seen.insert(link_key(&s.url)))
+            .filter(may_play)
+            .filter(|s| is_it(s) || seen.insert(link_key(s.opens_at())))
             .collect();
         Self {
             list,
             current: None,
+            tried: None,
         }
     }
 
@@ -78,7 +90,7 @@ impl SourceChoices {
     pub fn first_file(&self) -> Option<Source> {
         self.list
             .iter()
-            .find(|s| !backend::streams_only(&s.url))
+            .find(|s| !backend::streams_only(s.opens_at()))
             .cloned()
     }
 
@@ -133,9 +145,16 @@ impl SourceChoices {
         Some(choice)
     }
 
-    /// The source after the current one, to fall back to when it fails; nothing is marked.
+    /// The source after the current one, to fall back to when it fails, and after those that did
+    /// not open before; nothing is marked.
     pub fn next(&self) -> Option<SourceChoice> {
-        self.choice(self.current.map_or(0, |i| i + 1))
+        let last = self.current.max(self.tried);
+        self.choice(last.map_or(0, |i| i + 1))
+    }
+
+    /// The rows up to `index` were tried in vain.
+    pub fn tried_to(&mut self, index: usize) {
+        self.tried = self.tried.max(Some(index));
     }
 
     /// The first source after row `index` that `want`s.
@@ -160,10 +179,9 @@ impl SourceChoices {
     }
 }
 
-/// On-title, direct, a well-formed http(s) link with a host, and headers that can be sent.
-fn direct_http(s: &Source) -> bool {
+/// Direct, a well-formed http(s) link with a host, and headers that can be sent.
+fn is_direct(s: &Source) -> bool {
     s.kind == SourceKind::Direct
-        && !s.off_title
         && url::Url::parse(&s.url).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
         })
@@ -219,16 +237,16 @@ fn source_detail(s: &Source) -> String {
 fn file_name(s: &Source) -> Option<String> {
     let given = s.filename.rsplit(['/', '\\']).next().unwrap_or_default();
     let given = given.split(['?', '#']).next().unwrap_or_default();
-    if let Some(name) = safe_text(given, 96) {
+    if let Some(name) = release_text(given, 96) {
         return Some(name);
     }
-    let url = url::Url::parse(&s.url).ok()?;
+    let url = url::Url::parse(s.opens_at()).ok()?;
     let last = url.path_segments()?.next_back()?;
     let last = percent_decode(last)?;
     VIDEO_EXT
         .iter()
         .any(|e| last.to_ascii_lowercase().ends_with(e))
-        .then(|| safe_text(&last, 96))
+        .then(|| release_text(&last, 96))
         .flatten()
 }
 
@@ -259,6 +277,26 @@ fn safe_text(raw: &str, max: usize) -> Option<String> {
         || lower.contains("apikey")
         || lower.contains("api_key");
     if linkish || has_token_run(&line) {
+        return None;
+    }
+    one_line(&line, max)
+}
+
+/// The name of a release fit to show. Unlike other text it may well hold signs that links have too
+/// ("Deadpool.&.Wolverine", "...-GROUP@Site"); a link, or a key given with a name, is refused.
+fn release_text(raw: &str, max: usize) -> Option<String> {
+    let line = one_line(raw, usize::MAX)?;
+    let lower = line.to_ascii_lowercase();
+    let secret = [
+        "://",
+        "www.",
+        "token=",
+        "apikey",
+        "api_key",
+        "key=",
+        "password=",
+    ];
+    if secret.iter().any(|s| lower.contains(s)) || has_token_run(&line) {
         return None;
     }
     one_line(&line, max)
@@ -334,6 +372,10 @@ impl EpisodeChoices {
         list.sort_by_key(|e| (e.season <= 0, e.season, e.number));
         let current = find_episode_index(&list, current_video);
         Self { list, current }
+    }
+
+    pub fn list(&self) -> &[Episode] {
+        &self.list
     }
 
     pub fn len(&self) -> usize {
@@ -618,27 +660,11 @@ mod tests {
     fn src(url: &str, filename: &str) -> Source {
         Source {
             addon: "Provider".into(),
-            name: String::new(),
-            description: String::new(),
             url: url.into(),
             filename: filename.into(),
-            size: None,
-            size_bytes: None,
-            declared_size: false,
-            labelled_bytes: None,
-            pack: false,
-            spread: None,
             quality: Some("1080p"),
-            hdr: None,
             kind: SourceKind::Direct,
-            headers: vec![],
-            label: Default::default(),
-            off_title: false,
-            picture: None,
-            audio_tracks_count: None,
-            extra_audio_tracks: vec![],
-            video_codec: None,
-            in_language: None,
+            ..Source::default()
         }
     }
 
@@ -922,5 +948,41 @@ mod tests {
         assert_eq!(clips.rows()[0].label, "Trailer");
         assert!(!clips.has_alternatives());
         assert!(clips.next().is_none());
+    }
+
+    /// Regression: the rows of "Deadpool & Wolverine" all read "Torrentio".
+    #[test]
+    fn a_release_is_named_whatever_signs_are_in_it() {
+        for name in [
+            "Deadpool.&.Wolverine.2024.2160p.mkv",
+            "Fast & Furious (2009) [1080p].mkv",
+            "Film.2020.1080p-GROUP@Site.mkv",
+            "The.Token.2020.mkv",
+        ] {
+            let list = SourceChoices::from_sources([src("https://cdn.example/x", name)]);
+            assert_eq!(list.rows()[0].detail, name);
+        }
+        for name in ["www.site.example.mkv", "film apikey=abc.mkv", "x?token=1"] {
+            let list = SourceChoices::from_sources([src("https://cdn.example/x", name)]);
+            assert!(!list.rows()[0].detail.contains("key="), "{name}");
+        }
+    }
+
+    /// Regression: "Switch source" began again with the sources that had just failed.
+    #[test]
+    fn the_next_source_comes_after_those_that_failed() {
+        let one = |n: usize| src(&format!("https://a.invalid/{n}.mkv"), &format!("{n}.mkv"));
+        let mut list = SourceChoices::from_sources((0..7).map(one));
+        list.set_current(0);
+        let next = |l: &SourceChoices| l.next().map(|c| c.source.filename);
+        assert_eq!(next(&list).as_deref(), Some("1.mkv"));
+        list.tried_to(4);
+        assert_eq!(next(&list).as_deref(), Some("5.mkv"));
+        // Also once another one plays, and a shorter round does not take that back.
+        list.set_current(2);
+        list.tried_to(3);
+        assert_eq!(next(&list).as_deref(), Some("5.mkv"));
+        list.tried_to(6);
+        assert!(next(&list).is_none());
     }
 }

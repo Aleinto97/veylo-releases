@@ -81,9 +81,10 @@ impl SearchNav {
     pub(super) fn back_to_keys(&mut self) -> bool {
         std::mem::take(&mut self.zone) == Zone::Answer
     }
-    /// The answer of this frame: whether it has `rows`, or is still `waiting` for them.
+    /// The answer of this frame: whether it has `rows` for the words, or is still `waiting` for
+    /// them. The first ones take the remote: the slowest add-on can take half a minute.
     fn answered(&mut self, rows: bool, waiting: bool) {
-        if self.follow && !waiting {
+        if self.follow && (rows || !waiting) {
             self.follow = false;
             if rows {
                 self.zone = Zone::Answer;
@@ -135,6 +136,9 @@ enum Ask {
     Type(Cap),
     /// OK on the answer where the remote is.
     Choose,
+    /// The remote's Play and MENU there.
+    Play,
+    Menu,
     Spine,
 }
 /// One press on the keyboard and an answer of `rows`. Pure.
@@ -185,6 +189,8 @@ fn step(nav: &mut SearchNav, rows: &[Slot], key: TvKey) -> Ask {
             }
         }
         (Zone::Answer, TvKey::Ok) => return Ask::Choose,
+        (Zone::Answer, TvKey::Play) => return Ask::Play,
+        (Zone::Answer, TvKey::Menu) => return Ask::Menu,
         (Zone::Answer, TvKey::Left | TvKey::Right) => {
             let Some(row) = rows.get(nav.row) else {
                 return Ask::None;
@@ -367,6 +373,25 @@ const FACES: usize = 24;
 pub(in crate::app) fn field_id() -> Id {
     Id::unique("tv-search-field")
 }
+fn key_id(i: usize) -> Id {
+    Id::unique(("tv-search-key", i))
+}
+fn card_id(row: &str, i: usize) -> Id {
+    Id::unique(("tv-search-card", row, i))
+}
+/// Whether an arrow pressed in the words leads out of them: up or down always, along them from
+/// either end.
+fn leaves_the_words(ctx: &Context, words: &str) -> bool {
+    let pressed = |key| ctx.input(|i| i.key_pressed(key));
+    if pressed(Key::ArrowUp) || pressed(Key::ArrowDown) {
+        return true;
+    }
+    let state = egui::text_edit::TextEditState::load(ctx, field_id());
+    let caret = state.and_then(|s| s.cursor.char_range());
+    let caret = caret.map_or(0, |c| usize::from(c.primary.index));
+    pressed(Key::ArrowLeft) && caret == 0
+        || pressed(Key::ArrowRight) && caret >= words.chars().count()
+}
 /// How far a row of cards has slid once card `at` is under the remote: the card takes the first
 /// place, until the row's end is on screen.
 fn slide(cards: &[(f32, f32)], at: usize) -> f32 {
@@ -379,8 +404,16 @@ impl App {
     /// The rows before anything is typed.
     fn tv_search_idle(&self) -> Vec<Line> {
         let mut lines = vec![];
-        if !self.history.queries.is_empty() {
-            let words = self.history.queries.iter().take(8).cloned().collect();
+        let asked = |q: &&String| !self.history.vibes.contains(*q);
+        let words: Vec<String> = self
+            .history
+            .queries
+            .iter()
+            .filter(asked)
+            .take(8)
+            .cloned()
+            .collect();
+        if !words.is_empty() {
             lines.push(Line::new(
                 "recent",
                 tr!("Recent searches"),
@@ -575,23 +608,50 @@ impl App {
         }
         let slots: Vec<Slot> = lines.iter().map(Line::slot).collect();
         self.tv.search.settle(&slots);
-        self.tv.search.answered(typed && !lines.is_empty(), waiting);
+        let ours = match self.vibe {
+            true => !self.searching,
+            false => self.answer.query == self.query.trim(),
+        };
+        self.tv
+            .search
+            .answered(typed && ours && !lines.is_empty(), waiting);
+        // The pointer went from over a key or a card: the remote goes on from it.
+        if let Some(i) = (0..caps().len()).find(|i| self.tv_dropped(&ctx, key_id(*i))) {
+            let nav = &mut self.tv.search;
+            (nav.zone, nav.key, nav.col) = (Zone::Keys, i, caps()[i].2);
+        } else if self.tv.pointer.dropped_at.is_some() {
+            let cards = slots.iter().enumerate();
+            let mut cards = cards.flat_map(|(row, s)| (0..s.len).map(move |i| (row, i)));
+            let on = cards.find(|(row, i)| self.tv_dropped(&ctx, card_id(&slots[*row].key, *i)));
+            if let Some((row, i)) = on {
+                let nav = &mut self.tv.search;
+                nav.cards.insert(slots[row].key.clone(), i);
+                (nav.zone, nav.row, nav.row_key) = (Zone::Answer, row, slots[row].key.clone());
+            }
+        }
         // ---- The remote, unless the system keyboard has the words.
-        let typing = ctx.memory(|m| m.has_focus(field_id()));
+        let mut typing = ctx.memory(|m| m.has_focus(field_id()));
+        if typing && leaves_the_words(&ctx, &self.query) {
+            // Android puts its keyboard away by itself, with a Back the app never hears of: the
+            // arrows then lead out of the words.
+            ctx.memory_mut(|m| m.surrender_focus(field_id()));
+            typing = false;
+        }
         let mut asks = vec![];
         // An LG remote's wheel comes as Up and Down: turned over the rows, it is for them.
         let over_rows = ctx.input(|i| {
             let here = i.pointer.latest_pos().is_some_and(|p| p.x > at(PANE, 0.).x);
             here && i.pointer.time_since_last_movement() < 3.
         });
-        if keys && !typing && !self.tv.pointer.on {
-            for k in self.tv.keys.take(&ctx) {
+        if keys && !typing {
+            for (k, again) in self.tv.keys.take_all(&ctx) {
                 let nav = &mut self.tv.search;
                 if over_rows && nav.enter_rows(&slots, k) {
                     continue;
                 }
                 let a = step(nav, &slots, k);
-                if a != Ask::None {
+                // (Run back along the row with Left held, the remote stops at its start.)
+                if a != Ask::None && !(again && a == Ask::Spine) {
                     asks.push(a);
                 }
             }
@@ -625,8 +685,8 @@ impl App {
             }
         }
         let zone = self.tv.search.zone;
-        let pointer = self.tv.pointer.on;
-        let lit_page = keys && !typing && !pointer;
+        let pointing = self.tv_pointing(&ctx);
+        let lit_page = keys && !typing && !pointing;
 
         // ---- The words, and the keyboard under them.
         let field = Rect::from_min_max(at(LEFT, 96.), at(LEFT + 6. * KEY_W + 5. * KEY_GAP, 172.));
@@ -690,10 +750,10 @@ impl App {
         };
         for (i, (cap, row, col, span)) in caps.iter().enumerate() {
             let r = cell(*row, *col, *span);
-            let id = Id::unique(("tv-search-key", i));
+            let id = key_id(i);
             let resp = ui.interact(r, id, Sense::click());
             let on = lit_page && zone == Zone::Keys && self.tv.search.key == i;
-            let hot = on || (pointer && resp.hovered());
+            let hot = on || (pointing && resp.hovered());
             let lift = if still {
                 f32::from(u8::from(hot))
             } else {
@@ -766,6 +826,8 @@ impl App {
 
         // ---- The answer, in rows that slide up until the remote's is the first.
         let mut chosen: Option<(usize, usize)> = None;
+        // The film in the light: Play plays it, and holding OK opens its menu.
+        let mut lit_film: Option<Film> = None;
         let mut top = 0.;
         let mut tops = vec![];
         if note.is_some() {
@@ -850,10 +912,10 @@ impl App {
                     continue;
                 }
                 let r = Rect::from_min_size(at(PANE + x, y), vec2(*w, line.card_height()) * u);
-                let id = Id::unique(("tv-search-card", &line.key, i));
+                let id = card_id(&line.key, i);
                 let resp = ui.interact(r.intersect(pane), id, Sense::click());
                 let on = lit_page && zone == Zone::Answer && ri == row_at && i == card;
-                let hot = on || (pointer && resp.hovered());
+                let hot = on || (pointing && resp.hovered());
                 let lift = if still {
                     f32::from(u8::from(hot))
                 } else {
@@ -868,7 +930,7 @@ impl App {
                         tv_light::rest(&p, grown(seat, scale), corner * u, glow);
                     }
                 };
-                let here = ri == row_at && i == card && zone == Zone::Answer && !pointer;
+                let here = ri == row_at && i == card && zone == Zone::Answer && !pointing;
                 let from = motion::painted(&ctx, p.layer_id());
                 match &line.cards {
                     Cards::Words(words) => {
@@ -919,6 +981,9 @@ impl App {
                         if on {
                             self.dwell(&ctx, f);
                         }
+                        if hot {
+                            lit_film = Some(f.clone());
+                        }
                         let card_on = self.tv_card(&ctx, &cp, r, f, false, lift, lamp, u);
                         light(card_on.glow, FOCUS_SCALE, CARD_CORNER);
                         if hot || here || self.motion.awaits(|| f.key()) {
@@ -932,10 +997,23 @@ impl App {
             }
         }
         // ---- What was asked.
+        if lit_film.is_some() {
+            self.tv.keys.has_menu();
+        }
         for a in asks {
             match a {
                 Ask::Type(cap) => typed_key = Some(cap),
                 Ask::Spine => self.tv.channels.open_spine = true,
+                Ask::Play => {
+                    if let Some(f) = lit_film.take() {
+                        self.play(&f, None, false);
+                    }
+                }
+                Ask::Menu => {
+                    if let Some(f) = lit_film.take() {
+                        self.tv_menu_open(f, "");
+                    }
+                }
                 Ask::Choose | Ask::None => {}
             }
         }
@@ -968,8 +1046,6 @@ impl App {
             nav.row = row;
             nav.row_key = line.key.clone();
             nav.cards.insert(line.key.clone(), card);
-            // Searches run as they are typed: the one that found something is worth keeping.
-            let words = self.query.trim().to_owned();
             match &line.cards {
                 Cards::Words(q) => {
                     let q = q[card].clone();
@@ -981,21 +1057,15 @@ impl App {
                         Opens::Theme(t) => t.browse(),
                         Opens::Asked(b) => b.clone(),
                     };
-                    if typed {
-                        backend::remember_query(&mut self.history, &words);
-                    }
                     self.open_genre(page);
                 }
                 Cards::People(people) => {
                     if typed {
-                        backend::remember_query(&mut self.history, people[card].name());
+                        backend::remember_query(&mut self.history, people[card].name(), false);
                     }
                     self.open_known(people[card]);
                 }
                 Cards::Films(films) => {
-                    if typed {
-                        backend::remember_query(&mut self.history, &words);
-                    }
                     self.open(films[card].clone());
                 }
             }
@@ -1009,7 +1079,7 @@ impl App {
             return;
         }
         self.faces.0 = Some(revision);
-        let kept: Vec<Media> = self.library.iter().map(|m| (**m).clone()).collect();
+        let kept = self.library.clone();
         let jobs = self.jobs.clone();
         if let Ok(rt) = backend::runtime() {
             rt.spawn_blocking(move || {
@@ -1148,7 +1218,8 @@ mod tests {
         // Still on its way: another OK types nothing.
         nav.answered(false, true);
         assert_eq!(walk(&mut nav, &[], &[TvKey::Ok]), vec![]);
-        nav.answered(true, false);
+        // Regression: the titles were on screen, and the remote waited for the slowest add-on.
+        nav.answered(true, true);
         assert_eq!(nav.zone, Zone::Answer);
         assert_eq!(walk(&mut nav, &rows(&[3]), &[TvKey::Ok]), vec![Ask::Choose]);
         // An arrow in the meantime keeps the remote where the viewer took it.
@@ -1259,5 +1330,41 @@ mod tests {
         // Three tiles fill the pane exactly.
         let line = TILE.x * 3. + TILE_GAP * 2.;
         assert!((line - ROOM).abs() < 0.5);
+    }
+
+    /// Regression: with Android's keyboard put away the arrows stayed in the words, and the
+    /// remote seemed dead.
+    #[test]
+    fn the_arrows_lead_out_of_the_words() {
+        let ctx = Context::default();
+        let words = "ab".to_owned();
+        let frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = false;
+            crate::run_headless(&ctx, input, |ui| {
+                out = leaves_the_words(ui.ctx(), &words);
+                ui.add(TextEdit::singleline(&mut words.clone()).id(field_id()));
+            });
+            out
+        };
+        let press = |key| {
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        ctx.memory_mut(|m| m.request_focus(field_id()));
+        frame(vec![]);
+        assert!(frame(press(Key::ArrowDown)) && frame(press(Key::ArrowUp)));
+        // Up went to the start of the words: Left leads out there, Right goes along them first.
+        assert!(frame(press(Key::ArrowLeft)));
+        assert!(!frame(press(Key::ArrowRight)) && !frame(press(Key::ArrowRight)));
+        assert!(frame(press(Key::ArrowRight)));
     }
 }

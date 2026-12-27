@@ -28,13 +28,16 @@ pub(crate) struct Cue {
     pub text: String,
 }
 
-/// Cue currently being accumulated until the next blank or timing line.
+/// Cue currently being accumulated until the next timing line.
 struct Pending {
     start_ms: u64,
     end_ms: u64,
     lines: Vec<(String, bool)>,
     chars: usize,
     capped: bool,
+    /// An empty line came after what there is of it, and one stood before the last line there is.
+    apart: bool,
+    last_apart: bool,
 }
 
 /// Parses subtitle bytes as SRT, WebVTT, or a tolerant mixture of both.
@@ -69,10 +72,17 @@ pub(crate) fn parse_for_lang(bytes: &[u8], lang: Option<&str>) -> Result<Vec<Cue
         }
         let line = raw_line.trim();
         if line.is_empty() {
+            // (It may stand inside a cue: only a new one ends it.)
+            if let Some(p) = pending.as_mut() {
+                p.apart = true;
+            }
+            continue;
+        }
+        let block = |p: &Pending| p.apart && is_block(line);
+        if pending.as_ref().is_some_and(block) {
             if let Some(p) = pending.take() {
                 push_cue(&mut cues, p);
             }
-            continue;
         }
         if line.contains("-->") {
             if let Some((start_ms, end_ms)) = parse_timing(line) {
@@ -80,9 +90,8 @@ pub(crate) fn parse_for_lang(bytes: &[u8], lang: Option<&str>) -> Result<Vec<Cue
                     // Dense malformed SRT may place the next numeric cue
                     // identifier here without a blank separator. Preserve
                     // ordinary text: it can be the previous cue's final line.
-                    if previous.lines.len() > 1
-                        && previous.lines.last().is_some_and(|(_, numeric)| *numeric)
-                    {
+                    let numbered = previous.lines.last().is_some_and(|(_, numeric)| *numeric);
+                    if numbered && (previous.lines.len() > 1 || previous.last_apart) {
                         previous.lines.pop();
                     }
                     push_cue(&mut cues, previous);
@@ -93,6 +102,8 @@ pub(crate) fn parse_for_lang(bytes: &[u8], lang: Option<&str>) -> Result<Vec<Cue
                     lines: Vec::new(),
                     chars: 0,
                     capped: false,
+                    apart: false,
+                    last_apart: false,
                 });
                 continue;
             }
@@ -104,6 +115,7 @@ pub(crate) fn parse_for_lang(bytes: &[u8], lang: Option<&str>) -> Result<Vec<Cue
                 continue;
             }
             let numeric = !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit());
+            p.last_apart = std::mem::take(&mut p.apart);
             for part in sanitize_line(line).split('\n') {
                 let trimmed = part.trim();
                 let n = trimmed.chars().count();
@@ -133,6 +145,12 @@ pub(crate) fn parse_for_lang(bytes: &[u8], lang: Option<&str>) -> Result<Vec<Cue
     Ok(cues)
 }
 
+/// Whether a WebVTT block that is no cue begins with this line.
+fn is_block(line: &str) -> bool {
+    let word = line.split_whitespace().next();
+    word.is_some_and(|w| matches!(w, "WEBVTT" | "NOTE" | "STYLE" | "REGION"))
+}
+
 /// Sanitizes and appends one pending cue, dropping unsound or empty ones.
 fn push_cue(cues: &mut Vec<Cue>, pending: Pending) {
     if cues.len() >= MAX_CUES || pending.end_ms <= pending.start_ms {
@@ -160,6 +178,23 @@ fn push_cue(cues: &mut Vec<Cue>, pending: Pending) {
         end_ms: pending.end_ms,
         text,
     });
+}
+
+/// `text` with `\n` at the end of its lines: for `\r\n`, for a `\r` by itself, and for what a file
+/// saved several times through a text mode has (`\r\r\n`).
+fn line_ends(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\r') {
+        out.push_str(&rest[..i]);
+        let after = rest[i..].trim_start_matches('\r');
+        let returns = rest.len() - i - after.len();
+        rest = after.strip_prefix('\n').unwrap_or(after);
+        let lines = if rest.len() < after.len() { 1 } else { returns };
+        out.extend(std::iter::repeat_n('\n', lines));
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether the document is an ASS/SSA script (passed to the player verbatim), in any of the
@@ -197,9 +232,26 @@ pub(crate) fn decode_bytes_for_lang(bytes: &[u8], lang: Option<&str>) -> String 
         text = text.replace('\u{feff}', "");
     }
     if text.contains('\r') {
-        text = text.replace("\r\n", "\n").replace('\r', "\n");
+        text = line_ends(&text);
     }
     text
+}
+
+/// A document in the old Windows code page of its declared language, as Unicode text; None for
+/// one that is Unicode already, or whose language says nothing about the page. (Then the player
+/// reads the bytes: it goes by them alone, and knows more scripts than are listed here.)
+pub(crate) fn recoded(bytes: &[u8], lang: Option<&str>) -> Option<String> {
+    let lang = lang.filter(|l| !pages_for_lang(l).is_empty())?;
+    let marked = [&[0xFF, 0xFE][..], &[0xFE, 0xFF], &[0xEF, 0xBB, 0xBF]];
+    if marked.iter().any(|m| bytes.starts_with(m))
+        || bomless_utf16(bytes).is_some()
+        || std::str::from_utf8(bytes).is_ok()
+        || damaged_utf8(bytes).is_some()
+    {
+        return None;
+    }
+    let page = legacy_page(bytes, Some(lang));
+    Some(bytes.iter().map(|&byte| page.decode(byte)).collect())
 }
 
 /// `bytes` as UTF-8 when nearly all of it is: a few stray bytes (a Latin-1
@@ -819,7 +871,7 @@ mod tests {
 
     #[test]
     fn drops_invalid_cues_and_tolerates_garbage() {
-        let input = "1\n00:00:05,000 --> 00:00:04,000\nreversed range\n\n2\n00:00:06,000 --> 00:00:06,000\nzero length\n\n3\n00:00:07,000 --> 00:00:08,000\n   \n\nnot a subtitle at all\n";
+        let input = "not a subtitle at all\n\n1\n00:00:05,000 --> 00:00:04,000\nreversed range\n\n2\n00:00:06,000 --> 00:00:06,000\nzero length\n\n3\n00:00:07,000 --> 00:00:08,000\n   \n\n";
         assert!(parse(input.as_bytes()).expect("tolerant").is_empty());
         assert!(parse(b"").expect("empty input").is_empty());
         assert!(parse(b"\n\n\r\n").expect("blank input").is_empty());
@@ -999,6 +1051,31 @@ mod tests {
     }
 
     #[test]
+    fn empty_lines_do_not_end_a_cue_and_twice_ended_ones_are_read() {
+        let texts = |file: &str| -> Vec<String> {
+            let cues = parse(file.as_bytes()).unwrap();
+            cues.into_iter().map(|c| c.text).collect()
+        };
+        let time = "00:00:01,000 --> 00:00:02,000";
+        let next = "00:00:03,000 --> 00:00:04,000";
+        assert_eq!(
+            texts(&format!("1\r\r\n{time}\r\r\nHello\r\r\n\r\r\n")),
+            ["Hello"]
+        );
+        assert_eq!(
+            texts(&format!("1\n\n{time}\n\nHello\n\n2\n\n{next}\n\nB")),
+            ["Hello", "B"]
+        );
+        assert_eq!(
+            texts(&format!("1\n{time}\n- A\n\n- B\n\n2\n{next}\nC")),
+            ["- A\n- B", "C"]
+        );
+        // A cue without a text has no number for one, and a number may be all of a text.
+        assert_eq!(texts(&format!("1\n{time}\n\n2\n{next}\nB")), ["B"]);
+        assert_eq!(texts(&format!("{time}\n3\n\n{next}\nB")), ["3", "B"]);
+    }
+
+    #[test]
     fn drops_identifier_before_timing_without_blank_line() {
         let input = "1\n00:00:01,000 --> 00:00:02,000\nfirst text\n2\n00:00:03,000 --> 00:00:04,000\nsecond text\n";
         let cues = parse(input.as_bytes()).expect("dense srt");
@@ -1034,5 +1111,26 @@ mod tests {
         }
         let cues = parse(input.as_bytes()).expect("many cues");
         assert_eq!(cues.len(), MAX_CUES);
+    }
+}
+
+#[cfg(test)]
+mod recoding_tests {
+    use super::recoded;
+
+    #[test]
+    fn a_file_in_its_languages_old_page_becomes_unicode_once() {
+        // "diyeceğimi sanıyordum" in Windows-1254.
+        let turkish = b"diyece\xF0imi san\xFDyordum";
+        assert_eq!(
+            recoded(turkish, Some("tur")).as_deref(),
+            Some("diyeceğimi sanıyordum")
+        );
+        // Without a language, or with one that says nothing about the page, the bytes stay.
+        assert_eq!(recoded(turkish, None), None);
+        assert_eq!(recoded(turkish, Some("eng")), None);
+        // Unicode stays what it is.
+        assert_eq!(recoded("diyeceğimi".as_bytes(), Some("tur")), None);
+        assert_eq!(recoded(b"\xFF\xFEa\0b\0", Some("tur")), None);
     }
 }

@@ -39,6 +39,7 @@ pub const VA_STATUS_SUCCESS: VAStatus = 0;
 pub const VA_STATUS_ERROR_OPERATION_FAILED: VAStatus = 0x01;
 pub const VA_STATUS_ERROR_UNSUPPORTED_PROFILE: VAStatus = 0x0c;
 pub const VA_STATUS_ERROR_UNIMPLEMENTED: VAStatus = 0x14;
+pub const VA_STATUS_ERROR_DECODING_ERROR: VAStatus = 0x17;
 
 pub const VA_INVALID_ID: c_uint = 0xffff_ffff;
 pub const VA_INVALID_SURFACE: VASurfaceID = VA_INVALID_ID;

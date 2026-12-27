@@ -18,7 +18,7 @@
 use crate::{backend::Media, picks_ai, picks_rules as rules};
 use serde_json::{json, Value};
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -129,7 +129,8 @@ pub const MOODS: [(&str, &str); 10] = [
 
 // ---------------------------------------------------------------- titles
 
-/// A title's identity across sources: its IMDb id, else name and year.
+/// A title's identity across sources: its IMDb id, else name and year. What a night in Picks
+/// remembers of a title goes by it: which add-on listed it can change from one ranking to the next.
 pub fn id(m: &Media) -> String {
     rules::imdb(m).unwrap_or_else(|| format!("t:{}", rules::title_key(m)))
 }
@@ -171,15 +172,15 @@ impl Item {
                     .or_else(|| m.raw[*k].as_f64())
                     .filter(|r| r.is_finite() && *r > 0.0 && *r <= 10.0)
             }),
-            emb: picks_ai::embedding(m).map(Into::into),
+            emb: picks_ai::embedding(m),
             mood: false,
         }
     }
-    fn mood(text: &str, emb: Vec<f32>) -> Self {
+    fn mood(text: &str, emb: picks_ai::Vector) -> Self {
         Item {
             name: text.to_owned(),
             kind: "mood".into(),
-            emb: Some(emb.into()),
+            emb: Some(emb),
             mood: true,
             ..Default::default()
         }
@@ -214,6 +215,8 @@ impl Item {
 pub struct Fact {
     pub id: String,
     pub item: Item,
+    /// What it is called where it is shown (`item` knows it by its catalogue's name).
+    pub title: String,
     pub liked: i64,
     pub finished: bool,
     pub saved: bool,
@@ -225,6 +228,7 @@ impl Fact {
         Fact {
             id: id(m),
             item: Item::of(m),
+            title: m.title().into_owned(),
             liked: m.liked,
             finished: m.watched,
             saved: m.saved,
@@ -233,22 +237,18 @@ impl Fact {
     }
 }
 
+/// Whether a title of the library says something about taste: it was liked or not, finished,
+/// saved, or watched for ten minutes.
+pub fn says(m: &Media) -> bool {
+    m.liked != 0 || m.watched || m.saved || m.raw["watched_ms"].as_i64().unwrap_or(0) >= 600_000
+}
 /// The library titles that say something about taste. A title the library holds more than once
 /// (one entry per source) is one fact, with the strongest of what each entry says: it must not
 /// count twice when taste is replayed.
-pub fn facts(library: &[Media]) -> Vec<Fact> {
+pub fn facts<'a>(library: impl IntoIterator<Item = &'a Media>) -> Vec<Fact> {
     let mut out: Vec<Fact> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    for fact in library
-        .iter()
-        .filter(|m| {
-            m.liked != 0
-                || m.watched
-                || m.saved
-                || m.raw["watched_ms"].as_i64().unwrap_or(0) >= 600_000
-        })
-        .map(Fact::of)
-    {
+    for fact in library.into_iter().filter(|m| says(m)).map(Fact::of) {
         match at.get(&fact.id) {
             Some(&i) => {
                 let kept = &mut out[i];
@@ -284,10 +284,49 @@ fn item_title_key(item: &Item) -> String {
         .collect();
     format!("{name}|{}", item.year.unwrap_or(0))
 }
-/// Whether a fact is about this very title, however its source named it: the same identity, or
-/// the same name and year.
-fn same_title(fact: &Fact, id: &str, title: &str) -> bool {
-    fact.id == id || item_title_key(&fact.item) == title
+/// What is compared of each fact with a title on screen, worked out once: its name and year as
+/// `rules::title_key` spells them, and its embedding's part among the features, at length one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Near {
+    title: String,
+    e: Vec<f64>,
+}
+/// At length one, so that a product with another is the cosine; none without a length.
+fn unit(e: &[f64]) -> Option<Vec<f64>> {
+    let n = norm(e);
+    (n > 1e-6).then(|| e.iter().map(|x| x / n).collect())
+}
+/// The features of the titles asked about, by what they are made of: Picks scores its whole pool
+/// at every vote, and only a vector the model has read since changes them.
+#[derive(Default)]
+struct Known(Mutex<HashMap<u64, KnownFeatures>>);
+/// Whether the model has read the title, and its features.
+type KnownFeatures = (bool, Arc<[f64]>);
+impl Known {
+    const MOST: usize = 3000;
+    fn key(m: &Media) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&m.id, &m.kind, &m.name, &m.year, &m.genres, &m.description).hash(&mut h);
+        rules::RATINGS.map(|k| m.raw[k].as_str()).hash(&mut h);
+        h.finish()
+    }
+}
+/// A copy starts empty, and what is known says nothing about the taste.
+impl Clone for Known {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl PartialEq for Known {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl std::fmt::Debug for Known {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Known")
+    }
 }
 
 // ---------------------------------------------------------------- the embedding space
@@ -304,10 +343,11 @@ pub struct Space {
 
 impl Space {
     /// Principal directions by subspace iteration on the covariance. None with too few titles.
-    pub fn fit(vectors: &[Vec<f32>]) -> Option<Space> {
+    pub fn fit<V: AsRef<[f32]>>(vectors: &[V]) -> Option<Space> {
         let dim = picks_ai::DIM;
-        let vectors: Vec<&Vec<f32>> = vectors
+        let vectors: Vec<&[f32]> = vectors
             .iter()
+            .map(AsRef::as_ref)
             .filter(|v| v.len() == dim && v.iter().all(|x| x.is_finite()))
             .collect();
         let n = vectors.len();
@@ -639,7 +679,7 @@ pub enum Lesson {
     Neither(Arc<Media>, Arc<Media>),
     Play(Arc<Media>),
     /// A mood on (with its words' embedding) or off.
-    Mood(String, Option<Vec<f32>>),
+    Mood(String, Option<picks_ai::Vector>),
 }
 
 // ---------------------------------------------------------------- the brain
@@ -654,19 +694,26 @@ pub enum Why {
     Fits,
 }
 
+/// The words of the moods with their embeddings.
+type Anchors = Vec<(String, picks_ai::Vector)>;
+/// What it was learned from is shared with its copies (a ranking works on one, and so does
+/// whoever writes it down) until one of them learns more.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Brain {
     pub space: Option<Space>,
-    items: HashMap<String, Item>,
-    events: Vec<Event>,
-    facts: Vec<Fact>,
+    items: Arc<HashMap<String, Item>>,
+    events: Arc<Vec<Event>>,
+    facts: Arc<Vec<Fact>>,
+    /// Of each fact, in their order.
+    near: Arc<Vec<Near>>,
+    known: Known,
     prior: Vec<f64>,
-    anchors: Vec<(String, Vec<f32>)>,
+    anchors: Anchors,
     session: u64,
     long: Belief,
     tonight: Belief,
-    /// Items added since the last save.
-    pub dirty: bool,
+    /// The items not written down yet.
+    unsaved: HashSet<String>,
 }
 
 impl Default for Brain {
@@ -690,7 +737,7 @@ impl Brain {
         events: Vec<Event>,
         facts: Vec<Fact>,
         prior: Vec<f64>,
-        anchors: Vec<(String, Vec<f32>)>,
+        anchors: Anchors,
         session: u64,
     ) -> Self {
         let prior = if prior.len() == D {
@@ -700,15 +747,17 @@ impl Brain {
         };
         let mut b = Brain {
             space,
-            items,
-            events,
-            facts,
+            items: Arc::new(items),
+            events: Arc::new(events),
+            facts: Arc::new(facts),
+            near: Default::default(),
+            known: Known::default(),
             long: Belief::new(prior.clone(), PRIOR_VAR),
             tonight: Belief::new(prior.clone(), PRIOR_VAR + TONIGHT_VAR),
             prior,
             anchors,
             session,
-            dirty: false,
+            unsaved: HashSet::new(),
         };
         b.rebuild();
         b
@@ -722,7 +771,7 @@ impl Brain {
         let dim = self.anchors[0].1.len();
         let mut c = vec![0f32; dim];
         for (_, a) in &self.anchors {
-            for (x, y) in c.iter_mut().zip(a) {
+            for (x, y) in c.iter_mut().zip(a.iter()) {
                 *x += y;
             }
         }
@@ -770,12 +819,27 @@ impl Brain {
         }
         x
     }
-    pub fn features(&self, m: &Media) -> Vec<f64> {
+    pub fn features(&self, m: &Media) -> Arc<[f64]> {
+        let key = Known::key(m);
+        let known = self.known.0.lock().ok();
+        if let Some((read, x)) = known.as_ref().and_then(|k| k.get(&key)) {
+            if *read || picks_ai::embedding(m).is_none() {
+                return x.clone();
+            }
+        }
+        drop(known);
         let mut item = Item::of(m);
         if item.emb.is_none() {
             item.emb = self.items.get(&id(m)).and_then(|i| i.emb.clone());
         }
-        self.x(&item)
+        let x: Arc<[f64]> = self.x(&item).into();
+        if let Ok(mut known) = self.known.0.lock() {
+            if known.len() >= Known::MOST {
+                known.clear();
+            }
+            known.insert(key, (item.emb.is_some(), x.clone()));
+        }
+        x
     }
     fn x_id(&self, id: &str) -> Option<Vec<f64>> {
         self.items.get(id).map(|i| self.x(i))
@@ -785,8 +849,13 @@ impl Brain {
     /// that with room to move, then tonight's moods and votes in order.
     fn rebuild(&mut self) {
         let mut base = Belief::new(self.prior.clone(), PRIOR_VAR);
-        for f in &self.facts {
-            let x = self.x(&f.item);
+        let xs: Vec<Vec<f64>> = self.facts.iter().map(|f| self.x(&f.item)).collect();
+        let near = |(f, x): (&Fact, &Vec<f64>)| Near {
+            title: item_title_key(&f.item),
+            e: unit(self.emb_part(x)).unwrap_or_default(),
+        };
+        self.near = Arc::new(self.facts.iter().zip(&xs).map(near).collect());
+        for (f, x) in self.facts.iter().zip(xs) {
             if f.liked > 0 {
                 base.observe(&x, true, LIKED);
             }
@@ -863,11 +932,14 @@ impl Brain {
         if item.emb.is_none() {
             item.emb = self.items.get(&key).and_then(|i| i.emb.clone());
         }
-        if self.items.get(&key) != Some(&item) {
-            self.items.insert(key.clone(), item);
-            self.dirty = true;
-        }
+        self.put(&key, item);
         key
+    }
+    fn put(&mut self, key: &str, item: Item) {
+        if self.items.get(key) != Some(&item) {
+            Arc::make_mut(&mut self.items).insert(key.to_owned(), item);
+            self.unsaved.insert(key.to_owned());
+        }
     }
 
     /// Learn from a duel vote, Neither or a play, now; the event is returned for the log.
@@ -899,18 +971,20 @@ impl Brain {
         let mut changed = self.session != old.session || self.events != old.events;
         self.session = old.session;
         self.events = old.events;
-        self.dirty |= old.dirty;
-        for (key, item) in old.items {
-            match self.items.entry(key) {
-                Entry::Vacant(e) => {
-                    e.insert(item);
-                    changed = true;
-                }
-                Entry::Occupied(mut e) => {
-                    if e.get().emb.is_none() && item.emb.is_some() {
-                        e.get_mut().emb = item.emb;
+        self.unsaved.extend(old.unsaved);
+        if !Arc::ptr_eq(&self.items, &old.items) {
+            let items = Arc::make_mut(&mut self.items);
+            for (key, item) in old.items.iter() {
+                match items.get_mut(key) {
+                    None => {
+                        items.insert(key.clone(), item.clone());
                         changed = true;
                     }
+                    Some(ours) if ours.emb.is_none() && item.emb.is_some() => {
+                        ours.emb = item.emb.clone();
+                        changed = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -919,10 +993,11 @@ impl Brain {
         }
     }
     fn push_event(&mut self, e: Event) {
-        self.events.push(e);
-        if self.events.len() > MAX_EVENTS {
-            let excess = self.events.len() - MAX_EVENTS;
-            self.events.drain(..excess);
+        let events = Arc::make_mut(&mut self.events);
+        events.push(e);
+        if events.len() > MAX_EVENTS {
+            let excess = events.len() - MAX_EVENTS;
+            events.drain(..excess);
         }
     }
     fn learn(&mut self, signal: Signal) -> Event {
@@ -941,15 +1016,11 @@ impl Brain {
         e
     }
     /// Turn a mood on (with the words' embedding) or off; tonight is replayed.
-    pub fn set_mood(&mut self, words: &str, emb: Option<Vec<f32>>) -> Event {
+    pub fn set_mood(&mut self, words: &str, emb: Option<picks_ai::Vector>) -> Event {
         let key = mood_id(words);
         let signal = match emb {
             Some(e) => {
-                let item = Item::mood(words, e);
-                if self.items.get(&key) != Some(&item) {
-                    self.items.insert(key.clone(), item);
-                    self.dirty = true;
-                }
+                self.put(&key, Item::mood(words, e));
                 Signal::Mood(key)
             }
             None => Signal::Unmood(key),
@@ -1023,26 +1094,26 @@ impl Brain {
                     (Some(_), stored)
                         if stored.is_none() && (f.liked != 0 || f.finished || f.saved) =>
                     {
-                        self.items.insert(f.id.clone(), f.item.clone());
-                        self.dirty = true;
+                        self.put(&f.id, f.item.clone());
                     }
                     _ => {}
                 }
                 f
             })
             .collect();
-        if facts != self.facts {
-            self.facts = facts;
+        if facts != *self.facts {
+            self.facts = Arc::new(facts);
             self.rebuild();
         }
     }
     pub fn set_space(&mut self, space: Option<Space>) {
         if space != self.space {
             self.space = space;
+            self.known = Known::default();
             self.rebuild();
         }
     }
-    pub fn set_anchors(&mut self, anchors: Vec<(String, Vec<f32>)>) {
+    pub fn set_anchors(&mut self, anchors: Anchors) {
         if anchors != self.anchors {
             self.anchors = anchors;
             self.rebuild();
@@ -1059,17 +1130,19 @@ impl Brain {
         let mut changed = false;
         for m in pool {
             let key = id(m);
-            if self.items.get(&key).is_some_and(|i| i.emb.is_none()) {
-                if let Some(e) = picks_ai::embedding(m) {
-                    if let Some(i) = self.items.get_mut(&key) {
-                        i.emb = Some(e.into());
-                        changed = true;
-                    }
-                }
+            let Some(item) = self.items.get(&key).filter(|i| i.emb.is_none()) else {
+                continue;
+            };
+            if let Some(e) = picks_ai::embedding(m) {
+                let item = Item {
+                    emb: Some(e),
+                    ..item.clone()
+                };
+                self.put(&key, item);
+                changed = true;
             }
         }
         if changed {
-            self.dirty = true;
             self.rebuild();
         }
     }
@@ -1083,11 +1156,11 @@ impl Brain {
     // ------------------------------------------------------------ reading the model
 
     /// Average features of a list: the "typical title" a match is measured against.
-    pub fn reference(&self, pool: &[Media]) -> Vec<f64> {
+    pub fn reference(&self, pool: &[Arc<Media>]) -> Vec<f64> {
         let mut r = vec![0.0; D];
-        let take: Vec<&Media> = pool.iter().take(120).collect();
-        for m in &take {
-            for (a, b) in r.iter_mut().zip(self.features(m)) {
+        let take = &pool[..pool.len().min(120)];
+        for m in take {
+            for (a, b) in r.iter_mut().zip(self.features(m).iter()) {
                 *a += b;
             }
         }
@@ -1115,7 +1188,7 @@ impl Brain {
         self.long.mean(&self.features(m))
     }
     /// How much tonight's uncertainty has shrunk over the pool, 0 (nothing known) to 1.
-    pub fn learning(&self, pool: &[Media], reference: &[f64]) -> f64 {
+    pub fn learning(&self, pool: &[Arc<Media>], reference: &[f64]) -> f64 {
         let (mut now, mut before) = (0.0, 0.0);
         for m in pool.iter().take(60) {
             let x: Vec<f64> = self
@@ -1134,8 +1207,9 @@ impl Brain {
         }
     }
     /// Titles in order of tonight's taste.
-    pub fn ranked(&self, titles: &[Media]) -> Vec<Media> {
-        let mut scored: Vec<(f64, &Media)> = titles.iter().map(|m| (self.score(m), m)).collect();
+    pub fn ranked(&self, titles: &[Arc<Media>]) -> Vec<Arc<Media>> {
+        let mut scored: Vec<(f64, &Arc<Media>)> =
+            titles.iter().map(|m| (self.score(m), m)).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.into_iter().map(|(_, m)| m.clone()).collect()
     }
@@ -1186,28 +1260,20 @@ impl Brain {
     }
     /// The reason to show beside a card: the nearest title you kept or liked, tonight's mood,
     /// exploration, or a plain fit.
-    pub fn why(&self, m: &Media, kept: &[Media]) -> Option<Why> {
+    pub fn why(&self, m: &Media, kept: &[Arc<Media>]) -> Option<Why> {
         let x = self.features(m);
-        let e = self.emb_part(&x).to_vec();
-        if norm(&e) > 1e-6 {
+        if let Some(e) = unit(self.emb_part(&x)) {
             let (me, my_id) = (rules::title_key(m), id(m));
-            let near = |x: &[f64]| cosine(&e, self.emb_part(x));
             let best_kept = kept
                 .iter()
                 .filter(|k| rules::title_key(k) != me && id(k) != my_id)
-                .map(|k| (near(&self.features(k)), k.name.clone()))
+                .map(|k| (cosine(&e, self.emb_part(&self.features(k))), k))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, name)) = best_kept.filter(|(c, _)| *c > 0.5) {
-                return Some(Why::Kept(name));
+            if let Some((_, k)) = best_kept.filter(|(c, _)| *c > 0.5) {
+                return Some(Why::Kept(k.title().into_owned()));
             }
-            let best_liked = self
-                .facts
-                .iter()
-                .filter(|f| f.liked > 0 && !same_title(f, &my_id, &me))
-                .map(|f| (near(&self.x(&f.item)), f.item.name.clone()))
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, name)) = best_liked.filter(|(c, _)| *c > 0.5) {
-                return Some(Why::Liked(name));
+            if let Some(f) = self.closest(&e, &my_id, &me, |f| f.liked > 0) {
+                return Some(Why::Liked(f.title.clone()));
             }
             if let Some((mood, _)) = self.leaning().first() {
                 if self.feels(m).contains(mood) {
@@ -1222,27 +1288,34 @@ impl Brain {
         }
         (self.score(m) > 0.3).then_some(Why::Fits)
     }
-    /// A reason for Home from lasting taste: the liked or finished title it is closest to.
-    pub fn home_reason(&self, m: &Media) -> Option<String> {
-        let x = self.features(m);
-        let e = self.emb_part(&x).to_vec();
-        if norm(&e) < 1e-6 {
-            return None;
-        }
-        let (me, my_id) = (rules::title_key(m), id(m));
+    /// Of the facts `of` lets through, the one closest to `e` (at length one), if any is close.
+    /// Never the title itself (`id`, `title`: its name and year), however its source named it.
+    fn closest(
+        &self,
+        e: &[f64],
+        id: &str,
+        title: &str,
+        of: impl Fn(&Fact) -> bool,
+    ) -> Option<&Fact> {
         self.facts
             .iter()
-            .filter(|f| (f.liked > 0 || f.finished) && !same_title(f, &my_id, &me))
-            .map(|f| (cosine(&e, self.emb_part(&self.x(&f.item))), f))
+            .zip(self.near.iter())
+            .filter(|(f, near)| of(f) && f.id != id && near.title != title)
+            .map(|(f, near)| (dot(e, &near.e), f))
             .filter(|(c, _)| *c > 0.5)
             .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, f)| {
-                if f.liked > 0 {
-                    tr!("Close to {}, which you liked", f.item.name)
-                } else {
-                    tr!("Close to {}, which you watched", f.item.name)
-                }
-            })
+            .map(|(_, f)| f)
+    }
+    /// A reason for Home from lasting taste: the liked or finished title it is closest to.
+    pub fn home_reason(&self, m: &Media) -> Option<String> {
+        let e = unit(self.emb_part(&self.features(m)))?;
+        let (me, my_id) = (rules::title_key(m), id(m));
+        let f = self.closest(&e, &my_id, &me, |f| f.liked > 0 || f.finished)?;
+        Some(if f.liked > 0 {
+            tr!("Close to {}, which you liked", f.title)
+        } else {
+            tr!("Close to {}, which you watched", f.title)
+        })
     }
 }
 
@@ -1329,35 +1402,82 @@ fn items_value(items: &HashMap<String, Item>, events: &[Event], facts: &[Fact]) 
     json!({"version": 1, "space": picks_ai::SPACE_VERSION, "items": map})
 }
 
-fn load_events(dir: &Path) -> Vec<Event> {
-    let path = dir.join(EVENTS_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut events: Vec<Event> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|v| Event::decode(&v))
-        .collect();
-    if events.len() > MAX_EVENTS * 2 {
-        events.drain(..events.len() - MAX_EVENTS);
-        let body: String = events.iter().map(|e| format!("{}\n", e.encode())).collect();
-        let _ = crate::backend::write_private_file(&path, body.as_bytes());
-    } else if events.len() > MAX_EVENTS {
-        events.drain(..events.len() - MAX_EVENTS);
+/// An event as a line of the log: with it goes what the titles it names are, where the store does
+/// not hold them yet, so that a vote costs a line and not the whole store. (A version that does
+/// not read them passes over the vote.)
+fn log_line(event: &Event, titles: &[(String, Item)]) -> String {
+    let mut line = event.encode();
+    if !titles.is_empty() {
+        let titles = titles.iter().map(|(id, item)| (id.clone(), item.encode()));
+        line["i"] = Value::Object(titles.collect());
     }
-    events
+    line.to_string()
+}
+/// The log's events, the latest `MAX_EVENTS` of them, and the titles that stand in it.
+fn load_log(dir: &Path) -> (Vec<Event>, Vec<(String, Item)>) {
+    let text = std::fs::read_to_string(dir.join(EVENTS_FILE)).unwrap_or_default();
+    let (mut events, mut titles) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let told = v["i"].as_object().into_iter().flatten();
+        titles.extend(told.filter_map(|(id, item)| Some((id.clone(), Item::decode(item)?))));
+        events.extend(Event::decode(&v));
+    }
+    let excess = events.len().saturating_sub(MAX_EVENTS);
+    events.drain(..excess);
+    (events, titles)
+}
+/// The store and the log without what each has too much of: the titles that stand in the log go
+/// over to the store, and events of long ago go. Only before anything writes to them.
+fn compact(dir: &Path) {
+    /// So many titles may stand in the log.
+    const MOST: usize = 150;
+    let lines = std::fs::read_to_string(dir.join(EVENTS_FILE)).map_or(0, |t| t.lines().count());
+    let (events, titles) = load_log(dir);
+    if titles.len() < MOST && lines <= MAX_EVENTS * 2 {
+        return;
+    }
+    let mut items = load_items(dir);
+    items.extend(titles);
+    // (Past the cap what stays is for a save that knows the library: see `items_value`.)
+    let store = items_value(&items, &[], &[]).to_string();
+    let kept = items.len() <= MAX_ITEMS
+        && crate::backend::write_private_file(&dir.join(ITEMS_FILE), store.as_bytes()).is_ok();
+    if kept {
+        let log: String = events.iter().map(|e| log_line(e, &[]) + "\n").collect();
+        let _ = crate::backend::write_private_file(&dir.join(EVENTS_FILE), log.as_bytes());
+    }
 }
 
-fn append_event(dir: &Path, e: &Event) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(EVENTS_FILE))
-    {
-        let _ = writeln!(f, "{}", e.encode());
+/// Appends these lines to the log. Says how many of them stand in it: after one that did not go
+/// in whole, none does.
+fn append_lines<'a>(dir: &Path, lines: impl Iterator<Item = &'a String>) -> usize {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut options = std::fs::OpenOptions::new();
+    let log = options.create(true).read(true).append(true);
+    let Ok(mut log) = log.open(dir.join(EVENTS_FILE)) else {
+        return 0;
+    };
+    // A line cut short by a full disk must not take the next one with it.
+    let mut last = *b"\n";
+    let _ = log
+        .seek(SeekFrom::End(-1))
+        .and_then(|_| log.read(&mut last));
+    let mut cut = last != *b"\n";
+    let mut done = 0;
+    for line in lines {
+        let start = if std::mem::take(&mut cut) { "\n" } else { "" };
+        if log
+            .write_all(format!("{start}{line}\n").as_bytes())
+            .is_err()
+        {
+            break;
+        }
+        done += 1;
     }
+    done
 }
 
 fn load_prior(dir: &Path) -> Vec<f64> {
@@ -1398,21 +1518,24 @@ fn load_space(dir: &Path) -> Option<Space> {
         .and_then(|v| Space::decode(&v))
 }
 
+fn known_anchors() -> Anchors {
+    let read = |&(label, phrase): &(&str, &str)| {
+        Some((label.to_owned(), picks_ai::query_embedding(phrase)?))
+    };
+    MOODS.iter().filter_map(read).collect()
+}
 /// Everything the brain needs, from a folder (the app's data folder, or a test's own).
 pub fn load_from(dir: &Path, session: u64) -> Brain {
-    let anchors = MOODS
-        .iter()
-        .filter_map(|(label, phrase)| {
-            picks_ai::query_embedding(phrase).map(|e| ((*label).to_owned(), e))
-        })
-        .collect();
+    let (events, told) = load_log(dir);
+    let mut items = load_items(dir);
+    items.extend(told);
     Brain::new(
         load_space(dir),
-        load_items(dir),
-        load_events(dir),
+        items,
+        events,
         Vec::new(),
         load_prior(dir),
-        anchors,
+        known_anchors(),
         session,
     )
 }
@@ -1421,8 +1544,8 @@ fn dir() -> PathBuf {
     crate::backend::backend_data_dir()
 }
 
-/// The brain last read from disk, and its files' sizes and times then: Home and Picks load it on
-/// every visit, and reading thousands of titles again is only needed once the files changed.
+/// The brain last read from disk, and its files' sizes and times then: reading thousands of titles
+/// again is only needed once the files changed.
 type FilesPrint = Vec<Option<(u64, std::time::SystemTime)>>;
 static LOADED: Mutex<Option<(FilesPrint, Brain)>> = Mutex::new(None);
 
@@ -1440,41 +1563,34 @@ fn files_print(dir: &Path) -> FilesPrint {
 pub fn load(session: u64) -> Brain {
     let dir = dir();
     let print = files_print(&dir);
-    let cached = LOADED.lock().ok().and_then(|l| {
-        l.as_ref()
-            .filter(|(p, _)| *p == print)
-            .map(|(_, b)| b.clone())
-    });
+    let loaded = LOADED.lock().ok().and_then(|l| l.clone());
+    if loaded.is_none() {
+        // (Nothing has written yet: whoever writes has loaded first.)
+        compact(&dir);
+    }
+    let cached = loaded.filter(|(p, _)| *p == print).map(|(_, b)| b);
     let Some(mut b) = cached else {
+        let print = files_print(&dir);
         let b = load_from(&dir, session);
         if let Ok(mut l) = LOADED.lock() {
             *l = Some((print, b.clone()));
         }
         return b;
     };
-    // The mood words may have been embedded since, and the night may differ: one replay for both.
-    let anchors: Vec<(String, Vec<f32>)> = MOODS
-        .iter()
-        .filter_map(|(label, phrase)| {
-            picks_ai::query_embedding(phrase).map(|e| ((*label).to_owned(), e))
-        })
-        .collect();
-    if anchors != b.anchors || session != b.session {
-        b.anchors = anchors;
-        b.session = session;
-        b.rebuild();
-    }
+    // The mood words may have been embedded since, and the night may differ.
+    b.set_anchors(known_anchors());
+    b.set_session(session);
     b
 }
 
-/// The title store waiting to be written: the titles (their embeddings shared, not copied) and,
-/// past the cap, the log and library facts that decide which titles are kept.
-type PendingItems = (HashMap<String, Item>, Vec<Event>, Vec<Fact>);
+/// The title store waiting to be written, shared with the taste it is of; past the cap the log and
+/// the library's facts decide which titles are kept.
+type PendingItems = (Arc<HashMap<String, Item>>, Arc<Vec<Event>>, Arc<Vec<Fact>>);
 enum PersistMsg {
     Write {
         gen: u64,
         dir: PathBuf,
-        event: Option<Event>,
+        line: Option<String>,
         items: Option<PendingItems>,
     },
     Reset {
@@ -1485,12 +1601,12 @@ enum PersistMsg {
 static RESET_GEN: AtomicU64 = AtomicU64::new(0);
 static WRITER: OnceLock<mpsc::Sender<PersistMsg>> = OnceLock::new();
 
-/// What the writer has not put on disk yet: the title store, and the events that mention its titles.
+/// What the writer has not put on disk yet: the title store, and the log's next lines.
 /// Neither is let go before it is written, so a failed write is retried, not forgotten.
 #[derive(Default)]
 struct Pending {
     items: Option<(u64, PathBuf, PendingItems)>,
-    held: Vec<(u64, PathBuf, Event)>,
+    held: Vec<(u64, PathBuf, String)>,
 }
 
 impl Pending {
@@ -1498,7 +1614,7 @@ impl Pending {
         &mut self,
         gen: u64,
         dir: PathBuf,
-        event: Option<Event>,
+        line: Option<String>,
         items: Option<PendingItems>,
     ) {
         if gen < RESET_GEN.load(Ordering::Acquire) {
@@ -1507,8 +1623,8 @@ impl Pending {
         if let Some(i) = items {
             self.items = Some((gen, dir.clone(), i));
         }
-        if let Some(e) = event {
-            self.held.push((gen, dir, e));
+        if let Some(line) = line {
+            self.held.push((gen, dir, line));
             if self.held.len() > MAX_EVENTS {
                 self.held.remove(0);
             }
@@ -1540,19 +1656,22 @@ impl Pending {
         }
         written
     }
-    /// Persist referenced items BEFORE appending the events so exiting right after a vote never
-    /// leaves an orphan event that replay silently skips; when the items cannot be written the
-    /// events wait for the next attempt instead of being dropped.
+    /// The log's lines, from the first; those that cannot be written wait for the next attempt.
+    fn flush_lines(&mut self) -> bool {
+        let now = RESET_GEN.load(Ordering::Acquire);
+        self.held.retain(|(gen, ..)| *gen >= now);
+        let Some((_, dir, _)) = self.held.first() else {
+            return true;
+        };
+        let done = append_lines(dir, self.held.iter().map(|(.., line)| line));
+        self.held.drain(..done);
+        self.held.is_empty()
+    }
+    /// The titles first: an event whose titles are nowhere would be passed over when the log is
+    /// read. (Those that are new with it stand in its own line.)
     fn flush(&mut self) -> bool {
-        if !self.flush_items() {
-            return false;
-        }
-        for (gen, dir, event) in self.held.drain(..) {
-            if gen >= RESET_GEN.load(Ordering::Acquire) {
-                append_event(&dir, &event);
-            }
-        }
-        true
+        let items = self.flush_items();
+        self.flush_lines() && items
     }
 }
 
@@ -1586,10 +1705,10 @@ fn writer() -> &'static mpsc::Sender<PersistMsg> {
                     PersistMsg::Write {
                         gen,
                         dir,
-                        event,
+                        line,
                         items,
                     } => {
-                        pending.accept(gen, dir, event, items);
+                        pending.accept(gen, dir, line, items);
                         // Coalesce any already-queued writes so a burst of votes writes items once
                         // before appending every queued event in order.
                         let mut reset_after: Option<(PathBuf, mpsc::SyncSender<()>)> = None;
@@ -1603,9 +1722,9 @@ fn writer() -> &'static mpsc::Sender<PersistMsg> {
                                 PersistMsg::Write {
                                     gen,
                                     dir,
-                                    event,
+                                    line,
                                     items,
-                                } => pending.accept(gen, dir, event, items),
+                                } => pending.accept(gen, dir, line, items),
                             }
                         }
                         if let Some((rdir, done)) = reset_after {
@@ -1625,50 +1744,40 @@ fn writer() -> &'static mpsc::Sender<PersistMsg> {
     })
 }
 
-/// Queue an event and/or title-store update for the single ordered background writer so the UI
-/// voting thread never blocks on disk I/O, while guaranteeing referenced items land before events.
-pub fn persist(brain: &mut Brain, event: Option<&Event>) {
-    let dir = dir();
-    let items = if brain.dirty {
-        brain.dirty = false;
-        let over = brain.items.len() > MAX_ITEMS;
-        Some((
-            brain.items.clone(),
-            if over {
-                brain.events.clone()
-            } else {
-                Vec::new()
-            },
-            if over {
-                brain.facts.clone()
-            } else {
-                Vec::new()
-            },
-        ))
-    } else {
-        None
-    };
-    if event.is_none() && items.is_none() {
-        return;
-    }
+/// Queue an event for the single ordered background writer so the UI voting thread never blocks
+/// on disk I/O. The titles it names that the store lacks go in its line; when a ranking brought
+/// others (what was liked or finished since), the store is written too.
+pub fn persist(brain: &mut Brain, event: &Event) {
     let gen = RESET_GEN.load(Ordering::Acquire);
+    let (line, items) = brain.write_of(event);
     let _ = writer().send(PersistMsg::Write {
         gen,
-        dir,
-        event: event.cloned(),
+        dir: dir(),
+        line: Some(line),
         items,
     });
+}
+impl Brain {
+    fn write_of(&mut self, event: &Event) -> (String, Option<PendingItems>) {
+        let ids = event.ids().into_iter();
+        let new: Vec<(String, Item)> = ids
+            .filter(|id| self.unsaved.remove(*id))
+            .filter_map(|id| Some((id.clone(), self.items.get(id)?.clone())))
+            .collect();
+        let rest = !std::mem::take(&mut self.unsaved).is_empty();
+        let all = || (self.items.clone(), self.events.clone(), self.facts.clone());
+        (log_line(event, &new), rest.then(all))
+    }
 }
 
 /// A projection fitted to the titles embedded so far, when there is none yet or the catalogue
 /// has grown well past the one in use. Runs off the UI thread.
-pub async fn refresh_space(current: Option<Space>, items: Vec<Vec<f32>>) -> Option<Space> {
+pub async fn refresh_space(current: Option<Space>, titles: Titles) -> Option<Space> {
     let dir = dir();
     crate::backend::on_runtime(async move {
         tokio::task::spawn_blocking(move || {
-            let mut vectors = picks_ai::all_embeddings();
-            vectors.extend(items);
-            let n = vectors.len();
+            // Counted before anything is gathered: thousands of vectors, at every ranking.
+            let n = picks_ai::embedded() + titles.embeddings().count();
             let stale = match &current {
                 None => n >= 16,
                 Some(s) => n >= s.count + 40 && n * 2 >= s.count * 3,
@@ -1676,6 +1785,8 @@ pub async fn refresh_space(current: Option<Space>, items: Vec<Vec<f32>>) -> Opti
             if !stale {
                 return None;
             }
+            let mut vectors = picks_ai::all_embeddings();
+            vectors.extend(titles.embeddings().cloned());
             let space = Space::fit(&vectors)?;
             let _ = crate::backend::write_private_file(
                 &dir.join(SPACE_FILE),
@@ -1692,26 +1803,23 @@ pub async fn refresh_space(current: Option<Space>, items: Vec<Vec<f32>>) -> Opti
     .flatten()
 }
 
-impl Brain {
-    /// Embeddings the brain keeps for titles, for fitting the projection.
-    pub fn item_embeddings(&self) -> Vec<Vec<f32>> {
-        self.items
-            .values()
-            .filter(|i| !i.mood)
-            .filter_map(|i| i.emb.as_deref().map(<[f32]>::to_vec))
-            .collect()
+/// The titles a taste knows, for fitting the projection.
+#[derive(Clone, Default)]
+pub struct Titles(Arc<HashMap<String, Item>>);
+impl Titles {
+    fn embeddings(&self) -> impl Iterator<Item = &picks_ai::Vector> {
+        let titles = self.0.values().filter(|i| !i.mood);
+        titles.filter_map(|i| i.emb.as_ref())
     }
 }
-
-/// Mood words embedded by the local model (once; cached with the titles' embeddings).
-pub async fn anchors() -> Vec<(String, Vec<f32>)> {
-    let mut out = Vec::new();
-    for (label, phrase) in MOODS {
-        if let Ok(e) = picks_ai::embed_query(phrase).await {
-            out.push((label.to_owned(), e));
-        }
+impl Brain {
+    pub fn titles(&self) -> Titles {
+        Titles(self.items.clone())
     }
-    out
+    /// The moods' words, as far as the model has read them by now.
+    pub fn refresh_anchors(&mut self) {
+        self.set_anchors(known_anchors());
+    }
 }
 
 /// Forget everything Picks learned: the log, the titles and the earlier profile.
@@ -1762,11 +1870,11 @@ mod tests {
     }
 
     fn media(name: &str, kind: &str, year: &str, genres: &[&str]) -> Media {
-        rules::tidy(Media::from_json(&json!({"id": format!("brain-test:{name}"), "type": kind, "name": name, "releaseInfo": year, "genres": genres,
-            "description": format!("An isolated brain test synopsis with enough detail for {name}.")}), "fixture").unwrap())
+        Media::from_json(&json!({"id": format!("brain-test:{name}"), "type": kind, "name": name, "releaseInfo": year, "genres": genres,
+            "description": format!("An isolated brain test synopsis with enough detail for {name}.")}), "fixture").unwrap()
     }
     /// A unit vector mostly along `main`, with a little of `side`.
-    fn axis(main: usize, side: usize, amount: f32) -> Vec<f32> {
+    fn axis(main: usize, side: usize, amount: f32) -> picks_ai::Vector {
         let mut v = vec![0.0f32; picks_ai::DIM];
         v[main] = 1.0;
         v[side] += amount;
@@ -1775,7 +1883,7 @@ mod tests {
     }
     /// A space where directions 0..8 vary across titles.
     fn space() -> Space {
-        let vectors: Vec<Vec<f32>> = (0..64)
+        let vectors: Vec<picks_ai::Vector> = (0..64)
             .map(|i| axis(i % 8, 8 + (i % 5), 0.3 + (i % 3) as f32 * 0.1))
             .collect();
         Space::fit(&vectors).unwrap()
@@ -1845,7 +1953,7 @@ mod tests {
             embedded("steer light fresh", 1, 12),
         );
         assert!(brain.score(&fresh_dark) > brain.score(&fresh_light));
-        let pool = vec![fresh_dark.clone(), fresh_light.clone()];
+        let pool = [&fresh_dark, &fresh_light].map(|m| Arc::new(m.clone()));
         let reference = brain.reference(&pool);
         assert!(brain.match_of(&fresh_dark, &reference) > 0.6);
         assert!(brain.learning(&pool, &reference) > 0.05);
@@ -1892,8 +2000,8 @@ mod tests {
         brain.play(&a);
         let replayed = Brain::new(
             brain.space.clone(),
-            brain.items.clone(),
-            brain.events.clone(),
+            (*brain.items).clone(),
+            (*brain.events).clone(),
             Vec::new(),
             vec![0.0; D],
             Vec::new(),
@@ -1930,16 +2038,21 @@ mod tests {
             before.set_mood("Scary", Some(axis(3, 9, 0.1))),
         ];
         assert_eq!((before.moods().len(), before.votes_tonight()), (1, 1));
-        for e in &events {
-            append_event(dir, e);
-        }
+        append_lines(
+            dir,
+            events
+                .iter()
+                .map(|e| log_line(e, &[]))
+                .collect::<Vec<_>>()
+                .iter(),
+        );
         std::fs::write(
             dir.join(ITEMS_FILE),
             items_value(&before.items, &before.events, &[]).to_string(),
         )
         .unwrap();
         let after = load_from(dir, new_night());
-        assert_eq!(after.events, events, "the log is kept whole");
+        assert_eq!(*after.events, events, "the log is kept whole");
         assert!(after.moods().is_empty());
         assert_eq!(after.votes_tonight(), 0);
         for m in [&kept, &lost, &near] {
@@ -1972,10 +2085,9 @@ mod tests {
             media("store a", "movie", "1994", &["Crime"]),
             media("store b", "series", "2019", &["Comedy"]),
         );
-        let events = vec![brain.keep(&a, &b), brain.neither(&a, &b), brain.play(&a)];
-        for e in &events {
-            append_event(&dir, e);
-        }
+        let events = [brain.keep(&a, &b), brain.neither(&a, &b), brain.play(&a)];
+        let lines: Vec<String> = events.iter().map(|e| log_line(e, &[])).collect();
+        assert_eq!(append_lines(&dir, lines.iter()), 3);
         std::fs::write(
             dir.join(ITEMS_FILE),
             items_value(&brain.items, &brain.events, &[]).to_string(),
@@ -1984,7 +2096,7 @@ mod tests {
         let loaded = Brain::new(
             None,
             load_items(&dir),
-            load_events(&dir),
+            load_log(&dir).0,
             Vec::new(),
             load_prior(&dir),
             Vec::new(),
@@ -2112,7 +2224,7 @@ mod tests {
             Vec::new(),
             1,
         );
-        let kept = embedded("why kept", 6, 9);
+        let kept = Arc::new(embedded("why kept", 6, 9));
         let near = embedded("why near", 6, 10);
         let far = embedded("why far", 7, 10);
         brain.keep(&kept, &far);
@@ -2129,10 +2241,10 @@ mod tests {
     #[test]
     fn a_title_listed_by_several_sources_is_in_the_pool_once() {
         let from = |addon: &str, year: &str| {
-            Media::from_json(&json!({"id": "tt0111161", "type": "movie", "name": "Same Film", "releaseInfo": year}), addon).unwrap()
+            Arc::new(Media::from_json(&json!({"id": "tt0111161", "type": "movie", "name": "Same Film", "releaseInfo": year}), addon).unwrap())
         };
         let mut pool = vec![from("https://a.invalid/manifest.json", "1994")];
-        let others = vec![
+        let others = [
             from("https://b.invalid/manifest.json", "1994"),
             from("https://c.invalid/manifest.json", "1995"),
         ];
@@ -2270,10 +2382,11 @@ mod tests {
         let films: Vec<Arc<Media>> = (0..4).map(film).collect();
         let vote = |brain: &mut Brain, lesson: Lesson| {
             let event = brain.take(&lesson);
+            let (line, items) = brain.write_of(&event);
+            assert!(items.is_none(), "a vote never writes the whole store");
             let mut pending = Pending::default();
-            let items = (brain.items.clone(), Vec::new(), Vec::new());
             let gen = RESET_GEN.load(Ordering::Acquire);
-            pending.accept(gen, dir.to_path_buf(), Some(event), Some(items));
+            pending.accept(gen, dir.to_path_buf(), Some(line), items);
             assert!(pending.flush());
         };
         let mut in_use = load_from(dir, 7);
@@ -2302,48 +2415,79 @@ mod tests {
         assert!((again.score(&films[0]) - ranked.score(&films[0])).abs() < 1e-3);
     }
 
+    /// Regression: a vote whose line could not be appended was forgotten, though the writer said it
+    /// keeps what is not written.
     #[test]
-    fn events_wait_for_their_titles_and_are_kept_when_that_write_fails() {
-        let dir = std::env::temp_dir().join(format!(
-            "veylo-brain-pending-{}-{}",
-            std::process::id(),
-            crate::backend::rand_u64()
-        ));
-        std::fs::create_dir_all(dir.join(ITEMS_FILE)).unwrap(); // the title store cannot be written here
-        let mut brain = Brain::new(
-            None,
-            HashMap::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![0.0; D],
-            Vec::new(),
-            5,
-        );
-        let a = media("pending a", "movie", "1999", &["Crime"]);
-        let event = brain.play(&a);
+    fn a_vote_waits_until_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        // Neither the store nor the log can be written here.
+        std::fs::create_dir_all(dir.join(ITEMS_FILE)).unwrap();
+        std::fs::create_dir_all(dir.join(EVENTS_FILE)).unwrap();
+        let mut brain = Brain::default();
+        let liked = media("liked", "movie", "1999", &["Crime"]);
+        brain.put("tt-liked", Item::of(&liked));
+        let event = brain.play(&media("pending", "movie", "1999", &["Crime"]));
+        let (line, items) = brain.write_of(&event);
+        assert!(items.is_some(), "a ranking brought another title");
         let mut pending = Pending::default();
         let gen = RESET_GEN.load(Ordering::Acquire);
-        pending.accept(
-            gen,
-            dir.clone(),
-            Some(event.clone()),
-            Some((brain.items.clone(), Vec::new(), Vec::new())),
-        );
+        pending.accept(gen, dir.to_path_buf(), Some(line), items);
         assert!(!pending.flush(), "the write fails");
         assert!(
-            pending.waiting() && pending.held.len() == 1 && pending.items.is_some(),
+            pending.held.len() == 1 && pending.items.is_some(),
             "nothing is dropped"
         );
-        assert!(
-            !dir.join(EVENTS_FILE).exists(),
-            "an event is never written before its titles"
-        );
-        // Once the store can be written, titles land first, then the event.
+        // The log can be written again: the vote is there with its title, the store still waits.
+        std::fs::remove_dir_all(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!pending.flush() && pending.held.is_empty());
+        let (events, titles) = load_log(dir);
+        assert_eq!((events, titles.len()), (vec![event], 1));
         std::fs::remove_dir_all(dir.join(ITEMS_FILE)).unwrap();
-        assert!(pending.flush());
-        assert!(!pending.waiting());
-        assert_eq!(load_items(&dir).len(), 1);
-        assert_eq!(load_events(&dir), vec![event]);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(pending.flush() && !pending.waiting());
+        assert_eq!(load_items(dir).len(), 2);
+    }
+    #[test]
+    fn a_line_cut_short_costs_only_itself_and_the_titles_go_over_to_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut brain = Brain::default();
+        let mut vote = |n: usize| {
+            let event = brain.play(&media(&format!("cut {n}"), "movie", "1999", &["Crime"]));
+            brain.write_of(&event).0
+        };
+        append_lines(dir, [vote(0)].iter());
+        let half = &vote(1)[..30];
+        let log = dir.join(EVENTS_FILE);
+        let whole = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, whole + half).unwrap();
+        let rest: Vec<String> = (2..200).map(&mut vote).collect();
+        assert_eq!(append_lines(dir, rest.iter()), 198);
+        assert_eq!((load_log(dir).0.len(), load_log(dir).1.len()), (199, 199));
+        compact(dir);
+        assert_eq!((load_log(dir).0.len(), load_log(dir).1.len()), (199, 0));
+        assert_eq!(load_items(dir).len(), 199);
+        assert_eq!(load_from(dir, 1).items.len(), 199);
+    }
+    /// Regression: for each of ninety picks every liked and finished title's features were worked
+    /// out again, to say which one it is close to.
+    #[test]
+    fn the_reason_for_a_pick_asks_nothing_of_the_facts_again() {
+        let mut brain = Brain::default();
+        brain.set_space(Some(space()));
+        let liked = |n: usize| {
+            let mut m = embedded(&format!("fact {n}"), n % 8, 9);
+            m.liked = 1;
+            m
+        };
+        let library: Vec<Media> = (0..40).map(liked).collect();
+        brain.set_facts(facts(&library));
+        assert_eq!(brain.near.len(), 40);
+        let film = embedded("a pick", 3, 9);
+        let reason = brain.home_reason(&film).unwrap();
+        assert!(reason.starts_with("Close to fact "), "{reason}");
+        // What was worked out for them is what it is compared with.
+        brain.near = Arc::new(vec![Near::default(); 40]);
+        assert_eq!(brain.home_reason(&film), None);
     }
 }

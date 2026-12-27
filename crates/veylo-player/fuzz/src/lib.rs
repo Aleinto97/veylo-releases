@@ -4,7 +4,8 @@
 
 use std::io::Cursor;
 
-use veylo_player::bitstream::{self, av1, h264, h264_dpb, hevc, hevc_dpb, vp9};
+use veylo_player::audio::AudioDecoder;
+use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dpb, vp9};
 use veylo_player::demux;
 use veylo_player::subs::{self, SubtitleEngine};
 use veylo_player::{Demuxer, Packet, SubtitleCodec, TrackKind};
@@ -46,6 +47,66 @@ pub fn demux_any(data: &[u8]) {
     }
 }
 
+/// Any container, and every sound in it through its decoder: AAC, AC-3, DTS, TrueHD, Opus, PCM.
+pub fn audio_any(data: &[u8]) {
+    let open = || demux::open_reader(Box::new(Cursor::new(data.to_vec())));
+    let Ok(first) = open() else {
+        return;
+    };
+    for track in first.info().audio_tracks.clone() {
+        let (Ok(mut d), Ok(mut decoder)) = (open(), AudioDecoder::new(&track)) else {
+            continue;
+        };
+        let _ = d.select_audio_track(track.track_id);
+        for n in 0.. {
+            assert!(n < MAX_PACKETS, "endless packets");
+            match d.next_packet() {
+                Ok(Some(p)) if p.kind == TrackKind::Audio && p.track_id == track.track_id => {
+                    for frame in decoder.decode(&p).unwrap_or_default() {
+                        assert!(frame.samples.iter().all(|s| s.is_finite()), "{:?}", track.codec);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+}
+
+/// A DASH manifest and the list of segments each of its qualities comes to.
+pub fn dash_manifest(data: &[u8]) {
+    if let Ok(mpd) = demux::dash_mpd::parse_mpd(&String::from_utf8_lossy(data)) {
+        for period in &mpd.periods {
+            for set in &period.adaptation_sets {
+                for one in &set.representations {
+                    let _ = demux::dash_mpd::expand_segments(&mpd, period, set, one);
+                }
+            }
+        }
+    }
+}
+
+/// An HLS playlist, of either kind.
+pub fn hls_playlist(data: &[u8]) {
+    let base = demux::hls::Location::Path("/nowhere/list.m3u8".into());
+    let _ = demux::hls::parse_playlist(&String::from_utf8_lossy(data), &base);
+}
+
+/// Dolby Vision's side data, one unit after another through the same parser.
+pub fn dolby_vision_rpu(data: &[u8]) {
+    let mut parser = dovi_rpu::RpuParser::new();
+    for unit in data.split(|&b| b == 0xA5) {
+        if let Ok(rpu) = parser.parse(unit) {
+            let reshape = rpu.reshape();
+            for v in [0.0, 0.3, 0.9999, 1.0, f32::NAN] {
+                let _ = reshape.apply([v; 3]);
+            }
+            let _ = (reshape.peak_nits(), reshape.hdr_metadata());
+        }
+        let _ = parser.to_profile81(unit);
+    }
+}
+
 pub fn demux_mp4(data: &[u8]) {
     if let Ok(d) = demux::mp4::Mp4Demuxer::open_reader(Box::new(Cursor::new(data.to_vec()))) {
         exercise_demuxer(Box::new(d));
@@ -62,7 +123,7 @@ pub fn demux_ts(data: &[u8]) {
     if let Ok(d) = demux::ts::TsDemuxer::open_reader(Box::new(Cursor::new(data.to_vec()))) {
         exercise_demuxer(Box::new(d));
     }
-    if let Ok(d) = demux::ts::TsDemuxer::open_segment(data.to_vec(), true) {
+    if let Ok(d) = demux::ts::TsDemuxer::open_segment(data.to_vec().into(), true) {
         exercise_demuxer(Box::new(d));
     }
 }
@@ -304,7 +365,14 @@ pub fn subs_text(data: &[u8]) {
     let Some((&pick, body)) = data.split_first() else {
         return;
     };
-    let ext = [Some("srt"), Some("vtt"), Some("ass"), Some("ssa"), None][usize::from(pick) % 5];
+    let ext = [
+        Some("srt"),
+        Some("vtt"),
+        Some("ass"),
+        Some("ssa"),
+        Some("ttml"),
+        None,
+    ][usize::from(pick) % 6];
     let _ = subs::decode_text(body);
     if let Ok(mut engine) = SubtitleEngine::from_file_bytes(body.to_vec(), ext) {
         exercise_subtitles(&mut engine);

@@ -88,6 +88,10 @@ impl App {
             .unwrap_or(0)
             .min(fixes.len().saturating_sub(1));
         let mut go = None;
+        if let Some(i) = (0..fixes.len()).find(|i| self.tv_dropped(&ctx, id.with(i))) {
+            at = i;
+        }
+        let pointing = self.tv_pointing(&ctx);
         if keys {
             // The page reads the remote itself; no widget holds the focus (so the spine opens
             // only from here).
@@ -131,8 +135,8 @@ impl App {
             let r = Rect::from_min_size(at_px(x, 540.), vec2(w, 72.) * u);
             let resp = ui.interact(r, id.with(i), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, fix.label()));
-            let on = keys && at == i && !self.tv.pointer.on;
-            tv_glass_pill(&p, r, fix.label(), on, resp.hovered(), u);
+            let on = keys && at == i && !pointing;
+            tv_glass_pill(&p, r, fix.label(), on, pointing && resp.hovered(), u);
             if resp.clicked_by(PointerButton::Primary) {
                 go = Some(*fix);
                 at = i;

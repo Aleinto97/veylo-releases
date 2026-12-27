@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use super::{Yuv, MOST, MOST_SIDE};
 use crate::bitstream::hevc::{
-    is_slice, sei_hdr_metadata, HvccConfig, ParsedNal, Pps, SliceSegmentHeader, SliceType, Sps,
-    NAL_PPS, NAL_SPS,
+    is_slice, sei_hdr_metadata, ParsedNal, Pps, SliceSegmentHeader, SliceType, Sps, NAL_PPS,
+    NAL_SPS,
 };
 use crate::{PlayerError, Result};
 use tree::{Factors, Layout, Picture, Tree};
@@ -30,13 +30,11 @@ pub(super) struct Hevc {
 }
 
 impl Hevc {
-    /// `config`: the container's record (hvcC), if there is one.
-    pub fn new(config: &[u8]) -> Self {
+    /// `units`: the ones the container says, if any.
+    pub fn new(units: &[&[u8]]) -> Self {
         let mut it = Self::default();
-        if let Ok(config) = HvccConfig::parse(config) {
-            for nal in config.parameter_sets() {
-                it.note(&nal);
-            }
+        for nal in units {
+            it.note(nal);
         }
         it
     }

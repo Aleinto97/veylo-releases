@@ -3,9 +3,11 @@
 //! East Asian multi-byte encodings. A heuristic: it looks at how plausible
 //! the decoded letters are, not at a language the file never declares.
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{
-    Encoding, BIG5, EUC_KR, GB18030, SHIFT_JIS, WINDOWS_1250, WINDOWS_1251, WINDOWS_1253,
-    WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
+    Encoding, BIG5, EUC_KR, GB18030, ISO_8859_13, ISO_8859_2, ISO_8859_4, SHIFT_JIS, WINDOWS_1250,
+    WINDOWS_1251, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257,
+    WINDOWS_1258,
 };
 
 /// How many bytes of a file the detection looks at.
@@ -64,20 +66,14 @@ pub(super) fn damaged_utf8(bytes: &[u8]) -> Option<String> {
 /// Letters that are frequent in a code page's languages and tell it apart
 /// from the other pages reading the same bytes (detection only).
 fn telltale(encoding: &'static Encoding) -> &'static str {
-    if encoding == WINDOWS_1250 {
-        "ąćęłńśźżčďěňřšťůžőűăşţđ"
-    } else if encoding == WINDOWS_1251 {
+    if encoding == WINDOWS_1251 {
         "оеаинтсрвл"
     } else if encoding == WINDOWS_1253 {
         "αοιετσνηάέίό"
-    } else if encoding == WINDOWS_1254 {
-        "ğışĞİŞ"
     } else if encoding == WINDOWS_1255 {
         "יוהאלמרבנת"
-    } else if encoding == WINDOWS_1256 {
-        "اليمونهرتب"
     } else {
-        "àâäæçèéêëîïñôöùûüœßáíóúãõøåìò¿¡ºª"
+        "اليمونهرتب"
     }
 }
 
@@ -122,33 +118,21 @@ pub(super) fn legacy_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
         }
     }
 
-    // Latin scripts: Central European and Turkish letters that the Western
-    // reading of the same byte does not also spell. (Many Polish letters
-    // share a byte with a French or Spanish accent: only the rest counts.)
-    for encoding in [WINDOWS_1250, WINDOWS_1254] {
-        let letters = telltale(encoding);
-        let western = telltale(encoding_rs::WINDOWS_1252);
-        let mut exclusive = [false; 256];
-        for b in 0x80..=0xFFu8 {
-            let one = [b];
-            let ours = encoding.decode_without_bom_handling(&one).0.chars().next();
-            let theirs = encoding_rs::WINDOWS_1252
-                .decode_without_bom_handling(&one)
-                .0
-                .chars()
-                .next();
-            exclusive[usize::from(b)] = ours.is_some_and(|c| letters.contains(c))
-                && theirs.is_none_or(|c| !western.contains(c));
-        }
-        let hits = sample
-            .iter()
-            .filter(|&&b| exclusive[usize::from(b)])
-            .count();
-        if hits >= 2 && hits * 100 >= high * 25 {
-            return Some(encoding);
-        }
-    }
-    None
+    // Latin scripts share most of their bytes: which letters stand beside which tells them apart.
+    // (Not without a few of them: a name or two in an English film may be of any language.)
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(sample, true);
+    let guess = detector.guess(None, Utf8Detection::Deny);
+    let latin = [
+        WINDOWS_1250,
+        ISO_8859_2,
+        WINDOWS_1254,
+        WINDOWS_1257,
+        WINDOWS_1258,
+        ISO_8859_4,
+        ISO_8859_13,
+    ];
+    (latin.contains(&guess)).then_some(guess)
 }
 
 /// CJK punctuation and full-width forms, which Asian text is full of.
@@ -287,6 +271,36 @@ mod tests {
             let bytes = encoded(encoding, &file);
             assert!(std::str::from_utf8(&bytes).is_err() || file.is_ascii());
             assert_eq!(decode_text(&bytes), file, "{}", encoding.name());
+        }
+    }
+
+    /// Regression: these were read as Western text: "Pøíliš žluouèký kùò".
+    #[test]
+    fn the_languages_of_central_europe_are_told_from_the_western_ones() {
+        for text in [
+            "Příliš žluťoučký kůň úpěl ďábelské ódy, ještě že tě mám. Děkuji, to nic.",
+            "Kde si bol? Čakám ťa už hodinu, prečo si mi nezavolal? Všetko je v poriadku, ďakujem.",
+            "Őrült űrhajós, jó estét kívánok. Hol voltál? Már egy órája várok rád, köszönöm szépen.",
+            "Unde ai fost? Te aştept de o oră. Mulţumesc, nu-i nimic, îţi spun mâine dimineaţă.",
+            "Čekam te već sat vremena, zašto me nisi nazvao? Sve je u redu, đavo ga odnio.",
+            "Zażółć gęślą jaźń, święty Mikołaju, dobry wieczór.",
+        ] {
+            let file = srt(text);
+            assert_eq!(decode_text(&encoded(WINDOWS_1250, &file)), file);
+        }
+        for text in [
+            "Hvar varstu? Ég er búinn að bíða í klukkutíma. Það er allt í lagi, þakka þér fyrir.",
+            "¿Dónde estabas? Llevo una hora esperándote. Mañana será otro día, señor.",
+            "Perché è così, più o meno? Non lo so, però verrà lunedì. Sì, papà.",
+            "Où étais-tu ? Je t'attends depuis une heure, ça va. À bientôt, mon garçon.",
+            "Wo warst du? Ich warte schon über eine Stunde. Schönes Wochenende, großer Bär.",
+            "Onde estavas? Não sei, está tudo bem, até amanhã. Obrigação é obrigação.",
+            "Var var du? Jag har väntat på dig länge. Det är ingen fara, hör du mig?",
+            "Hvor var du? Jeg har ventet på dig længe, det gør ikke noget. Værsgo.",
+        ] {
+            let file = srt(text);
+            let bytes = encoded(encoding_rs::WINDOWS_1252, &file);
+            assert_eq!(decode_text(&bytes), file);
         }
     }
 

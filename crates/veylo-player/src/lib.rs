@@ -35,6 +35,7 @@ pub mod subs;
 pub mod swdec;
 pub mod sync;
 pub mod time;
+mod xml;
 
 pub use bitstream::dovi_rpu::DoviReshape;
 
@@ -138,6 +139,14 @@ pub struct HdrMetadata {
     pub mastering_primaries: Option<[[f32; 2]; 3]>,
     /// Mastering display white point as a CIE 1931 xy chromaticity.
     pub mastering_white_point: Option<[f32; 2]>,
+    /// The transfer the stream itself prefers to the one its parameter sets
+    /// name for sets that know no better (HLG in DVB broadcasts).
+    pub preferred_transfer: Option<TransferFunction>,
+    /// The light of the room the picture was made for, as streams and files
+    /// state it (`ambient_viewing_environment`, the `amve` box): 0.0001 lux
+    /// in 32 bits, then x and y in steps of 0.00002. An iPhone's HDR clips
+    /// have it, and Apple's own screens go by it.
+    pub ambient_viewing: Option<[u8; 8]>,
 }
 
 /// A CIE 1931 xy chromaticity in CTA-861.3 units (steps of 0.00002).
@@ -172,6 +181,8 @@ impl HdrMetadata {
             mastering_white_point: self
                 .mastering_white_point
                 .or(fallback.mastering_white_point),
+            preferred_transfer: self.preferred_transfer.or(fallback.preferred_transfer),
+            ambient_viewing: self.ambient_viewing.or(fallback.ambient_viewing),
         }
     }
 }
@@ -239,6 +250,39 @@ pub struct VideoTrackInfo {
     pub rotation_deg: u16,
     /// Dolby Vision profile from the container's configuration record.
     pub dolby_vision_profile: Option<u8>,
+    /// What a set without Dolby Vision makes of the picture, by that record
+    /// (`dv_bl_signal_compatibility_id`): 0 is nothing. `None`: not said.
+    pub dolby_vision_base: Option<u8>,
+}
+
+impl VideoTrackInfo {
+    /// The picture is in Dolby Vision's own colours (IPT-PQ-c2) and nothing
+    /// else: green and purple for whoever takes it for an ordinary one.
+    /// Profile 5 always is, 10 (AV1) and 20 (stereo HEVC) can be.
+    pub fn dolby_vision_ipt(&self) -> bool {
+        match self.dolby_vision_profile {
+            Some(5) => true,
+            Some(10 | 20) => self.dolby_vision_base == Some(0),
+            _ => false,
+        }
+    }
+}
+
+/// Tells the language that the name of a track speaks of: "Français" is "fr".
+pub type LanguageOfName = fn(&str) -> Option<&'static str>;
+
+static LANGUAGE_OF_NAME: std::sync::OnceLock<LanguageOfName> = std::sync::OnceLock::new();
+
+/// Lets the readers go by the name of a track where a file does not say its
+/// language. The names of languages are the app's to know, not the player's.
+pub fn set_language_of_name(of_name: LanguageOfName) {
+    let _ = LANGUAGE_OF_NAME.set(of_name);
+}
+
+/// The code of the language a track's name speaks of, by what
+/// [`set_language_of_name`] was given.
+fn language_of_name(name: &str) -> Option<&'static str> {
+    LANGUAGE_OF_NAME.get().and_then(|of_name| of_name(name))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,6 +334,30 @@ pub struct Line {
 /// screen too.
 pub type Spoken = std::sync::Arc<dyn Fn(u32) -> Vec<Line> + Send + Sync>;
 
+/// Which lines of a subtitle track [`LineIndex::read`] is asked for (seconds of the film).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LinesWanted {
+    /// The ones on at `on_at`, and those after it, as far as the film leaves them out when it is
+    /// sought to `sought`: it is read from the key picture before that on.
+    LeftOut { on_at: f64, sought: f64 },
+    /// The ones that begin after `after` and no later than `until`, with those on at `after`
+    /// where these are the `first`.
+    Ahead { after: f64, until: f64, first: bool },
+}
+
+/// Where the lines of a film's own subtitles are, to read some of them beside the film.
+pub trait LineIndex: Send + Sync {
+    /// Whether it lists the lines of this track.
+    fn knows(&self, track_id: u32) -> bool;
+    /// The packets of those lines, in their order, read from `reader`, the film's file.
+    fn read(
+        &self,
+        reader: Box<dyn ReadSeek>,
+        track_id: u32,
+        wanted: LinesWanted,
+    ) -> Result<Vec<Packet>>;
+}
+
 /// One container chapter (Matroska Chapters, MP4 Nero `chpl`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterInfo {
@@ -330,6 +398,9 @@ pub struct SubtitlePlacement {
     /// Explicit `(x, y)` of the anchor point (`\pos`, the start of
     /// `\move`, a WebVTT line and position), as frame fractions.
     pub position: Option<[f32; 2]>,
+    /// How tall the script wants the letters, from the top of the highest to
+    /// the foot of the lowest, of a text it lays on the picture.
+    pub size: Option<f32>,
     /// Left margin from the frame edge.
     pub margin_l: f32,
     /// Right margin from the frame edge.
@@ -351,6 +422,7 @@ impl SubtitlePlacement {
         Self {
             anchor: if (1..=9).contains(&anchor) { anchor } else { 2 },
             position: None,
+            size: None,
             margin_l: 0.0,
             margin_r: 0.0,
             margin_v: 0.0,
@@ -643,9 +715,42 @@ pub trait Demuxer: Send {
     fn spoken(&self) -> Option<Spoken> {
         None
     }
+    /// Where those lines are, to read some of them beside the film.
+    fn line_index(&self) -> Option<std::sync::Arc<dyn LineIndex>> {
+        None
+    }
     /// A live stream still going on: opened again, its times start anew.
     fn is_live(&self) -> bool {
         false
+    }
+    /// Where it begins when nobody asks for another place: a live stream near
+    /// its end.
+    fn begins_at(&self) -> f64 {
+        0.0
+    }
+    /// From where on a live stream can still be had, and where what it has so
+    /// far ends, in its own times.
+    fn live_begin(&self) -> Option<f64> {
+        None
+    }
+    fn live_end(&self) -> Option<f64> {
+        None
+    }
+    /// Where times leap ahead in the film without a gap in its packets, since
+    /// the last seek: `(when, by how much)`. The film is that much further on
+    /// from there (a part was cut out of a recording), and
+    /// [`Demuxer::seek`] and the length go by that.
+    fn holes(&self) -> Vec<(f64, f64)> {
+        Vec::new()
+    }
+    /// The quality that plays, in bits a second, of a stream with several.
+    fn quality(&self) -> Option<u64> {
+        None
+    }
+    /// How far its streams are loaded, for one that loads ahead by itself:
+    /// the least of them counts.
+    fn reserves(&self) -> Vec<std::sync::Arc<demux::Reserve>> {
+        Vec::new()
     }
     /// Switch audio output to the track with this id (from
     /// [`MediaInfo::audio_tracks`]). Default: no-op for single-track demuxers.
@@ -674,6 +779,17 @@ pub struct DmaBufPlane {
     pub offset: u32,
     /// Row pitch in bytes.
     pub pitch: u32,
+    /// Which buffer it lies in: 0 the export's own, 1 its second one.
+    pub object: u8,
+}
+
+/// The second buffer of an export whose planes do not lie in one.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct DmaBufObject {
+    pub fd: std::os::fd::OwnedFd,
+    /// DRM format modifier.
+    pub modifier: u64,
 }
 
 /// A decoded surface exported as a DMA-BUF (e.g. via
@@ -693,6 +809,9 @@ pub struct DmaBufExport {
     pub modifier: u64,
     #[cfg(target_os = "linux")]
     pub fd: std::os::fd::OwnedFd,
+    /// Where chroma has a buffer of its own (NVIDIA's driver).
+    #[cfg(target_os = "linux")]
+    pub second: Option<DmaBufObject>,
     pub planes: Vec<DmaBufPlane>,
     /// Android: the picture is this `AHardwareBuffer` (MediaCodec rendering
     /// into an `AImageReader`) instead of a DMA-BUF; `planes` is empty and
@@ -827,7 +946,6 @@ impl SurfaceLease {
 
     /// When the frame was delivered, as a number that only grows from one
     /// delivery to the next (0: not yet).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn watch_turn(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         std::sync::Arc::clone(&self.0.turn)
     }
@@ -888,6 +1006,11 @@ pub trait VideoDecoder: Send {
     /// for a seek and will not be displayed. Backends may skip non-reference
     /// pictures and skip syncing/exporting pre-floor surfaces.
     fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+    /// How long before that floor its pictures still come out: a backend that
+    /// keeps the last ones before a seek's target.
+    fn seek_floor_margin(&self) -> f64 {
+        0.0
+    }
     /// Whether the first picture after a seek may be shown while the ones up
     /// to the target are decoded: it then comes out like any other, the
     /// floor being set only after it. Not for a backend that shows its
@@ -909,6 +1032,16 @@ pub trait VideoDecoder: Send {
     fn input_retry(&self) -> Option<std::time::Duration> {
         None
     }
+    /// The decoder was opened again in mid-film and knows nothing of what
+    /// came before: the stream is to start over from where the film is. Asked
+    /// after every packet, true once.
+    fn restarted(&mut self) -> bool {
+        false
+    }
+    /// Nobody sees the film for a while: what the system has few of (a
+    /// hardware decoder, its buffers) goes back to it. A jump follows before
+    /// the next packet.
+    fn rest(&mut self) {}
     /// The stream's frame rate, which its headers did not say.
     fn set_frame_rate(&mut self, _fps: f64) {}
     /// The most pictures worth queueing when this backend lends out only a
@@ -924,6 +1057,20 @@ pub trait VideoDecoder: Send {
     /// Such a backend shows its first picture only once it holds several: it
     /// gets them while paused too.
     fn coming_up(&self) -> bool {
+        false
+    }
+
+    /// The stream was entered where it has no whole picture and mends itself
+    /// bit by bit (H.264 with a moving column of intra blocks): no picture
+    /// comes before it has, and that is no sign of a decoder that hangs.
+    fn refreshing(&self) -> bool {
+        false
+    }
+
+    /// Whether the lines of interlaced video are taken out behind this
+    /// backend (a television's own decoder and screen): no picture has to
+    /// come as a copy for that.
+    fn deinterlaces(&self) -> bool {
         false
     }
 

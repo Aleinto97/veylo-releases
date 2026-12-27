@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.25.1"
+version = "0.26.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 [features]
 # LG televisions (webOS): the television's own SDL2 window and media pipeline, opened at run time
 # (src/webos.rs). Runs on a computer with SDL2 too, without the video layer.
-webos = ["veylo-player/webos", "dep:libloading", "dep:log", "dep:egui_system_font_provider"]
+webos = ["veylo-player/webos", "dep:libloading", "dep:egui_system_font_provider"]
 
 # Test builds of it only: a folder on the television takes key presses and gives screenshots.
 webos-dev = ["webos"]
@@ -26,7 +26,6 @@ webos-dev = ["webos"]
 libloading = { version = "0.9", optional = true }
 # What eframe adds to its own window for `system_fonts`.
 egui_system_font_provider = { version = "0.38.1", optional = true }
-log = { version = "0.4", optional = true }
 # `system_fonts`: characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew,
 # Thai, Devanagari... in provider titles and searches) come from the system's own fonts, found on
 # demand through its font fallback (fontconfig, DirectWrite, Core Text, Android's fonts.xml).
@@ -36,6 +35,8 @@ egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 egui_glow = "0.38.1"
 veylo-player = { path = "../../crates/veylo-player", default-features = false }
 crossbeam-channel = "0.5"
+# What the player says of itself (`player_log.rs`).
+log = "0.4"
 getrandom = "0.4"
 tempfile = "3"
 open = "5"
@@ -52,14 +53,18 @@ veylo-http = { path = "../../crates/http" }
 veylo-lang = { path = "../../crates/lang" }
 # The system's language, for the interface's own (egui's system fonts already bring it).
 sys-locale = "0.3.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "fs"] }
 unicode-normalization = "0.1"
+# The order the words of a subtitle in Arabic or Hebrew stand in.
+unicode-bidi = "0.3.18"
 # CPU inference on Linux, Windows and Android; runtime shipped beside the app.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 # `convert` reads the pinned tokenizer.json, which is in the format tokenizers 0.x wrote.
 tokenizers = { version = "1", default-features = false, features = ["convert", "normalizers", "wordpiece"] }
 sha2 = "0.11"
+httpdate = "1"
 # Accounts: the link a phone hands a computer is sealed (AES-256-GCM); the computer shows it as a QR code.
 ring = "0.17"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
@@ -86,6 +91,8 @@ features = ["clipboard"]
 winit = { version = "0.30", features = ["android-native-activity"] }
 # Reads the window's system bar insets (edge to edge since Android 15).
 jni = "0.22"
+# What Android tells its activity (see `Veylo_onCreate`): the version android-activity is built on.
+ndk-sys = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
@@ -93,6 +100,10 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_Fil
 # window's content (premultiplied alpha): the player's picture goes in a visual underneath
 # (src/gpu_windows.rs).
 egui-wgpu = { version = "0.38.1", features = ["windows-present-above-child-windows"] }
+
+[dev-dependencies]
+# A clock the tests can turn: what waits for a silent server.
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 # The executable's icon resource (windows/veylo.rc) on Windows builds.

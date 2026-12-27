@@ -2,8 +2,9 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
+    sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,14 +25,66 @@ pub(crate) const MAX_REMOTE_SKEW_SECS: i64 = 300;
 const HISTORY: &str = "(saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0)";
 
 pub(crate) fn now() -> i64 {
+    clock() + CLOCK_OFF.load(Ordering::Relaxed)
+}
+
+/// Seconds between this device's clock and the sync service's, once that is known and large
+/// enough to matter: a change is stamped with the time both sides agree on.
+static CLOCK_OFF: AtomicI64 = AtomicI64::new(0);
+/// Offsets below this are the wire's delay and rounding, not a wrong clock.
+const CLOCK_TOLERANCE_SECS: i64 = 60;
+
+/// The service's clock says `server` now (unix seconds).
+pub(crate) fn set_server_time(server: i64) {
+    let off = server - clock();
+    CLOCK_OFF.store(
+        if off.abs() < CLOCK_TOLERANCE_SECS {
+            0
+        } else {
+            off
+        },
+        Ordering::Relaxed,
+    );
+}
+fn clock() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
 }
 
+/// Opens the store. One that is damaged is put aside (`core.damaged-<time>.sqlite3`, kept for a
+/// repair) and an empty one takes its place: without it the app could never start again, and
+/// whoever has an account gets the library back from there.
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     std::fs::create_dir_all(path)?;
+    match open_store(path) {
+        Err(e) if is_damaged(&e) => {
+            put_aside(path)?;
+            open_store(path)
+        }
+        opened => opened,
+    }
+}
+fn is_damaged(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseCorrupt | NotADatabase))
+}
+fn put_aside(path: &Path) -> Result<()> {
+    let stamp = clock();
+    for (from, to) in [("", ""), ("-wal", "-wal"), ("-shm", "-shm")] {
+        let from = path.join(format!("core.sqlite3{from}"));
+        if from.exists() {
+            std::fs::rename(from, path.join(format!("core.damaged-{stamp}.sqlite3{to}")))?;
+        }
+    }
+    eprintln!("veylo-core: the store was damaged; it was put aside and a new one begun");
+    Ok(())
+}
+
+fn open_store(path: &Path) -> Result<Connection> {
     let db_path = path.join("core.sqlite3");
     let mut db = Connection::open(&db_path)?;
     #[cfg(unix)]
@@ -128,10 +181,40 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
         "CREATE TABLE IF NOT EXISTS deleted_media(key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS cleared_media(key TEXT PRIMARY KEY, cleared_at INTEGER NOT NULL);",
     )?;
+    add_columns(&db)?;
     // SQLite's recommended open-time form: refreshes only drifted statistics, with a bounded
     // analysis, so even a large store opens quickly. A failure is harmless.
     let _ = db.execute_batch("PRAGMA optimize=0x10002;");
     Ok(db)
+}
+
+/// Columns that came after their tables. An older version of the app opens the store all the
+/// same, so the schema's number stays.
+///
+/// A title is two things that change apart, on different devices at once: its marks (saved,
+/// liked, watched) and the place in it (position, length, measured time, which video). Each has
+/// a time of its own, and so has an episode's mark. NULL is a row from before that, or from a
+/// device that does not tell them apart: its one `updated` stands for both.
+const ADDED_COLUMNS: [(&str, &str); 5] = [
+    ("media", "marks_at"),
+    ("media", "place_at"),
+    // When `watched` alone was last set or taken off, to tell a film watched again.
+    ("media", "watched_at"),
+    ("playback", "mark_at"),
+    ("playback", "place_at"),
+];
+fn add_columns(db: &Connection) -> Result<()> {
+    for (table, column) in ADDED_COLUMNS {
+        let there: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |r| r.get(0),
+        )?;
+        if !there {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER;"))?;
+        }
+    }
+    Ok(())
 }
 
 fn defaults() -> Vec<(&'static str, Value)> {
@@ -189,19 +272,83 @@ pub(crate) struct Media {
     pub watched_ms: i64,
     pub liked: i64,
     pub video_id: Option<String>,
+    /// What it stands at was played after it had been watched: it is being watched again.
+    pub again: bool,
+    /// The same, whether that video came to its end once more or not: the ones after it are being
+    /// watched again too.
+    pub anew: bool,
+    /// Episodes of it that are marked, or were played through.
+    pub seen_videos: i64,
 }
+
+/// What belongs to the viewer and not to the catalogue: never read from stored metadata, where a
+/// title sent back as it was answered had left it.
+const STATE_FIELDS: [&str; 14] = [
+    "library",
+    "saved",
+    "watched",
+    "video_watched",
+    "position_ms",
+    "duration_ms",
+    "watched_ms",
+    "liked",
+    "video_id",
+    "again",
+    "anew",
+    "seen_videos",
+    "seen",
+    "reason",
+];
+
+/// Whether so much was reached that a video is over: only its credits are left.
+pub(crate) fn at_end(position: i64, duration: i64) -> bool {
+    duration > 0 && position.saturating_mul(10) >= duration.saturating_mul(9)
+}
+/// The same for a mark from before marks had a time: it was given from four fifths on.
+fn at_old_end(position: i64, duration: i64) -> bool {
+    duration > 0 && position.saturating_mul(5) >= duration.saturating_mul(4)
+}
+
+/// One video's record, for `video_value`.
+pub(crate) const VIDEO_COLUMNS: &str =
+    "video_id,position_ms,duration_ms,watched_ms,watched,mark_at,COALESCE(place_at,updated)";
+/// A video's own record as the app gets it. `again`: it was watched, and is under way once more:
+/// the place in it is newer than its mark and short of its end.
+pub(crate) fn video_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let (position, duration): (i64, i64) = (r.get(1)?, r.get(2)?);
+    let watched: bool = r.get(4)?;
+    let (mark, place): (Option<i64>, i64) = (r.get(5)?, r.get(6)?);
+    let over = match mark {
+        Some(mark) => place <= mark || at_end(position, duration),
+        None => at_old_end(position, duration),
+    };
+    Ok(
+        json!({"video_id":r.get::<_, String>(0)?,"position_ms":position,"duration_ms":duration,
+        "watched_ms":r.get::<_, i64>(3)?,"watched":watched,"again":watched && position > 0 && !over}),
+    )
+}
+
 impl Media {
-    pub fn in_library(&self) -> bool {
-        self.saved || self.watched || self.position > 0 || self.liked != 0 || self.watched_ms > 0
+    /// Nothing of it was finished or asked for by the viewer: a title only the catalogue wrote.
+    pub fn is_seen(&self) -> bool {
+        self.watched || self.watched_ms >= 60_000 || self.seen_videos > 0
     }
 
     pub fn value(&self) -> Value {
+        self.clone().into_value()
+    }
+
+    /// The title as the app gets it: what its add-on says, and the viewer's state.
+    pub fn into_value(self) -> Value {
         let mut v = if self.meta.is_object() {
-            self.meta.clone()
+            self.meta
         } else {
             json!({})
         };
         let o = v.as_object_mut().unwrap();
+        for field in STATE_FIELDS {
+            o.remove(field);
+        }
         o.insert("id".into(), json!(self.id));
         o.insert("type".into(), json!(self.kind));
         o.insert("addon_url".into(), json!(self.addon));
@@ -212,6 +359,15 @@ impl Media {
         o.insert("duration_ms".into(), json!(self.duration));
         o.insert("watched_ms".into(), json!(self.watched_ms));
         o.insert("liked".into(), json!(self.liked));
+        if self.again {
+            o.insert("again".into(), json!(true));
+        }
+        if self.anew {
+            o.insert("anew".into(), json!(true));
+        }
+        if self.seen_videos > 0 {
+            o.insert("seen_videos".into(), json!(self.seen_videos));
+        }
         if let Some(id) = &self.video_id {
             o.insert("video_id".into(), json!(id));
         }
@@ -219,58 +375,163 @@ impl Media {
     }
 }
 // Keep every media projection on the same mapper, including per-video completion.
-const MEDIA_SELECT: &str = "SELECT key,type,raw_id,addon_url,meta,saved,watched,position_ms,duration_ms,watched_ms,liked,video_id,COALESCE((SELECT watched FROM playback WHERE media_key=media.key AND video_id=media.video_id),0) FROM media";
+const MEDIA_COLUMNS: &str = "m.saved,m.watched,m.position_ms,m.duration_ms,m.watched_ms,m.liked,m.video_id,COALESCE(p.watched,0),
+    COALESCE(m.place_at,m.updated),m.watched_at,p.mark_at,COALESCE(p.place_at,p.updated),
+    (SELECT COUNT(*) FROM playback s WHERE s.media_key=m.key AND s.watched<>0)";
+const MEDIA_FROM: &str =
+    "FROM media m LEFT JOIN playback p ON p.media_key=m.key AND p.video_id=m.video_id";
+/// What a title's episodes weigh: some hundred bytes each, a long series near the whole budget.
+/// Lists that only need the title leave them (and the other bulky parts) out.
+const LEAN_META: &str = "CASE WHEN json_valid(m.meta) THEN json_remove(m.meta,'$.videos','$.links','$.trailers','$.trailerStreams') ELSE '{}' END";
+
+fn media_select(meta: &str) -> String {
+    format!("SELECT m.key,m.type,m.raw_id,m.addon_url,{meta},{MEDIA_COLUMNS} {MEDIA_FROM}")
+}
 
 fn media_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
+    let (kind, watched, position, duration): (String, bool, i64, i64) =
+        (r.get(1)?, r.get(6)?, r.get(7)?, r.get(8)?);
+    let video_watched: bool = r.get(12)?;
+    // Played after the mark was given: of a film's own mark, and of the video's.
+    let after = |at: Option<i64>, mark: Option<i64>| at.zip(mark).is_some_and(|(at, m)| at > m);
+    let film_again = || Ok::<_, rusqlite::Error>(after(r.get(13)?, r.get(14)?));
+    let video_again = || Ok::<_, rusqlite::Error>(after(r.get(16)?, r.get(15)?));
+    let again = (watched && kind == "movie" || video_watched)
+        && position > 0
+        && !at_end(position, duration)
+        && (!(watched && kind == "movie") || film_again()?)
+        && (!video_watched || video_again()?);
+    // (A video goes on being played for a while after its mark: its credits, a pause in them.)
+    const ANOTHER_DAY: i64 = 6 * 3600;
+    let (mark, place): (Option<i64>, Option<i64>) = (r.get(15)?, r.get(16)?);
+    let anew = video_watched
+        && position > 0
+        && mark
+            .zip(place)
+            .is_some_and(|(mark, place)| place - mark > ANOTHER_DAY);
     Ok(Media {
+        again,
+        anew,
+        seen_videos: r.get(17)?,
         key: r.get(0)?,
-        kind: r.get(1)?,
+        kind,
         id: r.get(2)?,
         addon: r.get(3)?,
         meta: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(json!({})),
         saved: r.get(5)?,
-        watched: r.get(6)?,
-        position: r.get(7)?,
-        duration: r.get(8)?,
+        watched,
+        position,
+        duration,
         watched_ms: r.get(9)?,
         liked: r.get(10)?,
         video_id: r.get(11)?,
-        video_watched: r.get(12)?,
+        video_watched,
     })
 }
 
-fn media_list(db: &Connection, filter: &str) -> Result<Vec<Media>> {
-    let mut stmt =
-        db.prepare_cached(&format!("{MEDIA_SELECT}{filter} ORDER BY updated DESC,key"))?;
+fn media_list(db: &Connection, meta: &str, filter: &str) -> Result<Vec<Media>> {
+    let select = media_select(meta);
+    let mut stmt = db.prepare_cached(&format!("{select}{filter} ORDER BY m.updated DESC,m.key"))?;
     let rows = stmt.query_map([], media_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Something of the title is watched or was started: its own row says so, or one of its episodes.
+const VIEWED: &str = "(m.watched<>0 OR m.position_ms>0 OR m.watched_ms>0
+    OR EXISTS (SELECT 1 FROM playback v WHERE v.media_key=m.key AND (v.watched<>0 OR v.position_ms>0 OR v.watched_ms>0)))";
+
+/// Everything watched or started, latest first, each with when it was last seen (unix seconds).
+/// Without the episode lists: the library has them.
+/// (And when something of each was last played, 0 for one that was only ever marked.)
+pub(crate) fn history(db: &Connection, limit: i64) -> Result<Vec<(Media, i64, i64)>> {
+    let select = media_select(LEAN_META).replacen(
+        MEDIA_COLUMNS,
+        &format!(
+            "{MEDIA_COLUMNS},COALESCE((SELECT MAX(v.updated) FROM playback v WHERE v.media_key=m.key
+             AND (v.watched<>0 OR v.position_ms>0 OR v.watched_ms>0)),m.updated) AS seen_at,
+             COALESCE((SELECT MAX(COALESCE(v.place_at,v.updated)) FROM playback v WHERE v.media_key=m.key
+             AND (v.position_ms>0 OR v.watched_ms>0)),0)"
+        ),
+        1,
+    );
+    let mut stmt = db.prepare_cached(&format!(
+        "{select} WHERE {VIEWED} ORDER BY seen_at DESC LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map([limit], |r| Ok((media_row(r)?, r.get(18)?, r.get(19)?)))?;
+    // A row that can't be read is left out, not the whole history.
+    Ok(rows.filter_map(rusqlite::Result::ok).collect())
 }
 
 /// Recommendation/collection input: every history row plus the most recently
 /// seen catalog rows, not the whole (up to 10k-row) metadata cache.
 const PERSONAL_CANDIDATES: usize = 1500;
+/// The keys of the titles that are somebody's: with a state of their own (from an index that
+/// holds only those), or with an episode that was watched.
+const OWN_KEYS: &str = "SELECT key FROM media
+      WHERE saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0
+    UNION SELECT media_key FROM playback WHERE watched<>0";
 pub(crate) fn personal_media(db: &Connection) -> Result<Vec<Media>> {
     media_list(
         db,
+        LEAN_META,
         &format!(
-            " WHERE saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0
-              OR key IN (SELECT key FROM media ORDER BY updated DESC,key LIMIT {PERSONAL_CANDIDATES})"
+            " WHERE m.key IN ({OWN_KEYS}
+              UNION SELECT key FROM (SELECT key FROM media ORDER BY updated DESC,key LIMIT {PERSONAL_CANDIDATES}))"
         ),
     )
 }
 
 pub(crate) fn library(db: &Connection) -> Result<Vec<Media>> {
-    // Match Media::in_library without loading/parsing inactive catalog metadata.
-    media_list(
-        db,
-        " WHERE saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0",
-    )
+    // Not one inactive catalog row is loaded or parsed.
+    media_list(db, "m.meta", &format!(" WHERE m.key IN ({OWN_KEYS})"))
+}
+
+/// The other titles of this one's collection, where its add-on names one: (its name, the titles).
+/// One title is read to know that there is none, never the whole store.
+pub(crate) fn franchise(db: &Connection, key: &str) -> Result<Option<(String, Vec<Media>)>> {
+    let Some(title) = media_item(db, key)? else {
+        return Ok(None);
+    };
+    for field in RELATIONSHIP_FIELDS {
+        let named = &title.meta[field];
+        // Add-ons send collection ids as text or as plain numbers (TMDB).
+        let id = match &named["id"] {
+            Value::String(s) if !s.is_empty() => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        let Some(name) = named["name"].as_str() else {
+            continue;
+        };
+        let select = media_select(LEAN_META);
+        let mut stmt = db.prepare_cached(&format!(
+            "{select} WHERE m.type=?1 AND m.addon_url=?2 AND instr(m.meta,?3)>0
+             AND CASE WHEN json_valid(m.meta) THEN CAST(json_extract(m.meta,?4) AS TEXT) END=?5
+             ORDER BY m.key LIMIT 100"
+        ))?;
+        let titles = stmt
+            .query_map(
+                params![
+                    title.kind,
+                    title.addon,
+                    format!("\"{field}\""),
+                    format!("$.{field}.id"),
+                    id
+                ],
+                media_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if titles.len() > 1 {
+            return Ok(Some((name.to_owned(), titles)));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn media_item(db: &Connection, key: &str) -> Result<Option<Media>> {
     // media.key is already a primary key; no sort, scan, or schema migration needed.
     Ok(db
-        .prepare_cached(&format!("{MEDIA_SELECT} WHERE key=?1"))?
+        .prepare_cached(&format!("{} WHERE m.key=?1", media_select("m.meta")))?
         .query_row([key], media_row)
         .optional()?)
 }
@@ -342,16 +603,22 @@ fn upsert_meta_with(
         .and_then(|(s, _)| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or(json!({}));
-    if replace_source {
-        // Explicit relationships belong to their supplying addon, not an ID alone.
-        for field in RELATIONSHIP_FIELDS {
-            merged.as_object_mut().unwrap().remove(field);
+    if let Some(stored) = merged.as_object_mut() {
+        // What an earlier version kept of the viewer's state among a title's own data.
+        for field in STATE_FIELDS {
+            stored.remove(field);
+        }
+        if replace_source {
+            // Explicit relationships belong to their supplying addon, not an ID alone.
+            for field in RELATIONSHIP_FIELDS {
+                stored.remove(field);
+            }
         }
     }
     let mut size = serde_json::to_vec(&merged)?.len();
     if let Some(new) = value.as_object() {
         for (k, v) in new {
-            if v.is_null() {
+            if v.is_null() || STATE_FIELDS.contains(&k.as_str()) {
                 continue;
             }
             // A foreign addon's relationships never attach to a protected row's source.
@@ -425,6 +692,44 @@ pub(crate) fn title_state(db: &Connection, key: &str) -> Result<(bool, i64)> {
     Ok((false, cleared.unwrap_or(0)))
 }
 
+/// When a title's marks (saved, liked, watched) and the place in it last changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Times {
+    pub marks: i64,
+    pub place: i64,
+}
+impl Times {
+    fn last(self) -> i64 {
+        self.marks.max(self.place)
+    }
+}
+
+/// Whether the title has state of its own, and the times of its two halves.
+pub(crate) fn title_times(db: &Connection, key: &str) -> Result<(bool, Times)> {
+    let (history, last) = title_state(db, key)?;
+    let said: Option<(Option<i64>, Option<i64>)> = db
+        .prepare_cached("SELECT marks_at,place_at FROM media WHERE key=?1")?
+        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (marks, place) = said.unwrap_or_default();
+    let times = Times {
+        marks: marks.unwrap_or(last),
+        place: place.unwrap_or(last),
+    };
+    Ok((history, times))
+}
+
+/// Before a title changes: its halves get the times they had so far, so that the one that does
+/// not change keeps its own.
+pub(crate) fn settle_times(db: &Connection, key: &str) -> Result<()> {
+    let (_, times) = title_times(db, key)?;
+    db.execute(
+        "UPDATE media SET marks_at=?2,place_at=?3 WHERE key=?1 AND (marks_at IS NULL OR place_at IS NULL)",
+        params![key, times.marks, times.place],
+    )?;
+    Ok(())
+}
+
 /// When the title or one of its videos last changed: a new change is stamped after it.
 pub(crate) fn last_change(db: &Connection, key: &str) -> Result<i64> {
     let videos: i64 = db.query_row(
@@ -463,6 +768,20 @@ pub(crate) fn deleted_at(db: &Connection, key: &str) -> Result<Option<i64>> {
         .optional()?)
 }
 
+/// What of a title's metadata names and shows it on another device: the rest comes back from its
+/// add-on. Made by SQLite, so that a series' whole page is never parsed to send its name.
+const SYNCED_META: &str = "CASE WHEN json_valid(m.meta) THEN json_object(
+    'name',json(m.meta->'$.name'),'poster',json(m.meta->'$.poster'),
+    'background',json(m.meta->'$.background'),'logo',json(m.meta->'$.logo'),
+    'releaseInfo',json(m.meta->'$.releaseInfo'),'year',json(m.meta->'$.year'),
+    'genres',json(m.meta->'$.genres'),'imdbRating',json(m.meta->'$.imdbRating'),
+    'runtime',json(m.meta->'$.runtime'),'imdb_id',json(m.meta->'$.imdb_id'),
+    'description',json(m.meta->'$.description'),
+    'videos',json(CASE WHEN json_type(m.meta,'$.videos')='array' THEN
+       (SELECT json_group_array(json_object('id',json(e.value->'$.id'),'season',json(e.value->'$.season'),
+          'episode',json(e.value->'$.episode'),'released',substr(e.value->>'$.released',1,10)))
+        FROM json_each(m.meta,'$.videos') e WHERE e.type='object') END)) ELSE '{}' END";
+
 /// Sync between devices: the titles and per-video records changed after the caller's per-table
 /// cursors (seconds), oldest first, so the app can upload independently paged batches without a
 /// newer playback row skipping unread media rows. A title without history is listed only when it
@@ -492,53 +811,93 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
             json!({"key":r.get::<_,String>(0)?,"type":r.get::<_,String>(1)?,"id":r.get::<_,String>(2)?,"addon_url":r.get::<_,String>(3)?,
             "meta":meta,"saved":r.get::<_,bool>(5)?,"watched":r.get::<_,bool>(6)?,"position_ms":r.get::<_,i64>(7)?,
             "duration_ms":r.get::<_,i64>(8)?,"watched_ms":r.get::<_,i64>(9)?,"liked":r.get::<_,i64>(10)?,
-            "video_id":r.get::<_,Option<String>>(11)?,"updated":r.get::<_,i64>(12)?,"history":history}),
+            "video_id":r.get::<_,Option<String>>(11)?,"updated":r.get::<_,i64>(12)?,"history":history,
+            "marks_at":r.get::<_,i64>(14)?,"place_at":r.get::<_,i64>(15)?,"watched_at":r.get::<_,Option<i64>>(16)?,
+            "deleted_at":r.get::<_,Option<i64>>(17)?}),
         )
     };
-    let columns = "m.key,m.type,m.raw_id,m.addon_url,m.meta,m.saved,m.watched,m.position_ms,m.duration_ms,m.watched_ms,m.liked,m.video_id";
+    // Only what a title is called and looks like, and its episodes' numbers and dates, goes to
+    // another device: the rest (synopses, pictures of every episode, cast) is not even read here.
+    let columns = format!(
+        "m.key,m.type,m.raw_id,m.addon_url,{SYNCED_META},m.saved,m.watched,m.position_ms,m.duration_ms,m.watched_ms,m.liked,m.video_id"
+    );
+    let rest = "m.watched_at,(SELECT deleted_at FROM deleted_media d WHERE d.key=m.key)";
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT {columns},m.updated AS at,1 FROM media m
+        "SELECT {columns},m.updated AS at,1,COALESCE(m.marks_at,m.updated),COALESCE(m.place_at,m.updated),{rest} FROM media m
          WHERE {HISTORY} AND m.updated>=?1 AND (m.updated>?1 OR m.key>?2)
          UNION ALL
-         SELECT {columns},c.cleared_at AS at,0 FROM cleared_media c JOIN media m ON m.key=c.key
+         SELECT {columns},c.cleared_at AS at,0,COALESCE(m.marks_at,c.cleared_at),COALESCE(m.place_at,c.cleared_at),{rest}
+         FROM cleared_media c JOIN media m ON m.key=c.key
          WHERE NOT {HISTORY} AND c.cleared_at>=?1 AND (c.cleared_at>?1 OR c.key>?2)
          ORDER BY at,1 LIMIT 5000"
     ))?;
-    let media = stmt
+    let mut media = stmt
         .query_map(params![media_since, media_after_key], map_media)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let media_more = media.len() == MEDIA_LIMIT;
+    // Rows that a merge made here and the other side has not seen, whenever they changed.
+    let mut one = db.prepare_cached(&format!(
+        "SELECT {columns},CASE WHEN {HISTORY} THEN m.updated ELSE COALESCE(c.cleared_at,0) END,{HISTORY},
+           COALESCE(m.marks_at,m.updated),COALESCE(m.place_at,m.updated),{rest}
+         FROM media m LEFT JOIN cleared_media c ON c.key=m.key WHERE m.key=?1"
+    ))?;
+    let listed = |rows: &[Value]| -> HashSet<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        (rows.iter().map(|r| (text(&r["key"]), text(&r["video_id"])))).collect()
+    };
+    let titles: HashSet<String> = listed(&media).into_iter().map(|(key, _)| key).collect();
+    for named in req["also_media"].as_array().into_iter().flatten() {
+        let Some(key) = named_key(named).filter(|k| !titles.contains(k)) else {
+            continue;
+        };
+        media.extend(one.query_row([key], map_media).optional()?);
+    }
 
     let map_playback = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
         Ok(
             json!({"key":r.get::<_,String>(0)?,"type":r.get::<_,String>(1)?,"id":r.get::<_,String>(2)?,"addon_url":r.get::<_,String>(3)?,
             "video_id":r.get::<_,String>(4)?,"position_ms":r.get::<_,i64>(5)?,"duration_ms":r.get::<_,i64>(6)?,
-            "watched_ms":r.get::<_,i64>(7)?,"watched":r.get::<_,bool>(8)?,"updated":r.get::<_,i64>(9)?}),
+            "watched_ms":r.get::<_,i64>(7)?,"watched":r.get::<_,bool>(8)?,"updated":r.get::<_,i64>(9)?,
+            "mark_at":r.get::<_,i64>(10)?,"place_at":r.get::<_,i64>(11)?}),
         )
     };
+    const PLAYBACK: &str =
+        "SELECT p.media_key,m.type,m.raw_id,m.addon_url,p.video_id,p.position_ms,p.duration_ms,p.watched_ms,p.watched,p.updated,
+           COALESCE(p.mark_at,p.updated),COALESCE(p.place_at,p.updated)
+         FROM playback p JOIN media m ON m.key=p.media_key";
     let mut playback = if let (Some(after_m), Some(after_v)) =
         (playback_after_media, playback_after_video)
     {
-        let mut stmt = db.prepare_cached(
-            "SELECT p.media_key,m.type,m.raw_id,m.addon_url,p.video_id,p.position_ms,p.duration_ms,p.watched_ms,p.watched,p.updated
-             FROM playback p JOIN media m ON m.key=p.media_key
-             WHERE p.updated>?1 OR (p.updated=?1 AND (p.media_key>?2 OR (p.media_key=?2 AND p.video_id>?3)))
+        let mut stmt = db.prepare_cached(&format!(
+            "{PLAYBACK} WHERE p.updated>?1 OR (p.updated=?1 AND (p.media_key>?2 OR (p.media_key=?2 AND p.video_id>?3)))
              ORDER BY p.updated,p.media_key,p.video_id LIMIT 20000",
-        )?;
+        ))?;
         let rows = stmt
             .query_map(params![playback_since, after_m, after_v], map_playback)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     } else {
-        let mut stmt = db.prepare_cached(
-            "SELECT p.media_key,m.type,m.raw_id,m.addon_url,p.video_id,p.position_ms,p.duration_ms,p.watched_ms,p.watched,p.updated
-             FROM playback p JOIN media m ON m.key=p.media_key
-             WHERE p.updated>?1 ORDER BY p.updated,p.media_key,p.video_id LIMIT 20000",
-        )?;
+        let mut stmt = db.prepare_cached(&format!(
+            "{PLAYBACK} WHERE p.updated>?1 ORDER BY p.updated,p.media_key,p.video_id LIMIT 20000",
+        ))?;
         let rows = stmt
             .query_map([playback_since], map_playback)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+    let playback_more = playback.len() == PLAYBACK_LIMIT;
+    let mut one = db.prepare_cached(&format!(
+        "{PLAYBACK} WHERE p.media_key=?1 AND p.video_id=?2"
+    ))?;
+    let videos = listed(&playback);
+    for named in req["also_playback"].as_array().into_iter().flatten() {
+        let Some(it) = named_key(named).zip(field(named, "video_id")) else {
+            continue;
+        };
+        if !videos.contains(&it) {
+            playback.extend(one.query_row([&it.0, &it.1], map_playback).optional()?);
+        }
+    }
 
     // The title of episodes marked on their own isn't listed itself: its name and poster travel
     // with them, or another device would show an "Untitled".
@@ -567,8 +926,6 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
         }
     }
 
-    let media_more = media.len() == MEDIA_LIMIT;
-    let playback_more = playback.len() == PLAYBACK_LIMIT;
     Ok(json!({
         "media": media,
         "playback": playback,
@@ -578,21 +935,129 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
     }))
 }
 
-/// Another device's changes (as `sync_changes` lists them, `deleted` for a title it forgot): each
-/// title and per-video record replaces this one's only when it is newer, and keeps its own time
-/// so it isn't listed again as a change of this device's. Per-title deletion tombstones block older
+/// The key here of the title a row names (`type`, `id`, `addon_url`).
+fn named_key(row: &Value) -> Option<String> {
+    let (kind, id) = (field(row, "type")?, field(row, "id")?);
+    Some(identity(&kind, &id, row["addon_url"].as_str()?))
+}
+
+/// Text of a synced row that names something: present, and no longer than any real one.
+fn field(v: &Value, k: &str) -> Option<String> {
+    v[k].as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 2048)
+        .map(str::to_owned)
+}
+fn number(v: &Value, k: &str) -> i64 {
+    v[k].as_i64().unwrap_or(0).max(0)
+}
+
+/// The title was forgotten at `at`: what is older than that goes, here too, and older records
+/// that still arrive are refused. A half of the title, or an episode, that changed later stays.
+/// True when something of it stayed.
+fn apply_deletion(tx: &Connection, key: &str, at: i64) -> Result<bool> {
+    let (history, ours) = title_times(tx, key)?;
+    tx.execute(
+        "INSERT INTO deleted_media(key,deleted_at) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET deleted_at=MAX(deleted_media.deleted_at,excluded.deleted_at)",
+        params![key, at],
+    )?;
+    tx.execute(
+        "DELETE FROM playback WHERE media_key=?1 AND updated<=?2",
+        params![key, at],
+    )?;
+    let (marks, place) = (history && ours.marks > at, history && ours.place > at);
+    // Episodes watched or marked after the deletion stay, and with them their title's row.
+    let episodes: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0))",
+        [key],
+        |r| r.get(0),
+    )?;
+    if !(marks || place || episodes) {
+        tx.execute("DELETE FROM playback WHERE media_key=?1", [key])?;
+        tx.execute("DELETE FROM media WHERE key=?1", [key])?;
+        return Ok(false);
+    }
+    settle_times(tx, key)?;
+    if !marks {
+        tx.execute(
+            "UPDATE media SET saved=0,liked=0,watched=0,watched_at=NULL,marks_at=?2 WHERE key=?1",
+            params![key, at],
+        )?;
+    }
+    if !place {
+        tx.execute(
+            "UPDATE media SET position_ms=0,duration_ms=0,watched_ms=0,video_id=NULL,place_at=?2 WHERE key=?1",
+            params![key, at],
+        )?;
+    }
+    if !title_state(tx, key)?.0 {
+        record_cleared(tx, key, at)?;
+    }
+    Ok(true)
+}
+
+/// What a synced title brings that is not known here: its details fill in what is missing and
+/// never replace what its add-on said here, which is fuller (synopses, the episodes' pictures).
+fn unknown_details(stored: Option<&Value>, brought: &Value) -> Value {
+    let Some(brought) = brought.as_object() else {
+        return json!({});
+    };
+    let empty = Value::Null;
+    let stored = stored.unwrap_or(&empty);
+    let missing = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in brought {
+        if missing(&stored[k]) {
+            if !v.is_null() {
+                out.insert(k.clone(), v.clone());
+            }
+        } else if k == "videos" {
+            // Episodes that came out since: those not in the list yet join it.
+            let known: HashSet<&str> = stored[k]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["id"].as_str())
+                .collect();
+            let new: Vec<&Value> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["id"].as_str().is_some_and(|id| !known.contains(id)))
+                .collect();
+            if !new.is_empty() && !known.is_empty() {
+                let all = stored[k].as_array().into_iter().flatten().chain(new);
+                out.insert(k.clone(), all.cloned().collect());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Another device's changes (as `sync_changes` lists them, `deleted` for a title it forgot).
+/// The marks of a title and the place in it are taken each by its own time, and so are an
+/// episode's mark and place: whichever changed last wins, and a film that is playing on one
+/// device never undoes the heart it was given on another. A row keeps the times it brings, so it
+/// is not listed again as a change of this device's. Per-title deletion tombstones block older
 /// playback records from resurrecting forgotten titles across page boundaries.
+///
+/// `again_media` and `again_playback` name the rows (`type`, `id`, `addon_url`, `video_id`) where this device had something newer than
+/// the other side: what came of it is to be sent back (`also_media` and `also_playback` of
+/// `sync_changes`).
 pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> {
     let tx = db.transaction()?;
     let mut applied = 0;
+    let (mut again_media, mut again_playback) = (Vec::new(), Vec::new());
     // A device with a far-future clock must not lock a row or tombstone against every
     // later honest write: remote times are clamped to a small skew allowance.
     let horizon = now().saturating_add(MAX_REMOTE_SKEW_SECS);
-    let field = |v: &Value, k: &str| {
-        v[k].as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 2048)
-            .map(str::to_owned)
-    };
+    // A time of the row's own for one half, else its one time for both.
+    let said = |v: &Value, k: &str, updated: i64| v[k].as_i64().map_or(updated, |t| t.min(horizon));
     for m in request["media"].as_array().into_iter().flatten() {
         let (Some(kind), Some(id), Some(addon)) = (
             field(m, "type"),
@@ -605,58 +1070,72 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
             continue;
         };
         let key = identity(&kind, &id, &addon);
-        let (history, changed) = title_state(&tx, &key)?;
-        if history && changed >= updated {
-            continue;
-        }
+        let name = json!({"type":kind,"id":id,"addon_url":addon});
         if m["deleted"] == true {
-            tx.execute(
-                "INSERT INTO deleted_media(key,deleted_at) VALUES(?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET deleted_at=MAX(deleted_media.deleted_at,excluded.deleted_at)",
-                params![key, updated],
-            )?;
-            tx.execute(
-                "DELETE FROM playback WHERE media_key=?1 AND updated<=?2",
-                params![key, updated],
-            )?;
-            // Episodes watched or marked after the deletion stay, and with them their title's row.
-            let later: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0))",
-                [&key],
-                |r| r.get(0),
-            )?;
-            if later {
-                tx.execute(
-                    "UPDATE media SET saved=0,watched=0,position_ms=0,duration_ms=0,watched_ms=0,liked=0,video_id=NULL WHERE key=?1",
-                    [&key],
-                )?;
-                record_cleared(&tx, &key, updated)?;
-            } else {
-                tx.execute("DELETE FROM playback WHERE media_key=?1", [&key])?;
-                tx.execute("DELETE FROM media WHERE key=?1", [&key])?;
+            let (history, ours) = title_times(&tx, &key)?;
+            if history && ours.marks >= updated && ours.place >= updated {
+                again_media.push(name);
+                continue;
+            }
+            if apply_deletion(&tx, &key, updated)? {
+                again_media.push(name);
             }
             applied += 1;
             continue;
         }
+        // The title was removed before it came back: a device that missed the removal hears of it
+        // from the title's newer row, and lets go of the episodes from before it.
+        if let Some(at) = m["deleted_at"].as_i64().map(|t| t.min(horizon)) {
+            if deleted_at(&tx, &key)?.is_none_or(|known| known < at) {
+                apply_deletion(&tx, &key, at)?;
+            }
+        }
+        let theirs = Times {
+            marks: said(m, "marks_at", updated),
+            place: said(m, "place_at", updated),
+        };
+        let (history, ours) = title_times(&tx, &key)?;
         // An older copy (this device's own last upload, or another device's) never undoes an
-        // un-save, un-like or unmark made here since.
-        if changed >= updated || deleted_at(&tx, &key)?.is_some_and(|t| t >= updated) {
+        // un-save, un-like or unmark made here since, nor anything removed since.
+        let gone = deleted_at(&tx, &key)?.unwrap_or(0);
+        let marks = theirs.marks > ours.marks.max(gone);
+        let place = theirs.place > ours.place.max(gone);
+        if ours.marks > theirs.marks || ours.place > theirs.place {
+            again_media.push(name);
+        }
+        if !(marks || place) {
             continue;
         }
-        let meta = if m["meta"].is_object() {
-            m["meta"].clone()
+        let stored = media_item(&tx, &key)?;
+        let details = unknown_details(stored.as_ref().map(|s| &s.meta), &m["meta"]);
+        upsert_meta(&tx, &kind, &id, &addon, &details)?;
+        settle_times(&tx, &key)?;
+        let shown = if history {
+            title_state(&tx, &key)?.1
         } else {
-            json!({})
+            0
         };
-        upsert_meta(&tx, &kind, &id, &addon, &meta)?;
+        if marks {
+            tx.execute(
+                "UPDATE media SET saved=?2,watched=?3,liked=?4,marks_at=?5,watched_at=CASE WHEN ?3 THEN ?6 END WHERE key=?1",
+                params![key, m["saved"] == true, m["watched"] == true, m["liked"].as_i64().unwrap_or(0).clamp(-1, 1),
+                    theirs.marks, m["watched_at"].as_i64().map(|t| t.min(horizon))],
+            )?;
+        }
+        if place {
+            tx.execute(
+                "UPDATE media SET position_ms=?2,duration_ms=?3,watched_ms=?4,video_id=?5,place_at=?6 WHERE key=?1",
+                params![key, number(m, "position_ms"), number(m, "duration_ms"), number(m, "watched_ms"),
+                    m["video_id"].as_str(), theirs.place],
+            )?;
+        }
+        let (_, now) = title_times(&tx, &key)?;
         tx.execute(
-            "UPDATE media SET saved=?2,watched=?3,position_ms=?4,duration_ms=?5,watched_ms=?6,liked=?7,video_id=?8,updated=?9 WHERE key=?1",
-            params![key, m["saved"] == true, m["watched"] == true, m["position_ms"].as_i64().unwrap_or(0).max(0),
-                m["duration_ms"].as_i64().unwrap_or(0).max(0), m["watched_ms"].as_i64().unwrap_or(0).max(0),
-                m["liked"].as_i64().unwrap_or(0).clamp(-1, 1), m["video_id"].as_str(), updated],
+            "UPDATE media SET updated=?2 WHERE key=?1",
+            params![key, now.last().max(shown)],
         )?;
         if !title_state(&tx, &key)?.0 {
-            record_cleared(&tx, &key, updated)?;
+            record_cleared(&tx, &key, now.last())?;
         }
         applied += 1;
     }
@@ -676,26 +1155,48 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
         if deleted_at(&tx, &key)?.is_some_and(|t| t >= updated) {
             continue;
         }
-        // The title's name comes with episodes marked on their own; one already known here stays.
-        let unnamed = p["meta"].is_object()
-            && media_item(&tx, &key)?
-                .is_none_or(|m| m.meta["name"].as_str().unwrap_or("").is_empty());
-        let meta = if unnamed {
-            p["meta"].clone()
-        } else {
-            json!({})
-        };
-        let key = upsert_meta(&tx, &kind, &id, &addon, &meta)?;
+        let (their_mark, their_place) = (said(p, "mark_at", updated), said(p, "place_at", updated));
+        let ours: Option<(i64, i64)> = tx
+            .prepare_cached("SELECT COALESCE(mark_at,updated),COALESCE(place_at,updated) FROM playback WHERE media_key=?1 AND video_id=?2")?
+            .query_row([&key, &video], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        // A video not known here is taken whatever its times say.
+        let (our_mark, our_place) = ours.unwrap_or((-1, -1));
+        let (mark, place) = (their_mark > our_mark, their_place > our_place);
+        if our_mark > their_mark || our_place > their_place {
+            again_playback.push(json!({"type":kind,"id":id,"addon_url":addon,"video_id":video}));
+        }
+        if !(mark || place) {
+            continue;
+        }
+        let stored = media_item(&tx, &key)?;
+        let details = unknown_details(stored.as_ref().map(|s| &s.meta), &p["meta"]);
+        let key = upsert_meta(&tx, &kind, &id, &addon, &details)?;
+        tx.execute(
+            "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,watched,updated,mark_at,place_at)
+             VALUES(?1,?2,0,0,0,0,0,0,0) ON CONFLICT(media_key,video_id) DO UPDATE SET
+               mark_at=COALESCE(mark_at,updated),place_at=COALESCE(place_at,updated)",
+            params![key, video],
+        )?;
+        if mark {
+            tx.execute(
+                "UPDATE playback SET watched=?3,mark_at=?4 WHERE media_key=?1 AND video_id=?2",
+                params![key, video, p["watched"] == true, their_mark],
+            )?;
+        }
+        if place {
+            tx.execute(
+                "UPDATE playback SET position_ms=?3,duration_ms=?4,watched_ms=?5,place_at=?6 WHERE media_key=?1 AND video_id=?2",
+                params![key, video, number(p, "position_ms"), number(p, "duration_ms"), number(p, "watched_ms"), their_place],
+            )?;
+        }
         applied += tx.execute(
-            "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,watched,updated) VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(media_key,video_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=excluded.duration_ms,
-               watched_ms=excluded.watched_ms,watched=excluded.watched,updated=excluded.updated WHERE playback.updated<excluded.updated",
-            params![key, video, p["position_ms"].as_i64().unwrap_or(0).max(0), p["duration_ms"].as_i64().unwrap_or(0).max(0),
-                p["watched_ms"].as_i64().unwrap_or(0).max(0), p["watched"] == true, updated],
+            "UPDATE playback SET updated=MAX(mark_at,place_at,?3) WHERE media_key=?1 AND video_id=?2",
+            params![key, video, if ours.is_some() { 0 } else { updated }],
         )?;
     }
     tx.commit()?;
-    Ok(json!({"applied":applied}))
+    Ok(json!({"applied":applied,"again_media":again_media,"again_playback":again_playback}))
 }
 pub(crate) fn cache_metas(
     db: &mut Connection,

@@ -13,6 +13,9 @@
 set -eu
 repo=Aleinto97/veylo-releases
 
+# The public half of the key that every release's list of checksums is signed with.
+list_key="AAAAC3NzaC1lZDI1NTE5AAAAIOJlPi/M2mqe0EfwHYT4I0ZxtJwAeRWs6uQSMTAb3HRZ"
+
 fail() { echo "$*" >&2; exit 1; }
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -22,6 +25,19 @@ sha256_of() {
     else
         fail "Refusing to install: neither sha256sum nor shasum is available to verify the download."
     fi
+}
+# Checks the signature <list>.sig of a release's list of checksums, where OpenSSH 8.1 or newer is
+# there to do it; elsewhere the checksums themselves have to do.
+check_signature() {
+    asked=$(ssh-keygen -Y verify 2>&1 </dev/null || true)
+    case "$asked" in
+        *"Too few arguments for verify"*) ;;
+        *) echo "Note: without a recent ssh-keygen (OpenSSH) only the checksums are checked."; return 0 ;;
+    esac
+    [ -s "$1.sig" ] || fail "Refusing to install: this release is not signed."
+    echo "veylo ssh-ed25519 $list_key" > "$work/signers"
+    ssh-keygen -Y verify -f "$work/signers" -I veylo -n veylo-release -s "$1.sig" < "$1" >/dev/null 2>&1 \
+        || fail "Refusing to install: this release's signature is not Veylo's."
 }
 
 os=$(uname -s)
@@ -81,6 +97,11 @@ else
         || fail "The latest Veylo release has no $os_label download yet."
     curl -fsSL -o "$work/SHA256SUMS.txt" "$base/SHA256SUMS.txt" \
         || fail "Refusing to install: couldn't download SHA256SUMS.txt to verify the release."
+    # (0.25.1 is the last release from before the list was signed.)
+    if [ "${tag:-}" != v0.25.1 ]; then
+        curl -fsSL -o "$work/SHA256SUMS.txt.sig" "$base/SHA256SUMS.txt.sig" || true
+        check_signature "$work/SHA256SUMS.txt"
+    fi
     expected=$(awk -v f="$asset" '{gsub(/^\*/, "", $2); if ($2 == f) print tolower($1)}' "$work/SHA256SUMS.txt" | head -1)
     [ -n "$expected" ] || fail "Refusing to install: $asset is missing from SHA256SUMS.txt."
     actual=$(sha256_of "$work/$asset")
@@ -119,6 +140,10 @@ else
     dest=${dest%/}
     bin_dir=${VEYLO_BIN_DIR:-$HOME/.local/bin}
     data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+    # The launcher and the link in $bin_dir name them from other folders.
+    case "$dest" in /*) ;; *) dest="$PWD/$dest" ;; esac
+    case "$bin_dir" in /*) ;; *) bin_dir="$PWD/$bin_dir" ;; esac
+    case "$data_home" in /*) ;; *) data_home="$HOME/.local/share" ;; esac
     # The whole folder is replaced, so it must be Veylo's own.
     if [ -e "$dest" ] && [ ! -f "$dest/.veylo-bundle" ] && [ ! -f "$dest/veylo" ] && [ -n "$(ls -A "$dest")" ]; then
         fail "Refusing to install: $dest holds other files. Choose a folder of its own, for example VEYLO_INSTALL_DIR=$dest/veylo."
@@ -129,7 +154,8 @@ else
     trap '[ -e "$dest" ] || [ ! -e "$backup" ] || mv "$backup" "$dest"; rm -rf "$work" "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
     mkdir -p "$stage"
-    tar -xzf "$work/$asset" -C "$stage"
+    # (tar reads "\" and ":" in the names it is given as something else.)
+    (cd "$stage" && tar -xzf -) < "$work/$asset"
     [ -x "$stage/veylo/veylo" ] && [ -f "$stage/veylo/.veylo-bundle" ] \
         || fail "The download isn't a Veylo Linux bundle."
 
@@ -212,12 +238,19 @@ else
     # shellcheck disable=SC2086 # one word per scheme
     mime_types=$(printf '%s;' $schemes)
 
+    # A path with a space or another special character stands in quotes there (Desktop Entry
+    # Specification: `"`, "`", "$" and "\" escaped, each backslash written twice, "%" doubled).
+    start="$bin_dir/veylo"
+    case "$start" in
+        *[!A-Za-z0-9/._+@,:=-]*)
+            start="\"$(printf '%s' "$start" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')\"" ;;
+    esac
     cat > "$data_home/applications/veylo.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Veylo
 Comment=Films and series
-Exec=$bin_dir/veylo %u
+Exec=$start %u
 Icon=veylo
 Terminal=false
 Categories=AudioVideo;Video;Player;

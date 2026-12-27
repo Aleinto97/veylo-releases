@@ -11,7 +11,10 @@ use super::*;
 /// and the names are written so, only to be compared.
 pub(super) fn sound(word: &str) -> String {
     // "Ocean's Eleven" is said as "ocean 11" is.
-    let word = if word.len() > 2 { figure(word) } else { word };
+    spoken(if word.len() > 2 { figure(word) } else { word })
+}
+/// The same with a number in words left in words.
+fn spoken(word: &str) -> String {
     let w: Vec<char> = word.chars().collect();
     let at = |i: usize| w.get(i).copied().unwrap_or(' ');
     let mut out = String::with_capacity(word.len());
@@ -77,6 +80,8 @@ impl<'a> Typed<'a> {
     /// the same ("nemo" is not Franco Nero).
     pub(super) fn new(word: &'a str, alone: bool, words: &Words) -> Self {
         let count = word.chars().count();
+        // A number says as much in one figure as in words.
+        let figures = word.bytes().all(|c| c.is_ascii_digit());
         let heard = sound(word);
         let (typed, has) = (heard.chars().collect::<Vec<char>>(), letters(&heard));
         let known = || (0..words.letters.len()).any(|i| words.written.get(i) == word);
@@ -93,7 +98,7 @@ impl<'a> Typed<'a> {
                 return if rest.is_empty() { 0 } else { PART };
             }
             // Two letters are written as they are meant.
-            if count < 3 || (has & !words.letters[i]).count_ones() > most as u32 {
+            if count < 3 && !figures || (has & !words.letters[i]).count_ones() > most as u32 {
                 return NOT;
             }
             let sounds = words.sounds.get(i);
@@ -119,8 +124,18 @@ impl<'a> Typed<'a> {
             let cost = 20 + (160 * slips / typed.len()).min(60) as u8 + first;
             cost | if part { PART } else { 0 }
         };
+        let mut reading: Reading = (0..words.letters.len()).map(read).collect();
+        // "Se7en" and "sevn" are meant for the number as it is written.
+        if count >= 4 && !figures {
+            for i in words.numbers.iter().map(|i| *i as usize) {
+                let own: Vec<char> = spoken(words.written.get(i)).chars().collect();
+                if reading[i] == NOT && slips(&typed, &own, 1) == Some((1, false)) {
+                    reading[i] = 20 + (160 / typed.len()).min(60) as u8;
+                }
+            }
+        }
         Self {
-            reading: (0..words.letters.len()).map(read).collect(),
+            reading,
             little: LITTLE.contains(&word),
             word,
         }
@@ -215,21 +230,25 @@ pub(super) fn near_line(
     near.whole = running && whole && to_the_end && (surname || begins(first));
     Some(near)
 }
-/// What answers the words by their sound, and what the best of it reads them as.
-pub(super) fn look_near(typed: &str) -> (Hits, Option<String>) {
+/// What answers the words by their sound, and what the best of it reads them as. None when nobody
+/// wants it any more.
+pub(super) fn look_near(typed: &str, wanted: &dyn Fn() -> bool) -> Option<(Hits, Option<String>)> {
     let words: Vec<&str> = typed.split(' ').take(WORDS).collect();
     // Reading a word is the slow part: each is read once.
-    let read_one = |w| Typed::new(w, words.len() == 1, &lists().words);
-    let read: Vec<Typed> = words.iter().map(|w| read_one(w)).collect();
+    let read_one = |w| wanted().then(|| Typed::new(w, words.len() == 1, &lists().words));
+    let read: Vec<Typed> = words.iter().map(|w| read_one(w)).collect::<Option<_>>()?;
     let all: Vec<&Typed> = read.iter().collect();
     let whole = heard(&all, None);
     if whole.0.best() > 0. {
         // One word is easily like another: it takes more than that to be somebody's.
         let enough = words.len() > 1 || whole.0.best() >= 2.5;
-        return if enough { whole } else { Default::default() };
+        return Some(if enough { whole } else { Default::default() });
     }
     // A name in two words that is written in one: "leo di caprio".
     let pairs = (1..words.len()).filter_map(|n| {
+        if !wanted() {
+            return None;
+        }
         let joined = [words[n - 1], words[n]].concat();
         let joined = Typed::new(&joined, false, &lists().words);
         let mut all = all.clone();
@@ -237,8 +256,8 @@ pub(super) fn look_near(typed: &str) -> (Hits, Option<String>) {
         Some(heard(&all, None)).filter(|(hits, _)| hits.best() > 0.)
     });
     let best = pairs.max_by(|x, y| x.0.best().total_cmp(&y.0.best()));
-    if let Some(best) = best {
-        return best;
+    if best.is_some() {
+        return best.filter(|_| wanted());
     }
     // One of the words may be nobody's: the others, when few names have them, still say enough
     // ("squid geim").
@@ -246,15 +265,16 @@ pub(super) fn look_near(typed: &str) -> (Hits, Option<String>) {
         .filter(|n| !LITTLE.contains(&words[*n]))
         .collect();
     if meant.len() < 2 {
-        return Default::default();
+        return Some(Default::default());
     }
-    meant
+    let best = meant
         .into_iter()
+        .filter(|_| wanted())
         .map(|n| heard(&all, Some(n)))
         .filter(|(hits, _)| hits.all <= 25)
         .max_by(|x, y| x.0.best().total_cmp(&y.0.best()))
-        .filter(|(hits, _)| hits.best() >= 1.8)
-        .unwrap_or_default()
+        .filter(|(hits, _)| hits.best() >= 1.8);
+    wanted().then(|| best.unwrap_or_default())
 }
 /// The names that sound like these words, `without` one of them (then the others have to be
 /// written right), and the words as the best of them has them.

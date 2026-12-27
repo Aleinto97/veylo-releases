@@ -136,18 +136,51 @@ pub fn present_lead_secs(refresh_ms: f64, interval: f64) -> f64 {
     (refresh_ms * 1.5e-3 + 0.008).min(interval * 2.0).min(0.045)
 }
 
+/// How many pictures of a film the display gets in a second at this `speed` (0: not known), for its
+/// choice of a refresh rate.
+pub fn pictures_a_second(fps: f64, speed: f64) -> f32 {
+    let rate = fps * speed;
+    if rate.is_finite() && rate > 0.0 {
+        rate as f32
+    } else {
+        0.0
+    }
+}
+
+/// The size of the buffers a `picture` (as displayed) is drawn into for a `panel` of so many
+/// pixels: the picture's own, as far as the panel shows them. (The view has the interface's size,
+/// which on most televisions is a quarter of the panel's.)
+pub fn buffers_for(picture: (u32, u32), panel: (u32, u32)) -> (u32, u32) {
+    let sides = |(w, h): (u32, u32)| (f64::from(w.max(h)), f64::from(w.min(h).max(1)));
+    let panel = if panel.0 == 0 || panel.1 == 0 {
+        (1920, 1080)
+    } else {
+        panel
+    };
+    let ((long, short), (most_long, most_short)) = (sides(picture), sides(panel));
+    let scale = (most_long / long.max(1.0)).min(most_short / short).min(1.0);
+    let side = |v: u32| ((f64::from(v) * scale / 2.0).round() as u32 * 2).max(2);
+    (side(picture.0), side(picture.1))
+}
+
 /// The smoothed interval between pictures, from their timestamps.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInterval {
     last_pts: f64,
     secs: f64,
+    /// Steps in a row that are longer than that.
+    longer: u32,
 }
+
+/// So many longer steps in a row are the film's own pace; fewer are dropped pictures.
+const LONGER_STEPS: u32 = 4;
 
 impl Default for FrameInterval {
     fn default() -> Self {
         Self {
             last_pts: f64::NAN,
             secs: 0.0,
+            longer: 0,
         }
     }
 }
@@ -155,12 +188,19 @@ impl Default for FrameInterval {
 impl FrameInterval {
     /// Takes the next picture's timestamp; returns the interval so far (media seconds, 0 while
     /// unknown). Steps outside 2..250 ms (a seek, a gap, a reordered picture) leave it as it
-    /// is, and so does a step over the gap of a dropped picture.
+    /// is, and so does a step over the gap of a dropped picture, unless they go on so: then a
+    /// short step before them was the odd one.
     pub fn note(&mut self, pts: f64) -> f64 {
         let step = pts - self.last_pts;
         if step.is_finite() && step > 0.002 && step < 0.25 {
-            if self.secs <= 0.0 || step < self.secs * 0.6 {
+            self.longer = if step < self.secs * 1.6 {
+                0
+            } else {
+                self.longer + 1
+            };
+            if self.secs <= 0.0 || step < self.secs * 0.6 || self.longer >= LONGER_STEPS {
                 self.secs = step;
+                self.longer = 0;
             } else if step < self.secs * 1.6 {
                 self.secs = self.secs * 0.9 + step * 0.1;
             }
@@ -486,6 +526,44 @@ mod tests {
             "veylo://debug-play?url=%FF",
         ] {
             assert_eq!(debug_play_target(other), None, "{other}");
+        }
+    }
+
+    /// Regression: one step of 5 ms (a joined file) fixed the interval there for the rest of the
+    /// film, and its pictures were handed over too late.
+    #[test]
+    fn one_short_step_is_forgotten_after_a_few_regular_ones() {
+        let mut f = FrameInterval::default();
+        f.note(0.0);
+        f.note(0.005);
+        for i in 1..=100 {
+            f.note(0.005 + f64::from(i) * 0.04);
+        }
+        assert!((f.note(4.045) - 0.04).abs() < 0.001);
+        // A dropped picture now and then is none of its business.
+        for i in 0..50 {
+            f.note(5.0 + f64::from(i) * 0.04 + f64::from(i / 5) * 0.04);
+        }
+        assert!((f.note(9.0) - 0.04).abs() < 0.001);
+    }
+
+    #[test]
+    fn hdr_is_drawn_with_the_pixels_the_panel_has() {
+        assert_eq!(buffers_for((3840, 2160), (3840, 2160)), (3840, 2160));
+        assert_eq!(buffers_for((3840, 1608), (3840, 2160)), (3840, 1608));
+        assert_eq!(buffers_for((1920, 1080), (3840, 2160)), (1920, 1080));
+        // A phone, whichever way it is held, and a picture taken upright.
+        assert_eq!(buffers_for((3840, 2160), (1080, 2400)), (1920, 1080));
+        assert_eq!(buffers_for((2160, 3840), (1080, 2400)), (1080, 1920));
+        assert_eq!(buffers_for((3840, 2160), (0, 0)), (1920, 1080), "not known");
+    }
+
+    #[test]
+    fn a_film_played_faster_asks_for_a_faster_display() {
+        assert_eq!(pictures_a_second(24.0, 1.0), 24.0);
+        assert_eq!(pictures_a_second(24.0, 2.0), 48.0);
+        for unknown in [(0.0, 1.0), (f64::NAN, 1.0), (24.0, 0.0), (-1.0, 1.0)] {
+            assert_eq!(pictures_a_second(unknown.0, unknown.1), 0.0);
         }
     }
 }

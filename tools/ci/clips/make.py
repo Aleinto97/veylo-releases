@@ -10,6 +10,8 @@ here sample by sample so each clip's colour description is exact:
                         light level; the bars are the BT.709 colours at 203 nits (HDR reference
                         white), so a correct HDR or tone-mapped picture shows the same six
                         colours as the SDR clips
+  bars-sound.mp4        the app's own clip (apps/veylo/assets/colour-bars.mp4, three minutes) with a
+                        track of silence beside it, for what a system does with a film that is heard
 
 15 seconds at 24 pictures a second; a still picture, so each file is a few kilobytes. CI plays
 them through the packaged app (tools/ci/picture-test.sh with VEYLO_PICTURE_CLIP).
@@ -106,6 +108,17 @@ def main():
            "master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,400"]
         + tags("bt2020", "smpte2084", "bt2020nc"),
     )
+    with_sound(os.path.join(out, "bars-sound.mp4"))
+
+
+def with_sound(out):
+    bars = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../apps/veylo/assets/colour-bars.mp4")
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", bars,
+         "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-map", "0:v", "-map", "1:a", "-shortest",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "8k", "-map_metadata", "-1", "-fflags", "+bitexact",
+         "-movflags", "+faststart", out], check=True)
+    print(f"{out}: {os.path.getsize(out)} bytes")
 
 
 if __name__ == "__main__":

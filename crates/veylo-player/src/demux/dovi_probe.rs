@@ -99,6 +99,10 @@ impl Demuxer for DoviProbe {
         self.inner.spoken()
     }
 
+    fn line_index(&self) -> Option<std::sync::Arc<dyn crate::LineIndex>> {
+        self.inner.line_index()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         if let Some(packet) = self.buffered.pop_front() {
             return Ok(Some(packet));
@@ -128,6 +132,29 @@ impl Demuxer for DoviProbe {
 
     fn is_live(&self) -> bool {
         self.inner.is_live()
+    }
+
+    fn begins_at(&self) -> f64 {
+        self.inner.begins_at()
+    }
+
+    fn live_begin(&self) -> Option<f64> {
+        self.inner.live_begin()
+    }
+
+    fn live_end(&self) -> Option<f64> {
+        self.inner.live_end()
+    }
+
+    fn quality(&self) -> Option<u64> {
+        self.inner.quality()
+    }
+
+    fn holes(&self) -> Vec<(f64, f64)> {
+        self.inner.holes()
+    }
+    fn reserves(&self) -> Vec<std::sync::Arc<crate::demux::Reserve>> {
+        self.inner.reserves()
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
@@ -194,6 +221,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: profile,
+            dolby_vision_base: None,
         }
     }
 

@@ -31,7 +31,10 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> i64 {
 /// GET JSON from a fixed public endpoint, with Wikimedia-compliant User-Agent, per-host
 /// concurrency gating and 429 cooldowns for Wikidata and TVmaze. Answers are kept (see
 /// `answers.rs`), most of them as long as a title's details.
-pub(super) async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Value> {
+pub(super) async fn get_json(
+    url: String,
+    query: Vec<(&'static str, String)>,
+) -> Option<Arc<Value>> {
     get_json_ruled(url, query, answers::TITLE, in_turn).await
 }
 async fn get_json_ruled(
@@ -39,13 +42,12 @@ async fn get_json_ruled(
     query: Vec<(&'static str, String)>,
     rule: answers::Rule,
     way: answers::Ask,
-) -> Option<Value> {
+) -> Option<Arc<Value>> {
     let mut url = url::Url::parse(&url).ok()?;
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }
-    let said = answers::answer_by(url.into(), rule, way).await?;
-    Some(Arc::unwrap_or_clone(said))
+    answers::answer_by(url.into(), rule, way, answers::anything).await
 }
 type Asking = std::pin::Pin<Box<dyn Future<Output = Option<Packed>> + Send>>;
 /// Asks behind the others that wait for the same service.
@@ -125,25 +127,31 @@ async fn post_json(url: String, body: Value) -> Option<Value> {
     .flatten()
 }
 
-type Shared = HashMap<String, Arc<tokio::sync::OnceCell<Value>>>;
+type Shared = HashMap<String, Arc<tokio::sync::OnceCell<Arc<Value>>>>;
+/// Answers kept open here: a few whole ones, for the page on show and those before it (a long
+/// series' is more than a megabyte), more of those that are some lines. All of them lie on the
+/// disk, see `answers.rs`.
+const WHOLE: usize = 10;
+const LINES: usize = 80;
 
-async fn once(
+async fn once<V: Into<Arc<Value>>>(
     cache: &'static OnceLock<Mutex<Shared>>,
+    keep: usize,
     key: String,
-    fetch: impl Future<Output = Option<Value>>,
-) -> Option<Value> {
+    fetch: impl Future<Output = Option<V>>,
+) -> Option<Arc<Value>> {
     let cell = {
         let mut c = cache.get_or_init(Default::default).lock().ok()?;
         match c.get(&key) {
             Some(cell) => cell.clone(),
             None => {
                 let cell = Arc::new(tokio::sync::OnceCell::new());
-                cache_insert(&mut c, 120, key, cell.clone());
+                cache_insert(&mut c, keep, key, cell.clone());
                 cell
             }
         }
     };
-    cell.get_or_try_init(|| async move { fetch.await.ok_or(()) })
+    cell.get_or_try_init(|| async move { fetch.await.map(Into::into).ok_or(()) })
         .await
         .ok()
         .cloned()
@@ -156,12 +164,12 @@ async fn once(
 static SHOWS: OnceLock<Mutex<Shared>> = OnceLock::new();
 
 /// TVmaze's show for a series, with its cast, crew, seasons, episodes, images and next episode in one answer.
-async fn tvmaze_show(m: &Media) -> Option<Value> {
+async fn tvmaze_show(m: &Media) -> Option<Arc<Value>> {
     if m.kind == "movie" {
         return None;
     }
     let imdb = checked_imdb(m)?;
-    once(&SHOWS, imdb.clone(), async move {
+    once(&SHOWS, WHOLE, imdb.clone(), async move {
         let found = get_json(
             "https://api.tvmaze.com/lookup/shows".into(),
             vec![("imdb", imdb)],
@@ -316,13 +324,6 @@ pub(super) fn tvmaze_production(show: &Value) -> Artwork {
     }
 }
 
-/// Free high-res TVmaze artwork for a series (used when BetterPosters has no backdrop/poster).
-pub(super) async fn tvmaze_backdrop_artwork(m: &Media) -> Option<Artwork> {
-    let show = tvmaze_show(m).await?;
-    let art = tvmaze_production(&show);
-    (art.backdrop.is_some() || art.poster.is_some()).then_some(art)
-}
-
 /// TVmaze's episode stills for one season: episode number -> full-resolution image.
 pub(super) async fn tvmaze_stills(m: &Media, season: i64) -> HashMap<i64, String> {
     let Some(show) = tvmaze_show(m).await else {
@@ -353,18 +354,18 @@ pub(super) fn is_animated_series(m: &Media) -> bool {
 }
 
 /// Free keyless IMDb -> AniList/TVDB season cross-map (arm.haglund.dev).
-async fn anime_arm(m: &Media) -> Option<Value> {
+async fn anime_arm(m: &Media) -> Option<Arc<Value>> {
     if !is_animated_series(m) {
         return None;
     }
     let imdb = checked_imdb(m)?;
-    once(&ARM, imdb.clone(), async move {
+    once(&ARM, LINES, imdb.clone(), async move {
         get_json(
             "https://arm.haglund.dev/api/v2/imdb".into(),
             vec![("id", imdb)],
         )
         .await
-        .filter(Value::is_array)
+        .filter(|v| v.is_array())
     })
     .await
 }
@@ -473,6 +474,7 @@ async fn anime_artwork(m: &Media) -> Option<Artwork> {
     });
     let resp = once(
         &ANIME_ART,
+        LINES,
         imdb,
         post_json("https://graphql.anilist.co".into(), query),
     )
@@ -522,6 +524,7 @@ pub(super) async fn anime_stills(m: &Media, season: i64) -> HashMap<i64, String>
             set.spawn(async move {
                 let m = once(
                     &ANIZIP,
+                    WHOLE,
                     id.to_string(),
                     get_json(
                         "https://api.ani.zip/mappings".into(),
@@ -556,11 +559,15 @@ pub(super) async fn anime_stills(m: &Media, season: i64) -> HashMap<i64, String>
 /// Where a series stands: its next episode and when it airs, or that it has ended.
 pub async fn series_status(m: &Media) -> Option<String> {
     let show = tvmaze_show(m).await?;
+    let today = day_label(now_secs().div_euclid(86_400));
     let next = &show["_embedded"]["nextepisode"];
     if let (Some(season), Some(number), Some(date)) = (
         next["season"].as_i64(),
         next["number"].as_i64(),
-        next["airdate"].as_str().filter(|d| !d.is_empty()),
+        // (What is kept of a series may be some days old: a date that is over is not next.)
+        next["airdate"]
+            .as_str()
+            .filter(|d| !d.is_empty() && *d >= today.as_str()),
     ) {
         // "27 Nov" this year, "27 Nov 2027" beyond it: the fact shares one row with the others.
         let this_year = day_label(now_secs().div_euclid(86_400))[..4].to_owned();
@@ -586,13 +593,18 @@ pub(super) fn tvmaze_media(s: &Value) -> Option<Media> {
     let summary = html_tag()
         .replace_all(s["summary"].as_str().unwrap_or_default(), "")
         .to_string();
+    let own = s["image"]["original"]
+        .as_str()
+        .or(s["image"]["medium"].as_str());
     let meta = json!({
         "id": imdb, "type": "series", "name": s["name"], "description": summary,
         "releaseInfo": match (year, ended) { (0, _) => String::new(), (y, Some(e)) if e != y => format!("{y}–{e}"), (y, Some(_)) => y.to_string(), (y, None) => format!("{y}–") },
-        "poster": s["image"]["original"].as_str().or(s["image"]["medium"].as_str()).unwrap_or_default(),
+        // (TVmaze's own is as large as it was sent to them, whatever that is.)
+        "poster": format!("https://images.metahub.space/poster/medium/{imdb}/img"),
+        "spare_poster": own.unwrap_or_default(),
         "genres": tvmaze_genres(s), "tvmazeRating": s["rating"]["average"].as_f64().filter(|&v| v > 0.0).map(|v| format!("{v:.1}")).unwrap_or_default(),
     });
-    Media::from_json(&meta, CINEMETA).map(crate::picks_rules::tidy)
+    Media::from_json(&meta, CINEMETA)
 }
 
 /// "YYYY-MM-DD" for a day counted from 1970-01-01 (UTC).
@@ -608,7 +620,32 @@ fn day_label(days: i64) -> String {
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
-static SCHEDULES: OnceLock<Mutex<Shared>> = OnceLock::new();
+/// The shows of one answer that Home may list, without the rest of it: a day's schedule of all
+/// streaming series is a large file, and is kept on disk already.
+fn followed(schedule: &Value) -> Vec<Value> {
+    const FORMATS: [&str; 7] = [
+        "Talk Show",
+        "News",
+        "Game Show",
+        "Reality",
+        "Sports",
+        "Award Show",
+        "Variety",
+    ];
+    let shows = schedule.as_array().into_iter().flatten().map(|e| {
+        let show = &e["show"];
+        if show.is_object() {
+            show
+        } else {
+            &e["_embedded"]["show"]
+        }
+    });
+    shows
+        .filter(|s| s["weight"].as_i64().unwrap_or(0) >= 85)
+        .filter(|s| !FORMATS.contains(&s["type"].as_str().unwrap_or_default()))
+        .cloned()
+        .collect()
+}
 
 /// Home's "New episodes": the most followed series with an episode out in the last three days,
 /// on US television or streaming (TVmaze's schedules). Formats (talk, news, game shows, reality,
@@ -616,7 +653,7 @@ static SCHEDULES: OnceLock<Mutex<Shared>> = OnceLock::new();
 pub async fn new_episodes() -> Vec<Media> {
     let today = now_secs().div_euclid(86_400);
     let days = [today, today - 1, today - 2].map(day_label);
-    let lists: Vec<Value> = on_runtime(async move {
+    let mut shows: Vec<Value> = on_runtime(async move {
         let mut set = tokio::task::JoinSet::new();
         for day in days {
             for (url, country) in [
@@ -629,50 +666,24 @@ pub async fn new_episodes() -> Vec<Media> {
                     if let Some(c) = country {
                         query.push(("country", c.to_owned()));
                     }
-                    let key = format!("{url}|{day}");
                     let rule = if day == day_label(today) {
                         answers::LIST
                     } else {
                         answers::PAST
                     };
-                    let ask = get_json_ruled(url.into(), query, rule, in_turn);
-                    once(&SCHEDULES, key, ask).await
+                    let said = get_json_ruled(url.into(), query, rule, in_turn).await;
+                    said.map(|v| followed(&v)).unwrap_or_default()
                 });
             }
         }
         let mut out = Vec::new();
         while let Some(res) = set.join_next().await {
-            if let Ok(Some(list)) = res {
-                out.push(list);
-            }
+            out.extend(res.unwrap_or_default());
         }
         out
     })
     .await
     .unwrap_or_default();
-    let mut shows: Vec<Value> = Vec::new();
-    for list in lists {
-        shows.extend(list.as_array().into_iter().flatten().map(|e| {
-            if e["show"].is_object() {
-                e["show"].clone()
-            } else {
-                e["_embedded"]["show"].clone()
-            }
-        }));
-    }
-    let formats = [
-        "Talk Show",
-        "News",
-        "Game Show",
-        "Reality",
-        "Sports",
-        "Award Show",
-        "Variety",
-    ];
-    shows.retain(|s| {
-        s["weight"].as_i64().unwrap_or(0) >= 85
-            && !formats.contains(&s["type"].as_str().unwrap_or_default())
-    });
     shows.sort_by_key(|s| std::cmp::Reverse(s["weight"].as_i64().unwrap_or(0)));
     let mut seen = HashSet::new();
     shows
@@ -705,7 +716,7 @@ async fn sparql_queued(query: String, queued: bool) -> Option<Value> {
 
 /// What the title page takes from Wikidata, in one query: credits (cast with photos and parts),
 /// studios and networks with their logos, languages, the US certificate and review scores.
-async fn wikidata_title(m: &Media) -> Option<Value> {
+async fn wikidata_title(m: &Media) -> Option<Arc<Value>> {
     let imdb = checked_imdb(m)?;
     let query = format!(
         r#"SELECT ?k ?v ?vLabel ?role ?chLabel ?img ?method ?when WHERE {{
@@ -723,7 +734,7 @@ async fn wikidata_title(m: &Media) -> Option<Value> {
   SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
 }} LIMIT 800"#
     );
-    once(&TITLES, imdb, sparql(query)).await
+    once(&TITLES, LINES, imdb, sparql(query)).await
 }
 
 static LOCAL_TITLES: OnceLock<Mutex<Shared>> = OnceLock::new();
@@ -747,6 +758,7 @@ pub(super) async fn localized_titles(imdb: &str, language: &str) -> Option<Vec<S
     );
     let rows = once(
         &LOCAL_TITLES,
+        LINES,
         format!("{imdb}/{language}"),
         sparql_queued(query, false),
     )
@@ -759,7 +771,7 @@ pub(super) fn cached_localized_titles(imdb: &str, language: &str) -> Vec<String>
     LOCAL_TITLES
         .get()
         .and_then(|c| c.lock().ok()?.get(&format!("{imdb}/{language}")).cloned())
-        .and_then(|cell| cell.get().map(parse_localized_titles))
+        .and_then(|cell| cell.get().map(|rows| parse_localized_titles(rows)))
         .unwrap_or_default()
 }
 
@@ -1047,7 +1059,7 @@ pub(super) fn parse_wikidata_collection(rows: &Value, today: &str) -> Option<Col
                 "id": imdb, "type": "movie", "name": name, "releaseInfo": year,
                 "poster": format!("https://images.metahub.space/poster/medium/{imdb}/img"),
             });
-            Media::from_json(&meta, CINEMETA).map(crate::picks_rules::tidy)
+            Media::from_json(&meta, CINEMETA)
         })
         .collect();
     if parts.len() < 2 {
@@ -1070,16 +1082,16 @@ pub(super) async fn wikidata_collection_parts(m: &Media) -> Option<CollectionShe
     }
     let imdb = checked_imdb(m)?;
     let query = format!(
-        r#"SELECT DISTINCT ?colLabel ?imdb ?partLabel ?date WHERE {{
+        r#"SELECT ?colLabel ?imdb ?partLabel (MIN(?day) AS ?date) WHERE {{
   ?this wdt:P345 "{imdb}".
   ?this wdt:P179 ?col.
   ?part wdt:P179 ?col; wdt:P345 ?imdb.
   ?part wdt:P31/wdt:P279* wd:Q11424.
-  OPTIONAL {{ ?part wdt:P577 ?date }}
+  OPTIONAL {{ ?part wdt:P577 ?day }}
   SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }}
-}} LIMIT 40"#
+}} GROUP BY ?colLabel ?imdb ?partLabel LIMIT 200"#
     );
-    let rows = once(&COLLECTIONS, imdb, sparql(query)).await?;
+    let rows = once(&COLLECTIONS, WHOLE, imdb, sparql(query)).await?;
     let today = {
         let (y, mo, d, _) = civil(now_secs());
         format!("{y:04}-{mo:02}-{d:02}")
@@ -1110,7 +1122,7 @@ pub fn cached_series_free(m: &Media) -> Option<Artwork> {
     let tv = SHOWS
         .get()
         .and_then(|c| c.lock().ok()?.get(&imdb).cloned())
-        .and_then(|cell| cell.get().map(tvmaze_production));
+        .and_then(|cell| cell.get().map(|show| tvmaze_production(show)));
     let anime = ANIME_ART
         .get()
         .and_then(|c| c.lock().ok()?.get(&imdb).cloned())
@@ -1353,7 +1365,6 @@ const CINEMETA_GENRES: [&str; 19] = [
 
 /// Picks' wider catalogue without a TMDB key: Cinemeta's popular and top-rated lists (for the
 /// genre, when Cinemeta has it), at the pages' depths, narrowed to the style and years here.
-/// Genres only other add-ons know are theirs to answer (genre_candidates).
 pub(super) async fn cinemeta_candidates(
     selected_genres: Vec<String>,
     kind: Option<String>,
@@ -1420,7 +1431,6 @@ pub(super) async fn cinemeta_candidates(
     answers
         .iter()
         .flat_map(|v| metas(v, CINEMETA))
-        .map(crate::picks_rules::tidy)
         .filter(|m| {
             let animated = m.genres.iter().any(|g| g == "Animation" || g == "Anime");
             let style_ok = match style {
@@ -1896,7 +1906,7 @@ mod tests {
                 a.len(),
                 a.iter().take(4).map(|m| &m.name).collect::<Vec<_>>()
             );
-            let r = similar_titles(&film).await;
+            let r = similar_titles(&film, &Default::default()).await;
             println!(
                 "similar: {} {:?}",
                 r.len(),

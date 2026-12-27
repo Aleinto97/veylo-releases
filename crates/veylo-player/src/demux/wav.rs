@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::SeekFrom;
 use std::path::Path;
 
+use super::{Access, ENDLESS};
+
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek,
     Result, TrackKind,
@@ -120,9 +122,14 @@ impl WavDemuxer {
         Self::open_reader(Box::new(file))
     }
 
-    pub fn open_reader(mut reader: Box<dyn ReadSeek>) -> Result<Self> {
-        let file_len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+    pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Self> {
+        Self::open_with(reader, Access::Anywhere)
+    }
+
+    /// [`WavDemuxer::open_reader`] of a source that may not be readable from
+    /// everywhere.
+    pub(crate) fn open_with(mut reader: Box<dyn ReadSeek>, access: Access) -> Result<Self> {
+        let file_len = access.length(&mut *reader)?;
         let mut header = [0u8; 12];
         if !read_exact_or_eof(&mut *reader, &mut header)? {
             return Err(err("empty file"));
@@ -155,7 +162,9 @@ impl WavDemuxer {
                 read_exact_or_eof(&mut *reader, &mut buf)?;
                 fmt = Some(parse_fmt(&buf)?);
             } else if id == b"data" {
-                data_span = Some((body_offset, bounded_size));
+                // (Who writes to a pipe cannot know the size: 0, or all ones.)
+                let told = !matches!(chunk_size, 0 | 0xFFFF_FFFF);
+                data_span = Some((body_offset, if told { bounded_size } else { avail }));
                 if fmt.is_some() {
                     break;
                 }
@@ -173,7 +182,8 @@ impl WavDemuxer {
         let (data_offset, raw_len) = data_span.ok_or_else(|| err("missing data chunk"))?;
         let align = fmt.block_align as u64;
         let data_len = raw_len - (raw_len % align);
-        let total_frames = data_len / align;
+        let endless = file_len == ENDLESS && data_offset.saturating_add(raw_len) == file_len;
+        let total_frames = if endless { 0 } else { data_len / align };
         let duration_secs = total_frames as f64 / f64::from(fmt.sample_rate);
 
         let audio = AudioTrackInfo {
@@ -259,7 +269,8 @@ impl Demuxer for WavDemuxer {
 
     fn seek(&mut self, time_secs: f64) -> Result<()> {
         let clamped = if time_secs.is_finite() {
-            time_secs.clamp(0.0, self.info.duration_secs)
+            let end = self.info.duration_secs;
+            time_secs.clamp(0.0, if end > 0.0 { end } else { f64::MAX })
         } else {
             0.0
         };

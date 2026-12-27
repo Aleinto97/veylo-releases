@@ -64,7 +64,7 @@ mod ffi {
         pub static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
         pub static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
         pub static kCVImageBufferTransferFunctionKey: CFStringRef;
-        pub static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+        pub static kCVImageBufferTransferFunction_sRGB: CFStringRef;
         pub static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
         pub static kCVImageBufferTransferFunction_ITU_R_2100_HLG: CFStringRef;
         pub static kCVImageBufferYCbCrMatrixKey: CFStringRef;
@@ -73,6 +73,7 @@ mod ffi {
         pub static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
         pub static kCVImageBufferMasteringDisplayColorVolumeKey: CFStringRef;
         pub static kCVImageBufferContentLightLevelInfoKey: CFStringRef;
+        pub static kCVImageBufferAmbientViewingEnvironmentKey: CFStringRef;
 
         pub fn CVBufferSetAttachment(
             buffer: CVImageBufferRef,
@@ -201,8 +202,14 @@ impl PixelBufferImage {
     /// Whether the pixels live in an IOSurface (what the window server
     /// shows without a copy).
     pub fn has_iosurface(&self) -> bool {
+        !self.iosurface().is_null()
+    }
+
+    /// The `IOSurfaceRef` of the pixels, valid while this image lives; null
+    /// when they are in memory of another kind.
+    pub fn iosurface(&self) -> *mut c_void {
         // SAFETY: plain query on a retained buffer.
-        unsafe { !ffi::CVPixelBufferGetIOSurface(self.raw).is_null() }
+        unsafe { ffi::CVPixelBufferGetIOSurface(self.raw) }
     }
 
     /// Copy the visible pixels out.
@@ -257,10 +264,11 @@ impl PixelBufferImage {
     }
 
     /// Say what the samples mean, so the system converts them for the
-    /// screen: primaries, transfer function and matrix, and for a PQ
-    /// picture the mastering display and content light level the stream
-    /// carries (removed otherwise: a recycled buffer must not keep another
-    /// picture's). The attachments travel with the buffer.
+    /// screen: primaries, transfer function and matrix, for a PQ picture the
+    /// mastering display and content light level the stream carries, and for
+    /// an HDR one the light of the room it was made for (removed otherwise: a
+    /// recycled buffer must not keep another picture's). The attachments
+    /// travel with the buffer.
     pub fn tag(&mut self, tags: ColorTags, transfer: TransferFunction, hdr: &HdrMetadata) {
         // SAFETY: CoreVideo's constant strings; `raw` is retained, and
         // `&mut self` keeps other users of this image away meanwhile.
@@ -270,7 +278,7 @@ impl PixelBufferImage {
                 PrimariesTag::Bt2020 => ffi::kCVImageBufferColorPrimaries_ITU_R_2020,
             };
             let function = match tags.transfer {
-                TransferTag::Bt709 => ffi::kCVImageBufferTransferFunction_ITU_R_709_2,
+                TransferTag::Srgb => ffi::kCVImageBufferTransferFunction_sRGB,
                 TransferTag::Pq => ffi::kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
                 TransferTag::Hlg => ffi::kCVImageBufferTransferFunction_ITU_R_2100_HLG,
             };
@@ -296,6 +304,13 @@ impl PixelBufferImage {
                     .filter(|_| pq)
                     .as_ref()
                     .map(|p| &p[..]),
+            );
+            let ambient = hdr
+                .ambient_viewing
+                .filter(|_| transfer != TransferFunction::Sdr);
+            self.attach_bytes(
+                ffi::kCVImageBufferAmbientViewingEnvironmentKey,
+                ambient.as_ref().map(|p| &p[..]),
             );
         }
     }

@@ -4,6 +4,9 @@
 //! length) to rank files by what they are, as labels written by add-ons and scrapers are often
 //! wrong.
 
+use veylo_player::demux::mkv::{self, codec_name};
+use veylo_player::demux::mp4;
+
 /// One audio track: its language tag as the file has it ("eng", "it", "" when untagged or "und"),
 /// its name ("English commentary"), and whether the container flagged it as commentary.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +29,7 @@ pub fn is_extra_audio_name(name: &str) -> bool {
         "description",
         "visually impaired",
         "visual impaired",
+        "hearing impaired",
         "(ad)",
         "[ad]",
         "(vi)",
@@ -219,9 +223,9 @@ pub fn picture(head: &[u8]) -> Option<Picture> {
     (p.width > 0 && p.height > 0).then_some(p)
 }
 
-/// A length only when it is a film's or an episode's: a minute to six hours.
+/// A length that something can have: up to six hours. (A few seconds are a clip's.)
 fn plausible(seconds: f64) -> Option<f64> {
-    (60.0..=6.0 * 3600.0).contains(&seconds).then_some(seconds)
+    (1.0..=6.0 * 3600.0).contains(&seconds).then_some(seconds)
 }
 
 /// A Dolby Vision configuration record's profile.
@@ -230,7 +234,8 @@ fn dv_profile(record: &[u8]) -> Option<u8> {
 }
 
 /// Whether a stream has more than 8 bits (or, in H.264, colours finer than decoders take), from its
-/// configuration record: `avcC`, `hvcC`, `av1C` or `vpcC`, which Matroska keeps without a box.
+/// configuration record: `avcC`, `hvcC` or `av1C`, which Matroska keeps without a box, or `vpcC`,
+/// in whose place it has a list of what WebM says of VP9 (a number, a length, a value).
 fn ten_bit(codec: &str, record: &[u8]) -> Option<bool> {
     let byte = |i: usize| record.get(i).copied();
     match codec {
@@ -239,6 +244,11 @@ fn ten_bit(codec: &str, record: &[u8]) -> Option<bool> {
         // Main 10, or the depth of its brightness.
         "hevc" => (record.len() > 21).then(|| Some(byte(1)? & 0x1f == 2 || byte(17)? & 7 > 0))?,
         "av1" => (byte(0)? == 0x81).then(|| Some(byte(2)? & 0x40 != 0))?,
+        "vp9" if byte(0)? == 1 && byte(1)? == 1 && record.len() % 3 == 0 => {
+            // 1: the profile, of which 2 and 3 are the fine ones; 3: the bits.
+            let mut said = record.chunks_exact(3).map(|p| (p[0], p[2]));
+            Some(said.any(|(what, v)| what == 1 && v >= 2 || what == 3 && v > 8))
+        }
         "vp9" => Some(byte(6)? >> 4 > 8),
         _ => None,
     }
@@ -415,7 +425,8 @@ pub fn parse_mp4_tail(
 }
 
 /// Video codec declared in the container header, when readable: "av1", "hevc", "avc", "vp9", or
-/// one of the older ones ("vc1", "mpeg2", "mpeg4", "vp8").
+/// one of the older ones ("vc1", "mpeg2", "mpeg4", "vp8", and "wmv" and "msmpeg4", which nothing
+/// here decodes).
 pub fn video_codec(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska_video_codec(head)
@@ -456,31 +467,12 @@ fn matroska_video_codec(head: &[u8]) -> Option<&'static str> {
                 }
             }
             if video {
-                return matroska_codec(&codec_id?, private);
+                return codec_name(&codec_id?, private);
             }
         }
         return None;
     }
     None
-}
-
-/// A codec by Matroska's name for it. Old ones may be under Windows' name in the `private` part.
-fn matroska_codec(id: &str, private: &[u8]) -> Option<&'static str> {
-    Some(match id {
-        c if c.contains("AV1") => "av1",
-        c if c.contains("HEVC") => "hevc",
-        c if c.contains("AVC") => "avc",
-        "V_VP9" => "vp9",
-        "V_VP8" => "vp8",
-        "V_MPEG1" | "V_MPEG2" => "mpeg2",
-        c if c.starts_with("V_MPEG4/") => "mpeg4",
-        "V_MS/VFW/FOURCC" => match &private.get(16..20)?.to_ascii_uppercase()[..] {
-            b"WVC1" | b"WMV3" | b"WMV2" | b"WMV1" => "vc1",
-            b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"DIV3" => "mpeg4",
-            _ => return None,
-        },
-        _ => return None,
-    })
 }
 
 fn mp4_video_codec(head: &[u8]) -> Option<&'static str> {
@@ -596,7 +588,10 @@ fn elements(b: &[u8]) -> EbmlIter<'_> {
     }
 }
 
-fn infer_lang_from_name(name: &str) -> Option<&'static str> {
+/// The code of the language a track's name speaks of ("Français", "VFF"). The player's readers go
+/// by it too (`veylo_player::set_language_of_name`), so that they say of a file what was found here
+/// before Play.
+pub fn language_of_name(name: &str) -> Option<&'static str> {
     // (Of several, which one it is cannot be told.)
     let found = crate::addons::languages_in(name);
     let one = (found.count_ones() == 1).then(|| found.trailing_zeros() as usize)?;
@@ -623,21 +618,9 @@ fn parse_tracks_entries(tracks_payload: &[u8]) -> Vec<AudioTrack> {
                     _ => {}
                 }
             }
-            // RFC 9559: LanguageBCP47 takes precedence when present (even if "und"). When a muxer
-            // omits the language element or writes "und", check TrackName first so a track titled
-            // "French VFF" or "Français" is never misclassified as English by the Matroska default.
-            let explicit = bcp47
-                .filter(|l| !l.is_empty())
-                .or_else(|| lang.filter(|l| !l.is_empty()));
-            let resolved = match explicit {
-                Some(l) if l.eq_ignore_ascii_case("und") => infer_lang_from_name(&name)
-                    .map(str::to_owned)
-                    .unwrap_or_default(),
-                Some(l) => l,
-                None => infer_lang_from_name(&name).unwrap_or("eng").to_owned(),
-            };
-            audio.then_some(AudioTrack {
-                lang: resolved,
+            let (bcp47, lang) = (bcp47.as_deref(), lang.as_deref());
+            audio.then(|| AudioTrack {
+                lang: mkv::track_language(bcp47, lang, &name, language_of_name),
                 name,
                 commentary,
             })
@@ -809,7 +792,7 @@ pub fn parse_matroska_slice(
                         }
                     }
                     if video {
-                        codec = codec_id.and_then(|c| matroska_codec(&c, private));
+                        codec = codec_id.and_then(|c| codec_name(&c, private));
                         picture.ten_bit = codec.and_then(|c| ten_bit(c, private));
                         if picture.width > 0 && picture.height > 0 {
                             pic = Some(picture);
@@ -931,7 +914,7 @@ fn matroska_picture(head: &[u8]) -> Option<Picture> {
                 }
             }
             if video {
-                let codec = matroska_codec(&codec_id, private);
+                let codec = codec_name(&codec_id, private);
                 picture.ten_bit = codec.and_then(|c| ten_bit(c, private));
                 found = Some(picture);
                 break;
@@ -1005,7 +988,7 @@ fn mp4(head: &[u8]) -> Option<Vec<AudioTrack>> {
                 if hdlr.get(8..12) != Some(b"soun") {
                     return None;
                 }
-                let mut name = hdlr.get(24..).map(text).unwrap_or_default();
+                let mut name = mp4::handler_title(hdlr).unwrap_or_default();
                 let mut commentary = false;
                 if let Some((_, us, ue, _)) = trak_boxes.iter().find(|b| &b.0 == b"udta") {
                     let udta = &trak[*us..*ue];
@@ -1014,13 +997,8 @@ fn mp4(head: &[u8]) -> Option<Vec<AudioTrack>> {
                             b"name" => {
                                 let u = text(&udta[s..e]);
                                 if !u.is_empty() {
-                                    if is_extra_audio_name(&u) {
-                                        commentary = true;
-                                    }
-                                    if name.is_empty() || name.eq_ignore_ascii_case("SoundHandler")
-                                    {
-                                        name = u;
-                                    }
+                                    commentary |= is_extra_audio_name(&u);
+                                    name = u;
                                 }
                             }
                             b"tagc" => {
@@ -1066,14 +1044,13 @@ fn mp4(head: &[u8]) -> Option<Vec<AudioTrack>> {
                     })
                     .unwrap_or_default();
                 // Allow BCP-47 numeric region subtags such as `es-419` (Latin-American Spanish).
+                let written = !lang.eq_ignore_ascii_case("und")
+                    && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                let lang = Some(lang).filter(|l| written && !l.is_empty());
                 Some(AudioTrack {
-                    lang: if lang.eq_ignore_ascii_case("und")
-                        || !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                    {
-                        String::new()
-                    } else {
-                        lang
-                    },
+                    lang: lang
+                        .or_else(|| language_of_name(&name).map(str::to_owned))
+                        .unwrap_or_default(),
                     name,
                     commentary,
                 })
@@ -1731,5 +1708,57 @@ mod tests {
         let tracks = tracks.expect("real tail moov found past decoy");
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].lang, "ita");
+    }
+
+    /// Regression: a 10-bit VP9 file in Matroska or WebM was taken for an 8-bit one.
+    #[test]
+    fn the_bits_of_vp9_are_read_as_each_container_writes_them() {
+        assert_eq!(
+            ten_bit("vp9", &[1, 1, 2, 2, 1, 50, 3, 1, 10, 4, 1, 1]),
+            Some(true)
+        );
+        assert_eq!(
+            ten_bit("vp9", &[1, 1, 2]),
+            Some(true),
+            "a profile with more than 8 bits"
+        );
+        assert_eq!(
+            ten_bit("vp9", &[1, 1, 0, 2, 1, 41, 3, 1, 8, 4, 1, 1]),
+            Some(false)
+        );
+        // An MP4's own box.
+        assert_eq!(
+            ten_bit("vp9", &[1, 0, 0, 0, 2, 51, 0xA0, 9, 16, 9, 0, 0]),
+            Some(true)
+        );
+        assert_eq!(
+            ten_bit("vp9", &[1, 0, 0, 0, 0, 41, 0x80, 2, 2, 2, 0, 0]),
+            Some(false)
+        );
+        assert_eq!(ten_bit("vp9", &[]), None);
+    }
+
+    /// What the player's readers go by as well: see [`language_of_name`].
+    #[test]
+    fn a_track_is_known_by_its_name_where_its_language_is_not_written() {
+        // MP4Box keeps the names in the handler, and leaves the language at "und".
+        let moov = [
+            trak(b"soun", "und", "Italian 5.1"),
+            trak(b"soun", "und", "Commentary"),
+            trak(b"soun", "eng", "SoundHandler"),
+        ]
+        .concat();
+        let file = [bx(b"ftyp", b"isom"), bx(b"moov", &moov)].concat();
+        let tracks = audio_tracks(&file).unwrap();
+        let read: Vec<(&str, &str)> = tracks.iter().map(|t| (&*t.lang, &*t.name)).collect();
+        assert_eq!(
+            read,
+            [("it", "Italian 5.1"), ("", "Commentary"), ("eng", "")]
+        );
+        assert!(tracks[1].extra() && !tracks[0].extra());
+        assert_eq!(language_of_name("Français"), Some("fr"));
+        assert_eq!(language_of_name("Русский (Кубик в Кубе)"), Some("ru"));
+        assert_eq!(language_of_name("Deutsch 5.1"), Some("de"));
+        assert_eq!(language_of_name("English + Italian"), None);
     }
 }

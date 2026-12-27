@@ -13,6 +13,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -35,6 +36,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::IMFSample;
 
+use super::windows_rules::DRIVER_COMES_BACK;
 use crate::PixelFormat;
 
 /// The device shared by the decoder and the presenter.
@@ -80,6 +82,9 @@ impl SharedDevice {
     /// Notes the loss, so the next [`shared_device`] makes a new device.
     pub fn mark_lost(&self) {
         if !self.lost.swap(true, Ordering::AcqRel) {
+            if !self.software {
+                *DRIVER_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
             log::warn!(
                 "d3d11: the shared device on {} is lost; the next use makes a new one",
                 self.adapter_name
@@ -89,6 +94,14 @@ impl SharedDevice {
 }
 
 static SHARED: Mutex<Weak<SharedDevice>> = Mutex::new(Weak::new());
+/// When a device on a graphics chip was lost last.
+static DRIVER_LEFT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The driver may just be on its way back ([`DRIVER_COMES_BACK`]).
+fn driver_is_away() -> bool {
+    let left = *DRIVER_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    left.is_some_and(|t| t.elapsed() < DRIVER_COMES_BACK)
+}
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 const LEVELS: [D3D_FEATURE_LEVEL; 4] = [
@@ -184,6 +197,9 @@ fn create() -> std::result::Result<SharedDevice, String> {
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         // Microsoft Basic Render Driver.
         let software = flagged || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c);
+        if software && !force_warp && driver_is_away() {
+            return Err("the graphics driver is not back yet".into());
+        }
         Ok(SharedDevice {
             device,
             context,
@@ -198,6 +214,8 @@ fn create() -> std::result::Result<SharedDevice, String> {
 
 /// The device decoder and presenter share: the live one, or a new one on
 /// the primary adapter (WARP when no GPU works, or `VEYLO_D3D11_WARP=1`).
+/// Right after a graphics driver went away there is none until it is back or
+/// has had its time.
 pub fn shared_device() -> std::result::Result<Arc<SharedDevice>, String> {
     let mut slot = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(device) = slot.upgrade() {
@@ -346,6 +364,8 @@ pub struct D3d11Picture {
     texture: Option<ID3D11Texture2D>,
     /// Array slice of `texture` holding the picture.
     index: u32,
+    /// `texture` is a decoder's pool, and not one picture's alone.
+    pooled: bool,
     format: DXGI_FORMAT,
     /// Size of the texture (the coded picture, padded).
     coded: (u32, u32),
@@ -386,6 +406,8 @@ pub(crate) struct TextureInfo {
     pub format: DXGI_FORMAT,
     pub width: u32,
     pub height: u32,
+    /// Pictures in it: a decoder's pool is one texture of many slices.
+    pub slices: u32,
     /// The texture can be sampled by a shader as it is.
     pub shader_resource: bool,
 }
@@ -398,6 +420,7 @@ pub(crate) fn texture_info(texture: &ID3D11Texture2D) -> TextureInfo {
         format: desc.Format,
         width: desc.Width,
         height: desc.Height,
+        slices: desc.ArraySize,
         shader_resource: desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0,
     }
 }
@@ -426,6 +449,7 @@ impl D3d11Picture {
         Self {
             texture: Some(texture),
             index,
+            pooled: info.slices > 1,
             format: info.format,
             coded: (info.width, info.height),
             crop,
@@ -457,6 +481,7 @@ impl D3d11Picture {
         Ok(Self {
             texture: Some(own),
             index: 0,
+            pooled: false,
             format: info.format,
             coded: (info.width, info.height),
             crop,
@@ -490,6 +515,14 @@ impl D3d11Picture {
 
     pub(crate) fn index(&self) -> u32 {
         self.index
+    }
+
+    pub(crate) fn is_pooled(&self) -> bool {
+        self.pooled
+    }
+
+    pub(crate) fn format(&self) -> DXGI_FORMAT {
+        self.format
     }
 
     pub(crate) fn device(&self) -> &Arc<SharedDevice> {

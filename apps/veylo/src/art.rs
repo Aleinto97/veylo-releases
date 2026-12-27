@@ -11,7 +11,24 @@ use std::{
 pub const LOGO_SIZE: u32 = 800;
 type Art = (TextureHandle, C);
 type Key = (String, u32);
-type Done = (Key, Option<(Art, Scene)>);
+type Done = (Key, Result<(Art, Scene), Miss>);
+/// Why a picture did not come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss {
+    /// Its service says that there is none, or what it sent is no picture.
+    Gone,
+    /// The line, or the service, was away.
+    Line,
+}
+impl Miss {
+    /// How long it is remembered before the picture is asked for again.
+    fn lasts(self) -> Duration {
+        match self {
+            Miss::Gone => RETRY,
+            Miss::Line => Duration::from_secs(8),
+        }
+    }
+}
 struct Entry {
     /// When the picture arrived or the fetch failed (a failure is retried after `RETRY`).
     at: Instant,
@@ -20,6 +37,9 @@ struct Entry {
     used: Instant,
     art: Option<Art>,
     pending: bool,
+    /// The last answer was none. It counts until a picture comes: what stands in for this one stays
+    /// while it is asked for again.
+    missing: Option<Miss>,
 }
 
 /// What the picture looks like, measured once off the UI thread when it loads. Only what
@@ -53,6 +73,15 @@ impl Default for Scene {
 /// Uploaded artwork is kept to about this much RGBA (textures live on the GPU, which on
 /// the shared-memory machines Veylo runs on is the same RAM).
 pub const BUDGET: usize = 64 * 1024 * 1024;
+/// Less on a television: what it has is the video decoder's too, and its screens hold few pictures.
+const BUDGET_TV: usize = 40 * 1024 * 1024;
+fn budget() -> usize {
+    if crate::is_tv() {
+        BUDGET_TV
+    } else {
+        BUDGET
+    }
+}
 /// And to this many pictures, remembered failures included.
 pub const MAX_ENTRIES: usize = 160;
 /// A picture asked for this recently is on screen (or just was): it is never evicted, so
@@ -67,8 +96,14 @@ const HOST_PENDING: usize = 28;
 /// The same for all servers together (a page of channel logos can name a hundred of them).
 const FETCHES: usize = 16;
 const PENDING: usize = 96;
-/// Pictures decoded at once: a large one takes tens of megabytes while it is.
-const DECODES: usize = 5;
+/// Pictures decoded at once: a large one takes tens of megabytes while it is, and on a set with
+/// three cores the interface wants one of them.
+fn decodes() -> usize {
+    match std::thread::available_parallelism().map_or(1, usize::from) {
+        0..=5 => 2,
+        _ => 5,
+    }
+}
 
 /// The pixel box to fetch a poster at for this display: posters are drawn about 156
 /// points wide (lifted 1.048 under the hand), so 300 px is sharp at 1x and 440 at 2x.
@@ -144,6 +179,8 @@ pub struct Cache {
     decodes: Arc<tokio::sync::Semaphore>,
     /// The pictures kept on disk (none before the backend starts, as in unit tests).
     disk: Option<Kept>,
+    /// Whether a picture may be asked for at an address.
+    allowed: fn(&str) -> bool,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -167,8 +204,9 @@ impl Default for Cache {
             // a connection already open is used again instead of opened anew.
             http: backend::http().unwrap_or_else(|| veylo_http::client().build().unwrap()),
             slots: Arc::new(tokio::sync::Semaphore::new(FETCHES)),
-            decodes: Arc::new(tokio::sync::Semaphore::new(DECODES)),
+            decodes: Arc::new(tokio::sync::Semaphore::new(decodes())),
             disk,
+            allowed: crate::addons::may_show,
         }
     }
 }
@@ -258,7 +296,8 @@ impl Cache {
         while let Ok(((url, size), done)) = self.rx.try_recv() {
             if let Some(e) = self.entry_mut(&url, size) {
                 let old = e.art.take();
-                e.art = done.as_ref().map(|(art, _)| art.clone());
+                e.art = done.as_ref().ok().map(|(art, _)| art.clone());
+                e.missing = done.as_ref().err().copied();
                 let was = std::mem::replace(&mut e.pending, false);
                 e.at = Instant::now();
                 e.used = e.at;
@@ -269,7 +308,7 @@ impl Cache {
                     self.scenes.remove(&old.id());
                     self.bytes = self.bytes.saturating_sub(old.byte_size());
                 }
-                if let Some((art, scene)) = done {
+                if let Ok((art, scene)) = done {
                     self.scenes.insert(art.0.id(), scene);
                     self.bytes += art.0.byte_size();
                 }
@@ -277,12 +316,31 @@ impl Cache {
         }
         self.trim();
     }
+    /// Lets every picture go that no screen is showing: a film has the memory for as long as it
+    /// plays, and they come back from the disk in a moment.
+    pub fn let_go(&mut self) {
+        self.trim_to(0, 0);
+    }
+    /// Lets all of them go, those of this page too: nobody sees it any more.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn let_all_go(&mut self) {
+        let away = Instant::now().checked_sub(IN_USE);
+        for (_, e) in self.items.values_mut().flatten() {
+            e.used = away.unwrap_or(e.used);
+        }
+        self.trim_to(0, 0);
+    }
     /// Evicts the least recently used pictures down to the budget (see [`evictions`]).
     fn trim(&mut self) {
-        if self.bytes <= BUDGET && self.count <= MAX_ENTRIES {
+        let budget = budget();
+        if self.bytes <= budget && self.count <= MAX_ENTRIES {
             self.over = false;
             return;
         }
+        self.trim_to(budget, MAX_ENTRIES);
+        self.over = self.bytes > budget || self.count > MAX_ENTRIES;
+    }
+    fn trim_to(&mut self, budget: usize, max: usize) {
         let (keys, slots): (Vec<(&str, u32)>, Vec<Slot>) = self
             .items
             .iter()
@@ -296,7 +354,7 @@ impl Cache {
                 ((url, size), slot)
             })
             .unzip();
-        let gone: Vec<Key> = evictions(&slots, BUDGET, MAX_ENTRIES)
+        let gone: Vec<Key> = evictions(&slots, budget, max)
             .into_iter()
             .map(|i| (keys[i].0.to_owned(), keys[i].1))
             .collect();
@@ -310,7 +368,6 @@ impl Cache {
         if self.items.capacity() > 4 * self.items.len().max(MAX_ENTRIES) {
             self.items.shrink_to(self.items.len().max(MAX_ENTRIES));
         }
-        self.over = self.bytes > BUDGET || self.count > MAX_ENTRIES;
     }
     /// RGBA bytes of artwork the cache holds.
     #[cfg(test)]
@@ -325,15 +382,20 @@ impl Cache {
         // The common case, a picture already asked for, builds no key.
         if let Some(e) = self.entry_mut(url, size) {
             e.used = Instant::now();
-            if e.pending || e.art.is_some() || e.at.elapsed() < RETRY {
+            let waits = e.missing.map_or(Duration::ZERO, Miss::lasts);
+            if e.pending || e.art.is_some() || e.at.elapsed() < waits {
                 return e.art.clone();
             }
+        }
+        if !ours() && !(self.allowed)(url) {
+            return None;
         }
         let waiting = self.hosts.get(host_of(url)).map_or(0, |h| h.pending);
         if waiting >= HOST_PENDING || self.pending >= PENDING {
             return None;
         }
         let key = (url.to_owned(), size);
+        let missing = self.entry(url, size).and_then(|e| e.missing);
         self.insert(
             url,
             size,
@@ -342,6 +404,7 @@ impl Cache {
                 used: Instant::now(),
                 art: None,
                 pending: true,
+                missing,
             },
         );
         let source = Source {
@@ -364,12 +427,16 @@ impl Cache {
                 sized_url(&key.0, side)
             };
             let mut art = fetch(&source, &from, size, max_side).await;
-            if art.is_none() && *from != *key.0 {
-                // The size asked for is not there (some are not promised by the service).
+            if art.as_ref().is_err_and(|e| *e == Miss::Gone) && *from != *key.0 {
+                // The size asked for is not there (some are not promised by the service). A line
+                // that could not carry the small one is not asked for the large one.
                 art = fetch(&source, &key.0, size, max_side).await;
             }
-            let (art, due) = art.map_or((None, None), |(art, due)| (Some(art), due));
-            let show = |art: Option<Decoded>| {
+            let (art, due) = match art {
+                Ok((art, due)) => (Ok(art), due),
+                Err(e) => (Err(e), None),
+            };
+            let show = |art: Result<Decoded, Miss>| {
                 let art = art.map(|(img, c, scene)| {
                     ((ctx.load_texture("art", img, Default::default()), c), scene)
                 });
@@ -380,21 +447,27 @@ impl Cache {
             // It is on screen; whether its service has a newer one can be asked now.
             if let Some(due) = due {
                 if let Some(newer) = renew(&source, due, size, max_side).await {
-                    show(Some(newer));
+                    show(Ok(newer));
                 }
             }
         });
         None
     }
-    /// A title's poster in the interface's language, or the catalog's own where there is none.
+    /// A title's poster in the interface's language, or the catalog's own where there is none, or
+    /// the spare one it came with.
     pub fn poster(&mut self, ctx: &Context, m: &crate::backend::Media, size: u32) -> Option<Art> {
-        if let std::borrow::Cow::Owned(url) = m.shown_poster() {
-            let art = self.get(ctx, &url, size);
-            if art.is_some() || !self.unavailable(&url, size) {
+        let shown = m.shown_poster();
+        let own = matches!(shown, std::borrow::Cow::Owned(_)).then_some(m.poster.as_str());
+        let spare = m.raw["spare_poster"].as_str().filter(|s| !s.is_empty());
+        let mut rest = own.into_iter().chain(spare);
+        let mut url: &str = &shown;
+        loop {
+            let art = self.get(ctx, url, size);
+            if art.is_some() || !self.unavailable(url, size) {
                 return art;
             }
+            url = rest.next()?;
         }
-        self.get(ctx, &m.poster, size)
     }
     /// A picture that is here already, the largest of its sizes: nothing is asked for.
     pub fn peek(&self, url: &str) -> Option<Art> {
@@ -406,7 +479,7 @@ impl Cache {
         url.is_empty()
             || self
                 .entry(url, size)
-                .is_some_and(|e| !e.pending && e.art.is_none() && e.at.elapsed() < RETRY)
+                .is_some_and(|e| e.art.is_none() && e.missing.is_some())
     }
     /// The analysis of a texture this cache handed out; neutral defaults otherwise.
     pub fn scene(&self, tex: &TextureHandle) -> Scene {
@@ -500,17 +573,17 @@ async fn fetch(
     url: &str,
     size: u32,
     max_side: u32,
-) -> Option<(Decoded, Option<Due>)> {
+) -> Result<(Decoded, Option<Due>), Miss> {
     if let Some(file) = backend::trail_file(url) {
         // A film's own, which is nowhere else.
-        let _turn = from.decodes.acquire().await.ok()?;
+        let _turn = from.decodes.acquire().await;
         let read = move || decode(&std::fs::read(file).ok()?, size, max_side);
         let picture = tokio::task::spawn_blocking(read).await.ok().flatten();
-        return Some((picture?, None));
+        return Ok((picture.ok_or(Miss::Gone)?, None));
     }
     let name = kept_as(url, size);
     if let Some(kept) = from.disk.clone() {
-        let _turn = from.decodes.acquire().await.ok()?;
+        let _turn = from.decodes.acquire().await;
         let (url, name) = (url.to_owned(), name.clone());
         let saved = tokio::task::spawn_blocking(move || {
             let (bytes, due) = match kept.read_marked(&name) {
@@ -526,16 +599,17 @@ async fn fetch(
         .await
         .ok()
         .flatten();
-        if saved.is_some() {
-            return saved;
+        if let Some(saved) = saved {
+            return Ok(saved);
         }
     }
-    Some((load(from, url, name, None, size, max_side).await?, None))
+    Ok((load(from, url, name, None, size, max_side).await?, None))
 }
 /// The newer picture its service has in the place of `due`, if there is one.
 async fn renew(from: &Source, due: Due, size: u32, max_side: u32) -> Option<Decoded> {
     tokio::time::sleep(LATER).await;
-    load(from, &due.url, due.name, Some(due.mark), size, max_side).await
+    let newer = load(from, &due.url, due.name, Some(due.mark), size, max_side);
+    newer.await.ok()
 }
 /// The picture at `url` as it is now, saved as `name`. With the `mark` of the one that is here:
 /// only if it is another one.
@@ -546,12 +620,12 @@ async fn load(
     mark: Option<String>,
     size: u32,
     max_side: u32,
-) -> Option<Decoded> {
+) -> Result<Decoded, Miss> {
     // The server's turn first: waiting for a slow one holds none of the shared places.
-    let _host = from.host.acquire().await.ok()?;
-    let _slot = from.slots.acquire().await.ok()?;
+    let _host = from.host.acquire().await;
+    let _slot = from.slots.acquire().await;
     let sent = download(&from.http, url, mark.as_deref()).await?;
-    let _turn = from.decodes.acquire().await.ok()?;
+    let _turn = from.decodes.acquire().await;
     let disk = from.disk.clone();
     tokio::task::spawn_blocking(move || {
         let Sent::Picture(bytes, mark) = sent else {
@@ -574,6 +648,7 @@ async fn load(
     .await
     .ok()
     .flatten()
+    .ok_or(Miss::Gone)
 }
 /// A card's picture as the JPEG it is kept as, when that is worth it: what came (`sent`) is in a
 /// slower format or a larger size, and there is nothing in it to see through.
@@ -606,15 +681,21 @@ enum Sent {
     /// It is the one that is here.
     Same,
 }
-async fn download(http: &reqwest::Client, url: &str, mark: Option<&str>) -> Option<Sent> {
+async fn download(http: &reqwest::Client, url: &str, mark: Option<&str>) -> Result<Sent, Miss> {
     use reqwest::header::{ETAG, IF_NONE_MATCH};
     let mut request = http.get(url).timeout(Duration::from_secs(12));
     if let Some(mark) = mark {
         request = request.header(IF_NONE_MATCH, mark);
     }
-    let mut res = request.send().await.ok()?.error_for_status().ok()?;
-    if res.status() == reqwest::StatusCode::NOT_MODIFIED {
-        return Some(Sent::Same);
+    let mut res = request.send().await.map_err(|_| Miss::Line)?;
+    match res.status() {
+        reqwest::StatusCode::NOT_MODIFIED => return Ok(Sent::Same),
+        s if s.is_success() => {}
+        // (Asked too often is no answer about the picture.)
+        s if s.is_client_error() && s != reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            return Err(Miss::Gone)
+        }
+        _ => return Err(Miss::Line),
     }
     let mark = res.headers().get(ETAG).and_then(|m| m.to_str().ok());
     let mark = mark
@@ -627,13 +708,13 @@ async fn download(http: &reqwest::Client, url: &str, mark: Option<&str>) -> Opti
         res.content_length()
             .map_or(0, |n| (n as usize).min(MAX_BODY)),
     );
-    while let Some(chunk) = res.chunk().await.ok()? {
+    while let Some(chunk) = res.chunk().await.map_err(|_| Miss::Line)? {
         if bytes.len() + chunk.len() > MAX_BODY {
-            return None;
+            return Err(Miss::Gone);
         }
         bytes.extend(chunk);
     }
-    Some(Sent::Picture(bytes, mark))
+    Ok(Sent::Picture(bytes, mark))
 }
 /// Decodes, scales and measures a downloaded picture. Blocking.
 fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
@@ -1221,11 +1302,12 @@ mod tests {
                     used: Instant::now(),
                     art: None,
                     pending: true,
+                    missing: None,
                 },
             );
             cache
                 .tx
-                .send((key, Some(((tex, C::BLACK), Scene::default()))))
+                .send((key, Ok(((tex, C::BLACK), Scene::default()))))
                 .unwrap();
         };
         for i in 0..6 {
@@ -1257,6 +1339,7 @@ mod tests {
             used: Instant::now(),
             art: None,
             pending,
+            missing: (!pending).then_some(Miss::Gone),
         };
         let count = |c: &Cache| {
             c.items
@@ -1276,7 +1359,7 @@ mod tests {
         // One answers, one is removed.
         cache
             .tx
-            .send((("https://example.invalid/b".into(), 300), None))
+            .send((("https://example.invalid/b".into(), 300), Err(Miss::Gone)))
             .unwrap();
         cache.collect();
         cache.remove("https://example.invalid/c", 300);
@@ -1301,6 +1384,7 @@ mod tests {
                     used: long_ago,
                     art: None,
                     pending: false,
+                    missing: Some(Miss::Gone),
                 },
             );
         }
@@ -1423,7 +1507,7 @@ mod tests {
         let due = due.expect("to be asked about");
         assert_eq!(shade(&again), 40);
         let ask = |due: Due| load(&source, &url, due.name, Some(due.mark), 300, 4096);
-        assert!(runtime.block_on(ask(due)).is_none());
+        assert!(runtime.block_on(ask(due)).is_err());
         assert_eq!(*count.lock().unwrap(), (2, 1));
         assert!(get().1.is_none());
         // Another one in its place: it takes over here and on the disk.
@@ -1456,6 +1540,7 @@ mod tests {
         let ctx = Context::default();
         let mut cache = Cache {
             disk: Some(kept),
+            allowed: |_| true,
             ..Cache::default()
         };
         // Twice what may wait for one server is on the page before anything else.
@@ -1530,6 +1615,7 @@ mod tests {
             used: at,
             art: None,
             pending,
+            missing: (!pending).then_some(Miss::Gone),
         };
         cache.insert(url, 300, e(true));
         cache.insert(url, 440, e(false));
@@ -1574,6 +1660,7 @@ mod tests {
                 used: at - Duration::from_secs(5),
                 art: None,
                 pending: true,
+                missing: None,
             },
         );
         for _ in 0..100 {
@@ -1672,5 +1759,93 @@ mod tests {
         );
         assert_eq!(cover_uv(1., 0., 0.5, 0.5), full());
         assert_eq!(cover_uv(1., 1., f32::NAN, 0.5), full());
+    }
+
+    /// Regression: two minutes after a poster had failed, asking for it again took away what stood
+    /// in for it until the next failure came.
+    #[test]
+    fn what_stands_in_for_a_picture_stays_while_it_is_asked_for_again() {
+        let ctx = Context::default();
+        let mut cache = Cache {
+            disk: None,
+            allowed: |_| true,
+            ..Cache::default()
+        };
+        let (gone, own) = (
+            "https://example.invalid/it.jpg",
+            "https://example.invalid/own.jpg",
+        );
+        let ago = Instant::now() - RETRY - Duration::from_secs(1);
+        cache.insert(
+            gone,
+            300,
+            Entry {
+                at: ago,
+                used: ago,
+                art: None,
+                pending: false,
+                missing: Some(Miss::Gone),
+            },
+        );
+        let tex = ctx.load_texture(
+            "own",
+            ColorImage::filled([4, 4], C::BLUE),
+            Default::default(),
+        );
+        cache.insert(
+            own,
+            300,
+            Entry {
+                at: ago,
+                used: ago,
+                art: Some((tex, C::BLUE)),
+                pending: false,
+                missing: None,
+            },
+        );
+        let raw = serde_json::json!({"id": "tt1", "type": "movie", "poster": gone,
+            "spare_poster": own});
+        let film = crate::backend::Media::from_json(&raw, "x").unwrap();
+        assert!(cache.poster(&ctx, &film, 300).is_some());
+        let asked = cache.entry(gone, 300).unwrap();
+        assert!(asked.pending && cache.unavailable(gone, 300));
+        assert!(cache.poster(&ctx, &film, 300).is_some());
+    }
+
+    #[test]
+    fn a_line_that_dropped_says_nothing_of_the_picture() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let http = veylo_http::client().build().unwrap();
+        let get = |url: &str| runtime.block_on(download(&http, url, None)).err();
+        assert_eq!(get("http://127.0.0.1:1/a.jpg"), Some(Miss::Line));
+        let there = image_server(Some(vec![1, 2, 3]));
+        assert_eq!(get(&there), None);
+        assert!(Miss::Line.lasts() < Miss::Gone.lasts() / 10);
+    }
+
+    #[test]
+    fn a_film_has_the_memory_of_the_pages() {
+        let ctx = Context::default();
+        let mut cache = Cache::default();
+        let idle = Instant::now() - Duration::from_secs(10);
+        let tex = ctx.load_texture(
+            "a",
+            ColorImage::filled([64, 64], C::RED),
+            Default::default(),
+        );
+        cache.bytes += tex.byte_size();
+        cache.insert(
+            "https://example.invalid/a",
+            300,
+            Entry {
+                at: idle,
+                used: idle,
+                art: Some((tex, C::RED)),
+                pending: false,
+                missing: None,
+            },
+        );
+        cache.let_go();
+        assert_eq!((cache.bytes(), cache.entries()), (0, 0));
     }
 }

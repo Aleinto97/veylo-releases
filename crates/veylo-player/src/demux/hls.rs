@@ -1,177 +1,48 @@
-//! HLS (HTTP Live Streaming, `#EXTM3U`) demuxer over MPEG-TS, fragmented
-//! MP4 (CMAF) or packed audio segments.
+//! HLS (HTTP Live Streaming, `#EXTM3U`): its playlists, and the film in
+//! segments they describe ([`super::segmented`] plays it).
 //!
-//! [`HlsDemuxer`] reads a playlist from an `http(s)://` URL
-//! ([`HlsDemuxer::open_url`]) or a local `.m3u8` file
-//! ([`HlsDemuxer::open_file`]):
-//!
-//! - A master playlist (`#EXT-X-STREAM-INF`) starts on the highest-bandwidth
-//!   variant whose `CODECS` are H.264/HEVC/AV1/VP9 (or unspecified).
-//!   Dolby Vision variants (`dvh1`/`dvhe`, `dav1`, `dva1`/`dvav`, or a DV
-//!   entry in `SUPPLEMENTAL-CODECS`) play through their base layer; the
-//!   profile they name fills in the video track's when the segments carry
-//!   none (an fMP4 init segment's `dvcC`/`dvvC` wins).
-//! - Separate audio: when the variant's `AUDIO` group has
-//!   `#EXT-X-MEDIA:TYPE=AUDIO` renditions with their own `URI`, every
-//!   rendition of the group is an audio track (`LANGUAGE`, `NAME`, `DEFAULT`;
-//!   track ids `0x10000 + index`). The default one's playlist plays alongside
-//!   the variant, packets interleaved by decode time; seeks line it up with
-//!   the video keyframe, and [`Demuxer::select_audio_track`] switches
-//!   renditions at the current audio position. A rendition without `URI`
-//!   plays the variant's muxed audio.
-//! - Adaptive bitrate: the playable variants of the same `AUDIO` group form
-//!   a ladder. At each variant segment boundary the throughput average
-//!   (EMA of segment bytes / download time) moves playback down when it is
-//!   below 1.15x the variant's `BANDWIDTH` (or a download was retried or
-//!   slower than real time), and up only after two boundaries in a row with
-//!   room for 1.6x a higher rung. Only variants with the video codec the
-//!   decoder runs are candidates (without `CODECS`, the first segment
-//!   tells); the switch lands on the next segment by time (VOD) or sequence
-//!   number (live), on the same timeline, or on the one after when the next
-//!   is downloaded already. fMP4 variants get their parameter sets in-band
-//!   so the decoder keeps going.
+//! - A master playlist (`#EXT-X-STREAM-INF`) lists qualities: H.264, HEVC,
+//!   AV1 and VP9, or those that do not say. Dolby Vision (`dvh1`/`dvhe`,
+//!   `dav1`, `dva1`/`dvav`, or an entry in `SUPPLEMENTAL-CODECS`) plays
+//!   through its base layer; the profile named there fills in the video
+//!   track's when the segments carry none.
+//! - `#EXT-X-MEDIA` lists sound (`TYPE=AUDIO`) and subtitles
+//!   (`TYPE=SUBTITLES`, WebVTT) in playlists of their own; a sound without
+//!   `URI` is the one in the variant's segments.
 //! - A media playlist lists segments (`#EXTINF`, `#EXT-X-BYTERANGE`,
-//!   `#EXT-X-DISCONTINUITY`, `#EXT-X-MEDIA-SEQUENCE`, `#EXT-X-MAP`). Each
-//!   segment is fetched whole and demuxed from memory: MPEG-TS with
-//!   [`TsDemuxer`], fMP4 / CMAF segments (those under an `#EXT-X-MAP` init
-//!   section, fetched once and cached) with [`Mp4Demuxer::open_segment`],
-//!   bare AAC or MP3 frames (YouTube's audio renditions) with [`PackedAudio`].
-//! - Timestamps stay continuous across segments: one [`TsClock`] is handed
-//!   from segment to segment (fMP4 segments carry absolute `tfdt` times and
-//!   share one offset per run), and each discontinuity run is anchored at
-//!   its playlist time.
-//! - VOD (`#EXT-X-ENDLIST`) reports the summed `#EXTINF` duration and seeks
-//!   by jumping straight to the segment holding the target. Live playlists
-//!   are reloaded when the known segments run out.
-//! - While segment `i` plays, one background `veylo-prefetch` thread
-//!   downloads segment `i + 1`, so segment boundaries do not wait on the
-//!   network. A seek to another segment discards (and cancels) that prefetch.
-//! - `#EXT-X-KEY:METHOD=AES-128` segments (MPEG-TS and fMP4, and `#EXT-X-MAP`
-//!   init sections under a key) are decrypted with AES-128-CBC and PKCS#7
-//!   unpadding (pure Rust, [`aes128`]). The `IV` attribute or the media
-//!   sequence number is the IV; each key URI is fetched once, with the
-//!   configured headers. `METHOD=NONE` ends encryption. SAMPLE-AES and DRM
-//!   key formats are rejected with a clear error.
+//!   `#EXT-X-DISCONTINUITY`, `#EXT-X-MEDIA-SEQUENCE`, `#EXT-X-MAP`,
+//!   `#EXT-X-GAP`): MPEG-TS, fragmented MP4 (CMAF), or bare frames of sound.
+//!   With `#EXT-X-ENDLIST` it is a film; without, a live channel, or a film
+//!   that is still being written (`#EXT-X-PLAYLIST-TYPE:EVENT`).
+//! - `#EXT-X-KEY:METHOD=AES-128` segments and init sections are decrypted.
+//!   The `IV` attribute or the media sequence number is the IV. SAMPLE-AES
+//!   and DRM key formats are rejected with a clear error.
 //!
 //! Privacy: playlist, segment and key URLs (paths, queries, tokens), header
 //! values and key bytes are never logged or put into errors; only the host is.
 
-use std::collections::{HashMap, HashSet};
-use std::fmt;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use url::Url;
 
-use super::mp4::Mp4Demuxer;
-use super::packed::PackedAudio;
-use super::prefetch::{Fetched, Prefetcher};
-use super::ts::{TsClock, TsDemuxer};
-use crate::io::net::HttpGetter;
-use crate::io::CancelToken;
-use crate::{
-    AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, Result, TrackKind,
-    VideoCodec, VideoTrackInfo,
+use super::quality::{video_codec, Quality};
+pub use super::segmented::{
+    ByteRange, InitSection, Location, MediaPlaylist, Segment, SegmentKey, SegmentedDemuxer,
 };
+use super::segmented::{Fetcher, Listing, Presentation, Rendition, Rung};
+use crate::io::{Cookies, HttpConfig};
+use crate::{PlayerError, Result};
 
-#[path = "aes128.rs"]
-mod aes128;
-
-/// Largest playlist accepted.
-const MAX_PLAYLIST_BYTES: u64 = 16 << 20;
-/// Largest segment accepted (a 10 s segment at 200 Mb/s is 250 MB).
-const MAX_SEGMENT_BYTES: u64 = 256 << 20;
-/// Largest fMP4 init section (`#EXT-X-MAP`) accepted.
-const MAX_INIT_BYTES: u64 = 16 << 20;
-/// Segments from the end of a live playlist where playback starts.
-const LIVE_START_SEGMENTS: usize = 3;
 /// Longest `#EXT-X-TARGETDURATION` accepted, in seconds: real streams use a few seconds; a
 /// day is far past any of them and still a wait a `Duration` can hold.
 const MAX_TARGET_DURATION: f64 = 86_400.0;
+/// Largest playlist accepted.
+const MAX_PLAYLIST_BYTES: u64 = 16 << 20;
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Demux(msg.into())
-}
-
-// ---------------------------------------------------------------------------
-// Locations
-// ---------------------------------------------------------------------------
-
-/// Where a playlist or segment lives. `Debug` never shows URL paths or queries.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum Location {
-    Url(Url),
-    Path(PathBuf),
-}
-
-impl fmt::Debug for Location {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Location::Url(u) => write!(f, "Url({})", host_label(u)),
-            Location::Path(p) => write!(f, "Path({})", p.display()),
-        }
-    }
-}
-
-impl Location {
-    /// Resolves a playlist URI against this location.
-    pub fn resolve(&self, reference: &str) -> Result<Location> {
-        let r = reference.trim();
-        let has_scheme = r.split_once(':').is_some_and(|(s, _)| {
-            s.len() > 1
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-        });
-        if has_scheme {
-            let u = Url::parse(r).map_err(|_| err("invalid URI in HLS playlist"))?;
-            return match u.scheme() {
-                "http" | "https" => Ok(Location::Url(u)),
-                // A remote playlist must not read local files.
-                "file" if matches!(self, Location::Url(_)) => {
-                    Err(err("remote HLS playlist cannot reference a file:// URI"))
-                }
-                "file" => u
-                    .to_file_path()
-                    .map(Location::Path)
-                    .map_err(|_| err("invalid file:// URI in HLS playlist")),
-                s => Err(err(format!("unsupported URI scheme {s:?} in HLS playlist"))),
-            };
-        }
-        match self {
-            Location::Url(base) => base
-                .join(r)
-                .map(Location::Url)
-                .map_err(|_| err("invalid relative URI in HLS playlist")),
-            Location::Path(p) => {
-                let rp = Path::new(r);
-                Ok(Location::Path(if rp.is_absolute() {
-                    rp.to_path_buf()
-                } else {
-                    p.parent().unwrap_or_else(|| Path::new("")).join(rp)
-                }))
-            }
-        }
-    }
-
-    /// Text safe for logs and errors: the host, or "local file".
-    pub fn label(&self) -> String {
-        match self {
-            Location::Url(u) => host_label(u),
-            Location::Path(_) => "local file".to_string(),
-        }
-    }
-}
-
-/// `host[:port]` of a URL: the only part of it we ever log.
-fn host_label(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("unknown-host");
-    match url.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_string(),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -189,34 +60,12 @@ pub struct Variant {
     /// `SUPPLEMENTAL-CODECS` attribute as written (may be empty): Dolby
     /// Vision on a backward-compatible base layer, e.g. `dvh1.08.07/db4h`.
     pub supplemental_codecs: String,
-    /// `AUDIO` group ID, when the variant names one.
+    /// `AUDIO` and `SUBTITLES` group IDs, when the variant names them.
     pub audio_group: Option<String>,
-    /// The `#EXT-X-MEDIA:TYPE=AUDIO` renditions of that group.
-    pub audio_renditions: Vec<Rendition>,
-}
-
-/// One `#EXT-X-MEDIA:TYPE=AUDIO` rendition.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Rendition {
-    pub group_id: String,
-    pub name: String,
-    pub language: String,
-    pub default: bool,
-    pub autoselect: bool,
-    /// Channel count from `CHANNELS` (`"6"`, `"16/JOC"` -> 16), when given.
-    pub channels: Option<u16>,
-    /// Its own media playlist; `None` when the audio is muxed into the
-    /// variant streams.
-    pub location: Option<Location>,
+    pub text_group: Option<String>,
 }
 
 impl Variant {
-    /// True when the variant is H.264/HEVC/AV1/VP9 (Dolby Vision on one
-    /// of them included), or does not say.
-    pub fn is_playable(&self) -> bool {
-        self.codecs.trim().is_empty() || self.video_codec().is_some()
-    }
-
     /// Dolby Vision profile named by `CODECS` (a DV sample entry such as
     /// `dvh1.05.06`) or else by `SUPPLEMENTAL-CODECS` (`dvh1.08.07/db4h`
     /// on an `hvc1` base layer).
@@ -228,117 +77,76 @@ impl Variant {
         dv(&self.codecs).or_else(|| dv(&self.supplemental_codecs))
     }
 
-    /// True when the variant's audio only exists as separate renditions
-    /// (every rendition of its `AUDIO` group has its own `URI`).
-    pub fn needs_external_audio(&self) -> bool {
-        !self.audio_renditions.is_empty()
-            && self.audio_renditions.iter().all(|r| r.location.is_some())
-    }
-
-    /// True when some rendition of its `AUDIO` group has its own playlist.
-    pub fn has_separate_audio(&self) -> bool {
-        self.audio_renditions.iter().any(|r| r.location.is_some())
-    }
-
-    /// The video codec its `CODECS` names; `None` when it names none we play.
-    pub fn video_codec(&self) -> Option<VideoCodec> {
-        self.codecs.split(',').find_map(|c| {
-            let c = c.trim().to_ascii_lowercase();
-            if c.starts_with("avc1") || c.starts_with("avc3") {
-                Some(VideoCodec::H264)
-            } else if c.starts_with("hvc1") || c.starts_with("hev1") {
-                Some(VideoCodec::Hevc)
-            } else if c.starts_with("av01") {
-                Some(VideoCodec::Av1)
-            } else if c.starts_with("vp09") {
-                Some(VideoCodec::Vp9)
-            } else {
-                super::dovi_codec(&c).map(|(codec, _)| codec)
-            }
-        })
+    fn quality(&self) -> Quality {
+        let video = video_codec(&self.codecs);
+        Quality {
+            bandwidth: self.bandwidth,
+            size: self.resolution,
+            declared: !self.codecs.trim().is_empty(),
+            ten_bit: video.as_ref().is_some_and(|v| v.1),
+            video: video.map(|v| v.0),
+            dolby_vision: self.dolby_vision_profile(),
+        }
     }
 }
 
-/// `#EXT-X-BYTERANGE` sub-range of a segment resource.
+/// What an `#EXT-X-MEDIA` tag stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ByteRange {
-    pub offset: u64,
-    pub length: u64,
+pub enum MediaKind {
+    Audio,
+    Subtitles,
 }
 
-/// `#EXT-X-KEY:METHOD=AES-128` decryption of a segment or init section.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SegmentKey {
-    /// Where the 16-byte key is fetched from; never logged.
-    pub uri: Location,
-    /// The explicit `IV`, or the media sequence number (RFC 8216 §5.2).
-    pub iv: [u8; 16],
+/// One `#EXT-X-MEDIA` tag: sound or subtitles beside the variants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Media {
+    pub kind: MediaKind,
+    pub group_id: String,
+    pub name: String,
+    pub language: String,
+    pub default: bool,
+    pub autoselect: bool,
+    pub forced: bool,
+    /// Channel count from `CHANNELS` (`"6"`, `"16/JOC"` -> 16), when given.
+    pub channels: Option<u16>,
+    /// It describes the picture, for those who do not see it.
+    pub describes: bool,
+    /// Its own media playlist; `None` when it is in the variants' segments.
+    pub location: Option<Location>,
 }
 
-impl fmt::Debug for SegmentKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SegmentKey(AES-128, {:?})", self.uri)
+impl Media {
+    fn rendition(&self) -> Rendition {
+        const DESCRIBES: &str = "Audio description";
+        let told = self.name.to_ascii_lowercase().contains("descri");
+        let name = match (self.describes && !told, self.name.is_empty()) {
+            (false, _) => self.name.clone(),
+            (true, true) => DESCRIBES.to_owned(),
+            (true, false) => format!("{} ({DESCRIBES})", self.name),
+        };
+        Rendition {
+            name,
+            language: self.language.clone(),
+            default: self.default,
+            autoselect: self.autoselect,
+            forced: self.forced,
+            channels: self.channels,
+            codec: None,
+            listing: self.location.clone().map(Listing::Playlist),
+        }
     }
 }
 
-/// `#EXT-X-MAP` media initialization section of fMP4 segments.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InitSection {
-    pub location: Location,
-    pub byte_range: Option<ByteRange>,
-    /// AES-128 key in effect where the `#EXT-X-MAP` tag appears.
-    pub key: Option<SegmentKey>,
-}
-
-/// One media segment.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Segment {
-    pub location: Location,
-    /// `#EXTINF` duration.
-    pub duration: f64,
-    /// Playlist time of the segment start (sum of earlier durations).
-    pub start: f64,
-    /// Media sequence number.
-    pub sequence: u64,
-    /// Discontinuity sequence number.
-    pub discontinuity: u64,
-    pub byte_range: Option<ByteRange>,
-    /// Init section of an fMP4 segment (`None`: MPEG-TS). Shared by every
-    /// segment the `#EXT-X-MAP` covers.
-    pub init: Option<Arc<InitSection>>,
-    /// AES-128 decryption, when an `#EXT-X-KEY` applies (shared by the
-    /// segments of a key with an explicit IV).
-    pub key: Option<Arc<SegmentKey>>,
-}
-
-/// A media playlist.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MediaPlaylist {
-    pub target_duration: f64,
-    pub media_sequence: u64,
-    pub segments: Vec<Segment>,
-    /// `#EXT-X-ENDLIST` (or `#EXT-X-PLAYLIST-TYPE:VOD`): the list is final.
-    pub ended: bool,
-}
-
-impl MediaPlaylist {
-    /// Sum of segment durations.
-    pub fn duration(&self) -> f64 {
-        self.segments.iter().map(|s| s.duration).sum()
-    }
-
-    /// Index of the segment holding `time_secs` (clamped to the list).
-    pub fn segment_at(&self, time_secs: f64) -> usize {
-        self.segments
-            .iter()
-            .rposition(|s| s.start <= time_secs + 1e-6)
-            .unwrap_or(0)
-    }
+/// A master playlist.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Master {
+    pub variants: Vec<Variant>,
+    pub media: Vec<Media>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Playlist {
-    Master(Vec<Variant>),
+    Master(Master),
     Media(MediaPlaylist),
 }
 
@@ -377,7 +185,12 @@ fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// The encryption an `#EXT-X-KEY` tag sets up.
 enum KeyTag {
     None,
-    Aes128 { uri: Location, iv: Option<[u8; 16]> },
+    Aes128 {
+        uri: Location,
+        iv: Option<[u8; 16]>,
+    },
+    /// For the players of somebody else.
+    Foreign,
 }
 
 /// Parses an `IV=0x...` attribute (up to 32 hex digits, big-endian).
@@ -401,7 +214,8 @@ fn sequence_iv(sequence: u64) -> [u8; 16] {
 }
 
 /// Interprets `#EXT-X-KEY` attributes: `METHOD=NONE` or AES-128 with the
-/// `identity` key format; SAMPLE-AES and DRM key systems are rejected.
+/// `identity` key format. SAMPLE-AES and DRM key systems are not for this
+/// player; the same segments may have a key that is, in a tag beside it.
 fn parse_key(attrs: &[(String, String)], base: &Location) -> Result<KeyTag> {
     let method = attr(attrs, "METHOD").unwrap_or("NONE");
     if method.eq_ignore_ascii_case("NONE") {
@@ -409,9 +223,7 @@ fn parse_key(attrs: &[(String, String)], base: &Location) -> Result<KeyTag> {
     }
     let identity = attr(attrs, "KEYFORMAT").is_none_or(|f| f.eq_ignore_ascii_case("identity"));
     if !method.eq_ignore_ascii_case("AES-128") || !identity {
-        return Err(err(
-            "SAMPLE-AES / DRM-encrypted HLS streams are not supported",
-        ));
+        return Ok(KeyTag::Foreign);
     }
     let uri = attr(attrs, "URI").ok_or_else(|| err("#EXT-X-KEY AES-128 without URI"))?;
     Ok(KeyTag::Aes128 {
@@ -420,10 +232,9 @@ fn parse_key(attrs: &[(String, String)], base: &Location) -> Result<KeyTag> {
     })
 }
 
-/// `#EXT-X-SESSION-KEY` only previews keys: AES-128 and NONE pass,
-/// anything else means the stream needs DRM.
-fn check_session_key(attrs: &[(String, String)], base: &Location) -> Result<()> {
-    parse_key(attrs, base).map(|_| ())
+/// What is said of a stream with nothing but [`KeyTag::Foreign`] keys.
+fn needs_drm() -> PlayerError {
+    err("SAMPLE-AES / DRM-encrypted HLS streams are not supported")
 }
 
 /// Parses a master or media playlist; URIs are resolved against `base`.
@@ -433,13 +244,17 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
     if !lines.next().is_some_and(|l| l.starts_with("#EXTM3U")) {
         return Err(err("not an HLS playlist (missing #EXTM3U)"));
     }
-    let mut variants = Vec::new();
+    let mut master = Master::default();
     let mut pending_variant: Option<Vec<(String, String)>> = None;
     let mut segments = Vec::new();
     let mut target_duration = 0.0f64;
     let mut media_sequence = 0u64;
     let mut discontinuity = 0u64;
+    let mut discontinuity_sequence = 0u64;
     let mut ended = false;
+    let mut event = false;
+    let mut start_offset = None;
+    let mut gap = false;
     let mut duration: Option<f64> = None;
     let mut range: Option<(u64, Option<u64>)> = None;
     let mut pending_disc = false;
@@ -447,12 +262,15 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
     let mut prev_range_end: Option<(Location, u64)> = None;
     let mut start = 0.0f64;
     let mut init: Option<Arc<InitSection>> = None;
-    let mut renditions: Vec<Rendition> = Vec::new();
     // The AES-128 key in effect: (key URI, explicit IV).
     let mut key: Option<(Location, Option<[u8; 16]>)> = None;
     // The key as the segments share it (explicit IV only: an implicit IV
     // is the sequence number, which differs per segment).
     let mut key_shared: Option<Arc<SegmentKey>> = None;
+    // There is a key for somebody else, too; and whether any of those that a
+    // master names is one for us.
+    let mut foreign = false;
+    let mut session: Option<bool> = None;
 
     for line in lines {
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -477,6 +295,7 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 .trim()
                 .parse()
                 .map_err(|_| err("invalid #EXT-X-DISCONTINUITY-SEQUENCE"))?;
+            discontinuity_sequence = discontinuity;
         } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
             let d = rest.split(',').next().unwrap_or("").trim();
             duration = Some(
@@ -506,15 +325,21 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
             pending_disc = true;
         } else if line == "#EXT-X-ENDLIST" {
             ended = true;
+        } else if line == "#EXT-X-GAP" {
+            gap = true;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
-            if rest.trim().eq_ignore_ascii_case("VOD") {
-                ended = true;
-            }
+            ended |= rest.trim().eq_ignore_ascii_case("VOD");
+            event |= rest.trim().eq_ignore_ascii_case("EVENT");
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-START:") {
+            let attrs = parse_attributes(rest);
+            let at = attr(&attrs, "TIME-OFFSET").and_then(|t| t.parse::<f64>().ok());
+            start_offset = at.filter(|t| t.is_finite());
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
-            key = match parse_key(&parse_attributes(rest), base)? {
-                KeyTag::None => None,
-                KeyTag::Aes128 { uri, iv } => Some((uri, iv)),
-            };
+            match parse_key(&parse_attributes(rest), base)? {
+                KeyTag::None => (key, foreign) = (None, false),
+                KeyTag::Aes128 { uri, iv } => key = Some((uri, iv)),
+                KeyTag::Foreign => foreign = true,
+            }
             key_shared = key.as_ref().and_then(|(uri, iv)| {
                 iv.map(|iv| {
                     Arc::new(SegmentKey {
@@ -524,7 +349,9 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 })
             });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
-            check_session_key(&parse_attributes(rest), base)?;
+            // (They only tell beforehand which keys there will be.)
+            let usable = !matches!(parse_key(&parse_attributes(rest), base)?, KeyTag::Foreign);
+            session = Some(session.unwrap_or(false) || usable);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = parse_attributes(rest);
             let uri = attr(&attrs, "URI").ok_or_else(|| err("#EXT-X-MAP without URI"))?;
@@ -547,6 +374,7 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 .ok_or_else(|| err("invalid #EXT-X-MEDIA-SEQUENCE"))?;
             init = Some(Arc::new(InitSection {
                 location: base.resolve(uri)?,
+                mirrors: Vec::new(),
                 byte_range,
                 key: key.as_ref().map(|(uri, iv)| SegmentKey {
                     uri: uri.clone(),
@@ -555,26 +383,33 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
             }));
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
             let attrs = parse_attributes(rest);
-            if attr(&attrs, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO")) {
-                renditions.push(Rendition {
-                    group_id: attr(&attrs, "GROUP-ID").unwrap_or("").to_string(),
-                    name: attr(&attrs, "NAME").unwrap_or("").to_string(),
-                    language: attr(&attrs, "LANGUAGE").unwrap_or("").to_string(),
-                    default: attr(&attrs, "DEFAULT").is_some_and(|d| d.eq_ignore_ascii_case("YES")),
-                    autoselect: attr(&attrs, "AUTOSELECT")
-                        .is_some_and(|d| d.eq_ignore_ascii_case("YES")),
-                    channels: attr(&attrs, "CHANNELS").and_then(|c| {
-                        let digits: String =
-                            c.trim().chars().take_while(char::is_ascii_digit).collect();
-                        digits.parse().ok().filter(|&n: &u16| n > 0)
-                    }),
-                    location: attr(&attrs, "URI").map(|u| base.resolve(u)).transpose()?,
-                });
-            }
+            let is = |key: &str| attr(&attrs, key).is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+            let text = |key: &str| attr(&attrs, key).unwrap_or("").to_string();
+            let kind = match attr(&attrs, "TYPE").map(str::to_ascii_uppercase).as_deref() {
+                Some("AUDIO") => MediaKind::Audio,
+                Some("SUBTITLES") => MediaKind::Subtitles,
+                _ => continue,
+            };
+            master.media.push(Media {
+                kind,
+                group_id: text("GROUP-ID"),
+                name: text("NAME"),
+                language: text("LANGUAGE"),
+                default: is("DEFAULT"),
+                autoselect: is("AUTOSELECT"),
+                forced: is("FORCED"),
+                channels: attr(&attrs, "CHANNELS").and_then(|c| {
+                    let digits: String =
+                        c.trim().chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse().ok().filter(|&n: &u16| n > 0)
+                }),
+                describes: text("CHARACTERISTICS").contains("describes-video"),
+                location: attr(&attrs, "URI").map(|u| base.resolve(u)).transpose()?,
+            });
         } else if line.starts_with('#') {
             // Comments and tags we do not need (#EXT-X-VERSION, ...).
         } else if let Some(attrs) = pending_variant.take() {
-            variants.push(Variant {
+            master.variants.push(Variant {
                 location: base.resolve(line)?,
                 bandwidth: attr(&attrs, "BANDWIDTH")
                     .and_then(|b| b.parse().ok())
@@ -588,9 +423,12 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                     .unwrap_or("")
                     .to_string(),
                 audio_group: attr(&attrs, "AUDIO").map(str::to_string),
-                audio_renditions: Vec::new(),
+                text_group: attr(&attrs, "SUBTITLES").map(str::to_string),
             });
         } else {
+            if foreign && key.is_none() {
+                return Err(needs_drm());
+            }
             let location = base.resolve(line)?;
             if pending_disc {
                 discontinuity += 1;
@@ -622,6 +460,7 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 .ok_or_else(|| err("invalid #EXT-X-MEDIA-SEQUENCE"))?;
             segments.push(Segment {
                 location,
+                mirrors: Vec::new(),
                 duration: d,
                 start,
                 sequence,
@@ -636,2357 +475,160 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                     })),
                     (None, _) => None,
                 },
+                gap: std::mem::take(&mut gap),
+                offset: None,
+                variant: 0,
             });
             start += d;
         }
     }
-    if !variants.is_empty() {
-        // #EXT-X-MEDIA may follow the variants that use it.
-        for v in &mut variants {
-            if let Some(group) = &v.audio_group {
-                v.audio_renditions = renditions
-                    .iter()
-                    .filter(|r| &r.group_id == group)
-                    .cloned()
-                    .collect();
-            }
-        }
-        return Ok(Playlist::Master(variants));
+    if session == Some(false) {
+        return Err(needs_drm());
+    }
+    if !master.variants.is_empty() {
+        return Ok(Playlist::Master(master));
     }
     Ok(Playlist::Media(MediaPlaylist {
         target_duration,
         media_sequence,
+        discontinuity_sequence,
         segments,
         ended,
-    }))
-}
-
-/// The highest-bandwidth playable variant (its audio may be muxed in or
-/// come from separate renditions); else the best of any.
-pub fn select_variant(variants: &[Variant]) -> Option<&Variant> {
-    // `max_by_key` keeps the last maximum; prefer the first listed.
-    let best = |ok: &dyn Fn(&Variant) -> bool| {
-        variants
-            .iter()
-            .filter(|v| ok(v))
-            .rev()
-            .max_by_key(|v| v.bandwidth)
-    };
-    best(&|v| v.is_playable()).or_else(|| best(&|_| true))
-}
-
-/// The ABR ladder around `chosen`: playable variants of the same `AUDIO`
-/// group, by ascending bandwidth, and the index of `chosen` in it.
-pub fn abr_ladder(variants: &[Variant], chosen: &Variant) -> (Vec<Variant>, usize) {
-    let mut ladder: Vec<Variant> = variants
-        .iter()
-        .filter(|v| v.is_playable() && v.audio_group == chosen.audio_group)
-        .cloned()
-        .collect();
-    if !ladder.contains(chosen) {
-        ladder.push(chosen.clone());
-    }
-    ladder.sort_by_key(|v| v.bandwidth);
-    let at = ladder.iter().position(|v| v == chosen).unwrap_or(0);
-    (ladder, at)
-}
-
-// ---------------------------------------------------------------------------
-// Fetching
-// ---------------------------------------------------------------------------
-
-/// Message of the error a cancelled fetch ends with.
-const CANCELLED: &str = "cancelled";
-
-/// Loads playlists and segments from HTTP(S) (see [`HttpGetter`]: headers
-/// scoped to the presentation's origin, retries, cancellation) or local
-/// files.
-struct Fetcher {
-    http: HttpGetter,
-    /// Run HTTP fetches on a helper thread (the demuxer's own thread), so a
-    /// cancel does not wait for a stalled read.
-    interruptible: bool,
-    /// Retries the last HTTP fetch needed (a slow-network hint for ABR).
-    last_retries: u32,
-}
-
-impl Fetcher {
-    fn new(headers: &[(String, String)], cancel: Option<CancelToken>) -> Self {
-        Self {
-            http: HttpGetter::new(headers, Duration::from_secs(30), cancel),
-            interruptible: true,
-            last_retries: 0,
-        }
-    }
-
-    /// A fetcher with the same headers and settings (and the same pooled
-    /// HTTP client, once built) for a background thread.
-    fn worker_copy(&self) -> Self {
-        Self {
-            http: self.http.clone(),
-            interruptible: false,
-            last_retries: 0,
-        }
-    }
-
-    fn cancel(&self) -> Option<&CancelToken> {
-        self.http.cancel_token()
-    }
-
-    fn cancelled(&self) -> bool {
-        self.http.cancelled()
-    }
-
-    /// Sleeps for `wait`; false when this job or the presentation was
-    /// cancelled meanwhile.
-    fn sleep(&self, wait: Duration, job: Option<&AtomicBool>) -> bool {
-        self.http.sleep(wait, job)
-    }
-
-    /// Fetches a whole resource or one byte range of it. Setting `cancel`
-    /// makes an HTTP fetch give up between retries and body chunks.
-    fn fetch(
-        &mut self,
-        loc: &Location,
-        range: Option<ByteRange>,
-        what: &str,
-        limit: u64,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<u8>> {
-        self.fetch_at(loc, range, what, limit, cancel)
-            .map(|(bytes, _)| bytes)
-    }
-
-    /// [`Self::fetch`], also returning where the resource was found (the
-    /// final URL after redirects), for resolving relative URIs in it.
-    fn fetch_at(
-        &mut self,
-        loc: &Location,
-        range: Option<ByteRange>,
-        what: &str,
-        limit: u64,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<(Vec<u8>, Location)> {
-        self.last_retries = 0;
-        match loc {
-            Location::Path(p) => {
-                let mut f = std::fs::File::open(p)?;
-                let bytes = match range {
-                    Some(r) => {
-                        f.seek(SeekFrom::Start(r.offset))?;
-                        let mut buf = vec![0u8; usize::try_from(r.length.min(limit)).unwrap_or(0)];
-                        f.read_exact(&mut buf)?;
-                        buf
-                    }
-                    None => {
-                        let mut buf = Vec::new();
-                        f.take(limit).read_to_end(&mut buf)?;
-                        buf
-                    }
-                };
-                Ok((bytes, loc.clone()))
-            }
-            Location::Url(url) => {
-                let range = range.map(|r| (r.offset, r.length));
-                let what = format!("HLS {what}");
-                let (bytes, final_url) = if self.interruptible {
-                    self.http.get_interruptible(url, range, limit, &what)?
-                } else {
-                    self.http.get(url, range, limit, &what, cancel)?
-                };
-                self.last_retries = self.http.last_retries;
-                Ok((bytes, Location::Url(final_url)))
-            }
-        }
-    }
-
-    /// Fetches and parses a playlist; relative URIs in it resolve against
-    /// where it was found (the final URL after redirects).
-    fn load_playlist(
-        &mut self,
-        loc: &Location,
-        what: &str,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Playlist> {
-        let (text, base) = self.fetch_text(loc, what, cancel)?;
-        parse_playlist(&text, &base)
-    }
-
-    fn fetch_text(
-        &mut self,
-        loc: &Location,
-        what: &str,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<(String, Location)> {
-        let (bytes, base) = self.fetch_at(loc, None, what, MAX_PLAYLIST_BYTES, cancel)?;
-        let text =
-            String::from_utf8(bytes).map_err(|_| err(format!("HLS {what} is not UTF-8 text")))?;
-        Ok((text, base))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Prefetch
-// ---------------------------------------------------------------------------
-
-/// Work on its own thread (a key or an init section fetched while the
-/// segment downloads, a quality change being prepared), waited for until the
-/// presentation is cancelled.
-struct BackgroundFetch<T> {
-    rx: std::sync::mpsc::Receiver<Result<T>>,
-    what: &'static str,
-}
-
-impl BackgroundFetch<Vec<u8>> {
-    fn start(
-        mut fetcher: Fetcher,
-        loc: Location,
-        range: Option<ByteRange>,
-        what: &'static str,
-        limit: u64,
-    ) -> Self {
-        Self::run(what, move || fetcher.fetch(&loc, range, what, limit, None))
-    }
-}
-
-impl<T: Send + 'static> BackgroundFetch<T> {
-    fn run(what: &'static str, work: impl FnOnce() -> Result<T> + Send + 'static) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let job = move || {
-            let _ = tx.send(work());
-        };
-        if let Err(e) = std::thread::Builder::new()
-            .name("veylo-hls-fetch".into())
-            .spawn(job)
-        {
-            log::warn!("hls: no download thread ({e})");
-        }
-        Self { rx, what }
-    }
-
-    fn wait(&self, cancel: Option<&CancelToken>) -> Result<T> {
-        loop {
-            match self.rx.recv_timeout(crate::io::net::POLL) {
-                Ok(r) => return r,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if crate::io::net::is_cancelled(cancel) {
-                        return Err(PlayerError::Network(format!(
-                            "HLS {}: {CANCELLED}",
-                            self.what
-                        )));
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(err(format!("HLS {} download thread failed", self.what)));
-                }
-            }
-        }
-    }
-}
-
-/// What the prefetch thread needs to download one segment.
-struct SegmentJob {
-    location: Location,
-    range: Option<ByteRange>,
-    /// Key and IV to decrypt the download with on the prefetch thread.
-    decrypt: Option<([u8; 16], [u8; 16])>,
-    what: String,
-}
-
-/// Runs `job` on the prefetch thread.
-fn prefetch_segment(
-    fetcher: &mut Fetcher,
-    job: SegmentJob,
-    cancel: &AtomicBool,
-) -> Result<Fetched> {
-    let what = &job.what;
-    let started = Instant::now();
-    let bytes = fetcher.fetch(
-        &job.location,
-        job.range,
-        what,
-        MAX_SEGMENT_BYTES,
-        Some(cancel),
-    )?;
-    // The download's own time: decryption is not network.
-    let secs = started.elapsed().as_secs_f64();
-    let wire_bytes = bytes.len();
-    let decrypted = job.decrypt.is_some();
-    let bytes = match job.decrypt {
-        Some((secret, iv)) => aes128::cbc_decrypt(&secret, &iv, bytes)
-            .map_err(|e| err(format!("HLS {what}: AES-128 decryption failed: {e}")))?,
-        None => bytes,
-    };
-    Ok(Fetched {
-        bytes,
-        wire_bytes,
-        decrypted,
-        secs,
-        retries: fetcher.last_retries,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Adaptive bitrate
-// ---------------------------------------------------------------------------
-
-/// Weight of the newest sample in the throughput average.
-const ABR_EMA_ALPHA: f64 = 0.3;
-/// Step down while throughput is below this multiple of the variant's bandwidth.
-const ABR_DOWN_FACTOR: f64 = 1.15;
-/// Step up only to variants whose bandwidth times this is below throughput...
-const ABR_UP_FACTOR: f64 = 1.6;
-/// ...for this many segment boundaries in a row.
-const ABR_UP_STREAK: u32 = 2;
-
-/// One rung of the ABR ladder as [`Abr::decide`] sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AbrChoice {
-    bandwidth: u64,
-    /// Same video codec as the running decoder (and not known to fail).
-    compatible: bool,
-}
-
-/// Throughput estimate and switch decisions.
-#[derive(Debug, Default)]
-struct Abr {
-    /// Exponential moving average of segment download throughput (bit/s).
-    ema_bps: Option<f64>,
-    /// Consecutive decisions that saw room to step up.
-    up_streak: u32,
-    /// Tests: a fixed throughput instead of the measured one.
-    pinned_bps: Option<f64>,
-}
-
-impl Abr {
-    /// Adds one download (`bytes` in `secs`) to the average.
-    fn record(&mut self, bytes: usize, secs: f64) {
-        let sample = bytes as f64 * 8.0 / secs.max(1e-3);
-        self.ema_bps = Some(match self.ema_bps {
-            Some(e) => ABR_EMA_ALPHA * sample + (1.0 - ABR_EMA_ALPHA) * e,
-            None => sample,
-        });
-    }
-
-    fn throughput(&self) -> Option<f64> {
-        self.pinned_bps.or(self.ema_bps)
-    }
-
-    /// The ladder index to switch to at this segment boundary, if any.
-    /// `choices` ascend by bandwidth; `slow` flags a download that needed
-    /// retries or took longer than the segment plays.
-    fn decide(&mut self, choices: &[AbrChoice], current: usize, slow: bool) -> Option<usize> {
-        let ema = self.throughput()?;
-        let cur = choices.get(current)?.bandwidth;
-        let bw = |i: usize| choices[i].bandwidth;
-        if slow || ema < ABR_DOWN_FACTOR * cur as f64 {
-            self.up_streak = 0;
-            let lower: Vec<usize> = (0..choices.len())
-                .filter(|&i| choices[i].compatible && bw(i) < cur)
-                .collect();
-            // The best lower rung the throughput sustains, else the lowest.
-            let fit = lower
-                .iter()
-                .copied()
-                .filter(|&i| ABR_DOWN_FACTOR * bw(i) as f64 <= ema)
-                .max_by_key(|&i| bw(i));
-            return fit.or_else(|| lower.iter().copied().min_by_key(|&i| bw(i)));
-        }
-        let up = (0..choices.len())
-            .filter(|&i| choices[i].compatible && bw(i) > cur && ema > ABR_UP_FACTOR * bw(i) as f64)
-            .max_by_key(|&i| bw(i));
-        match up {
-            Some(i) => {
-                self.up_streak += 1;
-                if self.up_streak >= ABR_UP_STREAK {
-                    self.up_streak = 0;
-                    Some(i)
-                } else {
-                    None
-                }
-            }
-            None => {
-                self.up_streak = 0;
-                None
-            }
-        }
-    }
-}
-
-/// The place in the running stream where another variant takes over.
-struct SwitchPoint {
-    /// Playlist time and media sequence number of the segment there.
-    start: f64,
-    sequence: u64,
-    /// The running stream is VOD.
-    ended: bool,
-    /// Whether its segments are fMP4, when known.
-    fmp4: Option<bool>,
-}
-
-impl SwitchPoint {
-    /// The segment of `pl` (another variant's playlist) that starts here,
-    /// with a live playlist moved onto the running timeline; `None` when a
-    /// live one does not list it.
-    fn place(&self, pl: &mut MediaPlaylist) -> Result<Option<usize>> {
-        if pl.segments.is_empty() {
-            return Err(err("HLS variant playlist has no segments"));
-        }
-        let index = if self.ended {
-            if !pl.ended {
-                return Err(err("variant playlist is live while the stream is VOD"));
-            }
-            vod_index_at(pl, self.start)
-        } else {
-            let (i, matched) = rebase_live(pl, Some((self.sequence, self.start)));
-            if !matched {
-                return Ok(None);
-            }
-            i
-        };
-        let Some(seg) = pl.segments.get(index) else {
-            return Err(err("variant playlist ends before the next segment"));
-        };
-        if self.fmp4.is_some_and(|f| f != seg.init.is_some()) {
-            return Err(err("variant uses another segment container"));
-        }
-        Ok(Some(index))
-    }
-}
-
-/// A segment downloaded with what it needs to open.
-struct PreparedSegment {
-    segment: Fetched,
-    /// Its AES-128 key (URI, bytes), when not known yet.
-    key: Option<(Location, Vec<u8>)>,
-    /// Its init section as downloaded.
-    init: Option<Vec<u8>>,
-}
-
-/// Another variant, ready to take over.
-struct PreparedVariant {
-    playlist: MediaPlaylist,
-    index: usize,
-    segment: PreparedSegment,
-}
-
-/// A quality change prepared in the background while the active variant
-/// plays its last segment. Dropping it stops the downloads.
-struct PendingSwitch {
-    /// Ladder rung to change to.
-    to: usize,
-    /// Media sequence number (of the active variant) of the first segment
-    /// the new one plays.
-    sequence: u64,
-    cancel: Arc<AtomicBool>,
-    /// `None`: a live variant that does not list that segment yet.
-    job: BackgroundFetch<Option<PreparedVariant>>,
-}
-
-impl Drop for PendingSwitch {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-}
-
-/// Downloads the playlist at `loc` and its segment at `point`, with the
-/// init section and the key (unless in `known_keys`) that one needs.
-fn prepare_switch(
-    fetcher: &mut Fetcher,
-    loc: &Location,
-    point: &SwitchPoint,
-    known_keys: &HashSet<Location>,
-    cancel: &AtomicBool,
-) -> Result<Option<PreparedVariant>> {
-    let Playlist::Media(mut playlist) =
-        fetcher.load_playlist(loc, "variant playlist", Some(cancel))?
-    else {
-        return Err(err("nested HLS master playlists"));
-    };
-    let Some(index) = point.place(&mut playlist)? else {
-        return Ok(None);
-    };
-    let seg = &playlist.segments[index];
-    let key = match seg.key.as_deref() {
-        Some(k) if !known_keys.contains(&k.uri) => {
-            let bytes = fetcher.fetch(&k.uri, None, "key", MAX_KEY_BYTES, Some(cancel))?;
-            Some((k.uri.clone(), bytes))
-        }
-        _ => None,
-    };
-    let init = match seg.init.as_deref() {
-        Some(m) => Some(fetcher.fetch(
-            &m.location,
-            m.byte_range,
-            "init section",
-            MAX_INIT_BYTES,
-            Some(cancel),
-        )?),
-        None => None,
-    };
-    let what = format!("segment {}", seg.sequence);
-    let started = Instant::now();
-    let bytes = fetcher.fetch(
-        &seg.location,
-        seg.byte_range,
-        &what,
-        MAX_SEGMENT_BYTES,
-        Some(cancel),
-    )?;
-    let segment = PreparedSegment {
-        segment: Fetched {
-            wire_bytes: bytes.len(),
-            bytes,
-            decrypted: false,
-            secs: started.elapsed().as_secs_f64(),
-            retries: fetcher.last_retries,
-        },
-        key,
-        init,
-    };
-    Ok(Some(PreparedVariant {
-        playlist,
-        index,
-        segment,
+        event,
+        start_offset,
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Demuxer
+// Opening
 // ---------------------------------------------------------------------------
 
-/// Track ids of separate audio renditions are `RENDITION_TRACK_BASE + index`
-/// in the group (clear of MPEG-TS PIDs and MP4 track ids).
-const RENDITION_TRACK_BASE: u32 = 0x0001_0000;
-/// Largest `#EXT-X-KEY` response read (AES-128 keys are 16 bytes).
-const MAX_KEY_BYTES: u64 = 1024;
-
-/// One segment download, measured for ABR.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct FetchStat {
-    bytes: usize,
-    secs: f64,
-    retries: u32,
-    /// The segment's `#EXTINF` duration.
-    media_secs: f64,
-}
-
-/// State shared by the playlists of one presentation: the fetcher, the
-/// AES-128 keys, and the timeline anchor of each discontinuity run. Variants
-/// and renditions carry the same timestamps, so one anchor keeps video and
-/// separate audio in sync and variant switches seamless.
-struct Shared {
-    fetcher: Fetcher,
-    /// Keys by URI. Never logged.
-    keys: HashMap<Location, [u8; 16]>,
-    key_fetches: u64,
-    /// First clock of each discontinuity run (MPEG-TS).
-    run_clocks: HashMap<u64, TsClock>,
-    /// fMP4: seconds added to container times, per discontinuity run.
-    run_offsets: HashMap<u64, f64>,
-}
-
-impl Shared {
-    fn new(fetcher: Fetcher) -> Self {
-        Self {
-            fetcher,
-            keys: HashMap::new(),
-            key_fetches: 0,
-            run_clocks: HashMap::new(),
-            run_offsets: HashMap::new(),
-        }
-    }
-
-    /// The 16-byte key at `uri`, fetched once (with the configured headers).
-    fn key(&mut self, uri: &Location) -> Result<[u8; 16]> {
-        if let Some(k) = self.keys.get(uri) {
-            return Ok(*k);
-        }
-        let bytes = self.fetcher.fetch(uri, None, "key", MAX_KEY_BYTES, None)?;
-        self.insert_key(uri, &bytes)
-    }
-
-    /// Records the key `bytes` fetched from `uri`.
-    fn insert_key(&mut self, uri: &Location, bytes: &[u8]) -> Result<[u8; 16]> {
-        self.key_fetches += 1;
-        let key: [u8; 16] = bytes.try_into().map_err(|_| {
-            err(format!(
-                "HLS AES-128 key from {} has {} bytes, expected 16",
-                uri.label(),
-                bytes.len()
-            ))
-        })?;
-        self.keys.insert(uri.clone(), key);
-        Ok(key)
-    }
-
-    /// Decrypts `bytes` when `key` applies.
-    fn decrypt(&mut self, key: Option<&SegmentKey>, bytes: Vec<u8>, what: &str) -> Result<Vec<u8>> {
-        let Some(k) = key else {
-            return Ok(bytes);
-        };
-        let secret = self.key(&k.uri)?;
-        aes128::cbc_decrypt(&secret, &k.iv, bytes)
-            .map_err(|e| err(format!("HLS {what}: AES-128 decryption failed: {e}")))
-    }
-}
-
-/// What a playlist contributes to the output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
-    /// The variant: video, plus its muxed audio unless a separate rendition plays.
-    Main,
-    /// A separate `#EXT-X-MEDIA:TYPE=AUDIO` rendition: audio only.
-    Audio,
-}
-
-/// The video configuration [`MediaInfo`] announced; fMP4 segments of other
-/// variants are adapted to it.
-struct VideoBase {
-    extra_data: Vec<u8>,
-    nal_length_size: u8,
-}
-
-/// Plays the segments of one media playlist in order.
-struct Stream {
-    role: Role,
-    /// Media playlist location (reloaded for live streams); never logged.
-    media: Location,
-    label: String,
-    playlist: MediaPlaylist,
-    current: Option<SegmentDemuxer>,
-    /// Index of the segment in `current`.
-    current_index: Option<usize>,
-    next_index: usize,
-    /// Clock of the last finished segment (linear playback).
-    clock: Option<(usize, TsClock)>,
-    /// The last fMP4 init section fetched (decrypted).
-    init_cache: Option<(Arc<InitSection>, Arc<Vec<u8>>)>,
-    /// Muxed audio: index of the track to play among a segment's audio tracks.
-    audio_index: Option<usize>,
-    /// Emit audio packets (false while a separate rendition plays the audio).
-    pass_audio: bool,
-    /// Track ids written on output packets (stable across variants).
-    video_id: Option<u32>,
-    audio_id: Option<u32>,
-    base_video: Option<VideoBase>,
-    /// Parameter sets to put in front of the next video keyframe.
-    inject: Option<Vec<u8>>,
-    /// Rewrite NAL length prefixes from `.0` to `.1` bytes.
-    relength: Option<(u8, u8)>,
-    segments_fetched: u64,
-    /// Segments taken from the prefetch thread instead of a direct fetch.
-    prefetch_hits: u64,
-    /// Started with the first prefetch; stopped and joined on drop.
-    prefetcher: Option<Prefetcher<SegmentJob>>,
-    /// Another variant is about to take over: nothing more is prefetched here.
-    hold_prefetch: bool,
-    /// A segment of this playlist downloaded elsewhere (a quality change).
-    prepared: Option<(usize, PreparedSegment)>,
-    /// The last HTTP segment download, until ABR consumes it.
-    last_stat: Option<FetchStat>,
-    /// Live: the segment where playback jumped ahead (fell out of the live
-    /// window, the encoder restarted, a segment vanished); its run gets a
-    /// fresh timeline anchor when it loads.
-    reanchor_at: Option<usize>,
-}
-
-/// Live: played segments kept behind the playing one (for short seeks back).
-const LIVE_KEEP_BEHIND: usize = 32;
-/// Live: trim only once this many more have piled up (each trim re-indexes).
-const LIVE_TRIM_SLACK: usize = 32;
-
-impl Stream {
-    fn new(role: Role, media: Location, playlist: MediaPlaylist, next_index: usize) -> Self {
-        Self {
-            role,
-            label: media.label(),
-            media,
-            playlist,
-            current: None,
-            current_index: None,
-            next_index,
-            clock: None,
-            init_cache: None,
-            audio_index: None,
-            pass_audio: true,
-            video_id: None,
-            audio_id: None,
-            base_video: None,
-            inject: None,
-            relength: None,
-            segments_fetched: 0,
-            prefetch_hits: 0,
-            prefetcher: None,
-            hold_prefetch: false,
-            prepared: None,
-            last_stat: None,
-            reanchor_at: None,
-        }
-    }
-
-    fn what(&self) -> &'static str {
-        match self.role {
-            Role::Main => "playlist reload",
-            Role::Audio => "audio playlist reload",
-        }
-    }
-
-    /// `(sequence, start)` of the segment being played.
-    fn anchor(&self) -> Option<(u64, f64)> {
-        let i = self.current_index.or(self.next_index.checked_sub(1))?;
-        self.playlist.segments.get(i).map(|s| (s.sequence, s.start))
-    }
-
-    /// Starts downloading segment `i` in the background, if it exists.
-    fn prefetch(&mut self, sh: &mut Shared, i: usize) {
-        if self.hold_prefetch {
-            return;
-        }
-        let Some(seg) = self.playlist.segments.get(i) else {
-            return;
-        };
-        let (sequence, location, range, key) = (
-            seg.sequence,
-            seg.location.clone(),
-            seg.byte_range,
-            seg.key.clone(),
-        );
-        // The prefetch thread decrypts what it downloads, so the main
-        // thread finds a ready segment. A key that cannot be fetched now
-        // leaves the segment encrypted: the main thread reports it.
-        let decrypt = key.and_then(|k| sh.key(&k.uri).ok().map(|secret| (secret, k.iv)));
-        if self.prefetcher.is_none() {
-            let mut fetcher = sh.fetcher.worker_copy();
-            let cancel = fetcher.cancel().cloned();
-            let download = move |job, stop: &AtomicBool| prefetch_segment(&mut fetcher, job, stop);
-            match Prefetcher::spawn(download, cancel, self.label.clone()) {
-                Ok(p) => self.prefetcher = Some(p),
-                Err(e) => {
-                    log::warn!("hls: no prefetch thread ({e}); segments load on demand");
-                    return;
-                }
+/// The film that `playlist`, found at `from`, describes.
+fn film(playlist: Playlist, from: Location) -> Presentation {
+    let label = from.label();
+    let mut master = match playlist {
+        Playlist::Media(list) => {
+            return Presentation {
+                label,
+                rungs: vec![Rung {
+                    quality: Quality::default(),
+                    sound_group: None,
+                    sound_apart: false,
+                    listing: Listing::Here(Box::new(list), Some(from)),
+                }],
+                ..Presentation::default()
             }
         }
-        if let Some(p) = &self.prefetcher {
-            let what = format!("segment {sequence}");
-            let job = SegmentJob {
-                location,
-                range,
-                decrypt,
-                what,
-            };
-            p.request(i, sequence, job);
-        }
-    }
-
-    /// Fetches, decrypts and opens segment `i`, optionally seeking inside it.
-    /// Uses the prefetched copy when there is one, then prefetches `i + 1`.
-    fn load_segment(&mut self, sh: &mut Shared, i: usize, seek_to: Option<f64>) -> Result<()> {
-        let (sequence, duration, start, discontinuity, is_url, key, init) = {
-            let seg = &self.playlist.segments[i];
-            (
-                seg.sequence,
-                seg.duration,
-                seg.start,
-                seg.discontinuity,
-                matches!(seg.location, Location::Url(_)),
-                seg.key.clone(),
-                seg.init.clone(),
-            )
-        };
-        let what = format!("segment {sequence}");
-        // An init section downloaded together with the segment.
-        let mut raw_init: Option<Vec<u8>> = None;
-        let prepared = self.prepared.take().filter(|(at, _)| *at == i);
-        let ready = match prepared {
-            Some((_, p)) => {
-                if let Some((uri, bytes)) = &p.key {
-                    sh.insert_key(uri, bytes)?;
-                }
-                raw_init = p.init;
-                Some(Ok(p.segment))
-            }
-            None => self.prefetcher.as_ref().and_then(|p| p.take(i, sequence)),
-        };
-        let prefetched = match ready {
-            Some(Ok(f)) => Some(f),
-            Some(Err(e)) => {
-                log::debug!(
-                    "hls: prefetched {what} from {} failed ({e}); fetching again",
-                    self.label
-                );
-                None
-            }
-            None => None,
-        };
-        let fetched = match prefetched {
-            Some(f) => {
-                self.prefetch_hits += 1;
-                f
-            }
-            None => {
-                let started = Instant::now();
-                // What the segment needs and is not here yet (the first
-                // segment, or the first after a key or map change): the key
-                // and the init section download while the segment does,
-                // instead of one round trip after another.
-                let key_loc = key
-                    .as_deref()
-                    .filter(|k| is_url && !sh.keys.contains_key(&k.uri))
-                    .map(|k| k.uri.clone());
-                let init_missing = init
-                    .as_ref()
-                    .filter(|m| {
-                        is_url
-                            && !matches!(&self.init_cache, Some((c, _))
-                                if Arc::ptr_eq(c, m) || **c == ***m)
-                    })
-                    .cloned();
-                let seg = &self.playlist.segments[i];
-                let bytes = if key_loc.is_none() && init_missing.is_none() {
-                    sh.fetcher.fetch(
-                        &seg.location,
-                        seg.byte_range,
-                        &what,
-                        MAX_SEGMENT_BYTES,
-                        None,
-                    )?
-                } else {
-                    let key_job = key_loc.as_ref().map(|uri| {
-                        BackgroundFetch::start(
-                            sh.fetcher.worker_copy(),
-                            uri.clone(),
-                            None,
-                            "key",
-                            MAX_KEY_BYTES,
-                        )
-                    });
-                    let init_job = init_missing.as_ref().map(|m| {
-                        BackgroundFetch::start(
-                            sh.fetcher.worker_copy(),
-                            m.location.clone(),
-                            m.byte_range,
-                            "init section",
-                            MAX_INIT_BYTES,
-                        )
-                    });
-                    let segment = sh.fetcher.fetch(
-                        &seg.location,
-                        seg.byte_range,
-                        &what,
-                        MAX_SEGMENT_BYTES,
-                        None,
-                    );
-                    // Errors surface in the order the sequential code met them
-                    // (a failed segment leaves the other downloads alone).
-                    let bytes = segment?;
-                    let cancel = sh.fetcher.cancel().cloned();
-                    let key_res = key_job.map(|j| j.wait(cancel.as_ref()));
-                    let init_res = init_job.map(|j| j.wait(cancel.as_ref()));
-                    if let (Some(uri), Some(res)) = (&key_loc, key_res) {
-                        sh.insert_key(uri, &res?)?;
-                    }
-                    if let Some(res) = init_res {
-                        raw_init = Some(res?);
-                    }
-                    bytes
-                };
-                Fetched {
-                    wire_bytes: bytes.len(),
-                    bytes,
-                    decrypted: false,
-                    secs: started.elapsed().as_secs_f64(),
-                    retries: sh.fetcher.last_retries,
-                }
-            }
-        };
-        self.segments_fetched += 1;
-        if is_url {
-            self.last_stat = Some(FetchStat {
-                bytes: fetched.wire_bytes,
-                secs: fetched.secs,
-                retries: fetched.retries,
-                media_secs: duration,
-            });
-        }
-        // The key first (fetched once, then cached): the next segment's
-        // download is decrypted by the prefetch thread with it.
-        if !fetched.decrypted {
-            if let Some(k) = key.as_deref() {
-                sh.key(&k.uri)?;
-            }
-        }
-        self.prefetch(sh, i + 1);
-        let bytes = if fetched.decrypted {
-            fetched.bytes
-        } else {
-            sh.decrypt(key.as_deref(), fetched.bytes, &what)?
-        };
-        let in_segment = |e: PlayerError| match e {
-            PlayerError::Demux(m) => err(format!("HLS {what}: {m}")),
-            e => e,
-        };
-        self.inject = None;
-        self.relength = None;
-        if let Some(init) = &init {
-            let init = self.init_section(sh, init, raw_init)?;
-            // The segment moves into the demuxer: no copy of it, and none of
-            // `init` + segment joined.
-            let mut mp4 = Mp4Demuxer::open_segment_owned(&init, bytes).map_err(in_segment)?;
-            let offset = match sh.run_offsets.get(&discontinuity) {
-                Some(&o) => o,
-                None => {
-                    let o = start - mp4.first_dts().unwrap_or(0.0);
-                    sh.run_offsets.insert(discontinuity, o);
-                    o
-                }
-            };
-            let id = self
-                .audio_index
-                .and_then(|k| mp4.info().audio_tracks.get(k))
-                .map(|a| a.track_id);
-            if let Some(id) = id {
-                mp4.select_audio_track(id)?;
-            }
-            self.adapt_video(mp4.info().video.as_ref());
-            if let Some(t) = seek_to {
-                mp4.seek(t - offset)?;
-            }
-            self.current = Some(SegmentDemuxer::Mp4 {
-                demux: Box::new(mp4),
-                offset,
-            });
-            self.current_index = Some(i);
-            return Ok(());
-        }
-        // The duration comes from the playlist: the segment's own end is
-        // only read when a seek inside it can use it.
-        let mut cur = if PackedAudio::sniff(&bytes) {
-            SegmentDemuxer::Packed(Box::new(PackedAudio::open(bytes).map_err(in_segment)?))
-        } else {
-            let ts = TsDemuxer::open_segment(bytes, seek_to.is_some()).map_err(in_segment)?;
-            SegmentDemuxer::Ts(Box::new(ts))
-        };
-        let linear = self
-            .clock
-            .filter(|(prev, _)| prev + 1 == i && i > 0)
-            .filter(|_| self.playlist.segments[i - 1].discontinuity == discontinuity)
-            .map(|(_, c)| c);
-        let clock = match linear {
-            Some(c) => c,
-            None => match sh.run_clocks.get(&discontinuity) {
-                Some(c) => {
-                    let mut c = *c;
-                    c.expect_near(start);
-                    c
-                }
-                None => {
-                    let c = TsClock::new(cur.first_timestamp().unwrap_or(0), start);
-                    sh.run_clocks.insert(discontinuity, c);
-                    c
-                }
-            },
-        };
-        match &mut cur {
-            SegmentDemuxer::Ts(ts) => ts.set_clock(clock),
-            SegmentDemuxer::Packed(p) => p.set_clock(clock, start),
-            SegmentDemuxer::Mp4 { .. } => {}
-        }
-        let id = self
-            .audio_index
-            .and_then(|k| cur.info().audio_tracks.get(k))
-            .map(|a| a.track_id);
-        if let Some(id) = id {
-            cur.select_audio_track(id)?;
-        }
-        if let Some(t) = seek_to {
-            match &mut cur {
-                SegmentDemuxer::Ts(ts) => ts.seek(t)?,
-                SegmentDemuxer::Packed(p) => p.seek(t),
-                SegmentDemuxer::Mp4 { .. } => {}
-            }
-        }
-        self.current = Some(cur);
-        self.current_index = Some(i);
-        Ok(())
-    }
-
-    /// fMP4 segments of another variant: their parameter sets go in-band
-    /// and their NAL length prefixes match the announced ones, so the
-    /// running decoder keeps going.
-    fn adapt_video(&mut self, v: Option<&VideoTrackInfo>) {
-        let (Some(base), Some(v)) = (&self.base_video, v) else {
-            return;
-        };
-        if base.nal_length_size != 0
-            && v.nal_length_size != 0
-            && v.nal_length_size != base.nal_length_size
-        {
-            self.relength = Some((v.nal_length_size, base.nal_length_size));
-        }
-        if v.extra_data != base.extra_data {
-            self.inject = parameter_set_nals(&v.codec, &v.extra_data, base.nal_length_size);
-        }
-    }
-
-    /// The bytes of an fMP4 init section (decrypted), fetched once while it
-    /// stays the same.
-    fn init_section(
-        &mut self,
-        sh: &mut Shared,
-        init: &Arc<InitSection>,
-        downloaded: Option<Vec<u8>>,
-    ) -> Result<Arc<Vec<u8>>> {
-        if let Some((cached, bytes)) = &self.init_cache {
-            if Arc::ptr_eq(cached, init) || **cached == **init {
-                return Ok(Arc::clone(bytes));
-            }
-        }
-        let bytes = match downloaded {
-            Some(bytes) => bytes,
-            None => sh.fetcher.fetch(
-                &init.location,
-                init.byte_range,
-                "init section",
-                MAX_INIT_BYTES,
-                None,
-            )?,
-        };
-        let bytes = Arc::new(sh.decrypt(init.key.as_ref(), bytes, "init section")?);
-        self.init_cache = Some((Arc::clone(init), Arc::clone(&bytes)));
-        Ok(bytes)
-    }
-
-    /// Applies the role's filters and track ids to a segment packet.
-    fn relabel(&mut self, mut p: Packet) -> Option<Packet> {
-        match p.kind {
-            TrackKind::Video => {
-                if self.role == Role::Audio {
-                    return None;
-                }
-                if let Some((from, to)) = self.relength {
-                    if let Some(d) = relength_nals(&p.data, from, to) {
-                        p.data = d;
-                    }
-                }
-                if p.is_keyframe {
-                    if let Some(mut ps) = self.inject.take() {
-                        ps.extend_from_slice(&p.data);
-                        p.data = ps;
-                    }
-                }
-                if let Some(id) = self.video_id {
-                    p.track_id = id;
-                }
-            }
-            TrackKind::Audio => {
-                if !self.pass_audio {
-                    return None;
-                }
-                if let Some(id) = self.audio_id {
-                    p.track_id = id;
-                }
-            }
-            TrackKind::Subtitle => {
-                if self.role == Role::Audio {
-                    return None;
-                }
-            }
-        }
-        Some(p)
-    }
-
-    /// The next packet of the loaded segment; `None` once it is exhausted.
-    fn packet_from_current(&mut self) -> Result<Option<Packet>> {
-        loop {
-            let Some(cur) = self.current.as_mut() else {
-                return Ok(None);
-            };
-            match cur.next_packet()? {
-                Some(p) => {
-                    if let Some(p) = self.relabel(p) {
-                        return Ok(Some(p));
-                    }
-                }
-                None => {
-                    let clock = match cur {
-                        SegmentDemuxer::Ts(ts) => Some(ts.clock()),
-                        SegmentDemuxer::Packed(p) => Some(p.clock()),
-                        SegmentDemuxer::Mp4 { .. } => None,
-                    };
-                    if let Some(clock) = clock {
-                        self.clock = self.current_index.map(|i| (i, clock));
-                    }
-                    self.current = None;
-                }
-            }
-        }
-    }
-
-    /// Loads the next segment (reloading a live playlist when needed);
-    /// `false` at the end of the stream.
-    fn advance(&mut self, sh: &mut Shared) -> Result<bool> {
-        while self.next_index >= self.playlist.segments.len() {
-            if self.playlist.ended || !self.reload_live(sh)? {
-                return Ok(false);
-            }
-        }
-        let i = self.next_index;
-        self.next_index += 1;
-        match self.load_next(sh, i) {
-            Ok(()) => Ok(true),
-            // A live segment that vanished (404 behind the window, a CDN
-            // hiccup at the edge): pick up at the newest segments instead.
-            Err(e @ PlayerError::Network(_)) if !self.playlist.ended && !sh.fetcher.cancelled() => {
-                log::warn!(
-                    "hls: live segment from {} failed ({e}); jumping to the live edge",
-                    self.label
-                );
-                self.reanchor_live(sh)?;
-                while self.next_index >= self.playlist.segments.len() {
-                    if self.playlist.ended || !self.reload_live(sh)? {
-                        return Ok(false);
-                    }
-                }
-                let i = self.next_index;
-                self.next_index += 1;
-                self.load_next(sh, i)?;
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Loads segment `i` in playback order, giving it a fresh timeline
-    /// anchor when playback jumped there.
-    fn load_next(&mut self, sh: &mut Shared, i: usize) -> Result<()> {
-        if self.reanchor_at == Some(i) {
-            self.reanchor_at = None;
-            if let Some(seg) = self.playlist.segments.get(i) {
-                sh.run_clocks.remove(&seg.discontinuity);
-                sh.run_offsets.remove(&seg.discontinuity);
-            }
-            self.clock = None;
-        }
-        self.load_segment(sh, i, None)
-    }
-
-    /// Reloads the live playlist and moves playback to its newest
-    /// segments (a fresh timeline anchor there).
-    fn reanchor_live(&mut self, sh: &mut Shared) -> Result<()> {
-        let media = self.media.clone();
-        let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what(), None)? else {
-            return Err(err("HLS media playlist turned into a master playlist"));
-        };
-        self.merge_live(fresh);
-        let len = self.playlist.segments.len();
-        let at = len.saturating_sub(LIVE_START_SEGMENTS).max(self.next_index);
-        self.jump_to(at);
-        Ok(())
-    }
-
-    /// Continues playback at segment `at` (a jump in a live stream).
-    fn jump_to(&mut self, at: usize) {
-        if let Some(p) = &self.prefetcher {
-            p.discard();
-        }
-        self.current = None;
-        self.current_index = None;
-        self.clock = None;
-        self.next_index = at;
-        self.reanchor_at = Some(at);
-    }
-
-    fn next_packet(&mut self, sh: &mut Shared) -> Result<Option<Packet>> {
-        loop {
-            if let Some(p) = self.packet_from_current()? {
-                return Ok(Some(p));
-            }
-            if !self.advance(sh)? {
-                return Ok(None);
-            }
-        }
-    }
-
-    /// Whether segment `i` is the one being demuxed.
-    fn holds(&self, i: usize) -> bool {
-        self.current.is_some() && self.current_index == Some(i)
-    }
-
-    fn seek(&mut self, sh: &mut Shared, time_secs: f64) -> Result<()> {
-        let i = self.playlist.segment_at(time_secs);
-        if self.holds(i) {
-            // Already in memory (a new audio track, a short step): neither
-            // it nor the prefetched one after it is downloaded again.
-            return self.seek_in_current(time_secs);
-        }
-        self.current = None;
-        self.current_index = None;
-        self.clock = None;
-        self.load_segment(sh, i, Some(time_secs))?;
-        self.next_index = i + 1;
-        Ok(())
-    }
-
-    /// Moves inside the loaded segment.
-    fn seek_in_current(&mut self, time_secs: f64) -> Result<()> {
-        self.clock = None;
-        let video = match self.current.as_mut() {
-            Some(SegmentDemuxer::Ts(ts)) => return ts.seek(time_secs),
-            Some(SegmentDemuxer::Packed(p)) => {
-                p.seek(time_secs);
-                return Ok(());
-            }
-            Some(SegmentDemuxer::Mp4 { demux, offset }) => {
-                demux.seek(time_secs - *offset)?;
-                demux.info().video.clone()
-            }
-            None => return Ok(()),
-        };
-        // The decoder starts over: another variant's parameter sets go
-        // in front of its next keyframe again.
-        self.adapt_video(video.as_ref());
-        Ok(())
-    }
-
-    /// Whether segment `i` is already downloaded.
-    fn prefetched(&self, i: usize) -> bool {
-        self.playlist
-            .segments
-            .get(i)
-            .zip(self.prefetcher.as_ref())
-            .is_some_and(|(s, p)| p.is_ready(i, s.sequence))
-    }
-
-    /// Plays `playlist` from segment `next_index` on (an ABR switch);
-    /// returns the one played so far.
-    fn replace_playlist(
-        &mut self,
-        media: Location,
-        playlist: MediaPlaylist,
-        next_index: usize,
-    ) -> MediaPlaylist {
-        if let Some(p) = &self.prefetcher {
-            // Its slot indexes the old playlist.
-            p.discard();
-        }
-        self.label = media.label();
-        self.media = media;
-        let old = std::mem::replace(&mut self.playlist, playlist);
-        self.prepared = None;
-        self.current = None;
-        self.current_index = None;
-        self.next_index = next_index;
-        self.clock = None;
-        self.last_stat = None;
-        self.reanchor_at = None;
-        old
-    }
-
-    /// Reloads a live playlist until it lists new segments; `false` when
-    /// it ended without any.
-    fn reload_live(&mut self, sh: &mut Shared) -> Result<bool> {
-        let target = self.playlist.target_duration.max(1.0);
-        let deadline = Instant::now() + Duration::from_secs_f64((target * 3.0).max(10.0));
-        loop {
-            let media = self.media.clone();
-            let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what(), None)?
-            else {
-                return Err(err("HLS media playlist turned into a master playlist"));
-            };
-            let ended = fresh.ended;
-            let added = self.merge_live(fresh);
-            if added > 0 {
-                self.trim_live();
-                return Ok(true);
-            }
-            if ended {
-                return Ok(false);
-            }
-            if Instant::now() >= deadline {
-                return Err(PlayerError::Network(format!(
-                    "HLS live playlist from {} stopped updating",
-                    self.label
-                )));
-            }
-            let pause = Duration::from_secs_f64((target / 2.0).clamp(0.5, 5.0));
-            if !sh.fetcher.sleep(pause, None) {
-                return Err(PlayerError::Network(format!(
-                    "HLS {}: {CANCELLED}",
-                    self.what()
-                )));
-            }
-        }
-    }
-
-    /// Appends the segments of a reloaded live playlist that follow the
-    /// known ones, timed on from the last; returns how many. When the
-    /// reload no longer follows on (playback fell out of the live window,
-    /// or the sequence numbers started over after an encoder restart),
-    /// playback jumps to its newest segments instead.
-    fn merge_live(&mut self, fresh: MediaPlaylist) -> usize {
-        self.playlist.ended = fresh.ended;
-        if fresh.target_duration > 0.0 {
-            self.playlist.target_duration = fresh.target_duration;
-        }
-        let known = self
-            .playlist
-            .segments
-            .first()
-            .zip(self.playlist.segments.last())
-            .map(|(f, l)| (f.sequence, l.sequence, l.start + l.duration));
-        let Some((first_seq, last_seq, mut end)) = known else {
-            let n = fresh.segments.len();
-            self.playlist.segments = fresh.segments;
-            return n;
-        };
-        let fresh_first = fresh.segments.first().map(|s| s.sequence);
-        let fresh_last = fresh.segments.last().map(|s| s.sequence);
-        let gap = fresh_first.is_some_and(|f| f > last_seq.saturating_add(1));
-        // Went back by more than its own window: not a stale cached copy
-        // (a reload or two behind) but numbering that started over.
-        let window = fresh.segments.len() as u64;
-        let restarted =
-            fresh_last.is_some_and(|l| l < first_seq || l.saturating_add(window) < last_seq);
-        let jump = gap || restarted;
-        let mut segments = fresh.segments;
-        if jump {
-            log::warn!(
-                "hls: live playlist from {} {}; continuing at its newest segments",
-                self.label,
-                if gap {
-                    "moved past the segments not yet played"
-                } else {
-                    "started over"
-                }
-            );
-            let keep = segments.len().saturating_sub(LIVE_START_SEGMENTS);
-            segments.drain(..keep);
-        } else {
-            segments.retain(|s| s.sequence > last_seq);
-        }
-        let added = segments.len();
-        let at = self.playlist.segments.len();
-        for mut s in segments {
-            s.start = end;
-            end += s.duration;
-            self.playlist.segments.push(s);
-        }
-        if jump && added > 0 {
-            self.jump_to(at);
-        }
-        added
-    }
-
-    /// Drops played live segments far behind the playing one, so a stream
-    /// that runs for hours keeps a bounded list.
-    fn trim_live(&mut self) {
-        if self.playlist.ended {
-            return;
-        }
-        let playing = self
-            .current_index
-            .unwrap_or(self.next_index.saturating_sub(1))
-            .min(self.next_index);
-        let k = playing.saturating_sub(LIVE_KEEP_BEHIND);
-        if k < LIVE_TRIM_SLACK {
-            return;
-        }
-        self.playlist.segments.drain(..k);
-        self.next_index -= k;
-        self.current_index = self.current_index.map(|i| i - k);
-        self.clock = self
-            .clock
-            .and_then(|(i, c)| i.checked_sub(k).map(|i| (i, c)));
-        self.reanchor_at = self.reanchor_at.and_then(|i| i.checked_sub(k));
-        if let Some(p) = &self.prefetcher {
-            p.shift(k);
-        }
-    }
-}
-
-/// Shifts a live playlist's segment times so the segment with sequence
-/// `anchor.0` starts at `anchor.1`, returning `(its index, true)`. Without
-/// a match, playback starts `LIVE_START_SEGMENTS` from the end, at 0 s.
-fn rebase_live(pl: &mut MediaPlaylist, anchor: Option<(u64, f64)>) -> (usize, bool) {
-    let matched = anchor.and_then(|(seq, at)| {
-        let k = pl.segments.iter().position(|s| s.sequence == seq)?;
-        Some((k, at))
-    });
-    let (first, at, found) = match matched {
-        Some((k, at)) => (k, at, true),
-        None => (
-            pl.segments.len().saturating_sub(LIVE_START_SEGMENTS),
-            0.0,
-            false,
-        ),
+        Playlist::Master(master) => master,
     };
-    if let Some(seg) = pl.segments.get(first) {
-        let shift = at - seg.start;
-        for s in &mut pl.segments {
-            s.start += shift;
-        }
+    let mut sounds: HashMap<String, Vec<Rendition>> = HashMap::new();
+    for m in master.media.iter().filter(|m| m.kind == MediaKind::Audio) {
+        sounds
+            .entry(m.group_id.clone())
+            .or_default()
+            .push(m.rendition());
     }
-    (first, found)
-}
-
-/// Index of the VOD segment starting at `t` (an aligned variant), else the
-/// one holding it; the list length past its end.
-fn vod_index_at(pl: &MediaPlaylist, t: f64) -> usize {
-    if t >= pl.duration() - 1e-3 {
-        return pl.segments.len();
-    }
-    pl.segments
+    // The subtitles of the variants: as a rule one group for all of them.
+    let group = master.variants.iter().find_map(|v| v.text_group.clone());
+    let texts = master
+        .media
         .iter()
-        .position(|s| (s.start - t).abs() < 0.02)
-        .unwrap_or_else(|| pl.segment_at(t))
-}
-
-/// SPS and PPS NAL units of an `avcC` record.
-fn avcc_parameter_sets(avcc: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut pos = 6;
-    let mut take = |count: usize, pos: &mut usize| -> Option<()> {
-        for _ in 0..count {
-            let len = usize::from(u16::from_be_bytes([*avcc.get(*pos)?, *avcc.get(*pos + 1)?]));
-            out.push(avcc.get(*pos + 2..*pos + 2 + len)?.to_vec());
-            *pos += 2 + len;
+        .filter(|m| m.kind == MediaKind::Subtitles);
+    let texts = texts.filter(|m| group.as_ref().is_none_or(|g| *g == m.group_id));
+    let texts = texts.map(Media::rendition).collect();
+    master.variants.sort_by_key(|v| v.bandwidth);
+    let rung = |v: &Variant| {
+        let sound_group = v.audio_group.clone().filter(|g| sounds.contains_key(g));
+        let of_group = sound_group.as_ref().and_then(|g| sounds.get(g));
+        Rung {
+            quality: v.quality(),
+            sound_apart: of_group.is_some_and(|s| s.iter().all(|r| r.listing.is_some())),
+            sound_group,
+            listing: Listing::Playlist(v.location.clone()),
         }
-        Some(())
     };
-    take(usize::from(*avcc.get(5)? & 0x1F), &mut pos)?;
-    let pps = usize::from(*avcc.get(pos)?);
-    pos += 1;
-    take(pps, &mut pos)?;
-    Some(out)
-}
-
-/// The parameter sets of an `avcC` / `hvcC` record as length-prefixed NAL
-/// units (`nal_length_size` bytes each), to send in-band.
-fn parameter_set_nals(codec: &VideoCodec, extra: &[u8], nal_length_size: u8) -> Option<Vec<u8>> {
-    let nals = match codec {
-        VideoCodec::H264 => avcc_parameter_sets(extra)?,
-        VideoCodec::Hevc => crate::bitstream::hevc::HvccConfig::parse(extra)
-            .ok()?
-            .parameter_sets(),
-        _ => return None,
-    };
-    if nals.is_empty() || !(1..=4).contains(&nal_length_size) {
-        return None;
-    }
-    let n = usize::from(nal_length_size);
-    let mut out = Vec::new();
-    for nal in nals {
-        let len = u32::try_from(nal.len()).ok()?;
-        if n < 4 && len >> (8 * n) != 0 {
-            return None;
-        }
-        out.extend_from_slice(&len.to_be_bytes()[4 - n..]);
-        out.extend_from_slice(&nal);
-    }
-    Some(out)
-}
-
-/// Re-prefixes length-prefixed NAL units with `to`-byte lengths.
-fn relength_nals(data: &[u8], from: u8, to: u8) -> Option<Vec<u8>> {
-    let nals = crate::bitstream::split_avcc_nals(data, from).ok()?;
-    let n = usize::from(to);
-    if !(1..=4).contains(&to) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(data.len() + nals.len() * 4);
-    for nal in nals {
-        let len = u32::try_from(nal.len()).ok()?;
-        if n < 4 && len >> (8 * n) != 0 {
-            return None;
-        }
-        out.extend_from_slice(&len.to_be_bytes()[4 - n..]);
-        out.extend_from_slice(nal);
-    }
-    Some(out)
-}
-
-/// The rendition played first: `DEFAULT=YES`, else `AUTOSELECT=YES`, else the first.
-fn default_rendition(renditions: &[Rendition]) -> usize {
-    renditions
-        .iter()
-        .position(|r| r.default)
-        .or_else(|| renditions.iter().position(|r| r.autoselect))
-        .unwrap_or(0)
-}
-
-/// [`AudioTrackInfo`] of rendition `index`, from the codec parameters of
-/// `probe` (a probed rendition). `exact`: `probe` is this rendition's own.
-fn rendition_track(
-    probe: &AudioTrackInfo,
-    r: &Rendition,
-    index: usize,
-    duration: f64,
-    exact: bool,
-) -> AudioTrackInfo {
-    let mut t = probe.clone();
-    t.track_id = RENDITION_TRACK_BASE + index as u32;
-    t.lang = r.language.clone();
-    t.title = r.name.clone();
-    t.default = r.default;
-    t.forced = false;
-    t.duration_secs = duration;
-    if !exact && t.codec == AudioCodec::Aac {
-        if let Some(ch) = r.channels.filter(|&c| c != t.channels && c <= 8) {
-            let object_type = t.extra_data.first().map_or(2, |b| b >> 3);
-            t.channels = ch;
-            t.extra_data = super::make_aac_config(object_type, t.sample_rate, ch);
-        }
-    }
-    t
-}
-
-/// HLS demuxer: plays a variant's media playlist, with a separate audio
-/// rendition when the variant has one, switching variants by throughput.
-pub struct HlsDemuxer {
-    sh: Shared,
-    main: Stream,
-    /// The separate audio rendition being played, if any.
-    audio: Option<Stream>,
-    /// The variant's `#EXT-X-MEDIA:TYPE=AUDIO` group when it has separate
-    /// renditions (empty: audio is muxed into the variant).
-    renditions: Vec<Rendition>,
-    /// Index of the active rendition.
-    rendition: Option<usize>,
-    /// ABR ladder (ascending bandwidth) and the active rung.
-    ladder: Vec<Variant>,
-    variant: Option<usize>,
-    /// Rungs a switch to failed (not tried again).
-    blocked: Vec<bool>,
-    /// The quality change being prepared, if any.
-    pending: Option<PendingSwitch>,
-    abr: Abr,
-    variant_switches: u64,
-    info: MediaInfo,
-    main_peek: Option<Packet>,
-    audio_peek: Option<Packet>,
-    main_done: bool,
-    audio_done: bool,
-    /// Audio packets before this time are dropped (after a rendition switch).
-    audio_floor: Option<f64>,
-    /// End time of the last audio packet handed out.
-    audio_end: Option<f64>,
-    /// Where playback last (re)started: 0 or a seek's video keyframe.
-    start_point: f64,
-}
-
-impl fmt::Debug for HlsDemuxer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HlsDemuxer")
-            .field("host", &self.main.label)
-            .field("segments", &self.main.playlist.segments.len())
-            .field("ended", &self.main.playlist.ended)
-            .field("next_index", &self.main.next_index)
-            .field("renditions", &self.renditions.len())
-            .field("variants", &self.ladder.len())
-            .finish_non_exhaustive()
+    Presentation {
+        label,
+        rungs: master.variants.iter().map(rung).collect(),
+        texts,
+        sounds,
+        duration: None,
     }
 }
 
-impl HlsDemuxer {
-    /// Opens an `http://` / `https://` playlist, sending `headers` on every
-    /// request to its origin (only the public ones elsewhere). The URL and
-    /// header values are never logged.
-    pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Self> {
-        Self::open_url_with(url, headers, None)
+/// Opens an `http://` / `https://` playlist. The headers of `config` go with
+/// every request to its origin (only the public ones elsewhere). The URL and
+/// header values are never logged.
+pub fn open_url(url: &str, config: &HttpConfig) -> Result<SegmentedDemuxer> {
+    let parsed = Url::parse(url).map_err(|_| PlayerError::Network("invalid HLS URL".into()))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(PlayerError::Network(format!(
+            "unsupported URL scheme {:?}",
+            parsed.scheme()
+        )));
     }
-
-    /// [`Self::open_url`] with a cancel token that stops every network wait.
-    pub(crate) fn open_url_with(
-        url: &str,
-        headers: &[(String, String)],
-        cancel: Option<CancelToken>,
-    ) -> Result<Self> {
-        let parsed = Url::parse(url).map_err(|_| PlayerError::Network("invalid HLS URL".into()))?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(PlayerError::Network(format!(
-                "unsupported URL scheme {:?}",
-                parsed.scheme()
-            )));
-        }
-        Self::open_location(Location::Url(parsed), Fetcher::new(headers, cancel))
-    }
-
-    /// Opens a playlist already downloaded from `url` (the final URL after
-    /// redirects: relative URIs resolve against it, and reloads go there).
-    /// `headers` belong to `origin`, the link as given.
-    pub(crate) fn open_url_text(
-        url: Url,
-        origin: &Url,
-        headers: &[(String, String)],
-        cancel: Option<CancelToken>,
-        text: &str,
-    ) -> Result<Self> {
-        let mut fetcher = Fetcher::new(headers, cancel);
-        fetcher.http.set_origin(origin);
-        let loc = Location::Url(url);
-        Self::open_text(loc.clone(), &loc, fetcher, text)
-    }
-
-    /// Opens a local `.m3u8` playlist; segment URIs may be relative paths or URLs.
-    pub fn open_file(path: &Path) -> Result<Self> {
-        Self::open_location(Location::Path(path.to_path_buf()), Fetcher::new(&[], None))
-    }
-
-    fn open_location(loc: Location, mut fetcher: Fetcher) -> Result<Self> {
-        let (text, base) = fetcher.fetch_text(&loc, "playlist", None)?;
-        Self::open_text(loc, &base, fetcher, &text)
-    }
-
-    /// Opens the presentation of playlist `text`, fetched from `loc` and
-    /// found at `base` (after redirects).
-    fn open_text(loc: Location, base: &Location, fetcher: Fetcher, text: &str) -> Result<Self> {
-        let label = loc.label();
-        let mut sh = Shared::new(fetcher);
-        let (media, mut playlist, chosen, ladder, rung) = match parse_playlist(text, base)? {
-            Playlist::Master(variants) => {
-                let v = select_variant(&variants)
-                    .ok_or_else(|| err("HLS master playlist has no variants"))?
-                    .clone();
-                log::info!(
-                    "hls: {} variant(s) on {label}; picked {} bit/s {:?} codecs {:?}",
-                    variants.len(),
-                    v.bandwidth,
-                    v.resolution,
-                    v.codecs
-                );
-                let (ladder, rung) = abr_ladder(&variants, &v);
-                match sh
-                    .fetcher
-                    .load_playlist(&v.location, "variant playlist", None)?
-                {
-                    Playlist::Media(m) => (v.location.clone(), m, Some(v), ladder, Some(rung)),
-                    Playlist::Master(_) => return Err(err("nested HLS master playlists")),
-                }
-            }
-            Playlist::Media(m) => (loc, m, None, Vec::new(), None),
-        };
-        if playlist.segments.is_empty() {
-            return Err(err("HLS playlist has no segments"));
-        }
-        // Live: start near the edge, with that segment at 0 s.
-        let first = if playlist.ended {
-            0
-        } else {
-            rebase_live(&mut playlist, None).0
-        };
-        let first_anchor = (
-            playlist.segments[first].sequence,
-            playlist.segments[first].start,
-        );
-        let mut main = Stream::new(Role::Main, media, playlist, first + 1);
-        main.load_segment(&mut sh, first, None)?;
-        let mut info = main
-            .current
-            .as_ref()
-            .ok_or_else(|| err("HLS segment did not open"))?
-            .info()
-            .clone();
-        let duration = if main.playlist.ended {
-            main.playlist.duration()
-        } else {
-            0.0
-        };
-        info.duration_secs = duration;
-        if let Some(v) = info.video.as_mut() {
-            v.duration_secs = duration;
-            // TS segments say nothing about Dolby Vision unless the PMT has
-            // a DOVI descriptor; the playlist's codec string fills that in.
-            if v.dolby_vision_profile.is_none() {
-                v.dolby_vision_profile = chosen.as_ref().and_then(Variant::dolby_vision_profile);
-            }
-            if v.width == 0 || v.height == 0 {
-                if let Some((w, h)) = chosen.as_ref().and_then(|v| v.resolution) {
-                    (v.width, v.height) = (w, h);
-                }
-            }
-        }
-        for a in info.audio_tracks.iter_mut().chain(info.audio.as_mut()) {
-            a.duration_secs = duration;
-        }
-        main.base_video = info.video.as_ref().map(|v| VideoBase {
-            extra_data: v.extra_data.clone(),
-            nal_length_size: v.nal_length_size,
-        });
-        main.video_id = info.video.as_ref().map(|v| v.track_id);
-        let renditions = chosen
-            .as_ref()
-            .filter(|v| v.has_separate_audio())
-            .map(|v| v.audio_renditions.clone())
-            .unwrap_or_default();
-        let blocked = vec![false; ladder.len()];
-        let mut d = Self {
-            sh,
-            main,
-            audio: None,
-            renditions,
-            rendition: None,
-            ladder,
-            variant: rung,
-            blocked,
-            pending: None,
-            abr: Abr::default(),
-            variant_switches: 0,
-            info,
-            main_peek: None,
-            audio_peek: None,
-            main_done: false,
-            audio_done: false,
-            audio_floor: None,
-            audio_end: None,
-            start_point: 0.0,
-        };
-        if d.renditions.is_empty() {
-            d.main.audio_index = d.muxed_audio_index();
-            d.main.audio_id = d.info.audio.as_ref().map(|a| a.track_id);
-        } else {
-            d.open_renditions(first_anchor)?;
-        }
-        log::info!(
-            "hls: {} segment(s), {} from {}{}",
-            d.main.playlist.segments.len(),
-            if d.main.playlist.ended {
-                format!("{duration:.1} s VOD")
-            } else {
-                "live".to_string()
-            },
-            d.main.label,
-            if d.renditions.is_empty() {
-                String::new()
-            } else {
-                format!(", {} audio rendition(s)", d.renditions.len())
-            }
-        );
-        Ok(d)
-    }
-
-    /// Index of `info.audio` among the muxed audio tracks.
-    fn muxed_audio_index(&self) -> Option<usize> {
-        let a = self.info.audio.as_ref()?;
-        self.info
-            .audio_tracks
-            .iter()
-            .position(|t| t.track_id == a.track_id)
-    }
-
-    /// Lists the variant's audio renditions as tracks and starts the
-    /// default one (its own playlist, or the variant's muxed audio).
-    fn open_renditions(&mut self, anchor: (u64, f64)) -> Result<()> {
-        let pick = default_rendition(&self.renditions);
-        let probe = if self.renditions[pick].location.is_some() {
-            let stream = self.open_rendition_stream(pick, self.start_point, Some(anchor))?;
-            let probe = stream.current.as_ref().and_then(|c| c.info().audio.clone());
-            self.audio = Some(stream);
-            self.main.pass_audio = false;
-            probe.ok_or_else(|| err("HLS audio rendition has no audio track"))?
-        } else {
-            self.main.audio_index = self.muxed_audio_index();
-            self.main.pass_audio = true;
-            self.info
-                .audio
-                .clone()
-                .ok_or_else(|| err("HLS variant has no muxed audio for its default rendition"))?
-        };
-        let duration = self.info.duration_secs;
-        self.info.audio_tracks = self
-            .renditions
-            .iter()
-            .enumerate()
-            .map(|(i, r)| rendition_track(&probe, r, i, duration, i == pick))
-            .collect();
-        let id = RENDITION_TRACK_BASE + pick as u32;
-        self.main.audio_id = Some(id);
-        self.rendition = Some(pick);
-        self.info.audio = Some(self.info.audio_tracks[pick].clone());
-        Ok(())
-    }
-
-    /// Opens rendition `idx`'s playlist positioned at `at` seconds. Live
-    /// playlists line up with `anchor` (`(sequence, start)`) when they list it.
-    fn open_rendition_stream(
-        &mut self,
-        idx: usize,
-        at: f64,
-        anchor: Option<(u64, f64)>,
-    ) -> Result<Stream> {
-        let loc = self.renditions[idx]
-            .location
-            .clone()
-            .ok_or_else(|| err("HLS audio rendition has no playlist"))?;
-        let Playlist::Media(mut pl) =
-            self.sh
-                .fetcher
-                .load_playlist(&loc, "audio playlist", None)?
-        else {
-            return Err(err("HLS audio rendition is a master playlist"));
-        };
-        if pl.segments.is_empty() {
-            return Err(err("HLS audio playlist has no segments"));
-        }
-        let first = if pl.ended {
-            0
-        } else {
-            rebase_live(&mut pl, anchor).0
-        };
-        let mut s = Stream::new(Role::Audio, loc, pl, first + 1);
-        s.audio_index = Some(0);
-        s.audio_id = Some(RENDITION_TRACK_BASE + idx as u32);
-        if at > s.playlist.segments[first].start + 1e-6 {
-            s.seek(&mut self.sh, at)?;
-        } else {
-            s.load_segment(&mut self.sh, first, None)?;
-        }
-        Ok(s)
-    }
-
-    /// The media playlist being played (the active variant's).
-    pub fn playlist(&self) -> &MediaPlaylist {
-        &self.main.playlist
-    }
-
-    /// Variant segments downloaded so far.
-    pub fn segments_fetched(&self) -> u64 {
-        self.main.segments_fetched
-    }
-
-    /// Index of the variant segment being demuxed.
-    pub fn current_segment(&self) -> Option<usize> {
-        self.main.current_index
-    }
-
-    /// Variant segments that came from the background prefetch.
-    pub fn prefetch_hits(&self) -> u64 {
-        self.main.prefetch_hits
-    }
-
-    /// `BANDWIDTH` of the variant being played (master playlists only).
-    pub fn variant_bandwidth(&self) -> Option<u64> {
-        self.variant.map(|i| self.ladder[i].bandwidth)
-    }
-
-    /// ABR variant switches so far.
-    pub fn variant_switches(&self) -> u64 {
-        self.variant_switches
-    }
-
-    /// AES-128 keys downloaded so far (each URI once).
-    pub fn key_fetches(&self) -> u64 {
-        self.sh.key_fetches
-    }
-
-    /// Blocks until the background prefetches are idle or done.
-    #[cfg(test)]
-    fn wait_prefetch_settled(&self) {
-        for s in std::iter::once(&self.main).chain(self.audio.as_ref()) {
-            if let Some(p) = &s.prefetcher {
-                p.wait_settled();
-            }
-        }
-        // The job holds the other handle until it is done.
-        while self
-            .pending
-            .as_ref()
-            .is_some_and(|p| Arc::strong_count(&p.cancel) > 1)
-        {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// Tests: decide ABR switches on this throughput instead of the measured one.
-    #[cfg(test)]
-    fn pin_throughput(&mut self, bps: Option<f64>) {
-        self.abr.pinned_bps = bps;
-    }
-
-    /// The next variant packet, adapting the variant at segment boundaries.
-    fn main_next(&mut self) -> Result<Option<Packet>> {
-        loop {
-            if let Some(p) = self.main.packet_from_current()? {
-                return Ok(Some(p));
-            }
-            self.adapt();
-            if self.main.current.is_some() {
-                continue; // the first segment of another variant
-            }
-            if !self.main.advance(&mut self.sh)? {
-                return Ok(None);
-            }
-        }
-    }
-
-    /// ABR at a segment boundary: feeds the last download into the
-    /// throughput average and switches variants when [`Abr::decide`] says so.
-    /// When the next segment is here already it still plays, and the new
-    /// variant takes over after it: its playlist and first segment download
-    /// meanwhile, so the change does not stop the picture.
-    fn adapt(&mut self) {
-        let stat = self.main.last_stat.take();
-        if let Some(stat) = &stat {
-            self.abr.record(stat.bytes, stat.secs);
-        }
-        if let Some(pending) = self.pending.take() {
-            self.finish_switch(&pending);
-            return;
-        }
-        let Some(stat) = stat else {
-            return;
-        };
-        let at_end =
-            self.main.playlist.ended && self.main.next_index >= self.main.playlist.segments.len();
-        let (Some(cur), Some(codec)) = (self.variant, self.info.video.as_ref().map(|v| &v.codec))
-        else {
-            return;
-        };
-        if self.ladder.len() < 2 || at_end {
-            return;
-        }
-        // Masters without `CODECS` are common: such rungs are taken to be
-        // alike, and the first segment tells (see `check_formats`).
-        let undeclared = |v: &Variant| v.codecs.trim().is_empty();
-        let active = &self.ladder[cur];
-        let choices: Vec<AbrChoice> = self
-            .ladder
-            .iter()
-            .enumerate()
-            .map(|(i, v)| AbrChoice {
-                bandwidth: v.bandwidth,
-                // Same codec and same Dolby Vision profile (or none): the
-                // decoder and the picture path were set up for them.
-                compatible: i == cur
-                    || (!self.blocked[i]
-                        && (v.video_codec().as_ref() == Some(codec)
-                            || (undeclared(v)
-                                && undeclared(active)
-                                && v.resolution.is_some() == active.resolution.is_some()))
-                        && v.dolby_vision_profile() == active.dolby_vision_profile()),
-            })
-            .collect();
-        let slow = stat.retries > 0 || stat.secs > stat.media_secs.max(0.5);
-        let Some(to) = self.abr.decide(&choices, cur, slow) else {
-            return;
-        };
-        if to == cur {
-            return;
-        }
-        let next = self.main.next_index;
-        let r = if !self.main.prefetched(next) {
-            self.switch_variant(to)
-        } else if next + 1 < self.main.playlist.segments.len() {
-            self.start_switch(to, next + 1)
-        } else if self.main.playlist.ended {
-            return; // the last segment is here: nothing left to change
-        } else {
-            self.switch_variant(to)
-        };
-        self.switched(to, r);
-    }
-
-    /// Notes a quality change to rung `to` that failed, so it is not tried again.
-    fn switched(&mut self, to: usize, result: Result<()>) {
-        if let Err(e) = result {
-            log::warn!(
-                "hls: switching to the {} bit/s variant on {} failed ({e}); staying",
-                self.ladder[to].bandwidth,
-                self.main.label
-            );
-            self.blocked[to] = true;
-        }
-    }
-
-    /// Continues playback on ladder rung `to` from the next segment boundary.
-    fn switch_variant(&mut self, to: usize) -> Result<()> {
-        let point = self.switch_point(self.main.next_index)?;
-        let loc = self.ladder[to].location.clone();
-        let Playlist::Media(mut pl) =
-            self.sh
-                .fetcher
-                .load_playlist(&loc, "variant playlist", None)?
-        else {
-            return Err(err("nested HLS master playlists"));
-        };
-        let index = point
-            .place(&mut pl)?
-            .ok_or_else(|| err("variant playlist does not list the next segment"))?;
-        self.enter_variant(to, pl, index, None)
-    }
-
-    /// Prepares the change to ladder rung `to` in the background: segment
-    /// `at` comes from it, the one before still from the active variant.
-    fn start_switch(&mut self, to: usize, at: usize) -> Result<()> {
-        let point = self.switch_point(at)?;
-        let sequence = point.sequence;
-        let loc = self.ladder[to].location.clone();
-        let mut fetcher = self.sh.fetcher.worker_copy();
-        let keys: HashSet<Location> = self.sh.keys.keys().cloned().collect();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let job_cancel = Arc::clone(&cancel);
-        let job = BackgroundFetch::run("variant", move || {
-            prepare_switch(&mut fetcher, &loc, &point, &keys, &job_cancel)
-        });
-        // Its bandwidth goes to the new variant's segment, not to the old one's.
-        self.main.hold_prefetch = true;
-        self.pending = Some(PendingSwitch {
-            to,
-            sequence,
-            cancel,
-            job,
-        });
-        Ok(())
-    }
-
-    /// Takes the prepared quality change at the boundary it was made for.
-    fn finish_switch(&mut self, pending: &PendingSwitch) {
-        self.main.hold_prefetch = false;
-        let next = self.main.playlist.segments.get(self.main.next_index);
-        if next.map(|s| s.sequence) != Some(pending.sequence) {
-            return; // playback jumped elsewhere meanwhile
-        }
-        let cancel = self.sh.fetcher.cancel().cloned();
-        match pending.job.wait(cancel.as_ref()) {
-            Ok(Some(s)) => {
-                let r = self.enter_variant(pending.to, s.playlist, s.index, Some(s.segment));
-                self.switched(pending.to, r);
-            }
-            // A live variant a moment behind: the next boundary decides again.
-            Ok(None) => log::debug!("hls: the variant does not list the next segment yet"),
-            Err(e) => self.switched(pending.to, Err(e)),
-        }
-    }
-
-    /// Forgets a quality change under way (playback goes elsewhere).
-    fn drop_pending_switch(&mut self) {
-        self.pending = None;
-        self.main.hold_prefetch = false;
-    }
-
-    /// Where segment `at` of the active variant starts, for another variant
-    /// to take over there.
-    fn switch_point(&self, at: usize) -> Result<SwitchPoint> {
-        let old = &self.main.playlist;
-        let (start, sequence) = match old.segments.get(at) {
-            Some(s) => (s.start, s.sequence),
-            None => {
-                let l = old
-                    .segments
-                    .last()
-                    .ok_or_else(|| err("empty HLS playlist"))?;
-                (l.start + l.duration, l.sequence + 1)
-            }
-        };
-        let fmp4 = at
-            .checked_sub(1)
-            .and_then(|i| old.segments.get(i))
-            .map(|s| s.init.is_some());
-        Ok(SwitchPoint {
-            start,
-            sequence,
-            ended: old.ended,
-            fmp4,
-        })
-    }
-
-    /// Plays ladder rung `to` from segment `index` of its playlist `pl` on
-    /// (`segment`: that segment, when it is already downloaded). When it does
-    /// not open, or holds what the running decoders do not play, everything
-    /// stays on the active variant.
-    fn enter_variant(
-        &mut self,
-        to: usize,
-        pl: MediaPlaylist,
-        index: usize,
-        segment: Option<PreparedSegment>,
-    ) -> Result<()> {
-        let v = self.ladder[to].clone();
-        let start = pl.segments[index].start;
-        let (media, next, clock) = (
-            self.main.media.clone(),
-            self.main.next_index,
-            self.main.clock,
-        );
-        let old = self
-            .main
-            .replace_playlist(v.location.clone(), pl, index + 1);
-        self.main.prepared = segment.map(|s| (index, s));
-        let opened = self
-            .main
-            .load_segment(&mut self.sh, index, None)
-            .and_then(|()| self.check_formats(&v));
-        if let Err(e) = opened {
-            self.main.replace_playlist(media, old, next);
-            self.main.clock = clock;
-            return Err(e);
-        }
-        self.variant = Some(to);
-        self.variant_switches += 1;
-        log::info!(
-            "hls: switched to the {} bit/s variant {:?} on {} at {start:.2} s",
-            v.bandwidth,
-            v.resolution,
-            self.main.label
-        );
-        Ok(())
-    }
-
-    /// Whether the segment just loaded from variant `v` suits the running
-    /// decoders: a playlist without `CODECS` does not say so beforehand.
-    fn check_formats(&self, v: &Variant) -> Result<()> {
-        let declared = !v.codecs.trim().is_empty();
-        let now = self.main.current.as_ref().map(SegmentDemuxer::info);
-        let video = now.and_then(|i| i.video.as_ref());
-        let same_video = match (&self.info.video, video) {
-            (Some(a), Some(b)) => {
-                a.codec == b.codec && (declared || a.dolby_vision_profile == b.dolby_vision_profile)
-            }
-            // An audio-only variant.
-            _ => declared,
-        };
-        let audio = now.and_then(|i| i.audio_tracks.get(self.main.audio_index?));
-        let same_audio = !self.main.pass_audio
-            || match (&self.info.audio, audio) {
-                // Another rate needs another decoder set-up, which a switch
-                // does not make: the sound would be lost.
-                (Some(a), Some(b)) => {
-                    a.codec == b.codec && (declared || a.sample_rate == b.sample_rate)
-                }
-                _ => true,
-            };
-        if same_video && same_audio {
-            Ok(())
-        } else {
-            Err(err("variant uses other codecs"))
-        }
-    }
-
-    /// Where a new audio rendition picks up: the end of the last audio
-    /// packet handed out, else where playback (re)started.
-    fn audio_resume_point(&self) -> f64 {
-        self.audio_end.unwrap_or(self.start_point)
-    }
-
-    /// Drops a peeked variant packet that is (old) audio.
-    fn drop_peeked_audio(&mut self) {
-        if self
-            .main_peek
-            .as_ref()
-            .is_some_and(|p| p.kind == TrackKind::Audio)
-        {
-            self.main_peek = None;
-        }
-    }
-
-    fn select_rendition(&mut self, idx: usize) -> Result<()> {
-        if self.rendition == Some(idx) {
-            return Ok(());
-        }
-        let at = self.audio_resume_point();
-        if self.renditions[idx].location.is_some() {
-            let anchor = self
-                .audio
-                .as_ref()
-                .and_then(Stream::anchor)
-                .or_else(|| self.main.anchor());
-            let stream = self.open_rendition_stream(idx, at, anchor)?;
-            if let Some(probe) = stream.current.as_ref().and_then(|c| c.info().audio.clone()) {
-                let t = &mut self.info.audio_tracks[idx];
-                t.codec = probe.codec;
-                t.sample_rate = probe.sample_rate;
-                t.channels = probe.channels;
-                t.extra_data = probe.extra_data;
-                t.pcm_format = probe.pcm_format;
-            }
-            self.audio = Some(stream);
-            self.main.pass_audio = false;
-        } else {
-            self.audio = None;
-            self.main.pass_audio = true;
-        }
-        self.main.audio_id = Some(RENDITION_TRACK_BASE + idx as u32);
-        self.audio_peek = None;
-        self.audio_done = false;
-        self.audio_floor = Some(at);
-        self.drop_peeked_audio();
-        self.rendition = Some(idx);
-        self.info.audio = Some(self.info.audio_tracks[idx].clone());
-        Ok(())
-    }
+    let fetcher = Fetcher::new("HLS", &config.headers, config.cancel.clone());
+    open_location(Location::Url(parsed), fetcher, config)
 }
 
-/// The demuxer of the segment being played.
-enum SegmentDemuxer {
-    Ts(Box<TsDemuxer>),
-    /// fMP4 segment; `offset` seconds map container time to playlist time.
-    Mp4 {
-        demux: Box<Mp4Demuxer>,
-        offset: f64,
-    },
-    /// Bare audio frames.
-    Packed(Box<PackedAudio>),
+/// Opens a playlist already downloaded from `url` (the final URL after
+/// redirects: relative URIs resolve against it, and reloads go there), whose
+/// server set `cookies`. The headers belong to `origin`, the link as given.
+pub(crate) fn open_url_text(
+    url: Url,
+    origin: &Url,
+    cookies: Cookies,
+    config: &HttpConfig,
+    text: &str,
+) -> Result<SegmentedDemuxer> {
+    let mut fetcher = Fetcher::new("HLS", &config.headers, config.cancel.clone());
+    fetcher.http.set_origin(origin);
+    fetcher.http.set_cookies(cookies);
+    let from = Location::Url(url);
+    let playlist = parse_playlist(text, &from)?;
+    SegmentedDemuxer::open(
+        film(playlist, from),
+        fetcher,
+        config.stream.clone(),
+        config.memory(),
+    )
 }
 
-impl SegmentDemuxer {
-    fn info(&self) -> &MediaInfo {
-        match self {
-            SegmentDemuxer::Ts(d) => d.info(),
-            SegmentDemuxer::Mp4 { demux, .. } => demux.info(),
-            SegmentDemuxer::Packed(p) => p.info(),
-        }
-    }
-
-    /// Raw 90 kHz timestamp the segment starts at (MPEG-TS and packed audio).
-    fn first_timestamp(&self) -> Option<u64> {
-        match self {
-            SegmentDemuxer::Ts(d) => d.first_timestamp(),
-            SegmentDemuxer::Packed(p) => p.first_timestamp(),
-            SegmentDemuxer::Mp4 { .. } => None,
-        }
-    }
-
-    fn next_packet(&mut self) -> Result<Option<Packet>> {
-        match self {
-            SegmentDemuxer::Ts(d) => d.next_packet(),
-            SegmentDemuxer::Mp4 { demux, offset } => Ok(demux.next_packet()?.map(|p| Packet {
-                pts_secs: p.pts_secs + *offset,
-                dts_secs: p.dts_secs + *offset,
-                ..p
-            })),
-            SegmentDemuxer::Packed(p) => Ok(p.next_packet()),
-        }
-    }
-
-    fn select_audio_track(&mut self, id: u32) -> Result<()> {
-        match self {
-            SegmentDemuxer::Ts(d) => d.select_audio_track(id),
-            SegmentDemuxer::Mp4 { demux, .. } => demux.select_audio_track(id),
-            SegmentDemuxer::Packed(_) => Ok(()),
-        }
-    }
+/// Opens a local `.m3u8` playlist; segment URIs may be relative paths or URLs.
+pub fn open_file(path: &Path) -> Result<SegmentedDemuxer> {
+    let config = HttpConfig::default();
+    let fetcher = Fetcher::new("HLS", &[], None);
+    open_location(Location::Path(path.to_path_buf()), fetcher, &config)
 }
 
-impl Demuxer for HlsDemuxer {
-    fn info(&self) -> &MediaInfo {
-        &self.info
-    }
-
-    /// Variant and rendition packets interleaved by decode time.
-    fn next_packet(&mut self) -> Result<Option<Packet>> {
-        loop {
-            if self.main_peek.is_none() && !self.main_done {
-                self.main_peek = self.main_next()?;
-                self.main_done = self.main_peek.is_none();
-            }
-            if self.audio_peek.is_none() && !self.audio_done {
-                if let Some(a) = self.audio.as_mut() {
-                    self.audio_peek = a.next_packet(&mut self.sh)?;
-                    self.audio_done = self.audio_peek.is_none();
-                }
-            }
-            let take_audio = match (&self.main_peek, &self.audio_peek) {
-                (Some(m), Some(a)) => a.dts_secs < m.dts_secs,
-                (None, Some(_)) => true,
-                _ => false,
-            };
-            let p = if take_audio {
-                self.audio_peek.take()
-            } else {
-                self.main_peek.take()
-            };
-            let Some(p) = p else {
-                return Ok(None);
-            };
-            if p.kind == TrackKind::Audio {
-                if self.audio_floor.is_some_and(|f| p.pts_secs + 1e-3 < f) {
-                    continue;
-                }
-                self.audio_end = Some(p.pts_secs + p.duration_secs);
-            }
-            return Ok(Some(p));
-        }
-    }
-
-    fn seek(&mut self, time_secs: f64) -> Result<()> {
-        if let Some(a) = self.audio.as_mut() {
-            // Download the rendition's segment while the video's is loaded
-            // and scanned for its keyframe. The rendition seeks to that
-            // keyframe's time or earlier, nearly always inside the same
-            // segment; a different one just discards this download.
-            let i = a.playlist.segment_at(time_secs);
-            if !a.holds(i) {
-                a.prefetch(&mut self.sh, i);
-            }
-        }
-        if !self.main.holds(self.main.playlist.segment_at(time_secs)) {
-            self.drop_pending_switch();
-        }
-        self.main.seek(&mut self.sh, time_secs)?;
-        self.main_peek = None;
-        self.audio_peek = None;
-        self.main_done = false;
-        self.audio_done = false;
-        self.audio_floor = None;
-        self.audio_end = None;
-        self.start_point = time_secs;
-        if self.audio.is_some() {
-            // Line the rendition up with the keyframe the video starts on.
-            self.main_peek = self.main_next()?;
-            self.main_done = self.main_peek.is_none();
-            let at = self
-                .main_peek
-                .as_ref()
-                .filter(|p| p.kind == TrackKind::Video)
-                .map_or(time_secs, |p| p.pts_secs.min(time_secs));
-            self.start_point = at;
-            if let Some(a) = self.audio.as_mut() {
-                a.seek(&mut self.sh, at)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn is_live(&self) -> bool {
-        !self.main.playlist.ended
-    }
-
-    fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
-        let idx = self
-            .info
-            .audio_tracks
-            .iter()
-            .position(|a| a.track_id == track_id)
-            .ok_or_else(|| err(format!("no audio track with id {track_id}")))?;
-        if !self.renditions.is_empty() {
-            return self.select_rendition(idx);
-        }
-        let seg_id = self
-            .main
-            .current
-            .as_ref()
-            .and_then(|c| c.info().audio_tracks.get(idx))
-            .map(|a| a.track_id);
-        if let (Some(cur), Some(id)) = (self.main.current.as_mut(), seg_id) {
-            cur.select_audio_track(id)?;
-        }
-        self.main.audio_index = Some(idx);
-        self.main.audio_id = Some(track_id);
-        self.drop_peeked_audio();
-        self.info.audio = Some(self.info.audio_tracks[idx].clone());
-        Ok(())
-    }
+fn open_location(
+    from: Location,
+    mut fetcher: Fetcher,
+    config: &HttpConfig,
+) -> Result<SegmentedDemuxer> {
+    let (text, base) = fetcher.text(&from, "playlist", MAX_PLAYLIST_BYTES, None)?;
+    let playlist = parse_playlist(&text, &base)?;
+    SegmentedDemuxer::open(
+        film(playlist, from),
+        fetcher,
+        config.stream.clone(),
+        config.memory(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demux::quality::{self, StreamHints};
+    use crate::demux::segmented::{aes128, parameter_set_nals, RENDITION_TRACK_BASE};
     use crate::demux::test_util::{h264_aac_args, sample_root};
     use crate::io::test_server::{ServerOptions, TestServer};
-    use crate::{AudioCodec, TrackKind, VideoCodec};
+    use crate::io::CancelToken;
+    use crate::{AudioCodec, Demuxer, Packet, TrackKind, VideoCodec};
+    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     fn url(s: &str) -> Location {
         Location::Url(Url::parse(s).unwrap())
@@ -2997,6 +639,48 @@ mod tests {
             Playlist::Media(m) => m,
             Playlist::Master(_) => panic!("expected a media playlist"),
         }
+    }
+
+    fn master(text: &str, from: &str) -> Master {
+        match parse_playlist(text, &url(from)).unwrap() {
+            Playlist::Master(m) => m,
+            Playlist::Media(_) => panic!("expected a master playlist"),
+        }
+    }
+
+    fn config(headers: &[(String, String)]) -> HttpConfig {
+        HttpConfig {
+            headers: headers.to_vec(),
+            // (Every line will do, unless a test says otherwise.)
+            stream: StreamHints {
+                line_bps: Some(1e9),
+                ..StreamHints::default()
+            },
+            ..HttpConfig::default()
+        }
+    }
+
+    fn open(url: &str, headers: &[(String, String)]) -> Result<SegmentedDemuxer> {
+        open_url(url, &config(headers))
+    }
+
+    fn open_with(url: &str, cancel: &CancelToken) -> Result<SegmentedDemuxer> {
+        open_url(
+            url,
+            &HttpConfig {
+                cancel: Some(cancel.clone()),
+                ..config(&[])
+            },
+        )
+    }
+
+    /// The qualities of a master playlist in the order they are tried, by
+    /// their bandwidth.
+    fn tried(m: Master, hints: &StreamHints) -> Vec<u64> {
+        let film = film(Playlist::Master(m), url("https://h/m.m3u8"));
+        let all: Vec<Quality> = film.rungs.into_iter().map(|r| r.quality).collect();
+        let order = quality::order(&all, hints);
+        order.into_iter().map(|i| all[i].bandwidth).collect()
     }
 
     #[test]
@@ -3026,33 +710,30 @@ mod tests {
             https://cdn.example.com/hi/index.m3u8?token=SECRET\n\
             #EXT-X-STREAM-INF:BANDWIDTH=9000000,CODECS=\"mp4v.20.9\"\n\
             /abs/av1.m3u8\n";
-        let base = url("http://h.example:8080/live/master.m3u8?sig=XYZ");
-        let Playlist::Master(vs) = parse_playlist(text, &base).unwrap() else {
-            panic!("master expected");
-        };
+        let m = master(text, "http://h.example:8080/live/master.m3u8?sig=XYZ");
+        let vs = &m.variants;
         assert_eq!(vs.len(), 3);
         assert_eq!(
             vs[0].location,
             url("http://h.example:8080/live/low/index.m3u8")
         );
-        assert_eq!(vs[2].location, url("http://h.example:8080/abs/av1.m3u8"));
-        assert!(!vs[2].is_playable());
-        let best = select_variant(&vs).unwrap();
-        assert_eq!(best.bandwidth, 2_500_000);
-        assert_eq!(best.resolution, Some((1920, 1080)));
+        assert_eq!(vs[1].resolution, Some((1920, 1080)));
         assert_eq!(
-            best.location,
+            vs[1].location,
             url("https://cdn.example.com/hi/index.m3u8?token=SECRET")
         );
+        assert_eq!(vs[2].location, url("http://h.example:8080/abs/av1.m3u8"));
+        assert!(!vs[2].quality().is_playable());
         // Debug output names the host only.
         let dbg = format!("{vs:?}");
         assert!(
             dbg.contains("cdn.example.com") && !dbg.contains("SECRET") && !dbg.contains("index"),
             "{dbg}"
         );
-        // Without playable variants, the best of the rest.
-        assert_eq!(select_variant(&vs[2..]).unwrap().bandwidth, 9_000_000);
-        assert!(select_variant(&[]).is_none());
+        // What no codec here plays comes last.
+        let hints = StreamHints::default();
+        assert_eq!(tried(m, &hints), [2_500_000, 500_000, 9_000_000]);
+        assert!(tried(Master::default(), &hints).is_empty());
     }
 
     /// Regression: "inf" or "1e30" passed as a target duration, and a live reload then built
@@ -3148,6 +829,20 @@ mod tests {
                 "demux error: SAMPLE-AES / DRM-encrypted HLS streams are not supported"
             );
         }
+        // Regression: a key for other players beside the plain one made the
+        // whole list unplayable.
+        let both = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x1\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"pr\",KEYFORMAT=\"com.microsoft.playready\"\n\
+            #EXTINF:2,\na.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\nb.ts\n";
+        let Playlist::Media(list) = parse_playlist(both, &url("https://h/v.m3u8")).unwrap() else {
+            panic!()
+        };
+        let keys: Vec<_> = list
+            .segments
+            .iter()
+            .map(|s| s.key.as_ref().map(|k| &k.uri))
+            .collect();
+        assert_eq!(keys, [Some(&url("https://h/k")), None]);
         let master = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n";
         assert!(parse_playlist(master, &url("https://h/m.m3u8")).is_err());
         let session = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"k\"\n\
@@ -3187,6 +882,7 @@ mod tests {
         assert_eq!(s[0].init, None, "TS segments before the map");
         let first = InitSection {
             location: url("https://h/a/init.mp4"),
+            mirrors: Vec::new(),
             byte_range: Some(ByteRange {
                 offset: 16,
                 length: 720,
@@ -3203,6 +899,7 @@ mod tests {
             s[3].init.as_deref(),
             Some(&InitSection {
                 location: url("https://cdn.example/b/init2.mp4"),
+                mirrors: Vec::new(),
                 byte_range: None,
                 key: None,
             })
@@ -3233,48 +930,42 @@ mod tests {
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"ext\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio/en.m3u8\"\n\
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"ext\",NAME=\"Italiano\",LANGUAGE=\"it\",URI=\"audio/it.m3u8\"\n\
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"muxed\",NAME=\"Main\",DEFAULT=YES\n\
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"muxed\",NAME=\"Commentary\",URI=\"audio/c.m3u8\"\n\
-            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",URI=\"subs/en.m3u8\"\n";
-        let Playlist::Master(vs) = parse_playlist(text, &url("https://h/m/master.m3u8")).unwrap()
-        else {
-            panic!("master expected");
-        };
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"muxed\",NAME=\"Extra\",CHARACTERISTICS=\"public.accessibility.describes-video\",URI=\"audio/c.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",FORCED=YES,URI=\"subs/en.m3u8\"\n";
+        let m = master(text, "https://h/m/master.m3u8");
         assert!(
-            vs.iter().all(Variant::is_playable),
+            m.variants.iter().all(|v| v.quality().is_playable()),
             "AV1 and VP9 are playable"
         );
-        assert_eq!(vs[0].audio_group.as_deref(), Some("ext"));
-        let names: Vec<&str> = vs[0]
-            .audio_renditions
+        let film = film(Playlist::Master(m), url("https://h/m/master.m3u8"));
+        // By ascending bandwidth.
+        let codecs: Vec<_> = film
+            .rungs
             .iter()
-            .map(|r| r.name.as_str())
+            .map(|r| r.quality.video.clone().unwrap())
             .collect();
-        assert_eq!(names, ["English", "Italiano"]);
-        let en = &vs[0].audio_renditions[0];
-        assert!(en.default && en.language == "en");
-        assert_eq!(en.location, Some(url("https://h/m/audio/en.m3u8")));
-        assert!(vs[0].needs_external_audio());
-        // One rendition of the group is muxed in: the variant plays as is.
-        assert_eq!(vs[1].audio_renditions.len(), 2);
-        assert!(!vs[1].needs_external_audio());
-        assert!(!vs[2].needs_external_audio());
-        assert!(vs[0].has_separate_audio() && vs[1].has_separate_audio());
-        assert!(!vs[2].has_separate_audio());
-        // Separate audio is played: the highest-bandwidth playable variant wins.
-        assert_eq!(select_variant(&vs).unwrap().bandwidth, 8_000_000);
+        assert_eq!(codecs, [VideoCodec::H264, VideoCodec::Vp9, VideoCodec::Av1]);
+        let ext = &film.sounds["ext"];
         assert_eq!(
-            vs.iter().map(Variant::video_codec).collect::<Vec<_>>(),
-            [
-                Some(VideoCodec::Av1),
-                Some(VideoCodec::Vp9),
-                Some(VideoCodec::H264)
-            ]
+            ext.iter()
+                .map(|r| (&*r.name, &*r.language, r.default))
+                .collect::<Vec<_>>(),
+            [("English", "en", true), ("Italiano", "it", false)]
         );
-        // The ABR ladder keeps the same audio group, by bandwidth.
-        let (ladder, at) = abr_ladder(&vs, &vs[2]);
-        assert_eq!((ladder.len(), at), (1, 0));
-        let (ladder, at) = abr_ladder(&vs, &vs[0]);
-        assert_eq!((ladder.len(), at), (1, 0));
+        assert!(ext.iter().all(|r| r.listing.is_some()));
+        assert_eq!(film.rungs[2].sound_group.as_deref(), Some("ext"));
+        assert!(film.rungs[2].sound_apart);
+        // One rendition of the group is muxed in, and one is not the film's
+        // sound but describes its picture.
+        let muxed = &film.sounds["muxed"];
+        assert!(muxed[0].listing.is_none() && !film.rungs[1].sound_apart);
+        assert_eq!(muxed[1].name, "Extra (Audio description)");
+        assert_eq!(film.rungs[0].sound_group, None);
+        assert_eq!(film.texts.len(), 1);
+        assert_eq!(
+            (&*film.texts[0].language, film.texts[0].forced),
+            ("en", true)
+        );
 
         // A missing rendition playlist fails without leaking its URI.
         let only_ext = "#EXTM3U\n\
@@ -3282,7 +973,7 @@ mod tests {
             #EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"avc1.64001f,mp4a.40.2\",AUDIO=\"a\"\n\
             video.m3u8\n";
         let path = crate::demux::test_util::write_temp("only_ext_audio.m3u8", only_ext).unwrap();
-        let e = HlsDemuxer::open_file(&path).unwrap_err().to_string();
+        let e = open_file(&path).unwrap_err().to_string();
         assert!(!e.contains("SECRET"), "{e}");
         let _ = std::fs::remove_file(&path);
     }
@@ -3303,37 +994,29 @@ mod tests {
             p9.m3u8\n\
             #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"dvhe.08.06\"\n\
             dvhe.m3u8\n";
-        let Playlist::Master(vs) = parse_playlist(text, &url("http://h.example/m.m3u8")).unwrap()
-        else {
-            panic!("master expected");
+        let m = master(text, "http://h.example/m.m3u8");
+        let of = |v: &Variant| {
+            let q = v.quality();
+            (q.video, q.dolby_vision, q.ten_bit)
         };
-        assert!(vs.iter().all(Variant::is_playable));
         assert_eq!(
-            vs.iter().map(Variant::video_codec).collect::<Vec<_>>(),
+            m.variants.iter().map(of).collect::<Vec<_>>(),
             [
-                VideoCodec::Hevc,
-                VideoCodec::Hevc,
-                VideoCodec::Hevc,
-                VideoCodec::Av1,
-                VideoCodec::H264,
-                VideoCodec::Hevc
+                (Some(VideoCodec::Hevc), None, true),
+                (Some(VideoCodec::Hevc), Some(5), true),
+                (Some(VideoCodec::Hevc), Some(8), true),
+                (Some(VideoCodec::Av1), Some(10), true),
+                (Some(VideoCodec::H264), Some(9), true),
+                (Some(VideoCodec::Hevc), Some(8), true),
             ]
-            .map(Some)
         );
-        assert_eq!(
-            vs.iter()
-                .map(Variant::dolby_vision_profile)
-                .collect::<Vec<_>>(),
-            [None, Some(5), Some(8), Some(10), Some(9), Some(8)]
-        );
-        assert_eq!(vs[2].supplemental_codecs, "dvh1.08.07/db4h");
+        assert_eq!(m.variants[2].supplemental_codecs, "dvh1.08.07/db4h");
         // DV variants rank by bandwidth like any other.
-        assert_eq!(select_variant(&vs).unwrap().bandwidth, 9_000_000);
-        let (ladder, at) = abr_ladder(&vs, &vs[1]);
-        assert_eq!(
-            (ladder.len(), ladder[at].dolby_vision_profile()),
-            (6, Some(5))
-        );
+        let hints = StreamHints {
+            line_bps: Some(50e6),
+            ..StreamHints::default()
+        };
+        assert_eq!(tried(m, &hints)[0], 9_000_000);
     }
 
     /// A master playlist naming Dolby Vision over a TS segment whose PMT
@@ -3382,7 +1065,7 @@ mod tests {
                 &master,
             )
             .unwrap();
-            let d = HlsDemuxer::open_file(&list).unwrap();
+            let d = open_file(&list).unwrap();
             let v = d.info().video.clone().unwrap();
             assert_eq!((v.codec, v.dolby_vision_profile), (VideoCodec::Hevc, want));
         }
@@ -3543,24 +1226,15 @@ mod tests {
         assert_eq!(local.info(), http.info());
         assert_eq!(collect(&mut *local), all);
 
-        // Seeking fetches only the segment holding the target (plus the
-        // background prefetch of the one after it).
-        let mut d = HlsDemuxer::open_url(&master_url, &headers).unwrap();
+        // Seeking asks for nothing that is here.
+        let mut d = open(&master_url, &headers).unwrap();
         collect(&mut d);
         let want = pl.segment_at(1.5);
         assert!(want > 0);
-        d.wait_prefetch_settled();
         let gets = server.state.gets.load(Ordering::SeqCst);
-        let fetched = d.segments_fetched();
         d.seek(1.5).unwrap();
         assert_eq!(d.current_segment(), Some(want));
-        assert_eq!(d.segments_fetched() - fetched, 1);
-        d.wait_prefetch_settled();
-        assert_eq!(
-            server.state.gets.load(Ordering::SeqCst) - gets,
-            1 + usize::from(want + 1 < pl.segments.len()),
-            "one GET, plus the prefetch"
-        );
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets);
         let rest = collect(&mut d);
         let first = rest.iter().find(|p| p.kind == TrackKind::Video).unwrap();
         assert!(first.is_keyframe);
@@ -3592,8 +1266,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Every segment is loaded once, ahead of the reader, and what was read
+    /// is there for a step back.
     #[test]
-    fn hls_prefetches_next_segment_and_seek_discards_stale() {
+    fn hls_loads_ahead_and_keeps_what_was_read() {
         let Some((dir, text)) = hls_sample("prefetch", &[]) else {
             return;
         };
@@ -3606,68 +1282,55 @@ mod tests {
             ServerOptions::default(),
         );
         let gets = || server.state.gets.load(Ordering::SeqCst);
-
-        // Opening loads segment 0 and prefetches segment 1 in the background.
-        let mut d = HlsDemuxer::open_url(&server.url("/p/media.m3u8?token=PRIVATE"), &[]).unwrap();
-        d.wait_prefetch_settled();
-        assert_eq!(gets(), 3, "playlist, segment 0, prefetched segment 1");
-        assert_eq!((d.segments_fetched(), d.prefetch_hits()), (1, 0));
-
-        // Crossing into segment 1 takes the prefetched copy: no GET for it at
-        // the boundary, only the background prefetch of segment 2 afterwards.
-        while d.current_segment() == Some(0) {
-            d.next_packet().unwrap().expect("segment 0 has packets");
-        }
-        assert_eq!(d.current_segment(), Some(1));
-        assert_eq!((d.segments_fetched(), d.prefetch_hits()), (2, 1));
-        d.wait_prefetch_settled();
-        assert_eq!(gets(), 4, "only segment 2 was fetched");
-
-        // Linear playback to the end is served entirely by the prefetcher.
-        let mut packets = 0;
-        while d.next_packet().unwrap().is_some() {
-            packets += 1;
-        }
-        assert!(packets > 0);
-        d.wait_prefetch_settled();
-        assert_eq!(d.segments_fetched(), n as u64);
-        assert_eq!(d.prefetch_hits(), n as u64 - 1);
-        assert_eq!(gets(), 1 + n, "every segment fetched exactly once");
-
-        // A seek to segment 0 fetches it directly and prefetches segment 1;
-        // a seek to the last segment then discards that stale prefetch.
+        let link = server.url("/p/media.m3u8?token=PRIVATE");
+        let mut d = open(&link, &[]).unwrap();
+        d.settle();
+        assert_eq!(
+            gets(),
+            1 + n,
+            "the playlist and all three seconds of the film"
+        );
+        let reserves = d.reserves();
+        assert!((reserves[0].loaded_to().unwrap() - pl.duration()).abs() < 1e-6);
+        assert!(!reserves[0].is_loading());
+        // A server that no longer answers does not matter.
+        server.state.hang.store(true, Ordering::SeqCst);
+        let all = collect(&mut d);
+        check_continuous(&all, 75);
+        // Back to the start, and near the end, from what is kept.
         d.seek(0.0).unwrap();
-        d.wait_prefetch_settled();
-        assert_eq!(gets(), 1 + n + 2);
-        let hits = d.prefetch_hits();
+        assert_eq!(collect(&mut d), all);
         d.seek(pl.segments[n - 1].start + 0.1).unwrap();
         assert_eq!(d.current_segment(), Some(n - 1));
-        assert_eq!(d.prefetch_hits(), hits, "stale segment 1 not used");
-        d.wait_prefetch_settled();
-        assert_eq!(gets(), 1 + n + 3, "last segment fetched, nothing after it");
-        assert_eq!(d.segments_fetched(), n as u64 + 2);
         let first = d.next_packet().unwrap().unwrap();
         assert!(
             first.pts_secs >= pl.segments[n - 1].start - 0.05,
             "at {}",
             first.pts_secs
         );
+        assert_eq!(gets(), 1 + n);
+        server.state.hang.store(false, Ordering::SeqCst);
 
-        // A seek into the prefetched segment uses it without another GET.
-        d.seek(0.0).unwrap();
-        d.wait_prefetch_settled();
-        let before = gets();
-        d.seek(pl.segments[1].start + 0.01).unwrap();
-        assert_eq!(d.current_segment(), Some(1));
-        assert_eq!(d.prefetch_hits(), hits + 1);
-        d.wait_prefetch_settled();
-        assert_eq!(gets(), before + 1, "only segment 2 was prefetched");
+        // Opened where it was left, nothing before that is asked for.
+        let mut there = config(&[]);
+        there.stream.start_secs = pl.segments[n - 1].start + 0.1;
+        let from = server.state.seen().len();
+        let mut d = open_url(&link, &there).unwrap();
+        d.settle();
+        assert_eq!(d.current_segment(), Some(n - 1));
+        assert_eq!(
+            server.state.seen().len() - from,
+            2,
+            "the playlist and one segment"
+        );
+        // The engine asks for the place once more: no request.
+        d.seek(there.stream.start_secs).unwrap();
+        assert_eq!(d.next_packet().unwrap().unwrap(), first);
+        assert_eq!(server.state.seen().len() - from, 2);
+        // A place that this film does not have: from the start.
+        there.stream.start_secs = 5000.0;
+        assert_eq!(open_url(&link, &there).unwrap().current_segment(), Some(0));
 
-        // Dropping with a prefetch queued stops and joins the thread promptly.
-        d.seek(0.0).unwrap();
-        let t = Instant::now();
-        drop(d);
-        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3685,7 +1348,7 @@ mod tests {
             .windows(2)
             .all(|w| w[0].location == w[1].location));
 
-        let mut local = HlsDemuxer::open_file(&list).unwrap();
+        let mut local = open_file(&list).unwrap();
         let all = collect(&mut local);
         check_continuous(&all, 75);
 
@@ -3722,7 +1385,7 @@ mod tests {
         assert!(pl.segments.len() >= 3, "{text}");
         assert!(pl.segments.iter().all(|s| s.init.is_some()));
 
-        let mut local = HlsDemuxer::open_file(&list).unwrap();
+        let mut local = open_file(&list).unwrap();
         let info = local.info().clone();
         let v = info.video.as_ref().unwrap();
         assert_eq!(
@@ -3748,10 +1411,9 @@ mod tests {
             files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
             ServerOptions::default(),
         );
-        let mut http =
-            HlsDemuxer::open_url(&server.url("/f/media.m3u8?token=PRIVATE"), &[]).unwrap();
+        let mut http = open(&server.url("/f/media.m3u8?token=PRIVATE"), &[]).unwrap();
         assert_eq!(collect(&mut http), all);
-        http.wait_prefetch_settled();
+        http.settle();
         assert_eq!(
             server.state.gets.load(Ordering::SeqCst),
             1 + 1 + pl.segments.len(),
@@ -3814,7 +1476,7 @@ mod tests {
             )],
             ServerOptions::default(),
         );
-        let e = HlsDemuxer::open_url(&server.url("/m/media.m3u8?token=PRIVATE"), &[]).unwrap_err();
+        let e = open(&server.url("/m/media.m3u8?token=PRIVATE"), &[]).unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("404") && msg.contains("segment 0"), "{msg}");
         assert!(!msg.contains("PRIVATE") && !msg.contains("seg0"), "{msg}");
@@ -3879,133 +1541,6 @@ mod tests {
         );
     }
 
-    fn choice(bandwidth: u64, compatible: bool) -> AbrChoice {
-        AbrChoice {
-            bandwidth,
-            compatible,
-        }
-    }
-
-    #[test]
-    fn abr_steps_down_on_low_throughput() {
-        let ladder = [
-            choice(300_000, true),
-            choice(900_000, true),
-            choice(2_000_000, true),
-            choice(5_000_000, true),
-        ];
-        let mut abr = Abr::default();
-        assert_eq!(abr.decide(&ladder, 2, false), None, "no estimate yet");
-        abr.record(150_000, 1.0); // 1.2 Mbit/s
-        assert_eq!(abr.ema_bps, Some(1_200_000.0));
-        // 1.2 Mbit/s < 1.15 x 2 Mbit/s: the best rung it sustains (900k x 1.15).
-        assert_eq!(abr.decide(&ladder, 2, false), Some(1));
-        // Enough for the current rung: stay.
-        assert_eq!(abr.decide(&ladder, 1, false), None);
-        // Nothing lower fits: the lowest.
-        abr.pinned_bps = Some(100_000.0);
-        assert_eq!(abr.decide(&ladder, 3, false), Some(0));
-        assert_eq!(abr.decide(&ladder, 0, false), None, "already lowest");
-        // A retried / slower-than-real-time download steps down despite the average.
-        abr.pinned_bps = Some(10_000_000.0);
-        assert_eq!(abr.decide(&ladder, 2, true), Some(1));
-        // The average moves 30% toward each sample.
-        let mut abr = Abr::default();
-        abr.record(125_000, 1.0);
-        abr.record(250_000, 1.0);
-        assert!((abr.ema_bps.unwrap() - 1_300_000.0).abs() < 1e-6);
-        abr.record(1, 0.0);
-        assert!(abr.ema_bps.unwrap().is_finite());
-    }
-
-    #[test]
-    fn abr_steps_up_after_hysteresis() {
-        let ladder = [
-            choice(300_000, true),
-            choice(900_000, true),
-            choice(2_000_000, true),
-        ];
-        let mut abr = Abr {
-            pinned_bps: Some(3_300_000.0),
-            ..Abr::default()
-        };
-        // Room for 1.6 x 2 Mbit/s: two boundaries in a row before switching.
-        assert_eq!(abr.decide(&ladder, 0, false), None);
-        assert_eq!(abr.decide(&ladder, 0, false), Some(2));
-        // A boundary without room resets the streak.
-        assert_eq!(abr.decide(&ladder, 0, false), None);
-        abr.pinned_bps = Some(1_100_000.0); // stays on 300k, no room for 1.6 x 900k
-        assert_eq!(abr.decide(&ladder, 0, false), None);
-        abr.pinned_bps = Some(3_300_000.0);
-        assert_eq!(abr.decide(&ladder, 0, false), None, "streak restarted");
-        assert_eq!(abr.decide(&ladder, 0, false), Some(2));
-        // Between 1.15x and 1.6x: neither up nor down.
-        abr.pinned_bps = Some(1_200_000.0);
-        for _ in 0..4 {
-            assert_eq!(abr.decide(&ladder, 1, false), None);
-        }
-        // A step down resets the streak too.
-        abr.pinned_bps = Some(5_000_000.0);
-        assert_eq!(abr.decide(&ladder, 1, false), None);
-        abr.pinned_bps = Some(500_000.0);
-        assert_eq!(abr.decide(&ladder, 1, false), Some(0));
-        abr.pinned_bps = Some(5_000_000.0);
-        assert_eq!(abr.decide(&ladder, 1, false), None);
-        assert_eq!(abr.decide(&ladder, 1, false), Some(2));
-    }
-
-    #[test]
-    fn abr_never_crosses_video_codecs() {
-        // 900k and 5M are another codec (e.g. HEVC under an H.264 decoder).
-        let ladder = [
-            choice(300_000, true),
-            choice(900_000, false),
-            choice(2_000_000, true),
-            choice(5_000_000, false),
-        ];
-        let mut abr = Abr {
-            pinned_bps: Some(1_100_000.0),
-            ..Abr::default()
-        };
-        // 900k would fit, but only the compatible 300k is a candidate.
-        assert_eq!(abr.decide(&ladder, 2, false), Some(0));
-        abr.pinned_bps = Some(50_000_000.0);
-        assert_eq!(abr.decide(&ladder, 0, false), None);
-        assert_eq!(abr.decide(&ladder, 0, false), Some(2), "not the 5M rung");
-        assert_eq!(abr.decide(&ladder, 2, false), None);
-        assert_eq!(
-            abr.decide(&ladder, 2, false),
-            None,
-            "nothing compatible above"
-        );
-        let only = [choice(300_000, false), choice(900_000, true)];
-        abr.pinned_bps = Some(1.0);
-        assert_eq!(abr.decide(&only, 1, false), None);
-    }
-
-    #[test]
-    fn parameter_sets_go_in_band() {
-        // avcC: 1 SPS (4 bytes), 1 PPS (2 bytes), 4-byte lengths.
-        let avcc = [
-            1, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 4, 0x67, 1, 2, 3, 1, 0, 2, 0x68, 9,
-        ];
-        assert_eq!(
-            avcc_parameter_sets(&avcc).unwrap(),
-            vec![vec![0x67, 1, 2, 3], vec![0x68, 9]]
-        );
-        assert_eq!(
-            parameter_set_nals(&VideoCodec::H264, &avcc, 2).unwrap(),
-            vec![0, 4, 0x67, 1, 2, 3, 0, 2, 0x68, 9]
-        );
-        assert!(avcc_parameter_sets(&avcc[..10]).is_none());
-        assert!(parameter_set_nals(&VideoCodec::Vp9, &avcc, 4).is_none());
-        assert_eq!(
-            relength_nals(&[0, 0, 0, 2, 0x65, 1, 0, 0, 0, 1, 0x41], 4, 2).unwrap(),
-            vec![0, 2, 0x65, 1, 0, 1, 0x41]
-        );
-        assert!(relength_nals(&[0, 0, 0, 9, 1], 4, 2).is_none());
-    }
-
     /// An AES-128 encrypted H.264 + AAC MPEG-TS rendition made by ffmpeg
     /// (`-hls_key_info_file`); the key URI carries a secret token.
     fn encrypted_ts_sample(
@@ -4068,10 +1603,10 @@ mod tests {
             );
             let headers = vec![("X-Test-Auth".to_string(), "abc".to_string())];
             let list = server.url("/e/media.m3u8?token=PRIVATE");
-            let mut d = HlsDemuxer::open_url(&list, &headers).expect("open encrypted HLS");
+            let mut d = open(&list, &headers).expect("open encrypted HLS");
             let all = collect(&mut d);
             check_continuous(&all, 75);
-            d.wait_prefetch_settled();
+            d.settle();
             // The key is fetched once (with the auth header) for every segment.
             assert_eq!(d.key_fetches(), 1);
             assert_eq!(
@@ -4094,7 +1629,7 @@ mod tests {
                 wrong.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
                 ServerOptions::default(),
             );
-            let e = HlsDemuxer::open_url(&server.url("/e/media.m3u8"), &[]).unwrap_err();
+            let e = open(&server.url("/e/media.m3u8"), &[]).unwrap_err();
             let msg = e.to_string();
             assert!(msg.contains("segment 0"), "{msg}");
             assert!(!msg.contains("SECRET") && !msg.contains("key.bin"), "{msg}");
@@ -4108,7 +1643,7 @@ mod tests {
                 wrong.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
                 ServerOptions::default(),
             );
-            let msg = HlsDemuxer::open_url(&server.url("/e/media.m3u8"), &[])
+            let msg = open(&server.url("/e/media.m3u8"), &[])
                 .unwrap_err()
                 .to_string();
             assert!(msg.contains("15 bytes, expected 16"), "{msg}");
@@ -4131,7 +1666,7 @@ mod tests {
         ) else {
             return;
         };
-        let plain = collect(&mut HlsDemuxer::open_file(&dir.join("media.m3u8")).unwrap());
+        let plain = collect(&mut open_file(&dir.join("media.m3u8")).unwrap());
         check_continuous(&plain, 75);
         let key: [u8; 16] = core::array::from_fn(|i| 0xA0 ^ i as u8);
         let explicit: [u8; 16] = core::array::from_fn(|i| (i * 3) as u8);
@@ -4184,14 +1719,14 @@ mod tests {
         assert!(pl.segments.iter().all(|s| s.key.is_some()));
 
         // Local files and HTTP decrypt to the very same packets.
-        let mut local = HlsDemuxer::open_file(&enc_dir.join("media.m3u8")).unwrap();
+        let mut local = open_file(&enc_dir.join("media.m3u8")).unwrap();
         assert_eq!(collect(&mut local), plain);
         let files = routes(&enc_dir, "/x/");
         let server = TestServer::start(
             files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
             ServerOptions::default(),
         );
-        let mut http = HlsDemuxer::open_url(&server.url("/x/media.m3u8"), &[]).unwrap();
+        let mut http = open(&server.url("/x/media.m3u8"), &[]).unwrap();
         assert_eq!(http.info(), local.info());
         assert_eq!(collect(&mut http), plain);
         assert_eq!(http.key_fetches(), 1);
@@ -4240,13 +1775,13 @@ mod tests {
             return;
         };
         let master = std::fs::read_to_string(dir.join("master.m3u8")).unwrap();
-        let Playlist::Master(vs) =
+        let Playlist::Master(parsed) =
             parse_playlist(&master, &Location::Path(dir.join("master.m3u8"))).unwrap()
         else {
             panic!("master expected: {master}");
         };
-        assert_eq!(vs.len(), 1, "{master}");
-        let rs = &vs[0].audio_renditions;
+        assert_eq!(parsed.variants.len(), 1, "{master}");
+        let rs = &parsed.media;
         assert_eq!(rs.len(), 2, "{master}");
         assert_eq!(
             rs.iter()
@@ -4258,14 +1793,13 @@ mod tests {
                 [("eng", true, ch), ("ita", false, ch)]
             }
         );
-        assert!(vs[0].has_separate_audio());
-        let audio_list = |r: &Rendition| match r.location.as_ref().unwrap() {
+        let audio_list = |r: &Media| match r.location.as_ref().unwrap() {
             Location::Path(p) => p.clone(),
             Location::Url(_) => unreachable!(),
         };
         // Each rendition's audio, played alone.
-        let alone = |r: &Rendition| -> Vec<Vec<u8>> {
-            let mut d = HlsDemuxer::open_file(&audio_list(r)).unwrap();
+        let alone = |r: &Media| -> Vec<Vec<u8>> {
+            let mut d = open_file(&audio_list(r)).unwrap();
             collect(&mut d)
                 .into_iter()
                 .filter(|p| p.kind == TrackKind::Audio)
@@ -4285,7 +1819,7 @@ mod tests {
             opts,
         );
         let headers = vec![("X-Test-Auth".to_string(), "abc".to_string())];
-        let mut d = HlsDemuxer::open_url(&server.url("/r/master.m3u8?token=PRIVATE"), &headers)
+        let mut d = open(&server.url("/r/master.m3u8?token=PRIVATE"), &headers)
             .expect("open separate audio");
         let info = d.info().clone();
         assert_eq!(info.video.as_ref().unwrap().codec, VideoCodec::H264);
@@ -4399,13 +1933,12 @@ mod tests {
         // Choosing Italian right after opening, as the app does (the engine
         // then seeks to where it is): nothing is downloaded twice.
         let from = server.state.seen().len();
-        let mut fresh =
-            HlsDemuxer::open_url(&server.url("/r/master.m3u8?token=PRIVATE"), &headers).unwrap();
-        fresh.wait_prefetch_settled();
+        let mut fresh = open(&server.url("/r/master.m3u8?token=PRIVATE"), &headers).unwrap();
+        fresh.settle();
         fresh.select_audio_track(t1.track_id).unwrap();
-        fresh.wait_prefetch_settled();
+        fresh.settle();
         fresh.seek(0.0).unwrap();
-        fresh.wait_prefetch_settled();
+        fresh.settle();
         let mut paths: Vec<String> = server.state.seen()[from..]
             .iter()
             .map(|q| q.path.clone())
@@ -4431,7 +1964,7 @@ mod tests {
                 fresh.next_packet().unwrap().unwrap();
             }
             fresh.seek(at).unwrap();
-            let mut other = HlsDemuxer::open_url(&server.url("/r/master.m3u8"), &headers).unwrap();
+            let mut other = open(&server.url("/r/master.m3u8"), &headers).unwrap();
             other.select_audio_track(t1.track_id).unwrap();
             // Away and back: the segment is loaded anew.
             other.seek(2.9).unwrap();
@@ -4481,6 +2014,36 @@ mod tests {
         Some((base, master.to_string()))
     }
 
+    /// Memory for one segment ahead and none behind: every step of a test is
+    /// one of the reader.
+    fn tight(url: &str) -> SegmentedDemuxer {
+        let config = HttpConfig {
+            block_size: 1024,
+            max_cached_blocks: 1,
+            ..config(&[])
+        };
+        open_url(url, &config).unwrap()
+    }
+
+    /// Reads until segment `to` is in hand, the loader keeping up.
+    fn read_to(d: &mut SegmentedDemuxer, to: usize) -> Vec<Packet> {
+        let mut all = Vec::new();
+        while d.current_segment() != Some(to) {
+            d.settle();
+            all.push(d.next_packet().unwrap().expect("more segments"));
+        }
+        all
+    }
+
+    /// The rest, the loader keeping up.
+    fn read_on(d: &mut SegmentedDemuxer) -> Vec<Packet> {
+        let next = || {
+            d.settle();
+            d.next_packet().unwrap()
+        };
+        std::iter::from_fn(next).collect()
+    }
+
     #[test]
     fn hls_abr_switches_variants_seamlessly() {
         let Some((dir, master)) = abr_sample("abr") else {
@@ -4495,7 +2058,7 @@ mod tests {
             .unwrap(),
         );
         assert!(lo_pl.segments.len() >= 5);
-        let lo_only = collect(&mut HlsDemuxer::open_file(&lo_list).unwrap());
+        let lo_only = collect(&mut open_file(&lo_list).unwrap());
         let mut files = routes(&dir.join("lo"), "/a/lo/");
         files.extend(routes(&dir.join("hi"), "/a/hi/"));
         files.push(("/a/master.m3u8".into(), master.into_bytes()));
@@ -4506,26 +2069,22 @@ mod tests {
         let url = server.url("/a/master.m3u8?token=PRIVATE");
 
         // Fast loopback: stays on the top H.264 rung (the HEVC one is not a candidate).
-        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
+        let mut d = open(&url, &[]).unwrap();
         assert_eq!(d.variant_bandwidth(), Some(900_000));
-        assert_eq!(d.ladder.len(), 3);
         let fast = collect(&mut d);
         assert_eq!(d.variant_switches(), 0);
         check_continuous(&fast, 150);
 
         // Throughput below 1.15 x 900k: down to 300k. Segment 1 is here
-        // already when the first ends, so it still plays; the low variant
-        // follows with its playlist and first segment downloaded meanwhile.
-        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
+        // already, so it still plays; the low variant follows, its playlist
+        // and first segment downloaded meanwhile.
+        let mut d = tight(&url);
+        d.settle();
         d.pin_throughput(Some(500_000.0));
-        d.wait_prefetch_settled();
         let from = server.state.seen().len();
-        let mut all = Vec::new();
-        while d.current_segment() != Some(1) {
-            all.push(d.next_packet().unwrap().expect("more segments"));
-        }
+        let mut all = read_to(&mut d, 1);
         assert_eq!(d.variant_bandwidth(), Some(900_000));
-        d.wait_prefetch_settled();
+        d.settle();
         // A server that no longer answers does not matter at the boundary.
         server.state.hang.store(true, Ordering::SeqCst);
         let crossing = Instant::now();
@@ -4557,60 +2116,83 @@ mod tests {
         };
         assert_eq!(tail(&all), tail(&lo_only));
         assert_ne!(tail(&fast), tail(&lo_only));
+        // Back over the change: each part in the quality it was played in,
+        // on one timeline.
+        d.seek(0.0).unwrap();
+        let again = collect(&mut d);
+        check_continuous(&again, 150);
 
-        // Up again only after two boundaries with room for 1.6 x 900k.
-        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
+        // Up again only after two segments with room for 1.6 x 900k.
+        let mut d = tight(&url);
+        d.settle();
         d.pin_throughput(Some(100_000.0));
-        let mut all = Vec::new();
-        let pull_until = |d: &mut HlsDemuxer, seg: usize, all: &mut Vec<Packet>| {
-            while d.current_segment() != Some(seg) {
-                d.wait_prefetch_settled();
-                all.push(d.next_packet().unwrap().expect("more segments"));
-            }
-        };
-        pull_until(&mut d, 2, &mut all);
-        assert_eq!(d.variant_bandwidth(), Some(300_000));
+        let mut all = read_to(&mut d, 1);
         d.pin_throughput(Some(10_000_000.0));
-        pull_until(&mut d, 4, &mut all);
-        assert_eq!(d.variant_bandwidth(), Some(300_000), "hysteresis");
-        pull_until(&mut d, 5, &mut all);
+        all.extend(read_to(&mut d, 2));
+        assert_eq!(d.variant_bandwidth(), Some(300_000), "not at once");
+        all.extend(read_on(&mut d));
         assert_eq!(d.variant_bandwidth(), Some(900_000));
         assert_eq!(d.variant_switches(), 2);
-        all.extend(collect(&mut d));
         check_continuous(&all, 150);
-
-        // Seeking after a switch stays on the switched variant's timeline.
-        d.seek(2.5).unwrap();
-        let first = d.next_packet().unwrap().unwrap();
-        assert!(fast.contains(&first), "same packets as the 900k variant");
-
-        // The next segment not being here yet, the change does not wait for it.
-        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
-        d.pin_throughput(Some(500_000.0));
-        d.wait_prefetch_settled();
-        d.main.prefetcher.as_ref().unwrap().discard();
-        let all = collect(&mut d);
-        assert_eq!(d.variant_switches(), 1);
-        check_continuous(&all, 150);
-        assert_eq!(
-            tail(&all),
-            tail(&lo_only),
-            "the low variant from segment 1 or 2 on"
-        );
 
         // A seek away drops a change under way; playback goes on and adapts.
-        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
+        let mut d = tight(&url);
+        d.settle();
         d.pin_throughput(Some(500_000.0));
-        let mut skipped = Vec::new();
-        pull_until(&mut d, 1, &mut skipped);
-        assert!(d.pending.is_some());
+        d.next_packet().unwrap();
+        assert!(d.main.lane.change.is_some());
         d.seek(3.5).unwrap();
-        assert!(d.pending.is_none());
-        let rest = collect(&mut d);
+        let rest = read_on(&mut d);
         assert_eq!(d.variant_bandwidth(), Some(300_000));
         assert!(rest
             .windows(2)
             .all(|w| w[0].kind != w[1].kind || w[1].dts_secs > w[0].dts_secs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The line falls while a segment is under way: it is given up for a
+    /// smaller one, and not waited for.
+    #[test]
+    fn a_segment_that_would_come_too_late_is_given_up() {
+        let Some((dir, master)) = abr_sample("abrlate") else {
+            return;
+        };
+        // The large variant's segments are some 2 MB, for one second.
+        let mut files = routes(&dir.join("lo"), "/l/lo/");
+        for (path, mut data) in routes(&dir.join("hi"), "/l/hi/") {
+            if path.ends_with(".ts") {
+                // (Empty packets: nobody reads them.)
+                let null = [&[0x47, 0x1F, 0xFF, 0x10][..], &[0xFF; 184]].concat();
+                data.extend(null.repeat(10_000));
+            }
+            files.push((path, data));
+        }
+        files.push(("/l/master.m3u8".into(), master.into_bytes()));
+        let options = ServerOptions {
+            ignore_ranges: true,
+            ..ServerOptions::default()
+        };
+        let files = files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+        let server = TestServer::start(files, options);
+        let mut d = tight(&server.url("/l/master.m3u8"));
+        assert_eq!(d.variant_bandwidth(), Some(900_000));
+        // From here on 20 kB a second: a minute and a half for each of them.
+        server.state.bytes_per_sec.store(20_000, Ordering::SeqCst);
+        d.main.lane.loader.clear();
+        let began = Instant::now();
+        let mut all = Vec::new();
+        while d.variant_bandwidth() == Some(900_000) {
+            all.push(d.next_packet().unwrap().expect("more"));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(d.variant_bandwidth(), Some(300_000));
+        server.state.bytes_per_sec.store(0, Ordering::SeqCst);
+        all.extend(collect(&mut d));
+        check_continuous(&all, 150);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4664,12 +2246,16 @@ mod tests {
             files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
             ServerOptions::default(),
         );
-        let mut d = HlsDemuxer::open_url(&server.url("/e/master.m3u8"), &[]).unwrap();
+        let mut d = tight(&server.url("/e/master.m3u8"));
+        d.settle();
         d.pin_throughput(Some(500_000.0));
         let mut all = Vec::new();
         for segment in [1, 2] {
             // Everything the boundary needs is here before it.
-            d.wait_prefetch_settled();
+            for _ in 0..3 {
+                all.push(d.next_packet().unwrap().expect("a packet"));
+                d.settle();
+            }
             server.state.hang.store(true, Ordering::SeqCst);
             let crossing = Instant::now();
             while d.current_segment() != Some(segment) {
@@ -4681,6 +2267,73 @@ mod tests {
         assert_eq!(d.variant_bandwidth(), Some(300_000));
         all.extend(collect(&mut d));
         check_continuous(&all, 150);
+    }
+
+    #[test]
+    fn a_step_down_and_up_again_brings_the_first_quality_s_sets_back() {
+        let mut files = Vec::new();
+        for (sub, size) in [("lo", "80x60"), ("hi", "160x120")] {
+            let args = [
+                "-hls_segment_type",
+                "fmp4",
+                "-hls_fmp4_init_filename",
+                "init.mp4",
+            ];
+            let sized = |a: &str| {
+                a.replace("duration=2", "duration=6")
+                    .replace("size=160x120", &format!("size={size}"))
+            };
+            let name = format!("abrsets{sub}");
+            let Some((dir, text)) = hls_sample_with(&name, &args, "seg%d.m4s", sized) else {
+                return;
+            };
+            for (path, data) in routes(&dir, &format!("/s/{sub}/")) {
+                let list = path.ends_with(".m3u8");
+                files.push((
+                    path,
+                    if list {
+                        text.clone().into_bytes()
+                    } else {
+                        data
+                    },
+                ));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let master = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=80x60\n\
+            lo/media.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=160x120\n\
+            hi/media.m3u8\n";
+        files.push(("/s/master.m3u8".into(), master.as_bytes().to_vec()));
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let mut d = tight(&server.url("/s/master.m3u8"));
+        d.settle();
+        assert_eq!(d.variant_bandwidth(), Some(900_000));
+        let first = d.info().video.as_ref().unwrap().clone();
+        let sets = parameter_set_nals(&first.codec, &first.extra_data, 4).unwrap();
+        d.pin_throughput(Some(100_000.0));
+        let (mut was, mut changes) = (Some(900_000), Vec::new());
+        while let Some(p) = d.next_packet().unwrap() {
+            d.settle();
+            if d.current_segment() == Some(2) {
+                d.pin_throughput(Some(10_000_000.0));
+            }
+            let is = d.variant_bandwidth();
+            if is != was && p.kind == TrackKind::Video && p.is_keyframe {
+                was = is;
+                // (An access unit of 4-byte lengths: the sets come first.)
+                changes.push((is, p.data[4] & 0x1f, p.data.starts_with(&sets)));
+            }
+        }
+        assert_eq!(
+            changes,
+            [(Some(300_000), 7, false), (Some(900_000), 7, true)],
+            "each change brings the sets that its pictures need"
+        );
     }
 
     #[test]
@@ -4731,11 +2384,12 @@ mod tests {
         );
         // Room for the 600k HEVC rung only: refused, and never tried again;
         // the 300k one follows.
-        let mut d = HlsDemuxer::open_url(&server.url("/n/master.m3u8"), &[]).unwrap();
+        let mut d = tight(&server.url("/n/master.m3u8"));
+        d.settle();
         d.pin_throughput(Some(800_000.0));
         let all = collect(&mut d);
         check_continuous(&all, 150);
-        assert_eq!(d.blocked, [false, true, false]);
+        assert_eq!(d.blocked, [None, Some(None), None]);
         assert_eq!(
             (d.variant_switches(), d.variant_bandwidth()),
             (1, Some(300_000))
@@ -4791,83 +2445,13 @@ mod tests {
         assert!(parse_playlist(&follow, &url("https://h.example/l.m3u8")).is_err());
     }
 
-    fn live_list(first: u64, count: u64) -> MediaPlaylist {
-        let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
-        for i in first..first + count {
-            text.push_str(&format!("#EXTINF:2,\ns{i}.ts\n"));
-        }
-        media(parse_playlist(&text, &url("https://h.example/live.m3u8")).unwrap())
-    }
-
-    #[test]
-    fn another_live_variant_takes_over_by_sequence_number() {
-        let point = |sequence| SwitchPoint {
-            start: 40.0,
-            sequence,
-            ended: false,
-            fmp4: Some(false),
-        };
-        let mut pl = live_list(100, 6);
-        assert_eq!(point(103).place(&mut pl).unwrap(), Some(3));
-        assert_eq!(pl.segments[3].start, 40.0);
-        // Not listed yet: no failure, just not now.
-        assert_eq!(point(106).place(&mut live_list(100, 6)).unwrap(), None);
-    }
-
-    #[test]
-    fn live_reloads_follow_on_jump_ahead_and_stay_bounded() {
-        let loc = url("https://h.example/live.m3u8");
-        let mut st = Stream::new(Role::Main, loc, live_list(0, 6), 0);
-        // Follows on: only the new segments, timed after the known ones.
-        assert_eq!(st.merge_live(live_list(3, 6)), 3);
-        let segs = &st.playlist.segments;
-        assert_eq!(segs.len(), 9);
-        assert_eq!(segs[8].sequence, 8);
-        assert!((segs[8].start - 16.0).abs() < 1e-9);
-        assert_eq!(st.reanchor_at, None);
-        // Fell out of the window: the newest segments, with a fresh anchor.
-        st.next_index = 4;
-        assert_eq!(st.merge_live(live_list(40, 6)), LIVE_START_SEGMENTS);
-        assert_eq!(st.next_index, 9);
-        assert_eq!(st.reanchor_at, Some(9));
-        assert_eq!(
-            st.playlist.segments[9].sequence,
-            40 + 6 - LIVE_START_SEGMENTS as u64
-        );
-        // The encoder started over: sequence numbers went back to 0.
-        assert!(st.merge_live(live_list(0, 4)) > 0);
-        let n = st.playlist.segments.len();
-        assert_eq!(st.reanchor_at, Some(n - LIVE_START_SEGMENTS.min(4)));
-        assert_eq!(st.playlist.segments[n - 1].sequence, 3);
-        // Hours of live: the list stays bounded behind the playing segment.
-        let mut seq = 4;
-        for _ in 0..200 {
-            assert_eq!(st.merge_live(live_list(seq, 1)), 1);
-            seq += 1;
-            st.next_index = st.playlist.segments.len() - 1;
-            st.reanchor_at = None;
-            st.trim_live();
-        }
-        assert!(
-            st.playlist.segments.len() <= LIVE_KEEP_BEHIND + LIVE_TRIM_SLACK + 2,
-            "{}",
-            st.playlist.segments.len()
-        );
-        assert_eq!(st.playlist.segments.last().unwrap().sequence, seq - 1);
-        assert_eq!(st.next_index, st.playlist.segments.len() - 1);
-        // Times stay continuous after trimming.
-        for w in st.playlist.segments.windows(2) {
-            assert!((w[1].start - w[0].start - 2.0).abs() < 1e-9);
-        }
-    }
-
     #[test]
     fn redirected_playlist_resolves_segments_and_keeps_secrets_home() {
         let Some((dir, text)) = hls_sample("redir", &["-hls_flags", "single_file"]) else {
             return;
         };
         assert!(text.contains("BYTERANGE"), "{text}");
-        let local = collect(&mut HlsDemuxer::open_file(&dir.join("media.m3u8")).unwrap());
+        let local = collect(&mut open_file(&dir.join("media.m3u8")).unwrap());
         // Relative segment names resolve against the redirected playlist,
         // and a server ignoring Range still yields the byte ranges.
         let mut files = routes(&dir, "/real/");
@@ -4883,7 +2467,7 @@ mod tests {
             },
         );
         let headers = vec![("Authorization".to_string(), "Bearer SECRET".to_string())];
-        let mut d = HlsDemuxer::open_url(&origin.url("/p/media.m3u8"), &headers).unwrap();
+        let mut d = open(&origin.url("/p/media.m3u8"), &headers).unwrap();
         assert_eq!(collect(&mut d), local);
         // Segments on another host do not get the credentials.
         let cdn = TestServer::start(
@@ -4903,7 +2487,7 @@ mod tests {
                 ..ServerOptions::default()
             },
         );
-        let mut d = HlsDemuxer::open_url(&home.url("/list.m3u8"), &headers).unwrap();
+        let mut d = open(&home.url("/list.m3u8"), &headers).unwrap();
         assert_eq!(collect(&mut d), local);
         let seen = cdn.state.seen();
         assert!(!seen.is_empty());
@@ -4924,9 +2508,7 @@ mod tests {
             ServerOptions::default(),
         );
         let cancel = CancelToken::new();
-        let mut d =
-            HlsDemuxer::open_url_with(&server.url("/c/media.m3u8"), &[], Some(cancel.clone()))
-                .unwrap();
+        let mut d = open_with(&server.url("/c/media.m3u8"), &cancel).unwrap();
         d.next_packet().unwrap();
         server.state.hang.store(true, Ordering::SeqCst);
         let reader = std::thread::spawn(move || {
@@ -4952,6 +2534,50 @@ mod tests {
         assert!(dropped < Duration::from_secs(1), "{dropped:?}");
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         server.state.hang.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the next press was heard once all of the segment for the one before it was
+    /// there, however long that took.
+    #[test]
+    fn a_seek_gives_way_to_the_next_press() {
+        let Some((dir, _)) = hls_sample("gives-way", &[]) else {
+            return;
+        };
+        let files = routes(&dir, "/c/");
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let cancel = CancelToken::new();
+        let mut d = open_with(&server.url("/c/media.m3u8"), &cancel).unwrap();
+        d.next_packet().unwrap();
+        server.state.hang.store(true, Ordering::SeqCst);
+        let there = d.info().duration_secs - 0.5;
+        // On the engine's thread.
+        cancel.begin_read(true);
+        cancel.interrupt();
+        let began = Instant::now();
+        assert!(d.seek(there).is_err());
+        assert!(cancel.end_read(), "given up, not failed");
+        assert!(began.elapsed() < Duration::from_millis(1500));
+        // On the one that reads ahead, which the engine wants to seek with.
+        let wanted = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            wanted.take_back(true);
+        });
+        CancelToken::begin_ahead();
+        let began = Instant::now();
+        while d.next_packet().is_ok_and(|p| p.is_some()) {}
+        assert!(CancelToken::end_ahead());
+        assert!(began.elapsed() < Duration::from_millis(1200));
+        cancel.take_back(false);
+        // Nothing is lost by it.
+        server.state.hang.store(false, Ordering::SeqCst);
+        d.seek(there).unwrap();
+        let first = d.next_packet().unwrap().expect("a packet there");
+        assert!(first.pts_secs <= there && first.pts_secs > there - 4.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5030,5 +2656,24 @@ mod tests {
             assert!(home.state.seen()[0].headers.contains_key("x-test-auth"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_playlists_do_not_panic() {
+        let master =
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"en.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=23.976,\
+             CODECS=\"hvc1.1.6.L120.90,mp4a.40.2\",AUDIO=\"a\"\nhi/index.m3u8\n";
+        let media = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n\
+             #EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"800@0\"\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x00000000000000000000000000000001\n\
+             #EXTINF:4.004,\n#EXT-X-BYTERANGE:1000@800\na.mp4\n#EXT-X-DISCONTINUITY\n\
+             #EXTINF:2,\n#EXT-X-BYTERANGE:900\na.mp4\n#EXT-X-ENDLIST\n";
+        let base = url("https://cdn.example.com/film/index.m3u8");
+        for (what, text) in [("master playlist", master), ("media playlist", media)] {
+            crate::robust::hammer(what, text.as_bytes(), |bytes| {
+                parse_playlist(&String::from_utf8_lossy(&bytes), &base).is_ok()
+            });
+        }
     }
 }

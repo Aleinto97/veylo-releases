@@ -34,6 +34,11 @@ pub struct Plan {
     /// Only where Dolby Vision is on (that never comes up without `stops`).
     pub dolby_only: bool,
     pub max_bytes: Option<usize>,
+    /// An error is reported so long after playback began, in the first so
+    /// many pipelines.
+    pub breaks: Option<(f64, usize)>,
+    /// `Load` says no.
+    pub refuses: bool,
 }
 
 /// A picture on the screen: its own time, and how late it was.
@@ -64,6 +69,8 @@ static PLAN: Mutex<Plan> = Mutex::new(Plan {
     stops: None,
     dolby_only: false,
     max_bytes: None,
+    breaks: None,
+    refuses: false,
 });
 static REPORT: Mutex<Option<Report>> = Mutex::new(None);
 /// There is one television.
@@ -145,6 +152,9 @@ impl Player {
             report.loads.push(message.to_owned());
             report.loads.len()
         };
+        if lock(&PLAN).refuses {
+            return false;
+        }
         let pipe = Arc::new(Pipe {
             state: Mutex::new(State {
                 stop: false,
@@ -274,6 +284,8 @@ fn run(pipe: &Pipe, callback: Callback, user: *mut c_void) {
     let ours = !pipe.plan.dolby_only || pipe.dolby;
     let stops = pipe.plan.stops.filter(|s| ours && pipe.load <= s.2);
     let never = pipe.plan.dolby_only && pipe.plan.stops.is_none() && pipe.dolby;
+    let mut breaks = pipe.plan.breaks.filter(|b| pipe.load <= b.1);
+    let mut broken = false;
     let (mut then, mut told, mut shown_at) = (Instant::now(), Instant::now(), None::<Instant>);
     let mut last = None::<i64>;
     let mut s = lock(&pipe.state);
@@ -301,8 +313,14 @@ fn run(pipe: &Pipe, callback: Callback, user: *mut c_void) {
             continue;
         }
         let ran = s.began.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        if breaks.take_if(|b| ran > b.0).is_some() {
+            broken = true;
+            drop(s);
+            tell(9, 0, "{\"errorCode\":100}");
+            s = lock(&pipe.state);
+        }
         let stopped = stops.filter(|p| ran > p.0).map(|p| p.1);
-        if s.playing {
+        if s.playing && !broken {
             let to = s.clock + took;
             s.clock = match s.sound_end.filter(|_| pipe.sound) {
                 Some(end) => to.min(end.max(s.clock)),

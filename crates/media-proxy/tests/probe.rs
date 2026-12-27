@@ -85,6 +85,12 @@ async fn probe_accepts_only_real_film_sized_sources() {
                 "Content-Type: application/vnd.apple.mpegurl\r\n",
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n",
             ),
+            "/moved" => reply("302 Found", "Location: /The Film.mkv#start\r\n", ""),
+            "/The%20Film.mkv" => reply(
+                "206 Partial Content",
+                "Content-Type: video/x-matroska\r\nContent-Range: bytes 0-0/20864945180\r\n",
+                "x",
+            ),
             "/error.html" => reply("200 OK", "Content-Type: text/html\r\n", "<html>nope</html>"),
             _ => reply(
                 "503 Service Unavailable",
@@ -98,13 +104,17 @@ async fn probe_accepts_only_real_film_sized_sources() {
     let probe = |path: &str| {
         let url = format!("{}{path}", upstream.base);
         let p = &p;
-        async move { p.probe(&url, &json!({}), false).await.unwrap() }
+        async move { p.probe(&url, &json!({})).await.unwrap() }
     };
     let film = probe("/film.mkv").await;
     assert_eq!(film["ok"], true);
     assert_eq!(film["bytes"], 20_864_945_180u64);
-    // Plain http test fixture must not populate https-only resolved_url.
+    // It is where its link said.
     assert!(film["resolved_url"].is_null());
+    let moved = probe("/moved").await;
+    assert_eq!(moved["ok"], true, "{moved}");
+    let to = moved["resolved_url"].as_str().unwrap();
+    assert!(to.ends_with("/The%20Film.mkv"), "{to}");
     let uncached = probe("/resolve/uncached").await;
     assert_eq!(uncached["ok"], false);
     assert_eq!(uncached["debrid_status"], "downloading");
@@ -159,7 +169,7 @@ async fn probe_drains_its_answer_so_the_connection_is_reused() {
     });
     let p = MediaProxy::new();
     for _ in 0..3 {
-        let v = p.probe(&url, &json!({}), false).await.unwrap();
+        let v = p.probe(&url, &json!({})).await.unwrap();
         assert_eq!(v["ok"], true, "{v}");
     }
     server.abort();
@@ -172,10 +182,7 @@ async fn upstream_errors_never_carry_the_source_url() {
     let port = closed.local_addr().unwrap().port();
     drop(closed);
     let url = format!("http://127.0.0.1:{port}/debrid-secret-token-1234/film.mkv");
-    let e = MediaProxy::new()
-        .probe(&url, &json!({}), false)
-        .await
-        .unwrap_err();
+    let e = MediaProxy::new().probe(&url, &json!({})).await.unwrap_err();
     let text = format!("{e:#} {e:?}");
     assert!(!text.contains("debrid-secret-token-1234"), "{text}");
 }
@@ -202,7 +209,7 @@ async fn a_checked_link_keeps_its_referer_but_no_secret_on_another_host() {
         "X-Api-Key": "secret",
     });
     let v = MediaProxy::new()
-        .probe(&format!("{}/film", site.base), &headers, false)
+        .probe(&format!("{}/film", site.base), &headers)
         .await
         .unwrap();
     assert_eq!(v["ok"], true, "{v}");
@@ -232,7 +239,7 @@ async fn a_browsers_own_headers_are_left_out() {
         "Referer": "https://site.example/",
     });
     let v = MediaProxy::new()
-        .probe(&format!("{}/film", site.base), &headers, false)
+        .probe(&format!("{}/film", site.base), &headers)
         .await
         .unwrap();
     assert_eq!(v["ok"], true, "{v}");
@@ -246,13 +253,8 @@ async fn a_browsers_own_headers_are_left_out() {
 #[tokio::test]
 async fn unusable_links_and_headers_are_refused_before_any_request() {
     let p = MediaProxy::new();
-    for url in [
-        "http://example.invalid/a",
-        "https://user:pass@example.invalid/a",
-        "file:///etc/passwd",
-        "ftp://example.invalid/a",
-    ] {
-        assert!(p.probe(url, &json!({}), false).await.is_err(), "{url}");
+    for url in ["file:///etc/passwd", "ftp://example.invalid/a", "nonsense"] {
+        assert!(p.probe(url, &json!({})).await.is_err(), "{url}");
     }
     let asked = Arc::new(Mutex::new(0));
     let count = asked.clone();
@@ -268,34 +270,14 @@ async fn unusable_links_and_headers_are_refused_before_any_request() {
         json!({"X-Test":3}),
         json!([]),
     ] {
-        assert!(p.probe(&server.base, &h, false).await.is_err(), "{h}");
+        assert!(p.probe(&server.base, &h).await.is_err(), "{h}");
     }
     assert_eq!(*asked.lock().unwrap(), 0);
 }
 
 #[tokio::test]
-async fn every_redirect_is_held_to_the_same_rules() {
-    for location in [
-        "http://example.invalid/forbidden",
-        "http://user:pass@127.0.0.1/no",
-        "http:////@127.0.0.1/no",
-        "http://@127.0.0.1/no",
-        "http:/127.0.0.1/no",
-        "http:\\\\127.0.0.1\\no",
-        "//user@127.0.0.1/no",
-        "http://127.0.0.1/no#fragment",
-    ] {
-        let server =
-            fixture(move |_| reply("302 Found", &format!("Location: {location}\r\n"), "")).await;
-        let answer = MediaProxy::new()
-            .probe(&server.base, &json!({}), false)
-            .await;
-        assert!(answer.is_err(), "{location}");
-    }
-    // One that never ends is given up.
+async fn a_redirect_that_never_ends_is_given_up() {
     let server = fixture(|_| reply("302 Found", "Location: /again\r\n", "")).await;
-    let answer = MediaProxy::new()
-        .probe(&server.base, &json!({}), false)
-        .await;
+    let answer = MediaProxy::new().probe(&server.base, &json!({})).await;
     assert!(answer.is_err());
 }

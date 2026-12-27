@@ -10,9 +10,12 @@
 //!   the origin (scheme, host and port) of the URL they were configured
 //!   for. Redirects are followed here, by hand, so the same rule holds on
 //!   every hop and for URLs remembered after a redirect.
+//! - Cookies ([`Cookies`]) that a film's servers set go with its later
+//!   requests, by the usual rules, from one redirect to the next too.
 //! - Retries: [`RetryBudget`] gives a failing request exponential backoff
 //!   (or the server's `Retry-After`) within a time budget instead of a
-//!   fixed, short number of tries.
+//!   fixed, short number of tries. A connection that falls silent is given
+//!   up long before its request runs out ([`Patience`]).
 //!
 //! Privacy: nothing here logs a URL or a header value.
 
@@ -20,6 +23,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
@@ -30,18 +34,26 @@ use reqwest::header::{
 use reqwest::{Method, StatusCode};
 use url::Url;
 
+use super::cookies::Cookies;
 use crate::{PlayerError, Result};
 
 /// Longest a cancellable wait goes without looking at its token.
 pub(crate) const POLL: Duration = Duration::from_millis(50);
 /// Redirects followed for one request.
 pub(crate) const MAX_REDIRECTS: usize = 10;
-/// Longest a failing request keeps being retried.
+/// Longest a failing request keeps being retried, from its first failure on.
 pub(crate) const RETRY_BUDGET: Duration = Duration::from_secs(25);
+/// How long a body under way may bring nothing before another connection
+/// takes its place: a line that comes back with another address leaves the
+/// old ones open and dead. Twice as long at each try, to [`MAX_SILENCE`].
+const SILENT_AFTER: Duration = Duration::from_secs(5);
+const MAX_SILENCE: Duration = Duration::from_secs(20);
 /// Longest pause between two attempts (without a `Retry-After`).
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(2);
-/// Longest `Retry-After` honoured.
+/// Longest `Retry-After` waited for: one that asks for more does not answer
+/// now. While a film is being opened another source is there sooner.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+const MAX_RETRY_AFTER_OPENING: Duration = Duration::from_secs(3);
 
 /// Longest a read waits for data once the host's next command waits for the
 /// reader (see [`CancelToken::interrupt`]), and how long one takes before
@@ -64,8 +76,8 @@ pub struct CancelToken {
 /// The engine thread's blocking reads (see [`CancelToken`]).
 #[derive(Default)]
 struct Reads {
-    /// When the read under way began.
-    since: Mutex<Option<Instant>>,
+    /// When the read under way began, and the thread that makes it.
+    since: Mutex<Option<(Instant, ThreadId)>>,
     /// A command waits for the engine thread.
     wanted: AtomicBool,
     /// The read under way was given up for that command.
@@ -108,7 +120,7 @@ impl CancelToken {
             self.reads.wanted.store(false, Ordering::Release);
         }
         self.reads.given_up.store(false, Ordering::Release);
-        *self.since() = Some(Instant::now());
+        *self.since() = Some((Instant::now(), std::thread::current().id()));
     }
 
     /// The read is over; true when it was given up for a command: the
@@ -120,10 +132,17 @@ impl CancelToken {
 
     /// Whether the engine thread has sat in one read for [`READ_STALL`].
     pub(crate) fn read_stalled(&self) -> bool {
-        self.since().is_some_and(|t| t.elapsed() >= READ_STALL)
+        self.since().is_some_and(|(t, _)| t.elapsed() >= READ_STALL)
     }
 
-    fn since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+    /// The read under way is made on this thread. (Another may use the same token meanwhile: a
+    /// source being opened again.)
+    fn reading_here(&self) -> bool {
+        let here = std::thread::current().id();
+        self.since().is_some_and(|(_, reader)| reader == here)
+    }
+
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<(Instant, ThreadId)>> {
         self.reads.since.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -152,18 +171,28 @@ impl CancelToken {
 
     /// Whether a wait for data that began at `since` gives up now for a
     /// waiting command. Only while the engine reads (not while it opens a
-    /// source), and never for a wait short of [`READ_STALL`].
+    /// source), and never for a wait short of [`READ_STALL`]; what follows
+    /// in a read that was given up gives way at once.
     pub(crate) fn gives_way(&self, since: Instant) -> bool {
         if AHEAD.get().is_some() {
             return self.taken_back();
         }
-        let yes = self.reads.wanted.load(Ordering::Acquire)
-            && since.elapsed() >= READ_STALL
-            && self.since().is_some();
+        if !self.reading_here() {
+            return false;
+        }
+        let yes = self.reads.given_up.load(Ordering::Acquire)
+            || self.reads.wanted.load(Ordering::Acquire) && since.elapsed() >= READ_STALL;
         if yes {
             self.reads.given_up.store(true, Ordering::Release);
         }
         yes
+    }
+
+    /// Whether the read this thread makes was given up: what failed in it
+    /// says nothing about the source.
+    pub(crate) fn given_up(&self) -> bool {
+        AHEAD.get() == Some(true)
+            || self.reading_here() && self.reads.given_up.load(Ordering::Acquire)
     }
 
     /// Whether this thread reads ahead and the engine wants the source: its
@@ -181,6 +210,14 @@ impl CancelToken {
     pub(crate) fn limit_answers(&self, limit: Option<Duration>) {
         let ms = limit.map_or(0, |l| u64::try_from(l.as_millis()).unwrap_or(u64::MAX));
         self.reads.answer_limit_ms.store(ms, Ordering::Release);
+    }
+
+    /// Longest `Retry-After` worth waiting for now.
+    fn longest_pause(&self) -> Duration {
+        match self.answer_limit() {
+            Some(_) => MAX_RETRY_AFTER_OPENING,
+            None => MAX_RETRY_AFTER,
+        }
     }
 
     fn answer_limit(&self) -> Option<Duration> {
@@ -221,6 +258,12 @@ impl Unanswered {
     }
 }
 
+/// Whether a server that asks for a pause of `asked` is worth it.
+pub(crate) fn worth_waiting(asked: Option<Duration>, cancel: Option<&CancelToken>) -> bool {
+    let most = cancel.map_or(MAX_RETRY_AFTER, CancelToken::longest_pause);
+    asked.is_none_or(|a| a <= most)
+}
+
 /// Whether an optional token is cancelled.
 pub(crate) fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
     cancel.is_some_and(CancelToken::is_cancelled)
@@ -254,7 +297,10 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    interruptible_until(cancel, what, || None, f)
+    match cancel {
+        None => f(),
+        cancel => interruptible_until(cancel, what, || None, f),
+    }
 }
 
 /// [`interruptible`], also given up on once `give_up` returns an error.
@@ -268,10 +314,9 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    let Some(cancel) = cancel else {
-        return f();
-    };
-    if cancel.is_cancelled() || cancel.taken_back() {
+    let began = Instant::now();
+    let over = || cancel.is_some_and(|c| c.is_cancelled() || c.gives_way(began));
+    if over() {
         return Err(cancelled(what));
     }
     // Kept here too, so the work still runs (inline) without a thread.
@@ -297,7 +342,7 @@ where
         match rx.recv_timeout(POLL) {
             Ok(r) => return r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_cancelled() || cancel.taken_back() {
+                if over() {
                     return Err(cancelled(what));
                 }
                 if let Some(e) = give_up() {
@@ -370,6 +415,7 @@ pub(crate) enum SendError {
 /// [`headers_for`]) plus `extra` (e.g. `Range`), following redirects by
 /// hand (the shared clients follow none). `unanswered` knows since when each
 /// hop waits for its answer. Returns the final response and its URL.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send(
     client: &Client,
     method: Method,
@@ -377,14 +423,15 @@ pub(crate) fn send(
     origin: &Url,
     headers: &HeaderMap,
     extra: &[(HeaderName, HeaderValue)],
+    cookies: &Cookies,
     unanswered: &Unanswered,
 ) -> std::result::Result<(Response, Url), SendError> {
     let mut url = url;
     let mut method = method;
     for _ in 0..=MAX_REDIRECTS {
-        let mut req = client
-            .request(method.clone(), url.clone())
-            .headers(headers_for(headers, origin, &url));
+        let mut own = headers_for(headers, origin, &url);
+        cookies.add_to(&mut own, &url);
+        let mut req = client.request(method.clone(), url.clone()).headers(own);
         for (name, value) in extra {
             req = req.header(name.clone(), value.clone());
         }
@@ -392,6 +439,7 @@ pub(crate) fn send(
         let resp = req.send();
         unanswered.set(None);
         let resp = resp.map_err(SendError::Transport)?;
+        cookies.note(&url, resp.headers());
         let status = resp.status();
         let redirect = matches!(
             status,
@@ -404,19 +452,20 @@ pub(crate) fn send(
         if !redirect {
             return Ok((resp, url));
         }
+        // (Some write it in plain UTF-8, which is no `str` to the header.)
         let next = resp
             .headers()
             .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
             .and_then(|l| url.join(l.trim()).ok())
             .ok_or_else(|| {
                 SendError::Redirect(format!("HTTP {status} without a usable Location"))
             })?;
-        if next.scheme() != "http" && next.scheme() != "https" {
-            return Err(SendError::Redirect(format!(
-                "redirect to unsupported scheme {:?}",
-                next.scheme()
-            )));
+        if !veylo_http::may_lead(&url, &next) {
+            return Err(SendError::Redirect(match next.scheme() {
+                "http" | "https" => "redirect from the internet into the home network".into(),
+                other => format!("redirect to unsupported scheme {other:?}"),
+            }));
         }
         if status == StatusCode::SEE_OTHER && method != Method::HEAD {
             method = Method::GET;
@@ -426,7 +475,7 @@ pub(crate) fn send(
     Err(SendError::Redirect("too many redirects".into()))
 }
 
-/// The server's `Retry-After` in seconds (dates are ignored), capped.
+/// The server's `Retry-After` in seconds (dates are ignored).
 pub(crate) fn retry_after(resp: &Response) -> Option<Duration> {
     let secs: u64 = resp
         .headers()
@@ -436,7 +485,7 @@ pub(crate) fn retry_after(resp: &Response) -> Option<Duration> {
         .trim()
         .parse()
         .ok()?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+    Some(Duration::from_secs(secs))
 }
 
 /// Exponential backoff: 100 ms, 200 ms, ... at most [`MAX_BACKOFF`].
@@ -459,16 +508,18 @@ pub(crate) fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
 /// Retries of one request within a time budget.
 #[derive(Debug)]
 pub(crate) struct RetryBudget {
-    started: Instant,
+    /// When it failed first.
+    failing: Option<Instant>,
     budget: Duration,
     tries: u32,
 }
 
 impl RetryBudget {
-    /// A budget that starts now (with the first attempt).
+    /// A budget that starts with the first failure: an attempt may wait
+    /// longer for its answer than all of it.
     pub(crate) fn new(budget: Duration) -> Self {
         Self {
-            started: Instant::now(),
+            failing: None,
             budget,
             tries: 0,
         }
@@ -478,7 +529,8 @@ impl RetryBudget {
     /// `Retry-After`), or `None` when it would end past the budget.
     pub(crate) fn next(&mut self, hint: Option<Duration>) -> Option<Duration> {
         let wait = hint.map_or_else(|| backoff(self.tries), |h| h.max(backoff(0)));
-        if self.started.elapsed() + wait > self.budget {
+        let failing = *self.failing.get_or_insert_with(Instant::now);
+        if failing.elapsed() + wait > self.budget {
             return None;
         }
         self.tries += 1;
@@ -497,15 +549,6 @@ fn host_label(url: &Url) -> String {
     match url.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
-    }
-}
-
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
     }
 }
 
@@ -534,10 +577,116 @@ pub(crate) fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
     Ok(map)
 }
 
+/// A download under way, as other threads see it.
+#[derive(Debug, Default)]
+pub(crate) struct Download {
+    stop: AtomicBool,
+    /// Ends with this one.
+    with: Option<Arc<Download>>,
+    /// Bytes of the body here, and those announced (0: none were).
+    got: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Download {
+    /// One that is made for `other`: it ends when that is stopped.
+    pub(crate) fn beside(other: &Arc<Download>) -> Self {
+        Self {
+            with: Some(Arc::clone(other)),
+            ..Self::default()
+        }
+    }
+
+    /// Ends it: nobody wants it any more.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.with.as_ref().is_some_and(|w| w.is_stopped())
+    }
+
+    /// Bytes here, and in all when the server said so.
+    pub(crate) fn progress(&self) -> (u64, Option<u64>) {
+        let total = self.total.load(Ordering::Relaxed);
+        (
+            self.got.load(Ordering::Relaxed),
+            (total > 0).then_some(total),
+        )
+    }
+
+    fn begin(&self, total: Option<u64>) {
+        self.got.store(0, Ordering::Relaxed);
+        self.total.store(total.unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
+/// What one attempt of a download waits for, and since when.
+struct Patience {
+    /// The answer has begun.
+    answered: AtomicBool,
+    /// When something came last.
+    heard: Mutex<Instant>,
+}
+
+impl Patience {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            answered: AtomicBool::new(false),
+            heard: Mutex::new(Instant::now()),
+        })
+    }
+
+    fn heard(&self) {
+        *self.heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// Whether nothing came for longer than `answer` (before it answers) or
+    /// `body` (from then on).
+    fn is_over(&self, answer: Duration, body: Duration) -> bool {
+        let limit = match self.answered.load(Ordering::Acquire) {
+            false => answer,
+            true => body,
+        };
+        self.heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+            >= limit
+    }
+}
+
+/// What a body is read by: who may stop it, and who watches.
+#[derive(Clone)]
+struct Watch {
+    job: Arc<Download>,
+    cancel: Option<CancelToken>,
+    patience: Arc<Patience>,
+    /// The attempt was given up: another one is made in its place.
+    given_up: Arc<AtomicBool>,
+}
+
+impl Watch {
+    fn stopped(&self) -> bool {
+        let given_up = self.given_up.load(Ordering::Acquire);
+        given_up || self.job.is_stopped() || is_cancelled(self.cancel.as_ref())
+    }
+
+    fn came(&self, bytes: usize) {
+        // (One that was given up may still bring something.)
+        if !self.given_up.load(Ordering::Acquire) {
+            self.job.got.fetch_add(bytes as u64, Ordering::Relaxed);
+            self.patience.heard();
+        }
+    }
+}
+
 /// Outcome of one failed [`HttpGetter`] attempt.
 enum GetFailure {
     /// Worth retrying; with the server's `Retry-After` when it sent one.
     Transient(String, Option<Duration>),
+    /// Nothing came for so long: the connection is taken for dead.
+    Silent(Duration),
     Fatal(String),
 }
 
@@ -570,7 +719,7 @@ const PREALLOC_CAP: u64 = 64 << 20;
 fn read_limited(
     resp: &mut Response,
     limit: u64,
-    stop: &dyn Fn() -> bool,
+    watch: &Watch,
 ) -> std::result::Result<Vec<u8>, GetFailure> {
     // The announced length sizes the buffer once instead of growing it by
     // doubling (and copying) through a multi-megabyte segment. It is only a
@@ -579,7 +728,8 @@ fn read_limited(
         .content_length()
         .map_or(0, |n| n.min(limit).min(PREALLOC_CAP));
     let mut body = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
-    read_into(resp, limit.saturating_add(1), &mut body, stop)?;
+    watch.job.begin(resp.content_length());
+    read_into(resp, limit.saturating_add(1), &mut body, watch)?;
     if body.len() as u64 > limit {
         return Err(GetFailure::Fatal(format!(
             "response larger than {limit} bytes"
@@ -593,17 +743,20 @@ fn read_into(
     resp: &mut Response,
     max: u64,
     body: &mut Vec<u8>,
-    stop: &dyn Fn() -> bool,
+    watch: &Watch,
 ) -> std::result::Result<(), GetFailure> {
     let mut reader = std::io::Read::take(resp, max);
     let mut chunk = vec![0u8; 64 << 10];
     loop {
-        if stop() {
+        if watch.stopped() {
             return Err(GetFailure::Fatal(CANCELLED.into()));
         }
         match std::io::Read::read(&mut reader, &mut chunk) {
             Ok(0) => return Ok(()),
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                watch.came(n);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
                 return Err(GetFailure::Transient(
@@ -620,10 +773,11 @@ fn read_into(
 fn read_exact_len(
     resp: &mut Response,
     length: u64,
-    stop: &dyn Fn() -> bool,
+    watch: &Watch,
 ) -> std::result::Result<Vec<u8>, GetFailure> {
     let mut body = Vec::with_capacity(usize::try_from(length.min(PREALLOC_CAP)).unwrap_or(0));
-    read_into(resp, length, &mut body, stop)?;
+    watch.job.begin(Some(length));
+    read_into(resp, length, &mut body, watch)?;
     if (body.len() as u64) < length {
         return Err(GetFailure::Transient(
             format!("body ended after {} of {length} bytes", body.len()),
@@ -638,17 +792,20 @@ fn read_exact_len(
 fn skip_body(
     resp: &mut Response,
     mut n: u64,
-    stop: &dyn Fn() -> bool,
+    watch: &Watch,
 ) -> std::result::Result<(), GetFailure> {
     let mut chunk = vec![0u8; 64 << 10];
     while n > 0 {
-        if stop() {
+        if watch.stopped() {
             return Err(GetFailure::Fatal(CANCELLED.into()));
         }
         let want = usize::try_from(n.min(chunk.len() as u64)).unwrap_or(chunk.len());
         match std::io::Read::read(resp, &mut chunk[..want]) {
             Ok(0) => return Err(GetFailure::Fatal("byte range outside the resource".into())),
-            Ok(got) => n -= got as u64,
+            Ok(got) => {
+                n -= got as u64;
+                watch.patience.heard();
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
                 return Err(GetFailure::Transient(
@@ -663,13 +820,15 @@ fn skip_body(
 
 /// Whole-resource (or byte-range) downloads for playlist and manifest
 /// based sources (HLS, DASH): the shared pooled client, the configured
-/// headers scoped to the presentation's origin, redirects followed by hand,
-/// retries within [`RETRY_BUDGET`] (backoff, `Retry-After`, a fresh
-/// connection pool after repeated failures) and cancellation.
+/// headers scoped to the presentation's origin, its cookies, redirects
+/// followed by hand, retries within [`RETRY_BUDGET`] (backoff,
+/// `Retry-After`, a fresh connection pool after a silence or repeated
+/// failures) and cancellation.
 #[derive(Clone)]
 pub(crate) struct HttpGetter {
     pairs: Vec<(String, String)>,
     headers: Option<HeaderMap>,
+    cookies: Cookies,
     /// The presentation's own URL: credential headers go only to its
     /// origin (see [`headers_for`]).
     origin: Option<Url>,
@@ -678,6 +837,10 @@ pub(crate) struct HttpGetter {
     loopback: bool,
     timeout: Duration,
     budget: Duration,
+    silent_after: Duration,
+    /// The slowest answer so far: another one that takes much longer is
+    /// not on its way any more.
+    slowest: Option<Duration>,
     cancel: Option<CancelToken>,
     unanswered: Unanswered,
     /// Retries the last download needed (a slow-network hint).
@@ -693,21 +856,38 @@ impl HttpGetter {
         Self {
             pairs: headers.to_vec(),
             headers: None,
+            cookies: Cookies::default(),
             origin: None,
             client: None,
             client_gen: 0,
             loopback: false,
             timeout,
             budget: RETRY_BUDGET,
+            silent_after: SILENT_AFTER,
+            slowest: None,
             cancel,
             unanswered: Unanswered::default(),
             last_retries: 0,
         }
     }
 
+    /// Whether what fails is asked for again, or there is another place to ask.
+    pub(crate) fn be_patient(&mut self, patient: bool) {
+        self.budget = if patient {
+            RETRY_BUDGET
+        } else {
+            Duration::ZERO
+        };
+    }
+
     /// The presentation's origin, unless the first download already set it.
     pub(crate) fn set_origin(&mut self, url: &Url) {
         self.origin.get_or_insert_with(|| url.clone());
+    }
+
+    /// The cookies its playlist came with, when that was read elsewhere.
+    pub(crate) fn set_cookies(&mut self, cookies: Cookies) {
+        self.cookies = cookies;
     }
 
     pub(crate) fn cancel_token(&self) -> Option<&CancelToken> {
@@ -718,16 +898,19 @@ impl HttpGetter {
         is_cancelled(self.cancel.as_ref())
     }
 
-    /// Whether a download should stop: its own `job` flag, or the whole
-    /// presentation's token.
-    fn stopped(&self, job: Option<&AtomicBool>) -> bool {
-        job.is_some_and(|c| c.load(Ordering::Acquire)) || self.cancelled()
+    /// Whether the read this thread makes was given up (see
+    /// [`CancelToken::given_up`]).
+    pub(crate) fn given_up(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::given_up)
     }
 
     /// Sleeps for `wait`; false when `job` or the presentation was
-    /// cancelled meanwhile.
-    pub(crate) fn sleep(&self, wait: Duration, job: Option<&AtomicBool>) -> bool {
-        sleep_unless(wait, || self.stopped(job))
+    /// cancelled meanwhile, or the engine wants this thread.
+    pub(crate) fn sleep(&self, wait: Duration, job: Option<&Download>) -> bool {
+        let began = Instant::now();
+        let wanted = || self.cancel.as_ref().is_some_and(|c| c.gives_way(began));
+        let stopped = || job.is_some_and(Download::is_stopped) || self.cancelled();
+        sleep_unless(wait, || stopped() || wanted())
     }
 
     /// The process-wide client for `url`'s kind (the first URL also sets
@@ -737,12 +920,9 @@ impl HttpGetter {
             return Ok(c.clone());
         }
         let headers = build_headers(&self.pairs)?;
-        let loopback = is_loopback(url);
-        let (client, generation) =
-            super::http::shared_client(loopback, self.timeout).map_err(|e| {
-                let (GetFailure::Transient(m, _) | GetFailure::Fatal(m)) = describe(e);
-                PlayerError::Network(format!("HTTP client setup: {m}"))
-            })?;
+        let loopback = veylo_http::is_here(url);
+        let (client, generation) = super::http::shared_client(loopback, self.timeout)
+            .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", e.without_url())))?;
         self.headers = Some(headers);
         self.set_origin(url);
         self.loopback = loopback;
@@ -760,188 +940,237 @@ impl HttpGetter {
         }
     }
 
-    /// [`Self::get`] on a helper thread when there is a cancel token, so a
-    /// cancel does not wait for a stalled read.
-    pub(crate) fn get_interruptible(
-        &mut self,
-        url: &Url,
-        range: Option<(u64, u64)>,
-        limit: u64,
-        what: &str,
-    ) -> Result<(Vec<u8>, Url)> {
-        if self.cancel.is_none() {
-            return self.get(url, range, limit, what, None);
-        }
-        self.client(url)?;
-        let mut worker = self.clone();
-        worker.unanswered = Unanswered::default();
-        let unanswered = worker.unanswered.clone();
-        // Tells the download it was given up on, so it does not go on trying.
-        let job = Arc::new(AtomicBool::new(false));
-        let worker_job = Arc::clone(&job);
-        let give_up = || {
-            let e = unanswered.too_long(self.cancel.as_ref(), what)?;
-            job.store(true, Ordering::Release);
-            Some(e)
-        };
-        let (url, what_owned) = (url.clone(), what.to_string());
-        let token = self.cancel.clone();
-        let fetch = move || {
-            let r = worker.get(&url, range, limit, &what_owned, Some(&*worker_job));
-            r.map(|(b, u)| (b, u, worker.last_retries))
-        };
-        let (bytes, final_url, retries) =
-            interruptible_until(token.as_ref(), what, give_up, fetch)?;
-        self.last_retries = retries;
-        Ok((bytes, final_url))
+    /// Longest waits of attempt `tries` for an answer, and for more of a body.
+    fn patience(&self, tries: u32) -> (Duration, Duration) {
+        let body = self.silent_after * (1 << tries.min(4));
+        // (The first one says nothing yet of what this server takes.)
+        let answer = self.slowest.map_or(self.timeout, |s| (s * 4).max(body));
+        (
+            answer.min(self.timeout),
+            body.min(MAX_SILENCE.max(self.silent_after)),
+        )
     }
 
     /// Downloads `url` (`range`: `(offset, length)` bytes of it), at most
     /// `limit` bytes, retrying transient failures within the budget.
     /// Returns the bytes and the final URL after redirects. `what` names
-    /// the download in errors (with the host, never the URL).
+    /// the download in errors (with the host, never the URL). The work is
+    /// done on a thread of its own, so that a cancel (or `job`) does not
+    /// wait for a stalled read.
     pub(crate) fn get(
         &mut self,
         url: &Url,
         range: Option<(u64, u64)>,
         limit: u64,
         what: &str,
-        job: Option<&AtomicBool>,
+        job: Option<&Arc<Download>>,
     ) -> Result<(Vec<u8>, Url)> {
         self.last_retries = 0;
         let label = host_label(url);
+        let job = job.cloned().unwrap_or_default();
         let mut budget = RetryBudget::new(self.budget);
         loop {
-            if self.stopped(job) {
+            if job.is_stopped() || self.cancelled() {
                 return Err(cancelled(what));
             }
             let client = self.client(url)?;
-            let stop = || self.stopped(job);
-            let failure = match self.try_get(&client, url, range, limit, &stop) {
-                Ok(r) => return Ok(r),
-                Err(f) => f,
-            };
-            match failure {
-                GetFailure::Transient(msg, hint) if !stop() => match budget.next(hint) {
-                    Some(wait) => {
-                        log::warn!(
-                            "net: {what} from {label} failed ({msg}); retry {} in {wait:?}",
-                            budget.tries()
-                        );
-                        if budget.tries() >= 2 {
-                            self.reset_client();
-                        }
-                        self.last_retries = budget.tries();
-                        if !self.sleep(wait, job) {
-                            return Err(cancelled(what));
-                        }
-                    }
-                    None => {
-                        return Err(PlayerError::Network(format!("{what} from {label}: {msg}")));
-                    }
-                },
-                _ if stop() => return Err(cancelled(what)),
-                GetFailure::Transient(msg, _) | GetFailure::Fatal(msg) => {
+            let failure =
+                match self.attempt(client, url, range, limit, what, &job, budget.tries())? {
+                    Ok(r) => return Ok(r),
+                    Err(f) => f,
+                };
+            if job.is_stopped() || self.cancelled() {
+                return Err(cancelled(what));
+            }
+            let (msg, silent, hint) = match failure {
+                GetFailure::Fatal(msg) => {
                     return Err(PlayerError::Network(format!("{what} from {label}: {msg}")));
                 }
+                GetFailure::Transient(msg, hint) => (msg, false, hint),
+                GetFailure::Silent(after) => (format!("nothing came for {after:?}"), true, None),
+            };
+            let wait = worth_waiting(hint, self.cancel.as_ref())
+                .then(|| budget.next(hint))
+                .flatten();
+            let Some(wait) = wait else {
+                return Err(PlayerError::Network(format!("{what} from {label}: {msg}")));
+            };
+            log::warn!(
+                "net: {what} from {label} failed ({msg}); retry {} in {wait:?}",
+                budget.tries()
+            );
+            if silent || budget.tries() >= 2 {
+                self.reset_client();
+            }
+            self.last_retries = budget.tries();
+            if !self.sleep(wait, Some(&job)) {
+                return Err(cancelled(what));
             }
         }
     }
 
+    /// One attempt of [`Self::get`], given up once it falls silent.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn attempt(
+        &mut self,
+        client: Client,
+        url: &Url,
+        range: Option<(u64, u64)>,
+        limit: u64,
+        what: &str,
+        job: &Arc<Download>,
+        tries: u32,
+    ) -> Result<std::result::Result<(Vec<u8>, Url), GetFailure>> {
+        let watch = Watch {
+            job: Arc::clone(job),
+            cancel: self.cancel.clone(),
+            patience: Patience::new(),
+            given_up: Arc::default(),
+        };
+        self.unanswered = Unanswered::default();
+        let worker = (self.clone(), watch.clone(), url.clone());
+        let fetch = move || {
+            let (this, watch, url) = worker;
+            let began = Instant::now();
+            let got = this.try_get(&client, &url, range, limit, &watch, began);
+            Ok(got)
+        };
+        let (answer, body) = self.patience(tries);
+        let silent = std::cell::Cell::new(None);
+        let give_up = || {
+            if watch.patience.is_over(answer, body) {
+                let answered = watch.patience.answered.load(Ordering::Acquire);
+                silent.set(Some(if answered { body } else { answer }));
+                return Some(cancelled(what));
+            }
+            if job.is_stopped() {
+                return Some(cancelled(what));
+            }
+            self.unanswered.too_long(self.cancel.as_ref(), what)
+        };
+        let got = interruptible_until(self.cancel.as_ref(), what, give_up, fetch);
+        // Given up on, it does not go on loading beside whatever comes next.
+        watch.given_up.store(true, Ordering::Release);
+        if let Some(after) = silent.get() {
+            return Ok(Err(GetFailure::Silent(after)));
+        }
+        let (got, answered_in) = got?;
+        if let Some(took) = answered_in {
+            self.slowest = Some(self.slowest.map_or(took, |s| s.max(took)));
+        }
+        Ok(got)
+    }
+
+    /// Sends the request and reads its body; also how long the answer took
+    /// to begin.
+    #[allow(clippy::type_complexity)]
     fn try_get(
         &self,
         client: &Client,
         url: &Url,
         range: Option<(u64, u64)>,
         limit: u64,
-        stop: &dyn Fn() -> bool,
-    ) -> std::result::Result<(Vec<u8>, Url), GetFailure> {
-        let mut extra = Vec::new();
-        let mut wanted = None;
-        if let Some((offset, length)) = range {
-            if length == 0 {
-                return Ok((Vec::new(), url.clone()));
-            }
-            if length > limit {
-                return Err(GetFailure::Fatal(format!(
-                    "byte range larger than {limit} bytes"
-                )));
-            }
-            let last = offset
-                .checked_add(length - 1)
-                .ok_or_else(|| GetFailure::Fatal("byte range out of bounds".into()))?;
-            let value = HeaderValue::from_str(&format!("bytes={offset}-{last}"))
-                .map_err(|_| GetFailure::Fatal("invalid byte range".into()))?;
-            extra.push((reqwest::header::RANGE, value));
-            wanted = Some((offset, length, last));
-        }
-        let headers = self.headers.clone().unwrap_or_default();
-        let origin = self.origin.as_ref().unwrap_or(url);
-        let (mut resp, final_url) = send(
-            client,
-            Method::GET,
-            url.clone(),
-            origin,
-            &headers,
-            &extra,
-            &self.unanswered,
-        )
-        .map_err(|e| match e {
-            SendError::Transport(e) => describe(e),
-            SendError::Redirect(m) => GetFailure::Fatal(m),
-        })?;
-        let status = resp.status();
-        if status.is_server_error()
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::REQUEST_TIMEOUT
-        {
-            return Err(GetFailure::Transient(
-                format!("HTTP {status}"),
-                retry_after(&resp),
-            ));
-        }
-        if !status.is_success() {
-            return Err(GetFailure::Fatal(format!("HTTP {status}")));
-        }
-        let body = match wanted {
-            Some((offset, length, _)) if status == StatusCode::OK => {
-                // Range ignored: skip to the sub-range in the stream and keep
-                // only it, instead of buffering everything before it.
-                skip_body(&mut resp, offset, stop)?;
-                read_exact_len(&mut resp, length, stop)?
-            }
-            Some((offset, length, last)) => {
-                // The 206 must carry the range asked for.
-                let got = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range);
-                match got {
-                    Some((a, b, _)) if a == offset && b >= last => {}
-                    Some((a, b, _)) if a == offset && b >= a => {
-                        return Err(GetFailure::Transient(
-                            format!(
-                                "server sent a short range ({} of {length} bytes)",
-                                b - a + 1
-                            ),
-                            None,
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(GetFailure::Fatal("server sent another byte range".into()))
-                    }
-                    None => {
-                        return Err(GetFailure::Fatal(
-                            "206 without a valid Content-Range".into(),
-                        ))
-                    }
+        watch: &Watch,
+        began: Instant,
+    ) -> (
+        std::result::Result<(Vec<u8>, Url), GetFailure>,
+        Option<Duration>,
+    ) {
+        let mut answered_in = None;
+        let mut fetch = || {
+            let mut extra = Vec::new();
+            let mut wanted = None;
+            if let Some((offset, length)) = range {
+                if length == 0 {
+                    return Ok((Vec::new(), url.clone()));
                 }
-                read_exact_len(&mut resp, length, stop)?
+                if length > limit {
+                    return Err(GetFailure::Fatal(format!(
+                        "byte range larger than {limit} bytes"
+                    )));
+                }
+                let last = offset
+                    .checked_add(length - 1)
+                    .ok_or_else(|| GetFailure::Fatal("byte range out of bounds".into()))?;
+                let value = HeaderValue::from_str(&format!("bytes={offset}-{last}"))
+                    .map_err(|_| GetFailure::Fatal("invalid byte range".into()))?;
+                extra.push((reqwest::header::RANGE, value));
+                wanted = Some((offset, length, last));
             }
-            None => read_limited(&mut resp, limit, stop)?,
+            let headers = self.headers.clone().unwrap_or_default();
+            let origin = self.origin.as_ref().unwrap_or(url);
+            let (mut resp, final_url) = send(
+                client,
+                Method::GET,
+                url.clone(),
+                origin,
+                &headers,
+                &extra,
+                &self.cookies,
+                &self.unanswered,
+            )
+            .map_err(|e| match e {
+                SendError::Transport(e) => describe(e),
+                SendError::Redirect(m) => GetFailure::Fatal(m),
+            })?;
+            answered_in = Some(began.elapsed());
+            watch.patience.heard();
+            watch.patience.answered.store(true, Ordering::Release);
+            let status = resp.status();
+            if status.is_server_error()
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::REQUEST_TIMEOUT
+            {
+                return Err(GetFailure::Transient(
+                    format!("HTTP {status}"),
+                    retry_after(&resp),
+                ));
+            }
+            if !status.is_success() {
+                return Err(GetFailure::Fatal(format!("HTTP {status}")));
+            }
+            let body = match wanted {
+                Some((offset, length, _)) if status == StatusCode::OK => {
+                    // Range ignored: skip to the sub-range in the stream and keep
+                    // only it, instead of buffering everything before it.
+                    skip_body(&mut resp, offset, watch)?;
+                    read_exact_len(&mut resp, length, watch)?
+                }
+                Some((offset, length, last)) => {
+                    // The 206 must carry the range asked for.
+                    let got = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range);
+                    match got {
+                        Some((a, b, _)) if a == offset && b >= last => {}
+                        Some((a, b, _)) if a == offset && b >= a => {
+                            return Err(GetFailure::Transient(
+                                format!(
+                                    "server sent a short range ({} of {length} bytes)",
+                                    b - a + 1
+                                ),
+                                None,
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(GetFailure::Fatal("server sent another byte range".into()))
+                        }
+                        None => {
+                            return Err(GetFailure::Fatal(
+                                "206 without a valid Content-Range".into(),
+                            ))
+                        }
+                    }
+                    read_exact_len(&mut resp, length, watch)?
+                }
+                None => read_limited(&mut resp, limit, watch)?,
+            };
+            Ok((body, final_url))
         };
-        Ok((body, final_url))
+        let got = fetch();
+        (got, answered_in)
     }
 }
 
@@ -1033,6 +1262,40 @@ mod tests {
         });
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_wait_gives_way_to_a_command_only_in_the_read_it_waits_for() {
+        let t = CancelToken::new();
+        let long = || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        };
+        t.begin_read(true);
+        t.interrupt();
+        // Another thread's work with the same token goes on.
+        let other = t.clone();
+        let elsewhere = std::thread::spawn(move || {
+            let past = Instant::now() - READ_STALL * 2;
+            (other.gives_way(past), other.given_up())
+        });
+        assert_eq!(elsewhere.join().unwrap(), (false, false));
+        let began = Instant::now();
+        assert!(interruptible(Some(&t), "x", long).is_err());
+        assert!(t.given_up());
+        let first = began.elapsed();
+        assert!(first >= READ_STALL && first < READ_STALL * 3, "{first:?}");
+        // What the same read tries next is over at once.
+        assert!(interruptible(Some(&t), "x", long).is_err());
+        assert!(began.elapsed() - first < READ_STALL / 2);
+        let getter = HttpGetter::new(&[], Duration::from_secs(1), Some(t.clone()));
+        assert!(getter.given_up() && !getter.sleep(Duration::from_secs(3), None));
+        assert!(t.end_read());
+        // With no command waiting, and outside a read, it waits.
+        t.begin_read(true);
+        assert!(!t.gives_way(Instant::now() - READ_STALL * 2));
+        assert!(!t.end_read());
+        assert_eq!(interruptible(Some(&t), "x", || Ok(7)).unwrap(), 7);
     }
 
     #[test]

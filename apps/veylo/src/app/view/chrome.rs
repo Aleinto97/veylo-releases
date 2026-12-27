@@ -1,4 +1,5 @@
 //! The navigation is laid out in window space. Only the picture scrolls behind it.
+use super::collection::account_view;
 use super::*;
 
 /// The sections, in the order the bar shows them. Search is an orb of its own.
@@ -155,8 +156,9 @@ pub(super) fn round_picture(
     }
 }
 
-/// The secondary line under the title in the top-bar last-played pill (matching Flutter).
-pub(super) fn last_played_line(m: &Media) -> String {
+/// The secondary line under the title in the top-bar last-played pill (matching Flutter). `next`:
+/// the episode a series goes on with, when one is out.
+pub(super) fn last_played_line(m: &Media, next: Option<&str>) -> String {
     if backend::in_progress(m) {
         let ep = (m.kind != "movie")
             .then(|| m.last_video_id.as_deref().and_then(backend::episode_label))
@@ -172,22 +174,24 @@ pub(super) fn last_played_line(m: &Media) -> String {
         }
         return tr!("Resume").to_owned();
     }
-    if m.kind == "movie" {
-        tr!("Watch again").to_owned()
-    } else if m.video_watched {
-        tr!("Next episode").to_owned()
-    } else {
-        tr!("Resume").to_owned()
+    match next {
+        _ if m.kind == "movie" => tr!("Watch again").to_owned(),
+        Some(tag) => format!("{tag} \u{b7} {}", tr!("Next episode")),
+        // Its page has the episodes, and says that no other one is out.
+        None if m.video_watched => tr!("All watched").to_owned(),
+        None => tr!("Resume").to_owned(),
     }
 }
 
 /// Flutter's `_LastPlayedPill`: glass capsule right beside the Search orb showing the
 /// circular progress ring, the title and the resume line; collapses cleanly to a
 /// 48 px ring orb when horizontal room is tight.
+#[allow(clippy::too_many_arguments)]
 fn last_played_pill(
     ui: &Ui,
     lamp: C,
     m: &Media,
+    next: Option<&str>,
     picture: Option<&egui::TextureHandle>,
     right_edge: f32,
     left_limit: f32,
@@ -204,7 +208,7 @@ fn last_played_pill(
     } else {
         0.0
     };
-    let line = last_played_line(m);
+    let line = last_played_line(m, next);
     let title_font = strong(14.5);
     let line_font = FontId::proportional(12.5);
     let tw = p
@@ -468,9 +472,7 @@ impl App {
         };
         // At rest the bar only shades the top of the page. Once the page moves under it,
         // smoke gathers behind the controls and thins out below them.
-        let smoke = ui
-            .ctx()
-            .animate_bool_with_time(Id::unique("header-smoke"), scrolled, 0.18);
+        let smoke = come_up(ui.ctx(), Id::unique("header-smoke"), scrolled, 0.18);
         // Edge to edge, the status bar sits over the window's top: the bar's shade runs up
         // under it at the strength it has at its own top edge.
         let lead = Rect::from_min_max(screen.min, pos2(screen.max.x, nav.top()));
@@ -687,7 +689,9 @@ impl App {
             let right_edge = at.x + 24.;
             let small = self.art.poster(ui.ctx(), &last, 300).map(|(t, _)| t);
             let (pic, end) = (small.as_ref(), left_end + 16.);
-            if let Some(resp) = last_played_pill(ui, lamp, &current, pic, right_edge, end, y) {
+            let next = self.next_up(&current).map(|n| n.tag.as_str());
+            let pill = last_played_pill(ui, lamp, &current, next, pic, right_edge, end, y);
+            if let Some(resp) = pill {
                 if press(resp) {
                     self.play(&current, None, false);
                 }
@@ -707,6 +711,11 @@ impl App {
         if !menu && !link_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.shortcuts_open {
                 self.shortcuts_open = false;
+            } else if self.in_full.take().is_some() {
+                // The words opened in full close, and their page stays.
+            } else if armed(&ctx).is_some() {
+                // What was asked "are you sure?" is not.
+                arm(&ctx, None);
             } else if self.opening {
                 self.cancel_open();
             } else if self.theatre.is_some() {
@@ -744,22 +753,21 @@ impl App {
                 self.library_query.clear();
             } else if crate::is_tv() {
                 self.tv_back();
+            } else if std::mem::take(&mut self.typed) && self.page != Page::Search {
+                // Out of the field and no further (egui has taken its focus already).
+            } else if self.on(Page::Home) {
+                // As Android's own Back does where an app begins.
+                #[cfg(target_os = "android")]
+                crate::android::move_to_back();
             } else {
                 self.go(Page::Home)
             }
         }
-        let typing = ctx.egui_wants_keyboard_input()
-            && self.detail.is_none()
-            && matches!(
-                self.page,
-                Page::Library | Page::Settings | Page::Search | Page::Picks
-            );
+        let typing = ctx.text_edit_focused();
+        self.typed = typing;
         // `?` toggles the Shortcuts modal.
-        if !menu
+        if (self.shortcuts_open || !self.covered(&ctx))
             && !typing
-            && !link_open
-            && self.sources.is_none()
-            && self.theatre.is_none()
             && ctx.input_mut(|i| {
                 let hit = i.consume_key(Modifiers::SHIFT, Key::Questionmark)
                     || i.consume_key(Modifiers::NONE, Key::Questionmark)
@@ -775,7 +783,7 @@ impl App {
         {
             self.shortcuts_open = !self.shortcuts_open;
         }
-        if !menu && !self.shortcuts_open && self.sources.is_none() && self.theatre.is_none() {
+        if !self.covered(&ctx) {
             // Ctrl+1..4 switch top-level tabs directly.
             let tab_jump = ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::COMMAND, Key::Num1) {
@@ -794,10 +802,7 @@ impl App {
                 self.go(page);
             }
         }
-        if !menu
-            && !self.shortcuts_open
-            && self.sources.is_none()
-            && self.theatre.is_none()
+        if !self.covered(&ctx)
             && ctx.input_mut(|i| {
                 i.consume_key(Modifiers::COMMAND, Key::K)
                     || (!typing && i.consume_key(Modifiers::NONE, Key::Slash))
@@ -814,53 +819,36 @@ impl App {
         // Title Details single-letter shortcuts: P (Play/Resume), L (Like), D (Dislike),
         // S (Save), W (Watched), O (Choose source).
         if let Some(m) = self.detail.clone() {
-            if !menu
-                && !typing
-                && !self.shortcuts_open
-                && self.sources.is_none()
-                && self.theatre.is_none()
-                && !self.opening
-            {
+            if !self.covered(&ctx) && !typing && !self.opening {
+                // (A key held down is one press: it would take its own mark back again.)
                 let key = ctx.input_mut(|i| {
-                    [Key::P, Key::L, Key::D, Key::S, Key::W, Key::O]
-                        .into_iter()
-                        .find(|&k| i.consume_key(Modifiers::NONE, k))
+                    let pressed = |i: &InputState, k: Key| {
+                        i.events.iter().any(|e| {
+                            matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                                if *key == k && modifiers.is_none())
+                        })
+                    };
+                    let keys = [Key::P, Key::L, Key::D, Key::S, Key::W, Key::O];
+                    let first = keys.into_iter().find(|k| pressed(i, *k));
+                    for k in keys {
+                        i.consume_key(Modifiers::NONE, k);
+                    }
+                    first
                 });
                 if let Some(k) = key {
                     let f = self.known(&m);
-                    let meta = self.meta.clone();
                     match k {
                         Key::P => {
-                            let (_, target_ep) = stage::series_primary_cta(&m, &f, meta.as_deref());
-                            self.play(&f, target_ep, false);
+                            let (_, target_ep) = self.play_of(&m, &f);
+                            self.play_here(&f, target_ep);
                         }
                         Key::L => self.change(&f, Change::Like),
                         Key::D => self.change(&f, Change::Dislike),
                         Key::S => self.change(&f, Change::Saved),
-                        Key::W => {
-                            if is_episodic(&f.kind) {
-                                let regular = meta
-                                    .as_ref()
-                                    .map(|t| {
-                                        watched::Regular::new(&t.episodes, backend::now_secs())
-                                    })
-                                    .unwrap_or_default();
-                                if !regular.aired.is_empty() {
-                                    let all =
-                                        self.seen.of(&f.key()).is_some_and(|s| regular.all_in(s));
-                                    let (ids, watched) = regular.press(all);
-                                    self.mark_episodes(&f, ids, watched);
-                                } else if !regular.ahead.is_empty() {
-                                    self.notify(regular.nothing());
-                                } else {
-                                    self.change(&f, Change::Watched);
-                                }
-                            } else {
-                                self.change(&f, Change::Watched);
-                            }
-                        }
+                        Key::W if is_episodic(&f.kind) => self.mark_series(&m),
+                        Key::W => self.change(&f, Change::Watched),
                         Key::O => {
-                            let (_, target_ep) = stage::series_primary_cta(&m, &f, meta.as_deref());
+                            let (_, target_ep) = self.play_of(&m, &f);
                             let video = target_ep.unwrap_or_else(|| f.id.clone());
                             self.choose_source(f, video);
                         }
@@ -870,13 +858,24 @@ impl App {
             }
         }
         let phone = screen.width() < 600. && !crate::is_tv();
-        let keyboard_up = cfg!(target_os = "android") && ctx.egui_wants_keyboard_input();
+        let keyboard_up = bars.keyboard > 0.;
+        // With the keyboard put away nobody types any more: Android takes that Back for itself, and
+        // the field would keep the arrows, and the phone's bar away.
+        let was_up = std::mem::replace(&mut self.keyboard, bars.keyboard);
+        if was_up > 0. && !keyboard_up && ctx.text_edit_focused() {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         let narrow = phone;
         let nav = Rect::from_min_size(
             screen.min + vec2(bars.left, bars.top),
             vec2(
                 screen.width() - bars.left - bars.right,
-                if phone { 60. } else { 84. },
+                // (A phone on its side has no height to give away.)
+                if phone || stage::is_low(&ctx) {
+                    60.
+                } else {
+                    84.
+                },
             ),
         );
         let dock = (phone && self.detail.is_none() && !keyboard_up).then(|| {
@@ -892,9 +891,16 @@ impl App {
         body.max.x -= bars.right;
         if let Some(bar) = dock {
             body.set_bottom(bar.top());
+        } else if keyboard_up {
+            // The page ends above the keyboard, and its last fields can be brought there.
+            body.set_bottom(body.bottom().min(screen.bottom() - bars.keyboard));
         }
         // What the last page row keeps clear of under the gesture bar when there is no dock.
-        let foot = if dock.is_some() { 0. } else { bars.bottom };
+        let foot = if dock.is_some() || keyboard_up {
+            0.
+        } else {
+            bars.bottom
+        };
         // Pages with a picture start under the bar; the others start below it. Either way
         // the page scrolls beneath the bar, which floats over the room.
         let picture = self.detail.is_some() || self.on(Page::Home) || self.on(Page::Picks);
@@ -918,13 +924,18 @@ impl App {
                 }
             }
         }
-        self.ambient(ui, screen);
+        // (Where a title's picture, or Search's own dark, covers all of it, it is not drawn.)
+        if !crate::is_tv() || !self.tv.channels.covers(&ctx) && !self.on(Page::Search) {
+            self.ambient(ui, screen);
+        }
         ui.spacing_mut().button_padding.x = if narrow { 5. } else { 14. };
         if self.reduce_motion {
             ui.style_mut().animation_time = 0.;
         }
         // Whatever the viewer last touched decides what the page offers (see `Hand`).
         let synthetic = self.touch.synthetic();
+        // The bars hold still over a gliding list: a tap on them is a tap.
+        self.touch.fixed = [Some(nav), dock].into_iter().flatten().collect();
         let (seen, travel, turn) =
             ctx.input(|i| {
                 let mut seen = None;
@@ -958,7 +969,10 @@ impl App {
                         _ => (),
                     }
                 }
-                let turn = if i.key_pressed(Key::PageDown) {
+                // (A television's page keys move the remote: see `tvnav`.)
+                let turn = if crate::is_tv() {
+                    0.
+                } else if i.key_pressed(Key::PageDown) {
                     -1.
                 } else if i.key_pressed(Key::PageUp) {
                     1.
@@ -978,8 +992,9 @@ impl App {
         if travel {
             ctx.request_repaint();
         }
-        // A television's Up/Down were taken from egui in `raw_input_hook` (see `tvnav`):
-        // move to the section above or below, and from the top-most row on to the bar.
+        // A television's arrows were taken from egui in `raw_input_hook` (see `tvnav`): move
+        // among the page's controls, from the top-most row on to the bar, and from the start of
+        // one back to Settings' categories.
         let bar = Id::unique((
             "navigation",
             if narrow && self.page == Page::Settings {
@@ -988,8 +1003,9 @@ impl App {
                 link(self.page)
             },
         ));
-        if !menu && self.sources.is_none() {
-            tvnav::step(&ctx, bar);
+        let covered = self.covered(&ctx) || crate::is_tv() && self.tv_overlay(&ctx);
+        if !covered && tvnav::step(&ctx, bar) == Some(tvnav::Step::Out) {
+            self.tv.settings.leave(&ctx);
         }
         let focused = ctx.memory(|m| m.focused());
         let last = ctx
@@ -1006,6 +1022,10 @@ impl App {
                 }
             }
         });
+        // The keyboard comes up over the field: that is brought into what is left of the page.
+        if let Some(field) = focused.filter(|_| bars.keyboard > was_up && ctx.text_edit_focused()) {
+            ctx.data_mut(|d| d.insert_temp(Id::unique(MOVED), field));
+        }
         // Opening a film by key lands on Play; coming back returns to where it was opened.
         let view = (
             Id::unique((
@@ -1070,7 +1090,7 @@ impl App {
         // The press that wakes focus must not also travel: egui has already read this
         // arrow as a direction for the current pass, so the focus is given on the next.
         let wake = Id::unique("wake-focus");
-        if arrows && !menu && self.sources.is_none() && ctx.memory(|m| m.focused().is_none()) {
+        if arrows && !covered && ctx.memory(|m| m.focused().is_none()) {
             ctx.data_mut(|d| d.insert_temp(wake, true));
             ctx.request_repaint();
         } else if ctx
@@ -1086,7 +1106,10 @@ impl App {
                     ctx.memory_mut(|m| m.request_focus(id));
                 }
             } else {
-                let here = if narrow && self.page == Page::Settings {
+                let here = if self.place.is_some() {
+                    // A person's or a genre's page has no sections in its bar.
+                    "Back"
+                } else if narrow && self.page == Page::Settings {
                     "Settings"
                 } else {
                     link(self.page)
@@ -1151,8 +1174,9 @@ impl App {
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_channels(&mut child, screen, &shelves, keys);
         } else if let Some(place) = bare {
+            let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
-            self.tv_place_bare(&mut child, screen, &place);
+            self.tv_place_bare(&mut child, screen, &place, keys);
         } else if tv && matches!(self.page, Page::Home | Page::Picks | Page::Library) {
             // Nothing to show yet: what is missing and the button that fixes it.
             let keys = !overlay && !self.tv.spine.open;
@@ -1171,23 +1195,19 @@ impl App {
             rows.min.x = screen.left() + tv_settings::PANE * unit;
             rows.max.x = rows.max.x.min(screen.right() - tv_home::SAFE_X * unit);
             self.page_body(
-                ui, screen, rows, nav, phone, dock, picture, foot, turn, menu, tv, unit,
+                ui, screen, rows, nav, phone, dock, picture, foot, turn, tv, unit,
             );
         } else {
             self.page_body(
-                ui, screen, body, nav, phone, dock, picture, foot, turn, menu, tv, unit,
+                ui, screen, body, nav, phone, dock, picture, foot, turn, tv, unit,
             );
         }
         tvnav::close_frame(&ctx);
         self.motion.finish(ui, unit);
         if tv {
             tv_light::show(&ui.painter_at(screen), unit, self.motion.settled());
-            // Pointer mode was put away over a control: the remote goes on from there.
-            if let Some(at) = self.tv.pointer.dropped_at.take() {
-                if let Some(id) = tvnav::at(&tvnav::stops(&ctx), at) {
-                    ctx.memory_mut(|m| m.request_focus(id));
-                }
-            }
+            // (Every page has gone on from what the pointer was over: see `tv_dropped`.)
+            self.tv.pointer.dropped_at = None;
             self.tv.pointer.paint(&ctx, unit);
         }
         if self.detail.is_none() {
@@ -1240,9 +1260,25 @@ impl App {
     }
     /// From a title's page, or a genre's or a person's, to where it was opened.
     fn go_back(&mut self) {
-        if !self.step_back() && self.detail.take().is_none() {
+        // What still glides does so on the page that is left.
+        self.wheel.reset();
+        self.touch.stop();
+        arm(&self.jobs.1, None);
+        if self.step_back() {
+        } else if self.detail.is_some() {
+            self.close_title();
+        } else {
             self.place = None;
         }
+    }
+    /// Something stands over the page and has the keys.
+    pub(super) fn covered(&self, ctx: &Context) -> bool {
+        egui::Popup::is_any_open(ctx)
+            || self.shortcuts_open
+            || self.in_full.is_some()
+            || self.addon_link.is_some()
+            || self.sources.is_some()
+            || self.theatre.is_some()
     }
     /// The bar (not on a television) and the page in its scroll area.
     #[allow(clippy::too_many_arguments)]
@@ -1257,7 +1293,6 @@ impl App {
         picture: bool,
         foot: f32,
         turn: f32,
-        menu: bool,
         tv: bool,
         unit: f32,
     ) {
@@ -1290,7 +1325,8 @@ impl App {
         let scroll = scroller(&child, ScrollArea::vertical())
             .id_salt((
                 (self.page, place),
-                self.detail.as_ref().map(|m| (&m.kind, &m.id)),
+                // (A title opened anew starts at its top; one that Back returns to does not.)
+                self.detail.as_ref().map(|m| (&m.kind, &m.id, self.visit)),
                 // Each of the television's Settings categories starts at its top.
                 self.tv.settings.cat,
             ))
@@ -1298,7 +1334,7 @@ impl App {
             .show(&mut child, |ui| {
                 ui.set_width(ui.available_width());
                 tvnav::page_layer(&ctx, ui.layer_id());
-                if turn != 0. && !menu && self.sources.is_none() {
+                if turn != 0. && !self.covered(&ctx) {
                     ui.scroll_with_delta(vec2(0., turn * body.height() * 0.85));
                 }
                 if !picture {
@@ -1348,10 +1384,17 @@ impl App {
         let theatre = self.theatre.as_ref().is_some_and(Theatre::overlay);
         self.theatre_cards(&ctx, screen);
         self.shortcuts_modal(&ctx, screen);
+        self.in_full_card(&ctx, screen);
         self.addon_link_modal(&ctx, screen);
         let tv = crate::is_tv();
         let toast = if theatre || self.lights.is_some() {
-            // The dark room says what a film on its way is doing.
+            // The dark room says what a film on its way is doing. (What is to be said once it is
+            // gone has its whole time then.)
+            if let Some((at, text)) = &mut self.toast {
+                if at.elapsed() < toast_lasts(text) {
+                    *at = Instant::now();
+                }
+            }
             None
         } else if self.opening {
             Some(match (self.opening_next, tv) {
@@ -1363,7 +1406,7 @@ impl App {
         } else {
             self.toast
                 .as_ref()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(4))
+                .filter(|(at, text)| at.elapsed() < toast_lasts(text))
                 .map(|(_, m)| m.as_str())
         };
         if let Some(msg) = toast {
@@ -1401,8 +1444,8 @@ impl App {
                 if activate(cancel) {
                     self.cancel_open();
                 }
-            } else if let Some((at, _)) = &self.toast {
-                ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
+            } else if let Some((at, text)) = &self.toast {
+                ctx.request_repaint_after(toast_lasts(text).saturating_sub(at.elapsed()));
             }
         } else if !theatre
             && !self.shortcuts_open
@@ -1410,6 +1453,128 @@ impl App {
             && self.addon_link.is_none()
         {
             self.update_notice(&ctx, body, foot);
+        }
+    }
+}
+
+/// How long a message stays: long enough to be read at ease.
+fn toast_lasts(text: &str) -> Duration {
+    let more = text.chars().count().saturating_sub(50) as u64;
+    Duration::from_millis((4000 + 60 * more).min(9000))
+}
+impl App {
+    /// A pointer is in hand: the remote's own arrow, or a mouse or a Magic Remote that has moved
+    /// since the last key. What is under it is lit then, not where the keys left the remote.
+    pub(super) fn tv_pointing(&self, ctx: &Context) -> bool {
+        self.tv.pointer.on
+            || hand(ctx) == Hand::Mouse && ctx.input(|i| i.pointer.latest_pos().is_some())
+    }
+    /// Whether the pointer that just went was over this control, as the last frame drew it: the
+    /// remote goes on from there.
+    pub(super) fn tv_dropped(&self, ctx: &Context, id: Id) -> bool {
+        (self.tv.pointer.dropped_at)
+            .is_some_and(|at| ctx.read_response(id).is_some_and(|r| r.rect.contains(at)))
+    }
+}
+/// The dark over the page under something that stands above it, which is then out of reach: of a
+/// press, and of the wheel too (the layer is as large as the screen).
+pub(super) fn scrim(ui: &mut Ui, screen: Rect, name: &'static str) -> Response {
+    ui.advance_cursor_after_rect(screen);
+    ui.interact(screen, Id::unique(name), Sense::click())
+}
+/// Words that were cut short where they stand, opened in full; or a page's address, where there is
+/// no browser to open it, for a phone's camera.
+pub(in crate::app) struct InFull {
+    pub title: String,
+    pub words: String,
+    pub code: Option<crate::account::QrMatrix>,
+}
+impl App {
+    /// Opens a page in the browser, or shows its address where there is none.
+    pub(super) fn open_page(&mut self, title: &str, url: &str) {
+        if crate::browser_here() && crate::open_external(url) {
+            return;
+        }
+        self.in_full = Some(InFull {
+            title: title.to_owned(),
+            words: tr!("Point your phone\u{2019}s camera at the code to open this page there.")
+                .into(),
+            code: crate::account::QrMatrix::new(url),
+        });
+    }
+    /// The card with those words; a press anywhere, or Back, closes it.
+    fn in_full_card(&mut self, ctx: &Context, screen: Rect) {
+        let Some(reading) = &self.in_full else {
+            return;
+        };
+        let mut close = false;
+        egui::Area::new(Id::unique("reading"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let dark = scrim(ui, screen, "reading-scrim");
+                let p = ui.painter().clone();
+                p.rect_filled(screen, 0., C::from_black_alpha(170));
+                let bars = system_insets(ctx);
+                let w = (screen.width() - bars.left - bars.right - 32.).min(620.);
+                let title = limited(&p, &reading.title, head(20.), WHITE, w - 48., 2);
+                let mut job = egui::text::LayoutJob::simple(
+                    reading.words.clone(),
+                    FontId::proportional(16.),
+                    SYNOPSIS,
+                    w - 48.,
+                );
+                job.sections[0].format.line_height = Some(25.);
+                let words = p.layout_job(job);
+                let code = reading.code.as_ref().map(|qr| (qr, 220_f32.min(w - 48.)));
+                let above = 24. + title.size().y + 14. + code.map_or(0., |(_, side)| side + 16.);
+                let room = screen.height() - bars.top - bars.bottom - 48.;
+                let h = (above + words.size().y + 26.).min(room);
+                let card = Rect::from_center_size(screen.center(), vec2(w, h));
+                shadow(&p, card, 26., C::from_black_alpha(140), 32, 12);
+                p.rect_filled(card, 26., C::from_rgba_unmultiplied(18, 19, 24, 248));
+                rim(&p, card, 26., edge(), sheen(), 1.);
+                let under = card.top() + 24. + title.size().y + 14.;
+                p.galley(card.min + vec2(24., 24.), title, WHITE);
+                if let Some((qr, side)) = code {
+                    let r = Rect::from_min_size(pos2(card.left() + 24., under), Vec2::splat(side));
+                    account_view::qr_code(&p, r, qr);
+                }
+                let body = Rect::from_min_max(
+                    pos2(card.left() + 24., card.top() + above),
+                    pos2(card.right() - 12., card.bottom() - 12.),
+                );
+                // Keys turn the page where there is more than the card holds.
+                let turn = ctx.input(|i| {
+                    let line = |k| i.num_presses(k) as f32 * 75.;
+                    let page = |k| i.num_presses(k) as f32 * body.height() * 0.85;
+                    line(Key::ArrowUp) - line(Key::ArrowDown) + page(Key::PageUp)
+                        - page(Key::PageDown)
+                });
+                let mut inside = ui.new_child(UiBuilder::new().max_rect(body));
+                ScrollArea::vertical()
+                    .id_salt("reading-words")
+                    .auto_shrink([false, false])
+                    .show(&mut inside, |ui| {
+                        if turn != 0. {
+                            ui.scroll_with_delta(vec2(0., turn));
+                        }
+                        let size = words.size();
+                        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Label, true, reading.words.as_str())
+                        });
+                        ui.painter().galley(r.min, words, SYNOPSIS);
+                        close |= resp.clicked();
+                    });
+                close |= dark.clicked();
+            });
+        // A remote's OK puts it away as Back does.
+        close |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        if close {
+            self.in_full = None;
         }
     }
 }
@@ -1448,7 +1613,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 // The page beneath takes no pointer while the theatre is up.
-                let _ = ui.interact(screen, Id::unique("theatre-scrim"), Sense::click());
+                let _ = scrim(ui, screen, "theatre-scrim");
                 let bars = system_insets(ctx);
                 let room = Rect::from_min_max(
                     screen.min + vec2(bars.left + 16., bars.top + 16.),
@@ -1468,7 +1633,7 @@ impl App {
                 if let Some((tex, _)) = self.art.get(ctx, &clip.thumbnail(), 480) {
                     picture(&p, pic, &tex, 18, 0.5);
                 }
-                let scrim = veil(
+                let shade = veil(
                     ctx,
                     "theatre",
                     &[
@@ -1476,7 +1641,7 @@ impl App {
                         (1., C::from_black_alpha(190)),
                     ],
                 );
-                veiled(&p, pic, 18, &scrim);
+                veiled(&p, pic, 18, &shade);
                 p.rect_stroke(pic, 18., Stroke::new(1.0_f32, edge()), StrokeKind::Inside);
                 let kind = if clip.kind.is_empty() {
                     tr!("Trailer")
@@ -1530,6 +1695,8 @@ impl App {
                 p.galley(pos2(card.left(), y), g, colour);
                 y += h + 14.;
                 let row = Rect::from_min_max(pos2(card.left(), y), pos2(card.right(), y + 48.));
+                // Three buttons do not fit beside each other on a phone: the last two are icons.
+                let tight = w < 480.;
                 let mut ui = ui.new_child(
                     UiBuilder::new()
                         .max_rect(row)
@@ -1537,38 +1704,30 @@ impl App {
                 );
                 ui.spacing_mut().item_spacing.x = 10.;
                 let mut ours = vec![];
+                let mut button = |ui: &mut Ui, icon, label: &'static str| {
+                    let resp = if tight {
+                        orb(ui, lamp, icon, label, Orb::default())
+                    } else {
+                        pill(ui, lamp, Pill::new(label).icon(icon))
+                    };
+                    ours.push(resp.id);
+                    resp
+                };
                 if failed.is_some() {
-                    let retry = pill(
-                        &mut ui,
-                        lamp,
-                        Pill::new(tr!("Retry"))
-                            .icon(&icons::REFRESH)
-                            .look(Look::Accent),
-                    );
-                    ours.push(retry.id);
-                    if press(retry) {
+                    if press(button(&mut ui, &icons::REFRESH, tr!("Retry"))) {
                         act = Some(TheatreAct::Retry);
                     }
-                    let open = pill(
-                        &mut ui,
-                        lamp,
-                        Pill::new(tr!("Open in browser")).icon(&icons::GLOBE),
-                    );
-                    ours.push(open.id);
-                    if press(open.tip(tr!("Opens YouTube in your browser"))) {
-                        act = Some(TheatreAct::Browser);
+                    if crate::browser_here() {
+                        let open = button(&mut ui, &icons::GLOBE, tr!("Open in browser"));
+                        if press(open.tip(tr!("Opens YouTube in your browser"))) {
+                            act = Some(TheatreAct::Browser);
+                        }
                     }
-                    let close = pill(&mut ui, lamp, Pill::new(tr!("Close")).icon(&icons::CLOSE));
-                    ours.push(close.id);
-                    if press(close) {
+                    if press(button(&mut ui, &icons::CLOSE, tr!("Close"))) {
                         act = Some(TheatreAct::Close);
                     }
-                } else {
-                    let cancel = pill(&mut ui, lamp, Pill::new(tr!("Cancel")).icon(&icons::CLOSE));
-                    ours.push(cancel.id);
-                    if press(cancel) {
-                        act = Some(TheatreAct::Close);
-                    }
+                } else if press(button(&mut ui, &icons::CLOSE, tr!("Cancel"))) {
+                    act = Some(TheatreAct::Close);
                 }
                 // A remote or keyboard always has a button of the card in hand.
                 if keys && !ctx.memory(|m| m.focused().is_some_and(|f| ours.contains(&f))) {
@@ -1617,8 +1776,13 @@ impl App {
             link(self.page)
         };
         if !self.opening {
-            rows.push((&["Ctrl", "K"], tr!("Search")));
-            rows.push((&["Ctrl", "1–4"], tr!("Home / Picks / Library / Settings")));
+            let (find, tabs): (&[&str], &[&str]) = if cfg!(target_os = "macos") {
+                (&["\u{2318}", "K"], &["\u{2318}", "1–4"])
+            } else {
+                (&["Ctrl", "K"], &["Ctrl", "1–4"])
+            };
+            rows.push((find, tr!("Search")));
+            rows.push((tabs, tr!("Home / Picks / Library / Settings")));
             if !self.on(Page::Search) {
                 rows.push((&["/"], tr!("Search")));
             }
@@ -1634,12 +1798,12 @@ impl App {
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
-                let scrim = ui.interact(screen, Id::unique("shortcuts-scrim"), Sense::click());
+                let scrim = scrim(ui, screen, "shortcuts-scrim");
                 ui.painter()
                     .rect_filled(screen, 0., C::from_black_alpha(158));
                 let w = (screen.width() - 48.).min(580.);
-                let h =
-                    (screen.height() - 48.).min((82. + rows.len() as f32 * 42. + 22.).min(540.));
+                // All of them, where the window has the room.
+                let h = (screen.height() - 48.).min(64. + 8. + rows.len() as f32 * 42. + 14.);
                 let card = Rect::from_center_size(screen.center(), vec2(w, h));
                 if scrim.clicked()
                     && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !card.contains(p)))
@@ -1698,6 +1862,7 @@ impl App {
                     .id_salt("shortcuts-rows")
                     .auto_shrink([false, false])
                     .show(&mut child, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
                         for (keys, what) in &rows {
                             ui.allocate_ui_with_layout(
                                 vec2(ui.available_width(), 40.),
@@ -1741,6 +1906,10 @@ impl App {
             return;
         };
         let working = self.update_step == Step::Working;
+        if self.update_ready.is_some() && (self.player.is_some() || self.opening) {
+            // Not over the film it waits for.
+            return;
+        }
         let progress = crate::updater::progress();
         let (line, action) =
             crate::updater::pill_copy(&self.update_step, &release.version, progress);
@@ -1901,6 +2070,7 @@ mod tests {
         .unwrap();
         movie.position_ms = 60 * 60_000;
         movie.duration_ms = 120 * 60_000;
+        let last_played_line = |m: &Media| super::last_played_line(m, None);
         assert_eq!(last_played_line(&movie), "1 h 0 min left");
         // In the last seconds without counting as watched: never "0 min left".
         movie.position_ms = movie.duration_ms - 10_000;
@@ -1922,6 +2092,8 @@ mod tests {
         series.duration_ms = 43 * 60_000;
         assert_eq!(last_played_line(&series), "S2 E5, 23 min left");
         series.video_watched = true;
-        assert_eq!(last_played_line(&series), "Next episode");
+        assert_eq!(last_played_line(&series), "All watched");
+        let next = super::last_played_line(&series, Some("S2 E6"));
+        assert_eq!(next, "S2 E6 · Next episode");
     }
 }

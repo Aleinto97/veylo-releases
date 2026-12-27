@@ -36,10 +36,6 @@ pub(super) fn direct_only(presenter: &VideoPresenter) -> bool {
     crate::webos::has_video_window() && !presenter.supports_dmabuf_import()
 }
 
-pub(super) fn hdr_surface() -> bool {
-    active() && policy::direct_signal().is_hdr()
-}
-
 /// What became of a picture the engine handed over.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Pumped {
@@ -70,22 +66,10 @@ impl DirectPump {
         if !on_layer {
             return Pumped::Gpu(frame);
         }
-        let caption = caption_of(&self.state.state_arc());
+        let caption = super::caption_of(&self.state.state_arc());
         let same = was && std::mem::replace(&mut self.caption, caption) == caption;
         Pumped::Layer(same.then_some(LOOK_EVERY))
     }
-}
-
-/// A number for the captions shown now.
-fn caption_of(s: &EngineState) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    s.subtitle_bitmap_id.hash(&mut h);
-    s.subtitle_text.hash(&mut h);
-    for region in &s.subtitle_regions {
-        region.text.hash(&mut h);
-    }
-    h.finish()
 }
 
 /// One player session's link to the layer.

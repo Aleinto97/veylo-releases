@@ -7,6 +7,10 @@ const OK_FG: C = C::from_rgb(0x86, 0xEF, 0xAC);
 const WARN_BG: C = C::from_rgba_premultiplied(44, 35, 4, 46);
 const PROBLEM_FG: C = C::from_rgb(0xFF, 0xD2, 0xC8);
 
+/// What the account's deletion, and the end of its other sign-ins, are armed as.
+const DELETE: &str = "delete-account";
+const OTHERS: &str = "sign-out-others";
+
 #[derive(Clone, Copy)]
 enum Tone {
     Ok,
@@ -179,10 +183,13 @@ fn google_button(ui: &mut Ui, label: &str) -> Response {
 fn qr_tile(ui: &mut Ui, qr: &QrMatrix, side: f32) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, tr!("Sign-in QR code")));
-    let p = ui.painter();
+    qr_code(ui.painter(), r, qr);
+}
+/// The code on its white tile, every module a whole number of pixels.
+pub(in crate::app::view) fn qr_code(p: &Painter, r: Rect, qr: &QrMatrix) {
     p.rect_filled(r, 16., C::WHITE);
     let inner = r.shrink(8.);
-    let ppp = ui.ctx().pixels_per_point();
+    let ppp = p.ctx().pixels_per_point();
     // Two light modules of quiet zone inside the tile's own white margin.
     let total = (qr.width + 4) as f32;
     let px = ((inner.width() * ppp) / total).floor().max(1.);
@@ -248,6 +255,8 @@ impl App {
             parts.join(" \u{b7} ")
         };
         let key_needed = a.snap.key_needed;
+        let question = a.snap.library_question;
+        let checking = !a.snap.key_verified && !question;
         split(
             ui,
             "account-hero",
@@ -281,6 +290,8 @@ impl App {
                             ui.label(RichText::new(&name).font(strong(15.5)).color(WHITE));
                             if key_needed {
                                 status(ui, Some(&icons::ALERT), tr!("Key needed"), Tone::Warn);
+                            } else if checking {
+                                status(ui, None, tr!("Checking your key\u{2026}"), Tone::Warn);
                             } else {
                                 status(ui, Some(&icons::LOCK), tr!("E2EE active"), Tone::Ok);
                             }
@@ -306,7 +317,7 @@ impl App {
                     tr!("Sync now")
                 };
                 if ui
-                    .add_enabled_ui(busy.is_none(), |ui| {
+                    .add_enabled_ui(busy.is_none() && !question, |ui| {
                         activate(pill(ui, MIST, small(label, &icons::REFRESH)))
                     })
                     .inner
@@ -315,10 +326,34 @@ impl App {
                 }
             },
         );
+        if question {
+            rule(ui);
+            row(
+                ui,
+                "account-library",
+                tr!("Whose library is this?"),
+                tr!("The library and add-ons on this device belong to another account. Keep them apart and yours takes their place here (theirs is back when they sign in again), or add them to your account and to all your devices."),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    ui.add_enabled_ui(busy.is_none(), |ui| {
+                        let apart = small(tr!("Keep apart"), &icons::CHECK).look(Look::Accent);
+                        if activate(pill(ui, MIST, apart)) {
+                            a.keep_libraries_apart();
+                        }
+                        let join = Pill::new(tr!("Add to mine")).size(Size::Small);
+                        if activate(pill(ui, MIST, join)) {
+                            a.join_library();
+                        }
+                    });
+                },
+            );
+        }
         rule(ui);
         // The end-to-end encryption key.
         let about = if key_needed {
             tr!("This account has encrypted cloud data (library, settings and add-ons) from another device. Enter its Recovery Key below to unlock and install them here.")
+        } else if checking || question {
+            tr!("Your key is still to be checked against your account. It can be shown and handed on once this device has synced.")
         } else {
             tr!("Library, progress, likes, preferences and add-ons are AES-256-GCM encrypted on this device. Keep a copy of your Recovery Key for new devices.")
         };
@@ -339,7 +374,9 @@ impl App {
                     if activate(pill(ui, MIST, small(label, &icons::LOCK))) {
                         a.show_key = !a.show_key;
                     }
-                    if activate(pill(ui, MIST, small(tr!("Copy"), &icons::COPY))) {
+                    // (Of a television's clipboard nothing comes out again.)
+                    let copies = !crate::is_tv();
+                    if copies && activate(pill(ui, MIST, small(tr!("Copy"), &icons::COPY))) {
                         if let Some(code) = a.recovery_code() {
                             if copy_to_clipboard(ui.ctx(), "Veylo Recovery Key", &code) {
                                 a.note = Some(
@@ -393,7 +430,7 @@ impl App {
                         MIST,
                         small(label, &icons::UNLOCK).look(Look::Accent),
                     );
-                    if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    if hit || (ready && entered(ui, &f)) {
                         a.apply_recovery();
                     }
                 });
@@ -448,7 +485,7 @@ impl App {
                         MIST,
                         small(tr!("Check code"), &icons::CHECK),
                     );
-                    if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    if hit || (ready && entered(ui, &f)) {
                         a.check_code();
                     }
                 });
@@ -494,6 +531,47 @@ impl App {
             });
         }
         rule(ui);
+        // A device that is gone cannot be signed out on itself.
+        row(
+            ui,
+            "account-others",
+            tr!("Sign out everywhere else"),
+            tr!("For a television you gave away or a computer you lost: ends this account on every other device. You sign in here once more for it, and your Recovery Key is a new one."),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let idle = busy.is_none() && !question && !key_needed;
+                if tv_confirm::take_answer(ui.ctx(), OTHERS) == Some(true) && idle {
+                    a.end_others();
+                }
+                if armed(ui.ctx()).as_deref() == Some(OTHERS) && idle {
+                    if sure(confirm(ui, tr!("Confirm"))) {
+                        arm(ui.ctx(), None);
+                        a.end_others();
+                    }
+                    if activate(orb(ui, MIST, &icons::CLOSE, tr!("Cancel"), Orb { size: 36., ..Default::default() })) {
+                        arm(ui.ctx(), None);
+                    }
+                    return;
+                }
+                let label = if busy == Some(Busy::Others) {
+                    tr!("Signing out\u{2026}")
+                } else {
+                    tr!("Sign out others")
+                };
+                if pill_if(ui, idle, MIST, Pill::new(label).size(Size::Small)) {
+                    if crate::is_tv() {
+                        tv_confirm::ask(
+                            ui.ctx(),
+                            tv_confirm::Ask::new(OTHERS, tr!("Sign out everywhere else?"), tr!("Sign out others"))
+                                .note(tr!("Every other device with this account is signed out. You sign in here once more for it.")),
+                        );
+                    } else {
+                        arm(ui.ctx(), Some(OTHERS.into()));
+                    }
+                }
+            },
+        );
+        rule(ui);
         // Leaving: signing out keeps the library; deleting takes the cloud copy too.
         row(
             ui,
@@ -529,6 +607,10 @@ impl App {
                         a.sign_out();
                     }
                 }
+                if !tv && a.confirm_delete && busy != Some(Busy::Delete) {
+                    // Taken back with Escape, or by going elsewhere.
+                    a.confirm_delete = armed(ui.ctx()).as_deref() == Some(DELETE);
+                }
                 if tv && !a.confirm_delete {
                     if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small(tr!("Delete account"), &icons::TRASH).look(Look::Danger)))).inner {
                         tv_confirm::ask(
@@ -540,13 +622,14 @@ impl App {
                     }
                 } else if a.confirm_delete {
                     let label = if busy == Some(Busy::Delete) { tr!("Deleting\u{2026}") } else { tr!("Confirm delete") };
-                    if ui.add_enabled_ui(idle, |ui| activate(confirm(ui, label))).inner {
+                    if ui.add_enabled_ui(idle, |ui| sure(confirm(ui, label))).inner {
                         a.delete_account();
                     }
                     if activate(orb(ui, MIST, &icons::CLOSE, tr!("Keep account"), Orb { size: 36., ..Default::default() })) {
                         a.confirm_delete = false;
                     }
                 } else if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small(tr!("Delete account"), &icons::TRASH).look(Look::Danger)))).inner {
+                    arm(ui.ctx(), Some(DELETE.into()));
                     a.delete_account();
                 }
             },
@@ -749,7 +832,7 @@ impl App {
                         None,
                         None,
                     );
-                    let enter = pw.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let enter = entered(ui, &pw);
                     let ready =
                         busy.is_none() && !a.email.trim().is_empty() && !a.password.is_empty();
                     ui.end_row();

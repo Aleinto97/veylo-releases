@@ -13,11 +13,8 @@ mod small;
 use std::sync::Arc;
 
 use crate::bitstream::dovi_rpu::{find_rpu_nal, RpuParser};
-use crate::bitstream::{split_annexb_nals, split_avcc_nals, ColorSignal, PictureColor};
-use crate::{
-    ColorRange, ColorSpace, PlayerError, Result, TransferFunction, VideoCodec, VideoFrame,
-    VideoTrackInfo,
-};
+use crate::bitstream::{packet_nals, ColorSignal, PictureColor, TrackUnits};
+use crate::{ColorSpace, PlayerError, Result, VideoCodec, VideoFrame, VideoTrackInfo};
 pub use shelf::{step_back, Pack, Soon, StillSource, Stills, Wish};
 
 /// More samples than any film has (8192 x 4352), and no side longer than this.
@@ -51,9 +48,11 @@ enum How {
 }
 impl KeyPictures {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
+        // (A record that cannot be read: the pictures bring their own sets.)
+        let units = TrackUnits::of(track).unwrap_or_default();
         let how = match &track.codec {
-            VideoCodec::H264 => How::H264(h264::H264::new(&track.extra_data)),
-            VideoCodec::Hevc => How::Hevc(hevc::Hevc::new(&track.extra_data)),
+            VideoCodec::H264 => How::H264(h264::H264::new(&units.units())),
+            VideoCodec::Hevc => How::Hevc(hevc::Hevc::new(&units.units())),
             other => {
                 return Err(PlayerError::UnsupportedCodec(format!(
                     "no stills of {other:?}"
@@ -84,14 +83,9 @@ impl KeyPictures {
         let signal = yuv.color.or(&ColorSignal::from_track(&self.track));
         let mut color: PictureColor = signal.resolve(guess);
         let mut dovi = None;
-        if self.track.dolby_vision_profile == Some(5) {
+        if self.track.dolby_vision_ipt() {
             // Whatever the stream says of itself.
-            color = PictureColor {
-                color_space: ColorSpace::DolbyVisionIpt,
-                transfer: TransferFunction::Pq,
-                color_range: ColorRange::Full,
-                ..color
-            };
+            color = color.dolby_vision_ipt();
             let rpu = find_rpu_nal(packet, self.track.nal_length_size);
             let rpu = rpu.and_then(|nal| self.dovi.parse(nal).ok());
             dovi = rpu.map(|rpu| Arc::new(rpu.reshape()));
@@ -100,10 +94,7 @@ impl KeyPictures {
     }
     /// The key picture in a packet.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Yuv> {
-        let nals = match self.track.nal_length_size {
-            0 => split_annexb_nals(packet),
-            size => split_avcc_nals(packet, size)?,
-        };
+        let nals = packet_nals(packet, self.track.nal_length_size)?;
         match &mut self.how {
             How::H264(d) => d.decode(&nals),
             How::Hevc(d) => d.decode(&nals),

@@ -68,14 +68,22 @@ fn build_fields(kind: &str, summary: &str, details: &str, created: i64) -> Value
     })
 }
 
+/// The time turned round, so that Firestore's default ascending listDocuments?pageSize=100 always
+/// returns the 100 newest reports instead of getting stuck on the 100 oldest.
+fn report_id(at: i64, name: &str) -> String {
+    let inv_ts = (9_999_999_999_999i64 - at).max(0);
+    format!("{inv_ts:013}-{name}")
+}
+/// The one report a passing account may write (`firestore.rules` works out the same name).
+fn passing_report_id(signed_in: i64, uid: &str) -> String {
+    report_id(signed_in, uid)
+}
+
 async fn upload_fields(fields: Value) -> Result<()> {
     let Some(base) = account::documents_pub() else {
         return Ok(());
     };
-    // Invert timestamp so Firestore's default ascending listDocuments?pageSize=100 always returns
-    // the 100 newest reports instead of getting stuck on the 100 oldest.
-    let inv_ts = (9_999_999_999_999i64 - now_secs()).max(0);
-    let doc_id = format!("{inv_ts:013}-{}", account::random_id_pub(6));
+    let doc_id = report_id(now_secs(), &account::random_id_pub(6));
     if let Ok((token, uid)) = account::id_token_pub().await {
         let doc_path = format!("{base}/users/{uid}/diagnostics/{doc_id}");
         account::commit_pub(
@@ -92,6 +100,8 @@ async fn upload_fields(fields: Value) -> Result<()> {
     let anon = account::anon_sign_up_pub().await?;
     let token = s(&anon, "idToken");
     anyhow::ensure!(!token.is_empty(), "No telemetry session");
+    let signed_in = account::signed_in_at(&token).unwrap_or(0);
+    let doc_id = passing_report_id(signed_in, &s(&anon, "localId"));
     let doc_path = format!("{base}/diagnostics/{doc_id}");
     let res = account::commit_pub(
         &token,
@@ -186,6 +196,16 @@ pub fn upload_pending_panic() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passing_account_has_one_report_only() {
+        // As the rules spell it: string(9999999999999 - auth_time) + '-' + uid.
+        assert_eq!(passing_report_id(1_798_000_000, "Ab1"), "9998201999999-Ab1");
+        assert!(
+            report_id(1_798_000_001, "x") < report_id(1_798_000_000, "x"),
+            "newest first"
+        );
+    }
 
     #[test]
     fn telemetry_redacts_links_and_tokens() {

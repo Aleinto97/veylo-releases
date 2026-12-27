@@ -57,6 +57,10 @@ impl FilmFile {
     pub fn local(path: PathBuf) -> Self {
         Self(Place::Local(path))
     }
+    /// A reader of its own, for a few small places in it.
+    pub(crate) fn reader(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+        Ok(self.0.open(false)?.0)
+    }
     /// Where its link led in the end, and how long the file there is; none for one on this device.
     /// An address may carry credentials: never to be shown or logged.
     pub fn led_to(&self) -> Option<(url::Url, u64)> {

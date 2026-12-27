@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{header, Client, StatusCode};
 use serde_json::{json, Map, Value};
-use std::{net::IpAddr, time::Duration};
+use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Debug)]
@@ -29,6 +29,8 @@ impl Addon {
             return false;
         };
         resources.iter().any(|r| {
+            // A resource written out in full goes by its own ids: the manifest's list is for the
+            // short form alone. (Its types are taken from there all the same: no harm in it.)
             let (name, types, prefixes) = if let Some(name) = r.as_str() {
                 (
                     Some(name),
@@ -39,21 +41,25 @@ impl Addon {
                 (
                     r["name"].as_str(),
                     r.get("types").or_else(|| self.manifest.get("types")),
-                    r.get("idPrefixes")
-                        .or_else(|| self.manifest.get("idPrefixes")),
+                    r.get("idPrefixes"),
                 )
             };
             name == Some(resource)
                 && includes(types, kind)
-                && prefixes
-                    .map(|p| {
-                        p.as_array().is_some_and(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .any(|prefix| id.starts_with(prefix))
-                        })
-                    })
-                    .unwrap_or(true)
+                && id_prefixes(prefixes)
+                    .is_none_or(|mut listed| listed.any(|prefix| id.starts_with(prefix)))
+        })
+    }
+    /// Whether it says which ids `resource` answers for (so that a title of another add-on can
+    /// be asked of it), rather than taking any.
+    pub fn names_ids(&self, resource: &str) -> bool {
+        let resources = self.manifest["resources"].as_array();
+        resources.into_iter().flatten().any(|r| {
+            let (name, prefixes) = match r.as_str() {
+                Some(name) => (Some(name), self.manifest.get("idPrefixes")),
+                None => (r["name"].as_str(), r.get("idPrefixes")),
+            };
+            name == Some(resource) && id_prefixes(prefixes).is_some()
         })
     }
     pub fn catalog(&self, kind: &str, id: &str) -> Option<&Value> {
@@ -62,6 +68,12 @@ impl Addon {
             .iter()
             .find(|c| c["type"] == kind && c["id"] == id)
     }
+}
+/// The ids an add-on answers for; None for every id: no list, an empty one, or the null some
+/// serializers write for a missing one.
+fn id_prefixes(list: Option<&Value>) -> Option<impl Iterator<Item = &str>> {
+    let list = list?.as_array().filter(|a| !a.is_empty())?;
+    Some(list.iter().filter_map(Value::as_str))
 }
 fn includes(values: Option<&Value>, needle: &str) -> bool {
     values
@@ -112,7 +124,9 @@ pub(crate) fn redact(input: impl AsRef<str>) -> String {
     out
 }
 
-pub(crate) fn normalize(input: &str, allow_http: bool) -> Result<String> {
+/// An add-on's link as it is installed: `stremio://` is https, the manifest's name is put where it
+/// was left out, and plain http is for this device unless it was allowed.
+pub fn normalize(input: &str, allow_http: bool) -> Result<String> {
     let input = input.trim();
     ensure!(
         !input.is_empty() && input.len() <= 16384,
@@ -145,28 +159,9 @@ pub(crate) fn normalize(input: &str, allow_http: bool) -> Result<String> {
     }
     Ok(url.to_string())
 }
-/// Loopback, including forms that reach the local machine without saying
-/// `127.0.0.1`: `*.localhost`, the unspecified address (`0.0.0.0`, `::`) and
-/// IPv4-mapped IPv6 (`::ffff:127.0.0.1`).
-pub(crate) fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "localhost"
-                || domain.ends_with(".localhost")
-                || domain
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(ip_is_local)
-        }
-        Some(url::Host::Ipv4(ip)) => ip_is_local(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => ip_is_local(IpAddr::V6(ip)),
-        None => false,
-    }
-}
-fn ip_is_local(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    ip.is_loopback() || ip.is_unspecified()
+/// Loopback, in any form that reaches this device (see `veylo_http::place_of`).
+pub fn is_loopback(url: &Url) -> bool {
+    veylo_http::is_here(url)
 }
 pub(crate) fn validate_transport(url: &Url, allow_http: bool) -> Result<()> {
     let loopback = is_loopback(url);
@@ -294,6 +289,8 @@ pub(crate) fn searchable(catalog: &Value) -> bool {
 }
 pub(crate) struct Fetched {
     pub body: Value,
+    /// What the answer weighed as text.
+    pub size: usize,
     pub ttl: i64,
     pub persist: bool,
     pub must_revalidate: bool,
@@ -361,13 +358,8 @@ async fn fetch_hops(
     max_ttl: i64,
 ) -> Result<Fetched> {
     let mut url = Url::parse(target).map_err(|_| anyhow!("Invalid addon URL"))?;
-    let allow_loopback = is_loopback(&url);
     for redirects in 0..=3 {
         validate_transport(&url, allow_http)?;
-        ensure!(
-            allow_loopback || !is_loopback(&url),
-            "Remote addon cannot redirect to loopback"
-        );
         // reqwest errors name their URL (with the add-on's key in it): keep only the kind.
         let request = veylo_http::packed::ask(client.get(url.clone()));
         let mut response = request.send().await.map_err(|e| {
@@ -386,9 +378,14 @@ async fn fetch_hops(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .context("Invalid addon redirect")?;
-            url = url
+            let next = url
                 .join(location)
                 .map_err(|_| anyhow!("Invalid addon redirect"))?;
+            ensure!(
+                veylo_http::may_follow(&url, &next),
+                "Addon redirects to a place it may not name"
+            );
+            url = next;
             continue;
         }
         let status = response.status();
@@ -466,11 +463,16 @@ async fn fetch_hops(
         let bytes = veylo_http::packed::Packed::from_kept(bytes)
             .open(8 * 1024 * 1024)
             .context("Could not read addon response")?;
+        ensure!(
+            !veylo_http::packed::is_overgrown(&bytes),
+            "Addon response too large"
+        );
         let body: Value =
             serde_json::from_slice(&bytes).map_err(|_| anyhow!("Addon returned invalid JSON"))?;
         ensure!(body.is_object(), "Addon response must be an object");
         return Ok(Fetched {
             body,
+            size: bytes.len(),
             ttl,
             persist,
             must_revalidate,
@@ -627,6 +629,32 @@ mod protocol_tests {
         assert!(!a.supports("subtitles", "anime", "kitsu:1"));
         assert!(a.supports("stream", "anime", "kitsu:1"));
         assert!(!a.supports("stream", "series", "tt1"));
+        assert!(a.names_ids("subtitles") && a.names_ids("stream"));
+        // A resource of its own takes every id unless it lists some: with no list of its own,
+        // an empty one, or null.
+        for own in [
+            json!({}),
+            json!({"idPrefixes":[]}),
+            json!({"idPrefixes":null}),
+        ] {
+            let mut stream = json!({"name":"stream","types":["series","anime"]});
+            for (k, v) in own.as_object().unwrap() {
+                stream[k] = v.clone();
+            }
+            let a = Addon {
+                manifest: json!({"idPrefixes":["tt"],"resources":["catalog",stream]}).into(),
+                ..a.clone()
+            };
+            assert!(a.supports("stream", "anime", "kitsu:1"), "{own}");
+            assert!(!a.names_ids("stream"));
+        }
+        for all in [json!([]), Value::Null] {
+            let a = Addon {
+                manifest: json!({"types":["movie"],"idPrefixes":all,"resources":["stream"]}).into(),
+                ..a.clone()
+            };
+            assert!(a.supports("stream", "movie", "tmdb:1"));
+        }
         assert!(super::endpoint(&a.url, "meta", "..", "tt1", &Map::new()).is_err());
     }
 }

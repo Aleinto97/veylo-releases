@@ -12,8 +12,8 @@ mod find;
 mod heard;
 mod who;
 pub(crate) use browse::{asked, themes, themes_for, Browse, Theme};
-pub(crate) use find::{fold, near_name, ready, search, warm, Found};
-pub(crate) use who::{person_named, Role};
+pub(crate) use find::{fold, near_name, ready, spelled, Found, Looked, PARTS};
+pub(crate) use who::{person_named, person_of, Role};
 
 use crate::backend::{imdb_number, Media};
 use serde_json::json;
@@ -327,15 +327,55 @@ fn fame(world: u16, italy: u16) -> f32 {
 pub(crate) fn atlas() -> &'static Atlas {
     &ATLAS
 }
-/// A title's Italian name, when it has one of its own (or the English one is the Italian one too).
+/// A title's Italian name, when the index has one: none is listed where it is the English one, nor
+/// where nobody has written it down.
 pub(crate) fn italian_name(imdb: &str) -> Option<&'static str> {
     let atlas = atlas();
     let t = atlas.by_imdb(imdb_number(imdb)?)?;
-    Some(
-        atlas
-            .text(atlas.name_it.u32(t.0.into()))
-            .unwrap_or_else(|| atlas.english(t)),
-    )
+    atlas.text(atlas.name_it.u32(t.0.into()))
+}
+/// A title's name in English.
+pub(crate) fn english_name(imdb: &str) -> Option<&'static str> {
+    let t = atlas().by_imdb(imdb_number(imdb)?)?;
+    Some(atlas().english(t))
+}
+/// Make what the index answers from now, off the UI thread (it takes a television a moment), so
+/// that the first letter typed is answered at once.
+pub(crate) fn warm() {
+    find::warm();
+    let _ = roles();
+}
+/// What each person does, by one walk over every title's credits: [`Person::work`] walks them all
+/// for one.
+fn roles() -> &'static [Role] {
+    static ROLES: std::sync::OnceLock<Vec<Role>> = std::sync::OnceLock::new();
+    ROLES.get_or_init(|| {
+        let a = atlas();
+        let mut counts = vec![(0u32, 0u32); a.people];
+        for t in a.all() {
+            let (people, directors) = a.people_of(t);
+            for (i, p) in people.enumerate() {
+                if let Some(count) = counts.get_mut(usize::from(p.0)) {
+                    if i < directors {
+                        count.0 += 1;
+                    } else {
+                        count.1 += 1;
+                    }
+                }
+            }
+        }
+        let of = |(i, (directed, acted)): (usize, &(u32, u32))| {
+            let p = Person(i as u16);
+            let woman = p.is(WOMAN);
+            match (p.is(ACTS), p.is(DIRECTS)) {
+                (true, true) if directed * 2 >= *acted => Role::DirectorActor { woman },
+                (true, true) => Role::ActorDirector { woman },
+                (false, true) => Role::Director,
+                _ => Role::Actor { woman },
+            }
+        };
+        counts.iter().enumerate().map(of).collect()
+    })
 }
 /// What the files of a title may be called: every name the index has for it, in English, in Italian,
 /// in its own language, and what else it goes by ("Kimi no Na wa" for Your Name).
@@ -419,6 +459,11 @@ impl Title {
         }
         out
     }
+    /// Whether it is animated; not where the index does not know what kind of title it is.
+    pub(crate) fn animated(self) -> Option<bool> {
+        let genres = atlas().genres_of(self);
+        (genres != 0).then(|| genres & atlas().mask(&["Animation"]) != 0)
+    }
     /// The titles like it, nearest first.
     pub(crate) fn like(self) -> Vec<Title> {
         atlas().like(self).collect()
@@ -490,20 +535,8 @@ impl Person {
     }
     /// What the person is known for: directing, acting, or both, whichever is more of it first.
     pub(crate) fn role(self) -> Role {
-        let (acts, directs) = (self.is(ACTS), self.is(DIRECTS));
-        let woman = self.is(WOMAN);
-        match (acts, directs) {
-            (true, true) => {
-                let (directed, acted) = self.work();
-                if directed.len() * 2 >= acted.len() {
-                    Role::DirectorActor { woman }
-                } else {
-                    Role::ActorDirector { woman }
-                }
-            }
-            (false, true) => Role::Director,
-            _ => Role::Actor { woman },
-        }
+        let known = roles().get(usize::from(self.0)).copied();
+        known.unwrap_or(Role::Actor { woman: false })
     }
     /// Every title they had a hand in, in the index's order.
     fn titles(self) -> Vec<Title> {
@@ -549,7 +582,7 @@ impl Person {
 
 /// People to meet before anything is typed: the ones behind the titles in `kept` (saved, liked,
 /// watched), most of them first, then the best known. All have a portrait.
-pub(crate) fn faces(kept: &[Media], most: usize) -> Vec<Person> {
+pub(crate) fn faces(kept: &[std::sync::Arc<Media>], most: usize) -> Vec<Person> {
     let a = atlas();
     let mut tally: std::collections::HashMap<Person, f32> = Default::default();
     for m in kept.iter().filter(|m| m.liked >= 0) {

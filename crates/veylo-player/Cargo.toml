@@ -25,7 +25,13 @@ default = ["wgpu-window"]
 # window, event loop or binary-only crates. Embedders that present through
 # `render::dmabuf_egl` in their own window (GTK, Flutter) build with
 # `default-features = false` and leave this off too.
-wgpu-render = ["dep:wgpu", "dep:bytemuck"]
+wgpu-render = [
+    "dep:wgpu",
+    "dep:bytemuck",
+    "dep:objc2",
+    "dep:objc2-io-surface",
+    "dep:objc2-metal",
+]
 # The wgpu / winit window and offscreen presenters (`render::WgpuRenderer`,
 # `render::OffscreenRenderer`, `render::run_window`) and the `veylo-play`
 # binary. `anyhow` and `env_logger` are only used by the binary, so they come
@@ -48,6 +54,7 @@ thiserror = "2"
 flate2 = "1"
 # Legacy subtitle code pages (Windows-125x, Shift JIS, EUC-KR, GBK, Big5); already in the
 # lock through reqwest.
+chardetng = "1.0"
 encoding_rs = "0.8"
 anyhow = { version = "1", optional = true }
 libc = "0.2"
@@ -74,6 +81,20 @@ env_logger = { version = "0.11", optional = true }
 [target.'cfg(not(any(target_os = "android", all(target_os = "linux", target_abi = "eabi"))))'.dependencies]
 cpal = "0.18"
 
+# A decoder's picture as textures of wgpu's own Metal device (`render/iosurface_macos.rs`), with the
+# versions wgpu has.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, optional = true }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["IOSurfaceRef"], optional = true }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "MTLAllocation",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "objc2-io-surface",
+], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -83,9 +104,11 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",

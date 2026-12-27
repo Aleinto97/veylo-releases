@@ -24,8 +24,15 @@ impl App {
                     ui.label(heading(place.name(), display(38.), WHITE));
                 }
             }
-            for (i, s) in place.shelves.iter().enumerate() {
-                ui.push_id((place.id, i), |ui| self.shelf(ui, say(&s.name), &s.films));
+            for s in place.drawn().iter() {
+                // (By its name: a shelf that joins them later sends none back to its start.)
+                ui.push_id((place.id, &s.name), |ui| {
+                    if s.films.is_empty() {
+                        self.shelf_to_come(ui, say(&s.name));
+                    } else {
+                        self.shelf(ui, say(&s.name), &s.films);
+                    }
+                });
             }
             if place.shelves.is_empty() {
                 ui.add_space(26.);
@@ -84,7 +91,13 @@ impl App {
         } else {
             pic.y.max(beside + 14. + bio.size().y)
         };
-        let (r, resp) = ui.allocate_exact_size(vec2(w, tall + 6.), Sense::hover());
+        // Cut short, the lines about them open in full under a press.
+        let sense = if bio.elided {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (r, resp) = ui.allocate_exact_size(vec2(w, tall + 6.), sense);
         resp.widget_info(|| {
             let said = [who.name.clone(), who.line(), who.bio.clone()];
             WidgetInfo::labeled(Role::Label, true, said.join(". "))
@@ -100,7 +113,18 @@ impl App {
         if narrow {
             at = face.left_bottom() + vec2(0., 14.);
         }
+        let cut = bio.elided;
         p.galley(at, bio, SYNOPSIS);
+        if cut && resp.has_focus() {
+            ring(&p, r.expand(6.), 16.);
+        }
+        if cut && activate(resp) {
+            self.in_full = Some(InFull {
+                title: who.name.clone(),
+                words: who.bio.clone(),
+                code: None,
+            });
+        }
     }
     /// The genres as tiles, as many across as fit. The one pressed opens its page.
     pub(super) fn genre_tiles(&mut self, ui: &mut Ui, themes: &[&'static Theme]) {
@@ -171,7 +195,7 @@ impl App {
         });
         if let Some(who) = open {
             if !self.query.trim().is_empty() {
-                backend::remember_query(&mut self.history, who.name());
+                backend::remember_query(&mut self.history, who.name(), false);
             }
             self.open_known(who);
         }

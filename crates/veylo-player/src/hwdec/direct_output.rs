@@ -7,9 +7,9 @@
 //! SurfaceView's window (the vendor's compressed buffer format, a hardware
 //! overlay, no GPU work): the decoder hands the engine [`crate::ZeroCopyFrame`]s
 //! whose `dmabuf.direct` lease names an output buffer, and the host's frame
-//! pump releases it with `AMediaCodec_releaseOutputBufferAtTime` at its due
-//! time on `CLOCK_MONOTONIC` (SurfaceFlinger then shows it on the right
-//! refresh), or drops the lease, which releases it unrendered (late,
+//! pump releases it with `AMediaCodec_releaseOutputBufferAtTime` at a time on
+//! `CLOCK_MONOTONIC` that lies safely before the refresh it belongs to
+//! ([`Cadence`]), or drops the lease, which releases it unrendered (late,
 //! superseded, flushed). The engine's pacing and the master clock stay in
 //! charge; only the last step (who draws) changes. The window has a single
 //! producer: the host's GL presenter lets go of it while a decoder holds it
@@ -79,6 +79,7 @@ impl VideoOutputPref {
 static PREF: AtomicU8 = AtomicU8::new(0);
 /// The GPU renderer's picture settings ask for work only it can do.
 static GL_PROCESSING: AtomicBool = AtomicBool::new(false);
+static TELEVISION: AtomicBool = AtomicBool::new(false);
 /// What the display shows: bit 0 known, bit 1 HDR10 (PQ), bit 2 HLG,
 /// bit 3 HDR10+, bit 4 Dolby Vision.
 static DISPLAY_HDR: AtomicU8 = AtomicU8::new(0);
@@ -99,6 +100,16 @@ pub fn set_gl_processing_wanted(on: bool) {
 
 pub fn gl_processing_wanted() -> bool {
     GL_PROCESSING.load(Ordering::Relaxed)
+}
+
+/// Whether this device is a television (or a box for one): its interface is
+/// drawn at 1080p whatever its panel has.
+pub fn set_television(on: bool) {
+    TELEVISION.store(on, Ordering::Relaxed);
+}
+
+pub fn television() -> bool {
+    TELEVISION.load(Ordering::Relaxed)
 }
 
 /// The display's HDR formats (Android: `Display.getHdrCapabilities`).
@@ -391,6 +402,8 @@ pub struct DirectInputs {
     pub window_available: bool,
     /// Pictures above 2560x1440.
     pub uhd: bool,
+    /// A television or a box for one ([`television`]).
+    pub television: bool,
     /// Little RAM ([`memory_limited`]).
     pub memory_limited: bool,
     /// Zero-copy (image reader) output failed for this decoder at this size,
@@ -437,6 +450,10 @@ pub struct Decision {
 }
 
 impl Decision {
+    /// There was no window to give to a decoder: the stream may choose again
+    /// once there is one.
+    pub const NO_WINDOW: Self = Self::gpu("no display window to hand over");
+
     const fn gpu(reason: &'static str) -> Self {
         Self {
             direct: false,
@@ -459,7 +476,9 @@ impl Decision {
 /// ([`DirectInputs::dv_native`], unless the picture settings need the
 /// GPU), for HDR the display shows itself (PQ or HLG reaches the panel as it
 /// is, with the stream's metadata, instead of being tone-mapped to SDR by
-/// the GPU renderer) and where the GPU paths fall short: memory-limited
+/// the GPU renderer), on every television (the GPU draws into the
+/// interface's window, which is 1080p there and set to the interface's own
+/// refresh rate) and where the GPU paths fall short: memory-limited
 /// devices, and 4K-class streams whose zero-copy output is out of reach
 /// (refused before, no GPU import, or a vendor OMX decoder), where the
 /// alternative is a CPU copy far too slow for 4K — but not for HDR the
@@ -467,7 +486,7 @@ impl Decision {
 /// settings need the GPU.
 pub fn decide(i: &DirectInputs) -> Decision {
     if !i.window_available {
-        return Decision::gpu("no display window to hand over");
+        return Decision::NO_WINDOW;
     }
     if i.pref == VideoOutputPref::Gpu {
         return Decision::gpu("video output set to GPU");
@@ -492,6 +511,9 @@ pub fn decide(i: &DirectInputs) -> Decision {
     }
     if i.transfer != TransferFunction::Sdr && i.display_shows_transfer == Some(true) {
         return Decision::direct("HDR picture on an HDR display");
+    }
+    if i.television {
+        return Decision::direct("a television shows it at its own size and rate");
     }
     if i.memory_limited {
         return Decision::direct("memory-limited device");
@@ -591,35 +613,34 @@ pub fn may_take_output(outstanding: usize, blocking: bool) -> bool {
     blocking || outstanding < MAX_DIRECT_LEASES
 }
 
-/// What follows once direct output counts as failed for a stream.
+/// What follows once a stream's codec counts as failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirectFailure {
-    /// The codec is opened again on the display and goes on from the next
-    /// keyframe.
+pub enum CodecFailure {
+    /// It is opened again as it was, and goes on where the film is.
     Reopen,
-    /// This stream leaves direct output; later ones may still use it.
+    /// This stream leaves this kind of output; later ones may still use it.
     LeaveStream,
-    /// The decoder cannot do it: not asked again in this process.
+    /// The decoder cannot do it: not asked again for a while.
     RefuseDecoder,
 }
 
 /// A codec that failed in mid-film is opened again this often within
-/// [`REOPEN_WINDOW`]; past that the stream leaves direct output.
+/// [`REOPEN_WINDOW`]; past that the stream leaves this kind of output.
 pub const MAX_REOPENS: usize = 2;
 pub const REOPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether a failed direct codec is worth another try, and whom to blame.
-/// One that showed pictures (`pictures_shown`) can do it: a damaged
-/// stretch, a restarted media server or a codec the system took back says
-/// nothing about the decoder. `recent_reopens`: how often it was opened
-/// again within [`REOPEN_WINDOW`].
-pub fn after_direct_failure(pictures_shown: bool, recent_reopens: usize) -> DirectFailure {
+/// Whether a failed codec is worth another try, and whom to blame. One that
+/// showed pictures (`pictures_shown`) can do it: a damaged stretch, a
+/// restarted media server or a codec the system took back says nothing about
+/// the decoder. `recent_reopens`: how often it was opened again within
+/// [`REOPEN_WINDOW`].
+pub fn after_failure(pictures_shown: bool, recent_reopens: usize) -> CodecFailure {
     if !pictures_shown {
-        DirectFailure::RefuseDecoder
+        CodecFailure::RefuseDecoder
     } else if recent_reopens < MAX_REOPENS {
-        DirectFailure::Reopen
+        CodecFailure::Reopen
     } else {
-        DirectFailure::LeaveStream
+        CodecFailure::LeaveStream
     }
 }
 
@@ -697,6 +718,101 @@ pub const LATE_DROP_NS: i64 = 50_000_000;
 /// The farthest ahead of now a release time is set (SurfaceFlinger holds
 /// a buffer with a future time; a bad due time must not stall the queue).
 pub const MAX_RELEASE_AHEAD_NS: i64 = 100_000_000;
+
+/// The display's refreshes on `CLOCK_MONOTONIC`: when one of them was, and the
+/// time from one to the next (ns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refreshes {
+    pub one_ns: i64,
+    pub period_ns: i64,
+}
+
+/// Gives every picture the refresh it belongs to.
+///
+/// SurfaceFlinger shows a buffer at the first refresh after its time. A film's
+/// due times follow the sound card, and tremble with every block it plays;
+/// the refreshes follow the panel. Taken as they are, the due times come
+/// close to a refresh sooner or later, and for as long as they are, pictures
+/// fall now before it, now after: one stays twice as long and the next is
+/// never seen. So the times are smoothed over the pictures, put on the nearest
+/// refresh, and handed over well before that one.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Cadence {
+    /// The last picture: its time in the film (s), and when it was due.
+    last: Option<(f64, i64)>,
+    /// What lay halfway between two refreshes went to the later one, last.
+    later: bool,
+}
+
+impl Cadence {
+    /// A picture so far off from what the ones before it lead to starts anew:
+    /// a jump, a pause, another speed.
+    const ANEW_NS: i64 = 20_000_000;
+    /// The clock is followed by one part in so many with every picture.
+    const FOLLOW: i64 = 16;
+    /// Times in the film may be rounded to a millisecond.
+    const ROUNDED: f64 = 0.0015;
+    /// How far before its refresh a picture is handed over, in refreshes:
+    /// after the one before it, and with time to spare.
+    const EARLY: f64 = 0.8;
+    /// So near to halfway between two refreshes (in refreshes) a picture goes
+    /// the way the last one there went, up to so far past halfway.
+    const NEAR: f64 = 0.1;
+    const HOLD: f64 = 0.05;
+
+    /// When to hand over the picture at `pts` of the film (s), due at `due_ns`
+    /// by its clock, which runs at `speed`. `frame`: the film's time from one
+    /// picture to the next (0: not known).
+    pub fn hand_over_at(
+        &mut self,
+        pts: f64,
+        due_ns: i64,
+        speed: f64,
+        frame: f64,
+        refreshes: Option<Refreshes>,
+    ) -> i64 {
+        let due = self.steady(pts, due_ns, speed, frame);
+        let Some(r) = refreshes.filter(|r| r.period_ns > 0) else {
+            return due;
+        };
+        let period = r.period_ns as f64;
+        let place = due.saturating_sub(r.one_ns) as f64 / period;
+        let before = place.floor();
+        let part = place - before;
+        let half = 0.5 + if self.later { -Self::HOLD } else { Self::HOLD };
+        let later = part >= half;
+        if (part - 0.5).abs() < Self::NEAR {
+            self.later = later;
+        }
+        let refresh = before + f64::from(u8::from(later));
+        r.one_ns
+            .saturating_add(((refresh - Self::EARLY) * period) as i64)
+    }
+
+    /// The due time without its trembling.
+    fn steady(&mut self, pts: f64, due_ns: i64, speed: f64, frame: f64) -> i64 {
+        if !pts.is_finite() {
+            self.last = None;
+            return due_ns;
+        }
+        let expected = self.last.filter(|(from, _)| pts > *from).map(|(from, at)| {
+            let mut step = pts - from;
+            if frame > 0.0 {
+                let whole = (step / frame).round().max(1.0) * frame;
+                if (step - whole).abs() < Self::ROUNDED {
+                    step = whole;
+                }
+            }
+            at.saturating_add((step / speed.max(0.01) * 1e9) as i64)
+        });
+        let due = match expected {
+            Some(e) if (due_ns - e).abs() <= Self::ANEW_NS => e + (due_ns - e) / Self::FOLLOW,
+            _ => due_ns,
+        };
+        self.last = Some((pts, due));
+        due
+    }
+}
 
 /// What becomes of a lent picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -891,6 +1007,7 @@ mod tests {
             pref: VideoOutputPref::Auto,
             window_available: true,
             uhd: true,
+            television: false,
             memory_limited: true,
             zero_copy_refused: false,
             gpu_import: true,
@@ -1222,17 +1339,152 @@ mod tests {
     #[test]
     fn a_codec_that_worked_is_reopened_and_never_blamed() {
         // It never showed a picture: this decoder cannot do it.
-        assert_eq!(after_direct_failure(false, 0), DirectFailure::RefuseDecoder);
-        assert_eq!(after_direct_failure(false, 5), DirectFailure::RefuseDecoder);
+        assert_eq!(after_failure(false, 0), CodecFailure::RefuseDecoder);
+        assert_eq!(after_failure(false, 5), CodecFailure::RefuseDecoder);
         // In mid-film it gets its chances, then only this film goes on
-        // without direct output.
+        // with another output.
         for reopens in 0..MAX_REOPENS {
-            assert_eq!(after_direct_failure(true, reopens), DirectFailure::Reopen);
+            assert_eq!(after_failure(true, reopens), CodecFailure::Reopen);
         }
+        assert_eq!(after_failure(true, MAX_REOPENS), CodecFailure::LeaveStream);
+    }
+
+    #[test]
+    fn a_television_shows_every_film_itself() {
+        // 4 GB, a decoder with buffers to spare, SDR: the interface's window
+        // is 1080p and stays at 60 Hz.
+        let tv = DirectInputs {
+            television: true,
+            memory_limited: false,
+            omx_decoder: false,
+            transfer: TransferFunction::Sdr,
+            ..auto_4k_tv()
+        };
+        assert!(decide(&tv).direct);
+        assert!(decide(&DirectInputs { uhd: false, ..tv }).direct);
+        // Not what it cannot do itself.
+        for gpu in [
+            DirectInputs {
+                gl_processing: true,
+                ..tv
+            },
+            DirectInputs {
+                rotated: true,
+                ..tv
+            },
+            DirectInputs {
+                window_available: false,
+                ..tv
+            },
+            DirectInputs {
+                transfer: TransferFunction::Pq,
+                display_shows_transfer: Some(false),
+                ..tv
+            },
+        ] {
+            assert!(!decide(&gpu).direct, "{gpu:?}");
+        }
+    }
+
+    /// The refresh (counted from 0) SurfaceFlinger shows a buffer with this
+    /// time on: the first one after it.
+    fn shown_on(at: i64, r: Refreshes) -> i64 {
+        (at - r.one_ns).div_euclid(r.period_ns) + 1
+    }
+
+    /// How many refreshes each picture of a film stays, its due times
+    /// trembling by up to `noise` ns, begun `phase` ns after a refresh.
+    fn stays(fps: f64, hz: f64, phase: i64, noise: i64, rounded: bool, drift: f64) -> Vec<i64> {
+        let r = Refreshes {
+            one_ns: 5_000_000_000,
+            period_ns: (1e9 / hz) as i64,
+        };
+        let mut cadence = Cadence::default();
+        let mut seed = 0x9E37_79B9_u32;
+        let shown: Vec<i64> = (0..2000)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let tremble = i64::from(seed) % (2 * noise + 1) - noise;
+                let pts = f64::from(i) / fps;
+                let due = r.one_ns + phase + (pts * (1.0 + drift) * 1e9) as i64 + tremble;
+                let pts = if rounded {
+                    (pts * 1e3).round() / 1e3
+                } else {
+                    pts
+                };
+                shown_on(cadence.hand_over_at(pts, due, 1.0, 1.0 / fps, Some(r)), r)
+            })
+            .collect();
+        // (The clock is still being followed at first.)
+        shown[100..].windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    #[test]
+    fn a_trembling_clock_does_not_cost_a_picture_its_refresh() {
+        const FILM: f64 = 24000.0 / 1001.0;
+        // 24p on 60 Hz: 3 refreshes, 2, 3, 2, whatever the phase; the odd
+        // times add up to one change of step in some seconds.
+        for step in 0..40 {
+            let phase = step * 16_666_667 / 40;
+            for rounded in [false, true] {
+                let stays = stays(FILM, 60.0, phase, 800_000, rounded, 0.0);
+                assert!(stays.iter().all(|s| (2..=3).contains(s)), "{phase}");
+                let same = stays.windows(2).filter(|w| w[0] == w[1]).count();
+                // (23.976 to 60 is 2.5025: once in 200 pictures.)
+                assert!(same <= 10, "{same} changes of step at {phase}");
+            }
+        }
+        // A display in the film's own rate: one refresh each, but for the
+        // one that the two clocks drift apart by in the whole time.
+        for step in 0..40 {
+            let phase = step * 41_708_333 / 40;
+            let stays = stays(FILM, FILM, phase, 800_000, true, 50e-6);
+            let odd = stays.iter().filter(|s| **s != 1).count();
+            assert!(odd <= 1, "{odd} at {phase}");
+        }
+        // 25p on 60 Hz (2.4), 30p on 50 Hz (1.67), 60p on 60 Hz.
+        for (fps, hz, most) in [(25.0, 60.0, 3), (30.0, 50.0, 2), (60.0, 60.0, 1)] {
+            for step in 0..40 {
+                let phase = step * (1e9 / hz) as i64 / 40;
+                let stays = stays(fps, hz, phase, 400_000, false, 0.0);
+                let wrong = stays
+                    .iter()
+                    .filter(|s| **s > most || **s < most - 1)
+                    .count();
+                assert!(wrong <= 1, "{fps} on {hz}: {wrong} at {phase}");
+                let odd = stays.iter().filter(|s| **s < 1).count();
+                assert_eq!(odd, 0, "a picture is never seen: {fps} on {hz} at {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_or_another_speed_starts_the_cadence_anew() {
+        let mut c = Cadence::default();
         assert_eq!(
-            after_direct_failure(true, MAX_REOPENS),
-            DirectFailure::LeaveStream
+            c.hand_over_at(1.0, 1_000_000_000, 1.0, 0.04, None),
+            1_000_000_000
         );
+        // On time, a little off: mostly where the last one leads to.
+        assert_eq!(
+            c.hand_over_at(1.04, 1_041_600_000, 1.0, 0.04, None),
+            1_040_100_000
+        );
+        // Twice as fast: half as long.
+        let at = c.hand_over_at(1.08, 1_060_100_000, 2.0, 0.04, None);
+        assert_eq!(at, 1_060_100_000);
+        // Elsewhere in the film, and back.
+        assert_eq!(
+            c.hand_over_at(90.0, 2_000_000_000, 1.0, 0.04, None),
+            2_000_000_000
+        );
+        assert_eq!(
+            c.hand_over_at(5.0, 2_100_000_000, 1.0, 0.04, None),
+            2_100_000_000
+        );
+        assert_eq!(c.hand_over_at(f64::NAN, 7, 1.0, 0.04, None), 7);
     }
 
     #[test]

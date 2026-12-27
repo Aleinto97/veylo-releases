@@ -14,7 +14,7 @@
 //! ([`Hold::Detach`], a copy on the GPU: the decoder's texture goes back
 //! at once). The logic has no OS types, so it is tested on every host.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,8 @@ pub enum Hold {
 pub struct HoldBook {
     budget: usize,
     notify: LeaseNotify,
-    leases: Vec<(Weak<SurfaceLeaseInner>, Arc<AtomicBool>)>,
+    /// Each with its turn at the display side (0: not delivered yet).
+    leases: Vec<(Weak<SurfaceLeaseInner>, Arc<AtomicU64>)>,
     /// Pictures handed out as the decoder's texture / detached / handed
     /// out after waiting for the display.
     pub direct: u64,
@@ -72,20 +73,23 @@ impl HoldBook {
     }
 
     /// A new picture is ready. Within the budget it goes out directly.
-    /// With the budget used up, and at least one of the pictures out
-    /// already with the display (which lets go of it within a frame or
-    /// two), waits up to `wait` for one to come back; pictures still on
-    /// the decode side are not waited for (they leave in order, after
-    /// this call returns). Otherwise the picture is detached.
+    /// With the budget used up, and one of the pictures out already behind
+    /// the display (which lets go of it within a frame or two), waits up to
+    /// `wait` for one to come back. The one on screen is not waited for: it
+    /// stays until the next is delivered, by the thread that would wait
+    /// here. Nor are pictures still on the decode side (they leave in
+    /// order, after this call returns). Otherwise the picture is detached.
     pub fn take(&mut self, wait: Duration) -> Hold {
         if self.outstanding() < self.budget {
             return self.lease();
         }
-        let with_display = self
+        let delivered = self
             .leases
             .iter()
-            .any(|(_, delivered)| delivered.load(Ordering::Acquire));
-        if with_display && self.wait_for_return(wait) && self.outstanding() < self.budget {
+            .filter(|(_, turn)| turn.load(Ordering::Acquire) > 0)
+            .count();
+        let behind_the_screen = delivered > 1;
+        if behind_the_screen && self.wait_for_return(wait) && self.outstanding() < self.budget {
             self.waited += 1;
             return self.lease();
         }
@@ -95,7 +99,7 @@ impl HoldBook {
 
     fn lease(&mut self) -> Hold {
         let lease = SurfaceLease::new(self.notify.clone());
-        self.leases.push(lease.watch());
+        self.leases.push((lease.watch().0, lease.watch_turn()));
         self.direct += 1;
         Hold::Direct(lease)
     }
@@ -131,6 +135,13 @@ impl HoldBook {
     /// pictures still out belong to the old one and no longer count.
     pub fn new_pool(&mut self) {
         self.leases.clear();
+    }
+
+    /// No more than `budget` at once: the pool turned out to have fewer to
+    /// spare than were asked for. A decoder without a free one waits for
+    /// it, on the very thread that would let one go.
+    pub fn allow(&mut self, budget: usize) {
+        self.budget = budget;
     }
 }
 
@@ -195,28 +206,30 @@ mod tests {
 
     #[test]
     fn waits_for_the_display_to_give_a_texture_back() {
-        let mut book = HoldBook::new(2);
+        let mut book = HoldBook::new(3);
+        let shown_before = direct(&mut book, Duration::ZERO);
         let on_screen = direct(&mut book, Duration::ZERO);
         let _queued = direct(&mut book, Duration::ZERO);
+        shown_before.mark_delivered();
         on_screen.mark_delivered();
         let display = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            drop(on_screen);
+            drop(shown_before);
         });
         let _next = direct(&mut book, Duration::from_secs(10));
         display.join().unwrap();
         assert_eq!((book.waited, book.detached), (1, 0));
-        assert_eq!(book.outstanding(), 2);
+        assert_eq!(book.outstanding(), 3);
     }
 
     #[test]
-    fn a_display_that_keeps_its_picture_only_costs_the_wait() {
+    fn the_picture_on_screen_is_not_waited_for() {
         let mut book = HoldBook::new(1);
         let paused = direct(&mut book, Duration::ZERO);
         paused.mark_delivered();
         let started = Instant::now();
-        assert!(matches!(book.take(Duration::from_millis(30)), Hold::Detach));
-        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(matches!(book.take(Duration::from_secs(5)), Hold::Detach));
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!((book.waited, book.detached), (0, 1));
         // The paused picture is still the decoder's texture, untouched.
         assert_eq!(book.outstanding(), 1);
@@ -234,6 +247,19 @@ mod tests {
         drop(clone);
         assert_eq!(book.outstanding(), 0);
         let _again = direct(&mut book, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_smaller_pool_lends_fewer() {
+        let mut book = HoldBook::new(HOLD_BUDGET);
+        let _first = direct(&mut book, Duration::ZERO);
+        book.allow(1);
+        assert!(matches!(book.take(Duration::ZERO), Hold::Detach));
+        // Not one to spare: every picture is copied.
+        book.new_pool();
+        book.allow(0);
+        assert!(matches!(book.take(Duration::ZERO), Hold::Detach));
+        assert_eq!((book.direct, book.detached), (1, 2));
     }
 
     #[test]

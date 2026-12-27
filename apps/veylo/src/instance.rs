@@ -2,17 +2,21 @@
 //! to the copy already running, which comes to the front, and ends. Two copies on one data folder
 //! undo each other's settings. (macOS and Android keep an app single themselves.)
 //!
-//! The running copy listens on loopback and leaves the port and a random token in a private file
-//! in the data folder. It first proves that it knows the token, so an add-on link (which can carry
-//! a key) never reaches another program that got the port since. It says yes only once its window
-//! took the request: a copy that is gone, hangs, is closing, speaks another protocol, belongs to
-//! another desktop session or has another data folder just leaves the second one to start as usual.
+//! Whose start is the first is decided by a lock on a file in the data folder, which the system
+//! lets go however a copy ends: two starts at once can not both think so, and the first asks
+//! nobody. It then listens on loopback and leaves the port and a random token in a private file
+//! beside it. It first proves that it knows the token, so an add-on link (which can carry a key)
+//! never reaches another program that got the port since. It says yes only once its window took the
+//! request: a copy that hangs, is closing, speaks another protocol, belongs to another desktop
+//! session or has another data folder just leaves the second one to start as usual.
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a second start wants from the running copy.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,15 +29,31 @@ pub enum Request {
     File(PathBuf),
 }
 
-const HELLO: &str = "veylo-1";
+const HELLO: &str = "veylo-2";
 /// How long a running copy's window may take to answer; one still starting up gets longer.
 const ANSWER: Duration = Duration::from_secs(5);
 const ANSWER_STARTING: Duration = Duration::from_secs(10);
+/// A running copy that says nothing for so long is taken for hung. (It may only just have started.)
+const PATIENCE: Duration = Duration::from_secs(20);
+const ASK_AGAIN: Duration = Duration::from_millis(60);
 /// No message is longer (an add-on link is at most a few KB).
 const MAX_MESSAGE: u64 = 64 * 1024;
 
 fn file(data_dir: &Path) -> PathBuf {
     data_dir.join("instance.json")
+}
+/// The lock on a data folder. `None`: another copy has it.
+fn lock(data_dir: &Path) -> std::io::Result<Option<File>> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("instance.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// The desktop session: a copy on another one can't show its window here.
@@ -49,6 +69,27 @@ fn random_hex() -> Option<String> {
     Some(crate::hex(&raw))
 }
 
+/// A path's own bytes: on Linux its name may be in no encoding text can hold.
+fn bytes_of(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    path.to_string_lossy().into_owned().into_bytes()
+}
+fn path_of(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return Some(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes).into());
+    #[cfg(not(unix))]
+    Some(std::str::from_utf8(bytes).ok()?.into())
+}
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16);
+    (text.len() % 2 == 0).then_some(())?;
+    (text.as_bytes().chunks_exact(2))
+        .map(|two| Some((digit(two[0])? * 16 + digit(two[1])?) as u8))
+        .collect()
+}
+
 fn proof(token: &str, nonce: &str) -> String {
     use sha2::{Digest, Sha256};
     crate::hex(&Sha256::digest(format!("{HELLO} {token} {nonce}")))
@@ -62,46 +103,92 @@ fn read_line(from: &mut impl BufRead) -> Option<String> {
 
 // ---------------------------------------------------------------- the second start
 
-/// Hand `request` to the copy running on `data_dir`. False when there is none that answers.
-pub fn hand_over(data_dir: &Path, request: &Request) -> bool {
-    ask(data_dir, request, ANSWER_STARTING + ANSWER).is_some()
+/// Whether this start is the one that opens a window: from now on it takes the requests of later
+/// ones. False when a copy running on `data_dir` took `request`.
+pub fn first(data_dir: &Path, request: &Request) -> bool {
+    first_with(data_dir, request, desk(), PATIENCE)
 }
 
-fn ask(data_dir: &Path, request: &Request, patience: Duration) -> Option<()> {
-    let known: Value = serde_json::from_str(&std::fs::read_to_string(file(data_dir)).ok()?).ok()?;
-    let port = u16::try_from(known["port"].as_u64()?).ok()?;
-    let token = known["token"].as_str().filter(|t| !t.is_empty())?;
+fn first_with(data_dir: &Path, request: &Request, desk: &Arc<Desk>, patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    loop {
+        match lock(data_dir) {
+            Ok(Some(held)) => {
+                desk.hold(held);
+                // (The last run's port is nobody's.)
+                let _ = std::fs::remove_file(file(data_dir));
+                listen(data_dir, desk);
+                return true;
+            }
+            Ok(None) => match ask(data_dir, request, ANSWER_STARTING + ANSWER) {
+                Ok(()) => return false,
+                // It is not up yet, it answers somebody else, or it is just going.
+                Err(Refused::Silent) if Instant::now() < until => std::thread::sleep(ASK_AGAIN),
+                Err(_) => return true,
+            },
+            // A folder that knows no locks: whoever listens there is asked, once.
+            Err(_) => {
+                let taken = ask(data_dir, request, ANSWER_STARTING + ANSWER).is_ok();
+                if !taken {
+                    listen(data_dir, desk);
+                }
+                return !taken;
+            }
+        }
+    }
+}
+
+/// Why a running copy did not take a request.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// Nobody answered, or not as Veylo does.
+    Silent,
+    /// Its window would open on another desktop, or did not take it: this start opens its own.
+    Elsewhere,
+}
+
+fn ask(data_dir: &Path, request: &Request, patience: Duration) -> Result<(), Refused> {
+    let known = std::fs::read_to_string(file(data_dir)).ok();
+    let known: Option<Value> = known.and_then(|t| serde_json::from_str(&t).ok());
+    let known = known.ok_or(Refused::Silent)?;
     if known["session"].as_str() != Some(session().as_str()) {
-        return None;
+        return Err(Refused::Elsewhere);
     }
-    // Windows takes its time to refuse a port nobody listens on any more.
-    let to = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let socket = TcpStream::connect_timeout(&to, Duration::from_millis(400)).ok()?;
-    socket.set_write_timeout(Some(ANSWER)).ok()?;
-    socket.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    let nonce = random_hex()?;
-    (&socket)
-        .write_all(format!("{HELLO} {nonce}\n").as_bytes())
-        .ok()?;
-    let mut from = BufReader::new(&socket);
-    if read_line(&mut from)? != proof(token, &nonce) {
-        return None;
-    }
+    let token = known["token"].as_str().filter(|t| !t.is_empty());
+    let port = known["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+    let (token, port) = token.zip(port).ok_or(Refused::Silent)?;
+    let hello = || {
+        // Windows takes its time to refuse a port nobody listens on any more.
+        let to = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let socket = TcpStream::connect_timeout(&to, Duration::from_millis(400)).ok()?;
+        socket.set_write_timeout(Some(ANSWER)).ok()?;
+        socket.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+        let nonce = random_hex()?;
+        (&socket)
+            .write_all(format!("{HELLO} {nonce}\n").as_bytes())
+            .ok()?;
+        let said = read_line(&mut BufReader::new(&socket))?;
+        (said == proof(token, &nonce)).then_some(socket)
+    };
+    let socket = hello().ok_or(Refused::Silent)?;
     let message = match request {
         Request::Show => json!({ "token": token }),
         Request::Link(link) => json!({ "token": token, "link": link }),
-        Request::File(path) => json!({ "token": token, "file": path.to_str()? }),
+        Request::File(path) => json!({ "token": token, "file": crate::hex(&bytes_of(path)) }),
     };
-    (&socket)
-        .write_all(format!("{message}\n").as_bytes())
-        .ok()?;
-    socket.set_read_timeout(Some(patience)).ok()?;
-    (read_line(&mut from)? == "ok").then_some(())
+    let hand_over = || {
+        (&socket)
+            .write_all(format!("{message}\n").as_bytes())
+            .ok()?;
+        socket.set_read_timeout(Some(patience)).ok()?;
+        (read_line(&mut BufReader::new(&socket))? == "ok").then_some(())
+    };
+    hand_over().ok_or(Refused::Elsewhere)
 }
 
 // ---------------------------------------------------------------- the running copy
 
-/// Where the listening thread leaves a request for the window.
+/// Where the listening threads leave the requests for the window.
 #[derive(Default)]
 struct Desk {
     state: Mutex<DeskState>,
@@ -109,10 +196,16 @@ struct Desk {
 }
 #[derive(Default)]
 struct DeskState {
-    request: Option<Request>,
+    /// Each with a number of its own, the oldest first.
+    requests: VecDeque<(u64, Request)>,
+    last: u64,
     /// Wakes the window; there is none before its first frame.
     window: Option<egui::Context>,
     closed: bool,
+    /// The lock on the data folder, for as long as this copy runs.
+    held: Option<File>,
+    /// What the file says while this copy can be asked.
+    note: Option<(PathBuf, String)>,
 }
 
 impl Desk {
@@ -124,7 +217,9 @@ impl Desk {
         if state.closed {
             return false;
         }
-        state.request = Some(request);
+        state.last += 1;
+        let id = state.last;
+        state.requests.push_back((id, request));
         let wait = match &state.window {
             Some(ctx) => {
                 ctx.request_repaint();
@@ -132,14 +227,17 @@ impl Desk {
             }
             None => answer_starting,
         };
+        let waits = |s: &DeskState| s.requests.iter().any(|(i, _)| *i == id);
         let Ok((mut state, _)) = self
             .changed
-            .wait_timeout_while(state, wait, |s| s.request.is_some() && !s.closed)
+            .wait_timeout_while(state, wait, |s| waits(s) && !s.closed)
         else {
             return false;
         };
         // Not taken: the other copy starts by itself now, so it must not be opened here later.
-        state.request.take().is_none()
+        let left = waits(&state);
+        state.requests.retain(|(i, _)| *i != id);
+        !left
     }
 
     fn take(&self, ctx: &egui::Context) -> Option<Request> {
@@ -147,30 +245,66 @@ impl Desk {
         if state.window.is_none() {
             state.window = Some(ctx.clone());
         }
-        let request = state.request.take()?;
+        let (_, request) = state.requests.pop_front()?;
         self.changed.notify_all();
         Some(request)
+    }
+
+    fn hold(&self, lock: File) {
+        if let Ok(mut state) = self.state.lock() {
+            state.held = Some(lock);
+        }
     }
 
     fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
+            // Nobody asks this copy any more, and the next start is the first.
+            if let Some((path, _)) = &state.note {
+                let _ = std::fs::remove_file(path);
+            }
+            state.held = None;
             self.changed.notify_all();
+        }
+    }
+
+    fn open(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let was_closed = state.closed;
+        (state.closed, state.window) = (false, None);
+        if let Some((path, note)) = state.note.clone().filter(|_| was_closed) {
+            if let Some(held) = path.parent().and_then(|dir| lock(dir).ok().flatten()) {
+                state.held = Some(held);
+                let _ = crate::backend::write_private_file(&path, note.as_bytes());
+            }
         }
     }
 }
 
-fn serve(listener: TcpListener, token: &str, desk: &Desk) {
+/// So many starts are heard at once.
+const MOST_CALLERS: usize = 8;
+
+fn serve(listener: TcpListener, token: &str, desk: &Arc<Desk>) {
+    let busy = Arc::new(());
     for socket in listener.incoming() {
-        if desk.state.lock().map_or(true, |s| s.closed) {
-            return;
+        let Ok(socket) = socket else {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        // Each on a thread of its own: one that waits for the window does not keep the next from
+        // hearing that somebody is here.
+        if Arc::strong_count(&busy) > MOST_CALLERS {
+            continue;
         }
-        match socket {
-            Ok(socket) => {
-                let _ = answer(&socket, token, desk);
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
-        }
+        let (token, desk, busy) = (token.to_owned(), desk.clone(), busy.clone());
+        let _ = std::thread::Builder::new()
+            .name("instance-caller".into())
+            .spawn(move || {
+                let _ = answer(&socket, &token, &desk);
+                drop(busy);
+            });
     }
 }
 
@@ -191,7 +325,7 @@ fn answer(socket: &TcpStream, token: &str, desk: &Desk) -> Option<()> {
     let request = if let Some(link) = message["link"].as_str() {
         Request::Link(link.to_owned())
     } else if let Some(path) = message["file"].as_str() {
-        Request::File(path.into())
+        Request::File(path_of(&unhex(path)?)?)
     } else {
         Request::Show
     };
@@ -207,22 +341,21 @@ fn desk() -> &'static Arc<Desk> {
     DESK.get_or_init(Default::default)
 }
 
-/// Take the requests of later starts on `data_dir` from now on. Without a socket or its file this
+/// Takes the requests of later starts on `data_dir` from now on. Without a socket or its file this
 /// copy just is not found.
-pub fn listen(data_dir: &Path) {
-    let _ = listen_with(data_dir, desk().clone());
-}
-
-fn listen_with(data_dir: &Path, desk: Arc<Desk>) -> Option<()> {
+fn listen(data_dir: &Path, desk: &Arc<Desk>) -> Option<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
     let token = random_hex()?;
     let note = json!({ "port": port, "token": token, "session": session() }).to_string();
-    let path = file(data_dir);
+    let (path, desk) = (file(data_dir), desk.clone());
     std::thread::Builder::new()
         .name("instance".into())
         .spawn(move || {
             if crate::backend::write_private_file(&path, note.as_bytes()).is_ok() {
+                if let Ok(mut state) = desk.state.lock() {
+                    state.note = Some((path, note));
+                }
                 serve(listener, &token, &desk);
             }
         })
@@ -238,6 +371,11 @@ pub fn take(ctx: &egui::Context) -> Option<Request> {
 /// This copy is closing: a start from now on opens its own window.
 pub fn close() {
     desk().close();
+}
+
+/// This copy has a window (again: it may have been closed and opened on the other renderer).
+pub fn open() {
+    desk().open();
 }
 
 /// Bring the window to the front, as far as the system lets an app do that: a Wayland desktop
@@ -267,45 +405,89 @@ mod tests {
         if let Some(ctx) = window {
             assert_eq!(desk.take(ctx), None);
         }
-        listen_with(dir, desk.clone()).unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while !file(dir).exists() {
-            assert!(std::time::Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(first_with(dir, &Request::Show, &desk, Duration::ZERO));
         desk
+    }
+    /// Another start on `dir`, which waits no longer than a moment for a silent one.
+    fn second(dir: &Path, request: &Request) -> bool {
+        first_with(dir, request, &Arc::default(), Duration::from_secs(5))
+    }
+    /// A window that takes the next request.
+    fn window(desk: &Arc<Desk>, ctx: &egui::Context) -> std::thread::JoinHandle<Request> {
+        let (desk, ctx) = (desk.clone(), ctx.clone());
+        std::thread::spawn(move || loop {
+            if let Some(request) = desk.take(&ctx) {
+                return request;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        })
     }
 
     #[test]
     fn a_second_start_hands_its_link_to_the_running_copy() {
         let dir = tempfile::tempdir().unwrap();
         let link = Request::Link("veylo://install?url=https%3A%2F%2Fa.invalid%2Fkey".into());
-        assert!(!hand_over(dir.path(), &link), "nobody runs yet");
         let ctx = egui::Context::default();
         let desk = running(dir.path(), Some(&ctx));
         for request in [
             link,
             Request::Show,
             Request::File("/films/a \"film\".mkv".into()),
+            Request::File(path_of(b"/films/caff\xe8.mkv").unwrap_or_else(|| "/a.mkv".into())),
         ] {
-            let window = std::thread::spawn({
-                let (desk, ctx) = (desk.clone(), ctx.clone());
-                move || loop {
-                    if let Some(request) = desk.take(&ctx) {
-                        return request;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            });
-            assert!(hand_over(dir.path(), &request));
+            let window = window(&desk, &ctx);
+            assert!(!second(dir.path(), &request));
             assert_eq!(window.join().unwrap(), request);
         }
-        // Closing: the next start opens its own window.
+        // Closing: the next start opens its own window, and asks nobody.
         desk.close();
-        assert!(!hand_over(dir.path(), &Request::Show));
+        assert!(!file(dir.path()).exists());
+        // Its window was only opened again: it is asked as before.
+        desk.open();
+        let taken = window(&desk, &egui::Context::default());
+        assert!(!second(dir.path(), &Request::Show));
+        assert_eq!(taken.join().unwrap(), Request::Show);
         // Another data folder is another Veylo.
         let other = tempfile::tempdir().unwrap();
-        assert!(!hand_over(other.path(), &Request::Show));
+        assert!(second(other.path(), &Request::Show));
+        desk.close();
+        assert!(second(dir.path(), &Request::Show));
+    }
+
+    /// The icon clicked twice, or three times, before anything of Veylo is on the screen: one copy
+    /// opens, whatever the last run left there.
+    #[test]
+    fn of_many_starts_at_once_one_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = gone.local_addr().unwrap().port();
+        drop(gone);
+        let note = json!({ "port": port, "token": "t", "session": session() });
+        std::fs::write(file(dir.path()), note.to_string()).unwrap();
+        let opened = Arc::new(Mutex::new(None::<Arc<Desk>>));
+        let starts: Vec<_> = (0..4)
+            .map(|i| {
+                let (dir, opened) = (dir.path().to_owned(), opened.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(i * 40));
+                    let desk = Arc::new(Desk::default());
+                    let first = first_with(&dir, &Request::Show, &desk, PATIENCE);
+                    if first {
+                        assert!(opened.lock().unwrap().replace(desk.clone()).is_none());
+                        // Its window takes a second to come.
+                        std::thread::sleep(Duration::from_millis(1200));
+                        for _ in 0..3 {
+                            window(&desk, &egui::Context::default()).join().unwrap();
+                        }
+                    }
+                    first
+                })
+            })
+            .collect();
+        let first = starts
+            .into_iter()
+            .filter_map(|s| s.join().unwrap().then_some(()));
+        assert_eq!(first.count(), 1);
     }
 
     #[test]
@@ -322,7 +504,8 @@ mod tests {
     #[test]
     fn a_stale_or_foreign_port_never_gets_the_link() {
         let dir = tempfile::tempdir().unwrap();
-        // Another program got the port of a Veylo that crashed.
+        // Another program got the port of a Veylo that hangs.
+        let _held = lock(dir.path()).unwrap().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let note = json!({ "port": port, "token": "t", "session": session() });
@@ -337,11 +520,19 @@ mod tests {
             String::from_utf8_lossy(&heard).into_owned() + &rest
         });
         let link = Request::Link("veylo://install?url=SECRET".into());
-        assert!(!hand_over(dir.path(), &link));
+        let ask = |link| ask(dir.path(), link, Duration::from_secs(1));
+        assert_eq!(ask(&link), Err(Refused::Silent));
         assert!(!foreign.join().unwrap().contains("SECRET"));
         // Nobody listens there any more, or the file is damaged.
-        assert!(!hand_over(dir.path(), &link));
+        assert_eq!(ask(&link), Err(Refused::Silent));
         std::fs::write(file(dir.path()), "{").unwrap();
-        assert!(!hand_over(dir.path(), &link));
+        assert_eq!(ask(&link), Err(Refused::Silent));
+        // It never answers: this start opens after all.
+        assert!(first_with(
+            dir.path(),
+            &link,
+            &Arc::default(),
+            Duration::from_millis(200)
+        ));
     }
 }

@@ -214,22 +214,24 @@ fn language_name(code: &str) -> String {
     };
     name.into()
 }
+/// The width of a season's poster.
+const SEASON: f32 = 102.;
 /// Progress fraction (`0.0..=1.0`) for an individual episode from the store's playback map.
 pub(super) fn episode_progress_fraction(
-    map: Option<&std::collections::HashMap<String, (i64, i64, bool)>>,
+    map: Option<&std::collections::HashMap<String, backend::VideoPlace>>,
     ep: &backend::Episode,
 ) -> Option<f32> {
     let map = map?;
-    let &(pos, dur, watched) = map.get(&ep.id).or_else(|| {
+    let place = map.get(&ep.id).or_else(|| {
         let suffix = format!(":{}:{}", ep.season, ep.number);
         map.iter()
             .find(|(k, _)| k.ends_with(&suffix))
             .map(|(_, v)| v)
     })?;
-    if watched || pos <= 0 || dur <= 0 {
+    if place.start() <= 0. || place.of <= 0 {
         return Some(0.);
     }
-    Some((pos as f64 / dur as f64).clamp(0., 1.) as f32)
+    Some((place.at as f64 / place.of as f64).clamp(0., 1.) as f32)
 }
 
 /// A list of names a catalog gives in English ("Italy, France"), each in the viewer's language.
@@ -441,7 +443,7 @@ impl Sections {
             if !crate::atlas::ready() {
                 return None;
             }
-            crate::atlas::person_named(name)?.portrait(330)
+            crate::atlas::person_of(m, name)?.portrait(330)
         };
         for (name, _, photo) in &mut people {
             if photo.is_none() {
@@ -546,6 +548,12 @@ impl Sections {
 /// size and codec, whether it is out of a whole season, and who has it.
 pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
     let mut facts = vec![];
+    facts.extend(s.doubt().map(str::to_owned));
+    if s.filename.is_empty() {
+        // (Without a file's name that is what tells it from the others.)
+        let spoken: Vec<&str> = s.languages().map(crate::lang::say).collect();
+        facts.extend(Some(spoken.join(", ")).filter(|l| !l.is_empty()));
+    }
     if backend::is_undecodable(s) {
         facts.push(tr!("May not play here").to_owned());
     }
@@ -562,6 +570,8 @@ pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
             "vc1" => "VC-1",
             "mpeg2" => "MPEG-2",
             "mpeg4" => "MPEG-4",
+            "msmpeg4" => "MS MPEG-4",
+            "wmv" => "WMV",
             other => other,
         };
         facts.push(name.to_owned());
@@ -578,6 +588,182 @@ pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
         facts.push(s.addon.trim().to_owned());
     }
     facts
+}
+
+/// The name of a source's file, as far as it may be shown: an add-on's own label, its URL and its
+/// request headers can carry secrets and never reach the screen.
+fn file_name(s: &backend::Source) -> &str {
+    let file = s.filename.rsplit(['/', '\\']).next().unwrap_or_default();
+    match file.trim() {
+        "" => tr!("Stream"),
+        file => file,
+    }
+}
+/// A file's name without the title it begins with, as all of a title's files do: what tells them
+/// apart comes after it.
+fn past_title<'a>(file: &'a str, titles: &[String]) -> &'a str {
+    let words: HashSet<String> = titles
+        .iter()
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
+        .map(str::to_lowercase)
+        .collect();
+    let mut at = 0;
+    for word in file.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let bare = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if !bare.is_empty() && !words.contains(&bare.to_lowercase()) {
+            break;
+        }
+        at += word.len();
+    }
+    let rest = file[at..].trim_start_matches(|c: char| !c.is_alphanumeric());
+    // (Not when next to nothing would be left of it.)
+    if rest.chars().count() < 8 {
+        file
+    } else {
+        rest
+    }
+}
+/// One file in the sheet to choose from.
+struct SourceRow<'a> {
+    rect: Rect,
+    item: &'a backend::Source,
+    /// A phone: what tells the files apart stands under their chips, on lines of its own.
+    narrow: bool,
+    /// Where the focus is.
+    hot: Option<Rect>,
+    lamp: C,
+    titles: &'a [String],
+}
+impl SourceRow<'_> {
+    /// A small capsule with these words, its left end at `x` or its middle there.
+    fn chip(&self, p: &Painter, words: &str, at: Pos2, lit: bool, middle: bool) -> f32 {
+        let (size, pad, high) = if lit {
+            (12., 16., 24.)
+        } else {
+            (11.5, 14., 22.)
+        };
+        let ink = if lit { C::BLACK } else { WHITE };
+        let text = p.layout_no_wrap(words.to_owned(), strong(size), ink);
+        let wide = text.size().x + pad;
+        let left = if middle { at.x - wide / 2. } else { at.x };
+        let r = Rect::from_min_size(pos2(left, at.y - high / 2.), vec2(wide, high));
+        if lit {
+            p.rect_filled(r, high / 2., WHITE);
+        } else {
+            p.rect_filled(r, high / 2., self.lamp.gamma_multiply(0.25));
+            let edge = Stroke::new(1.0_f32, self.lamp.gamma_multiply(0.6));
+            p.rect_stroke(r, high / 2., edge, StrokeKind::Inside);
+        }
+        p.galley(r.center() - text.size() / 2., text, ink);
+        wide
+    }
+    /// Draws it; whether it is to be played, and to be kept. `first`: the list's first button.
+    fn show(self, ui: &mut Ui, first: &mut Option<Id>) -> (bool, bool) {
+        let (row, item) = (self.rect, self.item);
+        let file = file_name(item);
+        // By its link: others may come before it while a finger is on it.
+        let n = Id::unique(("source-row", &item.url, &item.headers));
+        // What it is taken for something else stands back.
+        let ink = if item.off_title { GREY } else { WHITE };
+        // The row itself plays under a pointer; keys go to its buttons. (On a phone it is the
+        // button: there is no room for another one.)
+        let sense = if self.narrow {
+            Sense::click()
+        } else {
+            Sense::CLICK
+        };
+        let whole = ui.interact(row, n, sense);
+        whole.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Play {}", file)));
+        let lit = ui.rect_contains_pointer(row) || self.hot.is_some_and(|f| row.contains_rect(f));
+        let k = warm(ui, n.with("hot"), lit);
+        let p = ui.painter().clone();
+        p.rect_filled(row, 18., white(0.05 + 0.035 * k));
+        p.rect_stroke(
+            row,
+            18.,
+            Stroke::new(1.0_f32, white(0.09 + 0.04 * k)),
+            StrokeKind::Inside,
+        );
+        let facts = source_facts(item).join(" \u{b7} ");
+        let small = FontId::proportional(13.);
+        let play_w = if self.narrow {
+            0.
+        } else {
+            pill_width(ui, tr!("Play"), false, Size::Small)
+        };
+        let mut cut = false;
+        // What the picture is: its size in pearl, its HDR in the film's lamp.
+        if self.narrow {
+            let y = row.top() + 24.;
+            let mut x = row.left() + 14.;
+            if let Some(quality) = item.quality {
+                x += self.chip(&p, quality, pos2(x, y), true, false) + 6.;
+            }
+            if let Some(hdr) = item.hdr {
+                x += self.chip(&p, hdr, pos2(x, y), false, false) + 6.;
+            }
+            let facts = one(&p, &facts, small, GREY, row.right() - 14. - x);
+            p.galley(pos2(x + 2., y - facts.size().y / 2.), facts, GREY);
+            let room = row.width() - 28. - 48.;
+            let name = past_title(file, self.titles);
+            let name = limited(&p, name, strong(13.5), ink, room, 3);
+            let top = row.top() + 42. + (54. - name.size().y).max(0.) / 2.;
+            p.galley(pos2(row.left() + 14., top), name, ink);
+        } else {
+            let x = row.left() + 12. + 33.;
+            let (quality, hdr) = (item.quality, item.hdr);
+            let apart = if quality.is_some() && hdr.is_some() {
+                14.
+            } else {
+                0.
+            };
+            if let Some(quality) = quality {
+                self.chip(&p, quality, pos2(x, row.center().y - apart), true, true);
+            }
+            if let Some(hdr) = hdr {
+                self.chip(&p, hdr, pos2(x, row.center().y + apart), false, true);
+            }
+            let left = row.left() + 12. + 66. + 12.;
+            let room = (row.right() - 66. - play_w - left).max(60.);
+            let title = one(&p, file, strong(15.), ink, room);
+            let under = one(&p, &facts, small, GREY, room);
+            cut = title.elided;
+            let tall = title.size().y;
+            let top = row.center().y - (tall + 2. + under.size().y) / 2.;
+            p.galley(pos2(left, top), title, ink);
+            p.galley(pos2(left, top + tall + 2.), under, GREY);
+        }
+        let y = if self.narrow {
+            row.bottom() - 10. - 22.
+        } else {
+            row.center().y
+        };
+        let place = |ui: &mut Ui, salt: &str, x: f32, w: f32| {
+            let r = Rect::from_center_size(pos2(x, y), vec2(w, 44.));
+            let it = UiBuilder::new().id_salt((n, salt)).max_rect(r);
+            ui.new_child(it.layout(Layout::left_to_right(Align::Center)))
+        };
+        let round = Orb {
+            size: 38.,
+            ..Default::default()
+        };
+        let mut at = place(ui, "download", row.right() - play_w - 36., 44.);
+        let save = orb(&mut at, self.lamp, &icons::DOWNLOAD, tr!("Download"), round);
+        let save = activate(save);
+        if self.narrow {
+            first.get_or_insert(whole.id);
+            if whole.has_focus() {
+                ring(&p, row, 18.);
+            }
+            return (!save && activate(whole), save);
+        }
+        let mut at = place(ui, "play", row.right() - 8. - play_w / 2., play_w);
+        let word = Pill::new(tr!("Play")).size(Size::Small);
+        let play = pill(&mut at, self.lamp, word.look(Look::Accent));
+        first.get_or_insert(play.id);
+        let whole = if cut { whole.tip(file) } else { whole };
+        (!save && (activate(play) || press(whole)), save)
+    }
 }
 
 /// Lets the last film page's sections go once no film page is on screen.
@@ -606,7 +792,7 @@ impl App {
         let accent = self.accent;
         let page = self.detail.clone().map(|d| self.sections(ui.ctx(), &d));
         if is_episodic(&f.kind) {
-            // A series is watched when its episodes are: one press marks or clears them all.
+            // A series is watched when its episodes are: one press marks them all.
             let regular = page.as_ref().map(|s| s.regular.clone()).unwrap_or_default();
             let key = page.as_ref().map_or_else(|| f.key(), |s| s.key.clone());
             let all = self.seen.of(&key).is_some_and(|s| regular.all_in(s));
@@ -621,11 +807,8 @@ impl App {
                 accent,
                 Pill::new(label).icon(&icons::CHECK).look(look).on(all),
             )) {
-                if regular.aired.is_empty() {
-                    self.notify(regular.nothing());
-                } else {
-                    let (ids, watched) = regular.press(all);
-                    self.mark_episodes(f, ids, watched);
+                if let Some(m) = self.detail.clone() {
+                    self.mark_series(&m);
                 }
             }
         } else {
@@ -705,7 +888,7 @@ impl App {
         poster: Option<&str>,
         on: bool,
     ) -> bool {
-        let (w, ph) = (102., 153.);
+        let (w, ph) = (SEASON, 153.);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 4. + ph + 6. + 38.), Sense::click());
         let name = if n > 0 {
             tr!("Season {n}")
@@ -869,7 +1052,7 @@ impl App {
         let w = r.width();
         let thumb = Rect::from_min_size(r.min, vec2(w, (w * 9. / 16.).round()));
         let foot = r.bottom() - foot_h;
-        let mut cut = false;
+        let mut cut = None;
         if ui.is_rect_visible(tile.expand(48.)) {
             let p = ui.painter().clone();
             shadow(
@@ -938,7 +1121,7 @@ impl App {
                 );
             } else if seen {
                 // The watched chip: the dark seat of the other badges, a check and the word.
-                let word = p.layout_no_wrap(tr!("Watched").to_owned(), strong(11.), WHITE);
+                let word = p.layout_no_wrap(tr!("Watched##title").to_owned(), strong(11.), WHITE);
                 let wide = 8. + 12. + 4. + word.size().x + 8.;
                 let chip = Rect::from_min_size(
                     pos2(thumb.right() - 10. - wide, thumb.top() + 10.),
@@ -997,8 +1180,11 @@ impl App {
                     (rows as usize).min(6),
                     1.4,
                 );
-                cut = outline.elided;
-                p.galley(pos2(r.left() + 14., y), outline, ink);
+                let at = pos2(r.left() + 14., y);
+                cut = outline
+                    .elided
+                    .then(|| Rect::from_min_size(at, outline.size()));
+                p.galley(at, outline, ink);
             }
             p.hline(r.x_range(), foot, Stroke::new(1.0_f32, white(0.06)));
             if !ep.released.is_empty() {
@@ -1047,8 +1233,20 @@ impl App {
             16.,
             seen,
         );
-        // The tile shows two or three lines of the outline; the rest is a hover away.
-        let resp = if cut {
+        // The tile shows two or three lines of the outline; the rest is a hover away, or, under a
+        // finger, a tap on them.
+        if let Some(words) = cut.filter(|_| hand(ui.ctx()) == Hand::Touch) {
+            let more = ui.interact(words.expand(4.), id.with("words"), Sense::click());
+            more.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Read it all")));
+            if press(more) {
+                self.in_full = Some(InFull {
+                    title: format!("{} \u{b7} {name}", ep.label()),
+                    words: ep.overview.trim().to_owned(),
+                    code: None,
+                });
+            }
+        }
+        let resp = if cut.is_some() {
             resp.tip(ep.overview.trim())
         } else {
             resp
@@ -1061,7 +1259,7 @@ impl App {
         } else if sources {
             self.choose_source(m.clone(), ep.id.clone());
         } else if play {
-            self.play(m, Some(ep.id.clone()), false);
+            self.play_here(m, Some(ep.id.clone()));
         }
     }
     /// A series' seasons as a strip of posters, and the chosen season's episodes as a grid.
@@ -1069,14 +1267,8 @@ impl App {
         let art = page.art.as_deref();
         // Specials go after the seasons proper.
         let order = &page.seasons;
-        // Where the viewer is: the episode last played, or the one after it once finished.
-        let last = f
-            .last_video_id
-            .as_deref()
-            .and_then(|id| t.episodes.iter().position(|e| e.id == id));
-        let next = last
-            .map(|i| if f.video_watched { i + 1 } else { i })
-            .and_then(|i| t.episodes.get(i));
+        // Where the viewer is: the episode Play goes on with, and its season.
+        let (stands, next) = stage::up_next(f, &t.episodes, self.seen.of(&page.key));
         let counts = watched::season_counts(
             t.episodes.iter().map(|e| (e.season, e.id.as_str())),
             self.seen.of(&page.key).unwrap_or(&HashSet::new()),
@@ -1088,15 +1280,27 @@ impl App {
         let mut chosen = ui
             .data(|d| d.get_temp::<i64>(key))
             .filter(|s| order.contains(s))
-            .or(next.map(|e| e.season))
-            .or(last.map(|i| t.episodes[i].season))
+            .or(stands.filter(|s| order.contains(s)))
             .unwrap_or(order[0]);
         let mut expanded = ui
             .data(|d| d.get_temp::<(i64, bool)>(expand_key))
             .filter(|(s, _)| *s == chosen)
             .is_some_and(|(_, on)| on);
+        // A page opened anew shows the season it stands in, however far along the strip that is.
+        let strip_id = Id::unique("season-strip-seen");
+        let first = ui.data_mut(|d| {
+            let was = d.get_temp::<u64>(strip_id);
+            d.insert_temp(strip_id, self.visit);
+            was != Some(self.visit)
+        });
         strip(ui, "seasons", 14., |ui| {
             for n in order {
+                let at = ui.next_widget_position();
+                if first && *n == chosen {
+                    let card = Rect::from_min_size(at, vec2(SEASON, 1.));
+                    let still = egui::style::ScrollAnimation::none();
+                    ui.scroll_to_rect_animation(card, Some(Align::Center), still);
+                }
                 let count = counts.get(n).copied().unwrap_or_default();
                 let poster = art
                     .and_then(|a| a.season_posters.get(n))
@@ -1228,7 +1432,7 @@ impl App {
         let kind = if v.kind.trim().is_empty() {
             tr!("Video")
         } else {
-            v.kind.trim()
+            say(v.kind.trim())
         };
         let label = if v.name.trim().is_empty() {
             kind
@@ -1398,7 +1602,9 @@ impl App {
     ) {
         let loading = self.meta.is_none();
         let still = self.reduce_motion || self.software_ui;
-        let screen = ui.ctx().content_rect().width();
+        // The page's own width, as the hero measures it: one of the two has the actions.
+        let bars = system_insets(ui.ctx());
+        let screen = ui.ctx().content_rect().width() - bars.left - bars.right;
         // Secondary actions move below the hero where a single row would overflow.
         if single_column && screen < 980. {
             ui.horizontal_wrapped(|ui| {
@@ -1439,8 +1645,27 @@ impl App {
             });
         }
         ui.push_id("episodes", |ui| {
+            if loading && self.unanswered > 0 {
+                // Nobody told what it holds (they are asked again by themselves, too).
+                ui.add_space(28.);
+                let why = if is_episodic(&m.kind) {
+                    tr!("The episodes could not be loaded.")
+                } else {
+                    tr!("The details of this title could not be loaded.")
+                };
+                line(ui, why);
+                ui.add_space(10.);
+                let again = Pill::new(tr!("Try again"))
+                    .icon(&icons::REFRESH)
+                    .size(Size::Small);
+                if activate(pill(ui, self.accent, again)) {
+                    self.unanswered = 0;
+                    self.ask_details(m.clone(), Duration::ZERO);
+                }
+                return;
+            }
             if loading {
-                if m.kind == "series" {
+                if is_episodic(&m.kind) {
                     ui.add_space(28.);
                     let column = wide.min(COLUMN);
                     skeleton(ui, vec2(column, 56.), 16., still);
@@ -1799,7 +2024,11 @@ impl App {
             Modal::default_area(Id::unique("sources")).anchor(Align2::CENTER_BOTTOM, Vec2::ZERO);
         // The sheet hangs from the screen's bottom edge: its last row keeps clear of a gesture bar.
         let foot = system_insets(ctx).bottom;
+        let silence = self.silence();
+        let more_come = self.more_sources;
+        let titles = [media.name.clone(), media.title().into_owned()];
         let mut close = false;
+        let mut ask_again = false;
         let mut chosen = None;
         let modal = Modal::new(Id::unique("sources"))
             .area(area)
@@ -1916,15 +2145,20 @@ impl App {
                     return;
                 };
                 if items.is_empty() {
+                    let why = silence.clone();
                     Frame::NONE
-                        .inner_margin(Margin::symmetric(24, 34))
+                        .inner_margin(Margin::symmetric(24, 30))
                         .show(ui, |ui| {
                             ui.set_width(w - 48.);
                             ui.vertical_centered(|ui| {
-                                line(
-                                    ui,
-                                    tr!("No matching direct streams. Check your providers in Settings."),
+                                let none = tr!(
+                                    "No matching direct streams. Check your providers in Settings."
                                 );
+                                line(ui, why.as_deref().unwrap_or(none));
+                                ui.add_space(14.);
+                                let again = Pill::new(tr!("Try again"));
+                                let again = again.icon(&icons::REFRESH).size(Size::Small);
+                                ask_again = activate(pill(ui, accent, again));
                             });
                         });
                     ui.add_space(foot);
@@ -1939,11 +2173,19 @@ impl App {
                 let mut first = None;
                 // The sheet hangs from the bottom of the screen, so the list is given its
                 // height outright: as tall as its rows, up to 82% of the screen with the header.
-                let rows: f32 = items
-                    .iter()
-                    .map(|i| if i.hdr.is_some() { 74. } else { 68. })
-                    .sum();
-                let tall = (rows + 30.).min((screen.height() * 0.82 - 80. - foot).max(160.));
+                let narrow = w < 560.;
+                let high = |i: &backend::Source| match (narrow, i.hdr.is_some()) {
+                    (true, _) => 104.,
+                    (false, true) => 66.,
+                    (false, false) => 60.,
+                };
+                let rows: f32 = items.iter().map(|i| high(i) + 8.).sum();
+                let more = if silence.is_some() || more_come {
+                    60.
+                } else {
+                    0.
+                };
+                let tall = (rows + 30. + more).min((screen.height() * 0.82 - 80. - foot).max(160.));
                 scroller(ui, ScrollArea::vertical())
                     .max_height(tall)
                     .min_scrolled_height(tall)
@@ -1954,127 +2196,44 @@ impl App {
                             if n > 0 {
                                 ui.add_space(8.);
                             }
-                            let tall = if item.hdr.is_some() { 66. } else { 60. };
-                            let (slot, _) = ui.allocate_exact_size(vec2(w, tall), Sense::hover());
-                            let row = slot.shrink2(vec2(16., 0.));
-                            // The row itself plays under a pointer; keys go to its buttons.
-                            let whole =
-                                ui.interact(row, Id::unique(("source-row", n)), Sense::CLICK);
-                            whole.widget_info(|| {
-                                let file = item
-                                    .filename
-                                    .rsplit(['/', '\\'])
-                                    .next()
-                                    .unwrap_or_default()
-                                    .trim();
-                                WidgetInfo::labeled(
-                                    Role::Button,
-                                    true,
-                                    tr!(
-                                        "Play {}",
-                                        if file.is_empty() { "stream" } else { file }
-                                    ),
-                                )
+                            let (slot, _) =
+                                ui.allocate_exact_size(vec2(w, high(item)), Sense::hover());
+                            // Rows out of view keep their place and are not laid out (the first
+                            // one is: a remote starts on it).
+                            if n > 0 && !ui.is_rect_visible(slot.expand(high(item))) {
+                                continue;
+                            }
+                            let row = SourceRow {
+                                rect: slot.shrink2(vec2(16., 0.)),
+                                item,
+                                narrow,
+                                hot,
+                                lamp: accent,
+                                titles: &titles,
+                            };
+                            let (play, save) = row.show(ui, &mut first);
+                            if play || save {
+                                chosen = Some((item.clone(), save));
+                            }
+                        }
+                        if more_come {
+                            ui.add_space(20.);
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.);
+                                ui.spacing_mut().item_spacing.x = 12.;
+                                ui.add(Spinner::new().color(GREY).size(14.));
+                                let still = RichText::new(tr!("Checking your providers…"));
+                                ui.label(still.size(13.).color(GREY));
                             });
-                            let lit = ui.rect_contains_pointer(row)
-                                || hot.is_some_and(|f| row.contains_rect(f));
-                            let k = warm(ui, Id::unique(("source-row", n, "hot")), lit);
-                            let p = ui.painter().clone();
-                            p.rect_filled(row, 18., white(0.05 + 0.035 * k));
-                            p.rect_stroke(
-                                row,
-                                18.,
-                                Stroke::new(1.0_f32, white(0.09 + 0.04 * k)),
-                                StrokeKind::Inside,
-                            );
-                            // What the picture is: its size in pearl, its HDR in the film's lamp.
-                            let column = Rect::from_min_size(
-                                pos2(row.left() + 12., row.top()),
-                                vec2(66., tall),
-                            );
-                            let stack = if item.quality.is_some() { 24. } else { 0. }
-                                + if item.hdr.is_some() { 22. } else { 0. }
-                                + if item.quality.is_some() && item.hdr.is_some() {
-                                    4.
-                                } else {
-                                    0.
-                                };
-                            let mut y = column.center().y - stack / 2.;
-                            if let Some(quality) = item.quality {
-                                let text =
-                                    p.layout_no_wrap(quality.to_owned(), strong(12.), C::BLACK);
-                                let chip = Rect::from_center_size(
-                                    pos2(column.center().x, y + 12.),
-                                    vec2(text.size().x + 16., 24.),
-                                );
-                                p.rect_filled(chip, 12., WHITE);
-                                p.galley(chip.center() - text.size() / 2., text, C::BLACK);
-                                y += 28.;
-                            }
-                            if let Some(hdr) = item.hdr {
-                                let text = p.layout_no_wrap(hdr.to_owned(), strong(11.5), WHITE);
-                                let chip = Rect::from_center_size(
-                                    pos2(column.center().x, y + 11.),
-                                    vec2(text.size().x + 14., 22.),
-                                );
-                                p.rect_filled(chip, 11., accent.gamma_multiply(0.25));
-                                p.rect_stroke(
-                                    chip,
-                                    11.,
-                                    Stroke::new(1.0_f32, accent.gamma_multiply(0.6)),
-                                    StrokeKind::Inside,
-                                );
-                                p.galley(chip.center() - text.size() / 2., text, WHITE);
-                            }
-                            // Only the file's name and traits are shown. An add-on's own label,
-                            // its URL and its request headers can carry secrets and never reach
-                            // the screen.
-                            let file = item
-                                .filename
-                                .rsplit(['/', '\\'])
-                                .next()
-                                .unwrap_or_default()
-                                .trim();
-                            let name = if file.is_empty() { tr!("Stream") } else { file };
-                            let left = column.right() + 12.;
-                            let play_w = pill_width(ui, tr!("Play"), false, Size::Small);
-                            let room = (row.right() - 66. - play_w - left).max(60.);
-                            let title = one(&p, name, strong(15.), WHITE, room);
-                            let meta = one(
-                                &p,
-                                &source_facts(item).join(" · "),
-                                FontId::proportional(13.),
-                                GREY,
-                                room,
-                            );
-                            let tall = title.size().y;
-                            let top = row.center().y - (tall + 2. + meta.size().y) / 2.;
-                            p.galley(pos2(left, top), title, WHITE);
-                            p.galley(pos2(left, top + tall + 2.), meta, GREY);
-                            let place = |ui: &mut Ui, salt: &str, x: f32, w: f32| {
-                                let r = Rect::from_center_size(
-                                    pos2(x, row.center().y),
-                                    vec2(w, 44.),
-                                );
-                                let it = UiBuilder::new().id_salt((n, salt)).max_rect(r);
-                                ui.new_child(it.layout(Layout::left_to_right(Align::Center)))
-                            };
-                            let mut at = place(ui, "download", row.right() - play_w - 36., 44.);
-                            let it = Orb {
-                                size: 38.,
-                                ..Default::default()
-                            };
-                            let save = orb(&mut at, accent, &icons::DOWNLOAD, tr!("Download"), it);
-                            let x = row.right() - 8. - play_w / 2.;
-                            let mut at = place(ui, "play", x, play_w);
-                            let it = Pill::new(tr!("Play")).size(Size::Small);
-                            let play = pill(&mut at, accent, it.look(Look::Accent));
-                            first.get_or_insert(play.id);
-                            if activate(save) {
-                                chosen = Some((item.clone(), true));
-                            } else if activate(play) || press(whole) {
-                                chosen = Some((item.clone(), false));
-                            }
+                        } else if let Some(why) = &silence {
+                            ui.add_space(12.);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(20.);
+                                ui.spacing_mut().item_spacing.x = 12.;
+                                let again = Pill::new(tr!("Try again")).size(Size::Small);
+                                ask_again = activate(pill(ui, accent, again));
+                                ui.label(RichText::new(why).size(13.).color(GREY));
+                            });
                         }
                         ui.add_space(24.);
                     });
@@ -2092,8 +2251,10 @@ impl App {
         if modal.should_close() {
             close = true;
         }
-        if let Some((source, download)) = chosen {
-            let video = video.clone();
+        let video = video.clone();
+        if ask_again {
+            self.choose_source(media, video);
+        } else if let Some((source, download)) = chosen {
             self.play_source(&media, Some(video), download, Some(source));
             close = true;
         }
@@ -2405,5 +2566,19 @@ mod tests {
     fn season_episode_labels_name_the_unit() {
         assert_eq!(season_episode_label(1), "1 episode");
         assert_eq!(season_episode_label(20), "20 episodes");
+    }
+
+    #[test]
+    fn a_phone_reads_what_tells_the_files_apart() {
+        let titles = ["Dune: Part Two".to_owned(), "Dune - Parte due".to_owned()];
+        let past = |file: &'static str| past_title(file, &titles);
+        assert_eq!(
+            past("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX-GRP.mkv"),
+            "2024.2160p.UHD.BluRay.REMUX-GRP.mkv"
+        );
+        assert_eq!(past("Dune Parte due (2024) ITA.mkv"), "2024) ITA.mkv");
+        // Nothing would be left of it, or it is called something else.
+        assert_eq!(past("Dune.Part.Two.mkv"), "Dune.Part.Two.mkv");
+        assert_eq!(past("Other.Film.2024.mkv"), "Other.Film.2024.mkv");
     }
 }

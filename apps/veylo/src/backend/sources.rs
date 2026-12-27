@@ -1,23 +1,29 @@
 //! Sources: what the add-ons offer for a video, the Play order (quality, HDR, size, your audio
 //! language), the probe that checks the best candidates, and the lists fetched ahead of Play.
-use super::release::{Asked, Names};
+use super::release::{Asked, Names, Refused};
 use super::*;
 use rustmedia_media_proxy::{is_public_header, is_request_header};
+use std::borrow::Cow;
 use veylo_player::decoders::{CodecDecode, DecodeCaps, DecodePath};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SourceKind {
+    #[default]
     Direct,
     Torrent,
     External,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Source {
     pub addon: String,
     pub name: String,
     pub description: String,
+    /// The add-on's link: it leads to the file for as long as it is asked, whatever came of the
+    /// address it led to last time.
     pub url: String,
+    /// Where `url` led when it was checked. It is opened there at once.
+    pub address: Option<String>,
     pub filename: String,
     /// Declared size in bytes, or the add-on's own size text; None when absent (never estimated).
     pub size: Option<String>,
@@ -39,6 +45,17 @@ pub struct Source {
     /// No line of the release names the title being played (an add-on's loose match: "Call Me by
     /// Your Name" for "Your Name"): such sources go after every one that does.
     pub off_title: bool,
+    /// Why it is taken for something else.
+    pub refused: Option<Refused>,
+    /// Nothing says what it is, nor that it is something else ("Original Audio"): the add-on has it
+    /// for the title asked for. Play takes such a link when there is no other.
+    pub unnamed: bool,
+    /// Another series has the name it goes by: its length has to tell which of them it is.
+    pub namesake: bool,
+    /// Its service lacks the file, as the add-on says, and begins to fetch it when it is asked.
+    pub uncached: bool,
+    /// An add-on on the internet names an address in this home: only the viewer may open it.
+    pub at_home: bool,
     /// The picture the file's own header declares, once Play's check has read it: its size and
     /// HDR then outrank what the label claims.
     pub picture: Option<crate::tracks::Picture>,
@@ -75,6 +92,31 @@ impl std::fmt::Debug for Source {
             .finish_non_exhaustive()
     }
 }
+impl Source {
+    /// Where it is opened: the address its link led to, where that is known.
+    pub fn opens_at(&self) -> &str {
+        self.address.as_deref().unwrap_or(&self.url)
+    }
+    /// The languages of its sound, as its label names them.
+    pub fn languages(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let spoken = |l: &&crate::addons::Language| self.label.speaks(l);
+        crate::addons::LANGUAGES
+            .iter()
+            .filter(spoken)
+            .map(|l| l.label)
+    }
+    /// What is to be said of it before anybody chooses it.
+    pub fn doubt(&self) -> Option<&'static str> {
+        if self.at_home {
+            return Some(tr!("In your home network"));
+        }
+        match self.refused.filter(|_| self.off_title)? {
+            Refused::Episode => Some(tr!("May be another episode")),
+            Refused::Extra => Some(tr!("May be an extra")),
+            Refused::Title | Refused::Series | Refused::Film => Some(tr!("May be another title")),
+        }
+    }
+}
 
 /// All an add-on says of a source, and the tags in it. Two thousand of them are put in order, and
 /// compared again whenever a link has answered: the tags are looked for once.
@@ -104,10 +146,11 @@ pub(super) struct Tags {
 impl Label {
     pub(super) fn tags(&self) -> &Tags {
         self.tags.get_or_init(|| {
-            let text = &self.text;
+            let text = &*spaced(&self.text);
+            let sound = crate::addons::sound_in(text);
             Tags {
-                languages: crate::addons::languages_in(text),
-                multi_audio: multi_audio().is_match(text),
+                languages: sound.languages,
+                multi_audio: sound.several,
                 source_tier: source_tier(text),
                 hdr_tier: hdr_tier(text),
                 codec: codec_in(text),
@@ -169,6 +212,8 @@ pub struct AutoplayContext {
     pub titles: Vec<String>,
     /// Those of `titles` that another film or series goes by as well: they count with the year.
     pub shared_titles: Vec<String>,
+    /// The one of them the interface shows, where that is not the first.
+    pub shown_title: Option<String>,
     /// Its IMDb id. By it the title is looked up in `preferred_language`, when that isn't English:
     /// releases in that language carry its name there ("Il Padrino"), which must not read as
     /// another film.
@@ -283,6 +328,8 @@ impl AutoplayContext {
         }
     }
 
+    /// Of a title and its year alone.
+    #[cfg(test)]
     pub fn simple(title: &str, year: Option<i32>, pack_episodes: Option<usize>) -> Self {
         Self {
             titles: if title.trim().is_empty() {
@@ -299,21 +346,32 @@ impl AutoplayContext {
     }
 }
 
-static_re!(qual_2160, r"(?i)(?:\b|_)(?:2160p|4k)(?:\b|_)");
-static_re!(qual_uhd, r"(?i)(?:\b|_)uhd(?:\b|_)");
-static_re!(qual_1440, r"(?i)(?:\b|_)1440p(?:\b|_)");
-static_re!(qual_1080, r"(?i)(?:\b|_)(?:1080p|fhd)(?:\b|_)");
-static_re!(qual_720, r"(?i)(?:\b|_)720p(?:\b|_)");
-static_re!(qual_sd, r"(?i)(?:\b|_)(?:576p|480p|360p|240p)(?:\b|_)");
+/// Names are written with points, spaces or underscores: a pattern takes the last for letters, and
+/// would not find "Film_2024_1080p_TS".
+fn spaced(text: &str) -> Cow<'_, str> {
+    if text.contains('_') {
+        Cow::Owned(text.replace('_', " "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+static_re!(qual_2160, r"(?i)\b2160p\b");
+static_re!(qual_4k, r"(?i)\b(?:4k|uhd)\b");
+static_re!(qual_1440, r"(?i)\b1440p\b");
+static_re!(qual_1080, r"(?i)\b(?:1080p|fhd)\b");
+static_re!(qual_720, r"(?i)\b720p\b");
+static_re!(qual_sd, r"(?i)\b(?:576p|480p|360p|240p)\b");
 
 pub(super) fn find_quality(text: &str) -> Option<&'static str> {
-    // "1080p.UHD.BluRay" is made from the 4K disc and is no 4K itself.
+    let text = &*spaced(text);
+    // "1080p.UHD.BluRay" and "4K.Remaster.1080p" are made from something finer and are none.
     let smaller = || {
         [qual_1440(), qual_1080(), qual_720()]
             .iter()
             .any(|q| q.is_match(text))
     };
-    if qual_2160().is_match(text) || qual_uhd().is_match(text) && !smaller() {
+    if qual_2160().is_match(text) || qual_4k().is_match(text) && !smaller() {
         Some("4K")
     } else if qual_1440().is_match(text) {
         Some("1440p")
@@ -383,20 +441,23 @@ static_re!(
     cinema_copy,
     r"(?i)\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|CAM|HD[ ._-]?TS|TS|TELESYNC|HD[ ._-]?TC|TELECINE|DVD[ ._-]?SCR|SCREENER|WORKPRINT|R5|KORSUB|HARD[ ._-]?SUB(?:S|BED)?|HC[ ._-]?(?:HDRIP|WEBRIP|WEB|1080P|720P|2160P|X264|X265))\b"
 );
+// What is not the film itself: what comes with it, half of it ("CD1", "2CD"), or jokes told over it.
 static_re!(
     extra_clip,
-    r"(?i)\b(?:TRAILER|TEASER|FEATURETTE|DELETED[ ._-]?SCENES?|BEHIND[ ._-]?THE[ ._-]?SCENES|MAKING[ ._-]?OF|BONUS[ ._-]?FEATURES?|NCOP|NCED)\b"
+    r"(?i)\b(?:TRAILER|TEASER|FEATURETTE|DELETED[ ._-]?SCENES?|BEHIND[ ._-]?THE[ ._-]?SCENES|MAKING[ ._-]?OF|BONUS[ ._-]?FEATURES?|NCOP|NCED|RIFFTRAX|CD[ ._-]?[1-9]|[2-9][ ._-]?CDS?)\b"
 );
 static_re!(av1, r"(?i)\bAV1\b");
 // Resolution or HDR made up after the fact: AI upscales and SDR regraded to HDR.
 static_re!(
     upscaled,
-    r"(?i)(?:\b|_)(?:AI[ ._-]?)?UPSCALE(?:D|S)?(?:\b|_)|\bUPSCL\b|\bAI[ ._-]?(?:ENHANCED|REMASTER(?:ED)?)\b|\bREGRADED?\b|\bSDR[ ._-]?TO[ ._-]?HDR\b|\bFAKE[ ._-]?HDR\b"
+    r"(?i)\b(?:AI[ ._-]?)?UPSCALE(?:D|S)?\b|\bUPSCL\b|\bAI[ ._-]?(?:ENHANCED|REMASTER(?:ED)?)\b|\bREGRADED?\b|\bSDR[ ._-]?TO[ ._-]?HDR\b|\bFAKE[ ._-]?HDR\b"
 );
 static_re!(hevc, r"(?i)\b(?:HEVC|[HX][ ._-]?265)\b");
 static_re!(avc, r"(?i)\b(?:AVC|[HX][ ._-]?264)\b");
 static_re!(vp9, r"(?i)\bVP9\b");
-static_re!(older_codec, r"(?i)\b(?:VC-?1|MPEG-?[24]|XVID|DIVX|WMV)\b");
+static_re!(vc1, r"(?i)\bVC-?1\b");
+static_re!(older_codec, r"(?i)\b(?:MPEG-?[24]|XVID|DIVX)\b");
+static_re!(unplayable_codec, r"(?i)\bWMV\b");
 static_re!(
     episode_mark,
     r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\bEP?[ ._-]?\d{2,3}\b"
@@ -412,9 +473,10 @@ static_re!(
 );
 static_re!(release_year, r"\b(?:19|20)\d{2}\b");
 static_re!(html_tag, "<[^>]+>");
+// The service lacks the file: Torrentio's "[RD download]", others' hourglass or arrow beside its tag.
 static_re!(
-    multi_audio,
-    r"(?i)\b(?:MULTI|DUAL)(?:[ ._-]?AUDIO)?\b|\bMULTi\b"
+    not_cached,
+    r"(?i)\[[^\]\n]*(?:DOWNLOAD|⏳|⬇)[^\]\n]*\]|⏳|\bUNCACHED\b|\bNOT[ ._-]CACHED\b"
 );
 // Release tags used by Torrentio, AIOStreams and their upstream scrapers.
 static_re!(
@@ -424,7 +486,7 @@ static_re!(
 static_re!(stereo_tag, r"(?i)\b(?:SBS|TAB)\b");
 
 pub(super) fn is_3d(label: &str) -> bool {
-    let label = label.replace('_', ".");
+    let label = spaced(label);
     // (On an episode SBS is the channel it was on.)
     stereo_video().is_match(&label)
         || stereo_tag().is_match(&label) && !episode_mark().is_match(&label)
@@ -434,6 +496,7 @@ static_re!(size_label, r"(?i)(?:💾\s*)?(\d[\d.,]*)\s*([KMGT]i?B)\b");
 
 /// HDR10+ (3), HDR10/HDR/HLG (2), Dolby Vision alone (1), SDR (0); "DV HDR10" counts as HDR10.
 pub(super) fn hdr_tier(text: &str) -> u8 {
+    let text = &*spaced(text);
     if hdr10_plus().is_match(text) {
         3
     } else if hdr_any().is_match(text) {
@@ -446,6 +509,7 @@ pub(super) fn hdr_tier(text: &str) -> u8 {
 }
 /// Remux (4), WEB-DL (3), WEBRip (2), unlabelled (1), HDTV/DVD/cam (0); a Blu-ray re-encode is None.
 pub(super) fn source_tier(text: &str) -> Option<u8> {
+    let text = &*spaced(text);
     if remux().is_match(text) {
         Some(4)
     } else if bluray().is_match(text) {
@@ -469,7 +533,7 @@ pub(super) fn without_video_ext(label: &str) -> std::borrow::Cow<'_, str> {
 
 /// HDTV / DVD rip / cam style tags in the release name (extension aside).
 pub(super) fn is_low_source(label: &str) -> bool {
-    low_source().is_match(&without_video_ext(label))
+    low_source().is_match(&without_video_ext(&spaced(label)))
 }
 /// The video codecs Play tells apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,15 +543,21 @@ pub(super) enum Codec {
     H264,
     Vp9,
     /// VC-1 and MPEG-2, which many discs of the first years have, and what came before them.
+    Vc1,
     Older,
+    /// One that nothing here decodes (Windows Media, Microsoft's MPEG-4).
+    Lost,
 }
 pub(super) fn codec_in(text: &str) -> Option<Codec> {
+    let text = &*spaced(text);
     [
         (av1(), Codec::Av1),
         (hevc(), Codec::Hevc),
         (avc(), Codec::H264),
         (vp9(), Codec::Vp9),
+        (vc1(), Codec::Vc1),
         (older_codec(), Codec::Older),
+        (unplayable_codec(), Codec::Lost),
     ]
     .into_iter()
     .find_map(|(tag, codec)| tag.is_match(text).then_some(codec))
@@ -500,7 +570,9 @@ pub(super) fn codec_of(s: &Source) -> Option<Codec> {
         Some("hevc") => Some(Codec::Hevc),
         Some("avc") => Some(Codec::H264),
         Some("vp9") => Some(Codec::Vp9),
-        Some(_) => Some(Codec::Older),
+        Some("vc1") => Some(Codec::Vc1),
+        Some("mpeg2" | "mpeg4" | "vp8") => Some(Codec::Older),
+        Some(_) => Some(Codec::Lost),
         None => s.label.tags().codec,
     }
 }
@@ -515,20 +587,33 @@ pub(super) fn effective_codec_tier(s: &Source) -> u8 {
 }
 
 pub(super) fn is_cinema_copy(label: &str) -> bool {
-    cinema_copy().is_match(&without_video_ext(label))
+    cinema_copy().is_match(&without_video_ext(&spaced(label)))
 }
 
 /// True when `s` is a non-feature extra (trailer, featurette, making-of, anime NCOP/NCED)
 /// and the requested title itself doesn't contain that word.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn is_extra_clip(s: &Source, titles: &[String]) -> bool {
     is_extra_clip_for(s, titles, &[])
 }
 
 /// `is_extra_clip`, also exempting the requested episode's own title ("Behind the Scenes" the
-/// episode is not a bonus feature).
+/// episode is not a bonus feature). Its own name says it: a whole season's may tell what else is in
+/// it ("S01-S04 + OVA + NCOP").
 pub(super) fn is_extra_clip_for(s: &Source, titles: &[String], episode_titles: &[String]) -> bool {
-    extra_clip().is_match(&s.label)
+    let name = spaced(release_name(s));
+    let comes_along = |before: &str| {
+        let before = before.trim_end_matches([' ', '.', '[', '(']);
+        let word = before.rsplit(|c: char| !c.is_alphanumeric()).next();
+        before.ends_with(['+', '&', ','])
+            || word.is_some_and(|w| {
+                ["and", "with", "plus", "e", "con", "incl", "including"]
+                    .iter()
+                    .any(|a| w.eq_ignore_ascii_case(a))
+            })
+    };
+    let mut told = extra_clip().find_iter(&name);
+    told.any(|m| !comes_along(&name[..m.start()]))
         && !(titles.iter().chain(episode_titles)).any(|t| extra_clip().is_match(t))
 }
 
@@ -613,8 +698,10 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         .lines()
         .any(|line| season_pack().is_match(line) && !episode_mark().is_match(line))
         || (!episode_mark().is_match(&pack_label) && season_pack().is_match(&pack_label));
+    let uncached = not_cached().is_match(&name);
     Source {
         addon: addon.to_owned(),
+        uncached,
         name,
         description,
         filename,
@@ -636,12 +723,7 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
             String::new()
         },
         label: label.into(),
-        off_title: false,
-        picture: None,
-        audio_tracks_count: None,
-        extra_audio_tracks: Vec::new(),
-        video_codec: None,
-        in_language: None,
+        ..Source::default()
     }
 }
 
@@ -661,6 +743,56 @@ pub async fn sources(kind: &str, video_id: &str) -> Result<(Vec<Source>, Vec<Str
     sources_within(kind, video_id, None, None)
         .await
         .map(|(list, failed, _)| (list, failed))
+}
+
+/// The sources of a video for who chooses by hand, in the chooser's order: `tell` has them whenever
+/// another add-on has answered, not only when the last one has, and what Play was told lately at
+/// once. Returns the whole list and the add-ons that did not answer.
+pub async fn sources_as_they_come(
+    media: &Media,
+    video_id: &str,
+    mut tell: impl FnMut(Vec<Source>),
+) -> Result<(Vec<Source>, Vec<String>)> {
+    let sorted = |list: &[Source]| {
+        let mut list = list.to_vec();
+        classify_manual_sources(&mut list, media, video_id);
+        list
+    };
+    if let Some((list, complete)) = kept_sources(&media.kind, video_id) {
+        if complete {
+            // (Its name in the viewer's language may say more of them.)
+            learn_localized_titles(media).await;
+            return Ok((sorted(&list), vec![]));
+        }
+        tell(sorted(&list));
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
+    let early = Early {
+        sources: tx,
+        settled: Default::default(),
+    };
+    let fetch = sources_within(&media.kind, video_id, None, Some(early));
+    let known = learn_localized_titles(media);
+    tokio::pin!(fetch, known);
+    let (mut learned, mut so_far) = (false, Vec::new());
+    let found = loop {
+        tokio::select! {
+            biased;
+            found = &mut fetch => break found,
+            _ = &mut known, if !learned => learned = true,
+            Some(mut batch) = rx.recv() => {
+                // (Each name is read once more at the end, with all that is known by then.)
+                classify_manual_sources(&mut batch, media, video_id);
+                so_far.append(&mut batch);
+                sort_manual_sources(&mut so_far);
+                tell(so_far.clone());
+            }
+        }
+    };
+    if !learned {
+        known.await;
+    }
+    found.map(|(list, failed, _)| (sorted(&list), failed))
 }
 
 /// Keep the provider and probe work on the backend runtime, with the caller owning its lifetime.
@@ -748,7 +880,13 @@ pub(super) async fn ask_addons(
     early: Option<Early>,
 ) -> Result<(Vec<Source>, Vec<String>, bool)> {
     let (kind, id) = (kind.to_owned(), video_id.to_owned());
-    let (groups, complete) = on_source_runtime(async move {
+    // What each add-on offers, or that it did not answer, by its place and its name.
+    struct Offer {
+        place: usize,
+        addon: String,
+        sources: Option<Vec<Source>>,
+    }
+    let (offers, complete) = on_source_runtime(async move {
         let mut jobs = tokio::task::JoinSet::new();
         let urls: Vec<String> = targets.iter().map(|t| s(t, "addon_url")).collect();
         let mut waiting: HashSet<usize> = (0..urls.len()).collect();
@@ -762,7 +900,8 @@ pub(super) async fn ask_addons(
                 )
             });
         }
-        let mut groups: Vec<(usize, Value)> = Vec::new();
+        let mut offers: Vec<Offer> = Vec::new();
+        let asked = tokio::time::Instant::now();
         let mut first_answer: Option<tokio::time::Instant> = None;
         let mut settled = false;
         let mut complete = true;
@@ -793,38 +932,38 @@ pub(super) async fn ask_addons(
                 continue;
             };
             waiting.remove(&i);
-            note_addon(&urls[i], true);
-            match answer {
-                Ok(v) => {
-                    for g in v["groups"].as_array().into_iter().flatten() {
-                        let playable = g["streams"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|st| s(st, "url").starts_with("http"));
-                        if playable {
-                            first_answer.get_or_insert_with(tokio::time::Instant::now);
-                        }
-                        if let Some(early) =
-                            early.as_ref().filter(|_| playable && !jobs.is_empty())
-                        {
-                            let addon = s(g, "addon_name");
-                            let _ = early.sources.send(
-                                g["streams"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|st| source_of(&addon, st))
-                                    .collect(),
-                            );
-                        }
-                        groups.push((i, g.clone()));
-                    }
+            // (One that failed after so long would have kept Play waiting all the same.)
+            note_addon(&urls[i], answer.is_ok() || asked.elapsed() < ADDON_GRACE);
+            let Ok(answer) = answer else {
+                offers.push(Offer {
+                    place: i,
+                    addon: name,
+                    sources: None,
+                });
+                continue;
+            };
+            for g in answer["groups"].as_array().into_iter().flatten() {
+                let addon = s(g, "addon_name");
+                let streams = g["streams"].as_array().into_iter().flatten();
+                let sources: Vec<Source> = streams
+                    .map(|st| {
+                        let mut source = source_of(&addon, st);
+                        source.at_home = leads_home(&urls[i], &source);
+                        source
+                    })
+                    .collect();
+                let playable = sources.iter().any(|s| s.kind == SourceKind::Direct);
+                if playable {
+                    first_answer.get_or_insert_with(tokio::time::Instant::now);
                 }
-                Err(_) => groups.push((
-                    i,
-                    json!({"addon_name": name, "streams": [], "error": "unavailable"}),
-                )),
+                if let Some(early) = early.as_ref().filter(|_| playable && !jobs.is_empty()) {
+                    let _ = early.sources.send(sources.clone());
+                }
+                offers.push(Offer {
+                    place: i,
+                    addon,
+                    sources: g.get("error").is_none().then_some(sources),
+                });
             }
         }
         // Add-ons still answering are left out. They may go on for a little longer: one that is
@@ -845,29 +984,26 @@ pub(super) async fn ask_addons(
                 }
             }));
         }
-        groups.sort_by_key(|(i, _)| *i);
-        (
-            groups.into_iter().map(|(_, g)| g).collect::<Vec<Value>>(),
-            complete,
-        )
+        offers.sort_by_key(|o| o.place);
+        (offers, complete)
     })
     .await?;
     let mut out = Vec::new();
     let mut failed = Vec::new();
-    for g in &groups {
-        let addon = s(g, "addon_name");
-        if g.get("error").is_some() {
-            failed.push(addon.clone());
+    for offer in offers {
+        match offer.sources {
+            Some(sources) => out.extend(sources),
+            None => failed.push(offer.addon),
         }
-        out.extend(
-            g["streams"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|st| source_of(&addon, st)),
-        );
     }
     Ok((out, failed, complete))
+}
+/// Whether an add-on on the internet names an address in the viewer's home, or on this device.
+fn leads_home(addon: &str, source: &Source) -> bool {
+    let place = |link: &str| url::Url::parse(link).ok();
+    let (from, to) = (place(addon), place(&source.url));
+    from.zip(to)
+        .is_some_and(|(from, to)| !veylo_http::may_name(&from, &to))
 }
 
 /// Size of the one file that plays. Of a season pack some add-ons (AIOStreams) give the whole
@@ -912,14 +1048,8 @@ fn largest_episode(src: &Source) -> u64 {
     gb * 1_000_000_000
 }
 
-/// Play order: 2D direct sources of 1080p or more only (unlabelled ones after every labelled one);
-/// HDR before SDR, then 4K > 1440p > 1080p (a file too small for its resolution counts as a
-/// 1080p, see `picture_class`), then biggest file (per episode for season packs),
-/// remux > WEB-DL > WEBRip > other, HDR10+ > HDR > SDR, then AV1 > H.265 > H.264.
-/// Dolby-Vision-only files (usually profile 5, wrong colours without a DV decoder) come last;
-/// AI upscales and SDR regraded to HDR after every native file.
-/// Torrents, external links and anything under 1080p never.
-#[cfg_attr(target_os = "android", allow(dead_code))]
+/// The order of a list as its labels have it, for a line that carries everything.
+#[cfg(test)]
 pub fn play_order(sources: &[Source], pack_episodes: Option<usize>) -> Vec<Source> {
     let language = stream_language();
     play_order_for(sources, pack_episodes, language.as_deref())
@@ -960,25 +1090,23 @@ pub fn track_in_language(code: &str, key: &str) -> bool {
         || (key == "portuguese" && named == "Portuguese (Brazil)")
 }
 
-/// `play_order` with a preferred audio language, in three tiers, each in the usual order:
-/// sources tagged with it (flag, name or release tag, multi-audio included); then untagged or
-/// multi-language ones; then those tagged only with other languages (an Italian-only release
-/// when you chose English). English is mostly untagged, so for English the first two are one.
-/// Within a tier: Real-Debrid sources first, then the free web add-ons' (NoTorrent, Absolute
-/// Cinema); a free web link marked as a trial goes last, as it may stop partway.
-#[cfg_attr(target_os = "android", allow(dead_code))]
+/// `play_order` with a preferred audio language, in three tiers (`lang_tier`), each in the usual
+/// order.
+#[cfg(test)]
 pub fn play_order_for(
     sources: &[Source],
     pack_episodes: Option<usize>,
     language: Option<&str>,
 ) -> Vec<Source> {
-    let lang = language.and_then(crate::addons::language);
-    let mut out: Vec<Source> = sources.iter().filter(|s| playable(s)).cloned().collect();
-    out.sort_by_cached_key(|s| order_key(s, episode_size(s, pack_episodes).unwrap_or(0), lang));
-    out
+    let wish = Wish::in_test(language, None, BandwidthBudget::unlimited());
+    Wish {
+        pack_episodes,
+        ..wish
+    }
+    .order(sources)
 }
 
-static_re!(sample_clip, r"(?i)(?:\b|_)SAMPLE(?:\b|_)");
+static_re!(sample_clip, r"(?i)\bSAMPLE\b");
 
 /// Extensions that are never directly playable video streams (archives, disc images, text/subtitles).
 fn non_video_filename(name: &str) -> bool {
@@ -1009,7 +1137,9 @@ fn non_video_filename(name: &str) -> bool {
 }
 
 /// What Play may choose: a direct 2D video link, not labelled under 1080p (nor an unlabelled DVD rip
-/// or TV capture), never a cinema copy / telesync / screener, and never an archive, disc image, or tiny sample clip.
+/// or TV capture), never a cinema copy / telesync / screener, and never an archive, disc image, or
+/// tiny sample clip. An address in this home that an add-on on the internet names is the viewer's to
+/// open: it may be a router's.
 pub(super) fn playable(s: &Source) -> bool {
     let low = match s.quality {
         Some(q) => quality_rank(Some(q)) > 2,
@@ -1018,6 +1148,7 @@ pub(super) fn playable(s: &Source) -> bool {
     let bad_file = !s.filename.is_empty() && non_video_filename(&s.filename);
     let tiny_sample = s.label.tags().sample && s.size_bytes.is_some_and(|b| b < 200_000_000);
     s.kind == SourceKind::Direct
+        && !s.at_home
         && !s.label.tags().is_3d
         && !low
         && !s.label.tags().cinema_copy
@@ -1058,17 +1189,6 @@ pub(super) fn lang_tier(
         }
     }
 }
-
-pub(super) type OrderKey = (
-    bool,
-    bool,
-    u8,
-    u8,
-    bool,
-    bool,
-    bool,
-    std::cmp::Reverse<(bool, u8, bool, u64, i16, u8, u8)>,
-);
 
 /// Connection bitrate ceiling for autoplay: None means unlimited.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1173,57 +1293,71 @@ pub(super) fn verified_hdr_tier(s: &Source) -> u8 {
     }
 }
 
-/// The resolution Play ranks a file by: its label's, or 1080p's when the file is too small to
-/// carry it (a 2 GB "4K" film is a heavy re-encode: among the 1080p files its size decides). An
-/// episode (S01E02, or a season pack's share) needs less than a film. Unknown sizes keep their
-/// label's class.
-pub(super) fn picture_class(s: &Source, size: u64) -> u8 {
-    let class = 5 - quality_rank(s.quality);
-    // With the file's real length the bitrate decides (about what the size floors mean for a
-    // two-hour film or a 45-minute episode).
-    if let Some(seconds) = s.picture.and_then(|p| p.seconds).filter(|_| size > 0) {
-        let mbps = size as f64 * 8.0 / seconds / 1e6;
-        let floor = match s.quality {
-            Some("4K") => 3.0,
-            Some("1440p") => 2.0,
-            _ => 0.0,
-        };
-        return if mbps < floor {
-            class.min(5 - quality_rank(Some("1080p")))
-        } else {
-            class
-        };
-    }
-    let episode = s.pack || s.label.tags().episode;
-    let floor: u64 = match (s.quality, episode) {
-        (Some("4K"), false) => 3_000_000_000,
-        (Some("4K"), true) => 1_000_000_000,
-        (Some("1440p"), false) => 2_000_000_000,
-        (Some("1440p"), true) => 700_000_000,
-        _ => 0,
+/// The bytes a file of this resolution has at least, if it carries it: 3 Mbit/s for 4K, for as long
+/// as it runs, as far as that is known (else a film of two hours, or an episode of 45 minutes).
+fn least_size(s: &Source, expected_seconds: Option<f64>) -> u64 {
+    let mbps = match s.quality {
+        Some("4K") => 3.0,
+        Some("1440p") => 2.0,
+        Some("1080p") => 1.5,
+        _ => 0.75,
     };
-    if size > 0 && size < floor {
-        class.min(5 - quality_rank(Some("1080p")))
+    (runs_for(s, expected_seconds) * mbps * 1e6 / 8.0) as u64
+}
+/// How long it runs in seconds, as far as that is known, else as long as most do.
+fn runs_for(s: &Source, expected_seconds: Option<f64>) -> f64 {
+    let episode = s.pack || s.label.tags().episode;
+    let told = s.picture.and_then(|p| p.seconds).or(expected_seconds);
+    told.unwrap_or(if episode { 2700.0 } else { 7200.0 })
+}
+/// The bytes of a picture in 1080p that no more would make any better: a disc has 40 Mbit/s at most.
+/// (What is larger has the sound of many languages, or states the size of more than the film. An
+/// episode may be twice as long as its series' usually are.)
+fn most_size(s: &Source, expected_seconds: Option<f64>) -> u64 {
+    let mbps = if s.label.tags().episode { 80e6 } else { 40e6 };
+    match s.quality {
+        Some("4K" | "1440p") => u64::MAX,
+        _ => (runs_for(s, expected_seconds) * mbps / 8.0) as u64,
+    }
+}
+/// The resolution Play ranks a file by: its label's, or 1080p's when the file is too small to
+/// carry it (a 2 GB "4K" film is a heavy re-encode: among the 1080p files its size decides).
+/// Unknown sizes keep their label's class.
+pub(super) fn picture_class(s: &Source, size: u64, expected_seconds: Option<f64>) -> u8 {
+    let class = 5 - quality_rank(s.quality);
+    let full = 5 - quality_rank(Some("1080p"));
+    if size > 0 && class > full && size < least_size(s, expected_seconds) {
+        full
     } else {
         class
     }
 }
 
-/// Whether the current display natively decodes Dolby Vision (cached cheaply per call).
-fn screen_supports_dv() -> bool {
-    #[cfg(test)]
-    {
-        false
-    }
-    #[cfg(not(test))]
-    {
-        crate::display::screen().is_some_and(|s| s.dolby_vision)
+/// What the screen shows of a picture beyond the ordinary (`crate::display`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Shows {
+    pub hdr: bool,
+    pub dolby_vision: bool,
+}
+impl Shows {
+    /// This device's screen. (In a test, one that shows HDR10.)
+    pub fn here() -> Self {
+        if cfg!(test) {
+            return Self {
+                hdr: true,
+                dolby_vision: false,
+            };
+        }
+        crate::display::screen().map_or_else(Self::default, |s| Self {
+            hdr: s.hdr,
+            dolby_vision: s.dolby_vision,
+        })
     }
 }
 
 static_re!(
     ten_bit_tag,
-    r"(?i)(?:\b|_)(?:10[ ._-]?BITS?|HI10P?|MAIN[ ._-]?10)(?:\b|_)"
+    r"(?i)\b(?:10[ ._-]?BITS?|HI10P?|MAIN[ ._-]?10)\b"
 );
 
 /// Whether a source's video is 10-bit: as its header says, where Play's check read one that does.
@@ -1261,6 +1395,8 @@ pub fn decode_path(s: &Source, caps: Option<&DecodeCaps>) -> DecodePath {
         Codec::H264 => &caps.h264,
         Codec::Vp9 => &caps.vp9,
         Codec::Older => &caps.older,
+        Codec::Vc1 => &caps.vc1,
+        Codec::Lost => return DecodePath::Unsupported,
     };
     let (w, h) = picture_size(s);
     by.path(is_ten_bit(s), w, h)
@@ -1271,53 +1407,11 @@ pub fn is_undecodable(s: &Source) -> bool {
     decode_path(s, decode_caps().as_ref()) == DecodePath::Unsupported
 }
 
-/// The Play-order sort key of one source whose file is `size` bytes: smaller plays first.
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub(super) fn order_key(s: &Source, size: u64, lang: Option<&crate::addons::Language>) -> OrderKey {
-    order_key_for(s, size, lang, screen_supports_dv())
-}
-
-pub(super) fn order_key_for(
-    s: &Source,
-    size: u64,
-    lang: Option<&crate::addons::Language>,
-    dolby_vision_screen: bool,
-) -> OrderKey {
-    let tier = lang_tier(lang, None, false, &s.label);
-    let tags = s.label.tags();
-    let hdr = verified_hdr_tier(s);
-    // Dolby Vision alone (typically profile 5) ranks below SDR on screens without native DV,
-    // because without a DV decoder its colours are wrong; on a native DV panel it ranks with HDR.
-    let dv_penalty = hdr == 1 && !dolby_vision_screen;
-    let is_hdr = hdr >= 2 || (hdr == 1 && dolby_vision_screen);
-    let hdr_rank = match hdr {
-        1 if dolby_vision_screen => 2,
-        1 => 0,
-        0 => 1,
-        t => t,
-    };
-    // A file nothing here decodes goes after every one that plays; within one picture class a
-    // hardware-decoded file beats a software-decoded one.
-    let decode = decode_path(s, decode_caps().as_ref());
-    // An upscale or regrade goes after every native file: its 4K and HDR are made up, its size padding.
-    (
-        s.off_title,
-        decode == DecodePath::Unsupported,
-        tier,
-        u8::from(tags.trial),
-        dv_penalty,
-        tags.upscaled,
-        s.quality.is_none(),
-        std::cmp::Reverse((
-            is_hdr,
-            picture_class(s, size),
-            decode == DecodePath::Hardware,
-            effective_size(s, size),
-            tags.source_tier.map_or(-1, i16::from),
-            hdr_rank,
-            effective_codec_tier(s),
-        )),
-    )
+/// Dolby Vision without another picture under it, which the player turns into HDR10 where the screen
+/// does not show it, in HEVC (see `hwdec::check_dolby_vision`): in anything else its colours are
+/// wrong.
+fn has_wrong_colours(s: &Source, hdr: u8, shows: Shows) -> bool {
+    hdr == 1 && !shows.dolby_vision && codec_of(s).is_some_and(|c| c != Codec::Hevc)
 }
 
 /// Unified quality tie-breaker: sources that fit the connection rank highest-quality first;
@@ -1325,9 +1419,10 @@ pub(super) fn order_key_for(
 /// bands so a 1 Mbps difference never beats primary-language audio) so playback won't stall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum QualityOrder {
-    /// (HDR, picture class, hardware-decoded, size group), not primary remux, unverified, finer quality.
+    /// (Weight, picture class, HDR that the screen shows), not primary remux, unverified, finer
+    /// quality.
     Fit(
-        std::cmp::Reverse<(bool, u8, bool, u64)>,
+        std::cmp::Reverse<(u64, u8, bool)>,
         bool,
         bool,
         std::cmp::Reverse<(u64, i16, u8, u8)>,
@@ -1335,126 +1430,240 @@ pub(super) enum QualityOrder {
     /// Bitrate band, software-decoded, not primary remux, size, codec.
     OverBudget(u64, bool, bool, u64, std::cmp::Reverse<u8>),
 }
+impl QualityOrder {
+    /// Better by a whole step: a finer picture, or HDR where the other has none.
+    fn is_a_step_above(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fit(a, ..), Self::Fit(b, ..)) => {
+                let ((weight, class, hdr), (than, other_class, other_hdr)) = (a.0, b.0);
+                weight > than && (class > other_class || class == other_class && hdr && !other_hdr)
+            }
+            (Self::Fit(..), Self::OverBudget(..)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// How well a source is one to play: 0 where its name says what it is and the device decodes it, 1
+/// where nothing says what it is (`Source::unnamed`), 2 where nothing here shows its picture.
+fn standing(s: &Source, decode: DecodePath) -> u8 {
+    match decode {
+        DecodePath::Unsupported => 2,
+        _ => u8::from(s.unnamed),
+    }
+}
+/// How soon it plays: 0 at once, 1 at once but a trial, which may stop partway, 2 when its service
+/// has fetched it.
+fn readiness(s: &Source) -> u8 {
+    match s.uncached {
+        true => 2,
+        false => u8::from(s.label.tags().trial),
+    }
+}
 
 /// One unified total order used for pre-probe optimism, wave early-stop, and final post-probe
 /// selection. `off_title` and connection fit can never be overridden by size.
-/// (off_title, undecodable, language tier, over budget, trial, DV-only, upscaled, unlabelled,
+/// (off_title, standing, language tier, over budget, readiness, wrong colours, upscaled, unlabelled,
 /// quality). A file this device cannot decode is no better for its language: it shows nothing. The
 /// language tier comes before the budget: an estimate of burst bitrate (VBR peaks, an assumed
 /// runtime) must never put a wrong-language file ahead of one in your language; within one
 /// language tier a file that fits the connection still beats one that doesn't.
-pub(super) type UnifiedKey = (bool, bool, u8, bool, u8, bool, bool, bool, QualityOrder);
+pub(super) type UnifiedKey = (bool, u8, u8, bool, u8, bool, bool, bool, QualityOrder);
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn unified_key(
-    s: &Source,
-    size: u64,
-    audio: AudioVerdict,
-    has_original_lang: bool,
-    lang: Option<&crate::addons::Language>,
-    expected_seconds: Option<f64>,
-    budget: BandwidthBudget,
-    dolby_vision_screen: bool,
-    remux_group_size: Option<u64>,
-) -> UnifiedKey {
-    let over = exceeds_budget(s, size, expected_seconds, budget);
-    let lang_tier = lang_tier(lang, audio, has_original_lang, &s.label);
-    let tags = s.label.tags();
-    let hdr = verified_hdr_tier(s);
-    let dv_penalty = hdr == 1 && !dolby_vision_screen;
-    let is_hdr = hdr >= 2 || (hdr == 1 && dolby_vision_screen);
-    let hdr_rank = match hdr {
-        1 if dolby_vision_screen => 2,
-        1 => 0,
-        0 => 1,
-        t => t,
-    };
-    let eff = effective_size(s, size);
-    let decode = decode_path(s, decode_caps().as_ref());
-    let quality = if over {
-        let mbps_bucket = estimated_avg_mbps(s, size, expected_seconds)
-            .map_or(u64::MAX, |m| (m / 5.0).floor() as u64);
-        let not_primary_remux = remux_group_size.is_some() && !matches!(audio, Some((true, true)));
-        QualityOrder::OverBudget(
-            mbps_bucket,
-            decode == DecodePath::Software,
-            not_primary_remux,
-            size,
-            std::cmp::Reverse(effective_codec_tier(s)),
-        )
-    } else {
-        // Group near-identical encodes (within 50 MB) so a container-verified file (audio + picture read)
-        // wins cleanly over an unverified twin of virtually identical size.
-        let group_size = remux_group_size.unwrap_or_else(|| {
-            if eff >= 50_000_000 {
-                (eff / 50_000_000) * 50_000_000
-            } else {
-                eff
-            }
-        });
-        let not_primary_remux = remux_group_size.is_some() && !matches!(audio, Some((true, true)));
-        let unverified = s.picture.is_none() && audio.is_none();
-        QualityOrder::Fit(
-            std::cmp::Reverse((
-                is_hdr,
-                picture_class(s, size),
-                decode == DecodePath::Hardware,
-                group_size,
-            )),
-            not_primary_remux,
-            unverified,
-            std::cmp::Reverse((
-                eff,
-                tags.source_tier.map_or(-1, i16::from),
-                hdr_rank,
-                effective_codec_tier(s),
-            )),
-        )
-    };
-    (
-        s.off_title,
-        decode == DecodePath::Unsupported,
-        lang_tier,
-        over,
-        u8::from(tags.trial),
-        dv_penalty,
-        tags.upscaled,
-        s.quality.is_none(),
-        quality,
-    )
+/// What every file of one press of Play is compared by, beside itself.
+#[derive(Clone, Copy)]
+pub(super) struct Wish {
+    pub lang: Option<&'static crate::addons::Language>,
+    pub pack_episodes: Option<usize>,
+    pub expected_seconds: Option<f64>,
+    pub budget: BandwidthBudget,
+    pub shows: Shows,
 }
 
-/// Optimistic lower-bound key for an unprobed source (assuming its audio turns out to match your
-/// language where its label leaves that open, while respecting its declared size, resolution, HDR,
-/// and connection budget). One that says nothing of its audio is English, or has several languages
-/// and says that.
-pub(super) fn optimistic_key(
-    s: &Source,
-    size: u64,
-    lang: Option<&crate::addons::Language>,
-    expected_seconds: Option<f64>,
-    budget: BandwidthBudget,
-    dolby_vision_screen: bool,
-) -> UnifiedKey {
-    let optimistic_audio = lang.and_then(|l| {
-        let open = l.key == "english" && !s.label.speaks_only_others(l);
-        let may_have_it = open || s.label.speaks(l) || s.label.tags().multi_audio;
-        may_have_it.then_some((true, true))
-    });
-    unified_key(
-        s,
-        size,
-        optimistic_audio,
-        false,
-        lang,
-        expected_seconds,
-        budget,
-        dolby_vision_screen,
-        None,
-    )
+impl Wish {
+    #[cfg(test)]
+    fn in_test(language: Option<&str>, seconds: Option<f64>, budget: BandwidthBudget) -> Self {
+        Self {
+            lang: language.and_then(crate::addons::language),
+            pack_episodes: None,
+            expected_seconds: seconds,
+            budget,
+            shows: Shows::here(),
+        }
+    }
+    /// As things stand now: the line may have been measured since the last time.
+    pub fn of(ctx: &AutoplayContext) -> Self {
+        Self {
+            lang: (ctx.preferred_language.as_deref()).and_then(crate::addons::language),
+            pack_episodes: ctx.pack_episodes,
+            expected_seconds: ctx.expected_seconds,
+            budget: BandwidthBudget::current(),
+            shows: Shows::here(),
+        }
+    }
+    fn size(&self, s: &Source) -> u64 {
+        episode_size(s, self.pack_episodes).unwrap_or(0)
+    }
+    /// The place of a source: smaller plays first. `remux`: the size its class of remuxes counts for.
+    pub fn key_of(
+        &self,
+        s: &Source,
+        audio: AudioVerdict,
+        has_original_lang: bool,
+        remux: Option<u64>,
+    ) -> UnifiedKey {
+        let size = self.size(s);
+        let over = exceeds_budget(s, size, self.expected_seconds, self.budget);
+        let lang_tier = lang_tier(self.lang, audio, has_original_lang, &s.label);
+        let tags = s.label.tags();
+        let hdr = verified_hdr_tier(s);
+        let wrong_colours = has_wrong_colours(s, hdr, self.shows);
+        let seen_hdr = hdr >= 1 && self.shows.hdr && !wrong_colours;
+        // (Dolby Vision alone becomes HDR10 on the way: nearly as good.)
+        let hdr_rank = match hdr {
+            1 if self.shows.dolby_vision => 2,
+            1 if wrong_colours => 0,
+            tier => tier,
+        };
+        let eff = effective_size(s, size);
+        let decode = decode_path(s, decode_caps().as_ref());
+        let not_primary_remux = remux.is_some() && !matches!(audio, Some((true, true)));
+        let quality = if over {
+            let mbps_bucket = estimated_avg_mbps(s, size, self.expected_seconds)
+                .map_or(u64::MAX, |m| (m / 5.0).floor() as u64);
+            QualityOrder::OverBudget(
+                mbps_bucket,
+                decode == DecodePath::Software,
+                not_primary_remux,
+                size,
+                std::cmp::Reverse(effective_codec_tier(s)),
+            )
+        } else {
+            // Group near-identical encodes (within 50 MB) so a container-verified file (audio + picture read)
+            // wins cleanly over an unverified twin of virtually identical size. (One of unknown size
+            // counts as the least there is.)
+            let group_size = remux.unwrap_or(match eff / 50_000_000 {
+                _ if size == 0 => least_size(s, self.expected_seconds),
+                0 => eff,
+                n => n * 50_000_000,
+            });
+            // 4K is worth a picture in 1080p of up to four times the size, and HDR an ordinary one
+            // of twice the size, but no more: a disc is better than a thin copy that was blown up or
+            // given "HDR" afterwards. What the hardware decodes is worth four times what it does not.
+            let class = picture_class(s, size, self.expected_seconds);
+            let in_hardware = decode == DecodePath::Hardware;
+            let steps = class + u8::from(seen_hdr) + 2 * u8::from(in_hardware);
+            let useful = group_size.min(most_size(s, self.expected_seconds));
+            let weight = useful.saturating_mul(1 << steps);
+            let unverified = s.picture.is_none() && audio.is_none();
+            QualityOrder::Fit(
+                std::cmp::Reverse((weight, class, seen_hdr)),
+                not_primary_remux,
+                unverified,
+                std::cmp::Reverse((
+                    eff,
+                    tags.source_tier.map_or(-1, i16::from),
+                    hdr_rank,
+                    effective_codec_tier(s),
+                )),
+            )
+        };
+        (
+            s.off_title,
+            standing(s, decode),
+            lang_tier,
+            over,
+            readiness(s),
+            wrong_colours,
+            tags.upscaled,
+            s.quality.is_none(),
+            quality,
+        )
+    }
+    /// As far as its label tells.
+    pub fn key(&self, s: &Source) -> UnifiedKey {
+        self.key_of(s, None, false, None)
+    }
+    fn key_of_checked(&self, w: &VerifiedSource) -> UnifiedKey {
+        self.key_of(&w.source, w.audio, w.has_original_lang, None)
+    }
+    /// Optimistic lower-bound key for an unprobed source (assuming its audio turns out to match your
+    /// language where its label leaves that open, while respecting its declared size, resolution, HDR,
+    /// and connection budget). One that says nothing of its audio is English, or has several languages
+    /// and says that.
+    fn hope(&self, s: &Source) -> UnifiedKey {
+        let optimistic_audio = self.lang.and_then(|l| {
+            let open = l.key == "english" && !s.label.speaks_only_others(l);
+            let may_have_it = open || s.label.speaks(l) || s.label.tags().multi_audio;
+            may_have_it.then_some((true, true))
+        });
+        self.key_of(s, optimistic_audio, false, None)
+    }
+    /// What Play may choose of these, the best first.
+    pub fn order(&self, sources: &[Source]) -> Vec<Source> {
+        let mut out: Vec<Source> = sources.iter().filter(|s| playable(s)).cloned().collect();
+        out.sort_by_cached_key(|s| self.key(s));
+        out
+    }
+
+    /// Single unified post-probe ranker: preserves `off_title`, connection `BandwidthBudget`,
+    /// verified audio language (keeping untagged English in tier 0, with original-language fallback),
+    /// verified HDR/resolution/bitrate, and remux primary-language tiebreaking.
+    pub fn rank(&self, mut working: Vec<VerifiedSource>) -> Vec<VerifiedSource> {
+        // Compute max effective size per same-class remux group (among fitting sources with the same
+        // first fields of the key) so an original-language remux beats a larger multi-dub remux.
+        let group =
+            |w: &VerifiedSource| Some((remux_class(&w.source)?, first(&self.key_of_checked(w))));
+        let groups: Vec<_> = working.iter().map(group).collect();
+        let mut largest: HashMap<_, u64> = HashMap::new();
+        for (w, group) in working.iter().zip(&groups) {
+            if let Some(group) = group {
+                let size = effective_size(&w.source, self.size(&w.source));
+                let most = largest.entry(*group).or_default();
+                *most = size.max(*most);
+            }
+        }
+        working.sort_by_cached_key(|w| {
+            let size = group(w).and_then(|g| largest.get(&g).copied());
+            self.key_of(&w.source, w.audio, w.has_original_lang, size)
+        });
+        working
+    }
+
+    /// The best working source's remux class while fewer than `REMUX_RIVALS` of it work: their audio
+    /// decides among them, so a few more are wanted.
+    pub fn rivals(&self, working: &[VerifiedSource]) -> Option<Rivals> {
+        let best = working.iter().min_by_key(|w| self.key_of_checked(w))?;
+        let rivals = Rivals {
+            class: remux_class(&best.source)?,
+            place: first(&self.key_of_checked(best)),
+        };
+        let theirs = |w: &&VerifiedSource| {
+            remux_class(&w.source) == Some(rivals.class)
+                && first(&self.key_of_checked(w)) == rivals.place
+        };
+        (working.iter().filter(theirs).count() < REMUX_RIVALS).then_some(rivals)
+    }
+    /// Whether an unchecked source may turn out to be one of them: as good in all that comes before
+    /// the picture.
+    fn is_rival(&self, s: &Source, rivals: Option<Rivals>) -> bool {
+        rivals.is_some_and(|r| remux_class(s) == Some(r.class) && first(&self.hope(s)) == r.place)
+    }
+}
+/// What decides before the quality does: the title, how well it plays here, its language, the line.
+type First = (bool, u8, u8, bool);
+fn first(key: &UnifiedKey) -> First {
+    (key.0, key.1, key.2, key.3)
+}
+/// See [`Wish::rivals`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Rivals {
+    class: RemuxClass,
+    place: First,
 }
 
 /// The source's label names the Audio-language setting's language (flag, name or release tag).
+#[cfg(test)]
 pub fn claims_language(s: &Source) -> bool {
     stream_language()
         .and_then(|l| crate::addons::language(&l))
@@ -1496,6 +1705,9 @@ pub(super) const MAX_MIRRORS_PER_GROUP: usize = 3;
 pub const FETCHING_PAUSE: Duration = Duration::from_millis(1500);
 const FETCHING_ASKS: u8 = 2;
 const FETCHING_FIRST: usize = 8;
+/// Of the files that a service lacks so many are asked for, and only where nothing it has is left:
+/// it begins to fetch each of them into the viewer's account.
+const MOST_FETCHED: usize = 2;
 /// While nothing in your language works for this long, the best two others are checked as well.
 const PROBE_ASIDE_AFTER: Duration = Duration::from_millis(2500);
 /// What a check reads at most to measure the line, for how long, and how much longer where a
@@ -1541,7 +1753,7 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         while let Some(mut batch) = rx.recv().await {
             classify_sources(&mut batch, &early_ctx);
             let mut order = play_order_with_ctx(&batch, &early_ctx);
-            order.retain(|s| !s.off_title);
+            order.retain(|s| !(s.off_title || s.unnamed || s.uncached));
             let top: Vec<Source> = group_releases(&order, early_ctx.pack_episodes)
                 .into_iter()
                 .filter(|g| !g.mirrors.iter().any(|m| warmed.contains(&m.url)))
@@ -1554,7 +1766,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
                 for s in top {
                     let (ctx, settled) = (early_ctx.clone(), settled.clone());
                     checks.spawn(async move {
-                        let found = probe_one(s.clone(), ctx.line.clone()).await;
+                        let line = ctx.line.clone().filter(|_| measures_the_line(&s));
+                        let found = probe_one(s.clone(), line).await;
                         if found.is_some_and(|f| settles_the_search(s, &f, &ctx)) {
                             settled.notify_one();
                         }
@@ -1581,7 +1794,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     let mut learned = false;
     if let Some(lookup) = localized {
         // (Others may be better, under that title: a moment is worth it.)
-        let marked = |s: &Source| !s.off_title && playable(s) && label_in_language(s, &ctx);
+        let marked =
+            |s: &Source| !(s.off_title || s.unnamed) && playable(s) && label_in_language(s, &ctx);
         let until = if list.iter().any(marked) {
             latest.min(now + LOCALIZED_TITLE_MOMENT)
         } else {
@@ -1610,7 +1824,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         list = whole;
         classify_sources(&mut list, &ctx);
     }
-    let order = play_order_with_ctx(&list, &ctx);
+    let wish = Wish::of(&ctx);
+    let order = wish.order(&list);
     let listed = started.elapsed().as_millis();
     if !list
         .iter()
@@ -1624,6 +1839,13 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         dev_log(&format!("autoplay: nothing to play ({reason})"));
         return Pick {
             debrid: Some(reason.into()),
+            ..Default::default()
+        };
+    }
+    if order.is_empty() && list.iter().any(|s| s.at_home) {
+        dev_log("autoplay: only addresses in this home");
+        return Pick {
+            debrid: Some(AT_HOME.into()),
             ..Default::default()
         };
     }
@@ -1644,16 +1866,24 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         } else {
             (order, Vec::new())
         };
-    // Releases marked with your language but named in a way the titles above don't cover. They are
-    // tried first when no recognised release is marked with it, else only if Play's choice turns
-    // out not to have it.
-    let mut unnamed = same_film_candidates(&off_title, &ctx);
+    // Releases marked with your language but named in a way the titles above don't cover, or not at
+    // all. They are tried first when no recognised release is marked with it, else only if Play's
+    // choice turns out not to have it.
+    let doubtful = |s: &&Source| s.off_title || s.unnamed;
+    let doubtful: Vec<Source> = (off_title.iter().chain(&exact))
+        .filter(doubtful)
+        .cloned()
+        .collect();
+    let mut strangers = same_film_candidates(&doubtful, &ctx);
+    let known = |s: &Source| !s.unnamed && label_in_language(s, &ctx);
     let mut dubbed = None;
-    if !unnamed.is_empty() && !exact.iter().any(|s| label_in_language(s, &ctx)) {
-        dubbed = confirmed_same_film(std::mem::take(&mut unnamed), &ctx).await;
+    if !strangers.is_empty() && !exact.iter().any(known) {
+        dubbed = confirmed_same_film(std::mem::take(&mut strangers), &ctx).await;
     }
     if let Some((best, mut others)) = dubbed {
-        others.extend(exact.iter().cloned());
+        let told: HashSet<String> = others.iter().chain([&best]).map(probe_key).collect();
+        let rest = exact.iter().filter(|s| !told.contains(&probe_key(s)));
+        others.extend(rest.cloned());
         dev_log(&format!(
             "autoplay: {} sources, {} matched; chose {} by its audio and length after {} ms",
             list.len(),
@@ -1682,9 +1912,16 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         };
     }
     let exact_len = exact.len();
+    // (Checking those above has measured the line, maybe: what fits it goes first.)
+    let now = Wish::of(&ctx);
+    let exact = if now.budget == wish.budget {
+        exact
+    } else {
+        now.order(&exact)
+    };
     let mut pick = pick_source_with(exact, &ctx).await;
-    if !pick.in_language && !unnamed.is_empty() {
-        if let Some((best, others)) = confirmed_same_film(unnamed, &ctx).await {
+    if !pick.in_language && !strangers.is_empty() {
+        if let Some((best, others)) = confirmed_same_film(strangers, &ctx).await {
             let other = pick.best.replace(best);
             pick.rest.splice(0..0, others.into_iter().chain(other));
             pick.debrid = None;
@@ -1733,8 +1970,9 @@ fn settles_the_search(src: Source, found: &ProbeOutcome, ctx: &AutoplayContext) 
         .or_else(|| episode_size(&src, ctx.pack_episodes))
         .unwrap_or(0);
     speaks
-        && picture_class(&src, size) == 5 - quality_rank(Some("4K"))
-        && verified_hdr_tier(&src) >= 2
+        && !src.unnamed
+        && picture_class(&src, size, ctx.expected_seconds) == 5 - quality_rank(Some("4K"))
+        && (verified_hdr_tier(&src) >= 2 || !Shows::here().hdr)
         && !src.label.tags().upscaled
         && !is_undecodable(&src)
         && !exceeds_budget(&src, size, ctx.expected_seconds, BandwidthBudget::current())
@@ -1759,8 +1997,8 @@ fn label_in_language(s: &Source, ctx: &AutoplayContext) -> bool {
 /// asked for ("Meet the Robinsons - I Robinson - Una Famiglia Spaziale (2007) … Ita"). The add-on
 /// offered them for this film, they are marked with the language, and they name the film's exact
 /// year and no other, or its title without the year that tells it from its namesake ("Dune [BluRay
-/// 1080p][Castellano]"). `confirmed_same_film` then decides by the file itself. English releases
-/// carry the display title, so English never needs this.
+/// 1080p][Castellano]"); or nothing at all (`Source::unnamed`). `confirmed_same_film` then decides
+/// by the file itself. English releases carry the display title, so English never needs this.
 fn same_film_candidates(off_title: &[Source], ctx: &AutoplayContext) -> Vec<Source> {
     let Some(want) = ctx.year.filter(|_| {
         ctx.episode_code.is_none() && ctx.preferred_language.as_deref() != Some("english")
@@ -1768,17 +2006,14 @@ fn same_film_candidates(off_title: &[Source], ctx: &AutoplayContext) -> Vec<Sour
         return Vec::new();
     };
     let asked = Asked::new(ctx);
+    let its_year = |y: i32| y == want || ctx.other_years.contains(&y);
     let may_be = |s: &&Source| {
         let names = Names::of(s);
-        let mut years = release_year()
-            .find_iter(release_name(s))
-            .filter_map(|y| y.as_str().parse::<i32>().ok())
-            .peekable();
-        let its_year = |y: i32| y == want || ctx.other_years.contains(&y);
+        let years = names.years(&asked);
         !names.is_episode()
-            && match years.peek() {
-                Some(_) => years.all(its_year),
-                None => asked.lacks_its_year(&names),
+            && match years.is_empty() {
+                false => years.into_iter().all(its_year),
+                true => s.unnamed || asked.lacks_its_year(&names),
             }
     };
     let marked = off_title.iter().filter(|s| label_in_language(s, ctx));
@@ -1814,38 +2049,28 @@ async fn confirmed_same_film(
     candidates: Vec<Source>,
     ctx: &AutoplayContext,
 ) -> Option<(Source, Vec<Source>)> {
-    let lang = ctx
-        .preferred_language
+    ctx.preferred_language
         .as_deref()
         .and_then(crate::addons::language)?;
     ctx.expected_seconds?;
     let mut wave = group_releases(&candidates, ctx.pack_episodes);
     wave.truncate(PROBE_FIRST);
-    let dv_screen = screen_supports_dv();
     let found = probe_wave(
         wave,
         PROBE_FIRST,
-        Some(lang),
-        ctx.original_language.as_deref(),
         ctx,
         Some(tokio::time::Instant::now() + PROBE_BUDGET),
         ctx.line.clone().unwrap_or_else(line_check),
-        dv_screen,
         None,
         // (Not so: a wrong copy that answers first would end the search.)
         is_same_film,
     )
     .await;
-    let ranked = rank_verified(
-        found.working,
-        Some(lang),
-        ctx.pack_episodes,
-        ctx.expected_seconds,
-        BandwidthBudget::current(),
-        dv_screen,
-    );
+    let ranked = Wish::of(ctx).rank(found.working);
     let mut same = ranked.into_iter().map(|f| Source {
         off_title: false,
+        refused: None,
+        unnamed: false,
         ..f.source
     });
     let best = same.next().filter(|best| !is_undecodable(best))?;
@@ -1860,7 +2085,10 @@ pub(super) fn classify_sources(list: &mut Vec<Source>, ctx: &AutoplayContext) {
     if !ctx.titles.is_empty() {
         list.retain(|s| !is_extra_clip_for(s, &ctx.titles, &ctx.episode_titles));
     }
-    let asked = Asked::new(ctx);
+    let mut asked = Asked::new(ctx);
+    let offered: Vec<Names> = list.iter().map(Names::of).collect();
+    asked.place_part(offered.iter());
+    drop(offered);
     for s in list.iter_mut() {
         read_names(s, &asked, ctx);
     }
@@ -1873,7 +2101,8 @@ pub(super) fn classify_sources(list: &mut Vec<Source>, ctx: &AutoplayContext) {
 fn read_names(s: &mut Source, asked: &Asked, ctx: &AutoplayContext) {
     let told = asked.read(&Names::of(s), s.pack);
     without_titles(s, asked);
-    s.off_title = told.refused.is_some();
+    (s.off_title, s.refused) = (told.refused.is_some(), told.refused);
+    (s.unnamed, s.namesake) = (told.unnamed, told.namesake);
     if ctx.episode_code.is_some() {
         // One episode is not as large: it is the size of all there are.
         s.pack |= told.several || s.size_bytes.is_some_and(|b| b > largest_episode(s));
@@ -1927,22 +2156,32 @@ fn without_titles(s: &mut Source, asked: &Asked) {
 }
 
 /// Classify and sort sources for the manual Source Chooser using `ctx`: on-title direct sources
-/// always come first, while loose add-on matches for another film (e.g. "Judy" returned under
-/// "Digger") are flagged `off_title` and pushed to the bottom.
+/// always come first, then those that name nothing, while loose add-on matches for another film
+/// (e.g. "Judy" returned under "Digger") are flagged `off_title` and pushed to the bottom: the
+/// viewer can tell by their names what nobody foresaw (`Source::doubt`).
 pub(super) fn classify_manual_sources_with(list: &mut Vec<Source>, ctx: &AutoplayContext) {
-    let asked = Asked::new(ctx);
+    let mut asked = Asked::new(ctx);
+    let offered: Vec<Names> = list.iter().map(Names::of).collect();
+    asked.place_part(offered.iter());
+    drop(offered);
     for s in list.iter_mut() {
         read_names(s, &asked, ctx);
         // (Play takes no "Dune [1080p]" for one of the two, the viewer may.)
         s.off_title &= !asked.lacks_its_year(&Names::of(s));
     }
-    // No screen here shows 3D.
-    list.retain(|s| !s.label.tags().is_3d);
+    // No screen here shows 3D, and one link is one row.
+    let mut seen = HashSet::new();
+    list.retain(|s| !s.label.tags().is_3d && (s.url.is_empty() || seen.insert(probe_key(s))));
+    sort_manual_sources(list);
+}
+/// The chooser's order.
+fn sort_manual_sources(list: &mut [Source]) {
     list.sort_by_cached_key(|x| {
         (
             x.off_title,
             x.kind != SourceKind::Direct,
             is_undecodable(x),
+            x.unnamed || x.at_home,
             quality_rank(x.quality),
         )
     });
@@ -1954,37 +2193,16 @@ pub fn classify_manual_sources(list: &mut Vec<Source>, media: &Media, video_id: 
     classify_manual_sources_with(list, &ctx);
 }
 
-/// Classify and rank sources for the `--sources` developer CLI using the exact same rules as autoplay.
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub fn play_order_for_cli(list: &mut Vec<Source>, ctx: &AutoplayContext) -> Vec<Source> {
+/// What Play chooses of a list, the best first.
+#[cfg(test)]
+pub(super) fn classify_and_order(list: &mut Vec<Source>, ctx: &AutoplayContext) -> Vec<Source> {
     classify_sources(list, ctx);
     play_order_with_ctx(list, ctx)
 }
 
-/// Pre-probe ranking using the unified ranker and current connection budget.
+/// What Play may choose of a list, the best first, as far as the labels tell and the line is known.
 pub(super) fn play_order_with_ctx(sources: &[Source], ctx: &AutoplayContext) -> Vec<Source> {
-    let lang = ctx
-        .preferred_language
-        .as_deref()
-        .and_then(crate::addons::language);
-    let budget = BandwidthBudget::current();
-    let dv_screen = screen_supports_dv();
-    let mut out: Vec<Source> = sources.iter().filter(|s| playable(s)).cloned().collect();
-    out.sort_by_cached_key(|s| {
-        let sz = episode_size(s, ctx.pack_episodes).unwrap_or(0);
-        unified_key(
-            s,
-            sz,
-            None,
-            false,
-            lang,
-            ctx.expected_seconds,
-            budget,
-            dv_screen,
-            None,
-        )
-    });
-    out
+    Wish::of(ctx).order(sources)
 }
 
 /// Play's source lists, fetched ahead (`prefetch_sources`) or by Play itself, kept for a while:
@@ -1995,6 +2213,31 @@ pub(super) static AHEAD: OnceLock<Mutex<HashMap<String, (std::time::Instant, Ahe
     OnceLock::new();
 pub(super) const AHEAD_TTL: Duration = Duration::from_secs(10 * 60);
 pub(super) const PARTIAL_TTL: Duration = Duration::from_secs(60);
+/// So many lists are kept: the largest take two megabytes each.
+const MOST_AHEAD: usize = 3;
+
+/// Whether a list, or the asking for one, is still of use. Those that found nothing are not (an
+/// add-on may have been down).
+fn is_fresh(at: std::time::Instant, list: &Ahead) -> bool {
+    let ttl = match list.get() {
+        Some((_, false)) => PARTIAL_TTL,
+        _ => AHEAD_TTL,
+    };
+    at.elapsed() < ttl && list.get().is_none_or(|(v, _)| !v.is_empty())
+}
+/// What Play was told of this video lately, and whether every add-on had answered.
+fn kept_sources(kind: &str, video_id: &str) -> Option<(Vec<Source>, bool)> {
+    let map = AHEAD.get()?.lock().ok()?;
+    let (at, list) = map.get(&format!("{kind}/{video_id}"))?;
+    list.get().filter(|_| is_fresh(*at, list)).cloned()
+}
+/// A film plays: of the lists only its own is kept, for as long as it may be asked for again.
+pub fn keep_sources_of(kind: &str, video_id: &str) {
+    if let Some(Ok(mut map)) = AHEAD.get().map(|m| m.lock()) {
+        let own = format!("{kind}/{video_id}");
+        map.retain(|key, (at, list)| *key == own && is_fresh(*at, list));
+    }
+}
 
 /// Forget the source lists and link checks kept so far: the key, the add-ons or the language
 /// changed, so they may hold links that no longer work (or miss new add-ons).
@@ -2020,16 +2263,17 @@ pub(super) async fn play_sources(
         let Ok(mut map) = AHEAD.get_or_init(Default::default).lock() else {
             return Default::default();
         };
-        // Expired lists, and fetches that found nothing (an add-on may have been down), are asked again.
-        map.retain(|_, (at, cell)| {
-            let ttl = if cell.get().is_some_and(|(_, complete)| !complete) {
-                PARTIAL_TTL
-            } else {
-                AHEAD_TTL
+        // Expired lists are asked again.
+        map.retain(|_, (at, list)| is_fresh(*at, list));
+        let key = format!("{kind}/{video_id}");
+        while map.len() >= MOST_AHEAD && !map.contains_key(&key) {
+            let oldest = map.iter().min_by_key(|(_, (at, _))| *at);
+            let Some(oldest) = oldest.map(|(key, _)| key.clone()) else {
+                break;
             };
-            at.elapsed() < ttl && cell.get().is_none_or(|(v, _)| !v.is_empty())
-        });
-        map.entry(format!("{kind}/{video_id}"))
+            map.remove(&oldest);
+        }
+        map.entry(key)
             .or_insert_with(|| (std::time::Instant::now(), Ahead::default()))
             .1
             .clone()
@@ -2087,28 +2331,25 @@ pub(super) struct ReleaseGroup {
     pub mirrors: Vec<Source>,
 }
 
+/// The name of a source's release, its letters and digits alone.
 fn normalized_release_stem(s: &Source) -> String {
-    let raw = if !s.filename.is_empty() {
-        s.filename.rsplit(['/', '\\']).next().unwrap_or(&s.filename)
-    } else {
-        s.description.lines().next().unwrap_or("")
-    };
-    let stripped = video_ext_suffix().replace_all(raw, "");
+    let stripped = video_ext_suffix().replace_all(release_name(s), "");
     stripped
         .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
 }
+/// Whether two sources of that name are one release: it has a year or an episode, or is as long as
+/// only a release's is. "Original Audio" and "master.m3u8" are the names of many.
+fn names_a_release(s: &Source, stem: &str) -> bool {
+    let name = release_name(s);
+    stem.len() >= 20 || release_year().is_match(name) || episode_mark().is_match(name)
+}
 
-fn similar_size(a: Option<u64>, b: Option<u64>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) if x > 0 && y > 0 => {
-            let (lo, hi) = (x.min(y) as f64, x.max(y) as f64);
-            (hi - lo) / hi <= 0.08
-        }
-        _ => true,
-    }
+fn similar_size(x: u64, y: u64) -> bool {
+    let (lo, hi) = (x.min(y) as f64, x.max(y) as f64);
+    (hi - lo) / hi <= 0.08
 }
 
 /// Opaque identity of a source for probe caching and release deduplication: hashes both URL and
@@ -2155,80 +2396,52 @@ pub(super) fn group_releases(
     candidates: &[Source],
     pack_episodes: Option<usize>,
 ) -> Vec<ReleaseGroup> {
-    let mut groups: Vec<(String, Option<u64>, ReleaseGroup)> = Vec::new();
+    struct Kind {
+        stem: String,
+        size: Option<u64>,
+        quality: Option<&'static str>,
+        group: ReleaseGroup,
+    }
+    let mut kinds: Vec<Kind> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     for c in candidates {
         if !seen_keys.insert(probe_key(c)) {
             continue;
         }
         let stem = normalized_release_stem(c);
-        let ep_sz = episode_size(c, pack_episodes);
+        let size = episode_size(c, pack_episodes);
+        let named = names_a_release(c, &stem);
+        let same = |k: &&mut Kind| {
+            let sized = |a: Option<u64>| match (k.size, a) {
+                (Some(x), Some(y)) if x > 0 && y > 0 => similar_size(x, y),
+                // (Without a size the name has to tell.)
+                _ => named,
+            };
+            k.stem == stem && k.quality == c.quality && (sized(size) || sized(c.size_bytes))
+        };
         if !stem.is_empty() {
-            if let Some((_, _, g)) = groups.iter_mut().find(|(st, sz, _)| {
-                *st == stem && (similar_size(*sz, ep_sz) || similar_size(*sz, c.size_bytes))
-            }) {
-                g.mirrors.push(c.clone());
+            if let Some(kind) = kinds.iter_mut().find(same) {
+                kind.group.mirrors.push(c.clone());
                 continue;
             }
         }
-        groups.push((
+        kinds.push(Kind {
             stem,
-            ep_sz.or(c.size_bytes),
-            ReleaseGroup {
+            size: size.or(c.size_bytes),
+            quality: c.quality,
+            group: ReleaseGroup {
                 mirrors: vec![c.clone()],
             },
-        ));
+        });
     }
-    groups.into_iter().map(|(_, _, g)| g).collect()
-}
-
-/// Simple wrapper kept for callers/tests without full metadata context.
-pub async fn pick_source(candidates: Vec<Source>, pack_episodes: Option<usize>) -> Pick {
-    let ctx = AutoplayContext {
-        pack_episodes,
-        preferred_language: stream_language(),
-        ..AutoplayContext::default()
-    };
-    pick_source_with(candidates, &ctx).await
-}
-
-/// Self-test hook: exercises off-thread `display::screen()` and the Tokio autoplay ranking path
-/// (same worker pool as `probe_wave`) so an unguarded UI-thread runtime call on Windows/macOS is
-/// caught in CI before release.
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub(crate) async fn selftest_autoplay_off_thread() -> Result<String> {
-    let dv_screen = screen_supports_dv();
-    let sample = source_of(
-        "SelfTest",
-        &json!({
-            "title": "SelfTest.2026.2160p.WEB-DL.HDR10.HEVC.mkv",
-            "url": "https://self-test.invalid/clip.mkv",
-            "behaviorHints": { "filename": "SelfTest.2026.2160p.WEB-DL.HDR10.HEVC.mkv", "videoSize": 12_000_000_000u64 }
-        }),
-    );
-    let lang = crate::addons::language("english");
-    let ranked = on_runtime(async move {
-        let _ = crate::display::screen();
-        let budget = BandwidthBudget::unlimited();
-        let _ = optimistic_key(
-            &sample,
-            12_000_000_000,
-            lang,
-            Some(6600.0),
-            budget,
-            dv_screen,
-        );
-        let working = vec![VerifiedSource {
-            source: sample,
-            audio: Some((true, true)),
-            has_original_lang: true,
-        }];
-        let _ = rivals_wanted_verified(&working, lang, None, dv_screen);
-        rank_verified(working, lang, None, Some(6600.0), budget, dv_screen)
-    })
-    .await?;
-    anyhow::ensure!(ranked.len() == 1, "expected 1 ranked self-test source");
-    Ok(format!("off-thread display & autoplay ok (dv={dv_screen})"))
+    let mut groups: Vec<ReleaseGroup> = kinds.into_iter().map(|k| k.group).collect();
+    for g in &mut groups {
+        // What one service has is not fetched for another.
+        if g.mirrors.iter().any(|m| !m.uncached) {
+            g.mirrors.retain(|m| !m.uncached);
+        }
+    }
+    groups
 }
 
 /// Verified working source ready for unified final ranking.
@@ -2290,6 +2503,20 @@ impl ProbeStats {
     }
 }
 
+/// Whether what this source sends says how fast the line is: a small file may come from a small host,
+/// which has none to give, and one in this home does not come over it.
+fn measures_the_line(s: &Source) -> bool {
+    const LARGE: u64 = 3_000_000_000;
+    let place = |link: &str| url::Url::parse(link).ok().map(|u| veylo_http::place_of(&u));
+    let far = match place(s.opens_at()) {
+        // (In a test every server is here.)
+        Some(veylo_http::Place::Here) => cfg!(test),
+        Some(place) => place == veylo_http::Place::Public,
+        None => false,
+    };
+    far && s.size_bytes.is_some_and(|b| b >= LARGE)
+}
+
 /// The line is measured once a press of Play, when nothing has in the last minutes and it matters.
 fn line_check() -> std::sync::Arc<LineCheck> {
     LineCheck::new(max_bitrate_mbps().is_none() && measured_mbps().is_none())
@@ -2298,13 +2525,14 @@ fn line_check() -> std::sync::Arc<LineCheck> {
 /// Wave-probing source picker with in-wave mirror failover, live CDN bandwidth measurement,
 /// MP4 tail-moov parsing, duration sanity checks, and unified post-probe ranking.
 pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) -> Pick {
-    let lang = ctx
-        .preferred_language
-        .as_deref()
-        .and_then(crate::addons::language);
-    let orig_lang = ctx.original_language.as_deref();
+    let mut wish = Wish::of(ctx);
     let started = std::time::Instant::now();
     let mut groups = group_releases(&candidates, ctx.pack_episodes);
+    let mut to_fetch = 0;
+    groups.retain(|g| {
+        to_fetch += usize::from(g.mirrors[0].uncached);
+        !g.mirrors[0].uncached || to_fetch <= MOST_FETCHED
+    });
     // Links that answered, well or badly: every other one is still worth a try later.
     let mut settled: HashSet<String> = HashSet::new();
     let mut working: Vec<VerifiedSource> = Vec::new();
@@ -2312,12 +2540,10 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     let mut cursor = 0usize;
     let mut probed_groups = 0usize;
     let mut stats = ProbeStats::default();
-    let dv_screen = screen_supports_dv();
-    let mut last_budget = BandwidthBudget::current();
     let line = ctx.line.clone().unwrap_or_else(line_check);
     // Those in your language come first, however many they are. When none of them is ready another
     // one is better than nothing.
-    let others = best_of_other_languages(&groups, lang, orig_lang);
+    let others = best_of_other_languages(&groups, wish.lang, ctx.original_language.as_deref());
     let any = !others.is_empty();
     let mut aside = std::pin::pin!(async {
         tokio::time::sleep(PROBE_ASIDE_AFTER).await;
@@ -2325,19 +2551,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         let cap = started + PROBE_EMPTY_BUDGET - Duration::from_millis(200);
         let (width, line) = (others.len(), line.clone());
         let cap = Some(tokio::time::Instant::from_std(cap));
-        probe_wave(
-            others,
-            width,
-            lang,
-            orig_lang,
-            ctx,
-            cap,
-            line,
-            dv_screen,
-            None,
-            |_, _| true,
-        )
-        .await
+        probe_wave(others, width, ctx, cap, line, None, |_, _| true).await
     });
     let mut found_aside: Option<Wave> = None;
     // The best that works, and how many of the next groups may still be better.
@@ -2365,12 +2579,9 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         let mut round = std::pin::pin!(probe_wave(
             groups[cursor..end].to_vec(),
             take,
-            lang,
-            orig_lang,
             ctx,
             cap,
             line.clone(),
-            dv_screen,
             in_hand,
             |_, _| true,
         ));
@@ -2385,14 +2596,13 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         probed_groups += wave.started;
         settled.extend(wave.settled);
         stats.add(wave.stats);
-        if wave.debrid.is_some() {
-            debrid = wave.debrid;
-        }
+        debrid = worst_of(debrid, wave.debrid);
         working.extend(wave.working);
         // Everything that answered was known already, and nothing measured the line: the file that
         // asks most of it does.
         if line.is_wanted() {
-            let heaviest = working.iter().max_by_key(|w| w.source.size_bytes);
+            let may = working.iter().filter(|w| measures_the_line(&w.source));
+            let heaviest = may.max_by_key(|w| w.source.size_bytes);
             if let Some(src) = heaviest.map(|w| w.source.clone()) {
                 let read = file_header(src, None, None, Some(line.clone()));
                 let _ = tokio::time::timeout(AUDIO_TIMEOUT, read).await;
@@ -2401,23 +2611,9 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         // Now that the line is known, the groups nobody checked yet are put in order again: what
         // fits it goes before what does not.
         let budget = BandwidthBudget::current();
-        if budget != last_budget && cursor < groups.len() {
-            last_budget = budget;
-            groups[cursor..].sort_by_cached_key(|g| {
-                let rep = &g.mirrors[0];
-                let sz = episode_size(rep, ctx.pack_episodes).unwrap_or(0);
-                unified_key(
-                    rep,
-                    sz,
-                    None,
-                    false,
-                    lang,
-                    ctx.expected_seconds,
-                    budget,
-                    dv_screen,
-                    None,
-                )
-            });
+        if budget != wish.budget {
+            wish.budget = budget;
+            groups[cursor..].sort_by_cached_key(|g| wish.key(&g.mirrors[0]));
         }
         if working.is_empty() {
             if started.elapsed() >= PROBE_EMPTY_BUDGET {
@@ -2425,34 +2621,17 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             }
             continue;
         }
-        let best_key = working
-            .iter()
-            .map(|w| {
-                unified_key(
-                    &w.source,
-                    episode_size(&w.source, ctx.pack_episodes).unwrap_or(0),
-                    w.audio,
-                    w.has_original_lang,
-                    lang,
-                    ctx.expected_seconds,
-                    budget,
-                    dv_screen,
-                    None,
-                )
-            })
-            .min()
-            .expect("non-empty");
+        let best_key = working.iter().map(|w| wish.key_of_checked(w)).min();
+        let best_key = best_key.expect("non-empty");
         in_hand = Some(best_key);
         // Another round is only for the groups that can optimistically beat our best working file
         // (and, early on, for remux rivals still wanted): they come first now.
-        let rival = Some(PROBE_GRACE_HIGH)
+        let rivals = Some(PROBE_GRACE_HIGH)
             .filter(|early| started.elapsed() < *early)
-            .and_then(|_| rivals_wanted_verified(&working, lang, ctx.pack_episodes, dv_screen));
+            .and_then(|_| wish.rivals(&working));
         let may_win = |g: &ReleaseGroup| {
             let c = &g.mirrors[0];
-            let sz = episode_size(c, ctx.pack_episodes).unwrap_or(0);
-            optimistic_key(c, sz, lang, ctx.expected_seconds, budget, dv_screen) < best_key
-                || rival.is_some() && remux_class(c) == rival
+            wish.hope(c) < best_key || wish.is_rival(c, rivals)
         };
         let near = (cursor + PROBE_MAX).min(groups.len());
         groups[cursor..near].sort_by_cached_key(|g| !may_win(g));
@@ -2478,30 +2657,32 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             debrid,
             started.elapsed().as_millis()
         ));
-        // What nobody asked yet first, then the links that never answered.
+        // What nobody asked yet first, then the links that never answered, and last what its service
+        // would have to fetch.
         let (asked, unasked) = groups.split_at(cursor);
+        let grouped = unasked.iter().chain(asked).flat_map(|g| &g.mirrors);
+        let left = grouped.filter(|c| !settled.contains(&probe_key(c)));
+        let mut rest: Vec<Source> = left.cloned().collect();
+        let known: HashSet<String> = groups
+            .iter()
+            .flat_map(|g| &g.mirrors)
+            .map(probe_key)
+            .collect();
+        rest.extend(
+            candidates
+                .into_iter()
+                .filter(|c| !known.contains(&probe_key(c))),
+        );
+        rest.sort_by_key(|c| c.uncached);
         return Pick {
             best: None,
-            rest: unasked
-                .iter()
-                .chain(asked)
-                .flat_map(|g| &g.mirrors)
-                .filter(|c| !settled.contains(&probe_key(c)))
-                .cloned()
-                .collect(),
+            rest,
             debrid,
             ..Default::default()
         };
     }
-    let budget = BandwidthBudget::current();
-    let ranked = rank_verified(
-        working,
-        lang,
-        ctx.pack_episodes,
-        ctx.expected_seconds,
-        budget,
-        dv_screen,
-    );
+    let lang = wish.lang;
+    let ranked = Wish::of(ctx).rank(working);
     dev_log(&format!(
         "checked {} working files in {} ms, audio: {}; pictures: {}",
         ranked.len(),
@@ -2528,10 +2709,10 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     });
     let mut ranked = ranked.into_iter();
     let best = ranked.next().map(|w| w.source);
-    // The files that work, then everything not known to fail; your language before the others, and
-    // last what nothing here decodes.
-    let place = |tier: u8, s: Source| ((is_undecodable(&s), tier), s);
-    let mut rest: Vec<((bool, u8), Source)> = ranked
+    // The files that work, then everything not known to fail; your language before the others, what
+    // names nothing after all that does, and last what nothing here decodes or nobody has.
+    let place = |tier: u8, s: Source| ((is_undecodable(&s), s.unnamed, s.uncached, tier), s);
+    let mut rest: Vec<((bool, bool, bool, u8), Source)> = ranked
         .map(|w| {
             let tier = lang_tier(lang, w.audio, w.has_original_lang, &w.source.label);
             place(tier, w.source)
@@ -2561,7 +2742,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
 /// that are fill the whole first round of checks.
 fn best_of_other_languages(
     groups: &[ReleaseGroup],
-    lang: Option<&crate::addons::Language>,
+    lang: Option<&'static crate::addons::Language>,
     original: Option<&str>,
 ) -> Vec<ReleaseGroup> {
     let original = original.and_then(crate::addons::language);
@@ -2582,58 +2763,6 @@ fn best_of_other_languages(
 /// track is in it); None when unread or unclear.
 pub(super) type AudioVerdict = Option<(bool, bool)>;
 
-/// Single unified post-probe ranker: preserves `off_title`, connection `BandwidthBudget`,
-/// verified audio language (keeping untagged English in tier 0, with original-language fallback),
-/// verified HDR/resolution/bitrate, and remux primary-language tiebreaking.
-pub(super) fn rank_verified(
-    mut working: Vec<VerifiedSource>,
-    lang: Option<&crate::addons::Language>,
-    pack_episodes: Option<usize>,
-    expected_seconds: Option<f64>,
-    budget: BandwidthBudget,
-    dolby_vision_screen: bool,
-) -> Vec<VerifiedSource> {
-    // Compute max effective size per same-class remux group (among fitting sources with same
-    // off_title, over-budget state & language tier) so an original-language remux beats a larger multi-dub remux.
-    let lang_tier_of =
-        |w: &VerifiedSource| lang_tier(lang, w.audio, w.has_original_lang, &w.source.label);
-    let mut remux_max: HashMap<(bool, bool, u8, RemuxClass), u64> = HashMap::new();
-    for w in &working {
-        if let Some(class) = remux_class(&w.source) {
-            let sz = episode_size(&w.source, pack_episodes).unwrap_or(0);
-            let over = exceeds_budget(&w.source, sz, expected_seconds, budget);
-            let eff = effective_size(&w.source, sz);
-            let entry = remux_max
-                .entry((w.source.off_title, over, lang_tier_of(w), class))
-                .or_insert(0);
-            if eff > *entry {
-                *entry = eff;
-            }
-        }
-    }
-    working.sort_by_cached_key(|w| {
-        let sz = episode_size(&w.source, pack_episodes).unwrap_or(0);
-        let over = exceeds_budget(&w.source, sz, expected_seconds, budget);
-        let group_sz = remux_class(&w.source).and_then(|c| {
-            remux_max
-                .get(&(w.source.off_title, over, lang_tier_of(w), c))
-                .copied()
-        });
-        unified_key(
-            &w.source,
-            sz,
-            w.audio,
-            w.has_original_lang,
-            lang,
-            expected_seconds,
-            budget,
-            dolby_vision_screen,
-            group_sz,
-        )
-    });
-    working
-}
-
 /// Backwards-compatible wrapper used by existing unit tests.
 #[cfg(test)]
 pub(super) fn rank_by_audio(
@@ -2649,11 +2778,9 @@ pub(super) fn rank_by_audio(
             has_original_lang: false,
         })
         .collect();
-    let lang = crate::addons::language("english");
-    rank_verified(items, lang, None, None, BandwidthBudget::unlimited(), false)
-        .into_iter()
-        .map(|w| (w.audio, w.source))
-        .collect()
+    let wish = Wish::in_test(Some("english"), None, BandwidthBudget::unlimited());
+    let ranked = wish.rank(items).into_iter();
+    ranked.map(|w| (w.audio, w.source)).collect()
 }
 
 /// A remux's picture class (resolution, HDR, Dolby Vision only, upscaled): remuxes of one class
@@ -2667,49 +2794,6 @@ pub(super) fn remux_class(s: &Source) -> Option<RemuxClass> {
 
 /// Working remuxes of the best one's class wanted before probing stops, so their audio can decide.
 pub(super) const REMUX_RIVALS: usize = 3;
-
-/// The best working source's remux class while fewer than `REMUX_RIVALS` of it work.
-#[cfg(test)]
-pub(super) fn rivals_wanted(
-    working: &[Source],
-    lang: Option<&crate::addons::Language>,
-    pack_episodes: Option<usize>,
-) -> Option<RemuxClass> {
-    rivals_wanted_for(working, lang, pack_episodes, screen_supports_dv())
-}
-
-pub(super) fn rivals_wanted_for(
-    working: &[Source],
-    lang: Option<&crate::addons::Language>,
-    pack_episodes: Option<usize>,
-    dolby_vision_screen: bool,
-) -> Option<RemuxClass> {
-    let best = working.iter().min_by_key(|s| {
-        order_key_for(
-            s,
-            episode_size(s, pack_episodes).unwrap_or(0),
-            lang,
-            dolby_vision_screen,
-        )
-    })?;
-    let class = remux_class(best)?;
-    (working
-        .iter()
-        .filter(|s| remux_class(s) == Some(class))
-        .count()
-        < REMUX_RIVALS)
-        .then_some(class)
-}
-
-fn rivals_wanted_verified(
-    working: &[VerifiedSource],
-    lang: Option<&crate::addons::Language>,
-    pack_episodes: Option<usize>,
-    dolby_vision_screen: bool,
-) -> Option<RemuxClass> {
-    let sources: Vec<Source> = working.iter().map(|w| w.source.clone()).collect();
-    rivals_wanted_for(&sources, lang, pack_episodes, dolby_vision_screen)
-}
 
 /// How long a working file's header may take to read.
 pub(super) const AUDIO_TIMEOUT: Duration = Duration::from_millis(1400);
@@ -2726,6 +2810,30 @@ pub(super) struct ProbeOutcome {
     picture: Option<crate::tracks::Picture>,
     video_codec: Option<&'static str>,
     resolved: Option<String>,
+}
+
+/// What a service answered in the film's place (`ProbeOutcome::debrid`): it is still fetching it, or
+/// a clip whose picture alone says why. The first may be there a moment later, and so may the other.
+const FETCHING: &str = "downloading";
+const NOTICE: &str = "clip";
+fn may_come_soon(answer: &str) -> bool {
+    matches!(answer, FETCHING | NOTICE)
+}
+/// Of what several services said, what the viewer is to be told: that one of them is at it, else why
+/// one refused, else that there was no more than a notice.
+fn worst_of(a: Option<String>, b: Option<String>) -> Option<String> {
+    let rank = |said: &Option<String>| match said.as_deref() {
+        Some(FETCHING) => 4,
+        Some("failed") => 3,
+        Some(NOTICE) => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+    if rank(&b) > rank(&a) {
+        b
+    } else {
+        a
+    }
 }
 
 /// Checks by link, for a while: working links stay cached for 5 min; hard failures (404/410,
@@ -2774,7 +2882,7 @@ pub(super) async fn probe_one(
         let mut map = PROBED.get_or_init(Default::default).lock().ok()?;
         map.retain(|_, (at, cell)| {
             let ttl = match cell.get() {
-                Some(o) if o.debrid.as_deref() == Some("downloading") => FETCHING_PAUSE,
+                Some(o) if o.debrid.as_deref().is_some_and(may_come_soon) => FETCHING_PAUSE,
                 Some(o) if !o.ok => NEG_PROBED_TTL,
                 _ => PROBED_TTL,
             };
@@ -2818,15 +2926,8 @@ pub(super) async fn probe_one(
             // streams them, not on the shared runtime.
             let check = || {
                 let (url, headers) = (src.url.clone(), headers.clone());
-                tokio::time::timeout(
-                    PROBE_TIMEOUT,
-                    // A plain http link (a server at home) is asked as it is; an https one never
-                    // turns into http.
-                    on_relay(async move {
-                        let plain = url.starts_with("http://");
-                        backend().proxy.probe(&url, &headers, plain).await
-                    }),
-                )
+                let asked = async move { backend().proxy.probe(&url, &headers).await };
+                tokio::time::timeout(PROBE_TIMEOUT, on_relay(asked))
             };
             let mut probe = {
                 let turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
@@ -2860,17 +2961,16 @@ pub(super) async fn probe_one(
                     .map_err(|_| None)?;
             }
             let status = probe["status"].as_u64().unwrap_or(0);
-            let bytes = probe["bytes"].as_u64();
+            let playlist = probe["playlist"] == true;
+            // (A playlist's own few hundred bytes are no film's.)
+            let bytes = probe["bytes"].as_u64().filter(|_| !playlist);
             let stand_in = is_stand_in(&src, bytes);
             let ok = probe["ok"] == true && !stand_in;
-            let notice = stand_in.then_some("downloading");
-            let debrid = probe["debrid_status"].as_str().or(notice);
-            let debrid = debrid.map(str::to_owned);
-            let playlist = probe["playlist"] == true;
-            let probe_resolved = probe["resolved_url"]
+            let debrid = probe["debrid_status"]
                 .as_str()
-                .filter(|u| keeps_scheme(&src.url, u))
-                .map(str::to_owned);
+                .or(stand_in.then_some(NOTICE));
+            let debrid = debrid.map(str::to_owned);
+            let probe_resolved = probe["resolved_url"].as_str().map(str::to_owned);
             // Header reads hit the CDN, not the add-on: run outside the per-addon semaphore gate.
             let mut header_timed_out = false;
             let (tracks, picture, video_codec, header_resolved) = if ok && !playlist {
@@ -2915,12 +3015,6 @@ pub(super) async fn probe_one(
         Ok(found) => Some(found.clone()),
         Err(answer) => answer,
     }
-}
-
-/// Whether a link may stand in for the one the add-on gave: never plain http for https.
-fn keeps_scheme(given: &str, resolved: &str) -> bool {
-    resolved.starts_with("https://")
-        || (given.starts_with("http://") && resolved.starts_with("http://"))
 }
 
 /// The source's headers for a request to `target`: all of them at the origin the add-on named,
@@ -3008,7 +3102,7 @@ pub(super) async fn file_header_with_client_full(
         return (None, None, None, probe_resolved, None);
     }
     let resolved = Some(response.url().to_string())
-        .filter(|u| keeps_scheme(&src.url, u) && *u != src.url)
+        .filter(|u| *u != src.url)
         .or(probe_resolved);
     // Whoever answers first measures the line.
     let measuring = line.as_ref().and_then(|l| l.begin());
@@ -3074,7 +3168,9 @@ pub(super) async fn file_header_with_client_full(
             Err(_) => {}
         }
     }
-    let speed_sample = burst.line(read_started.elapsed());
+    let speed_sample = burst
+        .line(read_started.elapsed())
+        .filter(|_| measuring.is_some());
     drop(response);
     // Known from here on: what is still to be read of this file takes a while.
     if let Some((bytes, elapsed)) = speed_sample {
@@ -3391,6 +3487,15 @@ pub fn notice_below(s: &Source) -> u64 {
     least.min(LARGEST_NOTICE)
 }
 
+/// Whether a file that goes by a name two series have is about as long as an episode of the one asked
+/// for: "Avatar - La leggenda di Aang" is a cartoon of 23 minutes and a series of an hour.
+fn is_the_right_namesake(pic: Option<&crate::tracks::Picture>, expected: Option<f64>) -> bool {
+    let known = pic
+        .and_then(|p| p.seconds)
+        .zip(expected.filter(|e| *e >= 600.0));
+    known.is_none_or(|(got, want)| (want * 0.6..=want * 1.7).contains(&got))
+}
+
 /// Reject hidden trailers, bumpers, or broken short clips when the container reports a real duration.
 pub(super) fn duration_plausible(
     pic: &crate::tracks::Picture,
@@ -3432,23 +3537,19 @@ pub(super) struct Wave {
 /// a silent link never keeps good ones behind it unchecked. Stops as soon as no pending group's
 /// optimistic key can beat the best verified working candidate, or on a tier-aware grace deadline.
 /// `in_hand`: what an earlier round found.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_wave(
     wave: Vec<ReleaseGroup>,
     width: usize,
-    lang: Option<&'static crate::addons::Language>,
-    orig_lang: Option<&str>,
     ctx: &AutoplayContext,
     cap: Option<tokio::time::Instant>,
     line: std::sync::Arc<LineCheck>,
-    dv_screen: bool,
     in_hand: Option<UnifiedKey>,
     wanted_film: fn(&VerifiedSource, Option<f64>) -> bool,
 ) -> Wave {
-    let pack_episodes = ctx.pack_episodes;
-    let expected_seconds = ctx.expected_seconds;
-    let is_episode = ctx.episode_code.is_some() || pack_episodes.is_some();
-    let orig_key = orig_lang.map(str::to_owned);
+    let mut wish = Wish::of(ctx);
+    let (lang, expected_seconds) = (wish.lang, ctx.expected_seconds);
+    let is_episode = ctx.episode_code.is_some() || ctx.pack_episodes.is_some();
+    let orig_key = ctx.original_language.clone();
     on_source_runtime(async move {
         let mut jobs = tokio::task::JoinSet::new();
         let settled = std::sync::Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -3478,10 +3579,9 @@ pub(super) async fn probe_wave(
                         break;
                     }
                     st.probed += 1;
-                    // A small file may come from a server that is no measure.
-                    let big = mirror.size_bytes.is_none_or(|b| b >= 3_000_000_000);
                     let asked = std::time::Instant::now();
-                    let outcome = probe_one(mirror.clone(), big.then(|| line.clone())).await;
+                    let line = measures_the_line(&mirror).then(|| line.clone());
+                    let outcome = probe_one(mirror.clone(), line).await;
                     // Silent to the end is no answer, whichever limit was reached first.
                     let silent = outcome.is_none() && asked.elapsed() >= PROBE_TIMEOUT;
                     // "Too many requests" says nothing about the file.
@@ -3497,10 +3597,11 @@ pub(super) async fn probe_wave(
                     if !result.ok {
                         if result.debrid.is_some() {
                             st.debrid += 1;
-                            if result.debrid.as_deref() == Some("downloading") {
+                            if result.debrid.as_deref().is_some_and(may_come_soon) {
                                 fetching.push(mirror);
                             }
-                            last_status = result.debrid;
+                            // (That one of them is fetching it stands, whatever a copy says.)
+                            last_status = worst_of(last_status, result.debrid);
                         } else if result.status == 429 {
                             st.http_429 += 1;
                             last_http_429 = true;
@@ -3515,11 +3616,12 @@ pub(super) async fn probe_wave(
                         }
                         continue;
                     }
-                    if let Some(pic) = &result.picture {
-                        if !duration_plausible(pic, expected_seconds, is_episode) {
-                            st.short_clip += 1;
-                            continue;
-                        }
+                    let pic = result.picture.as_ref();
+                    let another = mirror.namesake && !is_the_right_namesake(pic, expected_seconds);
+                    let short = |p| !duration_plausible(p, expected_seconds, is_episode);
+                    if another || pic.is_some_and(short) {
+                        st.short_clip += 1;
+                        continue;
                     }
                     let audio = lang.zip(result.tracks.as_ref()).and_then(|(l, t)| {
                         crate::tracks::in_language(t, l.key)
@@ -3552,13 +3654,8 @@ pub(super) async fn probe_wave(
                     if result.video_codec.is_some() {
                         src.video_codec = result.video_codec;
                     }
-                    if let Some(url) = result.resolved {
-                        // Never carry origin-scoped auth headers onto a redirected third-party CDN URL.
-                        if !same_origin(&src.url, &url) {
-                            src.headers.retain(|(k, _)| is_public_header(k));
-                        }
-                        src.url = url;
-                    }
+                    // (The link stays with it: an address expires, and it leads to the next.)
+                    (src.address, src.uncached) = (result.resolved, false);
                     if let Some(bytes) = result.bytes.filter(|b| *b > 0) {
                         src.size_bytes = Some(bytes);
                         src.size = Some(binary_size(bytes as f64));
@@ -3643,35 +3740,25 @@ pub(super) async fn probe_wave(
                     started.elapsed().as_millis()
                 ));
             }
-            let fetching = status.as_deref() == Some("downloading")
-                && i < FETCHING_FIRST
-                && asked_again[i] < FETCHING_ASKS;
+            // (A notice that says nothing may be anything: once more is enough.)
+            let asks = match status.as_deref() {
+                Some(FETCHING) => FETCHING_ASKS,
+                Some(NOTICE) => 1,
+                _ => 0,
+            };
+            let fetching = i < FETCHING_FIRST && asked_again[i] < asks;
             if let Some(verified) = found.filter(|f| wanted_film(f, expected_seconds)) {
                 working.push(verified);
-            } else if status.is_some() {
-                debrid = status;
-            } else if hit_429 && debrid.is_none() {
-                debrid = Some("busy".into());
+            } else {
+                debrid = worst_of(debrid, status.or(hit_429.then(|| "busy".into())));
             }
             if working.is_empty() && next_group < wave.len() {
                 start(&mut jobs, next_group, false);
                 pending.insert(next_group);
                 next_group += 1;
             }
-            let budget = BandwidthBudget::current();
-            let keys = working.iter().map(|w| {
-                unified_key(
-                    &w.source,
-                    episode_size(&w.source, pack_episodes).unwrap_or(0),
-                    w.audio,
-                    w.has_original_lang,
-                    lang,
-                    expected_seconds,
-                    budget,
-                    dv_screen,
-                    None,
-                )
-            });
+            wish.budget = BandwidthBudget::current();
+            let keys = working.iter().map(|w| wish.key_of_checked(w));
             let Some(best_key) = keys.chain(in_hand).min() else {
                 if fetching {
                     asked_again[i] += 1;
@@ -3680,27 +3767,18 @@ pub(super) async fn probe_wave(
                 }
                 continue;
             };
-            let wanted = rivals_wanted_verified(&working, lang, pack_episodes, dv_screen);
+            let rivals = wish.rivals(&working);
             // Whether a group can optimistically beat our best verified source, and if so whether
             // by a strictly higher tier (better language, decodable, better budget fit, or better
             // HDR/resolution class).
             let could_beat = |g: usize| {
                 let rep = &wave[g].mirrors[0];
-                let sz = episode_size(rep, pack_episodes).unwrap_or(0);
-                let opt = optimistic_key(rep, sz, lang, expected_seconds, budget, dv_screen);
-                if opt >= best_key && (wanted.is_none() || remux_class(rep) != wanted) {
+                let hope = wish.hope(rep);
+                if hope >= best_key && !wish.is_rival(rep, rivals) {
                     return None;
                 }
-                let higher_quality = match (opt.8, best_key.8) {
-                    (QualityOrder::Fit(a, _, _, _), QualityOrder::Fit(b, _, _, _)) => {
-                        (a.0 .0, a.0 .1) > (b.0 .0, b.0 .1)
-                    }
-                    (QualityOrder::Fit(..), QualityOrder::OverBudget(..)) => true,
-                    _ => false,
-                };
-                let higher =
-                    (opt.0, opt.1, opt.2, opt.3) < (best_key.0, best_key.1, best_key.2, best_key.3);
-                Some(higher || higher_quality)
+                let higher = first(&hope) < first(&best_key);
+                Some(higher || hope < best_key && hope.8.is_a_step_above(&best_key.8))
             };
             // What is being fetched is waited for only where it is better by a whole tier.
             if fetching && could_beat(i) == Some(true) {
@@ -3763,6 +3841,8 @@ pub(super) async fn probe_wave(
 pub(super) const BELOW_1080P: &str = "below-1080p";
 /// `Pick::debrid` when no playable source matched the requested title (strict title safety).
 pub(super) const NO_MATCHING_TITLE: &str = "no-matching-title";
+/// `Pick::debrid` when all there is are addresses in the viewer's home that somebody else named.
+pub(super) const AT_HOME: &str = "in-your-home";
 /// `Pick::debrid` when no installed add-on offers streams.
 pub(super) const NO_PROVIDER: &str = "no-provider";
 /// `Pick::debrid` when the add-ons answered with nothing that can be opened.
@@ -3778,6 +3858,8 @@ pub fn no_source_message(reason: Option<&str>) -> &'static str {
         Some(NO_ANSWER) => tr!("Your providers did not answer. Check your connection, or try again in a moment."),
         Some("downloading") => tr!("This source is still preparing the file. Try again later or choose another source."),
         Some("failed") => tr!("This source could not provide the file. Choose another source."),
+        Some(NOTICE) => tr!("The service sent a notice instead of the film. Check your account with it, or choose another source."),
+        Some(AT_HOME) => tr!("The only sources are in your home network. Use \"Choose a source\" on its page."),
         Some("busy") => tr!("Your sources are refusing requests for a moment (too many at once). Try again in a minute."),
         Some(BELOW_1080P) => tr!("No source is 1080p or better, so Play didn't choose one. Use \"Choose a source\" on its page."),
         Some(NO_MATCHING_TITLE) => tr!("No source matched this title, so Play didn't start the wrong one. Use \"Choose a source\" on its page."),
@@ -3809,17 +3891,8 @@ mod unit_tests {
                 has_original_lang: false,
             })
             .collect();
-        rank_verified(
-            items,
-            None,
-            None,
-            Some(7200.0),
-            BandwidthBudget::unlimited(),
-            false,
-        )
-        .into_iter()
-        .map(|w| w.source)
-        .collect()
+        let wish = Wish::in_test(None, Some(7200.0), BandwidthBudget::unlimited());
+        wish.rank(items).into_iter().map(|w| w.source).collect()
     }
 
     /// AV1 with no decoder, H.264 and HEVC in hardware.
@@ -3922,6 +3995,7 @@ mod unit_tests {
                 vp9: sized,
                 av1: sized,
                 older: sized,
+                vc1: sized,
             },
         ] {
             let after = with_decode_caps(Some(caps), || {
@@ -3949,6 +4023,7 @@ mod unit_tests {
             vp9: every_sw,
             av1: every_sw,
             older: every_sw,
+            vc1: every_sw,
         };
         assert_eq!(
             with_decode_caps(Some(sw), || (
@@ -4094,22 +4169,43 @@ mod unit_tests {
         )));
     }
 
+    /// A picture in HDR weighs twice where the screen shows it, and nowhere more than that.
     #[test]
-    fn dolby_vision_only_ranks_with_hdr_on_dv_screens_only() {
-        let src =
-            |title: &str| source_of("A", &json!({"title": title, "url": "https://x.invalid/a"}));
-        let dv = src("Film 2025 2160p DV WEB-DL 💾 25 GB");
-        let sdr = src("Film 2025 2160p WEB-DL 💾 30 GB");
-        // Non-DV screen: SDR beats DV-only.
-        assert!(
-            order_key_for(&sdr, 30_000_000_000, None, false)
-                < order_key_for(&dv, 25_000_000_000, None, false)
+    fn hdr_wins_within_reason_and_only_where_it_is_seen() {
+        let of = |shows: Shows, a: &str, b: &str| {
+            let wish = Wish {
+                shows,
+                ..Wish::in_test(Some("english"), None, BandwidthBudget::unlimited())
+            };
+            wish.key(&named(a)) < wish.key(&named(b))
+        };
+        let hdr = Shows::here();
+        let none = Shows::default();
+        let vision = Shows {
+            dolby_vision: true,
+            ..hdr
+        };
+        // Made up from an ordinary disc: a real list for an anime.
+        let thin = "[Salieri] Attack On Titan S1 - 01 (1080p) (HDR) [Dual Audio] 💾 1.5 GB";
+        let disc = "Shingeki no Kyojin - E01 [BD 1080p Hybrid REMUX] 💾 8.3 GB";
+        assert!(of(hdr, disc, thin) && of(none, disc, thin));
+        let (web, larger) = (
+            "Film 2025 2160p WEB-DL HDR10 HEVC 💾 16 GB",
+            "Film 2025 2160p WEB-DL HEVC 💾 30 GB",
         );
-        // Native DV screen: DV-only beats SDR.
-        assert!(
-            order_key_for(&dv, 25_000_000_000, None, true)
-                < order_key_for(&sdr, 30_000_000_000, None, true)
-        );
+        assert!(of(hdr, web, larger) && of(none, larger, web));
+        // Never before a finer picture.
+        let small = "Film 2025 1080p WEB-DL HDR10 HEVC 💾 14 GB";
+        assert!(of(hdr, "Film 2025 2160p WEB-DL HEVC 💾 9 GB", small));
+        // Dolby Vision alone becomes HDR10 on the way: a little less than one that is.
+        let dv = "Film 2025 2160p WEB-DL DV HEVC 💾 16 GB";
+        assert!(of(hdr, dv, larger) && of(vision, dv, larger));
+        assert!(of(hdr, web, dv));
+        assert!(of(hdr, dv, "Film.2025.1080p.BluRay.x264 💾 12 GB"));
+        // But not in AV1, where nobody turns its colours.
+        let av1 = "Film 2025 2160p WEB-DL DV AV1 💾 30 GB";
+        assert!(of(hdr, "Film 2025 1080p WEB-DL HEVC 💾 4 GB", av1));
+        assert!(of(vision, av1, "Film 2025 1080p WEB-DL HEVC 💾 4 GB"));
     }
 
     #[test]
@@ -4223,8 +4319,33 @@ mod unit_tests {
             "Film 2025 2160p HDR REMUX 💾 58 GB",
             "https://x.invalid/r3",
         );
-        assert!(rivals_wanted(&[r1.clone(), r2.clone()], None, None).is_some());
-        assert!(rivals_wanted(&[r1, r2, r3], None, None).is_none());
+        let works = |s: &Source| VerifiedSource {
+            source: s.clone(),
+            audio: Some((true, true)),
+            has_original_lang: true,
+        };
+        let wish = Wish::in_test(Some("english"), Some(7200.0), BandwidthBudget::unlimited());
+        let rivals = wish.rivals(&[works(&r1), works(&r2)]);
+        assert!(rivals.is_some() && wish.is_rival(&r3, rivals));
+        assert!(wish.rivals(&[works(&r1), works(&r2), works(&r3)]).is_none());
+        // One in another language, or too heavy for the line, can not win: nobody waits for it.
+        let german = mk(
+            "Addon B",
+            "Film 2025 2160p HDR REMUX GERMAN 💾 58 GB",
+            "https://x.invalid/r4",
+        );
+        assert!(!wish.is_rival(&german, rivals));
+        let slow = Wish {
+            budget: BandwidthBudget::from_settings(Some(66), None),
+            ..wish
+        };
+        let light = mk(
+            "Addon B",
+            "Film 2025 2160p HDR REMUX 💾 50 GB",
+            "https://x.invalid/r5",
+        );
+        let rivals = slow.rivals(&[works(&light)]);
+        assert!(slow.is_rival(&r3, rivals) && !slow.is_rival(&r1, rivals));
     }
 
     #[test]
@@ -4313,8 +4434,8 @@ mod unit_tests {
         judy.off_title = !names_title(&judy, "Digger", Some(2026));
         assert!(!digger.off_title && judy.off_title);
 
-        let ranked = rank_verified(
-            vec![
+        let ranked = Wish::in_test(Some("english"), Some(6600.0), BandwidthBudget::unlimited())
+            .rank(vec![
                 VerifiedSource {
                     source: judy.clone(),
                     audio: Some((true, true)),
@@ -4325,13 +4446,7 @@ mod unit_tests {
                     audio: Some((false, false)),
                     has_original_lang: false,
                 },
-            ],
-            crate::addons::language("english"),
-            None,
-            Some(6600.0),
-            BandwidthBudget::unlimited(),
-            false,
-        );
+            ]);
         assert_eq!(ranked[0].source.filename, digger.filename);
 
         // Manual Source Chooser also flags Judy as off-title and sorts Digger ahead of it.
@@ -4371,8 +4486,8 @@ mod unit_tests {
         );
 
         // English user: untagged 4K YTS (audio: None) beats tagged 1080p MIRCrew (audio: Some((true, false))).
-        let eng = rank_verified(
-            vec![
+        let eng =
+            Wish::in_test(Some("english"), Some(6600.0), BandwidthBudget::unlimited()).rank(vec![
                 VerifiedSource {
                     source: mircrew.clone(),
                     audio: Some((true, false)),
@@ -4383,18 +4498,12 @@ mod unit_tests {
                     audio: None,
                     has_original_lang: false,
                 },
-            ],
-            crate::addons::language("english"),
-            None,
-            Some(6600.0),
-            BandwidthBudget::unlimited(),
-            false,
-        );
+            ]);
         assert_eq!(eng[0].source.url, yts_4k.url);
 
         // Italian user: MIRCrew (verified Italian) beats Amen (French+English only) and untagged YTS.
-        let ita = rank_verified(
-            vec![
+        let ita =
+            Wish::in_test(Some("italian"), Some(6600.0), BandwidthBudget::unlimited()).rank(vec![
                 VerifiedSource {
                     source: amen_vf,
                     audio: Some((false, false)),
@@ -4410,13 +4519,7 @@ mod unit_tests {
                     audio: Some((true, true)),
                     has_original_lang: true,
                 },
-            ],
-            crate::addons::language("italian"),
-            None,
-            Some(6600.0),
-            BandwidthBudget::unlimited(),
-            false,
-        );
+            ]);
         assert_eq!(ita[0].source.url, mircrew.url);
     }
 
@@ -4515,50 +4618,41 @@ mod unit_tests {
                 },
             ]
         };
-        let eng = crate::addons::language("english");
 
         // Fast 150 Mbps fiber (Auto): 60 Mbps 4K Remux fits and wins.
-        let fast = rank_verified(
-            all(),
-            eng,
-            None,
+        let fast = Wish::in_test(
+            Some("english"),
             Some(7200.0),
             BandwidthBudget::from_settings(None, Some(150.0)),
-            false,
-        );
+        )
+        .rank(all());
         assert_eq!(fast[0].source.url, remux.url);
 
         // 30 Mbps tablet Wi-Fi (Auto -> ~17.6 Mbps encode / ~15.5 Mbps remux safe cap): 13 Mbps 4K HDR10+ wins!
-        let wifi = rank_verified(
-            all(),
-            eng,
-            None,
+        let wifi = Wish::in_test(
+            Some("english"),
             Some(7200.0),
             BandwidthBudget::from_settings(None, Some(30.0)),
-            false,
-        );
+        )
+        .rank(all());
         assert_eq!(wifi[0].source.url, web4k.url);
 
         // Slow 5 Mbps hotel Wi-Fi (Auto -> 4.0 Mbps floor; only 4 Mbps 1080p fits, or if all over, smallest wins).
-        let slow = rank_verified(
-            all(),
-            eng,
-            None,
+        let slow = Wish::in_test(
+            Some("english"),
             Some(7200.0),
             BandwidthBudget::from_settings(None, Some(5.0)),
-            false,
-        );
+        )
+        .rank(all());
         assert_eq!(slow[0].source.url, web1080.url);
 
         // Manual Unlimited (Some(0)): Remux wins even on 15 Mbps measured speed.
-        let unlim = rank_verified(
-            all(),
-            eng,
-            None,
+        let unlim = Wish::in_test(
+            Some("english"),
             Some(7200.0),
             BandwidthBudget::from_settings(Some(0), Some(15.0)),
-            false,
-        );
+        )
+        .rank(all());
         assert_eq!(unlim[0].source.url, remux.url);
     }
 
@@ -4584,8 +4678,8 @@ mod unit_tests {
             "https://x.invalid/fre",
             55_000_000_000,
         );
-        let ranked = rank_verified(
-            vec![
+        let ranked = Wish::in_test(Some("english"), Some(7920.0), BandwidthBudget::unlimited())
+            .rank(vec![
                 VerifiedSource {
                     source: fre,
                     audio: Some((false, false)),
@@ -4596,13 +4690,7 @@ mod unit_tests {
                     audio: Some((false, false)),
                     has_original_lang: true,
                 },
-            ],
-            crate::addons::language("english"),
-            None,
-            Some(7920.0),
-            BandwidthBudget::unlimited(),
-            false,
-        );
+            ]);
         assert_eq!(ranked[0].source.url, kor.url);
 
         // Localized title matching via `names_title_any`.
@@ -4638,6 +4726,11 @@ mod unit_tests {
             ten_bit: None,
         };
         assert!(!duration_plausible(&trailer_pic, Some(6600.0), false));
+        let advert = Picture {
+            seconds: Some(30.0),
+            ..trailer_pic
+        };
+        assert!(!duration_plausible(&advert, None, false));
         assert!(duration_plausible(&feature_pic, Some(6600.0), false));
 
         // Extra clips rejected unless the title itself contains the word.
@@ -4944,23 +5037,10 @@ mod match_tests {
 
     #[test]
     fn right_language_outranks_budget_but_budget_still_orders_within_a_language() {
-        let ita = crate::addons::language("italian");
         let budget = BandwidthBudget::from_settings(Some(15), None);
         let big_ita = mk("Film.2025.2160p.REMUX.ITA.mkv", 70_000_000_000);
         let small_eng = mk("Film.2025.1080p.WEB-DL.ENG.mkv", 3_000_000_000);
-        let key = |s: &Source| {
-            unified_key(
-                s,
-                s.size_bytes.unwrap(),
-                None,
-                false,
-                ita,
-                Some(7200.0),
-                budget,
-                false,
-                None,
-            )
-        };
+        let key = |s: &Source| Wish::in_test(Some("italian"), Some(7200.0), budget).key(s);
         assert!(exceeds_budget(
             &big_ita,
             70_000_000_000,
@@ -5083,7 +5163,7 @@ mod audit {
                     src.hdr.unwrap_or("SDR"),
                     src.size.as_deref().unwrap_or("?"),
                     ranked as f64 / 1e9,
-                    picture_class(src, ranked),
+                    picture_class(src, ranked, None),
                     if src.off_title { "[off-title] " } else { "" },
                     release
                 );
@@ -5286,19 +5366,7 @@ mod play_tests {
         let wave = run(async move {
             let ctx = AutoplayContext::default();
             let line = LineCheck::new(false);
-            probe_wave(
-                groups,
-                2,
-                None,
-                None,
-                &ctx,
-                None,
-                line,
-                false,
-                None,
-                |_, _| true,
-            )
-            .await
+            probe_wave(groups, 2, &ctx, None, line, None, |_, _| true).await
         });
         assert_eq!(wave.stats.timeout, 1);
         assert!(!wave.settled.contains(&probe_key(&silent)));
@@ -5493,8 +5561,6 @@ mod play_tests {
         let names = |to: &str| headers_for(&src, to).map(|(k, _)| k).collect::<Vec<_>>();
         assert_eq!(names("https://x.invalid/other").len(), 4);
         assert_eq!(names("https://cdn.invalid/film"), ["Referer", "User-Agent"]);
-        assert!(keeps_scheme("http://a.invalid/", "http://b.invalid/"));
-        assert!(!keeps_scheme("https://a.invalid/", "http://b.invalid/"));
     }
 
     /// An add-on that offers one film of type `kind`, answering its streams after `delay`.

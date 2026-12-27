@@ -108,9 +108,15 @@ pub fn fps_fraction(fps: f64) -> (u32, u32) {
     ((fps * 1000.0).round() as u32, 1000)
 }
 
+/// The largest picture that a pipeline loaded for pictures of this size takes.
+pub fn most((width, height): (u32, u32)) -> (u32, u32) {
+    (width.max(1920), height.max(1080))
+}
+
 /// The message for `Load`.
 pub fn load(p: &LoadParams) -> String {
     let (fps_value, fps_scale) = fps_fraction(p.fps);
+    let (max_w, max_h) = most((p.width, p.height));
     let audio_codec = p
         .audio
         .map_or_else(String::new, |a| format!(",\"audio\":\"{}\"", a.name()));
@@ -152,8 +158,6 @@ pub fn load(p: &LoadParams) -> String {
         app = quoted(&p.app_id),
         window = quoted(&p.window_id),
         audio = p.audio.is_some(),
-        max_w = p.width.max(1920),
-        max_h = p.height.max(1080),
         max_fps = p.fps.clamp(30.0, 120.0).ceil() as u32,
         codec = p.codec,
         start = p.start_ns.max(0),

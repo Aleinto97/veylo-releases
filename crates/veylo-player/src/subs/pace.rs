@@ -69,6 +69,10 @@ const NO_WORSE: f64 = 0.15;
 /// How `lines` are put in step with a film whose own begin at `film` (both rising, in seconds).
 /// `None` where they are not of this film, or of another cut of it, or too few to tell.
 pub fn fit(film: &[f64], lines: &[f64]) -> Option<Fit> {
+    // (Fifty signs drawn in one moment are no fifty lines.)
+    let mut film = film.to_vec();
+    film.dedup_by(|next, before| *next - *before < CELL);
+    let film = &film[..];
     let span = film.last()? - film.first()?;
     if film.len() < FEWEST || lines.len() < FEWEST || span <= 0.0 {
         return None;
@@ -100,7 +104,9 @@ pub fn fit(film: &[f64], lines: &[f64]) -> Option<Fit> {
     if little && as_is.share > best.share - NO_WORSE {
         best = as_is;
     }
-    let by_chance = (2.0 * NEAR * film.len() as f64 / span).min(1.0);
+    // How much of the film's time is near the beginning of a line.
+    let near = film.windows(2).map(|w| (w[1] - w[0]).min(2.0 * NEAR));
+    let by_chance = (near.sum::<f64>() / span).min(1.0);
     (best.share >= ENOUGH.max(by_chance * CHANCE)).then_some(best)
 }
 
@@ -255,5 +261,22 @@ mod tests {
         assert_eq!(fit(&ours[..30], &ours), None);
         assert_eq!(fit(&[], &ours), None);
         assert_eq!(fit(&[5.0; 100], &ours), None);
+    }
+
+    /// Regression: with hundreds of signs beside its dialogue any match looked like chance.
+    #[test]
+    fn signs_drawn_by_the_hundred_do_not_hide_the_dialogue() {
+        let film: Vec<f64> = film(7).into_iter().take(400).collect();
+        let pace = Pace {
+            rate: 1.0,
+            shift: 2.3,
+        };
+        let lines = others(&film, pace, 11);
+        let mut crowded = film.clone();
+        for at in film.iter().step_by(10) {
+            crowded.extend([*at; 40]);
+        }
+        crowded.sort_by(f64::total_cmp);
+        close(fit(&crowded, &lines), pace);
     }
 }

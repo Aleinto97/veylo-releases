@@ -5,8 +5,10 @@
 //! buffer in [`h264`] and [`h264_dpb`], and their HEVC counterparts (with
 //! the `hvcC` record) in [`hevc`] and [`hevc_dpb`]. VP9 superframes, frame
 //! headers and the reference slot pool live in [`vp9`]; AV1 OBUs, sequence
-//! and frame headers and the reference state in [`av1`]. Colour signalling
-//! shared by the codecs (VUI tables, HDR SEI, track fallbacks) is here.
+//! and frame headers and the reference state in [`av1`]. How the units of a
+//! track and its packets are told apart is in [`units`]. Colour signalling
+//! shared by the codecs (VUI tables, HDR SEI, track fallbacks) is here, and
+//! what holds of it as a stream goes on in [`light`].
 
 pub mod av1;
 pub mod dovi_rpu;
@@ -14,10 +16,16 @@ pub mod h264;
 pub mod h264_dpb;
 pub mod hevc;
 pub mod hevc_dpb;
+pub mod light;
+pub mod units;
 pub mod vp9;
 
+pub use light::StreamLight;
+pub use units::{packet_nals, AnnexB, TrackUnits};
+
 use crate::{
-    ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction, VideoTrackInfo,
+    ChromaLocation, ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction,
+    VideoCodec, VideoTrackInfo,
 };
 
 fn err(msg: impl Into<String>) -> PlayerError {
@@ -99,9 +107,56 @@ pub struct ColorSignal {
     pub sar: Option<(u32, u32)>,
     pub hdr_metadata: HdrMetadata,
     pub rotation_deg: Option<u16>,
+    /// Where the 4:2:0 chroma samples sit.
+    pub chroma_location: Option<ChromaLocation>,
 }
 
 impl ColorSignal {
+    /// What is known of `track`'s pictures before one is decoded: what its
+    /// configuration record says of them, then what the container says. (A
+    /// shape other than square pixels counts wherever it is stated.)
+    pub fn of_track(track: &VideoTrackInfo) -> Self {
+        let container = Self::from_track(track);
+        let stated = container.sar.filter(|(n, d)| n != d);
+        let said = Self::of_config(track).or(&container);
+        Self {
+            sar: stated.or(said.sar),
+            ..said
+        }
+    }
+
+    /// What the parameter sets or the sequence header in `track`'s
+    /// configuration record say.
+    fn of_config(track: &VideoTrackInfo) -> Self {
+        let sequence = || match track.codec {
+            VideoCodec::H264 => TrackUnits::of(track).ok()?.nals.iter().find_map(|nal| {
+                let nal = h264::ParsedNal::new(nal).ok()?;
+                let sps = (nal.header.nal_unit_type == h264::NAL_SPS).then_some(&nal.rbsp)?;
+                Some(h264::Sps::parse(sps).ok()?.color_signal())
+            }),
+            VideoCodec::Hevc => TrackUnits::of(track).ok()?.nals.iter().find_map(|nal| {
+                let nal = hevc::ParsedNal::new(nal).ok()?;
+                let sps = (nal.header.nal_unit_type == hevc::NAL_SPS).then_some(&nal.rbsp)?;
+                Some(hevc::Sps::parse(sps).ok()?.color_signal())
+            }),
+            VideoCodec::Av1 => {
+                let record = av1::Av1Config::parse(&track.extra_data).ok()?;
+                let units = av1::split_obus(&record.config_obus).ok()?;
+                let header = units
+                    .iter()
+                    .find(|o| o.obu_type == av1::OBU_SEQUENCE_HEADER)?;
+                Some(
+                    av1::Av1SequenceHeader::parse(header.payload)
+                        .ok()?
+                        .color
+                        .color_signal(),
+                )
+            }
+            _ => None,
+        };
+        sequence().unwrap_or_default()
+    }
+
     /// What the container signalled for `track`.
     pub fn from_track(track: &VideoTrackInfo) -> Self {
         let (n, d) = track.sar;
@@ -112,6 +167,7 @@ impl ColorSignal {
             sar: (n > 0 && d > 0).then_some((n, d)),
             hdr_metadata: track.hdr_metadata,
             rotation_deg: Some(track.rotation_deg % 360),
+            chroma_location: None,
         }
     }
 
@@ -125,20 +181,28 @@ impl ColorSignal {
             sar: self.sar.or(fallback.sar),
             hdr_metadata: self.hdr_metadata.merge_fallback(&fallback.hdr_metadata),
             rotation_deg: self.rotation_deg.or(fallback.rotation_deg),
+            chroma_location: self.chroma_location.or(fallback.chroma_location),
         }
+    }
+
+    /// The transfer meant: the stream may prefer another to the one it
+    /// names for old sets ([`HdrMetadata::preferred_transfer`]).
+    pub fn transfer(&self) -> Option<TransferFunction> {
+        self.hdr_metadata.preferred_transfer.or(self.transfer)
     }
 
     /// Final values for a picture: unsignalled fields get `guess_space`
     /// (the SD/HD convention on the picture size), SDR, limited range,
-    /// square pixels and no rotation.
+    /// square pixels, no rotation and chroma beside the left luma column.
     pub fn resolve(&self, guess_space: ColorSpace) -> PictureColor {
         PictureColor {
             color_space: self.color_space.unwrap_or(guess_space),
-            transfer: self.transfer.unwrap_or_default(),
+            transfer: self.transfer().unwrap_or_default(),
             color_range: self.color_range.unwrap_or_default(),
             hdr_metadata: self.hdr_metadata,
             sar: self.sar.unwrap_or((1, 1)),
             rotation_deg: self.rotation_deg.unwrap_or(0),
+            chroma_location: self.chroma_location.unwrap_or_default(),
         }
     }
 }
@@ -153,11 +217,41 @@ pub struct PictureColor {
     pub hdr_metadata: HdrMetadata,
     pub sar: (u32, u32),
     pub rotation_deg: u16,
+    pub chroma_location: ChromaLocation,
 }
 
 impl Default for PictureColor {
     fn default() -> Self {
         ColorSignal::default().resolve(ColorSpace::Bt709)
+    }
+}
+
+impl PictureColor {
+    /// What `track`'s pictures will be like, before one is decoded.
+    pub fn of_track(track: &VideoTrackInfo) -> Self {
+        let guess = match track.height {
+            0..=576 => ColorSpace::Bt601,
+            _ => ColorSpace::Bt709,
+        };
+        let color = ColorSignal::of_track(track).resolve(guess);
+        if track.dolby_vision_ipt() {
+            color.dolby_vision_ipt()
+        } else {
+            color
+        }
+    }
+
+    /// The colours of a picture in Dolby Vision's own
+    /// ([`VideoTrackInfo::dolby_vision_ipt`]): full-range IPT-PQ-c2,
+    /// whatever the VUI says (Profile 5 streams usually signal "unspecified"
+    /// or a BT.2020 matrix that does not describe the samples).
+    pub fn dolby_vision_ipt(self) -> Self {
+        Self {
+            color_space: ColorSpace::DolbyVisionIpt,
+            transfer: TransferFunction::Pq,
+            color_range: ColorRange::Full,
+            ..self
+        }
     }
 }
 
@@ -167,6 +261,11 @@ pub const SEI_USER_DATA_REGISTERED_ITU_T_T35: u32 = 4;
 pub const SEI_MASTERING_DISPLAY_COLOUR_VOLUME: u32 = 137;
 /// SEI `payloadType` of `content_light_level_info` (CTA-861.3).
 pub const SEI_CONTENT_LIGHT_LEVEL_INFO: u32 = 144;
+/// SEI `payloadType` of `alternative_transfer_characteristics`: HLG in DVB
+/// broadcasts, whose parameter sets name an SDR transfer for old sets.
+pub const SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS: u32 = 147;
+/// SEI `payloadType` of `ambient_viewing_environment`.
+pub const SEI_AMBIENT_VIEWING_ENVIRONMENT: u32 = 148;
 
 /// ITU-T T.35 country code for the United States (used by HDR10+ and Dolby Vision).
 pub const ITU_T_T35_COUNTRY_CODE_US: u8 = 0xB5;
@@ -184,7 +283,8 @@ pub const HDR10_PLUS_APPLICATION_IDENTIFIER: u8 = 4;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hdr10PlusMetadata {
     pub application_version: u8,
-    /// `targeted_system_display_maximum_luminance` in units of 0.0001 cd/m² (27-bit).
+    /// `targeted_system_display_maximum_luminance` as coded (27-bit): of the
+    /// display the scene was graded for, not of the scene.
     pub targeted_system_display_max_luminance: u32,
     /// Scene peak R/G/B (`maxscl[0..3]`) in units of 0.1 cd/m² (17-bit, nominal 0..=100000).
     pub maxscl: [u32; 3],
@@ -197,30 +297,14 @@ pub struct Hdr10PlusMetadata {
 }
 
 impl Hdr10PlusMetadata {
-    /// Maximum scene luminance from `maxscl` in cd/m² (nits), if present and non-zero.
+    /// The scene's brightest point from `maxscl` in cd/m² (nits), if present and non-zero.
     /// Values are clamped to the ST 2094-40 nominal ceiling (10,000 cd/m²).
-    pub fn maxscl_peak_nits(&self) -> Option<f32> {
+    pub fn peak_nits(&self) -> Option<f32> {
         let raw = self.maxscl.iter().copied().max()?;
         if raw == 0 {
             return None;
         }
         Some((raw.min(100_000) as f32) / 10.0)
-    }
-
-    /// `targeted_system_display_maximum_luminance` in cd/m² (nits), if non-zero.
-    pub fn target_display_max_nits(&self) -> Option<f32> {
-        if self.targeted_system_display_max_luminance == 0 {
-            return None;
-        }
-        let nits = self.targeted_system_display_max_luminance as f32 / 10_000.0;
-        nits.is_finite().then_some(nits)
-    }
-
-    /// Safe dynamic peak luminance in cd/m² (nits) derived from `maxscl`,
-    /// falling back to `targeted_system_display_max_luminance` when `maxscl` is zero.
-    pub fn peak_nits(&self) -> Option<f32> {
-        self.maxscl_peak_nits()
-            .or_else(|| self.target_display_max_nits())
     }
 }
 
@@ -500,9 +584,10 @@ pub fn mastering_chromaticity_gbr(b: &[u8]) -> (Option<[[f32; 2]; 3]>, Option<[f
 
 /// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
 /// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
-/// volume` (137) and `content_light_level_info` (144) message. Other
-/// payloads are skipped; a truncated message ends the walk keeping what
-/// was read before it.
+/// volume` (137), `content_light_level_info` (144), `alternative_transfer_
+/// characteristics` (147) and `ambient_viewing_environment` (148) message.
+/// Other payloads are skipped; a truncated message ends the walk keeping
+/// what was read before it.
 pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
     let mut hdr = HdrMetadata::default();
     let mut pos = 0usize;
@@ -547,9 +632,16 @@ pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
                     hdr.mastering_min_luminance = Some(min as f32 / 10000.0);
                 }
             }
+            // (0 is "unknown" in CTA-861.3.)
             SEI_CONTENT_LIGHT_LEVEL_INFO if size >= 4 => {
-                hdr.max_cll = Some(u32::from(be16(0)));
-                hdr.max_fall = Some(u32::from(be16(2)));
+                hdr.max_cll = Some(u32::from(be16(0))).filter(|&v| v > 0);
+                hdr.max_fall = Some(u32::from(be16(2))).filter(|&v| v > 0);
+            }
+            SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS if size >= 1 => {
+                hdr.preferred_transfer = transfer_from_characteristics(payload[0]);
+            }
+            SEI_AMBIENT_VIEWING_ENVIRONMENT => {
+                hdr.ambient_viewing = payload.first_chunk().copied();
             }
             _ => {}
         }
@@ -869,10 +961,9 @@ impl EbspCursor<'_> {
 }
 
 /// Whether an SEI payload (EBSP, without the NAL header) may carry a
-/// `mastering_display_colour_volume` or `content_light_level_info`
-/// message: walks the message headers in place, without unescaping or
-/// allocating. It visits every message [`parse_sei_hdr_metadata`] would
-/// (and possibly more), so `false` is exact.
+/// message [`parse_sei_hdr_metadata`] reads: walks the message headers in
+/// place, without unescaping or allocating. It visits every message that
+/// one would (and possibly more), so `false` is exact.
 pub fn sei_may_carry_hdr(ebsp: &[u8]) -> bool {
     let mut c = EbspCursor {
         data: ebsp,
@@ -885,7 +976,10 @@ pub fn sei_may_carry_hdr(ebsp: &[u8]) -> bool {
         };
         if matches!(
             payload_type,
-            SEI_MASTERING_DISPLAY_COLOUR_VOLUME | SEI_CONTENT_LIGHT_LEVEL_INFO
+            SEI_MASTERING_DISPLAY_COLOUR_VOLUME
+                | SEI_CONTENT_LIGHT_LEVEL_INFO
+                | SEI_ALTERNATIVE_TRANSFER_CHARACTERISTICS
+                | SEI_AMBIENT_VIEWING_ENVIRONMENT
         ) {
             return true;
         }
@@ -1001,7 +1095,7 @@ pub fn seek_skips_decode(floor: Option<f64>, pts_secs: f64) -> bool {
 /// decoded picture hash, mastering display, content light level and
 /// alternative transfer. A recovery point, film grain (persistent) or
 /// anything unknown keeps its access unit.
-const SEI_PAYLOADS_SAFE_TO_DROP: &[u32] = &[0, 1, 2, 3, 4, 5, 132, 137, 144, 147];
+const SEI_PAYLOADS_SAFE_TO_DROP: &[u32] = &[0, 1, 2, 3, 4, 5, 132, 137, 144, 147, 148];
 
 fn sei_safe_to_drop(ebsp: &[u8]) -> bool {
     let mut safe = true;
@@ -1420,7 +1514,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A `sei_message()` with ff-coded type and size.
-    fn sei_message(ty: u32, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn sei_message(ty: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for mut v in [ty, payload.len() as u32] {
             while v >= 255 {
@@ -1675,24 +1769,21 @@ pub(crate) mod tests {
         assert_eq!(parsed.average_maxrgb, 3_200);
         assert_eq!(parsed.knee_point, Some((120, 240)));
         assert_eq!(parsed.bezier_anchors, anchors);
-        assert_eq!(parsed.maxscl_peak_nits(), Some(1200.0));
-        assert_eq!(parsed.target_display_max_nits(), Some(400.0));
         assert_eq!(parsed.peak_nits(), Some(1200.0));
 
-        // Zero maxscl falls back to targeted display max luminance.
+        // No maxscl: the display the scene was graded for is not its peak.
         let zero_scl = hdr10_plus_t35_payload(0, 10_000_000, [0, 0, 0], 0, &[], None);
         let parsed_zero = parse_hdr10_plus_t35(&zero_scl).expect("valid HDR10+ no bezier");
         assert_eq!(parsed_zero.knee_point, None);
         assert!(parsed_zero.bezier_anchors.is_empty());
-        assert_eq!(parsed_zero.maxscl_peak_nits(), None);
-        assert_eq!(parsed_zero.peak_nits(), Some(1000.0));
+        assert_eq!(parsed_zero.peak_nits(), None);
 
         // Clamping oversized maxscl (> 100_000).
         let clamped = Hdr10PlusMetadata {
             maxscl: [131_071, 0, 0],
             ..Default::default()
         };
-        assert_eq!(clamped.maxscl_peak_nits(), Some(10_000.0));
+        assert_eq!(clamped.peak_nits(), Some(10_000.0));
 
         // SEI RBSP & EBSP roundtrip (with emulation prevention bytes).
         let mut rbsp = sei_message(SEI_USER_DATA_REGISTERED_ITU_T_T35, &payload);
@@ -1820,6 +1911,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_light_of_the_room_is_read_from_the_stream() {
+        // 314 lux of D65, as an iPhone writes it.
+        let room = [0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42];
+        let mut rbsp = sei_message(SEI_AMBIENT_VIEWING_ENVIRONMENT, &room);
+        rbsp.push(0x80);
+        let mut ebsp = Vec::new();
+        ebsp_from_rbsp(&rbsp, &mut ebsp);
+        assert_eq!(
+            sei_hdr_metadata_from_ebsp(&ebsp).ambient_viewing,
+            Some(room)
+        );
+        // Cut short, it says nothing.
+        let mut short = sei_message(SEI_AMBIENT_VIEWING_ENVIRONMENT, &room[..6]);
+        short.push(0x80);
+        assert_eq!(parse_sei_hdr_metadata(&short).ambient_viewing, None);
+    }
+
+    #[test]
     fn color_signal_prefers_bitstream_over_track() {
         let track = ColorSignal {
             color_space: Some(ColorSpace::Bt2020),
@@ -1832,6 +1941,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             rotation_deg: Some(90),
+            chroma_location: Some(ChromaLocation::TopLeft),
         };
         let bitstream = ColorSignal {
             color_range: Some(ColorRange::Limited),
@@ -1849,6 +1959,7 @@ pub(crate) mod tests {
         assert_eq!(c.color_range, ColorRange::Limited);
         assert_eq!(c.sar, (1, 1));
         assert_eq!(c.rotation_deg, 90);
+        assert_eq!(c.chroma_location, ChromaLocation::TopLeft);
         assert_eq!(c.hdr_metadata.max_cll, Some(600));
         assert_eq!(c.hdr_metadata.max_fall, Some(400));
         assert_eq!(c.hdr_metadata.mastering_max_luminance, Some(1000.0));

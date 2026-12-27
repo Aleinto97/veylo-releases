@@ -27,8 +27,8 @@ use libloading::Library;
 
 use crate::bitstream::{self, ColorSignal, PictureColor};
 use crate::{
-    ColorRange, ColorSpace, PixelFormat, PlayerError, Result, TransferFunction, VideoCodec,
-    VideoDecoder, VideoFrame, VideoTrackInfo,
+    ColorSpace, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
+    VideoTrackInfo,
 };
 
 pub use dav1d::Dav1dDecoder;
@@ -43,14 +43,15 @@ pub use vpx::VpxDecoder;
 /// is decoded and tagged [`ColorSpace::DolbyVisionIpt`] / PQ / full range
 /// like the VA-API path does.
 pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    if track.dolby_vision_profile == Some(5) && track.codec != VideoCodec::Hevc {
-        return Err(PlayerError::UnsupportedCodec(format!(
-            "Dolby Vision Profile 5 on {:?} is not supported",
-            track.codec
-        )));
-    }
+    crate::hwdec::check_dolby_vision(track)?;
     let backends: &[Opener] = match track.codec {
+        #[cfg(target_os = "macos")]
+        VideoCodec::H264 => &[open_libavcodec, open_videotoolbox, open_openh264],
+        #[cfg(target_os = "macos")]
+        VideoCodec::Hevc => &[open_libavcodec, open_videotoolbox, open_de265],
+        #[cfg(not(target_os = "macos"))]
         VideoCodec::H264 => &[open_libavcodec, open_openh264],
+        #[cfg(not(target_os = "macos"))]
         VideoCodec::Hevc => &[open_libavcodec, open_de265],
         // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
         // (both are conformance decoders) and frame + slice threaded with
@@ -70,11 +71,13 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 /// Codecs whose software library loads on this machine, out of `"h264"`,
 /// `"hevc"`, `"vp9"` and `"av1"`.
 pub fn probe_software() -> Vec<&'static str> {
+    // macOS brings its own (`open_videotoolbox`).
+    let system = cfg!(target_os = "macos");
     let mut codecs = Vec::new();
-    if libavcodec::supports(&VideoCodec::H264) || openh264::available() {
+    if system || libavcodec::supports(&VideoCodec::H264) || openh264::available() {
         codecs.push("h264");
     }
-    if libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
+    if system || libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
         codecs.push("hevc");
     }
     if vpx::available() || libavcodec::supports(&VideoCodec::Vp9) {
@@ -97,10 +100,10 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
     codecs
 }
 
-/// Whether the codecs of old discs and files (VC-1, MPEG-2) decode here: only
-/// libavcodec has them.
-pub fn decodes_older() -> bool {
-    ["vc1", "mpeg2"]
+/// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
+/// here: only libavcodec has them, and some systems leave out a few.
+pub fn decodes_all(names: &[&str]) -> bool {
+    names
         .iter()
         .all(|id| libavcodec::supports(&VideoCodec::Unknown((*id).into())))
 }
@@ -109,6 +112,14 @@ type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
 
 fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(LibavcodecDecoder::new(track)?))
+}
+
+/// macOS's own decoder on the processor, for a film the graphics chip takes
+/// and then fails.
+#[cfg(target_os = "macos")]
+fn open_videotoolbox(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    let decoder = crate::hwdec::videotoolbox::VideoToolboxDecoder::software(track)?;
+    Ok(Box::new(decoder))
 }
 
 fn open_openh264(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
@@ -438,15 +449,14 @@ fn signal_from_h273(matrix: u8, transfer: u8, full_range: bool) -> ColorSignal {
 /// Final picture description: bitstream values over the container's, then
 /// defaults; Dolby Vision Profile 5 is always full-range IPT-PQ-c2.
 fn resolve_color(bitstream: &ColorSignal, track: &VideoTrackInfo, height: u32) -> PictureColor {
-    let mut color = bitstream
+    let color = bitstream
         .or(&ColorSignal::from_track(track))
         .resolve(guess_color_space(height));
-    if track.dolby_vision_profile == Some(5) {
-        color.color_space = ColorSpace::DolbyVisionIpt;
-        color.transfer = TransferFunction::Pq;
-        color.color_range = ColorRange::Full;
+    if track.dolby_vision_ipt() {
+        color.dolby_vision_ipt()
+    } else {
+        color
     }
-    color
 }
 
 /// The colour and HDR metadata in force at each packet, by its time: a
@@ -1269,26 +1279,8 @@ fn make_frame(
         y_stride: packed.y_stride,
         uv_plane,
         uv_stride: packed.uv_stride,
-        chroma_location: crate::ChromaLocation::default(),
+        chroma_location: color.chroma_location,
         dovi: None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// NAL unit framing shared by the H.264 and HEVC backends
-// ---------------------------------------------------------------------------
-
-/// NAL units of one packet: length-prefixed when the track has a
-/// configuration record (or a NAL length size), Annex B otherwise or when
-/// the length walk fails on data that starts with a start code.
-fn packet_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
-    if nal_length_size == 0 {
-        return Ok(bitstream::split_annexb_nals(data));
-    }
-    match bitstream::split_avcc_nals(data, nal_length_size) {
-        Ok(nals) => Ok(nals),
-        Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
-        Err(e) => Err(e),
     }
 }
 
@@ -1305,7 +1297,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
-    use crate::{Packet, TrackKind};
+    use crate::{ColorRange, Packet, TrackKind, TransferFunction};
 
     // ---- packing -------------------------------------------------------
 
@@ -1761,6 +1753,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 
@@ -1810,7 +1803,10 @@ mod tests {
     }
 
     fn run(cmd: &mut Command) -> bool {
-        let out = cmd.output().expect("run ffmpeg");
+        let Ok(out) = cmd.output() else {
+            eprintln!("no ffmpeg here");
+            return false;
+        };
         if !out.status.success() {
             eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
         }
@@ -2818,6 +2814,214 @@ mod tests {
             "sw-hevc (libavcodec)",
             PixelFormat::Nv12,
         );
+    }
+
+    /// OpenH264 takes every stream and says nothing where it can do nothing
+    /// with one: it is not opened for those.
+    #[test]
+    fn openh264_is_not_opened_for_what_it_cannot_decode() {
+        if !openh264::available() {
+            skip("libopenh264 is not installed");
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        for (args, pix_fmt, fine) in [
+            (&["-c:v", "libx264"][..], "yuv420p", true),
+            (&["-c:v", "libx264"], "yuv420p10le", false),
+            (&["-c:v", "libx264"], "yuv422p", false),
+            (
+                &["-c:v", "libx264", "-x264-params", "interlaced=1"],
+                "yuv420p",
+                false,
+            ),
+        ] {
+            let Some(clip) = make_clip(args, pix_fmt, 0.2, &mut files) else {
+                skip("this libx264 does not encode it");
+                continue;
+            };
+            let opened = open_openh264(&clip.track);
+            assert_eq!(opened.is_ok(), fine, "{pix_fmt} {args:?}");
+            // Without a record the first keyframe tells.
+            let mut track = clip.track.clone();
+            let sets = bitstream::TrackUnits::of(&track).unwrap().annexb(|_| true);
+            track.extra_data.clear();
+            let mut first = clip.packets[0].clone();
+            first.data = [sets, bitstream::avcc_to_annexb(&first.data, 4).unwrap()].concat();
+            let decoded = open_openh264(&track).unwrap().decode(&first);
+            let refused = matches!(decoded, Err(PlayerError::UnsupportedCodec(_)));
+            assert_eq!(refused, !fine, "in band: {pix_fmt} {args:?}");
+        }
+    }
+
+    /// MPEG-2 says its shape in the stream, and a transport stream nowhere
+    /// else: 16:9 on 720x576 must not come out thin.
+    #[test]
+    fn the_shape_of_mpeg2_pictures_comes_with_them() {
+        if !lavc(VideoCodec::Unknown("mpeg2".into()), "mpeg2video") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        for (size, aspect, want) in [("720x576", "16:9", (64, 45)), ("720x576", "4:3", (16, 15))] {
+            let ts = temp_path(&mut files, "ts");
+            assert!(run(Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i"
+                ])
+                .arg(format!("testsrc=size={size}:rate=25"))
+                .args(["-t", "0.4", "-c:v", "mpeg2video", "-aspect", aspect])
+                .arg(&ts)));
+            let (packets, track) = demux_video(&ts);
+            let mut dec = open_software(&track).expect("open MPEG-2");
+            let frames = decode_all(dec.as_mut(), &packets);
+            assert!(!frames.is_empty());
+            assert!(
+                frames.iter().all(|f| f.sar == want),
+                "{aspect}: {:?}",
+                frames[0].sar
+            );
+        }
+    }
+
+    /// The headers of a VC-1 stream, which its decoder wants when it opens.
+    const VC1_HEADERS: [u8; 41] = [
+        0, 0, 1, 0x0f, 0xdb, 0xfe, 0x3b, 0xf2, 0x1b, 0xca, 0x3b, 0xf8, 0x86, 0xf1, 0x80, 0xca,
+        0x02, 0x02, 0x03, 0x09, 0xa5, 0xb8, 0xd7, 0x07, 0xfc, 0, 0, 1, 0x0e, 0x5a, 0xc7, 0xfc,
+        0xef, 0xc8, 0x6c, 0x40, 0, 0, 1, 0x0d, 0x11,
+    ];
+
+    #[test]
+    fn vc1_opens_with_the_headers_of_its_container_or_first_packet() {
+        let codec = VideoCodec::Unknown("vc1".into());
+        if !libavcodec::supports(&codec) {
+            skip("this libavcodec has no VC-1");
+            return;
+        }
+        let headers = &VC1_HEADERS[..36];
+        // Matroska (after its reader took the BITMAPINFOHEADER off), MP4
+        // (seven bytes of the box before them), a transport stream (none).
+        for extra in [
+            headers.to_vec(),
+            [&[0xc0, 0, 0, 0, 0, 0, 0][..], headers].concat(),
+            vec![],
+        ] {
+            let mut track = test_track(codec.clone());
+            track.extra_data = extra;
+            let mut dec = open_software(&track).unwrap();
+            assert_eq!(dec.name(), "sw-vc1 (libavcodec)");
+            assert!(dec.flush().unwrap().is_empty());
+            dec.reset().unwrap();
+        }
+        // Headers no decoder can use are an error when it opens.
+        let mut track = test_track(codec);
+        track.extra_data = [&[0, 0, 1, 0x0f][..], &[0; 8], &[0, 0, 1, 0x0e, 0]].concat();
+        assert!(open_software(&track).is_err());
+    }
+
+    /// `VEYLO_VC1_SAMPLES`: a folder with VC-1 streams (FFmpeg's test suite
+    /// has some). Each is put into Matroska and a transport stream and must
+    /// come out as FFmpeg decodes it.
+    #[test]
+    #[ignore = "needs VC-1 samples"]
+    fn vc1_samples_decode_like_ffmpeg() {
+        let folder = std::env::var("VEYLO_VC1_SAMPLES").expect("VEYLO_VC1_SAMPLES");
+        for sample in std::fs::read_dir(folder).unwrap().flatten() {
+            let mut files = TempFiles(Vec::new());
+            let ffmpeg = || {
+                let mut c = Command::new("ffmpeg");
+                c.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]);
+                c
+            };
+            for container in ["mkv", "ts"] {
+                let (film, raw) = (
+                    temp_path(&mut files, container),
+                    temp_path(&mut files, "yuv"),
+                );
+                assert!(run(ffmpeg()
+                    .arg(sample.path())
+                    .args(["-c", "copy"])
+                    .arg(&film)));
+                assert!(run(ffmpeg()
+                    .arg(&film)
+                    .args([
+                        "-fps_mode",
+                        "passthrough",
+                        "-pix_fmt",
+                        "nv12",
+                        "-f",
+                        "rawvideo"
+                    ])
+                    .arg(&raw)));
+                let (packets, track) = demux_video(&film);
+                assert_eq!(track.codec, VideoCodec::Unknown("vc1".into()));
+                let mut dec = open_software(&track).expect("open VC-1");
+                let mut frames = Vec::new();
+                for p in &packets {
+                    frames.extend(dec.decode(p).unwrap_or_default());
+                }
+                frames.extend(dec.flush().unwrap());
+                let (w, h) = (frames[0].width as usize, frames[0].height as usize);
+                let reference = std::fs::read(&raw).unwrap();
+                let want: Vec<&[u8]> = reference.chunks_exact(w * h * 3 / 2).collect();
+                let same = frames
+                    .iter()
+                    .zip(&want)
+                    .filter(|(f, r)| f.y_plane == r[..w * h] && f.uv_plane == r[w * h..])
+                    .count();
+                eprintln!(
+                    "{:?} in {container}: {} pictures of {}, {same} the same",
+                    sample.file_name(),
+                    frames.len(),
+                    want.len()
+                );
+                assert_eq!((frames.len(), same), (want.len(), want.len()));
+            }
+        }
+    }
+
+    /// Some Matroska files have Annex B parameter sets where the `avcC` or
+    /// `hvcC` record belongs, and packets like them.
+    #[test]
+    fn live_annexb_parameter_sets_in_place_of_the_record() {
+        type Open = (Opener, &'static str, bool);
+        let h264: [Open; 2] = [
+            (
+                open_libavcodec,
+                "sw-h264 (libavcodec)",
+                libavcodec::supports(&VideoCodec::H264),
+            ),
+            (open_openh264, "sw-h264 (openh264)", openh264::available()),
+        ];
+        let hevc: [Open; 2] = [
+            (
+                open_libavcodec,
+                "sw-hevc (libavcodec)",
+                libavcodec::supports(&VideoCodec::Hevc),
+            ),
+            (open_de265, "sw-hevc (libde265)", de265::available()),
+        ];
+        for (args, openers) in [(x264_args(), h264), (x265_args(), hevc)] {
+            let mut files = TempFiles(Vec::new());
+            let Some(mut clip) = make_clip(&args, "yuv420p", 0.5, &mut files) else {
+                skip("no encoder");
+                continue;
+            };
+            clip.track.extra_data = bitstream::TrackUnits::of(&clip.track)
+                .unwrap()
+                .annexb(|_| true);
+            clip.track.nal_length_size = 0;
+            for p in &mut clip.packets {
+                p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();
+            }
+            for (open, name, _) in openers.iter().filter(|o| o.2) {
+                check_clip(&clip, *open, name, PixelFormat::Nv12);
+            }
+        }
     }
 
     #[test]

@@ -15,14 +15,19 @@
 # load failures. A veylo:// link sent to the running app must not start a second process or crash
 # it, and switching the system's Bold text must not restart it. TV: D-pad presses must not kill it.
 #
-# Then PLAYBACK, twice: the bundled colour-bar clip (apps/veylo/assets/colour-bars.mp4, copied
-# into the app's files) opened with the test link veylo://debug-play (honoured by debuggable
+# Then PLAYBACK, twice: the colour-bar clip with a silent sound (tools/ci/clips/bars-sound.mp4, copied
+# into the app's files; Android gives the headphones' button to who played sound last) opened with the test link veylo://debug-play (honoured by debuggable
 # builds only), once with video output forced to "direct" (the decoder renders into the
 # SurfaceView under the window: src/video_layer_android.rs) and once forced to "gpu". Each time
 # the screenshot must show the bars, the controls must change the screen when they come up
 # (they are drawn over the picture), the app must say which output drew, and leaving the player
 # must take the video layer away and bring the interface back. While it plays the film must hold
-# the sound (audio focus) and the screen, and Home must pause it or make it a small window.
+# the sound (audio focus) and the screen, and Home must pause it or make it a small window; the
+# button of headphones must reach it, and paused behind another app it lets its decoder go and shows
+# its picture again when it is called back.
+#
+# Beside the APK may lie `player-tests`: the player's own unit tests built for this machine. Those of
+# the Android decoder compile for Android alone, so they run here (phone).
 set -euo pipefail
 profile=$1 apk=$2 out=$3 previous=${4:-}
 pkg=dev.veylo.dx alias=dev.dioxus.main.MainActivity
@@ -107,6 +112,42 @@ video_layers() {
     adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -a "SurfaceView\[$pkg" || true
 }
 
+# Home, and called back once the film rests (its decoder is somebody else's meanwhile).
+check_return() {
+    local mode=$1 deadline shot="$out/android-$profile-play-$mode-back.png"
+    has "$pkg" "$(adb shell dumpsys media_session | tr -d '\r' || true)" \
+        || fail "playback ($mode): no media session (the button of headphones would start another app)"
+    adb logcat -c || true
+    adb shell cmd media_session dispatch pause || true
+    sleep 2
+    has 'wants the film to pause' "$(adb logcat -d -s veylo:* 2>/dev/null || true)" \
+        || fail "playback ($mode): the pause button of headphones did not reach the film"
+    adb shell input keyevent 3
+    deadline=$((SECONDS + 15))
+    until has 'the film rests' "$(adb logcat -d -s veylo:* 2>/dev/null || true)"; do
+        (( SECONDS < deadline )) || fail "playback ($mode): the film kept its decoder behind another app"
+        sleep 1
+    done
+    sleep 4
+    call_back
+    sleep 4
+    adb exec-out screencap -p >"$shot"
+    python3 "$here/image-stats.py" "$shot" --require-video --min-saturated 0.15 \
+        || fail "playback ($mode): the picture did not come back with the app"
+    echo "playback ($mode): paused by the headphones' button, rested behind another app, picture back"
+}
+
+# Brings the app to the front and waits until it has the keys.
+call_back() {
+    local deadline
+    adb shell am start -W -a android.intent.action.MAIN -c "$category" -n "$pkg/$alias" >/dev/null 2>&1 || true
+    deadline=$((SECONDS + 20))
+    until has "mCurrentFocus=.*$pkg/" "$(adb shell dumpsys window 2>/dev/null | tr -d '\r' || true)"; do
+        (( SECONDS < deadline )) || fail "playback: Veylo has no focus after Home and back"
+        sleep 1
+    done
+}
+
 # What a film asks of Android, and Android of the film (VeyloPlayback.java).
 check_manners() {
     local focus held ours deadline
@@ -130,12 +171,7 @@ check_manners() {
     # Back to the film. Not at once: Android 14 gives a window called back while it still shrinks no
     # focus, and ends the app five seconds after the next key ("does not have a focused window").
     sleep 5
-    adb shell am start -W -a android.intent.action.MAIN -c "$category" -n "$pkg/$alias" >/dev/null 2>&1 || true
-    deadline=$((SECONDS + 20))
-    until has "mCurrentFocus=.*$pkg/" "$(adb shell dumpsys window 2>/dev/null | tr -d '\r' || true)"; do
-        (( SECONDS < deadline )) || fail "playback: Veylo has no focus after Home and back"
-        sleep 1
-    done
+    call_back
     sleep 2
 }
 
@@ -179,6 +215,7 @@ play_clip() {
         --compare "$out/android-$profile-play-$mode.png" --min-changed 0.01 \
         || fail "playback ($mode): the controls did not show over the picture"
     [ "$mode" = direct ] || check_manners
+    check_return "$mode"
     # Leave the player: the video layer goes, the interface is back.
     for n in 1 2 3; do
         adb shell input keyevent 4
@@ -195,6 +232,15 @@ play_clip() {
 }
 
 wait_ready
+if [ -s "$(dirname "$apk")/player-tests" ] && [ "$profile" = phone ]; then
+    echo "The player's own tests of the Android decoder"
+    adb push "$(dirname "$apk")/player-tests" /data/local/tmp/player-tests >/dev/null
+    adb shell chmod 755 /data/local/tmp/player-tests
+    r=$(timeout 300 "$ADB" shell "cd /data/local/tmp && HOME=/data/local/tmp TMPDIR=/data/local/tmp ./player-tests hwdec:: 2>&1; echo exit \$?" | tr -d '\r' || true)
+    tail -30 <<<"$r"
+    has 'exit 0' "$r" || fail "the player's tests of the Android decoder failed"
+    adb shell rm -f /data/local/tmp/player-tests
+fi
 # Profile lines in logcat (which output draws, pictures shown): read when the app starts.
 adb shell setprop debug.veylo.profile 1
 adb shell settings put global package_verifier_enable 0 >/dev/null 2>&1 || true
@@ -251,7 +297,7 @@ if [ "$profile" = tv ]; then
     screenshot "android-$profile-dpad"
 fi
 # Playback through both video outputs (before the add-on link below, whose dialog stays open).
-adb push "$here/../../apps/veylo/assets/colour-bars.mp4" /data/local/tmp/veylo-ci-bars.mp4 >/dev/null
+adb push "$here/clips/bars-sound.mp4" /data/local/tmp/veylo-ci-bars.mp4 >/dev/null
 adb shell "run-as $pkg cp /data/local/tmp/veylo-ci-bars.mp4 files/ci-bars.mp4" \
     || fail "could not copy the test clip into the app's files"
 data_dir=$(adb shell "run-as $pkg pwd" | tr -d '\r')

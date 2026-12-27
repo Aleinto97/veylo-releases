@@ -1,10 +1,23 @@
 rules_version = '2';
-// Veylo's accounts (src/backend/account.rs). Paste into Firebase → Firestore Database → Rules.
+// Veylo's accounts (src/backend/account.rs). `firebase deploy --only firestore:rules` publishes them;
+// test_rules.py beside this file asks the service what they allow before that.
 service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedInUser(uid) {
       return request.auth != null && request.auth.uid == uid
         && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+    // A sign-in that nobody has ended since: "Sign out everywhere else" writes when the sign-in it
+    // was asked on was made, and older ones are over. (No such document: nobody ever asked.)
+    function access(uid) {
+      return /databases/$(database)/documents/users/$(uid)/config/access;
+    }
+    function isLive(uid) {
+      return isSignedInUser(uid)
+        && (!exists(access(uid)) || request.auth.token.auth_time >= get(access(uid)).data.valid_after);
+    }
+    function withinSize(d, field, most) {
+      return !(field in d) || (d[field] is string && d[field].size() <= most);
     }
     function validDiagnostic(d) {
       return d.keys().hasAll(['kind', 'os', 'arch', 'version', 'device', 'screen', 'summary', 'details', 'created', 'synced'])
@@ -23,27 +36,41 @@ service cloud.firestore {
 
     // Each account's synced titles, episodes, keys and diagnostics: only that account reads or writes them.
     match /users/{uid}/items/{id} {
-      allow read, delete: if isSignedInUser(uid);
-      allow create, update: if isSignedInUser(uid)
+      allow read, delete: if isLive(uid);
+      allow create, update: if isLive(uid)
         && request.resource.data.keys().hasOnly(['sealed', 'v', 'synced', 'data', 't', 'type', 'id', 'addon_url', 'video_id', 'meta', 'saved', 'watched', 'position_ms', 'duration_ms', 'watched_ms', 'liked', 'updated', 'deleted'])
-        && (!('sealed' in request.resource.data) || (request.resource.data.sealed is string && request.resource.data.sealed.size() <= 262144));
+        && withinSize(request.resource.data, 'sealed', 262144)
+        && withinSize(request.resource.data, 'data', 262144)
+        && (!('meta' in request.resource.data) || request.resource.data.meta is map || withinSize(request.resource.data, 'meta', 65536));
     }
     match /users/{uid}/config/keys {
-      allow read, delete: if isSignedInUser(uid);
-      allow create, update: if isSignedInUser(uid)
+      allow read, delete: if isLive(uid);
+      allow create, update: if isLive(uid)
         && request.resource.data.keys().hasOnly(['sealed', 'v', 'updated', 'device', 'synced'])
-        && (!('sealed' in request.resource.data) || (request.resource.data.sealed is string && request.resource.data.sealed.size() <= 262144))
-        && (!('device' in request.resource.data) || (request.resource.data.device is string && request.resource.data.device.size() <= 128))
+        && withinSize(request.resource.data, 'sealed', 262144)
+        && withinSize(request.resource.data, 'device', 128)
         && (!('updated' in request.resource.data) || request.resource.data.updated is int);
     }
+    // Which sign-ins are over. One that is may still read why it is refused; only one of the last
+    // hour ends the others, never one newer than itself.
+    match /users/{uid}/config/access {
+      allow read: if isSignedInUser(uid);
+      allow delete: if isLive(uid);
+      allow create, update: if isLive(uid)
+        && request.resource.data.keys().hasOnly(['valid_after'])
+        && request.resource.data.valid_after == request.auth.token.auth_time
+        && request.time.toMillis() - request.auth.token.auth_time * 1000 < 3600000;
+    }
     match /users/{uid}/diagnostics/{id} {
-      allow read, delete: if isSignedInUser(uid);
-      allow create, update: if isSignedInUser(uid) && validDiagnostic(request.resource.data);
+      allow read, delete: if isLive(uid);
+      allow create, update: if isLive(uid) && validDiagnostic(request.resource.data);
     }
 
-    // Redacted diagnostics from signed-out installs: create-only, never readable by clients.
+    // Redacted diagnostics from signed-out installs: create-only, never readable by clients, and one
+    // a passing account, whose name and sign-in make up the document's (the newest first).
     match /diagnostics/{id} {
-      allow create: if request.auth != null && validDiagnostic(request.resource.data);
+      allow create: if request.auth != null && validDiagnostic(request.resource.data)
+        && id == string(9999999999999 - request.auth.token.auth_time) + '-' + request.auth.uid;
       allow read, update, delete: if false;
     }
 
@@ -58,7 +85,7 @@ service cloud.firestore {
       allow read: if request.auth != null && resource.data.asker == request.auth.uid;
       // Taking down an offer nobody answered: deleting one that is already gone is harmless.
       allow delete: if request.auth != null && (resource == null || resource.data.asker == request.auth.uid);
-      allow update: if request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous'
+      allow update: if request.auth != null && isLive(request.auth.uid)
         && !('sealed' in resource.data)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sealed'])
         && request.resource.data.sealed is string

@@ -257,7 +257,7 @@ fn every_rpu_form_parses_and_bad_ones_fail() {
 
 #[test]
 fn crc_matches_the_mpeg2_check_value() {
-    assert_eq!(crc32_mpeg2(b"123456789"), 0x0376_E6E7);
+    assert_eq!(crc32_mpeg2(u32::MAX, b"123456789"), 0x0376_E6E7);
 }
 
 // ---------------------------------------------------------------------------
@@ -469,23 +469,66 @@ impl RpuWriter {
             }
         }
         w.align();
-        let crc = crc32_mpeg2(&w.bytes);
-        let mut rbsp = vec![RPU_PREFIX];
-        rbsp.extend(&w.bytes);
-        rbsp.extend(crc.to_be_bytes());
-        rbsp.push(0x80);
-        let mut nal = vec![0x7c, 0x01];
-        let mut zeros = 0;
-        for b in rbsp {
-            if zeros >= 2 && b <= 3 {
-                nal.push(3);
-                zeros = 0;
-            }
-            nal.push(b);
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-        }
-        nal
+        rpu_nal(&w.bytes)
     }
+}
+
+/// The NAL unit around the body of an RPU.
+fn rpu_nal(body: &[u8]) -> Vec<u8> {
+    let mut rbsp = vec![RPU_PREFIX];
+    rbsp.extend(body);
+    rbsp.extend(crc32_mpeg2(u32::MAX, body).to_be_bytes());
+    rbsp.push(0x80);
+    let mut nal = vec![0x7c, 0x01];
+    crate::bitstream::ebsp_from_rbsp(&rbsp, &mut nal);
+    nal
+}
+
+/// Some encoders put a whole byte of padding where the metadata ends on a
+/// whole byte already, and some pad the unit behind its end with anything.
+#[test]
+fn padding_before_the_checksum_and_behind_the_end_is_none_of_the_rpu() {
+    let blocks = [
+        vec![
+            level1(0, 2941, 1088),
+            (2, vec![0x80; 11]),
+            (4, vec![0; 3]),
+            (6, vec![0; 8]),
+        ],
+        vec![level1(0, 2941, 1088), (5, vec![0; 7]), (6, vec![0; 8])],
+        vec![level1(0, 2941, 1088)],
+    ];
+    for (i, blocks) in blocks.into_iter().enumerate() {
+        let rpu = RpuWriter {
+            ext_blocks: Some(blocks),
+            ..Default::default()
+        };
+        let plain = RpuParser::new().parse(&rpu.nal()).unwrap();
+        let body = rpu_payload(&rpu.nal()).unwrap();
+        for zeros in 1..=2 {
+            let padded = rpu_nal(&[&body[..], &[0, 0][..zeros]].concat());
+            let read = RpuParser::new().parse(&padded).unwrap();
+            assert_eq!(read, plain, "set {i} and {zeros} bytes");
+            assert_eq!(read.dm.unwrap().level1.unwrap().max_pq, 2941);
+        }
+        for behind in [&[0x80, 0x12, 0, 7][..], &[1], &[0, 0x80], &[0x80, 0x80]] {
+            let padded = [&rpu.nal()[..], behind].concat();
+            assert_eq!(
+                RpuParser::new().parse(&padded).unwrap(),
+                plain,
+                "{behind:?}"
+            );
+        }
+    }
+    // The same in a two-layer one on its way to a television.
+    let mel = hex(P7_MEL);
+    let body = rpu_payload(&mel).unwrap();
+    let single = |nal: &[u8]| {
+        let single = RpuParser::new().to_profile81(nal).unwrap();
+        RpuParser::new().parse(&single).unwrap()
+    };
+    let padded = rpu_nal(&[&body[..], &[0]].concat());
+    assert_eq!(single(&padded).dm, single(&mel).dm);
 }
 
 /// A typical Profile 5 RPU: luma in 8 order-2 polynomial pieces, each
@@ -967,6 +1010,7 @@ fn tracker_pairs_rpus_with_reordered_frames() {
         sar: (1, 1),
         rotation_deg: 0,
         dolby_vision_profile: None,
+        dolby_vision_base: None,
     };
     assert!(RpuTracker::for_track(&track).is_none());
     track.dolby_vision_profile = Some(5);
@@ -1048,4 +1092,28 @@ fn a_two_layer_access_unit_loses_its_second_layer() {
     // The broken one is left out.
     let one = SingleLayer::default().access_unit(&nals);
     assert_eq!(one, [picture.to_vec(), hex(P7_MEL_AS_81)]);
+}
+
+#[test]
+fn damaged_side_data_does_not_panic() {
+    for (what, nal) in [
+        ("profile 5", hex(P5_LIBDOVI)),
+        ("profile 5 with curves", p5_reshaping_nal()),
+        ("profile 7", hex(P7_MEL)),
+        ("profile 8.1", hex(P81_LIBDOVI)),
+    ] {
+        crate::robust::hammer(what, &nal, |bytes| {
+            let mut parser = RpuParser::new();
+            let _ = parser.to_profile81(&bytes);
+            let Ok(rpu) = parser.parse(&bytes) else {
+                return false;
+            };
+            let reshape = rpu.reshape();
+            for v in [0.0, 0.3, 0.9999, 1.0, f32::NAN] {
+                let _ = reshape.apply([v; 3]);
+            }
+            let _ = (reshape.peak_nits(), reshape.hdr_metadata());
+            true
+        });
+    }
 }

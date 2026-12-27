@@ -84,7 +84,9 @@ pub(super) fn called(words: &str, forgiving: bool) -> Vec<(f32, Person)> {
         }
     }
     who.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-    who.dedup_by_key(|w| w.1);
+    // Once each, by the nearest of the names they go by.
+    let mut there = std::collections::HashSet::new();
+    who.retain(|w| there.insert(w.1));
     who.truncate(3);
     who
 }
@@ -199,7 +201,11 @@ fn family(surname: &str) -> Vec<Person> {
         .people
         .iter()
         .filter(|(name, _)| name.ends_with(&end))
-        .map(|(_, p)| (Person(p), Person(p).titles()))
+        .map(|(_, p)| Person(p))
+        // (Once each: some go by several names.)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|p| (p, p.titles()))
         .collect();
     of.sort_by_key(|(_, titles)| std::cmp::Reverse(titles.len()));
     of.truncate(12);
@@ -238,7 +244,15 @@ impl Atlas {
             .max_by(|x, y| self.known_person(*x).total_cmp(&self.known_person(*y)))
     }
 }
-/// The person a title page names, when the index has them.
+/// The best-known person of this name, when the index has one.
 pub(crate) fn person_named(name: &str) -> Option<Person> {
     atlas().person_named(name)
+}
+/// The person of this name who made `m`: who the index itself lists for it comes before a
+/// better-known namesake (there are two Steve McQueens).
+pub(crate) fn person_of(m: &Media, name: &str) -> Option<Person> {
+    let folded = fold(name);
+    let own = title_of(m).map(Title::people).unwrap_or_default();
+    let own = own.into_iter().find(|p| fold(p.name()) == folded);
+    own.or_else(|| person_named(name))
 }

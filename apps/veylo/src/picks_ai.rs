@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ort::{session::Session, value::Tensor};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -30,14 +30,21 @@ const HEAD_TOKENS: usize = 32;
 const MAX_ENTRIES: usize = 4096;
 /// Typed queries kept beside the pinned mood anchors.
 const MAX_QUERIES: usize = 256;
-const SAVE_EVERY: Duration = Duration::from_secs(10);
+/// The store is a file of up to 5 MB, written whole: once nothing new has come for so long, and
+/// in a run without an end now and then.
+const SAVE_QUIET: Duration = Duration::from_secs(15);
+const SAVE_MOST: Duration = Duration::from_secs(120);
+/// The model (some 70 MB in memory) goes after so long without work.
+const IDLE: Duration = Duration::from_secs(60);
 const CACHE_FILE: &str = "picks-embeddings-v1.json";
+/// Shared: what is asked for all the time is not copied each time.
+pub type Vector = Arc<[f32]>;
 
 /// What the embedding store may hold. Titles are the bulk and are evicted by recency of use;
 /// queries (mood anchors and what was typed) live in a map of their own, so a long run of
 /// titles can never push a mood anchor out.
 struct Stored {
-    vector: Vec<f32>,
+    vector: Vector,
     used: AtomicU64,
 }
 /// Logical clock for recency: higher is more recently stored or looked up.
@@ -55,7 +62,7 @@ impl Cache {
     fn is_query(key: &str) -> bool {
         key.contains("-q-")
     }
-    fn get(&self, key: &str) -> Option<&Vec<f32>> {
+    fn get(&self, key: &str) -> Option<&Vector> {
         let found = if Self::is_query(key) {
             self.queries.get(key)
         } else {
@@ -74,7 +81,7 @@ impl Cache {
             self.map.contains_key(key)
         }
     }
-    fn insert(&mut self, key: String, vector: Vec<f32>) {
+    fn insert(&mut self, key: String, vector: Vector) {
         let stored = Stored {
             vector,
             used: AtomicU64::new(tick()),
@@ -107,24 +114,29 @@ impl Cache {
             }
         }
     }
-    /// Keys of a store, least recently used first.
-    fn order(map: &BTreeMap<String, Stored>) -> Vec<&String> {
-        let mut keys: Vec<(&String, u64)> = map
-            .iter()
-            .map(|(k, s)| (k, s.used.load(Ordering::Relaxed)))
-            .collect();
-        keys.sort_by_key(|(_, used)| *used);
-        keys.into_iter().map(|(k, _)| k).collect()
-    }
-    fn encode(&self) -> Value {
-        let packed = |map: &BTreeMap<String, Stored>| -> BTreeMap<String, String> {
-            map.iter()
-                .map(|(k, s)| (k.clone(), pack(&s.vector)))
+    /// Titles and queries, each the least recently used first: what a save writes, taken in a
+    /// moment so that nobody waits for the writing.
+    fn copy(&self) -> [Vec<(String, Vector)>; 2] {
+        [&self.map, &self.queries].map(|map| {
+            let mut all: Vec<(u64, &String, &Vector)> = map
+                .iter()
+                .map(|(k, s)| (s.used.load(Ordering::Relaxed), k, &s.vector))
+                .collect();
+            all.sort_by_key(|(used, ..)| *used);
+            all.into_iter()
+                .map(|(_, k, v)| (k.clone(), v.clone()))
                 .collect()
-        };
-        json!({"version": MODEL_VERSION, "entries": packed(&self.map), "order": Self::order(&self.map),
-            "queries": packed(&self.queries), "query_order": Self::order(&self.queries)})
+        })
     }
+}
+fn encode([titles, queries]: &[Vec<(String, Vector)>; 2]) -> String {
+    let packed = |list: &[(String, Vector)]| -> BTreeMap<String, String> {
+        list.iter().map(|(k, v)| (k.clone(), pack(v))).collect()
+    };
+    let order = |list: &[(String, Vector)]| list.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    json!({"version": MODEL_VERSION, "entries": packed(titles), "order": order(titles),
+        "queries": packed(queries), "query_order": order(queries)})
+    .to_string()
 }
 /// The mood words are pinned: the brain's anchors must survive any amount of titles and typed queries.
 fn pinned(key: &str) -> bool {
@@ -161,6 +173,9 @@ static CACHE: OnceLock<RwLock<Cache>> = OnceLock::new();
 static SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
 static SAVE_RUNNING: AtomicBool = AtomicBool::new(false);
 static EMBEDDER: Mutex<Option<Result<Embedder, String>>> = Mutex::new(None);
+/// When the model last worked, and whether something waits to let it go.
+static WORKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static LETTING_GO: AtomicBool = AtomicBool::new(false);
 
 /// The one ONNX Runtime environment a process may build; sessions hold it too.
 static ENVIRONMENT: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
@@ -196,17 +211,9 @@ fn ensure_cache() {
         #[cfg(not(test))]
         {
             let loaded = read_cache(&backend::backend_data_dir().join(CACHE_FILE));
-            // Oldest first, so the saved recency carries over.
+            // (Nothing can have come before it: whoever embeds has asked for this first.)
             if let Ok(mut c) = cache().write() {
-                for store in [&loaded.map, &loaded.queries] {
-                    for key in Cache::order(store) {
-                        if let Some(s) = store.get(key) {
-                            if !c.contains_key(key) {
-                                c.insert(key.clone(), s.vector.clone());
-                            }
-                        }
-                    }
-                }
+                *c = loaded;
             }
         }
     });
@@ -222,18 +229,23 @@ fn query_key(text: &str) -> String {
 }
 
 /// A short description (a mood) in the titles' space, if already embedded.
-pub fn query_embedding(text: &str) -> Option<Vec<f32>> {
+pub fn query_embedding(text: &str) -> Option<Vector> {
     ensure_cache();
     cache().read().ok()?.get(&query_key(text)).cloned()
 }
 
 /// Every title embedding kept, for fitting the brain's projection (queries left out).
-pub fn all_embeddings() -> Vec<Vec<f32>> {
+pub fn all_embeddings() -> Vec<Vector> {
     ensure_cache();
     cache()
         .read()
         .map(|c| c.map.values().map(|s| s.vector.clone()).collect())
         .unwrap_or_default()
+}
+/// How many those are.
+pub fn embedded() -> usize {
+    ensure_cache();
+    cache().read().map_or(0, |c| c.map.len())
 }
 
 /// The text a title is embedded from. No genres: they are separate taste features, and leaving
@@ -269,7 +281,7 @@ impl Parts {
 }
 
 /// The title's embedding, if computed.
-pub fn embedding(m: &Media) -> Option<Vec<f32>> {
+pub fn embedding(m: &Media) -> Option<Vector> {
     ensure_cache();
     let key = text_key(m)?;
     cache().read().ok()?.get(&key).cloned()
@@ -306,11 +318,11 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[cfg(test)]
-pub(crate) fn cache_test_embedding(media: &Media, vector: Vec<f32>) {
+pub(crate) fn cache_test_embedding(media: &Media, vector: impl Into<Vector>) {
     cache()
         .write()
         .unwrap()
-        .insert(Parts::new(media).unwrap().key(), vector);
+        .insert(Parts::new(media).unwrap().key(), vector.into());
 }
 
 pub fn failed() -> bool {
@@ -331,7 +343,7 @@ const RUNTIME_LIBRARY: &str = if cfg!(windows) {
 /// or in the bundle's Resources inside Veylo.app (tools/build-macos.sh).
 #[cfg(not(target_os = "android"))]
 #[cfg_attr(test, allow(dead_code))]
-pub fn desktop_assets() -> Result<PathBuf> {
+fn desktop_assets() -> Result<PathBuf> {
     let exe_dir = std::env::current_exe()?
         .parent()
         .ok_or_else(|| anyhow!("Executable directory"))?
@@ -344,17 +356,6 @@ pub fn desktop_assets() -> Result<PathBuf> {
         }
     }
     Ok(beside)
-}
-
-/// The model, tokenizer and runtime the app would load (self-test).
-#[cfg(not(target_os = "android"))]
-pub fn asset_files() -> Result<Vec<PathBuf>> {
-    let (dir, runtime) = paths()?;
-    Ok(vec![
-        dir.join("model.onnx"),
-        dir.join("tokenizer.json"),
-        runtime,
-    ])
 }
 
 fn paths() -> Result<(PathBuf, PathBuf)> {
@@ -394,6 +395,46 @@ fn paths() -> Result<(PathBuf, PathBuf)> {
     {
         let dir = desktop_assets()?;
         Ok((dir.clone(), dir.join("runtime").join(RUNTIME_LIBRARY)))
+    }
+}
+
+/// Where Android's copy of the model and its runtime goes: a folder named by what they are, which
+/// an update that brings the same ones finds again.
+#[cfg(any(target_os = "android", test))]
+pub fn folder_name() -> String {
+    let pins = include_str!("../../../tools/picks-ai/pins.json");
+    format!(
+        "{FOLDER}{}",
+        &crate::hex(&Sha256::digest(pins.as_bytes()))[..12]
+    )
+}
+#[cfg(any(target_os = "android", test))]
+const FOLDER: &str = "picks-ai-";
+/// Puts these files into `root/name`, those that are not there already.
+#[cfg(any(target_os = "android", test))]
+pub fn unpack_files(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Result<PathBuf> {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir)?;
+    for (name, data) in files {
+        let path = dir.join(name);
+        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) {
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+            std::io::Write::write_all(&mut tmp, data)?;
+            tmp.persist(&path)?;
+        }
+    }
+    Ok(dir)
+}
+/// Removes the copies that other versions left: each release unpacked its own 60 to 70 MB, and
+/// nothing ever took one away.
+#[cfg(any(target_os = "android", test))]
+pub fn remove_other_folders(root: &Path, name: &str) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let found = entry.file_name();
+        let found = found.to_string_lossy();
+        if found.starts_with(FOLDER) && found != name {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -547,58 +588,79 @@ fn register_shutdown() {
     });
 }
 
+/// The store as it is saved, each vector unpacked as it is read: the text is a third larger than
+/// what it says, and is not to stand in memory three times over.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Saved {
+    version: String,
+    entries: BTreeMap<String, Packed>,
+    order: Vec<String>,
+    queries: BTreeMap<String, Packed>,
+    query_order: Vec<String>,
+}
+/// (`None`: a vector that is none.)
+struct Packed(Option<Vector>);
+impl<'de> serde::Deserialize<'de> for Packed {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Packed;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a packed vector")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Packed, E> {
+                Ok(Packed(unpack(text).map(Into::into)))
+            }
+        }
+        from.deserialize_str(Text)
+    }
+}
 fn read_cache(path: &Path) -> Cache {
-    let value: Value = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
-    if value["version"] != MODEL_VERSION {
+    let text = std::fs::read(path).unwrap_or_default();
+    let saved: Saved = serde_json::from_slice(&text).unwrap_or_default();
+    if saved.version != MODEL_VERSION {
         return Cache::default();
     }
-    let vectors = |field: &str| -> BTreeMap<String, Vec<f32>> {
-        value[field]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(key, value)| Some((key.clone(), unpack(value.as_str()?)?)))
-            .collect()
-    };
-    let mut entries = vectors("entries");
+    let mut entries = saved.entries;
     // Earlier files kept queries among the titles: they move to their own map.
-    entries.extend(vectors("queries"));
+    entries.extend(saved.queries);
     let mut cache = Cache::default();
     // Saved recency first (least recent first); entries without it follow in key order.
-    for field in ["order", "query_order"] {
-        for key in value[field]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if let Some(vector) = entries.remove(key) {
-                cache.insert(key.to_owned(), vector);
-            }
+    for key in saved.order.into_iter().chain(saved.query_order) {
+        if let Some(Packed(Some(vector))) = entries.remove(&key) {
+            cache.insert(key, vector);
         }
     }
     for (key, vector) in entries {
-        cache.insert(key, vector);
+        if let Packed(Some(vector)) = vector {
+            cache.insert(key, vector);
+        }
     }
     cache
 }
 
-/// Rewriting the whole file per title is costly on flash, so one delayed atomic write covers
-/// every title embedded meanwhile. A failed save must not disable inference.
+/// The whole file is written each time, which is costly on flash: one write covers a run of titles
+/// embedded one after the other. A failed save must not disable inference.
 fn save_soon(path: PathBuf) {
     SAVE_DIRTY.store(true, Ordering::Release);
     if SAVE_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::spawn(move || loop {
-        std::thread::sleep(SAVE_EVERY);
+        let since = std::time::Instant::now();
+        loop {
+            SAVE_DIRTY.store(false, Ordering::Release);
+            std::thread::sleep(SAVE_QUIET);
+            if !SAVE_DIRTY.load(Ordering::Acquire) || since.elapsed() >= SAVE_MOST {
+                break;
+            }
+        }
         SAVE_DIRTY.store(false, Ordering::Release);
-        let serialized = cache().read().map(|c| c.encode().to_string());
-        if let Ok(serialized) = serialized {
-            let _ = backend::write_private_file(&path, serialized.as_bytes());
+        // (Taken first, written out after: an embedding that is ready does not wait for that.)
+        let copy = cache().read().map(|c| c.copy());
+        if let Ok(copy) = copy {
+            let _ = backend::write_private_file(&path, encode(&copy).as_bytes());
         }
         if !SAVE_DIRTY.load(Ordering::Acquire) {
             SAVE_RUNNING.store(false, Ordering::Release);
@@ -631,6 +693,9 @@ async fn with_embedder<T: Send + 'static>(
                         .map_err(|e| e.to_string()),
                 );
             }
+            if let Ok(mut worked) = WORKED.lock() {
+                *worked = Some(std::time::Instant::now());
+            }
             let embedder = match state.as_mut().unwrap() {
                 Ok(embedder) => embedder,
                 // Only an unusable runtime is reported to the UI; one bad title is skipped.
@@ -641,24 +706,49 @@ async fn with_embedder<T: Send + 'static>(
                     return Err(anyhow!(error.clone()));
                 }
             };
-            work(embedder, dir.join(CACHE_FILE))
+            let done = work(embedder, dir.join(CACHE_FILE));
+            drop(state);
+            let_go_soon();
+            done
         })
         .await
         .map_err(|_| anyhow!("Inference worker stopped"))?
     })
     .await?
 }
+/// Lets the model go (its runtime stays): some 70 MB nobody needs between two batches, least of
+/// all while a film plays. One that could not be opened stays known as that.
+fn let_go() {
+    if let Ok(mut state) = EMBEDDER.lock() {
+        if matches!(*state, Some(Ok(_))) {
+            *state = None;
+        }
+    }
+}
+fn let_go_soon() {
+    if LETTING_GO.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(IDLE);
+        let idle = WORKED
+            .lock()
+            .map(|w| w.is_none_or(|at| at.elapsed() >= IDLE));
+        if idle.unwrap_or(true) {
+            LETTING_GO.store(false, Ordering::Release);
+            let_go();
+            break;
+        }
+    });
+}
 
-/// Embed a title (from verification and prefetch); cached titles never rerun.
-pub async fn embed(m: &Media) -> Result<()> {
+/// Embed a title; one that is embedded never runs again. (Whoever calls it has asked what is
+/// missing first, which reads the store: see [`missing`].)
+async fn embed(m: &Media) -> Result<()> {
     let Some(parts) = Parts::new(m) else {
         return Ok(());
     };
     let id = parts.key();
-    ensure_cache();
-    if cache().read().ok().is_some_and(|c| c.contains_key(&id)) {
-        return Ok(());
-    }
     with_embedder(move |embedder, cache_path| {
         if cache()
             .read()
@@ -667,7 +757,7 @@ pub async fn embed(m: &Media) -> Result<()> {
         {
             return Ok(());
         }
-        let vector = embedder.embed(&parts)?;
+        let vector: Vector = embedder.embed(&parts)?.into();
         cache()
             .write()
             .map_err(|_| anyhow!("Embedding cache lock"))?
@@ -697,34 +787,61 @@ pub fn missing<'a>(
         .collect()
 }
 
-/// Nothing is embedded in the background while something plays: the processor is the player's.
+/// Nothing is embedded in the background while something plays: the processor is the player's,
+/// and so is the memory the model takes.
 static HOLD: AtomicBool = AtomicBool::new(false);
 pub fn hold(on: bool) {
-    HOLD.store(on, Ordering::Relaxed);
+    if HOLD.swap(on, Ordering::Relaxed) != on && on {
+        std::thread::spawn(let_go);
+    }
+}
+async fn unless_held() {
+    while HOLD.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 /// Embed what is missing among `titles`, behind the screen: one at a time with as long a rest
-/// after each, once Home has settled, and only so many. The next call goes on from there.
-pub async fn warm(titles: Vec<Arc<Media>>) {
-    let most = if crate::is_tv() { 32 } else { 240 };
-    tokio::time::sleep(Duration::from_secs(3)).await;
+/// after each, once Home has settled, and only so many. The next call goes on from there. Says how
+/// many it did.
+pub async fn warm(titles: Vec<Arc<Media>>, most: usize) -> usize {
+    let mut done = 0;
     let titles = tokio::task::spawn_blocking(move || missing(&titles, most)).await;
     for m in titles.unwrap_or_default() {
-        while HOLD.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
+        unless_held().await;
         if failed() {
-            return;
+            break;
         }
         let started = std::time::Instant::now();
-        let _ = embed(&m).await;
+        done += usize::from(embed(&m).await.is_ok());
         tokio::time::sleep(started.elapsed().min(Duration::from_secs(3))).await;
+    }
+    done
+}
+/// The same for the words of the moods, once ever.
+pub async fn warm_moods() {
+    for (_, phrase) in crate::brain::MOODS {
+        unless_held().await;
+        if failed() || embed_query(phrase).await.is_err() {
+            break;
+        }
+    }
+}
+/// The titles among these that somebody waits for the answer about, at most `most`, one right
+/// after the other.
+pub async fn embed_now(titles: Vec<Arc<Media>>, most: usize) {
+    let titles = tokio::task::spawn_blocking(move || missing(&titles, most)).await;
+    for m in titles.unwrap_or_default() {
+        let _ = embed(&m).await;
     }
 }
 
 /// Embed a short description (a mood word or what you typed) as a search query.
-pub async fn embed_query(text: &str) -> Result<Vec<f32>> {
-    if let Some(v) = query_embedding(text) {
+pub async fn embed_query(text: &str) -> Result<Vector> {
+    // (The store is read from the disk the first time.)
+    let words = text.to_owned();
+    let known = tokio::task::spawn_blocking(move || query_embedding(&words)).await;
+    if let Some(v) = known.ok().flatten() {
         return Ok(v);
     }
     let clean = clean(text, 300);
@@ -738,7 +855,9 @@ pub async fn embed_query(text: &str) -> Result<Vec<f32>> {
         {
             return Ok(v.clone());
         }
-        let vector = embedder.embed_text(&format!("{QUERY_PREFIX}{clean}"))?;
+        let vector: Vector = embedder
+            .embed_text(&format!("{QUERY_PREFIX}{clean}"))?
+            .into();
         cache()
             .write()
             .map_err(|_| anyhow!("Embedding cache lock"))?
@@ -952,7 +1071,7 @@ mod tests {
             let next = missing(&titles, 32);
             assert_eq!(names(&next), expect(from..to));
             for m in &next {
-                cache_test_embedding(m, unit(&vec![1.0; DIM]).unwrap());
+                cache_test_embedding(m, unit(&[1.0; DIM]).unwrap());
             }
         }
         assert!(missing(&titles, 32).is_empty());
@@ -977,14 +1096,14 @@ mod tests {
     #[test]
     fn cache_evicts_the_oldest_entry_and_keeps_order_across_save() {
         let mut cache = Cache::default();
-        let vector = unit(&vec![1.0; DIM]).unwrap();
+        let vector: Vector = unit(&[1.0; DIM]).unwrap().into();
         for i in 0..=MAX_ENTRIES {
             cache.insert(format!("k{i:05}"), vector.clone());
         }
         assert!(!cache.contains_key("k00000") && cache.contains_key(&format!("k{MAX_ENTRIES:05}")));
         let path =
             std::env::temp_dir().join(format!("veylo-embeddings-{}.json", std::process::id()));
-        std::fs::write(&path, cache.encode().to_string()).unwrap();
+        std::fs::write(&path, encode(&cache.copy())).unwrap();
         let mut loaded = read_cache(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(loaded.map.len(), MAX_ENTRIES);
@@ -993,7 +1112,7 @@ mod tests {
     }
     #[test]
     fn mood_anchors_stay_pinned_while_titles_and_typed_queries_come_and_go() {
-        let vector = unit(&vec![1.0; DIM]).unwrap();
+        let vector: Vector = unit(&[1.0; DIM]).unwrap().into();
         let mood = query_key(crate::brain::MOODS[0].1);
         let typed = |i: usize| format!("{MODEL_VERSION}-q-typed{i:05}");
         let mut cache = Cache::default();
@@ -1017,7 +1136,7 @@ mod tests {
             "veylo-embeddings-pinned-{}.json",
             std::process::id()
         ));
-        std::fs::write(&path, cache.encode().to_string()).unwrap();
+        std::fs::write(&path, encode(&cache.copy())).unwrap();
         let loaded = read_cache(&path);
         std::fs::remove_file(path).unwrap();
         assert!(
@@ -1029,7 +1148,7 @@ mod tests {
     #[test]
     fn titles_looked_up_recently_outlive_older_ones() {
         let mut cache = Cache::default();
-        let vector = unit(&vec![1.0; DIM]).unwrap();
+        let vector: Vector = unit(&[1.0; DIM]).unwrap().into();
         for i in 0..MAX_ENTRIES {
             cache.insert(format!("k{i:05}"), vector.clone());
         }
@@ -1043,7 +1162,7 @@ mod tests {
         // The recency survives a save and load.
         let path =
             std::env::temp_dir().join(format!("veylo-embeddings-lru-{}.json", std::process::id()));
-        std::fs::write(&path, cache.encode().to_string()).unwrap();
+        std::fs::write(&path, encode(&cache.copy())).unwrap();
         let mut loaded = read_cache(&path);
         std::fs::remove_file(path).unwrap();
         loaded.insert("another".into(), vector);
@@ -1070,5 +1189,60 @@ mod tests {
                 ))
             )
         );
+    }
+
+    /// Regression: on Android every release unpacked a copy of the model of its own, 60 to 70 MB,
+    /// and none was ever removed: a television that took them all held over a gigabyte of them.
+    #[test]
+    fn only_the_copy_of_the_model_in_use_stays() {
+        let root = tempfile::tempdir().unwrap();
+        for old in ["picks-ai-0.24.0", "picks-ai-0.25.1"] {
+            std::fs::create_dir(root.path().join(old)).unwrap();
+            std::fs::write(root.path().join(old).join("model.onnx"), b"old").unwrap();
+        }
+        std::fs::write(root.path().join("settings.json"), b"{}").unwrap();
+        let name = folder_name();
+        let files: [(&str, &[u8]); 2] = [("model.onnx", b"model"), ("runtime.so", b"runtime")];
+        let dir = unpack_files(root.path(), &name, &files).unwrap();
+        remove_other_folders(root.path(), &name);
+        let left = std::fs::read_dir(root.path()).unwrap().flatten();
+        let mut left: Vec<String> = left.map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [name.clone(), "settings.json".into()]);
+        // The next version finds them there: nothing is written again.
+        let when = || {
+            std::fs::metadata(dir.join("model.onnx"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        let before = when();
+        unpack_files(root.path(), &name, &files).unwrap();
+        assert_eq!(before, when());
+        assert_eq!(std::fs::read(dir.join("runtime.so")).unwrap(), b"runtime");
+    }
+    /// Regression: the ranking embedded 48 titles in one go, also while a film opened or played.
+    #[test]
+    fn nothing_is_embedded_while_a_film_plays() {
+        let titles: Vec<Arc<Media>> = (0..3)
+            .map(|i| {
+                Arc::new(fixture(
+                    &format!("Held {i}"),
+                    "2020",
+                    "A synopsis long enough to be embedded.",
+                ))
+            })
+            .collect();
+        hold(true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let warmed = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), warm(titles.clone(), 3)).await
+        });
+        hold(false);
+        assert!(warmed.is_err(), "it waits");
+        assert_eq!(missing(&titles, 3).len(), 3);
     }
 }

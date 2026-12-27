@@ -89,6 +89,17 @@ impl CurrentPicture {
     }
 }
 
+/// MaxLongTermFrameIdx: which indices a long-term reference may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LongTermLimit {
+    /// Said before the place decoding began at (a seek to an intra picture
+    /// that is no IDR): as many as the stream may have references.
+    Unknown,
+    /// "No long-term frame indices".
+    None,
+    UpTo(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct Dpb {
     pictures: Vec<DpbPicture>,
@@ -96,7 +107,7 @@ pub struct Dpb {
     max_num_ref_frames: usize,
     max_reorder: usize,
     max_frame_num: u32,
-    max_long_term_frame_idx: Option<u32>,
+    long_term: LongTermLimit,
     has_prev: bool,
     prev_poc_msb: i32,
     prev_poc_lsb: i32,
@@ -129,7 +140,7 @@ impl Dpb {
             max_num_ref_frames: 16,
             max_reorder: 16,
             max_frame_num: 16,
-            max_long_term_frame_idx: None,
+            long_term: LongTermLimit::Unknown,
             has_prev: false,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
@@ -177,7 +188,7 @@ impl Dpb {
     /// Drop all pictures and history without output (seek).
     pub fn clear(&mut self) {
         self.pictures.clear();
-        self.max_long_term_frame_idx = None;
+        self.long_term = LongTermLimit::Unknown;
         self.has_prev = false;
         self.prev_poc_msb = 0;
         self.prev_poc_lsb = 0;
@@ -242,6 +253,27 @@ impl Dpb {
         let cur = self.compute_poc(sps, sh)?;
         self.has_prev = true;
         Ok((cur, output))
+    }
+
+    /// Decoding begins at a picture that needs others (an SEI recovery point
+    /// on a P picture): `id`, a surface with anything on it, stands in for
+    /// all of them. Call after [`Self::begin_picture`]; it is never shown.
+    pub fn stand_in(&mut self, id: u32, cur: &CurrentPicture) {
+        let before = |poc: i32| poc.saturating_sub(2);
+        self.pictures.push(DpbPicture {
+            id,
+            pts_secs: f64::NAN,
+            frame_num: cur
+                .frame_num
+                .checked_sub(1)
+                .unwrap_or(self.max_frame_num - 1),
+            long_term_frame_idx: 0,
+            top_field_order_cnt: before(cur.top_field_order_cnt),
+            bottom_field_order_cnt: before(cur.bottom_field_order_cnt),
+            reference: Reference::ShortTerm,
+            needed_for_output: false,
+            non_existing: false,
+        });
     }
 
     /// 8.2.5.2: infer "non-existing" short-term frames for skipped frame_num values.
@@ -592,10 +624,14 @@ impl Dpb {
     }
 
     /// Whether `idx` is a long-term frame index the DPB currently allows
-    /// (at most MaxLongTermFrameIdx, which is "none" until MMCO 4 or a
-    /// long-term IDR sets it).
+    /// (at most MaxLongTermFrameIdx, which is "none" from an IDR on until
+    /// MMCO 4 or a long-term IDR sets it).
     fn long_term_idx_allowed(&self, idx: u32) -> bool {
-        self.max_long_term_frame_idx.is_some_and(|max| idx <= max)
+        match self.long_term {
+            LongTermLimit::Unknown => (idx as usize) < self.max_num_ref_frames,
+            LongTermLimit::None => false,
+            LongTermLimit::UpTo(max) => idx <= max,
+        }
     }
 
     /// 8.2.5.4: adaptive memory control. Returns true when the current
@@ -649,12 +685,11 @@ impl Dpb {
                     }
                 }
                 4 => {
-                    self.max_long_term_frame_idx = m.max_long_term_frame_idx_plus1.checked_sub(1);
+                    let max = m.max_long_term_frame_idx_plus1.checked_sub(1);
+                    self.long_term = max.map_or(LongTermLimit::None, LongTermLimit::UpTo);
                     for p in &mut self.pictures {
                         if p.reference == Reference::LongTerm
-                            && self
-                                .max_long_term_frame_idx
-                                .is_none_or(|max| p.long_term_frame_idx > max)
+                            && max.is_none_or(|max| p.long_term_frame_idx > max)
                         {
                             p.reference = Reference::None;
                         }
@@ -664,7 +699,7 @@ impl Dpb {
                     for p in &mut self.pictures {
                         p.reference = Reference::None;
                     }
-                    self.max_long_term_frame_idx = None;
+                    self.long_term = LongTermLimit::None;
                     current_long_term = None;
                 }
                 6 => {
@@ -710,10 +745,10 @@ impl Dpb {
             if cur.is_idr {
                 if cur.marking.long_term_reference_flag {
                     reference = Reference::LongTerm;
-                    self.max_long_term_frame_idx = Some(0);
+                    self.long_term = LongTermLimit::UpTo(0);
                 } else {
                     reference = Reference::ShortTerm;
-                    self.max_long_term_frame_idx = None;
+                    self.long_term = LongTermLimit::None;
                 }
             } else if cur.marking.adaptive_ref_pic_marking_mode_flag {
                 match self.apply_mmcos(&cur) {
@@ -1197,5 +1232,63 @@ mod tests {
                 let _ = dpb.flush();
             }
         }
+    }
+
+    /// Decoding began at an intra picture that is no IDR: which long-term
+    /// indices are allowed was said before it.
+    #[test]
+    fn long_term_references_after_a_start_in_mid_stream() {
+        let s = sps(2, 3, None);
+        let mut dpb = Dpb::new();
+        decode(&mut dpb, &s, &slice(SliceType::I, false, 3, 5, 0), 0);
+        let long_term = |index: u32, frame_num: u32| {
+            let mut sh = slice(SliceType::P, false, 2, frame_num, 0);
+            sh.dec_ref_pic_marking.adaptive_ref_pic_marking_mode_flag = true;
+            sh.dec_ref_pic_marking.mmcos = vec![Mmco {
+                op: 6,
+                long_term_frame_idx: index,
+                ..Default::default()
+            }];
+            sh
+        };
+        decode(&mut dpb, &s, &long_term(0, 6), 1);
+        let kept: Vec<_> = dpb.references().map(|p| (p.id, p.reference)).collect();
+        assert_eq!(kept, [(0, Reference::ShortTerm), (1, Reference::LongTerm)]);
+        // No more of them than the stream has references for.
+        decode(&mut dpb, &s, &long_term(3, 7), 2);
+        assert_eq!(dpb.long_term_refs().count(), 1);
+        for i in 0..20 {
+            decode(&mut dpb, &s, &long_term(i % 3, 8 + i % 8), 3 + i);
+            assert!(dpb.references().count() <= 3);
+        }
+        // From an IDR on it is known that there are none.
+        decode(&mut dpb, &s, &slice(SliceType::I, true, 3, 0, 0), 40);
+        decode(&mut dpb, &s, &long_term(0, 1), 41);
+        assert_eq!(dpb.long_term_refs().count(), 0);
+    }
+
+    /// A start at a recovery point on a P picture: something stands in for
+    /// everything it names.
+    #[test]
+    fn a_stand_in_is_named_by_the_first_picture() {
+        let s = sps(0, 3, None);
+        let mut dpb = Dpb::new();
+        let sh = slice(SliceType::P, false, 2, 0, 10);
+        let (cur, out) = dpb.begin_picture(&s, &sh).unwrap();
+        assert!(out.is_empty() && dpb.references().next().is_none());
+        dpb.stand_in(77, &cur);
+        let lists = dpb.ref_pic_lists(&cur, &sh).unwrap();
+        assert_eq!(lists[0][0].as_ref().map(|p| p.id), Some(77));
+        let mut shown: Vec<u32> = dpb.end_picture(cur, 1, 0.0).iter().map(|p| p.id).collect();
+        for i in 1..6 {
+            let sh = slice(SliceType::P, false, 2, i, 10 + 2 * i);
+            shown.extend(decode(&mut dpb, &s, &sh, 1 + i).1);
+        }
+        assert!(
+            dpb.references().all(|p| p.id != 77),
+            "it slides out like any other"
+        );
+        shown.extend(dpb.flush().iter().map(|p| p.id));
+        assert_eq!(shown, [1, 2, 3, 4, 5, 6], "and is never shown");
     }
 }

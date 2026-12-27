@@ -128,19 +128,21 @@ pub fn unavailable_reason(software_adapter: Option<&str>) -> Option<String> {
 /// The display line's words: `layer` is `None` when the picture has no layer of its own (it is
 /// then always SDR), `Some(None)` when the display under the window was not found.
 pub fn summary_words(layer: Option<Option<DisplayHdr>>) -> (String, String) {
-    const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
     match layer {
-        None => ("SDR".into(), format!("{TONE_MAPPED} on this surface.")),
-        Some(None) => ("SDR".into(), format!("{TONE_MAPPED}: the display was not found.")),
+        None => ("SDR".into(), tr!("HDR is tone-mapped for this surface.").into()),
+        Some(None) => (
+            "SDR".into(),
+            tr!("HDR videos are tone-mapped to SDR: the display was not found.").into(),
+        ),
         Some(Some(d)) if !d.hdr => (
             "SDR".into(),
-            format!("{TONE_MAPPED}. Turn on Use HDR in the Windows display settings to play them in HDR10."),
+            tr!("HDR videos are tone-mapped to SDR. Turn on Use HDR in the Windows display settings to play them in HDR10.").into(),
         ),
         Some(Some(d)) if d.peak_nits > 0.0 => (
             "HDR10".into(),
-            format!("HDR videos play in HDR10 (display peak {:.0} nits).", d.peak_nits),
+            tr!("HDR videos play in HDR10 (display peak {:.0} nits).", d.peak_nits),
         ),
-        Some(Some(_)) => ("HDR10".into(), "HDR videos play in HDR10.".into()),
+        Some(Some(_)) => ("HDR10".into(), tr!("HDR videos play in HDR10.").into()),
     }
 }
 
@@ -302,7 +304,9 @@ impl UnderLayer {
         match drawn {
             Ok(()) => {
                 core.draw = renderer.draw_info();
-                core.drawn_view = Some((size, fit));
+                // (On another virtual desktop nothing was drawn.)
+                let hidden = core.renderer.as_ref().is_some_and(D3d11Renderer::is_hidden);
+                core.drawn_view = (!hidden).then_some((size, fit));
                 Ok(())
             }
             Err(e) => Err(e.to_string()),
@@ -310,20 +314,28 @@ impl UnderLayer {
     }
 
     /// The newest decoded picture (the session's frame thread): drawn and presented here.
-    pub fn submit(&self, frame: EngineFrame) -> Shown {
+    /// `current`: whether its film is still on, asked with the layer in hand.
+    pub fn submit(&self, frame: EngineFrame, current: &dyn Fn() -> bool) -> Shown {
         if !self.usable() {
             return Shown::Refused(frame);
         }
         let fit = *self.fit.lock().unwrap_or_else(|e| e.into_inner());
         let zero_copy = matches!(frame, EngineFrame::ZeroCopy(_));
         let mut core = self.core();
+        if !current() {
+            drop(core);
+            drop(frame);
+            return Shown::Kept;
+        }
         if let Err(e) = Self::make_renderer(&mut core) {
             drop(core);
             self.fail(&e);
             return Shown::Refused(frame);
         }
         let Some(size) = client_size(core.hwnd) else {
-            // Minimised: kept for the redraw when the window is back.
+            // Minimised: kept for the redraw when the window is back, which has the size and the
+            // fit it had.
+            core.drawn_view = None;
             let old = core.frame.replace(frame);
             drop(core);
             drop(old);
@@ -342,20 +354,21 @@ impl UnderLayer {
                 core.failures = 0;
                 core.texture_failures = 0;
                 let old = core.frame.replace(frame);
+                // (With the lock: a film that ends now takes it back.)
+                let first = !self.showing.swap(true, Ordering::AcqRel);
                 drop(core);
                 // Outside the lock: a decoder texture goes back to its pool here.
                 drop(old);
-                let first = !self.showing.swap(true, Ordering::AcqRel);
                 Shown::Drawn { first, zero_copy }
             }
             Err(e) if zero_copy => {
-                // A texture of a device that was lost meanwhile is expected once (the decoder
-                // is rebuilding); textures that never draw are a driver's refusal.
-                let device_changed = core
-                    .renderer
-                    .as_mut()
-                    .is_some_and(D3d11Renderer::take_redraw_request);
-                if !device_changed {
+                // Pictures of a device that was lost meanwhile are still on their way (the decoder
+                // is rebuilding); textures of this one that never draw are a driver's refusal.
+                let ours = core.renderer.as_ref().is_some_and(|r| match &frame {
+                    EngineFrame::ZeroCopy(f) => r.shares_device_with(f),
+                    EngineFrame::Cpu(_) => false,
+                });
+                if ours {
                     core.texture_failures += 1;
                     if core.texture_failures == 2 {
                         eprintln!(
@@ -367,6 +380,16 @@ impl UnderLayer {
                 }
                 drop(core);
                 drop(frame);
+                Shown::Skipped { zero_copy }
+            }
+            Err(_)
+                if core
+                    .renderer
+                    .as_ref()
+                    .is_some_and(D3d11Renderer::waits_for_driver) =>
+            {
+                // It is back in a few seconds, or another device takes its place then.
+                drop(core);
                 Shown::Skipped { zero_copy }
             }
             Err(e) => {
@@ -445,10 +468,15 @@ impl UnderLayer {
     /// The Settings screen's display line (name, about): what the display under the window
     /// does with HDR now.
     pub fn display_summary(&self) -> (String, String) {
-        let display = self
-            .usable()
-            .then(|| veylo_player::render::d3d11::window_display(self.hwnd as *mut c_void));
-        summary_words(display)
+        summary_words(self.display())
+    }
+    /// The display under the window, if the layer can be used at all.
+    fn display(&self) -> Option<Option<DisplayHdr>> {
+        self.usable()
+            .then(|| veylo_player::render::d3d11::window_display(self.hwnd as *mut c_void))
+    }
+    pub fn shows_hdr(&self) -> bool {
+        self.display().flatten().is_some_and(|d| d.hdr)
     }
 
     /// The layer's picture as RGBA8 (the picture test: a screenshot of the interface does not
@@ -480,9 +508,9 @@ impl UnderLayer {
     /// A session closed, or a new one is starting: the held picture goes (and with it its
     /// decoder texture), and the layer itself a little later unless pictures come again.
     pub fn end_session(self: &Arc<Self>) {
-        self.showing.store(false, Ordering::Release);
         let (old, session) = {
             let mut core = self.core();
+            self.showing.store(false, Ordering::Release);
             core.session += 1;
             core.hdr_asked = None;
             core.drawn_view = None;
@@ -491,9 +519,13 @@ impl UnderLayer {
             if let Some(renderer) = core.renderer.as_mut() {
                 renderer.release_textures();
             }
-            // A layer that failed in one session gets another chance in the next.
+            // A layer that failed in one session gets another chance in the next, and so do the
+            // decoder's own textures.
             if self.failed.load(Ordering::Acquire) && core.strikes < MAX_STRIKES {
                 self.failed.store(false, Ordering::Release);
+            }
+            if self.usable() {
+                core.texture_failures = 0;
                 d3d11_windows::set_texture_sink(true);
             }
             (core.frame.take(), core.session)

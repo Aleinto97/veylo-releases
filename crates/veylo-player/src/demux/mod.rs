@@ -4,7 +4,8 @@
 //!   and fragmented MP4 / CMAF (`moof`), including init + media segment pairs.
 //! - [`mkv::MkvDemuxer`]: Matroska / WebM (EBML).
 //! - [`ts::TsDemuxer`]: MPEG-2 Transport Stream (`.ts`, `.m2ts`).
-//! - [`hls::HlsDemuxer`]: HLS playlists (`.m3u8`) of MPEG-TS or fMP4 segments.
+//! - [`hls`] and [`dash`]: films in segments (`.m3u8`, `.mpd`), played by
+//!   [`SegmentedDemuxer`].
 //!
 //! [`open_file`] picks the reader from the file's magic bytes, falling back to
 //! the extension. [`open_url`] does the same over HTTP/HTTPS Range requests
@@ -30,24 +31,45 @@ pub mod dash_mpd;
 pub mod dovi_probe;
 pub mod dual;
 pub mod flv;
+mod forward;
 pub mod hls;
 pub mod keys;
+mod loader;
 pub mod mkv;
 pub mod mp4;
 mod packed;
-mod prefetch;
+mod quality;
+mod segmented;
 pub mod ts;
 pub mod wav;
 
 pub use dual::DualSourceDemuxer;
+pub use loader::Reserve;
+pub use quality::StreamHints;
+pub use segmented::SegmentedDemuxer;
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::io::http::{open_http_source, HttpSource};
-use crate::io::{CancelToken, HttpConfig, HttpStatsHandle};
-use crate::{ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
+use crate::io::{Cookies, HttpConfig, HttpStatsHandle};
+use crate::{ChapterInfo, ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
+
+/// Bytes in memory that others hold too, read like a file.
+pub(crate) type Shared = std::io::Cursor<SharedBytes>;
+
+pub(crate) struct SharedBytes(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(crate) fn shared(bytes: std::sync::Arc<Vec<u8>>) -> Shared {
+    std::io::Cursor::new(SharedBytes(bytes))
+}
 
 /// `remaining` bytes of a source, at most `cap`. The minimum is taken in
 /// 64 bits: a `remaining as usize` first would lose everything above 4 GiB
@@ -142,10 +164,10 @@ pub(crate) fn looks_like_dash(head: &[u8]) -> bool {
         || (trimmed.starts_with("<?xml") && (trimmed.contains("<MPD") || trimmed.contains(":MPD")))
 }
 
-/// Sync bytes every 188 bytes (offsets 0, 188, 376), or every 192 bytes
-/// after a 4-byte timecode (BDAV / M2TS).
+/// Sync bytes every 188 bytes (offsets 0, 188, 376), or at the distance of
+/// one of the other [`ts::PACKET_LAYOUTS`].
 fn looks_like_ts(head: &[u8]) -> bool {
-    [(0usize, 188usize), (4, 192)].iter().any(|&(first, size)| {
+    ts::PACKET_LAYOUTS.iter().any(|&(size, first)| {
         let at: Vec<usize> = (0..3)
             .map(|k| first + k * size)
             .take_while(|&i| i < head.len())
@@ -194,10 +216,10 @@ pub fn open_file(path: &Path) -> Result<Box<dyn Demuxer>> {
         ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open(path)?)),
         ContainerFormat::Matroska => Ok(Box::new(mkv::MkvDemuxer::open(path)?)),
         ContainerFormat::MpegTs => Ok(Box::new(ts::TsDemuxer::open(path)?)),
-        ContainerFormat::Hls => Ok(Box::new(hls::HlsDemuxer::open_file(path)?)),
+        ContainerFormat::Hls => Ok(Box::new(hls::open_file(path)?)),
         ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open(path)?)),
         ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open(path)?)),
-        ContainerFormat::Dash => Ok(Box::new(dash::DashDemuxer::open_file(path)?)),
+        ContainerFormat::Dash => Ok(Box::new(dash::open_file(path)?)),
     }
 }
 
@@ -217,17 +239,98 @@ fn sniff_format(
         .ok_or_else(|| PlayerError::Demux(format!("unrecognised container from {label}")))
 }
 
+/// How the bytes of a source can be got at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Any of them, each at its own cost.
+    Anywhere,
+    /// From front to back alone (a server without byte ranges): what lies
+    /// further on costs all that lies before it. With the length, where the
+    /// server states one.
+    FrontToBack(Option<u64>),
+}
+
+/// The length taken for a source whose length nobody states: its end shows
+/// itself when it comes.
+const ENDLESS: u64 = i64::MAX as u64;
+
+/// A film that begins later than this, in seconds, was cut out of another or
+/// carries a broadcaster's clock: its times are counted from its beginning.
+const FAR_START_SECS: f64 = 5.0;
+
+/// Whether a read failed because nothing is left.
+fn is_eof(e: &PlayerError) -> bool {
+    matches!(e, PlayerError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+/// The chapters of a film whose times are counted from `start` on.
+fn chapters_from(mut chapters: Vec<ChapterInfo>, start: f64) -> Vec<ChapterInfo> {
+    // (Those of a part that all lie before it count from its beginning.)
+    if start <= 0.0 || chapters.iter().all(|c| c.start_secs < start) {
+        return chapters;
+    }
+    for c in &mut chapters {
+        c.start_secs -= start;
+        c.end_secs = c.end_secs.map(|e| e - start);
+    }
+    let next: Vec<f64> = chapters.iter().skip(1).map(|c| c.start_secs).collect();
+    let mut next = next.into_iter().map(Some).chain([None]);
+    chapters.retain(|c| {
+        let end = c.end_secs.or(next.next().flatten());
+        end.is_none_or(|e| e > 0.0)
+    });
+    for c in &mut chapters {
+        c.start_secs = c.start_secs.max(0.0);
+    }
+    chapters
+}
+
+impl Access {
+    /// The length of `reader`, which is left at its start ([`ENDLESS`] when
+    /// it is not known).
+    fn length(self, reader: &mut dyn ReadSeek) -> std::io::Result<u64> {
+        let len = match self {
+            Self::Anywhere => reader.seek(SeekFrom::End(0))?,
+            Self::FrontToBack(len) => len.unwrap_or(ENDLESS),
+        };
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(len)
+    }
+}
+
 /// Opens a byte source as `format`.
-fn open_format(reader: Box<dyn ReadSeek>, format: ContainerFormat) -> Result<Box<dyn Demuxer>> {
+fn open_format(
+    reader: Box<dyn ReadSeek>,
+    format: ContainerFormat,
+    access: Access,
+) -> Result<Box<dyn Demuxer>> {
+    // Without an index at its front such a source is sought by reading on.
+    let sought = |d: Box<dyn Demuxer>| match access {
+        Access::Anywhere => d,
+        Access::FrontToBack(len) => Box::new(forward::Forward::new(d, len.is_some())),
+    };
     match format {
-        ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open_reader(reader)?)),
-        ContainerFormat::Matroska => Ok(Box::new(mkv::MkvDemuxer::open_reader(reader)?)),
-        ContainerFormat::MpegTs => Ok(Box::new(ts::TsDemuxer::open_reader(reader)?)),
+        ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open_with(reader, access)?)),
+        ContainerFormat::Matroska => {
+            let d = mkv::MkvDemuxer::open_with(reader, access)?;
+            Ok(if d.has_index() {
+                Box::new(d)
+            } else {
+                sought(Box::new(d))
+            })
+        }
+        ContainerFormat::MpegTs => {
+            let d = ts::TsDemuxer::open_with(reader, access)?;
+            Ok(sought(Box::new(d)))
+        }
         ContainerFormat::Hls => Err(PlayerError::Demux(
             "HLS playlists must be opened from a URL or file path".into(),
         )),
-        ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open_reader(reader)?)),
-        ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open_reader(reader)?)),
+        ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open_with(reader, access)?)),
+        ContainerFormat::Flv => {
+            let d = flv::FlvDemuxer::open_with(reader, access)?;
+            Ok(sought(Box::new(d)))
+        }
         ContainerFormat::Dash => Err(PlayerError::Demux(
             "DASH manifests must be opened from a URL or file path".into(),
         )),
@@ -242,7 +345,7 @@ fn open_detected(
     label: &str,
 ) -> Result<Box<dyn Demuxer>> {
     let format = sniff_format(&mut *reader, hint, label)?;
-    open_format(reader, format)
+    open_format(reader, format, Access::Anywhere)
 }
 
 /// Opens a demuxer over an arbitrary seekable byte source, detected by magic bytes.
@@ -275,22 +378,22 @@ pub(crate) fn open_http(
     url: &str,
     config: HttpConfig,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    let hint = url::Url::parse(url)
-        .ok()
-        .and_then(|u| format_from_extension(Path::new(u.path())));
-    let headers = config.headers.clone();
-    let cancel = config.cancel.clone();
+    // (An add-on's link may say nothing of it, the address it leads to does.)
+    let ending = |link: &str| {
+        let at = url::Url::parse(link).ok()?;
+        format_from_extension(Path::new(at.path()))
+    };
+    let hint = ending(url).or_else(|| config.start_at.as_deref().and_then(ending));
     if hint == Some(ContainerFormat::Hls) {
-        let d = hls::HlsDemuxer::open_url_with(url, &headers, cancel)?;
-        return Ok((Box::new(d), None));
+        return Ok((Box::new(hls::open_url(url, &config)?), None));
     }
     if hint == Some(ContainerFormat::Dash) {
-        let d = dash::DashDemuxer::open_url_with(url, &headers, cancel)?;
-        return Ok((Box::new(d), None));
+        return Ok((Box::new(dash::open_url(url, &config)?), None));
     }
     // Configured credentials stay scoped to the link they were given for,
     // wherever its redirects lead.
     let origin = url::Url::parse(url).map_err(|_| PlayerError::Network("invalid URL".into()))?;
+    let kept = config.clone();
     match open_http_source(url, config)? {
         HttpSource::Ranged(mut reader) => {
             let stats = reader.stats_handle();
@@ -301,11 +404,11 @@ pub(crate) fn open_http(
                     // A manifest is small: read it from the reader.
                     let text = read_manifest(&mut reader, &label)?;
                     // Relative URIs resolve against where the redirects led.
-                    let base = reader.final_url();
+                    let found = (reader.final_url(), reader.cookies());
                     drop(reader);
-                    open_manifest(format, base, &origin, &headers, cancel, &text)
+                    open_manifest(format, found, &origin, &kept, &text)
                 }
-                _ => Ok((open_format(reader, format)?, Some(stats))),
+                _ => Ok((open_format(reader, format, Access::Anywhere)?, Some(stats))),
             }
         }
         HttpSource::Sequential(mut reader) => {
@@ -319,11 +422,14 @@ pub(crate) fn open_http(
             match format {
                 ContainerFormat::Hls | ContainerFormat::Dash => {
                     let text = read_manifest(&mut reader, &label)?;
-                    let base = reader.final_url();
+                    let found = (reader.final_url(), reader.cookies());
                     drop(reader);
-                    open_manifest(format, base, &origin, &headers, cancel, &text)
+                    open_manifest(format, found, &origin, &kept, &text)
                 }
-                _ => Ok((open_format(Box::new(reader), format)?, None)),
+                _ => {
+                    let access = Access::FrontToBack(reader.content_length());
+                    Ok((open_format(Box::new(reader), format, access)?, None))
+                }
             }
         }
     }
@@ -344,30 +450,39 @@ fn read_manifest(reader: &mut dyn ReadSeek, label: &str) -> Result<String> {
             "manifest from {label} is too large"
         )));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| PlayerError::Demux(format!("manifest from {label} is not UTF-8 text")))
+    manifest_text(bytes, MAX_MANIFEST_BYTES)
+}
+
+/// A playlist or manifest as text: inflated, when a server compresses it
+/// unasked, and whatever alphabet its titles are in (only tags and URIs
+/// matter).
+fn manifest_text(bytes: Vec<u8>, limit: u64) -> Result<String> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let bytes = veylo_http::packed::Packed::from_kept(bytes).open(limit);
+    let bytes =
+        bytes.ok_or_else(|| PlayerError::Demux("a damaged or oversized playlist".into()))?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 /// Opens an HLS playlist or DASH manifest already downloaded from `base`,
-/// where the redirects of the link on `origin` ended.
+/// where the redirects of the link on `origin` ended, and whose servers set
+/// `cookies`.
 fn open_manifest(
     format: ContainerFormat,
-    base: url::Url,
+    (base, cookies): (url::Url, Cookies),
     origin: &url::Url,
-    headers: &[(String, String)],
-    cancel: Option<CancelToken>,
+    config: &HttpConfig,
     text: &str,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    let d: Box<dyn Demuxer> = if format == ContainerFormat::Hls {
-        Box::new(hls::HlsDemuxer::open_url_text(
-            base, origin, headers, cancel, text,
-        )?)
+    let d = if format == ContainerFormat::Hls {
+        hls::open_url_text(base, origin, cookies, config, text)?
     } else {
-        Box::new(dash::DashDemuxer::open_url_text(
-            base, origin, headers, cancel, text,
-        )?)
+        dash::open_url_text(base, origin, cookies, config, text)?
     };
-    Ok((d, None))
+    Ok((Box::new(d), None))
 }
 
 fn has_scheme(source: &str, scheme: &str) -> bool {
@@ -426,6 +541,12 @@ pub(crate) fn dovi_profile(record: &[u8]) -> Option<u8> {
     record.get(2).map(|b| (b >> 1) & 0x7F)
 }
 
+/// What the base layer is without Dolby Vision, from the same record body
+/// (`dv_bl_signal_compatibility_id`, the four bits after the layers).
+pub(crate) fn dovi_base(record: &[u8]) -> Option<u8> {
+    record.get(4).map(|b| b >> 4)
+}
+
 /// Video codec and Dolby Vision profile of one RFC 6381 codec string
 /// naming a Dolby Vision sample entry (`dvh1.05.06`: profile 5, level 6;
 /// `dav1.10.09`; `dvav.09.05`). Dolby Vision plays through its base layer,
@@ -472,14 +593,22 @@ pub(crate) fn reduce_ratio(num: u64, den: u64) -> (u32, u32) {
     (n.max(1) as u32, d.max(1) as u32)
 }
 
-/// NAL length prefix size from an `avcC` record (defaults to 4).
+/// NAL length prefix size from an `avcC` record: 4 without one, 0 (start
+/// codes) where Annex B parameter sets stand in its place.
 pub(crate) fn avcc_nal_length_size(avcc: &[u8]) -> u8 {
-    avcc.get(4).map_or(4, |b| (b & 0x03) + 1)
+    record_length_size(avcc, 4)
 }
 
-/// NAL length prefix size from an `hvcC` record (defaults to 4).
+/// NAL length prefix size from an `hvcC` record, likewise.
 pub(crate) fn hvcc_nal_length_size(hvcc: &[u8]) -> u8 {
-    hvcc.get(21).map_or(4, |b| (b & 0x03) + 1)
+    record_length_size(hvcc, 21)
+}
+
+fn record_length_size(record: &[u8], at: usize) -> u8 {
+    if crate::bitstream::looks_like_annexb(record) {
+        return 0;
+    }
+    record.get(at).map_or(4, |b| (b & 0x03) + 1)
 }
 
 /// Parsed FLAC STREAMINFO essentials.
@@ -554,7 +683,14 @@ pub(crate) fn aac_config_rate_channels(asc: &[u8]) -> Option<(u32, u16)> {
     } else {
         *RATES.get(index as usize)?
     };
-    let channels = take(4) as u16;
+    // (The number of a layout, not of its channels, from 7 on; 0 leaves them to the stream.)
+    let channels = match take(4) as u16 {
+        7 | 12 | 14 => 8,
+        11 => 7,
+        13 => 24,
+        n @ 0..=6 => n,
+        _ => 0,
+    };
     Some((rate, channels))
 }
 
@@ -606,6 +742,29 @@ pub(crate) mod test_util {
     impl Seek for FailsOnce {
         fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
             self.inner.seek(to)
+        }
+    }
+
+    /// A film's pictures as a container describes them.
+    pub(crate) fn some_video() -> crate::VideoTrackInfo {
+        crate::VideoTrackInfo {
+            track_id: 1,
+            codec: crate::VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 25.0,
+            timescale: 1000,
+            duration_secs: 0.0,
+            extra_data: Vec::new(),
+            nal_length_size: 4,
+            color_space: None,
+            color_range: None,
+            transfer: None,
+            hdr_metadata: Default::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 
@@ -933,6 +1092,13 @@ mod tests {
     fn nal_length_sizes() {
         assert_eq!(avcc_nal_length_size(&[1, 0x64, 0, 0x1F, 0xFF]), 4);
         assert_eq!(avcc_nal_length_size(&[1, 0x64, 0, 0x1F, 0xFD]), 2);
+        assert_eq!(avcc_nal_length_size(&[]), 4);
+        // Annex B parameter sets, as some Matroska files have them.
+        assert_eq!(avcc_nal_length_size(&[0, 0, 0, 1, 0x67, 0x64]), 0);
+        assert_eq!(
+            hvcc_nal_length_size(&[&[0, 0, 1, 0x40][..], &[9; 30]].concat()),
+            0
+        );
         let mut hvcc = [0u8; 23];
         hvcc[21] = 0x0F;
         assert_eq!(hvcc_nal_length_size(&hvcc), 4);
@@ -1261,5 +1427,108 @@ mod http_tests {
         local.seek(0.0).unwrap();
         assert_eq!(collect(&mut *http), collect(&mut *local));
         remove(&path);
+    }
+
+    /// The packets of a film, and what is told of it.
+    fn played(d: &mut dyn Demuxer) -> Vec<(TrackKind, i64, Vec<u8>)> {
+        let mut all = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            all.push((p.kind, (p.pts_secs * 1e4).round() as i64, p.data));
+        }
+        all
+    }
+
+    /// Servers that know no byte ranges, and those that do not say how long
+    /// the film is either: every container plays from them, in one go.
+    #[test]
+    fn films_from_servers_that_only_send_them_from_the_front() {
+        use crate::io::test_server::{ServerOptions, TestServer};
+        use std::sync::atomic::Ordering;
+        let noise = "testsrc2=size=480x270:rate=25:duration=8,noise=alls=40:allf=t";
+        let sine = "sine=frequency=440:sample_rate=48000:duration=8";
+        let video = [
+            &["-f", "lavfi", "-i", noise, "-f", "lavfi", "-i", sine][..],
+            &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "28",
+                "-g",
+                "25",
+            ],
+            &["-c:a", "aac", "-shortest"],
+        ]
+        .concat();
+        for (name, more) in [
+            // Its index stands at its end, and the front says so.
+            ("front.mkv", &[][..]),
+            ("front.ts", &[]),
+            ("front.flv", &[]),
+            ("front.mp4", &["-movflags", "+faststart"]),
+            ("front_frag.mp4", &["-movflags", "frag_keyframe+empty_moov"]),
+        ] {
+            let args = [&video[..], more].concat();
+            let Some(path) = ffmpeg_sample(name, &args) else {
+                return;
+            };
+            let bytes = std::fs::read(&path).unwrap();
+            let whole = played(&mut *open_file(&path).unwrap());
+            remove(&path);
+            assert!(bytes.len() > 8 << 20, "{name}: {}", bytes.len());
+            for no_length in [false, true] {
+                let case = format!("{name}, no length: {no_length}");
+                let options = ServerOptions {
+                    ignore_ranges: true,
+                    no_length,
+                    ..ServerOptions::default()
+                };
+                let path = format!("/{name}");
+                let server = TestServer::start(vec![(&path, bytes.clone())], options);
+                let gets = || server.state.gets.load(Ordering::SeqCst);
+                // Five megabytes of what went by are all that is kept.
+                let small = || HttpConfig {
+                    block_size: 64 << 10,
+                    max_cached_blocks: 320,
+                    ..HttpConfig::default()
+                };
+                let open = || {
+                    let opened = open_http(&server.url(&path), small());
+                    opened.unwrap_or_else(|e| panic!("{case}: {e}")).0
+                };
+                assert_eq!(played(&mut *open()), whole, "{case}");
+                assert_eq!(gets(), 1, "{case}: one request from the front to the end");
+                // Ahead and back, and to the beginning.
+                let mut d = open();
+                for target in [5.5, 6.2, 2.5, 0.0] {
+                    d.seek(target).unwrap();
+                    let p = std::iter::from_fn(|| d.next_packet().unwrap());
+                    let p = { p }.find(|p| p.kind == TrackKind::Video).unwrap();
+                    assert!(p.is_keyframe, "{case}, to {target}");
+                    let key = target.floor();
+                    assert!(
+                        (p.pts_secs - key).abs() < 0.25,
+                        "{case}, to {target}: {}",
+                        p.pts_secs
+                    );
+                }
+            }
+        }
+    }
+
+    /// A film whose index stands at its end cannot be played from the front.
+    #[test]
+    fn an_index_behind_a_whole_film_is_not_gone_for() {
+        let mut head = b"\0\0\0\x10ftypisom\0\0\0\0".to_vec();
+        head.extend((200u32 << 20).to_be_bytes());
+        head.extend(b"mdat");
+        head.extend([0; 5000]);
+        let reader = || Box::new(std::io::Cursor::new(head.clone()));
+        let from_front = Access::FrontToBack(Some(201 << 20));
+        let e = open_format(reader(), ContainerFormat::Mp4, from_front)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("front to back"), "{e}");
     }
 }

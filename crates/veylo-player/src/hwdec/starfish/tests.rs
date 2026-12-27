@@ -18,6 +18,7 @@ fn track(codec: VideoCodec) -> VideoTrackInfo {
         sar: (4, 3),
         rotation_deg: 0,
         dolby_vision_profile: None,
+        dolby_vision_base: None,
     }
 }
 
@@ -39,6 +40,23 @@ fn single_layer_dolby_vision_goes_to_the_television() {
     }
     t.codec = VideoCodec::Av1;
     assert_eq!(dolby_profile(&t), None);
+}
+
+#[test]
+fn a_panel_without_dolby_vision_gets_the_base_layer() {
+    let _tv = sim::television(sim::Plan::default());
+    set_dolby_vision(false);
+    let mut t = track(VideoCodec::Hevc);
+    let mut open = |profile| {
+        t.dolby_vision_profile = Some(profile);
+        StarfishDecoder::new(&t)
+    };
+    assert_eq!(open(8).unwrap().dolby, None, "HDR10");
+    assert!(open(7).unwrap().two_layers.is_none());
+    // Nothing else shows the colours of this one.
+    assert!(matches!(open(5), Err(PlayerError::UnsupportedCodec(_))));
+    set_dolby_vision(true);
+    assert_eq!(open(8).unwrap().dolby, Some(8));
 }
 
 #[test]
@@ -165,6 +183,136 @@ fn a_minute_of_judder_is_told_from_a_hiccup() {
     }
 }
 
+/// An H.264 sequence parameter set for pictures of so many macroblocks.
+fn sps(wide: u32, high: u32) -> Vec<u8> {
+    let mut bits = String::new();
+    let ue = |v: u32| {
+        let v = format!("{:b}", v + 1);
+        format!("{}{v}", "0".repeat(v.len() - 1))
+    };
+    for fixed in [66u8, 0, 30] {
+        bits += &format!("{fixed:08b}");
+    }
+    // Its number, the frame numbers, no order counts, one reference, no gaps.
+    bits += &(ue(0) + &ue(0) + &ue(2) + &ue(1) + "0");
+    bits += &(ue(wide - 1) + &ue(high - 1));
+    // Frames only, direct inference, no cropping, nothing more; the end.
+    bits += "11001";
+    while !bits.len().is_multiple_of(8) {
+        bits.push('0');
+    }
+    let byte = |b: &[u8]| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 2).unwrap();
+    let mut out = vec![0x67];
+    out.extend(bits.as_bytes().chunks(8).map(byte));
+    out
+}
+
+#[test]
+fn another_quality_of_the_film_is_shown_at_its_own_size() {
+    let _tv = sim::television(sim::Plan::default());
+    let mut t = track(VideoCodec::H264);
+    (t.width, t.height, t.sar, t.nal_length_size) = (1280, 720, (1, 1), 0);
+    let mut d = StarfishDecoder::new(&t).unwrap();
+    let mut time = 0.0;
+    let mut key = |d: &mut StarfishDecoder, wide: u32, high: u32| {
+        let mut data = vec![0, 0, 0, 1];
+        data.extend(sps(wide, high));
+        data.extend([
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ]);
+        time += 1.0;
+        let packet = Packet {
+            track_id: 1,
+            kind: crate::TrackKind::Video,
+            pts_secs: time,
+            dts_secs: time,
+            duration_secs: 1.0,
+            is_keyframe: true,
+            data,
+        };
+        d.decode_dmabuf(&packet).unwrap();
+        let shown = d.frame(time).unwrap();
+        (shown.display_width, shown.display_height)
+    };
+    assert_eq!(key(&mut d, 80, 45), (1280, 720));
+    let first = showing().unwrap();
+    // The line dips: the picture, and its place, become smaller.
+    assert_eq!(key(&mut d, 40, 23), (640, 368));
+    let now = showing().unwrap();
+    assert_eq!((now.width, now.height), (640, 368));
+    assert!(now.generation > first.generation, "the host places it anew");
+    sim::report(|r| assert_eq!(r.loads.len(), 1));
+    // It takes no more than it was loaded for: another one.
+    assert_eq!(key(&mut d, 240, 135), (3840, 2160));
+    sim::report(|r| {
+        assert_eq!(r.loads.len(), 2);
+        assert!(r.loads[1].contains("\"maxWidth\":3840"), "{}", r.loads[1]);
+    });
+}
+
+/// A decoder whose pipeline is up from 1.0 s on, with a way in for the sound.
+fn sounding() -> (StarfishDecoder, AudioFeeder) {
+    let mut t = track(VideoCodec::H264);
+    t.nal_length_size = 0;
+    let mut d = StarfishDecoder::new(&t).unwrap();
+    let feeder = AudioFeeder::open().unwrap();
+    d.start_at(1.0, 1.0).unwrap();
+    guard(&d.shared.inner).video_first = Some(0.0);
+    (d, feeder)
+}
+
+fn next_sound(d: &StarfishDecoder) -> f64 {
+    guard(&d.shared.inner).audio_next.unwrap_or(f64::NAN)
+}
+
+#[test]
+fn sound_from_before_the_first_picture_is_left_out() {
+    let _tv = sim::television(sim::Plan::default());
+    let (d, feeder) = sounding();
+    let block = [0i16; 2048];
+    let frame = 1.0 / f64::from(payload::PCM_RATE);
+    // All of it before the picture, and then half of it.
+    assert_eq!(feeder.feed(&block, 0.9), AudioFed::Taken);
+    assert!(next_sound(&d).is_nan(), "nothing went in");
+    assert_eq!(feeder.feed(&block, 1.0 - 512.0 * frame), AudioFed::Taken);
+    assert!((next_sound(&d) - 512.0 * frame).abs() < frame);
+    // From then on one follows the other.
+    assert_eq!(feeder.feed(&block, 1.0 + 512.0 * frame), AudioFed::Taken);
+    assert!((next_sound(&d) - 1536.0 * frame).abs() < frame);
+}
+
+#[test]
+fn the_silence_that_brings_the_picture_up_does_not_push_the_sound_back() {
+    let _tv = sim::television(sim::Plan::default());
+    let (d, feeder) = sounding();
+    feeder.prime();
+    assert!((next_sound(&d) - PRIME_SECS).abs() < 1e-6);
+    let block = [0i16; 9600];
+    assert_eq!(feeder.feed(&block, 1.0), AudioFed::Taken);
+    // It ends where it would have without the silence.
+    assert!((next_sound(&d) - 0.1).abs() < 1e-4, "{}", next_sound(&d));
+}
+
+#[test]
+fn the_sound_carries_the_time_where_there_is_no_picture() {
+    let mut i = Inner::new(&track(VideoCodec::Hevc), Arc::default());
+    (i.loaded, i.playing, i.moving) = (true, true, true);
+    let ago = |secs: f64| Instant::now() - Duration::from_secs_f64(secs);
+    (i.video_end, i.audio_next) = (5.0, Some(9.0));
+    (i.reported, i.reported_at, i.moved_at) = (5.0, ago(0.1), ago(2.0));
+    *guard(&i.events.time) = Some((5.0, i.reported_at));
+    // The last picture was two seconds ago, and the sound went on.
+    assert!((i.position() - 7.0).abs() < 0.05);
+    // As far as there is some.
+    i.audio_next = Some(6.0);
+    assert!((i.position() - 6.0).abs() < 1e-9);
+    // Up to a picture that is due, not past it.
+    (i.audio_next, i.waiting) = (Some(9.0), vec![6.5]);
+    assert!((i.position() - 6.5).abs() < 0.05);
+    i.waiting = vec![5.04];
+    assert!(i.position() < 5.2, "that one is late, not far off");
+}
+
 // ---------------------------------------------------------------------------
 // The engine on the pipeline (`sim`)
 // ---------------------------------------------------------------------------
@@ -275,7 +423,8 @@ mod whole {
                 cancel: cancel.clone(),
                 ..config
             };
-            let source = ReadAhead::around(Box::new(self), cancel);
+            let source =
+                ReadAhead::around(Box::new(self), cancel, crate::demux::ahead::Most::NETWORK);
             let (handle, frames, _) =
                 launch_with(config, source, Some(Box::new(decoder)), true, None).expect("plays");
             Playing {
@@ -331,6 +480,31 @@ mod whole {
         revive: Revive,
         /// Where the stream was asked for again.
         asked: Vec<f64>,
+    }
+
+    impl Film {
+        /// A second track, Dolby Digital Plus.
+        fn in_two_languages(mut self) -> Self {
+            let mut other = self.info.audio_tracks[0].clone();
+            (other.track_id, other.codec, other.default) = (3, AudioCodec::Eac3, false);
+            self.info.audio_tracks.push(other);
+            let frame = Sound::Eac3 { channels: 6 }.silence().unwrap();
+            let first = self.packets.iter().filter(|p| p.track_id == 2);
+            let second: Vec<Packet> = first
+                .map(|p| packet(3, TrackKind::Audio, p.pts_secs, 0.032, true, frame.to_vec()))
+                .collect();
+            self.packets.extend(second);
+            self.packets
+                .sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
+            self
+        }
+
+        /// Without the pictures of these seconds.
+        fn without(mut self, gap: std::ops::Range<f64>) -> Self {
+            let gone = |p: &Packet| p.kind == TrackKind::Video && gap.contains(&p.pts_secs);
+            self.packets.retain(|p| !gone(p));
+            self
+        }
     }
 
     impl Playing {
@@ -627,4 +801,160 @@ mod whole {
             assert_eq!(r.holes, 0);
         });
     }
+
+    /// As the app opens a film while another one is on, and leaves it at that: a service's own
+    /// clip came in its place, or the viewer went back.
+    #[test]
+    fn a_film_that_never_gets_its_turn_leaves_the_other_one_alone() {
+        let _tv = sim::television(Plan::default());
+        let mut p = Film::new(40.0, None, 0.0..40.0).play();
+        p.until("it plays", |_| shown(1).len() > 12);
+        p.handle.send(EngineCommand::Pause).unwrap();
+        p.until("it is held", |s| s.paused);
+        let other = Film::new(40.0, None, 0.0..40.0).open(EngineConfig {
+            at_rest: true,
+            ..EngineConfig::default()
+        });
+        p.for_secs(0.3);
+        assert!(other.handle.state().paused);
+        drop(other);
+        p.for_secs(0.3);
+        sim::report(|r| assert_eq!(r.loads.len(), 1, "it touched nothing"));
+        let before = shown(1).len();
+        p.handle.send(EngineCommand::Play).unwrap();
+        p.until("it goes on", |_| shown(1).len() > before + 40);
+        assert!(showing().is_some_and(|on| on.visible && !on.lost));
+        assert_even(&shown(1));
+        assert!(p.asked.is_empty());
+        // Its turn, for one that does get it.
+        let mut q = Film::new(40.0, None, 0.0..40.0).open(EngineConfig {
+            at_rest: true,
+            ..EngineConfig::default()
+        });
+        drop(p);
+        q.handle.send(EngineCommand::Rest(false)).unwrap();
+        q.handle.send(EngineCommand::Play).unwrap();
+        q.until("the next film", |_| shown(2).len() > 12);
+        assert_even(&shown(2));
+    }
+
+    #[test]
+    fn a_film_whose_sound_outlasts_its_picture_comes_to_its_end() {
+        let _tv = sim::television(Plan::default());
+        let mut p = Film::new(6.0, None, 0.0..6.0).without(2.0..9.0).play();
+        p.until("the end", |s| s.ended);
+        assert!(p.asked.is_empty());
+        sim::report(|r| assert_eq!(r.loads.len(), 1));
+    }
+
+    #[test]
+    fn a_film_goes_on_past_a_hole_in_its_pictures() {
+        let _tv = sim::television(Plan::default());
+        let film = Film::new(9.0, None, 0.0..9.0).without(2.0..4.0);
+        let mut p = film.play();
+        p.until("the pictures after it", |_| {
+            shown(1).iter().any(|s| s.time > 5.0)
+        });
+        assert!(p.asked.is_empty(), "{:?}", p.asked);
+        let shown = shown(1);
+        let (before, after): (Vec<_>, Vec<_>) = shown.into_iter().partition(|s| s.time < 3.0);
+        assert_even(&before);
+        assert_even(&after);
+    }
+
+    #[test]
+    fn two_changes_of_the_sound_in_a_row_are_both_answered() {
+        let _tv = sim::television(Plan::default());
+        let mut p = Film::new(40.0, None, 0.0..40.0).play();
+        p.for_secs(1.0);
+        let night = |on| {
+            EngineCommand::SetAudioDsp(AudioDspSettings {
+                night_mode: on,
+                ..AudioDspSettings::default()
+            })
+        };
+        p.handle.send(night(true)).unwrap();
+        p.until("a second load", |_| sim::report(|r| r.loads.len() == 2));
+        p.handle.send(night(false)).unwrap();
+        let since = Instant::now();
+        p.until("a third", |_| shown(3).len() > 12);
+        assert!(since.elapsed() < Duration::from_secs(4));
+        sim::report(|r| assert!(r.loads[2].contains("\"AC3\"")));
+    }
+
+    #[test]
+    fn another_track_of_another_kind_loads_the_pipeline_once() {
+        let _tv = sim::television(Plan::default());
+        let mut p = Film::new(40.0, None, 0.0..40.0).in_two_languages().play();
+        p.for_secs(1.0);
+        p.handle.send(EngineCommand::SelectAudio(3)).unwrap();
+        p.until("it goes on", |_| shown(2).len() > 24);
+        p.handle.send(EngineCommand::SetSpeed(1.5)).unwrap();
+        p.until("faster", |_| shown(3).len() > 24);
+        assert!(p.asked.is_empty(), "nobody else asked for it");
+        sim::report(|r| {
+            assert_eq!(r.loads.len(), 3);
+            assert!(r.loads[1].contains("\"AC3 PLUS\"") && r.loads[2].contains("\"PCM\""));
+        });
+    }
+
+    #[test]
+    fn an_error_in_mid_film_goes_on_from_the_picture_on_the_screen() {
+        let _tv = sim::television(Plan {
+            breaks: Some((1.0, 1)),
+            ..Plan::default()
+        });
+        let mut p = Film::new(40.0, None, 0.0..40.0).play();
+        p.until("a second start", |_| shown(2).len() > 20);
+        assert_eq!(p.asked.len(), 1);
+        let last = shown(1).last().unwrap().time;
+        assert!((p.asked[0] - last).abs() < 0.3, "{} for {last}", p.asked[0]);
+        assert_even(&shown(2));
+        assert!(p.handle.state().error.is_none());
+        drop(p);
+        drop(_tv);
+        // One that breaks every time is given up.
+        let _tv = sim::television(Plan {
+            breaks: Some((0.3, 99)),
+            ..Plan::default()
+        });
+        let mut p = Film::new(40.0, None, 0.0..40.0).play();
+        p.until("it is given up", |s| {
+            s.error.is_some() || s.hwdec != "starfish"
+        });
+        sim::report(|r| assert!(r.loads.len() <= 5, "{}", r.loads.len()));
+    }
+
+    #[test]
+    fn a_television_that_takes_nothing_is_not_asked_for_ever() {
+        let _tv = sim::television(Plan {
+            refuses: true,
+            ..Plan::default()
+        });
+        let mut p = Film::new(40.0, None, 0.0..40.0).play();
+        p.until("an error", |s| s.error.is_some() || s.hwdec != "starfish");
+        sim::report(|r| assert!(r.loads.len() <= 3, "{}", r.loads.len()));
+    }
+}
+
+/// HLG as DVB has it: the parameter sets name a transfer old sets know, and a
+/// message behind them the one that is meant.
+#[test]
+fn a_broadcast_says_in_a_message_that_it_is_hlg() {
+    let mut s = NalStream {
+        hevc: true,
+        transfer: Some(TransferFunction::Sdr),
+        ..NalStream::default()
+    };
+    let (sps, sei) = (
+        [HEVC_SPS << 1, 1, 0],
+        [HEVC_PREFIX_SEI << 1, 1, 147, 1, 18, 0x80],
+    );
+    s.note_light(&[&sps, &sei]);
+    assert_eq!(s.light.preferred_transfer, Some(TransferFunction::Hlg));
+    // It is said again with every sequence, or holds no more.
+    s.note_light(&[&sei[..2]]);
+    assert_eq!(s.light.preferred_transfer, Some(TransferFunction::Hlg));
+    s.note_light(&[&sps]);
+    assert_eq!(s.light.preferred_transfer, None);
 }

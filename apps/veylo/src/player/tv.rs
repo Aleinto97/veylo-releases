@@ -3,8 +3,8 @@
 //! With the controls down one press is enough: OK pauses, Left and Right scrub at once, and
 //! each brings the controls up; Up and Down only show them. They hide after [`IDLE`]. Then the
 //! seek bar has the remote: Left/Right scrub (the steps grow while a key is held), OK plays or
-//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Episodes, Speed, Picture) that
-//! each open their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next,
+//! pauses, Down goes to a row of orbs (Audio, Subtitles, Sources, Episodes, Speed, Sleep timer,
+//! Picture) that each open their panel at the right, and Up goes to a prompt over the bar (Skip intro, Up Next,
 //! Start over) or, with none, hides the controls. A series has the next episode in front of the
 //! orbs, one press to the left of where Down lands. With the controls down OK takes the prompt and
 //! Back puts Up Next away. Play/Pause works at any time. Back hides the panel, then the controls,
@@ -147,6 +147,8 @@ pub(super) struct Now<'a> {
     /// The film ended and the episode after it is on offer: OK and Play go on to it, never
     /// back to the start of this one.
     pub next: bool,
+    /// The film ended.
+    pub ended: bool,
 }
 /// Seconds one step moves once the key has been held this long.
 fn step_secs(held: f64) -> f64 {
@@ -181,6 +183,7 @@ pub(super) fn orbs(a: &Avail) -> Vec<Orb> {
         (a.sources, Menu::Sources),
         (a.episodes, Menu::Episodes),
         (true, Menu::Speed),
+        (true, Menu::Sleep),
         (a.picture, Menu::Picture),
     ];
     let panels = panels.into_iter().filter(|(has, _)| *has);
@@ -230,9 +233,10 @@ impl Remote {
             if let Some(q) = self.ok_takes(false).or(next).filter(|_| p == Press::Ok) {
                 return vec![Out::Prompt(q)];
             }
-            // A film paused or moved in one press, not two.
+            // A film paused or moved in one press, not two. (At its end that would start it over:
+            // it only shows them.)
             match p {
-                Press::Ok => return vec![Out::Toggle, Out::Show],
+                Press::Ok if !n.ended => return vec![Out::Toggle, Out::Show],
                 Press::Left { repeat } | Press::Right { repeat } => {
                     let right = matches!(p, Press::Right { .. });
                     self.lit = None;
@@ -757,10 +761,13 @@ pub(super) fn paint(
     if quiet {
         return click;
     }
-    // ---- The orbs, and the name of the one with the remote.
+    // ---- The orbs, and the name of the one in the light: a pointer's, else the remote's.
     const ORB: f32 = 76.;
     let cy = at(0., 970.).y;
     let mut x = x0;
+    let pointed = ui.input(|i| i.pointer.hover_pos());
+    let pointed = pointed.and_then(|at| r.orbs.iter().position(|(_, orb)| orb.contains(at)));
+    let lit = pointed.or(r.orb).filter(|_| v.keys);
     for i in 0..r.orbs.len() {
         // The next episode is a word: of all of them it alone leaves this one.
         let word = match r.orbs[i].0 {
@@ -772,7 +779,7 @@ pub(super) fn paint(
         let orb =
             egui::Rect::from_min_size(egui::pos2(x, cy - ORB / 2. * k), egui::vec2(wide, ORB * k));
         let resp = ui.interact(orb, ui.scope_id().with(("tv-orb", i)), egui::Sense::click());
-        let hot = v.keys && r.orb == Some(i) || resp.hovered();
+        let hot = lit == Some(i);
         let shape = orb.expand(if hot { 3. * k } else { 0. });
         let round = shape.height() / 2.;
         p.rect_filled(shape, round, tone(if hot { PEARL } else { white(0.16) }, t));
@@ -796,7 +803,7 @@ pub(super) fn paint(
         r.orbs[i].1 = orb;
         x = orb.right() + 24. * k;
     }
-    if let Some((orb, _)) = r.orb.and_then(|i| r.orbs.get(i)).filter(|_| v.keys) {
+    if let Some((orb, _)) = lit.and_then(|i| r.orbs.get(i)) {
         let name = match orb {
             Orb::Next(_) => v.next,
             Orb::Panel(m) => m.title(),
@@ -820,6 +827,7 @@ mod tests {
             places: None,
             time,
             next: false,
+            ended: false,
         }
     }
     fn remote(orbs: usize) -> Remote {
@@ -1056,7 +1064,13 @@ mod tests {
             pip: false,
             next: None,
         };
-        let panels = [Menu::Subtitles, Menu::Sources, Menu::Speed, Menu::Picture];
+        let panels = [
+            Menu::Subtitles,
+            Menu::Sources,
+            Menu::Speed,
+            Menu::Sleep,
+            Menu::Picture,
+        ];
         assert_eq!(orbs(&a), panels.map(Orb::Panel));
         // A series has the next episode in front of them.
         let series = Avail {

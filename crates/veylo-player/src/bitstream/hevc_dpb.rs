@@ -42,7 +42,8 @@ impl HevcPicture {
 }
 
 /// One RPS entry: the POC the slice header asks for and the DPB picture
-/// that matched it (`None` = "no reference picture").
+/// that matched it, or stands in for it where the slice needs one (`None` =
+/// "no reference picture").
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpsEntry {
     pub poc: i32,
@@ -87,7 +88,8 @@ impl RefPicSet {
         }
     }
 
-    /// True when a picture the current picture predicts from is missing.
+    /// True when a picture the current picture predicts from is missing, and
+    /// nothing is there to stand in for it.
     pub fn missing_curr(&self) -> bool {
         self.st_curr_before
             .iter()
@@ -427,7 +429,32 @@ impl HevcDpb {
                 p.reference = Reference::None;
             }
         }
+        let curr = [
+            &mut rps.st_curr_before,
+            &mut rps.st_curr_after,
+            &mut rps.lt_curr,
+        ];
+        for entry in curr.into_iter().flatten().filter(|e| e.pic.is_none()) {
+            entry.pic = self.stand_in(entry.poc);
+        }
         Ok(rps)
+    }
+
+    /// The picture nearest to `poc` that is still here, for one that was
+    /// lost (a damaged packet, a call the driver refused): what is made from
+    /// it is off by what moved in between, while leaving out every picture
+    /// that needs the lost one would stop the film until the next IRAP. It
+    /// is a reference from now on. `None` when nothing is here.
+    fn stand_in(&mut self, poc: i32) -> Option<HevcPicture> {
+        let nearest = self
+            .pictures
+            .iter_mut()
+            .min_by_key(|p| p.poc.abs_diff(poc))?;
+        if !nearest.is_reference() {
+            nearest.reference = Reference::ShortTerm;
+        }
+        log::debug!("POC {} stands in for the missing POC {poc}", nearest.poc);
+        Some(nearest.clone())
     }
 
     /// `RefPicList0` / `RefPicList1` for one slice (8.3.4). Entries are
@@ -847,5 +874,56 @@ mod tests {
             }
             let _ = dpb.flush();
         }
+    }
+
+    /// One picture never came (a damaged packet, a call that failed): what
+    /// needs it is made from the nearest one, and the film goes on.
+    #[test]
+    fn a_lost_picture_is_stood_in_for_by_the_nearest() {
+        let s = sps(0, 5);
+        let mut dpb = HevcDpb::new();
+        let mut id = 0;
+        let mut pics = vec![slice(
+            NAL_IDR_W_RADL,
+            0,
+            SliceType::I,
+            StRefPicSet::default(),
+        )];
+        // (POC 5 is left out.)
+        for poc in (1..12u32).filter(|&p| p != 5) {
+            pics.push(slice(NAL_TRAIL_R, poc, SliceType::P, rps(&[-1], &[])));
+        }
+        let mut out = run(&mut dpb, &s, &pics, &mut id);
+        out.extend(dpb.flush().iter().map(|p| p.poc));
+        assert_eq!(out, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11]);
+
+        // Which one: by POC, a picture that is no reference any more too.
+        let mut dpb = HevcDpb::new();
+        let pics = [
+            slice(NAL_IDR_W_RADL, 0, SliceType::I, StRefPicSet::default()),
+            slice(NAL_TRAIL_R, 8, SliceType::P, rps(&[-8], &[])),
+            slice(NAL_TRAIL_R, 4, SliceType::B, rps(&[-4], &[4])),
+        ];
+        run(&mut dpb, &sps(4, 6), &pics, &mut 0);
+        // POC 7 wants 6 (lost) and 8; 4 and 8 are nearest alike.
+        let sh = slice(NAL_TRAIL_N, 7, SliceType::B, rps(&[-1], &[1]));
+        let (cur, _) = dpb.begin_picture(&sps(4, 6), &sh).unwrap();
+        let cur = cur.unwrap();
+        let entry = &cur.rps.st_curr_before[0];
+        assert_eq!(entry.poc, 6);
+        let id = entry.pic.as_ref().unwrap().id;
+        assert!(
+            dpb.references().any(|p| p.id == id),
+            "it stays while it is needed"
+        );
+        let [l0, l1] = dpb.ref_pic_lists(&cur, &sh).unwrap();
+        assert!(l0.iter().chain(&l1).all(Option::is_some));
+
+        // Nothing is here at all: nothing can be made of it.
+        let mut dpb = HevcDpb::new();
+        dpb.first_picture = false;
+        let sh = slice(NAL_TRAIL_R, 3, SliceType::P, rps(&[-1], &[]));
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        assert!(cur.unwrap().rps.missing_curr());
     }
 }

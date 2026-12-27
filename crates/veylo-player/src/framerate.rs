@@ -11,7 +11,7 @@
 //!    longest evenly spaced run. A millisecond timescale makes single deltas
 //!    41 or 42 ms, but the span of many frames averages that rounding out.
 
-use crate::bitstream::{h264, hevc, rbsp_from_ebsp};
+use crate::bitstream::{h264, hevc, TrackUnits};
 use crate::{VideoCodec, VideoTrackInfo};
 
 /// Standard rates worth snapping to.
@@ -62,41 +62,28 @@ fn rate_from_ticks(num_units_in_tick: u32, time_scale: u32, ticks_per_frame: u32
     plausible(fps).then(|| snap(fps))
 }
 
-/// The frame rate the SPS VUI of an `avcC` / `hvcC` record signals.
+/// The frame rate the SPS VUI signals in the parameter sets a container has.
 pub fn vui_rate(codec: &VideoCodec, extra_data: &[u8]) -> Option<f64> {
-    match codec {
-        VideoCodec::H264 => {
-            // avcC: 5 header bytes, count & 31, then u16-length SPS NALs.
-            let count = usize::from(*extra_data.get(5)? & 0x1f);
-            let mut pos = 6;
-            for _ in 0..count {
-                let len = usize::from(u16::from_be_bytes([
-                    *extra_data.get(pos)?,
-                    *extra_data.get(pos + 1)?,
-                ]));
-                let nal = extra_data.get(pos + 2..pos + 2 + len)?;
-                pos += 2 + len;
-                if nal.len() < 2 {
-                    continue;
-                }
-                if let Ok(sps) = h264::Sps::parse(&rbsp_from_ebsp(&nal[1..])) {
-                    if let Some(v) = sps.vui.filter(|v| v.timing_info_present_flag) {
-                        return rate_from_ticks(v.num_units_in_tick, v.time_scale, 2);
-                    }
-                }
-            }
-            None
-        }
-        VideoCodec::Hevc => {
-            let cfg = hevc::HvccConfig::parse(extra_data).ok()?;
-            cfg.sps().iter().find_map(|nal| {
-                let sps = hevc::Sps::parse(&rbsp_from_ebsp(nal.get(2..)?)).ok()?;
-                let v = sps.vui.filter(|v| v.timing_info_present_flag)?;
-                rate_from_ticks(v.num_units_in_tick, v.time_scale, 1)
-            })
-        }
-        _ => None,
+    if !matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) || extra_data.is_empty() {
+        return None;
     }
+    let units = TrackUnits::parse(codec, extra_data).ok()?;
+    let ticks = units.nals.iter().find_map(|nal| {
+        if *codec == VideoCodec::Hevc {
+            let nal = hevc::ParsedNal::new(nal).ok()?;
+            let sps = (nal.header.nal_unit_type == hevc::NAL_SPS).then_some(&nal.rbsp)?;
+            let v = hevc::Sps::parse(sps).ok()?.vui?;
+            v.timing_info_present_flag
+                .then_some((v.num_units_in_tick, v.time_scale, 1))
+        } else {
+            let nal = h264::ParsedNal::new(nal).ok()?;
+            let sps = (nal.header.nal_unit_type == h264::NAL_SPS).then_some(&nal.rbsp)?;
+            let v = h264::Sps::parse(sps).ok()?.vui?;
+            v.timing_info_present_flag
+                .then_some((v.num_units_in_tick, v.time_scale, 2))
+        }
+    });
+    ticks.and_then(|(tick, scale, per_frame)| rate_from_ticks(tick, scale, per_frame))
 }
 
 /// Settles a demuxer's rate: a plausible container rate (snapped), else the
@@ -312,6 +299,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             dolby_vision_profile: None,
+            dolby_vision_base: None,
         }
     }
 

@@ -25,17 +25,34 @@ fn read_learned() -> HashMap<String, Arc<str>> {
 
 /// Remember the Italian name ElfHosted gave a title, unless the index has one.
 pub(super) fn learn(imdb: &str, name: &str) {
-    if name.is_empty() || crate::atlas::italian_name(imdb).is_some() {
-        return;
-    }
-    let Ok(mut names) = LEARNED.lock() else {
-        return;
+    learn_all([(imdb, name)]);
+}
+/// The same for many titles at once: they are written out one time, and not while the interface
+/// waits for a name it draws.
+pub(super) fn learn_all<'a>(told: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    let news = |(imdb, name): &(&str, &str)| {
+        !name.is_empty()
+            && crate::atlas::italian_name(imdb).is_none()
+            && crate::atlas::english_name(imdb) != Some(*name)
     };
-    if names.get(imdb).is_some_and(|n| **n == *name) {
-        return;
-    }
-    cache_insert(&mut names, LIMIT, imdb.to_owned(), name.into());
-    let all: HashMap<&str, &str> = names.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
+    let told: Vec<_> = told.into_iter().filter(news).collect();
+    let all: Vec<(String, Arc<str>)> = {
+        let Ok(mut names) = LEARNED.lock() else {
+            return;
+        };
+        let mut changed = false;
+        for (imdb, name) in told {
+            if names.get(imdb).is_none_or(|n| **n != *name) {
+                cache_insert(&mut names, LIMIT, imdb.to_owned(), name.into());
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        names.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let all: HashMap<&str, &str> = all.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
     if let (Some(dir), Ok(text)) = (try_data_dir(), serde_json::to_string(&all)) {
         write_soon(dir.join(FILE), text);
     }
@@ -120,10 +137,15 @@ pub(crate) fn commons_file(file: &str, width: u32) -> String {
     format!("https://commons.wikimedia.org/wiki/Special:FilePath/{name}?width={width}")
 }
 
+/// Whether a title's details want words of another service: the interface speaks another
+/// language than the catalogs.
+pub(super) fn words_wanted(m: &Media) -> bool {
+    crate::lang::italian() && imdb_of(m).is_some()
+}
 /// ElfHosted's answer for a title when the interface speaks another language than the catalogs.
 /// The title page waits for it a little, never for long: without it the page is in English.
 pub(super) async fn local_words(m: &Media) -> Option<Answer> {
-    if !crate::lang::italian() {
+    if !words_wanted(m) {
         return None;
     }
     let imdb = imdb_of(m)?;

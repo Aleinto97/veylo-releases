@@ -10,6 +10,7 @@
 #       android-x86_64-test     debuggable emulator APK for CI, signed with a throwaway key, NEVER published
 #       linux-x64 | linux-arm64 | linux (this machine's)   on Linux of that architecture
 #       windows-x64 | windows   on Windows (Git Bash)      macos-arm64 | macos   on an Apple Silicon Mac
+#       webos                   the package for LG televisions (tools/native/ipk.sh)
 #       publish                 privacy check, SHA256SUMS.txt and the release, from the prebuilt files
 #                               in VEYLO_EXTRA_ASSETS (.github/workflows/release.yml)
 #
@@ -21,7 +22,10 @@
 #   veylo-windows-x64.zip    veylo-dx.exe + .veylo-bundle at the root
 #   veylo-macos-arm64.zip    Veylo.app (dev.veylo.dx)
 #   veylo-linux-{x64,arm64}.tar.gz   veylo/veylo + veylo/.veylo-bundle
-#   SHA256SUMS.txt           the in-app updater refuses a file without its checksum
+#   veylo-webos.ipk          for LG televisions, which hear of it and take it through Developer Mode
+#   SHA256SUMS.txt           "# Veylo <version>" and the checksum of every file above
+#   SHA256SUMS.txt.sig       its signature (OpenSSH's): the in-app updater refuses a file that is not on
+#                            a list with this version and this signature
 # Every package is checked before it is written (tools/native/check.py): exactly the expected files,
 # the binary of this version, no libraries the package does not ship, `--version` prints the version,
 # nothing over 256 MiB; and every published file passes the privacy check (no keys, secrets, local
@@ -39,6 +43,11 @@
 #   VEYLO_KEYSTORE            the keystore (default ~/.config/veylo/release.jks, alias "veylo")
 #   VEYLO_KEYSTORE_PASS       its password, or VEYLO_KEYSTORE_PASS_FILE (default ~/.config/veylo/release.pass)
 #   VEYLO_SIGN=0              leave APKs as unsigned-<asset> (CI signs them in a separate job)
+# The list of checksums is signed with a key of its own, whose public half is in the app (KEY in
+# apps/veylo/src/updater/signed.rs) and in the installers; every installed copy knows only this one:
+#   VEYLO_LIST_KEY            the private half (default ~/.config/veylo/release-sign, "ssh-keygen -t
+#                             ed25519"). On Actions a job of its own signs, and the two files come in
+#                             with the prebuilt ones.
 # Built in (option_env!): VEYLO_FIREBASE_API_KEY / VEYLO_FIREBASE_PROJECT / VEYLO_GOOGLE_WEB_CLIENT
 # (accounts), from the environment or ~/.config/veylo/firebase.env; VEYLO_RELEASE_BUILD=1 marks a
 # release build (the app offers updates only then).
@@ -52,7 +61,9 @@ APK_ARMV7_ASSET=veylo-android-armv7.apk
 APK_TEST_ASSET=veylo-android-x86_64-test.apk
 LINUX_X64_ASSET=veylo-linux-x64.tar.gz
 LINUX_ARM64_ASSET=veylo-linux-arm64.tar.gz
-RELEASE_ASSETS=("$APK_ASSET" "$APK_ARMV7_ASSET" "$WIN_ASSET" "$MAC_ASSET" "$LINUX_X64_ASSET" "$LINUX_ARM64_ASSET")
+WEBOS_ASSET=veylo-webos.ipk
+RELEASE_ASSETS=("$APK_ASSET" "$APK_ARMV7_ASSET" "$WIN_ASSET" "$MAC_ASSET" "$LINUX_X64_ASSET" "$LINUX_ARM64_ASSET" "$WEBOS_ASSET")
+LIST=SHA256SUMS.txt
 # macOS the app (and install.sh) supports: the same floor as the Flutter release.
 MIN_MACOS=15.0
 publish=${VEYLO_PUBLISH:-1}
@@ -68,16 +79,22 @@ case "$target_mode" in
     macos) target_mode=macos-arm64 ;;
 esac
 case "$target_mode" in
-    all|android|android-arm64|android-armv7|android-x86_64-test|linux-x64|linux-arm64|windows-x64|macos-arm64|publish) ;;
+    all|android|android-arm64|android-armv7|android-x86_64-test|linux-x64|linux-arm64|windows-x64|macos-arm64|webos|publish) ;;
     sources) echo "VEYLO_TARGET=sources is gone: the native app ships no (L)GPL libraries, so there is no source archive." >&2; exit 1 ;;
-    *) echo "Unknown VEYLO_TARGET: $target_mode (all, android, android-arm64, android-armv7, android-x86_64-test, linux[-x64|-arm64], windows[-x64], macos[-arm64] or publish)" >&2; exit 1 ;;
+    *) echo "Unknown VEYLO_TARGET: $target_mode (all, android, android-arm64, android-armv7, android-x86_64-test, linux[-x64|-arm64], windows[-x64], macos[-arm64], webos or publish)" >&2; exit 1 ;;
 esac
 out_dir=${VEYLO_OUT:-$root/dist}
 tag="v$version"
-notes=${1:-"Veylo $version for Windows, macOS, Linux and Android."}
-extra=()
+notes=${1:-"Veylo $version for Windows, macOS, Linux, Android and LG televisions."}
+extra=() signed_list=
 if [ -n "${VEYLO_EXTRA_ASSETS:-}" ]; then
-    for f in "$VEYLO_EXTRA_ASSETS"/*; do [ -f "$f" ] && extra+=("$f"); done
+    for f in "$VEYLO_EXTRA_ASSETS"/*; do
+        case "$(basename "$f")" in
+            "$LIST") signed_list=$f ;;
+            "$LIST.sig") ;;
+            *) [ -f "$f" ] && extra+=("$f") ;;
+        esac
+    done
 fi
 if [ "$publish" = 1 ] && { [ "$target_mode" = all ] || [ "$target_mode" = publish ]; }; then
     existing_draft=$(gh release view "$tag" --repo "$REPO" --json isDraft -q .isDraft 2>/dev/null || true)
@@ -347,6 +364,14 @@ run_privacy_check() {
         name=$(basename "$f")
         mkdir -p "$work/check/$name"
         bsdtar -xf "$f" -C "$work/check/$name"
+        # (An .ipk holds two archives.)
+        for inner in "$work/check/$name"/{control,data}.tar.gz; do
+            if [ -f "$inner" ]; then
+                mkdir "${inner%.tar.gz}"
+                bsdtar -xf "$inner" -C "${inner%.tar.gz}"
+                rm "$inner"
+            fi
+        done
     done
     # Your own e-mail address, looked for too when you build here (never on CI).
     if [ "${GITHUB_ACTIONS:-}" != true ] && [ -z "${VEYLO_PRIVACY_NEEDLES:-}" ]; then
@@ -382,9 +407,10 @@ case "$target_mode" in
     linux-arm64) build_linux arm64; single "${built_assets[@]}" ;;
     windows-x64) build_windows; single "${built_assets[@]}" ;;
     macos-arm64) build_macos; single "${built_assets[@]}" ;;
+    webos) "$root/tools/native/ipk.sh" "$stage"; single "$stage/$WEBOS_ASSET" ;;
     all)
-        # Android and this Linux here; Windows, macOS and the other Linux, built on their own
-        # systems, come in through VEYLO_EXTRA_ASSETS.
+        # Android and this Linux here; the others, built on their own systems, come in through
+        # VEYLO_EXTRA_ASSETS.
         setup_keystore
         build_android arm64 armv7
         assets=("${built_assets[@]}")
@@ -413,19 +439,40 @@ done
 check signed-apk "$stage/$APK_ASSET" "$stage/$APK_ARMV7_ASSET"
 run_privacy_check "${assets[@]}"
 
-# SHA-256 checksums for every release file: the in-app updater and the installers verify downloads.
-(cd "$stage" && printf '%s\0' "${assets[@]##*/}" | LC_ALL=C sort -z | xargs -0 sha256sum > "$stage/SHA256SUMS.txt")
-[ "$(wc -l < "$stage/SHA256SUMS.txt")" -eq "${#RELEASE_ASSETS[@]}" ] || { echo "SHA256SUMS.txt is incomplete" >&2; exit 1; }
+# The version and the SHA-256 of every release file: the in-app updater and the installers verify
+# downloads with it. (release.yml, job sign-list, writes the same; a signature is for these very bytes.)
+list="$stage/$LIST"
+(echo "# Veylo $version"; cd "$stage"; printf '%s\0' "${assets[@]##*/}" | LC_ALL=C sort -z | xargs -0 sha256sum) > "$list"
+[ "$(wc -l < "$list")" -eq $((${#RELEASE_ASSETS[@]} + 1)) ] || { echo "$LIST is incomplete" >&2; exit 1; }
+list_key=${VEYLO_LIST_KEY:-$HOME/.config/veylo/release-sign}
+if [ -n "$signed_list" ]; then
+    cmp "$signed_list" "$list" >&2 || { echo "Refusing to publish: the signed $LIST is not the one of these files" >&2; exit 1; }
+    cp "$signed_list.sig" "$list.sig"
+elif [ -r "$list_key" ]; then
+    ssh-keygen -q -Y sign -f "$list_key" -n veylo-release "$list"
+fi
+files=("${assets[@]}" "$list")
+if [ -f "$list.sig" ]; then
+    # With the key that the installed copies have.
+    echo "veylo ssh-ed25519 $(sed -n 's/^pub const KEY: &str = "\(.*\)";$/\1/p' "$app/src/updater/signed.rs")" > "$work/signers"
+    ssh-keygen -q -Y verify -f "$work/signers" -I veylo -n veylo-release -s "$list.sig" < "$list" \
+        || { echo "Refusing to publish: no installed copy would accept this signature" >&2; exit 1; }
+    files+=("$list.sig")
+elif [ "$publish" = 1 ]; then
+    echo "Refusing to publish: $LIST is not signed, and no installed copy would take the update (VEYLO_LIST_KEY)" >&2; exit 1
+else
+    echo "note: $LIST is not signed (no VEYLO_LIST_KEY)" >&2
+fi
 
-cp "${assets[@]}" "$stage/SHA256SUMS.txt" "$out_dir/"
+cp "${files[@]}" "$out_dir/"
 if [ "$publish" != 1 ]; then echo "Built $tag (not published): $out_dir"; exit 0; fi
 # Tag the exact commit that was built (GITHUB_SHA on Actions, else local HEAD). A draft first:
 # nobody (installers, in-app updates) sees the release until every file is up there.
 target_sha=${GITHUB_SHA:-$(git -C "$root" rev-parse HEAD)}
-gh release create "$tag" "${assets[@]}" "$stage/SHA256SUMS.txt" --repo "$REPO" --target "$target_sha" \
+gh release create "$tag" "${files[@]}" --repo "$REPO" --target "$target_sha" \
     --title "Veylo $version" --notes "$notes" --draft
 uploaded=$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[] | "\(.name) \(.size)"')
-for f in "${assets[@]}" "$stage/SHA256SUMS.txt"; do
+for f in "${files[@]}"; do
     want="$(basename "$f") $(wc -c < "$f" | tr -d ' ')"
     grep -qxF "$want" <<< "$uploaded" || {
         echo "The draft release $tag lacks $want (left as a draft; fix and publish it, or delete it)" >&2; exit 1; }

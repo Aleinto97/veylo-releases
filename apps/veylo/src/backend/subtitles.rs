@@ -239,6 +239,8 @@ pub struct OnlineSubtitle {
 pub struct SubtitlesFor {
     /// Its name, as the add-on that offers it says.
     pub name: Option<String>,
+    /// What the film itself is called: a release has that before what it says of the subtitles.
+    pub titles: Vec<String>,
     /// Its pictures a second; 0 where nobody knows.
     pub fps: f64,
     /// The file itself, to tell it from any other.
@@ -292,13 +294,15 @@ pub async fn online_subtitles(
     // OpenSubtitles is always asked too, alongside the add-ons: they usually carry only a few
     // languages, and a viewer searching the list for another one must be able to find it.
     let imdb = valid_imdb(video_id.split(':').next().unwrap_or(""));
-    let (v, os_list) = tokio::join!(exec(req), async {
-        if imdb {
-            opensubtitles(kind, video_id, &extra).await.ok()
-        } else {
-            None
+    let (v, os) = tokio::join!(exec(req), async {
+        match imdb {
+            true => Some(opensubtitles(kind, video_id, &extra).await),
+            false => None,
         }
     });
+    // Somebody who may well have some did not answer.
+    let silent = os.as_ref().is_some_and(Result::is_err);
+    let os_list = os.and_then(Result::ok);
     let addons = v.ok();
     let mut list: Vec<OnlineSubtitle> = addons
         .as_ref()
@@ -314,20 +318,22 @@ pub async fn online_subtitles(
             list.push(sub);
         }
     }
-    let reached = addons
-        .as_ref()
-        .is_some_and(|v| v["errors"].as_array().is_none_or(|e| e.is_empty()))
-        || os_list.is_some();
-    if list.is_empty() && !reached {
+    if list.is_empty() && !all_answered(addons.as_ref(), silent) {
         anyhow::bail!("Subtitle providers could not be reached");
     }
     let preferred = preferred_subtitle_language(kind, video_id);
     Ok(rank_subtitles_for(list, preferred.as_deref(), film))
 }
 
+/// Whether an empty list means that there are none: everybody asked has answered.
+fn all_answered(addons: Option<&Value>, silent: bool) -> bool {
+    let fine = |v: &Value| v["errors"].as_array().is_none_or(|e| e.is_empty());
+    !silent && addons.is_some_and(fine)
+}
+
 /// The subtitle language to rank first for a video: the one remembered for this title (what the
-/// viewer last picked in the player), else the Audio-language setting's.
-fn preferred_subtitle_language(kind: &str, video_id: &str) -> Option<String> {
+/// viewer last picked in the player), else the one chosen in Settings, else the audio's.
+pub(super) fn preferred_subtitle_language(kind: &str, video_id: &str) -> Option<String> {
     // A series' video id is "<title id>:<season>:<episode>" ("kitsu:<id>:<episode>" for anime).
     let parts: Vec<&str> = video_id.split(':').collect();
     let title_id = match parts.first() {
@@ -339,7 +345,11 @@ fn preferred_subtitle_language(kind: &str, video_id: &str) -> Option<String> {
         .and_then(|p| p.sub_lang)
         .map(|code| crate::engine::language_name(&code))
         .filter(|l| !l.is_empty());
-    remembered.or_else(|| stream_language().map(|k| subtitle_language_of(&k)))
+    let chosen = shared_settings().subtitle_language.clone();
+    remembered.or_else(|| {
+        let key = chosen.or_else(stream_language)?;
+        Some(subtitle_language_of(&key))
+    })
 }
 
 /// "Portuguese (Brazil)" is "Portuguese": the base language name, lower case, without a region.
@@ -355,7 +365,7 @@ fn language_base(label: &str) -> String {
 /// Whether a subtitle's language label is the wanted one. A wanted language without a region
 /// ("Portuguese") takes its regional variants ("Portuguese (Brazil)"); one with a region
 /// ("Spanish (Latin America)") takes only that.
-fn same_language(label: &str, wanted: &str) -> bool {
+pub(super) fn same_language(label: &str, wanted: &str) -> bool {
     if label.trim().eq_ignore_ascii_case(wanted.trim()) {
         return true;
     }
@@ -541,20 +551,6 @@ pub fn rank_subtitles_for(
     list
 }
 
-/// Subtitles whose language name or code starts a word with the query ("ita", "port", "pob").
-pub fn subtitle_matches(s: &OnlineSubtitle, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    s.code.to_lowercase() == q
-        || s.language
-            .to_lowercase()
-            .split([' ', '(', ')', ','])
-            .any(|w| w.starts_with(&q))
-        || s.language.to_lowercase().starts_with(&q)
-}
-
 fn format_vtt_time(ms: i64) -> String {
     let ms = ms.max(0);
     let h = ms / 3_600_000;
@@ -623,16 +619,11 @@ pub(super) fn sanitize_cue_text(text: &str) -> String {
     lines.join("\n")
 }
 
-/// Download and validate one subtitle through core and return its local file path for the player.
-/// Never falls back to handing an unvalidated remote URL directly to libmpv.
-pub async fn fetch_subtitle(url: &str) -> Result<String> {
-    fetch_subtitle_for_lang(url, None).await
-}
-
 /// Download and validate one subtitle with an optional language hint (ISO 639-1/2 code or name)
 /// so legacy non-UTF-8 encodings decode using the right code page.
 pub async fn fetch_subtitle_for_lang(url: &str, lang: Option<&str>) -> Result<String> {
-    let mut req = json!({"op":"subtitle_file","url":url});
+    // (Only text, and only from where its add-on may point: see the core's `subtitles`.)
+    let mut req = json!({"op":"subtitle_file","url":url,"allow_http":url.starts_with("http://")});
     if let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) {
         req["lang"] = json!(l);
     }
@@ -689,6 +680,16 @@ fn cues_to_vtt(cues: &[Value]) -> String {
 #[cfg(test)]
 mod release_sync_tests {
     use super::*;
+    /// Regression: with no add-on for subtitles and OpenSubtitles out of reach there were "none"
+    /// until the film was opened again.
+    #[test]
+    fn nobody_answering_is_not_the_same_as_no_subtitles() {
+        let fine = json!({"subtitles": [], "errors": []});
+        let failed = json!({"subtitles": [], "errors": ["x"]});
+        assert!(all_answered(Some(&fine), false));
+        assert!(!all_answered(Some(&fine), true));
+        assert!(!all_answered(Some(&failed), false) && !all_answered(None, false));
+    }
     #[test]
     fn release_matching_subtitles_rank_first_within_language() {
         let subs = vec![

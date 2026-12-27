@@ -758,26 +758,40 @@ fn program_config_layouts() {
     assert!(again == ours);
 }
 
-/// HE-AAC signalled in the configuration plays its core at the core's rate.
+/// However HE-AAC is signalled in the configuration, all of it comes out at
+/// twice the core's rate from the first frame on, stereo where one channel is
+/// to become two.
 #[test]
-fn he_aac_configurations_open_with_the_core_rate() {
-    for asc in [
-        &[0x2B, 0x11, 0x88, 0x00][..], // SBR: 24 kHz core, 48 kHz output, stereo
-        &[0xEB, 0x09, 0x88, 0x00][..], // SBR and PS, mono core
-        &[0x13, 0x10, 0x56, 0xE5, 0x98][..], // LC with a backward-compatible extension
+fn he_aac_configurations_open_with_the_doubled_rate() {
+    let known = |asc: &[u8]| {
+        let config = AacDecoder::new(asc, 48_000, 2).unwrap().config;
+        (config.replicated, config.parametric)
+    };
+    // LC and nothing else; expressly nothing else; SBR and PS as padding.
+    assert_eq!(known(&[0x13, 0x10]), (None, false));
+    assert_eq!(known(&[0x13, 0x10, 0x56, 0xE5, 0x00]), (Some(false), false));
+    assert_eq!(
+        known(&[0x13, 0x88, 0x56, 0xE5, 0xA5, 0x48, 0x80]),
+        (Some(true), true)
+    );
+    for (asc, channels) in [
+        (&[0x2B, 0x11, 0x88, 0x00][..], 2), // SBR: 24 kHz core, 48 kHz output, stereo
+        (&[0xEB, 0x09, 0x88, 0x00][..], 2), // SBR and PS, mono core
+        (&[0x13, 0x10, 0x56, 0xE5, 0x98][..], 2), // LC with a backward-compatible extension
+        (&[0x13, 0x10][..], 0),             // LC
     ] {
         let mut dec = AacDecoder::new(asc, 48_000, 2).unwrap();
         assert_eq!(dec.config.sample_rate, 24_000, "{asc:x?}");
-        let config = dec.config.channel_config;
-        let data = made_up(3, 6, config, 3);
+        let data = made_up(3, 6, dec.config.channel_config, 3);
         for (i, f) in adts_frames(&data).iter().enumerate() {
             let pts = i as f64 * 1024.0 / 24_000.0;
             let out = dec.decode(&f[7..], pts).unwrap();
-            assert_eq!(
-                (out.len(), out[0].samples.len()),
-                (1, 1024 * usize::from(config))
-            );
-            assert_eq!((out[0].sample_rate, out[0].pts_secs), (24_000, pts));
+            let (rate, samples) = match channels {
+                0 => (24_000, 2 * 1024),
+                n => (48_000, n * 2048),
+            };
+            assert_eq!((out.len(), out[0].samples.len()), (1, samples));
+            assert_eq!((out[0].sample_rate, out[0].pts_secs), (rate, pts));
         }
         assert!(!dec.warned);
     }
@@ -905,5 +919,103 @@ fn damaged_packets_keep_time_and_do_not_panic() {
     for _ in 0..20_000 {
         let asc: Vec<u8> = (0..rng.below(40)).map(|_| rng.next() as u8).collect();
         let _ = AacDecoder::new(&asc, rng.next(), rng.next() as u16);
+    }
+}
+
+/// Two seconds of tones, sweeps, bursts and noise by the reference encoder of
+/// 3GPP TS 26.410: stereo at 48 kbit/s with band replication, and one channel
+/// at 32 kbit/s that becomes two.
+const HE_AAC: &[u8] = include_bytes!("testdata/he-aac.aac");
+const HE_AAC_V2: &[u8] = include_bytes!("testdata/he-aac-v2.aac");
+
+/// The frames of an HE-AAC file, all of one format.
+fn doubled(dec: &mut AacDecoder, data: &[u8]) -> Vec<f32> {
+    let mut samples = Vec::new();
+    for packet in adts_frames(data) {
+        for f in dec.decode(packet, 0.0).unwrap() {
+            assert_eq!((f.sample_rate, f.channels), (48_000, 2));
+            assert_eq!(f.samples.len(), 2 * 2048);
+            samples.extend_from_slice(&f.samples);
+        }
+        assert!(!dec.concealed());
+    }
+    samples
+}
+
+#[test]
+fn he_aac_matches_ffmpeg() {
+    let scratch = Scratch::new("he-aac");
+    for (name, data) in [("v1.aac", HE_AAC), ("v2.aac", HE_AAC_V2)] {
+        let ours = doubled(&mut AacDecoder::new(&[], 0, 0).unwrap(), data);
+        // Above the core's 12 kHz there is sound, and it is no mirror of it.
+        let high: f32 = ours
+            .chunks_exact(2)
+            .map(|s| s[0])
+            .collect::<Vec<_>>()
+            .windows(3)
+            .map(|w| (w[0] - 2.0 * w[1] + w[2]).powi(2))
+            .sum();
+        assert!(high > 1.0, "{name}: {high}");
+        if !have_ffmpeg() {
+            continue;
+        }
+        let path = scratch.0.join(name);
+        std::fs::write(&path, data).unwrap();
+        let ratios = snr(&reference(&path), &ours, 2);
+        println!("{name}: {ratios:.1?} dB");
+        // Pure tones leave the predictors of the copied bands little to go
+        // by: decoders differ there by about 40 dB.
+        assert!(ratios.iter().all(|&r| r > 35.0), "{name}: {ratios:?}");
+    }
+}
+
+#[test]
+fn he_aac_goes_on_after_a_seek() {
+    for data in [HE_AAC, HE_AAC_V2] {
+        let whole = doubled(&mut AacDecoder::new(&[], 0, 0).unwrap(), data);
+        let frames = adts_frames(data);
+        let mut dec = AacDecoder::new(&[], 0, 0).unwrap();
+        doubled(&mut dec, &frames[..9].concat());
+        dec.reset();
+        let after = doubled(&mut dec, &frames[4..].concat());
+        // Its header is known, so all is as before once levels were said
+        // without a frame to count from: the encoder does so twice a second.
+        // (But for the noise, which starts elsewhere.)
+        let from = 4 * 2 * 2048;
+        assert_eq!(after.len(), whole.len() - from);
+        let settled = 26 * 2 * 2048 - from;
+        // A tone at 11 kHz counts 0.99 here, one at 1 kHz 0.0001.
+        let treble = |s: &[f32]| -> f32 {
+            s.windows(5)
+                .map(|w| ((w[0] - 2.0 * w[2] + w[4]) / 4.0).powi(2))
+                .sum()
+        };
+        let (before, now) = (treble(&whole[from + settled..]), treble(&after[settled..]));
+        println!("{before} before, {now} now");
+        assert!(before > 0.1 && (now / before - 1.0).abs() < 0.2);
+    }
+}
+
+/// The payload of the upper bands damaged, the core whole: that plays on.
+#[test]
+fn damaged_upper_bands_leave_the_core_alone() {
+    let mut rng = Rng(11);
+    for data in [HE_AAC, HE_AAC_V2] {
+        for _ in 0..12 {
+            let mut dec = AacDecoder::new(&[], 0, 0).unwrap();
+            for (i, frame) in adts_frames(data).iter().enumerate() {
+                let mut frame = frame.to_vec();
+                // (The replicated bands' data comes last.)
+                let at = frame.len() - 1 - rng.below(frame.len() / 3);
+                if i > 0 {
+                    frame[at] ^= 1 << rng.below(8);
+                }
+                for f in dec.decode(&frame, 0.0).unwrap() {
+                    assert_eq!(f.sample_rate, 48_000);
+                    let most = f.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    assert!(most.is_finite() && most < 200.0, "{most}");
+                }
+            }
+        }
     }
 }

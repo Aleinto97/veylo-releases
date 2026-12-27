@@ -2528,14 +2528,17 @@ mod tests {
             fourcc: hwdec::DRM_FORMAT_P010,
             modifier: 0,
             fd,
+            second: None,
             planes: vec![
                 veylo_player::DmaBufPlane {
                     offset: 0,
                     pitch: 3840,
+                    object: 0,
                 },
                 veylo_player::DmaBufPlane {
                     offset: 4_177_920,
                     pitch: 3840,
+                    object: 0,
                 },
             ],
         };

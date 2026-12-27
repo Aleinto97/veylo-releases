@@ -7,8 +7,8 @@
 //!   EGL, CPU planes uploaded on CGL (macOS).
 //! - **wgpu**: eframe's wgpu painter (Direct3D 12, Vulkan or Metal); the picture through the
 //!   player's wgpu colour pipeline (`render::EmbeddedRenderer`) in an `egui_wgpu` paint callback
-//!   (`presenter_wgpu.rs`): CPU planes uploaded, the same Y'CbCr, PQ / HLG tone mapping and
-//!   gamut code as the window player.
+//!   (`presenter_wgpu.rs`): CPU planes uploaded (on Metal the decoder's own memory read in
+//!   place), the same Y'CbCr, PQ / HLG tone mapping and gamut code as the window player.
 //!
 //! The default per platform ([`default_backend`]):
 //!
@@ -27,10 +27,10 @@
 //! - macOS: **wgpu** on Metal. Its window surface is see-through, so a system video layer
 //!   under it shows VideoToolbox's pixel buffers as they are (`presenter_macos.rs`): zero-copy,
 //!   and HDR (EDR) on a screen with headroom. The UI is not repainted for the picture's sake.
-//!   What the layer cannot take is copied and drawn by the wgpu colour pipeline. gl (CGL, an
-//!   API macOS deprecated) is the fallback: an opaque surface, every picture copied and
-//!   uploaded, HDR always tone-mapped; it keeps four picture features the wgpu shader lacks
-//!   (dynamic HDR peak, contrast recovery, CAS sharpening, debanding).
+//!   What the layer cannot take is drawn by the wgpu colour pipeline from the decoder's own
+//!   memory. gl (CGL, an API macOS deprecated) is the fallback: an opaque surface, every picture
+//!   copied and uploaded, HDR always tone-mapped; it keeps four picture features the wgpu shader
+//!   lacks (dynamic HDR peak, contrast recovery, CAS sharpening, debanding).
 //!
 //! `VEYLO_RENDERER=wgpu` or `VEYLO_RENDERER=gl` picks one anywhere but Android (no wgpu in the
 //! Android library). Whatever the choice, a renderer that cannot start is followed by the other
@@ -47,6 +47,22 @@ use std::time::Duration;
 pub enum Backend {
     Gl,
     Wgpu,
+}
+
+/// Which picture settings do something here; the player's sheet and Settings show only those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// The picture is drawn by us at all: an LG shows it itself, with settings of its own.
+    pub any: bool,
+    /// Sharpening, debanding, measured peaks and contrast recovery, which only the GLES shader has.
+    pub shader: bool,
+}
+pub fn picture() -> Picture {
+    let any = !cfg!(feature = "webos");
+    Picture {
+        any,
+        shader: any && running() != Some(Backend::Wgpu),
+    }
 }
 
 impl Backend {
@@ -159,6 +175,9 @@ static FORCED: AtomicBool = AtomicBool::new(false);
 static SWITCH_TO_WGPU: AtomicBool = AtomicBool::new(false);
 /// wgpu was tried in this process (and failed or ran).
 static WGPU_TRIED: AtomicBool = AtomicBool::new(false);
+/// The graphics device of the wgpu window is gone.
+#[cfg(not(target_os = "android"))]
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// The window's egui context, for repaints after a surface error.
 static CONTEXT: Mutex<Option<egui::Context>> = Mutex::new(None);
 
@@ -201,6 +220,31 @@ pub fn gl_presenter_unavailable(ctx: &egui::Context) -> bool {
     true
 }
 
+/// This window closes at once, to be opened again on wgpu.
+pub fn reopens() -> bool {
+    SWITCH_TO_WGPU.load(Ordering::Relaxed)
+}
+
+/// What such a window holds until then: nothing of Veylo is started for it.
+pub struct Nothing;
+impl eframe::App for Nothing {
+    fn ui(&mut self, _: &mut egui::Ui, _: &mut eframe::Frame) {}
+}
+
+/// The driver was replaced or fell over: nothing can be drawn with the device any more, and the
+/// next frame that tried would take the app down. (`App::logic` looks before each.)
+#[cfg(not(target_os = "android"))]
+pub fn note_device_lost() {
+    DEVICE_LOST.store(true, Ordering::Relaxed);
+    if let Some(ctx) = CONTEXT.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        ctx.request_repaint();
+    }
+}
+#[cfg(not(target_os = "android"))]
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
+
 /// The window is not eframe's (`webos.rs`): it draws with OpenGL ES, and nothing else can.
 #[cfg(feature = "webos")]
 pub fn on_gl(ctx: &egui::Context) {
@@ -230,6 +274,16 @@ pub type Creator = Box<
         &eframe::CreationContext<'_>,
     ) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>>,
 >;
+
+/// The OpenGL window cannot draw video on the GPU: wgpu comes next in `queue` (from `i` on), and
+/// should that not start either, OpenGL once more, with the pictures converted on the CPU.
+fn leave_gl(queue: &mut Vec<Backend>, i: usize) {
+    for next in [Backend::Wgpu, Backend::Gl] {
+        if !queue[i..].contains(&next) {
+            queue.push(next);
+        }
+    }
+}
 
 /// `eframe::run_native` on the chosen renderer, then on the other one if the first cannot start
 /// (or, chosen automatically, cannot put the picture on the GPU). The same contract otherwise:
@@ -315,9 +369,7 @@ pub fn run_native(
                 eprintln!(
                     "veylo: the OpenGL window cannot draw video on the GPU here; reopening on wgpu"
                 );
-                if !queue[i..].contains(&Backend::Wgpu) {
-                    queue.insert(i, Backend::Wgpu);
-                }
+                leave_gl(&mut queue, i);
             }
             Ok(()) => {
                 crate::picture_test::exit_if_done();
@@ -412,7 +464,9 @@ pub(crate) mod wgpu_setup {
         egui_wgpu::WgpuConfiguration {
             surface: egui_wgpu::SurfaceConfig {
                 // FIFO: no tearing, and a frame waits for the display instead of spinning.
-                present_mode: wgpu::PresentMode::AutoVsync,
+                // (`AutoVsync` is its relaxed kind where there is one, which tears when a frame
+                // is late: every picture of a film at 24 a second.)
+                present_mode: wgpu::PresentMode::Fifo,
                 // Two frames in flight: smooth 60 Hz video with one frame of input latency to
                 // spare.
                 desired_maximum_frame_latency: Some(2),
@@ -678,6 +732,20 @@ mod tests {
             plan(Platform::MacOs, None),
             vec![Backend::Wgpu, Backend::Gl]
         );
+    }
+
+    /// Regression: where neither OpenGL nor Vulkan could draw the video, the window that worked
+    /// was closed for one that did not open, and Veylo did not start.
+    #[test]
+    fn a_window_left_for_wgpu_is_come_back_to() {
+        let mut queue = plan(Platform::LinuxWayland, None);
+        assert_eq!(queue, [Backend::Gl, Backend::Wgpu]);
+        leave_gl(&mut queue, 1);
+        assert_eq!(queue, [Backend::Gl, Backend::Wgpu, Backend::Gl]);
+        // Also where wgpu was the first to fail.
+        let mut queue = vec![Backend::Wgpu, Backend::Gl];
+        leave_gl(&mut queue, 2);
+        assert_eq!(queue[2..], [Backend::Wgpu, Backend::Gl]);
     }
 
     #[test]

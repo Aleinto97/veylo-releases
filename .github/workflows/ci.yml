@@ -8,9 +8,12 @@
 #   test-root        crates/core, crates/media-proxy, crates/http, crates/lang: clippy -D warnings,
 #                    unit tests
 #   test-player      crates/veylo-player: clippy (both feature sets), unit tests
+#   test-32bit       the core crates and the player built for 32 bits (a television's word size,
+#                    which no other job runs)
 #   test-app         apps/veylo on Linux: clippy -D warnings, unit + integration tests (font
 #                    coverage, the committed seed store)
-#   check-desktop    the same player + app checks on Windows and macOS
+#   check-desktop    the same player + app checks on Windows and macOS, and the renderer's tests on
+#                    Metal
 #   check-android    clippy -D warnings for aarch64-linux-android and armv7-linux-androideabi
 #   check-webos      the LG build of player and app (feature webos): clippy, and the whole player
 #                    against a stand-in for the television's pipeline
@@ -20,9 +23,11 @@
 #                    scripted UI walk, the updater end to end against a local fake release
 #   package-windows  tools/release.sh -> install.ps1 -> imports, --version, --self-test, launch
 #                    (reports the renderer it got), picture test, renderer colour test (must be
-#                    Direct3D 12 on the GPU path)
+#                    Direct3D 12 on the GPU path), the update script on made-up packages, updater
+#                    end to end
 #   package-macos    tools/release.sh -> install.sh -> codesign, --version, --self-test, launch,
-#                    picture test, renderer colour test (OpenGL and Metal), updater end to end
+#                    picture test, renderer colour test (OpenGL and Metal), veylo:// links,
+#                    updater end to end
 #   android-apk      APKs through tools/release.sh; arm64/armv7 checked against the published ones
 #                    (can the new APK replace the installed app?); the x86_64 test APK for:
 #   android-emulator phone (LAUNCHER) and Android TV (LEANBACK_LAUNCHER): launch, resumed, no
@@ -69,8 +74,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  # A newer push cancels the older run; a release gate (workflow_call) is never cancelled.
-  group: build-and-test-${{ github.workflow }}-${{ github.ref }}
+  # A newer push to a branch cancels the older run. On main every push has a run of its own: each is
+  # compared with the push before it only, so what a cancelled one had not tried yet, nobody would.
+  # A release gate (workflow_call) is never cancelled.
+  group: build-and-test-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ !inputs.release }}
 env:
   CARGO_TERM_COLOR: never
@@ -202,6 +209,37 @@ jobs:
           cargo clippy --manifest-path crates/picture-check/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path crates/picture-check/Cargo.toml --locked
 
+  # 32-bit televisions (Android armv7, LG) count bytes in 32 bits: a size over 4 GB, an overflow or
+  # an address space that runs out shows nowhere else. An x86 build does the same, and runs here.
+  test-32bit:
+    needs: changes
+    if: needs.changes.outputs.player == 'true' || needs.changes.outputs.root == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGET: i686-unknown-linux-gnu
+      PKG_CONFIG_ALLOW_CROSS: "1"
+      PKG_CONFIG_PATH: /usr/lib/i386-linux-gnu/pkgconfig
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: i686-unknown-linux-gnu
+      - name: 32-bit C compiler and ALSA
+        run: |
+          sudo dpkg --add-architecture i386
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config gcc-multilib libasound2-dev:i386
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target
+          shared-key: ci-32bit
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Core crates
+        run: cargo test --locked --target "$TARGET" -p rustmedia-core -p rustmedia-media-proxy -p veylo-http
+      - name: Player (no default features, as the app builds it)
+        run: cargo test --locked --target "$TARGET" -p veylo-player --no-default-features --lib
+
   test-app:
     needs: changes
     if: needs.changes.outputs.app == 'true'
@@ -277,6 +315,11 @@ jobs:
         run: |
           cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --tests -- -D warnings
           cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib
+      # The shaders and the decoder's own memory drawn by Metal: the renderer's tests, which the
+      # app's build of the player leaves out.
+      - name: Player GPU tests (Metal)
+        if: matrix.os == 'macos'
+        run: cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --lib -- render::tests::gpu_
       - name: App clippy (all targets)
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
       - name: App tests
@@ -360,7 +403,7 @@ jobs:
       - name: App clippy
         run: cargo clippy -p veylo --locked --features webos-dev --all-targets -- -D warnings
       - name: App tests
-        run: cargo test -p veylo --locked --features webos-dev --lib webos
+        run: cargo test -p veylo --locked --features webos-dev --lib -- webos updater player
 
   package-linux:
     needs: changes
@@ -455,9 +498,10 @@ jobs:
         run: |
           tools/ci/ui-walk.sh "$HOME/.local/bin/veylo" "$OUT/walk" \
             apps/veylo/tests/fixtures/review-store apps/veylo/assets/selftest.mp4
-      # Last: it replaces the installed copy.
-      - name: Updater end to end (local fake release, one patch version up)
-        run: tools/ci/update-e2e.sh "$HOME/.local/bin/veylo" "dist/$ASSET"
+      # Last: it replaces the installed copy. (With a display: an update counts once the new copy has
+      # shown its window.)
+      - name: Updater end to end (local fake releases, one that starts and one that does not)
+        run: xvfb-run -a -s "-screen 0 1280x800x24" tools/ci/update-e2e.sh "$HOME/.local/bin/veylo" "dist/$ASSET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -591,6 +635,15 @@ jobs:
           if ($line -notmatch '^Veylo picture pass ') { throw 'No pass line' }
           if ($line -notmatch ' renderer=wgpu "wgpu \S+ Direct3D 12') { throw 'The default renderer is not Direct3D 12' }
           if ($line -notmatch ' fallback=0 ') { throw 'The picture came from the CPU fallback' }
+      # Windows PowerShell, as Veylo starts it. Made-up packages: another drive, "[x]" in the path, a
+      # folder with other people's files, a copy that does not start.
+      - name: The update script
+        shell: powershell
+        run: ./tools/ci/apply-windows-test.ps1
+      # Last: it replaces the installed copy.
+      - name: Updater end to end (local fake releases, one that starts and one that does not)
+        shell: pwsh
+        run: ./tools/ci/update-e2e.ps1 -Exe $env:VEYLO_EXE -Zip dist/veylo-windows-x64.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -649,19 +702,22 @@ jobs:
         run: tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos.png" 30
       - name: Picture test (colour bars reach the screen)
         run: VEYLO_REQUIRE_VIDEO=1 tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos-bars.png" 20 -- "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
-      # The renderer reads back its own frame and measures the six bars: the default (OpenGL)
-      # and Metal through wgpu, both on the GPU path. The system video layer is off here
-      # (VEYLO_VIDEO_OUTPUT=gpu): the window server composites it, so the renderer cannot read it
-      # back, and the app's own `screencapture` (no Screen Recording grant) sees it at a third of
-      # its level. The launch check above captures the layer from outside and finds the bars.
-      - name: Renderer colour test (default, Metal)
+      # The renderer reads back its own frame and measures the six bars, on the GPU path: Metal
+      # (the default), which reads the decoder's own buffers, and OpenGL, which gets copies. The
+      # system video layer is off here (VEYLO_VIDEO_OUTPUT=gpu): the window server composites it,
+      # so the renderer cannot read it back, and the app's own `screencapture` (no Screen Recording
+      # grant) sees it at a third of its level. The launch check above captures the layer from
+      # outside and finds the bars.
+      - name: Renderer colour test (Metal without a copy, OpenGL)
         env:
           VEYLO_VIDEO_OUTPUT: gpu
         run: |
           set -euo pipefail
-          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
-          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-wgpu.png" wgpu 0
-      - name: Updater end to end (local fake release, one patch version up)
+          VEYLO_EXPECT_ZERO_COPY=1 tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
+          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-gl.png" gl 0
+      - name: Links (veylo://, handed over by the system)
+        run: tools/ci/links-macos.sh /Applications/Veylo.app
+      - name: Updater end to end (local fake releases, one that starts and one that does not)
         run: tools/ci/update-e2e.sh "$VEYLO_EXE" dist/veylo-macos-arm64.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -757,6 +813,23 @@ jobs:
             --out apk-out/veylo-ci-test.apk "dist/${{ matrix.asset }}"
           apksigner verify --print-certs apk-out/veylo-ci-test.apk | sed -n 's/.*SHA-256 digest: //p' | head -1 > apk-out/signer.txt
           test -s apk-out/signer.txt
+      # The tests of the Android decoder compile for Android alone: the emulator runs them.
+      - name: The player's tests for the emulator
+        if: matrix.abi == 'x86_64-test'
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_x86_64_linux_android="$bin/x86_64-linux-android26-clang" AR_x86_64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          tests=$(cargo test --locked --no-run --target x86_64-linux-android -p veylo-player --no-default-features --lib \
+            --message-format=json | python3 -c '
+          import json, sys
+          for line in sys.stdin:
+              told = json.loads(line)
+              if told.get("reason") == "compiler-artifact" and told["profile"]["test"] and told.get("executable"):
+                  print(told["executable"])
+          ')
+          "$bin/llvm-strip" -o apk-out/player-tests "$tests"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.abi == 'x86_64-test'
         with:
@@ -857,7 +930,7 @@ jobs:
           fi
 
   ci-ok:
-    needs: [changes, lint, test-root, test-player, test-app, check-desktop, check-android, check-webos, package-linux, package-windows, package-macos, android-apk, android-emulator, licences]
+    needs: [changes, lint, test-root, test-player, test-32bit, test-app, check-desktop, check-android, check-webos, package-linux, package-windows, package-macos, android-apk, android-emulator, licences]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

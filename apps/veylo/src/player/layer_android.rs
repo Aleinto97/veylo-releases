@@ -18,6 +18,10 @@ use veylo_player::{ColorSpace, FitMode, TransferFunction};
 /// A stream chooses its output again at most this often.
 const RESEEK_EVERY: Duration = Duration::from_millis(1500);
 
+/// A stream that goes straight to the display has a decoder there within this time, or its picture is
+/// lost: its window was replaced, or went to a film that is gone.
+const LACKS_FOR: Duration = Duration::from_millis(250);
+
 /// While the display shows the pictures, the interface looks at the time this often; what changes
 /// sooner (a caption) wakes it at once. Drawing it for every picture would only cost the device.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -59,12 +63,12 @@ pub(super) enum Pumped {
 }
 
 /// Direct output's frame pump: a picture still in its MediaCodec output buffer is released to
-/// the display at its due time (`releaseOutputBufferAtTime`), or unrendered when it is too
-/// late. The engine hands pictures over a little ahead of their time (the present lead), so
-/// each one reaches the screen on the refresh it belongs to.
+/// the display for the refresh it belongs to (`releaseOutputBufferAtTime`), or unrendered when it
+/// is too late. The engine hands pictures over a little ahead of their time (the present lead).
 pub(super) struct DirectPump {
     clock: Arc<MasterClock>,
     interval: FrameInterval,
+    cadence: policy::Cadence,
     lead: f64,
     state: StateWatch,
     /// The captions the interface last heard of; `None` while the GPU draws the pictures.
@@ -76,6 +80,7 @@ impl DirectPump {
         Self {
             clock,
             interval: FrameInterval::default(),
+            cadence: Default::default(),
             lead: 0.0,
             state,
             caption: None,
@@ -85,7 +90,7 @@ impl DirectPump {
     /// When the interface looks again after a picture on the layer: at once (`None`) for the
     /// first one and when the captions changed, else at the next [`LOOK_EVERY`].
     fn next_look(&mut self) -> Option<Duration> {
-        let caption = caption_of(&self.state.state_arc());
+        let caption = super::caption_of(&self.state.state_arc());
         (self.caption.replace(caption) == Some(caption)).then_some(LOOK_EVERY)
     }
 
@@ -131,6 +136,14 @@ impl DirectPump {
         } else {
             ((now_media - pts) / speed * 1e9) as i64
         };
+        let due = if paused || late > policy::LATE_DROP_NS {
+            due
+        } else {
+            let fps = self.state.state_arc().video_fps;
+            let frame = if fps > 0.0 { 1.0 / fps } else { 0.0 };
+            self.cadence
+                .hand_over_at(pts, due, speed, frame, layer::refreshes())
+        };
         match policy::release_for(due, late, now) {
             // Dropping the lease releases the buffer unrendered.
             Release::Drop => {
@@ -147,18 +160,6 @@ impl DirectPump {
     }
 }
 
-/// A number for the captions shown now.
-fn caption_of(s: &EngineState) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    s.subtitle_bitmap_id.hash(&mut h);
-    s.subtitle_text.hash(&mut h);
-    for region in &s.subtitle_regions {
-        region.text.hash(&mut h);
-    }
-    h.finish()
-}
-
 /// One player session's link to the layer.
 pub(super) struct LayerLink {
     _hold: layer::Hold,
@@ -169,6 +170,8 @@ pub(super) struct LayerLink {
     /// it is does both.
     reseek: bool,
     last_reseek: Option<Instant>,
+    /// Since when no decoder renders into the layer, though the stream goes there.
+    lacks: Option<Instant>,
     /// The output last logged (`direct`, reason, signal).
     logged: Option<(bool, &'static str, DirectSignal, TransferFunction)>,
     cleared_gpu_picture: bool,
@@ -176,8 +179,6 @@ pub(super) struct LayerLink {
     base: policy::DirectStats,
     /// The HDR picture the GPU drew went with the layer's Surface.
     lost_picture: video_layer::LostPicture,
-    /// [`hdr_surface`] as the presenter's settings last had it.
-    hdr_surface: bool,
 }
 
 impl LayerLink {
@@ -188,8 +189,6 @@ impl LayerLink {
         let gpu_wanted = video_layer::needs_gpu(&crate::playback::config::render_settings(
             presenter.settings(),
             settings,
-            false,
-            false,
         ));
         policy::set_gl_processing_wanted(gpu_wanted);
         let hold = layer::Hold::new();
@@ -200,11 +199,11 @@ impl LayerLink {
             gpu_wanted,
             reseek: false,
             last_reseek: None,
+            lacks: None,
             logged: None,
             cleared_gpu_picture: false,
             base: policy::direct_stats(),
             lost_picture: Default::default(),
-            hdr_surface: false,
         }
     }
 
@@ -250,21 +249,29 @@ impl LayerLink {
             self.display_epoch = epoch;
             self.reseek = true;
         }
-        // The layer's Surface was replaced (back from the background, screen on again): a
-        // direct stream gets its picture back, a stream that found no window chooses again.
+        // There is a Surface now (back from the background, screen on again) for a stream that found
+        // none: it chooses again.
+        let decision = policy::last_decision();
         let generation = layer::generation();
         if generation != self.generation {
             self.generation = generation;
-            if layer::has_surface() {
-                match policy::last_decision() {
-                    Some(d) if d.direct => self.reseek = true,
-                    Some(d) if d.reason == "no display window to hand over" => {
-                        policy::policy_changed();
-                        self.reseek = true;
-                    }
-                    _ => {}
-                }
+            if layer::has_surface() && decision == Some(policy::Decision::NO_WINDOW) {
+                policy::policy_changed();
+                self.reseek = true;
             }
+        }
+        // A stream that goes straight to the display gets its picture back. (Paused it would ask for
+        // nothing by itself.)
+        let direct = decision.is_some_and(|d| d.direct);
+        if direct && layer::has_surface() && !layer::held() {
+            if self.lacks.get_or_insert_with(Instant::now).elapsed() >= LACKS_FOR {
+                self.lacks = None;
+                self.reseek = true;
+            } else {
+                ctx.request_repaint_after(LACKS_FOR);
+            }
+        } else {
+            self.lacks = None;
         }
         if self.reseek
             && s.loaded
@@ -278,21 +285,8 @@ impl LayerLink {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         self.log_output(s);
-        // The presenter's settings say whether the picture reaches an HDR surface (Settings'
-        // passthrough curve applies only then); the GPU renderer's own surface is SDR.
-        let hdr = hdr_surface();
-        if hdr != self.hdr_surface {
-            self.hdr_surface = hdr;
-            presenter.set_settings(crate::playback::config::render_settings(
-                presenter.settings(),
-                &crate::backend::load_settings(),
-                hdr,
-                false,
-            ));
-        }
         // The HDR picture the GPU drew on the old Surface comes back on the new one. (A window
         // that went to a direct decoder is no loss: that decoder shows the picture.)
-        let direct = policy::last_decision().is_some_and(|d| d.direct);
         let lost = presenter.hdr_layer_tick() && !direct;
         if self
             .lost_picture
@@ -301,7 +295,10 @@ impl LayerLink {
             self.reseek = true;
             ctx.request_repaint();
         }
+        let rate = video_layer::pictures_a_second(s.video_fps, s.speed);
         if !layer::held() {
+            // (The GPU draws them into the interface's own window.)
+            layer::set_frame_rate(rate, false);
             self.cleared_gpu_picture = false;
             return false;
         }
@@ -322,7 +319,7 @@ impl LayerLink {
             )
         });
         layer::place(rect_px);
-        layer::set_frame_rate(s.video_fps as f32);
+        layer::set_frame_rate(rate, true);
         if !presenter.under_layer_active() {
             // The GPU's first HDR picture is on the layer: look again when it shows.
             if presenter.hdr_layer_holds_picture() {
@@ -395,14 +392,6 @@ fn signal_out(direct: bool) -> DirectSignal {
         Some(WindowSignal::Hlg) => DirectSignal::Hlg,
         None => DirectSignal::Sdr,
     }
-}
-
-/// Whether the picture reaches an HDR surface now: a direct codec renders HDR into the video
-/// layer (HDR10, HDR10+, HLG or Dolby Vision on a display that shows it).
-pub(super) fn hdr_surface() -> bool {
-    policy::last_decision().is_some_and(|d| d.direct)
-        && layer::held()
-        && policy::direct_signal().is_hdr()
 }
 
 /// The words for what reaches the display (see `VideoOutput::signal`).

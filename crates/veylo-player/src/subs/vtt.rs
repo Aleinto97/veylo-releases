@@ -1,8 +1,8 @@
 //! WebVTT (`.vtt`) parsing.
 
 use super::{
-    decode_entities, normalize_newlines, parse_html_color, parse_timing_line, strip_tags,
-    tidy_lines, SpanBuilder, StyledCue, StyledText,
+    decode_entities, normalize_newlines, parse_html_color, parse_timing_line, srt::starts_next_cue,
+    strip_tags, tidy_lines, SpanBuilder, StyledCue, StyledText,
 };
 use crate::{PlayerError, Result, SubtitleAlign, SubtitleCue, SubtitlePlacement};
 
@@ -26,14 +26,53 @@ pub fn parse_vtt(input: &str) -> Result<Vec<SubtitleCue>> {
 /// [`parse_vtt`] keeping `<b>`/`<i>`/`<u>`/`<c.colour>` styling and the
 /// `line:` cue setting as vertical alignment.
 pub fn parse_vtt_styled(input: &str) -> Result<Vec<StyledCue>> {
+    let vtt = read_cues(input)?;
+    Ok(styled(vtt.cues, &vtt.classes))
+}
+
+/// Cues as they are shown, with the colours of the file's `classes`.
+pub(super) fn styled(cues: Vec<VttCue>, classes: &[(String, u32)]) -> Vec<StyledCue> {
+    let styled = |c: VttCue| {
+        let text = clean_vtt_text(&c.text);
+        let cue = styled_vtt_text_with(&c.text, &c.settings, classes);
+        cue.into_cue(c.start_secs, c.end_secs, text)
+    };
+    cues.into_iter().map(styled).collect()
+}
+
+/// One cue as the file has it, its markup left in.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VttCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    /// `line:0% align:start`, ...
+    pub settings: String,
+    pub text: String,
+}
+
+/// A WebVTT file, or a segment of one.
+pub(crate) struct Vtt {
+    /// By their beginning; none is empty.
+    pub cues: Vec<VttCue>,
+    /// `X-TIMESTAMP-MAP`: this time of its own is that of MPEG-TS.
+    pub map: Option<(f64, u64)>,
+    classes: Vec<(String, u32)>,
+}
+
+/// Reads the cues of a WebVTT file.
+pub(crate) fn read_cues(input: &str) -> Result<Vtt> {
     let text = normalize_newlines(input);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
     let first = text.split('\n').next().unwrap_or("");
     if !is_header(first) {
         return Err(PlayerError::Subtitle("missing WEBVTT header".into()));
     }
 
-    let all_blocks = blocks(&text);
+    let all_blocks = blocks(text);
     let classes = style_class_colors(&all_blocks);
+    let map = all_blocks
+        .first()
+        .and_then(|b| b.iter().find_map(|l| timestamp_map(l)));
     let mut cues = Vec::new();
     for (index, block) in all_blocks.into_iter().enumerate() {
         let timing_at = if index == 0 {
@@ -53,18 +92,44 @@ pub fn parse_vtt_styled(input: &str) -> Result<Vec<StyledCue>> {
             continue;
         };
 
-        let Some((start, end)) = parse_timing_line(block[timing_at]) else {
-            continue;
-        };
-        let raw = block[timing_at + 1..].join("\n");
-        let text = clean_vtt_text(&raw);
-        if end > start && !text.is_empty() {
-            let settings = cue_settings(block[timing_at]);
-            cues.push(styled_vtt_text_with(&raw, settings, &classes).into_cue(start, end, text));
+        let mut at = timing_at;
+        while at < block.len() {
+            // Cues that no blank line parts: a text ends where the next one begins.
+            let next = (at + 1..block.len()).find(|&i| starts_next_cue(&block, i));
+            let ends = next.unwrap_or(block.len());
+            if let Some((start, end)) = parse_timing_line(block[at]) {
+                let raw = block[at + 1..ends].join("\n");
+                if end > start && !clean_vtt_text(&raw).is_empty() {
+                    cues.push(VttCue {
+                        start_secs: start,
+                        end_secs: end,
+                        settings: cue_settings(block[at]).to_owned(),
+                        text: raw,
+                    });
+                }
+            }
+            let timed = |&i: &usize| block[i].contains("-->");
+            at = (ends..block.len()).find(timed).unwrap_or(block.len());
         }
     }
-    cues.sort_by(|a, b| a.cue.start_secs.total_cmp(&b.cue.start_secs));
-    Ok(cues)
+    cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    Ok(Vtt { cues, map, classes })
+}
+
+/// `X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000`, in either order.
+fn timestamp_map(line: &str) -> Option<(f64, u64)> {
+    let rest = line.trim().strip_prefix("X-TIMESTAMP-MAP")?;
+    let rest = rest.trim_start().strip_prefix('=')?;
+    let (mut local, mut mpegts) = (None, None);
+    for part in rest.split(',') {
+        let (key, value) = part.split_once(':')?;
+        match key.trim().to_ascii_uppercase().as_str() {
+            "LOCAL" => local = super::parse_timestamp(value),
+            "MPEGTS" => mpegts = value.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    local.zip(mpegts)
 }
 
 /// Strips WebVTT cue markup (class/voice/language/ruby spans, `<i>`/`<b>`/
@@ -261,7 +326,7 @@ fn cue_settings(timing_line: &str) -> &str {
 /// percentage `line` puts the box at that height of the frame (its top
 /// edge, or its middle or bottom edge with a `center` / `end` line
 /// alignment); an integer one only picks the top or bottom band. `position`
-/// and `align` choose the horizontal anchor.
+/// and `align` choose where it stands across it.
 fn cue_placement(settings: &str) -> SubtitlePlacement {
     let mut line_pct: Option<f32> = None;
     let mut line_align = "start";
@@ -312,6 +377,17 @@ fn cue_placement(settings: &str) -> SubtitlePlacement {
             None => [0.0, 0.5, 1.0][usize::from(col)],
         };
         placement.position = Some([x, y]);
+    } else if let Some(p) = position {
+        // At the foot or the head, where the viewer has them, only further to one side.
+        let p = (p / 100.0).clamp(0.0, 1.0);
+        match col {
+            0 => placement.margin_l = p,
+            2 => placement.margin_r = 1.0 - p,
+            _ => {
+                placement.margin_l = (2.0 * p - 1.0).max(0.0);
+                placement.margin_r = (1.0 - 2.0 * p).max(0.0);
+            }
+        }
     }
     placement
 }
@@ -387,6 +463,31 @@ fn blocks(text: &str) -> Vec<Vec<&str>> {
 mod tests {
     use super::*;
     use crate::SubtitleSpan;
+
+    /// Regression: cues that no blank line parts were one, with raw times on the screen.
+    #[test]
+    fn cues_without_a_blank_line_between_them_are_two() {
+        let file = "WEBVTT\n\n00:01.000 --> 00:02.000\nA\n2\n00:03.000 --> 00:04.000 position:35% align:start\nB\n00:05.000 --> 00:06.000\nC\n";
+        let cues = parse_vtt_styled(file).unwrap();
+        let said: Vec<_> = cues
+            .iter()
+            .map(|c| (c.cue.start_secs, c.cue.text.as_str()))
+            .collect();
+        assert_eq!(said, [(1.0, "A"), (3.0, "B"), (5.0, "C")]);
+        // One that begins a third in from the left, at the foot as usual.
+        let placed = cues[1].placement;
+        assert_eq!((placed.anchor, placed.position), (1, None));
+        assert!((placed.margin_l - 0.35).abs() < 1e-6);
+        let middle = |p: f32| {
+            let placed = cue_placement(&format!("position:{p}%"));
+            (placed.margin_l + 1.0 - placed.margin_r) / 2.0
+        };
+        assert!((middle(30.0) - 0.3).abs() < 1e-6 && (middle(80.0) - 0.8).abs() < 1e-6);
+        assert!((1.0 - cue_placement("position:90% align:end").margin_r - 0.9).abs() < 1e-6);
+        // Empty lines before the header.
+        let late = parse_vtt("\n\nWEBVTT\n\n00:01.000 --> 00:02.000\nA\n").unwrap();
+        assert_eq!(late[0].text, "A");
+    }
 
     fn span(text: &str) -> SubtitleSpan {
         SubtitleSpan {

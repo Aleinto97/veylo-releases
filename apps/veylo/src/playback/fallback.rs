@@ -18,6 +18,8 @@ pub enum ErrorKind {
     HardwareDecoder,
     /// The source opened but could not be read as media (demux, bitstream, I/O).
     OpenFailed,
+    /// The file has less than the length it says: the rest of it is missing.
+    BreaksOff,
     Other,
 }
 
@@ -30,6 +32,7 @@ impl ErrorKind {
             Self::AudioUnavailable => tr!("No audio output is available."),
             Self::HardwareDecoder => tr!("The hardware video decoder failed."),
             Self::OpenFailed => tr!("The stream could not be opened."),
+            Self::BreaksOff => tr!("This file stops here: the rest of it is missing."),
             Self::Other => tr!("Playback stopped because of an error."),
         }
     }
@@ -42,6 +45,7 @@ impl ErrorKind {
             Self::AudioUnavailable => "audio",
             Self::HardwareDecoder => "hwdec",
             Self::OpenFailed => "open_failed",
+            Self::BreaksOff => "breaks_off",
             Self::Other => "other",
         }
     }
@@ -69,6 +73,9 @@ pub fn classify_error(msg: &str) -> ErrorKind {
         || m.starts_with("i/o error")
     {
         return ErrorKind::OpenFailed;
+    }
+    if m.starts_with("the file breaks off") {
+        return ErrorKind::BreaksOff;
     }
     const NETWORK: &[&str] = &[
         "timed out",
@@ -148,12 +155,19 @@ pub fn should_try_next_source(kind: ErrorKind) -> bool {
             | ErrorKind::UnsupportedCodec
             | ErrorKind::HardwareDecoder
             | ErrorKind::OpenFailed
+            | ErrorKind::BreaksOff
     )
+}
+
+/// Whether a source that played has nothing more to give, though the film goes on: the server
+/// turned its link away, or the file breaks off. Another source takes over at that place.
+pub fn source_is_spent(error: Option<&str>) -> bool {
+    link_refused(error) || error.is_some_and(|e| classify_error(e) == ErrorKind::BreaksOff)
 }
 
 /// Whether the server itself turned the link away (401, 403, 404, 410): trying it again will not
 /// help, unlike with a network that is down.
-pub fn link_refused(error: Option<&str>) -> bool {
+fn link_refused(error: Option<&str>) -> bool {
     error.is_some_and(|e| {
         ["HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410"]
             .iter()
@@ -208,6 +222,17 @@ mod tests {
         assert!(!link_refused(Some(&format!("{lost}HTTP 503 Busy"))));
         assert!(!link_refused(Some(&format!("{lost}timed out"))));
         assert!(!link_refused(None));
+        assert!(source_is_spent(Some(&format!("{lost}HTTP 403 Forbidden"))));
+        assert!(!source_is_spent(Some(&format!("{lost}timed out"))));
+        assert!(!source_is_spent(None));
+    }
+
+    #[test]
+    fn a_file_that_breaks_off_leaves_its_place_to_another_source() {
+        let said = "the file breaks off at 2400 s of 6600";
+        assert_eq!(classify_error(said), ErrorKind::BreaksOff);
+        assert!(should_try_next_source(ErrorKind::BreaksOff));
+        assert!(source_is_spent(Some(said)));
     }
 
     #[test]
@@ -301,6 +326,7 @@ mod tests {
             ErrorKind::AudioUnavailable,
             ErrorKind::HardwareDecoder,
             ErrorKind::OpenFailed,
+            ErrorKind::BreaksOff,
             ErrorKind::Other,
         ] {
             assert!(k.message().ends_with('.'));

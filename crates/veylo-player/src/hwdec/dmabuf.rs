@@ -3,11 +3,11 @@
 //! decoded pictures without a CPU copy.
 
 use std::ffi::{c_uint, c_void};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::ffi::*;
 use super::vaapi::{hw_err, Display};
-use crate::{DmaBufExport, DmaBufPlane, PixelFormat, PlayerError, Result};
+use crate::{DmaBufExport, DmaBufObject, DmaBufPlane, PixelFormat, PlayerError, Result};
 
 use super::{
     DRM_FORMAT_GR1616, DRM_FORMAT_GR88, DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_R16,
@@ -28,8 +28,9 @@ fn composed_fourcc(layers: &[VADRMPRIMELayer]) -> u32 {
     }
 }
 
-/// Export `surface` as one dma-buf. Every exported fd is owned at once, so
-/// extra objects are closed on success and on every error path.
+/// Export `surface` as a dma-buf, or two where its driver keeps chroma in
+/// a buffer of its own. Every exported fd is owned at once, so extra objects
+/// are closed on success and on every error path.
 pub(super) fn export_surface(display: &Display, surface: VASurfaceID) -> Result<DmaBufExport> {
     let api = &display.api;
     let mut desc = VADRMPRIMESurfaceDescriptor::default();
@@ -69,7 +70,7 @@ pub(super) fn export_surface(display: &Display, surface: VASurfaceID) -> Result<
     }
     let num_objects = desc.num_objects as usize;
     // SAFETY: the driver handed us ownership of each object's fd.
-    let mut fds: Vec<OwnedFd> = desc.objects[..num_objects.min(4)]
+    let fds: Vec<OwnedFd> = desc.objects[..num_objects.min(4)]
         .iter()
         .filter(|o| o.fd >= 0)
         .map(|o| unsafe { OwnedFd::from_raw_fd(o.fd) })
@@ -86,31 +87,73 @@ pub(super) fn export_surface(display: &Display, surface: VASurfaceID) -> Result<
         )));
     }
     let layers = &desc.layers[..num_layers];
-    let mut planes = Vec::new();
-    for layer in layers {
-        for p in 0..(layer.num_planes as usize).min(4) {
-            if layer.object_index[p] != 0 {
-                return Err(PlayerError::HwDec(format!(
-                    "surface plane lives in DRM object {} (multi-object exports are not supported)",
-                    layer.object_index[p]
-                )));
-            }
-            planes.push(DmaBufPlane {
-                offset: layer.offset[p],
-                pitch: layer.pitch[p],
-            });
-        }
-    }
-    let fd = fds.swap_remove(0);
-    drop(fds);
+    let (planes, objects) = planes_in(layers, &same_buffers(&fds))?;
+    let mut fds: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
+    let mut buffer = |object: usize| {
+        let fd = fds.get_mut(object).and_then(Option::take)?;
+        let modifier = desc.objects[object].drm_format_modifier;
+        Some(DmaBufObject { fd, modifier })
+    };
+    let first = buffer(objects[0]).ok_or_else(|| hw_err("an exported surface without a buffer"))?;
     Ok(DmaBufExport {
         width: desc.width,
         height: desc.height,
         fourcc: composed_fourcc(layers),
-        modifier: desc.objects[0].drm_format_modifier,
-        fd,
+        modifier: first.modifier,
+        fd: first.fd,
+        second: objects.get(1).and_then(|&object| buffer(object)),
         planes,
     })
+}
+
+/// For each fd, the first one that names the same buffer: Mesa up to 24.0
+/// exports one per plane of the one buffer it has.
+fn same_buffers(fds: &[OwnedFd]) -> Vec<usize> {
+    let buffer = |fd: &OwnedFd| {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: a valid fd and a stat buffer to fill.
+        let ok = unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } == 0;
+        // SAFETY: fstat succeeded, so `st` is initialised.
+        ok.then(|| unsafe { st.assume_init() })
+            .map(|st| (st.st_dev, st.st_ino))
+    };
+    let buffers: Vec<_> = fds.iter().map(buffer).collect();
+    let first = |i: usize| {
+        buffers[..i]
+            .iter()
+            .position(|b| b.is_some() && *b == buffers[i])
+    };
+    (0..fds.len()).map(|i| first(i).unwrap_or(i)).collect()
+}
+
+/// The planes of an exported surface and the objects they lie in, one or
+/// two, each once. `same`: see [`same_buffers`].
+fn planes_in(layers: &[VADRMPRIMELayer], same: &[usize]) -> Result<(Vec<DmaBufPlane>, Vec<usize>)> {
+    let (mut planes, mut objects) = (Vec::new(), Vec::new());
+    for layer in layers {
+        for p in 0..(layer.num_planes as usize).min(4) {
+            let named = layer.object_index[p] as usize;
+            let object = *same
+                .get(named)
+                .ok_or_else(|| hw_err(format!("surface plane in unknown DRM object {named}")))?;
+            let at = objects
+                .iter()
+                .position(|&o| o == object)
+                .unwrap_or_else(|| {
+                    objects.push(object);
+                    objects.len() - 1
+                });
+            planes.push(DmaBufPlane {
+                offset: layer.offset[p],
+                pitch: layer.pitch[p],
+                object: at as u8,
+            });
+        }
+    }
+    match objects.len() {
+        1 | 2 => Ok((planes, objects)),
+        n => Err(hw_err(format!("surface planes in {n} DRM objects"))),
+    }
 }
 
 /// Create a bare `format` surface on the first usable render node and
@@ -149,4 +192,57 @@ pub(super) fn probe(format: PixelFormat, width: u32, height: u32) -> Result<DmaB
         (api.vaDestroySurfaces)(display.dpy, &mut surface, 1);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(format: u32, object: u32, offset: u32) -> VADRMPRIMELayer {
+        VADRMPRIMELayer {
+            drm_format: format,
+            num_planes: 1,
+            object_index: [object, 0, 0, 0],
+            offset: [offset, 0, 0, 0],
+            pitch: [256, 0, 0, 0],
+        }
+    }
+
+    /// Two fds of one buffer are one; two buffers go out as two.
+    #[test]
+    fn a_surface_in_one_or_two_buffers() {
+        let memfd = || {
+            // SAFETY: a NUL-terminated name; the fd is owned at once.
+            let fd = unsafe { libc::memfd_create(c"veylo-test".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            // SAFETY: a new fd of our own.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        let (one, other) = (memfd(), memfd());
+        let twice = [one.try_clone().unwrap(), one.try_clone().unwrap()];
+        assert_eq!(same_buffers(&twice), [0, 0]);
+        assert_eq!(same_buffers(&[one, other]), [0, 1]);
+
+        let layers = [layer(DRM_FORMAT_R8, 0, 0), layer(DRM_FORMAT_GR88, 1, 4096)];
+        assert_eq!(composed_fourcc(&layers), DRM_FORMAT_NV12);
+        let plane = |offset: u32, object: u8| DmaBufPlane {
+            offset,
+            pitch: 256,
+            object,
+        };
+        // Mesa up to 24.0.
+        let (planes, objects) = planes_in(&layers, &[0, 0]).unwrap();
+        assert_eq!(
+            (planes, objects),
+            (vec![plane(0, 0), plane(4096, 0)], vec![0])
+        );
+        // NVIDIA's driver.
+        let (planes, objects) = planes_in(&layers, &[0, 1]).unwrap();
+        assert_eq!(
+            (planes, objects),
+            (vec![plane(0, 0), plane(4096, 1)], vec![0, 1])
+        );
+        assert!(planes_in(&layers, &[0]).is_err());
+        assert!(planes_in(&[], &[0]).is_err());
+    }
 }

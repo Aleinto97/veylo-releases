@@ -12,8 +12,8 @@ use super::ffi::VASurfaceID;
 use super::vaapi::Display;
 use crate::bitstream::PictureColor;
 use crate::{
-    DmaBufExport, LeaseNotify, PixelFormat, Result, SurfaceLease, SurfaceLeaseInner, VideoFrame,
-    ZeroCopyFrame,
+    DmaBufExport, DmaBufObject, LeaseNotify, PixelFormat, Result, SurfaceLease, SurfaceLeaseInner,
+    VideoFrame, ZeroCopyFrame,
 };
 
 /// Spare surfaces every decoder's pool gets on top of its DPB, for
@@ -68,8 +68,6 @@ pub(super) struct ExportInfo {
     /// Top-left corner of the visible picture in the surface (the
     /// conformance window's left / top offsets).
     pub crop_origin: (u32, u32),
-    /// Where the chroma samples sit.
-    pub chroma_location: crate::ChromaLocation,
 }
 
 /// A CPU-memory picture described by `color`.
@@ -100,12 +98,12 @@ pub(super) fn video_frame(
         y_stride,
         uv_plane,
         uv_stride,
-        chroma_location: crate::ChromaLocation::default(),
+        chroma_location: color.chroma_location,
         dovi: None,
     }
 }
 
-/// The same buffer under a new fd (`F_DUPFD_CLOEXEC`).
+/// The same buffers under new fds (`F_DUPFD_CLOEXEC`).
 fn duplicate_export(export: &DmaBufExport) -> std::io::Result<DmaBufExport> {
     Ok(DmaBufExport {
         width: export.width,
@@ -113,6 +111,13 @@ fn duplicate_export(export: &DmaBufExport) -> std::io::Result<DmaBufExport> {
         fourcc: export.fourcc,
         modifier: export.modifier,
         fd: export.fd.try_clone()?,
+        second: match &export.second {
+            Some(second) => Some(DmaBufObject {
+                fd: second.fd.try_clone()?,
+                modifier: second.modifier,
+            }),
+            None => None,
+        },
         planes: export.planes.clone(),
     })
 }
@@ -164,6 +169,17 @@ pub(super) struct ZeroCopy {
 }
 
 impl ZeroCopy {
+    /// For surfaces decoded by the card with this DRM node. Another card cannot show them where
+    /// they are (its driver takes no other maker's buffers): they are copied, as without it.
+    pub fn on(card: &str) -> Self {
+        let mut zc = Self::new();
+        if super::drawing_card().is_some_and(|drawing| drawing != card) {
+            log::info!("hwdec: {card} decodes, another card draws: pictures are copied");
+            zc.support = ExportSupport::Unsupported;
+        }
+        zc
+    }
+
     pub fn new() -> Self {
         Self {
             active: false,
@@ -264,19 +280,14 @@ impl ZeroCopy {
             .map(|(_, surface)| surface)
     }
 
-    /// Wait for `surface` and export it as one DMA-BUF.
+    /// Wait for `surface` and export it as a DMA-BUF.
     pub fn export(
         &mut self,
         display: &Display,
         surface: VASurfaceID,
         info: ExportInfo,
     ) -> Result<ZeroCopyFrame> {
-        unsafe {
-            display.check(
-                (display.api.vaSyncSurface)(display.dpy, surface),
-                "vaSyncSurface",
-            )?;
-        }
+        display.sync(surface)?;
         let dmabuf = match self.export_cached(display, surface) {
             Ok(d) => d,
             Err(e) => {
@@ -303,7 +314,7 @@ impl ZeroCopy {
             sar: info.color.sar,
             rotation_deg: info.color.rotation_deg,
             crop_origin: info.crop_origin,
-            chroma_location: info.chroma_location,
+            chroma_location: info.color.chroma_location,
             deinterlace: None,
             dovi: None,
         })

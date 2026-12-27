@@ -1,28 +1,35 @@
 //! MPEG-2 Transport Stream demuxer (`.ts`, `.m2ts`, HLS segments).
 //!
 //! [`TsDemuxer`] reads 188-byte transport packets (or 192-byte BDAV/M2TS
-//! packets with a 4-byte timecode prefix) from any [`ReadSeek`] source: a
-//! file, an [`crate::io::HttpRangeReader`], or an in-memory
-//! [`std::io::Cursor`] holding one HLS segment.
+//! packets with a 4-byte timecode prefix, or 204-byte ones with the parity of
+//! a DVB capture) from any [`ReadSeek`] source: a file, an
+//! [`crate::io::HttpRangeReader`], or an in-memory [`std::io::Cursor`]
+//! holding one HLS segment.
 //!
 //! - Sync: leading garbage is skipped on open, lost sync is recovered by
-//!   scanning for the next `0x47`.
+//!   scanning for the next `0x47` that another one follows a packet later.
 //! - Program tables: every program of the PAT is looked at; the first one
 //!   whose PMT holds a playable video stream is used (else the first with
 //!   playable audio, else the first program). Its PMT lists the
 //!   elementary streams. Supported stream types: H.264 (`0x1B`), HEVC
-//!   (`0x24`), AAC/ADTS (`0x0F`), MPEG audio (`0x03`/`0x04`), AC-3 (`0x81`,
-//!   or `0x06` + AC-3 descriptor), E-AC-3 (`0x87`, or `0x06` + E-AC-3
-//!   descriptor), DTS (`0x06` + DTS descriptor or DTS1/2/3 registration) and,
-//!   in BDAV/M2TS, the HDMV types DTS / DTS-HD (`0x82`, `0x85`, `0x86`),
-//!   TrueHD (`0x83`), E-AC-3 (`0x84`) and PGS subtitles (`0x90`). The PID is
-//!   the track id.
+//!   (`0x24`), AAC (`0x0F`, `0x11` in LATM), MPEG audio (`0x03`/`0x04`),
+//!   AC-3 (`0x81`, or `0x06` + AC-3 descriptor), E-AC-3 (`0x87`, or `0x06` +
+//!   E-AC-3 descriptor), DTS (`0x06` + DTS descriptor or DTS1/2/3
+//!   registration) and, from Blu-rays (BDAV/M2TS packets, or a program
+//!   registered `HDMV`), LPCM (`0x80`), DTS / DTS-HD (`0x82`, `0x85`,
+//!   `0x86`), TrueHD (`0x83`), E-AC-3 (`0x84`) and PGS subtitles (`0x90`).
+//!   Sound nobody here decodes (Opus, AC-4) is listed as what it is. The PID
+//!   at the open is the track id.
+//! - The tables are followed while reading: when the streams go on under
+//!   other PIDs (another programme, two recordings put together), so do the
+//!   tracks.
 //! - Subtitle (PGS) packets are whole PES payloads (PGS segments) timed by
 //!   the PES PTS; one subtitle track is active at a time.
 //! - Video packets are whole PES payloads in Annex-B form (`extra_data` is
 //!   empty, `nal_length_size` is 0); parameter sets travel in-band.
-//! - AAC is split into raw access units (ADTS headers stripped) with an
-//!   AudioSpecificConfig in `extra_data`; MPEG audio is split into frames.
+//! - AAC is split into raw access units (ADTS headers stripped, LATM
+//!   unpacked) with an AudioSpecificConfig in `extra_data`; MPEG audio, AC-3
+//!   and E-AC-3 are split into frames ([`sound`]).
 //! - Timestamps go through a [`TsClock`], which unwraps the 33-bit 90 kHz
 //!   counter and maps it onto a seconds timeline (by default the earliest
 //!   timestamp of the probe is 0 s). HLS hands one clock from segment to
@@ -32,6 +39,11 @@
 //!   and the clock is re-anchored so timestamps carry on from where they
 //!   were instead of leaping by hours. PES packets still on the old time
 //!   base (finished after the jump) keep the old mapping.
+//! - Seeks and the length go by the stream's own times. Where these leap
+//!   ahead (a part was cut out) the film's time does too, and playback just
+//!   goes on ([`Demuxer::holes`] says how much was left out); where they
+//!   begin again (a second recording) the film's time goes on from there,
+//!   and what lies behind that place is measured by it from then on.
 //! - [`Demuxer::seek`] binary-searches the byte position by timestamp, then
 //!   scans for the last keyframe at or before the target.
 
@@ -39,16 +51,31 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
-use super::capped_len;
-use crate::bitstream::{self, BitReader};
+use self::sound::{Cutter, Format, Framing};
+use super::{capped_len, shared, Access};
+use crate::bitstream;
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, ReadSeek, Result,
     SubtitleCodec, SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
 };
 
+mod latm;
+mod sound;
+
 /// Size of one transport packet.
 pub const TS_PACKET_SIZE: usize = 188;
+/// How packets lie in a file: their size with what is around them, and what
+/// of it comes in front. A Blu-ray puts 4 bytes of time there, a DVB capture
+/// may keep 16 bytes of parity behind.
+pub(super) const PACKET_LAYOUTS: [(usize, usize); 3] = [
+    (TS_PACKET_SIZE, 0),
+    (BLURAY_PACKET, 4),
+    (TS_PACKET_SIZE + 16, 0),
+];
+const BLURAY_PACKET: usize = TS_PACKET_SIZE + 4;
+const MAX_PACKET: usize = TS_PACKET_SIZE + 16;
 /// First byte of every transport packet.
 pub const TS_SYNC_BYTE: u8 = 0x47;
 /// PTS/DTS/PCR base clock.
@@ -75,10 +102,12 @@ const TAIL_SCAN_FAST: u64 = 512 << 10;
 /// Picture starts the fast tail scan needs to cover the reordering depth
 /// (the latest presentation time is among the last few pictures).
 const TAIL_MIN_PES: usize = 8;
+/// The deepest reordering: earlier ones may be on another clock.
+const TAIL_PES: usize = 16;
 /// Largest accepted PES packet (guards against corrupt streams).
 const MAX_PES_SIZE: usize = 32 << 20;
-/// Bytes of an incomplete audio frame carried to the next PES.
-const MAX_AUDIO_CARRY: usize = 16 * 1024;
+/// Bytes looked through at once for the next packet, once sync was lost.
+const RESYNC_WINDOW: usize = 16 * 1024;
 /// Binary search stops when the interval is this small.
 const SEEK_WINDOW: u64 = 1 << 20;
 /// Most bytes one seek reads while looking for a keyframe (a remote file
@@ -114,6 +143,11 @@ const PCR_DISC_FORWARD: i64 = 90_000;
 const PCR_DEFAULT_STEP: i64 = 3_600;
 /// Largest PCR spacing carried across a re-anchor.
 const PCR_MAX_STEP: i64 = 45_000;
+/// PES packets of the time base before a re-anchor come for no longer than
+/// this after it.
+const PCR_OLD_FOR: i64 = 5 * 90_000;
+/// Times that leap ahead by more than this are no cut: they began elsewhere.
+const LONGEST_CUT: i64 = 3 * 3600 * 90_000;
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Demux(msg.into())
@@ -205,8 +239,7 @@ fn wrap_delta(a: u64, b: u64) -> i64 {
 
 /// Finds the first packet: (byte offset, packet size, sync offset within the packet).
 pub(crate) fn find_sync(head: &[u8]) -> Option<(u64, usize, usize)> {
-    for size in [TS_PACKET_SIZE, TS_PACKET_SIZE + 4] {
-        let prefix = size - TS_PACKET_SIZE;
+    for (size, prefix) in PACKET_LAYOUTS {
         for off in 0..size {
             let at: Vec<usize> = (0..3)
                 .map(|k| off + prefix + k * size)
@@ -235,6 +268,8 @@ pub(crate) struct TsPacket<'a> {
     pub pcr_ext: u16,
     /// Adaptation field `discontinuity_indicator`.
     pub discontinuity: bool,
+    /// The continuity counter of the PID's packets.
+    pub counter: u8,
 }
 
 /// Parses one 188-byte transport packet; `None` for corrupt packets.
@@ -281,6 +316,7 @@ pub(crate) fn parse_ts_packet(p: &[u8]) -> Option<TsPacket<'_>> {
         pcr,
         pcr_ext,
         discontinuity,
+        counter: p[3] & 0x0F,
     })
 }
 
@@ -300,43 +336,65 @@ pub(crate) fn crc32_mpeg2(data: &[u8]) -> u32 {
     crc
 }
 
-/// Reassembles one PSI section from transport packet payloads.
+/// Reassembles the PSI sections of a PID from transport packet payloads.
 #[derive(Default)]
 struct SectionBuf {
+    /// The begun one (empty: none is).
     data: Vec<u8>,
-    active: bool,
 }
 
 impl SectionBuf {
-    fn feed(&mut self, pusi: bool, payload: &[u8]) -> Option<Vec<u8>> {
-        if pusi {
-            let start = 1 + usize::from(*payload.first()?);
-            self.data.clear();
-            self.data.extend_from_slice(payload.get(start..)?);
-            self.active = true;
-        } else if self.active {
-            self.data.extend_from_slice(payload);
-        } else {
-            return None;
-        }
-        if self.data.len() >= 3 {
-            let len = 3 + ((usize::from(self.data[1] & 0x0F) << 8) | usize::from(self.data[2]));
-            if self.data.len() >= len {
-                self.active = false;
-                return Some(self.data[..len].to_vec());
+    /// The sections that `payload` completes: one may end in the packet that
+    /// the next begins in, and several fit into one packet.
+    fn feed(&mut self, pusi: bool, payload: &[u8]) -> Vec<Vec<u8>> {
+        let mut whole = Vec::new();
+        if !pusi {
+            if !self.data.is_empty() {
+                self.data.extend_from_slice(payload);
+                self.take_whole(&mut whole);
             }
+            return whole;
         }
-        if self.data.len() > 4096 {
-            self.active = false;
+        let Some((&pointer, rest)) = payload.split_first() else {
+            return whole;
+        };
+        let (end, begun) = rest.split_at(usize::from(pointer).min(rest.len()));
+        if !self.data.is_empty() {
+            self.data.extend_from_slice(end);
+            self.take_whole(&mut whole);
         }
-        None
+        self.data.clear();
+        self.data.extend_from_slice(begun);
+        self.take_whole(&mut whole);
+        whole
+    }
+
+    fn take_whole(&mut self, whole: &mut Vec<Vec<u8>>) {
+        while let [table, high, low, ..] = self.data[..] {
+            if table == 0xFF {
+                break; // only stuffing follows
+            }
+            let len = 3 + (usize::from(high & 0x0F) << 8 | usize::from(low));
+            if self.data.len() < len {
+                return;
+            }
+            let rest = self.data.split_off(len);
+            whole.push(std::mem::replace(&mut self.data, rest));
+        }
+        if self.data.first() == Some(&0xFF) {
+            self.data.clear();
+        }
     }
 }
 
 /// Checks the long-form section header and CRC; returns the section body
-/// range (after the 8-byte header, before the CRC).
+/// range (after the 8-byte header, before the CRC). `None` for one that is
+/// not in force yet, too.
 fn section_body(section: &[u8], table_id: u8) -> Option<std::ops::Range<usize>> {
     if section.len() < 12 || section[0] != table_id || section[1] & 0x80 == 0 {
+        return None;
+    }
+    if section[5] & 0x01 == 0 {
         return None;
     }
     if crc32_mpeg2(section) != 0 {
@@ -368,8 +426,12 @@ pub(crate) struct PmtStream {
     pub pid: u16,
     /// ISO 639 language code from descriptor 0x0A (may be empty).
     pub lang: String,
-    /// Descriptor tags present in the ES info loop.
+    /// Whom its sound is for, where that is not everybody.
+    pub made_for: Option<MadeFor>,
+    /// Descriptor tags present in the ES info loop, and those of DVB's
+    /// extension descriptors (0x7F).
     pub descriptor_tags: Vec<u8>,
+    pub extensions: Vec<u8>,
     /// Format identifier of a registration descriptor (0x05).
     pub registration: Option<[u8; 4]>,
     /// Dolby Vision profile from a DOVI video stream descriptor (0xB0).
@@ -377,6 +439,42 @@ pub(crate) struct PmtStream {
     /// Base-layer PID a Dolby Vision enhancement-layer stream depends on
     /// (the descriptor's `dependency_pid`, present when `bl_present` is 0).
     pub dovi_base_pid: Option<u16>,
+}
+
+/// Sound made for somebody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MadeFor {
+    HearingImpaired,
+    /// It tells what there is to see.
+    VisuallyImpaired,
+}
+
+impl MadeFor {
+    /// By the `audio_type` of the language descriptor.
+    fn audio_type(code: u8) -> Option<Self> {
+        match code {
+            2 => Some(Self::HearingImpaired),
+            3 => Some(Self::VisuallyImpaired),
+            _ => None,
+        }
+    }
+
+    /// By DVB's supplementary audio descriptor (its body, tag and all).
+    fn supplementary(body: &[u8]) -> Option<Self> {
+        match (body, body.get(1)? >> 2 & 0x1F) {
+            ([0x06, ..], 1 | 3) => Some(Self::VisuallyImpaired),
+            ([0x06, ..], 2) => Some(Self::HearingImpaired),
+            _ => None,
+        }
+    }
+
+    /// The name of its track (in words the app knows).
+    fn title(self) -> &'static str {
+        match self {
+            Self::HearingImpaired => "Hearing impaired",
+            Self::VisuallyImpaired => "Audio description",
+        }
+    }
 }
 
 /// DOVI video stream descriptor (tag 0xB0, Dolby's "Dolby Vision streams
@@ -405,6 +503,8 @@ pub(crate) struct PmtSection {
     pub program_number: u16,
     /// PID carrying the program's PCR (`None` for `0x1FFF`: no PCR).
     pub pcr_pid: Option<u16>,
+    /// It is registered as that of a Blu-ray.
+    pub hdmv: bool,
     pub streams: Vec<PmtStream>,
 }
 
@@ -426,8 +526,11 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
     let program_info_len = usize::from(be16(section, i + 2) & 0x0FFF);
     // A 'DOVI' registration in the program loop vouches for the 0xB0
     // descriptors of every stream.
-    let program_dovi = descriptors(section, i + 4, (i + 4 + program_info_len).min(body.end))
-        .any(|(tag, b)| tag == 0x05 && b.starts_with(b"DOVI"));
+    let registered_as = |name: &[u8]| {
+        descriptors(section, i + 4, (i + 4 + program_info_len).min(body.end))
+            .any(|(tag, b)| tag == 0x05 && b.starts_with(name))
+    };
+    let (program_dovi, hdmv) = (registered_as(b"DOVI"), registered_as(b"HDMV"));
     i += 4 + program_info_len;
     let mut out = Vec::new();
     while i + 5 <= body.end {
@@ -439,7 +542,9 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
             stream_type,
             pid,
             lang: String::new(),
+            made_for: None,
             descriptor_tags: Vec::new(),
+            extensions: Vec::new(),
             registration: None,
             dovi_profile: None,
             dovi_base_pid: None,
@@ -453,6 +558,12 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
                         .trim_matches(char::from(0))
                         .trim()
                         .to_string();
+                    let made_for = body.get(3).and_then(|t| MadeFor::audio_type(*t));
+                    s.made_for = s.made_for.or(made_for);
+                }
+                0x7F => {
+                    s.made_for = s.made_for.or(MadeFor::supplementary(body));
+                    s.extensions.extend(body.first());
                 }
                 0x05 if body.len() >= 4 => {
                     s.registration = Some([body[0], body[1], body[2], body[3]]);
@@ -473,6 +584,7 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
     Some(PmtSection {
         program_number,
         pcr_pid,
+        hdmv,
         streams: out,
     })
 }
@@ -516,11 +628,13 @@ enum EsKind {
     Subtitle(SubtitleCodec),
 }
 
-/// `bdav`: 192-byte BDAV / M2TS packets, where the Blu-ray (HDMV) stream
-/// types `0x82..=0x86` apply; plain broadcast TS uses them for other things.
-fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
+/// `bluray`: 192-byte BDAV / M2TS packets, or a program registered `HDMV`,
+/// where the stream types `0x80..=0x90` are those of a Blu-ray; plain
+/// broadcast TS uses them for other things.
+fn classify(s: &PmtStream, bluray: bool) -> Option<EsKind> {
     let reg = s.registration.as_ref().map(|r| &r[..]);
-    let dts = || EsKind::Audio(AudioCodec::Unknown("dts".into()));
+    let named = |codec: &str| EsKind::Audio(AudioCodec::Unknown(codec.into()));
+    let dts = || named("dts");
     Some(match s.stream_type {
         0x1B => EsKind::Video(VideoCodec::H264),
         0x24 => EsKind::Video(VideoCodec::Hevc),
@@ -528,7 +642,8 @@ fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
         0x10 => EsKind::Video(VideoCodec::Unknown("mpeg4".into())),
         0xEA => EsKind::Video(VideoCodec::Unknown("vc1".into())),
         0x06 if reg == Some(b"VC-1") => EsKind::Video(VideoCodec::Unknown("vc1".into())),
-        0x0F => EsKind::Audio(AudioCodec::Aac),
+        // (In LATM where it is 0x11: see [`framing`].)
+        0x0F | 0x11 => EsKind::Audio(AudioCodec::Aac),
         0x03 | 0x04 => EsKind::Audio(AudioCodec::Mp3),
         0x81 => EsKind::Audio(AudioCodec::Ac3),
         0x87 => EsKind::Audio(AudioCodec::Eac3),
@@ -544,28 +659,47 @@ fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
         {
             dts()
         }
+        // Sound that is there and does not play here is told as such, so
+        // that the film is not shown silent but taken from elsewhere.
+        0x06 if reg == Some(b"Opus") => named("opus-ts"),
+        0x06 if reg == Some(b"AC-4") || s.extensions.contains(&0x15) => named("ac4"),
+        // HDMV: LPCM.
+        0x80 if bluray => EsKind::Audio(AudioCodec::Pcm),
         // HDMV: DTS, DTS-HD High Resolution / Master Audio (core decoded).
-        0x82 | 0x85 | 0x86 if bdav => dts(),
+        0x82 | 0x85 | 0x86 if bluray => dts(),
         // HDMV: Dolby TrueHD (with its interleaved AC-3 core, which is skipped).
-        0x83 if bdav => EsKind::Audio(AudioCodec::Unknown("truehd".into())),
-        0x84 if bdav => EsKind::Audio(AudioCodec::Eac3),
+        0x83 if bluray => named("truehd"),
+        0x84 if bluray => EsKind::Audio(AudioCodec::Eac3),
         // HDMV: Presentation Graphics (Blu-ray PGS subtitles).
-        0x90 if bdav => EsKind::Subtitle(SubtitleCodec::Pgs),
+        0x90 if bluray => EsKind::Subtitle(SubtitleCodec::Pgs),
         _ => return None,
     })
 }
 
-/// DTS or TrueHD under its Blu-ray stream type in a plain TS, as ffmpeg and
-/// remuxers write it. Broadcasts use the same types for other data (SCTE-27
-/// subtitles, SCTE-35 ad markers), so the stream counts as sound only once
-/// the probe has recognised a frame in it.
-fn unproven_audio(s: &PmtStream, bdav: bool) -> Option<AudioCodec> {
-    if bdav || s.registration == Some(*b"CUEI") {
+/// How the sound `s` is of `codec` lies in its PES packets.
+fn framing(s: &PmtStream, codec: &AudioCodec) -> Framing {
+    match codec {
+        AudioCodec::Aac if s.stream_type == 0x11 => Framing::Latm,
+        AudioCodec::Aac => Framing::Adts,
+        AudioCodec::Mp3 => Framing::MpegAudio,
+        AudioCodec::Ac3 | AudioCodec::Eac3 => Framing::Dolby,
+        AudioCodec::Pcm => Framing::Lpcm,
+        _ => Framing::Whole,
+    }
+}
+
+/// DTS, TrueHD or E-AC-3 under its Blu-ray stream type in a plain TS, as
+/// ffmpeg and remuxers write it. Broadcasts use the same types for other data
+/// (SCTE-27 subtitles, SCTE-35 ad markers), so the stream counts as sound
+/// only once the probe has recognised a frame in it.
+fn unproven_audio(s: &PmtStream, bluray: bool) -> Option<AudioCodec> {
+    if bluray || s.registration == Some(*b"CUEI") {
         return None;
     }
     match s.stream_type {
         0x82 | 0x85 | SCTE35_OR_DTS_HD => Some(AudioCodec::Unknown("dts".into())),
         0x83 => Some(AudioCodec::Unknown("truehd".into())),
+        0x84 => Some(AudioCodec::Eac3),
         _ => None,
     }
 }
@@ -575,8 +709,8 @@ fn unproven_audio(s: &PmtStream, bdav: bool) -> Option<AudioCodec> {
 /// carrying one is still a video program: it must fail with
 /// [`PlayerError::UnsupportedCodec`] (so the caller can fall back to
 /// another player) rather than quietly play its audio alone.
-fn unsupported_video(s: &PmtStream, bdav: bool) -> bool {
-    if matches!(classify(s, bdav), Some(EsKind::Video(_))) {
+fn unsupported_video(s: &PmtStream, bluray: bool) -> bool {
+    if matches!(classify(s, bluray), Some(EsKind::Video(_))) {
         return false;
     }
     let reg = s.registration.as_ref().map(|r| &r[..]);
@@ -780,59 +914,19 @@ pub(crate) fn parse_mpeg_audio_header(b: &[u8]) -> Option<AudioFrameHeader> {
     })
 }
 
-/// Sample rate and channel count of the first AC-3 / E-AC-3 sync frame.
-pub(crate) fn ac3_info(data: &[u8]) -> Option<(u32, u16)> {
-    let at = data.windows(2).position(|w| w == [0x0B, 0x77])?;
-    let b = data.get(at..at + 8)?;
-    let bsid = b[5] >> 3;
-    let mut r = BitReader::new(&b[2..]);
-    if bsid > 10 {
-        // E-AC-3: strmtyp(2) substreamid(3) frmsiz(11) fscod(2) [fscod2|numblkscod](2) acmod(3) lfeon(1)
-        r.skip_bits(16).ok()?;
-        let fscod = r.read_bits(2).ok()?;
-        let fscod2 = r.read_bits(2).ok()?;
-        let acmod = r.read_bits(3).ok()?;
-        let lfe = r.read_bits(1).ok()?;
-        let rate = match fscod {
-            3 => [24000, 22050, 16000].get(fscod2 as usize).copied()?,
-            n => [48000, 44100, 32000][n as usize],
-        };
-        return Some((rate, acmod_channels(acmod) + lfe as u16));
-    }
-    // AC-3: crc1(16) fscod(2) frmsizecod(6) bsid(5) bsmod(3) acmod(3) ...
-    r.skip_bits(16).ok()?;
-    let fscod = r.read_bits(2).ok()?;
-    r.skip_bits(6 + 5 + 3).ok()?;
-    let acmod = r.read_bits(3).ok()?;
-    if acmod & 0x01 != 0 && acmod != 1 {
-        r.skip_bits(2).ok()?;
-    }
-    if acmod & 0x04 != 0 {
-        r.skip_bits(2).ok()?;
-    }
-    if acmod == 2 {
-        r.skip_bits(2).ok()?;
-    }
-    let lfe = r.read_bits(1).ok()?;
-    let rate = *[48000u32, 44100, 32000].get(fscod as usize)?;
-    Some((rate, acmod_channels(acmod) + lfe as u16))
-}
-
-fn acmod_channels(acmod: u32) -> u16 {
-    [2, 1, 2, 3, 3, 4, 4, 5][(acmod & 7) as usize]
-}
-
-/// Finds the first complete-looking frame header of `codec` in `data`.
-fn first_audio_header(codec: &AudioCodec, data: &[u8]) -> Option<AudioFrameHeader> {
-    (0..data.len().saturating_sub(3)).find_map(|i| split_header(codec, &data[i..]))
-}
-
-fn split_header(codec: &AudioCodec, b: &[u8]) -> Option<AudioFrameHeader> {
-    match codec {
-        AudioCodec::Aac => parse_adts_header(b),
-        AudioCodec::Mp3 => parse_mpeg_audio_header(b),
-        _ => None,
-    }
+/// The header of an AC-3 or E-AC-3 (`true`) frame. One without samples goes
+/// with the frame before it: more channels of the same sound.
+pub(crate) fn parse_ac3_header(b: &[u8]) -> Option<(bool, AudioFrameHeader)> {
+    let h = crate::audio::ac3::frame_info(b)?;
+    let header = AudioFrameHeader {
+        object_type: 0,
+        sample_rate: h.sample_rate,
+        channels: h.channels,
+        header_len: 0,
+        frame_len: h.size,
+        samples: h.samples,
+    };
+    Some((h.eac3, header))
 }
 
 fn nal_type(codec: &VideoCodec, nal: &[u8]) -> u8 {
@@ -894,6 +988,18 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
                         return Some(((nal[2] >> 3) & 0x07) == 1);
                     }
                 }
+                // MPEG-4: the picture's first two bits are 0 for a key one.
+                VideoCodec::Unknown(id) if id == "mpeg4" => {
+                    if nal[0] == 0xB6 && nal.len() >= 2 {
+                        return Some(nal[1] >> 6 == 0);
+                    }
+                }
+                // VC-1: a sequence header or an entry point before a picture.
+                VideoCodec::Unknown(id) if id == "vc1" => match nal[0] {
+                    0x0E | 0x0F => return Some(true),
+                    0x0D => return Some(false),
+                    _ => {}
+                },
                 VideoCodec::Unknown(_) => return Some(false),
                 _ if t == 5 => return Some(true),
                 _ if t == 6 && following.is_none() && !complete => return None,
@@ -912,58 +1018,106 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
 /// point message (payload type 6). Encoders may put it behind others, such
 /// as the buffering period, in one NAL unit.
 fn sei_has_recovery_point(ebsp: &[u8]) -> bool {
-    /// A payload type or size: a run of 0xFF bytes and the first other one.
-    fn number(b: &[u8], at: &mut usize) -> Option<usize> {
-        let mut v = 0usize;
-        loop {
-            let x = *b.get(*at)?;
-            *at += 1;
-            v = v.saturating_add(usize::from(x));
-            if x != 0xFF {
-                return Some(v);
-            }
-        }
-    }
-    // Sizes count the bytes before emulation prevention was added.
-    let b = bitstream::rbsp_from_ebsp(ebsp);
-    let mut at = 0;
-    while let Some(kind) = number(&b, &mut at) {
-        if kind == 6 {
-            return true;
-        }
-        let Some(size) = number(&b, &mut at) else {
-            break;
-        };
-        at = at.saturating_add(size);
-    }
-    false
+    bitstream::h264::recovery_frame_cnt(ebsp).is_some()
 }
 
-/// Display size from the first SPS of an Annex-B access unit, or from its
-/// MPEG-2 sequence header.
-pub(crate) fn video_dimensions(codec: &VideoCodec, data: &[u8]) -> Option<(u32, u32)> {
-    bitstream::split_annexb_nals(data)
-        .into_iter()
-        .find_map(|nal| match codec {
-            VideoCodec::H264 if nal_type(codec, nal) == 7 => {
-                let sps =
-                    bitstream::h264::Sps::parse(&bitstream::rbsp_from_ebsp(&nal[1..])).ok()?;
-                Some((sps.cropped_width(), sps.cropped_height()))
+/// The size of a picture, and the shape of its pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Shape {
+    pub size: (u32, u32),
+    pub sar: (u32, u32),
+    /// Its colours, where they are stated.
+    pub color: bitstream::ColorSignal,
+}
+
+impl Default for Shape {
+    /// Nothing known: square pixels.
+    fn default() -> Self {
+        Self {
+            size: (0, 0),
+            sar: (1, 1),
+            color: bitstream::ColorSignal::default(),
+        }
+    }
+}
+
+impl Shape {
+    /// By an H.264 or HEVC parameter set (a NAL unit).
+    pub(crate) fn of_sps(codec: &VideoCodec, nal: &[u8]) -> Option<Self> {
+        let (size, color) = match codec {
+            VideoCodec::H264 if !nal.is_empty() && nal_type(codec, nal) == 7 => {
+                let sps = bitstream::rbsp_from_ebsp(&nal[1..]);
+                let sps = bitstream::h264::Sps::parse(&sps).ok()?;
+                (
+                    (sps.cropped_width(), sps.cropped_height()),
+                    sps.color_signal(),
+                )
             }
             VideoCodec::Hevc if nal.len() > 2 && nal_type(codec, nal) == 33 => {
-                let sps =
-                    bitstream::hevc::Sps::parse(&bitstream::rbsp_from_ebsp(&nal[2..])).ok()?;
-                Some((sps.cropped_width(), sps.cropped_height()))
+                let sps = bitstream::rbsp_from_ebsp(&nal[2..]);
+                let sps = bitstream::hevc::Sps::parse(&sps).ok()?;
+                (
+                    (sps.cropped_width(), sps.cropped_height()),
+                    sps.color_signal(),
+                )
             }
-            VideoCodec::Unknown(id) if id == "mpeg2" && nal.len() >= 4 && nal[0] == 0xB3 => {
-                let (w, h) = (be16(nal, 1) >> 4, be16(nal, 2) & 0x0FFF);
-                (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)))
-            }
-            _ => None,
+            _ => return None,
+        };
+        Some(Self {
+            size,
+            sar: color.sar.unwrap_or((1, 1)),
+            color,
         })
+    }
+
+    /// By the configuration record of a track.
+    pub(crate) fn of_record(codec: &VideoCodec, record: &[u8]) -> Option<Self> {
+        let units = bitstream::units::TrackUnits::parse(codec, record).ok()?;
+        units.nals.iter().find_map(|nal| Self::of_sps(codec, nal))
+    }
+
+    /// By an MPEG-2 sequence header, which gives the shape of the picture.
+    fn of_mpeg2(header: &[u8]) -> Option<Self> {
+        if header.len() < 4 || header[0] != 0xB3 {
+            return None;
+        }
+        let size = (
+            u32::from(be16(header, 1) >> 4),
+            u32::from(be16(header, 2) & 0x0FFF),
+        );
+        let picture = match header.get(4).map_or(0, |b| b >> 4) {
+            2 => (4, 3),
+            3 => (16, 9),
+            4 => (221, 100),
+            _ => size,
+        };
+        let sar = (picture.0 * size.1, picture.1 * size.0);
+        let common = |mut a: u32, mut b: u32| {
+            while b > 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        let by = common(sar.0, sar.1);
+        (size.0 > 0 && size.1 > 0).then_some(Self {
+            size,
+            sar: (sar.0 / by, sar.1 / by),
+            color: bitstream::ColorSignal::default(),
+        })
+    }
 }
 
-/// Whether [`video_dimensions`] can find the size in `codec`'s stream (else
+/// The shape of the picture by the first SPS of an Annex-B access unit, or by
+/// its MPEG-2 sequence header.
+pub(crate) fn video_shape(codec: &VideoCodec, data: &[u8]) -> Option<Shape> {
+    let mut nals = bitstream::split_annexb_nals(data).into_iter();
+    nals.find_map(|nal| match codec {
+        VideoCodec::Unknown(id) if id == "mpeg2" => Shape::of_mpeg2(nal),
+        _ => Shape::of_sps(codec, nal),
+    })
+}
+
+/// Whether [`video_shape`] can find the size in `codec`'s stream (else
 /// the probe must not wait for it).
 fn states_dimensions(codec: &VideoCodec) -> bool {
     match codec {
@@ -983,9 +1137,8 @@ struct PacketReader {
     /// Offset of the next read.
     pos: u64,
     len: u64,
-    /// 188, or 192 for BDAV (M2TS).
+    /// See [`PACKET_LAYOUTS`].
     size: usize,
-    /// Offset of the sync byte inside a packet (0 or 4).
     prefix: usize,
 }
 
@@ -996,49 +1149,66 @@ impl PacketReader {
         Ok(())
     }
 
-    /// Fills `buf` exactly; `false` at end of data.
-    fn read_full(&mut self, buf: &mut [u8]) -> Result<bool> {
+    /// Fills `buf` as far as there is data: how much of it.
+    fn read_up_to(&mut self, buf: &mut [u8]) -> Result<usize> {
         let mut n = 0;
         while n < buf.len() {
             match self.r.read(&mut buf[n..]) {
-                Ok(0) => return Ok(false),
+                Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(true)
+        Ok(n)
     }
 
     /// Reads the next packet into `buf[..size]`, returning its offset.
-    fn next(&mut self, buf: &mut [u8; 192]) -> Result<Option<u64>> {
+    fn next(&mut self, buf: &mut [u8; MAX_PACKET]) -> Result<Option<u64>> {
         loop {
             let start = self.pos;
-            if !self.read_full(&mut buf[..self.size])? {
+            let n = self.read_up_to(&mut buf[..self.size])?;
+            // (The last packet may come without what is behind it.)
+            if n < self.prefix + TS_PACKET_SIZE {
                 return Ok(None);
             }
             self.pos += self.size as u64;
             if buf[self.prefix] == TS_SYNC_BYTE {
                 return Ok(Some(start));
             }
-            // Lost sync: restart at the next candidate sync byte.
-            if let Some(j) = buf[self.prefix + 1..self.size]
-                .iter()
-                .position(|&b| b == TS_SYNC_BYTE)
-            {
-                let back = (self.size - (self.prefix + 1 + j)) as i64;
-                self.r.seek_relative(-back)?;
-                self.pos -= back as u64;
-                // The packet starts `prefix` bytes before its sync byte.
-                if self.prefix > 0 {
-                    self.r.seek_relative(-(self.prefix as i64))?;
-                    self.pos -= self.prefix as u64;
-                }
+            if !self.resync(start + 1)? {
+                return Ok(None);
             }
         }
     }
 
-    fn packet<'a>(&self, buf: &'a [u8; 192]) -> &'a [u8] {
+    /// Goes to the next packet from `from` on, where there was none: a sync
+    /// byte with another one a packet later, or the last of the data. In the
+    /// bytes between two packets there is one by chance quite often.
+    /// `false`: there is none left.
+    fn resync(&mut self, mut from: u64) -> Result<bool> {
+        let mut window = vec![0u8; RESYNC_WINDOW + self.prefix + self.size];
+        loop {
+            self.seek(from)?;
+            let n = self.read_up_to(&mut window)?;
+            let sync = |at: usize| window[..n].get(at).map(|b| *b == TS_SYNC_BYTE);
+            let packet = |&at: &usize| {
+                let whole = at + TS_PACKET_SIZE <= n;
+                sync(at) == Some(true) && whole && sync(at + self.size) != Some(false)
+            };
+            let found = (self.prefix..self.prefix + RESYNC_WINDOW).find(packet);
+            if let Some(at) = found {
+                self.seek(from + (at - self.prefix) as u64)?;
+                return Ok(true);
+            }
+            if n < window.len() {
+                return Ok(false);
+            }
+            from += RESYNC_WINDOW as u64;
+        }
+    }
+
+    fn packet<'a>(&self, buf: &'a [u8; MAX_PACKET]) -> &'a [u8] {
         &buf[self.prefix..self.prefix + TS_PACKET_SIZE]
     }
 
@@ -1141,6 +1311,9 @@ struct AsmSlot {
     /// as large, so its buffer is allocated once, not grown by doubling (and
     /// copying) through a 4K frame.
     size: usize,
+    /// The counter and the payload of the last packet: some senders send
+    /// each one twice.
+    last: (u8, Vec<u8>),
 }
 
 /// PES packets being reassembled, per PID. PIDs are 13 bits wide, so they
@@ -1185,6 +1358,7 @@ impl PesAssembler {
             pid,
             pending: None,
             size: 0,
+            last: (0, Vec::with_capacity(TS_PACKET_SIZE)),
         });
         self.slot_of[usize::from(pid & 0x1FFF)] = self.slots.len() as u8;
         Some(self.slots.len() - 1)
@@ -1203,12 +1377,46 @@ impl PesAssembler {
         }
     }
 
-    /// Feeds one payload; completed PES packets are appended to `out`.
-    fn feed(&mut self, pid: u16, pusi: bool, payload: &[u8], out: &mut Vec<(u16, PesPacket)>) {
+    /// Nothing more comes for `pid`: what there is of it goes to `out`.
+    fn end(&mut self, pid: u16, out: &mut Vec<(u16, PesPacket)>) {
+        if let Some(i) = self.slot(pid) {
+            if let Some(b) = self.slots[i].pending.take() {
+                self.finish(i, b, out);
+            }
+        }
+    }
+
+    /// Whether this packet of slot `i` is the one before it once more.
+    fn is_repeated(&mut self, i: usize, counter: u8, payload: &[u8]) -> bool {
+        let (last, bytes) = &mut self.slots[i].last;
+        if *last == counter && bytes == payload {
+            return true;
+        }
+        *last = counter;
+        bytes.clear();
+        bytes.extend_from_slice(payload);
+        false
+    }
+
+    /// Feeds one packet; completed PES packets are appended to `out`.
+    fn feed(&mut self, packet: &TsPacket<'_>, out: &mut Vec<(u16, PesPacket)>) {
+        let TsPacket {
+            pid,
+            pusi,
+            payload,
+            counter,
+            ..
+        } = *packet;
+        if payload.is_empty() {
+            return;
+        }
         let i = if pusi {
             let Some(i) = self.slot_or_new(pid) else {
                 return;
             };
+            if self.is_repeated(i, counter, payload) {
+                return;
+            }
             if let Some(prev) = self.slots[i].pending.take() {
                 self.finish(i, prev, out);
             }
@@ -1219,6 +1427,9 @@ impl PesAssembler {
             // Continuation of a PES whose start we did not see (after a
             // seek) is ignored.
             let Some(i) = self.slot(pid) else { return };
+            if self.is_repeated(i, counter, payload) {
+                return;
+            }
             let Some(b) = self.slots[i].pending.as_mut() else {
                 return;
             };
@@ -1276,9 +1487,11 @@ impl PesAssembler {
         }
     }
 
+    /// Reading goes on elsewhere.
     fn clear(&mut self) {
         for slot in &mut self.slots {
             slot.pending = None;
+            slot.last.1.clear();
         }
     }
 }
@@ -1300,31 +1513,117 @@ fn split_pes(mut data: Vec<u8>) -> Option<(PesHeader, Vec<u8>)> {
 // Demuxer
 // ---------------------------------------------------------------------------
 
+/// One stream that is a track, as the tables name it now.
 #[derive(Debug, Clone)]
-struct AudioStream {
+struct Stream {
+    /// The track id: the PID it had at the open.
+    id: u32,
     pid: u16,
-    codec: AudioCodec,
+    kind: EsKind,
     /// ISO 639 language descriptor; may be empty.
     lang: String,
+    made_for: Option<MadeFor>,
+    /// How its frames lie in the PES packets (of sound).
+    framing: Framing,
     /// The PMT's stream type, while only the probe can tell whether this is
     /// sound at all (see [`unproven_audio`]).
     unproven: Option<u8>,
 }
 
-/// Splits an audio elementary stream into frames across PES boundaries.
-#[derive(Default)]
-struct AudioSplitter {
-    carry: Vec<u8>,
-    next_secs: Option<f64>,
+impl Stream {
+    /// The track that `s` of a table is, if it is one.
+    fn of(s: &PmtStream, bluray: bool) -> Option<Self> {
+        let sure = classify(s, bluray);
+        let unproven = sure.is_none().then_some(s.stream_type);
+        let kind = sure.or_else(|| unproven_audio(s, bluray).map(EsKind::Audio))?;
+        let framing = match &kind {
+            EsKind::Audio(codec) => framing(s, codec),
+            _ => Framing::Whole,
+        };
+        Some(Self {
+            id: u32::from(s.pid),
+            pid: s.pid,
+            kind,
+            lang: s.lang.clone(),
+            made_for: s.made_for,
+            framing,
+            unproven,
+        })
+    }
 }
 
 /// What the probe learned about one elementary stream.
 #[derive(Default)]
 struct StreamProbe {
     first_ts: Option<u64>,
-    video_size: Option<(u32, u32)>,
+    shape: Option<Shape>,
     pts: Vec<u64>,
-    audio: Option<(u32, u16, u8)>,
+    audio: Option<Format>,
+}
+
+/// The programme tables, followed while reading.
+struct Tables {
+    /// The PAT's, and the one that plays.
+    programs: Vec<(u16, u16)>,
+    program: u16,
+    now: PmtSection,
+    pat: SectionBuf,
+    pmt: SectionBuf,
+}
+
+impl Tables {
+    /// The PID its table comes on.
+    fn pid(&self) -> Option<u16> {
+        let ours = self.programs.iter().find(|p| p.0 == self.program);
+        ours.map(|p| p.1)
+    }
+
+    /// Feeds a packet of theirs: the streams, when they are others from here
+    /// on.
+    fn feed(&mut self, p: &TsPacket<'_>) -> Option<PmtSection> {
+        if p.pid == PAT_PID {
+            for section in self.pat.feed(p.pusi, p.payload) {
+                let Some(programs) = parse_pat(&section) else {
+                    continue;
+                };
+                if programs.is_empty() || programs == self.programs {
+                    continue;
+                }
+                let was = self.pid();
+                self.programs = programs;
+                if self.pid().is_none() {
+                    self.program = self.programs[0].0;
+                }
+                if self.pid() != was {
+                    self.pmt = SectionBuf::default();
+                }
+            }
+            return None;
+        }
+        let mut changed = None;
+        for section in self.pmt.feed(p.pusi, p.payload) {
+            let Some(table) = parse_pmt_section(&section) else {
+                continue;
+            };
+            // (One programme alone may be numbered otherwise in its PAT.)
+            let ours = table.program_number == self.program || self.programs.len() == 1;
+            if ours && table != self.now {
+                self.now = table.clone();
+                changed = Some(table);
+            }
+        }
+        changed
+    }
+}
+
+/// From here on in the file the stream's clock is another.
+#[derive(Debug, Clone, Copy)]
+struct Restart {
+    from: u64,
+    clock: TsClock,
+    /// The last PCR of the clock before it, and the first of this one.
+    old_pcr: u64,
+    new_pcr: u64,
 }
 
 /// MPEG-2 Transport Stream demuxer.
@@ -1332,21 +1631,32 @@ pub struct TsDemuxer {
     reader: PacketReader,
     data_start: u64,
     info: MediaInfo,
-    video: Option<(u16, VideoCodec)>,
-    audio_streams: Vec<AudioStream>,
-    /// Index into `audio_streams` of the active track.
+    /// The tracks, in the order of the table.
+    streams: Vec<Stream>,
+    /// Which of them play: the picture, the sound, the subtitles and those
+    /// beside them ([`Demuxer::subtitles_beside`]).
+    video: Option<usize>,
     audio: Option<usize>,
-    /// Subtitle (PGS) PIDs, in PMT order.
-    subtitle_streams: Vec<u16>,
-    /// PID of the active subtitle track, and of one beside it ([`Demuxer::subtitles_beside`]).
-    subtitle: Option<u16>,
-    beside: Option<u16>,
+    subtitle: Option<usize>,
+    beside: Option<usize>,
+    tables: Tables,
+    /// The tables known so far, by where in the file they take over.
+    known_tables: Vec<(u64, PmtSection)>,
+    /// Every PID the picture (or a film of sound alone) has had.
+    main_pids: Vec<u16>,
     assembler: PesAssembler,
-    splitter: AudioSplitter,
+    cutter: Cutter,
     queue: VecDeque<Packet>,
     clock: TsClock,
-    /// The clock before any PCR re-anchoring (restored on seek).
+    /// The clock of the beginning, and where it was found to start over.
     base_clock: TsClock,
+    restarts: Vec<Restart>,
+    /// Where the next of these places is.
+    next_restart: u64,
+    /// Where times leapt ahead since the last seek, and by how much.
+    holes: Vec<(f64, f64)>,
+    /// The latest time of a picture in the file, by the stream's own clock.
+    last_ts: Option<u64>,
     /// PID carrying the selected program's PCR.
     pcr_pid: Option<u16>,
     pcr: PcrTracker,
@@ -1401,7 +1711,7 @@ impl TsDemuxer {
 
     /// Opens a transport stream from any seekable byte source.
     pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Self> {
-        Self::open_reader_with(reader, true)
+        Self::open_with(reader, Access::Anywhere)
     }
 
     /// Opens a transport stream segment held in memory (HLS). Its duration
@@ -1409,13 +1719,19 @@ impl TsDemuxer {
     /// timeline from elsewhere skips reading the end of the segment. The
     /// packets are the same either way (without it `info().duration_secs`
     /// is 0).
-    pub fn open_segment(bytes: Vec<u8>, with_duration: bool) -> Result<Self> {
-        Self::open_reader_with(Box::new(std::io::Cursor::new(bytes)), with_duration)
+    pub fn open_segment(bytes: Arc<Vec<u8>>, with_duration: bool) -> Result<Self> {
+        let len = bytes.len() as u64;
+        Self::open_sized(Box::new(shared(bytes)), len, with_duration)
     }
 
-    fn open_reader_with(mut reader: Box<dyn ReadSeek>, with_duration: bool) -> Result<Self> {
-        let len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+    /// [`TsDemuxer::open_reader`] of a source that may not be readable from
+    /// everywhere: its length in time stands at its end, and stays unknown.
+    pub(crate) fn open_with(mut reader: Box<dyn ReadSeek>, access: Access) -> Result<Self> {
+        let len = access.length(&mut *reader)?;
+        Self::open_sized(reader, len, access == Access::Anywhere)
+    }
+
+    fn open_sized(mut reader: Box<dyn ReadSeek>, len: u64, with_duration: bool) -> Result<Self> {
         let mut head = vec![0u8; capped_len(len, SYNC_SEARCH)];
         let mut n = 0;
         while n < head.len() {
@@ -1437,44 +1753,23 @@ impl TsDemuxer {
         };
         pr.seek(data_start)?;
 
-        let program = probe_tables(&mut pr, data_start, size == 192)?;
-        let pcr_pid = program.pcr_pid;
-        let streams = program.streams;
-        let mut video = None;
-        let mut audio_streams = Vec::new();
-        let mut subtitle_tracks = Vec::new();
-        for s in &streams {
-            let kind = classify(s, size == 192);
-            let unproven = unproven_audio(s, size == 192).filter(|_| kind.is_none());
-            let unproven_type = unproven.as_ref().map(|_| s.stream_type);
-            match kind.or(unproven.map(EsKind::Audio)) {
-                Some(EsKind::Video(codec)) if video.is_none() => video = Some((s.pid, codec)),
-                Some(EsKind::Audio(codec)) => {
-                    log::debug!("ts: audio PID {:#x} {codec:?} lang {:?}", s.pid, s.lang);
-                    audio_streams.push(AudioStream {
-                        pid: s.pid,
-                        codec,
-                        lang: s.lang.clone(),
-                        unproven: unproven_type,
-                    });
-                }
-                Some(EsKind::Subtitle(codec)) => {
-                    log::debug!("ts: subtitle PID {:#x} {codec:?} lang {:?}", s.pid, s.lang);
-                    subtitle_tracks.push(SubtitleTrackInfo {
-                        track_id: u32::from(s.pid),
-                        codec,
-                        lang: s.lang.clone(),
-                        title: String::new(),
-                        default: false,
-                        forced: false,
-                        extra_data: Vec::new(),
-                    });
-                }
-                _ => {}
+        let tables = probe_tables(&mut pr, data_start, size == BLURAY_PACKET)?;
+        let pcr_pid = tables.now.pcr_pid;
+        let listed = tables.now.streams.clone();
+        let bluray = size == BLURAY_PACKET || tables.now.hdmv;
+        let mut streams: Vec<Stream> = Vec::new();
+        for s in listed.iter().filter_map(|s| Stream::of(s, bluray)) {
+            let is_video = |s: &Stream| matches!(s.kind, EsKind::Video(_));
+            if !is_video(&s) || !streams.iter().any(is_video) {
+                log::debug!("ts: PID {:#x} {:?} lang {:?}", s.pid, s.kind, s.lang);
+                streams.push(s);
             }
         }
+        let video = streams
+            .iter()
+            .position(|s| matches!(s.kind, EsKind::Video(_)));
         let types = || {
-            streams
+            listed
                 .iter()
                 .map(|s| format!("{:#04x}", s.stream_type))
                 .collect::<Vec<_>>()
@@ -1483,7 +1778,7 @@ impl TsDemuxer {
         if video.is_none() {
             // Video the player cannot decode must not silently degrade to
             // an audio-only session: fail so the caller can fall back.
-            if let Some(s) = streams.iter().find(|s| unsupported_video(s, size == 192)) {
+            if let Some(s) = listed.iter().find(|s| unsupported_video(s, bluray)) {
                 return Err(PlayerError::UnsupportedCodec(format!(
                     "MPEG-TS video stream type {:#04x} (PID {:#x}) is not supported \
                      (stream types: {})",
@@ -1499,7 +1794,10 @@ impl TsDemuxer {
                 types()
             ))
         };
-        if video.is_none() && audio_streams.is_empty() {
+        let first_audio = streams
+            .iter()
+            .position(|s| matches!(s.kind, EsKind::Audio(_)));
+        if video.is_none() && first_audio.is_none() {
             return Err(nothing_to_play());
         }
 
@@ -1508,16 +1806,22 @@ impl TsDemuxer {
             data_start,
             info: MediaInfo::default(),
             video,
-            audio: (!audio_streams.is_empty()).then_some(0),
-            audio_streams,
-            subtitle_streams: subtitle_tracks.iter().map(|t| t.track_id as u16).collect(),
+            audio: first_audio,
+            streams,
             subtitle: None,
             beside: None,
+            known_tables: vec![(data_start, tables.now.clone())],
+            tables,
+            main_pids: Vec::new(),
             assembler: PesAssembler::default(),
-            splitter: AudioSplitter::default(),
+            cutter: Cutter::default(),
             queue: VecDeque::new(),
             clock: TsClock::new(0, 0.0),
             base_clock: TsClock::new(0, 0.0),
+            restarts: Vec::new(),
+            next_restart: u64::MAX,
+            holes: Vec::new(),
+            last_ts: None,
             pcr_pid,
             pcr: PcrTracker::default(),
             first_ts: None,
@@ -1525,100 +1829,114 @@ impl TsDemuxer {
             last_video_dts: None,
             eof: false,
             seek_points: Vec::new(),
-            batch: vec![0u8; BATCH_PACKETS * 192],
+            batch: vec![0u8; BATCH_PACKETS * MAX_PACKET],
         };
         let mut probes = d.probe_streams()?;
         // Streams that turned out not to be sound are forgotten, with the
         // timestamps they may have.
-        d.audio_streams.retain(|a| {
-            let sound =
-                a.unproven.is_none() || probes.get(&a.pid).is_some_and(|p| p.audio.is_some());
+        let heard = |probes: &HashMap<u16, StreamProbe>, s: &Stream| {
+            probes.get(&s.pid).is_some_and(|p| p.audio.is_some())
+        };
+        d.streams.retain(|s| {
+            let sound = s.unproven.is_none() || heard(&probes, s);
             if !sound {
-                probes.remove(&a.pid);
+                probes.remove(&s.pid);
             }
             sound
         });
-        d.audio = (!d.audio_streams.is_empty()).then_some(0);
+        d.video = d
+            .streams
+            .iter()
+            .position(|s| matches!(s.kind, EsKind::Video(_)));
+        // Of the sounds the first that is on air, and meant for everybody.
+        let sounds = d.streams.iter().enumerate();
+        let mut sounds: Vec<(usize, &Stream)> = sounds
+            .filter(|(_, s)| matches!(s.kind, EsKind::Audio(_)))
+            .collect();
+        sounds.sort_by_key(|(_, s)| (!heard(&probes, s), s.made_for.is_some()));
+        d.audio = sounds.first().map(|(i, _)| *i);
         if d.video.is_none() && d.audio.is_none() {
             return Err(nothing_to_play());
         }
+        d.main_pids.extend(d.primary().map(|(s, _)| s.pid));
         d.first_ts = earliest(probes.values().filter_map(|p| p.first_ts));
         d.clock = TsClock::new(d.first_ts.unwrap_or(0), 0.0);
         d.base_clock = d.clock;
 
         let mut fps = 0.0;
-        if let Some((pid, _)) = &d.video {
-            if let Some(p) = probes.get(pid) {
-                fps = estimate_fps(&p.pts, &d.clock);
-            }
+        if let Some(p) = d.video.and_then(|v| probes.get(&d.streams[v].pid)) {
+            fps = estimate_fps(&p.pts, &d.clock);
         }
         d.frame_secs = if fps > 0.0 { 1.0 / fps } else { 0.0 };
-        let duration = if with_duration {
-            d.scan_duration()?
-        } else {
-            0.0
-        };
+        if with_duration {
+            d.last_ts = d.find_last_time()?;
+        }
+        let duration = d.length();
         d.reader.seek(d.data_start)?;
 
-        d.info.duration_secs = duration;
-        d.info.subtitle_tracks = subtitle_tracks;
-        d.info.video = d.video.as_ref().map(|(pid, codec)| {
-            let (width, height) = probes.get(pid).and_then(|p| p.video_size).unwrap_or((0, 0));
-            VideoTrackInfo {
-                track_id: u32::from(*pid),
-                codec: codec.clone(),
-                width,
-                height,
-                fps,
-                timescale: TS_CLOCK_HZ as u32,
-                duration_secs: duration,
-                extra_data: Vec::new(),
-                nal_length_size: 0,
-                color_space: None,
-                color_range: None,
-                transfer: None,
-                hdr_metadata: crate::HdrMetadata::default(),
-                sar: (1, 1),
-                rotation_deg: 0,
-                dolby_vision_profile: dovi_profile_for(&streams, *pid),
-            }
-        });
-        d.info.audio_tracks = d
-            .audio_streams
-            .iter()
-            .enumerate()
-            .map(|(idx, a)| {
-                let (rate, channels, object_type) = probes
-                    .get(&a.pid)
-                    .and_then(|p| p.audio)
-                    .unwrap_or((0, 0, 0));
-                let extra_data = if a.codec == AudioCodec::Aac && rate > 0 {
-                    super::make_aac_config(object_type.max(1), rate, channels)
-                } else {
-                    Vec::new()
-                };
-                AudioTrackInfo {
-                    track_id: u32::from(a.pid),
-                    codec: a.codec.clone(),
-                    sample_rate: rate,
-                    // AAC may leave its layout to the stream (0): the decoder
-                    // finds it, the output still needs a count to open.
-                    channels: if rate > 0 { channels.max(1) } else { channels },
-                    extra_data,
-                    duration_secs: duration,
-                    lang: a.lang.clone(),
-                    title: String::new(),
-                    default: idx == 0,
-                    forced: false,
-                    pcm_format: None,
+        for (i, s) in d.streams.iter().enumerate() {
+            let probe = probes.remove(&s.pid).unwrap_or_default();
+            match &s.kind {
+                EsKind::Video(codec) => {
+                    let shape = probe.shape.unwrap_or_default();
+                    d.info.video = Some(VideoTrackInfo {
+                        track_id: s.id,
+                        codec: codec.clone(),
+                        width: shape.size.0,
+                        height: shape.size.1,
+                        fps,
+                        timescale: TS_CLOCK_HZ as u32,
+                        duration_secs: duration,
+                        extra_data: Vec::new(),
+                        nal_length_size: 0,
+                        color_space: shape.color.color_space,
+                        color_range: shape.color.color_range,
+                        transfer: shape.color.transfer,
+                        hdr_metadata: crate::HdrMetadata::default(),
+                        sar: shape.sar,
+                        rotation_deg: 0,
+                        dolby_vision_profile: dovi_profile_for(&listed, s.pid),
+                        dolby_vision_base: None,
+                    });
                 }
-            })
-            .collect();
-        d.info.audio = d.info.audio_tracks.first().cloned();
+                EsKind::Audio(codec) => {
+                    let format = probe.audio.as_ref();
+                    let track = AudioTrackInfo {
+                        track_id: s.id,
+                        codec: codec.clone(),
+                        sample_rate: format.map_or(0, |f| f.rate),
+                        channels: format.map_or(0, |f| f.channels),
+                        extra_data: format.map(|f| f.decoder.clone()).unwrap_or_default(),
+                        duration_secs: duration,
+                        lang: s.lang.clone(),
+                        title: s
+                            .made_for
+                            .map(|m| m.title().to_string())
+                            .unwrap_or_default(),
+                        default: d.audio == Some(i),
+                        forced: false,
+                        pcm_format: format.and_then(|f| f.pcm),
+                    };
+                    if d.audio == Some(i) {
+                        d.info.audio = Some(track.clone());
+                    }
+                    d.info.audio_tracks.push(track);
+                }
+                EsKind::Subtitle(codec) => d.info.subtitle_tracks.push(SubtitleTrackInfo {
+                    track_id: s.id,
+                    codec: codec.clone(),
+                    lang: s.lang.clone(),
+                    title: String::new(),
+                    default: false,
+                    forced: false,
+                    extra_data: Vec::new(),
+                }),
+            }
+        }
+        d.set_length();
         log::debug!(
-            "ts: {} video, {} audio track(s), {:.2} s, {}-byte packets",
-            u8::from(d.video.is_some()),
-            d.audio_streams.len(),
+            "ts: {} track(s), {:.2} s, {}-byte packets",
+            d.streams.len(),
             duration,
             d.reader.size
         );
@@ -1635,11 +1953,82 @@ impl TsDemuxer {
         self.clock
     }
 
+    /// The clock its first timestamp goes by.
+    pub(crate) fn base_clock(&self) -> TsClock {
+        self.base_clock
+    }
+
     /// Replaces the timestamp clock (HLS keeps one timeline across segments).
     pub fn set_clock(&mut self, clock: TsClock) {
         self.clock = clock;
         self.base_clock = clock;
         self.pcr = PcrTracker::default();
+        self.restarts.clear();
+        self.next_restart = u64::MAX;
+        self.holes.clear();
+    }
+
+    /// The clock in force at byte `at`, as far as is known.
+    fn clock_at(&self, at: u64) -> TsClock {
+        let restart = self.restarts.iter().rev().find(|r| r.from <= at);
+        restart.map_or(self.base_clock, |r| r.clock)
+    }
+
+    /// The film's length, by the last picture and the clock there.
+    fn length(&self) -> f64 {
+        let last = self
+            .last_ts
+            .map(|t| self.clock_at(self.reader.len).peek_secs(t));
+        last.map_or(0.0, |l| {
+            (l + self.frame_secs - self.base_clock.anchor_secs()).max(0.0)
+        })
+    }
+
+    fn set_length(&mut self) {
+        let secs = self.length();
+        self.info.duration_secs = secs;
+        if let Some(v) = &mut self.info.video {
+            v.duration_secs = secs;
+        }
+        for a in self
+            .info
+            .audio_tracks
+            .iter_mut()
+            .chain(&mut self.info.audio)
+        {
+            a.duration_secs = secs;
+        }
+    }
+
+    /// Reading comes to a place where the clock is known to start over.
+    fn restart_at(&mut self, at: u64) {
+        let Some(restart) = self.restarts.iter().rev().find(|r| r.from <= at).copied() else {
+            return;
+        };
+        self.look_for_restart(at);
+        self.pcr.prev = Some(PrevTimeBase {
+            clock: self.clock,
+            old_pcr: restart.old_pcr,
+            new_pcr: restart.new_pcr,
+        });
+        self.clock = self.without_holes(restart.clock);
+        (self.pcr.last, self.pcr.step) = (None, None);
+    }
+
+    /// Where the first of these places after `at` is.
+    fn look_for_restart(&mut self, at: u64) {
+        let next = self.restarts.iter().map(|r| r.from).find(|from| *from > at);
+        self.next_restart = next.unwrap_or(u64::MAX);
+    }
+
+    /// `clock`, which tells the film's time, as playback has it since the
+    /// last seek.
+    fn without_holes(&self, clock: TsClock) -> TsClock {
+        let left_out: f64 = self.holes.iter().map(|h| h.1).sum();
+        TsClock {
+            anchor_secs: clock.anchor_secs - left_out,
+            ..clock
+        }
     }
 
     /// PID carrying the selected program's PCR, if any.
@@ -1647,15 +2036,20 @@ impl TsDemuxer {
         self.pcr_pid
     }
 
-    /// Follows the program clock: on a discontinuity or a large PCR jump,
-    /// re-anchors the clock so the new time base continues the timeline.
-    fn on_pcr(&mut self, pcr: Option<u64>, discontinuity: bool) {
+    /// Follows the program clock: on a discontinuity or a large PCR jump (at
+    /// byte `at`), re-anchors the clock so the new time base continues the
+    /// timeline.
+    fn on_pcr(&mut self, at: u64, pcr: Option<u64>, discontinuity: bool) {
         let disc = discontinuity || self.pcr.disc_pending;
         let Some(pcr) = pcr else {
             self.pcr.disc_pending = disc;
             return;
         };
         self.pcr.disc_pending = false;
+        let over = |p: &PrevTimeBase| wrap_delta(pcr, p.new_pcr) > PCR_OLD_FOR;
+        if self.pcr.prev.as_ref().is_some_and(over) {
+            self.pcr.prev = None;
+        }
         let Some(last) = self.pcr.last.replace(pcr) else {
             return;
         };
@@ -1687,6 +2081,29 @@ impl TsDemuxer {
         });
         self.clock = TsClock::new(pcr, new_secs);
         self.pcr.step = None;
+        if (0..LONGEST_CUT).contains(&delta) {
+            // A part was cut out: the film's own times have the hole.
+            self.holes
+                .push((new_secs, (delta - step).max(0) as f64 / TS_CLOCK_HZ));
+            return;
+        }
+        // They begin anew: what lies behind this place goes by the new clock.
+        let left_out: f64 = self.holes.iter().map(|h| h.1).sum();
+        let i = self.restarts.partition_point(|r| r.from < at);
+        let clock = TsClock::new(pcr, new_secs + left_out);
+        let (old_pcr, new_pcr) = (last, pcr);
+        self.restarts.insert(
+            i,
+            Restart {
+                from: at,
+                clock,
+                old_pcr,
+                new_pcr,
+            },
+        );
+        self.seek_points.retain(|p| p.0 < at);
+        self.look_for_restart(at);
+        self.set_length();
     }
 
     /// Timeline seconds of a PES timestamp, on whichever time base (current
@@ -1702,54 +2119,133 @@ impl TsDemuxer {
         self.clock.secs(raw)
     }
 
-    /// The PID of the subtitle track with this id.
-    fn subtitle_pid(&self, track_id: Option<u32>) -> Result<Option<u16>> {
+    /// The subtitle track with this id.
+    fn subtitle_track(&self, track_id: Option<u32>) -> Result<Option<usize>> {
         let Some(id) = track_id else { return Ok(None) };
-        let pid = (self.subtitle_streams.iter().copied()).find(|&p| u32::from(p) == id);
-        let pid = pid.ok_or_else(|| err(format!("no subtitle track with id {id}")))?;
-        Ok(Some(pid))
+        let ours = |s: &Stream| s.id == id && matches!(s.kind, EsKind::Subtitle(_));
+        let i = self.streams.iter().position(ours);
+        i.map(Some)
+            .ok_or_else(|| err(format!("no subtitle track with id {id}")))
     }
 
-    fn audio_pid(&self) -> Option<u16> {
-        self.audio.map(|i| self.audio_streams[i].pid)
+    fn pid(&self, track: Option<usize>) -> Option<u16> {
+        track.map(|i| self.streams[i].pid)
+    }
+
+    /// The tracks that play.
+    fn chosen(&self) -> impl Iterator<Item = usize> {
+        [self.video, self.audio, self.subtitle, self.beside]
+            .into_iter()
+            .flatten()
     }
 
     fn selected(&self, pid: u16) -> bool {
-        self.video.as_ref().is_some_and(|(v, _)| *v == pid)
-            || self.audio_pid() == Some(pid)
-            || [self.subtitle, self.beside].contains(&Some(pid))
+        self.chosen().any(|i| self.streams[i].pid == pid)
+    }
+
+    /// The programme goes on with other streams: each track with the one
+    /// that takes its place. What was begun of the old ones goes to `done`.
+    fn change_tables(&mut self, table: &PmtSection, done: &mut Vec<(u16, PesPacket)>) {
+        let bluray = self.reader.size == BLURAY_PACKET || table.hdmv;
+        let mut free: Vec<Stream> = table
+            .streams
+            .iter()
+            .filter_map(|s| Stream::of(s, bluray))
+            .collect();
+        let mut left: Vec<usize> = (0..self.streams.len()).collect();
+        // Those that play choose first: the one that still is where it was,
+        // the one of the same language, any of the kind.
+        let chosen: Vec<usize> = self.chosen().collect();
+        left.sort_by_key(|i| !chosen.contains(i));
+        for pass in 0..3 {
+            left.retain(|&i| {
+                let ours = &mut self.streams[i];
+                let fits = |s: &Stream| {
+                    s.kind == ours.kind
+                        && match pass {
+                            0 => s.pid == ours.pid,
+                            1 => s.lang == ours.lang && s.made_for == ours.made_for,
+                            _ => true,
+                        }
+                };
+                let Some(k) = free.iter().position(fits) else {
+                    return true;
+                };
+                let new = free.remove(k);
+                if new.pid != ours.pid {
+                    log::debug!("ts: PID {:#x} goes on as {:#x}", ours.pid, new.pid);
+                    let before = done.len();
+                    self.assembler.end(ours.pid, done);
+                    for (pid, _) in &mut done[before..] {
+                        *pid = new.pid;
+                    }
+                }
+                (ours.pid, ours.framing) = (new.pid, new.framing);
+                false
+            });
+        }
+        for i in left {
+            log::debug!("ts: PID {:#x} ends", self.streams[i].pid);
+        }
+        self.pcr_pid = table.pcr_pid;
+        if let Some(pid) = self.primary().map(|(s, _)| s.pid) {
+            if !self.main_pids.contains(&pid) {
+                self.main_pids.push(pid);
+            }
+        }
+    }
+
+    /// Whether a PES packet that begins on `pid` is of the picture (or of the
+    /// sound of a film without one).
+    fn is_main(&self, pid: u16, header: &PesHeader) -> bool {
+        // (Elsewhere in the file that PID may be a sound's.)
+        let sound = matches!(header.stream_id, 0xBD | 0xBF | 0xC0..=0xDF);
+        self.main_pids.contains(&pid) && !(sound && self.video.is_some())
     }
 
     /// Reads PES packets of every supported stream from the start until the
     /// track parameters are known (or the probe budget runs out).
     fn probe_streams(&mut self) -> Result<HashMap<u16, StreamProbe>> {
         let mut probes: HashMap<u16, StreamProbe> = HashMap::new();
-        let mut kinds: HashMap<u16, EsKind> = HashMap::new();
-        if let Some((pid, codec)) = &self.video {
-            kinds.insert(*pid, EsKind::Video(codec.clone()));
-        }
-        for a in &self.audio_streams {
-            kinds.insert(a.pid, EsKind::Audio(a.codec.clone()));
-        }
-        let video_pid = self.video.as_ref().map(|(p, _)| *p);
-        let sized = (self.video.as_ref()).is_some_and(|(_, codec)| states_dimensions(codec));
-        // The sound worth the whole budget: a sure track, else one that may
-        // be sound. Ad markers come once in minutes: not worth waiting for.
-        let sure = self.audio_streams.iter().find(|a| a.unproven.is_none());
-        let first_audio = sure
-            .or_else(|| (self.audio_streams.iter()).find(|a| a.unproven != Some(SCTE35_OR_DTS_HD)))
-            .map(|a| a.pid);
+        let video_pid = self.pid(self.video);
+        let video = self.video.map(|v| &self.streams[v].kind);
+        let sized = matches!(video, Some(EsKind::Video(codec)) if states_dimensions(codec));
+        // The sound worth the whole budget: one that is sure, else one that
+        // may be sound. Ad markers come once in minutes: not worth waiting for.
+        let sounds: Vec<&Stream> = self
+            .streams
+            .iter()
+            .filter(|s| matches!(s.kind, EsKind::Audio(_)))
+            .collect();
+        let sure: Vec<u16> = sounds
+            .iter()
+            .filter(|s| s.unproven.is_none())
+            .map(|s| s.pid)
+            .collect();
+        let may_be = |s: &&&Stream| s.unproven != Some(SCTE35_OR_DTS_HD);
+        let awaited = match sure.is_empty() {
+            true => sounds
+                .iter()
+                .find(may_be)
+                .map(|s| s.pid)
+                .into_iter()
+                .collect(),
+            false => sure,
+        };
+        let sounds: Vec<u16> = sounds.iter().map(|s| s.pid).collect();
+        let streams: HashMap<u16, Stream> =
+            self.streams.iter().map(|s| (s.pid, s.clone())).collect();
         let mut asm = PesAssembler::default();
         let mut done = Vec::new();
-        let mut buf = [0u8; 192];
+        let mut buf = [0u8; MAX_PACKET];
         self.reader.seek(self.data_start)?;
         let mut eof = false;
         loop {
             match self.reader.next(&mut buf)? {
                 Some(_) => {
                     if let Some(p) = parse_ts_packet(self.reader.packet(&buf)) {
-                        if kinds.contains_key(&p.pid) {
-                            asm.feed(p.pid, p.pusi, p.payload, &mut done);
+                        if streams.contains_key(&p.pid) {
+                            asm.feed(&p, &mut done);
                         }
                     }
                 }
@@ -1759,17 +2255,17 @@ impl TsDemuxer {
                 }
             }
             for (pid, pes) in done.drain(..) {
-                let (Some(kind), Some((h, payload))) = (kinds.get(&pid), pes.into_parts()) else {
+                let (Some(s), Some((h, payload))) = (streams.get(&pid), pes.into_parts()) else {
                     continue;
                 };
                 let p = probes.entry(pid).or_default();
                 if let Some(ts) = h.dts.or(h.pts) {
                     p.first_ts.get_or_insert(ts);
                 }
-                match kind {
+                match &s.kind {
                     EsKind::Video(codec) => {
-                        if p.video_size.is_none() {
-                            p.video_size = video_dimensions(codec, &payload);
+                        if p.shape.is_none() {
+                            p.shape = video_shape(codec, &payload);
                         }
                         if let Some(pts) = h.pts {
                             if p.pts.len() < FPS_SAMPLES {
@@ -1779,18 +2275,7 @@ impl TsDemuxer {
                     }
                     EsKind::Audio(codec) => {
                         if p.audio.is_none() {
-                            p.audio = match codec {
-                                AudioCodec::Ac3 | AudioCodec::Eac3 => {
-                                    ac3_info(&payload).map(|(r, c)| (r, c, 0))
-                                }
-                                // DTS / TrueHD: the decoder reads the format.
-                                AudioCodec::Unknown(_) => {
-                                    crate::audio::probe_format(codec, &payload)
-                                        .map(|(r, c)| (r, c, 0))
-                                }
-                                _ => first_audio_header(codec, &payload)
-                                    .map(|h| (h.sample_rate, h.channels.max(1), h.object_type)),
-                            };
+                            p.audio = sound::format(s.framing, codec, &payload);
                         }
                     }
                     EsKind::Subtitle(_) => {}
@@ -1800,20 +2285,20 @@ impl TsDemuxer {
                 break;
             }
             let read = self.reader.pos - self.data_start;
-            let ready = |pid: Option<u16>, video: bool| {
-                pid.is_none_or(|pid| {
-                    probes.get(&pid).is_some_and(|p| {
-                        p.first_ts.is_some()
-                            && if video {
-                                (p.video_size.is_some() || !sized) && p.pts.len() >= FPS_SAMPLES
-                            } else {
-                                p.audio.is_some()
-                            }
-                    })
+            let picture = video_pid.is_none_or(|pid| {
+                probes.get(&pid).is_some_and(|p| {
+                    let shaped = p.shape.is_some() || !sized;
+                    p.first_ts.is_some() && shaped && p.pts.len() >= FPS_SAMPLES
                 })
+            });
+            // (A PID that is not on air has nothing: another that is will do.)
+            let heard = |pid: &u16| {
+                probes
+                    .get(pid)
+                    .is_some_and(|p| p.first_ts.is_some() && p.audio.is_some())
             };
-            let essential = ready(video_pid, true) && ready(first_audio, false);
-            let all = essential && self.audio_streams.iter().all(|a| ready(Some(a.pid), false));
+            let essential = picture && (awaited.is_empty() || awaited.iter().any(heard));
+            let all = essential && sounds.iter().all(heard);
             if all || (essential && read > PROBE_SOFT_LIMIT) || read > PROBE_LIMIT {
                 break;
             }
@@ -1821,46 +2306,67 @@ impl TsDemuxer {
         Ok(probes)
     }
 
-    /// Duration from the last timestamp near the end of the source.
-    fn scan_duration(&mut self) -> Result<f64> {
-        let Some(pid) = self.video.as_ref().map(|(p, _)| *p).or(self.audio_pid()) else {
-            return Ok(0.0);
-        };
+    /// The latest time of a picture (or sound) near the end of the source.
+    fn find_last_time(&mut self) -> Result<Option<u64>> {
         // A short look at the very end is nearly always enough (and, over
         // HTTP, a quarter of the bytes); a stream whose pictures are so
         // large that few start in it gets the full window.
         let fast_from = self.align(self.reader.len.saturating_sub(TAIL_SCAN_FAST));
         let full_from = self.align(self.reader.len.saturating_sub(TAIL_SCAN));
-        let (mut last, starts) = self.scan_tail(fast_from, pid)?;
+        let (mut last, starts) = self.scan_tail(fast_from)?;
         if starts < TAIL_MIN_PES && full_from < fast_from {
-            last = self.scan_tail(full_from, pid)?.0;
+            last = self.scan_tail(full_from)?.0;
         }
-        Ok(last.map_or(0.0, |l| {
-            (l + self.frame_secs - self.clock.anchor_secs()).max(0.0)
-        }))
+        Ok(last)
     }
 
-    /// The latest presentation time (seconds) of the PES starts of `pid`
-    /// from `from` to the end, and how many starts there were.
-    fn scan_tail(&mut self, from: u64, pid: u16) -> Result<(Option<f64>, usize)> {
+    /// The latest presentation time of the pictures that begin from `from`
+    /// to the end, and how many do.
+    fn scan_tail(&mut self, from: u64) -> Result<(Option<u64>, usize)> {
         self.reader.seek(from)?;
-        let mut buf = [0u8; 192];
-        let mut last: Option<f64> = None;
+        let mut buf = [0u8; MAX_PACKET];
+        let mut last: VecDeque<u64> = VecDeque::new();
         let mut starts = 0;
+        // (The tables of the end may name others than those of the start.)
+        let mut tables = SectionBuf::default();
+        let table_pid = self.tables.pid();
         while self.reader.next(&mut buf)?.is_some() {
             let Some(p) = parse_ts_packet(self.reader.packet(&buf)) else {
                 continue;
             };
-            if p.pid != pid || !p.pusi {
+            if Some(p.pid) == table_pid {
+                for section in tables.feed(p.pusi, p.payload) {
+                    let table = parse_pmt_section(&section);
+                    let bluray = self.reader.size == BLURAY_PACKET;
+                    let picture = table.and_then(|t| {
+                        let mut all = t
+                            .streams
+                            .iter()
+                            .filter_map(|s| Stream::of(s, bluray || t.hdmv));
+                        all.find(|s| matches!(s.kind, EsKind::Video(_)))
+                    });
+                    if let Some(s) = picture.filter(|s| !self.main_pids.contains(&s.pid)) {
+                        self.main_pids.push(s.pid);
+                    }
+                }
                 continue;
             }
-            if let Some(ts) = parse_pes_header(p.payload).and_then(|h| h.pts) {
-                let s = self.clock.peek_secs(ts);
-                last = Some(last.map_or(s, |l: f64| l.max(s)));
+            if !p.pusi {
+                continue;
+            }
+            let Some(h) = parse_pes_header(p.payload).filter(|h| self.is_main(p.pid, h)) else {
+                continue;
+            };
+            if let Some(ts) = h.pts {
+                last.push_back(ts);
+                if last.len() > TAIL_PES {
+                    last.pop_front();
+                }
                 starts += 1;
             }
         }
-        Ok((last, starts))
+        let later = |a: u64, b: u64| if wrap_delta(b, a) > 0 { b } else { a };
+        Ok((last.into_iter().reduce(later), starts))
     }
 
     /// Rounds `pos` down to a packet boundary at or after the data start.
@@ -1893,15 +2399,17 @@ impl TsDemuxer {
         let size = self.reader.size;
         let prefix = self.reader.prefix;
         loop {
+            let first = self.reader.pos;
             let n = self.reader.batch(batch)?;
             if n == 0 {
                 return self.read_one(done);
             }
             let mut used = 0;
             while used < n {
-                let at = used * size + prefix;
+                let at = used * size;
                 used += 1;
-                self.packet_in(&batch[at..at + TS_PACKET_SIZE], done);
+                let packet = &batch[at + prefix..at + prefix + TS_PACKET_SIZE];
+                self.packet_in(first + at as u64, packet, done);
                 if !done.is_empty() || !self.queue.is_empty() {
                     break;
                 }
@@ -1917,11 +2425,11 @@ impl TsDemuxer {
 
     /// The one-packet path: lost sync, refill boundaries, the end.
     fn read_one(&mut self, done: &mut Vec<(u16, PesPacket)>) -> Result<bool> {
-        let mut buf = [0u8; 192];
+        let mut buf = [0u8; MAX_PACKET];
         Ok(match self.reader.next(&mut buf)? {
-            Some(_) => {
+            Some(at) => {
                 let prefix = self.reader.prefix;
-                self.packet_in(&buf[prefix..prefix + TS_PACKET_SIZE], done);
+                self.packet_in(at, &buf[prefix..prefix + TS_PACKET_SIZE], done);
                 true
             }
             None => {
@@ -1931,14 +2439,27 @@ impl TsDemuxer {
         })
     }
 
-    /// Feeds one transport packet to the PCR tracker and the assembler.
-    fn packet_in(&mut self, packet: &[u8], done: &mut Vec<(u16, PesPacket)>) {
-        if let Some(p) = parse_ts_packet(packet) {
-            if Some(p.pid) == self.pcr_pid && (p.pcr.is_some() || p.discontinuity) {
-                self.on_pcr(p.pcr, p.discontinuity);
-            }
-            if self.selected(p.pid) {
-                self.assembler.feed(p.pid, p.pusi, p.payload, done);
+    /// Feeds one transport packet, which lies at byte `at`, to the PCR
+    /// tracker, the tables and the assembler.
+    fn packet_in(&mut self, at: u64, packet: &[u8], done: &mut Vec<(u16, PesPacket)>) {
+        let Some(p) = parse_ts_packet(packet) else {
+            return;
+        };
+        if at >= self.next_restart {
+            self.restart_at(at);
+        }
+        if Some(p.pid) == self.pcr_pid && (p.pcr.is_some() || p.discontinuity) {
+            self.on_pcr(at, p.pcr, p.discontinuity);
+        }
+        if self.selected(p.pid) {
+            self.assembler.feed(&p, done);
+        } else if p.pid == PAT_PID || Some(p.pid) == self.tables.pid() {
+            if let Some(table) = self.tables.feed(&p) {
+                self.change_tables(&table, done);
+                let i = self.known_tables.partition_point(|t| t.0 < at);
+                if self.known_tables.get(i).is_none_or(|t| t.0 != at) {
+                    self.known_tables.insert(i, (at, table));
+                }
             }
         }
     }
@@ -1950,21 +2471,19 @@ impl TsDemuxer {
         if payload.is_empty() {
             return;
         }
-        if let Some((vpid, codec)) = &self.video {
-            if *vpid == pid {
-                let codec = codec.clone();
-                self.emit_video(&codec, pid, &h, payload);
-                return;
-            }
-        }
-        if self.audio_pid() == Some(pid) {
-            self.emit_audio(pid, &h, payload);
-        } else if [self.subtitle, self.beside].contains(&Some(pid)) {
+        let Some(i) = self.chosen().find(|i| self.streams[*i].pid == pid) else {
+            return;
+        };
+        if Some(i) == self.video {
+            self.emit_video(i, &h, payload);
+        } else if Some(i) == self.audio {
+            self.emit_audio(i, &h, payload);
+        } else {
             let Some(pts) = h.pts.map(|p| self.ts_secs(p)) else {
                 return;
             };
             self.queue.push_back(Packet {
-                track_id: u32::from(pid),
+                track_id: self.streams[i].id,
                 kind: TrackKind::Subtitle,
                 pts_secs: pts,
                 dts_secs: pts,
@@ -1975,7 +2494,7 @@ impl TsDemuxer {
         }
     }
 
-    fn emit_video(&mut self, codec: &VideoCodec, pid: u16, h: &PesHeader, data: Vec<u8>) {
+    fn emit_video(&mut self, i: usize, h: &PesHeader, data: Vec<u8>) {
         let (pts, dts) = match (h.pts, h.dts.or(h.pts)) {
             (Some(p), Some(d)) => {
                 let dts = self.ts_secs(d);
@@ -1987,98 +2506,107 @@ impl TsDemuxer {
             }
         };
         self.last_video_dts = Some(dts);
+        let stream = &self.streams[i];
         self.queue.push_back(Packet {
-            track_id: u32::from(pid),
+            track_id: stream.id,
             kind: TrackKind::Video,
             pts_secs: pts,
             dts_secs: dts,
             duration_secs: self.frame_secs,
-            is_keyframe: is_keyframe(codec, &data),
+            is_keyframe: match &stream.kind {
+                EsKind::Video(codec) => is_keyframe(codec, &data),
+                _ => false,
+            },
             data,
         });
     }
 
-    fn emit_audio(&mut self, pid: u16, h: &PesHeader, payload: Vec<u8>) {
-        let Some(i) = self.audio else { return };
-        let codec = self.audio_streams[i].codec.clone();
-        let pes_secs = h.pts.map(|p| self.ts_secs(p));
-        let packet = |pts: f64, dur: f64, data: Vec<u8>| Packet {
-            track_id: u32::from(pid),
-            kind: TrackKind::Audio,
-            pts_secs: pts,
-            dts_secs: pts,
-            duration_secs: dur,
-            is_keyframe: true,
-            data,
-        };
-        if !matches!(codec, AudioCodec::Aac | AudioCodec::Mp3) {
-            let pts = pes_secs.or(self.splitter.next_secs).unwrap_or(0.0);
-            self.queue.push_back(packet(pts, 0.0, payload));
-            return;
-        }
-        let carried = self.splitter.carry.len();
-        // Without a carried partial frame the payload itself is the buffer
-        // (no copy); otherwise the payload is appended to the carry.
-        let mut buf = if carried == 0 {
-            payload
-        } else {
-            let mut carry = std::mem::take(&mut self.splitter.carry);
-            carry.extend_from_slice(&payload);
-            carry
-        };
-        let mut used_pes_pts = false;
-        let mut o = 0;
-        while o < buf.len() {
-            let Some(fh) = split_header(&codec, &buf[o..]) else {
-                if buf.len() - o < 9 {
-                    break; // maybe a header split across PES packets
-                }
-                o += 1; // resync
-                continue;
-            };
-            if o + fh.frame_len > buf.len() {
-                break;
-            }
-            let pts = match pes_secs {
-                Some(p) if !used_pes_pts && o >= carried => {
-                    used_pes_pts = true;
-                    p
-                }
-                _ => self.splitter.next_secs.or(pes_secs).unwrap_or(0.0),
-            };
-            let dur = f64::from(fh.samples) / f64::from(fh.sample_rate);
-            self.splitter.next_secs = Some(pts + dur);
-            let data = buf[o + fh.header_len..o + fh.frame_len].to_vec();
-            self.queue.push_back(packet(pts, dur, data));
-            o += fh.frame_len;
-        }
-        if buf.len() - o <= MAX_AUDIO_CARRY {
-            // The unfinished tail becomes the carry, in the buffer already
-            // at hand (moved to its front) instead of a fresh copy.
-            buf.copy_within(o.., 0);
-            buf.truncate(buf.len() - o);
-            if buf.capacity() > 4 * MAX_AUDIO_CARRY {
-                buf.shrink_to(MAX_AUDIO_CARRY);
-            }
-            self.splitter.carry = buf;
-        }
+    fn emit_audio(&mut self, i: usize, h: &PesHeader, payload: Vec<u8>) {
+        let at = h.pts.map(|p| self.ts_secs(p));
+        let (track_id, framing) = (self.streams[i].id, self.streams[i].framing);
+        let queue = &mut self.queue;
+        self.cutter.feed(framing, at, payload, |frame| {
+            queue.push_back(Packet {
+                track_id,
+                kind: TrackKind::Audio,
+                pts_secs: frame.at,
+                dts_secs: frame.at,
+                duration_secs: frame.secs,
+                is_keyframe: true,
+                data: frame.data,
+            });
+        });
     }
 
     fn reset_state(&mut self) {
         self.pcr = PcrTracker::default();
         self.assembler.clear();
-        self.splitter = AudioSplitter::default();
+        self.cutter = Cutter::default();
         self.queue.clear();
         self.last_video_dts = None;
         self.eof = false;
     }
 
-    /// PID of the stream seeks are measured on, and whether it is video.
-    fn primary(&self) -> Option<(u16, bool)> {
-        match &self.video {
-            Some((pid, _)) => Some((*pid, true)),
-            None => self.audio_pid().map(|p| (p, false)),
+    /// The stream seeks are measured on, and whether it is video.
+    fn primary(&self) -> Option<(&Stream, bool)> {
+        let i = self.video.or(self.audio)?;
+        Some((&self.streams[i], self.video.is_some()))
+    }
+
+    /// See [`Demuxer::seek`].
+    fn seek_film(&mut self, time_secs: f64) -> Result<()> {
+        self.reset_state();
+        let start = self.base_clock.anchor_secs();
+        if !time_secs.is_finite() || time_secs <= start {
+            return self.go_to(self.data_start, start);
         }
+        let (lo, _) = self.locate(time_secs, start)?;
+        // Walk back until a keyframe at or before the target turns up.
+        let mut from = lo;
+        let mut window = SEEK_WINDOW;
+        let mut budget = SEEK_SCAN_BUDGET;
+        // The earliest keyframe seen, for when the budget runs out.
+        let mut fallback: Option<(u64, f64)> = None;
+        let (pos, at) = loop {
+            let keys = self.scan_keyframes(from, time_secs, budget)?;
+            if let Some(&k) = keys.iter().rev().find(|k| k.1 <= time_secs + 1e-6) {
+                break k;
+            }
+            if let Some(&first) = keys.first() {
+                fallback = Some(first);
+            }
+            if from == self.data_start {
+                break keys.first().copied().unwrap_or((self.data_start, start));
+            }
+            // The keyframe search read up to the reader's position.
+            let used = self.reader.pos.saturating_sub(from);
+            budget = budget.saturating_sub(used);
+            if budget == 0 {
+                break fallback.unwrap_or((from, start));
+            }
+            from = self.align(from.saturating_sub(window));
+            window = window.saturating_mul(2);
+        };
+        self.go_to(pos, at)
+    }
+
+    /// Reads on from byte `pos`, where the film is at `secs`.
+    fn go_to(&mut self, pos: u64, secs: f64) -> Result<()> {
+        self.clock = self.clock_at(pos);
+        self.clock.expect_near(secs);
+        self.look_for_restart(pos);
+        // The tables there may be others than those of where it was.
+        let table = self
+            .known_tables
+            .iter()
+            .rev()
+            .find(|t| t.0 <= pos)
+            .map(|t| t.1.clone());
+        if let Some(table) = table.filter(|t| *t != self.tables.now) {
+            self.change_tables(&table, &mut Vec::new());
+            self.tables.now = table;
+        }
+        self.reader.seek(pos)
     }
 
     /// Remembers that the first primary PES at or after `pos` starts at `t`.
@@ -2106,7 +2634,7 @@ impl TsDemuxer {
     /// interpolation does not close in. Every probe applies the same test
     /// as bisection (`first start after offset <= target`), so the result
     /// is the same keyframe.
-    fn locate(&mut self, time_secs: f64, pid: u16, start: f64) -> Result<(u64, u64)> {
+    fn locate(&mut self, time_secs: f64, start: f64) -> Result<(u64, u64)> {
         let mut lo = self.data_start;
         let mut t_lo = start;
         let mut hi = self.reader.len;
@@ -2156,7 +2684,7 @@ impl TsDemuxer {
             if mid <= lo || mid >= hi {
                 break;
             }
-            match self.first_start_after(mid, pid)? {
+            match self.first_start_after(mid)? {
                 Some(t) if t <= time_secs => {
                     self.note_seek_point(mid, t);
                     lo = mid;
@@ -2177,20 +2705,19 @@ impl TsDemuxer {
     }
 
     /// Decode time of the first primary-stream PES starting at or after `from`.
-    fn first_start_after(&mut self, from: u64, pid: u16) -> Result<Option<f64>> {
+    fn first_start_after(&mut self, from: u64) -> Result<Option<f64>> {
         self.reader.seek(from)?;
-        let mut buf = [0u8; 192];
+        let mut buf = [0u8; MAX_PACKET];
         while self.reader.pos - from < SEEK_PROBE {
-            if self.reader.next(&mut buf)?.is_none() {
+            let Some(at) = self.reader.next(&mut buf)? else {
                 return Ok(None);
-            }
-            let Some(p) = parse_ts_packet(self.reader.packet(&buf)) else {
+            };
+            let Some(p) = parse_ts_packet(self.reader.packet(&buf)).filter(|p| p.pusi) else {
                 continue;
             };
-            if p.pid == pid && p.pusi {
-                if let Some(ts) = parse_pes_header(p.payload).and_then(|h| h.dts.or(h.pts)) {
-                    return Ok(Some(self.clock.peek_secs(ts)));
-                }
+            let header = parse_pes_header(p.payload).filter(|h| self.is_main(p.pid, h));
+            if let Some(ts) = header.and_then(|h| h.dts.or(h.pts)) {
+                return Ok(Some(self.clock_at(at).peek_secs(ts)));
             }
         }
         Ok(None)
@@ -2198,20 +2725,17 @@ impl TsDemuxer {
 
     /// Keyframe PES starts `(offset, pts secs)` from `from` until a PES
     /// starts with a decode time after `until`, or `budget` bytes were read.
-    fn scan_keyframes(
-        &mut self,
-        from: u64,
-        until: f64,
-        pid: u16,
-        video: bool,
-        budget: u64,
-    ) -> Result<Vec<(u64, f64)>> {
+    fn scan_keyframes(&mut self, from: u64, until: f64, budget: u64) -> Result<Vec<(u64, f64)>> {
         self.reader.seek(from)?;
-        let codec = self.video.as_ref().map(|(_, c)| c.clone());
+        let codec = self.video.and_then(|v| match &self.streams[v].kind {
+            EsKind::Video(codec) => Some(codec.clone()),
+            _ => None,
+        });
+        let video = codec.is_some();
         let mut keys = Vec::new();
         let mut current: Option<KeyCandidate> = None;
-        let mut buf = [0u8; 192];
-        let check = |cur: Option<KeyCandidate>, keys: &mut Vec<(u64, f64)>, clock: &TsClock| {
+        let mut buf = [0u8; MAX_PACKET];
+        let check = |d: &Self, cur: Option<KeyCandidate>, keys: &mut Vec<(u64, f64)>| {
             let Some(cur) = cur else { return };
             let Some(h) = parse_pes_header(&cur.data) else {
                 return;
@@ -2224,12 +2748,12 @@ impl TsDemuxer {
                     })
                 });
             if key {
-                keys.push((cur.pos, clock.peek_secs(pts)));
+                keys.push((cur.pos, d.clock_at(cur.pos).peek_secs(pts)));
             }
         };
         loop {
             let Some(at) = self.reader.next(&mut buf)? else {
-                check(current.take(), &mut keys, &self.clock);
+                check(self, current.take(), &mut keys);
                 break;
             };
             if at - from > budget {
@@ -2239,24 +2763,28 @@ impl TsDemuxer {
             let Some(p) = parse_ts_packet(self.reader.packet(&buf)) else {
                 continue;
             };
-            if p.pid != pid {
+            if !self.main_pids.contains(&p.pid) {
                 continue;
             }
             if p.pusi {
-                check(current.take(), &mut keys, &self.clock);
                 let h = parse_pes_header(p.payload);
+                if h.is_some_and(|h| !self.is_main(p.pid, &h)) {
+                    continue;
+                }
+                check(self, current.take(), &mut keys);
                 if let Some(ts) = h.and_then(|h| h.dts.or(h.pts)) {
-                    if self.clock.peek_secs(ts) > until {
+                    if self.clock_at(at).peek_secs(ts) > until {
                         break;
                     }
                 }
                 current = Some(KeyCandidate {
                     pos: at,
+                    pid: p.pid,
                     data: p.payload.to_vec(),
                     verdict: None,
                     next_check: KEY_SCAN_QUICK,
                 });
-            } else if let Some(cur) = current.as_mut() {
+            } else if let Some(cur) = current.as_mut().filter(|c| c.pid == p.pid) {
                 // Collect the picture only until its first slice decides.
                 if video && cur.verdict.is_none() && cur.data.len() < KEY_SCAN_BYTES {
                     cur.data.extend_from_slice(p.payload);
@@ -2282,6 +2810,7 @@ impl TsDemuxer {
 /// A PES start the keyframe scan is looking at.
 struct KeyCandidate {
     pos: u64,
+    pid: u16,
     /// The PES bytes collected so far.
     data: Vec<u8>,
     /// Decided early from a prefix (see [`keyframe_verdict`]).
@@ -2313,18 +2842,17 @@ fn estimate_fps(pts: &[u64], clock: &TsClock) -> f64 {
     TS_CLOCK_HZ / median as f64
 }
 
-/// How playable a program is: 2 with a supported video stream, 1 with
-/// supported audio only, 0 otherwise.
 /// How playable a program is: 3 with a supported video stream, 2 with only
 /// unsupported video (it is still the video program, and fails clearly
 /// instead of playing as audio-only), 1 audio-only (no video elementary
 /// stream at all), 0 nothing.
 fn program_rank(pmt: &PmtSection, bdav: bool) -> u8 {
+    let bluray = bdav || pmt.hdmv;
     pmt.streams
         .iter()
-        .map(|s| match classify(s, bdav) {
+        .map(|s| match classify(s, bluray) {
             Some(EsKind::Video(_)) => 3,
-            _ if unsupported_video(s, bdav) => 2,
+            _ if unsupported_video(s, bluray) => 2,
             Some(EsKind::Audio(_)) => 1,
             Some(EsKind::Subtitle(_)) | None => 0,
         })
@@ -2363,14 +2891,14 @@ fn pick_program(pmts: &[Option<PmtSection>], bdav: bool, final_pick: bool) -> Op
 /// program of the PAT is considered (see [`pick_program`]). Once some
 /// program is playable, the others get [`PROBE_SOFT_LIMIT`] more bytes to
 /// show their PMT.
-fn probe_tables(pr: &mut PacketReader, data_start: u64, bdav: bool) -> Result<PmtSection> {
+fn probe_tables(pr: &mut PacketReader, data_start: u64, bdav: bool) -> Result<Tables> {
     let mut pat = SectionBuf::default();
     let mut programs: Vec<(u16, u16)> = Vec::new();
     let mut pmts: Vec<Option<PmtSection>> = Vec::new();
     let mut bufs: HashMap<u16, SectionBuf> = HashMap::new();
     let mut playable_at: Option<u64> = None;
-    let mut buf = [0u8; 192];
-    while pr.pos - data_start < PROBE_LIMIT {
+    let mut buf = [0u8; MAX_PACKET];
+    'read: while pr.pos - data_start < PROBE_LIMIT {
         if pr.next(&mut buf)?.is_none() {
             break;
         }
@@ -2379,7 +2907,8 @@ fn probe_tables(pr: &mut PacketReader, data_start: u64, bdav: bool) -> Result<Pm
         };
         if p.pid == PAT_PID {
             if programs.is_empty() {
-                if let Some(list) = pat.feed(p.pusi, p.payload).and_then(|s| parse_pat(&s)) {
+                let mut sections = pat.feed(p.pusi, p.payload).into_iter();
+                if let Some(list) = sections.find_map(|s| parse_pat(&s)) {
                     log::debug!("ts: PAT lists {} program(s)", list.len());
                     pmts = vec![None; list.len()];
                     programs = list;
@@ -2390,56 +2919,55 @@ fn probe_tables(pr: &mut PacketReader, data_start: u64, bdav: bool) -> Result<Pm
         if !programs.iter().any(|&(_, pid)| pid == p.pid) {
             continue;
         }
-        let Some(section) = bufs
-            .entry(p.pid)
-            .or_default()
-            .feed(p.pusi, p.payload)
-            .and_then(|s| parse_pmt_section(&s))
-        else {
-            continue;
-        };
-        // Programs sharing a PMT PID are told apart by program number; a
-        // PID used by one program takes its PMT whatever the number says.
-        let on_pid: Vec<usize> = (0..programs.len())
-            .filter(|&i| programs[i].1 == p.pid)
-            .collect();
-        let slot = on_pid
-            .iter()
-            .copied()
-            .find(|&i| programs[i].0 == section.program_number)
-            .or_else(|| (on_pid.len() == 1).then_some(on_pid[0]));
-        let Some(i) = slot else { continue };
-        if pmts[i].is_none() {
-            if program_rank(&section, bdav) > 0 {
-                playable_at.get_or_insert(pr.pos);
+        for section in bufs.entry(p.pid).or_default().feed(p.pusi, p.payload) {
+            let Some(section) = parse_pmt_section(&section) else {
+                continue;
+            };
+            // Programs sharing a PMT PID are told apart by program number; a
+            // PID used by one program takes its PMT whatever the number says.
+            let on_pid: Vec<usize> = (0..programs.len())
+                .filter(|&i| programs[i].1 == p.pid)
+                .collect();
+            let slot = on_pid
+                .iter()
+                .copied()
+                .find(|&i| programs[i].0 == section.program_number)
+                .or_else(|| (on_pid.len() == 1).then_some(on_pid[0]));
+            let Some(i) = slot else { continue };
+            if pmts[i].is_none() {
+                if program_rank(&section, bdav) > 0 {
+                    playable_at.get_or_insert(pr.pos);
+                }
+                pmts[i] = Some(section);
             }
-            pmts[i] = Some(section);
-        }
-        let all = pmts.iter().all(Option::is_some);
-        let waited = playable_at.is_some_and(|at| pr.pos - at > PROBE_SOFT_LIMIT);
-        if let Some(i) = pick_program(&pmts, bdav, all || waited) {
-            return Ok(take_program(&mut pmts, &programs, i));
+            let all = pmts.iter().all(Option::is_some);
+            let waited = playable_at.is_some_and(|at| pr.pos - at > PROBE_SOFT_LIMIT);
+            if pick_program(&pmts, bdav, all || waited).is_some() {
+                break 'read;
+            }
         }
     }
     if let Some(i) = pick_program(&pmts, bdav, true) {
-        return Ok(take_program(&mut pmts, &programs, i));
+        if let Some(now) = pmts[i].take() {
+            let (program, pid) = programs[i];
+            log::debug!(
+                "ts: playing program {program} (PMT PID {pid:#x}, PCR PID {:?})",
+                now.pcr_pid
+            );
+            return Ok(Tables {
+                programs,
+                program,
+                now,
+                pat: SectionBuf::default(),
+                pmt: SectionBuf::default(),
+            });
+        }
     }
     Err(err(if programs.is_empty() {
         "MPEG-TS program association table not found"
     } else {
         "MPEG-TS program map table not found"
     }))
-}
-
-fn take_program(pmts: &mut [Option<PmtSection>], programs: &[(u16, u16)], i: usize) -> PmtSection {
-    let pmt = pmts[i].take().expect("picked program has a PMT");
-    log::debug!(
-        "ts: playing program {} (PMT PID {:#x}, PCR PID {:?})",
-        programs[i].0,
-        programs[i].1,
-        pmt.pcr_pid
-    );
-    pmt
 }
 
 impl Demuxer for TsDemuxer {
@@ -2462,84 +2990,57 @@ impl Demuxer for TsDemuxer {
     }
 
     fn seek(&mut self, time_secs: f64) -> Result<()> {
-        self.reset_state();
-        // Positions are measured on the first time base.
-        self.clock = self.base_clock;
-        let start = self.clock.anchor_secs();
-        let Some((pid, video)) = self.primary() else {
-            return self.reader.seek(self.data_start);
-        };
-        if !time_secs.is_finite() || time_secs <= start {
-            self.clock.expect_near(start);
-            return self.reader.seek(self.data_start);
+        let holes = std::mem::take(&mut self.holes);
+        let sought = self.seek_film(time_secs);
+        if sought.is_err() {
+            self.holes = holes;
         }
-        let (lo, _) = self.locate(time_secs, pid, start)?;
-        // Walk back until a keyframe at or before the target turns up.
-        let mut from = lo;
-        let mut window = SEEK_WINDOW;
-        let mut budget = SEEK_SCAN_BUDGET;
-        // The earliest keyframe seen, for when the budget runs out.
-        let mut fallback: Option<(u64, f64)> = None;
-        let (pos, at) = loop {
-            let keys = self.scan_keyframes(from, time_secs, pid, video, budget)?;
-            if let Some(&k) = keys.iter().rev().find(|k| k.1 <= time_secs + 1e-6) {
-                break k;
-            }
-            if let Some(&first) = keys.first() {
-                fallback = Some(first);
-            }
-            if from == self.data_start {
-                break keys.first().copied().unwrap_or((self.data_start, start));
-            }
-            // The keyframe search read up to the reader's position.
-            let used = self.reader.pos.saturating_sub(from);
-            budget = budget.saturating_sub(used);
-            if budget == 0 {
-                break fallback.unwrap_or((from, start));
-            }
-            from = self.align(from.saturating_sub(window));
-            window = window.saturating_mul(2);
-        };
-        self.clock.expect_near(at);
-        self.reader.seek(pos)
+        sought
+    }
+
+    fn holes(&self) -> Vec<(f64, f64)> {
+        self.holes.clone()
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
-        let i = self
-            .audio_streams
-            .iter()
-            .position(|a| u32::from(a.pid) == track_id)
-            .ok_or_else(|| err(format!("no audio track with id {track_id}")))?;
+        let ours = |s: &Stream| s.id == track_id && matches!(s.kind, EsKind::Audio(_));
+        let i = self.streams.iter().position(ours);
+        let i = i.ok_or_else(|| err(format!("no audio track with id {track_id}")))?;
         if self.audio == Some(i) {
             return Ok(());
         }
-        if let Some(old) = self.audio_pid() {
+        if let Some(old) = self.pid(self.audio) {
             self.assembler.remove(old);
         }
         self.queue.retain(|p| p.kind != TrackKind::Audio);
-        self.splitter = AudioSplitter::default();
+        self.cutter = Cutter::default();
         self.audio = Some(i);
-        self.info.audio = self.info.audio_tracks.get(i).cloned();
+        let track = self
+            .info
+            .audio_tracks
+            .iter()
+            .find(|t| t.track_id == track_id);
+        self.info.audio = track.cloned();
         Ok(())
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
-        let pid = self.subtitle_pid(track_id)?;
-        if pid != self.subtitle {
-            if let Some(old) = self.subtitle.filter(|old| self.beside != Some(*old)) {
-                self.assembler.remove(old);
+        let track = self.subtitle_track(track_id)?;
+        if track != self.subtitle {
+            let old = std::mem::replace(&mut self.subtitle, track);
+            if let Some(pid) = self.pid(old).filter(|pid| !self.selected(*pid)) {
+                self.assembler.remove(pid);
             }
             self.queue.retain(|p| p.kind != TrackKind::Subtitle);
-            self.subtitle = pid;
         }
         Ok(())
     }
 
     fn subtitles_beside(&mut self, track_id: Option<u32>) -> Result<()> {
-        let pid = self.subtitle_pid(track_id)?;
-        let old = std::mem::replace(&mut self.beside, pid);
-        if let Some(old) = old.filter(|old| !self.selected(*old)) {
-            self.assembler.remove(old);
+        let track = self.subtitle_track(track_id)?;
+        let old = std::mem::replace(&mut self.beside, track);
+        if let Some(pid) = self.pid(old).filter(|pid| !self.selected(*pid)) {
+            self.assembler.remove(pid);
         }
         Ok(())
     }
@@ -3225,9 +3726,26 @@ mod tests {
         let mut got = None;
         for p in m.out.chunks(188) {
             let p = parse_ts_packet(p).unwrap();
-            got = got.or(sb.feed(p.pusi, p.payload));
+            got = got.or(sb.feed(p.pusi, p.payload).pop());
         }
         assert_eq!(parse_pmt(&got.unwrap()).unwrap().len(), 40);
+
+        // One ends in the packet that the next begins in, two are in it whole.
+        let (small, tiny) = (pat(0x1000), pat(0x1001));
+        let rest = &pmt_s[150..];
+        let mut last = vec![rest.len() as u8];
+        last.extend([rest, &small, &tiny, &[0xFF; 9]].concat());
+        let mut sb = SectionBuf::default();
+        assert!(sb.feed(true, &[&[0], &pmt_s[..150]].concat()).is_empty());
+        assert_eq!(sb.feed(true, &last), [pmt_s.clone(), small.clone(), tiny]);
+        assert!(sb.feed(false, &small).is_empty(), "nothing had begun");
+        // One that is only announced is not in force.
+        let mut next = small;
+        let body = next.len() - 4;
+        next[5] &= !1;
+        let crc = crc32_mpeg2(&next[..body]);
+        next.splice(body.., crc.to_be_bytes());
+        assert_eq!(parse_pat(&next), None);
     }
 
     #[test]
@@ -3247,19 +3765,39 @@ mod tests {
         assert_eq!((h.pts, payload.as_slice()), (None, &b"hello"[..]));
     }
 
+    /// Feeds payloads as the packets of a stream.
+    #[allow(clippy::type_complexity)]
+    fn feeder() -> impl FnMut(&mut PesAssembler, u16, bool, &[u8], &mut Vec<(u16, PesPacket)>) {
+        let mut count = 0u8;
+        move |asm, pid, pusi, payload, out| {
+            count = count.wrapping_add(1);
+            let packet = TsPacket {
+                pid,
+                pusi,
+                payload,
+                pcr: None,
+                pcr_ext: 0,
+                discontinuity: false,
+                counter: count & 0x0F,
+            };
+            asm.feed(&packet, out);
+        }
+    }
+
     #[test]
     fn assembler_strips_the_header_and_sizes_buffers_from_the_last_pes() {
         let mut asm = PesAssembler::default();
+        let mut feed = feeder();
         let mut out = Vec::new();
         let big = vec![7u8; 60_000];
         let first = pes(0xE0, Some(9000), Some(9000), &big, false);
         // Cut into transport-sized payloads.
         for (k, chunk) in first.chunks(184).enumerate() {
-            asm.feed(0x100, k == 0, chunk, &mut out);
+            feed(&mut asm, 0x100, k == 0, chunk, &mut out);
         }
         assert!(out.is_empty(), "an unbounded PES waits for the next start");
         let second = pes(0xE0, Some(12_000), Some(12_000), b"tiny", false);
-        asm.feed(0x100, true, &second, &mut out);
+        feed(&mut asm, 0x100, true, &second, &mut out);
         let (pid, done) = out.pop().unwrap();
         assert_eq!(pid, 0x100);
         // Parsed from the first packet: no header bytes left in the data.
@@ -3280,16 +3818,17 @@ mod tests {
     #[test]
     fn assembler_bounded_pes_completes_and_header_split_falls_back_to_raw() {
         let mut asm = PesAssembler::default();
+        let mut feed = feeder();
         let mut out = Vec::new();
         let p = pes(0xC0, Some(500), None, b"hello world", true);
-        asm.feed(0x101, true, &p, &mut out);
+        feed(&mut asm, 0x101, true, &p, &mut out);
         let (_, done) = out.pop().expect("bounded PES completes by itself");
         assert_eq!(done.into_parts().unwrap().1, b"hello world");
         // A header cut across two payloads is parsed once the PES is whole.
         let p = pes(0xC0, Some(500), None, b"hello world", true);
-        asm.feed(0x101, true, &p[..8], &mut out);
+        feed(&mut asm, 0x101, true, &p[..8], &mut out);
         assert!(out.is_empty());
-        asm.feed(0x101, false, &p[8..], &mut out);
+        feed(&mut asm, 0x101, false, &p[8..], &mut out);
         let (_, done) = out.pop().unwrap();
         assert!(done.header.is_none());
         let (h, payload) = done.into_parts().unwrap();
@@ -3298,7 +3837,7 @@ mod tests {
             (Some(500), &b"hello world"[..])
         );
         // A continuation without a start is ignored.
-        asm.feed(0x102, false, b"stray", &mut out);
+        feed(&mut asm, 0x102, false, b"stray", &mut out);
         assert!(out.is_empty() && asm.pending(0x102).is_none());
     }
 
@@ -3427,7 +3966,8 @@ mod tests {
 
         // AC-3 48 kHz 3/2 + LFE: acmod 7 has cmixlev and surmixlev before lfeon.
         let ac3 = [0x0B, 0x77, 0, 0, 0x04, 0x40, 0xE1, 0x00];
-        assert_eq!(ac3_info(&ac3), Some((48000, 6)));
+        let format = sound::format(Framing::Dolby, &AudioCodec::Ac3, &ac3).unwrap();
+        assert_eq!((format.rate, format.channels), (48000, 6));
     }
 
     #[test]
@@ -3443,6 +3983,20 @@ mod tests {
         assert!(is_keyframe(&VideoCodec::Hevc, &[0, 0, 1, 21 << 1, 1, 0xAF]));
         assert!(is_keyframe(&VideoCodec::Hevc, &[0, 0, 1, 19 << 1, 1, 0xAF]));
         assert!(!is_keyframe(&VideoCodec::Hevc, &[0, 0, 1, 1 << 1, 1, 0xAF]));
+        // VC-1: an entry point before the picture; MPEG-4: an I-VOP.
+        let vc1 = VideoCodec::Unknown("vc1".into());
+        assert!(is_keyframe(
+            &vc1,
+            &[0, 0, 1, 0x0F, 0xC0, 0, 0, 1, 0x0E, 1, 0, 0, 1, 0x0D, 1]
+        ));
+        assert!(is_keyframe(&vc1, &[0, 0, 1, 0x0E, 1, 0, 0, 1, 0x0D, 1]));
+        assert!(!is_keyframe(&vc1, &[0, 0, 1, 0x0D, 0x61, 0, 0, 1, 0x0E, 1]));
+        let mpeg4 = VideoCodec::Unknown("mpeg4".into());
+        assert!(is_keyframe(
+            &mpeg4,
+            &[0, 0, 1, 0x20, 8, 0, 0, 1, 0xB6, 0x10, 1]
+        ));
+        assert!(!is_keyframe(&mpeg4, &[0, 0, 1, 0xB6, 0x50, 1]));
 
         let s = synthetic_stream();
         assert_eq!(find_sync(&s), Some((100, 188, 0)));
@@ -4107,7 +4661,7 @@ mod tests {
         let mut sei = vec![0xFFu8; 20_000];
         sei.push(0x00);
         assert!(!sei_has_recovery_point(&sei));
-        assert!(sei_has_recovery_point(&[6]));
+        assert!(sei_has_recovery_point(&[6, 1, 0xC0]));
     }
     #[test]
     fn damaged_streams_do_not_panic_or_balloon() {
@@ -4118,7 +4672,384 @@ mod tests {
             )))?))
         });
         crate::robust::hammer_demuxer("mpeg-ts segment", &sample, |bytes| {
-            Ok(Box::new(TsDemuxer::open_segment(bytes, true)?))
+            Ok(Box::new(TsDemuxer::open_segment(Arc::new(bytes), true)?))
         });
+    }
+
+    /// `secs` of 25 pictures (the first of each second a key one) and as many
+    /// frames of sound, from the stream's time `base` on. The last byte of a
+    /// picture is `mark`.
+    fn recording(m: &mut Muxer, [video, audio]: [u16; 2], base: u64, secs: u64, mark: u8) {
+        for i in 0..secs * 25 {
+            let dts = base + i * 3600;
+            let mut au = if i % 25 == 0 { idr_au() } else { p_au() };
+            au.push(mark);
+            let header = pes(0xE0, Some(dts + 3600), Some(dts), &au, false);
+            m.data_with_pcr(video, &header, dts.saturating_sub(9000), i == 0 && mark > 1);
+            m.data(audio, &pes(0xC0, Some(dts + 900), None, &adts(100), true));
+        }
+    }
+
+    fn tables(m: &mut Muxer, streams: &[(u8, u16, Vec<u8>)]) {
+        m.psi(0, &pat(0x1000));
+        m.psi(0x1000, &pmt(streams[0].1, streams));
+    }
+
+    const BOTH: [u16; 2] = [VIDEO_PID, AUDIO_PID];
+
+    fn usual() -> Vec<(u8, u16, Vec<u8>)> {
+        vec![(0x1B, VIDEO_PID, vec![]), (0x0F, AUDIO_PID, vec![])]
+    }
+
+    fn open(out: Vec<u8>) -> TsDemuxer {
+        TsDemuxer::open_reader(Box::new(Cursor::new(out))).unwrap()
+    }
+
+    /// The marks of the pictures, and whether both streams go on evenly.
+    fn check_even(all: &[Packet]) -> Vec<u8> {
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            let of: Vec<f64> = all
+                .iter()
+                .filter(|p| p.kind == kind)
+                .map(|p| p.dts_secs)
+                .collect();
+            let even = |w: &[f64]| (w[1] - w[0] - 0.04).abs() < 1e-6;
+            let odd = of.windows(2).position(|w| !even(w));
+            assert_eq!(odd.map(|i| (i, of[i], of[i + 1])), None, "{kind:?}");
+        }
+        let video = all.iter().filter(|p| p.kind == TrackKind::Video);
+        video.map(|p| *p.data.last().unwrap()).collect()
+    }
+
+    /// Regression: the clock before a place where it started over was asked
+    /// for ever, so half as long after it the times leapt back by all of it.
+    #[test]
+    fn two_recordings_in_one_file_are_one_film() {
+        let mut m = Muxer::new();
+        tables(&mut m, &usual());
+        recording(&mut m, BOTH, 30 * 90_000, 20, 1);
+        tables(&mut m, &usual());
+        recording(&mut m, BOTH, 90_000, 25, 2);
+        let mut d = open(m.out);
+        let marks = check_even(&collect(&mut d));
+        assert_eq!(marks, [vec![1; 500], vec![2; 625]].concat());
+        // What lies behind the place goes by the clock there.
+        assert!(
+            (d.info().duration_secs - 45.0).abs() < 0.1,
+            "{}",
+            d.info().duration_secs
+        );
+        assert!(d.holes().is_empty());
+        for (to, mark, pictures) in [(30.5, 2, 375), (10.5, 1, 875), (44.9, 2, 25)] {
+            d.seek(to).unwrap();
+            let all = collect(&mut d);
+            let first = all.iter().find(|p| p.kind == TrackKind::Video).unwrap();
+            assert!(
+                (first.dts_secs - to.floor()).abs() < 1e-6,
+                "{to}: {}",
+                first.dts_secs
+            );
+            let marks = check_even(&all);
+            assert_eq!((marks[0], marks.len()), (mark, pictures), "{to}");
+        }
+    }
+
+    /// Regression: with a part cut out, seeks and the length went by the
+    /// stream's times and playback by its own, so +10 s could go back minutes.
+    #[test]
+    fn a_part_that_was_cut_out_is_a_hole_in_the_film() {
+        let mut m = Muxer::new();
+        tables(&mut m, &usual());
+        recording(&mut m, BOTH, T0, 20, 1);
+        recording(&mut m, BOTH, T0 + 320 * 90_000, 20, 2);
+        let mut d = open(m.out);
+        assert!((d.info().duration_secs - 340.0).abs() < 0.1);
+        assert!(d.holes().is_empty());
+        // Played through, nothing is missing; the film is 300 s further on.
+        let marks = check_even(&collect(&mut d));
+        assert_eq!(marks, [vec![1; 500], vec![2; 500]].concat());
+        let holes = d.holes();
+        assert_eq!(holes.len(), 1);
+        assert!(
+            (holes[0].0 - 19.9).abs() < 0.1 && (holes[0].1 - 300.0).abs() < 1e-3,
+            "{holes:?}"
+        );
+        let place = |t: f64| t + holes.iter().filter(|h| h.0 <= t).map(|h| h.1).sum::<f64>();
+        // A place told so is found again.
+        d.seek(place(30.5)).unwrap();
+        assert!(d.holes().is_empty());
+        let all = collect(&mut d);
+        let first = all.iter().find(|p| p.kind == TrackKind::Video).unwrap();
+        assert!((first.dts_secs - 330.0).abs() < 1e-3, "{}", first.dts_secs);
+        assert_eq!(first.data.last(), Some(&2));
+        d.seek(5.5).unwrap();
+        assert_eq!(check_even(&collect(&mut d)).len(), 375 + 500);
+        assert_eq!(d.holes().len(), 1);
+        assert!((d.info().duration_secs - 340.0).abs() < 0.1);
+    }
+
+    /// Regression: the tables were read once; when a stream moved to another
+    /// PID, picture or sound ended there.
+    #[test]
+    fn tracks_follow_the_tables() {
+        let lang = |l: &[u8; 3]| [&[0x0A, 4][..], l, &[0]].concat();
+        let mut m = Muxer::new();
+        let (ita, eng) = (lang(b"ita"), lang(b"eng"));
+        let first = [
+            (0x1B, 0x100, vec![]),
+            (0x0F, 0x101, ita.clone()),
+            (0x0F, 0x102, eng.clone()),
+        ];
+        tables(&mut m, &first);
+        recording(&mut m, [0x100, 0x101], T0, 10, 1);
+        // The English one comes first now, on the PID the picture had.
+        let then = [
+            (0x0F, 0x100, eng),
+            (0x0F, 0x201, ita),
+            (0x1B, 0x200, vec![]),
+        ];
+        m.psi(0, &pat(0x1000));
+        m.psi(0x1000, &pmt(0x200, &then));
+        recording(&mut m, [0x200, 0x201], T0 + 10 * 90_000, 10, 1);
+        let mut d = open(m.out);
+        assert!(
+            (d.info().duration_secs - 20.0).abs() < 0.1,
+            "{}",
+            d.info().duration_secs
+        );
+        let check = |d: &mut TsDemuxer, pictures: usize| {
+            let all = collect(d);
+            assert_eq!(check_even(&all).len(), pictures);
+            let ids = |kind| {
+                all.iter()
+                    .filter(move |p| p.kind == kind)
+                    .map(|p| p.track_id)
+            };
+            assert!(ids(TrackKind::Video).all(|id| id == 0x100));
+            assert!(ids(TrackKind::Audio).all(|id| id == 0x101));
+            assert_eq!(ids(TrackKind::Audio).count(), pictures);
+        };
+        check(&mut d, 500);
+        for (to, pictures) in [(15.5, 125), (3.5, 425), (12.5, 200)] {
+            d.seek(to).unwrap();
+            check(&mut d, pictures);
+        }
+        // Another programme altogether, with a table elsewhere.
+        let mut m = Muxer::new();
+        tables(&mut m, &usual());
+        recording(&mut m, BOTH, T0, 4, 1);
+        m.psi(0, &pat_programs(&[(7, 0x700)]));
+        m.psi(
+            0x700,
+            &pmt_program(7, 0x300, &[(0x1B, 0x300, vec![]), (0x0F, 0x301, vec![])]),
+        );
+        recording(&mut m, [0x300, 0x301], T0 + 4 * 90_000, 4, 1);
+        assert_eq!(check_even(&collect(&mut open(m.out))).len(), 200);
+    }
+
+    /// Regression: sound that does not play here was left out without a word,
+    /// so the film was shown silent and no other source was tried.
+    #[test]
+    fn every_sound_is_listed() {
+        let registered = |name: &[u8; 4]| [&[0x05, 4][..], name].concat();
+        let named = |codec: &str| AudioCodec::Unknown(codec.into());
+        for (stream_type, descriptors, codec) in [
+            (0x11, vec![], AudioCodec::Aac),
+            (0x06, registered(b"Opus"), named("opus-ts")),
+            (0x06, registered(b"AC-4"), named("ac4")),
+            (0x06, vec![0x7F, 2, 0x15, 0], named("ac4")),
+        ] {
+            let mut m = Muxer::new();
+            tables(
+                &mut m,
+                &[
+                    (0x1B, VIDEO_PID, vec![]),
+                    (stream_type, AUDIO_PID, descriptors),
+                ],
+            );
+            recording(&mut m, BOTH, T0, 2, 1);
+            let d = open(m.out);
+            assert_eq!(
+                d.info().audio.as_ref().map(|a| &a.codec),
+                Some(&codec),
+                "{stream_type:#x}"
+            );
+        }
+        assert!(crate::audio::AudioDecoder::new(&AudioTrackInfo {
+            track_id: 1,
+            codec: named("ac4"),
+            sample_rate: 48_000,
+            channels: 2,
+            extra_data: Vec::new(),
+            duration_secs: 0.0,
+            lang: String::new(),
+            title: String::new(),
+            default: true,
+            forced: false,
+            pcm_format: None,
+        })
+        .is_err());
+        // The types of a Blu-ray, in a programme registered as one.
+        let mut section = pmt(
+            VIDEO_PID,
+            &[(0x1B, VIDEO_PID, vec![]), (0x80, 0x101, vec![])],
+        );
+        section.truncate(section.len() - 4);
+        section.splice(12..12, registered(b"HDMV"));
+        section[11] = 6;
+        section[2] += 6;
+        let crc = crc32_mpeg2(&section);
+        section.extend(crc.to_be_bytes());
+        let mut m = Muxer::new();
+        m.psi(0, &pat(0x1000));
+        m.psi(0x1000, &section);
+        m.data(VIDEO_PID, &pes(0xE0, Some(T0), None, &idr_au(), false));
+        // LPCM: stereo, 48 kHz, 16 bits.
+        let lpcm = [&[0, 8, 0x31, 0x40][..], &[1, 2, 3, 4, 5, 6, 7, 8]].concat();
+        m.data(0x101, &pes(0xBD, Some(T0), None, &lpcm, true));
+        m.data(VIDEO_PID, &pes(0xE0, Some(T0 + 3600), None, &p_au(), false));
+        let mut d = open(m.out);
+        let a = d.info().audio.clone().unwrap();
+        assert_eq!(
+            (a.codec, a.sample_rate, a.channels),
+            (AudioCodec::Pcm, 48_000, 2)
+        );
+        assert_eq!(a.pcm_format, Some(crate::PcmFormat::S16Be));
+        let all = collect(&mut d);
+        let sound = all.iter().find(|p| p.kind == TrackKind::Audio).unwrap();
+        assert_eq!(sound.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// Regression: a sound the tables list and nobody sends was the default,
+    /// and the film silent.
+    #[test]
+    fn the_sound_that_is_on_air_plays() {
+        let lang = |kind: u8| vec![0x0A, 4, b'i', b't', b'a', kind];
+        let mut m = Muxer::new();
+        let described = (0x0F, 0x105, lang(3));
+        let streams = [
+            (0x1B, VIDEO_PID, vec![]),
+            (0x0F, 0x104, lang(0)),
+            described,
+            (0x0F, AUDIO_PID, lang(0)),
+        ];
+        tables(&mut m, &streams);
+        for i in 0..50 {
+            m.data(
+                0x105,
+                &pes(0xC0, Some(T0 + i * 3600), None, &adts(90), true),
+            );
+            recording(&mut m, BOTH, T0 + i * 90_000, 1, 1);
+        }
+        let len = m.out.len() as u64;
+        let (reader, read) = counting_reader(m.out);
+        let mut d = TsDemuxer::open_reader(Box::new(reader)).unwrap();
+        let read = read.load(Ordering::SeqCst);
+        assert!(
+            read < len / 2 + PROBE_SOFT_LIMIT + 2 * TAIL_SCAN,
+            "{read} of {len}"
+        );
+        let info = d.info().clone();
+        assert_eq!(info.audio.unwrap().track_id, u32::from(AUDIO_PID));
+        let tracks: Vec<_> = info
+            .audio_tracks
+            .iter()
+            .map(|t| (&*t.title, t.default))
+            .collect();
+        assert_eq!(
+            tracks,
+            [("", false), ("Audio description", false), ("", true)]
+        );
+        assert!(collect(&mut d).iter().any(|p| p.kind == TrackKind::Audio));
+        // DVB says it in a descriptor of its own, too.
+        assert_eq!(
+            MadeFor::supplementary(&[0x06, 1 << 2]),
+            Some(MadeFor::VisuallyImpaired)
+        );
+        assert_eq!(MadeFor::supplementary(&[0x06, 0x80]), None);
+    }
+
+    /// Regression: packets sent twice were taken in twice, and the parity
+    /// bytes of a DVB capture were taken for packets.
+    #[test]
+    fn packets_come_twice_and_with_parity() {
+        let mut m = Muxer::new();
+        tables(&mut m, &usual());
+        recording(&mut m, BOTH, T0, 3, 1);
+        let want = collect(&mut open(m.out.clone()));
+        let twice: Vec<u8> = m.out.chunks(188).flat_map(|p| [p, p].concat()).collect();
+        assert_eq!(collect(&mut open(twice)), want);
+        let mut dvb = Vec::new();
+        for (i, p) in m.out.chunks(188).enumerate() {
+            dvb.extend_from_slice(p);
+            dvb.extend((0..16u8).map(|k| {
+                if (i + usize::from(k)) % 13 == 0 {
+                    0x47
+                } else {
+                    k
+                }
+            }));
+        }
+        let format = crate::demux::detect_format(&dvb);
+        assert_eq!(format, Some(crate::demux::ContainerFormat::MpegTs));
+        assert_eq!(find_sync(&dvb), Some((0, 204, 0)));
+        assert_eq!(collect(&mut open(dvb.clone())), want);
+        // Some bytes are lost on the way: two packets are, no more.
+        let mut cut = dvb;
+        cut.drain(204 * 40 + 50..204 * 40 + 90);
+        let got = collect(&mut open(cut));
+        assert!(
+            want.len() - got.len() <= 2,
+            "{} of {}",
+            got.len(),
+            want.len()
+        );
+    }
+
+    #[test]
+    fn the_shape_of_the_pixels_is_told() {
+        let mpeg2 = VideoCodec::Unknown("mpeg2".into());
+        let shape = |w: u32, h: u32, aspect: u8| {
+            let size = w << 12 | h;
+            let header = [
+                0,
+                0,
+                1,
+                0xB3,
+                (size >> 16) as u8,
+                (size >> 8) as u8,
+                size as u8,
+            ];
+            video_shape(
+                &mpeg2,
+                &[&header[..], &[aspect << 4 | 3, 0xFF, 0xFF]].concat(),
+            )
+            .unwrap()
+            .sar
+        };
+        assert_eq!(shape(720, 576, 3), (64, 45));
+        assert_eq!(shape(720, 576, 2), (16, 15));
+        assert_eq!(shape(1440, 1080, 3), (4, 3));
+        assert_eq!(shape(1920, 1080, 3), (1, 1));
+        assert_eq!(shape(1920, 1080, 1), (1, 1));
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=25:duration=1",
+            "-vf",
+            "setsar=4/3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+        ];
+        if let Some(path) = ffmpeg_sample("shape.ts", &args) {
+            let d = TsDemuxer::open(&path).unwrap();
+            assert_eq!(d.info().video.as_ref().unwrap().sar, (4, 3));
+            remove(&path);
+        }
     }
 }

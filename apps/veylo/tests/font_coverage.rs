@@ -26,6 +26,12 @@ const NOT_DRAWN: &[(&str, &str, &str)] = &[
         "【】〔〕",
         "brackets around a site's name in front of a release's, looked for and never drawn",
     ),
+    (
+        "addons.rs",
+        "日本語한국어中文",
+        "how add-ons write a language in its own letters, looked for in their text; what is drawn
+         is its English or Italian name",
+    ),
 ];
 
 fn manifest_dir() -> PathBuf {
@@ -42,7 +48,10 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for path in entries {
         if path.is_dir() {
             rust_files(&path, out);
-        } else if path.extension().is_some_and(|x| x == "rs") {
+        } else if path.extension().is_some_and(|x| x == "rs")
+            // Modules of tests in a file of their own.
+            && !path.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("tests"))
+        {
             out.push(path);
         }
     }

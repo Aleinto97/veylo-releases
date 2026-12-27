@@ -17,7 +17,8 @@ pub(super) enum RenderAction {
     ParallelHttp(bool),
 }
 
-pub(super) const TONE_MAPS: [(&str, &str); 4] = [
+/// HDR tone-mapping curves (`backend::Settings::rust_hdr_tone_map`).
+pub(crate) const TONE_MAPS: [(&str, &str); 4] = [
     ("spline", word!("Spline")),
     ("bt2390", word!("BT.2390")),
     ("hable", word!("Hable")),
@@ -27,11 +28,9 @@ pub(super) const TONE_MAPS: [(&str, &str); 4] = [
 pub(super) const TARGET_NITS_STEPS: [f32; 10] =
     [100., 150., 203., 250., 300., 400., 500., 600., 800., 1000.];
 
-pub(super) const OUTPUT_GAMUTS: [(&str, &str); 3] = [
-    ("auto", word!("Auto")),
-    ("bt709", word!("Rec.709")),
-    ("p3", word!("Display P3")),
-];
+/// SDR output gamuts (`backend::Settings::rust_output_gamut`; the first one is `auto` too).
+pub(crate) const OUTPUT_GAMUTS: [(&str, &str); 2] =
+    [("bt709", word!("Rec.709")), ("p3", word!("Display P3"))];
 
 pub(super) fn tone_map_display(key: &str) -> &'static str {
     TONE_MAPS
@@ -44,7 +43,7 @@ pub(super) fn output_gamut_display(key: &str) -> &'static str {
     OUTPUT_GAMUTS
         .iter()
         .find(|(k, _)| *k == key.trim())
-        .map_or(tr!("Auto"), |(_, l)| *l)
+        .map_or(tr!("Rec.709"), |(_, l)| *l)
 }
 
 pub(super) fn percent_label(v: f32) -> String {
@@ -122,6 +121,8 @@ pub(super) enum Act {
     Audio(u32),
     SubOff,
     Sub(u32),
+    /// The file kept beside the film.
+    SubBeside,
     Speed(f64),
     Volume(f64),
     AudioDelay(f64),
@@ -164,6 +165,7 @@ impl Act {
             Act::Audio(_)
                 | Act::SubOff
                 | Act::Sub(_)
+                | Act::SubBeside
                 | Act::Speed(_)
                 | Act::Seek(_)
                 | Act::Sleep(_)
@@ -272,6 +274,46 @@ impl MenuRow {
     pub(super) fn chosen(&self) -> bool {
         matches!(self.kind, Row::Pick { on: true, .. })
     }
+    /// What tells it from the other rows wherever it stands: what it does, or its name. (Rows
+    /// come and go above it while the panel is open.)
+    fn identity(&self) -> (&str, u64) {
+        let Row::Pick { act, .. } = &self.kind else {
+            return (&self.label, 0);
+        };
+        let number = |i: usize| i as u64;
+        match act {
+            Act::Audio(id) => ("audio", u64::from(*id)),
+            Act::Sub(id) => ("sub", u64::from(*id)),
+            Act::SubOff => ("sub-off", 0),
+            Act::SubBeside => ("sub-beside", 0),
+            Act::Online(i) => ("online", number(*i)),
+            Act::Source(i) => ("source", number(*i)),
+            Act::Episode(i) => ("episode", number(*i)),
+            Act::Clip(i) => ("clip", number(*i)),
+            Act::Seek(at) => ("seek", at.to_bits()),
+            Act::Speed(v) => ("speed", v.to_bits()),
+            Act::Sleep(m) => ("sleep", m.map_or(0, u64::from)),
+            _ => (&self.label, 1),
+        }
+    }
+    /// How high it is, where that does not depend on its words (at a scale of 1).
+    fn height(&self) -> Option<f32> {
+        Some(match &self.kind {
+            Row::Head => 32.,
+            Row::Note => return None,
+            Row::Line(_) => 28.,
+            Row::Keys(_) => 34.,
+            Row::Pick { sub, .. } => 2. + if sub.is_some() { 58. } else { 48. },
+            Row::Step { .. } | Row::Toggle { .. } | Row::Swatches { .. } => 56.,
+        })
+    }
+}
+/// The place of the row that has the keys now that the one at `at` is gone: the one that came in
+/// its place, or the nearest before it.
+fn stands_in(rows: &[MenuRow], at: usize) -> Option<usize> {
+    let takes = |i: &usize| rows.get(*i).is_some_and(MenuRow::focusable);
+    let after = (at..rows.len()).find(takes);
+    after.or_else(|| (0..at.min(rows.len())).rev().find(takes))
 }
 
 /// What the online subtitle search shows in the subtitle sheet.
@@ -504,11 +546,15 @@ pub(super) fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
     rows
 }
 
-/// Subtitles: off, each track and the delay when there is something to show;
-/// then the online search when the film is known.
-pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec<MenuRow> {
+/// Subtitles: off, each track, the file `beside` the film (whether it is on) and the delay when
+/// there is something to show; then the online search when the film is known.
+pub(super) fn subtitle_rows(
+    s: &EngineState,
+    beside: Option<bool>,
+    online: Option<&OnlineView>,
+) -> Vec<MenuRow> {
     let mut rows = Vec::new();
-    if !s.subtitle_tracks.is_empty() || s.has_external_subtitle {
+    if !s.subtitle_tracks.is_empty() || s.has_external_subtitle || beside.is_some() {
         rows.push(MenuRow::head(tr!("Track")));
         // `SelectSubtitle(None)` keeps `subtitle_enabled`, and a disabled
         // track stays selected: both read as Off.
@@ -533,6 +579,10 @@ pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec
                     && Some(tr.track_id) == s.selected_subtitle_id,
                 Act::Sub(tr.track_id),
             ));
+        }
+        if let Some(on) = beside {
+            let name = tr!("The file beside the film").to_owned();
+            rows.push(MenuRow::option(name, on, Act::SubBeside));
         }
         rows.push(MenuRow::head(tr!("Timing")));
         let (dec, inc) = step_acts(
@@ -606,6 +656,11 @@ pub(super) fn chapter_marks(chapters: &[ChapterInfo], dur: f64) -> Vec<f32> {
         .collect()
 }
 
+/// No intro is longer (seconds), and no recap: a chapter of that name that is has the beginning of
+/// the story in it.
+const LONGEST_INTRO: f64 = 240.;
+const LONGEST_RECAP: f64 = 360.;
+
 /// Intro, recap and credits read from chapter names ("Opening", "Previously on", "End
 /// Credits", ...): each runs to the next chapter's start, the last to the end.
 pub(super) fn chapter_segments(chapters: &[ChapterInfo], dur: f64) -> Vec<Segment> {
@@ -618,11 +673,14 @@ pub(super) fn chapter_segments(chapters: &[ChapterInfo], dur: f64) -> Vec<Segmen
             .filter(|w| !w.is_empty())
             .collect();
         let has = |w: &str| words.contains(&w);
-        let kind = if has("recap") || name.starts_with("previously") {
+        // "Intro End", "After the intro", "Post-credits scene": what comes after one.
+        let after = has("after") || has("post") || has("mid") || has("scene");
+        let over = after || has("end") || has("ends");
+        let kind = if (has("recap") || name.starts_with("previously")) && !over {
             SegmentKind::Recap
-        } else if has("intro") || has("opening") || has("op") {
+        } else if (has("intro") || has("opening") || has("op")) && !over {
             SegmentKind::Intro
-        } else if has("credits") || has("ending") || has("ed") || has("outro") {
+        } else if (has("credits") || has("ending") || has("ed") || has("outro")) && !after {
             SegmentKind::Credits
         } else {
             continue;
@@ -631,7 +689,13 @@ pub(super) fn chapter_segments(chapters: &[ChapterInfo], dur: f64) -> Vec<Segmen
             .get(n + 1)
             .map(|c| c.start_secs)
             .unwrap_or(if known { dur } else { f64::NAN });
-        if c.start_secs.is_finite() && end.is_finite() && end > c.start_secs + 1. {
+        let longest = match kind {
+            SegmentKind::Intro => LONGEST_INTRO,
+            SegmentKind::Recap => LONGEST_RECAP,
+            _ => f64::INFINITY,
+        };
+        let long = end - c.start_secs;
+        if c.start_secs.is_finite() && end.is_finite() && long > 1. && long <= longest {
             out.push(Segment {
                 kind,
                 start: c.start_secs.max(0.),
@@ -667,14 +731,18 @@ pub(super) fn skip_marks(segments: &[Segment], dur: f64) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// Whether the Up Next card is due at `pos`: in the credits, or in the last seconds.
+/// Whether the Up Next card is due at `pos`: in the credits, or in the last seconds. Where the
+/// credits are followed by more of the story, once that begins.
 pub(super) fn up_next_due(segments: &[Segment], pos: f64, dur: f64) -> bool {
+    /// More than so many seconds after the credits are a scene.
+    const SCENE: f64 = 20.;
     if !(dur.is_finite() && dur > 120.) {
         return false;
     }
+    let due = |s: &Segment| if dur - s.end > SCENE { s.end } else { s.start };
     let credits = segments
         .iter()
-        .any(|s| s.kind == SegmentKind::Credits && pos >= s.start && s.start > dur * 0.5);
+        .any(|s| s.kind == SegmentKind::Credits && s.start > dur * 0.5 && pos >= due(s));
     credits || dur - pos <= UP_NEXT
 }
 
@@ -770,20 +838,22 @@ pub(super) fn picture_rows(a: &Appearance, prefs: &RenderPrefs) -> Vec<MenuRow> 
         prefs.perceptual_gamut,
         Act::Render(RenderAction::PerceptualGamut(!prefs.perceptual_gamut)),
     ));
-    let g_idx = OUTPUT_GAMUTS
-        .iter()
-        .position(|(k, _)| *k == prefs.output_gamut.trim())
-        .unwrap_or(0);
-    rows.push(MenuRow::step(
-        tr!("Output gamut"),
-        say(OUTPUT_GAMUTS[g_idx].1).to_owned(),
-        Some(Act::Render(RenderAction::OutputGamut(
-            OUTPUT_GAMUTS[(g_idx + OUTPUT_GAMUTS.len() - 1) % OUTPUT_GAMUTS.len()].0,
-        ))),
-        Some(Act::Render(RenderAction::OutputGamut(
-            OUTPUT_GAMUTS[(g_idx + 1) % OUTPUT_GAMUTS.len()].0,
-        ))),
-    ));
+    if !crate::playback::config::SYSTEM_MANAGES_COLOURS {
+        let g_idx = OUTPUT_GAMUTS
+            .iter()
+            .position(|(k, _)| *k == prefs.output_gamut.trim())
+            .unwrap_or(0);
+        rows.push(MenuRow::step(
+            tr!("Output gamut"),
+            say(OUTPUT_GAMUTS[g_idx].1).to_owned(),
+            Some(Act::Render(RenderAction::OutputGamut(
+                OUTPUT_GAMUTS[(g_idx + OUTPUT_GAMUTS.len() - 1) % OUTPUT_GAMUTS.len()].0,
+            ))),
+            Some(Act::Render(RenderAction::OutputGamut(
+                OUTPUT_GAMUTS[(g_idx + 1) % OUTPUT_GAMUTS.len()].0,
+            ))),
+        ));
+    }
 
     rows.push(MenuRow::head(tr!("Scaling")));
     rows.push(MenuRow::toggle(
@@ -1085,7 +1155,21 @@ pub(super) fn sheet(
 ) -> SheetOut {
     let u = hud.u;
     let menu_id = egui::Id::unique("veylo-hud-menu");
-    let row_id = |i: usize| menu_id.with(("row", i));
+    // OK held a moment too long opened the panel and must not press its first row too.
+    ctx.input_mut(|i| {
+        let held = |e: &egui::Event| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Enter | Key::Space,
+                    repeat: true,
+                    ..
+                }
+            )
+        };
+        i.events.retain(|e| !held(e));
+    });
+    let row_id = |i: usize| menu_id.with(("row", rows[i].identity()));
     let close_id = menu_id.with("close");
     let key = |k| ctx.input(|i| i.key_pressed(k));
     let targets: Vec<egui::Id> = std::iter::once(close_id)
@@ -1113,7 +1197,13 @@ pub(super) fn sheet(
         was.is_none_or(|(t, p)| t != title || p + 1 < pass)
     });
     let chosen = rows.iter().position(MenuRow::chosen);
-    if std::mem::take(focus_row) || entering {
+    // The row with the keys may be gone (a "Reset" that was pressed): the one in its place has them.
+    let stood_id = menu_id.with("stood");
+    let stood = ctx.data(|d| d.get_temp::<usize>(stood_id));
+    let gone = stood.filter(|_| *keyboard && !opening && current.is_none() && !*focus_row);
+    if let Some(row) = gone.and_then(|at| stands_in(rows, at)) {
+        focus_to = Some(row_id(row));
+    } else if std::mem::take(focus_row) || entering {
         *keyboard = true;
         focus_to = Some(
             chosen
@@ -1154,33 +1244,51 @@ pub(super) fn sheet(
             scroll = steps;
         }
     }
+    let stands = focus_to.or(focused);
+    let stands = stands.and_then(|f| (0..rows.len()).find(|i| row_id(*i) == f));
+    ctx.data_mut(|d| match stands {
+        Some(at) => {
+            d.insert_temp(stood_id, at);
+        }
+        None => {
+            d.remove::<usize>(stood_id);
+        }
+    });
     // The row to bring into view, on the pass before it wears the focus: egui's `gained_focus`
     // never fires for a focus given after the rows were drawn.
     let reveal = focus_to.or_else(|| chosen.filter(|_| opening).map(row_id));
 
     let label_font = strong(15. * u);
     let small = strong(14. * u);
-    let need = rows
-        .iter()
-        .map(|r| match &r.kind {
-            Row::Head | Row::Note => 0.,
-            Row::Pick { sub, .. } => {
-                let sub_w = sub.as_ref().map_or(0., |s| {
-                    width_of(ctx, s, &egui::FontId::proportional(13. * u))
-                });
-                width_of(ctx, &r.label, &label_font).max(sub_w) + 86. * u
-            }
-            Row::Step { .. } => width_of(ctx, &r.label, &small) + 186. * u,
-            Row::Toggle { .. } => width_of(ctx, &r.label, &small) + 110. * u,
-            Row::Swatches { .. } => width_of(ctx, &r.label, &small) + 164. * u,
-            Row::Line(v) => width_of(ctx, v, &strong(14.5 * u)) + 136. * u,
-            Row::Keys(k) => {
-                width_of(ctx, k, &strong(12.5 * u))
-                    + width_of(ctx, &r.label, &egui::FontId::proportional(13.5 * u))
-                    + 64. * u
-            }
-        })
-        .fold(width_of(ctx, title, &head(20. * u)) + 100. * u, f32::max);
+    // Measured once for a long list: its rows are the same as long as it is open.
+    const LONG: usize = 80;
+    let wide_id = menu_id.with("wide");
+    let known = ctx.data(|d| d.get_temp::<(usize, f32, f32)>(wide_id));
+    let known = known.filter(|(n, at, _)| rows.len() >= LONG && *n == rows.len() && *at == u);
+    let measure = || {
+        rows.iter()
+            .map(|r| match &r.kind {
+                Row::Head | Row::Note => 0.,
+                Row::Pick { sub, .. } => {
+                    let sub_w = sub.as_ref().map_or(0., |s| {
+                        width_of(ctx, s, &egui::FontId::proportional(13. * u))
+                    });
+                    width_of(ctx, &r.label, &label_font).max(sub_w) + 86. * u
+                }
+                Row::Step { .. } => width_of(ctx, &r.label, &small) + 186. * u,
+                Row::Toggle { .. } => width_of(ctx, &r.label, &small) + 110. * u,
+                Row::Swatches { .. } => width_of(ctx, &r.label, &small) + 164. * u,
+                Row::Line(v) => width_of(ctx, v, &strong(14.5 * u)) + 136. * u,
+                Row::Keys(k) => {
+                    width_of(ctx, k, &strong(12.5 * u))
+                        + width_of(ctx, &r.label, &egui::FontId::proportional(13.5 * u))
+                        + 64. * u
+                }
+            })
+            .fold(width_of(ctx, title, &head(20. * u)) + 100. * u, f32::max)
+    };
+    let need = known.map_or_else(measure, |k| k.2);
+    ctx.data_mut(|d| d.insert_temp(wide_id, (rows.len(), u, need)));
     let sheet_w = need.clamp((300. * u).min(max_w), max_w);
     let head_h = 62. * u;
     let body_h = (room - head_h - 2.).max(48. * u * 3.);
@@ -1250,8 +1358,20 @@ pub(super) fn sheet(
                                 ui.scroll_with_delta(egui::vec2(0., -48. * u * scroll as f32));
                             }
                             ui.add_space(8. * u);
+                            let seen = ui.clip_rect();
                             for (i, row) in rows.iter().enumerate() {
                                 let top = ui.cursor().min;
+                                // One out of sight takes its room and no more, unless it has the
+                                // keys: egui takes them from what is not there.
+                                if let Some(h) = row.height().map(|h| h * u) {
+                                    let hidden = top.y > seen.bottom() || top.y + h < seen.top();
+                                    let id = row_id(i);
+                                    let kept = focused == Some(id) || reveal == Some(id);
+                                    if hidden && !kept {
+                                        ui.allocate_space(egui::vec2(sheet_w, h));
+                                        continue;
+                                    }
+                                }
                                 if let Some(a) = sheet_row(ui, hud, row, row_id(i), sheet_w) {
                                     close |= a.closes();
                                     acts.push(a);

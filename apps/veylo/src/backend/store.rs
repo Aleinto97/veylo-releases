@@ -7,6 +7,8 @@ use super::*;
 /// Viewer settings kept in the app's own folder (settings.json).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// The Library's order for what is saved (0: the last changed first); this device's own.
+    pub library_order: usize,
     /// BetterPosters (btttr.cc) first, the add-on's poster as fallback.
     pub better_posters: bool,
     /// Picks leaves out titles you finished watching.
@@ -14,6 +16,9 @@ pub struct Settings {
     /// Preferred audio language for streams (a key of `crate::addons::LANGUAGES`): English unless
     /// chosen (there is no "any language"; settings saved without one read as English).
     pub stream_language: Option<String>,
+    /// Preferred subtitle language (a key of `crate::addons::LANGUAGES`); `None` is the audio
+    /// language's.
+    pub subtitle_language: Option<String>,
     /// The interface's language (a `crate::lang::Lang` key); `None` follows the system's.
     pub app_language: Option<String>,
     /// Android's "Video output": `auto`, `gpu` or `direct` (the player's `VideoOutputPref`).
@@ -26,6 +31,11 @@ pub struct Settings {
     pub sub_bg: bool,
     /// Subtitle text color as CSS hex (default "#F2EFEA").
     pub sub_color: String,
+    /// The player's picture: brightness, contrast, saturation and gamma (-50..=50), and fine scaling.
+    pub picture_levels: [i8; 4],
+    pub picture_fine_scaling: bool,
+    /// How loud the player was left (1 is 100%). Of this device alone.
+    pub player_volume: f64,
     /// Dynamic range compression / dialogue boost for quiet 5.1/7.1 tracks on speakers.
     pub audio_night_mode: bool,
     /// The HDMI passthrough switch of earlier versions, kept so settings files and synced
@@ -93,15 +103,13 @@ pub const DEFAULT_RUST_CONTRAST_RECOVERY: f32 = 0.3;
 /// Rust player SDR output gamut when none (or an unknown one) is saved.
 pub const DEFAULT_RUST_OUTPUT_GAMUT: &str = "auto";
 
-/// Whether `v` names a Rust player HDR tone-mapping curve.
+/// Whether `v` names a Rust player HDR tone-mapping curve. (Until 0.25 there was `passthrough`
+/// too: it was the default one by another name.)
 pub fn is_rust_tone_map(v: &str) -> bool {
-    matches!(
-        v,
-        "spline" | "bt2390" | "hable" | "reinhard" | "passthrough"
-    )
+    matches!(v, "spline" | "bt2390" | "hable" | "reinhard")
 }
 
-/// Whether `v` names a Rust player SDR output gamut.
+/// Whether `v` names a Rust player SDR output gamut (`auto`: Rec.709).
 pub fn is_rust_output_gamut(v: &str) -> bool {
     matches!(v, "auto" | "bt709" | "p3")
 }
@@ -184,12 +192,16 @@ impl Default for Settings {
             better_posters: true,
             picks_hide_watched: true,
             stream_language: Some(DEFAULT_LANGUAGE.into()),
+            subtitle_language: None,
             app_language: None,
             video_output: "auto".into(),
             sub_scale: 1.05,
             sub_pos: 100,
             sub_bg: false,
             sub_color: "#F2EFEA".into(),
+            picture_levels: [0; 4],
+            picture_fine_scaling: false,
+            player_volume: 1.0,
             audio_night_mode: false,
             audio_passthrough: false,
             hwdec_mode: "auto".into(),
@@ -214,6 +226,7 @@ impl Default for Settings {
             rust_dynamic_peak: true,
             rust_contrast_recovery: DEFAULT_RUST_CONTRAST_RECOVERY,
             rust_perceptual_gamut: true,
+            library_order: 0,
             rust_output_gamut: DEFAULT_RUST_OUTPUT_GAMUT.into(),
         }
     }
@@ -255,11 +268,17 @@ pub(super) fn app_language(v: &Value) -> Option<String> {
         .map(|l| l.key().to_owned())
 }
 
+/// A language of the add-ons' list, by its key; None for anything else (the audio language's).
+pub(super) fn spoken(v: &Value) -> Option<String> {
+    crate::addons::language(v.as_str()?.trim()).map(|l| l.key.to_owned())
+}
+
 fn parse_settings(v: &Value) -> Settings {
     Settings {
         better_posters: v["better_posters"].as_bool().unwrap_or(true),
         picks_hide_watched: v["picks_hide_watched"].as_bool().unwrap_or(true),
         stream_language: Some(audio_language(v)),
+        subtitle_language: spoken(&v["subtitle_language"]),
         app_language: app_language(&v["app_language"]),
         video_output: video_output(v["video_output"].as_str()),
         sub_scale: v["sub_scale"].as_f64().unwrap_or(1.05).clamp(0.6, 2.0),
@@ -270,6 +289,11 @@ fn parse_settings(v: &Value) -> Settings {
             .filter(|c| c.starts_with('#') && c.len() == 7)
             .unwrap_or("#F2EFEA")
             .to_owned(),
+        picture_levels: std::array::from_fn(|i| {
+            v["picture_levels"][i].as_i64().unwrap_or(0).clamp(-50, 50) as i8
+        }),
+        picture_fine_scaling: v["picture_fine_scaling"].as_bool().unwrap_or(false),
+        player_volume: v["player_volume"].as_f64().unwrap_or(1.0).clamp(0.05, 1.5),
         audio_night_mode: v["audio_night_mode"].as_bool().unwrap_or(false),
         audio_passthrough: v["audio_passthrough"].as_bool().unwrap_or(false),
         hwdec_mode: match v["hwdec_mode"].as_str() {
@@ -312,6 +336,7 @@ fn parse_settings(v: &Value) -> Settings {
         ),
         rust_perceptual_gamut: v["rust_perceptual_gamut"].as_bool().unwrap_or(true),
         rust_output_gamut: rust_output_gamut(v["rust_output_gamut"].as_str()),
+        library_order: v["library_order"].as_u64().unwrap_or(0) as usize,
     }
 }
 
@@ -337,13 +362,64 @@ pub fn shared_settings() -> std::sync::Arc<Settings> {
     s
 }
 
-/// settings.json as it is on disk (defaults for anything missing or unreadable).
+/// A JSON file of the app's own. One that is not there, and one that cannot be read, are two
+/// things: over the second nothing may be written as if it had been empty.
+pub(super) fn read_json(path: &std::path::Path) -> std::result::Result<Option<Value>, String> {
+    let mut last = String::new();
+    // An antivirus or a backup may hold the file for a moment.
+    for wait in [0u64, 20, 60, 150] {
+        if wait > 0 {
+            std::thread::sleep(Duration::from_millis(wait));
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                return serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|_| "not valid JSON".to_owned())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => last = format!("{:?}", e.kind()),
+        }
+    }
+    Err(last)
+}
+
+/// The settings on disk could not be read when the app started: it runs with the defaults, and
+/// those must not go to the account, which has the real ones.
+static SETTINGS_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn settings_lost() -> bool {
+    SETTINGS_LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// settings.json of `dir` (defaults for anything missing). One that cannot be read is kept as
+/// `settings.json.unreadable` before anything is written in its place.
+fn read_settings_from(dir: &std::path::Path) -> (Settings, bool) {
+    let path = dir.join("settings.json");
+    let (v, lost) = match read_json(&path) {
+        Ok(v) => (v.unwrap_or_default(), false),
+        Err(why) => {
+            record_diag_line(&format!(
+                "settings.json could not be read ({why}); kept aside"
+            ));
+            let aside = dir.join("settings.json.unreadable");
+            if std::fs::copy(&path, &aside).is_err() {
+                let _ = std::fs::rename(&path, &aside);
+            }
+            (Value::Null, true)
+        }
+    };
+    let mut settings = parse_settings(&v);
+    if v["subtitle_language"].is_null() {
+        // Until 0.25 the subtitles' language had a file of its own.
+        let old = std::fs::read_to_string(dir.join("subtitle-language")).unwrap_or_default();
+        settings.subtitle_language = spoken(&json!(old));
+    }
+    (settings, lost)
+}
 fn read_settings_file() -> Settings {
-    let v: Value = std::fs::read_to_string(backend().data_dir.join("settings.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    parse_settings(&v)
+    let (settings, lost) = read_settings_from(&backend().data_dir);
+    SETTINGS_LOST.store(lost, std::sync::atomic::Ordering::Relaxed);
+    settings
 }
 
 static WRITE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -453,12 +529,17 @@ fn settings_json(settings: &Settings) -> Value {
         "better_posters": settings.better_posters,
         "picks_hide_watched": settings.picks_hide_watched,
         "stream_language": settings.stream_language,
+        // (Empty rather than null: written, and so no longer read from its old file.)
+        "subtitle_language": settings.subtitle_language.clone().unwrap_or_default(),
         "app_language": settings.app_language,
         "video_output": video_output(Some(&settings.video_output)),
         "sub_scale": settings.sub_scale.clamp(0.6, 2.0),
         "sub_pos": settings.sub_pos.clamp(70, 100),
         "sub_bg": settings.sub_bg,
         "sub_color": settings.sub_color,
+        "picture_levels": settings.picture_levels,
+        "picture_fine_scaling": settings.picture_fine_scaling,
+        "player_volume": settings.player_volume.clamp(0.05, 1.5),
         "audio_night_mode": settings.audio_night_mode,
         "audio_passthrough": settings.audio_passthrough,
         "hwdec_mode": settings.hwdec_mode,
@@ -484,14 +565,13 @@ fn settings_json(settings: &Settings) -> Value {
         "rust_contrast_recovery": clamp_f32(settings.rust_contrast_recovery, DEFAULT_RUST_CONTRAST_RECOVERY, 0.0, 1.0),
         "rust_perceptual_gamut": settings.rust_perceptual_gamut,
         "rust_output_gamut": rust_output_gamut(Some(&settings.rust_output_gamut)),
+        "library_order": settings.library_order,
     })
 }
 
-/// Write settings.json first; the in-memory cache and live switches change only once the file is
-/// safely on disk (a failed write leaves the running state matching what is saved).
-fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
-    let data = settings_json(settings).to_string();
-    write_private_file(&backend().data_dir.join("settings.json"), data.as_bytes())?;
+/// The settings are these from now on: the in-memory copy and the live switches. (Who calls it
+/// writes the file.)
+fn apply_settings(settings: &Settings) {
     let previous = SETTINGS_CACHE
         .lock()
         .ok()
@@ -518,11 +598,14 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
         .as_ref()
         .is_some_and(|p| p.better_posters != settings.better_posters)
     {
-        // Cached title metadata carries the poster choice.
+        // Cached title metadata and artwork carry the poster choice.
         clear_title_meta_cache();
+        clear_title_artwork_cache();
     }
     sync_soon();
-    Ok(())
+}
+fn settings_path() -> std::path::PathBuf {
+    backend().data_dir.join("settings.json")
 }
 
 /// Whether a settings change can alter which sources autoplay would pick.
@@ -530,12 +613,6 @@ fn sources_settings_changed(before: &Settings, after: &Settings) -> bool {
     before.stream_language != after.stream_language
         || before.max_bitrate_mbps != after.max_bitrate_mbps
         || before.prefetch_sources != after.prefetch_sources
-}
-
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub fn save_settings(settings: &Settings) -> std::io::Result<()> {
-    let _guard = SETTINGS_LOCK.lock();
-    save_settings_unlocked(settings)
 }
 
 // ---------------------------------------------------------------- per-title track preferences
@@ -546,6 +623,37 @@ pub struct TrackPref {
     pub audio_lang: Option<String>,
     pub sub_lang: Option<String>,
     pub sub_off: bool,
+    /// When it was chosen (unix seconds; 0 before that was kept): the newer choice wins, and the
+    /// oldest goes when there are too many.
+    pub at: i64,
+}
+impl TrackPref {
+    fn parse(v: &Value) -> TrackPref {
+        let said = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        TrackPref {
+            audio_lang: said("audio"),
+            sub_lang: said("sub"),
+            sub_off: v["sub_off"].as_bool().unwrap_or(false),
+            at: v["at"].as_i64().unwrap_or(0),
+        }
+    }
+    fn json(&self) -> Value {
+        json!({"audio": self.audio_lang, "sub": self.sub_lang, "sub_off": self.sub_off, "at": self.at})
+    }
+}
+/// Titles whose tracks are remembered.
+const TRACK_PREFS_MAX: usize = 400;
+fn drop_oldest_prefs(map: &mut HashMap<String, TrackPref>, spare: Option<&str>) {
+    while map.len() > TRACK_PREFS_MAX {
+        let titles = map.iter().filter(|(k, _)| Some(k.as_str()) != spare);
+        let Some(oldest) = titles
+            .min_by_key(|(k, p)| (p.at, *k))
+            .map(|(k, _)| k.clone())
+        else {
+            return;
+        };
+        map.remove(&oldest);
+    }
 }
 
 fn track_prefs_path() -> PathBuf {
@@ -562,34 +670,12 @@ fn read_track_prefs_from(path: &std::path::Path) -> HashMap<String, TrackPref> {
     v.as_object()
         .into_iter()
         .flatten()
-        .map(|(k, entry)| {
-            let pref = TrackPref {
-                audio_lang: entry["audio"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                sub_lang: entry["sub"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                sub_off: entry["sub_off"].as_bool().unwrap_or(false),
-            };
-            (k.clone(), pref)
-        })
+        .map(|(k, entry)| (k.clone(), TrackPref::parse(entry)))
         .collect()
 }
 
-fn write_track_prefs_json(map: &HashMap<String, TrackPref>) -> String {
-    let obj: serde_json::Map<String, Value> = map
-        .iter()
-        .map(|(k, p)| {
-            (
-                k.clone(),
-                json!({"audio": p.audio_lang, "sub": p.sub_lang, "sub_off": p.sub_off}),
-            )
-        })
-        .collect();
-    Value::Object(obj).to_string()
+fn track_prefs_json(map: &HashMap<String, TrackPref>) -> Value {
+    map.iter().map(|(k, p)| (k.clone(), p.json())).collect()
 }
 
 fn ensure_track_prefs_loaded() {
@@ -604,10 +690,23 @@ fn ensure_track_prefs_loaded() {
     }
 }
 
-pub fn load_track_pref(media_key: &str) -> Option<TrackPref> {
+/// The file is another one now.
+pub(super) fn forget_track_prefs() {
+    if let Ok(mut prefs) = TRACK_PREFS.lock() {
+        *prefs = None;
+    }
+}
+
+/// The tracks chosen for a title before. IMDb's and Kitsu's ids mean the same whichever add-on it
+/// is opened from; another one only to the add-on that gave it.
+pub fn track_pref(m: &Media) -> Option<TrackPref> {
     ensure_track_prefs_loaded();
-    let guard = TRACK_PREFS.lock().ok()?;
-    guard.as_ref()?.get(media_key).cloned()
+    let own = {
+        let guard = TRACK_PREFS.lock().ok()?;
+        guard.as_ref()?.get(&m.key()).cloned()
+    };
+    let shared = m.id.starts_with("tt") || m.id.starts_with("kitsu:");
+    own.or_else(|| load_track_pref_for_title(&m.kind, &m.id).filter(|_| shared))
 }
 
 /// The remembered tracks for a title by its type and id, whichever add-on it was opened from
@@ -622,7 +721,8 @@ pub(super) fn load_track_pref_for_title(kind: &str, id: &str) -> Option<TrackPre
     guard
         .as_ref()?
         .iter()
-        .find(|(k, _)| k.starts_with(&prefix))
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .max_by_key(|(_, p)| p.at)
         .map(|(_, p)| p.clone())
 }
 
@@ -633,15 +733,14 @@ pub fn save_track_pref(media_key: &str, update: impl FnOnce(&mut TrackPref)) {
     };
     let map = guard.get_or_insert_with(HashMap::new);
     let entry = map.entry(media_key.to_owned()).or_default();
+    let before = entry.clone();
     update(entry);
-    // Keep the file bounded to 400 recent titles.
-    if map.len() > 400 {
-        let drop_key = map.keys().find(|k| k.as_str() != media_key).cloned();
-        if let Some(k) = drop_key {
-            map.remove(&k);
-        }
+    if *entry == before {
+        return;
     }
-    write_soon(track_prefs_path(), write_track_prefs_json(map));
+    entry.at = now_secs();
+    drop_oldest_prefs(map, Some(media_key));
+    write_soon(track_prefs_path(), track_prefs_json(map).to_string());
     sync_soon();
 }
 
@@ -650,19 +749,7 @@ pub(super) fn export_track_prefs_value() -> Value {
     let Ok(guard) = TRACK_PREFS.lock() else {
         return json!({});
     };
-    let Some(map) = guard.as_ref() else {
-        return json!({});
-    };
-    let obj: serde_json::Map<String, Value> = map
-        .iter()
-        .map(|(k, p)| {
-            (
-                k.clone(),
-                json!({"audio": p.audio_lang, "sub": p.sub_lang, "sub_off": p.sub_off}),
-            )
-        })
-        .collect();
-    Value::Object(obj)
+    guard.as_ref().map_or_else(|| json!({}), track_prefs_json)
 }
 
 pub(super) fn merge_track_prefs_value(v: &Value) {
@@ -674,27 +761,19 @@ pub(super) fn merge_track_prefs_value(v: &Value) {
     let map = guard.get_or_insert_with(HashMap::new);
     let mut changed = false;
     for (k, entry) in remote {
-        if !map.contains_key(k) && map.len() >= 400 {
-            continue;
-        }
-        let pref = TrackPref {
-            audio_lang: entry["audio"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            sub_lang: entry["sub"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            sub_off: entry["sub_off"].as_bool().unwrap_or(false),
-        };
-        if map.get(k) != Some(&pref) {
+        let pref = TrackPref::parse(entry);
+        // The choice made last, on whichever device.
+        if map
+            .get(k)
+            .is_none_or(|mine| mine.at <= pref.at && *mine != pref)
+        {
             map.insert(k.clone(), pref);
             changed = true;
         }
     }
     if changed {
-        write_soon(track_prefs_path(), write_track_prefs_json(map));
+        drop_oldest_prefs(map, None);
+        write_soon(track_prefs_path(), track_prefs_json(map).to_string());
     }
 }
 
@@ -718,7 +797,21 @@ pub fn redact_diagnostic(line: &str) -> String {
     static_re!(recovery_re, r"\bVEYLO-[A-Za-z0-9_-]{16,}\b");
     static_re!(email_re, r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b");
     static_re!(home_unix_re, r"/(?:home|Users)/[^/\s\x22'<>]+");
-    static_re!(home_win_re, r"(?i)[A-Z]:[/\\]Users[/\\][^/\\\s\x22'<>]+");
+    // (Doubled backslashes are how a path is printed for debugging.)
+    static_re!(
+        home_win_re,
+        r"(?i)[A-Z]:[/\\]{1,2}Users[/\\]{1,2}[^/\\\s\x22'<>]+"
+    );
+    // The services' keys as add-ons write them in their links: `|torbox=<key>`.
+    static_re!(
+        service_re,
+        r"(?i)\b(real-?debrid|all-?debrid|premiumize|debrid-?link|torbox|easy-?debrid|offcloud|put\.?io|debridlinkapikey)(?:[=|:]|%3D|%7C)+[^\s|&/\x22'<>]+"
+    );
+    // Rust quotes the text it could not cut: a title, a file's name.
+    static_re!(
+        quoted_re,
+        r"(byte index \d+[^`]*|when slicing )`[^`]*(?:`(?:\[\.\.\.\])?|$)"
+    );
     // `Cookie: a=b; c=d` / `"set-cookie": "..."`: the whole value, to the end of the line or quote.
     static_re!(
         cookie_re,
@@ -740,13 +833,16 @@ pub fn redact_diagnostic(line: &str) -> String {
     );
     static_re!(hex_re, r"\b[0-9a-fA-F]{32,}\b");
     static_re!(b64_re, r"[A-Za-z0-9+/_-]{40,}={0,2}");
-    let step = url_re().replace_all(line, "[URL]");
+    let line = &without_home(line);
+    let step = quoted_re().replace_all(line, "$1`[TEXT]`");
+    let step = url_re().replace_all(&step, "[URL]");
     let step = magnet_re().replace_all(&step, "[URL]");
     let step = jwt_re().replace_all(&step, "[JWT]");
     let step = recovery_re().replace_all(&step, "[KEY]");
     let step = email_re().replace_all(&step, "[EMAIL]");
     let step = home_unix_re().replace_all(&step, "[HOME]");
     let step = home_win_re().replace_all(&step, "[HOME]");
+    let step = service_re().replace_all(&step, "$1=[REDACTED]");
     let step = cookie_re().replace_all(&step, "$1=[REDACTED]");
     let step = tuple_re().replace_all(&step, "(\"$1\", \"[REDACTED]\"");
     let step = auth_hdr_re().replace_all(&step, "$1=[REDACTED]");
@@ -768,6 +864,22 @@ pub fn redact_diagnostic(line: &str) -> String {
             }
         })
         .into_owned()
+}
+
+/// The user's own folder goes first and as a whole: its name may hold spaces, which no pattern can
+/// tell from the end of a path.
+fn without_home(line: &str) -> String {
+    let home = ["HOME", "USERPROFILE"].map(|k| std::env::var(k).unwrap_or_default());
+    without_folders(line, &home)
+}
+fn without_folders(line: &str, folders: &[String]) -> String {
+    let mut out = line.to_owned();
+    for home in folders.iter().filter(|h| h.len() > 3) {
+        for written in [home.replace('\\', "\\\\"), home.clone()] {
+            out = out.replace(&written, "[HOME]");
+        }
+    }
+    out
 }
 
 pub fn record_diag_line(message: &str) {
@@ -810,22 +922,8 @@ pub fn diagnostic_report() -> String {
     ));
     out.push_str("--- Recent events ---\n");
     let mut lines: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(backend().data_dir.join("dev-log.txt")) {
-        for l in raw
-            .lines()
-            .rev()
-            .take(120)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            lines.push(redact_diagnostic(l));
-        }
-    }
-    if lines.is_empty() {
-        if let Ok(q) = DIAG_RING.lock() {
-            lines.extend(q.iter().cloned());
-        }
+    if let Ok(q) = DIAG_RING.lock() {
+        lines.extend(q.iter().cloned());
     }
     if lines.is_empty() {
         out.push_str("(no recent events)\n");
@@ -985,102 +1083,129 @@ fn one_per_title(found: Vec<ImportedTitle>) -> Vec<ImportedTitle> {
     out
 }
 
+/// The titles one JSON text names: a Veylo export, or Trakt's lists (watched, history, watchlist,
+/// collection), bare or by name in one object.
+fn json_titles(v: &Value, found: &mut Vec<ImportedTitle>) {
+    let number = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0).max(0);
+    // Veylo JSON export
+    if let Some(items) = v.get("items").and_then(Value::as_array) {
+        for e in items {
+            found.push(ImportedTitle {
+                id: s(e, "id"),
+                kind: Some(s(e, "type"))
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| "movie".into()),
+                name: s(e, "name"),
+                year: s(e, "year"),
+                watched: e["watched"].as_bool().unwrap_or(true),
+                saved: e["saved"].as_bool().unwrap_or(false),
+                liked: e["liked"].as_i64().unwrap_or(0).clamp(-1, 1),
+                position_ms: number(e, "position_ms"),
+                duration_ms: number(e, "duration_ms"),
+                watched_ms: number(e, "watched_ms"),
+                video_id: s(e, "video_id"),
+                at: e["updated"].as_i64(),
+                videos: e["videos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| ImportedVideo {
+                        id: s(v, "id"),
+                        watched: v["watched"] == true,
+                        position_ms: number(v, "position_ms"),
+                        duration_ms: number(v, "duration_ms"),
+                        watched_ms: number(v, "watched_ms"),
+                        at: v["updated"].as_i64(),
+                    })
+                    .collect(),
+            });
+        }
+        return;
+    }
+    if let Some(lists) = v.as_object() {
+        // {"movies": [...], "shows": [...]}
+        for list in lists.values().filter(|l| l.is_array()) {
+            json_titles(list, found);
+        }
+        return;
+    }
+    for e in v.as_array().into_iter().flatten() {
+        let (kind, title) = if e["movie"].is_object() {
+            ("movie", &e["movie"])
+        } else if e["show"].is_object() {
+            ("series", &e["show"])
+        } else {
+            continue;
+        };
+        let id = s(&title["ids"], "imdb");
+        let date = |v: &Value| {
+            [
+                "last_watched_at",
+                "watched_at",
+                "rated_at",
+                "listed_at",
+                "collected_at",
+                "last_collected_at",
+            ]
+            .iter()
+            .find_map(|k| seconds_of(v[*k].as_str()?))
+        };
+        let episode = |season: &Value, e: &Value, at: Option<i64>| {
+            Some(ImportedVideo {
+                id: format!("{id}:{}:{}", season.as_i64()?, e["number"].as_i64()?),
+                watched: true,
+                at,
+                ..ImportedVideo::default()
+            })
+        };
+        // The episodes seen, when the file names them (each season's, or this entry's one).
+        let mut videos: Vec<ImportedVideo> = Vec::new();
+        for season in e["seasons"].as_array().into_iter().flatten() {
+            for ep in season["episodes"].as_array().into_iter().flatten() {
+                videos.extend(episode(&season["number"], ep, date(ep).or(date(e))));
+            }
+        }
+        let one = &e["episode"];
+        videos.extend(episode(&one["season"], one, date(e)));
+        // On a list, or in a collection: wanted or owned, which is not seen.
+        let has = |k: &str| e.get(k).is_some_and(|v| !v.is_null());
+        let kept = ["listed_at", "collected_at", "last_collected_at"];
+        let seen = ["last_watched_at", "watched_at", "rated_at"];
+        let saved = kept.iter().any(|k| has(k)) && !seen.iter().any(|k| has(k));
+        found.push(ImportedTitle {
+            kind: kind.into(),
+            name: s(title, "title"),
+            year: title["year"]
+                .as_i64()
+                .map(|y| y.to_string())
+                .unwrap_or_default(),
+            // A series is watched whole only when nothing says which episodes were.
+            watched: !saved && videos.is_empty(),
+            saved,
+            at: date(e),
+            videos: if saved { Vec::new() } else { videos },
+            id,
+            ..ImportedTitle::default()
+        });
+    }
+}
+
 /// Parse a Trakt JSON export (`[{"movie":{...}}]` / `[{"show":{...}}]`), a Veylo JSON export
 /// (`{"veylo_export":1,"items":[...]}`), or an IMDb CSV / plain list of `tt...` IDs.
 pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
     let mut found: Vec<ImportedTitle> = Vec::new();
-    let number = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0).max(0);
-
-    if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
-        // Veylo JSON export
-        if let Some(items) = v.get("items").and_then(Value::as_array) {
-            for e in items {
-                found.push(ImportedTitle {
-                    id: s(e, "id"),
-                    kind: Some(s(e, "type"))
-                        .filter(|k| !k.is_empty())
-                        .unwrap_or_else(|| "movie".into()),
-                    name: s(e, "name"),
-                    year: s(e, "year"),
-                    watched: e["watched"].as_bool().unwrap_or(true),
-                    saved: e["saved"].as_bool().unwrap_or(false),
-                    liked: e["liked"].as_i64().unwrap_or(0).clamp(-1, 1),
-                    position_ms: number(e, "position_ms"),
-                    duration_ms: number(e, "duration_ms"),
-                    watched_ms: number(e, "watched_ms"),
-                    video_id: s(e, "video_id"),
-                    at: e["updated"].as_i64(),
-                    videos: e["videos"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|v| ImportedVideo {
-                            id: s(v, "id"),
-                            watched: v["watched"] == true,
-                            position_ms: number(v, "position_ms"),
-                            duration_ms: number(v, "duration_ms"),
-                            watched_ms: number(v, "watched_ms"),
-                            at: v["updated"].as_i64(),
-                        })
-                        .collect(),
-                });
-            }
-            return one_per_title(found);
+    let text = raw.trim().trim_start_matches('\u{feff}');
+    if text.starts_with(['[', '{']) {
+        // One JSON text, or several pasted one after the other (Trakt has a file for films and
+        // one for series). Half a file is refused: taken for a list of ids, its series and
+        // episodes would become films somebody watched.
+        let parts: std::result::Result<Vec<Value>, _> = serde_json::Deserializer::from_str(text)
+            .into_iter()
+            .collect();
+        for part in parts.unwrap_or_default() {
+            json_titles(&part, &mut found);
         }
-        // Trakt watched / history / watchlist JSON array
-        if let Some(arr) = v.as_array() {
-            for e in arr {
-                let (kind, title) = if e["movie"].is_object() {
-                    ("movie", &e["movie"])
-                } else if e["show"].is_object() {
-                    ("series", &e["show"])
-                } else {
-                    continue;
-                };
-                let id = s(&title["ids"], "imdb");
-                let date = |v: &Value| {
-                    ["last_watched_at", "watched_at", "listed_at"]
-                        .iter()
-                        .find_map(|k| seconds_of(v[*k].as_str()?))
-                };
-                let episode = |season: &Value, e: &Value, at: Option<i64>| {
-                    Some(ImportedVideo {
-                        id: format!("{id}:{}:{}", season.as_i64()?, e["number"].as_i64()?),
-                        watched: true,
-                        at,
-                        ..ImportedVideo::default()
-                    })
-                };
-                // The episodes seen, when the file names them (each season's, or this entry's one).
-                let mut videos: Vec<ImportedVideo> = Vec::new();
-                for season in e["seasons"].as_array().into_iter().flatten() {
-                    for ep in season["episodes"].as_array().into_iter().flatten() {
-                        videos.extend(episode(&season["number"], ep, date(ep).or(date(e))));
-                    }
-                }
-                let one = &e["episode"];
-                videos.extend(episode(&one["season"], one, date(e)));
-                let saved = e.get("listed_at").is_some();
-                found.push(ImportedTitle {
-                    kind: kind.into(),
-                    name: s(title, "title"),
-                    year: title["year"]
-                        .as_i64()
-                        .map(|y| y.to_string())
-                        .unwrap_or_default(),
-                    // A series is watched whole only when nothing says which episodes were.
-                    watched: !saved && videos.is_empty(),
-                    saved,
-                    at: date(e),
-                    videos: if saved { Vec::new() } else { videos },
-                    id,
-                    ..ImportedTitle::default()
-                });
-            }
-            if !found.is_empty() {
-                return one_per_title(found);
-            }
-        }
+        return one_per_title(found);
     }
 
     // Fallback: IMDb CSV export or plain text containing `tt1234567` IDs. A CSV says in its first
@@ -1117,6 +1242,10 @@ pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
         if known && kind.contains("episode") {
             continue;
         }
+        // A watchlist or another list has the same columns, and nothing in the ones of the
+        // rating: wanted, not seen.
+        let listed = header.iter().any(|h| h == "position" || h == "your rating")
+            && column("your rating").is_empty();
         found.push(ImportedTitle {
             id: Some(column("const"))
                 .filter(|c| imdb_re().is_match(c))
@@ -1128,8 +1257,9 @@ pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
             },
             name: column("title"),
             year: column("year"),
-            watched: true,
-            at: seconds_of(&column("date rated")),
+            watched: !listed,
+            saved: listed,
+            at: seconds_of(&column("date rated")).or_else(|| seconds_of(&column("created"))),
             ..ImportedTitle::default()
         });
     }
@@ -1193,7 +1323,7 @@ fn export_json(media: &[Value], playback: &[Value], now: i64) -> Value {
 }
 
 /// Export your history as a portable JSON backup (zero keys or add-on secrets): saved, liked and
-/// watched titles, where you are in them, and the episodes seen.
+/// watched titles, where you are in them, and the episodes seen. Where the file is.
 pub async fn export_watch_history() -> Result<String> {
     let (mut media, mut playback) = (Vec::new(), Vec::new());
     let mut req = json!({"op": "sync_changes", "since": 0});
@@ -1220,12 +1350,17 @@ pub async fn export_watch_history() -> Result<String> {
             break;
         }
     }
-    let text = serde_json::to_string_pretty(&export_json(&media, &playback, now_secs()))?;
-    let _ = write_private_file(
-        &backend().data_dir.join("veylo-history-export.json"),
-        text.as_bytes(),
-    );
-    Ok(text)
+    let now = now_secs();
+    let text = export_json(&media, &playback, now).to_string();
+    let (y, m, d, _) = civil(now + local_offset(now));
+    let name = format!("veylo-history-{y:04}-{m:02}-{d:02}.json");
+    let save = move || save_for_viewer(&name, "application/json", text.as_bytes());
+    tokio::task::spawn_blocking(save).await?
+}
+/// [`import_watch_history`] of a file.
+pub async fn import_history_file(path: PathBuf) -> Result<usize> {
+    let text = tokio::task::spawn_blocking(move || read_text(&path)).await??;
+    import_watch_history(&text).await
 }
 
 /// Import titles from Trakt JSON, Veylo JSON, or IMDb CSV into the local library & Picks taste.
@@ -1249,118 +1384,21 @@ pub async fn import_watch_history(raw: &str) -> Result<usize> {
     Ok(count)
 }
 
-/// Change one or more settings: read, changed, saved and applied; returns what was saved.
-/// When the file can't be written nothing changes and the unchanged settings come back.
+/// Change one or more settings; returns them as they are now. They count at once, and the file
+/// follows behind: the interface, which calls this, never waits for a disk.
 pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Settings {
-    match try_update_settings(change) {
-        Ok(saved) => saved,
-        Err((unchanged, error)) => {
-            record_diag_line(&format!("settings not saved: {error}"));
-            unchanged
-        }
-    }
-}
-
-/// Like `update_settings`, but says whether the file was written (the error carries the settings in force).
-// A settings save is rare and the caller wants the settings back by value on failure too.
-#[allow(clippy::result_large_err)]
-pub fn try_update_settings(
-    change: impl FnOnce(&mut Settings),
-) -> std::result::Result<Settings, (Settings, std::io::Error)> {
     let _guard = SETTINGS_LOCK.lock();
-    let current = SETTINGS_CACHE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_deref().cloned())
-        .unwrap_or_else(read_settings_file);
-    let mut settings = current.clone();
+    let mut settings = current_settings();
     change(&mut settings);
-    match save_settings_unlocked(&settings) {
-        Ok(()) => Ok(settings),
-        Err(e) => Err((current, e)),
-    }
+    write_soon(settings_path(), settings_json(&settings).to_string());
+    apply_settings(&settings);
+    settings
 }
-
-// ---------------------------------------------------------------- picks duel
-
-/// Genres some installed catalog can be asked for (lower-case), e.g. Cinemeta's genre list.
-pub async fn catalog_genres() -> HashSet<String> {
-    let Ok(v) = exec(json!({"op":"addons"})).await else {
-        return HashSet::new();
-    };
-    v["addons"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| !retired_addon(&s(a, "manifest_url")))
-        .flat_map(|a| a["catalogs"].as_array().into_iter().flatten())
-        .flat_map(|c| c["extra"].as_array().into_iter().flatten())
-        .filter(|e| e["name"] == "genre")
-        .flat_map(|e| e["options"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// More candidates for a genre: every installed catalog that declares this genre as an option
-/// (Cinemeta for its own, an installed anime add-on for genres such as Martial Arts), first page of each.
-pub async fn genre_candidates(genre: &str) -> Vec<Media> {
-    let Ok(v) = exec(json!({"op":"addons"})).await else {
-        return Vec::new();
-    };
-    let mut requests = Vec::new();
-    for addon in v["addons"].as_array().into_iter().flatten() {
-        let url = s(addon, "manifest_url");
-        if retired_addon(&url) {
-            continue;
-        }
-        for c in addon["catalogs"].as_array().into_iter().flatten() {
-            let extras: Vec<&Value> = c["extra"].as_array().into_iter().flatten().collect();
-            // Only catalogs whose other extras are optional, and that list this genre.
-            if extras
-                .iter()
-                .any(|e| e["isRequired"] == true && e["name"] != "genre")
-            {
-                continue;
-            }
-            let option = extras
-                .iter()
-                .filter(|e| e["name"] == "genre")
-                .flat_map(|e| e["options"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str)
-                .find(|o| o.eq_ignore_ascii_case(genre));
-            if let Some(option) = option {
-                requests.push(json!({"op":"catalog","addon_url":url,"type":s(c, "type"),"id":s(c, "id"),"extra":{"genre":option}}));
-            }
-        }
-    }
-    let requests: Vec<Value> = requests.into_iter().take(6).collect();
-    on_runtime(async move {
-        let mut jobs = tokio::task::JoinSet::new();
-        for (i, req) in requests.into_iter().enumerate() {
-            jobs.spawn(async move {
-                let origin = s(&req, "addon_url");
-                let items = backend()
-                    .core
-                    .execute(req)
-                    .await
-                    .ok()
-                    .map(|v| metas(&v, &origin))
-                    .unwrap_or_default();
-                (i, items)
-            });
-        }
-        let mut results: Vec<(usize, Vec<Media>)> = Vec::new();
-        while let Some(done) = jobs.join_next().await {
-            if let Ok(pair) = done {
-                results.push(pair);
-            }
-        }
-        results.sort_by_key(|(i, _)| *i);
-        results.into_iter().flat_map(|(_, items)| items).collect()
-    })
-    .await
-    .unwrap_or_default()
+/// (Under `SETTINGS_LOCK`.)
+fn current_settings() -> Settings {
+    let cached = SETTINGS_CACHE.lock().ok();
+    let cached = cached.and_then(|g| g.as_deref().cloned());
+    cached.unwrap_or_else(read_settings_file)
 }
 
 /// A title as JSON that `Media::from_json` reads back unchanged, without a series' episode list
@@ -1421,7 +1459,10 @@ pub fn flush_writes() {
         .and_then(|mut p| p.take())
         .unwrap_or_default();
     for (path, text) in batch {
-        let _ = write_private_file(&path, text.as_bytes());
+        if let Err(e) = write_private_file(&path, text.as_bytes()) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            record_diag_line(&format!("{name} not saved: {:?}", e.kind()));
+        }
     }
 }
 
@@ -1431,6 +1472,8 @@ pub fn flush_writes() {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct History {
     pub queries: Vec<String>,
+    /// Those of `queries` that were asked of the vibe search, and are asked of it again.
+    pub vibes: HashSet<String>,
     pub items: Vec<Media>,
 }
 
@@ -1446,14 +1489,14 @@ pub fn load_history() -> History {
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return History::default();
     };
+    let words = |key: &str| {
+        let list = v[key].as_array().cloned().unwrap_or_default();
+        list.into_iter()
+            .filter_map(|q| q.as_str().map(str::to_owned))
+    };
     History {
-        queries: v["queries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
+        queries: words("queries").collect(),
+        vibes: words("vibes").collect(),
         items: v["items"]
             .as_array()
             .into_iter()
@@ -1485,7 +1528,7 @@ pub(super) fn save_history(h: &History) {
         .collect();
     write_soon(
         history_path(),
-        json!({"queries":h.queries,"items":items}).to_string(),
+        json!({"queries":h.queries,"vibes":h.vibes,"items":items}).to_string(),
     );
 }
 
@@ -1504,8 +1547,16 @@ pub fn recent_queries(query: &str, previous: &[String]) -> Vec<String> {
     out
 }
 
-pub fn remember_query(h: &mut History, query: &str) {
+pub fn remember_query(h: &mut History, query: &str, vibe: bool) {
     h.queries = recent_queries(query, &h.queries);
+    let query = query.trim();
+    if vibe {
+        h.vibes.insert(query.to_owned());
+    } else {
+        h.vibes.remove(query);
+    }
+    let kept = &h.queries;
+    h.vibes.retain(|q| kept.contains(q));
     save_history(h);
 }
 
@@ -1581,9 +1632,10 @@ mod tests {
                 audio_lang: Some("jpn".into()),
                 sub_lang: Some("eng".into()),
                 sub_off: false,
+                ..TrackPref::default()
             },
         );
-        std::fs::write(&path, write_track_prefs_json(&map)).unwrap();
+        std::fs::write(&path, track_prefs_json(&map).to_string()).unwrap();
         assert_eq!(read_track_prefs_from(&path), map);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1693,6 +1745,11 @@ mod tests {
             parse_settings(&json!({ "rust_hdr_tone_map": "bt2390" })).rust_hdr_tone_map,
             "bt2390"
         );
+        // One there is no more reads as the default.
+        assert_eq!(
+            parse_settings(&json!({ "rust_hdr_tone_map": "passthrough" })).rust_hdr_tone_map,
+            "spline"
+        );
         assert_eq!(parse_settings(&json!({})), d);
         assert_eq!(parse_settings(&settings_json(&d)), d);
 
@@ -1720,11 +1777,7 @@ mod tests {
             parse_settings(&serde_json::from_str::<Value>(&text).unwrap()),
             custom
         );
-        for (curve, gamut) in [
-            ("spline", "bt709"),
-            ("reinhard", "auto"),
-            ("passthrough", "p3"),
-        ] {
+        for (curve, gamut) in [("spline", "bt709"), ("reinhard", "auto"), ("hable", "p3")] {
             let s = Settings {
                 rust_hdr_tone_map: curve.into(),
                 rust_output_gamut: gamut.into(),
@@ -1957,5 +2010,108 @@ mod tests {
             assert_eq!(done["imported"], json!(1));
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_of_films_to_watch_is_saved_and_not_watched() {
+        let list = "Position,Const,Created,Modified,Description,Title,URL,Title Type,Year,Your Rating,Date Rated\n\
+            1,tt0133093,2024-01-01,2024-01-01,,The Matrix,u,Movie,1999,,\n\
+            2,tt0468569,2024-01-02,2024-01-02,,The Dark Knight,u,Movie,2008,9,2024-02-01\n";
+        let t = parse_watch_history_import(list);
+        assert_eq!((t[0].saved, t[0].watched), (true, false), "wanted");
+        assert_eq!(t[0].at, seconds_of("2024-01-01"));
+        assert_eq!((t[1].saved, t[1].watched), (false, true), "rated, so seen");
+        let ratings = "Const,Your Rating,Date Rated,Title,Title Type\ntt0133093,8,2024-01-01,The Matrix,Movie\n";
+        assert!(parse_watch_history_import(ratings)[0].watched);
+        let owned = r#"[{"collected_at":"2024-01-01T00:00:00Z","movie":{"title":"Dune","ids":{"imdb":"tt1160419"}}}]"#;
+        let t = parse_watch_history_import(owned);
+        assert_eq!((t[0].saved, t[0].watched), (true, false), "in a collection");
+    }
+
+    #[test]
+    fn two_files_pasted_together_are_read_and_half_a_file_is_refused() {
+        let films = "[\n {\n \"last_watched_at\": \"2024-01-01T00:00:00Z\",\n \"movie\": {\"title\":\"Dune\",\"ids\":{\"imdb\":\"tt1160419\"}}\n }\n]";
+        let shows = "[\n {\n \"last_watched_at\": \"2024-01-01T00:00:00Z\",\n \"show\": {\"title\":\"Severance\",\"ids\":{\n\"imdb\": \"tt11280740\"}}\n }\n]";
+        let both = parse_watch_history_import(&format!("{films}\n{shows}"));
+        let kinds: Vec<(&str, &str)> = both
+            .iter()
+            .map(|t| (t.kind.as_str(), t.id.as_str()))
+            .collect();
+        assert_eq!(kinds, [("movie", "tt1160419"), ("series", "tt11280740")]);
+        let named = format!(r#"{{"movies":{films},"shows":{shows}}}"#);
+        assert_eq!(parse_watch_history_import(&named).len(), 2);
+        // Cut short by the clipboard: nothing, rather than series as films somebody watched.
+        assert!(parse_watch_history_import(&shows[..shows.len() - 9]).is_empty());
+        // A plain list of ids is still one.
+        assert_eq!(parse_watch_history_import("tt1160419\ntt0133093").len(), 2);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_kept_aside_and_known_as_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (settings, lost) = read_settings_from(dir.path());
+        assert!(!lost && settings == Settings::default(), "none yet");
+        std::fs::write(&path, r#"{"sub_scale": 1.4, "subtitle_language": "french""#).unwrap();
+        let (settings, lost) = read_settings_from(dir.path());
+        assert!(lost && settings == Settings::default());
+        let kept = std::fs::read_to_string(dir.path().join("settings.json.unreadable")).unwrap();
+        assert!(kept.contains("1.4"));
+        std::fs::write(&path, r#"{"sub_scale": 1.4}"#).unwrap();
+        assert_eq!(read_settings_from(dir.path()).0.sub_scale, 1.4);
+    }
+
+    #[test]
+    fn the_subtitle_language_moves_into_the_settings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("subtitle-language"), "italian\n").unwrap();
+        let (mut settings, _) = read_settings_from(dir.path());
+        assert_eq!(settings.subtitle_language.as_deref(), Some("italian"));
+        // Put back on the audio's language, the old file has nothing to say any more.
+        settings.subtitle_language = None;
+        let text = settings_json(&settings).to_string();
+        std::fs::write(dir.path().join("settings.json"), text).unwrap();
+        assert_eq!(read_settings_from(dir.path()).0.subtitle_language, None);
+        assert_eq!(spoken(&json!("klingon")), None);
+    }
+
+    #[test]
+    fn the_oldest_choice_of_tracks_goes_when_there_are_too_many() {
+        let pref = |at: i64| TrackPref {
+            sub_off: true,
+            at,
+            ..TrackPref::default()
+        };
+        let mut map: HashMap<String, TrackPref> = (0..=TRACK_PREFS_MAX as i64)
+            .map(|n| (format!("series|tt{n}|x"), pref(1000 - n)))
+            .collect();
+        drop_oldest_prefs(&mut map, None);
+        assert_eq!(map.len(), TRACK_PREFS_MAX);
+        assert!(!map.contains_key(&format!("series|tt{TRACK_PREFS_MAX}|x")));
+        assert!(map.contains_key("series|tt0|x"));
+    }
+
+    #[test]
+    fn a_report_holds_no_folder_key_or_title() {
+        let clean = |line: &str| redact_diagnostic(line);
+        let folders = [r"C:\Users\Mario Rossi".to_owned()];
+        let line =
+            r#"open C:\Users\Mario Rossi\AppData\x and path: "C:\\Users\\Mario Rossi\\AppData""#;
+        let out = without_folders(line, &folders);
+        assert!(!out.contains("Rossi"), "{out}");
+        let out = clean(r#"path: "C:\\Users\\mrossi\\AppData\\Veylo""#);
+        assert!(!out.contains("mrossi"), "{out}");
+        for line in [
+            "x|torbox=abcdef0123456789|y",
+            "premiumize=abcdefgh12345678",
+            "|debridlink%3Dqwerty12",
+        ] {
+            let out = clean(line);
+            assert!(!out.contains("abcdef") && !out.contains("qwerty"), "{out}");
+        }
+        let panic = "byte index 5 is not a char boundary; it is inside 'é' (bytes 4..6) of `Amélie from Montmartre`";
+        assert!(!clean(panic).contains("Montmartre"), "{}", clean(panic));
+        let panic = "begin <= end (4 <= 2) when slicing `Some Film 2024`[...]";
+        assert!(!clean(panic).contains("Some Film"), "{}", clean(panic));
     }
 }

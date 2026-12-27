@@ -162,19 +162,20 @@ impl App {
         self.search_films = false;
         self.tv.search.restart();
     }
-    /// Switch between title and vibe, keeping the typed text. A search that was already
-    /// submitted is repeated in the new mode; one that was only typed waits for debounce or Enter.
+    /// Switch between title and vibe, keeping the typed text, which is asked in the new mode.
     fn change_mode(&mut self, vibe: bool) {
         if let Some(job) = self.search_job.take() {
             job.abort();
         }
+        // What was asked, or about to be, is asked in the other way.
+        let asked = self.searching || self.search_debounce.is_some() || !self.submitted.is_empty();
+        let again = asked && !self.query.trim().is_empty();
         self.search_debounce = None;
         self.search_id += 1;
         self.vibe = vibe;
         self.focus = true;
         self.searching = false;
         self.forget_answers();
-        let again = !self.submitted.is_empty() && !self.query.trim().is_empty();
         self.submitted.clear();
         if again {
             self.search();
@@ -248,8 +249,9 @@ impl App {
             return kept;
         }
         let (shown, unknown) = self.refined();
-        // The words these answer: what was typed, or what it was read as.
-        let words = if self.vibe || self.answer.query != self.query.trim() {
+        // The words these answer, which may not be the last ones typed: what was asked, or what it
+        // was read as.
+        let words = if self.vibe || self.answer.query.is_empty() {
             &self.submitted
         } else {
             self.answer.read_as.as_ref().unwrap_or(&self.answer.query)
@@ -307,7 +309,7 @@ impl App {
         let radius = rect.height() / 2.;
         let fid = ui.scope_id().with("search-field");
         let typed = !self.query.is_empty();
-        let waiting = typed && !self.searching && self.query.trim() != self.submitted;
+        let waiting = typed && !self.searching && !self.answered_whole();
         let type_size = if narrow { 16. } else { 17. };
         let mut right = rect.right() - 8.;
         let mut seat = |show: bool| {
@@ -426,9 +428,7 @@ impl App {
         }
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         // The rim takes the lamp while the field has the keyboard.
-        let lit = ui
-            .ctx()
-            .animate_bool_with_time(fid.with("lit"), resp.has_focus(), 0.18);
+        let lit = come_up(ui.ctx(), fid.with("lit"), resp.has_focus(), 0.18);
         rim(
             ui.painter(),
             rect,
@@ -479,11 +479,9 @@ impl App {
         if sent && typed {
             self.search();
         } else if enter && typed {
-            let trimmed = self.query.trim();
-            if !self.searching && trimmed == self.submitted && !self.results.is_empty() {
+            if !self.searching && self.answered_whole() && !self.results.is_empty() {
                 let page = self.shelves(ui);
                 if let Some(top) = page.best.clone().or_else(|| page.shown.first().cloned()) {
-                    backend::remember_query(&mut self.history, trimmed);
                     self.open(top);
                     return;
                 }
@@ -515,7 +513,15 @@ impl App {
             ui.add_space(10.);
             // People or a genre are an answer too, with no title of that name.
             let bare = self.results.is_empty() && (self.vibe || self.answer.is_empty());
-            if self.searching && bare {
+            // The typing goes on, or somebody has yet to answer it.
+            let words = self.query.trim();
+            let waiting = self.searching
+                || self.search_debounce.is_some()
+                || (!words.is_empty() && !self.vibe && self.answer.query != words);
+            if bare && words.chars().count() == 1 {
+                // One letter names nothing yet.
+                self.search_idle(ui);
+            } else if waiting && bare {
                 self.search_loading(ui);
             } else if !failed.is_empty() && bare {
                 self.search_failed(ui);
@@ -993,11 +999,13 @@ impl App {
         row.spacing_mut().item_spacing.x = if compact { 8. } else { 10. };
         let label = if backend::in_progress(&status) {
             tr!("Resume")
-        } else if status.kind == "series" && status.last_video_id.is_none() {
-            tr!("Episodes")
         } else {
             tr!("Play")
         };
+        // (A series nobody began opens on its episodes.)
+        let list =
+            is_episodic(&status.kind) && status.last_video_id.is_none() && status.seen_videos == 0;
+        let label = if list { tr!("Episodes") } else { label };
         let play = Pill::new(label).look(Look::Accent).size(size);
         let play = activate(pill(&mut row, MIST, play));
         let details = activate(pill(
@@ -1005,10 +1013,11 @@ impl App {
             MIST,
             Pill::new(tr!("Details")).icon(&icons::INFO).size(size),
         ));
-        if play {
+        if play && !list {
             self.play(&status, None, false);
-        } else if details || activate(resp) {
+        } else if play || details || activate(resp) {
             self.open(f.clone());
+            self.jump_episodes = play;
         }
     }
     /// Posters with their facts, in as many columns as fit; only the rows on screen are built.
@@ -1106,12 +1115,13 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
                 for q in PROMPTS.map(say) {
                     if query_chip(ui, &icons::SPARKLES, q, room) {
-                        run = Some(q.to_owned());
+                        run = Some((q.to_owned(), true));
                     }
                 }
             });
         }
-        if !self.history.queries.is_empty() {
+        // (What was opened from here is forgotten with the words, so there may be none of those.)
+        if !self.history.queries.is_empty() || !self.history.items.is_empty() {
             if self.vibe {
                 ui.add_space(14.);
                 named(ui, &icons::HISTORY, tr!("Recent searches"), None);
@@ -1119,19 +1129,22 @@ impl App {
             } else {
                 ui.add_space(6.);
             }
-            let cid = Id::unique("veylo-search-clear-confirm");
-            let mut confirming = ui.data(|d| d.get_temp::<bool>(cid)).unwrap_or(false);
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                confirming = false;
-            }
+            const CLEAR: &str = "clear-searches";
+            let confirming = armed(ui.ctx()).as_deref() == Some(CLEAR);
             let mut forget = false;
-            let mut arm = false;
+            let mut ask = false;
             let mut cancel = false;
             let chips = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
                 for q in self.history.queries.iter().take(8) {
-                    if query_chip(ui, &icons::HISTORY, q, room) {
-                        run = Some(q.clone());
+                    let vibe = self.history.vibes.contains(q);
+                    let mark = if vibe {
+                        &icons::SPARKLES
+                    } else {
+                        &icons::HISTORY
+                    };
+                    if query_chip(ui, mark, q, room) {
+                        run = Some((q.clone(), vibe));
                     }
                 }
                 if confirming {
@@ -1154,7 +1167,7 @@ impl App {
                             ..Default::default()
                         },
                     );
-                    if activate(yes) {
+                    if sure(yes) {
                         forget = true;
                     } else if activate(no) {
                         cancel = true;
@@ -1166,7 +1179,7 @@ impl App {
                         ..Default::default()
                     };
                     if activate(orb(ui, MIST, &icons::TRASH, tr!("Clear history"), bin)) {
-                        arm = true;
+                        ask = true;
                     }
                 }
             };
@@ -1180,15 +1193,15 @@ impl App {
             }
             if forget {
                 backend::clear_history(&mut self.history);
-                confirming = false;
-            } else if arm {
-                confirming = true;
-            } else if cancel {
-                confirming = false;
             }
-            ui.data_mut(|d| d.insert_temp(cid, confirming));
+            if ask {
+                arm(ui.ctx(), Some(CLEAR.into()));
+            } else if forget || cancel {
+                arm(ui.ctx(), None);
+            }
         }
-        if let Some(q) = run {
+        if let Some((q, vibe)) = run {
+            self.vibe = vibe;
             self.run(&q);
             return;
         }

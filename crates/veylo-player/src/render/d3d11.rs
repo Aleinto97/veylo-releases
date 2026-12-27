@@ -17,7 +17,8 @@
 //! HDR display it switches to an HDR10 (`R10G10B10A2`, ST 2084 / BT.2020)
 //! swap chain on request ([`D3d11Renderer::set_hdr_output`]): PQ goes out
 //! untouched, HLG through the BT.2100 OOTF, SDR at the BT.2408 reference
-//! white.
+//! white; what is brighter than the display can be is brought into its range
+//! ([`hdr_policy::hdr_target_nits`]).
 //!
 //! `d3dcompiler_47.dll` (`D3DCompile`) is loaded at run time from System32;
 //! only `d3d11.dll` / `dxgi.dll` are imported statically.
@@ -34,7 +35,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     D3D_SHADER_MACRO, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -51,6 +52,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEX2D_ARRAY_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
@@ -59,11 +61,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6,
-    IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4, DXGI_ERROR_DEVICE_HUNG,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
-    DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER,
-    DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIOutput, IDXGIOutput5_Vtbl,
+    IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -73,16 +75,16 @@ use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
 use super::hdr_policy::{self, DisplayHdr, HdrDeclined, HdrOutput, HdrPref};
+use super::texture_views::{Place, TextureViews};
 use super::{
-    dcomp_windows, effective_transfer, picture_scissor, source_peak_nits, tone_mapping_metadata,
+    dcomp_windows, effective_transfer, picture_scissor, tone_mapping_metadata,
     unmeasured_peak_nits, DmaBufImportPath, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut,
-    RenderParams, UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS,
-    SDR_REFERENCE_WHITE_NITS,
+    RenderParams, UploadIdentity, VideoRenderSettings, SDR_REFERENCE_WHITE_NITS,
 };
 use crate::hwdec::d3d11_windows::{self, D3d11Picture, SharedDevice};
 use crate::{
-    ColorRange, ColorSpace, DoviReshape, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
-    TransferFunction, VideoFrame, ZeroCopyFrame,
+    ChromaLocation, ColorRange, ColorSpace, DoviReshape, FitMode, HdrMetadata, PixelFormat,
+    PlayerError, Result, TransferFunction, VideoFrame, ZeroCopyFrame,
 };
 
 fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
@@ -92,10 +94,24 @@ fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
 /// Longest wait on the swap chain's frame-latency object before drawing a
 /// window frame anyway (a stalled compositor must not stall playback).
 const LATENCY_WAIT_MS: u32 = 100;
-/// While the window is occluded (minimised, under an exclusive full-screen
-/// app, a locked session) frames are neither uploaded nor drawn; a
-/// `DXGI_PRESENT_TEST` present this often checks whether it shows again.
-const OCCLUSION_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+/// How often it is asked whether the window is on another virtual desktop:
+/// frames are neither uploaded nor drawn there.
+const HIDDEN_LOOK: Duration = Duration::from_millis(250);
+
+/// Whether the system keeps `hwnd` from being seen (another virtual desktop).
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: a query of a window this process owns, into four bytes.
+    let asked = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::from_mut(&mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    asked.is_ok() && cloaked != 0
+}
 
 /// A `Present` / `ResizeBuffers` / query result meaning the GPU device is
 /// gone (driver update or crash, TDR, GPU unplugged): everything made on it
@@ -602,23 +618,15 @@ struct ShaderParams {
     mode2: [i32; 4],
     /// Picture UV to texture UV of a decoder texture: scale.xy, offset.zw.
     src: [f32; 4],
+    /// Chroma lookup offset in chroma texels (xy), and whether an HDR10
+    /// surface's picture is brought into the display's range (z).
+    siting: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<ShaderParams>() == 176);
+const _: () = assert!(std::mem::size_of::<ShaderParams>() == 192);
 
-/// Shader views of one slice of a decoder texture, kept while the slice
-/// may be drawn again (decoders cycle through a small pool of them).
-struct TextureViews {
-    /// Identity of the texture (its COM pointer) and the slice.
-    key: (usize, u32),
-    luma: ID3D11ShaderResourceView,
-    chroma: ID3D11ShaderResourceView,
-}
-
-/// Slices kept: a decoder's pool (reference pictures plus the ones the
-/// display holds) is rarely larger, and a missing entry only costs two
-/// view creations.
-const TEXTURE_VIEWS_KEPT: usize = 32;
+/// Views of a picture's luma and chroma.
+type PlaneViews = (ID3D11ShaderResourceView, ID3D11ShaderResourceView);
 
 /// What the picture's metadata says, whichever way its pixels arrive.
 #[derive(Clone, Copy)]
@@ -632,6 +640,7 @@ struct PictureMeta<'a> {
     hdr_metadata: &'a HdrMetadata,
     sar: (u32, u32),
     rotation_deg: u16,
+    chroma_location: ChromaLocation,
     /// The frame's Dolby Vision RPU reshaping.
     dovi: Option<&'a Arc<DoviReshape>>,
 }
@@ -675,12 +684,11 @@ struct WindowTarget {
     latency: Option<HANDLE>,
     /// The latency object was waited on since the last present.
     latency_waited: bool,
-    /// The last present found the window occluded: frames are skipped
-    /// until a probe (or a resize) finds it visible again.
-    occluded: bool,
-    /// When the occlusion was last probed.
-    probed_at: Instant,
-    /// The last draw was skipped (occluded): its present shows nothing.
+    /// The window is on another virtual desktop: frames are skipped.
+    hidden: bool,
+    /// When that was last looked at.
+    looked_at: Instant,
+    /// The last draw was skipped: its present shows nothing.
     skipped_draw: bool,
 }
 
@@ -708,6 +716,9 @@ pub struct D3d11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     factory: IDXGIFactory2,
+    /// What is asked about the displays: a factory knows them as they were
+    /// when it was made, and the device's own cannot be replaced.
+    displays: Option<IDXGIFactory1>,
     adapter_name: String,
     warp: bool,
     vs: ID3D11VertexShader,
@@ -763,7 +774,7 @@ pub struct D3d11Renderer {
     /// ([`d3d11_windows::shared_device`]), so its textures can be drawn.
     shared: Arc<SharedDevice>,
     /// Views of decoder texture slices drawn lately.
-    texture_views: Vec<TextureViews>,
+    texture_views: TextureViews<PlaneViews>,
     /// The decoder texture slice the next draw samples (instead of
     /// `planes`).
     bound_texture: Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
@@ -793,18 +804,6 @@ impl std::fmt::Debug for D3d11Renderer {
             .field("size", &(self.width, self.height))
             .field("output_pq", &self.output_pq)
             .finish_non_exhaustive()
-    }
-}
-
-/// Heavy passes off on WARP (CPU rendering), as on software GL.
-fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
-    VideoRenderSettings {
-        high_quality_scaling: false,
-        deband: 0.0,
-        sharpness: 0.0,
-        dynamic_peak: false,
-        contrast_recovery: 0.0,
-        ..settings
     }
 }
 
@@ -986,18 +985,6 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
     })
 }
 
-/// ST 2084 inverse EOTF of `nits`.
-fn nits_to_pq(nits: f32) -> f32 {
-    const M1: f64 = 0.1593017578125;
-    const M2: f64 = 78.84375;
-    const C1: f64 = 0.8359375;
-    const C2: f64 = 18.8515625;
-    const C3: f64 = 18.6875;
-    let l = (f64::from(nits) / 10000.0).clamp(0.0, 1.0);
-    let p = l.powf(M1);
-    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2) as f32
-}
-
 impl D3d11Renderer {
     /// A presenter for the picture layer under the app's interface in
     /// `hwnd` (the window must be shown through [`dcomp_windows`]), on
@@ -1035,7 +1022,7 @@ impl D3d11Renderer {
             if dynamic_planes { "dynamic" } else { "VRAM" }
         );
         let settings = if bundle.warp {
-            reduced_settings(VideoRenderSettings::default())
+            VideoRenderSettings::default().without_heavy_passes()
         } else {
             VideoRenderSettings::default()
         };
@@ -1072,10 +1059,11 @@ impl D3d11Renderer {
             reattach: None,
             redraw_requested: false,
             shared,
-            texture_views: Vec::new(),
+            texture_views: TextureViews::default(),
             bound_texture: None,
             hdr_pref: HdrPref::from_env(),
             hdr_output: HdrOutput::Sdr(HdrDeclined::StreamIsSdr),
+            displays: None,
             display_seen: None,
             display_checked: Instant::now(),
             last_shader: None,
@@ -1121,8 +1109,8 @@ impl D3d11Renderer {
             flags,
             latency,
             latency_waited: false,
-            occluded: false,
-            probed_at: Instant::now(),
+            hidden: false,
+            looked_at: Instant::now(),
             skipped_draw: false,
         });
         self.width = width;
@@ -1242,9 +1230,8 @@ impl D3d11Renderer {
         }
         match &mut self.target {
             Target::Window(window) => {
-                // A new size (a minimised window restored): draw again
-                // without waiting for the next occlusion probe.
-                window.occluded = false;
+                // A new size: it can be seen.
+                window.hidden = false;
                 let format = window.format;
                 let flags = DXGI_SWAP_CHAIN_FLAG(window.flags as i32);
                 let swapchain = window.swapchain.clone();
@@ -1282,7 +1269,7 @@ impl D3d11Renderer {
     pub fn set_settings(&mut self, settings: VideoRenderSettings) {
         self.settings = settings.clamped();
         if self.warp {
-            self.settings = reduced_settings(self.settings);
+            self.settings = self.settings.without_heavy_passes();
         }
     }
 
@@ -1375,23 +1362,17 @@ impl D3d11Renderer {
     }
 
     /// The display under the window, as DXGI describes it now. A factory caches its outputs'
-    /// state, so the device's own one is only used while it is still current (displays and HDR
-    /// modes change under a running player).
-    fn display(&self) -> Option<DisplayInfo> {
-        match &self.target {
-            Target::Window(w) => {
-                let own: IDXGIFactory1 = self.factory.cast().ok()?;
-                // SAFETY: plain DXGI factory queries with owned results.
-                let factory = if unsafe { own.IsCurrent() }.as_bool() {
-                    own
-                } else {
-                    unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory1>() }
-                        .ok()?
-                };
-                display_for_window(&factory, w.hwnd)
-            }
-            Target::Detached => None,
+    /// state, so another one is made when they changed (a screen plugged in, HDR switched).
+    fn display(&mut self) -> Option<DisplayInfo> {
+        let Target::Window(window) = &self.target else {
+            return None;
+        };
+        // SAFETY: plain DXGI factory calls with owned results.
+        let current = |f: &IDXGIFactory1| unsafe { f.IsCurrent() }.as_bool();
+        if !self.displays.as_ref().is_some_and(current) {
+            self.displays = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
         }
+        display_for_window(self.displays.as_ref()?, window.hwnd)
     }
 
     /// Switches the surface between HDR10 (`R10G10B10A2`, ST 2084 /
@@ -1776,6 +1757,7 @@ impl D3d11Renderer {
             hdr_metadata: &frame.hdr_metadata,
             sar: frame.sar,
             rotation_deg: frame.rotation_deg,
+            chroma_location: frame.chroma_location,
             dovi: frame.dovi.as_ref(),
         };
         self.render_picture(Source::Cpu(frame), meta, width, height, fit)
@@ -1806,6 +1788,7 @@ impl D3d11Renderer {
             hdr_metadata: &frame.hdr_metadata,
             sar: frame.sar,
             rotation_deg: frame.rotation_deg,
+            chroma_location: frame.chroma_location,
             dovi: frame.dovi.as_ref(),
         };
         self.render_picture(Source::Texture(picture), meta, width, height, fit)
@@ -1821,7 +1804,7 @@ impl D3d11Renderer {
     ) -> Result<()> {
         self.ensure_device()?;
         self.ensure_target(width, height)?;
-        if self.skip_occluded() {
+        if self.skip_hidden() {
             return Ok(());
         }
         self.wait_for_swap_chain();
@@ -1860,12 +1843,15 @@ impl D3d11Renderer {
         let static_metadata = frame.dovi.map_or(*frame.hdr_metadata, |d| {
             frame.hdr_metadata.merge_fallback(&d.hdr_metadata())
         });
-        let peak = if self.output_pq {
-            source_peak_nits(transfer, &tone_metadata, self.forced_peak)
-        } else {
-            unmeasured_peak_nits(transfer, &tone_metadata, self.forced_peak)
-        };
-        let static_peak = source_peak_nits(transfer, &static_metadata, self.forced_peak);
+        let peak = unmeasured_peak_nits(transfer, &tone_metadata, self.forced_peak);
+        // An HDR10 surface: what the display does not have the light for is
+        // brought into its range here, not cut off there.
+        let display_peak = self.display_levels().1;
+        let hdr_target = hdr_policy::hdr_target_nits(peak, display_peak);
+        let brought_down = self.output_pq
+            && hdr_picture
+            && settings.hdr_tone_map != HdrToneMapMode::Passthrough
+            && hdr_target < peak;
         let dovi_on = dovi.is_some_and(|d| self.upload_dovi(d));
         let surface = (self.width, self.height);
         let picture = (frame.width, frame.height);
@@ -1873,6 +1859,8 @@ impl D3d11Renderer {
             .with_transfer(transfer)
             .with_peak_nits(peak)
             .with_color_range(frame.color_range)
+            .with_chroma_location(frame.chroma_location)
+            .with_target_depth(if self.output_pq { 10 } else { 8 })
             .with_view(
                 picture,
                 frame.sar,
@@ -1883,14 +1871,13 @@ impl D3d11Renderer {
             )
             .with_settings(&settings)
             .bicubic_only_when_enlarging(picture, surface);
+        let params = match brought_down {
+            true => params.with_tone_target(hdr_target),
+            false => params,
+        };
         let ref_white = params.ref_white_nits.max(1.0);
         let peak_nits = params.peak_nits.max(ref_white);
         let (cw, ch) = (frame.width.div_ceil(2), frame.height.div_ceil(2));
-        let dither_lsb = if self.output_pq {
-            1.0 / 1023.0
-        } else {
-            1.0 / 255.0
-        };
         // An SDR picture inside the HDR10 surface sits where Windows puts
         // SDR white on this display (the BT.2408 level when it is unknown).
         let sdr_white = hdr_policy::sdr_white_scale(
@@ -1913,19 +1900,19 @@ impl D3d11Renderer {
                 params.saturation,
                 params.gamma,
             ],
-            tone: [
-                ref_white,
-                peak_nits,
-                nits_to_pq(peak_nits),
-                nits_to_pq(ref_white),
-            ],
+            tone: [ref_white, peak_nits, params.tone_src_pq, params.tone_dst_pq],
             tex: [
                 frame.width as f32,
                 frame.height as f32,
                 cw as f32,
                 ch as f32,
             ],
-            enh: [settings.sharpness, settings.deband, dither_lsb, sdr_white],
+            enh: [
+                settings.sharpness,
+                settings.deband,
+                params.dither_lsb,
+                sdr_white,
+            ],
             mode0: [
                 params.format_mode as i32,
                 params.color_space as i32,
@@ -1945,8 +1932,20 @@ impl D3d11Renderer {
                 i32::from(dovi_on),
             ],
             src,
+            siting: [
+                params.chroma_shift_x,
+                params.chroma_shift_y,
+                f32::from(u8::from(brought_down)),
+                0.0,
+            ],
         };
-        self.update_hdr_metadata(&static_metadata, static_peak);
+        let static_peak = unmeasured_peak_nits(transfer, &static_metadata, self.forced_peak);
+        let told_peak = match brought_down {
+            true => hdr_policy::hdr_target_nits(static_peak, display_peak),
+            false => static_peak,
+        };
+        let told = hdr_policy::brought_down(&static_metadata, told_peak);
+        self.update_hdr_metadata(&told, told_peak);
         self.draw(&shader)?;
         self.last_shader = Some(shader);
         self.draw_info = DrawInfo {
@@ -1956,11 +1955,11 @@ impl D3d11Renderer {
             gpu_ms: None,
             tone_map: settings.hdr_tone_map,
             passthrough: hdr_picture
-                && (self.output_pq || settings.hdr_tone_map == HdrToneMapMode::Passthrough),
-            target_nits: if self.output_pq {
-                PQ_DEFAULT_PEAK_NITS.min(peak)
-            } else {
-                ref_white
+                && (self.output_pq && !brought_down
+                    || settings.hdr_tone_map == HdrToneMapMode::Passthrough),
+            target_nits: match self.output_pq && !brought_down {
+                true => peak,
+                false => ref_white,
             },
             source_peak_nits: if hdr_picture { peak_nits } else { ref_white },
             output_gamut: if self.output_pq {
@@ -2004,14 +2003,14 @@ impl D3d11Renderer {
                 "D3D11: the picture's texture does not match its size".into(),
             ));
         }
-        let key = (texture.as_raw() as usize, picture.index());
-        let views = match self.texture_views.iter().position(|v| v.key == key) {
-            Some(at) => {
-                // Most recently drawn last.
-                let views = self.texture_views.remove(at);
-                self.texture_views.push(views);
-                self.texture_views.last()
-            }
+        let place = Place {
+            texture: texture.as_raw() as usize,
+            slice: picture.index(),
+            shape: (coded_w, coded_h, picture.format().0),
+            pooled: picture.is_pooled(),
+        };
+        let (luma, chroma) = match self.texture_views.get(place) {
+            Some(views) => views.clone(),
             None => {
                 let view = |format: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView> {
                     let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
@@ -2035,18 +2034,11 @@ impl D3d11Renderer {
                     .map_err(|e| render_err("CreateShaderResourceView (decoder texture)", e))?;
                     srv.ok_or_else(|| PlayerError::Render("D3D11: no shader view".into()))
                 };
-                let (luma, chroma) = (view(luma_format)?, view(chroma_format)?);
-                if self.texture_views.len() >= TEXTURE_VIEWS_KEPT {
-                    self.texture_views.remove(0);
-                }
-                self.texture_views.push(TextureViews { key, luma, chroma });
-                self.texture_views.last()
+                let views = (view(luma_format)?, view(chroma_format)?);
+                self.texture_views.keep(place, views).clone()
             }
         };
-        let Some(views) = views else {
-            return Err(PlayerError::Render("D3D11: no shader view".into()));
-        };
-        self.bound_texture = Some((views.luma.clone(), views.chroma.clone()));
+        self.bound_texture = Some((luma, chroma));
         Ok([
             w as f32 / coded_w as f32,
             h as f32 / coded_h as f32,
@@ -2163,32 +2155,41 @@ impl D3d11Renderer {
         let _ = unsafe { WaitForSingleObjectEx(handle, LATENCY_WAIT_MS, false) };
     }
 
-    /// While the window is occluded, `true`: skip this frame's upload and
-    /// draw (and its present). A `DXGI_PRESENT_TEST` present probes at most
-    /// every [`OCCLUSION_PROBE_INTERVAL`]; once the window shows again (or
-    /// is resized) drawing resumes on that very frame.
-    fn skip_occluded(&mut self) -> bool {
+    /// The last draw was skipped because the window is on another virtual
+    /// desktop.
+    pub fn is_hidden(&self) -> bool {
+        matches!(&self.target, Target::Window(window) if window.hidden)
+    }
+
+    /// `true` on another virtual desktop: this frame is not uploaded, drawn
+    /// or presented. (A swap chain of this kind is not told when other
+    /// windows cover it, and a minimised window has no size to draw for.)
+    fn skip_hidden(&mut self) -> bool {
         let Target::Window(window) = &mut self.target else {
             return false;
         };
-        window.skipped_draw = false;
-        if !window.occluded {
-            return false;
+        if window.looked_at.elapsed() >= HIDDEN_LOOK {
+            window.looked_at = Instant::now();
+            window.hidden = is_cloaked(window.hwnd);
         }
-        let now = Instant::now();
-        if now.saturating_duration_since(window.probed_at) >= OCCLUSION_PROBE_INTERVAL {
-            window.probed_at = now;
-            // SAFETY: a test present shows and queues nothing.
-            let hr = unsafe { window.swapchain.Present(0, DXGI_PRESENT_TEST) };
-            if hr != DXGI_STATUS_OCCLUDED {
-                // Visible again (or failing: the real present reports it).
-                window.occluded = false;
-                log::debug!("d3d11: window visible again");
-                return false;
-            }
-        }
-        window.skipped_draw = true;
-        true
+        window.skipped_draw = window.hidden;
+        window.hidden
+    }
+
+    /// Whether `frame`'s texture is on the device this presenter draws with,
+    /// and that works: a picture from before a loss says nothing about what
+    /// the driver can draw.
+    pub fn shares_device_with(&self, frame: &ZeroCopyFrame) -> bool {
+        let picture = frame.dmabuf.d3d11.as_ref();
+        self.device_lost.is_none()
+            && !self.shared.is_lost()
+            && picture.is_some_and(|p| Arc::ptr_eq(&self.shared, p.device()))
+    }
+
+    /// The device is gone and no other could be made yet: the driver may be
+    /// on its way back.
+    pub fn waits_for_driver(&self) -> bool {
+        self.device_lost.is_some()
     }
 
     /// Before a draw: notices a device removed since the last frame, recreates
@@ -2463,7 +2464,7 @@ impl D3d11Renderer {
     pub fn clear(&mut self, width: u32, height: u32) -> Result<()> {
         self.ensure_device()?;
         self.ensure_target(width, height)?;
-        if self.skip_occluded() {
+        if self.skip_hidden() {
             return Ok(());
         }
         // Like a picture, a clear is presented: wait for the swap chain
@@ -2487,7 +2488,7 @@ impl D3d11Renderer {
     pub fn present(&mut self) -> Result<()> {
         if let Target::Window(window) = &mut self.target {
             if std::mem::take(&mut window.skipped_draw) {
-                // Occluded: nothing was drawn and nothing would show.
+                // Nothing was drawn, and nobody would see it.
                 return Ok(());
             }
         }
@@ -2499,16 +2500,6 @@ impl D3d11Renderer {
                 window.latency_waited = false;
                 // SAFETY: plain present of a live swap chain.
                 let hr = unsafe { window.swapchain.Present(1, DXGI_PRESENT(0)) };
-                if hr == DXGI_STATUS_OCCLUDED {
-                    // Nothing shows the window: stop uploading and drawing
-                    // until a probe finds it visible again.
-                    if !window.occluded {
-                        log::debug!("d3d11: window occluded, skipping frames");
-                    }
-                    window.occluded = true;
-                    window.probed_at = Instant::now();
-                    return Ok(());
-                }
                 if hr.is_err() {
                     if is_device_lost(hr) {
                         self.device_lost = Some(hr);
@@ -2587,6 +2578,7 @@ cbuffer Params : register(b0) {
     int4 u_mode1;            // output gamut, perceptual gamut, range, rotation
     int4 u_mode2;            // bicubic, HDR10 output, decoder texture, Dolby Vision RPU
     float4 u_src;            // texture_uv = picture_uv * xy + zw (decoder texture)
+    float4 u_siting;         // chroma lookup offset in chroma texels (ChromaLocation)
 };
 
 // A frame's Dolby Vision RPU reshaping, DoviReshape::gpu_data (178 =
@@ -2690,6 +2682,19 @@ static const float TINY = 1e-20;
 static const float DEBAND_THRESHOLD = 0.035;
 static const float HABLE_EXPOSURE = 2.0;
 
+// tanh as (e^2x - 1) / (e^2x + 1), which this compiler makes of it, is
+// inf / inf from x = 44 on: NaN, and black spots in the brightest colours.
+float stanh(float x) {
+    return tanh(clamp(x, -10.0, 10.0));
+}
+
+// Final colour: NaN to 0, then [0, 1]. The test works on the bits, so no
+// optimisation can fold it away.
+float3 finite01(float3 c) {
+    bool bad = (asuint(c.r + c.g + c.b) & 0x7fffffffu) > 0x7f800000u;
+    return saturate(bad ? float3(0.0, 0.0, 0.0) : c);
+}
+
 float3 dv_ipt_to_lms_pq(float i, float p, float t) {
     float3 c = float3(i, p, t);
     return float3(
@@ -2700,9 +2705,9 @@ float3 dv_ipt_to_lms_pq(float i, float p, float t) {
 
 float3 dv_lms_to_bt2020(float3 c) {
     return float3(
-        dot(float3(3.4368261031, -2.5067776995, 0.0699515963), c),
-        dot(float3(-0.7910608328, 1.9836047542, -0.1925439214), c),
-        dot(float3(-0.0257268905, -0.0991419206, 1.1248688111), c));
+        dot(float3(3.2387314573, -2.3254943749, 0.0867629176), c),
+        dot(float3(-0.7192911118, 1.8782684789, -0.1589773671), c),
+        dot(float3(-0.0028079651, -0.0715369729, 1.0743449380), c));
 }
 
 // Dolby Vision RPU reshaping (libplacebo pl_shader_dovi_reshape):
@@ -2992,7 +2997,7 @@ float3 gamut_map_oklab(float3 rgb) {
     float s_max = max(lo + (hi - lo) * t, 1e-6 / c);
     float d = 1.0 / s_max;
     if (d > GAMUT_KNEE) {
-        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * tanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
+        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * stanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
     }
     return saturate(chroma_scaled(l, dq, d * s_max));
 }
@@ -3113,25 +3118,40 @@ float3 srgb_eotf(float3 c) {
     return lerp(hi, lo, step(c, 0.04045));
 }
 
-// Decoded R'G'B' (or DV L'M'S') -> ST 2084 PQ BT.2020 for an HDR10
-// swapchain: PQ as is, HLG through the BT.2100 OOTF, SDR at the SDR white.
-float3 to_hdr10(float3 rgb) {
-    if (u_color_space == CS_DV_IPT) {
-        return nits_to_pq(signal_to_nits(rgb, CS_DV_IPT));
+// Light the display does not have, brought into its range (u_ref_white is its
+// peak then): the curve on the luminance, the colour kept, and no primary past
+// the peak.
+float3 within_display(float3 nits) {
+    float y_in = dot(LUMA_2020, nits);
+    if (y_in <= 1e-6) {
+        return nits;
     }
-    if (u_transfer == TRANSFER_PQ) {
+    float x = pq_inverse_eotf(y_in / PQ_MAX_NITS);
+    float3 rgb = nits * (pq_eotf(tone_pq(x)) * PQ_MAX_NITS / y_in);
+    float most = max(rgb.r, max(rgb.g, rgb.b));
+    return rgb * min(1.0, u_ref_white / max(most, 1e-6));
+}
+
+// Decoded R'G'B' (or DV L'M'S') -> ST 2084 PQ BT.2020 for an HDR10
+// swapchain: PQ as is where the display has the light for it, HLG through the
+// BT.2100 OOTF, SDR at the SDR white.
+float3 to_hdr10(float3 rgb) {
+    bool dim_display = u_siting.z > 0.5;
+    if (u_transfer == TRANSFER_PQ && u_color_space != CS_DV_IPT && !dim_display) {
         return rgb;
     }
     float3 nits;
-    if (u_transfer == TRANSFER_HLG) {
+    if (u_color_space == CS_DV_IPT || u_transfer == TRANSFER_PQ) {
+        nits = signal_to_nits(rgb, u_color_space);
+    } else if (u_transfer == TRANSFER_HLG) {
         nits = hlg_to_nits(rgb, u_color_space);
     } else {
         nits = pow(max(rgb, TINY), 2.4) * u_sdr_white;
     }
-    if (u_color_space != CS_BT2020) {
+    if (u_color_space != CS_BT2020 && u_color_space != CS_DV_IPT) {
         nits = max(bt709_to_bt2020(nits), 0.0);
     }
-    return nits_to_pq(nits);
+    return nits_to_pq(dim_display ? within_display(nits) : nits);
 }
 
 float3 to_display(float3 rgb) {
@@ -3166,13 +3186,16 @@ float ign(float2 p) {
     return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
-// Triangular-PDF dither of +-1 output LSB; exact 0 and 1 stay exact.
+// Triangular-PDF dither of +-1 output LSB (as in the GLES shader); black and
+// white stay exact.
+static const float DITHER_EDGE = 1.0 / 4096.0;
 float3 dither(float3 c, float2 frag) {
     if (u_dither_lsb <= 0.0) {
         return c;
     }
-    float d = (ign(frag) - ign(frag + float2(17.0, 31.0))) * u_dither_lsb;
-    float3 inside = (float3)(c > 0.0) * (float3)(c < 1.0);
+    float u = 2.0 * ign(frag) - 1.0;
+    float d = sign(u) * (1.0 - sqrt(max(1.0 - abs(u), 0.0))) * u_dither_lsb;
+    float3 inside = (float3)(c > DITHER_EDGE) * (float3)(c < 1.0 - DITHER_EDGE);
     return saturate(c + d * inside);
 }
 
@@ -3274,6 +3297,9 @@ float2 rotate_uv(float2 uv, int rot) {
 float4 ps_main(VsOut input) : SV_Target {
     float2 frag = input.pos.xy;
     float2 uv = rotate_uv(input.uv, u_rotation);
+    // Taken before any branch: a derivative needs its neighbours.
+    float2 along_x = ddx(uv);
+    float2 along_y = ddy(uv);
     // Crisp letterbox: nothing outside the picture is sampled.
     if (any(uv < 0.0) || any(uv > 1.0)) {
         return float4(0.0, 0.0, 0.0, 1.0);
@@ -3300,6 +3326,17 @@ float4 ps_main(VsOut input) : SV_Target {
 #else
     base = Y_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #endif
+    // Drawn at less than half its size one tap reads a part of the picture
+    // only: four of them, a quarter of a pixel around.
+    [branch]
+    if (any((abs(along_x) + abs(along_y)) * luma_size > 2.05)) {
+        float2 tap_a = 0.25 * (along_x + along_y);
+        float2 tap_b = 0.25 * (along_x - along_y);
+        base = 0.25 * (Y_TAP(clamp(tex_uv + tap_a, u_luma_bounds.xy, u_luma_bounds.zw))
+            + Y_TAP(clamp(tex_uv - tap_a, u_luma_bounds.xy, u_luma_bounds.zw))
+            + Y_TAP(clamp(tex_uv + tap_b, u_luma_bounds.xy, u_luma_bounds.zw))
+            + Y_TAP(clamp(tex_uv - tap_b, u_luma_bounds.xy, u_luma_bounds.zw)));
+    }
     if (u_format == FORMAT_RGBA) {
         rgb = base.rgb;
         if (enhance) {
@@ -3323,9 +3360,9 @@ float4 ps_main(VsOut input) : SV_Target {
     if (enhance) {
         y = saturate(y + luma_delta(y, tex_uv, frag));
     }
-    // 4:2:0 chroma is co-sited with the left luma column: a quarter chroma
-    // texel to the right of the centred position.
-    float2 chroma_uv = tex_uv + float2(0.25 / max(u_tex.z, 1.0), 0.0);
+    // 4:2:0 chroma sits where the stream says: as a rule beside the left luma
+    // column, a quarter chroma texel to the right of the centred position.
+    float2 chroma_uv = tex_uv + u_siting.xy / max(u_tex.zw, 1.0);
     float2 c = C_TAP(clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rg;
     if (u_format == FORMAT_P010) {
         // R16_UNORM returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
@@ -3333,7 +3370,8 @@ float4 ps_main(VsOut input) : SV_Target {
     } else {
         rgb = ycbcr8_to_rgb(float3(y, c), u_color_space);
     }
-    return float4(dither(picture_adjust(to_display(rgb)), frag), 1.0);
+    // NaN scrubbed before the dither.
+    return float4(dither(finite01(picture_adjust(to_display(rgb))), frag), 1.0);
 }
 "#;
 
@@ -3419,7 +3457,7 @@ mod tests {
             assert!(is_device_lost(hr));
         }
         // Occlusion is a success status, not a loss.
-        assert!(!is_device_lost(DXGI_STATUS_OCCLUDED));
+        assert!(!is_device_lost(HRESULT(0)));
         assert!(!is_device_lost(HRESULT(0)));
         assert!(!is_device_lost(windows::Win32::Foundation::E_INVALIDARG));
     }

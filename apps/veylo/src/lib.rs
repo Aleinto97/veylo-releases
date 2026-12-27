@@ -4,12 +4,9 @@
 #[macro_use]
 extern crate veylo_lang;
 
-#[allow(dead_code)]
 mod addons;
 mod awake;
-#[allow(dead_code)]
 mod backend;
-#[allow(dead_code)]
 mod brain;
 mod engine;
 /// The shared look: tokens, glass controls, focus and motion (also for the player).
@@ -21,23 +18,21 @@ pub(crate) mod glass;
 mod gpu;
 #[cfg(windows)]
 mod gpu_windows;
-#[allow(dead_code)]
+#[cfg(target_os = "macos")]
+mod links_macos;
 mod picks_ai;
-#[allow(dead_code)]
 mod picks_metadata;
-#[allow(dead_code)]
 mod picks_rules;
 /// `VEYLO_PICTURE_TEST`: the CI colour-bar check of what the renderer drew.
 #[cfg_attr(feature = "webos", allow(dead_code))]
 mod picture_test;
-#[allow(dead_code, unused_imports)]
 mod playback;
 mod player;
+mod player_log;
 mod presenter;
 /// Android and LG televisions: the interface's window onto the video layer under it.
 #[cfg(any(target_os = "android", feature = "webos"))]
 mod presenter_android;
-#[allow(dead_code)]
 mod tracks;
 mod updater;
 /// The video layer under the interface (direct-to-display output): geometry and pacing.
@@ -47,19 +42,30 @@ mod video_layer_android;
 /// The screen the app shows on, as far as the platform tells: Android asks its display for its HDR
 /// formats (`Display.getHdrCapabilities`) and the device for Dolby Vision decoders
 /// (`video_layer_android.rs`); elsewhere nothing is known and HDR is tone-mapped.
-#[allow(dead_code)]
 mod display {
     pub struct Screen {
         /// The display shows Dolby Vision and a decoder for it exists.
         pub dolby_vision: bool,
+        /// A picture in HDR leaves as it is.
+        pub hdr: bool,
     }
     pub fn screen() -> Option<Screen> {
         #[cfg(target_os = "android")]
-        return crate::video_layer_android::screen().map(|dolby_vision| Screen { dolby_vision });
-        // Every television with this pipeline and an OLED or NanoCell panel shows it.
+        return crate::video_layer_android::screen();
         #[cfg(feature = "webos")]
-        return crate::webos::has_video_window().then_some(Screen { dolby_vision: true });
-        #[cfg(not(any(target_os = "android", feature = "webos")))]
+        return crate::webos::has_video_window().then(|| {
+            let panel = crate::webos::set::panel();
+            Screen {
+                dolby_vision: panel.dolby_vision,
+                hdr: panel.hdr,
+            }
+        });
+        #[cfg(any(windows, target_os = "macos"))]
+        return crate::presenter::VideoPresenter::shows_hdr().map(|hdr| Screen {
+            dolby_vision: false,
+            hdr,
+        });
+        #[cfg(not(any(target_os = "android", feature = "webos", windows, target_os = "macos")))]
         None
     }
     pub fn summary(_: Option<Screen>) -> (String, String) {
@@ -95,25 +101,28 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     }
     out
 }
-/// Open an https page in the system browser (Android: an ACTION_VIEW intent).
-fn open_external(url: &str) {
-    #[cfg(not(feature = "webos"))]
-    if !url.starts_with("https://") {
-        return;
-    }
-    #[cfg(feature = "webos")]
-    let _ = url;
-    #[cfg(target_os = "android")]
-    let _ = android::open_url(url);
-    // webOS: links are shown to be opened on a phone; the television's browser is a poor place.
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    let _ = open::that_detached(url);
+/// Whether pages open in a browser on this device: a television has none, or a poor one.
+fn browser_here() -> bool {
+    !cfg!(feature = "webos") && !is_tv()
 }
-/// The add-on manifest a `stremio://` or `veylo://` link opened Veylo with, once: from the
-/// command line on desktop (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo
-/// runs, `instance.rs` hands the second start's over), from the activity's intent on Android (also
-/// while running). Only https manifests (`addons::parse_deep_link`).
-fn take_launch_link() -> Option<String> {
+/// Open an https page in the system browser (Android: an ACTION_VIEW intent); whether one took it.
+/// (`App::open_page` shows it for a phone to open where there is none.)
+fn open_external(url: &str) -> bool {
+    if !url.starts_with("https://") {
+        return false;
+    }
+    #[cfg(target_os = "android")]
+    return android::open_url(url).is_ok();
+    #[cfg(feature = "webos")]
+    return false;
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
+    open::that_detached(url).is_ok()
+}
+/// What a `stremio://` or `veylo://` link opened Veylo for, once: from the command line on Windows
+/// and Linux (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo runs,
+/// `instance.rs` hands the second start's over), from the activity's intent on Android (also
+/// while running). See `addons::parse_deep_link` for what is taken.
+fn take_launch_link() -> Option<addons::Link> {
     // A test link (`veylo://debug-play`, test builds only) is kept for the player instead.
     #[cfg(target_os = "android")]
     return android::launch_link()
@@ -123,7 +132,7 @@ fn take_launch_link() -> Option<String> {
     return LAUNCH_LINK.lock().ok().and_then(|mut l| l.take());
 }
 #[cfg(not(target_os = "android"))]
-static LAUNCH_LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static LAUNCH_LINK: std::sync::Mutex<Option<addons::Link>> = std::sync::Mutex::new(None);
 // Wave 1A: Google sign-in and account sync.
 mod account;
 #[cfg(target_os = "android")]
@@ -149,32 +158,44 @@ mod wheel;
 /// In-app trailers: YouTube clips resolved to streams the native player opens.
 mod youtube;
 pub fn run() {
-    let args: Vec<_> = std::env::args().collect();
+    // (A file's name may be in no encoding text can hold; the flags and links are plain text.)
+    let args: Vec<_> = std::env::args_os().collect();
+    let args: Vec<_> = args
+        .iter()
+        .map(|a| a.to_str().unwrap_or_default())
+        .collect();
     // A Windows release build has no console of its own: the command-line flags print to the
     // terminal that started them (a redirected or piped output works without this).
     #[cfg(windows)]
     if args.iter().skip(1).any(|a| a.starts_with("--")) {
         attach_parent_console();
     }
-    if args.iter().skip(1).any(|a| a == "--version") {
+    if args.iter().skip(1).any(|a| *a == "--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
     // Before anything asks for the data folder.
     #[cfg(feature = "webos")]
     webos::prepare();
+    // The script that put this copy in place waits to hear that it is up (`updater::shown`).
+    #[cfg(not(target_os = "android"))]
+    if let Some(at) = args.iter().position(|a| *a == "--updated") {
+        if let Some(told) = std::env::args_os().nth(at + 1) {
+            updater::started_by_update(std::path::Path::new(&told));
+        }
+    }
     // Frame-timing profile of one stream. The source arrives on stdin so it
     // never shows up in the process list; errors stay generic because they can
     // carry the source or its credentials.
-    if args.iter().skip(1).any(|a| a == "--profile-stream") {
+    if args.iter().skip(1).any(|a| *a == "--profile-stream") {
         if probe::profile_stream().is_err() {
             eprintln!("Stream profile failed");
             std::process::exit(1)
         }
         return;
     }
-    if args.iter().any(|a| a == "--self-test") {
-        if let Err(e) = probe::run(args.iter().any(|a| a == "--require-hardware")) {
+    if args.contains(&"--self-test") {
+        if let Err(e) = probe::run(args.contains(&"--require-hardware")) {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -182,44 +203,110 @@ pub fn run() {
     }
     // CI's end-to-end update check against a local fake release (see `updater::update_now`).
     #[cfg(not(target_os = "android"))]
-    if args.iter().skip(1).any(|a| a == "--update-now") {
+    if args.iter().skip(1).any(|a| *a == "--update-now") {
         if backend::init().is_err() {
             println!("update: failed Could not open the Veylo store");
             std::process::exit(1);
         }
         std::process::exit(updater::update_now());
     }
-    #[cfg(not(target_os = "android"))]
-    if let Some(url) = args.iter().skip(1).find_map(|a| addons::parse_deep_link(a)) {
-        keep_launch_link(url);
-    }
     #[cfg(any(windows, target_os = "linux"))]
     {
+        let raw = args.iter().skip(1).map(|a| (*a).to_owned());
+        // Handed on by the start before this one (see `start_over_with`), and nobody else's.
+        let kept = std::env::var(LINK_KEPT).ok();
+        std::env::remove_var(LINK_KEPT);
+        let mut links = kept.into_iter().chain(raw);
+        let link = links.find_map(|raw| Some((addons::parse_deep_link(&raw)?, raw)));
+        #[cfg(target_os = "linux")]
+        if let Some((_, raw)) = &link {
+            if args.iter().any(|a| a == raw) {
+                start_over_with(raw);
+            }
+        }
         let dir = backend::data_dir();
-        if instance::hand_over(&dir, &second_start(&args)) {
+        let request = match &link {
+            Some((_, raw)) => instance::Request::Link(raw.clone()),
+            None => second_start(),
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        // Before the slower parts of starting, for the second click of a double click.
+        if !instance::first(&dir, &request) {
+            // (It works, and another one is open already.)
+            updater::shown();
             return;
         }
-        // Before the slower parts of starting, for the second click of a double click.
-        let _ = std::fs::create_dir_all(&dir);
-        instance::listen(&dir);
+        if let Some((link, _)) = link {
+            keep_launch_link(link);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let kept = std::env::var(LINK_KEPT).ok();
+        std::env::remove_var(LINK_KEPT);
+        if let Some(link) = kept.and_then(|raw| addons::parse_deep_link(&raw)) {
+            keep_launch_link(link);
+        }
+        links_macos::listen();
     }
     launch(Default::default());
 }
 #[cfg(not(target_os = "android"))]
-fn keep_launch_link(url: String) {
+fn keep_launch_link(link: addons::Link) {
     if let Ok(mut slot) = LAUNCH_LINK.lock() {
-        *slot = Some(url);
+        *slot = Some(link);
+    }
+}
+/// Where [`start_over_with`] and [`start_anew`] leave the link.
+#[cfg(not(target_os = "android"))]
+const LINK_KEPT: &str = "VEYLO_LINK";
+/// Starts Veylo anew in this one's place, with a link or a file to open: the graphics device it
+/// drew with is gone, and no window can be opened again in this process.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn start_anew(link: Option<String>, file: Option<std::path::PathBuf>) {
+    /// So often in a row already.
+    const TIMES: &str = "VEYLO_ANEW";
+    /// One that ran for so long is no failure of the last attempt.
+    const RAN: std::time::Duration = std::time::Duration::from_secs(300);
+    let times = std::env::var(TIMES)
+        .ok()
+        .and_then(|t| t.parse::<u32>().ok());
+    let times = times
+        .filter(|_| gpu::started().elapsed() < RAN)
+        .unwrap_or(0);
+    if times < 2 {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut next = std::process::Command::new(exe);
+            next.env(TIMES, (times + 1).to_string()).args(file);
+            if let Some(link) = link {
+                next.env(LINK_KEPT, link);
+            }
+            if next.spawn().is_ok() {
+                updater::shown();
+                std::process::exit(0);
+            }
+        }
+    }
+    start_failed(
+        tr!("The graphics driver stopped working. Start Veylo again; should it happen more often, install the latest driver."),
+        None,
+    );
+}
+/// An add-on's link can carry a key, and every user of a computer can read what a program was
+/// started with for as long as it runs: Veylo starts over without it and finds it in its
+/// environment, which is this user's alone. Returns when that did not work.
+#[cfg(target_os = "linux")]
+fn start_over_with(link: &str) {
+    use std::os::unix::process::CommandExt;
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).env(LINK_KEPT, link).exec();
     }
 }
 /// What this start would open, for the copy already running to open instead.
 #[cfg(any(windows, target_os = "linux"))]
-fn second_start(args: &[String]) -> instance::Request {
-    let link = args.iter().skip(1);
-    if let Some(link) = link.clone().find(|a| addons::parse_deep_link(a).is_some()) {
-        return instance::Request::Link(link.clone());
-    }
+fn second_start() -> instance::Request {
     // The first argument, as `App::new` reads it; the other copy has its own working directory.
-    match args.get(1).map(std::path::Path::new) {
+    match std::env::args_os().nth(1).map(std::path::PathBuf::from) {
         Some(file) if file.is_file() => {
             std::path::absolute(file).map_or(instance::Request::Show, instance::Request::File)
         }
@@ -273,6 +360,7 @@ thread_local! {
     allow(unused_mut, unused_variables, unused_assignments)
 )]
 fn launch(mut opts: eframe::NativeOptions) {
+    player_log::listen();
     if backend::init().is_err() {
         eprintln!("Could not open the Veylo store");
         start_failed(tr!("Veylo could not open its data folder."), None);
@@ -290,7 +378,9 @@ fn launch(mut opts: eframe::NativeOptions) {
         opts.viewport = opts.viewport.with_icon(icon);
     }
     #[cfg(feature = "webos")]
-    if let Err(e) = webos::run(|cc| picture_test::wrap(app::App::new(cc))) {
+    if let Err(e) =
+        webos::run(|cc| picture_test::wrap(app::App::new(cc, presenter::VideoPresenter::init(cc))))
+    {
         start_failed(tr!("Veylo could not open its window."), Some(&e));
     }
     #[cfg(not(feature = "webos"))]
@@ -304,7 +394,14 @@ fn launch_eframe(mut opts: eframe::NativeOptions) {
     if let Err(e) = gpu::run_native(
         "Veylo",
         opts,
-        Box::new(|cc| Ok(picture_test::wrap(app::App::new(cc)))),
+        Box::new(|cc| {
+            // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
+            let presenter = presenter::VideoPresenter::init(cc);
+            if gpu::reopens() {
+                return Ok(Box::new(gpu::Nothing));
+            }
+            Ok(picture_test::wrap(app::App::new(cc, presenter)))
+        }),
     ) {
         eprintln!("Could not create the native GPU window");
         start_failed(
@@ -317,8 +414,8 @@ fn launch_eframe(mut opts: eframe::NativeOptions) {
         );
     }
 }
-/// Veylo cannot start: say why on stderr (and logcat) and, on Windows, where nobody sees stderr,
-/// in a message box, then exit with status 2. `VEYLO_NO_DIALOG` skips the box (CI checks).
+/// Veylo cannot start: say why on stderr (and logcat), and where whoever started it from an icon sees
+/// it; then exit with status 2. `VEYLO_NO_DIALOG` leaves the second out (CI checks).
 fn start_failed(why: &str, detail: Option<&str>) {
     // The detail is the toolkit's error, redacted all the same.
     let detail = detail.map(backend::redact_diagnostic);
@@ -328,16 +425,58 @@ fn start_failed(why: &str, detail: Option<&str>) {
     }
     #[cfg(target_os = "android")]
     android::log(&format!("{why} {}", detail.as_deref().unwrap_or_default()));
-    #[cfg(windows)]
     if std::env::var_os("VEYLO_NO_DIALOG").is_none() {
         let text = match &detail {
-            Some(d) => format!("{why}\n\nDetails: {d}"),
-            None => why.to_owned(),
+            Some(d) if cfg!(windows) => format!("{why}\n\nDetails: {d}"),
+            _ => why.to_owned(),
         };
         message_box(&text);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(feature = "webos")]
+    webos::leave(2);
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
     std::process::exit(2);
+}
+/// A desktop notification: with no window of its own Veylo has nothing better, and every desktop has
+/// the command. In a terminal the words are there already.
+#[cfg(all(target_os = "linux", not(feature = "webos")))]
+fn message_box(text: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "--app-name=Veylo",
+                "--icon=veylo",
+                "--urgency=critical",
+                "--",
+            ])
+            .args(["Veylo", text])
+            .status();
+    }
+}
+#[cfg(target_os = "macos")]
+fn message_box(text: &str) {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        // (The words are an argument of the script's, not a part of it.)
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "on run said"])
+            .args([
+                "-e",
+                "display alert \"Veylo\" message (item 1 of said) as critical",
+            ])
+            .args(["-e", "end run", text])
+            .stdout(std::process::Stdio::null())
+            .status();
+    }
+}
+#[cfg(feature = "webos")]
+fn message_box(text: &str) {
+    webos::luna::toast(text);
+}
+#[cfg(target_os = "android")]
+fn message_box(text: &str) {
+    android::toast(text);
 }
 #[cfg(windows)]
 fn message_box(text: &str) {

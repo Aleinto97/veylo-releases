@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::mediacodec::surface_out;
+use super::surface_out;
 
 /// `AIMAGE_FORMAT_PRIVATE`: the decoder's own (possibly tiled or
 /// compressed) layout, readable by the GPU only.

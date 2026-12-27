@@ -213,6 +213,10 @@ impl Demuxer for DualSourceDemuxer {
         self.video.demuxer.spoken()
     }
 
+    fn line_index(&self) -> Option<std::sync::Arc<dyn crate::LineIndex>> {
+        self.video.demuxer.line_index()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         self.fill()?;
         let take_audio = match (&self.video.peeked, &self.audio.peeked) {

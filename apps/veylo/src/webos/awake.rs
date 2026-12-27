@@ -8,15 +8,18 @@
 //! registered, so both go through LG's helper library, which keeps one for the app.
 
 use serde_json::{json, Value};
-use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Once, OnceLock};
+use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::log_line;
+use super::luna::{client, on_answered, send, words_of};
 
 /// The films that play.
 static FILMS: AtomicUsize = AtomicUsize::new(0);
+/// The television asks us before its screen saver comes.
+static REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Until when the quiet screen is up, in the app's own milliseconds. It says so with each of its
 /// pictures: an app that is left paints none, and speaks for nobody.
 static QUIET: AtomicU64 = AtomicU64::new(0);
@@ -34,53 +37,17 @@ pub fn quiet() {
 const REGISTER: &CStr = c"luna://com.webos.service.tvpower/power/registerScreenSaverRequest";
 const ANSWER: &CStr = c"luna://com.webos.service.tvpower/power/responseScreenSaverRequest";
 
-/// The library's own record of a call (`HContext`); it stays with it as long as replies come.
-#[repr(C)]
-struct Call {
-    reply: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool,
-    user: *mut c_void,
-    reserved: *mut c_void,
-    /// Replies keep coming (a subscription).
-    multiple: c_int,
-    /// 0: on the bus open to every app.
-    private: c_int,
-    token: c_ulong,
-}
-
-struct Helpers {
-    call: unsafe extern "C" fn(*const c_char, *const c_char, *mut Call) -> c_int,
-    message: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-}
-
-fn helpers() -> Option<&'static Helpers> {
-    static HELPERS: OnceLock<Option<Helpers>> = OnceLock::new();
-    HELPERS
-        .get_or_init(|| {
-            // SAFETY: a system library that the television's SDL has open already; both symbols
-            // have the signatures of its public header. The handle is never closed.
-            unsafe {
-                let lib = libloading::Library::new("libhelpers.so.2").ok()?;
-                let lib: &'static libloading::Library = Box::leak(Box::new(lib));
-                Some(Helpers {
-                    call: *lib.get(b"HLunaServiceCall\0").ok()?,
-                    message: *lib.get(b"HLunaServiceMessage\0").ok()?,
-                })
-            }
-        })
-        .as_ref()
-}
-
 pub type Open = ();
 
 /// A film that plays.
 pub struct Hold(());
 
 impl Hold {
-    /// The first one registers, for as long as the app runs.
+    /// The first one registers, for as long as the app runs; where that did not work, or came to an
+    /// end, the next one does.
     pub fn new() -> Self {
         FILMS.fetch_add(1, Ordering::AcqRel);
-        static REGISTERED: Once = Once::new();
-        REGISTERED.call_once(|| {
+        if !REGISTERED.swap(true, Ordering::AcqRel) {
             // The library's first call waits for its answer, up to ten seconds: not on this thread.
             let _ = std::thread::Builder::new()
                 .name("veylo-awake".into())
@@ -88,9 +55,10 @@ impl Hold {
                     let words = json!({ "subscribe": true, "clientName": client() });
                     if !send(REGISTER, &words, on_request, true) {
                         log_line("the screen saver cannot be turned down");
+                        REGISTERED.store(false, Ordering::Release);
                     }
                 });
-        });
+        }
         Self(())
     }
 }
@@ -99,42 +67,6 @@ impl Drop for Hold {
     fn drop(&mut self) {
         FILMS.fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-fn client() -> String {
-    std::env::var("APPID").unwrap_or_else(|_| super::APP_ID.into())
-}
-
-type Reply = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool;
-
-fn send(to: &CStr, words: &Value, reply: Reply, multiple: bool) -> bool {
-    let (Some(helpers), Ok(words)) = (helpers(), CString::new(words.to_string())) else {
-        return false;
-    };
-    // The library writes into it until the last reply, and says no word of when that was. (One a
-    // few minutes, 24 bytes.)
-    let call = Box::leak(Box::new(Call {
-        reply,
-        user: std::ptr::null_mut(),
-        reserved: std::ptr::null_mut(),
-        multiple: c_int::from(multiple),
-        private: 0,
-        token: 0,
-    }));
-    // SAFETY: NUL-terminated words, copied by the call, and a record that is never freed.
-    unsafe { (helpers.call)(to.as_ptr(), words.as_ptr(), call) == 0 }
-}
-
-/// What the message of a reply says.
-///
-/// # Safety
-/// `message` is the one the library handed to a callback that has not returned yet.
-unsafe fn words_of(message: *mut c_void) -> Option<Value> {
-    let text = (helpers()?.message)(message);
-    if text.is_null() {
-        return None;
-    }
-    serde_json::from_slice(CStr::from_ptr(text).to_bytes()).ok()
 }
 
 /// The answer to a request of the television's; `None` when there is nothing to answer.
@@ -153,6 +85,7 @@ unsafe extern "C" fn on_request(_: *mut c_void, message: *mut c_void, _: *mut c_
             "the screen saver cannot be turned down: {}",
             request["errorText"]
         ));
+        REGISTERED.store(false, Ordering::Release);
     }
     let film = FILMS.load(Ordering::Acquire) > 0 || QUIET.load(Ordering::Acquire) > clock();
     if let Some(words) = answer(&request, film, &client()) {
@@ -165,13 +98,6 @@ unsafe extern "C" fn on_request(_: *mut c_void, message: *mut c_void, _: *mut c_
         if !sent {
             log_line("the television could not be told so");
         }
-    }
-    true
-}
-
-unsafe extern "C" fn on_answered(_: *mut c_void, message: *mut c_void, _: *mut c_void) -> bool {
-    if let Some(words) = words_of(message).filter(|w| w["returnValue"] == false) {
-        log_line(&format!("about the screen saver: {}", words["errorText"]));
     }
     true
 }
@@ -198,12 +124,5 @@ mod tests {
         ] {
             assert_eq!(answer(&other, true, "x"), None);
         }
-    }
-
-    #[test]
-    fn a_call_is_as_long_as_the_library_takes_it_for() {
-        // Four pointers' worth, two integers and none between them on the television.
-        let words = std::mem::size_of::<*mut c_void>();
-        assert_eq!(std::mem::size_of::<Call>(), 4 * words + 8);
     }
 }

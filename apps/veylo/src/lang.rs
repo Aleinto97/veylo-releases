@@ -13,7 +13,6 @@ use std::{
 };
 
 #[path = "../../../crates/lang/src/table.rs"]
-#[allow(dead_code)]
 mod table;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

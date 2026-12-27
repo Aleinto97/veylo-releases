@@ -8,6 +8,7 @@ mod charset;
 pub mod pace;
 pub mod pgs;
 pub mod srt;
+pub(crate) mod ttml;
 pub mod vobsub;
 pub mod vtt;
 
@@ -15,6 +16,7 @@ use crate::{
     Packet, PlayerError, Result, StyledSubtitle, SubtitleAlign, SubtitleBitmap, SubtitleCodec,
     SubtitleCue, SubtitlePlacement, SubtitleSpan,
 };
+use std::collections::VecDeque;
 use std::path::Path;
 
 /// How long a streamed cue lasts when its packet carries no duration
@@ -323,6 +325,9 @@ pub fn parse_subtitle_text_styled(text: &str, extension: Option<&str>) -> Result
     if body.starts_with("WEBVTT") {
         return vtt::parse_vtt_styled(text);
     }
+    if ttml::is_ttml(body) {
+        return Ok(vtt::styled(ttml::read_cues(body)?, &[]));
+    }
     let looks_like_ass = body.lines().any(|line| {
         let line = line.trim();
         line.eq_ignore_ascii_case("[script info]") || line.eq_ignore_ascii_case("[events]")
@@ -430,7 +435,18 @@ pub struct SubtitleEngine {
     ass_styles: Option<ass::AssStyles>,
     /// Show only the pictures flagged forced (PGS, VobSub).
     forced_only: bool,
+    /// Where the film is, once it is said ([`Self::trim_bitmap_cache`]): the
+    /// pictures of a track read as it plays are made shortly before they are
+    /// due, for they take a hundred times the room of their packets.
+    now: Option<f64>,
+    /// Their packets until then.
+    ahead: VecDeque<(SubtitleCodec, Packet)>,
 }
+
+/// Pictures are made no earlier than this before their time (seconds).
+const MADE_AHEAD_SECS: f64 = 2.0;
+/// And kept for so long once they are over.
+const KEPT_SECS: f64 = 2.0;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 struct CueStyle {
@@ -462,6 +478,8 @@ impl SubtitleEngine {
             vobsub_file: None,
             ass_styles: None,
             forced_only: false,
+            now: None,
+            ahead: VecDeque::new(),
         }
     }
 
@@ -607,11 +625,39 @@ impl SubtitleEngine {
     /// Drops decoded `.sup` bitmaps away from playback time `time_secs`
     /// (call now and then, e.g. per UI refresh; lookups decode on demand).
     pub fn trim_bitmap_cache(&mut self, time_secs: f64) {
+        let now = time_secs - self.delay_secs;
         if let Some(sup) = &mut self.sup {
-            sup.trim_cache(time_secs - self.delay_secs);
+            sup.trim_cache(now);
         }
         if let Some(file) = &mut self.vobsub_file {
-            file.trim_cache(time_secs - self.delay_secs);
+            file.trim_cache(now);
+        }
+        if now.is_finite() {
+            self.now = Some(now);
+            self.pgs.drop_before(now - KEPT_SECS);
+            self.vobsub.drop_before(now - KEPT_SECS);
+            self.make_pictures();
+        }
+    }
+
+    /// Makes the pictures that are due soon, as far as there is room; what is
+    /// due now in any case.
+    fn make_pictures(&mut self) {
+        while let Some((_, packet)) = self.ahead.front() {
+            if let Some(now) = self.now {
+                let room = self.pgs.held() + self.vobsub.held() < pgs::MAX_EVENT_BYTES / 2;
+                let reach = if room { MADE_AHEAD_SECS } else { 0.0 };
+                if packet.pts_secs > now + reach {
+                    return;
+                }
+            }
+            let Some((codec, packet)) = self.ahead.pop_front() else {
+                return;
+            };
+            match codec {
+                SubtitleCodec::Pgs => self.pgs.push_packet(&packet),
+                _ => self.vobsub.push_packet(&packet),
+            }
         }
     }
 
@@ -696,10 +742,9 @@ impl SubtitleEngine {
     /// Decodes a demuxed subtitle packet and adds its cue, if any. PGS and
     /// VobSub packets feed the bitmap timeline.
     pub fn push_packet(&mut self, codec: &SubtitleCodec, packet: &Packet) {
-        match codec {
-            SubtitleCodec::Pgs => return self.pgs.push_packet(packet),
-            SubtitleCodec::VobSub => return self.vobsub.push_packet(packet),
-            _ => {}
+        if matches!(codec, SubtitleCodec::Pgs | SubtitleCodec::VobSub) {
+            self.ahead.push_back((codec.clone(), packet.clone()));
+            return self.make_pictures();
         }
         if let Some(cue) = decode_packet_styled(codec, packet, self.ass_styles.as_ref()) {
             self.push_styled_cue(cue);
@@ -716,6 +761,8 @@ impl SubtitleEngine {
         self.long_cues.clear();
         self.pgs.reset();
         self.vobsub.reset();
+        self.ahead.clear();
+        self.now = None;
         self.sup = None;
         self.vobsub_file = None;
     }
@@ -764,20 +811,14 @@ impl SubtitleEngine {
         self.regions_of(&self.active_indices(time_secs))
     }
 
-    /// [`active_text_at`](Self::active_text_at),
-    /// [`active_styled_at`](Self::active_styled_at) and
+    /// [`active_text_at`](Self::active_text_at) and
     /// [`active_regions_at`](Self::active_regions_at) from a single scan of
     /// the timeline.
-    pub fn active_all_at(
-        &self,
-        time_secs: f64,
-    ) -> (Option<String>, Option<StyledSubtitle>, Vec<StyledSubtitle>) {
+    pub fn active_all_at(&self, time_secs: f64) -> (Option<String>, Vec<StyledSubtitle>) {
         let active = self.active_indices(time_secs);
-        (
-            self.text_of(&active),
-            self.styled_of(&active),
-            self.regions_of(&active),
-        )
+        let regions = self.regions_of(&active);
+        let text = self.text_of(&active);
+        (text.filter(|_| !regions.is_empty()), regions)
     }
 
     /// Whether something on screen at `then` is still there at `now`.
@@ -840,8 +881,9 @@ impl SubtitleEngine {
 
     /// The active cues grouped by region: the three vertical bands in order
     /// (top, middle, bottom); inside a band the cues sharing an anchor and
-    /// no explicit position form one block (by anchor), and every cue with
-    /// an explicit position is a block of its own, after them.
+    /// no explicit position form one block (by anchor), and what has an
+    /// explicit position is a block of its own, after them, unless it is a
+    /// piece of a line (see [`Self::rows_of`]).
     fn regions_of(&self, active: &[usize]) -> Vec<StyledSubtitle> {
         let mut out = Vec::new();
         for align in [
@@ -872,13 +914,102 @@ impl SubtitleEngine {
                     .collect();
                 out.push(self.merge_styled(&group, align, self.styles[group[0]].placement));
             }
-            for &i in &band {
-                if self.styles[i].placement.position.is_some() {
-                    out.push(self.merge_styled(&[i], align, self.styles[i].placement));
-                }
-            }
+            let placed =
+                (band.iter().copied()).filter(|&i| self.styles[i].placement.position.is_some());
+            out.extend(self.rows_of(placed.collect()));
         }
         out
+    }
+
+    /// Texts with a place of their own. A song is often laid out syllable by
+    /// syllable, to be sung along to: the pieces of one row, of one size and
+    /// no further apart than their letters make them, are one line again.
+    fn rows_of(&self, mut placed: Vec<usize>) -> Vec<StyledSubtitle> {
+        let at = |i: usize| self.styles[i].placement.position.unwrap_or_default();
+        let size = |i: usize| self.styles[i].placement.size.unwrap_or(0.05);
+        // About as wide as the picture's height times this: a letter is half as wide as high, and
+        // a picture 16 wide where it is 9 high.
+        let wide = |i: usize| {
+            let letters = self.cues[i].text.chars().count().max(1);
+            letters as f32 * size(i) * 0.5 * 9.0 / 16.0
+        };
+        placed.sort_by(|&a, &b| {
+            let ([ax, ay], [bx, by]) = (at(a), at(b));
+            ay.total_cmp(&by).then(ax.total_cmp(&bx))
+        });
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        for i in placed {
+            let style = &self.styles[i];
+            let col = style.placement.horizontal();
+            // How far a piece stands from the one before it in its row, if they had no space
+            // between them, and how far they do.
+            let gap = |last: usize| {
+                let expected = match col {
+                    0 => wide(last),
+                    1 => (wide(last) + wide(i)) / 2.0,
+                    _ => wide(i),
+                };
+                (at(i)[0] - at(last)[0], expected)
+            };
+            let row = rows.iter_mut().find(|row| {
+                let Some(&last) = row.last() else {
+                    return false;
+                };
+                let (dx, expected) = gap(last);
+                self.styles[last].placement.anchor == style.placement.anchor
+                    && (at(i)[1] - at(last)[1]).abs() < 0.25 * size(i)
+                    && (size(last) / size(i) - 1.0).abs() < 0.1
+                    && dx >= 0.0
+                    && dx < 1.8 * expected + 0.01
+                    && ![last, i].iter().any(|&i| self.cues[i].text.contains('\n'))
+            });
+            match row {
+                Some(row) => row.push(i),
+                None => rows.push(vec![i]),
+            }
+        }
+        rows.retain(|row| {
+            // What is left of a font cut to the letters of a sign says nothing by itself.
+            let text = &self.cues[row[0]].text;
+            row.len() > 1
+                || text.len() > 1
+                || !text.contains(|c: char| c.is_ascii_lowercase() && c != 'a')
+        });
+        let join = |row: Vec<usize>| {
+            let (first, last) = (row[0], row[row.len() - 1]);
+            let mut line = self.merge_styled(
+                &row[..1],
+                self.styles[first].align,
+                self.styles[first].placement,
+            );
+            for pair in row.windows(2) {
+                let (before, i) = (pair[0], pair[1]);
+                let expected = match line.placement.horizontal() {
+                    0 => wide(before),
+                    1 => (wide(before) + wide(i)) / 2.0,
+                    _ => wide(i),
+                };
+                let apart = at(i)[0] - at(before)[0] > 1.35 * expected;
+                let piece = self.merge_styled(&[i], line.align, line.placement);
+                if apart && !line.text.ends_with(' ') && !piece.text.starts_with(' ') {
+                    line.text.push(' ');
+                    if let Some(span) = line.spans.last_mut() {
+                        span.text.push(' ');
+                    }
+                }
+                line.text.push_str(&piece.text);
+                line.spans.extend(piece.spans);
+            }
+            let [x, y] = at(first);
+            let x = match line.placement.horizontal() {
+                0 => x,
+                1 => (x - wide(first) / 2.0 + at(last)[0] + wide(last) / 2.0) / 2.0,
+                _ => at(last)[0],
+            };
+            line.placement.position = Some([x, y]);
+            line
+        };
+        rows.into_iter().map(join).collect()
     }
 
     /// Joins the cues at `indices` into one styled subtitle.
@@ -1017,10 +1148,16 @@ impl SubtitleEngine {
         }
         let t = time_secs - self.delay_secs;
         let end = self.cues.partition_point(|c| c.start_secs <= t);
+        // (A shadow is laid a little beside its text; the same syllable elsewhere is another.)
+        let place = |i: usize| self.styles[i].placement.position;
+        let same_place = |i: usize, j: usize| match (place(i), place(j)) {
+            (Some([ax, ay]), Some([bx, by])) => (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.015,
+            _ => true,
+        };
         let mut out: Vec<usize> = Vec::new();
         for i in self.candidates(t, end) {
             let cue = &self.cues[i];
-            if !out.iter().any(|&j| self.cues[j].text == cue.text) {
+            if !(out.iter()).any(|&j| self.cues[j].text == cue.text && same_place(i, j)) {
                 out.push(i);
             }
         }
@@ -1077,6 +1214,17 @@ pub(crate) fn packet_cue(pts_secs: f64, duration_secs: f64, text: String) -> Opt
         end_secs: pts_secs + duration,
         text,
     })
+}
+
+/// A WebVTT cue in the form MP4 gives it, which [`wvtt_payloads`] reads: its
+/// settings (its place on the screen) go along with the text.
+pub(crate) fn wvtt_cue(settings: &[u8], text: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let size = (body.len() as u32 + 8).to_be_bytes();
+        [&size, &kind[..], body].concat()
+    };
+    let cue = [boxed(b"sttg", settings), boxed(b"payl", text)].concat();
+    boxed(b"vttc", &cue)
 }
 
 /// Text payloads of an MP4 `wvtt` sample (`vttc` boxes holding `payl`;
@@ -1138,10 +1286,13 @@ pub(crate) fn normalize_newlines(input: &str) -> std::borrow::Cow<'_, str> {
     let mut rest = input;
     while let Some(i) = rest.find('\r') {
         out.push_str(&rest[..i]);
-        out.push('\n');
-        rest = &rest[i + 1..];
-        // `\r\n` is one line break.
-        rest = rest.strip_prefix('\n').unwrap_or(rest);
+        // `\r\n` is one line break, and so is what a file saved several times
+        // makes of it (`\r\r\n`).
+        let after = rest[i..].trim_start_matches('\r');
+        let returns = rest.len() - i - after.len();
+        rest = after.strip_prefix('\n').unwrap_or(after);
+        let lines = if rest.len() < after.len() { 1 } else { returns };
+        out.extend(std::iter::repeat_n('\n', lines));
     }
     out.push_str(rest);
     std::borrow::Cow::Owned(out)
@@ -1526,10 +1677,11 @@ mod tests {
             for _ in 0..rng.below(10) {
                 s.push_str(pieces[rng.below(pieces.len() as u64) as usize]);
             }
-            let want = s
-                .trim_start_matches('\u{feff}')
-                .replace("\r\n", "\n")
-                .replace('\r', "\n");
+            let mut want = s.trim_start_matches('\u{feff}').to_owned();
+            while want.contains("\r\r\n") {
+                want = want.replace("\r\r\n", "\r\n");
+            }
+            let want = want.replace("\r\n", "\n").replace('\r', "\n");
             assert_eq!(normalize_newlines(&s), want, "{s:?}");
         }
         // Text that needs nothing is borrowed.
@@ -1776,10 +1928,9 @@ mod tests {
             let t = f64::from(k) * 0.93;
             assert_eq!(engine.active_text_at(t), reference_text(&all, t), "t={t}");
         }
-        // One scan gives all three answers.
-        let (text, styled, regions) = engine.active_all_at(1000.5);
+        // One scan gives both answers.
+        let (text, regions) = engine.active_all_at(1000.5);
         assert_eq!(text, engine.active_text_at(1000.5));
-        assert_eq!(styled, engine.active_styled_at(1000.5));
         assert_eq!(regions, engine.active_regions_at(1000.5));
     }
 
@@ -2192,7 +2343,12 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
                    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
                    Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an7\\pos(100,50)\\c&H0000FF&}Top\\Nleft\n\
                    Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\b1}Bold {\\i1}both\n";
-        for (ext, text) in [("srt", srt), ("vtt", vtt), ("ass", ass)] {
+        let ttml = "<?xml version=\"1.0\"?>\n<tt xmlns=\"http://www.w3.org/ns/ttml\" \
+                    xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" ttp:frameRate=\"25\">\
+                    <body><div begin=\"10s\"><p begin=\"00:00:01.500\" end=\"00:00:03:05\">One \
+                    <span tts:fontStyle=\"italic\">two</span><br/>three &amp; &#52;</p>\
+                    <p begin=\"50000000t\" dur=\"2s\">six</p></div></body></tt>";
+        for (ext, text) in [("srt", srt), ("vtt", vtt), ("ass", ass), ("ttml", ttml)] {
             let what = format!("{ext} subtitles");
             crate::robust::hammer(&what, text.as_bytes(), |bytes| {
                 let Ok(mut engine) = SubtitleEngine::from_file_bytes(bytes, Some(ext)) else {
@@ -2288,5 +2444,129 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
             exercise(&mut engine);
             true
         });
+    }
+
+    /// A script of these events (start, end, text), at 640 x 360 with letters 36 high.
+    fn script(events: &[(&str, &str, &str)]) -> SubtitleEngine {
+        let mut file = String::from(
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Bold, Alignment, ScaleY\nStyle: Default,Arial,36,&H00FFFFFF,0,2,100\nStyle: Song,Arial,36,&H00FFFFFF,0,5,50\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for (from, to, text) in events {
+            file += &format!("Dialogue: 0,{from},{to},Default,,0,0,0,,{text}\n");
+        }
+        SubtitleEngine::from_file_bytes(file.into_bytes(), Some("ass")).unwrap()
+    }
+
+    /// Regression: each syllable of a song was a box of its own in the size of dialogue, and one
+    /// that comes twice was left out the second time.
+    #[test]
+    fn a_song_laid_out_syllable_by_syllable_is_one_line() {
+        let piece = |x: u32, text: &str| format!("{{\\an5\\pos({x},60)\\fs18\\k20}}{text}");
+        let pieces = [
+            piece(400, "ka"),
+            piece(420, "ra"),
+            piece(440, "ka"),
+            // A gap as wide as a letter, and another word.
+            piece(474, "no"),
+            // Its shadow, a pixel beside it.
+            piece(475, "no"),
+        ];
+        let events: Vec<_> = (pieces.iter())
+            .map(|p| ("0:00:01.00", "0:00:03.00", p.as_str()))
+            .chain([("0:00:01.00", "0:00:03.00", "Said meanwhile")])
+            // A sign elsewhere on that row, and one letter left of a cut font.
+            .chain([("0:00:01.00", "0:00:03.00", "{\\an5\\pos(80,60)\\fs18}ki")])
+            .chain([("0:00:01.00", "0:00:03.00", "{\\an5\\pos(80,200)}q")])
+            .collect();
+        let engine = script(&events);
+        let regions = engine.active_regions_at(2.0);
+        let texts: Vec<_> = regions.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["ki", "karaka no", "Said meanwhile"]);
+        let song = &regions[1].placement;
+        assert_eq!(song.size, Some(0.05));
+        let [x, y] = song.position.unwrap();
+        assert!(
+            (x - 437.0 / 640.0).abs() < 0.01 && (y - 60.0 / 360.0).abs() < 0.001,
+            "{x} {y}"
+        );
+        assert_eq!(
+            regions[2].placement.size, None,
+            "as large as the viewer likes it"
+        );
+        assert_eq!(
+            regions[1]
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>(),
+            "karaka no"
+        );
+    }
+
+    #[test]
+    fn a_sign_is_as_large_as_its_script_says() {
+        let size = |text: &str| {
+            let engine = script(&[("0:00:01.00", "0:00:03.00", text)]);
+            let regions = engine.active_regions_at(2.0);
+            (regions[0].placement.size.unwrap() * 360.0).round()
+        };
+        assert_eq!(size("{\\pos(100,100)}Hotel"), 36.0);
+        assert_eq!(size("{\\pos(100,100)\\fs90}Hotel"), 90.0);
+        assert_eq!(
+            size("{\\pos(100,100)\\fs90\\fscy50\\fscx20\\fsp3}Hotel"),
+            45.0
+        );
+        assert_eq!(size("{\\pos(100,100)\\fs+5}Hotel"), 54.0);
+        assert_eq!(size("{\\pos(100,100)\\fs90\\fs}Hotel"), 36.0);
+        assert_eq!(size("{\\pos(100,100)\\fs90\\rSong}Hotel"), 18.0);
+        // That of the first letter there is to see.
+        assert_eq!(size("{\\pos(100,100)\\fs20}Ho{\\fs90}tel"), 20.0);
+    }
+
+    /// Regression: a sign of 45 seconds went away after 30, and of many pictures read ahead the
+    /// first ones, which are due first, were dropped.
+    #[test]
+    fn pictures_read_ahead_are_there_in_their_time() {
+        use pgs::tests::{clear_display_set, white_display_set};
+        let set = |pts: f64, data: Vec<u8>| Packet {
+            track_id: 3,
+            kind: crate::TrackKind::Subtitle,
+            pts_secs: pts,
+            dts_secs: pts,
+            duration_secs: 0.0,
+            is_keyframe: true,
+            data,
+        };
+        let mut engine = SubtitleEngine::new();
+        engine.trim_bitmap_cache(9.0);
+        let codec = SubtitleCodec::Pgs;
+        for i in 0..400 {
+            engine.push_packet(
+                &codec,
+                &set(10.0 + f64::from(i) * 0.04, white_display_set()),
+            );
+        }
+        engine.push_packet(&codec, &set(200.0, clear_display_set()));
+        assert!(
+            engine.pgs().events().len() < 60,
+            "made shortly before they are due"
+        );
+        let mut ids = std::collections::HashSet::new();
+        for i in 0..400 {
+            let at = 10.0 + f64::from(i) * 0.04 + 0.01;
+            engine.trim_bitmap_cache(at);
+            ids.insert(engine.active_bitmap_at(at).expect("a picture").id);
+            assert!(engine.pgs().events().len() < 120);
+        }
+        assert_eq!(ids.len(), 400);
+        // The last one stays, however long.
+        engine.trim_bitmap_cache(150.0);
+        assert!(engine.active_bitmap_at(150.0).is_some());
+        engine.trim_bitmap_cache(200.0);
+        assert!(engine.active_bitmap_at(200.0).is_none());
+        // One due already is made at once, also the first after a seek.
+        engine.clear();
+        engine.push_packet(&codec, &set(50.0, white_display_set()));
+        assert!(engine.active_bitmap_at(51.0).is_some());
     }
 }

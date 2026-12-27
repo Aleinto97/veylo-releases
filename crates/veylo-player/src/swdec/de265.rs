@@ -11,12 +11,13 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use super::{
-    below_seek_floor, decoder_threads, library_error, load_library, make_frame, pack, packet_nals,
+    below_seek_floor, decoder_threads, library_error, load_library, make_frame, pack,
     planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma, SignalLog,
 };
-use crate::bitstream::hevc::{self, HvccConfig};
-use crate::bitstream::{self, AuScan, ColorSignal, NalCodec, PreRollGate};
-use crate::{HdrMetadata, Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
+use crate::bitstream::{
+    self, hevc, packet_nals, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight, TrackUnits,
+};
+use crate::{Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
 
 type Ctx = c_void;
 type Image = c_void;
@@ -121,12 +122,10 @@ pub struct De265Decoder {
     config_pending: bool,
     /// Colour description of the latest SPS.
     signal: ColorSignal,
-    /// Static HDR metadata of the latest SEI messages.
-    sei_hdr: HdrMetadata,
-    /// [`Self::signal`] and [`Self::sei_hdr`] at each packet pushed.
+    /// What the SEI messages said so far.
+    light: StreamLight,
+    /// [`Self::signal`] and [`Self::light`] at each packet pushed.
     signals: SignalLog,
-    /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`.
-    has_static_max_cll: bool,
     seek_floor: Option<f64>,
     /// `de265_flush_data` was called: the next reset recreates the context.
     flushed: bool,
@@ -145,36 +144,17 @@ unsafe impl Send for De265Decoder {}
 impl De265Decoder {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
         let api = api()?;
-        let (nal_length_size, config_nals) = if track.extra_data.is_empty() {
-            let n = track.nal_length_size;
-            (
-                if (1..=4).contains(&n) && n != 3 { n } else { 0 },
-                Vec::new(),
-            )
-        } else {
-            let cfg = HvccConfig::parse(&track.extra_data)?;
-            let mut nals = cfg.parameter_sets();
-            nals.extend(
-                cfg.arrays
-                    .iter()
-                    .filter(|a| {
-                        matches!(a.nal_unit_type, HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI)
-                    })
-                    .flat_map(|a| a.nalus.iter().cloned()),
-            );
-            (cfg.nal_length_size, nals)
-        };
+        let units = TrackUnits::of(track)?;
         let mut dec = Self {
             api,
             ctx: std::ptr::null_mut(),
             track: track.clone(),
-            nal_length_size,
-            config_nals,
+            nal_length_size: units.nal_length_size,
+            config_nals: units.nals,
             config_pending: true,
             signal: ColorSignal::default(),
-            sei_hdr: HdrMetadata::default(),
+            light: StreamLight::default(),
             signals: SignalLog::default(),
-            has_static_max_cll: false,
             seek_floor: None,
             flushed: false,
             pre_roll: PreRollGate::new(NalCodec::Hevc),
@@ -212,25 +192,12 @@ impl De265Decoder {
                 if let Ok(parsed) = hevc::ParsedNal::new(nal) {
                     if let Ok(sps) = hevc::Sps::parse(&parsed.rbsp) {
                         self.signal = sps.color_signal();
+                        self.light.new_sequence();
                     }
                 }
             }
-            HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI => {
-                if let Some(hdr) = hevc::sei_hdr_metadata(nal) {
-                    if hdr.max_cll.is_some() {
-                        self.has_static_max_cll = true;
-                    }
-                    self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
-                }
-                if !self.has_static_max_cll {
-                    if let Some(crate::bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
-                        hevc::sei_dynamic_hdr_metadata(nal)
-                    {
-                        if let Some(peak) = hdr10p.peak_nits() {
-                            self.sei_hdr.max_cll = Some(peak.round().clamp(1.0, 10_000.0) as u32);
-                        }
-                    }
-                }
+            HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI if nal.len() > 2 => {
+                self.light.take_sei(&nal[2..]);
             }
             _ => {}
         }
@@ -238,7 +205,7 @@ impl De265Decoder {
 
     fn current_signal(&self) -> ColorSignal {
         ColorSignal {
-            hdr_metadata: self.sei_hdr,
+            hdr_metadata: self.light.metadata,
             ..self.signal
         }
     }

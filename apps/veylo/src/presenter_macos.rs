@@ -10,11 +10,11 @@
 //!   enqueued, nothing is locked, copied or drawn, and the window server shows PQ and HLG as
 //!   HDR (EDR) on a screen with headroom. The UI leaves the picture's rectangle transparent
 //!   ([`VideoPresenter::under_layer_active`]) and is not repainted for the picture's sake;
-//! - or the GPU renderer draws it, as before: the picture is copied out of the buffer
-//!   (`pixel_buffer_macos::copy_to_cpu`) and goes through the presenter's slot. This is the
-//!   path of picture settings off neutral, Dolby Vision Profile 5, rotated pictures and HDR on a
-//!   screen without headroom (tone-mapped by the shader), in the same session, picture by
-//!   picture.
+//! - or the GPU renderer draws it: the buffer goes through the presenter's slot as it is, and
+//!   the renderer samples its planes where they lie (`EmbeddedRenderer::import`; a GPU that
+//!   refuses gets copies). This is the path of picture settings off neutral, Dolby Vision
+//!   Profile 5, rotated pictures and HDR on a screen without headroom (tone-mapped by the
+//!   shader), in the same session, picture by picture.
 //!
 //! A software decoder's HDR pictures are copied into pixel buffers (one copy, like a texture
 //! upload) so they reach the layer and leave as HDR too.
@@ -37,9 +37,9 @@ use veylo_player::render::{display_size, DrawPath, HdrToneMapMode, SDR_REFERENCE
 use veylo_player::{ColorSpace, DmaBufExport, PixelFormat, ZeroCopyFrame};
 
 /// Why the OpenGL renderer has no layer: its window surface cannot be seen through.
-const ON_OPENGL: &str = "the OpenGL renderer draws the picture itself";
-const SURFACE_OPAQUE: &str = "the window's surface is not see-through";
-const NO_LAYER: &str = "the system video layer could not be made";
+const ON_OPENGL: &str = word!("the OpenGL renderer draws the picture itself");
+const SURFACE_OPAQUE: &str = word!("the window's surface is not see-through");
+const NO_LAYER: &str = word!("the system video layer could not be made");
 
 /// What the last picture's output was, for the log, the stats HUD and the profile lines.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,7 +110,7 @@ pub(super) enum Offer {
         wake: bool,
         replaced: Option<ZeroCopyFrame>,
     },
-    /// The GPU path draws it (a zero-copy one is copied out first).
+    /// The GPU path draws it.
     Gpu(EngineFrame),
 }
 
@@ -132,6 +132,10 @@ pub(super) struct MacOutput {
     on_screen: OnScreen<Shown>,
     /// The newest picture went to the layer.
     active: bool,
+    /// The layer's last picture waits for the GPU's first one to cover it.
+    leaving: bool,
+    /// The window is drawn by wgpu on Metal, which reads pixel buffers itself.
+    metal: bool,
     /// The layer shows the picture and the UI leaves its rectangle clear (as of the last
     /// [`Self::sync`]).
     under: bool,
@@ -145,8 +149,6 @@ pub(super) struct MacOutput {
     /// Display size of the picture on the layer.
     picture: (u32, u32),
     fit: FitMode,
-    /// Every picture wakes the UI (subtitles change with pictures).
-    frame_wakes: bool,
     /// The last enqueue and the last copy of a CPU picture into a pixel buffer.
     enqueue_ms: f32,
     copy_ms: f32,
@@ -181,16 +183,21 @@ fn needs_gpu(s: &VideoRenderSettings) -> bool {
 /// The display line's words: `unavailable` is why there is no video layer (the picture is then
 /// always SDR), `screen` the screen's EDR headroom.
 fn summary_words(unavailable: Option<&'static str>, screen: ScreenHeadroom) -> (String, String) {
-    const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
-    if let Some(why) = unavailable {
-        return ("SDR".into(), format!("{TONE_MAPPED}: {why}."));
+    if let Some(why) = unavailable.map(crate::lang::say) {
+        return (
+            "SDR".into(),
+            tr!("HDR videos are tone-mapped to SDR: {why}."),
+        );
     }
     if !screen.shows_hdr() {
-        return ("SDR".into(), format!("{TONE_MAPPED} on this screen."));
+        return (
+            "SDR".into(),
+            tr!("HDR is tone-mapped for this surface.").into(),
+        );
     }
     (
         "HDR (EDR)".into(),
-        format!(
+        tr!(
             "HDR videos play in HDR, up to {:.1}x SDR white on this screen.",
             screen.potential
         ),
@@ -205,6 +212,8 @@ impl MacOutput {
             pool: PixelBufferPool::default(),
             on_screen: OnScreen::default(),
             active: false,
+            leaving: false,
+            metal: false,
             under: false,
             failed: false,
             clear_checked: false,
@@ -213,7 +222,6 @@ impl MacOutput {
             logged: None,
             picture: (0, 0),
             fit: FitMode::Fit,
-            frame_wakes: false,
             enqueue_ms: 0.,
             copy_ms: 0.,
         }
@@ -227,6 +235,13 @@ impl MacOutput {
     /// The output of the window eframe just made on its wgpu renderer: a video layer under its
     /// Metal layer when the surface was made see-through (`gpu.rs`). Main thread.
     pub(super) fn on_wgpu(cc: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            metal: true,
+            ..Self::with_layer(cc)
+        }
+    }
+
+    fn with_layer(cc: &eframe::CreationContext<'_>) -> Self {
         use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
         if !crate::gpu::surface_is_clear() {
             return Self::without_layer(SURFACE_OPAQUE);
@@ -245,18 +260,27 @@ impl MacOutput {
                 out
             }
             Err(e) => {
-                eprintln!(
-                    "veylo: no system video layer ({e}): pictures are copied and drawn by the GPU"
-                );
+                eprintln!("veylo: no system video layer ({e}): pictures are drawn by the GPU");
                 Self::without_layer(NO_LAYER)
             }
         }
     }
 
-    /// Whether sessions should ask the engine for zero-copy pictures: a layer can take them
-    /// and the video output is not set to GPU (then the decoder copies, on its own thread).
+    /// Whether sessions should ask the engine for zero-copy pictures: the layer takes them, and
+    /// so does the GPU renderer beside it.
     pub(super) fn wants_buffers(&self) -> bool {
-        self.layer.is_some() && self.prefs().0 != policy_gpu()
+        self.metal
+    }
+
+    /// Whether the layer is the first choice for a picture.
+    pub(super) fn prefers_layer(&self) -> bool {
+        let gpu = veylo_player::hwdec::direct_output::VideoOutputPref::Gpu;
+        self.layer.is_some() && self.prefs().0 != gpu
+    }
+
+    /// A picture for the GPU path is in the presenter's slot: the layer's gives way to it.
+    pub(super) fn leave_layer(&mut self) {
+        self.active = false;
     }
 
     fn prefs(&self) -> (veylo_player::hwdec::direct_output::VideoOutputPref, HdrPref) {
@@ -327,7 +351,7 @@ impl MacOutput {
                         || self.status.map(|s| s.decision) != Some(decision);
                     self.note(decision, traits);
                     return Offer::Shown {
-                        wake: changed || self.frame_wakes,
+                        wake: changed,
                         replaced: replaced.map(|s| s.frame),
                     };
                 }
@@ -337,7 +361,7 @@ impl MacOutput {
                     self.failed = true;
                     eprintln!(
                         "veylo: the system video layer cannot show this stream ({}); \
-                         its pictures are copied and drawn by the GPU",
+                         its pictures are drawn by the GPU",
                         crate::backend::redact_diagnostic(&why)
                     );
                     decision = self.decide(traits, settings, true);
@@ -345,8 +369,7 @@ impl MacOutput {
                 }
             }
         }
-        // The UI hides the layer (and lets its picture go) at its next frame.
-        self.active = false;
+        // (The caller gives the layer up once the picture is where the UI finds it.)
         self.note(decision, traits);
         Offer::Gpu(frame)
     }
@@ -441,6 +464,7 @@ impl MacOutput {
         settings: &VideoRenderSettings,
         slot: &mut Option<EngineFrame>,
         fresh: &mut bool,
+        takes_buffers: bool,
         counters: &mut PresenterCounters,
     ) -> Synced {
         let mut out = Synced::default();
@@ -463,9 +487,13 @@ impl MacOutput {
                 let decision = self.decide(traits, settings, self.failed);
                 if !decision.layer {
                     // The very picture on screen goes to the GPU path (also while paused).
-                    match copy_to_cpu(&shown.frame) {
+                    let picture = match takes_buffers {
+                        true => Ok(EngineFrame::ZeroCopy(same_picture(&shown.frame))),
+                        false => copy_to_cpu(&shown.frame).map(EngineFrame::Cpu),
+                    };
+                    match picture {
                         Ok(picture) => {
-                            *slot = Some(EngineFrame::Cpu(picture));
+                            *slot = Some(picture);
                             *fresh = true;
                         }
                         Err(_) => counters.import_failures += 1,
@@ -492,15 +520,24 @@ impl MacOutput {
             .map(|r| r.scaled(1.0 / scale));
             layer.place(rect);
             self.under = rect.is_some();
+            self.leaving = false;
         } else {
-            if layer.placed().is_some() {
-                layer.place(None);
-                layer.flush();
+            // This pass draws over the layer's picture, which can be seen until that is on the
+            // screen: it goes with the next pass.
+            let covered = layer.placed().is_none() || std::mem::take(&mut self.leaving);
+            if covered {
+                if layer.placed().is_some() {
+                    layer.place(None);
+                    layer.flush();
+                }
+                out.dropped = self.on_screen.clear().map(|s| s.frame);
+            } else {
+                self.leaving = true;
+                out.repaint = true;
             }
-            out.dropped = self.on_screen.clear().map(|s| s.frame);
             self.under = false;
         }
-        out.repaint = was_under != self.under;
+        out.repaint |= was_under != self.under;
         out
     }
 
@@ -508,8 +545,7 @@ impl MacOutput {
         self.under
     }
 
-    pub(super) fn set_view(&mut self, fit: FitMode, frame_wakes: bool) -> bool {
-        self.frame_wakes = frame_wakes;
+    pub(super) fn set_view(&mut self, fit: FitMode) -> bool {
         std::mem::replace(&mut self.fit, fit) != fit
     }
 
@@ -517,6 +553,7 @@ impl MacOutput {
     /// picture that was on screen, to drop outside the presenter's lock.
     pub(super) fn reset(&mut self) -> Option<ZeroCopyFrame> {
         self.active = false;
+        self.leaving = false;
         self.under = false;
         self.failed = false;
         self.status = None;
@@ -544,6 +581,9 @@ impl MacOutput {
     /// with HDR now.
     pub(super) fn display_summary(&self) -> (String, String) {
         summary_words(self.unavailable, self.screen)
+    }
+    pub(super) fn shows_hdr(&self) -> bool {
+        self.unavailable.is_none() && self.screen.shows_hdr()
     }
 
     /// Whether the newest picture left as HDR.
@@ -576,8 +616,33 @@ impl MacOutput {
     }
 }
 
-fn policy_gpu() -> veylo_player::hwdec::direct_output::VideoOutputPref {
-    veylo_player::hwdec::direct_output::VideoOutputPref::Gpu
+/// `z` once more: the same pixel buffer, held twice.
+fn same_picture(z: &ZeroCopyFrame) -> ZeroCopyFrame {
+    ZeroCopyFrame {
+        dmabuf: DmaBufExport {
+            width: z.dmabuf.width,
+            height: z.dmabuf.height,
+            fourcc: z.dmabuf.fourcc,
+            modifier: z.dmabuf.modifier,
+            planes: Vec::new(),
+            pixel_buffer: z.dmabuf.pixel_buffer.clone(),
+        },
+        display_width: z.display_width,
+        display_height: z.display_height,
+        pts_secs: z.pts_secs,
+        format: z.format,
+        color_space: z.color_space,
+        transfer: z.transfer,
+        color_range: z.color_range,
+        hdr_metadata: z.hdr_metadata,
+        sar: z.sar,
+        rotation_deg: z.rotation_deg,
+        crop_origin: z.crop_origin,
+        chroma_location: z.chroma_location,
+        deinterlace: z.deinterlace,
+        surface_lease: None,
+        dovi: z.dovi.clone(),
+    }
 }
 
 /// The `VEYLO_PROFILE` line of the pixel buffers alive: `live` stays small (the decoder's
