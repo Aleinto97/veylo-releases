@@ -707,6 +707,7 @@ impl Session {
                 at_rest: cfg!(any(target_os = "android", feature = "webos")),
                 audio_url: link.audio_url,
                 start_secs: resume,
+                stream: playback::config::stream_hints(hardware, &ctx),
                 ..Default::default()
             },
         );

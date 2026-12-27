@@ -188,6 +188,11 @@ impl SequentialHttpReader {
         self.fetcher.url()
     }
 
+    /// What its servers have set so far.
+    pub(crate) fn cookies(&self) -> Cookies {
+        self.fetcher.cookies.clone()
+    }
+
     /// A fresh `GET` of the whole resource (with retries; interruptible).
     fn get(&mut self) -> Result<Response> {
         let fetcher = Arc::clone(&self.fetcher);

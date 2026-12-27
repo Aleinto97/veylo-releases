@@ -716,9 +716,27 @@ pub trait Demuxer: Send {
     fn is_live(&self) -> bool {
         false
     }
-    /// Where what a live stream has so far ends, in its own times.
+    /// Where it begins when nobody asks for another place: a live stream near
+    /// its end.
+    fn begins_at(&self) -> f64 {
+        0.0
+    }
+    /// From where on a live stream can still be had, and where what it has so
+    /// far ends, in its own times.
+    fn live_begin(&self) -> Option<f64> {
+        None
+    }
     fn live_end(&self) -> Option<f64> {
         None
+    }
+    /// The quality that plays, in bits a second, of a stream with several.
+    fn quality(&self) -> Option<u64> {
+        None
+    }
+    /// How far its streams are loaded, for one that loads ahead by itself:
+    /// the least of them counts.
+    fn reserves(&self) -> Vec<std::sync::Arc<demux::Reserve>> {
+        Vec::new()
     }
     /// Switch audio output to the track with this id (from
     /// [`MediaInfo::audio_tracks`]). Default: no-op for single-track demuxers.

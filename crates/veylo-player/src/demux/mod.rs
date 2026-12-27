@@ -4,7 +4,8 @@
 //!   and fragmented MP4 / CMAF (`moof`), including init + media segment pairs.
 //! - [`mkv::MkvDemuxer`]: Matroska / WebM (EBML).
 //! - [`ts::TsDemuxer`]: MPEG-2 Transport Stream (`.ts`, `.m2ts`).
-//! - [`hls::HlsDemuxer`]: HLS playlists (`.m3u8`) of MPEG-TS or fMP4 segments.
+//! - [`hls`] and [`dash`]: films in segments (`.m3u8`, `.mpd`), played by
+//!   [`SegmentedDemuxer`].
 //!
 //! [`open_file`] picks the reader from the file's magic bytes, falling back to
 //! the extension. [`open_url`] does the same over HTTP/HTTPS Range requests
@@ -33,22 +34,42 @@ pub mod flv;
 mod forward;
 pub mod hls;
 pub mod keys;
+mod loader;
 pub mod mkv;
 pub mod mp4;
 mod packed;
-mod prefetch;
+mod quality;
+mod segmented;
 pub mod ts;
 pub mod wav;
 
 pub use dual::DualSourceDemuxer;
+pub use loader::Reserve;
+pub use quality::StreamHints;
+pub use segmented::SegmentedDemuxer;
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::io::http::{open_http_source, HttpSource};
-use crate::io::{CancelToken, HttpConfig, HttpStatsHandle};
+use crate::io::{Cookies, HttpConfig, HttpStatsHandle};
 use crate::{ChapterInfo, ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
+
+/// Bytes in memory that others hold too, read like a file.
+pub(crate) type Shared = std::io::Cursor<SharedBytes>;
+
+pub(crate) struct SharedBytes(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(crate) fn shared(bytes: std::sync::Arc<Vec<u8>>) -> Shared {
+    std::io::Cursor::new(SharedBytes(bytes))
+}
 
 /// `remaining` bytes of a source, at most `cap`. The minimum is taken in
 /// 64 bits: a `remaining as usize` first would lose everything above 4 GiB
@@ -195,10 +216,10 @@ pub fn open_file(path: &Path) -> Result<Box<dyn Demuxer>> {
         ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open(path)?)),
         ContainerFormat::Matroska => Ok(Box::new(mkv::MkvDemuxer::open(path)?)),
         ContainerFormat::MpegTs => Ok(Box::new(ts::TsDemuxer::open(path)?)),
-        ContainerFormat::Hls => Ok(Box::new(hls::HlsDemuxer::open_file(path)?)),
+        ContainerFormat::Hls => Ok(Box::new(hls::open_file(path)?)),
         ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open(path)?)),
         ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open(path)?)),
-        ContainerFormat::Dash => Ok(Box::new(dash::DashDemuxer::open_file(path)?)),
+        ContainerFormat::Dash => Ok(Box::new(dash::open_file(path)?)),
     }
 }
 
@@ -359,19 +380,16 @@ pub(crate) fn open_http(
         format_from_extension(Path::new(at.path()))
     };
     let hint = ending(url).or_else(|| config.start_at.as_deref().and_then(ending));
-    let headers = config.headers.clone();
-    let cancel = config.cancel.clone();
     if hint == Some(ContainerFormat::Hls) {
-        let d = hls::HlsDemuxer::open_url_with(url, &headers, cancel)?;
-        return Ok((Box::new(d), None));
+        return Ok((Box::new(hls::open_url(url, &config)?), None));
     }
     if hint == Some(ContainerFormat::Dash) {
-        let d = dash::DashDemuxer::open_url_with(url, &headers, cancel)?;
-        return Ok((Box::new(d), None));
+        return Ok((Box::new(dash::open_url(url, &config)?), None));
     }
     // Configured credentials stay scoped to the link they were given for,
     // wherever its redirects lead.
     let origin = url::Url::parse(url).map_err(|_| PlayerError::Network("invalid URL".into()))?;
+    let kept = config.clone();
     match open_http_source(url, config)? {
         HttpSource::Ranged(mut reader) => {
             let stats = reader.stats_handle();
@@ -382,9 +400,9 @@ pub(crate) fn open_http(
                     // A manifest is small: read it from the reader.
                     let text = read_manifest(&mut reader, &label)?;
                     // Relative URIs resolve against where the redirects led.
-                    let base = reader.final_url();
+                    let found = (reader.final_url(), reader.cookies());
                     drop(reader);
-                    open_manifest(format, base, &origin, &headers, cancel, &text)
+                    open_manifest(format, found, &origin, &kept, &text)
                 }
                 _ => Ok((open_format(reader, format, Access::Anywhere)?, Some(stats))),
             }
@@ -400,9 +418,9 @@ pub(crate) fn open_http(
             match format {
                 ContainerFormat::Hls | ContainerFormat::Dash => {
                     let text = read_manifest(&mut reader, &label)?;
-                    let base = reader.final_url();
+                    let found = (reader.final_url(), reader.cookies());
                     drop(reader);
-                    open_manifest(format, base, &origin, &headers, cancel, &text)
+                    open_manifest(format, found, &origin, &kept, &text)
                 }
                 _ => {
                     let access = Access::FrontToBack(reader.content_length());
@@ -428,30 +446,38 @@ fn read_manifest(reader: &mut dyn ReadSeek, label: &str) -> Result<String> {
             "manifest from {label} is too large"
         )));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| PlayerError::Demux(format!("manifest from {label} is not UTF-8 text")))
+    manifest_text(bytes, MAX_MANIFEST_BYTES)
+}
+
+/// A playlist or manifest as text: inflated, when a server compresses it
+/// unasked, and whatever alphabet its titles are in (only tags and URIs
+/// matter).
+fn manifest_text(bytes: Vec<u8>, limit: u64) -> Result<String> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let bytes = veylo_http::packed::Packed::from_kept(bytes).open(limit);
+    let bytes = bytes.ok_or_else(|| PlayerError::Demux("a damaged or oversized playlist".into()))?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 /// Opens an HLS playlist or DASH manifest already downloaded from `base`,
-/// where the redirects of the link on `origin` ended.
+/// where the redirects of the link on `origin` ended, and whose servers set
+/// `cookies`.
 fn open_manifest(
     format: ContainerFormat,
-    base: url::Url,
+    (base, cookies): (url::Url, Cookies),
     origin: &url::Url,
-    headers: &[(String, String)],
-    cancel: Option<CancelToken>,
+    config: &HttpConfig,
     text: &str,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    let d: Box<dyn Demuxer> = if format == ContainerFormat::Hls {
-        Box::new(hls::HlsDemuxer::open_url_text(
-            base, origin, headers, cancel, text,
-        )?)
+    let d = if format == ContainerFormat::Hls {
+        hls::open_url_text(base, origin, cookies, config, text)?
     } else {
-        Box::new(dash::DashDemuxer::open_url_text(
-            base, origin, headers, cancel, text,
-        )?)
+        dash::open_url_text(base, origin, cookies, config, text)?
     };
-    Ok((d, None))
+    Ok((Box::new(d), None))
 }
 
 fn has_scheme(source: &str, scheme: &str) -> bool {

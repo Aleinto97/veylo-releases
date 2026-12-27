@@ -101,7 +101,7 @@ fn presses_are_answered_while_the_source_is_opened_again() {
     pump_until(w, "playback", |w| !w.buffering);
     let may_answer = Arc::new(AtomicBool::new(false));
     let gate = Arc::clone(&may_answer);
-    w.reopen = Some(Arc::new(move || {
+    w.reopen = Some(Arc::new(move |_, _| {
         while !gate.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
@@ -377,7 +377,7 @@ fn a_channel_with_nothing_new_is_given_up() {
     let w = &mut b.worker;
     let opened = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&opened);
-    w.reopen = Some(Arc::new(move || {
+    w.reopen = Some(Arc::new(move |_, _| {
         count.fetch_add(1, Ordering::SeqCst);
         let mut again = channel(2.0);
         again.fail_after = Some(51);
@@ -751,4 +751,41 @@ fn pictures_marked_as_forced_are_shown_with_subtitles_off() {
     play_until(w, "the sets", sets);
     assert!(!shown(w, 3.5));
     let _ = std::fs::remove_file(path);
+}
+
+/// Regression: a film in segments went on after a stall with whatever had come, to stop again at
+/// once: nobody knew how much of it was here.
+#[test]
+fn a_stream_waits_for_its_reserve_too() {
+    let (mut b, _, _, _) = manual_worker(60.0);
+    let w = &mut b.worker;
+    w.start_lead_secs = 1.5;
+    pump_until(w, "playback", |w| !w.buffering);
+    let picture = Arc::<Reserve>::default();
+    let sound = Arc::<Reserve>::default();
+    w.reserves = vec![Arc::clone(&picture), Arc::clone(&sound)];
+    let read = w.last_video_read_pts.expect("pictures were read");
+    let ready = |w: &mut Worker| {
+        w.lead_wait_since = None;
+        w.start_lead_ready()
+    };
+    assert!(ready(w), "nobody loads it by itself");
+    picture.set(read + 1.0, true);
+    assert!(!ready(w), "a second is less than what a start takes");
+    assert!((w.stream_ahead().unwrap().0 - 1.0).abs() < 1e-9);
+    picture.set(read + 2.0, true);
+    assert!(ready(w));
+    // The sound in files of its own counts as much.
+    sound.set(read + 0.5, true);
+    assert!(!ready(w));
+    sound.set(read + 0.5, false);
+    picture.set(read + 2.0, false);
+    assert!(ready(w), "a live channel has no more yet");
+    // After a stall it takes more.
+    sound.set(read + 3.0, true);
+    picture.set(read + 3.0, true);
+    assert!(ready(w));
+    (w.rebuffering, w.stalls) = (true, 1);
+    assert!(!ready(w));
+    assert!(w.buffered_ahead(w.position(), 0) >= 3.0);
 }

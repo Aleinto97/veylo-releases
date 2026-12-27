@@ -26,8 +26,38 @@ pub fn parse_vtt(input: &str) -> Result<Vec<SubtitleCue>> {
 /// [`parse_vtt`] keeping `<b>`/`<i>`/`<u>`/`<c.colour>` styling and the
 /// `line:` cue setting as vertical alignment.
 pub fn parse_vtt_styled(input: &str) -> Result<Vec<StyledCue>> {
+    let vtt = read_cues(input)?;
+    let styled = |c: VttCue| {
+        let text = clean_vtt_text(&c.text);
+        let cue = styled_vtt_text_with(&c.text, &c.settings, &vtt.classes);
+        cue.into_cue(c.start_secs, c.end_secs, text)
+    };
+    Ok(vtt.cues.into_iter().map(styled).collect())
+}
+
+/// One cue as the file has it, its markup left in.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VttCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    /// `line:0% align:start`, ...
+    pub settings: String,
+    pub text: String,
+}
+
+/// A WebVTT file, or a segment of one.
+pub(crate) struct Vtt {
+    /// By their beginning; none is empty.
+    pub cues: Vec<VttCue>,
+    /// `X-TIMESTAMP-MAP`: this time of its own is that of MPEG-TS.
+    pub map: Option<(f64, u64)>,
+    classes: Vec<(String, u32)>,
+}
+
+/// Reads the cues of a WebVTT file.
+pub(crate) fn read_cues(input: &str) -> Result<Vtt> {
     let text = normalize_newlines(input);
-    let text = text.trim_start();
+    let text = text.trim_start_matches('\u{feff}').trim_start();
     let first = text.split('\n').next().unwrap_or("");
     if !is_header(first) {
         return Err(PlayerError::Subtitle("missing WEBVTT header".into()));
@@ -35,6 +65,7 @@ pub fn parse_vtt_styled(input: &str) -> Result<Vec<StyledCue>> {
 
     let all_blocks = blocks(text);
     let classes = style_class_colors(&all_blocks);
+    let map = all_blocks.first().and_then(|b| b.iter().find_map(|l| timestamp_map(l)));
     let mut cues = Vec::new();
     for (index, block) in all_blocks.into_iter().enumerate() {
         let timing_at = if index == 0 {
@@ -61,19 +92,37 @@ pub fn parse_vtt_styled(input: &str) -> Result<Vec<StyledCue>> {
             let ends = next.unwrap_or(block.len());
             if let Some((start, end)) = parse_timing_line(block[at]) {
                 let raw = block[at + 1..ends].join("\n");
-                let text = clean_vtt_text(&raw);
-                if end > start && !text.is_empty() {
-                    let settings = cue_settings(block[at]);
-                    let cue = styled_vtt_text_with(&raw, settings, &classes);
-                    cues.push(cue.into_cue(start, end, text));
+                if end > start && !clean_vtt_text(&raw).is_empty() {
+                    cues.push(VttCue {
+                        start_secs: start,
+                        end_secs: end,
+                        settings: cue_settings(block[at]).to_owned(),
+                        text: raw,
+                    });
                 }
             }
             let timed = |&i: &usize| block[i].contains("-->");
             at = (ends..block.len()).find(timed).unwrap_or(block.len());
         }
     }
-    cues.sort_by(|a, b| a.cue.start_secs.total_cmp(&b.cue.start_secs));
-    Ok(cues)
+    cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    Ok(Vtt { cues, map, classes })
+}
+
+/// `X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000`, in either order.
+fn timestamp_map(line: &str) -> Option<(f64, u64)> {
+    let rest = line.trim().strip_prefix("X-TIMESTAMP-MAP")?;
+    let rest = rest.trim_start().strip_prefix('=')?;
+    let (mut local, mut mpegts) = (None, None);
+    for part in rest.split(',') {
+        let (key, value) = part.split_once(':')?;
+        match key.trim().to_ascii_uppercase().as_str() {
+            "LOCAL" => local = super::parse_timestamp(value),
+            "MPEGTS" => mpegts = value.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    local.zip(mpegts)
 }
 
 /// Strips WebVTT cue markup (class/voice/language/ruby spans, `<i>`/`<b>`/

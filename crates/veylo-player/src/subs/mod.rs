@@ -1209,6 +1209,17 @@ pub(crate) fn packet_cue(pts_secs: f64, duration_secs: f64, text: String) -> Opt
     })
 }
 
+/// A WebVTT cue in the form MP4 gives it, which [`wvtt_payloads`] reads: its
+/// settings (its place on the screen) go along with the text.
+pub(crate) fn wvtt_cue(settings: &[u8], text: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let size = (body.len() as u32 + 8).to_be_bytes();
+        [&size, &kind[..], body].concat()
+    };
+    let cue = [boxed(b"sttg", settings), boxed(b"payl", text)].concat();
+    boxed(b"vttc", &cue)
+}
+
 /// Text payloads of an MP4 `wvtt` sample (`vttc` boxes holding `payl`;
 /// `vtte` is an empty gap) and the first cue's settings (`sttg`). `None`
 /// when `data` is not box-structured.

@@ -2148,8 +2148,8 @@ impl Seek for WindowReader {
 /// media segment that follows it (the caller's own vectors: nothing is
 /// joined into a third buffer).
 struct MemSource {
-    init: Vec<u8>,
-    segment: Vec<u8>,
+    init: Arc<Vec<u8>>,
+    segment: Arc<Vec<u8>>,
     pos: u64,
 }
 
@@ -2330,19 +2330,28 @@ impl Mp4Demuxer {
     /// Opens an fMP4 / CMAF media segment with the init segment (`ftyp` +
     /// `moov`) it refers to, as HLS `#EXT-X-MAP` and DASH deliver them.
     pub fn open_segment(init: &[u8], segment: &[u8]) -> Result<Self> {
-        Self::open_segment_owned(init, segment.to_vec())
+        Self::open_segment_owned(Arc::new(init.to_vec()), Arc::new(segment.to_vec()))
     }
 
-    /// [`Mp4Demuxer::open_segment`] for a segment the caller can hand over:
-    /// it is used where it is, without a copy (and without a joined copy of
+    /// [`Mp4Demuxer::open_segment`] for bytes that others hold too: they are
+    /// used where they are, without a copy (and without a joined copy of
     /// `init` and the segment).
-    pub fn open_segment_owned(init: &[u8], segment: Vec<u8>) -> Result<Self> {
+    pub fn open_segment_owned(init: Arc<Vec<u8>>, segment: Arc<Vec<u8>>) -> Result<Self> {
+        let base = init.len() as u64;
         let source = Source::Memory(MemSource {
-            init: init.to_vec(),
+            init,
             segment,
             pos: 0,
         });
-        Self::open_with_base(source, init.len() as u64, Access::Anywhere)
+        Self::open_with_base(source, base, Access::Anywhere)
+    }
+
+    /// A segment of subtitles alone: its first track is read.
+    pub(crate) fn open_texts(init: Arc<Vec<u8>>, segment: Arc<Vec<u8>>) -> Result<Self> {
+        let mut d = Self::open_segment_owned(init, segment)?;
+        let first = d.info.subtitle_tracks.first().map(|t| t.track_id);
+        d.select_subtitle_track(Some(first.ok_or_else(|| err("no subtitles in this segment"))?))?;
+        Ok(d)
     }
 
     fn open_with_base(mut reader: Source, segment_base: u64, access: Access) -> Result<Self> {
@@ -2416,7 +2425,8 @@ impl Mp4Demuxer {
         let audio_slots: Vec<usize> = (0..tracks.len())
             .filter(|&i| tracks[i].kind == TrackKind::Audio)
             .collect();
-        if video.is_none() && audio_slots.is_empty() {
+        let texts = segment && tracks.iter().any(|t| t.kind == TrackKind::Subtitle);
+        if video.is_none() && audio_slots.is_empty() && !texts {
             return Err(err("no playable audio or video track"));
         }
         // Default audio: the enabled track with a known codec (TrueHD / DTS

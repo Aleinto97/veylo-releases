@@ -7,6 +7,7 @@
 //! reader's RAM cache, and [`http::HttpStatsHandle`] reads live network and
 //! cache figures after the reader has been handed to a demuxer.
 
+mod cookies;
 pub mod disk_cache;
 pub mod film;
 pub mod http;
@@ -15,6 +16,7 @@ pub mod net;
 #[cfg(test)]
 pub(crate) mod test_server;
 
+pub(crate) use cookies::Cookies;
 pub use disk_cache::{cache_root, set_cache_root, DiskCache};
 pub use film::{FilmFile, Mark};
 pub use http::{prewarm_head, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};

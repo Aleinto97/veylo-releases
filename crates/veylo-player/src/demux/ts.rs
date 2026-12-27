@@ -39,8 +39,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
-use super::{capped_len, Access};
+use super::{capped_len, shared, Access};
 use crate::bitstream::{self, BitReader};
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, ReadSeek, Result,
@@ -780,6 +781,21 @@ pub(crate) fn parse_mpeg_audio_header(b: &[u8]) -> Option<AudioFrameHeader> {
     })
 }
 
+/// The header of an AC-3 or E-AC-3 (`true`) frame. One without samples goes
+/// with the frame before it: more channels of the same sound.
+pub(crate) fn parse_ac3_header(b: &[u8]) -> Option<(bool, AudioFrameHeader)> {
+    let h = crate::audio::ac3::frame_info(b)?;
+    let header = AudioFrameHeader {
+        object_type: 0,
+        sample_rate: h.sample_rate,
+        channels: h.channels,
+        header_len: 0,
+        frame_len: h.size,
+        samples: h.samples,
+    };
+    Some((h.eac3, header))
+}
+
 /// Sample rate and channel count of the first AC-3 / E-AC-3 sync frame.
 pub(crate) fn ac3_info(data: &[u8]) -> Option<(u32, u16)> {
     let at = data.windows(2).position(|w| w == [0x0B, 0x77])?;
@@ -1385,9 +1401,9 @@ impl TsDemuxer {
     /// timeline from elsewhere skips reading the end of the segment. The
     /// packets are the same either way (without it `info().duration_secs`
     /// is 0).
-    pub fn open_segment(bytes: Vec<u8>, with_duration: bool) -> Result<Self> {
+    pub fn open_segment(bytes: Arc<Vec<u8>>, with_duration: bool) -> Result<Self> {
         let len = bytes.len() as u64;
-        Self::open_sized(Box::new(std::io::Cursor::new(bytes)), len, with_duration)
+        Self::open_sized(Box::new(shared(bytes)), len, with_duration)
     }
 
     /// [`TsDemuxer::open_reader`] of a source that may not be readable from
@@ -1616,6 +1632,11 @@ impl TsDemuxer {
     /// The clock mapping raw timestamps to seconds.
     pub fn clock(&self) -> TsClock {
         self.clock
+    }
+
+    /// The clock its first timestamp goes by.
+    pub(crate) fn base_clock(&self) -> TsClock {
+        self.base_clock
     }
 
     /// Replaces the timestamp clock (HLS keeps one timeline across segments).
@@ -4101,7 +4122,7 @@ mod tests {
             )))?))
         });
         crate::robust::hammer_demuxer("mpeg-ts segment", &sample, |bytes| {
-            Ok(Box::new(TsDemuxer::open_segment(bytes, true)?))
+            Ok(Box::new(TsDemuxer::open_segment(Arc::new(bytes), true)?))
         });
     }
 }

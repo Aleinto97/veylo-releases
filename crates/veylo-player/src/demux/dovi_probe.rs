@@ -134,8 +134,24 @@ impl Demuxer for DoviProbe {
         self.inner.is_live()
     }
 
+    fn begins_at(&self) -> f64 {
+        self.inner.begins_at()
+    }
+
+    fn live_begin(&self) -> Option<f64> {
+        self.inner.live_begin()
+    }
+
     fn live_end(&self) -> Option<f64> {
         self.inner.live_end()
+    }
+
+    fn quality(&self) -> Option<u64> {
+        self.inner.quality()
+    }
+
+    fn reserves(&self) -> Vec<std::sync::Arc<crate::demux::Reserve>> {
+        self.inner.reserves()
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {

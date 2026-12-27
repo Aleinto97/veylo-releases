@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
+use super::Reserve;
 use crate::io::CancelToken;
 use crate::{Demuxer, MediaInfo, Packet, PlayerError, Result};
 
@@ -39,8 +40,10 @@ struct State {
     /// What follows the packets: the end of the stream, or an error.
     end: Option<Result<()>>,
     live: bool,
-    /// See [`Demuxer::live_end`].
-    live_end: Option<f64>,
+    /// See [`Demuxer::live_begin`] and [`Demuxer::live_end`].
+    live_span: [Option<f64>; 2],
+    /// See [`Demuxer::quality`].
+    quality: Option<u64>,
     /// Asked for packets since the last seek: the thread reads on.
     reading: bool,
     /// The source is wanted back, or was taken back.
@@ -128,7 +131,8 @@ fn read_on(shared: &Shared) {
         let given_up = CancelToken::end_ahead();
         st = shared.lock();
         st.live = source.is_live();
-        st.live_end = source.live_end();
+        st.live_span = [source.live_begin(), source.live_end()];
+        st.quality = source.quality();
         st.source = Some(source);
         match read {
             _ if given_up => st.lost_place = true,
@@ -151,6 +155,8 @@ pub(crate) struct ReadAhead {
     shared: Arc<Shared>,
     arrivals: Receiver<()>,
     info: MediaInfo,
+    begins: f64,
+    reserves: Vec<Arc<Reserve>>,
     started: bool,
 }
 
@@ -160,10 +166,13 @@ impl ReadAhead {
         let (arrived, arrivals) = crossbeam_channel::bounded(1);
         Box::new(Self {
             info: source.info().clone(),
+            begins: source.begins_at(),
+            reserves: source.reserves(),
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     live: source.is_live(),
-                    live_end: source.live_end(),
+                    live_span: [source.live_begin(), source.live_end()],
+                    quality: source.quality(),
                     source: Some(source),
                     packets: VecDeque::new(),
                     bytes: 0,
@@ -204,7 +213,8 @@ impl ReadAhead {
         let done = job(source.as_mut());
         let mut st = self.shared.lock();
         st.live = source.is_live();
-        st.live_end = source.live_end();
+        st.live_span = [source.live_begin(), source.live_end()];
+        st.quality = source.quality();
         st.source = Some(source);
         done
     }
@@ -302,8 +312,24 @@ impl Demuxer for ReadAhead {
         self.shared.lock().live
     }
 
+    fn begins_at(&self) -> f64 {
+        self.begins
+    }
+
+    fn live_begin(&self) -> Option<f64> {
+        self.shared.lock().live_span[0]
+    }
+
     fn live_end(&self) -> Option<f64> {
-        self.shared.lock().live_end
+        self.shared.lock().live_span[1]
+    }
+
+    fn quality(&self) -> Option<u64> {
+        self.shared.lock().quality
+    }
+
+    fn reserves(&self) -> Vec<Arc<Reserve>> {
+        self.reserves.clone()
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {

@@ -3,12 +3,14 @@
 
 use std::path::PathBuf;
 
+use eframe::egui;
 use veylo_player::audio::AudioDspSettings;
+use veylo_player::demux::StreamHints;
 use veylo_player::engine::EngineConfig;
 use veylo_player::render::{HdrToneMapMode, OutputGamut, VideoRenderSettings};
 use veylo_player::AudioTrackInfo;
 
-use crate::backend::Settings;
+use crate::backend::{self, Settings};
 use crate::tracks::is_extra_audio_name;
 
 use veylo_player::io::http::MAX_PARALLEL_CONNECTIONS;
@@ -129,6 +131,8 @@ pub struct PlaybackConfig {
     pub at_rest: bool,
     /// Where to start, in seconds.
     pub start_secs: f64,
+    /// What a stream with several qualities is chosen by ([`stream_hints`]).
+    pub stream: StreamHints,
 }
 
 impl Default for PlaybackConfig {
@@ -147,6 +151,7 @@ impl Default for PlaybackConfig {
             start_at: None,
             at_rest: false,
             start_secs: 0.0,
+            stream: StreamHints::default(),
         }
     }
 }
@@ -173,7 +178,29 @@ impl std::fmt::Debug for PlaybackConfig {
             )
             .field("start_at", &self.start_at.is_some())
             .field("start_secs", &self.start_secs)
+            .field("stream", &self.stream)
             .finish()
+    }
+}
+
+/// What a stream with several qualities is chosen by: what this device decodes (`hardware`: with
+/// its hardware too), its line, and its screen. What a television shows may be larger than what
+/// the app draws on, so there every quality counts.
+pub fn stream_hints(hardware: bool, ctx: &egui::Context) -> StreamHints {
+    let screen = ctx.input(|i| {
+        let size = i.viewport().monitor_size?;
+        let points = i.viewport().native_pixels_per_point? * ctx.zoom_factor();
+        Some((size * points).round())
+    });
+    let screen = screen.filter(|s| !crate::is_tv() && s.min_elem() >= 1.0);
+    StreamHints {
+        decodes: backend::decode_caps().map(|caps| match hardware {
+            true => caps,
+            false => caps.software_only(),
+        }),
+        line_bps: backend::connection_mbps().map(|mbps| mbps * 1e6),
+        screen: screen.map(|s| (s.x as u32, s.y as u32)),
+        ..StreamHints::default()
     }
 }
 
@@ -204,6 +231,7 @@ pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfi
     config.audio_dsp = opts.audio_dsp;
     config.audio_url = non_blank(opts.audio_url.as_deref());
     config.external_sub = opts.external_sub.clone();
+    config.stream = opts.stream.clone();
     // Which ones to show is decided by language, once the tracks are known.
     config.first_subtitles = false;
     // The app's cache home (`<root>/veylo/stream-cache`); `None` lets the engine pick its default.

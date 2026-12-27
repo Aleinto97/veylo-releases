@@ -1115,8 +1115,7 @@ fn subtitle_codec(id: &str) -> Option<SubtitleCodec> {
 }
 
 /// A block of WebVTT as WebM keeps it: the name of the cue, a line end, its
-/// settings, a line end, and the text. In the form MP4 gives it, which the
-/// subtitles are read in, the settings (its place on the screen) go along.
+/// settings, a line end, and the text.
 fn webm_cue(data: &[u8]) -> Vec<u8> {
     let line = |d: &mut &[u8]| -> Vec<u8> {
         let end = d.iter().position(|&b| b == b'\n').unwrap_or(d.len());
@@ -1124,15 +1123,10 @@ fn webm_cue(data: &[u8]) -> Vec<u8> {
         *d = d.get(end + 1..).unwrap_or_default();
         line
     };
-    let boxed = |kind: &[u8; 4], body: &[u8]| {
-        let size = (body.len() as u32 + 8).to_be_bytes();
-        [&size, &kind[..], body].concat()
-    };
     let mut rest = data;
     line(&mut rest);
     let settings = line(&mut rest);
-    let cue = [boxed(b"sttg", &settings), boxed(b"payl", rest)].concat();
-    boxed(b"vttc", &cue)
+    crate::subs::wvtt_cue(&settings, rest)
 }
 
 /// Builds the public info and the packet-routing state for an audio track.

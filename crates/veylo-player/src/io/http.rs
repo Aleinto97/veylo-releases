@@ -77,8 +77,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTEN
 use reqwest::StatusCode;
 use url::Url;
 
+use super::cookies::Cookies;
 use super::disk_cache::DiskCache;
 use super::net::{self, parse_content_range, CancelToken, SendError};
+use crate::demux::StreamHints;
 use crate::{PlayerError, Result};
 
 mod line;
@@ -202,6 +204,9 @@ pub struct HttpConfig {
     /// range fetchers whenever the stream's lead falls under a quarter of its
     /// target.
     pub parallel_connections: usize,
+    /// What is known for the choice of a quality, when it is a stream (HLS,
+    /// DASH) and not a file.
+    pub stream: StreamHints,
     /// Stops this source's network waits (the engine cancels it on stop):
     /// reads, retries and the open then fail at once instead of waiting
     /// out a stalled connection. `None`: not cancellable.
@@ -224,8 +229,16 @@ impl Default for HttpConfig {
             disk_cache_bytes: 0,
             disk_cache_dir: None,
             parallel_connections: 1,
+            stream: StreamHints::default(),
             cancel: None,
         }
+    }
+}
+
+impl HttpConfig {
+    /// The bytes of a film that may be held in memory.
+    pub(crate) fn memory(&self) -> usize {
+        self.block_size.saturating_mul(self.max_cached_blocks)
     }
 }
 
@@ -497,6 +510,8 @@ struct Fetcher {
     cancel: Option<CancelToken>,
     /// Since when a server owes the latest request its answer.
     unanswered: net::Unanswered,
+    /// What the servers of this film set. Never logged.
+    cookies: Cookies,
     /// The open gave up on a silent server: no more tries.
     given_up: AtomicBool,
     requests: AtomicU64,
@@ -581,6 +596,7 @@ impl Fetcher {
             &self.origin,
             &self.spec.headers,
             extra,
+            &self.cookies,
             &self.unanswered,
         )
         .map_err(|e| match e {
@@ -859,6 +875,13 @@ impl Fetcher {
                 self.retries.fetch_add(1, Ordering::Relaxed);
                 Ok(None)
             }
+            // A server that asks for a long pause does not answer now.
+            Failure::Throttled(msg, after)
+                if !net::worth_waiting(Some(after), self.cancel.as_ref()) =>
+            {
+                self.failed_requests.fetch_add(1, Ordering::Relaxed);
+                Err(PlayerError::Network(format!("{} {what}: {msg}", self.label)))
+            }
             Failure::Transient(msg) if tries < self.max_retries && fits(backoff(tries)) => {
                 let wait = backoff(tries);
                 log::warn!(
@@ -907,6 +930,20 @@ impl Fetcher {
                 state.tries += 1;
                 self.retries.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(wait))
+            }
+            // The server that a redirect named fails for good: the link may
+            // lead to another one by now.
+            Failure::Transient(msg) | Failure::Connection(msg) | Failure::Throttled(msg, _)
+                if self.max_retries > 0 && !state.restarted && self.url() != self.origin =>
+            {
+                log::warn!("http: {} {what}: {msg}; asking the link again", self.label);
+                self.set_url(self.origin.clone());
+                *state = RetryState {
+                    restarted: true,
+                    ..RetryState::default()
+                };
+                self.retries.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(backoff(0)))
             }
             Failure::Transient(msg)
             | Failure::Connection(msg)
@@ -2221,6 +2258,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         max_retries: config.max_retries,
         cancel: config.cancel.clone(),
         unanswered: net::Unanswered::default(),
+        cookies: Cookies::default(),
         given_up: AtomicBool::new(false),
         requests: AtomicU64::new(0),
         retries: AtomicU64::new(0),
@@ -2237,6 +2275,8 @@ struct Prewarmed {
     data: Vec<u8>,
     /// Where the redirects ended (see [`HttpRangeReader::final_url`]); never logged.
     final_url: Url,
+    /// What was set on the way there.
+    cookies: Cookies,
     stored_at: Instant,
 }
 
@@ -2343,6 +2383,7 @@ pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8
                     total_len: Some(total),
                     data: data.clone(),
                     final_url: fetcher.url(),
+                    cookies: fetcher.cookies.clone(),
                     stored_at: Instant::now(),
                 },
                 Instant::now(),
@@ -2395,14 +2436,19 @@ impl HttpRangeReader {
     }
 
     fn open_inner(url: &str, config: HttpConfig) -> Result<Opened> {
-        let fetcher = Arc::new(new_fetcher(url, &config)?);
+        let mut fetcher = new_fetcher(url, &config)?;
+        let prewarmed = prewarm_cache()
+            .take(&prewarm_key(url, &config.headers), Instant::now())
+            .filter(|p| p.total_len.is_some());
+        if let Some(p) = &prewarmed {
+            fetcher.cookies = p.cookies.clone();
+        }
+        let fetcher = Arc::new(fetcher);
         let label = fetcher.label.clone();
         let block_size = config.block_size.max(MIN_BLOCK_SIZE) as u64;
         let max_cached = config.max_cached_blocks.max(2);
         let probe_blocks = (PROBE_BYTES / block_size).clamp(1, 2);
-        let prewarmed = prewarm_cache()
-            .take(&prewarm_key(url, &config.headers), Instant::now())
-            .and_then(|p| Some((p.total_len?, p.data, p.final_url)));
+        let prewarmed = prewarmed.and_then(|p| Some((p.total_len?, p.data, p.final_url)));
         let from_prewarm = prewarmed.is_some();
         let mut prewarmed_from = None;
         let probe_started = Instant::now();
@@ -2599,6 +2645,11 @@ impl HttpRangeReader {
             Some(found) if url == fetcher.origin => found.clone(),
             _ => url,
         }
+    }
+
+    /// What its servers have set so far.
+    pub(crate) fn cookies(&self) -> Cookies {
+        self.shared.fetcher.cookies.clone()
     }
 
     /// Blocks currently held in the cache.
@@ -4404,6 +4455,7 @@ pub(super) mod tests {
             total_len: Some(1 << 20),
             data: vec![7; len],
             final_url: Url::parse("http://127.0.0.1/v").unwrap(),
+            cookies: Cookies::default(),
             stored_at: at,
         }
     }

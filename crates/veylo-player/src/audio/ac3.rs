@@ -303,6 +303,29 @@ fn peek_header(b: &[u8]) -> Option<FrameHeader> {
     Some(h)
 }
 
+/// A syncframe as a container cuts it out of a stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FrameInfo {
+    pub eac3: bool,
+    /// Bytes, and samples of each channel: none for more channels of the
+    /// frame before it, which it goes with.
+    pub size: usize,
+    pub samples: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+pub(crate) fn frame_info(data: &[u8]) -> Option<FrameInfo> {
+    let h = peek_header(data)?;
+    Some(FrameInfo {
+        eac3: h.eac3,
+        size: h.frame_size,
+        samples: if h.plays_by_itself() { h.num_blocks as u32 * 256 } else { 0 },
+        sample_rate: h.sample_rate,
+        channels: h.channels() as u16,
+    })
+}
+
 /// What a packet of AC-3 / E-AC-3 syncframes holds, told from the headers.
 #[cfg(feature = "webos")]
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -264,12 +264,11 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                                 };
                             }
                             "mediaPresentationDuration" => {
-                                m.media_presentation_duration =
-                                    Some(parse_iso8601_duration(v).ok_or_else(|| {
-                                        PlayerError::Demux(format!(
-                                            "invalid mediaPresentationDuration: {v}"
-                                        ))
-                                    })?);
+                                // (The segments tell it too.)
+                                m.media_presentation_duration = parse_iso8601_duration(v);
+                                if m.media_presentation_duration.is_none() {
+                                    log::warn!("dash: a length that cannot be read: {v:?}");
+                                }
                             }
                             _ => {}
                         }
@@ -533,6 +532,8 @@ pub fn parse_iso8601_duration(input: &str) -> Option<f64> {
 
         let unit = chars.next()?;
         let factor = match (in_time, unit) {
+            // How long a year is depends on the year; none are none.
+            (false, b'Y' | b'y' | b'M' | b'm') if value == 0.0 => 0.0,
             (false, b'W' | b'w') => 7.0 * 86_400.0,
             (false, b'D' | b'd') => 86_400.0,
             (true, b'H' | b'h') => 3_600.0,
@@ -793,7 +794,8 @@ pub fn expand_segments_relative(
     }
 
     let seg_dur_secs = seg_dur as f64 / timescale;
-    let count = (total_secs / seg_dur_secs).ceil() as usize;
+    // (A length that is a hair more than its segments brings no other one.)
+    let count = (total_secs / seg_dur_secs - 1e-6).ceil().max(1.0) as usize;
     let count = count.min(MAX_EXPANDED_SEGMENTS);
 
     for i in 0..count {
@@ -1608,6 +1610,7 @@ mod tests {
         assert_eq!(parse_iso8601_duration("10S"), None);
         assert_eq!(parse_iso8601_duration("PT10X"), None);
         assert_eq!(parse_iso8601_duration("P1Y"), None);
+        assert_eq!(parse_iso8601_duration("P0Y0M0DT1H30M0S"), Some(5400.0));
     }
 
     #[test]
@@ -1646,7 +1649,6 @@ mod tests {
             "<MPD><Period id=\"unterminated",
             "<MPD><Period id></Period></MPD>",
             "<MPD type=\"invalid\"/>",
-            "<MPD mediaPresentationDuration=\"nope\"/>",
             "<MPD><Period><AdaptationSet><SegmentTemplate><SegmentTimeline><S d=\"abc\"/></SegmentTimeline></SegmentTemplate></AdaptationSet></Period></MPD>",
             "</MPD>",
         ];
@@ -1767,5 +1769,24 @@ mod tests {
         // Byte ranges must be well formed.
         assert_eq!(parse_byte_range("10-9"), None);
         assert_eq!(parse_byte_range("5-5"), Some((5, 1)));
+    }
+
+    #[test]
+    fn a_length_a_hair_over_brings_no_segment_more() {
+        let of = |length: &str, duration: u32| {
+            let xml = format!(
+                r#"<MPD mediaPresentationDuration="{length}"><Period><AdaptationSet>
+                <Representation id="v" bandwidth="1"><SegmentTemplate media="$Number$"
+                timescale="1000" duration="{duration}"/></Representation>
+                </AdaptationSet></Period></MPD>"#
+            );
+            let m = parse_mpd(&xml).unwrap();
+            let p = &m.periods[0];
+            let (a, r) = (&p.adaptation_sets[0], &p.adaptation_sets[0].representations[0]);
+            expand_segments(&m, p, a, r).len()
+        };
+        assert_eq!(of("PT600.6S", 2002), 300);
+        assert_eq!(of("PT600.7S", 2002), 301);
+        assert_eq!(of("PT0.5S", 2000), 1);
     }
 }

@@ -42,6 +42,7 @@ use crate::audio::{
     AudioOutputConfig,
 };
 use crate::demux::ahead::ReadAhead;
+use crate::demux::{Reserve, StreamHints};
 use crate::diag::{
     format_diag_line, FallbackReason, Median16, PlaybackDiagnostics, RebufferCause, TraceKind,
     TraceSink,
@@ -375,6 +376,9 @@ pub struct EngineConfig {
     /// could otherwise have started, and capped at what the stream can hold
     /// ahead. `0.0`: start as soon as the first picture is ready (default).
     pub start_lead_secs: f64,
+    /// What is known of the device, its screen and the line, for the choice of
+    /// a quality when the source is a stream with several.
+    pub stream: StreamHints,
     /// Begin at rest (see [`EngineCommand::Rest`]): the source opens and what
     /// it holds is known, but nothing is decoded, shown or heard yet. For a
     /// host that still shows another film, and where a decoder takes the
@@ -417,6 +421,7 @@ impl Default for EngineConfig {
             prefer_hwdec: true,
             cache_dir: None,
             start_lead_secs: 0.0,
+            stream: StreamHints::default(),
             at_rest: false,
             cancel: CancelToken::new(),
         }
@@ -463,6 +468,7 @@ impl fmt::Debug for EngineConfig {
             .field("prefer_hwdec", &self.prefer_hwdec)
             .field("cache_dir", &self.cache_dir.as_deref().map(redact_path))
             .field("start_lead_secs", &self.start_lead_secs)
+            .field("stream", &self.stream)
             .finish()
     }
 }
@@ -1557,6 +1563,10 @@ fn open_one(
         } else {
             config.parallel_connections.max(1)
         },
+        stream: StreamHints {
+            start_secs: config.start_secs,
+            ..config.stream.clone()
+        },
         cancel: Some(config.cancel.clone()),
         ..HttpConfig::default()
     };
@@ -1749,11 +1759,15 @@ fn build_worker_with(
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
     let reopen: Option<Reopen> = remote.then(|| {
         let config = config.clone();
-        Arc::new(move || {
+        Arc::new(move |at: f64, quality: Option<u64>| {
+            // (A stream loads what is there first, in the quality it had.)
+            let mut config = config.clone();
+            (config.start_secs, config.stream.quality) = (at, quality);
             let (demuxer, stats) = open_source(&config)?;
             Ok((ReadAhead::around(demuxer, config.cancel.clone()), stats))
         }) as Reopen
     });
+    let reserves = demuxer.reserves();
     // What the network keeps waiting must not keep the pictures waiting.
     let demuxer = if remote {
         ReadAhead::around(demuxer, config.cancel.clone())
@@ -1795,6 +1809,7 @@ fn build_worker_with(
         muted: false,
         audio_delay: 0.0,
         audio_dsp: config.audio_dsp.sanitized(),
+        reserves,
         http_stats,
         bitmap_shared: Arc::clone(&bitmap),
         last_bitmap_id: 0,
@@ -2026,8 +2041,8 @@ fn open_audio(
         }
     }
     let track = &tracks[index];
-    match AudioOutput::new_with_config(track.sample_rate, track.channels, Arc::clone(clock), output)
-    {
+    let (rate, channels) = output_format(track);
+    match AudioOutput::new_with_config(rate, channels, Arc::clone(clock), output) {
         Ok(out) => {
             // Before the track: they decide what it is played as.
             out.set_dsp(dsp);
@@ -2046,6 +2061,15 @@ fn open_audio(
                 ..muted(Some(index), format!("no audio output: {e}"))
             })
         }
+    }
+}
+
+/// The rate and the channels a track's output is opened with. What the
+/// container does not say its first frame does, and the output follows.
+fn output_format(track: &AudioTrackInfo) -> (u32, u16) {
+    match (track.sample_rate, track.channels) {
+        (0, _) | (_, 0) => (48_000, 2),
+        said => said,
     }
 }
 
@@ -2846,6 +2870,8 @@ struct Worker {
     audio_dsp: AudioDspSettings,
     /// Live figures of an HTTP source.
     http_stats: Option<HttpStatsHandle>,
+    /// How far a stream is loaded (see [`Demuxer::reserves`]).
+    reserves: Vec<Arc<Reserve>>,
     /// The PGS picture on screen, shared with the handle.
     bitmap_shared: SharedBitmap,
     /// `id` of the picture in `bitmap_shared` (0: none).
@@ -3241,7 +3267,9 @@ fn counter_delta(cur: u64, base: u64) -> u64 {
 
 /// Re-opens the source for a reconnect.
 type Reopened = Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)>;
-type Reopen = Arc<dyn Fn() -> Reopened + Send + Sync>;
+/// Opens the source again, for a place in it and, of a stream, in the quality
+/// (bits a second) that played.
+type Reopen = Arc<dyn Fn(f64, Option<u64>) -> Reopened + Send + Sync>;
 
 /// A reconnect in progress.
 #[derive(Debug, Clone, Copy)]
@@ -3433,10 +3461,11 @@ impl Worker {
             self.set_subtitle_source(SubtitleSource::Track(0), false);
         }
 
-        self.clock.set_time(0.0);
-        // A live stream begins at its edge, whatever was seen of it before.
-        let start = match self.demuxer.is_live() {
-            true => 0.0,
+        // A live stream begins near its edge, whatever was seen of it before.
+        let begins = self.demuxer.begins_at();
+        self.clock.set_time(begins);
+        let start = match self.demuxer.is_live() || begins > 0.0 {
+            true => begins,
             false => config.start_secs,
         };
         let beyond = self.duration > 0.0 && start >= self.duration - NOTHING_LEFT_SECS;
@@ -3445,7 +3474,7 @@ impl Worker {
             let length = self.duration;
             self.record_warning(format!("seek to {start:.3} s failed: the file has {length:.0} s"));
         }
-        if beyond || !(start.is_finite() && start > 0.0) {
+        if beyond || !(start.is_finite() && start > 0.0) || start == begins {
             // Read on from here, however little the first seconds take: what
             // comes with the opening may hold them all, and the start waits
             // for what follows.
@@ -4483,9 +4512,10 @@ impl Worker {
         // It may take a minute, and whoever watches presses pause meanwhile.
         let (tell, coming) = crossbeam_channel::bounded(1);
         let attempt = Arc::clone(&reopen);
+        let (at, quality) = (self.position(), self.demuxer.quality());
         let thread = thread::Builder::new().name("veylo-reopen".into());
         let begun = thread.spawn(move || {
-            let _ = tell.send(attempt());
+            let _ = tell.send(attempt(at, quality));
         });
         let answer = match begun {
             Ok(_) => match coming.recv_timeout(AT_ONCE) {
@@ -4497,7 +4527,7 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => Err(gone()),
             },
             // No thread to spare: here, then.
-            Err(_) => reopen(),
+            Err(_) => reopen(at, quality),
         };
         self.reopened(state, answer);
         true
@@ -4520,13 +4550,14 @@ impl Worker {
                     _ => self.http_stats = http_stats,
                 }
                 self.reconnect = None;
+                self.reserves = self.demuxer.reserves();
                 self.restore_tracks();
                 let mut read_to = self.outage.map(|o| o.read_to);
                 if self.demuxer.is_live() {
                     // A live stream opened again starts a new timeline: its
                     // pictures would all lie before the old position. Only
                     // what is newer than the list it begins with is news.
-                    self.land(0.0, None);
+                    self.land(self.demuxer.begins_at(), None);
                     read_to = self.demuxer.live_end();
                 } else {
                     // Restart decoding at the position being watched; seeking
@@ -4659,6 +4690,7 @@ impl Worker {
 
     /// `target` limited to the media (`0..=duration`, or what a live stream has so far).
     fn clamp_seek(&self, target: f64) -> f64 {
+        let lower = self.demuxer.live_begin().unwrap_or(0.0).max(0.0);
         let upper = if self.duration > 0.0 {
             self.duration
         } else if let Some(end) = self.demuxer.live_end() {
@@ -4666,7 +4698,7 @@ impl Worker {
         } else {
             f64::MAX
         };
-        target.clamp(0.0, upper)
+        target.clamp(lower.min(upper), upper)
     }
 
     /// Seeks to `target`. Returns whether the seek was made (or, for a
@@ -4911,28 +4943,29 @@ impl Worker {
     /// Open the audio device for `track` and hand it the current pause,
     /// volume, delay and DSP state.
     fn open_audio_output(&mut self, track: &AudioTrackInfo) -> Result<()> {
+        let (rate, channels) = output_format(track);
         #[cfg(all(test, not(target_os = "android")))]
         let opened = if self.test_missing_outputs > 0 {
             self.test_missing_outputs -= 1;
             Err(PlayerError::Audio("no device".into()))
         } else if self.test_deviceless_audio {
             Ok(AudioOutput::without_device(
-                track.sample_rate.max(1),
-                track.channels.max(1),
+                rate,
+                channels,
                 Arc::clone(&self.clock),
             ))
         } else {
             AudioOutput::new_with_config(
-                track.sample_rate,
-                track.channels,
+                rate,
+                channels,
                 Arc::clone(&self.clock),
                 self.audio_output_config.clone(),
             )
         };
         #[cfg(not(all(test, not(target_os = "android"))))]
         let opened = AudioOutput::new_with_config(
-            track.sample_rate,
-            track.channels,
+            rate,
+            channels,
             Arc::clone(&self.clock),
             self.audio_output_config.clone(),
         );
@@ -5469,7 +5502,10 @@ impl Worker {
             (None, Some(a)) => a,
             (None, None) => 0.0,
         };
-        let network = self.http_ahead_secs(prefetch_bytes);
+        let network = match self.stream_ahead() {
+            Some((secs, _)) => secs,
+            None => self.http_ahead_secs(prefetch_bytes),
+        };
         let total = decoded + network;
         if total.is_finite() {
             total
@@ -5489,7 +5525,12 @@ impl Worker {
         let ready = self.eos
             || self.demux_eos
             || match &self.http_stats {
-                None => true,
+                None => self.stream_ahead().is_none_or(|(secs, loading)| {
+                    let need = lead_secs - self.queued_ahead_secs();
+                    loaded = secs / need.max(0.1);
+                    // (A live stream may have no more yet.)
+                    secs >= need || !loading
+                }),
                 Some(h) => {
                     let measured = self.measured_byte_rate();
                     match start_lead_bytes(
@@ -5524,6 +5565,18 @@ impl Worker {
             self.state.refill = Some(loaded);
         }
         false
+    }
+
+    /// Seconds of film that a stream has loaded beyond what was read of it,
+    /// and whether more is on its way. `None` for a file.
+    fn stream_ahead(&self) -> Option<(f64, bool)> {
+        let read = self.last_video_read_pts.or(self.last_audio_read_pts);
+        let read = read.unwrap_or_else(|| self.position());
+        let read_ones = self.reserves.iter().filter_map(|r| Some((r.loaded_to()?, r)));
+        let (to, loading) = read_ones.fold((f64::INFINITY, false), |(least, any), (to, r)| {
+            (to.min(least), any || r.is_loading())
+        });
+        to.is_finite().then(|| ((to - read).max(0.0), loading))
     }
 
     /// The media seconds to load ahead before the clock starts, and the
@@ -8365,7 +8418,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             let fail_reopens = Arc::clone(&fail_reopens);
             let selects = Arc::clone(&selects);
-            w.reopen = Some(Arc::new(move || {
+            w.reopen = Some(Arc::new(move |_, _| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 if fail_reopens.load(Ordering::SeqCst) > 0 {
                     fail_reopens.fetch_sub(1, Ordering::SeqCst);
@@ -8463,7 +8516,7 @@ mod tests {
     fn a_network_that_is_down_is_waited_for() {
         let (mut b, _, _, _) = manual_worker(10.0);
         let w = &mut b.worker;
-        w.reopen = Some(Arc::new(|| {
+        w.reopen = Some(Arc::new(|_, _| {
             Err(PlayerError::Network("connect: no route".into()))
         }));
         w.connection_lost(&PlayerError::Network("connection reset".into()));
@@ -8534,7 +8587,7 @@ mod tests {
     ) -> Arc<AtomicUsize> {
         let reopens = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&reopens);
-        w.reopen = Some(Arc::new(move || {
+        w.reopen = Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
             let mut d = FakeDemuxer::new(10.0, Arc::default());
             with(&mut d);
@@ -8599,7 +8652,7 @@ mod tests {
     fn drops_with_progress_in_between_keep_their_attempts() {
         let (mut b, _, _, _) = manual_worker(10.0);
         let w = &mut b.worker;
-        w.reopen = Some(Arc::new(|| Err(PlayerError::Network("offline".into()))));
+        w.reopen = Some(Arc::new(|_, _| Err(PlayerError::Network("offline".into()))));
         let lost = PlayerError::Network("connection reset".into());
         for n in 1..=5 {
             w.last_video_read_pts = Some(f64::from(n) * 1.5);
@@ -8949,7 +9002,7 @@ mod tests {
         ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
         assert_eq!(said_at(&mut b.worker, 2.5).as_deref(), Some("First"));
         let w = &mut b.worker;
-        w.reopen = Some(Arc::new(|| Ok((Box::new(talking_clip()) as _, None))));
+        w.reopen = Some(Arc::new(|_, _| Ok((Box::new(talking_clip()) as _, None))));
         w.connection_lost(&PlayerError::Network("connection reset".into()));
         w.reconnect.as_mut().expect("reconnecting").next_at = Instant::now();
         assert!(w.try_reconnect());
@@ -8964,7 +9017,7 @@ mod tests {
         let (mut b, _, _, selects) = manual_worker(3000.0);
         let w = &mut b.worker;
         pump_until(w, "playback", |w| !w.buffering);
-        w.reopen = Some(Arc::new(move || {
+        w.reopen = Some(Arc::new(move |_, _| {
             let clip = FakeDemuxer::new(10.0, Arc::clone(&selects));
             Ok((Box::new(clip) as Box<dyn Demuxer>, None))
         }));
@@ -9513,7 +9566,7 @@ mod tests {
         let reopened: Arc<Mutex<Vec<Seeks>>> = Arc::default();
         {
             let reopened = Arc::clone(&reopened);
-            w.reopen = Some(Arc::new(move || {
+            w.reopen = Some(Arc::new(move |_, _| {
                 let mut d = FakeDemuxer::new(10.0, Arc::default());
                 let mut log = reopened.lock().unwrap();
                 if log.is_empty() {

@@ -4,7 +4,8 @@
 //! with `206 Partial Content` + `Content-Range`, keep-alive, a required
 //! request header, injected `503` failures, bodies cut off mid-way,
 //! stalled bodies and hung requests, redirects (`302` to any URL), servers
-//! that ignore `Range`, and a log of every request's headers.
+//! that ignore `Range`, files that change or go away, a cookie to be brought
+//! back, and a log of every request's headers.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -25,6 +26,9 @@ pub(crate) struct ServerOptions {
     pub ignore_ranges: bool,
     /// With it: no length is stated, the body comes in chunks.
     pub no_length: bool,
+    /// `(path, cookie)`: an answer to `path` sets it, every other request has
+    /// to bring it back, else 403.
+    pub cookie: Option<(String, String)>,
 }
 
 impl Default for ServerOptions {
@@ -35,6 +39,7 @@ impl Default for ServerOptions {
             redirects: Vec::new(),
             ignore_ranges: false,
             no_length: false,
+            cookie: None,
         }
     }
 }
@@ -72,6 +77,10 @@ pub(crate) struct ServerState {
     /// While set, every request hangs (no answer) until it is cleared or
     /// 30 s pass.
     pub hang: AtomicBool,
+    /// The same for these paths alone.
+    pub held: Mutex<Vec<String>>,
+    /// Files that came later or changed; `None`: gone.
+    pub files: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
     /// Every request, in order.
     pub seen: Mutex<Vec<SeenRequest>>,
 }
@@ -124,6 +133,27 @@ impl TestServer {
 
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
+    }
+
+    /// `path` is this from now on, or gone.
+    pub fn put(&self, path: &str, file: Option<Vec<u8>>) {
+        let mut files = self.state.files.lock().unwrap();
+        files.insert(path.to_string(), file.map(Arc::new));
+    }
+
+    /// Requests for `path` hang, or no longer.
+    pub fn hold(&self, path: &str, on: bool) {
+        let mut held = self.state.held.lock().unwrap();
+        held.retain(|p| p != path);
+        if on {
+            held.push(path.to_string());
+        }
+    }
+
+    /// How often `path` was asked for.
+    pub fn asked(&self, path: &str) -> usize {
+        let seen = self.state.seen.lock().unwrap();
+        seen.iter().filter(|q| q.path == path).count()
     }
 }
 
@@ -191,11 +221,25 @@ fn respond(
         headers: headers.clone(),
     });
     let hang_until = std::time::Instant::now() + Duration::from_secs(30);
-    while shared.state.hang.load(Ordering::SeqCst) && std::time::Instant::now() < hang_until {
+    let held = || {
+        let paths = shared.state.held.lock().unwrap();
+        shared.state.hang.load(Ordering::SeqCst) || paths.iter().any(|p| p == path)
+    };
+    while held() && std::time::Instant::now() < hang_until {
         std::thread::sleep(Duration::from_millis(20));
     }
+    let mut set_cookie = Vec::new();
+    if let Some((from, cookie)) = &shared.opts.cookie {
+        let brought = headers.get("cookie").is_some_and(|c| c.contains(cookie));
+        if from == path {
+            set_cookie.push(format!("Set-Cookie: {cookie}; Path=/; HttpOnly"));
+        } else if !brought {
+            return send(w, "403 Forbidden", &[], b"no cookie");
+        }
+    }
     if let Some((_, location)) = shared.opts.redirects.iter().find(|(p, _)| p == path) {
-        return send(w, "302 Found", &[format!("Location: {location}")], b"");
+        set_cookie.push(format!("Location: {location}"));
+        return send(w, "302 Found", &set_cookie, b"");
     }
     match method {
         "HEAD" => {
@@ -234,11 +278,16 @@ fn respond(
             return send(w, "403 Forbidden", &[], b"forbidden");
         }
     }
-    let Some(data) = shared.files.get(path) else {
+    let changed = shared.state.files.lock().unwrap().get(path).cloned();
+    let Some(data) = changed.unwrap_or_else(|| shared.files.get(path).cloned()) else {
         return send(w, "404 Not Found", &[], b"not found");
     };
+    let data = &*data;
     let len = data.len() as u64;
-    let accept = "Accept-Ranges: bytes".to_string();
+    // (Whatever else the answer says goes with it.)
+    let mut accept = set_cookie.clone();
+    accept.insert(0, "Accept-Ranges: bytes".to_string());
+    let accept = accept.join("\r\n");
     if shared.opts.ignore_ranges {
         if take_one(&shared.state.cut_gets) {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
@@ -252,10 +301,11 @@ fn respond(
             return send(w, "200 OK", &[], data);
         }
         let chunked = shared.opts.no_length;
-        let body = match chunked {
+        set_cookie.push(match chunked {
             true => "Transfer-Encoding: chunked".to_owned(),
             false => format!("Content-Length: {len}"),
-        };
+        });
+        let body = set_cookie.join("\r\n");
         w.write_all(format!("HTTP/1.1 200 OK\r\n{body}\r\n\r\n").as_bytes())?;
         for part in data.chunks(64 << 10) {
             if chunked {

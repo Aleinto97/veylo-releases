@@ -116,6 +116,7 @@ impl Fetcher {
             max_retries: 1,
             cancel: self.cancel.clone(),
             unanswered: net::Unanswered::default(),
+            cookies: self.cookies.clone(),
             given_up: AtomicBool::new(false),
             requests: AtomicU64::new(0),
             retries: AtomicU64::new(0),

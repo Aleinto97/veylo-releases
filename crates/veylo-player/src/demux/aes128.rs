@@ -621,10 +621,41 @@ pub fn pkcs7_unpadded_len(data: &[u8]) -> Result<usize, AesError> {
 }
 
 /// AES-128-CBC decryption with PKCS#7 unpadding, reusing `data`'s buffer.
+#[cfg(test)]
 pub fn cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], mut data: Vec<u8>) -> Result<Vec<u8>, AesError> {
     cbc_decrypt_blocks(key, iv, &mut data)?;
     let len = pkcs7_unpadded_len(&data)?;
     data.truncate(len);
+    Ok(data)
+}
+
+/// Whether `data` begins like a segment: MPEG-TS, a box of an MP4, a tag, or
+/// frames of sound. (Its key was the right one then.)
+fn looks_like_a_segment(data: &[u8]) -> bool {
+    let ts = data.first() == Some(&0x47) && data.get(188).is_none_or(|b| *b == 0x47);
+    let boxes: [&[u8; 4]; 7] = [
+        b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"emsg", b"prft",
+    ];
+    let mp4 = data.get(4..8).is_some_and(|t| boxes.iter().any(|b| t == *b));
+    let sound = data.starts_with(b"ID3")
+        || data.starts_with(&[0x0B, 0x77])
+        || data.first() == Some(&0xFF) && data.get(1).is_some_and(|b| b & 0xE0 == 0xE0);
+    ts || mp4 || sound || data.starts_with(b"WEBVTT")
+}
+
+/// [`cbc_decrypt`] of a segment, which some programs do not pad: transport
+/// packets often fill the last block anyway.
+pub fn cbc_decrypt_segment(
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>, AesError> {
+    cbc_decrypt_blocks(key, iv, &mut data)?;
+    match pkcs7_unpadded_len(&data) {
+        Ok(len) => data.truncate(len),
+        Err(_) if looks_like_a_segment(&data) => {}
+        Err(e) => return Err(e),
+    }
     Ok(data)
 }
 
