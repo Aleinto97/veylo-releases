@@ -324,10 +324,7 @@ async fn unmarking_film_and_episode_syncs_and_hides_cleared_history() {
     // Unmark both on A strictly after B's synced copy (age both DBs back 5s before unmarking on A).
     for dir in [&a_data.0, &b_data.0] {
         let conn = rusqlite::Connection::open(dir.join("core.sqlite3")).unwrap();
-        conn.execute("UPDATE media SET updated = updated - 5", [])
-            .unwrap();
-        conn.execute("UPDATE playback SET updated = updated - 5", [])
-            .unwrap();
+        conn.execute_batch(&shift(-5)).unwrap();
     }
     a.execute(json!({
         "op": "mark_watched", "type": "movie", "id": "tt1375666", "addon_url": CINEMETA, "watched": false
@@ -387,6 +384,13 @@ fn film(op: &str, extra: Value) -> Value {
         req[k.as_str()] = v.clone();
     }
     req
+}
+/// Everything in a store as if it had been done `secs` later.
+fn shift(secs: i64) -> String {
+    format!(
+        "UPDATE media SET updated=updated+({secs}),marks_at=marks_at+({secs}),place_at=place_at+({secs}),watched_at=watched_at+({secs});
+         UPDATE playback SET updated=updated+({secs}),mark_at=mark_at+({secs}),place_at=place_at+({secs});"
+    )
 }
 fn sql(data: &Data, statement: &str) {
     rusqlite::Connection::open(data.0.join("core.sqlite3"))
@@ -459,12 +463,15 @@ async fn a_removed_title_seen_in_a_catalogue_announces_nothing() {
     // Two hours later the other device saves it, and this one's Home lists it again.
     sql(
         &a_data,
-        "UPDATE media SET updated=updated-7200; UPDATE cleared_media SET cleared_at=cleared_at-7200;",
+        &format!(
+            "{} UPDATE cleared_media SET cleared_at=cleared_at-7200;",
+            shift(-7200)
+        ),
     );
     b.execute(film("set_library", json!({"saved":true})))
         .await
         .unwrap();
-    sql(&b_data, "UPDATE media SET updated=updated-60;");
+    sql(&b_data, &shift(-60));
     a.execute(json!({"op":"index_metas","type":"movie","addon_url":CINEMETA,
         "metas":[{"id":"tt1","type":"movie","name":"Film (new poster)"},{"id":"tt2","type":"movie","name":"Other"}]}))
         .await
@@ -487,7 +494,7 @@ async fn a_change_beats_the_one_it_was_made_on_whatever_the_other_clock_says() {
             .await
             .unwrap();
         // The first device's clock is two minutes ahead.
-        sql(&a_data, "UPDATE media SET updated=updated+120;");
+        sql(&a_data, &shift(120));
         let saved = changes(&a, 0).await;
         apply(&b, &saved).await;
         let done = b
@@ -663,4 +670,128 @@ async fn a_store_from_before_the_clearing_times_opens_and_syncs() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, 3, "an earlier version refuses a higher one");
+}
+
+async fn exchange(from: &Core, to: &Core) -> Value {
+    let all = changes(from, 0).await;
+    to.execute(json!({"op":"sync_apply","media":all["media"],"playback":all["playback"]}))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_halves_of_a_title_are_merged_and_what_the_other_side_lacks_goes_back() {
+    let (a_data, b_data) = (Data::new(), Data::new());
+    let (a, b) = (a_data.core(), b_data.core());
+    a.execute(film(
+        "set_library",
+        json!({"saved":true,"meta":{"name":"Film"}}),
+    ))
+    .await
+    .unwrap();
+    sql(&a_data, &shift(-60));
+    b.execute(film(
+        "progress",
+        json!({"position_ms":600_000,"duration_ms":6_000_000,"meta":{"name":"Film"}}),
+    ))
+    .await
+    .unwrap();
+    // B had the newer place, A the newer (the only) save: A keeps both, and says so.
+    let done = exchange(&b, &a).await;
+    let key = changes(&a, 0).await["media"][0]["key"].clone();
+    assert_eq!(done["again_media"], json!([key]));
+    let i = item(&a, "movie", "tt1").await;
+    assert_eq!(
+        (i["library"].clone(), i["position_ms"].clone()),
+        (json!(true), json!(600_000))
+    );
+    // It is listed when asked for by name, however old it is.
+    let late = json!({"op":"sync_changes","since":unix_now() + 100,"also_media":[key]});
+    assert_eq!(
+        a.execute(late).await.unwrap()["media"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // B takes the save and has nothing to add.
+    assert_eq!(exchange(&a, &b).await["again_media"], json!([]));
+    assert_eq!(item(&b, "movie", "tt1").await["library"], json!(true));
+    assert_eq!(exchange(&b, &a).await["applied"], json!(0));
+}
+
+#[tokio::test]
+async fn a_device_that_does_not_tell_the_halves_apart_is_still_understood() {
+    let data = Data::new();
+    let core = data.core();
+    core.execute(film("set_library", json!({"saved":true})))
+        .await
+        .unwrap();
+    let row = json!({"type":"movie","id":"tt1","addon_url":CINEMETA,"saved":false,"watched":true,"liked":1,
+        "position_ms":5,"duration_ms":10,"watched_ms":5,"updated":unix_now() + 60,"meta":{"name":"F"}});
+    apply(&core, &json!({"media":[row],"playback":[]})).await;
+    let i = item(&core, "movie", "tt1").await;
+    assert_eq!(
+        (
+            i["library"].clone(),
+            i["watched"].clone(),
+            i["liked"].clone()
+        ),
+        (json!(false), json!(true), json!(1))
+    );
+    let sent = changes(&core, 0).await["media"][0].clone();
+    assert_eq!(sent["marks_at"], sent["updated"]);
+    assert_eq!(sent["place_at"], sent["updated"]);
+}
+
+/// Forgotten and begun again before the next sync, the title's document holds the new row alone:
+/// a device that comes later hears of the removal from it.
+#[tokio::test]
+async fn episodes_from_before_a_removal_do_not_come_back_on_a_new_device() {
+    let (a_data, c_data) = (Data::new(), Data::new());
+    let (a, c) = (a_data.core(), c_data.core());
+    let episode = |n: i64| {
+        json!({"op":"progress","type":"series","id":"tt5","addon_url":CINEMETA,"video_id":format!("tt5:1:{n}"),
+        "position_ms":950_000,"duration_ms":1_000_000,"watched_add_ms":950_000,"meta":{"name":"Show"}})
+    };
+    a.execute(episode(1)).await.unwrap();
+    let before = changes(&a, 0).await;
+    a.execute(json!({"op":"forget","type":"series","id":"tt5","addon_url":CINEMETA}))
+        .await
+        .unwrap();
+    a.execute(episode(2)).await.unwrap();
+    let after = changes(&a, 0).await;
+    // The account still has the first episode's record.
+    apply(&c, &json!({"media":[],"playback":before["playback"]})).await;
+    apply(&c, &after).await;
+    let all = json!({"op":"playback_all","type":"series","id":"tt5","addon_url":CINEMETA});
+    let all = c.execute(all).await.unwrap()["entries"].clone();
+    assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all[0]["video_id"], json!("tt5:1:2"));
+}
+
+#[tokio::test]
+async fn a_synced_series_fills_in_what_is_missing_and_replaces_nothing() {
+    let data = Data::new();
+    let core = data.core();
+    core.execute(json!({"op":"set_library","type":"series","id":"tt6","addon_url":CINEMETA,"saved":true,
+        "meta":{"name":"Show","description":"The whole of it","videos":[{"id":"tt6:1:1","season":1,"episode":1,"title":"Pilot","released":"2020-01-01"}]}}))
+        .await
+        .unwrap();
+    let row = json!({"type":"series","id":"tt6","addon_url":CINEMETA,"saved":true,"updated":unix_now() + 60,
+        "meta":{"name":"Show","description":"The wh","logo":"l","videos":[{"id":"tt6:1:1","season":1,"episode":1},{"id":"tt6:1:2","season":1,"episode":2,"released":"2099-01-01"}]}});
+    apply(&core, &json!({"media":[row],"playback":[]})).await;
+    let i = item(&core, "series", "tt6").await;
+    assert_eq!(
+        (i["description"].clone(), i["logo"].clone()),
+        (json!("The whole of it"), json!("l"))
+    );
+    assert_eq!(i["videos"][0]["title"], json!("Pilot"));
+    assert_eq!(i["videos"][1]["released"], json!("2099-01-01"));
+    // Only what names it, and its episodes' dates, travels on.
+    let sent = changes(&core, 0).await["media"][0]["meta"].clone();
+    assert_eq!(
+        sent["videos"][0],
+        json!({"id":"tt6:1:1","season":1,"episode":1,"released":"2020-01-01"})
+    );
 }

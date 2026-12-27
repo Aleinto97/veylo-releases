@@ -1,7 +1,7 @@
 //! Optional local-only, non-asserting timing benchmark. See the core README.
 use rusqlite::{params, Connection};
 use rustmedia_core::Core;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{hint::black_box, path::PathBuf, time::Instant};
 
 struct Store(PathBuf);
@@ -23,7 +23,7 @@ impl Drop for Store {
 async fn local_sqlite_hot_paths() {
     const ROWS: usize = 6000;
     const PROGRESS: usize = 100;
-    const PERSONAL: usize = 8;
+    const REFRESHES: usize = 8;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/bench-data");
     let path = root.join(format!("{}", std::process::id()));
     assert!(!path.exists(), "benchmark store must start empty");
@@ -65,42 +65,21 @@ async fn local_sqlite_hot_paths() {
         elapsed.as_secs_f64() * 1000.0,
         elapsed.as_secs_f64() * 1e6 / PROGRESS as f64
     );
-    let mut old = Value::Null;
     let started = Instant::now();
-    for _ in 0..PERSONAL {
+    for _ in 0..REFRESHES {
         let library = core.execute(json!({"op":"library"})).await.unwrap();
         let recommendations = core
             .execute(json!({"op":"recommendations","limit":20}))
             .await
             .unwrap();
-        let collections = core.execute(json!({"op":"collections"})).await.unwrap();
-        old = json!({"library":library["items"],"recommendations":recommendations["metas"],
-            "collections":collections["collections"],"needs_history":recommendations["needs_history"]});
-        black_box(&old);
+        black_box((&library, &recommendations));
     }
     let elapsed = started.elapsed();
     println!(
-        "BENCH rows={ROWS} old_personal_calls={PERSONAL} total_ms={:.3} ms_per_refresh={:.3}",
+        "BENCH rows={ROWS} refresh_calls={REFRESHES} total_ms={:.3} ms_per_refresh={:.3}",
         elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 1000.0 / PERSONAL as f64
+        elapsed.as_secs_f64() * 1000.0 / REFRESHES as f64
     );
-    if std::env::var_os("CORE_BENCH_PERSONAL").is_some() {
-        let started = Instant::now();
-        for _ in 0..PERSONAL {
-            let result = core
-                .execute(json!({"op":"personal","limit":20}))
-                .await
-                .unwrap();
-            assert_eq!(result, old);
-            black_box(result);
-        }
-        let elapsed = started.elapsed();
-        println!(
-            "BENCH rows={ROWS} personal_calls={PERSONAL} total_ms={:.3} ms_per_refresh={:.3}",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1000.0 / PERSONAL as f64
-        );
-    }
 }
 
 /// A realistic positive-history set catches repeated vocabulary decoding costs.
@@ -128,16 +107,16 @@ async fn history_heavy_recommendations() {
     for _ in 0..3 {
         let start = Instant::now();
         let result = core
-            .execute(json!({"op":"personal","limit":20}))
+            .execute(json!({"op":"recommendations","limit":20}))
             .await
             .unwrap();
-        assert_eq!(result["library"].as_array().unwrap().len(), 400);
+        assert_eq!(result["metas"].as_array().unwrap().len(), 20);
         times.push(start.elapsed().as_secs_f64() * 1000.0);
         black_box(result);
     }
     times.sort_by(f64::total_cmp);
     println!(
-        "BENCH rows=1200 saved=400 personal_median_ms={:.3}",
+        "BENCH rows=1200 saved=400 recommendations_median_ms={:.3}",
         times[1]
     );
 }

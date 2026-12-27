@@ -3,7 +3,6 @@
 mod addon;
 mod db;
 mod history_import;
-mod local_history;
 mod recommendations;
 mod subtitle;
 mod subtitle_cache;
@@ -13,6 +12,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::Path,
     sync::{
@@ -30,16 +30,26 @@ use tokio::{
 /// search catalogs and make the whole manifest get copied once per catalog.
 const MAX_SEARCH_CATALOGS_PER_ADDON: usize = 32;
 const MAX_SEARCH_TASKS: usize = 64;
-/// Manifest id of the legacy embedded metadata addon (kept for history migration compatibility).
+/// Manifest id of the metadata addon that earlier versions of the app had inside them.
 const LOCAL_ADDON_ID: &str = "com.aio.metadata.rs";
 /// Cache size accounting and media eviction are whole-table scans; run them at most once per
 /// this many persisted responses, and no more often than `PRUNE_INTERVAL`.
 const PRUNE_EVERY: u32 = 16;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
-/// Concurrent add-on requests per lane. Play's streams, metadata, subtitles and installs never
-/// queue behind a Home/Search burst of catalog requests, and the reverse.
+/// Concurrent add-on requests per lane. Play's streams have turns of their own, enough for
+/// every add-on to be asked at once (each is another host); metadata, subtitles and installs
+/// never queue behind a Home/Search burst of catalog requests, and the reverse.
+const STREAM_REQUESTS: usize = 16;
 const INTERACTIVE_REQUESTS: usize = 4;
 const BACKGROUND_REQUESTS: usize = 6;
+/// How long a series' stored details wait for newer ones before they are told as they are.
+const DETAILS_PATIENCE: Duration = Duration::from_millis(2500);
+/// A video this short, shown for one that is several times longer, is a clip in its place (a
+/// debrid service's notice, a trailer): it says nothing about the film.
+const CLIP_MS: i64 = 5 * 60 * 1000;
+const CLIP_OF: i64 = 4;
+/// Episodes one request may mark: more than the longest daily serial has.
+const MAX_VIDEOS: usize = 20_000;
 /// A retry needs at least this much of the request deadline left to be worth starting.
 const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// Longest `Retry-After` an interactive retry honours.
@@ -48,7 +58,9 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(3);
 /// Which network lane a request waits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
-    /// Something the user is waiting on right now: streams, metadata, subtitles, installs.
+    /// What Play plays. Retried once like everything the user waits for.
+    Streams,
+    /// Something the user is waiting on right now: metadata, subtitles, installs.
     /// Transient failures are retried once.
     Interactive,
     /// Catalog rows, search, manifest refresh.
@@ -56,21 +68,23 @@ enum Lane {
 }
 
 /// One in-flight network answer shared by every concurrent caller asking for the same URL.
-type Flight = Arc<OnceCell<std::result::Result<Value, String>>>;
+type Flight = Arc<OnceCell<std::result::Result<Arc<Value>, String>>>;
+
+/// Streams kept for a moment: until when, the list, and what it weighed as text.
+type KeptStreams = HashMap<String, (Instant, Arc<Value>, usize)>;
+
+/// What a request asks for, on which it depends how its answer is read and kept.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Catalog,
+    Details,
+}
 
 /// When the response cache was last pruned, and how many responses were stored since.
 #[derive(Default)]
 struct PruneState {
     writes: u32,
     last: Option<Instant>,
-}
-
-/// Which loopback port the embedded metadata addon is actually serving on.
-/// `Unknown` (standalone core, tests) keeps every installed addon usable.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LocalAddon {
-    Unknown,
-    Running(Option<u16>),
 }
 
 /// One catalog query of a search plan.
@@ -88,11 +102,11 @@ pub struct Core {
 struct Inner {
     db: Mutex<rusqlite::Connection>,
     client: reqwest::Client,
+    stream_turns: Semaphore,
     interactive: Semaphore,
     background: Semaphore,
-    streams: Mutex<HashMap<String, (Instant, Value, usize)>>,
+    streams: Mutex<KeptStreams>,
     subtitles: subtitle_cache::SubtitleCache,
-    local_addon: Mutex<LocalAddon>,
     /// Parsed installed manifests, dropped whenever the addons table changes.
     addons: Mutex<Option<Vec<Addon>>>,
     /// Paces `prune_cache`.
@@ -108,11 +122,11 @@ impl Core {
             inner: Arc::new(Inner {
                 db: Mutex::new(db::open(&data_dir)?),
                 client: addon::client()?,
+                stream_turns: Semaphore::new(STREAM_REQUESTS),
                 interactive: Semaphore::new(INTERACTIVE_REQUESTS),
                 background: Semaphore::new(BACKGROUND_REQUESTS),
                 streams: Mutex::new(HashMap::new()),
                 subtitles: subtitle_cache::SubtitleCache::new(&data_dir),
-                local_addon: Mutex::new(LocalAddon::Unknown),
                 addons: Mutex::new(None),
                 prune: Mutex::new(PruneState::default()),
                 flights: Mutex::new(HashMap::new()),
@@ -160,32 +174,10 @@ impl Core {
             *cache = None;
         }
     }
-    /// Records the manifest URL of the embedded metadata addon this process is
-    /// serving (None when it failed to start). Older loopback registrations stay
-    /// installed only as history identities: their port may now belong to
-    /// another app, and loopback HTTP needs no consent, so they are never
-    /// fetched again.
-    pub fn set_local_addon(&self, manifest_url: Option<&str>) {
-        let port = manifest_url
-            .and_then(|url| url::Url::parse(url).ok())
-            .and_then(|url| url.port());
-        if let Ok(mut local) = self.inner.local_addon.lock() {
-            *local = LocalAddon::Running(port);
-        }
-    }
-    /// Removes cached addon responses whose URL starts with `prefix`, e.g. after
-    /// the embedded addon's TMDB key or language changes.
-    pub fn purge_cached_responses(&self, prefix: &str) -> Result<usize> {
-        let escaped = prefix
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        self.with_db(|db| {
-            Ok(db.execute(
-                "DELETE FROM cache WHERE key LIKE ?1 || '%' ESCAPE '\\'",
-                [escaped],
-            )?)
-        })
+    /// The sync service's clock says `unix_secs` now: a change is stamped with that time where
+    /// this device's own clock is far off, or it would lose to an older one made elsewhere.
+    pub fn set_server_time(unix_secs: i64) {
+        db::set_server_time(unix_secs);
     }
     /// Delete the cached responses of one addon: keys are its base path, a resource, then (for
     /// an addon whose manifest URL has a query) that same query. Other addons on the same host,
@@ -213,56 +205,27 @@ impl Core {
             Ok(removed)
         })
     }
-    /// Embedded-addon revision (`?v=`) for a loopback registration of it.
-    fn local_revision(a: &Addon) -> Option<(u16, u64)> {
-        if a.manifest["id"] != LOCAL_ADDON_ID {
-            return None;
-        }
-        let url = local_history::local_manifest(&a.url).ok()?;
-        let revision = url
-            .query_pairs()
-            .find(|(key, _)| key == "v")
-            .and_then(|(_, v)| v.parse().ok())
-            .unwrap_or(0);
-        Some((url.port()?, revision))
+    /// Whether this is the metadata add-on that earlier versions of the app ran inside themselves,
+    /// on a port of this device. Nothing serves it any more and the port may be another app's by
+    /// now: such a registration only says where old history came from and is never asked.
+    fn is_embedded(a: &Addon) -> bool {
+        a.manifest["id"] == LOCAL_ADDON_ID
+            && url::Url::parse(&a.url).is_ok_and(|url| addon::is_loopback(&url))
     }
-    /// Installed addons that may be queried. Excludes embedded-addon
-    /// registrations not on the running port, and keeps only the newest
-    /// revision on that port, so retained history revisions never add
-    /// duplicate (or foreign) search, stream, subtitle or refresh targets.
+    /// Installed addons that may be queried.
     fn active(&self) -> Result<Vec<Addon>> {
-        let running = *self
-            .inner
-            .local_addon
-            .lock()
-            .map_err(|_| anyhow!("Addon state lock poisoned"))?;
-        let installed = self.installed()?;
-        let newest = installed
-            .iter()
-            .filter_map(Self::local_revision)
-            .filter(|(port, _)| match running {
-                LocalAddon::Running(current) => current == Some(*port),
-                LocalAddon::Unknown => true,
-            })
-            .map(|(_, revision)| revision)
-            .max();
-        let mut kept_local = false;
-        Ok(installed
-            .into_iter()
-            .filter(|a| match Self::local_revision(a) {
-                None => true,
-                Some((port, revision)) => {
-                    let running_port = match running {
-                        LocalAddon::Running(current) => current == Some(port),
-                        LocalAddon::Unknown => true,
-                    };
-                    // One registration per newest revision, first one wins.
-                    let keep = running_port && Some(revision) == newest && !kept_local;
-                    kept_local |= keep;
-                    keep
-                }
-            })
-            .collect())
+        let mut installed = self.installed()?;
+        installed.retain(|a| !Self::is_embedded(a));
+        Ok(installed)
+    }
+    /// The same without those a request leaves out (`skip`: manifest URLs).
+    fn active_for(&self, req: &Value) -> Result<Vec<Addon>> {
+        let skip: Vec<&str> = (req["skip"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        let mut active = self.active()?;
+        active.retain(|a| !skip.contains(&a.url.as_str()));
+        Ok(active)
     }
     fn get_addon(&self, url: &str) -> Result<Addon> {
         // This normalization does not grant consent; only an installed URL is accepted.
@@ -272,21 +235,15 @@ impl Core {
             .into_iter()
             .find(|a| a.url == url)
             .context("Addon is not installed")?;
-        if Self::local_revision(&found).is_none() {
-            return Ok(found);
-        }
-        // A retired embedded-addon revision is answered by the running one.
-        let active = self.active()?;
-        if active.iter().any(|a| a.url == found.url) {
-            return Ok(found);
-        }
-        active
-            .into_iter()
-            .find(|a| Self::local_revision(a).is_some())
-            .context("The embedded metadata addon is not running")
+        ensure!(
+            !Self::is_embedded(&found),
+            "The embedded metadata addon is not running"
+        );
+        Ok(found)
     }
     fn lane(&self, lane: Lane) -> &Semaphore {
         match lane {
+            Lane::Streams => &self.inner.stream_turns,
             Lane::Interactive => &self.inner.interactive,
             Lane::Background => &self.inner.background,
         }
@@ -307,7 +264,7 @@ impl Core {
         let Err(error) = &result else { return result };
         let Some(transient) = error
             .downcast_ref::<addon::Transient>()
-            .filter(|_| lane == Lane::Interactive)
+            .filter(|_| lane != Lane::Background)
         else {
             return result;
         };
@@ -380,15 +337,14 @@ impl Core {
                 )
                 .await
             }
-            "refresh_addons" => self.refresh().await,
+            "refresh_addons" => self.refresh(&request).await,
             "catalog" => self.catalog_request(&request).await,
             "meta" => self.meta_request(&request).await,
             "streams" => self.streams(&request).await,
             "streams_targets" => self.streams_targets(&request).await,
             "subtitles" => self.subtitles(&request).await,
             "subtitle_file" => self.subtitle_file(&request).await,
-            "search" => self.search(&request).await,
-            "search_targets" => self.search_targets(&request).await,
+            "search" => self.search(&request, |_| {}).await,
             // Everything else is local storage, history and recommendation work: synchronous
             // SQLite and CPU, run on the blocking pool so async workers stay free.
             _ => {
@@ -431,7 +387,6 @@ impl Core {
                 self.with_db(|db| db::cache_metas(db, &body, &kind, &addon))?;
                 Ok(json!({"indexed": body["metas"].as_array().map_or(0, Vec::len)}))
             }
-            "subtitle_cache" => self.inner.subtitles.stats(),
             "clear_subtitle_cache" => {
                 self.inner.subtitles.clear()?;
                 self.inner.subtitles.stats()
@@ -440,26 +395,10 @@ impl Core {
                 let items = self
                     .with_db(|db| db::library(db))?
                     .into_iter()
-                    .map(|m| m.value())
+                    .map(db::Media::into_value)
                     .collect::<Vec<_>>();
                 Ok(json!({"items":items}))
             }
-            "personal" => {
-                let limit = limit(&request)?;
-                let all = self.with_db(|db| db::personal_media(db))?;
-                let library = all
-                    .iter()
-                    .filter(|m| m.in_library())
-                    .map(|m| m.value())
-                    .collect::<Vec<_>>();
-                let recommendations = recommendations::recommend(&all, None, limit, false);
-                let collections = recommendations::collections(&all);
-                Ok(
-                    json!({"library":library,"recommendations":recommendations["metas"],
-                    "collections":collections["collections"],"needs_history":recommendations["needs_history"]}),
-                )
-            }
-            "migrate_local_history" => self.migrate_local_history(&request),
             "playback" => self.playback(&request),
             "playback_all" => self.playback_all(&request),
             "watched_videos" => self.watched_videos(&request),
@@ -473,9 +412,8 @@ impl Core {
                 Ok(json!({ "item": item.map(|m| m.value()) }))
             }
             "history" => self.history(&request),
-            "set_library" | "progress" | "mark_watched" | "mark_videos" | "feedback" | "forget" => {
-                self.mutate(&request)
-            }
+            "set_library" | "progress" | "mark_watched" | "mark_videos" | "feedback" | "leave"
+            | "forget" => self.mutate(&request),
             // Sync between a person's devices (the app's account): what changed here, and another's changes.
             "sync_changes" => self.with_db(|db| db::sync_changes(db, &request)),
             "sync_apply" => self.with_db(|db| db::sync_apply(db, &request)),
@@ -483,31 +421,20 @@ impl Core {
             "import_history" => self.with_db(|db| history_import::import_history(db, &request)),
             "recommendations" => Ok(recommendations::recommend(
                 &self.with_db(|db| db::personal_media(db))?,
-                None,
                 limit(&request)?,
                 request["exclude_liked"].as_bool().unwrap_or(false),
             )),
-            "similar" => {
+            // The other titles of one's collection, where its add-on names one.
+            "franchise" => {
                 let kind = text(&request, "type")?;
                 let id = text(&request, "id")?;
                 let addon = addon::normalize(text(&request, "addon_url")?, true)?;
                 let key = db::identity(kind, id, &addon);
-                let mut all = self.with_db(|db| db::personal_media(db))?;
-                if !all.iter().any(|m| m.key == key) {
-                    if let Some(seed) = self.with_db(|db| db::media_item(db, &key))? {
-                        all.push(seed);
-                    }
-                }
-                Ok(recommendations::recommend(
-                    &all,
-                    Some(&key),
-                    limit(&request)?,
-                    false,
-                ))
+                let found = self.with_db(|db| db::franchise(db, &key))?;
+                let (name, titles) = found.unwrap_or_default();
+                let metas: Vec<Value> = titles.into_iter().map(db::Media::into_value).collect();
+                Ok(json!({"name":name,"metas":metas}))
             }
-            "collections" => Ok(recommendations::collections(
-                &self.with_db(|db| db::personal_media(db))?,
-            )),
             "diagnostics" => self.diagnostics(),
             _ => bail!("Unknown operation"),
         }
@@ -536,9 +463,9 @@ impl Core {
         refreshed.manifest = manifest.into();
         Ok(refreshed.descriptor())
     }
-    async fn refresh(&self) -> Result<Value> {
+    async fn refresh(&self, req: &Value) -> Result<Value> {
         let mut jobs = JoinSet::new();
-        for (i, a) in self.active()?.into_iter().enumerate() {
+        for (i, a) in self.active_for(req)?.into_iter().enumerate() {
             let core = self.clone();
             jobs.spawn(async move {
                 let result = core.refresh_addon(&a).await;
@@ -582,31 +509,68 @@ impl Core {
             .context("Catalog not declared by addon")?;
         addon::validate_extras(catalog, extras)?;
         let url = addon::endpoint(&a.url, "catalog", kind, id, extras)?;
-        self.cached_resource(a, &url, kind, "metas", force, 900, Lane::Background)
+        self.cached_resource(a, &url, kind, Asked::Catalog, force, Lane::Background)
             .await
     }
+    /// A title's details, from its add-on; where that one was removed (or set up again, which
+    /// gives it another link) from any other that knows the id, else as they were stored.
     async fn meta_request(&self, req: &Value) -> Result<Value> {
-        let a = self.get_addon(text(req, "addon_url")?)?;
         let kind = text(req, "type")?;
         let id = text(req, "id")?;
-        ensure!(
-            a.supports("meta", kind, id),
-            "Addon does not support this metadata identity"
-        );
+        let own = self.get_addon(text(req, "addon_url")?);
+        let a = match own {
+            Ok(a) => {
+                ensure!(
+                    a.supports("meta", kind, id),
+                    "Addon does not support this metadata identity"
+                );
+                a
+            }
+            Err(gone) => {
+                let other = self
+                    .active()?
+                    .into_iter()
+                    .find(|a| a.names_ids("meta") && a.supports("meta", kind, id));
+                match other {
+                    Some(a) => a,
+                    None => return self.stored_details(req, kind, id, gone).await,
+                }
+            }
+        };
         let url = addon::endpoint(&a.url, "meta", kind, id, &Map::new())?;
         let force = boolean(req, "force", false)?;
-        self.cached_resource(&a, &url, kind, "meta", force, 21600, Lane::Interactive)
+        // Asked for many titles at once by something nobody waits for, they take no turn from
+        // the page that is being opened.
+        let lane = if boolean(req, "background", false)? {
+            Lane::Background
+        } else {
+            Lane::Interactive
+        };
+        self.cached_resource(&a, &url, kind, Asked::Details, force, lane)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
+    async fn stored_details(
+        &self,
+        req: &Value,
+        kind: &str,
+        id: &str,
+        gone: anyhow::Error,
+    ) -> Result<Value> {
+        let addon = addon::normalize(text(req, "addon_url")?, true)?;
+        let key = db::identity(kind, id, &addon);
+        let stored = self.db(move |_, db| db::media_item(db, &key)).await?;
+        match stored.filter(|m| m.meta["name"].is_string()) {
+            Some(m) => Ok(json!({"meta":m.meta,"cached":true,"stale":true})),
+            None => Err(gone),
+        }
+    }
     async fn cached_resource(
         &self,
         a: &Addon,
         url: &str,
         kind: &str,
-        field: &str,
+        asked: Asked,
         force: bool,
-        default_ttl: i64,
         lane: Lane,
     ) -> Result<Value> {
         let key = url.to_owned();
@@ -630,75 +594,82 @@ impl Core {
                 }
             }
         }
-        // A film's details hardly change: the ones kept are told at once and asked for again
-        // behind. A series' wait, for an episode may have come out since.
-        if let Some((v, _)) = cached
-            .as_ref()
-            .filter(|_| kind == "movie" && field == "meta" && !force)
-        {
-            let mut v = v.clone();
+        // Details kept from before are told, and asked for again behind. A film's hardly change:
+        // its own are told at once. A series' wait a moment, for an episode may have come out
+        // since; on a line that has gone silent the ones kept are better than none.
+        if let Some((mut v, _)) = cached.clone().filter(|_| asked == Asked::Details && !force) {
             v["cached"] = json!(true);
+            let film = kind == "movie";
+            let lane = if film { Lane::Background } else { lane };
             let (core, a, url) = (self.clone(), a.clone(), url.to_owned());
-            let (kind, field) = (kind.to_owned(), field.to_owned());
-            tokio::spawn(async move {
-                let ask = core.fetch_resource(
-                    &a,
-                    &url,
-                    &kind,
-                    &field,
-                    default_ttl,
-                    Lane::Background,
-                    cached,
-                );
-                let _ = core.single_flight(format!("resource:{url}"), ask).await;
+            let kind = kind.to_owned();
+            let newer = tokio::spawn(async move {
+                let ask = core.fetch_resource(&a, &url, &kind, asked, lane, cached);
+                core.single_flight(format!("resource:{url}"), ask).await
             });
-            return Ok(v);
+            if film {
+                return Ok(v);
+            }
+            return match tokio::time::timeout(DETAILS_PATIENCE, newer).await {
+                Ok(Ok(answer)) => answer.map(unshared),
+                _ => {
+                    v["stale"] = json!(true);
+                    Ok(v)
+                }
+            };
         }
         // Concurrent callers for the same URL (a Home row and its prefetch, two screens asking
         // for one title) share one network request and its stored result.
         self.single_flight(
             format!("resource:{url}"),
-            self.fetch_resource(a, url, kind, field, default_ttl, lane, cached),
+            self.fetch_resource(a, url, kind, asked, lane, cached),
         )
         .await
+        .map(unshared)
     }
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_resource(
         &self,
         a: &Addon,
         url: &str,
         kind: &str,
-        field: &str,
-        default_ttl: i64,
+        asked: Asked,
         lane: Lane,
         cached: Option<(Value, i64)>,
-    ) -> Result<Value> {
+    ) -> Result<Arc<Value>> {
+        let default_ttl = match asked {
+            Asked::Catalog => 900,
+            Asked::Details => 21600,
+        };
         let fetched = match self
             .fetch(url, a.allow_http, default_ttl, 86400, lane)
             .await
         {
             Ok(f) => f,
-            Err(e) => return stale_or_error(cached, e),
+            Err(e) => return stale_or_error(cached, e).map(Arc::new),
         };
         let mut body = fetched.body;
-        if field == "metas" {
-            if body.get("metas").is_none() {
+        if asked == Asked::Catalog {
+            // (Nothing found is an empty list, no list, or the null some serializers write.)
+            if body["metas"].is_null() {
                 body["metas"] = json!([]);
             }
             if !body["metas"].is_array() {
-                return stale_or_error(cached, anyhow!("Addon metas must be an array"));
+                return stale_or_error(cached, anyhow!("Addon metas must be an array"))
+                    .map(Arc::new);
             }
         } else if !body.get("meta").is_some_and(Value::is_object) {
-            return stale_or_error(cached, anyhow!("Addon did not return metadata"));
+            return stale_or_error(cached, anyhow!("Addon did not return metadata")).map(Arc::new);
         }
         // Preserve inline metadata streams in fresh responses, never in persistent caches.
         let has_inline_streams = db::contains_streams(&body);
-        let mut persistent_body = body.clone();
-        db::strip_streams(&mut persistent_body);
         let (key, kind, addon_url) = (url.to_owned(), kind.to_owned(), a.url.clone());
         let (persist, must_revalidate, ttl) =
             (fetched.persist, fetched.must_revalidate, fetched.ttl);
-        self.db(move |core, db| {
+        let mut body = self.db(move |core, db| {
+            let mut persistent = Cow::Borrowed(&body);
+            if has_inline_streams {
+                db::strip_streams(persistent.to_mut());
+            }
             if persist {
                 // Dropping inline streams would change exclusive playback semantics, and `no-cache`
                 // must never be served stale without revalidation. Keep only sanitized metadata index.
@@ -708,21 +679,22 @@ impl Core {
                     db.execute(
                         "INSERT INTO cache(key,body,expires,updated) VALUES(?1,?2,?3,?4)
                          ON CONFLICT(key) DO UPDATE SET body=excluded.body,expires=excluded.expires,updated=excluded.updated",
-                        params![key, persistent_body.to_string(), db::now() + ttl, db::now()],
+                        params![key, persistent.to_string(), db::now() + ttl, db::now()],
                     )?;
                 }
-                db::cache_metas(db, &persistent_body, &kind, &addon_url)?;
+                db::cache_metas(db, &persistent, &kind, &addon_url)?;
                 if core.prune_due() {
                     prune_cache(db)?;
                 }
             } else {
                 db.execute("DELETE FROM cache WHERE key=?1", [&key])?;
             }
-            Ok(())
+            drop(persistent);
+            Ok(body)
         })
         .await?;
         body["cached"] = json!(false);
-        Ok(body)
+        Ok(Arc::new(body))
     }
     /// Runs `work` once for every concurrent caller asking with the same `key`; callers that
     /// arrive while it runs get its answer. A finished answer is not kept: the next caller after
@@ -730,8 +702,8 @@ impl Core {
     async fn single_flight(
         &self,
         key: String,
-        work: impl std::future::Future<Output = Result<Value>>,
-    ) -> Result<Value> {
+        work: impl std::future::Future<Output = Result<Arc<Value>>>,
+    ) -> Result<Arc<Value>> {
         let flight: Flight = {
             let mut flights = self
                 .inner
@@ -755,16 +727,15 @@ impl Core {
         answer.map_err(|e| anyhow!(e))
     }
     /// Whether this stored response should also prune the cache: at most once per
-    /// `PRUNE_EVERY` stored responses and `PRUNE_INTERVAL`, the first one always.
+    /// `PRUNE_EVERY` stored responses and `PRUNE_INTERVAL`, and never while Home is loading its
+    /// first shelves, which would wait for it.
     fn prune_due(&self) -> bool {
         let Ok(mut state) = self.inner.prune.lock() else {
             return false;
         };
         state.writes = state.writes.saturating_add(1);
-        let due = match state.last {
-            None => true,
-            Some(last) => state.writes >= PRUNE_EVERY && last.elapsed() >= PRUNE_INTERVAL,
-        };
+        let last = *state.last.get_or_insert_with(Instant::now);
+        let due = state.writes >= PRUNE_EVERY && last.elapsed() >= PRUNE_INTERVAL;
         if due {
             state.writes = 0;
             state.last = Some(Instant::now());
@@ -810,7 +781,7 @@ impl Core {
             jobs.spawn(async move {
                 let result=core.stream_resource(&a,&url,force).await;
                 let group=match result {
-                    Ok(v)=>json!({"addon_url":a.url,"addon_name":a.name(),"streams":v}),
+                    Ok(v)=>json!({"addon_url":a.url,"addon_name":a.name(),"streams":unshared(v)}),
                     Err(e)=>json!({"addon_url":a.url,"addon_name":a.name(),"streams":[],"error":addon::redact(e.to_string())}),
                 };
                 (i,group)
@@ -818,7 +789,7 @@ impl Core {
         }
         Ok(json!({"groups":collect(&mut jobs).await?}))
     }
-    async fn stream_resource(&self, a: &Addon, url: &str, force: bool) -> Result<Value> {
+    async fn stream_resource(&self, a: &Addon, url: &str, force: bool) -> Result<Arc<Value>> {
         if !force {
             let mut cache = self
                 .inner
@@ -834,36 +805,29 @@ impl Core {
         self.single_flight(format!("streams:{url}"), self.fetch_streams(a, url))
             .await
     }
-    async fn fetch_streams(&self, a: &Addon, url: &str) -> Result<Value> {
-        let fetched = self
-            .fetch(url, a.allow_http, 60, 180, Lane::Interactive)
+    /// An add-on's list, kept for as long as it may be within the memory it is given.
+    async fn fetch_streams(&self, a: &Addon, url: &str) -> Result<Arc<Value>> {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let mut fetched = self
+            .fetch(url, a.allow_http, 60, 180, Lane::Streams)
             .await?;
-        let streams = fetched.body.get("streams").cloned().unwrap_or(json!([]));
+        // Nothing found: an empty list, no list, or null.
+        let streams = Some(fetched.body["streams"].take()).filter(|s| !s.is_null());
+        let streams = Arc::new(streams.unwrap_or_else(|| json!([])));
         ensure!(streams.is_array(), "Addon streams must be an array");
-        if fetched.persist && fetched.ttl > 0 {
+        if fetched.persist && fetched.ttl > 0 && fetched.size <= MAX_BYTES {
             let mut cache = self
                 .inner
                 .streams
                 .lock()
                 .map_err(|_| anyhow!("Stream lock poisoned"))?;
-            const MAX_BYTES: usize = 16 * 1024 * 1024;
-            let size = serde_json::to_vec(&streams)?.len();
             cache.retain(|_, (until, _, _)| *until > Instant::now());
-            if cache.len() >= 64
-                || cache.values().map(|(_, _, size)| size).sum::<usize>() + size > MAX_BYTES
-            {
+            let kept: usize = cache.values().map(|(_, _, size)| size).sum();
+            if cache.len() >= 64 || kept + fetched.size > MAX_BYTES {
                 cache.clear();
             }
-            if size <= MAX_BYTES {
-                cache.insert(
-                    url.to_owned(),
-                    (
-                        Instant::now() + Duration::from_secs(fetched.ttl as u64),
-                        streams.clone(),
-                        size,
-                    ),
-                );
-            }
+            let until = Instant::now() + Duration::from_secs(fetched.ttl as u64);
+            cache.insert(url.to_owned(), (until, streams.clone(), fetched.size));
         }
         Ok(streams)
     }
@@ -881,7 +845,7 @@ impl Core {
             let core = self.clone();
             jobs.spawn(async move {
                 let v=match core.fetch(&url,a.allow_http,0,0,Lane::Interactive).await {
-                    Ok(f)=>match f.body.get("subtitles") {
+                    Ok(f)=>match f.body.get("subtitles").filter(|v| !v.is_null()) {
                         None=>json!({"subtitles":[]}),
                         Some(v) if v.is_array()=>json!({"subtitles":v}),
                         _=>json!({"subtitles":[],"error":"Addon subtitles must be an array","addon_url":a.url}),
@@ -906,14 +870,14 @@ impl Core {
         Ok(json!({"subtitles":subtitles,"errors":errors}))
     }
     /// The catalogs one search queries: bounded per addon and overall, with the
-    /// request extras validated once. Shared by `search_targets` and `search`.
+    /// request extras validated once.
     fn search_plan(&self, req: &Value) -> Result<Vec<SearchTarget>> {
         let query = text(req, "query")?.trim();
         ensure!(!query.is_empty(), "Search query is empty");
         let mut base = extras(req)?;
         base.insert("search".into(), json!(query));
         let mut plan = Vec::new();
-        'addons: for a in self.active()? {
+        'addons: for a in self.active_for(req)? {
             // One immutable copy per addon: the manifest is large and untrusted.
             let addon = Arc::new(a);
             let mut catalogs = 0;
@@ -944,24 +908,10 @@ impl Core {
         }
         Ok(plan)
     }
-    /// Non-network search plan: exactly the catalogs `search` would query, so the
-    /// UI can fan out per catalog and stream results as each addon answers.
-    async fn search_targets(&self, req: &Value) -> Result<Value> {
-        let targets = self
-            .search_plan(req)?
-            .into_iter()
-            .map(|t| {
-                json!({
-                    "addon_name": t.addon.name(),
-                    "addon_url": t.addon.url,
-                    "catalog_id": t.id,
-                    "type": t.kind,
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok(json!({"targets":targets}))
-    }
-    async fn search(&self, req: &Value) -> Result<Value> {
+    /// Asks every add-on with a searchable catalogue at once; `each` hears of every answer as it
+    /// comes, so that one slow add-on holds nobody else's titles back. Dropping the future drops
+    /// the requests. (`skip`: manifest URLs that are not asked.)
+    pub async fn search(&self, req: &Value, each: impl Fn(&Value)) -> Result<Value> {
         let mut jobs = JoinSet::new();
         for (i, target) in self.search_plan(req)?.into_iter().enumerate() {
             let core = self.clone();
@@ -970,9 +920,9 @@ impl Core {
                 let result=core.catalog(&a,&kind,&id,&extra,false).await;
                 let mut group=json!({"addon_name":a.name(),"addon_url":a.url,"catalog_id":id,"type":kind,"metas":[]});
                 match result {
-                    Ok(v)=>{
-                        group["metas"]=v["metas"].clone();
-                        group["cached"]=v["cached"].clone();
+                    Ok(mut v)=>{
+                        group["metas"]=v["metas"].take();
+                        group["cached"]=v["cached"].take();
                         if let Some(e)=v.get("error") {group["error"]=e.clone();}
                         if let Some(stale)=v.get("stale") {group["stale"]=stale.clone();}
                     },
@@ -981,43 +931,15 @@ impl Core {
                 (i,group)
             });
         }
-        Ok(json!({"groups":collect(&mut jobs).await?}))
-    }
-    fn migrate_local_history(&self, req: &Value) -> Result<Value> {
-        let from = addon::normalize(text(req, "from_addon_url")?, true)?;
-        let to = addon::normalize(text(req, "addon_url")?, true)?;
-        local_history::local_manifest(&from)?;
-        local_history::local_manifest(&to)?;
-        let destination = self.get_addon(&to)?;
-        ensure!(
-            destination.manifest["id"] == "com.aio.metadata.rs",
-            "Not the embedded metadata addon"
-        );
-        if let Some(source) = self.installed()?.iter().find(|addon| addon.url == from) {
-            ensure!(
-                source.manifest["id"] == "com.aio.metadata.rs",
-                "Not the embedded metadata addon"
-            );
+        let mut groups = Vec::new();
+        while let Some(done) = jobs.join_next().await {
+            let (i, group): (usize, Value) = done.context("Addon worker failed")?;
+            each(&group);
+            groups.push((i, group));
         }
-        let kind = text(req, "type")?;
-        let id = text(req, "id")?;
-        ensure!(
-            destination.supports("meta", kind, id),
-            "Unsupported history identity"
-        );
-        let meta = req.get("meta").context("Metadata is required")?;
-        self.with_db(|db| {
-            let generation: Option<String> = db
-                .query_row("SELECT generation FROM addons WHERE url=?1", [&to], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            ensure!(
-                generation.as_deref() == Some(destination.generation.as_str()),
-                "Addon changed or was removed during history migration"
-            );
-            local_history::migrate(db, kind, id, &from, &to, meta)
-        })
+        groups.sort_by_key(|(i, _)| *i);
+        let groups: Vec<Value> = groups.into_iter().map(|(_, group)| group).collect();
+        Ok(json!({"groups":groups}))
     }
     fn playback(&self, req: &Value) -> Result<Value> {
         let kind = text(req, "type")?;
@@ -1026,13 +948,12 @@ impl Core {
         let video = text(req, "video_id")?;
         let key = db::identity(kind, id, &addon);
         self.with_db(|db| {
-            let state: Option<(i64, i64, i64, bool)> = db.query_row(
-                "SELECT position_ms,duration_ms,watched_ms,watched FROM playback WHERE media_key=?1 AND video_id=?2",
+            let state = db.query_row(
+                &format!("SELECT {} FROM playback WHERE media_key=?1 AND video_id=?2",db::VIDEO_COLUMNS),
                 params![key,video],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                db::video_value,
             ).optional()?;
-            let (position,duration,watched_ms,watched) = state.unwrap_or((0,0,0,false));
-            Ok(json!({"video_id":video,"position_ms":position,"duration_ms":duration,"watched_ms":watched_ms,"watched":watched}))
+            Ok(state.unwrap_or_else(|| json!({"video_id":video,"position_ms":0,"duration_ms":0,"watched_ms":0,"watched":false,"again":false})))
         })
     }
     /// All per-episode playback entries for one title (scoped by addon_url when provided).
@@ -1048,32 +969,23 @@ impl Core {
             None => None,
         };
         self.with_db(|db| {
-            let map_row = |r: &rusqlite::Row<'_>| {
-                Ok(json!({
-                    "video_id": r.get::<_, String>(0)?,
-                    "position_ms": r.get::<_, i64>(1)?,
-                    "duration_ms": r.get::<_, i64>(2)?,
-                    "watched_ms": r.get::<_, i64>(3)?,
-                    "watched": r.get::<_, i64>(4)? != 0,
-                }))
-            };
+            let columns = db::VIDEO_COLUMNS;
             let entries = if let Some(key) = scoped_key {
-                let mut q = db.prepare_cached(
-                    "SELECT video_id, position_ms, duration_ms, watched_ms, watched
-                     FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0)",
-                )?;
+                let mut q = db.prepare_cached(&format!(
+                    "SELECT {columns} FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0)",
+                ))?;
                 let rows = q
-                    .query_map([key], map_row)?
+                    .query_map([key], db::video_value)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             } else {
-                let mut q = db.prepare_cached(
-                    "SELECT p.video_id, p.position_ms, p.duration_ms, p.watched_ms, p.watched
-                     FROM playback p JOIN media m ON m.key=p.media_key
-                     WHERE m.type=?1 AND m.raw_id=?2 AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0)",
-                )?;
+                let mut q = db.prepare_cached(&format!(
+                    "SELECT {columns} FROM playback
+                     WHERE media_key IN (SELECT key FROM media WHERE type=?1 AND raw_id=?2)
+                       AND (watched<>0 OR position_ms>0 OR watched_ms>0)",
+                ))?;
                 let rows = q
-                    .query_map(params![kind, id], map_row)?
+                    .query_map(params![kind, id], db::video_value)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
@@ -1117,40 +1029,16 @@ impl Core {
     /// Everything watched or started, latest first, with when it was last seen (unix seconds).
     fn history(&self, req: &Value) -> Result<Value> {
         let limit = req["limit"].as_u64().unwrap_or(600).clamp(1, 2000) as i64;
-        self.with_db(|db| {
-            let mut q = db.prepare_cached(
-                "SELECT m.type,m.raw_id,m.addon_url,m.meta,m.watched,m.position_ms,m.duration_ms,m.video_id,m.saved,m.liked,
-                        COALESCE((SELECT MAX(p.updated) FROM playback p WHERE p.media_key=m.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0)),m.updated) AS seen
-                 FROM media m
-                 WHERE m.watched<>0 OR m.position_ms>0 OR m.watched_ms>0
-                    OR EXISTS (SELECT 1 FROM playback p WHERE p.media_key=m.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0))
-                 ORDER BY seen DESC LIMIT ?1",
-            )?;
-            let rows = q.query_map([limit], |r| {
-                let mut meta: Value =
-                    serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!({}));
-                if !meta.is_object() {
-                    meta = json!({});
-                }
-                if let Some(o) = meta.as_object_mut() {
-                    o.insert("type".into(), json!(r.get::<_, String>(0)?));
-                    o.insert("id".into(), json!(r.get::<_, String>(1)?));
-                    o.insert("addon_url".into(), json!(r.get::<_, String>(2)?));
-                    o.insert("watched".into(), json!(r.get::<_, i64>(4)? != 0));
-                    o.insert("position_ms".into(), json!(r.get::<_, i64>(5)?));
-                    o.insert("duration_ms".into(), json!(r.get::<_, i64>(6)?));
-                    if let Some(v) = r.get::<_, Option<String>>(7)? {
-                        o.insert("video_id".into(), json!(v));
-                    }
-                    o.insert("library".into(), json!(r.get::<_, i64>(8)? != 0));
-                    o.insert("liked".into(), json!(r.get::<_, i64>(9)?));
-                    o.insert("seen".into(), json!(r.get::<_, i64>(10)?));
-                }
-                Ok(meta)
-            })?;
-            // A row that can't be read is left out, not the whole history.
-            Ok(json!({ "items": rows.filter_map(rusqlite::Result::ok).collect::<Vec<_>>() }))
-        })
+        let rows = self.with_db(|db| db::history(db, limit))?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|(media, seen)| {
+                let mut item = media.into_value();
+                item["seen"] = json!(seen);
+                item
+            })
+            .collect();
+        Ok(json!({ "items": items }))
     }
     fn mutate(&self, req: &Value) -> Result<Value> {
         let op = text(req, "op")?;
@@ -1170,41 +1058,50 @@ impl Core {
                 .optional()?;
             let had_history=db::title_state(&tx,&key)?.0;
             let ts = db::change_time(db::last_change(&tx,&key)?).max(deleted_at.map_or(0, |t| t.saturating_add(1)));
+            // Each half of a title that changes (its marks, or the place in it) is stamped by
+            // itself: the other one keeps its time, and wins or loses on another device by that.
+            db::settle_times(&tx,&key)?;
             let mut kept=false;
             match op {
                 "set_library"=>{
-                    tx.execute("UPDATE media SET saved=?2,updated=?3 WHERE key=?1",params![key,boolean(req,"saved",false)?,ts])?;
+                    tx.execute("UPDATE media SET saved=?2,updated=?3,marks_at=?3 WHERE key=?1",params![key,boolean(req,"saved",false)?,ts])?;
                 },
                 "mark_watched"=>{
                     let watched=boolean(req,"watched",true)?;
-                    tx.execute("UPDATE media SET watched=?2,updated=?3 WHERE key=?1",params![key,watched,ts])?;
                     if !watched {
                         // A film watched through is unmarked to watch again: timestamp the reset so
                         // other devices receive the unmark in sync_changes.
-                        tx.execute("UPDATE playback SET watched=0,watched_ms=0,updated=?3 WHERE media_key=?1 AND video_id=?2",params![key,id,ts])?;
-                        tx.execute("UPDATE media SET watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1) WHERE key=?1",params![key])?;
+                        unmark_video(&tx,&key,id,ts,false)?;
+                        // (A mark without a time is from when four fifths were enough for one.)
+                        tx.execute(
+                            "UPDATE media SET place_at=?2,position_ms=CASE WHEN duration_ms>0
+                               AND position_ms*10>=duration_ms*(CASE WHEN watched_at IS NULL THEN 8 ELSE 9 END) THEN 0 ELSE position_ms END,
+                               watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1) WHERE key=?1",
+                            params![key,ts],
+                        )?;
                     }
+                    tx.execute("UPDATE media SET watched=?2,updated=?3,marks_at=?3,watched_at=?3 WHERE key=?1",params![key,watched,ts])?;
                 },
                 "mark_videos"=>{
                     // Episodes you say you watched (or not), without touching where you are.
                     let watched=boolean(req,"watched",true)?;
                     let videos=req["video_ids"].as_array().context("video_ids must be an array")?;
-                    ensure!(videos.len()<=2000,"Too many videos");
+                    ensure!(videos.len()<=MAX_VIDEOS,"Too many videos");
                     for v in videos {
                         let v=v.as_str().filter(|v| !v.is_empty() && v.len()<=512).context("Invalid video id")?;
                         if watched {
-                            tx.execute(
-                                "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,watched) VALUES(?1,?2,0,0,0,?3,1)
-                                 ON CONFLICT(media_key,video_id) DO UPDATE SET watched=1,updated=excluded.updated",
-                                params![key,v,ts],
-                            )?;
+                            tx.prepare_cached(
+                                "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,watched,mark_at,place_at) VALUES(?1,?2,0,0,0,?3,1,?3,0)
+                                 ON CONFLICT(media_key,video_id) DO UPDATE SET watched=1,mark_at=excluded.mark_at,
+                                   place_at=COALESCE(playback.place_at,playback.updated),updated=excluded.updated",
+                            )?.execute(params![key,v,ts])?;
                         } else {
-                            // Keep a timestamped cleared row so sync_changes propagates episode unmarks to other devices.
-                            tx.execute(
-                                "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,watched) VALUES(?1,?2,0,0,0,?3,0)
-                                 ON CONFLICT(media_key,video_id) DO UPDATE SET watched=0,watched_ms=0,updated=excluded.updated",
-                                params![key,v,ts],
-                            )?;
+                            unmark_video(&tx,&key,v,ts,true)?;
+                            // The episode the title stands at: at its end it starts over.
+                            tx.prepare_cached(
+                                "UPDATE media SET position_ms=0,place_at=?3 WHERE key=?1 AND video_id=?2 AND position_ms>0
+                                   AND EXISTS (SELECT 1 FROM playback WHERE media_key=?1 AND video_id=?2 AND position_ms=0)",
+                            )?.execute(params![key,v,ts])?;
                         }
                     }
                     // The title's measured total follows its episodes.
@@ -1215,9 +1112,23 @@ impl Core {
                     // marks go. The cleared rows are newer than what they replace, so sync_changes
                     // carries the clearing to other devices.
                     kept=true;
-                    tx.execute("UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,watched=0,updated=?2 WHERE media_key=?1",params![key,ts])?;
+                    tx.execute("UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,watched=0,updated=?2,mark_at=?2,place_at=?2 WHERE media_key=?1",params![key,ts])?;
                     tx.execute(
-                        "UPDATE media SET watched=0,position_ms=0,duration_ms=0,watched_ms=0,video_id=NULL,updated=?2 WHERE key=?1",
+                        "UPDATE media SET watched=0,position_ms=0,duration_ms=0,watched_ms=0,video_id=NULL,updated=?2,marks_at=?2,place_at=?2,watched_at=?2 WHERE key=?1",
+                        params![key,ts],
+                    )?;
+                },
+                "leave"=>{
+                    // Off Continue watching: the place in what is under way goes, and nothing else.
+                    // What was watched stays watched, the film itself too.
+                    tx.execute(
+                        "UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,mark_at=COALESCE(mark_at,updated),place_at=?2,updated=?2
+                         WHERE media_key=?1 AND video_id=(SELECT COALESCE(video_id,raw_id) FROM media WHERE key=?1)",
+                        params![key,ts],
+                    )?;
+                    tx.execute(
+                        "UPDATE media SET position_ms=0,duration_ms=0,updated=?2,place_at=?2,
+                           watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1) WHERE key=?1",
                         params![key,ts],
                     )?;
                 },
@@ -1234,7 +1145,7 @@ impl Core {
                 "feedback"=>{
                     let value=req["value"].as_i64().context("Feedback value must be -1, 0, or 1")?;
                     ensure!((-1..=1).contains(&value),"Feedback value must be -1, 0, or 1");
-                    tx.execute("UPDATE media SET liked=?2,updated=?3 WHERE key=?1",params![key,value,ts])?;
+                    tx.execute("UPDATE media SET liked=?2,updated=?3,marks_at=?3 WHERE key=?1",params![key,value,ts])?;
                 },
                 "progress"=>{
                     let position=nonnegative(req,"position_ms",None)?;
@@ -1244,16 +1155,28 @@ impl Core {
                     // so a film watched over several sessions adds up.
                     let added=nonnegative(req,"watched_add_ms",Some(0))?;
                     let video=if req.get("video_id").is_some() { text(req,"video_id")? } else { id };
+                    // Where the credits begin, when somebody knows: the video is over from there.
+                    let credits=nonnegative(req,"credits_ms",Some(0))?;
+                    let over_from=(credits*2>=duration && credits<duration).then_some(credits).filter(|c| *c>0);
+                    let position=if over_from.is_some_and(|c| position>=c) { duration } else { position };
+                    let known:i64=tx.query_row(
+                        "SELECT duration_ms FROM playback WHERE media_key=?1 AND video_id=?2",
+                        params![key,video],|r|r.get(0)).optional()?.unwrap_or(0);
+                    if duration>0 && duration<=CLIP_MS && known>=duration*CLIP_OF {
+                        tx.commit()?;
+                        return Ok(json!({"ignored":true}));
+                    }
                     // A report with position 0 / unknown duration (a player that has not loaded yet)
                     // must not erase a stored non-zero value; only an explicit `reset` may.
                     let reset=boolean(req,"reset",false)?;
                     // Cumulative measured playback per video, never inferred from seeking.
                     tx.execute(
-                        "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated) VALUES(?1,?2,?3,?4,?5,?6)
+                        "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,mark_at,place_at) VALUES(?1,?2,?3,?4,?5,?6,0,?6)
                          ON CONFLICT(media_key,video_id) DO UPDATE SET
                          position_ms=CASE WHEN excluded.position_ms=0 AND NOT ?7 THEN playback.position_ms ELSE excluded.position_ms END,
                          duration_ms=CASE WHEN excluded.duration_ms=0 AND NOT ?7 THEN playback.duration_ms ELSE excluded.duration_ms END,
-                         watched_ms=MAX(playback.watched_ms,excluded.watched_ms),updated=excluded.updated",
+                         watched_ms=MAX(playback.watched_ms,excluded.watched_ms),
+                         mark_at=COALESCE(playback.mark_at,playback.updated),place_at=excluded.place_at,updated=excluded.updated",
                         params![key,video,position,duration,watched,ts,reset],
                     )?;
                     let (position,duration):(i64,i64)=tx.query_row(
@@ -1265,18 +1188,23 @@ impl Core {
                             params![key,video,added,duration],
                         )?;
                     }
-                    // Use retained measured time, including when the incoming report omits
-                    // it or comes from a fresh player session with a smaller counter.
+                    // Watched is: at its end (its credits, or nine tenths of it), with four fifths of
+                    // what comes before that really played, never jumped over. Use retained measured
+                    // time, including when the incoming report omits it or comes from a fresh player
+                    // session with a smaller counter.
                     tx.execute(
-                        "UPDATE playback SET watched=MAX(watched,duration_ms>0 AND watched_ms*5>=duration_ms*4 AND position_ms*5>=duration_ms*4)
-                         WHERE media_key=?1 AND video_id=?2", params![key,video],
+                        "UPDATE playback SET watched=1,mark_at=?4 WHERE media_key=?1 AND video_id=?2 AND watched=0
+                           AND duration_ms>0 AND watched_ms*5>=COALESCE(?3,duration_ms)*4 AND position_ms*10>=duration_ms*9",
+                        params![key,video,over_from,ts],
                     )?;
                     let total:i64=tx.query_row("SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1",[&key],|r|r.get(0))?;
-                    let auto=kind=="movie" && tx.query_row("SELECT watched FROM playback WHERE media_key=?1 AND video_id=?2",params![key,video],|r|r.get::<_,bool>(0))?;
                     tx.execute(
-                        "UPDATE media SET position_ms=?2,duration_ms=?3,watched_ms=?4,video_id=?5,watched=MAX(watched,?6),updated=?7 WHERE key=?1",
-                        params![key,position,duration,total,video,auto,ts],
+                        "UPDATE media SET position_ms=?2,duration_ms=?3,watched_ms=?4,video_id=?5,updated=?6,place_at=?6 WHERE key=?1",
+                        params![key,position,duration,total,video,ts],
                     )?;
+                    if kind=="movie" && tx.query_row("SELECT watched FROM playback WHERE media_key=?1 AND video_id=?2",params![key,video],|r|r.get::<_,bool>(0))? {
+                        tx.execute("UPDATE media SET watched=1,watched_at=?2,marks_at=?2 WHERE key=?1 AND watched=0",params![key,ts])?;
+                    }
                 },
                 _=>unreachable!(),
             }
@@ -1285,6 +1213,9 @@ impl Core {
             }
             tx.commit()?;
             if op=="forget" { return Ok(json!({"forgotten":key,"kept":kept,"updated":ts})); }
+            // The player reports every ten seconds and reads no answer: a series' whole episode
+            // list is not parsed and copied for it.
+            if boolean(req,"quiet",false)? { return Ok(json!({"updated":ts})); }
             let item=db::media_item(db,&key)?.context("History item missing")?;
             Ok(json!({"item":item.value()}))
         })
@@ -1297,8 +1228,8 @@ impl Core {
             Ok(json!({
                 "schema_version":3,"addons":count("addons")?,"cache_entries":count("cache")?,
                 "items":count("media")?,"playback_entries":count("playback")?,
-                "network_concurrency":INTERACTIVE_REQUESTS+BACKGROUND_REQUESTS,
-                "network_lanes":{"interactive":INTERACTIVE_REQUESTS,"background":BACKGROUND_REQUESTS},
+                "network_concurrency":STREAM_REQUESTS+INTERACTIVE_REQUESTS+BACKGROUND_REQUESTS,
+                "network_lanes":{"streams":STREAM_REQUESTS,"interactive":INTERACTIVE_REQUESTS,"background":BACKGROUND_REQUESTS},
                 "stream_urls_persisted":false
             }))
         })?;
@@ -1358,15 +1289,31 @@ impl Core {
         let (bytes, existing_path, cacheable, expiry, used_http, cues, ass) = match cached {
             Some((bytes, path, cues, ass)) => (bytes, Some(path), true, None, false, cues, ass),
             None => {
-                let (bytes, cacheable, expiry, used_http) =
-                    self.download_subtitle(&url, allow_http).await?;
+                let (bytes, path, cacheable, expiry, used_http) = match self
+                    .download_subtitle(&url, allow_http)
+                    .await
+                {
+                    Ok((bytes, cacheable, expiry, http)) => (bytes, None, cacheable, expiry, http),
+                    // Out of reach (a flight, the server down): the copy kept from before,
+                    // such as the one fetched along with a download, however old it is.
+                    Err(error) => match self.inner.subtitles.read_stale(&url, allow_http) {
+                        Some((bytes, path)) => (bytes, Some(path), true, None, false),
+                        None => return Err(error),
+                    },
+                };
                 let lang = lang.clone();
                 blocking(move || {
+                    // Kept as Unicode when its declared language told how to read it: the player
+                    // that opens the file only has the bytes to go by.
+                    let bytes = match subtitle::recoded(&bytes, lang.as_deref()) {
+                        Some(text) if path.is_none() => text.into_bytes(),
+                        _ => bytes,
+                    };
                     if subtitle::is_ass(&bytes) {
-                        Ok((bytes, None, cacheable, expiry, used_http, Vec::new(), true))
+                        Ok((bytes, path, cacheable, expiry, used_http, Vec::new(), true))
                     } else {
                         let cues = subtitle::parse_for_lang(&bytes, lang.as_deref())?;
-                        Ok((bytes, None, cacheable, expiry, used_http, cues, false))
+                        Ok((bytes, path, cacheable, expiry, used_http, cues, false))
                     }
                 })
                 .await?
@@ -1629,21 +1576,29 @@ fn subtitle_freshness(
     });
     (may_store, deadline)
 }
+/// Titles only the catalogues know that are kept, for Picks and Search.
+const MAX_TITLES: i64 = 10_000;
 /// Keeps at most 500 resource responses, 64 MiB of raw cache bodies and 10k catalog rows.
 /// One transaction, so a crash never leaves the three limits half applied.
 fn prune_cache(db: &mut rusqlite::Connection) -> Result<()> {
+    // Counted from an index first: a store within its limits is not read at all.
+    let titles: i64 = db.query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))?;
     let tx = db.transaction()?;
     tx.execute("DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY updated DESC,key LIMIT -1 OFFSET 500)",[])?;
     tx.execute("DELETE FROM cache WHERE key IN (
         SELECT key FROM (SELECT key,SUM(octet_length(body)) OVER (ORDER BY updated DESC,key) AS bytes FROM cache)
         WHERE bytes>67108864)",[])?;
+    if titles <= MAX_TITLES + MAX_TITLES / 20 {
+        tx.commit()?;
+        return Ok(());
+    }
     // Saved/history/feedback/episode-activity rows are never removed by catalog eviction.
     tx.execute("DELETE FROM media WHERE saved=0 AND watched=0 AND position_ms=0 AND watched_ms=0 AND liked=0
         AND NOT EXISTS (SELECT 1 FROM playback p WHERE p.media_key=media.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0))
         AND key IN (
         SELECT key FROM media WHERE saved=0 AND watched=0 AND position_ms=0 AND watched_ms=0 AND liked=0
         AND NOT EXISTS (SELECT 1 FROM playback p WHERE p.media_key=media.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0))
-        ORDER BY updated DESC,key LIMIT -1 OFFSET 10000)",[])?;
+        ORDER BY updated DESC,key LIMIT -1 OFFSET ?1)",[MAX_TITLES])?;
     tx.commit()?;
     Ok(())
 }
@@ -1686,6 +1641,10 @@ fn describe_http_error(e: &reqwest::Error) -> &'static str {
     } else {
         "request failed"
     }
+}
+/// An answer for one asker: its own when nobody else holds it, else a copy.
+fn unshared(answer: Arc<Value>) -> Value {
+    Arc::try_unwrap(answer).unwrap_or_else(|shared| (*shared).clone())
 }
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     let s = v
@@ -1737,6 +1696,32 @@ fn read_installed(db: &rusqlite::Connection) -> Result<Vec<Addon>> {
     Ok(addons)
 }
 
+/// A video is not watched after all: its measured time goes, and so does the place in it where
+/// that was its end (it is unmarked to be watched again). `keep`: leave a dated record where
+/// there was none, so that the unmark reaches the other devices.
+fn unmark_video(
+    tx: &rusqlite::Connection,
+    key: &str,
+    video: &str,
+    ts: i64,
+    keep: bool,
+) -> Result<()> {
+    if keep {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,watched,mark_at,place_at)
+             VALUES(?1,?2,0,0,0,?3,0,?3,0)",
+        )?
+        .execute(params![key, video, ts])?;
+    }
+    // (A mark without a time is from when four fifths were enough for one.)
+    tx.prepare_cached(
+        "UPDATE playback SET position_ms=CASE WHEN duration_ms>0
+             AND position_ms*10>=duration_ms*(CASE WHEN mark_at IS NULL THEN 8 ELSE 9 END) THEN 0 ELSE position_ms END,
+           watched=0,watched_ms=0,mark_at=?3,place_at=?3,updated=?3 WHERE media_key=?1 AND video_id=?2",
+    )?
+    .execute(params![key, video, ts])?;
+    Ok(())
+}
 fn nonnegative(v: &Value, key: &str, default: Option<i64>) -> Result<i64> {
     let n = v
         .get(key)

@@ -119,10 +119,8 @@ async fn redirect_works_and_no_store_is_never_cached() {
         assert!(result["cache_path"].is_null());
     }
     assert_eq!(hits.load(Ordering::Relaxed), 4);
-    assert_eq!(
-        core.execute(json!({"op":"subtitle_cache"})).await.unwrap()["files"],
-        0
-    );
+    let kept = std::fs::read_dir(data.0.join("subtitles")).map_or(0, |d| d.count());
+    assert_eq!(kept, 0);
 }
 
 #[tokio::test]
@@ -321,4 +319,30 @@ async fn unwritable_cache_still_returns_the_subtitle() {
     assert_eq!(result["count"], 1);
     assert_eq!(result["cues"][0]["text"], "Hello");
     assert!(result["cache_path"].is_null());
+}
+
+/// Kept from an earlier day, a subtitle is there when nothing answers any more.
+#[tokio::test]
+async fn a_kept_subtitle_is_used_when_the_server_is_out_of_reach() {
+    let up = Arc::new(AtomicUsize::new(1));
+    let alive = up.clone();
+    let server = Server::new(move |_| Reply {
+        status: if alive.load(Ordering::Relaxed) == 1 {
+            200
+        } else {
+            500
+        },
+        headers: "Cache-Control: max-age=0\r\n",
+        body: SRT,
+    });
+    let data = Data::new();
+    let core = data.core();
+    let ask = json!({"op":"subtitle_file", "url":server.url("/film.srt")});
+    let first = core.execute(ask.clone()).await.unwrap();
+    up.store(0, Ordering::Relaxed);
+    let later = core.execute(ask).await.unwrap();
+    assert_eq!(later["count"], 1);
+    assert_eq!(later["cache_path"], first["cache_path"]);
+    let other = json!({"op":"subtitle_file", "url":server.url("/other.srt")});
+    assert!(core.execute(other).await.is_err());
 }

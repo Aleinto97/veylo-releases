@@ -202,6 +202,23 @@ pub(crate) fn decode_bytes_for_lang(bytes: &[u8], lang: Option<&str>) -> String 
     text
 }
 
+/// A document in the old Windows code page of its declared language, as Unicode text; None for
+/// one that is Unicode already, or whose language says nothing about the page. (Then the player
+/// reads the bytes: it goes by them alone, and knows more scripts than are listed here.)
+pub(crate) fn recoded(bytes: &[u8], lang: Option<&str>) -> Option<String> {
+    let lang = lang.filter(|l| !pages_for_lang(l).is_empty())?;
+    let marked = [&[0xFF, 0xFE][..], &[0xFE, 0xFF], &[0xEF, 0xBB, 0xBF]];
+    if marked.iter().any(|m| bytes.starts_with(m))
+        || bomless_utf16(bytes).is_some()
+        || std::str::from_utf8(bytes).is_ok()
+        || damaged_utf8(bytes).is_some()
+    {
+        return None;
+    }
+    let page = legacy_page(bytes, Some(lang));
+    Some(bytes.iter().map(|&byte| page.decode(byte)).collect())
+}
+
 /// `bytes` as UTF-8 when nearly all of it is: a few stray bytes (a Latin-1
 /// credit line in a merged file, a file cut short) must not turn every other
 /// accent into rubbish. A stray byte reads as Windows-1252. The
@@ -1034,5 +1051,26 @@ mod tests {
         }
         let cues = parse(input.as_bytes()).expect("many cues");
         assert_eq!(cues.len(), MAX_CUES);
+    }
+}
+
+#[cfg(test)]
+mod recoding_tests {
+    use super::recoded;
+
+    #[test]
+    fn a_file_in_its_languages_old_page_becomes_unicode_once() {
+        // "diyeceğimi sanıyordum" in Windows-1254.
+        let turkish = b"diyece\xF0imi san\xFDyordum";
+        assert_eq!(
+            recoded(turkish, Some("tur")).as_deref(),
+            Some("diyeceğimi sanıyordum")
+        );
+        // Without a language, or with one that says nothing about the page, the bytes stay.
+        assert_eq!(recoded(turkish, None), None);
+        assert_eq!(recoded(turkish, Some("eng")), None);
+        // Unicode stays what it is.
+        assert_eq!(recoded("diyeceğimi".as_bytes(), Some("tur")), None);
+        assert_eq!(recoded(b"\xFF\xFEa\0b\0", Some("tur")), None);
     }
 }

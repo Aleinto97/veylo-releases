@@ -1,6 +1,6 @@
 use crate::db::Media;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 // Explainable local content ranking, never cross-namespace inference.
 fn raw_terms(meta: &Value, fields: &[&str]) -> Vec<String> {
@@ -66,16 +66,14 @@ fn affinity_score(a: &Features, b: &Features, same: bool) -> f64 {
         score * 0.5
     }
 }
-fn reason(candidate: &Media, a: &Features, seed: &Media, b: &Features, similar: bool) -> String {
+fn reason(candidate: &Media, a: &Features, seed: &Media, b: &Features) -> String {
     let title = seed.meta["name"]
         .as_str()
         .filter(|name| !name.trim().is_empty());
     let basis = title.map(|name| {
-        if similar {
-            format!("Similar to {name}")
-        } else if seed.liked > 0 {
+        if seed.liked > 0 {
             format!("Because you liked {name}")
-        } else if seed.watched || seed.watched_ms >= 60_000 {
+        } else if seed.is_seen() {
             format!("Because you watched {name}")
         } else {
             format!("Because you saved {name}")
@@ -109,18 +107,9 @@ fn reason(candidate: &Media, a: &Features, seed: &Media, b: &Features, similar: 
     }
 }
 fn positive(m: &Media) -> bool {
-    m.liked > 0 || m.saved || m.watched || m.watched_ms >= 60_000
+    m.liked > 0 || m.saved || m.is_seen()
 }
-pub(crate) fn recommend(
-    all: &[Media],
-    similar_key: Option<&str>,
-    limit: usize,
-    exclude_liked: bool,
-) -> Value {
-    let similar = similar_key.and_then(|key| all.iter().position(|m| m.key == key));
-    if similar_key.is_some() && similar.is_none() {
-        return json!({"metas":[],"needs_history":false,"missing_metadata":true});
-    }
+pub(crate) fn recommend(all: &[Media], limit: usize, exclude_liked: bool) -> Value {
     // Decode each metadata vocabulary once, then score pairs without allocating
     // strings. Explanations are built only for each candidate's winning seed.
     let features: Vec<_> = all.iter().map(Features::of).collect();
@@ -136,51 +125,38 @@ pub(crate) fn recommend(
         .filter(|(_, m)| m.liked < 0)
         .map(|(i, _)| i)
         .collect();
-    let needs_history = similar.is_none() && positives.is_empty();
+    let needs_history = positives.is_empty();
     let mut ranked = Vec::new();
     for (index, c) in all.iter().enumerate() {
         if c.liked < 0
-            || similar == Some(index)
             || c.meta.get("name").and_then(Value::as_str).is_none()
-            || (similar.is_none()
-                && (c.saved
-                    || c.watched
-                    || c.watched_ms >= 60_000
-                    || (exclude_liked && c.liked > 0)))
+            || c.saved
+            || c.is_seen()
+            || (exclude_liked && c.liked > 0)
         {
             continue;
         }
         let score_for = |seed: usize| {
             affinity_score(&features[index], &features[seed], c.kind == all[seed].kind)
         };
-        let best = if let Some(seed) = similar {
-            Some((score_for(seed), seed))
-        } else {
-            positives
-                .iter()
-                .map(|&seed| {
-                    let weight = if all[seed].liked > 0 {
-                        1.8
-                    } else if all[seed].watched {
-                        1.2
-                    } else {
-                        1.0
-                    };
-                    (score_for(seed) * weight, seed)
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-        };
+        let best = positives
+            .iter()
+            .map(|&seed| {
+                let weight = if all[seed].liked > 0 {
+                    1.8
+                } else if all[seed].watched || all[seed].seen_videos > 0 {
+                    1.2
+                } else {
+                    1.0
+                };
+                (score_for(seed) * weight, seed)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
         let (mut score, explanation) = best
             .map(|(score, seed)| {
                 (
                     score,
-                    reason(
-                        c,
-                        &features[index],
-                        &all[seed],
-                        &features[seed],
-                        similar.is_some(),
-                    ),
+                    reason(c, &features[index], &all[seed], &features[seed]),
                 )
             })
             .unwrap_or((
@@ -210,89 +186,6 @@ pub(crate) fn recommend(
         .collect::<Vec<_>>();
     json!({"metas":metas,"needs_history":needs_history,"source":"local_cached_metadata"})
 }
-const MAX_RULE_COLLECTIONS: usize = 24;
-pub(crate) fn collections(all: &[Media]) -> Value {
-    let mut collections = Vec::new();
-    for (id, name, rule) in [
-        ("continue-watching", "Continue watching", 0),
-        ("watchlist", "Watchlist", 1),
-        ("watched", "Watched", 2),
-        ("liked", "Liked", 3),
-    ] {
-        let items = all
-            .iter()
-            .filter(|m| match rule {
-                0 => m.position > 0 && !m.watched && !m.video_watched,
-                1 => m.saved,
-                2 => m.watched,
-                _ => m.liked > 0,
-            })
-            .map(|m| m.value())
-            .collect::<Vec<_>>();
-        if !items.is_empty() {
-            collections.push(json!({"id":id,"name":name,"kind":"history_rule","metas":items}));
-        }
-    }
-    let mut buckets: BTreeMap<(String, String), Vec<&Media>> = BTreeMap::new();
-    for m in all {
-        if m.liked < 0 {
-            continue;
-        }
-        for (label, fields) in [
-            ("Genre / tag", vec!["genres", "genre", "tags"]),
-            ("Director", vec!["director", "directors"]),
-        ] {
-            for term in terms(&m.meta, &fields) {
-                buckets.entry((label.into(), term)).or_default().push(m);
-            }
-        }
-    }
-    // Only the strongest genre/director rules: one collection per term was
-    // unbounded and every one crossed JNI on each library change.
-    let mut rules = buckets
-        .into_iter()
-        .filter(|(_, items)| items.len() >= 2 && items.iter().any(|m| positive(m)))
-        .collect::<Vec<_>>();
-    rules.sort_by_cached_key(|((label, term), items)| {
-        (
-            std::cmp::Reverse(items.iter().filter(|m| positive(m)).count()),
-            std::cmp::Reverse(items.len()),
-            label.clone(),
-            term.clone(),
-        )
-    });
-    for ((label, term), items) in rules.into_iter().take(MAX_RULE_COLLECTIONS) {
-        collections.push(json!({"id":json!(["metadata-rule",label,term]).to_string(),"name":format!("{label}: {term}"),"kind":"metadata_rule","metas":items.iter().take(100).map(|m|m.value()).collect::<Vec<_>>()}));
-    }
-    // Franchises require explicit source IDs and names. Similar titles never imply relationships.
-    let mut franchises: BTreeMap<(String, String, String, String), Vec<&Media>> = BTreeMap::new();
-    for m in all {
-        for field in ["collection", "belongsToCollection", "franchise"] {
-            let v = &m.meta[field];
-            // Addons send collection ids as strings or as plain numbers (TMDB).
-            let id = match &v["id"] {
-                Value::String(s) if !s.is_empty() => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            };
-            if let (Some(id), Some(name)) = (id, v["name"].as_str()) {
-                franchises
-                    .entry((m.addon.clone(), m.kind.clone(), id, name.into()))
-                    .or_default()
-                    .push(m);
-            }
-        }
-    }
-    for ((addon, kind, id, name), mut items) in franchises {
-        items.sort_by(|a, b| a.key.cmp(&b.key));
-        items.dedup_by(|a, b| a.key == b.key);
-        if items.len() < 2 {
-            continue;
-        }
-        collections.push(json!({"id":json!(["curated",addon,kind,id]).to_string(),"name":name,"kind":"addon_curated_franchise","metas":items.iter().take(100).map(|m|m.value()).collect::<Vec<_>>()}));
-    }
-    json!({"collections":collections})
-}
 
 #[cfg(test)]
 mod tests {
@@ -313,7 +206,19 @@ mod tests {
             duration: 0,
             video_id: None,
             video_watched: false,
+            again: false,
+            seen_videos: 0,
         }
+    }
+
+    #[test]
+    fn a_series_marked_by_its_episodes_is_seen_and_teaches() {
+        let mut seen = mk("seen", "A Series", &["Drama"], 0);
+        seen.seen_videos = 8;
+        let v = recommend(&[seen, mk("other", "Another", &["Drama"], 0)], 10, true);
+        assert_eq!(v["needs_history"], false);
+        assert_eq!(v["metas"].as_array().unwrap().len(), 1);
+        assert_eq!(v["metas"][0]["id"], "other");
     }
 
     #[test]
@@ -323,7 +228,7 @@ mod tests {
             mk("cand1", "Unseen SciFi", &["Sci-Fi", "Thriller"], 0),
             mk("cand2", "Unseen Comedy", &["Comedy"], 0),
         ];
-        let v = recommend(&all, None, 10, true);
+        let v = recommend(&all, 10, true);
         let metas = v["metas"].as_array().unwrap();
         assert_eq!(v["needs_history"], false);
         assert_eq!(metas.len(), 2);
@@ -352,7 +257,7 @@ mod tests {
                 let key = format!("no{i}");
                 all.push(mk(&key, &key, mixed[i % mixed.len()], -1));
             }
-            let v = recommend(&all, None, 10, true);
+            let v = recommend(&all, 10, true);
             assert_eq!(v["metas"][0]["id"], "same", "{dislikes} dislikes");
         }
         // A dislike still counts against what is like it.
@@ -362,7 +267,6 @@ mod tests {
                 mk("comedy", "Comedy", &["Comedy"], 0),
                 mk("no", "Disliked", &["Western"], -1),
             ],
-            None,
             10,
             true,
         );
@@ -377,7 +281,7 @@ mod tests {
         cand.meta["director"] = json!(["Denis Villeneuve"]);
         let (a, b) = (Features::of(&cand), Features::of(&seed));
         assert_eq!(
-            reason(&cand, &a, &seed, &b, false),
+            reason(&cand, &a, &seed, &b),
             "Because you liked Arrival: same director, Denis Villeneuve"
         );
         seed.meta["director"] = json!(null);
@@ -386,24 +290,8 @@ mod tests {
         cand.meta["cast"] = json!("Amy Adams, Zendaya");
         let (a, b) = (Features::of(&cand), Features::of(&seed));
         assert_eq!(
-            reason(&cand, &a, &seed, &b, true),
-            "Similar to Arrival: shares Amy Adams in the cast"
+            reason(&cand, &a, &seed, &b),
+            "Because you liked Arrival: shares Amy Adams in the cast"
         );
-    }
-
-    #[test]
-    fn numeric_collection_ids_form_curated_franchises() {
-        let mut a = mk("m1", "One", &[], 0);
-        let mut b = mk("m2", "Two", &[], 0);
-        a.meta["belongsToCollection"] = json!({"id": 10, "name": "Saga"});
-        b.meta["belongsToCollection"] = json!({"id": 10, "name": "Saga"});
-        let v = collections(&[a, b]);
-        let curated = v["collections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["kind"] == "addon_curated_franchise")
-            .expect("numeric id franchise");
-        assert_eq!(curated["metas"].as_array().unwrap().len(), 2);
     }
 }
