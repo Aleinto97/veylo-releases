@@ -5,6 +5,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::time::awake_now;
+
 /// Slowest playback speed accepted by [`MasterClock::set_speed`].
 pub const MIN_SPEED: f64 = 0.25;
 /// Fastest playback speed accepted by [`MasterClock::set_speed`].
@@ -159,7 +161,7 @@ impl MasterClock {
         Self {
             state: Mutex::new(ClockState {
                 anchor_media: 0.0,
-                anchor_instant: Instant::now(),
+                anchor_instant: awake_now(),
                 paused: false,
                 held: false,
                 speed: 1.0,
@@ -218,14 +220,14 @@ impl MasterClock {
     pub fn set_time(&self, secs: f64) {
         let secs = sanitize(secs);
         let mut st = self.lock();
-        st.snap(secs, Instant::now());
+        st.snap(secs, awake_now());
         st.audio_pos = secs;
         st.fresh = true;
     }
 
     /// Current media time in seconds.
     pub fn current_time(&self) -> f64 {
-        self.lock().now_media(Instant::now())
+        self.lock().now_media(awake_now())
     }
 
     /// Keeps the time where it is while playback has begun but a pipeline that
@@ -234,7 +236,7 @@ impl MasterClock {
     pub fn hold(&self, held: bool) {
         let mut st = self.lock();
         if st.held != held {
-            let now = Instant::now();
+            let now = awake_now();
             let time = st.now_media(now);
             st.held = held;
             st.anchor(time, now);
@@ -243,7 +245,7 @@ impl MasterClock {
 
     /// Freeze (`true`) or resume (`false`) the clock. Idempotent.
     pub fn set_paused(&self, paused: bool) {
-        let now = Instant::now();
+        let now = awake_now();
         let mut st = self.lock();
         if st.paused == paused {
             return;
@@ -261,7 +263,7 @@ impl MasterClock {
     /// never come from different moments (a pause or speed change racing
     /// the read cannot tear them) and a reader pays one lock, not three.
     pub fn snapshot(&self) -> (f64, f64, bool) {
-        let now = Instant::now();
+        let now = awake_now();
         let st = self.lock();
         (st.now_media(now), st.speed, st.paused)
     }
@@ -273,7 +275,7 @@ impl MasterClock {
             return;
         }
         let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
-        let now = Instant::now();
+        let now = awake_now();
         let mut st = self.lock();
         let media = st.now_media(now);
         st.anchor(media, now);
@@ -328,7 +330,7 @@ impl MasterClock {
         if sample_rate == 0 {
             return;
         }
-        let now = Instant::now();
+        let now = awake_now();
         let mut st = self.lock();
         if st.paused {
             return;
@@ -343,7 +345,7 @@ impl MasterClock {
     /// callback that raced a pause must not drift the frozen clock. Returns
     /// whether the clock was re-anchored, so the caller can retry later.
     pub fn sync_to_audio_pts(&self, pts_secs: f64) -> bool {
-        let now = Instant::now();
+        let now = awake_now();
         let mut st = self.lock();
         if st.paused {
             return false;
@@ -376,7 +378,7 @@ impl MasterClock {
         frames: u64,
         rate: u32,
     ) -> (bool, f64) {
-        let now = Instant::now();
+        let now = awake_now();
         let mut st = self.lock();
         if st.paused {
             return (false, st.now_media(now));

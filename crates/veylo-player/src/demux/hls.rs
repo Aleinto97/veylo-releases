@@ -747,8 +747,11 @@ impl Fetcher {
         self.http.cancelled()
     }
 
-    /// Sleeps for `wait`; false when this job or the presentation was
-    /// cancelled meanwhile.
+    fn given_up(&self) -> bool {
+        self.http.given_up()
+    }
+
+    /// See [`HttpGetter::sleep`].
     fn sleep(&self, wait: Duration, job: Option<&AtomicBool>) -> bool {
         self.http.sleep(wait, job)
     }
@@ -841,7 +844,7 @@ impl Fetcher {
 
 /// Work on its own thread (a key or an init section fetched while the
 /// segment downloads, a quality change being prepared), waited for until the
-/// presentation is cancelled.
+/// presentation is cancelled or the engine wants the waiting thread.
 struct BackgroundFetch<T> {
     rx: std::sync::mpsc::Receiver<Result<T>>,
     what: &'static str,
@@ -875,11 +878,13 @@ impl<T: Send + 'static> BackgroundFetch<T> {
     }
 
     fn wait(&self, cancel: Option<&CancelToken>) -> Result<T> {
+        let began = Instant::now();
+        let over = |c: &CancelToken| c.is_cancelled() || c.gives_way(began);
         loop {
             match self.rx.recv_timeout(crate::io::net::POLL) {
                 Ok(r) => return r,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if crate::io::net::is_cancelled(cancel) {
+                    if cancel.is_some_and(over) {
                         return Err(PlayerError::Network(format!(
                             "HLS {}: {CANCELLED}",
                             self.what
@@ -1748,7 +1753,9 @@ impl Stream {
             Ok(()) => Ok(true),
             // A live segment that vanished (404 behind the window, a CDN
             // hiccup at the edge): pick up at the newest segments instead.
-            Err(e @ PlayerError::Network(_)) if !self.playlist.ended && !sh.fetcher.cancelled() => {
+            Err(e @ PlayerError::Network(_))
+                if !self.playlist.ended && !sh.fetcher.cancelled() && !sh.fetcher.given_up() =>
+            {
                 log::warn!(
                     "hls: live segment from {} failed ({e}); jumping to the live edge",
                     self.label
@@ -2599,7 +2606,11 @@ impl HlsDemuxer {
 
     /// Notes a quality change to rung `to` that failed, so it is not tried again.
     fn switched(&mut self, to: usize, result: Result<()>) {
-        if let Err(e) = result {
+        // (One given up for a seek may do the next time.)
+        if let Err(e) = result.or_else(|e| match self.sh.fetcher.given_up() {
+            true => Ok(()),
+            false => Err(e),
+        }) {
             log::warn!(
                 "hls: switching to the {} bit/s variant on {} failed ({e}); staying",
                 self.ladder[to].bandwidth,
@@ -2960,6 +2971,11 @@ impl Demuxer for HlsDemuxer {
 
     fn is_live(&self) -> bool {
         !self.main.playlist.ended
+    }
+
+    fn live_end(&self) -> Option<f64> {
+        let last = self.main.playlist.segments.last();
+        last.filter(|_| self.is_live()).map(|s| s.start + s.duration)
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
@@ -4962,6 +4978,52 @@ mod tests {
         assert!(dropped < Duration::from_secs(1), "{dropped:?}");
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         server.state.hang.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the next press was heard once all of the segment for the one before it was
+    /// there, however long that took.
+    #[test]
+    fn a_seek_gives_way_to_the_next_press() {
+        let Some((dir, _)) = hls_sample("gives-way", &[]) else {
+            return;
+        };
+        let files = routes(&dir, "/c/");
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let cancel = CancelToken::new();
+        let mut d =
+            HlsDemuxer::open_url_with(&server.url("/c/media.m3u8"), &[], Some(cancel.clone()))
+                .unwrap();
+        d.next_packet().unwrap();
+        server.state.hang.store(true, Ordering::SeqCst);
+        let there = d.info().duration_secs - 0.5;
+        // On the engine's thread.
+        cancel.begin_read(true);
+        cancel.interrupt();
+        let began = Instant::now();
+        assert!(d.seek(there).is_err());
+        assert!(cancel.end_read(), "given up, not failed");
+        assert!(began.elapsed() < Duration::from_millis(1500));
+        // On the one that reads ahead, which the engine wants to seek with.
+        let wanted = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            wanted.take_back(true);
+        });
+        CancelToken::begin_ahead();
+        let began = Instant::now();
+        while d.next_packet().is_ok_and(|p| p.is_some()) {}
+        assert!(CancelToken::end_ahead());
+        assert!(began.elapsed() < Duration::from_millis(1200));
+        cancel.take_back(false);
+        // Nothing is lost by it.
+        server.state.hang.store(false, Ordering::SeqCst);
+        d.seek(there).unwrap();
+        let first = d.next_packet().unwrap().expect("a packet there");
+        assert!(first.pts_secs <= there && first.pts_secs > there - 4.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

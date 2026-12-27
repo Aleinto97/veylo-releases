@@ -249,7 +249,11 @@ impl Fetcher {
             let loc = join_ref(base, media)?;
             match self.fetch_at(&loc, range, what, limit, stop) {
                 Ok((bytes, _)) => return Ok(bytes),
-                Err(e) if self.cancelled() || stop.is_some_and(|s| s.load(Ordering::Acquire)) => {
+                Err(e)
+                    if self.cancelled()
+                        || self.http.given_up()
+                        || stop.is_some_and(|s| s.load(Ordering::Acquire)) =>
+                {
                     return Err(e)
                 }
                 Err(e) => {

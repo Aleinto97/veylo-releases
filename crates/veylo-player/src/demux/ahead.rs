@@ -39,6 +39,8 @@ struct State {
     /// What follows the packets: the end of the stream, or an error.
     end: Option<Result<()>>,
     live: bool,
+    /// See [`Demuxer::live_end`].
+    live_end: Option<f64>,
     /// Asked for packets since the last seek: the thread reads on.
     reading: bool,
     /// The source is wanted back, or was taken back.
@@ -99,6 +101,13 @@ fn lost() -> PlayerError {
 }
 
 fn read_on(shared: &Shared) {
+    // A new thread has the priority of the one that made it, here the player's own, raised one: the
+    // network and all it starts are not to go before the interface.
+    #[cfg(target_os = "android")]
+    // SAFETY: a plain system call; 0 is this thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+    }
     let _gone = Gone(shared);
     let mut st = shared.lock();
     loop {
@@ -119,6 +128,7 @@ fn read_on(shared: &Shared) {
         let given_up = CancelToken::end_ahead();
         st = shared.lock();
         st.live = source.is_live();
+        st.live_end = source.live_end();
         st.source = Some(source);
         match read {
             _ if given_up => st.lost_place = true,
@@ -153,6 +163,7 @@ impl ReadAhead {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     live: source.is_live(),
+                    live_end: source.live_end(),
                     source: Some(source),
                     packets: VecDeque::new(),
                     bytes: 0,
@@ -193,6 +204,7 @@ impl ReadAhead {
         let done = job(source.as_mut());
         let mut st = self.shared.lock();
         st.live = source.is_live();
+        st.live_end = source.live_end();
         st.source = Some(source);
         done
     }
@@ -288,6 +300,10 @@ impl Demuxer for ReadAhead {
 
     fn is_live(&self) -> bool {
         self.shared.lock().live
+    }
+
+    fn live_end(&self) -> Option<f64> {
+        self.shared.lock().live_end
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {

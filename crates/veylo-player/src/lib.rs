@@ -647,6 +647,10 @@ pub trait Demuxer: Send {
     fn is_live(&self) -> bool {
         false
     }
+    /// Where what a live stream has so far ends, in its own times.
+    fn live_end(&self) -> Option<f64> {
+        None
+    }
     /// Switch audio output to the track with this id (from
     /// [`MediaInfo::audio_tracks`]). Default: no-op for single-track demuxers.
     fn select_audio_track(&mut self, _track_id: u32) -> Result<()> {

@@ -64,6 +64,8 @@ pub(crate) struct ServerState {
     pub ranges: Mutex<Vec<String>>,
     /// Pause of a stalled body in seconds (0: 3 s).
     pub stall_secs: AtomicU64,
+    /// Bytes a second of an answer with `ignore_ranges` (0: as fast as it goes).
+    pub bytes_per_sec: AtomicUsize,
     /// While set, every request hangs (no answer) until it is cleared or
     /// 30 s pass.
     pub hang: AtomicBool,
@@ -243,7 +245,19 @@ fn respond(
             let _ = w.shutdown(std::net::Shutdown::Both);
             return Err(std::io::Error::other("cut"));
         }
-        return send(w, "200 OK", &[], data);
+        if head {
+            return send(w, "200 OK", &[], data);
+        }
+        w.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").as_bytes())?;
+        for part in data.chunks(64 << 10) {
+            w.write_all(part)?;
+            let pace = shared.state.bytes_per_sec.load(Ordering::SeqCst);
+            if pace > 0 {
+                let secs = part.len() as f64 / pace as f64;
+                std::thread::sleep(Duration::from_secs_f64(secs));
+            }
+        }
+        return w.flush();
     }
     let Some(spec) = headers.get("range") else {
         if head {

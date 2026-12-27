@@ -230,6 +230,33 @@ const OFFLINE_RETRY: Duration = Duration::from_secs(2);
 /// Media seconds read past the point where the connection was lost before a
 /// new loss counts as another one, with its own attempts.
 const RECONNECT_PROGRESS_SECS: f64 = 1.0;
+/// An attempt whose answer is there within this is not worth a turn of the loop.
+const AT_ONCE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2 });
+/// Nobody answered an attempt for this long: the network is gone.
+const NO_ANSWER: Duration = Duration::from_secs(5);
+/// A live stream is joined, and stepped on in, no nearer than this to its newest second.
+const LIVE_EDGE_SECS: f64 = 2.0;
+/// A saved place past this share of the file belongs to a longer cut of it.
+const PAST_THE_END: f64 = 0.98;
+/// A file that has so much less than it says (seconds, and a share of all) breaks off.
+const BREAKS_OFF_SECS: f64 = 60.0;
+const BREAKS_OFF_SHARE: f64 = 0.05;
+/// A sound track that gives nothing for so long (of film) is played without.
+const MUTE_SOUND_SECS: f64 = 0.5;
+/// The sound read is this much past the last picture read: the pictures are over, or one stands.
+const PICTURE_GAP_SECS: f64 = 5.0;
+/// Sound that comes this much after its picture in the file (at most) is read on for, when it is
+/// about to run out, with so many bytes of pictures held meanwhile.
+const MAX_SOUND_LAG_SECS: f64 = 4.0;
+const MAX_LAGGING_VIDEO_BYTES: usize = if cfg!(target_pointer_width = "32") {
+    32 << 20
+} else {
+    64 << 20
+};
+/// However late the pictures come, one is shown this often.
+const LATE_PICTURE_EVERY: Duration = Duration::from_millis(200);
+/// The most the end waits for what the sound device still has to play.
+const MAX_LAST_SOUND: Duration = Duration::from_millis(1500);
 /// Longest a server may leave a request unanswered until playback starts:
 /// slow debrid links take 5 to 8 s, a dead one must not hold the screen.
 const OPEN_ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -429,9 +456,7 @@ impl fmt::Debug for EngineConfig {
 /// Bytes of HTTP read-ahead that cover `lead_secs` of media, or `None` when
 /// no wait applies (lead off, byte rate unknown, no stream look-ahead).
 ///
-/// The byte rate is the one measured from packets read (`measured`, bytes
-/// per media second) or, before that is known, the source's average
-/// (`content_length / duration`). The result is capped at
+/// For the byte rate see [`source_byte_rate`]. The result is capped at
 /// [`START_LEAD_CAPACITY_SHARE`] of what the stream can hold ahead.
 fn start_lead_bytes(
     lead_secs: f64,
@@ -443,12 +468,21 @@ fn start_lead_bytes(
     if !(lead_secs.is_finite() && lead_secs > 0.0) || capacity == 0 {
         return None;
     }
-    let rate = measured.filter(|r| r.is_finite() && *r > 0.0).or_else(|| {
-        (content_length > 0 && duration.is_finite() && duration > 0.0)
-            .then_some(content_length as f64 / duration)
-    })?;
+    let rate = source_byte_rate(measured, content_length, duration)?;
     let need = (lead_secs * rate).min(capacity as f64 * START_LEAD_CAPACITY_SHARE);
     (need.is_finite() && need >= 1.0).then_some(need as u64)
+}
+
+/// Bytes of the source for each second of film: as the packets read say (`measured`), but no less
+/// than the whole file's average, for tracks that are not played come over the line as well.
+fn source_byte_rate(measured: Option<f64>, content_length: u64, duration: f64) -> Option<f64> {
+    let measured = measured.filter(|r| r.is_finite() && *r > 0.0);
+    let whole = content_length > 0 && duration.is_finite() && duration > 0.0;
+    let average = whole.then(|| content_length as f64 / duration);
+    match (measured, average) {
+        (Some(m), Some(a)) => Some(m.max(a)),
+        (m, a) => m.or(a),
+    }
 }
 
 /// Header names with their values replaced.
@@ -1678,7 +1712,7 @@ fn build_worker_with(
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
     let reopen: Option<Reopen> = remote.then(|| {
         let config = config.clone();
-        Box::new(move || {
+        Arc::new(move || {
             let (demuxer, stats) = open_source(&config)?;
             Ok((ReadAhead::around(demuxer, config.cancel.clone()), stats))
         }) as Reopen
@@ -1804,12 +1838,19 @@ fn build_worker_with(
         stalls: 0,
         last_stall: None,
         reopen,
+        reopening: None,
         reconnect: None,
         outage: None,
         cut_short: false,
         halted: false,
         resume_seek: None,
+        resume_track: None,
         audio_decode_errors: 0,
+        mute_since: None,
+        sound_floor: None,
+        rebase: Rebase::default(),
+        shown_at: None,
+        drained_since: None,
         clock_watch: None,
         audio_stall_drops: 0,
         #[cfg(all(test, not(target_os = "android")))]
@@ -2656,9 +2697,11 @@ struct ReadInputs {
     queued: usize,
     max_queued: usize,
     /// Video packets read ahead and waiting for room in the queue, and
-    /// their compressed bytes.
+    /// their compressed bytes, and the most of each.
     pending: usize,
     pending_bytes: usize,
+    max_pending: usize,
+    max_pending_bytes: usize,
     /// Less audio buffered than the high-water mark (or no audio output).
     audio_low: bool,
     /// Buffering (start, seek or re-buffer) is waiting for pictures: the
@@ -2711,8 +2754,7 @@ fn read_decision(i: &ReadInputs) -> bool {
         // The picture needs data.
         return true;
     }
-    let pending_room =
-        i.pending < MAX_PENDING_VIDEO_PACKETS && i.pending_bytes < MAX_PENDING_VIDEO_BYTES;
+    let pending_room = i.pending < i.max_pending && i.pending_bytes < i.max_pending_bytes;
     if i.waiting_for_video && pending_room {
         // Buffering for pictures: read on past a full audio buffer (an
         // interleaved stream may carry seconds of audio before the next
@@ -2905,6 +2947,8 @@ struct Worker {
     last_stall: Option<Instant>,
     /// Opens the source again (remote sources only).
     reopen: Option<Reopen>,
+    /// An attempt at it on its own thread, and since when.
+    reopening: Option<(Receiver<Reopened>, Instant)>,
     /// A reconnect after a network error is under way.
     reconnect: Option<Reconnect>,
     /// The lost connection reconnects are being made for, until playback
@@ -2918,8 +2962,20 @@ struct Worker {
     /// A read (or seek) was given up for a command: the demuxer goes back
     /// to this time before the next read.
     resume_seek: Option<f64>,
+    /// An audio track whose choice was given up for a command that waited: chosen again after it.
+    resume_track: Option<usize>,
     /// Audio decode errors in a row.
     audio_decode_errors: u32,
+    /// Media time of the first packet of the sound since which none gave anything to hear.
+    mute_since: Option<f64>,
+    /// Sound before this belongs before a seek's target: it is not heard.
+    sound_floor: Option<f64>,
+    /// Times that start anew in the middle of the source go on instead.
+    rebase: Rebase,
+    /// When a picture was handed over last.
+    shown_at: Option<Instant>,
+    /// Since when nothing is left but what the sound device still has.
+    drained_since: Option<Instant>,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
     ab_loop: Option<(f64, f64)>,
     /// Active deinterlacing mode (CPU filter for CPU pictures, field-rate
@@ -2931,7 +2987,7 @@ struct Worker {
     /// Which pictures of such a track are interlaced ([`DeinterlaceMode::Auto`]).
     comb: CombMeter,
     /// Start of the current audio-clock stall check: when, and the clock.
-    clock_watch: Option<(Instant, f64)>,
+    clock_watch: Option<ClockWatch>,
     /// Audio outputs dropped for a stalled clock since the track was chosen
     /// (see [`Worker::check_audio_clock_stall`]); a seek reopens one while
     /// this is below [`MAX_AUDIO_STALL_REOPENS`].
@@ -3115,7 +3171,8 @@ fn counter_delta(cur: u64, base: u64) -> u64 {
 }
 
 /// Re-opens the source for a reconnect.
-type Reopen = Box<dyn FnMut() -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> + Send>;
+type Reopened = Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)>;
+type Reopen = Arc<dyn Fn() -> Reopened + Send + Sync>;
 
 /// A reconnect in progress.
 #[derive(Debug, Clone, Copy)]
@@ -3145,7 +3202,15 @@ fn is_network_error(err: &PlayerError) -> bool {
 
 /// Whether a server answered, if only with an error: the network is there.
 fn server_answered(err: &PlayerError) -> bool {
-    !matches!(err, PlayerError::Network(m) if !m.contains("HTTP "))
+    match err {
+        PlayerError::Network(m) => m.contains("HTTP "),
+        // What the reader met, as the container's reader hands it on.
+        PlayerError::Io(e) => {
+            let met = e.get_ref().and_then(|e| e.downcast_ref::<PlayerError>());
+            met.is_none_or(server_answered)
+        }
+        _ => true,
+    }
 }
 
 /// `frame` with every property the decoder left at its default filled
@@ -3217,6 +3282,58 @@ fn same_film(was_secs: f64, secs: f64) -> bool {
     !(was_secs > 0.0 && secs > 0.0) || secs >= was_secs / 2.0
 }
 
+/// What [`Worker::check_audio_clock_stall`] measures from.
+#[derive(Debug, Clone, Copy)]
+struct ClockWatch {
+    since: Instant,
+    /// The clock then, and how often the sound had set it by then.
+    start: f64,
+    anchored: u64,
+    /// Measured anew once already since the device set the clock.
+    again: bool,
+}
+/// The longest way a sound has from the device to the ear, as far as is believed.
+const LONGEST_WAY_SECS: f64 = 5.0;
+/// The clock is at the very start of the film, and has no more than a callback's length.
+const AT_THE_START_SECS: f64 = 0.2;
+
+/// Maps the times of a source whose clock starts anew on the way (files put one behind the other, a
+/// recording of a channel that was reset) onto one that goes on. Each stream by itself: they turn
+/// over a little apart in the file.
+#[derive(Debug, Default)]
+struct Rebase {
+    offset: [f64; 2],
+    /// The newest time of each, as mapped.
+    newest: [Option<f64>; 2],
+}
+
+impl Rebase {
+    fn map(&mut self, packet: &mut Packet) {
+        let i = match packet.kind {
+            TrackKind::Video => 0,
+            TrackKind::Audio => 1,
+            // Lines go with the picture they are read beside.
+            TrackKind::Subtitle => {
+                packet.pts_secs += self.offset[0];
+                packet.dts_secs += self.offset[0];
+                return;
+            }
+        };
+        let at = packet.pts_secs + self.offset[i];
+        if !at.is_finite() {
+            return;
+        }
+        let newest = self.newest[i].unwrap_or(at);
+        if at < newest - PTS_JUMP_SECS {
+            log::info!("the source's times start anew at {newest:.3} s; they go on from there");
+            self.offset[i] += newest - at + packet.duration_secs.clamp(0.0, 0.1);
+        }
+        packet.pts_secs += self.offset[i];
+        packet.dts_secs += self.offset[i];
+        self.newest[i] = Some(newest.max(packet.pts_secs));
+    }
+}
+
 impl Worker {
     /// Initial state, subtitle selection and start position (before the
     /// thread starts, so `PlayerHandle::state` is complete right away).
@@ -3248,8 +3365,18 @@ impl Worker {
         }
 
         self.clock.set_time(0.0);
-        let start = config.start_secs;
-        if !(start.is_finite() && start > 0.0) {
+        // A live stream begins at its edge, whatever was seen of it before.
+        let start = match self.demuxer.is_live() {
+            true => 0.0,
+            false => config.start_secs,
+        };
+        let beyond = self.duration > 0.0 && start >= self.duration * PAST_THE_END;
+        if beyond {
+            // This file is shorter than the one that place is from.
+            let length = self.duration;
+            self.record_warning(format!("seek to {start:.3} s failed: the file has {length:.0} s"));
+        }
+        if beyond || !(start.is_finite() && start > 0.0) {
             // Read on from here, however little the first seconds take: what
             // comes with the opening may hold them all, and the start waits
             // for what follows.
@@ -3287,6 +3414,9 @@ impl Worker {
                 break;
             }
             self.poll_external_load();
+            if let Some(index) = self.resume_track.take() {
+                self.select_audio_index(index);
+            }
             self.update_buffering();
             self.hold_clock();
             self.check_audio_clock_stall();
@@ -3396,11 +3526,11 @@ impl Worker {
             t.min(until(self.next_publish))
                 .min(until(self.diag.next_audio_sample))
         };
-        if let Some(reconnect) = &self.reconnect {
+        if let Some(reconnect) = self.reconnect.as_ref().filter(|_| self.reopening.is_none()) {
             timeout = timeout.min(until(reconnect.next_at));
         }
-        if self.external_load.is_some() {
-            // A subtitle file is being read: look for it soon.
+        if self.external_load.is_some() || self.reopening.is_some() {
+            // A subtitle file is being read, or the source opened: look for it soon.
             timeout = timeout.min(EXTERNAL_LOAD_POLL);
         }
         if let Some(retry) = self.video_input_retry_at.filter(|&at| at > now) {
@@ -3833,7 +3963,7 @@ impl Worker {
         let start = self.pictures_ahead().map_or(1, |n| (n / 3).max(1));
         let video_ready = self.video_dec.is_none() || self.queue.len() >= start;
         let audio_ready = match (&self.audio_out, &self.audio_dec) {
-            (Some(out), Some(_)) => out.buffered_secs() >= AUDIO_PREROLL_SECS,
+            (Some(out), Some(_)) => out.buffered_secs() >= AUDIO_PREROLL_SECS || self.sound_is_mute(),
             _ => true,
         };
         // `wants_packet` stops reading at a full queue, so a full queue must
@@ -3897,7 +4027,8 @@ impl Worker {
             return true;
         }
         let video_ready = self.video_dec.is_none()
-            || self.queue.len() >= self.resume_pictures().min(self.max_video_queue());
+            || self.queue.len() >= self.resume_pictures().min(self.max_video_queue())
+            || !self.pictures_keep_up();
         let audio_ready = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => {
                 out.unheard_secs() >= REBUFFER_AUDIO_WATERMARK_SECS || !self.audio_keeps_up()
@@ -3907,9 +4038,33 @@ impl Worker {
         (video_ready && audio_ready) || !self.wants_packet()
     }
 
+    /// Packets of the sound come, but nothing to hear with them (a format only half known, a
+    /// damaged stretch): the film goes on without.
+    fn sound_is_mute(&self) -> bool {
+        let to = self.last_audio_read_pts;
+        let spans = self.mute_since.zip(to).map(|(from, to)| to - from);
+        spans.is_some_and(|secs| secs > MUTE_SOUND_SECS)
+    }
+
+    /// The picture's packets keep pace with those of the sound that is heard (so a missing one
+    /// means a stall, not a track that ended, or a still that stands).
+    fn pictures_keep_up(&self) -> bool {
+        if self.audio_out.is_none() || self.audio_dec.is_none() || self.sound_is_mute() {
+            return true;
+        }
+        let Some(sound) = self.last_audio_read_pts else {
+            return true;
+        };
+        let pictures = self.last_video_read_pts.or(self.on_screen_pts);
+        pictures.unwrap_or(self.seek_floor.unwrap_or(0.0)) + PICTURE_GAP_SECS >= sound
+    }
+
     /// The audio track's packets keep pace with the video's (so silence
     /// means a stall, not a track that ended early).
     fn audio_keeps_up(&self) -> bool {
+        if self.sound_is_mute() {
+            return false;
+        }
         match (self.last_audio_read_pts, self.last_video_read_pts) {
             (Some(audio), Some(video)) if self.video_dec.is_some() => {
                 audio + AUDIO_TRACK_GAP_SECS >= video
@@ -3956,7 +4111,8 @@ impl Worker {
             && self.queued_ahead_secs() < DRY_AHEAD_SECS;
         let video_starving = self.video_dec.is_some()
             && self.pending_video.is_empty()
-            && (picture_overdue || running_dry);
+            && (picture_overdue || running_dry)
+            && self.pictures_keep_up();
         let audio_starving = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => {
                 out.unheard_secs() < AUDIO_DRAINED_SECS && self.audio_keeps_up()
@@ -4034,6 +4190,11 @@ impl Worker {
             }
             return;
         }
+        if self.paused && self.rebuffering {
+            // The same stall goes on once it plays again: nothing is read meanwhile that would
+            // tell of its end.
+            return;
+        }
         let done = if self.rebuffering {
             self.rebuffering_done()
         } else {
@@ -4092,18 +4253,47 @@ impl Worker {
             self.clock_watch = None;
             return;
         }
-        let now = Instant::now();
-        let Some((since, start)) = self.clock_watch else {
-            self.clock_watch = Some((now, time));
+        let now = crate::time::awake_now();
+        let anchored = self.clock.snap_count();
+        let Some(watch) = self.clock_watch else {
+            self.clock_watch = Some(ClockWatch {
+                since: now,
+                start: time,
+                anchored,
+                again: false,
+            });
             return;
         };
-        let wall = now.saturating_duration_since(since);
+        if watch.anchored != anchored && !watch.again {
+            // The device took over: its latency, or the delay somebody set, put the clock back by
+            // as much. What counts is how it goes from there.
+            self.clock_watch = Some(ClockWatch {
+                since: now,
+                start: time,
+                anchored,
+                again: true,
+            });
+            return;
+        }
+        let wall = now.saturating_duration_since(watch.since);
         if wall < AUDIO_CLOCK_STALL_WINDOW {
             return;
         }
-        self.clock_watch = Some((now, time));
+        let start = watch.start;
+        self.clock_watch = Some(ClockWatch {
+            since: now,
+            start: time,
+            anchored,
+            again: false,
+        });
         let expected = wall.as_secs_f64() * speed;
         if time - start >= expected * AUDIO_CLOCK_STALL_RATIO {
+            return;
+        }
+        // At the very beginning each callback puts the clock back to 0 until the first sample is
+        // through a long way to the ear (AirPlay's two seconds).
+        let way = self.clock.output_latency_secs();
+        if time < AT_THE_START_SECS && way > time && way <= LONGEST_WAY_SECS {
             return;
         }
         let buffered = self
@@ -4131,22 +4321,59 @@ impl Worker {
         let Some(state) = self.reconnect else {
             return false;
         };
+        let gone = || PlayerError::Demux("the attempt ended without an answer".into());
+        if let Some((coming, _)) = &self.reopening {
+            let answer = match coming.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => Err(gone()),
+            };
+            self.reopening = None;
+            self.reopened(state, answer);
+            return true;
+        }
         if Instant::now() < state.next_at {
             return false;
         }
-        let Some(reopen) = self.reopen.as_mut() else {
+        let Some(reopen) = self.reopen.clone() else {
             self.reconnect = None;
             self.demux_eos = true;
             return true;
         };
-        let attempt = state.attempts + 1;
         log::info!(
-            "reconnecting (attempt {attempt} of {})",
+            "reconnecting (attempt {} of {})",
+            state.attempts + 1,
             RECONNECT_BACKOFF.len()
         );
         let r = &mut self.diag.snap.rebuffer;
         r.reconnect_attempts = r.reconnect_attempts.saturating_add(1);
-        match reopen() {
+        // It may take a minute, and whoever watches presses pause meanwhile.
+        let (tell, coming) = crossbeam_channel::bounded(1);
+        let attempt = Arc::clone(&reopen);
+        let thread = thread::Builder::new().name("veylo-reopen".into());
+        let begun = thread.spawn(move || {
+            let _ = tell.send(attempt());
+        });
+        let answer = match begun {
+            Ok(_) => match coming.recv_timeout(AT_ONCE) {
+                Ok(answer) => answer,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.reopening = Some((coming, Instant::now()));
+                    return true;
+                }
+                Err(RecvTimeoutError::Disconnected) => Err(gone()),
+            },
+            // No thread to spare: here, then.
+            Err(_) => reopen(),
+        };
+        self.reopened(state, answer);
+        true
+    }
+
+    /// An attempt to open the source again came to this.
+    fn reopened(&mut self, state: Reconnect, answer: Reopened) {
+        let attempt = state.attempts + 1;
+        match answer {
             Ok((demuxer, _)) if !same_film(self.duration, demuxer.info().duration_secs) => {
                 self.reconnect_failed(attempt, &"another file came in the film's place");
             }
@@ -4154,17 +4381,20 @@ impl Worker {
                 let r = &mut self.diag.snap.rebuffer;
                 r.reconnect_successes = r.reconnect_successes.saturating_add(1);
                 self.demuxer = demuxer;
-                if http_stats.is_some() {
-                    self.http_stats = http_stats;
+                match (&self.http_stats, &http_stats) {
+                    // (Its clones are with whoever makes stills of the film.)
+                    (Some(mine), Some(new)) => mine.follow(new),
+                    _ => self.http_stats = http_stats,
                 }
                 self.reconnect = None;
                 self.restore_tracks();
                 let mut read_to = self.outage.map(|o| o.read_to);
                 if self.demuxer.is_live() {
                     // A live stream opened again starts a new timeline: its
-                    // pictures would all lie before the old position.
+                    // pictures would all lie before the old position. Only
+                    // what is newer than the list it begins with is news.
                     self.land(0.0, None);
-                    read_to = None;
+                    read_to = self.demuxer.live_end();
                 } else {
                     // Restart decoding at the position being watched; seeking
                     // keeps the clock stopped (buffering) until data is back.
@@ -4197,7 +4427,6 @@ impl Worker {
                 }
             }
         }
-        true
     }
 
     /// The connection broke in the middle of the stream. Attempts already
@@ -4295,10 +4524,12 @@ impl Worker {
 
     // -- seeking and track selection ------------------------------------------
 
-    /// `target` limited to the media (`0..=duration`).
+    /// `target` limited to the media (`0..=duration`, or what a live stream has so far).
     fn clamp_seek(&self, target: f64) -> f64 {
         let upper = if self.duration > 0.0 {
             self.duration
+        } else if let Some(end) = self.demuxer.live_end() {
+            (end - LIVE_EDGE_SECS).max(self.position())
         } else {
             f64::MAX
         };
@@ -4319,6 +4550,9 @@ impl Worker {
         self.packet_awaited = false;
         self.demuxer.hold();
         self.seek_within_lines(target);
+        // Some sources load what is there first: the old place is not heard meanwhile.
+        let was_buffering = std::mem::replace(&mut self.buffering, true);
+        self.apply_clock();
         self.cancel.begin_read(self.cmd_rx.is_empty());
         let sought = self.demuxer.seek(target);
         if self.cancel.end_read() {
@@ -4335,6 +4569,8 @@ impl Worker {
                 return true;
             }
             self.record_warning(format!("seek to {target:.3} s failed: {e}"));
+            self.buffering = was_buffering;
+            self.apply_clock();
             return false;
         }
         self.land(target, back_step);
@@ -4350,7 +4586,15 @@ impl Worker {
         }
         self.seeks += 1;
         self.outage = None;
+        // A source that found its place again may have what is there: only a read that fails says
+        // that it needs another connection.
+        self.reconnect = None;
+        self.reopening = None;
         self.resume_seek = None;
+        self.rebase = Rebase::default();
+        self.mute_since = None;
+        self.shown_at = None;
+        self.drained_since = None;
         self.halted = false;
         if std::mem::take(&mut self.cut_short) {
             // Away from where the stream broke off: it goes on.
@@ -4414,6 +4658,7 @@ impl Worker {
         self.ended = false;
         // Audio-only playback lifts it at the first audio frame there.
         self.seek_floor = Some(floor);
+        self.sound_floor = Some(floor);
         self.back_step = back_step.is_some();
         self.preview_pending = self.paused && self.video_dec.is_some();
         self.buffering = true;
@@ -4469,20 +4714,38 @@ impl Worker {
     }
 
     fn select_audio_index(&mut self, index: usize) {
-        if self.audio_index == Some(index) {
-            return;
-        }
+        self.resume_track = None;
         let Some(id) = self.audio_tracks.get(index).map(|t| t.track_id) else {
             return;
         };
-        if let Err(e) = self.select_demuxer_audio(index) {
+        // The host sees the new track right away, not at the next tick.
+        let was = self.state.selected_audio_id.replace(id);
+        self.dirty = true;
+        if self.audio_index == Some(index) {
+            return;
+        }
+        // Some sources load the track's first part here: the picture and the
+        // old track do not go on meanwhile.
+        self.packet_awaited = false;
+        self.demuxer.hold();
+        let was_buffering = std::mem::replace(&mut self.buffering, true);
+        self.apply_clock();
+        self.cancel.begin_read(self.cmd_rx.is_empty());
+        let selected = self.select_demuxer_audio(index);
+        let given_up = self.cancel.end_read();
+        self.buffering = was_buffering;
+        self.apply_clock();
+        if let Err(e) = selected {
+            if given_up {
+                // The next command waits behind this one.
+                self.resume_track = Some(index);
+                return;
+            }
+            self.state.selected_audio_id = was;
             self.record_warning(format!("selecting audio track {id}: {e}"));
             return;
         }
         self.audio_index = Some(index);
-        // The host sees the new track right away, not at the next tick.
-        self.state.selected_audio_id = Some(id);
-        self.dirty = true;
         if !self.audio_output_enabled {
             return;
         }
@@ -4731,8 +4994,26 @@ impl Worker {
             _ => true,
         };
         let max_queued = self.max_video_queue();
+        // A file may have its sound far behind the picture it belongs to: then more pictures are
+        // held to get at it.
+        let dry = match (&self.audio_out, &self.audio_dec) {
+            (Some(out), Some(_)) => {
+                out.unheard_secs() < AUDIO_REFILL_SLACK_SECS && !self.sound_is_mute()
+            }
+            _ => false,
+        };
+        let lag = match (self.last_video_read_pts, self.last_audio_read_pts) {
+            (Some(picture), Some(sound)) if dry => (picture - sound).clamp(0.0, MAX_SOUND_LAG_SECS),
+            _ => 0.0,
+        };
+        let rate = 1000.0 / f64::from(self.frame_budget_ms().max(4.0));
         read_decision(&ReadInputs {
-            has_video: self.video_dec.is_some(),
+            has_video: self.video_dec.is_some() && self.pictures_keep_up(),
+            max_pending: MAX_PENDING_VIDEO_PACKETS.max(((lag + 1.0) * rate) as usize),
+            max_pending_bytes: match lag > 1.0 {
+                true => MAX_LAGGING_VIDEO_BYTES,
+                false => MAX_PENDING_VIDEO_BYTES,
+            },
             paused: self.paused && !self.video_coming_up(),
             preview_pending: self.preview_pending,
             queued: self.queue.len(),
@@ -4831,7 +5112,13 @@ impl Worker {
         self.packet_awaited = matches!(read, Ok(Poll::Pending));
         let packet = match read {
             Ok(Poll::Pending) => return false,
-            Ok(Poll::Ready(Some(packet))) => packet,
+            Ok(Poll::Ready(Some(mut packet))) => {
+                if self.audio_out.is_some() && self.audio_dec.is_some() {
+                    // (Without sound the clock follows the pictures: see `follow_pts_jump`.)
+                    self.rebase.map(&mut packet);
+                }
+                packet
+            }
             Ok(Poll::Ready(None)) => {
                 log::debug!("end of stream");
                 self.demux_eos = true;
@@ -5018,9 +5305,7 @@ impl Worker {
             || match &self.http_stats {
                 None => true,
                 Some(h) => {
-                    let measured = (self.stream_span_secs >= MIN_BYTE_RATE_SPAN_SECS
-                        && self.stream_bytes > 0)
-                        .then_some(self.stream_bytes as f64 / self.stream_span_secs);
+                    let measured = self.measured_byte_rate();
                     match start_lead_bytes(
                         lead_secs - self.queued_ahead_secs(),
                         measured,
@@ -5081,13 +5366,21 @@ impl Worker {
             .map_or(0.0, |last| (last.pts_secs() - self.position()).max(0.0))
     }
 
+    /// Bytes of the packets read for each second of film, once enough of them were.
+    fn measured_byte_rate(&self) -> Option<f64> {
+        let known = self.stream_span_secs >= MIN_BYTE_RATE_SPAN_SECS && self.stream_bytes > 0;
+        known.then(|| self.stream_bytes as f64 / self.stream_span_secs)
+    }
+
     /// `prefetch_bytes` of HTTP read-ahead in media seconds at the
-    /// stream's measured byte rate (0 until the rate is known).
+    /// stream's byte rate (0 until that is known).
     fn http_ahead_secs(&self, prefetch_bytes: u64) -> f64 {
-        if self.stream_span_secs < MIN_BYTE_RATE_SPAN_SECS || self.stream_bytes == 0 {
+        let length = self.http_stats.as_ref().map_or(0, HttpStatsHandle::content_length);
+        let measured = self.measured_byte_rate();
+        let Some(byte_rate) = measured.and_then(|m| source_byte_rate(Some(m), length, self.duration))
+        else {
             return 0.0;
-        }
-        let byte_rate = self.stream_bytes as f64 / self.stream_span_secs;
+        };
         let secs = prefetch_bytes as f64 / byte_rate;
         if secs.is_finite() {
             secs
@@ -5232,15 +5525,18 @@ impl Worker {
                 }
             }
         }
+        // (A software decoder may be as mute: with a format it only half knows. One that gave
+        // pictures before may again.)
+        let watched = self.using_hwdec || self.state.decoded_frames == 0;
         if !silent {
             self.silent_hw.restart();
-        } else if self.using_hwdec
+        } else if watched
             && self.video_dec.is_some()
             && self
                 .silent_hw
                 .on_silent_packet(packet.is_keyframe, shown, Instant::now())
         {
-            self.replace_silent_hardware();
+            self.replace_silent_decoder();
         }
         false
     }
@@ -5256,13 +5552,14 @@ impl Worker {
         pts + SEEK_FLOOR_TOLERANCE_SECS >= floor
     }
 
-    /// The hardware decoder counts as stuck ([`SilentHwWatch`]): software
-    /// takes over. With none to do so, playback that never showed a picture
+    /// The decoder counts as stuck ([`SilentHwWatch`]): software takes over
+    /// from hardware. With none to do so, playback that never showed a picture
     /// ends (the host tries something else); one that did goes on, as a
     /// later keyframe may bring the picture back. `true` unless it goes on.
-    fn replace_silent_hardware(&mut self) -> bool {
+    fn replace_silent_decoder(&mut self) -> bool {
         log::warn!(
-            "no picture from the hardware decoder in {} packets",
+            "no picture from the {} decoder in {} packets",
+            if self.using_hwdec { "hardware" } else { "software" },
             self.silent_hw.packets
         );
         self.silent_hw.restart();
@@ -5272,14 +5569,20 @@ impl Worker {
         } else {
             FallbackReason::InitialFailures
         };
-        if self.switch_to_software(reason) {
+        if self.using_hwdec && self.switch_to_software(reason) {
             return true;
         }
         if !started {
-            self.abandon_hardware(format!(
-                "video decode at {:.3} s: the hardware decoder gives no picture",
+            let message = format!(
+                "video decode at {:.3} s: the decoder gives no picture",
                 self.position()
-            ));
+            );
+            if self.using_hwdec {
+                self.abandon_hardware(message);
+            } else {
+                self.record_error(message);
+                self.abandon_video();
+            }
         }
         !started
     }
@@ -5305,10 +5608,12 @@ impl Worker {
         }
         let dead = match err {
             PlayerError::HwDec(msg) => hwdec_session_dead(msg),
-            // The hardware decoder turned down the stream itself (a
-            // profile, bit depth or size it cannot take, found in the
-            // bitstream): no later packet decodes either.
-            PlayerError::UnsupportedCodec(_) if self.using_hwdec => true,
+            // The decoder turned down the stream itself (a profile, bit
+            // depth or size it cannot take, found in the bitstream): no
+            // later packet decodes either.
+            PlayerError::UnsupportedCodec(_) => true,
+            // Damaged packets come and go; as many in a row as this are the
+            // decoder's fault (see `silent_hw`, which counts them).
             _ => return false,
         };
         self.initial_hwdec_failures += 1;
@@ -5492,12 +5797,13 @@ impl Worker {
                 Err(e) => self.record_warning(format!("flushing video decoder: {e}")),
             }
         }
-        if self.using_hwdec && self.silent_hw.silent_long_enough() && self.replace_silent_hardware()
+        if self.using_hwdec && self.silent_hw.silent_long_enough() && self.replace_silent_decoder()
         {
             // Software plays it from here, or playback stopped.
             return;
         }
         self.seek_preview = None;
+        self.sound_floor = None;
         // A seek past the last picture: show the last one there is.
         if self.seek_floor.take().is_some() {
             self.back_step = false;
@@ -5525,7 +5831,7 @@ impl Worker {
         if let Some(out) = self.audio_out.as_ref().filter(|o| o.takes_packets()) {
             out.push_packet(packet);
         }
-        if skip_pre_floor_audio(packet.pts_secs, self.seek_floor) {
+        if skip_pre_floor_audio(packet.pts_secs, self.sound_floor) {
             // Would be decoded only to be thrown away below the floor.
             return;
         }
@@ -5535,10 +5841,16 @@ impl Worker {
         let frames = match dec.decode(packet) {
             Ok(frames) => {
                 self.audio_decode_errors = 0;
+                if frames.is_empty() {
+                    self.mute_since.get_or_insert(packet.pts_secs);
+                } else {
+                    self.mute_since = None;
+                }
                 frames
             }
             Err(e) => {
                 log::warn!("audio decode at {:.3} s: {e}", packet.pts_secs);
+                self.mute_since.get_or_insert(packet.pts_secs);
                 self.audio_decode_errors += 1;
                 if self.audio_decode_errors == MAX_AUDIO_DECODE_ERRORS {
                     self.record_audio_error(format!("audio keeps failing to decode: {e}"));
@@ -5546,12 +5858,14 @@ impl Worker {
                 return;
             }
         };
-        let dead = (dec.failing_secs() >= DEAD_AUDIO_SECS).then(|| dec.codec().clone());
+        let mute = self.mute_since.map_or(0.0, |from| packet.pts_secs - from);
+        let dead = dec.failing_secs().max(mute) >= DEAD_AUDIO_SECS;
+        let dead = dead.then(|| dec.codec().clone());
         let mut output_error = None;
         let mut reached_floor = false;
         let from = self.pictures_begin();
         for frame in frames {
-            if let Some(floor) = self.seek_floor {
+            if let Some(floor) = self.sound_floor {
                 let ch = usize::from(frame.channels.max(1));
                 let len = (frame.samples.len() / ch) as f64 / f64::from(frame.sample_rate.max(1));
                 if frame.pts_secs + len < floor {
@@ -5569,10 +5883,13 @@ impl Worker {
                 output_error = Some(e);
             }
         }
-        if reached_floor && self.video_dec.is_none() {
-            // Without pictures the seek target is reached by the audio: the
-            // floor goes, or a later stall would never rebuffer.
-            self.seek_floor = None;
+        if reached_floor {
+            self.sound_floor = None;
+            if self.video_dec.is_none() {
+                // Without pictures the seek target is reached by the audio: the
+                // floor goes, or a later stall would never rebuffer.
+                self.seek_floor = None;
+            }
         }
         if let Some(e) = output_error {
             if self.state.audio_error.is_none() {
@@ -5745,7 +6062,12 @@ impl Worker {
         let mut wait = IDLE_SLICE;
         while let Some(front_pts) = self.queue.front().map(EngineFrame::pts_secs) {
             self.follow_pts_jump(front_pts);
-            let (action, ahead) = if self.preview_pending {
+            // The first one of a start or a seek is shown while the rest still loads.
+            let first = self.buffering
+                && self.seek_floor.is_none()
+                && self.last_delivered_pts.is_none()
+                && self.pictures_ahead().is_none();
+            let (action, ahead) = if self.preview_pending || first {
                 (SyncAction::PresentNow, None)
             } else {
                 let (action, ahead) = self.sync.evaluate_with_lateness(front_pts);
@@ -5784,6 +6106,21 @@ impl Worker {
                     if let Some(frame) = self.queue.pop_front() {
                         self.preview_pending = false;
                         self.deliver(frame);
+                    }
+                }
+                SyncAction::Drop
+                    if (self.shown_at).is_some_and(|at| at.elapsed() >= LATE_PICTURE_EVERY) =>
+                {
+                    // Behind for so long that nothing is on time any more: the film can still be
+                    // followed by a picture now and then. (The decoder goes on catching up.)
+                    self.diag.deliver_late_ms = late_ms;
+                    if let Some(frame) = self.queue.pop_front() {
+                        self.deliver(frame);
+                        self.note_late_drop();
+                        if self.slow_hw.enabled {
+                            let watching = self.slow_hw_watching();
+                            self.slow_hw.on_late_drop(watching);
+                        }
                     }
                 }
                 SyncAction::Drop => {
@@ -5975,6 +6312,7 @@ impl Worker {
             // may briefly wait for its surface rather than allocate a new one.
             zf.mark_delivered();
         }
+        self.shown_at = Some(Instant::now());
         self.last_delivered_pts = Some(frame.pts_secs());
         self.on_screen_pts = self.last_delivered_pts;
         // (With the floor still up it is one on the way there.)
@@ -6086,9 +6424,24 @@ impl Worker {
             return;
         }
         if let (Some(out), Some(_)) = (&self.audio_out, &self.audio_dec) {
-            if out.buffered_secs() > AUDIO_DRAINED_SECS {
+            // (With no device left to take it, what is queued is over once the clock is past it.)
+            let over = (self.newest_read()).is_some_and(|t| self.clock.current_time() > t + 1.0);
+            if out.unheard_secs() > AUDIO_DRAINED_SECS && !over {
+                self.drained_since = None;
                 return;
             }
+            // The device has it all, and still plays the last of it.
+            let since = *self.drained_since.get_or_insert_with(Instant::now);
+            let way = Duration::try_from_secs_f64(self.clock.output_latency_secs());
+            let way = way.unwrap_or_default().min(MAX_LAST_SOUND);
+            if !over && !self.clock_frozen() && since.elapsed() < way {
+                return;
+            }
+        }
+        if let Some(at) = self.breaks_off().filter(|_| !self.cut_short) {
+            let all = self.duration;
+            self.record_error(format!("the file breaks off at {at:.0} s of {all:.0}"));
+            self.cut_short = true;
         }
         if self.cut_short {
             // Not the end: hosts must find the place where it broke off.
@@ -6116,6 +6469,21 @@ impl Worker {
         self.ended = true;
         self.apply_clock();
         self.dirty = true;
+    }
+
+    /// The newest time read since the last seek.
+    fn newest_read(&self) -> Option<f64> {
+        let read = [self.last_video_read_pts, self.last_audio_read_pts];
+        read.into_iter().flatten().reduce(f64::max)
+    }
+
+    /// Where the file stops, if that is far short of the length it says it has: the rest of it is
+    /// missing, and that is not the end of the film.
+    fn breaks_off(&self) -> Option<f64> {
+        let read = self.newest_read()?;
+        let missing = self.duration - read;
+        let far = BREAKS_OFF_SECS.max(self.duration * BREAKS_OFF_SHARE);
+        (self.duration > 0.0 && missing > far && !self.demuxer.is_live()).then_some(read)
     }
 
     // -- state ----------------------------------------------------------------
@@ -6252,7 +6620,9 @@ impl Worker {
             st.buffering = self.buffering;
             self.dirty = true;
         }
-        self.state.offline = self.reconnect.is_some_and(|r| r.offline_since.is_some());
+        let unanswered = |(_, since): &(Receiver<Reopened>, Instant)| since.elapsed() >= NO_ANSWER;
+        self.state.offline = self.reconnect.is_some_and(|r| r.offline_since.is_some())
+            || self.reopening.as_ref().is_some_and(unanswered);
         let ahead = self.buffered_ahead(position, prefetch_bytes);
         self.state.buffered_ahead_secs = ahead;
     }
@@ -6485,6 +6855,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod flow;
     use crate::demux::test_util;
     use crate::{AudioCodec, DmaBufExport, DmaBufPlane, SubtitleCodec, VideoTrackInfo};
     use std::sync::atomic::AtomicUsize;
@@ -6864,6 +7236,11 @@ mod tests {
 
         fn is_live(&self) -> bool {
             self.live
+        }
+
+        fn live_end(&self) -> Option<f64> {
+            let last = self.packets.iter().rfind(|p| p.kind == TrackKind::Video);
+            last.filter(|_| self.live).map(|p| p.pts_secs + p.duration_secs)
         }
 
         fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
@@ -7390,9 +7767,14 @@ mod tests {
         assert!(w.clock_watch.is_none(), "a frozen clock is not watched");
         w.clock.set_paused(false);
         w.check_audio_clock_stall();
-        let (since, at) = w.clock_watch.expect("watching");
+        let watch = w.clock_watch.expect("watching");
+        let (since, at) = (watch.since, watch.start);
         // Pretend the window passed with the clock pinned.
-        w.clock_watch = Some((since - AUDIO_CLOCK_STALL_WINDOW, at + 0.01));
+        w.clock_watch = Some(ClockWatch {
+            since: since - AUDIO_CLOCK_STALL_WINDOW,
+            start: at + 0.01,
+            ..watch
+        });
         w.clock.set_paused(true);
         w.clock.set_time(at + 0.02);
         w.clock.set_paused(false);
@@ -7410,8 +7792,13 @@ mod tests {
         w.audio_out = Some(AudioOutput::without_device(48_000, 2, Arc::clone(&w.clock)));
         w.state.audio_error = None;
         w.check_audio_clock_stall();
-        let (since, at) = w.clock_watch.expect("watching");
-        w.clock_watch = Some((since - AUDIO_CLOCK_STALL_WINDOW, at - 1.5));
+        let watch = w.clock_watch.expect("watching");
+        let (since, at) = (watch.since, watch.start);
+        w.clock_watch = Some(ClockWatch {
+            since: since - AUDIO_CLOCK_STALL_WINDOW,
+            start: at - 1.5,
+            ..watch
+        });
         w.check_audio_clock_stall();
         assert!(w.audio_out.is_some());
         assert_eq!(w.state.audio_error, None);
@@ -7461,8 +7848,13 @@ mod tests {
         pump_until(w, "playback", |w| !w.buffering);
         w.clock_watch = None;
         w.check_audio_clock_stall();
-        let (since, at) = w.clock_watch.expect("watching");
-        w.clock_watch = Some((since - AUDIO_CLOCK_STALL_WINDOW, at + 0.01));
+        let watch = w.clock_watch.expect("watching");
+        let (since, at) = (watch.since, watch.start);
+        w.clock_watch = Some(ClockWatch {
+            since: since - AUDIO_CLOCK_STALL_WINDOW,
+            start: at + 0.01,
+            ..watch
+        });
         w.clock.set_paused(true);
         w.clock.set_time(at + 0.02);
         w.clock.set_paused(false);
@@ -7622,7 +8014,7 @@ mod tests {
             let attempts = Arc::clone(&attempts);
             let fail_reopens = Arc::clone(&fail_reopens);
             let selects = Arc::clone(&selects);
-            w.reopen = Some(Box::new(move || {
+            w.reopen = Some(Arc::new(move || {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 if fail_reopens.load(Ordering::SeqCst) > 0 {
                     fail_reopens.fetch_sub(1, Ordering::SeqCst);
@@ -7720,7 +8112,7 @@ mod tests {
     fn a_network_that_is_down_is_waited_for() {
         let (mut b, _, _, _) = manual_worker(10.0);
         let w = &mut b.worker;
-        w.reopen = Some(Box::new(|| {
+        w.reopen = Some(Arc::new(|| {
             Err(PlayerError::Network("connect: no route".into()))
         }));
         w.connection_lost(&PlayerError::Network("connection reset".into()));
@@ -7787,11 +8179,11 @@ mod tests {
     /// counts them.
     fn reopen_as(
         w: &mut Worker,
-        with: impl Fn(&mut FakeDemuxer) + Send + 'static,
+        with: impl Fn(&mut FakeDemuxer) + Send + Sync + 'static,
     ) -> Arc<AtomicUsize> {
         let reopens = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&reopens);
-        w.reopen = Some(Box::new(move || {
+        w.reopen = Some(Arc::new(move || {
             count.fetch_add(1, Ordering::SeqCst);
             let mut d = FakeDemuxer::new(10.0, Arc::default());
             with(&mut d);
@@ -7856,7 +8248,7 @@ mod tests {
     fn drops_with_progress_in_between_keep_their_attempts() {
         let (mut b, _, _, _) = manual_worker(10.0);
         let w = &mut b.worker;
-        w.reopen = Some(Box::new(|| Err(PlayerError::Network("offline".into()))));
+        w.reopen = Some(Arc::new(|| Err(PlayerError::Network("offline".into()))));
         let lost = PlayerError::Network("connection reset".into());
         for n in 1..=5 {
             w.last_video_read_pts = Some(f64::from(n) * 1.5);
@@ -8206,7 +8598,7 @@ mod tests {
         ask(&mut b, again(Some(1.9), Lines::Track(TALK_TRACK)));
         assert_eq!(said_at(&mut b.worker, 2.5).as_deref(), Some("First"));
         let w = &mut b.worker;
-        w.reopen = Some(Box::new(|| Ok((Box::new(talking_clip()) as _, None))));
+        w.reopen = Some(Arc::new(|| Ok((Box::new(talking_clip()) as _, None))));
         w.connection_lost(&PlayerError::Network("connection reset".into()));
         w.reconnect.as_mut().expect("reconnecting").next_at = Instant::now();
         assert!(w.try_reconnect());
@@ -8221,7 +8613,7 @@ mod tests {
         let (mut b, _, _, selects) = manual_worker(3000.0);
         let w = &mut b.worker;
         pump_until(w, "playback", |w| !w.buffering);
-        w.reopen = Some(Box::new(move || {
+        w.reopen = Some(Arc::new(move || {
             let clip = FakeDemuxer::new(10.0, Arc::clone(&selects));
             Ok((Box::new(clip) as Box<dyn Demuxer>, None))
         }));
@@ -8770,7 +9162,7 @@ mod tests {
         let reopened: Arc<Mutex<Vec<Seeks>>> = Arc::default();
         {
             let reopened = Arc::clone(&reopened);
-            w.reopen = Some(Box::new(move || {
+            w.reopen = Some(Arc::new(move || {
                 let mut d = FakeDemuxer::new(10.0, Arc::default());
                 let mut log = reopened.lock().unwrap();
                 if log.is_empty() {
@@ -10091,6 +10483,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             max_queued,
             pending,
             pending_bytes: 0,
+            max_pending: MAX_PENDING_VIDEO_PACKETS,
+            max_pending_bytes: MAX_PENDING_VIDEO_BYTES,
             audio_low,
             waiting_for_video: false,
         }

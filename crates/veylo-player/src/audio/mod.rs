@@ -652,6 +652,11 @@ const RESYNC_TOLERANCE_SECS: f64 = 0.005;
 
 /// No callback for this long: the output device was gone.
 const OUTAGE_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+/// Without a callback for this long there is no device.
+const NO_DEVICE_MS: u64 = 1000;
+/// Paused for this long, the device is let go to rest.
+#[cfg(not(any(target_os = "android", feature = "webos")))]
+const REST_AFTER_MS: u64 = 5000;
 /// Audio overdue by less than this after an outage plays anyway.
 const CATCH_UP_MIN_SECS: f64 = 0.04;
 
@@ -933,6 +938,8 @@ impl ReopenState {
 enum CpalCmd {
     /// Rebuild the stream (a stream error was reported).
     Reopen,
+    /// It is to be heard again: a device that rested goes on.
+    Wake,
     /// Drop the stream and exit.
     Stop,
 }
@@ -1362,6 +1369,8 @@ impl Inner {
         if paused {
             self.was_paused.store(true, Ordering::Release);
         }
+        // (Some devices ask for nothing while paused.)
+        self.last_callback_ms.store(now_ms(), Ordering::Relaxed);
     }
 
     /// A callback asked for `frames_out` frames and got `written`.
@@ -1485,6 +1494,7 @@ impl Inner {
 
         let mut guard = self.lock_push();
         let ps = &mut *guard;
+        self.drop_unheard(ps);
         // Another rate (a track switch): a stateful streaming converter, so
         // consecutive frames join without clicks or phase jumps.
         let mut converted = std::mem::take(&mut ps.scratch_rate);
@@ -1549,7 +1559,10 @@ impl Inner {
             // the audio stays on the media timeline. Bigger jumps either
             // way are discontinuities, left alone; a bigger gap that stays
             // is a hole in the track.
-            let tail = ps.base_pts + ps.pushed as f64 / f64::from(rate);
+            let mut tail = ps.base_pts + ps.pushed as f64 / f64::from(rate);
+            if self.begin_after_hole(ps, tail, frame.pts_secs) {
+                tail = frame.pts_secs;
+            }
             let drift = frame.pts_secs - tail;
             let hole = drift > GAP_FILL_MAX_SECS && drift <= hole_fill_max_secs(out_ch);
             let confirmed = hole && ps.hole_secs >= HOLE_CONFIRM_SECS;
@@ -1583,6 +1596,50 @@ impl Inner {
         ps.scratch_mix = mixed;
         ps.scratch_rate = converted;
         Ok(())
+    }
+
+    /// The track has a hole: everything up to `tail` was heard, the time went on without sound, and
+    /// what comes now belongs at `pts`. It begins a timeline of its own, where the time is (queued
+    /// behind the old one it would take the clock, and the picture, back to where the hole began).
+    /// Returns whether it does.
+    fn begin_after_hole(&self, ps: &mut PushState, tail: f64, pts: f64) -> bool {
+        /// Sound is read no further ahead than that.
+        const NEAR: f64 = 10.0;
+        let now = self.clock.current_time() - self.delay();
+        let dry = self.buffered_secs() < CATCH_UP_MIN_SECS;
+        let hole = pts - tail > GAP_FILL_MAX_SECS;
+        if !(hole && dry && now > tail + GAP_FILL_MIN_SECS && (pts - now).abs() < NEAR) {
+            return false;
+        }
+        // Heard once it is through the device: that much of the time is over by then.
+        let way = f64::from_bits(self.device_latency_bits.load(Ordering::Relaxed));
+        let from = (now + way * self.clock.speed()).clamp(0.0, pts.max(0.0));
+        log::debug!("audio: a hole of {:.1}s; going on at {pts:.3}s", pts - tail);
+        self.cut(ps);
+        self.start_timeline(ps, from);
+        let frames = ((pts - from) * f64::from(self.stream_rate)).round() as usize;
+        ps.enqueue_silence(&self.ring, frames * self.device_channels);
+        ps.pushed = frames as u64;
+        true
+    }
+
+    /// No device has taken anything for a while (it was unplugged, and nothing is in its place):
+    /// what fell due meanwhile goes, or the sound of the whole film would pile up here.
+    fn drop_unheard(&self, ps: &mut PushState) {
+        let last = self.last_callback_ms.load(Ordering::Relaxed);
+        let gone = last != NEVER && now_ms().saturating_sub(last) >= NO_DEVICE_MS;
+        let (clock_paused, speed, _) = self.clock.audio_view();
+        if !gone || clock_paused || self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        // (Nobody else wants it now.)
+        let Ok(mut rs) = self.render.try_lock() else {
+            return;
+        };
+        if self.take_from_ring(&mut rs) && !rs.empty_timeline {
+            self.drop_overdue(&mut rs, Some(ps), speed, 0.0);
+            self.publish_held(&rs);
+        }
     }
 
     /// Begins a new timeline (after an open or a clear) at `base`, ahead of its
@@ -1643,6 +1700,11 @@ impl Inner {
         let mut ps = self.lock_push();
         ps.converter = None;
         ps.source_dsp.reset();
+        self.cut(&mut ps);
+    }
+
+    /// Everything queued so far belongs to a timeline that is over.
+    fn cut(&self, ps: &mut PushState) {
         ps.pending.clear();
         // A long seek-ahead can leave the spill queue large: hand it back.
         let keep = (self.stream_rate as usize)
@@ -1652,7 +1714,7 @@ impl Inner {
         ps.empty_timeline = true;
         ps.pushed = 0;
         ps.hole_secs = 0.0;
-        self.publish_pending(&ps);
+        self.publish_pending(ps);
         self.clear_upto
             .store(self.ring.write_pos(), Ordering::Release);
         self.clear_gen.fetch_add(1, Ordering::AcqRel);
@@ -1758,9 +1820,16 @@ impl Inner {
     /// Without callbacks (no output device) the clock runs on wall time and
     /// the queue waits. Playing it from where it stopped would pull the
     /// clock and the picture back by the whole outage, so what fell due
-    /// meanwhile is dropped. Real-time safe like [`Inner::render`]. Returns
-    /// whether anything was dropped.
-    fn drop_overdue(&self, rs: &mut RenderState, speed: f64, device_latency: f64) -> bool {
+    /// meanwhile is dropped. Real-time safe like [`Inner::render`]. `ps`: the
+    /// producer's side, if the caller has it. Returns whether anything was
+    /// dropped.
+    fn drop_overdue(
+        &self,
+        rs: &mut RenderState,
+        ps: Option<&mut PushState>,
+        speed: f64,
+        device_latency: f64,
+    ) -> bool {
         // In step, the clock is behind the queue head by all the latency
         // there is; never past it.
         let late = self.clock.current_time() - self.delay() - rs.head_pts();
@@ -1782,12 +1851,19 @@ impl Inner {
         let n = frames.min(self.ring.len_after(0) / ch);
         self.ring.skip_to(self.ring.read_pos() + (n * ch) as u64);
         (frames, dropped) = (frames - n, dropped + n);
-        if frames > 0 {
-            if let Ok(mut ps) = self.push_state.try_lock() {
-                let n = frames.min(ps.pending.len() / ch);
-                ps.pending.drain(..n * ch);
-                dropped += n;
-                self.publish_pending(&ps);
+        let mut spill = |ps: &mut PushState| {
+            let n = frames.min(ps.pending.len() / ch);
+            ps.pending.drain(..n * ch);
+            dropped += n;
+            self.publish_pending(ps);
+        };
+        match ps {
+            _ if frames == 0 => {}
+            Some(ps) => spill(ps),
+            None => {
+                if let Ok(mut ps) = self.push_state.try_lock() {
+                    spill(&mut ps);
+                }
             }
         }
         rs.consumed += dropped as u64;
@@ -1802,7 +1878,7 @@ impl Inner {
 
     /// Note an unpaused callback for the interval statistics.
     fn note_callback_time(&self, rs: &mut RenderState) {
-        let now = Instant::now();
+        let now = crate::time::awake_now();
         if let Some(prev) = rs.last_callback.replace(now) {
             if let Ok(mut ring) = self.callback_ring.try_lock() {
                 ring.push(now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
@@ -1846,7 +1922,8 @@ impl Inner {
         if self.was_paused.swap(false, Ordering::AcqRel) {
             rs.last_callback = None;
         }
-        if rs.last_callback.is_some_and(|t| t.elapsed() >= OUTAGE_MIN) {
+        let silent = |t: Instant| crate::time::awake_now().saturating_duration_since(t);
+        if rs.last_callback.is_some_and(|t| silent(t) >= OUTAGE_MIN) {
             // The device was gone (every backend reopens it by itself).
             self.catch_up.store(true, Ordering::Release);
         }
@@ -1865,7 +1942,7 @@ impl Inner {
         if clean
             && !rs.empty_timeline
             && self.catch_up.load(Ordering::Acquire)
-            && self.drop_overdue(rs, speed, device_latency)
+            && self.drop_overdue(rs, None, speed, device_latency)
         {
             rs.needs_sync = true;
             clean = self.take_from_ring(rs);
@@ -2537,16 +2614,37 @@ fn own_cpal_stream(
     let mut stream = Some(stream);
     let host = cpal::default_host();
     let mut next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
+    // Paused for a while the device rests: it would ask for silence a hundred times a second, and
+    // keep the computer awake, for as long as the film stands there.
+    let mut paused_since: Option<u64> = None;
+    let mut rests = false;
     loop {
         // Also poll: when the stream is dead nothing is played, so the
         // producer may stop pushing (its queue is full) and never ask.
         let reopen = match cmd_rx.recv_timeout(Duration::from_millis(REOPEN_INTERVAL_MS)) {
             Ok(CpalCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(CpalCmd::Reopen) => true,
+            Ok(CpalCmd::Wake) => {
+                paused_since = None;
+                let asleep = std::mem::take(&mut rests);
+                if let Some(s) = stream.as_ref().filter(|_| asleep) {
+                    if let Err(e) = s.play() {
+                        log::warn!("audio output: the device does not go on: {e}");
+                        inner.reopen.signal();
+                    }
+                }
+                inner.reopen.try_begin(now_ms())
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let now = now_ms();
+                if !inner.paused.load(Ordering::Acquire) {
+                    paused_since = None;
+                } else if now - *paused_since.get_or_insert(now) >= REST_AFTER_MS && !rests {
+                    rests = stream.as_ref().is_some_and(|s| s.pause().is_ok());
+                }
                 let last = inner.last_callback_ms.load(Ordering::Relaxed);
                 if inner.reopen.suspect.load(Ordering::Acquire)
+                    && !rests
                     && stream.is_some()
                     && last != NEVER
                     && now.saturating_sub(last) > STALLED_STREAM_MS
@@ -2578,6 +2676,7 @@ fn own_cpal_stream(
                 log::info!("audio output: cpal stream reopened");
                 inner.reopen.succeeded();
                 inner.request_sync();
+                rests = false;
                 stream = Some(s);
                 playing_on = name;
                 next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
@@ -2928,6 +3027,10 @@ impl AudioOutput {
     /// separately via [`MasterClock::set_paused`].
     pub fn set_paused(&self, paused: bool) {
         self.inner.set_paused(paused);
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
+        if let (false, OutputBackend::Cpal { stop: Some(tell), .. }) = (paused, &self.backend) {
+            let _ = tell.send(CpalCmd::Wake);
+        }
         #[cfg(target_os = "linux")]
         if let OutputBackend::Pulse(p) = &self.backend {
             p.set_paused(paused);
@@ -3617,6 +3720,61 @@ mod tests {
         std::thread::sleep(OUTAGE_MIN);
         inner.render(&mut out, 0.02);
         assert!(queued - inner.buffered_secs() > 0.4);
+    }
+
+    /// Regression: the first sound after a hole of half a minute was queued as if it belonged where
+    /// the sound had stopped, and took the clock and the picture back there.
+    #[test]
+    fn sound_after_a_hole_that_was_played_through_begins_where_the_film_is() {
+        let clock = paused_clock();
+        clock.set_time(0.0);
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        inner.push(&frame(0.0, 48_000, 2, 48_000, 0.1)).unwrap();
+        let mut out = vec![0.0f32; 9_600];
+        while inner.buffered_secs() > 0.0 {
+            inner.render(&mut out, 0.0);
+        }
+        // The film goes on without sound; what is read next belongs three seconds on.
+        clock.set_time(27.0);
+        inner.push(&frame(30.0, 48_000, 2, 1_536, 0.1)).unwrap();
+        inner.push(&frame(30.032, 48_000, 2, 1_536, 0.1)).unwrap();
+        inner.render(&mut out, 0.0);
+        let now = clock.current_time();
+        assert!((27.0..27.3).contains(&now), "{now}");
+        assert!(out.iter().all(|s| *s == 0.0), "not heard yet");
+        let ahead = inner.buffered_secs();
+        assert!((ahead - 2.964).abs() < 0.1, "{ahead}");
+        // While sound is queued one wild time still changes nothing.
+        inner.push(&frame(99.0, 48_000, 2, 1_536, 0.1)).unwrap();
+        assert!((inner.buffered_secs() - ahead - 0.032).abs() < 0.001);
+    }
+
+    /// Regression: with no device left the sound of the whole rest of a film was kept in memory.
+    #[test]
+    fn sound_nobody_takes_goes_as_its_time_passes() {
+        let clock = paused_clock();
+        clock.set_time(0.0);
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        inner.set_paused(false);
+        let push = |i: u32| {
+            let at = f64::from(i) * 0.1;
+            clock.set_time(at);
+            let frame = frame(at + 1.0, 48_000, 2, 4_800, 0.1);
+            inner.push(&frame).unwrap();
+        };
+        (0..20).for_each(push);
+        assert!(inner.buffered_secs() > 1.9, "the device may be slow to begin");
+        std::thread::sleep(std::time::Duration::from_millis(NO_DEVICE_MS + 50));
+        (20..600).for_each(push);
+        let left = inner.buffered_secs();
+        assert!((0.9..1.3).contains(&left), "{left}");
+        // Paused, nothing falls due.
+        clock.set_paused(true);
+        inner.set_paused(true);
+        inner.push(&frame(61.0, 48_000, 2, 4_800, 0.1)).unwrap();
+        assert!(inner.buffered_secs() > left);
     }
 
     #[test]

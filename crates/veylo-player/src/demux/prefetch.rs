@@ -229,6 +229,7 @@ impl<J: Send + 'static> Prefetcher<J> {
     /// that is under way. `None` (and the slot cleared) when the slot holds
     /// another segment or nothing.
     pub(super) fn take(&self, index: usize, sequence: u64) -> Option<Result<Fetched>> {
+        let began = Instant::now();
         let mut st = self.shared.lock();
         loop {
             if st.shutdown {
@@ -258,8 +259,9 @@ impl<J: Send + 'static> Prefetcher<J> {
                 st.slot.discard();
                 return None;
             }
-            if self.cancel.as_ref().is_some_and(CancelToken::taken_back) {
-                // The engine seeks: the download goes on, it may be wanted there.
+            if self.cancel.as_ref().is_some_and(|c| c.gives_way(began)) {
+                // The engine has something else to do: the download goes on, it may be wanted
+                // after that.
                 return Some(Err(crate::io::net::cancelled("segment")));
             }
             st = self

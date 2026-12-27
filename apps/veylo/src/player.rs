@@ -2321,9 +2321,9 @@ impl Session {
             ));
         }
         // A source that never showed a picture falls through to the next one once, by itself. So
-        // does one whose link stopped working on the way (it expired during a long pause): the
-        // next one goes on where this one stood.
-        let expired = fatal && self.seen && playback::link_refused(s.error.as_deref());
+        // does one that has nothing more to give (its link expired during a long pause, or the rest
+        // of the file is missing): the next one goes on where this one stood.
+        let expired = fatal && self.seen && playback::source_is_spent(s.error.as_deref());
         if dead
             && (!self.seen || expired)
             && !self.fallback_tried

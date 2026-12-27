@@ -1898,6 +1898,8 @@ The hardware video decoder failed.
 = Il decoder video hardware ha fallito.
 The stream could not be opened.
 = Non è stato possibile aprire lo stream.
+This file stops here: the rest of it is missing.
+= Il file finisce qui: il resto manca.
 Playback stopped because of an error.
 = La riproduzione si è fermata per un errore.
 YouTube returned {status}: {reason}

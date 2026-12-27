@@ -20,6 +20,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
@@ -64,8 +65,8 @@ pub struct CancelToken {
 /// The engine thread's blocking reads (see [`CancelToken`]).
 #[derive(Default)]
 struct Reads {
-    /// When the read under way began.
-    since: Mutex<Option<Instant>>,
+    /// When the read under way began, and the thread that makes it.
+    since: Mutex<Option<(Instant, ThreadId)>>,
     /// A command waits for the engine thread.
     wanted: AtomicBool,
     /// The read under way was given up for that command.
@@ -108,7 +109,7 @@ impl CancelToken {
             self.reads.wanted.store(false, Ordering::Release);
         }
         self.reads.given_up.store(false, Ordering::Release);
-        *self.since() = Some(Instant::now());
+        *self.since() = Some((Instant::now(), std::thread::current().id()));
     }
 
     /// The read is over; true when it was given up for a command: the
@@ -120,10 +121,17 @@ impl CancelToken {
 
     /// Whether the engine thread has sat in one read for [`READ_STALL`].
     pub(crate) fn read_stalled(&self) -> bool {
-        self.since().is_some_and(|t| t.elapsed() >= READ_STALL)
+        self.since().is_some_and(|(t, _)| t.elapsed() >= READ_STALL)
     }
 
-    fn since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+    /// The read under way is made on this thread. (Another may use the same token meanwhile: a
+    /// source being opened again.)
+    fn reading_here(&self) -> bool {
+        let here = std::thread::current().id();
+        self.since().is_some_and(|(_, reader)| reader == here)
+    }
+
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<(Instant, ThreadId)>> {
         self.reads.since.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -152,18 +160,28 @@ impl CancelToken {
 
     /// Whether a wait for data that began at `since` gives up now for a
     /// waiting command. Only while the engine reads (not while it opens a
-    /// source), and never for a wait short of [`READ_STALL`].
+    /// source), and never for a wait short of [`READ_STALL`]; what follows
+    /// in a read that was given up gives way at once.
     pub(crate) fn gives_way(&self, since: Instant) -> bool {
         if AHEAD.get().is_some() {
             return self.taken_back();
         }
-        let yes = self.reads.wanted.load(Ordering::Acquire)
-            && since.elapsed() >= READ_STALL
-            && self.since().is_some();
+        if !self.reading_here() {
+            return false;
+        }
+        let yes = self.reads.given_up.load(Ordering::Acquire)
+            || self.reads.wanted.load(Ordering::Acquire) && since.elapsed() >= READ_STALL;
         if yes {
             self.reads.given_up.store(true, Ordering::Release);
         }
         yes
+    }
+
+    /// Whether the read this thread makes was given up: what failed in it
+    /// says nothing about the source.
+    pub(crate) fn given_up(&self) -> bool {
+        AHEAD.get() == Some(true)
+            || self.reading_here() && self.reads.given_up.load(Ordering::Acquire)
     }
 
     /// Whether this thread reads ahead and the engine wants the source: its
@@ -271,7 +289,8 @@ where
     let Some(cancel) = cancel else {
         return f();
     };
-    if cancel.is_cancelled() || cancel.taken_back() {
+    let began = Instant::now();
+    if cancel.is_cancelled() || cancel.gives_way(began) {
         return Err(cancelled(what));
     }
     // Kept here too, so the work still runs (inline) without a thread.
@@ -297,7 +316,7 @@ where
         match rx.recv_timeout(POLL) {
             Ok(r) => return r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_cancelled() || cancel.taken_back() {
+                if cancel.is_cancelled() || cancel.gives_way(began) {
                     return Err(cancelled(what));
                 }
                 if let Some(e) = give_up() {
@@ -722,10 +741,18 @@ impl HttpGetter {
         job.is_some_and(|c| c.load(Ordering::Acquire)) || self.cancelled()
     }
 
+    /// Whether the read this thread makes was given up (see
+    /// [`CancelToken::given_up`]).
+    pub(crate) fn given_up(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::given_up)
+    }
+
     /// Sleeps for `wait`; false when `job` or the presentation was
-    /// cancelled meanwhile.
+    /// cancelled meanwhile, or the engine wants this thread.
     pub(crate) fn sleep(&self, wait: Duration, job: Option<&AtomicBool>) -> bool {
-        sleep_unless(wait, || self.stopped(job))
+        let began = Instant::now();
+        let wanted = || self.cancel.as_ref().is_some_and(|c| c.gives_way(began));
+        sleep_unless(wait, || self.stopped(job) || wanted())
     }
 
     /// The process-wide client for `url`'s kind (the first URL also sets
@@ -774,22 +801,19 @@ impl HttpGetter {
         let mut worker = self.clone();
         worker.unanswered = Unanswered::default();
         let unanswered = worker.unanswered.clone();
-        // Tells the download it was given up on, so it does not go on trying.
         let job = Arc::new(AtomicBool::new(false));
         let worker_job = Arc::clone(&job);
-        let give_up = || {
-            let e = unanswered.too_long(self.cancel.as_ref(), what)?;
-            job.store(true, Ordering::Release);
-            Some(e)
-        };
+        let give_up = || unanswered.too_long(self.cancel.as_ref(), what);
         let (url, what_owned) = (url.clone(), what.to_string());
         let token = self.cancel.clone();
         let fetch = move || {
             let r = worker.get(&url, range, limit, &what_owned, Some(&*worker_job));
             r.map(|(b, u)| (b, u, worker.last_retries))
         };
-        let (bytes, final_url, retries) =
-            interruptible_until(token.as_ref(), what, give_up, fetch)?;
+        let got = interruptible_until(token.as_ref(), what, give_up, fetch);
+        // Given up on, it does not go on loading beside whatever comes next.
+        job.store(true, Ordering::Release);
+        let (bytes, final_url, retries) = got?;
         self.last_retries = retries;
         Ok((bytes, final_url))
     }
@@ -1031,6 +1055,40 @@ mod tests {
         });
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_wait_gives_way_to_a_command_only_in_the_read_it_waits_for() {
+        let t = CancelToken::new();
+        let long = || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(())
+        };
+        t.begin_read(true);
+        t.interrupt();
+        // Another thread's work with the same token goes on.
+        let other = t.clone();
+        let elsewhere = std::thread::spawn(move || {
+            let past = Instant::now() - READ_STALL * 2;
+            (other.gives_way(past), other.given_up())
+        });
+        assert_eq!(elsewhere.join().unwrap(), (false, false));
+        let began = Instant::now();
+        assert!(interruptible(Some(&t), "x", long).is_err());
+        assert!(t.given_up());
+        let first = began.elapsed();
+        assert!(first >= READ_STALL && first < READ_STALL * 3, "{first:?}");
+        // What the same read tries next is over at once.
+        assert!(interruptible(Some(&t), "x", long).is_err());
+        assert!(began.elapsed() - first < READ_STALL / 2);
+        let getter = HttpGetter::new(&[], Duration::from_secs(1), Some(t.clone()));
+        assert!(getter.given_up() && !getter.sleep(Duration::from_secs(3), None));
+        assert!(t.end_read());
+        // With no command waiting, and outside a read, it waits.
+        t.begin_read(true);
+        assert!(!t.gives_way(Instant::now() - READ_STALL * 2));
+        assert!(!t.end_read());
+        assert_eq!(interruptible(Some(&t), "x", || Ok(7)).unwrap(), 7);
     }
 
     #[test]

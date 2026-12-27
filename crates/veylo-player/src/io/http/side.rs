@@ -33,6 +33,7 @@ impl SideNotes {
 }
 
 pub(crate) struct SideReader {
+    of: HttpStatsHandle,
     shared: Arc<Shared>,
     fetcher: Fetcher,
     notes: Arc<SideNotes>,
@@ -46,12 +47,14 @@ impl HttpStatsHandle {
     /// is to `outlive` it.
     pub(crate) fn side_reader(&self, outlive: bool) -> (SideReader, Arc<SideNotes>) {
         let notes = Arc::new(SideNotes::default());
-        let mut fetcher = self.shared.fetcher.beside();
+        let shared = self.shared();
+        let mut fetcher = shared.fetcher.beside();
         if outlive {
             fetcher.cancel = Some(crate::io::CancelToken::new());
         }
         let reader = SideReader {
-            shared: self.shared.clone(),
+            of: self.clone(),
+            shared,
             fetcher,
             notes: notes.clone(),
             pos: 0,
@@ -62,22 +65,29 @@ impl HttpStatsHandle {
 
     /// Whether these bytes are here already, without the server being asked.
     pub(crate) fn at_hand(&self, bytes: std::ops::Range<u64>) -> bool {
-        let block = |byte: u64| byte / self.shared.block_size;
-        let st = self.shared.lock();
+        let shared = self.shared();
+        let block = |byte: u64| byte / shared.block_size;
+        let st = shared.lock();
         (block(bytes.start)..=block(bytes.end.saturating_sub(1))).all(|b| st.have(b))
     }
 
     /// The film stands still, and what is read beside it is wanted sooner than what follows there:
     /// its stream loads no more for now. Until it is told that this is over.
     pub(crate) fn give_way(&self, on: bool) {
-        self.shared.lock().gives_way = on;
-        self.shared.cond.notify_all();
+        let shared = self.shared();
+        shared.lock().gives_way = on;
+        shared.cond.notify_all();
     }
 
     /// Gives the film's reader blocks read beside it: it goes there next. (What they push out goes
     /// to the disk behind the caller's back, who may be drawing.)
     pub(crate) fn hand_over(&self, blocks: Blocks) {
-        let mut st = self.shared.lock();
+        let shared = self.shared();
+        let mut st = shared.lock();
+        if st.shutdown {
+            // Closed: nobody would ever read them.
+            return;
+        }
         for (idx, block) in blocks {
             if !st.have(idx) {
                 st.insert_block(idx, block);
@@ -86,7 +96,6 @@ impl HttpStatsHandle {
         let spilled = st.take_spill();
         drop(st);
         if !spilled.is_empty() {
-            let shared = self.shared.clone();
             let _ = std::thread::Builder::new()
                 .name("veylo-http-spill".into())
                 .spawn(move || shared.spill(spilled));
@@ -116,7 +125,21 @@ impl Fetcher {
 }
 
 impl SideReader {
+    /// The film's source may have been opened again since: its reader now has what was loaded, and
+    /// a link that works.
+    fn follow(&mut self) {
+        let now = self.of.shared();
+        let same = now.len == self.shared.len && now.block_size == self.shared.block_size;
+        if same && !Arc::ptr_eq(&now, &self.shared) {
+            let cancel = self.fetcher.cancel.take();
+            self.fetcher = now.fetcher.beside();
+            self.fetcher.cancel = cancel;
+            self.shared = now;
+        }
+    }
+
     fn block(&mut self, idx: u64) -> io::Result<Block> {
+        self.follow();
         let here = |blocks: &Blocks| blocks.iter().find(|b| b.0 == idx).map(|b| b.1.clone());
         if let Some(block) = here(&self.notes.blocks()) {
             return Ok(block);

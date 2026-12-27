@@ -2117,22 +2117,34 @@ impl std::fmt::Debug for HttpRangeReader {
 /// dropped its caches are released and the figures stop changing.
 #[derive(Clone)]
 pub struct HttpStatsHandle {
-    shared: Arc<Shared>,
+    /// The reader in use: another one once the source was opened again.
+    reader: Arc<Mutex<Arc<Shared>>>,
 }
 
 impl HttpStatsHandle {
+    fn shared(&self) -> Arc<Shared> {
+        self.reader.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The source was opened again: this handle and all its clones speak
+    /// of `other`'s reader from now on.
+    pub(crate) fn follow(&self, other: &Self) {
+        let reader = other.shared();
+        *self.reader.lock().unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
     pub fn stats(&self) -> HttpStats {
-        self.shared.stats()
+        self.shared().stats()
     }
 
     /// Length of the resource in bytes.
     pub fn content_length(&self) -> u64 {
-        self.shared.len
+        self.shared().len
     }
 
     /// Where the requests go now (the final URL after redirects); never log it.
     pub(crate) fn led_to(&self) -> Url {
-        self.shared.fetcher.url()
+        self.shared().fetcher.url()
     }
 
     /// Says that the reader reads on from where it is now (the demuxer's seek is done or the
@@ -2141,27 +2153,26 @@ impl HttpStatsHandle {
     /// Saves a round trip and a block per jump, and starts it where all that is read at first
     /// came with the opening.
     pub fn reads_on(&self) {
-        self.shared.reads_on.store(true, Ordering::Relaxed);
+        self.shared().reads_on.store(true, Ordering::Relaxed);
     }
 
     /// Whether anything is being loaded ahead of the reader.
     pub fn loading(&self) -> bool {
-        self.shared.lock().target.is_some()
+        self.shared().lock().target.is_some()
     }
 
     /// The most bytes the background stream keeps ahead of the reader (RAM
     /// look-ahead plus disk look-ahead); 0 when no stream runs.
     pub fn stream_lead_capacity_bytes(&self) -> u64 {
-        self.shared
-            .stream_ahead
-            .saturating_mul(self.shared.block_size)
+        let reader = self.shared();
+        reader.stream_ahead.saturating_mul(reader.block_size)
     }
 }
 
 impl std::fmt::Debug for HttpStatsHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpStatsHandle")
-            .field("host", &self.shared.fetcher.label)
+            .field("host", &self.shared().fetcher.label)
             .finish_non_exhaustive()
     }
 }
@@ -2603,7 +2614,7 @@ impl HttpRangeReader {
     /// into a demuxer.
     pub fn stats_handle(&self) -> HttpStatsHandle {
         HttpStatsHandle {
-            shared: self.shared.clone(),
+            reader: Arc::new(Mutex::new(self.shared.clone())),
         }
     }
 
@@ -3341,17 +3352,22 @@ impl SequentialHttpReader {
     }
 
     /// The next chunk of the pump: `None` at the end of the body.
-    fn next_chunk(&self, pump: &Pump) -> io::Result<Option<Vec<u8>>> {
+    /// `began`: the read it is for.
+    fn next_chunk(&self, pump: &Pump, began: Instant) -> io::Result<Option<Vec<u8>>> {
         let started = Instant::now();
+        let token = self.fetcher.cancel.as_ref();
         loop {
+            // (A read only slow for a moment goes on: what comes after one given up is read from
+            // the start of the file again.)
+            let long = began.elapsed() >= net::READ_STALL;
+            if self.fetcher.cancelled() || long && token.is_some_and(|c| c.gives_way(began)) {
+                return Err(io::Error::other(net::cancelled(&self.label)));
+            }
             match pump.rx.recv_timeout(net::POLL) {
                 Ok(Ok(c)) => return Ok(Some(c)),
                 Ok(Err(e)) => return Err(e),
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
                 Err(RecvTimeoutError::Timeout) => {
-                    if self.fetcher.cancelled() {
-                        return Err(io::Error::other(net::cancelled(&self.label)));
-                    }
                     if started.elapsed() >= self.timeout {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
                     }
@@ -3362,7 +3378,7 @@ impl SequentialHttpReader {
 
     /// Reads at `pos` from the stream: skips forward to it, or reopens
     /// from byte 0 when the stream is already past it.
-    fn read_stream(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_stream(&mut self, buf: &mut [u8], began: Instant) -> io::Result<usize> {
         if self.pump.as_ref().is_none_or(|p| p.pos > self.pos) {
             self.pump = None;
             let resp = self.get().map_err(io::Error::other)?;
@@ -3389,7 +3405,7 @@ impl SequentialHttpReader {
                 self.pump = Some(pump);
                 return Ok(n);
             }
-            let next = self.next_chunk(&pump);
+            let next = self.next_chunk(&pump, began);
             match next {
                 Ok(Some(c)) => {
                     let at = usize::try_from(pump.pos).unwrap_or(usize::MAX);
@@ -3412,7 +3428,10 @@ impl SequentialHttpReader {
                     self.pump = Some(pump);
                     return Ok(0);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.pump = Some(pump);
+                    return Err(e);
+                }
             }
         }
     }
@@ -3431,11 +3450,16 @@ impl Read for SequentialHttpReader {
                 return Ok(n);
             }
         }
+        let began = Instant::now();
         let mut reconnects = 0;
+        let token = self.fetcher.cancel.clone();
+        let given_up = || token.as_ref().is_some_and(CancelToken::given_up);
         loop {
-            match self.read_stream(buf) {
+            match self.read_stream(buf, began) {
                 Ok(n) => return Ok(n),
-                Err(e) if self.fetcher.cancelled() || reconnects >= SEQ_RECONNECTS => {
+                Err(e)
+                    if self.fetcher.cancelled() || given_up() || reconnects >= SEQ_RECONNECTS =>
+                {
                     // As a network error: a demuxer takes a bare "unexpected
                     // end" for the end of the file, and the film for over.
                     return Err(match e.get_ref() {
@@ -4881,6 +4905,89 @@ mod tests {
         let mut tail = Vec::new();
         r.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, data[data.len() - 10..]);
+    }
+
+    /// Regression: a step back in a film from a server without ranges loaded all that lies before
+    /// it once more, and neither the next press nor a stop ended that.
+    #[test]
+    fn a_way_through_the_whole_file_can_be_ended() {
+        let data = pattern(24 << 20);
+        let server = TestServer::start(
+            vec![("/v.bin", data.clone())],
+            ServerOptions {
+                ignore_ranges: true,
+                ..ServerOptions::default()
+            },
+        );
+        let cancel = CancelToken::new();
+        let config = HttpConfig {
+            cancel: Some(cancel.clone()),
+            ..small_blocks()
+        };
+        let source = open_http_source(&server.url("/v.bin"), config).unwrap();
+        let HttpSource::Sequential(mut r) = source else {
+            panic!("expected the sequential fallback");
+        };
+        let mut some = vec![0u8; 4096];
+        r.seek(SeekFrom::Start(20 << 20)).unwrap();
+        r.read_exact(&mut some).unwrap();
+        let gets = || server.state.gets.load(Ordering::SeqCst);
+        let before = gets();
+        // Four seconds of loading.
+        server.state.bytes_per_sec.store(4 << 20, Ordering::SeqCst);
+        r.seek(SeekFrom::Start(16 << 20)).unwrap();
+        cancel.begin_read(true);
+        cancel.interrupt();
+        let began = Instant::now();
+        assert!(r.read_exact(&mut some).is_err());
+        assert!(began.elapsed() < Duration::from_millis(1500));
+        assert!(cancel.end_read(), "given up, not failed");
+        // What came is not loaded once more.
+        server.state.bytes_per_sec.store(0, Ordering::SeqCst);
+        r.read_exact(&mut some).unwrap();
+        assert_eq!(some, data[16 << 20..(16 << 20) + 4096]);
+        assert_eq!(gets(), before + 1);
+        // A stop ends it as well.
+        server.state.bytes_per_sec.store(4 << 20, Ordering::SeqCst);
+        r.seek(SeekFrom::Start(12 << 20)).unwrap();
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            stop.cancel();
+        });
+        let began = Instant::now();
+        assert!(r.read_exact(&mut some).is_err());
+        assert!(began.elapsed() < Duration::from_millis(1200));
+    }
+
+    /// Regression: after a reconnect whoever read beside the film asked the reader that was
+    /// closed, which has nothing any more.
+    #[test]
+    fn a_handle_goes_with_the_film_to_its_new_connection() {
+        let data = pattern(40_000);
+        let server = TestServer::start(vec![("/v.bin", data.clone())], ServerOptions::default());
+        let open = || {
+            let mut r = HttpRangeReader::open(&server.url("/v.bin"), small_blocks()).unwrap();
+            r.read_exact(&mut [0; 100]).unwrap();
+            r
+        };
+        let first = open();
+        let film = first.stats_handle();
+        let beside = film.clone();
+        let (mut side, _) = beside.side_reader(false);
+        assert!(beside.at_hand(0..100));
+        drop(first);
+        assert!(!beside.at_hand(0..100));
+        beside.hand_over(vec![(0, Arc::new(vec![0; 1000]))]);
+        assert_eq!(beside.stats().ram_cached_bytes, 0, "nobody would read it");
+        let second = open();
+        film.follow(&second.stats_handle());
+        assert!(beside.at_hand(0..100));
+        let gets = server.state.gets.load(Ordering::SeqCst);
+        let mut some = [0; 100];
+        side.read_exact(&mut some).unwrap();
+        assert_eq!(some, data[..100]);
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets, "it was here");
     }
 
     #[test]
