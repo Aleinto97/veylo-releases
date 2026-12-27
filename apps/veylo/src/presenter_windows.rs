@@ -304,8 +304,8 @@ impl UnderLayer {
         match drawn {
             Ok(()) => {
                 core.draw = renderer.draw_info();
-                // (Behind an exclusive full-screen window nothing was drawn.)
-                let hidden = core.renderer.as_ref().is_some_and(D3d11Renderer::is_occluded);
+                // (On another virtual desktop nothing was drawn.)
+                let hidden = core.renderer.as_ref().is_some_and(D3d11Renderer::is_hidden);
                 core.drawn_view = (!hidden).then_some((size, fit));
                 Ok(())
             }
@@ -362,13 +362,13 @@ impl UnderLayer {
                 Shown::Drawn { first, zero_copy }
             }
             Err(e) if zero_copy => {
-                // A texture of a device that was lost meanwhile is expected once (the decoder
-                // is rebuilding); textures that never draw are a driver's refusal.
-                let device_changed = core
-                    .renderer
-                    .as_mut()
-                    .is_some_and(D3d11Renderer::take_redraw_request);
-                if !device_changed {
+                // Pictures of a device that was lost meanwhile are still on their way (the decoder
+                // is rebuilding); textures of this one that never draw are a driver's refusal.
+                let ours = core.renderer.as_ref().is_some_and(|r| match &frame {
+                    EngineFrame::ZeroCopy(f) => r.shares_device_with(f),
+                    EngineFrame::Cpu(_) => false,
+                });
+                if ours {
                     core.texture_failures += 1;
                     if core.texture_failures == 2 {
                         eprintln!(
@@ -380,6 +380,11 @@ impl UnderLayer {
                 }
                 drop(core);
                 drop(frame);
+                Shown::Skipped { zero_copy }
+            }
+            Err(_) if core.renderer.as_ref().is_some_and(D3d11Renderer::waits_for_driver) => {
+                // It is back in a few seconds, or another device takes its place then.
+                drop(core);
                 Shown::Skipped { zero_copy }
             }
             Err(e) => {
@@ -509,9 +514,13 @@ impl UnderLayer {
             if let Some(renderer) = core.renderer.as_mut() {
                 renderer.release_textures();
             }
-            // A layer that failed in one session gets another chance in the next.
+            // A layer that failed in one session gets another chance in the next, and so do the
+            // decoder's own textures.
             if self.failed.load(Ordering::Acquire) && core.strikes < MAX_STRIKES {
                 self.failed.store(false, Ordering::Release);
+            }
+            if self.usable() {
+                core.texture_failures = 0;
                 d3d11_windows::set_texture_sink(true);
             }
             (core.frame.take(), core.session)

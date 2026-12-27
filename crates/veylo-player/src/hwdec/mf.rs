@@ -31,10 +31,15 @@ use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, GUID, HRESULT, PWSTR};
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::Foundation::{E_UNEXPECTED, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    ID3D11Texture2D, ID3D11VideoDevice, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
+    D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+    D3D11_TEXTURE2D_DESC, D3D11_VIDEO_DECODER_DESC,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -61,15 +66,17 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MIN_MASTERING_LUMINANCE,
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS,
+    MF_SA_D3D11_SHARED_WITHOUT_MUTEX,
     MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE,
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
 use crate::bitstream::{
-    self, av1::Av1Config, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, TrackUnits,
+    self, av1::Av1Config, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight,
+    TrackUnits,
 };
-use crate::decoders::{CodecDecode, DecodeCaps};
+use crate::decoders::{on_the_processor, CodecDecode, DecodeCaps, MaxPicture};
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
     TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
@@ -78,6 +85,7 @@ use crate::{
 use super::d3d11_windows::{self, D3d11Picture, DecodePath, DetachPool, SharedDevice};
 use super::direct_output::{video_output_pref, VideoOutputPref};
 use super::texture_hold::{Hold, HoldBook, DISPLAY_WAIT, HOLD_BUDGET};
+use super::windows_rules::{self as rules, Sequence};
 use super::HwProbe;
 
 /// `MF_VERSION` (`MF_SDK_VERSION << 16 | MF_API_VERSION`).
@@ -98,9 +106,22 @@ const ASYNC_INPUT_WAIT: Duration = Duration::from_millis(1000);
 const ASYNC_DRAIN_WAIT: Duration = Duration::from_millis(3000);
 /// Input refusals (`MF_E_NOTACCEPTING`) in a row before a packet fails.
 const MAX_REFUSALS: u32 = 3;
+/// How often a graphics driver that went away is looked for.
+const DRIVER_WAIT: Duration = Duration::from_millis(500);
+/// The makers' own decoders, driven by events.
+const MAKERS_DECODERS: i32 =
+    MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
+/// The others: Microsoft's, which decode on the graphics chip too. (With
+/// `MFT_ENUM_FLAG_HARDWARE` the makers' would be among them, and first.)
+const OTHER_DECODERS: i32 = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
 
 fn hwdec_err(what: &str, e: windows::core::Error) -> PlayerError {
     PlayerError::HwDec(format!("Media Foundation: {what} failed: {e}"))
+}
+
+/// Not now: the packet is offered again.
+fn would_block() -> PlayerError {
+    PlayerError::Io(std::io::ErrorKind::WouldBlock.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -215,21 +236,14 @@ impl MfApi {
     /// ones.
     fn decoders(&self, subtype: &GUID) -> Result<Decoders> {
         let asynchronous = if async_allowed() {
-            self.enumerate(
-                subtype,
-                MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
-            )
-            .unwrap_or_else(|e| {
+            self.enumerate(subtype, MAKERS_DECODERS).unwrap_or_else(|e| {
                 log::debug!("mf: no hardware decoder list: {e}");
                 Vec::new()
             })
         } else {
             Vec::new()
         };
-        let synchronous = self.enumerate(
-            subtype,
-            MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
-        );
+        let synchronous = self.enumerate(subtype, OTHER_DECODERS);
         // One list failing is fine while the other has decoders.
         let synchronous = match synchronous {
             Ok(list) => list,
@@ -375,30 +389,70 @@ pub fn probe() -> Result<HwProbe> {
 }
 
 /// What [`create_video_decoder`] takes on this machine: the codecs Windows has
-/// a decoder for. HEVC and AV1 come with an extension from its store, which
-/// many do not have.
+/// a decoder for (HEVC and AV1 come with an extension from its store, which
+/// many do not have), on the graphics chip as far as that decodes them, else
+/// on the processor.
 pub fn decodes() -> Result<DecodeCaps> {
     let api = MfApi::get()?;
     ensure_com();
-    let [h264, hevc, vp9, av1] = CODECS.map(|(_, subtype)| {
-        let decoders = api.decoders(&subtype).unwrap_or_default();
-        if decoders.is_empty() {
-            CodecDecode::default()
-        } else {
-            CodecDecode::HARDWARE
-        }
-    });
+    let chip = d3d11_windows::shared_device()
+        .ok()
+        .filter(|d| d.video && !d.software)
+        .and_then(|d| d.device.cast::<ID3D11VideoDevice>().ok());
+    let limit = on_the_processor();
+    let codec = |subtype: GUID, eight: GUID, ten: Option<GUID>| -> CodecDecode {
+        let installed = !api.decoders(&subtype).unwrap_or_default().is_empty();
+        let takes = |profile: GUID, format| {
+            let chip = chip.as_ref().filter(|_| installed)?;
+            chip_takes(chip, &profile, format)
+        };
+        let gpu = [
+            takes(eight, DXGI_FORMAT_NV12),
+            ten.and_then(|ten| takes(ten, DXGI_FORMAT_P010)),
+        ];
+        rules::of_codec(installed, gpu, ten.is_some(), limit)
+    };
+    let av1 = D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0;
     Ok(DecodeCaps {
         // Baseline, Main and High, says its documentation.
-        h264: CodecDecode {
-            hardware_10bit: None,
-            ..h264
-        },
-        hevc,
-        vp9,
-        av1,
+        h264: codec(MFVideoFormat_H264, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, None),
+        hevc: codec(
+            MFVideoFormat_HEVC,
+            D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+            Some(D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10),
+        ),
+        vp9: codec(
+            MFVideoFormat_VP90,
+            D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
+            Some(D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2),
+        ),
+        av1: codec(MFVideoFormat_AV1, av1, Some(av1)),
         older: CodecDecode::default(),
         vc1: CodecDecode::default(),
+    })
+}
+
+/// The largest pictures the graphics chip decodes with `profile` into
+/// `format`.
+fn chip_takes(
+    chip: &ID3D11VideoDevice,
+    profile: &GUID,
+    format: DXGI_FORMAT,
+) -> Option<MaxPicture> {
+    // SAFETY: plain queries of a live device.
+    let knows = unsafe { chip.CheckVideoDecoderFormat(profile, format) };
+    if !knows.is_ok_and(|yes| yes.as_bool()) {
+        return None;
+    }
+    rules::largest(|width, height| {
+        let wanted = D3D11_VIDEO_DECODER_DESC {
+            Guid: *profile,
+            SampleWidth: width,
+            SampleHeight: height,
+            OutputFormat: format,
+        };
+        // SAFETY: as above.
+        unsafe { chip.GetVideoDecoderConfigCount(&wanted) }.is_ok_and(|n| n > 0)
     })
 }
 
@@ -472,6 +526,9 @@ pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecod
             )))
         }
     };
+    if let Some(why) = refused_config(track) {
+        return Err(PlayerError::UnsupportedCodec(why));
+    }
     let api = MfApi::get()?;
     ensure_com();
     let decoders = api.decoders(&subtype)?;
@@ -507,8 +564,16 @@ pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecod
     }
 }
 
-/// The first of `activates` that accepts the stream; the last error
-/// otherwise (`None` for an empty list).
+/// Why Windows' decoders cannot take what the container says of `track`.
+fn refused_config(track: &VideoTrackInfo) -> Option<String> {
+    let units = TrackUnits::of(track).ok()?;
+    let mut sequences = units.nals.iter().filter_map(|nal| Sequence::of(&track.codec, nal));
+    sequences.find_map(|s| s.refusal(&track.codec))
+}
+
+/// The first of `activates` that accepts the stream and is not driven by
+/// events (what one of those failed at is not another one's turn); the last
+/// error otherwise (`None` for an empty list).
 fn first_usable(
     api: &'static MfApi,
     activates: &[IMFActivate],
@@ -518,7 +583,8 @@ fn first_usable(
     let mut last_err = None;
     for activate in activates {
         match MfVideoDecoder::new(api, activate, track, subtype) {
-            Ok(decoder) => return Ok(decoder),
+            Ok(decoder) if decoder.events.is_none() => return Ok(decoder),
+            Ok(other) => log::debug!("mf: passed over: {}", other.name),
             Err(e) => last_err = Some(e),
         }
     }
@@ -609,8 +675,21 @@ pub struct MfVideoDecoder {
     device_gone: bool,
     /// Rebuilds since the last decoded picture.
     rebuilds: u32,
+    /// The device is gone and no other can be had yet: a packet is looked
+    /// at again after [`DRIVER_WAIT`].
+    without_driver: bool,
     /// After a rebuild: nothing decodes before the next key frame.
     await_keyframe: bool,
+    /// See [`VideoDecoder::restarted`].
+    restarted: bool,
+    /// The stream turned out to be one no decoder here has an output for:
+    /// the transform is not called again (some never return).
+    refused: Option<String>,
+    /// Pictures the stream refers to at most.
+    references: u32,
+    /// The pool was measured (see [`rules::spare_textures`]).
+    pool_known: bool,
+    asked_textures: usize,
     /// Pictures decoded, and `VEYLO_TEST_DEVICE_LOSS=<n>`: behave once as
     /// if the device was lost after that many (exercises the rebuild).
     pictures: u64,
@@ -622,8 +701,8 @@ pub struct MfVideoDecoder {
     dolby_vision_p5: bool,
     want_10bit: bool,
     nal_length_size: u8,
-    /// Static HDR metadata of the SEI messages, newest message per field.
-    sei_hdr: HdrMetadata,
+    /// What the stream's messages say of its light.
+    light: StreamLight,
     /// Annex B parameter sets sent before the first packet and after every
     /// reset (H.264 SPS/PPS, HEVC VPS/SPS/PPS).
     headers: Vec<u8>,
@@ -740,11 +819,16 @@ impl MfVideoDecoder {
             // ones for the pictures the display side holds.
             let mut budget = 2;
             if dxva.is_some() {
-                let wanted = HOLD_BUDGET as u32;
+                // One more than are kept: the next picture comes out of the
+                // decoder before it is copied and given back.
+                let wanted = HOLD_BUDGET as u32 + 1;
                 let binds = (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
                 let stream = transform.GetOutputStreamAttributes(0).ok();
                 for attrs in [stream.as_ref(), attributes.as_ref()].into_iter().flatten() {
                     let _ = attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, binds);
+                    // Drivers for Intel's chips up to the 10th generation
+                    // may crash in making views of textures without this.
+                    let _ = attrs.SetUINT32(&MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 1);
                     let asked = attrs
                         .SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, wanted)
                         .is_ok();
@@ -775,7 +859,14 @@ impl MfVideoDecoder {
                 sync_fallback: Vec::new(),
                 device_gone: false,
                 rebuilds: 0,
+                without_driver: false,
                 await_keyframe: false,
+                restarted: false,
+                refused: None,
+                // (VP9 and AV1 have eight, whatever the stream.)
+                references: 8,
+                pool_known: false,
+                asked_textures: budget,
                 pictures: 0,
                 test_loss_after: std::env::var("VEYLO_TEST_DEVICE_LOSS")
                     .ok()
@@ -787,7 +878,7 @@ impl MfVideoDecoder {
                 dolby_vision_p5: track.dolby_vision_ipt(),
                 want_10bit,
                 nal_length_size: track.nal_length_size,
-                sei_hdr: HdrMetadata::default(),
+                light: StreamLight::default(),
                 headers: Vec::new(),
                 send_headers: true,
                 out_buffer: None,
@@ -811,19 +902,11 @@ impl MfVideoDecoder {
             decoder.parse_config(track);
 
             if let Err(e) = decoder.set_input_type(track, subtype) {
-                if decoder.hardware && decoder.events.is_none() {
-                    // The GPU refuses this stream (profile, size): software.
-                    let _ = decoder
-                        .transform
-                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-                    decoder.dxva = None;
-                    decoder.hardware = false;
-                    decoder.texture_out = false;
-                    decoder.declined = "no hardware decoder (the GPU refused this stream)".into();
-                    decoder.set_input_type(track, subtype)?;
-                } else {
+                // The GPU refuses this stream (profile, size): software.
+                if !decoder.leave_the_gpu() {
                     return Err(e);
                 }
+                decoder.set_input_type(track, subtype)?;
             }
             // Many decoders offer output types only after the first
             // sequence header: a stream change negotiates them then.
@@ -862,6 +945,21 @@ impl MfVideoDecoder {
         });
     }
 
+    /// The same decoder on the processor, for a stream the graphics chip does
+    /// not take. `false`: it is there already, or is the chip's maker's.
+    fn leave_the_gpu(&mut self) -> bool {
+        if !self.hardware || self.events.is_some() {
+            return false;
+        }
+        // SAFETY: COM call on the live transform; 0 takes the device away.
+        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0) };
+        self.dxva = None;
+        self.hardware = false;
+        self.texture_out = false;
+        self.declined = "no hardware decoder (the GPU refused this stream)".into();
+        true
+    }
+
     /// From now on pictures are copied, in this same session.
     fn decline_textures(&mut self, why: &str) {
         if self.texture_out {
@@ -889,7 +987,7 @@ impl MfVideoDecoder {
             gate.observe_config(units.units());
         }
         for nal in &units.nals {
-            self.take_light(nal);
+            self.take_notes(nal);
         }
         let hevc = track.codec == VideoCodec::Hevc;
         self.headers = units.annexb(|nal| match nal.first() {
@@ -899,16 +997,23 @@ impl MfVideoDecoder {
         });
     }
 
-    /// Notes what a unit says of the stream's light: the decoder's output
-    /// type leaves some of it out.
-    fn take_light(&mut self, nal: &[u8]) {
+    /// Notes what a unit says of the stream: its light, which the decoder's
+    /// output type leaves out, and what it takes to decode it.
+    fn take_notes(&mut self, nal: &[u8]) {
         let Some(&first) = nal.first() else {
             return;
         };
         let message = match (&self.codec, first & 0x1f, (first >> 1) & 0x3f) {
             (VideoCodec::H264, 7, _) | (VideoCodec::Hevc, _, 33) => {
                 // (The message comes again behind it, if it still holds.)
-                self.sei_hdr.preferred_transfer = None;
+                self.light.new_sequence();
+                if let Some(sequence) = Sequence::of(&self.codec, nal) {
+                    self.want_10bit |= sequence.bit_depth > 8;
+                    self.references = sequence.references;
+                    if self.refused.is_none() {
+                        self.refused = sequence.refusal(&self.codec);
+                    }
+                }
                 return;
             }
             (VideoCodec::H264, 6, _) => nal.get(1..),
@@ -916,8 +1021,7 @@ impl MfVideoDecoder {
             _ => None,
         };
         if let Some(ebsp) = message {
-            let hdr = bitstream::sei_hdr_metadata_from_ebsp(ebsp);
-            self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+            self.light.take_sei(ebsp);
         }
     }
 
@@ -1031,6 +1135,7 @@ impl MfVideoDecoder {
                 / 2;
             // A new output type comes with a new pool of textures.
             self.hold.new_pool();
+            self.pool_known = false;
             if self.texture_out && !provides {
                 self.decline_textures("the decoder's output is not a texture");
             }
@@ -1090,7 +1195,7 @@ impl MfVideoDecoder {
                     if let Some(gate) = self.pre_roll.as_mut() {
                         gate.scan(&mut scan, nal);
                     }
-                    self.take_light(nal);
+                    self.take_notes(nal);
                 });
                 let headers = self.send_headers && !self.headers.is_empty();
                 self.send_headers = false;
@@ -1238,9 +1343,23 @@ impl MfVideoDecoder {
                 if *renegotiations > MAX_RENEGOTIATIONS {
                     return Err(hwdec_err("output renegotiation", e));
                 }
-                self.negotiate_output()?;
+                if let Err(e) = self.negotiate_output() {
+                    // As Windows' own players do: once more without the
+                    // graphics chip.
+                    if self.events.is_some() {
+                        return Err(e);
+                    }
+                    if !self.leave_the_gpu() || self.negotiate_output().is_err() {
+                        self.refused = Some(format!("Windows' decoder has no output for it ({e})"));
+                        return Err(self.refusal());
+                    }
+                    log::info!("mf: {}: decoded on the processor from here on", self.name);
+                    self.publish_path();
+                }
                 Ok(Step::Again)
             }
+            // What was announced before a flush is not there any more.
+            Err(e) if e.code() == E_UNEXPECTED && self.events.is_some() => Ok(Step::NeedInput),
             Err(e) if e.code() == MF_E_TRANSFORM_TYPE_NOT_SET => {
                 *renegotiations += 1;
                 // No output type on offer yet: it comes with the first
@@ -1428,6 +1547,11 @@ impl MfVideoDecoder {
         Ok(())
     }
 
+    /// The error of a stream that cannot be decoded here ([`Self::refused`]).
+    fn refusal(&self) -> PlayerError {
+        PlayerError::UnsupportedCodec(self.refused.clone().unwrap_or_default())
+    }
+
     /// An asynchronous decoder failed with `cause`: the first synchronous
     /// decoder that takes the stream carries on from the next key frame.
     /// `cause` is returned when none does (the engine then decodes in
@@ -1564,6 +1688,17 @@ impl MfVideoDecoder {
                 sample,
                 "the decoder's texture is smaller than its picture",
             ));
+        }
+        if !std::mem::replace(&mut self.pool_known, true) {
+            let spare = rules::spare_textures(info.slices, self.references, self.asked_textures);
+            if spare < self.asked_textures {
+                log::info!(
+                    "mf: the decoder has {} textures and refers to {}: {spare} at most are lent",
+                    info.slices,
+                    self.references
+                );
+            }
+            self.hold.allow(spare);
         }
         let hold = if info.shader_resource && !self.force_copy {
             self.hold.take(DISPLAY_WAIT)
@@ -1749,23 +1884,46 @@ impl MfVideoDecoder {
     /// frame.
     fn decode_into(&mut self, packet: &Packet, sink: &mut Sink<'_>) -> Result<()> {
         ensure_com();
+        if self.refused.is_some() {
+            return Err(self.refusal());
+        }
         if self.await_keyframe {
             if !packet.is_keyframe {
                 return Ok(());
             }
             self.await_keyframe = false;
         }
-        match self.decode_once(packet, sink) {
-            Err(e) if std::mem::take(&mut self.device_gone) => self.rebuild(e),
+        let result = match self.without_driver {
+            true => Err(PlayerError::HwDec("the graphics driver went away".into())),
+            false => self.decode_once(packet, sink),
+        };
+        let taken_over = match result {
+            Err(_) if self.refused.is_some() => Err(self.refusal()),
+            Err(e) if self.without_driver || std::mem::take(&mut self.device_gone) => {
+                self.rebuild(e)
+            }
             Err(e) if self.events.is_some() => self.fall_back_to_sync(e),
-            result => result,
+            result => return result,
+        };
+        taken_over?;
+        // Another decoder, which has seen nothing yet: from this packet on if
+        // it can begin there, else from where the film is.
+        if packet.is_keyframe {
+            self.await_keyframe = false;
+            return self.decode_once(packet, sink);
         }
+        self.restarted = true;
+        Ok(())
     }
 
     fn decode_once(&mut self, packet: &Packet, sink: &mut Sink<'_>) -> Result<()> {
         let Some((headers, body)) = self.input_bytes(packet)? else {
             return Ok(());
         };
+        if self.refused.is_some() {
+            // (Its first parameter set came with this very packet.)
+            return Err(self.refusal());
+        }
         let prefix: &[u8] = if headers { &self.headers } else { &[] };
         if prefix.is_empty() && body.len() == 0 {
             return Ok(());
@@ -1824,10 +1982,19 @@ impl MfVideoDecoder {
         };
         if self.rebuilds >= MAX_REBUILDS {
             self.origin = Some((activate, track, subtype));
+            self.without_driver = false;
             return Err(cause);
         }
         if let Some((device, _)) = &self.dxva {
             device.mark_lost();
+        }
+        // A driver that is being replaced is back in a few seconds.
+        if let Err(e) = d3d11_windows::shared_device() {
+            if !std::mem::replace(&mut self.without_driver, true) {
+                log::warn!("mf: {cause}; waiting for the graphics driver ({e})");
+            }
+            self.origin = Some((activate, track, subtype));
+            return Err(would_block());
         }
         log::warn!("mf: {cause}; rebuilding the decoder on a new device");
         // SAFETY: lets go of the transform the activation object made, so
@@ -1858,11 +2025,12 @@ impl MfVideoDecoder {
         } else {
             ColorSpace::Bt709
         };
+        // The stream's own words over what the decoder makes of them.
         let said = ColorSignal {
-            hdr_metadata: self.sei_hdr,
-            ..Default::default()
+            hdr_metadata: self.light.metadata.merge_fallback(&out.signal.hdr_metadata),
+            ..out.signal
         };
-        let color = out.signal.or(&said).or(&self.track_signal).resolve(guess);
+        let color = said.or(&self.track_signal).resolve(guess);
         if self.dolby_vision_p5 {
             color.dolby_vision_ipt()
         } else {
@@ -2205,27 +2373,33 @@ impl VideoDecoder for MfVideoDecoder {
 
     fn reset(&mut self) -> Result<()> {
         ensure_com();
-        // SAFETY: COM calls on the live transform.
-        unsafe {
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
-                .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_FLUSH", e))?;
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        if self.without_driver {
+            // Nothing works on the device that is gone; what comes next is for
+            // another decoder.
+            return Ok(());
         }
-        // Asynchronous MFTs: pictures announced before the flush are gone
-        // (their `ProcessOutput` answers "need more input"); input requests
-        // stay counted, and a refusal corrects the count.
-        // A failure here is the next packet's to report (a lost device
-        // stays noted and rebuilds the decoder then).
-        if self.events.is_some() {
-            let mut dropped = Vec::new();
-            if let Err(e) = self.take_events(&mut Sink::Cpu(&mut dropped)) {
-                log::debug!("mf: events after a flush: {e}");
+        // SAFETY: COM call on the live transform.
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }
+            .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_FLUSH", e))?;
+        // Asynchronous MFTs: the pictures announced before the flush are gone,
+        // and asking for one is an error. Input requests stay counted, and a
+        // refusal corrects the count. A failure here is the next packet's to
+        // report (a lost device stays noted and rebuilds the decoder then).
+        loop {
+            match self.next_event(Duration::ZERO) {
+                Ok(Some(kind)) if kind == METransformNeedInput.0 => self.need_input += 1,
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    log::debug!("mf: events after a flush: {e}");
+                    break;
+                }
             }
         }
+        // SAFETY: as above.
+        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0) };
         self.drained = false;
+        self.restarted = false;
         self.discontinuity = true;
         self.send_headers = true;
         self.keyframe_seen = false;
@@ -2236,6 +2410,15 @@ impl VideoDecoder for MfVideoDecoder {
     /// Its pictures are shown like any other.
     fn previews_seeks(&self) -> bool {
         true
+    }
+
+    fn restarted(&mut self) -> bool {
+        std::mem::take(&mut self.restarted)
+    }
+
+    /// Without a graphics driver there is nothing to decode with.
+    fn held_retry(&self) -> Option<Duration> {
+        self.without_driver.then_some(DRIVER_WAIT)
     }
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {

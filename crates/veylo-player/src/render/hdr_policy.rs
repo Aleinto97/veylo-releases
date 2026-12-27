@@ -201,6 +201,34 @@ pub fn hdr10_units(m: &HdrMetadata, peak: f32) -> Hdr10Units {
     }
 }
 
+/// The brightest light an HDR10 surface asks of its display, in nits: the
+/// film's own, or the display's where that is less (0 or nonsense: not
+/// known, and nothing is held back). Windows advises to bring the picture
+/// into the range the display reports: what it says of its metadata may not
+/// reach the display, and many just cut off what is too bright.
+pub fn hdr_target_nits(source_peak: f32, display_peak: f32) -> f32 {
+    if display_peak.is_finite() && (MIN_HDR_PEAK_NITS..source_peak).contains(&display_peak) {
+        display_peak
+    } else {
+        source_peak
+    }
+}
+
+/// No HDR display has less, whatever it reports.
+const MIN_HDR_PEAK_NITS: f32 = 100.0;
+
+/// What a picture says of itself once it has been brought down to `peak`
+/// nits.
+pub fn brought_down(m: &HdrMetadata, peak: f32) -> HdrMetadata {
+    let most = peak.round().max(1.0) as u32;
+    HdrMetadata {
+        max_cll: m.max_cll.map(|v| v.min(most)),
+        max_fall: m.max_fall.map(|v| v.min(most)),
+        mastering_max_luminance: m.mastering_max_luminance.map(|v| v.min(peak)),
+        ..*m
+    }
+}
+
 /// scRGB's white: `DISPLAYCONFIG_SDR_WHITE_LEVEL::SDRWhiteLevel` is in
 /// thousandths of it.
 pub const SCRGB_WHITE_NITS: f32 = 80.0;
@@ -315,6 +343,32 @@ mod tests {
         for p in [HdrPref::Auto, HdrPref::Off] {
             assert_eq!(HdrPref::parse(p.as_str()), Some(p));
         }
+    }
+
+    #[test]
+    fn a_film_is_brought_into_the_range_of_the_display() {
+        assert_eq!(hdr_target_nits(1000.0, 400.0), 400.0);
+        // Bright enough for all of it: nothing to do.
+        assert_eq!(hdr_target_nits(1000.0, 1500.0), 1000.0);
+        assert_eq!(hdr_target_nits(1000.0, 1000.0), 1000.0);
+        // Not known, or no display's.
+        for bad in [0.0, 3.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(hdr_target_nits(1000.0, bad), 1000.0, "{bad}");
+        }
+        let film = HdrMetadata {
+            max_cll: Some(3200),
+            max_fall: Some(180),
+            mastering_max_luminance: Some(4000.0),
+            mastering_min_luminance: Some(0.005),
+            ..HdrMetadata::default()
+        };
+        let told = hdr10_units(&brought_down(&film, 600.0), 600.0);
+        assert_eq!((told.max_mastering, told.max_cll, told.max_fall), (600, 600, 180));
+        assert_eq!(told.min_mastering, 50);
+        // A film that says nothing is not announced as one of 10,000 nits.
+        let bare = HdrMetadata::default();
+        let peak = crate::render::unmeasured_peak_nits(TransferFunction::Pq, &bare, None);
+        assert_eq!(hdr10_units(&brought_down(&bare, peak), peak).max_mastering, 1000);
     }
 
     #[test]

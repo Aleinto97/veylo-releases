@@ -2605,6 +2605,13 @@ pub(crate) mod tests {
     /// Main10 HDR10 1920x1080 SPS: conformance crop, two temporal layers,
     /// custom scaling lists, inter-predicted RPS, long-term pictures, VUI
     /// with BT.2020 / PQ and an HRD.
+    /// [`write_main10_sps`] as a unit of a stream.
+    pub(crate) fn main10_sps_nal() -> Vec<u8> {
+        let mut nal = vec![NAL_SPS << 1, 1];
+        crate::bitstream::ebsp_from_rbsp(&write_main10_sps(), &mut nal);
+        nal
+    }
+
     fn write_main10_sps() -> Vec<u8> {
         let mut w = BitWriter::new();
         let n = 1; // sps_max_sub_layers_minus1

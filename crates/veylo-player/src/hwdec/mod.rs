@@ -44,6 +44,9 @@ pub mod mediacodec;
 pub(crate) mod surface_out;
 #[cfg(windows)]
 pub mod mf;
+/// What `mf` goes by, no OS types (tested on every host).
+#[cfg(any(windows, test))]
+pub(crate) mod windows_rules;
 /// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
 #[cfg(target_os = "macos")]
 pub mod pixel_buffer_macos;

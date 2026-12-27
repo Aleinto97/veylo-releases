@@ -136,6 +136,13 @@ impl HoldBook {
     pub fn new_pool(&mut self) {
         self.leases.clear();
     }
+
+    /// No more than `budget` at once: the pool turned out to have fewer to
+    /// spare than were asked for. A decoder without a free one waits for
+    /// it, on the very thread that would let one go.
+    pub fn allow(&mut self, budget: usize) {
+        self.budget = budget;
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +247,19 @@ mod tests {
         drop(clone);
         assert_eq!(book.outstanding(), 0);
         let _again = direct(&mut book, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_smaller_pool_lends_fewer() {
+        let mut book = HoldBook::new(HOLD_BUDGET);
+        let _first = direct(&mut book, Duration::ZERO);
+        book.allow(1);
+        assert!(matches!(book.take(Duration::ZERO), Hold::Detach));
+        // Not one to spare: every picture is copied.
+        book.new_pool();
+        book.allow(0);
+        assert!(matches!(book.take(Duration::ZERO), Hold::Detach));
+        assert_eq!((book.direct, book.detached), (1, 2));
     }
 
     #[test]

@@ -204,7 +204,7 @@ impl fmt::Display for DecodeCaps {
 
 /// As large as is worth decoding on the processor, at the 24 pictures a second
 /// of a film: 1080p on a phone's or a television's, 4K on six cores and more.
-fn on_the_processor() -> MaxPicture {
+pub(crate) fn on_the_processor() -> MaxPicture {
     if cfg!(any(target_os = "android", target_abi = "eabi")) {
         return MaxPicture::FULL_HD;
     }
@@ -234,8 +234,10 @@ pub fn probe() -> DecodeCaps {
         ("vp9", &mut caps.vp9),
         ("av1", &mut caps.av1),
     ] {
-        codec.software = eight.contains(&name).then_some(limit);
-        codec.software_10bit = ten.contains(&name).then_some(limit);
+        // (Windows' own decoders work on the processor too.)
+        let ours = |list: &[&str]| list.contains(&name).then_some(limit);
+        codec.software = MaxPicture::larger(codec.software, ours(&eight));
+        codec.software_10bit = MaxPicture::larger(codec.software_10bit, ours(&ten));
     }
     // These have no 10-bit pictures.
     let takes = |names: &[&str]| crate::swdec::decodes_all(names).then_some(limit);

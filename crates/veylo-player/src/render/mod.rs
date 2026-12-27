@@ -50,6 +50,8 @@ use crate::{PlayerError, Result};
 
 #[cfg(windows)]
 pub mod d3d11;
+#[cfg(any(windows, test))]
+mod texture_views;
 #[cfg(windows)]
 pub mod dcomp_windows;
 pub mod deinterlace;
@@ -996,6 +998,13 @@ impl RenderParams {
         self.tone_src_pq = nits_to_pq_signal(f64::from(peak)) as f32;
         self.tone_dst_pq = nits_to_pq_signal(f64::from(white)) as f32;
         self
+    }
+
+    /// For a display with `nits` at most, the brightest the curve gives.
+    pub fn with_tone_target(mut self, nits: f32) -> Self {
+        self.ref_white_nits = nits.max(1.0);
+        self.peak_nits = self.peak_nits.max(self.ref_white_nits);
+        self.with_tone_signals()
     }
 
     /// For a target of `bits` a channel (16 and more: a float one).
@@ -4109,6 +4118,11 @@ mod hdr_math_tests {
             .with_settings(&s);
         assert!((p.tone_src_pq - pq(1000.0)).abs() < 1e-6);
         assert!((p.tone_dst_pq - pq(250.0)).abs() < 1e-6);
+        // An HDR display of 600 nits instead of the SDR white.
+        let hdr = p.with_tone_target(600.0);
+        assert_eq!((hdr.ref_white_nits, hdr.peak_nits), (600.0, 1000.0));
+        assert!((hdr.tone_dst_pq - pq(600.0)).abs() < 1e-6);
+        assert_eq!(hdr.tone_src_pq, p.tone_src_pq);
         // A peak under the white counts as the white.
         let p = p.with_peak_nits(120.0);
         assert_eq!(p.tone_src_pq, p.tone_dst_pq);
