@@ -312,6 +312,8 @@ pub struct EngineConfig {
     pub source: String,
     /// Request headers for HTTP sources (e.g. `Authorization`).
     pub headers: Vec<(String, String)>,
+    /// Where `source` led when it was last asked. See [`HttpConfig::start_at`].
+    pub start_at: Option<String>,
     /// External `.srt` / `.vtt` / `.ass` file, selected at start.
     pub external_sub: Option<PathBuf>,
     /// Show the first subtitle track from the start on. Not for a host that
@@ -390,6 +392,7 @@ impl Default for EngineConfig {
         Self {
             source: String::new(),
             headers: Vec::new(),
+            start_at: None,
             external_sub: None,
             first_subtitles: true,
             start_secs: 0.0,
@@ -433,6 +436,7 @@ impl fmt::Debug for EngineConfig {
         f.debug_struct("EngineConfig")
             .field("source", &redact_source(&self.source))
             .field("headers", &RedactedHeaders(&self.headers))
+            .field("start_at", &self.start_at.as_deref().map(redact_source))
             .field(
                 "external_sub",
                 &self.external_sub.as_deref().map(redact_path),
@@ -1514,6 +1518,7 @@ fn open_one(
     }
     let mut http = HttpConfig {
         headers: config.headers.clone(),
+        start_at: config.start_at.clone().filter(|_| !audio_only),
         disk_cache_bytes: if audio_only {
             0
         } else {

@@ -38,15 +38,9 @@ pub(crate) fn fold(text: &str) -> String {
     };
     for c in text.nfd().filter(|c| !is_combining_mark(*c)) {
         if c.is_alphanumeric() {
-            match c {
-                'ß' => word.push_str("ss"),
-                'æ' | 'Æ' => word.push_str("ae"),
-                'œ' | 'Œ' => word.push_str("oe"),
-                'ø' | 'Ø' => word.push('o'),
-                'ł' | 'Ł' => word.push('l'),
-                'đ' | 'Đ' => word.push('d'),
-                'ı' => word.push('i'),
-                c => word.extend(c.to_lowercase()),
+            match spelled(c) {
+                Some(plain) => word.push_str(plain),
+                None => word.extend(c.to_lowercase()),
             }
         } else {
             close(&mut word, &mut out);
@@ -55,8 +49,22 @@ pub(crate) fn fold(text: &str) -> String {
     close(&mut word, &mut out);
     out
 }
+/// How a letter is written by who has no key for it, where it is no other one with an accent:
+/// "Jo Nesbo" for "Jo Nesbø".
+pub(crate) fn spelled(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ß' | 'ẞ' => "ss",
+        'æ' | 'Æ' => "ae",
+        'œ' | 'Œ' => "oe",
+        'ø' | 'Ø' => "o",
+        'ł' | 'Ł' => "l",
+        'đ' | 'Đ' => "d",
+        'ı' => "i",
+        _ => return None,
+    })
+}
 /// Words after which a number is meant, however it is written: "Part Two", "Parte due", "Vol. I".
-const PARTS: [&str; 14] = [
+pub(crate) const PARTS: [&str; 14] = [
     "part", "parte", "chapter", "capitolo", "volume", "vol", "episode", "episodio", "act", "atto",
     "season", "stagione", "book", "libro",
 ];

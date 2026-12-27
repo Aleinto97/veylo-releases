@@ -20,8 +20,9 @@ const KEEP_TRYING_UNCHECKED: Duration = Duration::from_secs(9);
 /// How often one source is asked for again while its service is still fetching the file.
 const ASKED_AGAIN: usize = 3;
 
-/// What a debrid service plays in a film's place: that it is still "downloading" the file, or
-/// "failed" to get it; or a "clip" that says why only in its picture.
+/// What is there in a film's place: a debrid service's notice that it is still "downloading" the
+/// file, or "failed" to get it, or a "clip" that says why only in its picture; or a "short" film,
+/// a trailer or an advert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Notice(pub &'static str);
 
@@ -35,7 +36,7 @@ impl std::error::Error for Notice {}
 /// Why a source did not open, where its service said so.
 pub fn reason(failure: &anyhow::Error) -> Option<&'static str> {
     let notice = failure.downcast_ref::<Notice>()?;
-    if notice.0 == "clip" {
+    if notice.0 == "short" {
         return Some(tr!("This source has only a short clip in the film\u{2019}s place."));
     }
     Some(backend::no_source_message(Some(notice.0)))
@@ -57,8 +58,8 @@ pub fn is_the_film(secs: f64, known: f64) -> bool {
 }
 
 /// Opens the one source the viewer chose with `open`. While its service is still fetching the file
-/// it is asked again after a `pause`, a few times: often the file is there a moment later.
-/// `waiting` is told once.
+/// it is asked again after a `pause`, a few times: often the file is there a moment later. (Once
+/// where it does not say what it is about.) `waiting` is told once.
 pub fn open_when_ready<T>(
     ticket: &OpenTicket,
     pause: Duration,
@@ -66,9 +67,10 @@ pub fn open_when_ready<T>(
     waiting: impl FnOnce(),
 ) -> anyhow::Result<T> {
     let mut waiting = Some(waiting);
-    for _ in 0..ASKED_AGAIN {
+    for asked in 0..ASKED_AGAIN {
         let failure = match ticket.open(&mut open) {
             Err(e) if e.downcast_ref() == Some(&Notice("downloading")) => e,
+            Err(e) if asked == 0 && e.downcast_ref() == Some(&Notice("clip")) => e,
             done => return done,
         };
         if let Some(tell) = waiting.take() {
@@ -211,25 +213,7 @@ mod tests {
             label: label.into(),
             url: format!("https://media.example/{name}"),
             kind: SourceKind::Direct,
-            addon: String::new(),
-            name: String::new(),
-            description: String::new(),
-            filename: String::new(),
-            size: None,
-            size_bytes: None,
-            declared_size: false,
-            labelled_bytes: None,
-            pack: false,
-            spread: None,
-            quality: None,
-            hdr: None,
-            headers: vec![],
-            off_title: false,
-            picture: None,
-            audio_tracks_count: None,
-            extra_audio_tracks: vec![],
-            video_codec: None,
-            in_language: None,
+            ..Source::default()
         }
     }
 

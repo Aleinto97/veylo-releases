@@ -548,6 +548,12 @@ impl Sections {
 /// size and codec, whether it is out of a whole season, and who has it.
 pub(super) fn source_facts(s: &backend::Source) -> Vec<String> {
     let mut facts = vec![];
+    facts.extend(s.doubt().map(str::to_owned));
+    if s.filename.is_empty() {
+        // (Without a file's name that is what tells it from the others.)
+        let spoken: Vec<&str> = s.languages().map(crate::lang::say).collect();
+        facts.extend(Some(spoken.join(", ")).filter(|l| !l.is_empty()));
+    }
     if backend::is_undecodable(s) {
         facts.push(tr!("May not play here").to_owned());
     }
@@ -617,7 +623,6 @@ fn past_title<'a>(file: &'a str, titles: &[String]) -> &'a str {
 }
 /// One file in the sheet to choose from.
 struct SourceRow<'a> {
-    n: usize,
     rect: Rect,
     item: &'a backend::Source,
     /// A phone: what tells the files apart stands under their chips, on lines of its own.
@@ -648,8 +653,12 @@ impl SourceRow<'_> {
     }
     /// Draws it; whether it is to be played, and to be kept. `first`: the list's first button.
     fn show(self, ui: &mut Ui, first: &mut Option<Id>) -> (bool, bool) {
-        let (n, row, item) = (self.n, self.rect, self.item);
+        let (row, item) = (self.rect, self.item);
         let file = file_name(item);
+        // By its link: others may come before it while a finger is on it.
+        let n = Id::unique(("source-row", &item.url, &item.headers));
+        // What it is taken for something else stands back.
+        let ink = if item.off_title { GREY } else { WHITE };
         // The row itself plays under a pointer; keys go to its buttons. (On a phone it is the
         // button: there is no room for another one.)
         let sense = if self.narrow {
@@ -657,11 +666,11 @@ impl SourceRow<'_> {
         } else {
             Sense::CLICK
         };
-        let whole = ui.interact(row, Id::unique(("source-row", n)), sense);
+        let whole = ui.interact(row, n, sense);
         whole.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Play {}", file)));
         let lit =
             ui.rect_contains_pointer(row) || self.hot.is_some_and(|f| row.contains_rect(f));
-        let k = warm(ui, Id::unique(("source-row", n, "hot")), lit);
+        let k = warm(ui, n.with("hot"), lit);
         let p = ui.painter().clone();
         p.rect_filled(row, 18., white(0.05 + 0.035 * k));
         p.rect_stroke(
@@ -692,9 +701,9 @@ impl SourceRow<'_> {
             p.galley(pos2(x + 2., y - facts.size().y / 2.), facts, GREY);
             let room = row.width() - 28. - 48.;
             let name = past_title(file, self.titles);
-            let name = limited(&p, name, strong(13.5), WHITE, room, 3);
+            let name = limited(&p, name, strong(13.5), ink, room, 3);
             let top = row.top() + 42. + (54. - name.size().y).max(0.) / 2.;
-            p.galley(pos2(row.left() + 14., top), name, WHITE);
+            p.galley(pos2(row.left() + 14., top), name, ink);
         } else {
             let x = row.left() + 12. + 33.;
             let (quality, hdr) = (item.quality, item.hdr);
@@ -707,12 +716,12 @@ impl SourceRow<'_> {
             }
             let left = row.left() + 12. + 66. + 12.;
             let room = (row.right() - 66. - play_w - left).max(60.);
-            let title = one(&p, file, strong(15.), WHITE, room);
+            let title = one(&p, file, strong(15.), ink, room);
             let under = one(&p, &facts, small, GREY, room);
             cut = title.elided;
             let tall = title.size().y;
             let top = row.center().y - (tall + 2. + under.size().y) / 2.;
-            p.galley(pos2(left, top), title, WHITE);
+            p.galley(pos2(left, top), title, ink);
             p.galley(pos2(left, top + tall + 2.), under, GREY);
         }
         let y = if self.narrow {
@@ -2003,6 +2012,7 @@ impl App {
         // The sheet hangs from the screen's bottom edge: its last row keeps clear of a gesture bar.
         let foot = system_insets(ctx).bottom;
         let silence = self.silence();
+        let more_come = self.more_sources;
         let titles = [media.name.clone(), media.title().into_owned()];
         let mut close = false;
         let mut ask_again = false;
@@ -2155,7 +2165,7 @@ impl App {
                     (false, false) => 60.,
                 };
                 let rows: f32 = items.iter().map(|i| high(i) + 8.).sum();
-                let more = if silence.is_some() { 60. } else { 0. };
+                let more = if silence.is_some() || more_come { 60. } else { 0. };
                 let tall =
                     (rows + 30. + more).min((screen.height() * 0.82 - 80. - foot).max(160.));
                 scroller(ui, ScrollArea::vertical())
@@ -2176,7 +2186,6 @@ impl App {
                                 continue;
                             }
                             let row = SourceRow {
-                                n,
                                 rect: slot.shrink2(vec2(16., 0.)),
                                 item,
                                 narrow,
@@ -2189,7 +2198,16 @@ impl App {
                                 chosen = Some((item.clone(), save));
                             }
                         }
-                        if let Some(why) = &silence {
+                        if more_come {
+                            ui.add_space(20.);
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.);
+                                ui.spacing_mut().item_spacing.x = 12.;
+                                ui.add(Spinner::new().color(GREY).size(14.));
+                                let still = RichText::new(tr!("Checking your providers…"));
+                                ui.label(still.size(13.).color(GREY));
+                            });
+                        } else if let Some(why) = &silence {
                             ui.add_space(12.);
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_space(20.);

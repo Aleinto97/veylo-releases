@@ -1880,10 +1880,14 @@ pub fn autoplay_context_for_media(
 ) -> AutoplayContext {
     let meta = cached_title_meta(media);
     let art = cached_title_artwork(media).or_else(|| cached_artwork(media));
-    let mut names = vec![
+    // (What the interface calls it is what everyone here does.)
+    let shown = media.title().trim().to_owned();
+    let shown = Some(shown).filter(|t| !t.eq_ignore_ascii_case(media.name.trim()));
+    let mut names: Vec<String> = shown.iter().cloned().collect();
+    names.extend([
         s(&media.raw, "original_title"),
         s(&media.raw, "original_name"),
-    ];
+    ]);
     names.extend(meta.iter().flat_map(|m| m.alt_titles.clone()));
     names.extend(art.iter().flat_map(|a| a.alt_titles.clone()));
 
@@ -1935,6 +1939,7 @@ pub fn autoplay_context_for_media(
 
     let mut ctx = AutoplayContext {
         titles: vec![media.name.clone()],
+        shown_title: shown,
         imdb,
         // A film's year, a show's first-air year: both tell same-named titles apart.
         year: media.first_year(),
@@ -3208,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn play_order_matches_the_android_app() {
+    fn play_order_weighs_size_resolution_and_hdr() {
         let src =
             |title: &str| source_of("A", &json!({"title": title, "url": "https://x.invalid/a"}));
         let list = [
@@ -3225,14 +3230,14 @@ mod tests {
             .into_iter()
             .map(|s| s.label.trim().to_owned())
             .collect();
-        // HDR first, size before HDR10+; DV-only stays last; torrents never.
+        // Size before HDR10+, which Dolby Vision alone becomes; torrents never.
         assert_eq!(
             order,
             [
+                "Film.2160p.DV.WEB-DL 💾 30 GB",
                 "Film.2160p.HDR.REMUX 💾 20.5 GB",
                 "Film.2160p.HDR10+.WEB-DL.HEVC 💾 20 GB",
-                "Film.1080p.BluRay.x264 💾 40 GB",
-                "Film.2160p.DV.WEB-DL 💾 30 GB"
+                "Film.1080p.BluRay.x264 💾 40 GB"
             ]
         );
         let pack = source_of(
@@ -3296,9 +3301,9 @@ mod tests {
             None,
         )
         .into_iter()
-        .map(|s| s.url)
+        .map(|s| s.label.trim().to_owned())
         .collect();
-        assert_eq!(order, [plus.url, real.url, fake.url, dv5.url]);
+        assert_eq!(order, [dv5, plus, real, fake].map(|s| s.label.trim().to_owned()));
         // 2.5 GB over two hours is under 3 Mb/s: a 4K that competes as a 1080p, against a bigger 1080p.
         let thin = with_picture(
             src("Film 2025 2160p WEB-DL 2.5 GB"),
@@ -3374,12 +3379,13 @@ mod tests {
     }
 
     #[test]
-    fn hdr_then_size_then_hdr_format() {
+    fn hdr_counts_for_twice_the_size() {
         let src =
             |title: &str| source_of("A", &json!({"title": title, "url": "https://x.invalid/a"}));
         let list = [
             src("Film 2160p HDR10+ WEB-DL 20 GB"),
             src("Film 2160p REMUX 60 GB"),
+            src("Film 2160p WEB-DL 36 GB"),
             src("Film 2160p HDR10+ WEB-DL"),
             src("Film 2160p HDR10+ REMUX 60 GB"),
         ];
@@ -3391,9 +3397,11 @@ mod tests {
             order,
             [
                 "Film 2160p HDR10+ REMUX 60 GB",
+                "Film 2160p REMUX 60 GB",
                 "Film 2160p HDR10+ WEB-DL 20 GB",
-                "Film 2160p HDR10+ WEB-DL",
-                "Film 2160p REMUX 60 GB"
+                "Film 2160p WEB-DL 36 GB",
+                // (Of unknown size it counts as a small one.)
+                "Film 2160p HDR10+ WEB-DL"
             ]
         );
     }
@@ -3465,8 +3473,8 @@ mod tests {
             order,
             [
                 Some(50_000_000_000),
-                Some(5_000_000_000),
-                Some(90_000_000_000)
+                Some(90_000_000_000),
+                Some(5_000_000_000)
             ]
         );
         assert_eq!(

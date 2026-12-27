@@ -50,14 +50,29 @@ mod display {
     pub struct Screen {
         /// The display shows Dolby Vision and a decoder for it exists.
         pub dolby_vision: bool,
+        /// A picture in HDR leaves as it is.
+        pub hdr: bool,
     }
     pub fn screen() -> Option<Screen> {
         #[cfg(target_os = "android")]
-        return crate::video_layer_android::screen().map(|dolby_vision| Screen { dolby_vision });
+        return crate::video_layer_android::screen();
         // Every television with this pipeline and an OLED or NanoCell panel shows it.
         #[cfg(feature = "webos")]
-        return crate::webos::has_video_window().then_some(Screen { dolby_vision: true });
-        #[cfg(not(any(target_os = "android", feature = "webos")))]
+        return crate::webos::has_video_window().then_some(Screen {
+            dolby_vision: true,
+            hdr: true,
+        });
+        #[cfg(any(windows, target_os = "macos"))]
+        return crate::presenter::VideoPresenter::shows_hdr().map(|hdr| Screen {
+            dolby_vision: false,
+            hdr,
+        });
+        #[cfg(not(any(
+            target_os = "android",
+            feature = "webos",
+            windows,
+            target_os = "macos"
+        )))]
         None
     }
     pub fn summary(_: Option<Screen>) -> (String, String) {

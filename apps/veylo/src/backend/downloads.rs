@@ -1350,27 +1350,17 @@ pub(super) fn is_local_host(url: &url::Url) -> bool {
     veylo_http::place_of(url) != veylo_http::Place::Public
 }
 
-/// A redirect may not downgrade HTTPS to plain HTTP, nor send a download that started on a public
-/// HTTPS host to this device or the local network.
-fn check_download_redirect(origin: &url::Url, next: &url::Url) -> Result<()> {
+/// A redirect goes where the player would follow it, and not from the internet to this device or the
+/// local network.
+fn check_download_redirect(from: &url::Url, next: &url::Url) -> Result<()> {
     anyhow::ensure!(
         matches!(next.scheme(), "http" | "https"),
         tr!("Download redirected to an unsupported address")
     );
     anyhow::ensure!(
-        next.username().is_empty() && next.password().is_none(),
-        tr!("Download redirected to an unsupported address")
+        veylo_http::may_lead(from, next),
+        tr!("Download redirected to a local address")
     );
-    if origin.scheme() == "https" {
-        anyhow::ensure!(
-            next.scheme() == "https",
-            tr!("Download redirect left HTTPS")
-        );
-        anyhow::ensure!(
-            is_local_host(origin) || !is_local_host(next),
-            tr!("Download redirected to a local address")
-        );
-    }
     Ok(())
 }
 
@@ -1412,18 +1402,21 @@ async fn send_download_request(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             {
-                let next = current.join(loc).context(tr!("Invalid redirect URL"))?;
-                check_download_redirect(&origin, &next)?;
-                // A debrid service's clip in the film's place: while it is still fetching the file
-                // it is asked again, like a host that does not answer.
-                if let Some(notice) = rustmedia_media_proxy::debrid_status_clip(&next) {
-                    let why = no_source_message(Some(notice));
-                    anyhow::ensure!(notice == "downloading", why);
-                    return Err(Stop::Interrupted(why.into()).into());
-                }
+                let next = current
+                    .join(loc.trim())
+                    .context(tr!("Invalid redirect URL"))?;
+                check_download_redirect(&current, &next)?;
                 current = next;
                 continue;
             }
+        }
+        // A debrid service's clip in the film's place: while it is still fetching the file it is
+        // asked again, like a host that does not answer.
+        let bytes = resp.content_length().filter(|b| *b > 0);
+        if let Some(notice) = rustmedia_media_proxy::debrid_status_clip(&current, bytes) {
+            let why = no_source_message(Some(notice));
+            anyhow::ensure!(notice == "downloading", why);
+            return Err(Stop::Interrupted(why.into()).into());
         }
         return Ok(resp);
     }
@@ -1903,12 +1896,18 @@ mod tests {
             let to = format!("HTTP/1.1 302 Found\r\nLocation: /videos/{clip}.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             Box::new(move |_: &str| to.clone().into_bytes()) as Answer
         };
+        let clip = || {
+            let clip = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nclip";
+            Box::new(move |_: &str| clip.as_bytes().to_vec()) as Answer
+        };
         let (a, b) = (film.clone(), film.clone());
         let (addr, server) = serve(vec![
             Box::new(move |r| film_answer(&a, r, 20_000)),
             to("downloading_v2"),
+            clip(),
             Box::new(move |r| film_answer(&b, r, usize::MAX)),
             to("failed_access_v2"),
+            clip(),
         ]);
         let dir = tempfile::tempdir().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
@@ -1918,7 +1917,7 @@ mod tests {
         let e = quick(dir.path(), &mut spec, &soon).unwrap_err().to_string();
         assert!(e.contains("could not provide the file"), "{e}");
         let asked = server.join().unwrap();
-        assert!(asked[2].contains("range: bytes=20000-"), "{}", asked[2]);
+        assert!(asked[3].contains("range: bytes=20000-"), "{}", asked[3]);
     }
 
     #[test]
@@ -2227,14 +2226,14 @@ mod tests {
     }
 
     #[test]
-    fn redirects_never_downgrade_https_or_reach_local_hosts() {
+    fn redirects_never_reach_local_hosts() {
         let url = |s: &str| url::Url::parse(s).unwrap();
         let public = url("https://cdn.example.com/film.mkv");
         assert!(
             check_download_redirect(&public, &url("https://edge.example.net/film.mkv")).is_ok()
         );
+        assert!(check_download_redirect(&public, &url("http://edge.example.net/film.mkv")).is_ok());
         for bad in [
-            "http://edge.example.net/film.mkv",
             "https://127.0.0.1/film.mkv",
             "https://localhost:8080/film.mkv",
             "https://192.168.1.20/film.mkv",
@@ -2253,9 +2252,6 @@ mod tests {
         // A download that starts on the local network (a home media server) may stay there.
         let lan = url("https://192.168.1.20/film.mkv");
         assert!(check_download_redirect(&lan, &url("https://192.168.1.21/film.mkv")).is_ok());
-        // Plain HTTP sources were already plain: their redirects are not a downgrade.
-        let plain = url("http://cdn.example.com/film.mkv");
-        assert!(check_download_redirect(&plain, &url("http://edge.example.net/film.mkv")).is_ok());
     }
 
     #[test]

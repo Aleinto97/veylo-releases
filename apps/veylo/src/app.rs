@@ -9,7 +9,7 @@ use crate::{
         appearance::Appearance,
         choices::{ClipChoices, EpisodeChoices, SourceChoices},
         opening::{self, Effort},
-        Lineup, PlayerAction, Session,
+        Lineup, Link, PlayerAction, Session,
     },
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -101,6 +101,8 @@ enum Msg {
     /// A title's sources to choose from, and the add-ons that did not answer; None: nobody could
     /// be asked.
     Sources(u64, Option<(Vec<backend::Source>, Vec<String>)>),
+    /// Those of the add-ons that have answered, while others have not.
+    SourcesSoFar(u64, Vec<backend::Source>),
     /// The source being opened did not play and the title's next one is tried.
     OpeningNext(u64),
     /// The service behind the source chosen has yet to fetch the file: it is asked again.
@@ -148,10 +150,7 @@ enum Msg {
 /// source of the same video. Kept in memory only; never logged or shown.
 #[derive(Clone)]
 struct Launch {
-    url: String,
-    /// The sound's own link, when `url` is the picture alone (a YouTube trailer's fallback).
-    audio_url: Option<String>,
-    headers: Vec<(String, String)>,
+    link: Link,
     title: String,
     source: Option<(Film, String)>,
 }
@@ -195,9 +194,7 @@ impl Opener {
             let (held, length) = (lineup.held, lineup.length);
             let session = |l: &Launch, source: Option<&backend::Source>, cancel| {
                 let opened = Session::open(
-                    l.url.clone(),
-                    l.audio_url.clone(),
-                    l.headers.clone(),
+                    l.link.clone(),
                     l.title.clone(),
                     l.source.clone(),
                     start,
@@ -222,9 +219,7 @@ impl Opener {
                     &effort,
                     &self.ticket,
                     |source, cancel| {
-                        launch.url = source.url.clone();
-                        launch.audio_url = None;
-                        launch.headers = source.headers.clone();
+                        launch.link = Link::of(source);
                         session(&launch, Some(source), cancel)
                     },
                     Session::audio_tracks,
@@ -235,7 +230,7 @@ impl Opener {
                 ),
                 None => {
                     let source = lineup.sources.current_source();
-                    let source = source.filter(|s| s.url == launch.url);
+                    let source = source.filter(|s| s.url == launch.link.url);
                     opening::open_when_ready(
                         &self.ticket,
                         backend::FETCHING_PAUSE,
@@ -819,6 +814,8 @@ pub struct App {
     open_ticket: OpenTicket,
     source_id: u64,
     sources: Option<(String, Option<Vec<backend::Source>>)>,
+    /// Some add-ons have yet to answer.
+    more_sources: bool,
     /// Who did not answer when those were asked for (none named: nobody could be asked).
     silent: Option<Vec<String>>,
     play_id: u64,
@@ -990,6 +987,7 @@ impl App {
             open_ticket: OpenTicket::default(),
             source_id: 0,
             sources: None,
+            more_sources: false,
             silent: None,
             play_id: 0,
             hardware: backend::load_settings().hwdec_mode != "no",
@@ -1921,9 +1919,12 @@ impl App {
             // Best first; a stream that will not open hands over to the next one.
             for stream in resolved.streams {
                 let launch = Launch {
-                    url: stream.url,
-                    audio_url: stream.audio_url,
-                    headers: stream.headers,
+                    link: Link {
+                        url: stream.url,
+                        address: None,
+                        audio_url: stream.audio_url,
+                        headers: stream.headers,
+                    },
                     title: title.clone(),
                     source: None,
                 };
@@ -1933,9 +1934,7 @@ impl App {
                 let session = tokio::task::spawn_blocking(move || {
                     ticket.open(|cancel| {
                         Session::open(
-                            l.url,
-                            l.audio_url,
-                            l.headers,
+                            l.link,
                             l.title,
                             None,
                             0.,
@@ -1987,23 +1986,35 @@ impl App {
         self.source_id += 1;
         let id = self.source_id;
         self.sources = Some((video.clone(), None));
-        self.silent = None;
+        (self.silent, self.more_sources) = (None, true);
+        let jobs = self.jobs.clone();
         self.jobs.run(async move {
-            let (found, ()) = tokio::join!(
-                backend::sources(&media.kind, &video),
-                backend::learn_localized_titles(&media)
-            );
-            let Ok((mut list, failed)) = found else {
-                return Msg::Sources(id, None);
+            // (Nothing here opens a torrent, or a page for a browser.)
+            let direct = |mut list: Vec<backend::Source>| {
+                list.retain(|s| s.kind == backend::SourceKind::Direct);
+                list
             };
-            backend::classify_manual_sources(&mut list, &media, &video);
-            list.retain(|s| {
-                s.kind == backend::SourceKind::Direct
-                    && !s.off_title
-                    && (s.url.starts_with("https://") || s.url.starts_with("http://"))
-            });
-            Msg::Sources(id, Some((list, failed)))
+            let so_far = |list| {
+                let list = direct(list);
+                if !list.is_empty() {
+                    jobs.post(Msg::SourcesSoFar(id, list));
+                }
+            };
+            let found = backend::sources_as_they_come(&media, &video, so_far).await;
+            Msg::Sources(id, found.ok().map(|(list, failed)| (direct(list), failed)))
         });
+    }
+    /// The sheet's list as it is by now. A remote stays on the source it stands on.
+    fn list_sources(&mut self, list: Vec<backend::Source>) {
+        let Some((_, items)) = &mut self.sources else {
+            return;
+        };
+        if let Some((panel, old)) = self.tv.sources.as_mut().zip(items.as_ref()) {
+            let on = old.get(panel.at).filter(|_| panel.at > 0);
+            let at = on.and_then(|on| list.iter().position(|s| s.url == on.url));
+            panel.at = at.unwrap_or(panel.at);
+        }
+        *items = Some(list);
     }
     fn local(&mut self, path: &std::path::Path) {
         if backend::is_history(path) && path.is_file() {
@@ -2049,9 +2060,7 @@ impl App {
             clips = ClipChoices::default();
         }
         let launch = Launch {
-            url: path,
-            audio_url: None,
-            headers: vec![],
+            link: Link::to(path),
             title,
             source: None,
         };
@@ -2147,7 +2156,7 @@ impl App {
             if source.kind != backend::SourceKind::Direct {
                 return Msg::Note(backend::no_source_message(None));
             }
-            if backend::streams_only(&source.url) {
+            if backend::streams_only(source.opens_at()) {
                 return Msg::Note(STREAMS_ONLY);
             }
             let least = backend::notice_below(&source);
@@ -2294,13 +2303,13 @@ impl App {
             let mut why = backend::no_source_message(None);
             let mut others = None;
             let (mut captions, mut runs) = (None, None);
-            let (path, headers) = if let Some(d) = local.filter(|_| selected.is_none()) {
+            let link = if let Some(d) = local.filter(|_| selected.is_none()) {
                 captions = d.captions.clone();
-                (d.path.to_string_lossy().to_string(), vec![])
+                Link::to(d.path.to_string_lossy())
             } else {
                 let source = if selected.is_some() {
                     if let Some(list) = manual {
-                        sources = SourceChoices::from_sources(list);
+                        sources = SourceChoices::from_chosen(list, selected.as_ref());
                     }
                     selected
                 } else {
@@ -2323,7 +2332,7 @@ impl App {
                 let language = backend::stream_language();
                 jobs.post(Msg::Found(id, opening::said(&src, language.as_deref())));
                 sources.mark_current(&src.url);
-                (src.url, src.headers)
+                Link::of(&src)
             };
             // Films and episodes alike from the store, never from the copy on screen: Play
             // pressed right after leaving a film goes on from there.
@@ -2356,9 +2365,7 @@ impl App {
                 steps: 0,
             };
             let launch = Launch {
-                url: path,
-                audio_url: None,
-                headers,
+                link,
                 title: m.title().into_owned(),
                 source: Some((m, video)),
             };
@@ -2493,9 +2500,11 @@ impl App {
                 self.lights = Some(lights);
             }
             PlayerAction::Retry { at } => {
-                let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
+                let (Some(mut launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
                     return;
                 };
+                // (Where its link led is what may have gone wrong.)
+                launch.link.address = None;
                 let lineup = p.lineup_again();
                 self.start_session(
                     launch,
@@ -2512,9 +2521,7 @@ impl App {
                 let mut lineup = p.lineup_again();
                 lineup.sources.mark_current(&choice.source.url);
                 let launch = Launch {
-                    url: choice.source.url,
-                    audio_url: None,
-                    headers: choice.source.headers,
+                    link: Link::of(&choice.source),
                     ..launch
                 };
                 let others = others.then(|| Effort {
@@ -2570,9 +2577,7 @@ impl App {
                     .unwrap_or_default()
                     .to_owned();
                 let launch = Launch {
-                    url: clip.url,
-                    audio_url: None,
-                    headers: vec![],
+                    link: Link::to(clip.url),
                     title: format!("{base} · {}", clip.label),
                     source: None,
                 };
@@ -2938,11 +2943,10 @@ impl App {
                         Some((list, failed)) => (list, (!failed.is_empty()).then_some(failed)),
                         None => (vec![], Some(vec![])),
                     };
-                    self.silent = failed;
-                    if let Some((_, items)) = &mut self.sources {
-                        *items = Some(list);
-                    }
+                    (self.silent, self.more_sources) = (failed, false);
+                    self.list_sources(list);
                 }
+                Msg::SourcesSoFar(id, list) if id == self.source_id => self.list_sources(list),
                 Msg::Found(id, line) if id == self.play_id && self.opening => {
                     if let Some(l) = self.lights.as_mut() {
                         l.at(view::LightStep::Found);
@@ -3030,6 +3034,9 @@ impl App {
                             if let Some((_, list)) = late.filter(|(v, _)| Some(v.as_str()) == video)
                             {
                                 p.set_episodes(list);
+                            }
+                            if let Some((m, video)) = &p.source {
+                                backend::keep_sources_of(&m.kind, video);
                             }
                             self.launch = Some(launch);
                             self.player = Some(p);
@@ -3624,7 +3631,7 @@ impl App {
                 link = addons::title_link(&m.kind, &m.id);
             }
             Some(other) => {
-                file = Some(std::path::PathBuf::from(other.url)).filter(|path| path.is_file());
+                file = Some(std::path::PathBuf::from(other.link.url)).filter(|path| path.is_file());
             }
             None => {}
         }

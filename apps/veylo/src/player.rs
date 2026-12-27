@@ -632,15 +632,42 @@ pub struct Session {
     line: u64,
 }
 
+/// Where a film is. Kept in memory only; never logged or shown.
+#[derive(Clone, Default)]
+pub struct Link {
+    pub url: String,
+    /// Where `url` led when it was checked: opened there at once, and `url` asked again when that
+    /// address has expired.
+    pub address: Option<String>,
+    /// The sound's own link, when `url` is the picture alone (a YouTube trailer's fallback).
+    pub audio_url: Option<String>,
+    pub headers: Vec<(String, String)>,
+}
+impl Link {
+    /// A file, or an address that nothing more is known of.
+    pub fn to(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+    pub fn of(source: &backend::Source) -> Self {
+        Self {
+            url: source.url.clone(),
+            address: source.address.clone(),
+            audio_url: None,
+            headers: source.headers.clone(),
+        }
+    }
+}
+
 impl Session {
     /// Opens a source, on any thread but the UI one. It touches nothing the film on screen uses
     /// (it may still be cancelled, and then finish late): [`Session::activate`] takes the screen.
     // The app's open paths pass each of these as they have them.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
-        url: String,
-        audio_url: Option<String>,
-        headers: Vec<(String, String)>,
+        link: Link,
         title: String,
         source: Option<(Arc<Media>, String)>,
         resume: f64,
@@ -662,7 +689,7 @@ impl Session {
         let direct_only = false;
         let tv = crate::is_tv();
         let cfg = playback::build_engine_config(
-            url,
+            link.url,
             &playback::PlaybackConfig {
                 // Zero-copy only where the presenter can import DMA-BUFs.
                 prefer_dmabuf: dmabuf || direct_only,
@@ -675,8 +702,9 @@ impl Session {
                 },
                 parallel_http: settings.rust_parallel_http,
                 audio_dsp: playback::config::audio_dsp(&settings),
-                headers,
-                audio_url,
+                headers: link.headers,
+                start_at: link.address,
+                audio_url: link.audio_url,
                 start_secs: resume,
                 ..Default::default()
             },
@@ -1118,13 +1146,13 @@ impl Session {
         let handle = self.handle.as_ref()?;
         let at_its_link = || {
             let (at, bytes) = handle.file()?.led_to()?;
-            let small = (bytes < least).then_some("downloading");
-            rustmedia_media_proxy::debrid_status_clip(&at).or(small)
+            let small = (bytes < least).then_some("clip");
+            rustmedia_media_proxy::debrid_status_clip(&at, Some(bytes).filter(|b| *b > 0)).or(small)
         };
         let secs = handle.state_arc().duration_secs;
         let short = !opening::is_the_film(secs, known);
-        let clip = || short.then_some("clip").filter(|_| self.source.is_some());
-        at_its_link().or_else(clip).map(opening::Notice)
+        let short = || short.then_some("short").filter(|_| self.source.is_some());
+        at_its_link().or_else(short).map(opening::Notice)
     }
 
     /// The audio tracks of the file (known as soon as it opened).
@@ -1299,7 +1327,7 @@ impl Session {
         let line = state.and_then(|s| s.http_stats).map_or(0, |h| h.line_bps);
         if let Some(source) = source.filter(|_| line != self.line) {
             self.line = line;
-            backend::note_line(&source.url, line);
+            backend::note_line(source.opens_at(), line);
         }
     }
     /// Each frame: who is there, and the pictures the film leaves behind while it plays.
@@ -4127,7 +4155,7 @@ fn prewarm_episode(
         let ctx = backend::autoplay_context_for_media(&media, &video, None);
         let pick = backend::autoplay_for(&media.kind, &video, ctx).await;
         if let Some(src) = pick.best.filter(|s| s.kind == backend::SourceKind::Direct) {
-            let _ = playback::prewarm_next(src.url, src.headers);
+            let _ = playback::prewarm_next(src.url, src.address, src.headers);
         }
     });
 }
@@ -4490,9 +4518,7 @@ mod tests {
             let ctx = context();
             let presenter = VideoPresenter::new_unavailable();
             let mut session = Session::open(
-                concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
-                None,
-                vec![],
+                Link::to(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4")),
                 "Bars".into(),
                 None,
                 at,
@@ -4924,9 +4950,7 @@ mod tests {
         *NO.get_or_init(|| {
             crate::init_test_backend();
             let opened = Session::open(
-                concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
-                None,
-                vec![],
+                Link::to(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4")),
                 "Bars".into(),
                 None,
                 0.,
@@ -4961,9 +4985,7 @@ mod tests {
         let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4");
         let open = |cancel: CancelToken| {
             Session::open(
-                clip.into(),
-                None,
-                vec![],
+                Link::to(clip),
                 "Bars".into(),
                 None,
                 0.,
@@ -5010,9 +5032,7 @@ mod tests {
         crate::init_test_backend();
         let presenter = VideoPresenter::new_unavailable();
         let mut session = Session::open(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
-            None,
-            vec![],
+            Link::to(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4")),
             "Bars".into(),
             source,
             0.,
@@ -7038,9 +7058,7 @@ mod tests {
         let presenter = VideoPresenter::new_unavailable();
         let film = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4");
         let mut session = Session::open(
-            film.into(),
-            None,
-            vec![],
+            Link::to(film),
             "Bars".into(),
             None,
             30.,

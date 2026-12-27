@@ -99,9 +99,26 @@ pub fn may_follow(from: &Url, to: &Url) -> bool {
         && may_name(from, to)
 }
 
+/// The same for a film's link, which its server may lead on to plain http: it is no secret, and
+/// what is one, the add-on's headers, stays with the first address. The check before Play, the
+/// player and the downloads follow a link by this one rule.
+pub fn may_lead(from: &Url, to: &Url) -> bool {
+    matches!(to.scheme(), "https" | "http") && may_name(from, to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_film_may_come_over_plain_http_but_not_out_of_the_home() {
+        let go = |a: &str, b: &str| may_lead(&Url::parse(a).unwrap(), &Url::parse(b).unwrap());
+        assert!(go("https://a.example/", "http://b.example/film.mkv"));
+        assert!(!go("https://a.example/", "http://192.168.1.1/film.mkv"));
+        assert!(!go("https://a.example/", "http://localhost:8080/film.mkv"));
+        assert!(!go("https://a.example/", "ftp://b.example/film.mkv"));
+        assert!(go("http://192.168.1.5/", "http://192.168.1.6/film.mkv"));
+    }
 
     #[test]
     fn a_redirect_keeps_to_https_and_out_of_the_home() {

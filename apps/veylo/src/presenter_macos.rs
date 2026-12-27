@@ -540,6 +540,9 @@ impl MacOutput {
     pub(super) fn display_summary(&self) -> (String, String) {
         summary_words(self.unavailable, self.screen)
     }
+    pub(super) fn shows_hdr(&self) -> bool {
+        self.unavailable.is_none() && self.screen.shows_hdr()
+    }
 
     /// Whether the newest picture left as HDR.
     pub(super) fn hdr_out(&self) -> bool {

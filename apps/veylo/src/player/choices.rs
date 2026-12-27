@@ -55,7 +55,7 @@ impl SourceChoices {
     /// Play's choice first, then the rest in its order; the best one is current.
     pub fn from_pick(pick: &Pick) -> Self {
         let mut out = Self::from_sources(pick.best.iter().chain(&pick.rest).cloned());
-        if pick.best.as_ref().is_some_and(direct_http) {
+        if pick.best.as_ref().is_some_and(is_direct) {
             out.current = Some(0);
         }
         out
@@ -64,11 +64,20 @@ impl SourceChoices {
     /// A list in the order given (the manual chooser's), none current yet. Only on-title,
     /// direct http(s) links stay; a link listed twice keeps its first entry and headers.
     pub fn from_sources(list: impl IntoIterator<Item = Source>) -> Self {
+        Self::from_chosen(list, None)
+    }
+
+    /// The same, and among them the one chosen by hand, whatever it is taken for: the viewer knows
+    /// better.
+    pub fn from_chosen(list: impl IntoIterator<Item = Source>, chosen: Option<&Source>) -> Self {
         let mut seen = std::collections::HashSet::new();
+        let is_it = |s: &Source| chosen.is_some_and(|c| c.url == s.url && c.headers == s.headers);
+        let may_play = |s: &Source| is_direct(s) && (!(s.off_title || s.at_home) || is_it(s));
+        // (Two add-ons may name one file: their links lead to the same address.)
         let list = list
             .into_iter()
-            .filter(direct_http)
-            .filter(|s| seen.insert(link_key(&s.url)))
+            .filter(may_play)
+            .filter(|s| is_it(s) || seen.insert(link_key(s.opens_at())))
             .collect();
         Self {
             list,
@@ -81,7 +90,7 @@ impl SourceChoices {
     pub fn first_file(&self) -> Option<Source> {
         self.list
             .iter()
-            .find(|s| !backend::streams_only(&s.url))
+            .find(|s| !backend::streams_only(s.opens_at()))
             .cloned()
     }
 
@@ -170,10 +179,9 @@ impl SourceChoices {
     }
 }
 
-/// On-title, direct, a well-formed http(s) link with a host, and headers that can be sent.
-fn direct_http(s: &Source) -> bool {
+/// Direct, a well-formed http(s) link with a host, and headers that can be sent.
+fn is_direct(s: &Source) -> bool {
     s.kind == SourceKind::Direct
-        && !s.off_title
         && url::Url::parse(&s.url).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
         })
@@ -232,7 +240,7 @@ fn file_name(s: &Source) -> Option<String> {
     if let Some(name) = release_text(given, 96) {
         return Some(name);
     }
-    let url = url::Url::parse(&s.url).ok()?;
+    let url = url::Url::parse(s.opens_at()).ok()?;
     let last = url.path_segments()?.next_back()?;
     let last = percent_decode(last)?;
     VIDEO_EXT
@@ -644,27 +652,11 @@ mod tests {
     fn src(url: &str, filename: &str) -> Source {
         Source {
             addon: "Provider".into(),
-            name: String::new(),
-            description: String::new(),
             url: url.into(),
             filename: filename.into(),
-            size: None,
-            size_bytes: None,
-            declared_size: false,
-            labelled_bytes: None,
-            pack: false,
-            spread: None,
             quality: Some("1080p"),
-            hdr: None,
             kind: SourceKind::Direct,
-            headers: vec![],
-            label: Default::default(),
-            off_title: false,
-            picture: None,
-            audio_tracks_count: None,
-            extra_audio_tracks: vec![],
-            video_codec: None,
-            in_language: None,
+            ..Source::default()
         }
     }
 

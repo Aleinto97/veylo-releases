@@ -359,9 +359,8 @@ fn decodes_dolby_vision() -> bool {
 }
 
 /// What the activity's display shows (asked once when not known yet), for `display::screen`:
-/// `Some(dolby_vision)` once known, where `dolby_vision` is a display that shows Dolby Vision
-/// and a decoder for it. Any thread.
-pub fn screen() -> Option<bool> {
+/// once that is known. Any thread.
+pub fn screen() -> Option<crate::display::Screen> {
     if !linked() {
         return None;
     }
@@ -373,7 +372,10 @@ pub fn screen() -> Option<bool> {
         return None;
     }
     probe_dolby_vision_decoders();
-    Some(d.dolby_vision && decodes_dolby_vision())
+    Some(crate::display::Screen {
+        dolby_vision: d.dolby_vision && decodes_dolby_vision(),
+        hdr: d.hdr10 || d.hdr10_plus || d.hlg,
+    })
 }
 
 /// `VeyloVideoLayer.nativeSurface`: the layer's Surface exists (or changed size).

@@ -219,9 +219,9 @@ pub fn picture(head: &[u8]) -> Option<Picture> {
     (p.width > 0 && p.height > 0).then_some(p)
 }
 
-/// A length only when it is a film's or an episode's: a minute to six hours.
+/// A length that something can have: up to six hours. (A few seconds are a clip's.)
 fn plausible(seconds: f64) -> Option<f64> {
-    (60.0..=6.0 * 3600.0).contains(&seconds).then_some(seconds)
+    (seconds >= 1.0 && seconds <= 6.0 * 3600.0).then_some(seconds)
 }
 
 /// A Dolby Vision configuration record's profile.

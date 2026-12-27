@@ -12,14 +12,19 @@ pub const PREWARM_BYTES: u64 = 16 << 20;
 /// Fetches up to [`PREWARM_BYTES`] of `url`'s head on a background thread so the next open
 /// starts fast. Fire-and-forget: failures are ignored, and nothing about the link or headers is
 /// logged. `None` when no thread could be started (then nothing is fetched).
-pub fn prewarm_next(url: String, headers: Vec<(String, String)>) -> Option<JoinHandle<()>> {
+/// `start_at`: where the link led when it was checked.
+pub fn prewarm_next(
+    url: String,
+    start_at: Option<String>,
+    headers: Vec<(String, String)>,
+) -> Option<JoinHandle<()>> {
     if url.trim().is_empty() {
         return None;
     }
     std::thread::Builder::new()
         .name("veylo-prewarm".into())
         .spawn(move || {
-            let _ = prewarm_blocking(&url, headers, PREWARM_BYTES);
+            let _ = prewarm_blocking(&url, start_at, headers, PREWARM_BYTES);
         })
         .ok()
 }
@@ -28,6 +33,7 @@ pub fn prewarm_next(url: String, headers: Vec<(String, String)>) -> Option<JoinH
 /// fetched, or a redacted English error.
 pub fn prewarm_blocking(
     url: &str,
+    start_at: Option<String>,
     headers: Vec<(String, String)>,
     bytes: u64,
 ) -> Result<usize, String> {
@@ -37,6 +43,7 @@ pub fn prewarm_blocking(
     }
     let config = HttpConfig {
         headers,
+        start_at,
         ..HttpConfig::default()
     };
     veylo_player::io::prewarm_head(url, &config, bytes.min(PREWARM_BYTES))
@@ -55,9 +62,9 @@ mod tests {
 
     #[test]
     fn empty_url_does_nothing() {
-        assert!(prewarm_next("   ".into(), Vec::new()).is_none());
+        assert!(prewarm_next("   ".into(), None, Vec::new()).is_none());
         assert_eq!(
-            prewarm_blocking(" ", Vec::new(), 1).unwrap_err(),
+            prewarm_blocking(" ", None, Vec::new(), 1).unwrap_err(),
             "No stream was given to prewarm."
         );
     }
@@ -66,6 +73,7 @@ mod tests {
     fn failed_prewarm_never_echoes_secrets() {
         let err = prewarm_blocking(
             "http://127.0.0.1:9/private/movie.mkv?token=s3cr3t",
+            None,
             vec![("Authorization".into(), "Bearer hunter2".into())],
             1024,
         )
@@ -78,7 +86,8 @@ mod tests {
 
     #[test]
     fn prewarm_next_runs_in_the_background() {
-        let handle = prewarm_next("http://127.0.0.1:9/x.mkv".into(), Vec::new()).expect("thread");
+        let link = "http://127.0.0.1:9/x.mkv".into();
+        let handle = prewarm_next(link, None, Vec::new()).expect("thread");
         handle.join().expect("prewarm thread must not panic");
     }
 }

@@ -125,6 +125,8 @@ pub struct PlaybackConfig {
     pub external_sub: Option<PathBuf>,
     /// Request headers for HTTP sources. Never logged.
     pub headers: Vec<(String, String)>,
+    /// Where the source's link led when it was checked. Never logged.
+    pub start_at: Option<String>,
     /// Where to start, in seconds.
     pub start_secs: f64,
 }
@@ -143,6 +145,7 @@ impl Default for PlaybackConfig {
             audio_url: None,
             external_sub: None,
             headers: Vec::new(),
+            start_at: None,
             start_secs: 0.0,
         }
     }
@@ -169,6 +172,7 @@ impl std::fmt::Debug for PlaybackConfig {
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("start_at", &self.start_at.is_some())
             .field("start_secs", &self.start_secs)
             .finish()
     }
@@ -179,6 +183,7 @@ impl std::fmt::Debug for PlaybackConfig {
 pub fn build_engine_config(source: String, opts: &PlaybackConfig) -> EngineConfig {
     let mut config = EngineConfig::new(source.trim());
     config.headers = opts.headers.clone();
+    config.start_at = opts.start_at.clone();
     config.start_secs = if opts.start_secs.is_finite() && opts.start_secs > 0.0 {
         opts.start_secs
     } else {

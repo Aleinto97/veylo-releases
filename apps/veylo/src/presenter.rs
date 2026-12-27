@@ -764,6 +764,17 @@ impl VideoPresenter {
         return Some(presenter.lock().mac.display_summary());
     }
 
+    /// Whether the display under the window shows HDR now, and the picture would go there as it is.
+    /// `None` before the window exists.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn shows_hdr() -> Option<bool> {
+        let presenter = Self::current()?;
+        #[cfg(windows)]
+        return Some(presenter.under.as_ref().is_some_and(|l| l.shows_hdr()));
+        #[cfg(target_os = "macos")]
+        return Some(presenter.lock().mac.shows_hdr());
+    }
+
     /// Whether the picture leaves as HDR right now (never where the output is always SDR).
     pub fn hdr_output_active(&self) -> bool {
         #[cfg(target_os = "macos")]

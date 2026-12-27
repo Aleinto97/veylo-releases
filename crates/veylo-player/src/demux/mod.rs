@@ -275,9 +275,12 @@ pub(crate) fn open_http(
     url: &str,
     config: HttpConfig,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    let hint = url::Url::parse(url)
-        .ok()
-        .and_then(|u| format_from_extension(Path::new(u.path())));
+    // (An add-on's link may say nothing of it, the address it leads to does.)
+    let ending = |link: &str| {
+        let at = url::Url::parse(link).ok()?;
+        format_from_extension(Path::new(at.path()))
+    };
+    let hint = ending(url).or_else(|| config.start_at.as_deref().and_then(ending));
     let headers = config.headers.clone();
     let cancel = config.cancel.clone();
     if hint == Some(ContainerFormat::Hls) {

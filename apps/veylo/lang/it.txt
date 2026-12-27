@@ -2132,8 +2132,6 @@ Cancelled
 = Annullato
 Download redirected to an unsupported address
 = Il download rimanda a un indirizzo non supportato
-Download redirect left HTTPS
-= Il download rimanda fuori da HTTPS
 Download redirected to a local address
 = Il download rimanda a un indirizzo locale
 Invalid download URL
@@ -2526,3 +2524,15 @@ The file beside the film
 = Il file accanto al film
 The graphics driver stopped working. Start Veylo again; should it happen more often, install the latest driver.
 = Il driver della scheda grafica ha smesso di funzionare. Riavvia Veylo; se succede spesso, installa il driver più recente.
+May be another title
+= Forse è un altro titolo
+May be another episode
+= Forse è un altro episodio
+May be an extra
+= Forse è un extra
+In your home network
+= Nella tua rete di casa
+The service sent a notice instead of the film. Check your account with it, or choose another source.
+= Il servizio ha mandato un avviso al posto del film. Controlla il tuo account, o scegli un’altra fonte.
+The only sources are in your home network. Use "Choose a source" on its page.
+= Le uniche fonti sono nella tua rete di casa. Usa «Scegli una fonte» nella sua pagina.

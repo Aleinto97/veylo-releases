@@ -79,6 +79,8 @@ impl BandwidthTracker {
         if let Ok(mut state) = self.state.lock() {
             *state = Some((mbps.clamp(0.5, 2000.0), Instant::now()));
         }
+        // (The best that is known once that is no more: what was read at the start is older.)
+        self.recall(mbps);
     }
 
     fn recall(&self, mbps: f64) {
@@ -108,7 +110,6 @@ pub struct MediaProxy {
 struct Check<'a> {
     original: Url,
     headers: HeaderMap,
-    allow_http: bool,
     client: &'a Client,
 }
 impl Default for MediaProxy {
@@ -161,27 +162,21 @@ impl MediaProxy {
         self.bandwidth.record(bytes, elapsed);
     }
     /// Checks that a source really delivers a film before playback: one byte
-    /// is requested, every redirect held to the rules of the first link.
+    /// is requested, over the redirects the player follows too.
     /// Debrid status clips, error statuses and tiny files fail.
     /// Returns {"ok", "status", "bytes", "debrid_status"}.
-    pub async fn probe(&self, url: &str, headers: &Value, allow_http: bool) -> Result<Value> {
-        validate_reference(url)?;
-        let original = Url::parse(url).context("invalid media URL")?;
-        validate_url(&original, allow_http)?;
+    pub async fn probe(&self, url: &str, headers: &Value) -> Result<Value> {
+        let original = Url::parse(url.trim()).map_err(|_| anyhow!("invalid media URL"))?;
+        ensure!(
+            matches!(original.scheme(), "https" | "http") && original.has_host(),
+            "unsupported media URL"
+        );
         let check = Check {
             original: original.clone(),
             headers: scoped_headers(headers)?,
-            allow_http,
             client: &self.client,
         };
         let (response, final_url) = check.first_byte().await?;
-        if let Some(status) = debrid_status_clip(&final_url) {
-            let code = response.status().as_u16();
-            drain(response).await;
-            return Ok(
-                json!({"ok": false, "status": code, "bytes": null, "debrid_status": status}),
-            );
-        }
         let headers = response.headers();
         let status = response.status().as_u16();
         let bytes = match status {
@@ -192,6 +187,12 @@ impl MediaProxy {
                 .and_then(|v| v.parse::<u64>().ok()),
             _ => None,
         };
+        if let Some(notice) = debrid_status_clip(&final_url, bytes) {
+            drain(response).await;
+            return Ok(
+                json!({"ok": false, "status": status, "bytes": null, "debrid_status": notice}),
+            );
+        }
         // A streaming playlist (HLS, DASH) is a few KB by nature: the playlist type is the proof.
         let content_type = headers
             .get("content-type")
@@ -221,24 +222,19 @@ impl MediaProxy {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|secs| secs.min(30).saturating_mul(1000));
-        // A plain http link is only worth telling where it moved to.
-        let resolved_url = (ok && (final_url.scheme() == "https" || final_url != original))
-            .then(|| final_url.as_str());
+        let resolved_url = (ok && final_url != original).then(|| final_url.as_str());
         drain(response).await;
         Ok(
             json!({"ok": ok, "status": status, "bytes": bytes, "debrid_status": null, "playlist": playlist, "resolved_url": resolved_url, "retry_after_ms": retry_after_ms}),
         )
     }
 }
-/// Where a redirect from `url` leads. An https link never goes on over plain http, nor a public
-/// one into the home network.
+/// Where a redirect from `url` leads, however it is spelled (some write a file's name into it as it
+/// is, spaces and all). A public link does not lead into the home network.
 fn next_hop(url: &Url, location: &str) -> Result<Url> {
-    validate_reference(location)?;
-    let next = url.join(location)?;
-    ensure!(
-        veylo_http::may_follow(url, &next),
-        "redirect drops encryption or leaves the internet"
-    );
+    let mut next = url.join(location.trim())?;
+    next.set_fragment(None);
+    ensure!(veylo_http::may_lead(url, &next), "redirect leaves the internet");
     Ok(next)
 }
 /// A configured header that carries no credential, so it may follow a redirect to another host.
@@ -263,66 +259,6 @@ fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host() == b.host()
         && a.port_or_known_default() == b.port_or_known_default()
-}
-fn validate_reference(reference: &str) -> Result<()> {
-    ensure!(
-        !reference.bytes().any(|b| b <= 32 || b == 127 || b == b'\\'),
-        "URL whitespace/control/backslash is forbidden"
-    );
-    ensure!(!reference.contains('#'), "URL fragments are unsupported");
-    // Reject noncanonical authority syntax BEFORE the URL parser erases empty
-    // userinfo, extra slashes or special-scheme normalization differences.
-    let authority = if let Some(rest) = reference.strip_prefix("//") {
-        Some(rest)
-    } else if let Some((scheme, rest)) = reference.split_once(':') {
-        if !scheme.contains(['/', '?']) {
-            ensure!(
-                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
-                "unsupported URL scheme"
-            );
-            Some(
-                rest.strip_prefix("//")
-                    .ok_or_else(|| anyhow!("URL authority required"))?,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(authority) = authority {
-        let authority = authority.split(['/', '?']).next().unwrap_or("");
-        ensure!(
-            !authority.is_empty() && !authority.contains('@'),
-            "invalid URL authority/userinfo"
-        );
-    }
-    Ok(())
-}
-/// Loopback, in any form that reaches this device.
-fn is_loopback(url: &Url) -> bool {
-    veylo_http::is_here(url)
-}
-fn validate_url(url: &Url, allow_http: bool) -> Result<()> {
-    validate_target_url(url, allow_http, true)
-}
-fn validate_target_url(url: &Url, allow_http: bool, allow_loopback: bool) -> Result<()> {
-    ensure!(
-        url.username().is_empty() && url.password().is_none(),
-        "URL credentials are forbidden"
-    );
-    let loopback = is_loopback(url);
-    ensure!(url.host().is_some(), "URL must have a host");
-    ensure!(
-        allow_loopback || !loopback,
-        "remote media source cannot reference loopback"
-    );
-    ensure!(
-        url.scheme() == "https"
-            || (url.scheme() == "http" && (allow_http || (allow_loopback && loopback))),
-        "HTTP requires explicit consent; unsupported URL scheme"
-    );
-    Ok(())
 }
 /// A header that a request for a part of a file sets itself. Some add-ons copy a browser's whole
 /// request: its own ones are left out, and the link is as good.
@@ -376,7 +312,6 @@ impl Check<'_> {
     async fn first_byte(&self) -> Result<(Response, Url)> {
         let mut url = self.original.clone();
         for hop in 0..=8 {
-            validate_target_url(&url, self.allow_http, is_loopback(&self.original))?;
             let mut headers = self.headers.clone();
             if !same_origin(&self.original, &url) {
                 let private: Vec<HeaderName> = headers
@@ -460,9 +395,15 @@ fn safe_response_headers(headers: &HeaderMap) -> bool {
 }
 /// Debrid add-ons (Torrentio, MediaFusion, Comet…) redirect to a status video
 /// such as /videos/downloading_v2.mp4 or /videos/failed_access_v2.mp4 when a
-/// torrent is not cached, was cancelled or hit a limit: "downloading" or
-/// "failed", for a link that led to such an address.
-pub fn debrid_status_clip(url: &Url) -> Option<&'static str> {
+/// torrent is not cached, was cancelled or hit a limit, or the account has
+/// expired: "downloading" or "failed", for a link that led to such an
+/// address. `bytes`: how large the file there is, where that is known.
+pub fn debrid_status_clip(url: &Url, bytes: Option<u64>) -> Option<&'static str> {
+    /// Those are of a few hundred KB, and a film may be called like one.
+    const LARGEST: u64 = 40_000_000;
+    if bytes.is_some_and(|b| b > LARGEST) {
+        return None;
+    }
     let path = url.path().to_ascii_lowercase();
     let (folder, file) = path.rsplit_once('/')?;
     let stem = file.strip_suffix(".mp4")?;
@@ -475,25 +416,27 @@ pub fn debrid_status_clip(url: &Url) -> Option<&'static str> {
     {
         return None;
     }
-    if stem.contains("download") || stem.contains("queue") || stem.contains("caching") {
-        return Some("downloading");
-    }
-    const FAILED: [&str; 10] = [
-        "fail",
-        "error",
-        "limit",
-        "expired",
-        "cancel",
-        "infring",
-        "unavailable",
-        "not_found",
-        "too_big",
-        "no_matching",
+    // What a word of its name begins with. The refusals first: "download_failed", "queue_full",
+    // "daily_download_limit" are no downloads.
+    const REFUSED: [&str; 34] = [
+        "fail", "error", "limit", "exceed", "expired", "cancel", "infring", "unavailable", "legal",
+        "denied", "block", "invalid", "premium", "payment", "auth", "unauth", "forbidden", "token",
+        "credential", "allowed", "unsupported", "full", "enough", "space", "found", "big", "many",
+        "matching", "account", "access", "subscription", "required", "banned", "removed",
     ];
-    FAILED
-        .iter()
-        .any(|word| stem.contains(word))
-        .then_some("failed")
+    const WAITS: [&str; 9] = [
+        "download", "queue", "cach", "process", "prepar", "wait", "pending", "fetch", "progress",
+    ];
+    let says = |starts: &[&str]| {
+        let mut words = stem.split(|c: char| !c.is_ascii_alphanumeric());
+        words.any(|w| starts.iter().any(|s| w.starts_with(s)))
+    };
+    // (Some are called by the answer's number: "401.mp4".)
+    let number = stem.len() == 3 && stem.parse::<u16>().is_ok_and(|n| (400..600).contains(&n));
+    if number || says(&REFUSED) {
+        return Some("failed");
+    }
+    says(&WAITS).then_some("downloading")
 }
 /// The complete length from "Content-Range: bytes a-b/total"; None for "*".
 fn content_range_total(headers: &HeaderMap) -> Option<u64> {
@@ -510,38 +453,21 @@ fn content_range_total(headers: &HeaderMap) -> Option<u64> {
 mod tests {
     use super::*;
     #[test]
-    fn a_redirect_never_drops_encryption() {
-        let secure = Url::parse("https://home.example/a").unwrap();
-        let plain = Url::parse("http://home.example/a").unwrap();
-        assert!(next_hop(&secure, "http://home.example/b").is_err());
-        assert!(next_hop(&secure, "/b").is_ok());
-        assert!(next_hop(&plain, "http://other.example/b").is_ok());
-        assert!(next_hop(&plain, "https://other.example/b").is_ok());
-    }
-    #[test]
-    fn redirect_downgrade_and_origin_policy() {
-        let original = Url::parse("https://media.example:443/a").unwrap();
-        let downgraded = original.join("http://media.example/b").unwrap();
-        assert!(validate_url(&downgraded, false).is_err());
-        assert!(validate_url(&downgraded, true).is_ok());
-        assert!(!same_origin(&original, &downgraded));
-        assert!(same_origin(
-            &original,
-            &Url::parse("https://media.example/b").unwrap()
-        ));
-        assert!(!same_origin(
-            &original,
-            &Url::parse("https://media.example:444/b").unwrap()
-        ));
-        for url in ["http://127.0.0.1/a", "http://[::1]/a", "http://localhost/a"] {
-            assert!(validate_url(&Url::parse(url).unwrap(), false).is_ok());
-        }
-        for reference in [
-            "https://@media.example/a",
-            "//user@media.example/a",
-            "https://media.example/\nfoo",
+    fn a_redirect_is_followed_as_the_player_follows_it() {
+        let link = Url::parse("https://home.example/a").unwrap();
+        let to = |location: &str| next_hop(&link, location).ok().map(String::from);
+        for (location, at) in [
+            ("/b", "https://home.example/b"),
+            ("https://other.example/b", "https://other.example/b"),
+            ("http://other.example/b", "http://other.example/b"),
+            (" /The Film.mkv", "https://home.example/The%20Film.mkv"),
+            ("/film.mkv#t=1", "https://home.example/film.mkv"),
+            ("//user:key@cdn.example/b", "https://user:key@cdn.example/b"),
         ] {
-            assert!(validate_reference(reference).is_err());
+            assert_eq!(to(location).as_deref(), Some(at), "{location}");
+        }
+        for location in ["http://192.168.1.1/b", "http://127.0.0.1/b", "file:///etc/passwd"] {
+            assert_eq!(to(location), None, "{location}");
         }
     }
     #[test]
@@ -562,6 +488,9 @@ mod tests {
         // A film that plays knows better.
         tracker.settle(23.0);
         assert_eq!(tracker.usual_mbps(), Some(23.0));
+        // And it is what the line was, once a quarter of an hour has passed.
+        tracker.state.lock().unwrap().take();
+        assert_eq!(tracker.usual_mbps(), Some(23.0));
     }
     #[test]
     fn a_line_is_what_it_was_until_it_is_measured() {
@@ -581,7 +510,32 @@ mod tests {
     }
     #[test]
     fn debrid_status_clips_are_recognised() {
-        let status = |url: &str| debrid_status_clip(&Url::parse(url).unwrap());
+        let status = |url: &str| debrid_status_clip(&Url::parse(url).unwrap(), Some(400_000));
+        let named = |name: &str| status(&format!("https://h.example/videos/{name}.mp4"));
+        // (Names from the add-ons' public sources.)
+        for name in ["downloading_v3", "queued", "media_not_cached_yet", "torrent_not_downloaded"] {
+            assert_eq!(named(name), Some("downloading"), "{name}");
+        }
+        for name in [
+            "download_failed_v3",
+            "blocked_access_v2",
+            "payment_required",
+            "daily_download_limit",
+            "unsupported_direct_download",
+            "queue_full",
+            "invalid_token",
+            "need_premium",
+            "ip_not_allowed",
+            "alldebrid_api_blocked",
+            "not_enough_space",
+            "401",
+            "500",
+        ] {
+            assert_eq!(named(name), Some("failed"), "{name}");
+        }
+        assert_eq!(named("the.terror.s01e01"), None);
+        let large = Url::parse("https://h.example/videos/Access.Denied.2024.mp4").unwrap();
+        assert_eq!(debrid_status_clip(&large, Some(900_000_000)), None, "a film");
         assert_eq!(
             status("https://torrentio.strem.fun/videos/downloading_v2.mp4"),
             Some("downloading")
@@ -608,67 +562,5 @@ mod tests {
             status("https://cdn.example/videos/My.Download.Story.2024.mkv"),
             None
         );
-    }
-    #[test]
-    fn ambiguous_url_authorities_whitespace_and_backslashes_are_rejected() {
-        for reference in [
-            "https:////@example.invalid/a",
-            "https:/example.invalid/a",
-            "https:example.invalid/a",
-            "https://user@example.invalid/a",
-            "//user@example.invalid/a",
-            "HTTPS://@example.invalid/a",
-            "https://example.invalid/\\x",
-            "a\\b",
-            " a",
-            "a b",
-            "a\tb",
-            "a\u{7f}",
-        ] {
-            assert!(validate_reference(reference).is_err(), "{reference}");
-        }
-        for reference in [
-            "/a/b",
-            "../a",
-            "a?url=https://example.invalid/x",
-            "https://example.invalid/a",
-            "//example.invalid/b",
-        ] {
-            assert!(validate_reference(reference).is_ok(), "{reference}");
-        }
-    }
-    #[test]
-    fn remote_source_cannot_reference_loopback() {
-        let loopback = Url::parse("http://127.0.0.1:8080/internal").unwrap();
-        let loopback_https = Url::parse("https://localhost:8443/internal").unwrap();
-        let remote = Url::parse("https://cdn.example.invalid/video.mp4").unwrap();
-        assert!(validate_target_url(&loopback, false, false).is_err());
-        assert!(validate_target_url(&loopback, true, false).is_err());
-        assert!(validate_target_url(&loopback_https, false, false).is_err());
-        assert!(validate_target_url(&loopback, false, true).is_ok());
-        assert!(validate_target_url(&remote, false, false).is_ok());
-    }
-    #[test]
-    fn loopback_covers_mapped_unspecified_and_localhost_subdomains() {
-        for u in [
-            "http://localhost/",
-            "http://App.LOCALHOST:8/",
-            "http://a.b.localhost./",
-            "http://127.0.0.2/",
-            "http://[::1]/",
-            "http://[::ffff:127.0.0.1]/",
-            "http://0.0.0.0/",
-            "http://[::]/",
-        ] {
-            assert!(is_loopback(&Url::parse(u).unwrap()), "{u}");
-        }
-        for u in [
-            "https://example.com/",
-            "https://localhost.example.com/",
-            "http://[::ffff:8.8.8.8]/",
-            "http://10.0.0.1/",
-        ] {
-            assert!(!is_loopback(&Url::parse(u).unwrap()), "{u}");
-        }
     }
 }

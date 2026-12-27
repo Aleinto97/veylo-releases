@@ -26,8 +26,7 @@ pub struct Language {
 }
 
 impl Language {
-    /// Whether a source's label says it has this audio (flag, name or release tag). Subtitle
-    /// languages and commentary / audio-description tags do not count (e.g. "Sub ITA", "ENG Commentary").
+    /// Whether a source's label says it has this audio: see [`sound_in`].
     pub fn matches(&self, label: &str) -> bool {
         self.is_among(languages_in(label))
     }
@@ -62,14 +61,95 @@ fn language_names() -> &'static HashMap<String, u64> {
     })
 }
 
+/// What a release's label says of its sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sound {
+    /// The languages it names: see [`Language::is_among`].
+    pub languages: u64,
+    /// It has several, as it says.
+    pub several: bool,
+}
+
 /// Every audio language a source's label names: see [`Language::matches`] and
 /// [`Language::is_among`].
 pub fn languages_in(label: &str) -> u64 {
-    const SKIP_BEFORE: &[&str] = &[
-        "sub",
-        "subs",
-        "subbed",
-        "subtitles",
+    sound_in(label).languages
+}
+
+/// What stands before the languages of the subtitles, or after them.
+fn is_subtitles(word: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "sub", "subs", "subbed", "subtitle", "subtitles", "subtitled", "sottotitoli", "softsubs",
+    ];
+    WORDS.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+/// One word of a line: where it stands, and the languages it names.
+struct Named {
+    from: usize,
+    to: usize,
+    languages: u64,
+}
+/// Takes the languages away from the words that tell of the subtitles in `line`: those after "sub"
+/// ("SUB.iTA.ENG", "[Multiple Subtitle] [ENG][ITA]"), all in the brackets with it ("[Sub Rus Eng]",
+/// "Sub (Rus Eng)"), and one before it that belongs to nothing else ("[Eng-Subs]", "KOR.Eng.Subs").
+/// As a rule the one before is the sound: "ITA.ENG.SUBS", "Eng Sub Ita".
+fn leave_subtitles_out(line: &str, words: &mut [Named]) {
+    const OPEN: [char; 3] = ['[', '(', '{'];
+    const CLOSE: [char; 3] = [']', ')', '}'];
+    // What stands among languages and is none: "POR-BR", "Eng (forced)".
+    const AMONG: [&str; 7] = ["br", "la", "forced", "full", "sdh", "cc", "and"];
+    let gap = |a: usize, b: usize| line.get(a..b).unwrap_or_default();
+    // How a word is written: "ITA" (or "iTA"), "Ita", "ita".
+    let style = |w: &str| {
+        let upper = w.chars().filter(|c| c.is_uppercase()).count();
+        (upper * 2 > w.chars().count(), upper > 0)
+    };
+    for i in 0..words.len() {
+        let (from, to) = (words[i].from, words[i].to);
+        if !is_subtitles(&line[from..to]) {
+            continue;
+        }
+        let before = gap(i.checked_sub(1).map_or(0, |b| words[b].to), from);
+        let after = gap(to, words.get(i + 1).map_or(line.len(), |w| w.from));
+        let one = i.checked_sub(1).filter(|b| words[*b].languages != 0);
+        let earlier = one.and_then(|b| b.checked_sub(1)).map(|e| &words[e]);
+        let lead = one.map_or("", |b| gap(earlier.map_or(0, |e| e.to), words[b].from));
+        // "[Eng-Subs]", "ITA (ENG SUBS)": nothing after that belongs to it.
+        if let Some(b) = one.filter(|_| lead.ends_with(OPEN) && after.contains(CLOSE)) {
+            words[b].languages = 0;
+            continue;
+        }
+        let inside = (before.ends_with(OPEN) || after.contains(OPEN)) && !after.contains(CLOSE);
+        let mut end = i + 1;
+        while let Some(w) = words.get(end) {
+            let word = &line[w.from..w.to];
+            let here = if inside {
+                end == i + 1 || !gap(words[end - 1].to, w.from).contains(CLOSE)
+            } else {
+                w.languages != 0 || AMONG.iter().any(|a| word.eq_ignore_ascii_case(a))
+            };
+            if !here {
+                break;
+            }
+            end += 1;
+        }
+        let told = words[i + 1..end].iter().any(|w| w.languages != 0);
+        let other = one.is_some_and(|b| {
+            let own = style(&line[words[b].from..words[b].to]);
+            let apart = |e: &Named| e.languages != 0 && style(&line[e.from..e.to]) != own;
+            earlier.is_some_and(apart) && style(&line[from..to]) == own && !before.contains('+')
+        });
+        words[i + 1..end].iter_mut().for_each(|w| w.languages = 0);
+        if let Some(b) = one.filter(|_| other && !told) {
+            words[b].languages = 0;
+        }
+    }
+}
+
+/// What a label says of the sound, by languages and flags. The subtitles' languages, a commentary's
+/// and those of a description for the blind are none of it.
+pub fn sound_in(label: &str) -> Sound {
+    const OTHER: &[&str] = &[
         "commentary",
         "commento",
         "comentario",
@@ -79,32 +159,16 @@ pub fn languages_in(label: &str) -> u64 {
         "audiodescription",
         "audiodescrizione",
     ];
-    const SKIP_AFTER: &[&str] = &[
-        "commentary",
-        "commento",
-        "comentario",
-        "commentaire",
-        "kommentar",
-        "descriptive",
-        "ad",
-        "dvs",
-    ];
+    const SKIP_AFTER: &[&str] = &["ad", "dvs"];
     const SKIP_ROLE: &[&str] = &["director", "directors", "cast", "crew", "audio"];
-    const SKIP_NOUN: &[&str] = &[
-        "commentary",
-        "commento",
-        "comentario",
-        "commentaire",
-        "kommentar",
-        "description",
-        "descriptive",
-    ];
     // (No tag and no flag is longer.)
     const LONGEST: usize = 12;
     let names = language_names();
     let is_any = |arr: &[&str], w: &str| arr.iter().any(|s| w.eq_ignore_ascii_case(s));
-    let mut found = 0;
+    let mut out = Sound::default();
+    let mut words: Vec<Named> = Vec::new();
     for line in label.lines() {
+        // (Add-ons list the sound's flags, then "Subs" and those of the subtitles.)
         let audio = line.find("Subs").map_or(line, |i| &line[..i]);
         // A flag is two letters of its own kind.
         let mut chars = audio.char_indices().peekable();
@@ -115,36 +179,56 @@ pub fn languages_in(label: &str) -> u64 {
                 _ if c == '💃' => at + c.len_utf8(),
                 _ => continue,
             };
-            found |= names.get(&audio[at..end]).copied().unwrap_or(0);
+            out.languages |= names.get(&audio[at..end]).copied().unwrap_or(0);
             if letter(c) {
                 chars.next();
             }
         }
-        let mut words = (audio.split(|c: char| !c.is_alphanumeric()))
-            .filter(|w| !w.is_empty())
-            .peekable();
-        let mut before = "";
-        while let Some(word) = words.next() {
-            let mut small = [0u8; LONGEST];
-            let name = (small.get_mut(..word.len())).and_then(|small| {
-                small.copy_from_slice(word.as_bytes());
-                small.make_ascii_lowercase();
-                names.get(std::str::from_utf8(small).ok()?).copied()
-            });
-            if let Some(bits) = name.filter(|_| !is_any(SKIP_BEFORE, before)) {
-                let mut after = words.clone();
-                let (next, next_but_one) = (after.next(), after.next());
-                let skipped = next.is_some_and(|n| is_any(SKIP_AFTER, n))
-                    || next.is_some_and(|n| is_any(SKIP_ROLE, n))
-                        && next_but_one.is_some_and(|n| is_any(SKIP_NOUN, n));
-                if !skipped {
-                    found |= bits;
+        words.clear();
+        let mut from = None;
+        let ends = line.char_indices().chain([(line.len(), ' ')]);
+        for (at, c) in ends {
+            match (from, c.is_alphanumeric()) {
+                (None, true) => from = Some(at),
+                (Some(start), false) => {
+                    let word = &line[start..at];
+                    let mut small = [0u8; LONGEST];
+                    let languages = (small.get_mut(..word.len())).and_then(|small| {
+                        small.copy_from_slice(word.as_bytes());
+                        small.make_ascii_lowercase();
+                        names.get(std::str::from_utf8(small).ok()?).copied()
+                    });
+                    words.push(Named {
+                        from: start,
+                        to: at,
+                        languages: languages.unwrap_or(0),
+                    });
+                    from = None;
                 }
+                _ => {}
             }
-            before = word;
+        }
+        leave_subtitles_out(line, &mut words);
+        let word = |i: usize| words.get(i).map_or("", |w| &line[w.from..w.to]);
+        for i in 0..words.len() {
+            let before = || i.checked_sub(1).map_or("", word);
+            // "MULTi", "Dual Audio", but not "Multi-Subs" or "sub MULTI".
+            if is_any(&["multi", "dual", "multiaudio", "dualaudio"], word(i)) {
+                out.several |= !is_subtitles(word(i + 1)) && !is_subtitles(before());
+                continue;
+            }
+            if words[i].languages == 0 || is_any(OTHER, before()) {
+                continue;
+            }
+            let (next, next_but_one) = (word(i + 1), word(i + 2));
+            let role = is_any(SKIP_ROLE, next)
+                && (is_any(OTHER, next_but_one) || next_but_one.eq_ignore_ascii_case("description"));
+            if !(is_any(OTHER, next) || is_any(SKIP_AFTER, next) || role) {
+                out.languages |= words[i].languages;
+            }
         }
     }
-    found
+    out
 }
 
 /// Whether a word of a release name is a language tag ("ITA", "iTALiAN"), whatever the language.
@@ -1385,6 +1469,47 @@ mod tests {
         assert!(!it.matches("Film.2020.ENG.ITA.Commento.1080p.mkv"));
         assert!(en.matches("Film.2020.ENG.ITA.Commentary.1080p.mkv"));
         assert!(!it.matches("Film.2020.ENG.ITA.Commentary.1080p.mkv"));
+    }
+
+    #[test]
+    fn the_subtitles_languages_are_not_the_sounds() {
+        let of = |label: &str| {
+            let sound = sound_in(label);
+            let named = LANGUAGES.iter().filter(|l| l.is_among(sound.languages));
+            let named: Vec<&str> = named.map(|l| l.key).collect();
+            (named.join(" "), sound.several)
+        };
+        // (Names of real releases, or parts of them.)
+        for (label, languages) in [
+            ("Film.2020.KOR.Eng.Subs.1080p", "korean"),
+            ("La vita AC3 5.1 ITA 1080p H265 sub ita.eng", "italian"),
+            ("Il Padrino ITA.ENG 2160p H265 HDR10 sub ita.eng", "english italian"),
+            ("Dune.2021.720p.AC3.ITA.ENG.SUBS.TheEmojiCrew", "english italian"),
+            ("Show S01 720p.iTA.ENG.SUBS.HEVC", "english italian"),
+            ("Attack on Titan S02 [720p Ita Eng Jap SubS][MirCrew]", "english italian japanese"),
+            ("Nuovo Cinema Paradiso (1988) - ITA (ENG SUBS)", "italian"),
+            ("[Judas] Show (Season 2) [BD 1080p][Eng-Subs] (Batch)", ""),
+            ("Nosferatu.2024.WEBDL Eng Sub Ita x265", "english"),
+            ("Show [RUS(int) JAP+Sub] [2023 WEB-DL]", "russian japanese"),
+            ("The Godfather [1972] Sub (Rus Eng) + Original Eng", "english"),
+            ("Show S01 [BD 1080p] [DUAL JAP PT-BR] [SUB PT-BR ENG]", "japanese"),
+            ("Spirited Away [Sub - English Arabic] ITA", "italian"),
+            (
+                "[Erai-raws] Show - 01 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][ITA][RUS]",
+                "",
+            ),
+        ] {
+            assert_eq!(of(label).0, languages, "{label}");
+        }
+        for (label, several) in [
+            ("Film.2020.MULTi.1080p", true),
+            ("Show [Dual-Audio][Multi-Subs]", true),
+            ("Show [1080p][Multi-Subs]", false),
+            ("Show.Multi.Sub.1080p", false),
+            ("My Neighbor Totoro [ac3 ITA ENG sub MULTI 7]", false),
+        ] {
+            assert_eq!(of(label).1, several, "{label}");
+        }
     }
 
     #[test]

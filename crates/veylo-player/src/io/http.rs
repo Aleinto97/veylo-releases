@@ -167,6 +167,10 @@ pub struct HttpConfig {
     /// Extra request headers (e.g. `Authorization`, `Cookie`, `Referer`).
     /// Sent on every request; never logged.
     pub headers: Vec<(String, String)>,
+    /// Where the link led when somebody last asked: the first request goes
+    /// there, without its redirects. The link itself is asked again once that
+    /// address is no more (they are good for an hour or a day). Never logged.
+    pub start_at: Option<String>,
     /// Size of one cached block.
     pub block_size: usize,
     /// Blocks kept in the LRU cache (`block_size * max_cached_blocks` bytes).
@@ -206,6 +210,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             headers: Vec::new(),
+            start_at: None,
             block_size: 256 * 1024,
             // 64 MiB of cache: 48 MiB streamed ahead (~5 s of a 4K remux at
             // 80 Mb/s, enough to ride out network jitter) and ~16 MiB behind
@@ -261,6 +266,7 @@ impl std::fmt::Debug for HttpConfig {
         let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
         f.debug_struct("HttpConfig")
             .field("headers", &names)
+            .field("start_at", &self.start_at.is_some())
             .field("block_size", &self.block_size)
             .field("max_cached_blocks", &self.max_cached_blocks)
             .field("timeout", &self.timeout)
@@ -510,11 +516,11 @@ struct RetryState {
 }
 
 impl RetryState {
-    /// A success: the next failure starts afresh (a stale redirect is not
-    /// retried twice).
+    /// A success: the next failure starts afresh. (An address that brought
+    /// something and expires later is not the first one's fault: a film left
+    /// paused twice for an hour outlives two of them.)
     fn succeeded(&mut self) {
-        self.tries = 0;
-        self.since = None;
+        *self = Self::default();
     }
 }
 
@@ -882,8 +888,13 @@ impl Fetcher {
             {
                 let wait = backoff(tries);
                 if tries >= 1 {
-                    // Failing again: do not trust any pooled connection.
+                    // Failing again: do not trust any pooled connection, nor
+                    // that the server a redirect named is still there.
                     self.reset_client();
+                    if !state.restarted && self.url() != self.origin {
+                        self.set_url(self.origin.clone());
+                        state.restarted = true;
+                    }
                 }
                 log::warn!(
                     "http: {} {what} connection failed ({msg}); reconnect {} of {} in {wait:?}",
@@ -2195,12 +2206,15 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
     // Surfaces a client that cannot be built at open time.
     let (_, generation) = shared_client(spec.loopback, spec.timeout)
         .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", describe(e).1)))?;
+    // (Held to the rule of a redirect, which it was.)
+    let start = config.start_at.as_deref().and_then(|at| Url::parse(at).ok());
+    let start = start.filter(|at| veylo_http::may_lead(&parsed, at));
     Ok(Fetcher {
         spec,
         client_gen: AtomicU64::new(generation),
         client_resets: AtomicU64::new(0),
-        origin: parsed.clone(),
-        url: Mutex::new(parsed),
+        url: Mutex::new(start.unwrap_or_else(|| parsed.clone())),
+        origin: parsed,
         label,
         max_retries: config.max_retries,
         cancel: config.cancel.clone(),
@@ -4842,6 +4856,75 @@ mod tests {
             crate::io::FilmFile::local("/film.mkv".into()).led_to(),
             None
         );
+    }
+
+    /// A service's addresses expire. The film goes on from the next one its
+    /// link leads to, as often as that happens.
+    #[test]
+    fn a_film_outlives_the_addresses_its_link_leads_to() {
+        use std::io::{BufRead, Write};
+        let data = pattern(200_000);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (log, film) = (asked.clone(), data.clone());
+        std::thread::spawn(move || {
+            let mut good_for = HashMap::<String, u32>::new();
+            let mut address = 0;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+                let head: Vec<String> = lines
+                    .map_while(std::io::Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                let path = head[0].split(' ').nth(1).unwrap().to_owned();
+                log.lock().unwrap().push(path.clone());
+                let uses = good_for.entry(path.clone()).or_default();
+                *uses += 1;
+                let (status, more, body) = if path == "/film" {
+                    address += 1;
+                    let to = format!("Location: /at/{address}\r\n");
+                    ("302 Found", to, &[][..])
+                } else if *uses > 3 {
+                    ("403 Forbidden", String::new(), &[][..])
+                } else {
+                    let range = head.iter().find_map(|l| l.split_once("bytes="));
+                    let (from, to) = range.unwrap().1.split_once('-').unwrap();
+                    let from: usize = from.parse().unwrap();
+                    let to = to.parse().map_or(film.len(), |t: usize| t + 1).min(film.len());
+                    // (Not all of it: the next part takes another request.)
+                    let to = to.min(from + 40_000);
+                    let range = format!(
+                        "Content-Range: bytes {from}-{}/{}\r\n",
+                        to - 1,
+                        film.len()
+                    );
+                    ("206 Partial Content", range, &film[from..to])
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), body].concat());
+            }
+        });
+        let config = HttpConfig {
+            start_at: Some(format!("{base}/at/0")),
+            ..small_blocks()
+        };
+        let mut r = HttpRangeReader::open(&format!("{base}/film"), config).unwrap();
+        // Forwards, back to the start, and forwards again.
+        for _ in 0..3 {
+            let mut out = vec![0u8; data.len()];
+            r.seek(SeekFrom::Start(0)).unwrap();
+            r.read_exact(&mut out).unwrap();
+            assert!(out == data);
+        }
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], "/at/0", "nobody asks the link where it leads");
+        let links = asked.iter().filter(|p| *p == "/film").count();
+        assert!(links >= 2, "{asked:?}");
     }
 
     #[test]

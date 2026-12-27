@@ -431,18 +431,11 @@ pub(crate) fn send(
             .ok_or_else(|| {
                 SendError::Redirect(format!("HTTP {status} without a usable Location"))
             })?;
-        if next.scheme() != "http" && next.scheme() != "https" {
-            return Err(SendError::Redirect(format!(
-                "redirect to unsupported scheme {:?}",
-                next.scheme()
-            )));
-        }
-        // (An https server that sends its film over plain http is its own master: the configured
-        // headers, which may hold a key, stay behind; see `headers_for`.)
-        if !veylo_http::may_name(&url, &next) {
-            return Err(SendError::Redirect(
-                "redirect from the internet into the home network".into(),
-            ));
+        if !veylo_http::may_lead(&url, &next) {
+            return Err(SendError::Redirect(match next.scheme() {
+                "http" | "https" => "redirect from the internet into the home network".into(),
+                other => format!("redirect to unsupported scheme {other:?}"),
+            }));
         }
         if status == StatusCode::SEE_OTHER && method != Method::HEAD {
             method = Method::GET;

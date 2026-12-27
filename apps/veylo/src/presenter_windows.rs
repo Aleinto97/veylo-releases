@@ -458,10 +458,15 @@ impl UnderLayer {
     /// The Settings screen's display line (name, about): what the display under the window
     /// does with HDR now.
     pub fn display_summary(&self) -> (String, String) {
-        let display = self
-            .usable()
-            .then(|| veylo_player::render::d3d11::window_display(self.hwnd as *mut c_void));
-        summary_words(display)
+        summary_words(self.display())
+    }
+    /// The display under the window, if the layer can be used at all.
+    fn display(&self) -> Option<Option<DisplayHdr>> {
+        self.usable()
+            .then(|| veylo_player::render::d3d11::window_display(self.hwnd as *mut c_void))
+    }
+    pub fn shows_hdr(&self) -> bool {
+        self.display().flatten().is_some_and(|d| d.hdr)
     }
 
     /// The layer's picture as RGBA8 (the picture test: a screenshot of the interface does not

@@ -1078,8 +1078,9 @@ impl App {
             } else {
                 tr!("{count} sources")
             };
-            let silent = self.silence().map(|s| format!(" \u{b7} {s}"));
-            count + &silent.unwrap_or_default()
+            let more = Some(tr!("Checking your providers…")).filter(|_| self.more_sources);
+            let more = more.map(str::to_owned).or_else(|| self.silence());
+            count + &more.map_or(String::new(), |s| format!(" \u{b7} {s}"))
         };
         // Nothing found is no dead end.
         if !waiting && count == 0 {

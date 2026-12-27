@@ -13,7 +13,7 @@ mod place;
 use std::sync::OnceLock;
 
 pub use names::ask_the_router_too;
-pub use place::{ip_place, is_here, may_follow, may_name, place_of, Place};
+pub use place::{ip_place, is_here, may_follow, may_lead, may_name, place_of, Place};
 pub use reqwest;
 
 /// Mozilla's root certificates, parsed once.
