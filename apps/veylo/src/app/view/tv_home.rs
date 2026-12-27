@@ -6,7 +6,7 @@
 //!
 //! Sizes are 1080p pixels (`u` points each), so the screen looks the same whatever density
 //! the set reports: the TCL this was made on runs 1080p at 2.5 pixels per point.
-use super::tv_kit::{orb_beside, ORB};
+use super::tv_kit::{orb_beside, TvKey, ORB};
 use super::*;
 use std::collections::HashMap;
 
@@ -18,22 +18,6 @@ pub(in crate::app) struct Shelf {
     pub films: Films,
     /// Landscape cards (Continue watching) instead of posters.
     pub wide: bool,
-}
-/// What a remote press asks of the Channels screen. Taken from egui in `raw_input_hook`
-/// (see [`Channels::hook`]), so egui's own arrow travel never runs here.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::app) enum Press {
-    Up,
-    Down,
-    Left,
-    Right,
-    PrevShelf,
-    NextShelf,
-    Play,
-    /// The remote's MENU: the focused card's actions.
-    Menu,
-    /// A number key: that shelf, the first being 0.
-    Shelf(usize),
 }
 /// Where the remote is on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -54,9 +38,10 @@ pub(super) type Where = (Page, u64);
 /// The Channels screen's own state, kept across frames and pages.
 #[derive(Default)]
 pub(in crate::app) struct Channels {
-    /// The screen was on show last frame and owns the arrows (read by the input hook).
+    /// The screen is on show and moves its own focus.
     pub active: bool,
-    pub zone: Zone,
+    /// Where each page was left; the first time, on its cards.
+    zone_of: HashMap<Where, Zone>,
     /// The shelf each page was left on, by name (shelves come and go as catalogs load), and
     /// where it stood, for when it is gone.
     shelf_of: HashMap<Where, (String, usize)>,
@@ -65,9 +50,6 @@ pub(in crate::app) struct Channels {
     moved: HashSet<Where>,
     /// The card each shelf was left on.
     card_of: HashMap<(Where, String), usize>,
-    /// Presses taken for one pass, and that pass.
-    presses: Vec<Press>,
-    pass: u64,
     /// A shelf change in flight: the shelf left, the direction (1 down), when it began.
     switch: Option<(usize, f32, f64)>,
     /// The title the remote rests on and since when: the room follows it once it settles.
@@ -84,6 +66,8 @@ pub(in crate::app) struct Channels {
     went: Vec2,
     /// The pass the room was painted in last: a page without one leaves no picture to go on from.
     painted: u64,
+    /// The room's picture hid all that lay under it then.
+    covered: bool,
     /// The picture the room asked for last, and when it was first asked for.
     wanted: (String, f64),
     /// Shelves of the last frame, kept until the catalogs or the library change.
@@ -94,6 +78,10 @@ pub(in crate::app) struct Channels {
     pub dial: super::tv_dial::Dial,
     /// The order "Picks for you" was shown in (see `steady`).
     picks_order: Vec<String>,
+    /// The order the Library's Saved and Liked were shown in, while it is up (see `in_place`).
+    kept_order: HashMap<&'static str, Vec<String>>,
+    /// The words about the person on show were cut short: they can be read in full.
+    cut: bool,
 }
 /// A room's picture that has not come after this is seen in small first.
 const GLIMPSE: f64 = 0.06;
@@ -142,42 +130,44 @@ fn card_size(wide: bool) -> Vec2 {
 fn card_x(i: usize, offset: f32, wide: bool) -> f32 {
     (i as f32 - offset) * (card_size(wide).x + GAP)
 }
-/// What a run of presses does to the position `(shelf, card, zone)`, given each shelf's
-/// length. `None` for a press that asks for the spine instead.
-#[cfg(test)]
-fn step(lens: &[usize], at: (usize, usize, Zone), press: Press) -> Option<(usize, usize, Zone)> {
-    step_on(lens, at, press, false)
+/// What a page has over its shelves, right of Play.
+#[derive(Clone, Copy, Debug, Default)]
+struct Over {
+    /// Picks: Rate, beside Play.
+    rate: bool,
+    /// Somebody's page: who they are stands there, and only the rest of what is said of them can
+    /// be asked for.
+    person: bool,
 }
-/// [`step`] on a page with Rate beside Play (Picks).
-pub(in crate::app) fn step_on(
+/// Where a press leads from `(shelf, card, zone)`, given each shelf's length. `None` for one that
+/// asks for the spine instead.
+fn step(
     lens: &[usize],
     at: (usize, usize, Zone),
-    press: Press,
-    rate: bool,
+    press: TvKey,
+    over: Over,
 ) -> Option<(usize, usize, Zone)> {
     let (shelf, card, zone) = at;
     let last = |s: usize| lens.get(s).copied().unwrap_or(0).saturating_sub(1);
+    let to = |zone| (shelf, card, zone);
     Some(match (zone, press) {
-        (_, Press::Shelf(to)) if to < lens.len() => (to, card, Zone::Cards),
-        (_, Press::Shelf(_)) => at,
-        (Zone::Play, Press::Right) if rate => (shelf, card, Zone::Rate),
-        (Zone::Play | Zone::Rate, Press::Right) => (shelf, card, Zone::More),
-        (Zone::More, Press::Left) if rate => (shelf, card, Zone::Rate),
-        (Zone::Rate | Zone::More, Press::Left) => (shelf, card, Zone::Play),
-        (Zone::Rate | Zone::More, Press::Down) => (shelf, card, Zone::Cards),
-        (Zone::Rate | Zone::More, _) => at,
-        (Zone::Play, Press::Down) => (shelf, card, Zone::Cards),
-        (Zone::Play, Press::Left) => return None,
-        (Zone::Play, _) => at,
-        (Zone::Cards, Press::Left) if card == 0 => return None,
-        (Zone::Cards, Press::Left) => (shelf, card - 1, zone),
-        (Zone::Cards, Press::Right) => (shelf, (card + 1).min(last(shelf)), zone),
-        (Zone::Cards, Press::Up) if shelf == 0 => (shelf, card, Zone::Play),
-        (Zone::Cards, Press::Up | Press::PrevShelf) => (shelf.saturating_sub(1), card, zone),
-        (Zone::Cards, Press::Down | Press::NextShelf) => {
+        (Zone::Play, TvKey::Right) if over.person => at,
+        (Zone::Play, TvKey::Right) if over.rate => to(Zone::Rate),
+        (Zone::Play | Zone::Rate, TvKey::Right) => to(Zone::More),
+        (Zone::More, TvKey::Left) if over.rate => to(Zone::Rate),
+        (Zone::Rate | Zone::More, TvKey::Left) => to(Zone::Play),
+        (Zone::Play, TvKey::Left) => return None,
+        (Zone::Play | Zone::Rate | Zone::More, TvKey::Down | TvKey::NextPage) => to(Zone::Cards),
+        (Zone::Play | Zone::Rate | Zone::More, _) => at,
+        (Zone::Cards, TvKey::Left) if card == 0 => return None,
+        (Zone::Cards, TvKey::Left) => (shelf, card - 1, zone),
+        (Zone::Cards, TvKey::Right) => (shelf, (card + 1).min(last(shelf)), zone),
+        (Zone::Cards, TvKey::Up) if shelf == 0 => to(Zone::Play),
+        (Zone::Cards, TvKey::Up | TvKey::PrevPage) => (shelf.saturating_sub(1), card, zone),
+        (Zone::Cards, TvKey::Down | TvKey::NextPage) => {
             ((shelf + 1).min(lens.len().saturating_sub(1)), card, zone)
         }
-        (Zone::Cards, Press::Play | Press::Menu) => at,
+        (Zone::Cards, TvKey::Ok | TvKey::Play | TvKey::Menu) => at,
     })
 }
 /// The picks in a steady order: the pool is re-ranked as titles, progress and metadata
@@ -196,74 +186,40 @@ fn steady(shown: &[String], mut films: Vec<Film>) -> Vec<Film> {
     films.sort_by_key(|m| place.get(m.key().as_str()).copied().unwrap_or(usize::MAX));
     films
 }
+/// The Library's newest first, but for the titles that were on the shelf already: a mark makes
+/// one the newest, and the remote on it must not be taken to the front of the row.
+fn in_place(shown: &mut Vec<String>, films: Vec<Film>) -> Vec<Film> {
+    let (there, new): (Vec<Film>, Vec<Film>) =
+        films.into_iter().partition(|m| shown.contains(&m.key()));
+    let films: Vec<Film> = new.into_iter().chain(steady(shown, there)).collect();
+    *shown = films.iter().map(|m| m.key()).collect();
+    films
+}
+/// Each title once, however many add-ons list it.
+fn once(films: impl Iterator<Item = Film>) -> Vec<Film> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    films
+        .filter(|m| seen.insert((m.kind.clone(), m.id.clone())))
+        .collect()
+}
 impl Channels {
     /// Build the shelves again on the next frame (what they hold changed out of sight).
     pub(in crate::app) fn rebuild(&mut self) {
         self.shelves = None;
     }
-    /// Take the remote's arrows, page keys and Play from egui while the screen is on show.
-    /// Runs in `raw_input_hook`, before egui reads the input; returns whether any was taken.
-    pub(in crate::app) fn hook(&mut self, ctx: &Context, raw: &mut RawInput) -> bool {
-        if !self.active {
-            return false;
-        }
-        let mut presses = Vec::new();
-        let mut taken = false;
-        raw.events.retain(|e| match e {
-            Event::Key {
-                key,
-                pressed,
-                modifiers,
-                ..
-            } if modifiers.is_none() => {
-                let press = match *key {
-                    Key::ArrowUp => Press::Up,
-                    Key::ArrowDown => Press::Down,
-                    Key::ArrowLeft => Press::Left,
-                    Key::ArrowRight => Press::Right,
-                    Key::PageUp => Press::PrevShelf,
-                    Key::PageDown => Press::NextShelf,
-                    k if k == crate::MEDIA_PLAY => Press::Play,
-                    k if k == crate::MENU_KEY => Press::Menu,
-                    k => match super::tv_dial::shelf_for(k) {
-                        Some(shelf) => Press::Shelf(shelf),
-                        None => return true,
-                    },
-                };
-                taken = true;
-                if *pressed {
-                    presses.push(press);
-                }
-                false
-            }
-            _ => true,
-        });
-        if !presses.is_empty() {
-            self.presses = presses;
-            self.pass = ctx.cumulative_pass_nr();
-            ctx.request_repaint();
-        }
-        taken
-    }
-    /// The presses taken for this pass (an older pass's are dropped, never replayed).
-    fn take(&mut self, ctx: &Context) -> Vec<Press> {
-        let presses = std::mem::take(&mut self.presses);
-        if self.pass == ctx.cumulative_pass_nr() {
-            presses
-        } else {
-            Vec::new()
-        }
+    /// The room's picture hides the whole screen: nothing under it needs to be drawn.
+    pub(super) fn covers(&self, ctx: &Context) -> bool {
+        self.covered && ctx.cumulative_pass_nr() <= self.painted + 1
     }
     /// Back on Home: return to the first card of the first shelf. `false` when already there.
     pub(in crate::app) fn home(&mut self, first: Option<&str>) -> bool {
         let Some(first) = first else {
             return false;
         };
-        if self.zone != Zone::Cards {
-            self.zone = Zone::Cards;
+        const HOME: Where = (Page::Home, 0);
+        if self.zone_of.insert(HOME, Zone::Cards).unwrap_or_default() != Zone::Cards {
             return true;
         }
-        const HOME: Where = (Page::Home, 0);
         let at_first = self.shelf_of.get(&HOME).is_none_or(|(s, _)| s == first)
             && self
                 .card_of
@@ -378,6 +334,9 @@ impl App {
     /// The shelves the Channels screen shows for the page, or `None` when the page is not
     /// a Channels page or has nothing yet (the ordinary page shows its loading state).
     pub(super) fn tv_shelves(&mut self) -> Option<Arc<Vec<Shelf>>> {
+        if self.page != Page::Library {
+            self.tv.channels.kept_order.clear();
+        }
         if self.detail.is_some() {
             return None;
         }
@@ -450,34 +409,25 @@ impl App {
         (!shelves.is_empty()).then_some(shelves)
     }
     /// The Library as shelves: what is under way, what was kept, liked and watched.
-    fn library_shelves(&self) -> Vec<Shelf> {
-        let mut seen: HashSet<(&str, &str)> = HashSet::new();
-        let history: Films = self
-            .viewing_history
-            .iter()
-            .filter(|s| seen.insert((&s.media.kind, &s.media.id)))
-            .filter_map(|s| self.kept(&s.media.kind, &s.media.id).cloned())
-            .collect();
+    fn library_shelves(&mut self) -> Vec<Shelf> {
         let going = self.going();
-        let saved: Films = self.library.iter().filter(|m| m.saved).cloned().collect();
-        let liked: Films = self
-            .library
-            .iter()
-            .filter(|m| m.liked > 0)
-            .cloned()
-            .collect();
-        let watched: Films = history
-            .iter()
-            .filter(|m| !backend::in_progress(m))
-            .take(60)
-            .cloned()
-            .collect();
-        let mut seen: HashSet<String> = HashSet::new();
-        let downloads: Films = backend::list_downloads()
-            .into_iter()
-            .filter(|d| seen.insert(d.media.key()))
-            .map(|d| self.known(&Arc::new(d.media)))
-            .collect();
+        let listed = |keep: &dyn Fn(&Media) -> bool| {
+            once(self.library.iter().filter(|m| keep(m)).cloned())
+        };
+        let (saved, liked) = (listed(&|m| m.saved), listed(&|m| m.liked > 0));
+        let history = self.viewing_history.iter();
+        let watched = history.filter_map(|s| self.kept(&s.media.kind, &s.media.id));
+        let watched = watched.filter(|m| !backend::in_progress(m)).cloned();
+        let watched: Films = once(watched).into_iter().take(60).collect();
+        // Those on their way first: they are the ones there is something to do about.
+        let coming = backend::active_downloads().into_iter().map(|d| d.media);
+        let here = backend::list_downloads().into_iter().map(|d| Arc::new(d.media));
+        let downloads = once(coming.chain(here).map(|m| self.known(&m)));
+        // A title that is marked stays where it is on its shelf.
+        let mut kept = |name, films| {
+            in_place(self.tv.channels.kept_order.entry(name).or_default(), films)
+        };
+        let (saved, liked) = (kept("Saved", saved), kept("Liked", liked));
         // Sort and filter (MENU): Continue watching keeps the order it was watched in.
         let o = self.tv.library;
         [
@@ -506,7 +456,7 @@ impl App {
         let person = self.place.as_ref().and_then(|p| p.person()).cloned();
         let now = ctx.input(|i| i.time);
         let still = self.reduce_motion || self.software_ui;
-        let pointer = self.tv.pointer.on;
+        let pointing = self.tv_pointing(&ctx);
         // Where the remote was left on this page.
         let left = self
             .tv
@@ -523,13 +473,13 @@ impl App {
                 .min(shelves[s].films.len().saturating_sub(1))
         };
         let mut card = card_at(&self.tv.channels, shelf);
-        let mut zone = self.tv.channels.zone;
-        // Rate stands on Picks only.
-        let rate_here = self.on(Page::Picks);
-        if zone == Zone::Rate && !rate_here {
-            zone = Zone::Play;
-        }
-        if person.is_some() {
+        let mut zone = self.tv.channels.zone_of.get(&page).copied().unwrap_or_default();
+        let over = Over {
+            rate: self.on(Page::Picks),
+            person: person.is_some(),
+        };
+        // Over a person's shelves there is something to press when their words were cut short.
+        if over.person && !self.tv.channels.cut {
             zone = Zone::Cards;
         }
         let rate_id = Id::unique(("tv-rate", page));
@@ -541,7 +491,7 @@ impl App {
         if let Some(f) = ctx.memory(|m| m.focused()) {
             if f == play_id {
                 zone = Zone::Play;
-            } else if f == rate_id && rate_here {
+            } else if f == rate_id && over.rate {
                 zone = Zone::Rate;
             } else if f == more_id {
                 zone = Zone::More;
@@ -567,56 +517,80 @@ impl App {
                 card = i;
             }
         }
-        self.tv.channels.dial.arrive(page, now);
-        let presses = self.tv.channels.take(&ctx);
-        if keys && !presses.is_empty() {
+        // The pointer went from over a control: the remote goes on from it.
+        if self.tv_dropped(&ctx, play_id) {
+            zone = Zone::Play;
+        } else if self.tv_dropped(&ctx, rate_id) {
+            zone = Zone::Rate;
+        } else if self.tv_dropped(&ctx, more_id) {
+            zone = Zone::More;
+        } else if let Some(i) = (shelves[shelf].films.iter())
+            .position(|m| self.tv_dropped(&ctx, card_id(shelf, m)))
+        {
+            (zone, card) = (Zone::Cards, i);
             self.tv.channels.moved.insert(page);
         }
-        let mut play_now = false;
-        let mut menu_now = false;
+        self.tv.channels.dial.arrive(page, now);
+        // What was asked where the remote is: OK, Play or MENU.
+        let mut act = None;
         let was_at = (shelf, card);
         if keys {
             let lens: Vec<usize> = shelves.iter().map(|s| s.films.len()).collect();
-            for press in presses {
-                if press == Press::Play {
-                    play_now = true;
-                    continue;
-                }
-                if press == Press::Menu {
-                    menu_now = true;
-                    continue;
-                }
+            // A number key goes straight to its shelf.
+            enum Ask {
+                Key(TvKey, bool),
+                Shelf(usize),
+            }
+            let number = tv_dial::asked(&ctx).filter(|to| *to < lens.len());
+            let presses = self.tv.keys.take_all(&ctx).into_iter();
+            self.tv.keys.claim();
+            let asks = presses.map(|(key, again)| Ask::Key(key, again));
+            let asks: Vec<Ask> = asks.chain(number.map(Ask::Shelf)).collect();
+            if !asks.is_empty() {
+                self.tv.channels.moved.insert(page);
+            }
+            for ask in asks {
                 // Also at the ends, where nothing moves: the names say why.
-                if matches!(
-                    press,
-                    Press::Up | Press::Down | Press::PrevShelf | Press::NextShelf | Press::Shelf(_)
-                ) && zone == Zone::Cards
-                {
+                let along = matches!(ask, Ask::Key(TvKey::Left | TvKey::Right, _));
+                if zone == Zone::Cards && !along {
                     self.tv.channels.dial.show(now);
                 }
-                match step_on(&lens, (shelf, card, zone), press, rate_here) {
-                    None => self.tv.channels.open_spine = true,
-                    // Nothing to press over a person's first shelf.
-                    Some((_, _, z)) if person.is_some() && z != Zone::Cards => {}
-                    Some((s, c, z)) => {
-                        if s != shelf {
-                            // Each shelf keeps its own place.
-                            self.tv
-                                .channels
-                                .card_of
-                                .insert((page, shelves[shelf].name.clone()), c);
-                            let dir = if s > shelf { 1. } else { -1. };
-                            self.tv.channels.switch = (!still).then_some((shelf, dir, now));
-                            shelf = s;
-                            card = card_at(&self.tv.channels, s);
-                        } else {
-                            card = c;
-                        }
-                        zone = z;
+                let to = match ask {
+                    Ask::Shelf(to) => Some((to, card, Zone::Cards)),
+                    Ask::Key(key @ (TvKey::Ok | TvKey::Play | TvKey::Menu), _) => {
+                        act = Some(key);
+                        continue;
                     }
+                    Ask::Key(key, again) => {
+                        let to = step(&lens, (shelf, card, zone), key, over);
+                        // (Run back along the row with Left held, the remote stops at its start.)
+                        self.tv.channels.open_spine |= to.is_none() && !again;
+                        to
+                    }
+                };
+                let Some((s, c, z)) = to else {
+                    continue;
+                };
+                if over.person && z != Zone::Cards && !self.tv.channels.cut {
+                    continue;
                 }
+                if s != shelf {
+                    // Each shelf keeps its own place.
+                    self.tv
+                        .channels
+                        .card_of
+                        .insert((page, shelves[shelf].name.clone()), c);
+                    let dir = if s > shelf { 1. } else { -1. };
+                    self.tv.channels.switch = (!still).then_some((shelf, dir, now));
+                    shelf = s;
+                    card = card_at(&self.tv.channels, s);
+                } else {
+                    card = c;
+                }
+                zone = z;
             }
         }
+        let ok = act == Some(TvKey::Ok);
         let films = &shelves[shelf].films;
         card = card.min(films.len().saturating_sub(1));
         let focused = films[card].clone();
@@ -637,9 +611,6 @@ impl App {
                 *kept
             })
         };
-        if menu_now {
-            self.tv_menu_open(focused.clone(), &shelves[shelf].name);
-        }
         // The room follows the remote once it rests.
         let key = focused.key();
         let resting = match &self.tv.channels.resting {
@@ -700,7 +671,18 @@ impl App {
         let f = self.known(&stage);
         let mut y = at(0., 0.).y;
         match (&person, &self.place) {
-            (Some(who), _) => self.tv_person(&ctx, &p, screen, who),
+            (Some(who), _) => {
+                let more = Some((play_id, zone == Zone::Play && !pointing));
+                let (cut, pressed) = self.tv_person(&ctx, ui, screen, who, more);
+                self.tv.channels.cut = cut;
+                if cut && (pressed || ok && zone == Zone::Play) {
+                    self.in_full = Some(chrome::InFull {
+                        title: who.name.clone(),
+                        words: who.bio.clone(),
+                        code: None,
+                    });
+                }
+            }
             (None, place) => {
                 self.motion.mark(&p, Part::Words(0));
                 if let Some(name) = place.as_ref().map(|p| p.name().to_owned()) {
@@ -725,18 +707,18 @@ impl App {
                 play_rect,
                 &label,
                 lamp,
-                play.has_focus(),
-                play.hovered(),
+                zone == Zone::Play && !pointing,
+                pointing && play.hovered(),
                 u,
             );
-            if play.clicked() {
+            if play.clicked() || ok && zone == Zone::Play {
                 zone = Zone::Play;
                 self.play(&f, episode.clone(), false);
             }
             self.motion.mark(&p, Part::Words(1));
             let mut row_end = play_rect.right();
             // Picks: Rate, which opens the one-title-at-a-time rating (see `tv_picks`).
-            if rate_here {
+            if over.rate {
                 let label = tr!("Rate titles");
                 let r = Rect::from_min_size(
                     pos2(play_rect.right() + 24. * u, y),
@@ -744,8 +726,9 @@ impl App {
                 );
                 let rate = ui.interact(r, rate_id, Sense::click());
                 rate.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-                tv_glass_pill(&p, r, label, rate.has_focus(), rate.hovered(), u);
-                if rate.clicked() {
+                let lit = zone == Zone::Rate && !pointing;
+                tv_glass_pill(&p, r, label, lit, pointing && rate.hovered(), u);
+                if rate.clicked() || ok && zone == Zone::Rate {
                     zone = Zone::Rate;
                     self.tv_rate_open(&ctx);
                 }
@@ -756,13 +739,16 @@ impl App {
             let hit = Rect::from_center_size(c, Vec2::splat(ORB * u));
             let more = ui.interact(hit, more_id, Sense::click());
             more.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("More")));
-            let on = more.has_focus() || more.hovered();
+            let on = match pointing {
+                true => more.hovered(),
+                false => zone == Zone::More,
+            };
             let lit = f32::from(u8::from(on));
             let r = orb_beside(&p, c, &icons::MORE, tr!("More"), lit, lamp, u);
             if on {
                 tv_light::rest(&p, r, r.height() / 2., lamp);
             }
-            if more.clicked() {
+            if more.clicked() || ok && zone == Zone::More {
                 zone = Zone::More;
                 self.tv_menu_open(focused.clone(), &shelves[shelf].name);
             }
@@ -789,9 +775,19 @@ impl App {
                 rows.push((from, -dir * 56. * e, 1. - e));
             }
         }
-        let mut open: Option<Film> = None;
-        let mut play_card: Option<Film> = None;
+        let mut open = Some(focused.clone()).filter(|_| ok && zone == Zone::Cards);
         let mut jump: Option<usize> = None;
+        // The card under the pointer, while one is in hand: Play and MENU are for it.
+        let mut under: Option<Film> = None;
+        // The Downloads shelf says of those on their way how far they have come.
+        let library = self.on(Page::Library);
+        let coming = match library && shelves[shelf].name == tv_library::DOWNLOADS {
+            true => backend::active_downloads(),
+            false => vec![],
+        };
+        if coming.iter().any(|d| d.failed().is_none()) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         // A card the pointer clicked becomes the remote's card, so Back from its page lands on it.
         let mut clicked: Option<usize> = None;
         for &(s, dy, alpha) in &rows {
@@ -865,9 +861,12 @@ impl App {
                         clicked = Some(i);
                     }
                 }
-                let on = s == shelf && i == card && zone == Zone::Cards && !pointer;
-                let hot =
-                    s == shelf && (on || (pointer && resp.as_ref().is_some_and(|r| r.hovered())));
+                let on = s == shelf && i == card && zone == Zone::Cards && !pointing;
+                let over_it = pointing && resp.as_ref().is_some_and(|r| r.hovered());
+                if over_it {
+                    under = Some(m.clone());
+                }
+                let hot = s == shelf && (on || over_it);
                 let lift = if still {
                     if hot {
                         1.
@@ -884,6 +883,9 @@ impl App {
                 if s != shelf {
                     continue;
                 }
+                if let Some(job) = coming.iter().find(|d| same(&d.media, m)) {
+                    tv_library::coming(&p, card_on.pane.rect, card_on.pane.radius, job, lamp, u);
+                }
                 if hot {
                     // The light keeps the row's first place while the cards run under it.
                     let x = left + card_x(i, card as f32, row.wide);
@@ -891,7 +893,7 @@ impl App {
                     let seat = grown(seat, FOCUS_SCALE);
                     tv_light::rest(&p, seat, card_on.pane.radius, card_on.glow);
                 }
-                let here = i == card && !pointer;
+                let here = i == card && !pointing;
                 if hot || here || self.motion.awaits(|| m.key()) {
                     self.motion.card(&p, &m.key(), card_on.pane, from);
                 }
@@ -913,10 +915,11 @@ impl App {
                         jump = Some(s + 1);
                     }
                 }
-                if play_now {
-                    play_card = Some(row.films[card].clone());
-                }
             }
+        }
+        // Holding OK opens a card's menu where there is no key for it.
+        if under.is_some() || !pointing && zone == Zone::Cards {
+            self.tv.keys.has_menu();
         }
         self.motion.mark(&p, Part::Words(3));
         let names: Vec<&str> = shelves.iter().map(|s| say(&s.name)).collect();
@@ -950,12 +953,8 @@ impl App {
             card = card_at(&self.tv.channels, s);
             ctx.request_repaint();
         }
-        // The remote's Play plays the card (or the title on show from Play) at once.
-        if play_now && zone == Zone::Play {
-            play_card = Some(stage.clone());
-        }
         // The focus follows the remote, unless something else has the keys.
-        if keys && !pointer {
+        if keys && !self.tv.pointer.on {
             let want = match zone {
                 Zone::Play => play_id,
                 Zone::Rate => rate_id,
@@ -968,19 +967,28 @@ impl App {
         }
         // Remember where the remote is.
         let c = &mut self.tv.channels;
-        c.zone = zone;
+        c.zone_of.insert(page, zone);
         c.shelf_of
             .insert(page, (shelves[shelf].name.clone(), shelf));
         c.card_of.insert((page, shelves[shelf].name.clone()), card);
-        if let Some(m) = play_card {
+        match (act, open) {
+            // The remote's Play plays the card, or the title on show from the buttons over it.
             // (Which episode of a series: Play finds out.)
-            self.play(&m, None, false);
-        } else if let Some(m) = open {
-            // A finished download plays from this device.
-            let download = self.on(Page::Library) && shelves[shelf].name == tv_library::DOWNLOADS;
-            if !(download && self.tv_play_download(&m)) {
-                self.open(m);
+            (Some(TvKey::Play), _) => {
+                let shown = if zone == Zone::Cards { focused } else { stage };
+                self.play(&under.unwrap_or(shown), None, false);
             }
+            (Some(TvKey::Menu), _) => {
+                self.tv_menu_open(under.unwrap_or(focused), &shelves[shelf].name);
+            }
+            (_, Some(m)) => {
+                // A finished download plays from this device.
+                let download = library && shelves[shelf].name == tv_library::DOWNLOADS;
+                if !(download && self.tv_play_download(&m)) {
+                    self.open(m);
+                }
+            }
+            _ => {}
         }
     }
     /// The title's headline at the upper left: its logo (or name) in a fixed slot so nothing
@@ -1186,6 +1194,9 @@ impl App {
         self.accent = stage::ease(ctx, scene.lamp.unwrap_or(MIST));
         // The room's wash is the picture itself here.
         self.wash = None;
+        let risen = still || (now - self.tv.channels.risen) >= FADE;
+        let c = &mut self.tv.channels;
+        c.covered = flight.is_none() && c.picture.is_some() && (risen || c.under.is_some());
         let (frame, corner) = flight.as_ref().map_or((screen, 0.), |f| (f.rect, f.radius));
         if let Some(f) = &flight {
             f.ground(p);
@@ -1579,110 +1590,78 @@ mod tests {
         let next = steady(&shown, vec![film(5), film(3), film(4), film(1)]);
         assert_eq!(ids(&next), ["tt1", "tt3", "tt5", "tt4"]);
     }
+    const PLAIN: Over = Over {
+        rate: false,
+        person: false,
+    };
+    const PICKS: Over = Over {
+        rate: true,
+        person: false,
+    };
     #[test]
     fn rate_is_reached_only_from_play_and_only_on_picks() {
-        let lens = [5, 5];
         // The remote starts on the cards; Rate is right of Play.
         assert_eq!(Zone::default(), Zone::Cards);
-        assert_eq!(
-            step_on(&lens, (0, 2, Zone::Play), Press::Right, true),
-            Some((0, 2, Zone::Rate))
-        );
-        assert_eq!(
-            step_on(&lens, (0, 2, Zone::Play), Press::Right, false),
-            Some((0, 2, Zone::More))
-        );
-        assert_eq!(
-            step_on(&lens, (0, 2, Zone::Rate), Press::Left, true),
-            Some((0, 2, Zone::Play))
-        );
-        assert_eq!(
-            step_on(&lens, (0, 2, Zone::Rate), Press::Down, true),
-            Some((0, 2, Zone::Cards))
-        );
+        let from = |zone, press, over| step(&[5, 5], (0, 2, zone), press, over);
+        let at = |zone| Some((0, 2, zone));
+        assert_eq!(from(Zone::Play, TvKey::Right, PICKS), at(Zone::Rate));
+        assert_eq!(from(Zone::Play, TvKey::Right, PLAIN), at(Zone::More));
+        assert_eq!(from(Zone::Rate, TvKey::Left, PICKS), at(Zone::Play));
+        assert_eq!(from(Zone::Rate, TvKey::Down, PICKS), at(Zone::Cards));
         // More is last in the row on every page, and a step from Rate on Picks.
-        let from = |zone, press, rate| step_on(&lens, (0, 2, zone), press, rate).unwrap().2;
-        assert_eq!(from(Zone::Rate, Press::Right, true), Zone::More);
-        assert_eq!(from(Zone::More, Press::Right, true), Zone::More);
-        assert_eq!(from(Zone::More, Press::Left, true), Zone::Rate);
-        assert_eq!(from(Zone::More, Press::Left, false), Zone::Play);
-        assert_eq!(from(Zone::More, Press::Down, false), Zone::Cards);
+        assert_eq!(from(Zone::Rate, TvKey::Right, PICKS), at(Zone::More));
+        assert_eq!(from(Zone::More, TvKey::Right, PICKS), at(Zone::More));
+        assert_eq!(from(Zone::More, TvKey::Left, PICKS), at(Zone::Rate));
+        assert_eq!(from(Zone::More, TvKey::Left, PLAIN), at(Zone::Play));
+        assert_eq!(from(Zone::More, TvKey::Down, PLAIN), at(Zone::Cards));
         // No way onto Rate from the cards.
-        for press in [
-            Press::Up,
-            Press::Right,
-            Press::Left,
-            Press::Play,
-            Press::Menu,
-        ] {
-            let to = step_on(&lens, (0, 0, Zone::Cards), press, true);
+        use TvKey::{Left, Menu, Ok, Play, Right, Up};
+        for press in [Up, Right, Left, Ok, Play, Menu] {
+            let to = step(&[5, 5], (0, 0, Zone::Cards), press, PICKS);
             assert_ne!(to.map(|(_, _, z)| z), Some(Zone::Rate));
+        }
+        // Over a person's shelves there is one thing to press.
+        let person = Over {
+            person: true,
+            ..PLAIN
+        };
+        assert_eq!(from(Zone::Play, TvKey::Right, person), at(Zone::Play));
+    }
+    /// Regression: CH- did nothing on Play, Rate and More, while it moves the shelves elsewhere.
+    #[test]
+    fn the_page_key_leads_from_the_buttons_to_the_shelf() {
+        for zone in [Zone::Play, Zone::Rate, Zone::More] {
+            let to = |press| step(&[5, 5], (0, 2, zone), press, PICKS);
+            assert_eq!(to(TvKey::NextPage), Some((0, 2, Zone::Cards)));
+            assert_eq!(to(TvKey::PrevPage), Some((0, 2, zone)));
         }
     }
     #[test]
     fn left_from_the_first_card_and_from_play_asks_for_the_spine() {
-        let lens = [5, 3];
-        assert_eq!(step(&lens, (0, 0, Zone::Cards), Press::Left), None);
-        assert_eq!(step(&lens, (1, 0, Zone::Play), Press::Left), None);
-        assert_eq!(
-            step(&lens, (0, 2, Zone::Cards), Press::Left),
-            Some((0, 1, Zone::Cards))
-        );
+        let step = |at, press| step(&[5, 3], at, press, PLAIN);
+        assert_eq!(step((0, 0, Zone::Cards), TvKey::Left), None);
+        assert_eq!(step((1, 0, Zone::Play), TvKey::Left), None);
+        assert_eq!(step((0, 2, Zone::Cards), TvKey::Left), Some((0, 1, Zone::Cards)));
     }
     #[test]
     fn up_from_the_first_shelf_lands_on_play_and_up_from_play_stays() {
-        let lens = [5, 3];
-        assert_eq!(
-            step(&lens, (0, 2, Zone::Cards), Press::Up),
-            Some((0, 2, Zone::Play))
-        );
-        assert_eq!(
-            step(&lens, (0, 2, Zone::Play), Press::Up),
-            Some((0, 2, Zone::Play))
-        );
-        assert_eq!(
-            step(&lens, (0, 2, Zone::Play), Press::Down),
-            Some((0, 2, Zone::Cards))
-        );
+        let step = |at, press| step(&[5, 3], at, press, PLAIN);
+        assert_eq!(step((0, 2, Zone::Cards), TvKey::Up), Some((0, 2, Zone::Play)));
+        assert_eq!(step((0, 2, Zone::Play), TvKey::Up), Some((0, 2, Zone::Play)));
+        assert_eq!(step((0, 2, Zone::Play), TvKey::Down), Some((0, 2, Zone::Cards)));
     }
     #[test]
     fn right_stops_at_the_last_card_and_shelves_stop_at_the_ends() {
-        let lens = [2, 3];
-        assert_eq!(
-            step(&lens, (0, 1, Zone::Cards), Press::Right),
-            Some((0, 1, Zone::Cards))
-        );
-        assert_eq!(
-            step(&lens, (1, 0, Zone::Cards), Press::Down),
-            Some((1, 0, Zone::Cards))
-        );
-        assert_eq!(
-            step(&lens, (1, 0, Zone::Cards), Press::NextShelf),
-            Some((1, 0, Zone::Cards))
-        );
-        assert_eq!(
-            step(&lens, (1, 0, Zone::Cards), Press::PrevShelf),
-            Some((0, 0, Zone::Cards))
-        );
+        let step = |shelf, card, press| {
+            let to = step(&[2, 3], (shelf, card, Zone::Cards), press, PLAIN);
+            to.map(|(s, c, z)| (s, c, z == Zone::Cards))
+        };
+        assert_eq!(step(0, 1, TvKey::Right), Some((0, 1, true)));
+        assert_eq!(step(1, 0, TvKey::Down), Some((1, 0, true)));
+        assert_eq!(step(1, 0, TvKey::NextPage), Some((1, 0, true)));
+        assert_eq!(step(1, 0, TvKey::PrevPage), Some((0, 0, true)));
         // CH- from the first shelf does not leave the shelves for Play.
-        assert_eq!(
-            step(&lens, (0, 0, Zone::Cards), Press::PrevShelf),
-            Some((0, 0, Zone::Cards))
-        );
-    }
-    #[test]
-    fn a_number_key_goes_to_that_shelf_from_anywhere_and_never_past_the_last() {
-        let lens = [2, 3, 4];
-        for zone in [Zone::Cards, Zone::Play, Zone::Rate, Zone::More] {
-            assert_eq!(
-                step_on(&lens, (0, 1, zone), Press::Shelf(2), true),
-                Some((2, 1, Zone::Cards))
-            );
-            assert_eq!(
-                step_on(&lens, (0, 1, zone), Press::Shelf(3), true),
-                Some((0, 1, zone))
-            );
-        }
+        assert_eq!(step(0, 0, TvKey::PrevPage), Some((0, 0, true)));
     }
     #[test]
     fn the_focused_card_keeps_the_first_place() {
@@ -1704,26 +1683,21 @@ mod tests {
         const { assert!(LEFT > SAFE_X) };
         const { assert!(ROW_TOP + POSTER.y * (1. + FOCUS_SCALE) / 2. < 1080. - SAFE_Y) };
     }
+    /// Regression: a film marked in the Library went to the front of its row and took the remote
+    /// with it; and the same title, listed by two add-ons, stopped the remote at its second card.
     #[test]
-    fn a_press_taken_for_an_earlier_pass_is_dropped() {
-        let ctx = Context::default();
-        let mut c = Channels {
-            active: true,
-            ..Default::default()
-        };
-        let mut raw = RawInput {
-            events: vec![Event::Key {
-                key: Key::ArrowRight,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            }],
-            ..Default::default()
-        };
-        assert!(c.hook(&ctx, &mut raw));
-        assert!(raw.events.is_empty());
-        let _ = crate::run_headless(&ctx, RawInput::default(), |_| {});
-        assert!(c.take(&ctx).is_empty());
+    fn a_marked_title_keeps_its_place_and_each_stands_once() {
+        let ids = |v: &[Film]| v.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let mut shown = vec![];
+        let first = in_place(&mut shown, vec![film(1), film(2), film(3)]);
+        assert_eq!(ids(&first), ["tt1", "tt2", "tt3"]);
+        // The third was marked, a fourth kept, the first taken off.
+        let next = in_place(&mut shown, vec![film(4), film(3), film(2)]);
+        assert_eq!(ids(&next), ["tt4", "tt2", "tt3"]);
+        assert_eq!(shown, [film(4).key(), film(2).key(), film(3).key()]);
+        let mut twin = (*film(2)).clone();
+        twin.addon_url = "https://other.invalid".into();
+        let all = once([film(1), film(2), Arc::new(twin), film(3)].into_iter());
+        assert_eq!(ids(&all), ["tt1", "tt2", "tt3"]);
     }
 }

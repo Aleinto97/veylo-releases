@@ -3218,10 +3218,12 @@ impl eframe::App for App {
             }
         }
         if crate::is_tv() {
-            // One press of Back is one step: held a moment long it must not walk out of the
-            // player, the page and the app.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            self.tv.back.hook(now, &mut raw_input.events);
+            self.tv.remote.follow(now, &mut raw_input.events);
+            if self.player.is_some() || self.lights.as_ref().is_some_and(view::Lights::covers) {
+                self.tv.pointer.forget(&mut raw_input.events);
+                self.tv.remote.forget(&mut raw_input.events);
+            }
         }
         if self.player.is_some() {
             self.wheel.reset();
@@ -3261,10 +3263,16 @@ impl eframe::App for App {
                 _ => true,
             });
         } else if crate::is_tv() && self.player.is_none() {
-            // Pointer mode first (it holds OK back to tell a long press from a click), then
-            // the spine, then the Channels screen, then the pages' own Up/Down.
+            // Pointer mode first (it holds OK back to tell a long press from a click), then one
+            // thing after the other: the spine, the page that moves its own focus (it claimed the
+            // remote while it drew), Settings' rows.
             let screen = ctx.content_rect();
-            self.tv.pointer.menu = cfg!(feature = "webos");
+            let menu = self.tv.keys.take_menu();
+            self.tv.pointer.hold = match cfg!(feature = "webos") {
+                false => view::Hold::Arrow,
+                true if menu => view::Hold::Menu,
+                true => view::Hold::Ok,
+            };
             if self
                 .tv
                 .pointer
@@ -3272,16 +3280,14 @@ impl eframe::App for App {
             {
                 ctx.request_repaint();
             }
+            if self.tv.remote.in_turn(&mut raw_input.events) {
+                ctx.request_repaint();
+            }
             // What pointer mode left are the remote's own presses: keys are in hand.
             crate::glass::keys_taken(ctx, &raw_input.events);
-            let overlay = self.tv_overlay(ctx);
-            self.tv_spine_keys(ctx, raw_input, overlay);
-            if !self.tv.spine.open && !overlay {
-                self.tv.channels.hook(ctx, raw_input);
-            }
-            // A page that moves its own focus claimed the remote while it drew.
+            self.tv_spine_keys(ctx, raw_input);
             self.tv.keys.hook(ctx, raw_input);
-            view::swallow_vertical(ctx, raw_input);
+            view::swallow_travel(ctx, raw_input);
         }
     }
     /// Also called while the window is hidden, unlike `ui`.

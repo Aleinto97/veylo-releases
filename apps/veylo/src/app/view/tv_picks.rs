@@ -385,7 +385,8 @@ impl App {
                 let c = at_px(centre + dir as f32 * side, y);
                 let hit = Rect::from_center_size(c, Vec2::splat(VOTE * u));
                 let resp = ui.interact(hit, Id::unique(("tv-rate-vote", dir)), Sense::click());
-                let lit = flash(dir).max(if resp.hovered() { 0.25 } else { 0. });
+                let over = resp.hovered() && self.tv_pointing(&ctx);
+                let lit = flash(dir).max(if over { 0.25 } else { 0. });
                 vote_orb(&p, c, icon, label, lit, ready, u);
                 if let Some((_, _, t0)) = leaving.filter(|(_, d, _)| *d == 1 && dir == 1) {
                     if !still && now - t0 < 0.8 {

@@ -2472,3 +2472,21 @@ the window's surface is not see-through
 = la superficie della finestra non è trasparente
 the system video layer could not be made
 = non è stato possibile creare il livello video del sistema
+Downloading {percent}%
+= Download in corso: {percent}%
+Download stopped
+= Download interrotto
+Stop the download
+= Interrompi il download
+Try the download again
+= Riprova il download
+Forget the download
+= Togli il download
+Stop this download?
+= Interrompere questo download?
+What is here of {name} so far goes with it.
+= Quello che è già arrivato di {name} si cancella.
+Stop
+= Interrompi
+On this device
+= Su questo dispositivo

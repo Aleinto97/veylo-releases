@@ -1,13 +1,14 @@
-//! Deterministic Up/Down travel for a remote, and the early seat for the Search field.
+//! Deterministic travel for a remote among a page's controls, and the early seat for the
+//! Search field.
 //!
-//! Why this exists (HANDOFF 6B.6). egui steers arrows by a 90 degree cone from the centre
-//! of the focused widget. A poster on the right of a shelf whose neighbour above is shorter
-//! (or scrolled) has no poster inside that cone, but the header's right-hand orbs sit
-//! straight above it, so Up jumped to the bar instead of the section above. On a
-//! television Up and Down are therefore taken from egui for any focus that sits on the page:
-//! the page notes every focus stop it lays out (see [`note`]), and a vertical press goes to
-//! the nearest ROW above or below, then to the stop in that row closest to the same column.
-//! Only from the top-most row does Up go on to the bar. Left and Right stay egui's.
+//! egui steers arrows by a 90 degree cone from the centre of the focused widget, and acts on one
+//! a frame. A control on the right of a row whose neighbour above is shorter (or scrolled) has
+//! nothing inside that cone, and Left from the start of a row lit one two rows down. On a
+//! television the arrows and the page keys are therefore taken from egui for any focus that sits
+//! on the page: the page notes every focus stop it lays out (see [`note`]). A vertical press goes
+//! to the nearest ROW above or below, then to the stop in that row closest to the same column; a
+//! page key goes a screen's worth of them; Left and Right stay on the row. Only from the top-most
+//! row does Up go on to the bar, and only from the start of a row does Left leave the controls.
 use egui::{Context, Event, Id, Key, LayerId, RawInput, Rect, Response};
 
 /// A control the remote can land on, as it was laid out last frame.
@@ -25,17 +26,52 @@ struct Book {
 const BOOK: &str = "tv-stops";
 /// The layer the scrolling page is drawn on: dialogs and the bar keep egui's own travel.
 const PAGE: &str = "tv-page-layer";
-/// The vertical presses taken from egui in `raw_input_hook` (`true` for Up), in order, and
-/// the pass they were taken for (see [`Want`]).
-const WANT: &str = "tv-vertical";
+/// The presses taken from egui in `raw_input_hook`, in order, and the pass they were taken for
+/// (see [`Want`]).
+const WANT: &str = "tv-travel";
 /// Presses taken for one pass. A pass that does not act on them (a sheet opened, the player
 /// took the screen) must not have them acted on later, when they would move the focus
 /// out of nowhere.
 #[derive(Clone, Default)]
 struct Want {
     pass: u64,
-    presses: Vec<bool>,
+    presses: Vec<Go>,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Go {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+}
+impl Go {
+    /// What a key asks; a field that is typed in keeps Left and Right for its cursor.
+    fn of(key: Key, typing: bool) -> Option<Self> {
+        Some(match key {
+            Key::ArrowUp => Self::Up,
+            Key::ArrowDown => Self::Down,
+            Key::ArrowLeft if !typing => Self::Left,
+            Key::ArrowRight if !typing => Self::Right,
+            Key::PageUp => Self::PageUp,
+            Key::PageDown => Self::PageDown,
+            _ => return None,
+        })
+    }
+    fn up(self) -> bool {
+        matches!(self, Self::Up | Self::PageUp)
+    }
+}
+/// Where the presses of a frame led.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum Step {
+    To(Id),
+    /// Left from the start of a row: out of the page's controls.
+    Out,
+}
+/// How much of the screen's height a page key goes.
+const PAGE_KEY: f32 = 0.7;
 
 /// Say which layer the page is drawn on. Called once per frame before the page is laid out.
 pub(in crate::app) fn page_layer(ctx: &Context, layer: LayerId) {
@@ -89,7 +125,13 @@ pub(in crate::app) fn first(stops: &[Stop]) -> Option<Id> {
 pub(in crate::app) fn at(stops: &[Stop], pos: egui::Pos2) -> Option<Id> {
     stops.iter().find(|s| s.rect.contains(pos)).map(|s| s.id)
 }
-/// Take plain Up/Down presses away from egui while the focus sits on a page stop, so egui
+/// The stop at a point, or the one nearest to it.
+pub(in crate::app) fn near(stops: &[Stop], pos: egui::Pos2) -> Option<Id> {
+    let far = |s: &Stop| s.rect.distance_sq_to_pos(pos);
+    let nearest = stops.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+    at(stops, pos).or_else(|| nearest.map(|s| s.id))
+}
+/// Take plain arrow and page keys away from egui while the focus sits on a page stop, so egui
 /// does not also travel; they are acted on by [`step`] in the same frame. Returns whether
 /// one was taken. Runs in `raw_input_hook`, before egui reads the input.
 pub(in crate::app) fn swallow(ctx: &Context, raw: &mut RawInput) -> bool {
@@ -99,22 +141,26 @@ pub(in crate::app) fn swallow(ctx: &Context, raw: &mut RawInput) -> bool {
     if !last(ctx).iter().any(|s| s.id == focused) {
         return false;
     }
+    let typing = ctx.text_edit_focused();
     let mut presses = Vec::new();
     let mut taken = false;
     raw.events.retain(|e| match e {
         Event::Key {
-            key: key @ (Key::ArrowUp | Key::ArrowDown),
+            key,
             pressed,
             modifiers,
             ..
-        } if modifiers.is_none() => {
-            taken = true;
-            // Every press counts: a remote's quick double press can land in one frame.
-            if *pressed {
-                presses.push(*key == Key::ArrowUp);
+        } if modifiers.is_none() => match Go::of(*key, typing) {
+            Some(go) => {
+                taken = true;
+                // Every press counts: a remote's quick double press can land in one frame.
+                if *pressed {
+                    presses.push(go);
+                }
+                false
             }
-            false
-        }
+            None => true,
+        },
         _ => true,
     });
     if !presses.is_empty() {
@@ -127,9 +173,9 @@ pub(in crate::app) fn swallow(ctx: &Context, raw: &mut RawInput) -> bool {
     }
     taken
 }
-/// Act on a vertical press taken by [`swallow`]. `bar` is where Up goes from the top-most
-/// row. Returns the stop that now has focus, if it moved.
-pub(in crate::app) fn step(ctx: &Context, bar: Id) -> Option<Id> {
+/// Act on the presses taken by [`swallow`]. `bar` is where Up goes from the top-most row.
+/// Returns where they led, if the focus moved.
+pub(in crate::app) fn step(ctx: &Context, bar: Id) -> Option<Step> {
     let want = ctx.data_mut(|d| d.remove_temp::<Want>(Id::unique(WANT)))?;
     // Taken for an earlier pass that never acted on it: dropped, not replayed now.
     if want.pass != ctx.cumulative_pass_nr() {
@@ -139,12 +185,19 @@ pub(in crate::app) fn step(ctx: &Context, bar: Id) -> Option<Id> {
     if turn_page(ctx, focused, &want.presses) {
         return None;
     }
-    let target = walk(&last(ctx), focused, &want.presses, bar)?;
-    // A switch is entered on the word that is chosen, wherever it lies.
-    let target = ctx.data(|d| d.get_temp(lands(target))).unwrap_or(target);
-    ctx.memory_mut(|m| m.request_focus(target));
+    let page = ctx.content_rect().height() * PAGE_KEY;
+    let to = walk(&last(ctx), focused, &want.presses, bar, page)?;
     ctx.request_repaint();
-    Some(target)
+    let Step::To(mut target) = to else {
+        return Some(to);
+    };
+    // A switch is entered on the word that is chosen, wherever it lies.
+    let along = |go: &Go| matches!(go, Go::Left | Go::Right);
+    if !want.presses.iter().all(along) {
+        target = ctx.data(|d| d.get_temp(lands(target))).unwrap_or(target);
+    }
+    ctx.memory_mut(|m| m.request_focus(target));
+    Some(Step::To(target))
 }
 fn lands(word: Id) -> Id {
     word.with("tv-lands")
@@ -162,11 +215,12 @@ struct Pages {
     down: bool,
 }
 /// Up and Down on a reading box turn its pages while it has more that way.
-fn turn_page(ctx: &Context, focused: Id, presses: &[bool]) -> bool {
-    let (Some(pages), Some(&up)) = (ctx.data(|d| d.get_temp::<Pages>(focused)), presses.first())
-    else {
+fn turn_page(ctx: &Context, focused: Id, presses: &[Go]) -> bool {
+    let first = presses.first().filter(|go| !matches!(go, Go::Left | Go::Right));
+    let (Some(pages), Some(go)) = (ctx.data(|d| d.get_temp::<Pages>(focused)), first) else {
         return false;
     };
+    let up = go.up();
     let turns = if up { pages.up } else { pages.down };
     if turns {
         ctx.data_mut(|d| d.insert_temp(focused, if up { 1.0_f32 } else { -1. }));
@@ -211,22 +265,55 @@ pub(in crate::app) fn reading_box(
         crate::glass::ring(ui.painter(), out.inner_rect.expand(6.), 10.);
     }
 }
-/// Where `presses` (true for Up) lead from `from`, one row each. Up from the top-most row
-/// goes to `bar` and ends the walk there (the bar is egui's); Down from the last row stays.
+/// Where `presses` lead from `from`, one stop each (a page key as many rows as `page` is high).
+/// Up from the top-most row goes to `bar` and ends the walk there (the bar is egui's), and Left
+/// from the start of a row ends it too; Down from the last row and Right from the end of one stay.
 /// `None` when the focus does not move.
-fn walk(stops: &[Stop], from: Id, presses: &[bool], bar: Id) -> Option<Id> {
+fn walk(stops: &[Stop], from: Id, presses: &[Go], bar: Id, page: f32) -> Option<Step> {
     let mut at = from;
-    for &up in presses {
-        match neighbour(stops, at, up) {
-            Some(next) => at = next,
-            None if up => {
-                at = bar;
-                break;
+    let middle = |id: Id| stops.iter().find(|s| s.id == id).map(|s| s.rect.center().y);
+    for go in presses {
+        match go {
+            Go::Up | Go::Down => match neighbour(stops, at, go.up()) {
+                Some(next) => at = next,
+                None if go.up() => return Some(Step::To(bar)),
+                None => {}
+            },
+            Go::Left | Go::Right => match beside(stops, at, *go == Go::Left) {
+                Some(next) => at = next,
+                None if *go == Go::Left => return Some(Step::Out),
+                None => {}
+            },
+            Go::PageUp | Go::PageDown => {
+                let start = middle(at)?;
+                while let Some(next) = neighbour(stops, at, go.up()) {
+                    at = next;
+                    if (middle(at)? - start).abs() >= page {
+                        break;
+                    }
+                }
             }
-            None => {}
         }
     }
-    (at != from).then_some(at)
+    (at != from).then_some(Step::To(at))
+}
+/// The next stop to the left or to the right of `from` on its own row.
+fn beside(stops: &[Stop], from: Id, left: bool) -> Option<Id> {
+    let cur = stops.iter().find(|s| s.id == from)?.rect;
+    // As tall as they are, two controls stand on one row when the middle of either is level with
+    // the other.
+    let level = |r: &Rect| {
+        r.y_range().contains(cur.center().y) || cur.y_range().contains(r.center().y)
+    };
+    let away = |r: &Rect| match left {
+        true => cur.left() - r.center().x,
+        false => r.center().x - cur.right(),
+    };
+    stops
+        .iter()
+        .filter(|s| s.id != from && away(&s.rect) > 0. && level(&s.rect))
+        .min_by(|a, b| away(&a.rect).total_cmp(&away(&b.rect)))
+        .map(|s| s.id)
 }
 /// The stop a vertical press from `from` lands on: the nearest row above (or below), and in
 /// it the stop closest to `from`'s column. `None` when nothing lies in that direction.
@@ -337,13 +424,13 @@ mod tests {
                 Id::unique(WANT),
                 Want {
                     pass,
-                    presses: vec![true],
+                    presses: vec![Go::Up],
                 },
             )
         });
         ctx.memory_mut(|m| m.request_focus(Id::unique(11u32)));
         let bar = Id::unique(("navigation", "Home"));
-        assert_eq!(step(&ctx, bar), Some(bar));
+        assert_eq!(step(&ctx, bar), Some(Step::To(bar)));
         assert_eq!(ctx.memory(|m| m.focused()), Some(bar));
     }
     #[test]
@@ -387,26 +474,32 @@ mod tests {
             s.push(stop(40 + i, 40. + i as f32 * 172., 840., 156., 234.));
         }
         let bar = Id::unique("bar");
-        assert_eq!(
-            walk(&s, Id::unique(11u32), &[false, false], bar),
-            Some(Id::unique(41u32))
-        );
-        assert_eq!(
-            walk(&s, Id::unique(41u32), &[true, true], bar),
-            Some(Id::unique(11u32))
-        );
+        let to = |n: u32| Some(Step::To(Id::unique(n)));
+        let walked = |from: u32, presses: &[Go]| walk(&s, Id::unique(from), presses, bar, 700.);
+        assert_eq!(walked(11, &[Go::Down, Go::Down]), to(41));
+        assert_eq!(walked(41, &[Go::Up, Go::Up]), to(11));
         // Up past the top row ends on the bar; Down past the last row stays put.
-        assert_eq!(
-            walk(&s, Id::unique(21u32), &[true, true, true], bar),
-            Some(bar)
-        );
-        assert_eq!(walk(&s, Id::unique(41u32), &[false], bar), None);
-        assert_eq!(
-            walk(&s, Id::unique(21u32), &[false, false, false], bar),
-            Some(Id::unique(41u32))
-        );
+        assert_eq!(walked(21, &[Go::Up; 3]), Some(Step::To(bar)));
+        assert_eq!(walked(41, &[Go::Down]), None);
+        assert_eq!(walked(21, &[Go::Down; 3]), to(41));
         // Down then Up is back where it began: no move.
-        assert_eq!(walk(&s, Id::unique(21u32), &[false, true], bar), None);
+        assert_eq!(walked(21, &[Go::Down, Go::Up]), None);
+        // Along a row, every press too; its end holds the remote, its start lets it out.
+        assert_eq!(walked(20, &[Go::Right, Go::Right, Go::Down]), to(42));
+        assert_eq!(walked(27, &[Go::Right]), None);
+        assert_eq!(walked(21, &[Go::Left, Go::Left]), Some(Step::Out));
+    }
+    /// Regression: CH- scrolled Settings away from the control with the remote.
+    #[test]
+    fn a_page_key_goes_a_screen_of_rows() {
+        let s: Vec<Stop> = (0..20).map(|i| stop(i, 0., i as f32 * 60., 200., 40.)).collect();
+        let bar = Id::unique("bar");
+        let walked = |from: u32, go: Go| walk(&s, Id::unique(from), &[go], bar, 300.);
+        assert_eq!(walked(1, Go::PageDown), Some(Step::To(Id::unique(6u32))));
+        assert_eq!(walked(18, Go::PageDown), Some(Step::To(Id::unique(19u32))));
+        // The first row is as far as it goes.
+        assert_eq!(walked(3, Go::PageUp), Some(Step::To(Id::unique(0u32))));
+        assert_eq!(walked(0, Go::PageUp), None);
     }
     /// Regression: only the first page of the licences could be read with a remote.
     #[test]
@@ -416,8 +509,8 @@ mod tests {
         let layer = LayerId::background();
         let below = Id::unique("below");
         let offset = std::cell::Cell::new(0.);
-        // One frame, with the vertical presses `swallow` took for it.
-        let frame = |presses: &[bool]| {
+        // One frame, with the presses `swallow` took for it.
+        let frame = |presses: &[Go]| {
             let _ = crate::run_headless(&ctx, RawInput::default(), |ui| {
                 let ctx = &ui.ctx().clone();
                 page_layer(ctx, layer);
@@ -442,8 +535,8 @@ mod tests {
         };
         frame(&[]);
         ctx.memory_mut(|m| m.request_focus(Id::unique("box")));
-        let press = |up: bool| {
-            frame(&[up]);
+        let press = |go: Go| {
+            frame(&[go]);
             // The turn glides.
             for _ in 0..60 {
                 frame(&[]);
@@ -451,13 +544,13 @@ mod tests {
             (offset.get(), ctx.memory(|m| m.focused()))
         };
         let on_box = Some(Id::unique("box"));
-        let (one, at) = press(false);
+        let (one, at) = press(Go::Down);
         assert!(one > 100. && at == on_box, "{one}");
-        let (two, at) = press(false);
+        let (two, at) = press(Go::Down);
         assert!(two > one && at == on_box, "{two}");
-        assert_eq!(press(false), (two, Some(below)));
+        assert_eq!(press(Go::Down), (two, Some(below)));
         ctx.memory_mut(|m| m.request_focus(Id::unique("box")));
-        assert!(press(true).0 < two);
+        assert!(press(Go::Up).0 < two);
         crate::TEST_TV.set(false);
     }
     /// Regression: a press taken in a frame that never acted on it (the player opened, a
@@ -505,7 +598,7 @@ mod tests {
             ..Default::default()
         };
         assert!(swallow(&ctx, &mut raw));
-        assert_eq!(page(&ctx, true), Some(Id::unique(21u32)));
+        assert_eq!(page(&ctx, true), Some(Step::To(Id::unique(21u32))));
     }
     fn arrow(key: Key, modifiers: Modifiers) -> Event {
         Event::Key {
@@ -517,7 +610,7 @@ mod tests {
         }
     }
     #[test]
-    fn vertical_arrows_are_taken_only_from_a_page_stop() {
+    fn arrows_are_taken_only_from_a_page_stop() {
         let ctx = Context::default();
         let layer = LayerId::background();
         page_layer(&ctx, layer);
@@ -540,7 +633,7 @@ mod tests {
         assert_eq!(raw.events.len(), 2);
         ctx.memory_mut(|m| m.request_focus(Id::unique("poster")));
         assert!(swallow(&ctx, &mut raw));
-        assert_eq!(raw.events.len(), 1, "Left stays egui's");
+        assert!(raw.events.is_empty());
         let mut shifted = RawInput {
             events: vec![arrow(Key::ArrowUp, Modifiers::SHIFT)],
             ..Default::default()

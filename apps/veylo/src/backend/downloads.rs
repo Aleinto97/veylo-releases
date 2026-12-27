@@ -27,10 +27,35 @@ pub enum DownloadState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownloadProgress {
     pub key: String,
+    pub media: std::sync::Arc<Media>,
     pub title: String,
     pub downloaded: u64,
     pub total: Option<u64>,
     pub state: DownloadState,
+}
+impl DownloadProgress {
+    fn of(spec: &DownloadSpec, state: DownloadState) -> Self {
+        Self {
+            key: spec.key.clone(),
+            media: std::sync::Arc::new(spec.media.clone()),
+            title: spec.title.clone(),
+            downloaded: 0,
+            total: None,
+            state,
+        }
+    }
+    /// How much of it is here, 0 to 1, while it runs and says how large it is.
+    pub fn part(&self) -> Option<f32> {
+        let total = self.total.filter(|&n| n > 0)?;
+        let runs = self.state == DownloadState::Running;
+        runs.then(|| (self.downloaded as f64 / total as f64).clamp(0., 1.) as f32)
+    }
+    pub fn failed(&self) -> Option<&str> {
+        match &self.state {
+            DownloadState::Failed(why) => Some(why),
+            _ => None,
+        }
+    }
 }
 
 struct ActiveJob {
@@ -86,8 +111,12 @@ fn superseded(key: &str, generation: u64) -> bool {
 static ACTIVE_DOWNLOADS: Mutex<Option<HashMap<String, ActiveJob>>> = Mutex::new(None);
 static DOWNLOAD_SLOTS: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
+/// Moves when a download begins, ends, stops or is removed.
 pub fn downloads_revision() -> u64 {
     DOWNLOADS_REV.load(Ordering::Relaxed)
+}
+fn downloads_changed() {
+    DOWNLOADS_REV.fetch_add(1, Ordering::Relaxed);
 }
 
 fn download_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -197,13 +226,7 @@ pub fn resume_downloads() {
                         g.get_or_insert_with(HashMap::new)
                             .entry(spec.key.clone())
                             .or_insert_with(|| ActiveJob {
-                                progress: DownloadProgress {
-                                    key: spec.key.clone(),
-                                    title: spec.title.clone(),
-                                    downloaded: 0,
-                                    total: None,
-                                    state: DownloadState::Failed(why),
-                                },
+                                progress: DownloadProgress::of(&spec, DownloadState::Failed(why)),
                                 cancel_tx: tokio::sync::watch::channel(false).0,
                                 spec,
                                 generation: 0,
@@ -699,6 +722,7 @@ pub fn cancel_download(key: &str) {
                     part_to_clean = Some(downloads_dir().join(part_filename(key, &job.spec.url)));
                 }
                 save_queue(map);
+                downloads_changed();
             }
         }
     }
@@ -738,7 +762,7 @@ pub fn remove_download(key: &str) -> Result<()> {
     if let Ok(mut cache) = DOWNLOADS_CACHE.lock() {
         *cache = Some(list);
     }
-    DOWNLOADS_REV.fetch_add(1, Ordering::Relaxed);
+    downloads_changed();
     Ok(())
 }
 
@@ -794,19 +818,14 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
         map.insert(
             key.clone(),
             ActiveJob {
-                progress: DownloadProgress {
-                    key: key.clone(),
-                    title: spec.title.clone(),
-                    downloaded: 0,
-                    total: None,
-                    state: DownloadState::Waiting,
-                },
+                progress: DownloadProgress::of(&spec, DownloadState::Waiting),
                 cancel_tx,
                 spec: spec.clone(),
                 generation,
             },
         );
         save_queue(map);
+        downloads_changed();
     }
     let dir = downloads_dir();
     let idx = downloads_index_path();
@@ -871,6 +890,7 @@ fn start_spec(mut spec: DownloadSpec) -> Result<()> {
                         }
                     }
                     save_queue(map);
+                    downloads_changed();
                 }
             }
         }
@@ -1345,7 +1365,7 @@ async fn run_download_to(
         if let Ok(mut cache) = DOWNLOADS_CACHE.lock() {
             *cache = Some(list);
         }
-        DOWNLOADS_REV.fetch_add(1, Ordering::Relaxed);
+        downloads_changed();
     }
     Ok(())
 }
@@ -1598,13 +1618,7 @@ mod tests {
             std::fs::write(&part, &film[..30_000]).unwrap();
             write_part_validator(&part, Some("\"v1\""));
             let job = ActiveJob {
-                progress: DownloadProgress {
-                    key: spec.key.clone(),
-                    title: spec.title.clone(),
-                    downloaded: 0,
-                    total: None,
-                    state,
-                },
+                progress: DownloadProgress::of(&spec, state),
                 cancel_tx: tokio::sync::watch::channel(false).0,
                 spec,
                 generation: 1,
@@ -1806,13 +1820,7 @@ mod tests {
             .insert(
                 key.clone(),
                 ActiveJob {
-                    progress: DownloadProgress {
-                        key: key.clone(),
-                        title: "A".into(),
-                        downloaded: 0,
-                        total: None,
-                        state: DownloadState::Running,
-                    },
+                    progress: DownloadProgress::of(&spec, DownloadState::Running),
                     cancel_tx: tx,
                     spec,
                     generation: 7,

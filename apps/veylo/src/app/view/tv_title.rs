@@ -58,18 +58,93 @@ pub(in crate::app) struct TitleNav {
     act: usize,
     chan: usize,
     cards: HashMap<Chan, usize>,
+    /// What stands there. A page learns of its trailers, its episodes and its people one after the
+    /// other, and each can put something before what the remote is on.
+    on: On,
     /// The season on show, once chosen (else the one with the next episode).
     season: Option<i64>,
-    /// The episode the page opened on was placed.
-    placed: bool,
+    /// The episode the Episodes row was put on by itself.
+    placed: Option<String>,
+    /// The viewer went along that row, or to another season: it stays where they left it.
+    browsed: bool,
     /// When the page opened: an OK or Play this soon after is the press that opened it
     /// arriving twice, never a choice.
     opened: f64,
+    /// The film is on this device, as it was known at this revision of the downloads.
+    here: Option<(u64, bool)>,
+}
+/// What the remote is on, by name.
+#[derive(Default)]
+struct On {
+    act: Option<Act>,
+    chan: Option<Chan>,
+    cards: HashMap<Chan, String>,
 }
 impl TitleNav {
     /// Nothing has been remembered yet (no title page since the last one closed).
     pub fn is_fresh(&self) -> bool {
         self.key.is_empty()
+    }
+    /// Finds what the remote was on among what the page has now; of what is gone, it keeps the
+    /// place.
+    fn settle(
+        &mut self,
+        acts: &[Act],
+        chans: &[(Chan, usize)],
+        find: impl Fn(Chan, &str) -> Option<usize>,
+    ) {
+        let act = self.on.act.and_then(|a| acts.iter().position(|x| *x == a));
+        self.act = act.unwrap_or(self.act).min(acts.len().saturating_sub(1));
+        let chan = self.on.chan.and_then(|c| chans.iter().position(|x| x.0 == c));
+        self.chan = chan.unwrap_or(self.chan).min(chans.len().saturating_sub(1));
+        for (chan, name) in &self.on.cards {
+            if let Some(i) = find(*chan, name) {
+                self.cards.insert(*chan, i);
+            }
+        }
+    }
+    /// Remembers what the remote is on. Not the first row, nor the first card of one, before the
+    /// viewer has been there: what comes first later is then it.
+    fn stand(
+        &mut self,
+        acts: &[Act],
+        chans: &[(Chan, usize)],
+        name: impl Fn(Chan, usize) -> Option<String>,
+    ) {
+        self.on.act = acts.get(self.act).copied();
+        let there = self.spot != Spot::Actions;
+        let chan = chans.get(self.chan).map(|c| c.0);
+        self.on.chan = chan.filter(|_| there || self.chan > 0);
+        let Some(chan) = chan else {
+            return;
+        };
+        let card = self.cards.get(&chan).copied().unwrap_or(0);
+        if card > 0 || self.spot == Spot::Cards {
+            if let Some(name) = name(chan, card) {
+                self.on.cards.insert(chan, name);
+            }
+        }
+    }
+    /// A pointer, or the page itself, takes the remote there.
+    fn to_act(&mut self, i: usize) {
+        (self.spot, self.act, self.on.act) = (Spot::Actions, i, None);
+    }
+    fn to_chan(&mut self, i: usize) {
+        (self.spot, self.chan, self.on.chan) = (Spot::Cards, i, None);
+    }
+    fn to_card(&mut self, chan: Chan, i: usize) {
+        self.cards.insert(chan, i);
+        self.on.cards.remove(&chan);
+    }
+    /// Whether the Episodes row is to be put on `next`, the episode that comes next now: it is
+    /// another one than the row was put on, and the viewer has not moved along it since.
+    fn goes_on_to(&mut self, next: Option<&str>) -> bool {
+        let Some(next) = next.filter(|n| !self.browsed && self.placed.as_deref() != Some(n)) else {
+            return false;
+        };
+        self.placed = Some(next.to_owned());
+        self.season = None;
+        true
     }
 }
 /// What a press asks of the page beyond moving.
@@ -82,6 +157,7 @@ enum Ask {
     Season(i32),
     /// The remote's Play.
     Play,
+    Menu,
     Spine,
 }
 /// One remote press on the page's layout: `acts` actions, the channels' lengths, and whether
@@ -103,12 +179,14 @@ fn step(
             nav.cards.insert(*c, v);
         }
     };
+    let along = |nav: &TitleNav| chans.get(nav.chan).is_some_and(|c| c.0 == Chan::Episodes);
     let selector = |nav: &TitleNav| {
         seasons && nav.chan == 0 && chans.first().is_some_and(|c| c.0 == Chan::Episodes)
     };
     match (nav.spot, key) {
         (_, TvKey::Ok) => return Ask::Activate,
         (_, TvKey::Play) => return Ask::Play,
+        (Spot::Cards, TvKey::Menu) => return Ask::Menu,
         (Spot::Actions, TvKey::Left) => {
             if nav.act == 0 {
                 return Ask::Spine;
@@ -137,11 +215,13 @@ fn step(
             if c == 0 {
                 return Ask::Spine;
             }
+            nav.browsed |= along(nav);
             set_card(nav, c - 1);
         }
         (Spot::Cards, TvKey::Right) => {
             let len = chans.get(nav.chan).map_or(0, |c| c.1);
             let c = card(nav);
+            nav.browsed |= along(nav);
             set_card(nav, (c + 1).min(len.saturating_sub(1)));
         }
         (Spot::Cards, TvKey::Up) => {
@@ -176,6 +256,12 @@ const POSTER: Vec2 = vec2(188., 282.);
 const GAP: f32 = 28.;
 /// Seconds after a title page opens in which OK and Play are not taken.
 const OPEN_GUARD: f64 = 0.4;
+fn act_id(i: usize) -> Id {
+    Id::unique(("tv-title-act", i))
+}
+fn card_id(c: Chan, i: usize) -> Id {
+    Id::unique(("tv-title-card", c.name(), i))
+}
 fn card_size(c: Chan) -> Vec2 {
     match c {
         Chan::Episodes => EPISODE,
@@ -227,6 +313,8 @@ impl App {
         // The season on show: the one chosen, else the next episode's.
         let all = t.map_or(&[][..], |t| &t.episodes);
         let (stands, next_ep) = stage::up_next(&f, all, self.seen.of(&page.key));
+        let next_id = next_ep.map(|e| e.id.as_str());
+        let place = self.tv.title.goes_on_to(next_id);
         let season = self
             .tv
             .title
@@ -257,55 +345,67 @@ impl App {
         if !similar.is_empty() {
             chans.push((Chan::Similar, similar.len()));
         }
-        // The next episode to watch has the Episodes channel's focus at first.
-        if !self.tv.title.placed && !list.is_empty() {
-            self.tv.title.placed = true;
-            if let Some(i) = next_ep.and_then(|n| list.iter().position(|e| e.id == n.id)) {
-                self.tv.title.cards.insert(Chan::Episodes, i);
+        // The Episodes row stands on the next episode to watch: when the page opens, and when the
+        // viewer comes back from the ones that were played.
+        if place {
+            if let Some(i) = list.iter().position(|e| Some(e.id.as_str()) == next_id) {
+                self.tv.title.to_card(Chan::Episodes, i);
             }
         }
         let seasons = order.len() > 1;
-        // ---- The remote.
+        // ---- The remote, on what it was on (see `On`).
+        let name_of = |chan: Chan, i: usize| -> Option<&str> {
+            match chan {
+                Chan::Episodes => list.get(i).map(|e| e.id.as_str()),
+                Chan::Trailers => page.clips.get(i).map(|c| c.id.as_str()),
+                Chan::Cast => page.faces.get(i).map(|f| f.0.as_str()),
+                Chan::Similar => similar.get(i).map(|m| m.id.as_str()),
+            }
+        };
+        self.tv.title.settle(&acts, &chans, |chan, name| {
+            let len = chans.iter().find(|c| c.0 == chan)?.1;
+            (0..len).find(|i| name_of(chan, *i) == Some(name))
+        });
+        // The pointer went from over a button or a card: the remote goes on from it.
+        if let Some(i) = (0..acts.len()).find(|i| self.tv_dropped(&ctx, act_id(*i))) {
+            self.tv.title.to_act(i);
+        } else if let Some((c, len)) = chans.get(self.tv.title.chan).copied() {
+            if let Some(i) = (0..len).find(|i| self.tv_dropped(&ctx, card_id(c, *i))) {
+                self.tv.title.spot = Spot::Cards;
+                self.tv.title.to_card(c, i);
+            }
+        }
         let mut ask = vec![];
         let was = self.tv.title.chan;
-        if keys && !self.tv.pointer.on {
+        if keys {
             let early = now - self.tv.title.opened < OPEN_GUARD;
-            for k in self.tv.keys.take(&ctx) {
+            for (k, again) in self.tv.keys.take_all(&ctx) {
                 if early && matches!(k, TvKey::Ok | TvKey::Play) {
                     continue;
                 }
                 let a = step(&mut self.tv.title, acts.len(), &chans, seasons, k);
-                if a != Ask::None {
+                // (Run back along the row with Left held, the remote stops at its start.)
+                if a != Ask::None && !(again && a == Ask::Spine) {
                     ask.push(a);
                 }
             }
             self.tv.keys.claim();
             // A number key goes straight to its row, as on Home.
-            let row = ctx.input(|i| {
-                i.events.iter().rev().find_map(|e| match e {
-                    Event::Key {
-                        key, pressed: true, ..
-                    } => super::tv_dial::shelf_for(*key),
-                    _ => None,
-                })
-            });
-            if let Some(row) = row.filter(|r| *r < chans.len()) {
-                self.tv.title.spot = Spot::Cards;
-                self.tv.title.chan = row;
+            if let Some(row) = tv_dial::asked(&ctx).filter(|r| *r < chans.len()) {
+                self.tv.title.to_chan(row);
             }
         }
         if self.tv.title.chan != was {
             self.tv.channels.dial.show(now);
         }
         let nav = &mut self.tv.title;
-        nav.act = nav.act.min(acts.len() - 1);
-        nav.chan = nav.chan.min(chans.len().saturating_sub(1));
         if chans.is_empty() {
             nav.spot = Spot::Actions;
         }
         if nav.spot == Spot::Season && !seasons {
             nav.spot = Spot::Cards;
         }
+        nav.stand(&acts, &chans, |chan, i| name_of(chan, i).map(str::to_owned));
         let spot = nav.spot;
         let act = nav.act;
         let chan = chans.get(nav.chan).copied();
@@ -342,7 +442,20 @@ impl App {
             ));
             x += (ORB + 26.) * u;
         }
-        let pointer = self.tv.pointer.on;
+        let pointing = self.tv_pointing(&ctx);
+        // Where a film's download stands: its button says so, and stops it.
+        let coming = backend::active_downloads();
+        let coming = coming.into_iter().find(|d| !series && same(&d.media, &f));
+        if coming.as_ref().is_some_and(|d| d.failed().is_none()) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let revision = backend::downloads_revision();
+        if !series && self.tv.title.here.is_none_or(|(r, _)| r != revision) {
+            let here = backend::list_downloads().iter().any(|d| same(&d.media, &f));
+            self.tv.title.here = Some((revision, here));
+        }
+        let here = self.tv.title.here.is_some_and(|(_, here)| here);
+        let coming_now = coming.as_ref().map(tv_library::coming_words);
         let mut clicked: Option<usize> = None;
         self.motion
             .stay(&p, format!("{label} {}", m.key()), play_rect.min);
@@ -351,7 +464,7 @@ impl App {
                 self.motion.mark(&p, Part::Words(1));
             }
             let r = rects[i];
-            let id = Id::unique(("tv-title-act", i));
+            let id = act_id(i);
             let resp = ui.interact(r, id, Sense::click());
             let (icon, name, on): (&'static icons::Icon, &str, bool) = match a {
                 // Only its words are painted.
@@ -391,14 +504,18 @@ impl App {
                     },
                     f.watched,
                 ),
-                Act::Download => (&icons::DOWNLOAD, tr!("Download best source"), false),
+                Act::Download => match &coming_now {
+                    Some(words) => (&icons::DOWNLOAD, words, true),
+                    None if here => (&icons::DOWNLOAD, tr!("On this device"), true),
+                    None => (&icons::DOWNLOAD, tr!("Download best source"), false),
+                },
                 Act::Sources => (&icons::LAYERS, tr!("Choose a source"), false),
                 Act::Like => (&icons::THUMB_UP, tr!("Like"), f.liked > 0),
                 Act::Dislike => (&icons::THUMB_DOWN, tr!("Not for me"), f.liked < 0),
             };
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-            let focused = (spot == Spot::Actions && act == i && !pointer && keys)
-                || (pointer && resp.hovered());
+            let focused = (spot == Spot::Actions && act == i && !pointing && keys)
+                || (pointing && resp.hovered());
             let lit = if still {
                 f32::from(u8::from(focused))
             } else {
@@ -431,6 +548,7 @@ impl App {
         self.motion.mark(&p, Part::Words(2));
         let mut season_click: Option<i32> = None;
         let mut card_click: Option<usize> = None;
+        let mut card_under: Option<usize> = None;
         let mut chan_click: Option<usize> = None;
         if let Some((c, len)) = chan {
             let shift = glide(
@@ -460,7 +578,7 @@ impl App {
                     tr!("Season {s}")
                 };
                 let i = order.iter().position(|o| Some(*o) == season).unwrap_or(0);
-                let on = spot == Spot::Season && keys && !pointer;
+                let on = spot == Spot::Season && keys && !pointing;
                 let lit = f32::from(u8::from(on));
                 let from = pos2(at(LEFT, 0.).x + name_w + 28. * u, name_mid);
                 let (chip, others) = season_row(&rp, from, order, i, &label, lit, u);
@@ -530,10 +648,13 @@ impl App {
                     continue;
                 }
                 let r = Rect::from_min_size(at(x, ROW_TOP) + vec2(0., dy), size * u);
-                let id = Id::unique(("tv-title-card", c.name(), i));
+                let id = card_id(c, i);
                 let resp = ui.interact(r, id, Sense::click());
-                let on = spot == Spot::Cards && i == card && keys && !pointer;
-                let hot = on || (pointer && resp.hovered());
+                let on = spot == Spot::Cards && i == card && keys && !pointing;
+                let hot = on || (pointing && resp.hovered());
+                if hot {
+                    card_under = Some(i);
+                }
                 let lift = if still {
                     f32::from(u8::from(hot))
                 } else {
@@ -549,7 +670,7 @@ impl App {
                         tv_light::rest(&p, grown(seat, scale), CARD_CORNER * u, glow);
                     }
                 };
-                let here = i == card && !pointer && spot == Spot::Cards;
+                let here = i == card && !pointing && spot == Spot::Cards;
                 let from = motion::painted(&ctx, p.layer_id());
                 match c {
                     Chan::Episodes => {
@@ -654,9 +775,12 @@ impl App {
             }
         }
         // ---- What was asked.
+        let on_similar = chan.is_some_and(|c| c.0 == Chan::Similar) && card_under.is_some();
+        if on_similar {
+            self.tv.keys.has_menu();
+        }
         if let Some(i) = clicked {
-            self.tv.title.spot = Spot::Actions;
-            self.tv.title.act = i;
+            self.tv.title.to_act(i);
             ask.push(Ask::Activate);
         }
         if let Some(d) = season_click {
@@ -664,47 +788,74 @@ impl App {
             ask.push(Ask::Season(d));
         }
         if let Some(i) = chan_click {
-            self.tv.title.spot = Spot::Cards;
-            self.tv.title.chan = i;
+            self.tv.title.to_chan(i);
             ctx.request_repaint();
         }
+        let mut card = card;
         if let Some(i) = card_click {
+            card = i;
             self.tv.title.spot = Spot::Cards;
             if let Some((c, _)) = chan {
-                self.tv.title.cards.insert(c, i);
+                self.tv.title.to_card(c, i);
             }
             ask.push(Ask::Activate);
         }
+        // What the light is on: under the pointer, or where the remote is among the cards.
+        let lit = chan.map(|c| c.0).zip(card_under);
+        let mut season_at = order.iter().position(|o| Some(*o) == season).unwrap_or(0) as i32;
         for a in ask {
-            let nav = &self.tv.title;
             match a {
                 Ask::None => {}
                 Ask::Spine => self.tv.channels.open_spine = true,
                 Ask::Season(d) => {
-                    let i = order.iter().position(|o| Some(*o) == season).unwrap_or(0) as i32 + d;
+                    let i = season_at + d;
                     if let Some(s) = usize::try_from(i).ok().and_then(|i| order.get(i)) {
-                        self.tv.title.season = Some(*s);
+                        season_at = i;
                         let first = episodes
                             .iter()
                             .filter(|e| e.season == *s)
                             .position(|e| next_ep.is_some_and(|n| n.id == e.id))
                             .unwrap_or(0);
-                        self.tv.title.cards.insert(Chan::Episodes, first);
+                        let nav = &mut self.tv.title;
+                        (nav.season, nav.browsed) = (Some(*s), true);
+                        nav.to_card(Chan::Episodes, first);
                     }
                 }
-                Ask::Play => {
-                    // The remote's Play: the focused episode, else the title.
-                    let ep = (nav.spot == Spot::Cards
-                        && chan.is_some_and(|c| c.0 == Chan::Episodes))
-                    .then(|| list.get(card).map(|e| e.id.clone()))
-                    .flatten();
-                    let ep = ep.or(cta_episode.clone());
-                    self.play(&f, ep, false);
+                Ask::Menu => {
+                    if let Some(s) = card_under.filter(|_| on_similar).and_then(|i| similar.get(i))
+                    {
+                        self.tv_menu_open(s.clone(), "");
+                    }
                 }
-                Ask::Activate => match nav.spot {
+                // The remote's Play plays the card in the light, else the title.
+                Ask::Play => match lit {
+                    Some((Chan::Similar, i)) if i < similar.len() => {
+                        self.play(&similar[i], None, false);
+                    }
+                    Some((Chan::Trailers, i)) if i < page.clips.len() => {
+                        self.play_trailer(f.title().into(), page.clips.clone(), i);
+                    }
+                    lit => {
+                        let ep = lit.filter(|(c, _)| *c == Chan::Episodes);
+                        let ep = ep.and_then(|(_, i)| list.get(i)).map(|e| e.id.clone());
+                        self.tv.title.browsed = false;
+                        self.play(&f, ep.or(cta_episode.clone()), false);
+                    }
+                },
+                Ask::Activate => match self.tv.title.spot {
                     Spot::Actions => {
-                        let a = acts[nav.act.min(acts.len() - 1)];
-                        self.tv_title_act(a, m, &f, &page, cta_episode.clone());
+                        let a = acts[self.tv.title.act.min(acts.len() - 1)];
+                        match (a, &coming) {
+                            (Act::Download, Some(job)) => {
+                                let a = match job.failed() {
+                                    Some(_) => tv_library::Act::RetryDownload,
+                                    None => tv_library::Act::StopDownload,
+                                };
+                                let job = tv_library::Saved::Coming(job.clone());
+                                self.tv_do(&ctx, a, f.clone(), Some(job));
+                            }
+                            _ => self.tv_title_act(a, m, &f, &page, cta_episode.clone()),
+                        }
                     }
                     Spot::Season => {
                         self.tv.title.spot = Spot::Cards;
@@ -712,6 +863,8 @@ impl App {
                     Spot::Cards => match chan.map(|c| c.0) {
                         Some(Chan::Episodes) => {
                             if let Some(ep) = list.get(card) {
+                                // Back from it, the row goes on to the one that comes next then.
+                                self.tv.title.browsed = false;
                                 self.play(m, Some(ep.id.clone()), false);
                             }
                         }
@@ -756,7 +909,10 @@ impl App {
         episode: Option<String>,
     ) {
         match a {
-            Act::Play => self.play(f, episode, false),
+            Act::Play => {
+                self.tv.title.browsed = false;
+                self.play(f, episode, false);
+            }
             Act::Save => self.change(f, Change::Saved),
             Act::Trailer => {
                 if !page.clips.is_empty() {
@@ -939,14 +1095,13 @@ impl App {
         panel.note = note;
         panel.rows = rows;
         panel.waiting = waiting;
-        let keys = if self.tv.pointer.on {
-            vec![]
-        } else {
-            self.tv.keys.take(ctx)
-        };
+        let keys = self.tv.keys.take(ctx);
         self.tv.keys.claim();
         let out = panel.show(ctx, Id::unique("tv-sources"), &keys, self.accent);
-        if let Some(super::tv_kit::PanelOut::Chosen(i)) = out {
+        if out == Some(super::tv_kit::PanelOut::Closed) {
+            self.sources = None;
+            self.tv.sources = None;
+        } else if let Some(super::tv_kit::PanelOut::Chosen(i)) = out {
             let video = video.clone();
             if let Some(source) = items.as_ref().and_then(|l| l.get(i)).cloned() {
                 self.play_source(&media, Some(video), false, Some(source));
@@ -1040,5 +1195,71 @@ mod tests {
         ];
         let names: Vec<_> = (0..4).map(|i| clip_name(&clips, i)).collect();
         assert_eq!(names, ["Trailer 1", "Making of", "Trailer 2", "Trailer"]);
+    }
+
+    /// Regression: with the remote on "Choose a source" the trailers arrived, the buttons moved
+    /// along, and OK marked the whole series watched.
+    #[test]
+    fn the_remote_stays_on_its_button_when_others_arrive_before_it() {
+        let nothing = |_: Chan, _: &str| None;
+        let unnamed = |_: Chan, _: usize| None;
+        let before = [Act::Play, Act::Save, Act::Watched, Act::Sources, Act::Like];
+        let mut nav = TitleNav::default();
+        for _ in 0..3 {
+            step(&mut nav, before.len(), &[], false, TvKey::Right);
+        }
+        nav.stand(&before, &[], unnamed);
+        assert_eq!(before[nav.act], Act::Sources);
+        let after = [&before[..2], &[Act::Trailer], &before[2..]].concat();
+        nav.settle(&after, &[], nothing);
+        assert_eq!(after[nav.act], Act::Sources);
+        // The button itself is gone: the one in its place.
+        nav.stand(&after, &[], unnamed);
+        nav.settle(&before[..3], &[], nothing);
+        assert_eq!(nav.act, 2);
+    }
+    #[test]
+    fn the_remote_stays_on_its_row_and_card_when_others_arrive_before_them() {
+        let people = ["Anna", "Bruno", "Carla"];
+        let with_director = ["Zoe", "Anna", "Bruno", "Carla"];
+        let name = |of: &[&str], chan, i: usize| {
+            (chan == Chan::Cast).then(|| of.get(i).map(|n| n.to_string())).flatten()
+        };
+        let first = [(Chan::Cast, 3), (Chan::Similar, 9)];
+        let mut nav = TitleNav::default();
+        // Before the remote goes there the first row is on show, whichever that is.
+        nav.stand(&[Act::Play], &first, |c, i| name(&people, c, i));
+        let all = [(Chan::Episodes, 8), (Chan::Trailers, 2), (Chan::Cast, 4), (Chan::Similar, 9)];
+        nav.settle(&[Act::Play], &all, |_, _| None);
+        assert_eq!(nav.chan, 0);
+        // On the second person of the cast.
+        let mut nav = TitleNav::default();
+        walk(&mut nav, &first, false, &[TvKey::Down, TvKey::Right]);
+        nav.stand(&[Act::Play], &first, |c, i| name(&people, c, i));
+        nav.settle(&[Act::Play], &all, |c, n| {
+            (c == Chan::Cast).then(|| with_director.iter().position(|p| *p == n)).flatten()
+        });
+        assert_eq!((nav.chan, nav.cards[&Chan::Cast]), (2, 2));
+    }
+    /// Regression: back from an evening that ended in the next season, the row stood on that
+    /// season's ninth episode, and OK played it.
+    #[test]
+    fn the_episodes_row_goes_on_with_the_viewer() {
+        let mut nav = TitleNav::default();
+        assert!(!nav.goes_on_to(None));
+        assert!(nav.goes_on_to(Some("tt1:1:9")));
+        assert!(!nav.goes_on_to(Some("tt1:1:9")));
+        nav.season = Some(1);
+        assert!(nav.goes_on_to(Some("tt1:2:1")) && nav.season.is_none());
+        // Along the row, or in another season, it is where the viewer took it.
+        let chans = [(Chan::Episodes, 10), (Chan::Cast, 5)];
+        walk(&mut nav, &chans, false, &[TvKey::Down, TvKey::Down, TvKey::Right]);
+        assert!(!nav.browsed, "the cast is no episode");
+        assert!(nav.goes_on_to(Some("tt1:2:2")));
+        walk(&mut nav, &chans, false, &[TvKey::Up, TvKey::Right]);
+        assert!(nav.browsed && !nav.goes_on_to(Some("tt1:2:3")));
+        // An episode played from it takes it along again.
+        nav.browsed = false;
+        assert!(nav.goes_on_to(Some("tt1:2:3")));
     }
 }

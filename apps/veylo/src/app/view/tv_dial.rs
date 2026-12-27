@@ -51,6 +51,17 @@ pub(super) fn shelf_for(key: Key) -> Option<usize> {
     .iter()
     .position(|k| *k == key)
 }
+/// The shelf a number key pressed this frame asks for.
+pub(super) fn asked(ctx: &Context) -> Option<usize> {
+    ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            Event::Key {
+                key, pressed: true, ..
+            } => shelf_for(*key),
+            _ => None,
+        })
+    })
+}
 /// How strongly a name `away` steps from the lit one shows.
 fn presence(away: f32) -> f32 {
     (1. - away.abs() / (REACH + 0.6)).clamp(0., 1.)
@@ -74,7 +85,7 @@ impl App {
         let now = ctx.input(|i| i.time);
         let place = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
         let right = 1920. - SAFE_X;
-        let pointer = self.tv.pointer.on;
+        let pointer = self.tv_pointing(&ctx);
         let left = self.tv.channels.dial.until - now;
         let fresh = left > 0. || pointer;
         if left > 0. {

@@ -1301,12 +1301,7 @@ impl App {
         }
     }
     fn download_row(&mut self, ui: &mut Ui, job: &backend::DownloadProgress) {
-        let part = match (&job.state, job.total.filter(|&n| n > 0)) {
-            (backend::DownloadState::Running, Some(total)) => {
-                Some((job.downloaded as f32 / total as f32).clamp(0., 1.))
-            }
-            _ => None,
-        };
+        let part = job.part();
         Frame::NONE
             .fill(glass(MIST, 0.))
             .stroke(Stroke::new(1.0_f32, edge()))
@@ -1333,12 +1328,10 @@ impl App {
                             .truncate(),
                         );
                         ui.add_space(2.);
-                        match (&job.state, job.total.filter(|&n| n > 0)) {
-                            (backend::DownloadState::Running, Some(total)) => line13(
-                                ui,
-                                &format!("{}%", job.downloaded.saturating_mul(100) / total),
-                                GREY,
-                            ),
+                        match (&job.state, part) {
+                            (backend::DownloadState::Running, Some(part)) => {
+                                line13(ui, &format!("{}%", (part * 100.) as u32), GREY)
+                            }
                             (backend::DownloadState::Running, None) => {
                                 line13(ui, tr!("Downloading"), GREY)
                             }

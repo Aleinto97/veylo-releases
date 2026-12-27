@@ -12,8 +12,6 @@ pub(crate) struct AddonLink {
     pub(crate) url: String,
     host: String,
     phase: Phase,
-    /// Whether the dialog's first button has had the focus (TV remotes start there).
-    focused: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -33,7 +31,6 @@ impl AddonLink {
             url,
             host,
             phase: Phase::Ask,
-            focused: false,
         }
     }
     pub(in crate::app) fn previewed(&mut self, preview: Result<addons::ManifestPreview, String>) {
@@ -143,7 +140,9 @@ impl App {
             return;
         };
         let mut act = None;
-        let first_focus = !std::mem::replace(&mut link.focused, true);
+        // A remote or keyboard always has a button of the dialog in hand, the first that can be
+        // pressed: also once an install has failed, after both were out of reach.
+        let mut ours = vec![];
         egui::Area::new(Id::unique("addon-link-modal"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
@@ -218,16 +217,13 @@ impl App {
                     }
                     Phase::Reading | Phase::Unreadable(_) => None,
                 };
-                let has_primary = primary.is_some();
                 if let Some((label, icon, what)) = primary {
                     let it = Pill::new(label)
                         .icon(icon)
                         .size(Size::Small)
                         .look(Look::Accent);
                     let resp = row.add_enabled_ui(!busy, |ui| pill(ui, lamp, it)).inner;
-                    if first_focus {
-                        resp.request_focus();
-                    }
+                    ours.extend((!busy).then_some(resp.id));
                     if activate(resp) {
                         act = Some(what);
                     }
@@ -237,18 +233,21 @@ impl App {
                 } else {
                     tr!("Cancel")
                 };
+                let installing = matches!(link.phase, Phase::Installing(_));
                 let cancel = row
-                    .add_enabled_ui(!matches!(link.phase, Phase::Installing(_)), |ui| {
+                    .add_enabled_ui(!installing, |ui| {
                         pill(ui, lamp, Pill::new(cancel_word).size(Size::Small))
                     })
                     .inner;
-                if first_focus && !has_primary {
-                    cancel.request_focus();
-                }
+                ours.extend((!installing).then_some(cancel.id));
                 if activate(cancel) {
                     act = Some(Act::Cancel);
                 }
             });
+        let focused = ctx.memory(|m| m.focused());
+        if let Some(first) = ours.first().filter(|_| !focused.is_some_and(|f| ours.contains(&f))) {
+            ctx.memory_mut(|m| m.request_focus(*first));
+        }
         let installing = matches!(link.phase, Phase::Installing(_));
         if !installing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             act = Some(Act::Cancel);

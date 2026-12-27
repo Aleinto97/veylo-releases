@@ -757,10 +757,13 @@ pub(super) fn paint(
     if quiet {
         return click;
     }
-    // ---- The orbs, and the name of the one with the remote.
+    // ---- The orbs, and the name of the one in the light: a pointer's, else the remote's.
     const ORB: f32 = 76.;
     let cy = at(0., 970.).y;
     let mut x = x0;
+    let pointed = ui.input(|i| i.pointer.hover_pos());
+    let pointed = pointed.and_then(|at| r.orbs.iter().position(|(_, orb)| orb.contains(at)));
+    let lit = pointed.or(r.orb).filter(|_| v.keys);
     for i in 0..r.orbs.len() {
         // The next episode is a word: of all of them it alone leaves this one.
         let word = match r.orbs[i].0 {
@@ -772,7 +775,7 @@ pub(super) fn paint(
         let orb =
             egui::Rect::from_min_size(egui::pos2(x, cy - ORB / 2. * k), egui::vec2(wide, ORB * k));
         let resp = ui.interact(orb, ui.scope_id().with(("tv-orb", i)), egui::Sense::click());
-        let hot = v.keys && r.orb == Some(i) || resp.hovered();
+        let hot = lit == Some(i);
         let shape = orb.expand(if hot { 3. * k } else { 0. });
         let round = shape.height() / 2.;
         p.rect_filled(shape, round, tone(if hot { PEARL } else { white(0.16) }, t));
@@ -796,7 +799,7 @@ pub(super) fn paint(
         r.orbs[i].1 = orb;
         x = orb.right() + 24. * k;
     }
-    if let Some((orb, _)) = r.orb.and_then(|i| r.orbs.get(i)).filter(|_| v.keys) {
+    if let Some((orb, _)) = lit.and_then(|i| r.orbs.get(i)) {
         let name = match orb {
             Orb::Next(_) => v.next,
             Orb::Panel(m) => m.title(),

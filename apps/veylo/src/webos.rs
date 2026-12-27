@@ -739,7 +739,9 @@ impl Input {
                     return;
                 };
                 if *down && self.resting.is_none() {
+                    // The keys are in hand: nothing under the pointer is lit any more.
                     self.resting = Some(self.pointer);
+                    self.events.push(E::PointerGone);
                 }
                 self.events.push(E::Key {
                     key,

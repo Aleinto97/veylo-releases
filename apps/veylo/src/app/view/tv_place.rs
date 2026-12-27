@@ -1,6 +1,7 @@
 //! What stands over the shelves of a place opened from Search (see `app/places.rs`): a genre's
 //! name above the headline of the title under the remote, or who a person is.
 use super::tv_home::{unit, LEFT};
+use super::tv_kit::TvKey;
 use super::*;
 use crate::app::places::{Place, Who};
 
@@ -27,8 +28,18 @@ impl App {
             WHITE,
         );
     }
-    /// A person: the portrait, the name, what they do and a few lines about them.
-    pub(super) fn tv_person(&mut self, ctx: &Context, p: &Painter, screen: Rect, who: &Who) {
+    /// A person: the portrait, the name, what they do and a few lines about them. Where those are
+    /// cut short, `more` is the button that opens them in full, by its id and whether the remote is
+    /// on it; whether they were, and whether a pointer pressed it.
+    pub(super) fn tv_person(
+        &mut self,
+        ctx: &Context,
+        ui: &Ui,
+        screen: Rect,
+        who: &Who,
+        more: Option<(Id, bool)>,
+    ) -> (bool, bool) {
+        let p = &ui.painter_at(screen);
         let u = unit(ctx);
         let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
         let r = Rect::from_min_max(
@@ -87,20 +98,45 @@ impl App {
             p.galley(pos2(x, y), line, white(0.82));
             y += tall + 24. * u;
         }
-        if !who.bio.is_empty() {
-            p.galley(pos2(x, y), bio, SYNOPSIS);
+        if who.bio.is_empty() {
+            return (false, false);
         }
+        let (cut, tall) = (bio.elided, bio.size().y);
+        p.galley(pos2(x, y), bio, SYNOPSIS);
+        let Some((id, on)) = more.filter(|_| cut) else {
+            return (cut, false);
+        };
+        let word = tr!("Read it all");
+        let size = vec2(tv_home::tv_pill_width(p, word, u), 60. * u);
+        let r = Rect::from_min_size(pos2(x, y + tall + 22. * u), size);
+        let resp = ui.interact(r, id, Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, word));
+        let over = resp.hovered() && self.tv_pointing(ctx);
+        tv_home::tv_glass_pill(p, r, word, on, over, u);
+        (cut, resp.clicked_by(PointerButton::Primary))
     }
     /// A place with nothing on its shelves: somebody the index does not know, whose titles are
-    /// still being looked for, or were not found.
-    pub(super) fn tv_place_bare(&mut self, ui: &mut Ui, screen: Rect, place: &Place) {
+    /// still being looked for, or were not found. `keys` is false while something else has the
+    /// remote.
+    pub(super) fn tv_place_bare(&mut self, ui: &mut Ui, screen: Rect, place: &Place, keys: bool) {
         let ctx = ui.ctx().clone();
         let u = unit(&ctx);
         let p = ui.painter_at(screen);
+        let mut back = false;
+        if keys {
+            for key in self.tv.keys.take_fresh(&ctx) {
+                match key {
+                    TvKey::Left => self.tv.channels.open_spine = true,
+                    TvKey::Ok => back = !place.waiting,
+                    _ => {}
+                }
+            }
+            self.tv.keys.claim();
+        }
         self.motion.mark(&p, Part::Room);
         p.rect_filled(screen, 0., C::from_gray(8));
         if let Some(who) = place.person() {
-            self.tv_person(&ctx, &p, screen, who);
+            self.tv_person(&ctx, ui, screen, who, None);
         }
         self.motion.mark(&p, Part::Words(1));
         let line = if place.waiting {
@@ -117,6 +153,20 @@ impl App {
         );
         if place.waiting {
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            // Nothing was found, and that is no dead end.
+            let word = tr!("Back");
+            let size = vec2(tv_home::tv_pill_width(&p, word, u), 72. * u);
+            let r = Rect::from_min_size(screen.min + vec2(LEFT, 676.) * u, size);
+            let resp = ui.interact(r, Id::unique("tv-place-back"), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, word));
+            let pointing = self.tv_pointing(&ctx);
+            let over = pointing && resp.hovered();
+            tv_home::tv_glass_pill(&p, r, word, keys && !pointing, over, u);
+            back |= resp.clicked_by(PointerButton::Primary);
+        }
+        if back {
+            self.motion.then = Some(motion::Then::Back);
         }
     }
 }

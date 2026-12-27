@@ -38,8 +38,8 @@ pub(in crate::app) struct Tv {
     pub hinted: bool,
     /// The remote, for a page that moves its own focus (see `tv_kit::Keys`).
     pub keys: tv_kit::Keys,
-    /// Back's own presses, without a held key's repeats.
-    pub back: tv_kit::BackKey,
+    /// The remote before any page reads it.
+    pub remote: tv_kit::Remote,
     /// The place on the open title page.
     pub title: tv_title::TitleNav,
     pub search: tv_search::SearchNav,
@@ -56,12 +56,11 @@ pub(in crate::app) struct Tv {
     /// A confirmation in the middle of the screen.
     pub confirm: Option<tv_confirm::Confirm>,
     /// A card's action waiting on its confirmation.
-    pub asking: Option<(tv_library::Act, Film, Option<backend::DownloadEntry>)>,
+    pub asking: Option<(tv_library::Act, Film, Option<tv_library::Saved>)>,
 }
+pub(super) use tv_pointer::Hold;
 /// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
-pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {
-    tvnav::swallow(ctx, raw);
-}
+pub(super) use tvnav::swallow as swallow_travel;
 use super::*;
 pub(super) use crate::glass::BLACK;
 use crate::glass::*;
@@ -161,6 +160,8 @@ pub(super) fn setup(ctx: &Context) {
         // The floor of a television's zoom; `App::update` raises it to the screen's height
         // (see `tv_zoom`).
         ctx.set_zoom_factor(1.25);
+        // A slow press is a press: what holding OK does is told apart in `tv_pointer`.
+        ctx.options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     }
     // A tap survives the same wander a touch scroll needs to start (Android's slop).
     if cfg!(target_os = "android") {

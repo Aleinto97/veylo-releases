@@ -910,7 +910,10 @@ impl App {
                 }
             }
         }
-        self.ambient(ui, screen);
+        // (Where a title's picture, or Search's own dark, covers all of it, it is not drawn.)
+        if !crate::is_tv() || !self.tv.channels.covers(&ctx) && !self.on(Page::Search) {
+            self.ambient(ui, screen);
+        }
         ui.spacing_mut().button_padding.x = if narrow { 5. } else { 14. };
         if self.reduce_motion {
             ui.style_mut().animation_time = 0.;
@@ -952,7 +955,10 @@ impl App {
                         _ => (),
                     }
                 }
-                let turn = if i.key_pressed(Key::PageDown) {
+                // (A television's page keys move the remote: see `tvnav`.)
+                let turn = if crate::is_tv() {
+                    0.
+                } else if i.key_pressed(Key::PageDown) {
                     -1.
                 } else if i.key_pressed(Key::PageUp) {
                     1.
@@ -972,8 +978,9 @@ impl App {
         if travel {
             ctx.request_repaint();
         }
-        // A television's Up/Down were taken from egui in `raw_input_hook` (see `tvnav`):
-        // move to the section above or below, and from the top-most row on to the bar.
+        // A television's arrows were taken from egui in `raw_input_hook` (see `tvnav`): move
+        // among the page's controls, from the top-most row on to the bar, and from the start of
+        // one back to Settings' categories.
         let bar = Id::unique((
             "navigation",
             if narrow && self.page == Page::Settings {
@@ -982,9 +989,9 @@ impl App {
                 link(self.page)
             },
         ));
-        let covered = self.covered(&ctx);
-        if !covered {
-            tvnav::step(&ctx, bar);
+        let covered = self.covered(&ctx) || crate::is_tv() && self.tv_overlay(&ctx);
+        if !covered && tvnav::step(&ctx, bar) == Some(tvnav::Step::Out) {
+            self.tv.settings.leave(&ctx);
         }
         let focused = ctx.memory(|m| m.focused());
         let last = ctx
@@ -1149,8 +1156,9 @@ impl App {
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_channels(&mut child, screen, &shelves, keys);
         } else if let Some(place) = bare {
+            let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
-            self.tv_place_bare(&mut child, screen, &place);
+            self.tv_place_bare(&mut child, screen, &place, keys);
         } else if tv && matches!(self.page, Page::Home | Page::Picks | Page::Library) {
             // Nothing to show yet: what is missing and the button that fixes it.
             let keys = !overlay && !self.tv.spine.open;
@@ -1180,12 +1188,8 @@ impl App {
         self.motion.finish(ui, unit);
         if tv {
             tv_light::show(&ui.painter_at(screen), unit, self.motion.settled());
-            // Pointer mode was put away over a control: the remote goes on from there.
-            if let Some(at) = self.tv.pointer.dropped_at.take() {
-                if let Some(id) = tvnav::at(&tvnav::stops(&ctx), at) {
-                    ctx.memory_mut(|m| m.request_focus(id));
-                }
-            }
+            // (Every page has gone on from what the pointer was over: see `tv_dropped`.)
+            self.tv.pointer.dropped_at = None;
             self.tv.pointer.paint(&ctx, unit);
         }
         if self.detail.is_none() {
@@ -1429,6 +1433,20 @@ impl App {
     }
 }
 
+impl App {
+    /// A pointer is in hand: the remote's own arrow, or a mouse or a Magic Remote that has moved
+    /// since the last key. What is under it is lit then, not where the keys left the remote.
+    pub(super) fn tv_pointing(&self, ctx: &Context) -> bool {
+        self.tv.pointer.on
+            || hand(ctx) == Hand::Mouse && ctx.input(|i| i.pointer.latest_pos().is_some())
+    }
+    /// Whether the pointer that just went was over this control, as the last frame drew it: the
+    /// remote goes on from there.
+    pub(super) fn tv_dropped(&self, ctx: &Context, id: Id) -> bool {
+        (self.tv.pointer.dropped_at)
+            .is_some_and(|at| ctx.read_response(id).is_some_and(|r| r.rect.contains(at)))
+    }
+}
 /// The dark over the page under something that stands above it, which is then out of reach: of a
 /// press, and of the wheel too (the layer is as large as the screen).
 pub(super) fn scrim(ui: &mut Ui, screen: Rect, name: &'static str) -> Response {
@@ -1498,11 +1516,21 @@ impl App {
                     pos2(card.left() + 24., card.top() + above),
                     pos2(card.right() - 12., card.bottom() - 12.),
                 );
+                // Keys turn the page where there is more than the card holds.
+                let turn = ctx.input(|i| {
+                    let line = |k| i.num_presses(k) as f32 * 75.;
+                    let page = |k| i.num_presses(k) as f32 * body.height() * 0.85;
+                    line(Key::ArrowUp) - line(Key::ArrowDown) + page(Key::PageUp)
+                        - page(Key::PageDown)
+                });
                 let mut inside = ui.new_child(UiBuilder::new().max_rect(body));
                 ScrollArea::vertical()
                     .id_salt("reading-words")
                     .auto_shrink([false, false])
                     .show(&mut inside, |ui| {
+                        if turn != 0. {
+                            ui.scroll_with_delta(vec2(0., turn));
+                        }
                         let size = words.size();
                         let (r, resp) = ui.allocate_exact_size(size, Sense::click());
                         resp.widget_info(|| {

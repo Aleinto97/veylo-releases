@@ -12,6 +12,8 @@ const ORB: f32 = 64.;
 const CX: f32 = ICON_LEFT + ICON / 2.;
 /// From one entry to the next.
 const STEP: f32 = 104.;
+/// How much of the screen's width the closed rail shades.
+const RAIL: f32 = 0.075;
 use super::*;
 
 /// The sections, top to bottom.
@@ -33,9 +35,6 @@ pub(in crate::app) struct Spine {
     back_to: Option<Id>,
     /// The page control the remote was last on, kept for `back_to`.
     page_focus: Option<Id>,
-    /// Left was pressed on a page control (and the pass it was read in): when the focus
-    /// has not moved one pass later, the page had nothing further left and the spine opens.
-    left_from: Option<(Id, bool)>,
     /// OK on Last played, to act on in the frame.
     resume: bool,
 }
@@ -118,90 +117,74 @@ impl App {
         });
         ctx.request_repaint();
     }
-    /// Read the remote for the spine. Runs in `raw_input_hook`. While the spine is open it
-    /// takes the arrows, OK and Back; while closed it only watches Left on a page control.
-    pub(in crate::app) fn tv_spine_keys(
-        &mut self,
-        ctx: &Context,
-        raw: &mut RawInput,
-        overlay: bool,
-    ) {
+    /// Read the remote for the open spine: it takes the arrows, OK and Back. Runs in
+    /// `raw_input_hook`.
+    pub(in crate::app) fn tv_spine_keys(&mut self, ctx: &Context, raw: &mut RawInput) {
         if !self.tv.spine.open {
-            if overlay || self.tv.channels.active || ctx.egui_wants_keyboard_input() {
-                return;
-            }
-            let left = raw.events.iter().any(|e| {
-                matches!(
-                    e,
-                    Event::Key {
-                        key: Key::ArrowLeft,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.is_none()
-                )
-            });
-            if let Some(f) = ctx.memory(|m| m.focused()).filter(|_| left) {
-                if !is_entry(f) {
-                    self.tv.spine.left_from = Some((f, false));
-                }
-            }
             return;
         }
-        let count = self.spine_count();
-        let mut moves = Vec::new();
-        raw.events.retain(|e| match e {
-            Event::Key {
-                key:
-                    key @ (Key::ArrowUp
-                    | Key::ArrowDown
-                    | Key::ArrowLeft
-                    | Key::ArrowRight
-                    | Key::Enter
-                    | Key::Escape),
-                pressed,
-                ..
-            } => {
-                if *pressed {
-                    moves.push(*key);
+        let mut rest = vec![];
+        for e in std::mem::take(&mut raw.events) {
+            let key = match e {
+                Event::Key {
+                    key:
+                        key @ (Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Enter
+                        | Key::Escape),
+                    pressed,
+                    ..
+                } => pressed.then_some(key),
+                e => {
+                    raw.events.push(e);
+                    continue;
                 }
-                false
+            };
+            if !self.tv.spine.open {
+                // Closed by the press before: this one is the page's, which reads the remote again
+                // from the next frame on.
+                rest.push(e);
+                continue;
             }
-            _ => true,
-        });
-        for key in moves {
-            match key {
-                Key::ArrowUp | Key::ArrowDown => {
-                    let at = self.tv.spine.at;
-                    let to = turn(at, count, key == Key::ArrowUp);
-                    self.tv.spine.at = to;
-                    // A section opens as soon as the remote is on it.
-                    if let Some((page, _, _)) = SECTIONS.get(to) {
-                        if self.on(*page) {
-                            self.motion.then = None;
-                        } else {
-                            self.go(*page);
-                        }
-                    }
-                    ctx.memory_mut(|m| m.request_focus(entry_id(to)));
-                }
-                Key::Enter if self.tv.spine.at >= SECTIONS.len() => {
-                    self.tv.spine.resume = true;
-                    self.tv_spine_close(ctx);
-                }
-                Key::Enter if self.detail.is_some() || self.place.is_some() => {
-                    // OK on the section already lit, from a title's page or a place: that section.
-                    if let Some((page, _, _)) = SECTIONS.get(self.tv.spine.at) {
-                        self.go(*page);
-                    }
-                    self.tv.spine.back_to = None;
-                    self.tv_spine_close(ctx);
-                }
-                Key::ArrowRight | Key::Escape | Key::Enter => self.tv_spine_close(ctx),
-                _ => {}
+            if let Some(key) = key {
+                self.tv_spine_press(ctx, key);
             }
         }
+        self.tv.remote.wait(rest);
         ctx.request_repaint();
+    }
+    fn tv_spine_press(&mut self, ctx: &Context, key: Key) {
+        match key {
+            Key::ArrowUp | Key::ArrowDown => {
+                let to = turn(self.tv.spine.at, self.spine_count(), key == Key::ArrowUp);
+                self.tv.spine.at = to;
+                // A section opens as soon as the remote is on it.
+                if let Some((page, _, _)) = SECTIONS.get(to) {
+                    if self.on(*page) {
+                        self.motion.then = None;
+                    } else {
+                        self.go(*page);
+                    }
+                }
+                ctx.memory_mut(|m| m.request_focus(entry_id(to)));
+            }
+            Key::Enter if self.tv.spine.at >= SECTIONS.len() => {
+                self.tv.spine.resume = true;
+                self.tv_spine_close(ctx);
+            }
+            Key::Enter if self.detail.is_some() || self.place.is_some() => {
+                // OK on the section already lit, from a title's page or a place: that section.
+                if let Some((page, _, _)) = SECTIONS.get(self.tv.spine.at) {
+                    self.go(*page);
+                }
+                self.tv.spine.back_to = None;
+                self.tv_spine_close(ctx);
+            }
+            Key::ArrowRight | Key::Escape | Key::Enter => self.tv_spine_close(ctx),
+            _ => {}
+        }
     }
     /// Draw the spine over the page and answer the pointer. `quiet` hides the closed rail
     /// (a title's page keeps its picture to the edge); it still opens from the remote.
@@ -209,31 +192,12 @@ impl App {
         let u = unit(ctx);
         let focused = ctx.memory(|m| m.focused());
         // The focus arrived on an entry from the page (Up from its top row): open.
-        if let Some(f) = focused {
-            if is_entry(f) {
-                // Left from Settings' rows goes to its categories first, also from a row with
-                // none of them beside it.
-                let left = self.tv.spine.left_from.is_some();
-                if !self.tv.spine.open && !(left && self.tv_settings_left(ctx, f)) {
-                    let back = self.tv.spine.page_focus;
-                    self.tv_spine_open(ctx, back);
-                }
-            } else {
-                self.tv.spine.page_focus = Some(f);
+        match focused {
+            Some(f) if is_entry(f) => {
+                let back = self.tv.spine.page_focus;
+                self.tv_spine_open(ctx, back);
             }
-        }
-        // Left on a page control that the page could not take further left.
-        match self.tv.spine.left_from {
-            Some((f, false)) => {
-                self.tv.spine.left_from = Some((f, true));
-                ctx.request_repaint();
-            }
-            Some((f, true)) => {
-                self.tv.spine.left_from = None;
-                if focused == Some(f) && !self.tv.spine.open && !self.tv_settings_left(ctx, f) {
-                    self.tv_spine_open(ctx, Some(f));
-                }
-            }
+            Some(f) => self.tv.spine.page_focus = Some(f),
             None => {}
         }
         if std::mem::take(&mut self.tv.spine.resume) {
@@ -247,7 +211,7 @@ impl App {
             self.tv_spine_open(ctx, None);
         }
         let open = self.tv.spine.open;
-        let pointer = self.tv.pointer.on;
+        let pointer = self.tv_pointing(ctx);
         let count = self.spine_count();
         let here = self.spine_here();
         let lamp = self.accent;
@@ -256,6 +220,7 @@ impl App {
         let small = last.as_ref().and_then(|m| self.art.poster(ctx, m, 300));
         let small = small.map(|(t, _)| t);
         let mut go: Option<usize> = None;
+        let mut beside = false;
         // The arrow over the rail shows its names, without taking the remote.
         let reach = if open { 440. } else { 140. };
         let hover = pointer
@@ -282,6 +247,10 @@ impl App {
                     return;
                 }
                 ui.multiply_opacity(shown);
+                if open {
+                    // The page has stepped back: a click on it only closes the menu.
+                    beside = chrome::scrim(ui, screen, "tv-spine-scrim").clicked();
+                }
                 let p = ui.painter();
                 let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
                 // At rest a soft shade keeps the icons legible on a bright picture; open, the
@@ -289,19 +258,20 @@ impl App {
                 // page steps back.
                 // It ends where the page begins: over it, it dimmed the first letters and the
                 // left edge of whatever was lit.
-                let rest = [(0., 0.6), (0.035, 0.45), (0.075, 0.)];
+                let rest = [(0., 0.6), (0.035, 0.45), (RAIL, 0.)];
                 let scrim = [(0., 1.), (0.23, 1.), (0.36, 0.62), (0.8, 0.3), (1., 0.3)];
-                art::sheet(
-                    p,
-                    screen,
-                    &[0., 0.035, 0.075, 0.23, 0.36, 0.8, 1.],
-                    &[0., 1.],
-                    None,
-                    |x, _| {
-                        let calm = art::ramp(&rest, x);
-                        shade(calm * (1. - wide) + art::ramp(&scrim, x) * wide)
-                    },
-                );
+                let ink = |x: f32| {
+                    let calm = art::ramp(&rest, x);
+                    shade(calm * (1. - wide) + art::ramp(&scrim, x) * wide)
+                };
+                if wide < 0.01 {
+                    // No more of the screen is blended than there is shade on.
+                    let r = screen.with_max_x(screen.left() + screen.width() * RAIL);
+                    art::sheet(p, r, &[0., 0.035 / RAIL, 1.], &[0., 1.], None, |x, _| ink(x * RAIL));
+                } else {
+                    let across = [0., 0.035, RAIL, 0.23, 0.36, 0.8, 1.];
+                    art::sheet(p, screen, &across, &[0., 1.], None, |x, _| ink(x));
+                }
                 let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
                 // Veylo's mark above the rail.
                 super::chrome::brand_mark(
@@ -316,7 +286,7 @@ impl App {
                     let r = Rect::from_min_size(at(x0, cy - ORB / 2.), vec2(reach, ORB) * u);
                     let id = entry_id(i);
                     let resp = ui.interact(r, id, Sense::click());
-                    let lit = open && self.tv.spine.at == i;
+                    let lit = open && self.tv.spine.at == i && !pointer;
                     let current = i == here && self.on(self.page);
                     let name = say(SECTIONS.get(i).map_or(word!("Last played"), |s| s.1));
                     resp.widget_info(|| {
@@ -420,6 +390,9 @@ impl App {
                     }
                 }
             });
+        if beside && go.is_none() {
+            self.tv_spine_close(ctx);
+        }
         if let Some(i) = go {
             match SECTIONS.get(i) {
                 Some((page, _, _)) => {
