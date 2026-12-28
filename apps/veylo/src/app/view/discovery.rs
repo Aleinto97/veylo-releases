@@ -598,7 +598,8 @@ impl App {
         ui.add_space(4.);
         let accent = self.accent;
         let size = vec2(312_f32.min(ui.available_width() - 24.), 176.);
-        let mut armed = armed(ui.ctx());
+        let was_armed = armed(ui.ctx());
+        let mut armed = was_armed.clone();
         let mut forget: Option<Film> = None;
         let mut open_detail: Option<Film> = None;
         let mut resume_film: Option<Film> = None;
@@ -783,7 +784,7 @@ impl App {
                 }
             });
         });
-        arm(ui.ctx(), armed);
+        rearm(ui.ctx(), was_armed, armed);
         if let Some(f) = forget {
             self.not_going_on(&f);
         } else if let Some(f) = open_detail {

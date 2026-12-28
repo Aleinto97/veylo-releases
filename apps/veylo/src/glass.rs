@@ -1646,6 +1646,13 @@ pub(crate) fn arm(ctx: &Context, what: Option<String>) {
         }),
     }
 }
+/// For a part of a page with many controls, which read `was` at its start: arms `now` if one of
+/// them changed it. What a part drawn inside this one armed in the meantime stays.
+pub(crate) fn rearm(ctx: &Context, was: Option<String>, now: Option<String>) {
+    if was != now {
+        arm(ctx, now);
+    }
+}
 /// The second press of what is armed, once it can be one.
 pub(crate) fn sure(response: Response) -> bool {
     let ctx = response.ctx.clone();
@@ -2406,13 +2413,23 @@ fn tip_words(ui: &mut Ui, text: &str) {
     ui.set_max_width(ui.spacing().tooltip_width);
     ui.add(Label::new(RichText::new(text).font(strong(12.5)).color(WHITE)).wrap());
 }
+/// The dark room a film opens in covers the window, or no longer (told once a frame).
+pub(crate) fn curtain(ctx: &Context, down: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("curtain"), down));
+}
+/// Whether controls say what they are: not to a finger, and not from under the curtain, where
+/// nobody sees them.
+fn hints(ctx: &Context) -> bool {
+    let covered = ctx.data(|d| d.get_temp(Id::unique("curtain")));
+    !covered.unwrap_or(false) && hand(ctx) != Hand::Touch
+}
 /// `on_hover_text` in the app's own words: the shared glass look, never after a touch.
 pub(crate) trait Tip {
     fn tip(self, text: impl AsRef<str>) -> Self;
 }
 impl Tip for Response {
     fn tip(self, text: impl AsRef<str>) -> Self {
-        if hand(&self.ctx) == Hand::Touch {
+        if !hints(&self.ctx) {
             return self;
         }
         self.on_hover_ui(|ui| tip_words(ui, text.as_ref()))
@@ -2422,7 +2439,7 @@ impl Tip for Response {
 /// A tooltip centred under (or, near the bottom edge, over) its control.
 /// It appears after the pointer rests on the control or when it has focus.
 pub(crate) fn orb_tip(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, tip: &str) {
-    if tip.is_empty() || hand(ui.ctx()) == Hand::Touch {
+    if tip.is_empty() || !hints(ui.ctx()) {
         return;
     }
     let ctx = ui.ctx();
@@ -2617,8 +2634,9 @@ mod tests {
     /// after a touch it shows none.
     #[test]
     fn a_resting_pointer_shows_the_tip_but_a_finger_does_not() {
-        let run = |touch: bool| {
+        let run = |touch: bool, covered: bool| {
             let ctx = Context::default();
+            curtain(&ctx, covered);
             // The app's own faces are registered by `view::setup`; the default ones stand in.
             let mut fonts = FontDefinitions::default();
             let faces = fonts.families[&FontFamily::Proportional].clone();
@@ -2648,6 +2666,10 @@ mod tests {
                             let r = ui.button("A control").tip(
                                 "Words long enough to need wrapping in a narrow window, many words",
                             );
+                            orb_tip(ui, &r, r.rect, "The hint of a round button");
+                            let round = LayerId::new(Order::Tooltip, r.id.with("tip"));
+                            let round = ui.memory(|m| m.areas().is_visible(&round));
+                            assert_eq!(round, r.is_tooltip_open(), "both kinds alike");
                             open = r.is_tooltip_open();
                         });
                     },
@@ -2656,8 +2678,27 @@ mod tests {
             }
             open
         };
-        assert!(run(false), "a mouse sees the tip");
-        assert!(!run(true), "a finger does not");
+        assert!(run(false, false), "a mouse sees the tip");
+        assert!(!run(true, false), "a finger does not");
+        // The player's button for the next episode is still under the pointer when the dark room
+        // comes over it.
+        assert!(!run(false, true), "nor does who looks at the curtain");
+    }
+    /// Regression: the Library wrote down at its end what it had read at its start. What a row of
+    /// downloads inside it had asked was gone at once: none could be cancelled or deleted.
+    #[test]
+    fn a_part_of_a_page_leaves_what_one_inside_it_asks() {
+        let ctx = Context::default();
+        let is = |what: Option<&str>| assert_eq!(armed(&ctx).as_deref(), what);
+        let was = armed(&ctx);
+        arm(&ctx, Some("cancel-download:x".into()));
+        rearm(&ctx, was.clone(), was);
+        is(Some("cancel-download:x"));
+        // Its own controls arm, and take back.
+        rearm(&ctx, armed(&ctx), Some("forget:y".into()));
+        is(Some("forget:y"));
+        rearm(&ctx, armed(&ctx), None);
+        is(None);
     }
     #[test]
     fn a_tooltip_fits_the_window() {

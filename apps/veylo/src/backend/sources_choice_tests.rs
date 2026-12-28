@@ -1063,6 +1063,38 @@ fn the_list_fills_as_the_add_ons_answer() {
     });
 }
 
+/// Regression: until the last add-on had answered equals stood in the order they came in, then
+/// in the add-ons' order in Settings, and only then a file that two offer was one row: the list
+/// moved under the pointer.
+#[test]
+fn the_rows_seen_stay_where_they_are_when_the_last_add_on_answers() {
+    let kind = "rows-stay";
+    let some = |ids: &[u8]| {
+        let film = |i: &u8| {
+            let name = format!("Film.2020.1080p.WEB-DL-{i}.mkv");
+            stream(1, &format!("/{i}"), &name, 3.)
+        };
+        json!(ids.iter().map(film).collect::<Vec<_>>())
+    };
+    let media = json!({"id": "x", "type": kind, "name": "Film", "releaseInfo": "2020"});
+    let media = Media::from_json(&media, "https://a.invalid/manifest.json").unwrap();
+    run(async {
+        // The first in Settings is the slowest, and offers one file of the second's too.
+        install(kind, Duration::from_millis(900), Some(some(&[1, 2]))).await;
+        install(kind, Duration::from_millis(400), Some(some(&[3, 2]))).await;
+        install(kind, Duration::ZERO, Some(some(&[4, 5]))).await;
+        let mut told = Vec::new();
+        let found = sources_as_they_come(&media, "x", |list| told.push(list));
+        let list = found.await.unwrap().0;
+        assert_eq!(list.len(), 5);
+        assert!(told.len() >= 2);
+        for seen in told {
+            let still = &list[..seen.len()];
+            assert_eq!(names(&seen), names(still), "what was seen has moved");
+        }
+    });
+}
+
 #[test]
 fn few_lists_are_kept_and_a_film_leaves_only_its_own() {
     let kind = "kept-lists";

@@ -758,14 +758,17 @@ pub async fn sources_as_they_come(
         classify_manual_sources(&mut list, media, video_id);
         list
     };
+    let mut so_far = Vec::new();
     if let Some((list, complete)) = kept_sources(&media.kind, video_id) {
         if complete {
             // (Its name in the viewer's language may say more of them.)
             learn_localized_titles(media).await;
             return Ok((sorted(&list), vec![]));
         }
-        tell(sorted(&list));
+        so_far = sorted(&list);
+        tell(so_far.clone());
     }
+    let mut there: HashSet<String> = so_far.iter().map(probe_key).collect();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
     let early = Early {
         sources: tx,
@@ -774,7 +777,7 @@ pub async fn sources_as_they_come(
     let fetch = sources_within(&media.kind, video_id, None, Some(early));
     let known = learn_localized_titles(media);
     tokio::pin!(fetch, known);
-    let (mut learned, mut so_far) = (false, Vec::new());
+    let mut learned = false;
     let found = loop {
         tokio::select! {
             biased;
@@ -783,6 +786,8 @@ pub async fn sources_as_they_come(
             Some(mut batch) = rx.recv() => {
                 // (Each name is read once more at the end, with all that is known by then.)
                 classify_manual_sources(&mut batch, media, video_id);
+                // A file that two add-ons offer has its row already.
+                batch.retain(|s| s.url.is_empty() || there.insert(probe_key(s)));
                 so_far.append(&mut batch);
                 sort_manual_sources(&mut so_far);
                 tell(so_far.clone());
@@ -792,7 +797,15 @@ pub async fn sources_as_they_come(
     if !learned {
         known.await;
     }
-    found.map(|(list, failed, _)| (sorted(&list), failed))
+    found.map(|(list, failed, _)| (sorted(&as_shown(list, &so_far)), failed))
+}
+/// `list` in the order in which `shown` has its sources, the others after them: what ranks the
+/// same stays where the viewer sees it, not where its add-on stands in Settings.
+fn as_shown(mut list: Vec<Source>, shown: &[Source]) -> Vec<Source> {
+    let row = shown.iter().enumerate();
+    let row: HashMap<String, usize> = row.map(|(i, s)| (probe_key(s), i)).collect();
+    list.sort_by_cached_key(|s| row.get(&probe_key(s)).copied().unwrap_or(usize::MAX));
+    list
 }
 
 /// Keep the provider and probe work on the backend runtime, with the caller owning its lifetime.

@@ -533,6 +533,7 @@ async fn installed_in<F: Future<Output = Result<Value>>>(core: &impl Fn(Value) -
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub name: String,
+    /// With an `update` the version before it.
     pub version: String,
     /// A newer version you have not applied yet.
     pub update: Option<String>,
@@ -625,6 +626,13 @@ fn to_announce(store: &Store, addon: &Value) -> (Option<String>, bool) {
     }
 }
 
+/// The version to show beside an add-on: the one before the `update` announced ("v1.1, Update 1.1"
+/// says nothing).
+fn version_shown(store: &Store, addon: &Value, update: Option<&String>) -> String {
+    let before = update.and_then(|_| store.seen.get(&seen_key(addon)));
+    before.cloned().unwrap_or_else(|| s(addon, "version"))
+}
+
 /// Installed add-ons with their versions; the first sighting of an add-on is recorded silently,
 /// later a higher version shows as an update until you apply it.
 pub async fn overview() -> Overview {
@@ -645,12 +653,12 @@ pub async fn overview() -> Overview {
         if crate::backend::retired_addon(&url) {
             continue;
         }
-        let version = s(a, "version");
         let (update, first) = to_announce(&store, a);
         if first {
-            store.seen.insert(seen_key(a), version.clone());
+            mark_seen(&mut store, a);
             changed = true;
         }
+        let version = version_shown(&store, a, update.as_ref());
         let offers = a["resources"]
             .as_array()
             .into_iter()
@@ -1592,6 +1600,10 @@ mod tests {
         mark_seen(&mut store, &addon(own, "1.0.0"));
         assert_eq!(to_announce(&store, &addon(own, "1.0.0")), (None, false));
         let newer = Some("1.1.0".to_owned());
+        // Regression: Settings said "v1.1.0" and "Update 1.1.0" of one add-on.
+        let shown = |version, update| version_shown(&store, &addon(own, version), update);
+        assert_eq!(shown("1.0.0", None), "1.0.0");
+        assert_eq!(shown("1.1.0", newer.as_ref()), "1.0.0");
         assert_eq!(to_announce(&store, &addon(own, "1.1.0")), (newer, false));
     }
 

@@ -97,11 +97,8 @@ else
         || fail "The latest Veylo release has no $os_label download yet."
     curl -fsSL -o "$work/SHA256SUMS.txt" "$base/SHA256SUMS.txt" \
         || fail "Refusing to install: couldn't download SHA256SUMS.txt to verify the release."
-    # (0.25.1 is the last release from before the list was signed.)
-    if [ "${tag:-}" != v0.25.1 ]; then
-        curl -fsSL -o "$work/SHA256SUMS.txt.sig" "$base/SHA256SUMS.txt.sig" || true
-        check_signature "$work/SHA256SUMS.txt"
-    fi
+    curl -fsSL -o "$work/SHA256SUMS.txt.sig" "$base/SHA256SUMS.txt.sig" || true
+    check_signature "$work/SHA256SUMS.txt"
     expected=$(awk -v f="$asset" '{gsub(/^\*/, "", $2); if ($2 == f) print tolower($1)}' "$work/SHA256SUMS.txt" | head -1)
     [ -n "$expected" ] || fail "Refusing to install: $asset is missing from SHA256SUMS.txt."
     actual=$(sha256_of "$work/$asset")
