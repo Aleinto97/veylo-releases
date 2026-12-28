@@ -5,8 +5,8 @@
 use super::contexts::*;
 use super::tables::{chroma_qp, sub_blocks, LEVEL_SCALE, SCAN4};
 use super::transform::{inverse_dct, inverse_dst, Block};
+use crate::bitstream::cabac::Cabac;
 use crate::bitstream::hevc::{Pps, ScalingList, SliceSegmentHeader, Sps};
-use crate::stills::cabac::Cabac;
 
 /// The bits make no sense: the slice is damaged.
 #[derive(Debug)]

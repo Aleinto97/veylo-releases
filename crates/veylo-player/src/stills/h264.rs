@@ -1,19 +1,14 @@
-//! The key pictures of an H.264 stream, in 4:2:0: whole frames of I slices, before the filter that
-//! smooths block edges.
-
-mod bits;
-mod macroblock;
-mod tables;
+//! The key pictures of an H.264 stream, in 4:2:0, by the decoder of whole films (`swdec::h264`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Yuv, MOST, MOST_SIDE};
 use crate::bitstream::h264::{
-    ParsedNal, Pps, SliceHeader, SliceType, Sps, NAL_PPS, NAL_SLICE, NAL_SLICE_IDR, NAL_SPS,
+    ParsedNal, Pps, SliceHeader, Sps, NAL_PPS, NAL_SLICE, NAL_SLICE_IDR, NAL_SPS,
 };
+use crate::swdec::h264::key::{depths, key_picture, possible, KeySlice};
 use crate::{PlayerError, Result};
-use macroblock::{Factors, Picture, Slice};
 
 fn refused(what: &str) -> PlayerError {
     PlayerError::UnsupportedCodec(format!("H.264 still: {what}"))
@@ -65,53 +60,45 @@ impl H264 {
         for nal in nals.iter().filter(|n| matches!(kind(n), NAL_SPS | NAL_PPS)) {
             self.note(nal);
         }
-        let slices = nals
-            .iter()
-            .filter(|n| matches!(kind(n), NAL_SLICE | NAL_SLICE_IDR));
-        let units: Vec<ParsedNal> = slices.map(|n| ParsedNal::new(n)).collect::<Result<_>>()?;
-        let first = units.first().ok_or_else(|| refused("no picture"))?;
-        let (_, id) = SliceHeader::peek_pps_id(&first.rbsp)?;
-        let raw = self.pps.get(&id).ok_or_else(|| refused("no PPS"))?;
-        let sps = self.sps.get(&Pps::peek_ids(raw)?.1);
-        let sps = sps.cloned().ok_or_else(|| refused("no SPS"))?;
-        makes_sense(&sps)?;
-        let mut pic = Picture::new(&sps);
+        let mut sps: Option<Arc<Sps>> = None;
         // Slices of one picture may follow different picture parameter sets.
-        let mut sets: HashMap<u32, (Pps, Factors)> = HashMap::new();
-        for unit in &units {
-            let (_, id) = SliceHeader::peek_pps_id(&unit.rbsp)?;
-            if let std::collections::hash_map::Entry::Vacant(free) = sets.entry(id) {
-                let raw = self.pps.get(&id).ok_or_else(|| refused("no PPS"))?;
-                let pps = Pps::parse(raw, &sps)?;
-                if pps.num_slice_groups_minus1 > 0 {
-                    return Err(refused("slice groups"));
-                }
-                let factors = Factors::new(&pps);
-                free.insert((pps, factors));
-            }
-            let (pps, factors) = &sets[&id];
-            let kind = (unit.header.nal_unit_type, unit.header.nal_ref_idc);
-            let header = SliceHeader::parse(&unit.rbsp, kind.0, kind.1, &sps, pps)?;
-            if header.redundant_pic_cnt > 0 {
+        let mut sets: HashMap<u32, Arc<Pps>> = HashMap::new();
+        let mut slices: Vec<KeySlice> = Vec::new();
+        for nal in nals {
+            if !matches!(kind(nal), NAL_SLICE | NAL_SLICE_IDR) {
                 continue;
             }
-            if header.slice_type != SliceType::I {
-                return Err(refused("it needs other pictures"));
-            }
-            if header.field_pic_flag {
-                return Err(refused("fields"));
-            }
-            let slice = Slice::new(pps, factors, &mut pic, &header, &unit.rbsp);
-            slice
-                .and_then(|mut s| s.run())
-                .map_err(|_| PlayerError::Bitstream("H.264 still: damaged".into()))?;
+            let unit = ParsedNal::new(nal)?;
+            let (_, id) = SliceHeader::peek_pps_id(&unit.rbsp)?;
+            let raw = self.pps.get(&id).ok_or_else(|| refused("no PPS"))?;
+            let sps = match &sps {
+                Some(sps) => sps,
+                None => {
+                    let own = self.sps.get(&Pps::peek_ids(raw)?.1);
+                    let own = own.ok_or_else(|| refused("no SPS"))?;
+                    makes_sense(own)?;
+                    sps.insert(Arc::clone(own))
+                }
+            };
+            let pps = match sets.get(&id) {
+                Some(pps) => Arc::clone(pps),
+                None => {
+                    let pps = Arc::new(Pps::parse(raw, sps)?);
+                    sets.insert(id, Arc::clone(&pps));
+                    pps
+                }
+            };
+            let kind = (unit.header.nal_unit_type, unit.header.nal_ref_idc);
+            let header = SliceHeader::parse(&unit.rbsp, kind.0, kind.1, sps, &pps)?;
+            slices.push((header, pps, unit.rbsp));
         }
-        if pic.made < pic.columns * pic.rows {
-            return Err(PlayerError::Bitstream("H.264 still: not whole".into()));
-        }
+        let sps = sps.ok_or_else(|| refused("no picture"))?;
+        let planes = key_picture(&sps, slices)?;
+        let (width, height) = (sps.coded_width() as usize, sps.coded_height() as usize);
+        let [depth, chroma_depth] = depths(&sps);
         Ok(Yuv {
-            width: pic.columns * 16,
-            height: pic.rows * 16,
+            width,
+            height,
             crop: [
                 sps.crop_left(),
                 sps.crop_top(),
@@ -119,32 +106,20 @@ impl H264 {
                 sps.cropped_height(),
             ]
             .map(|v| v as usize),
-            depth: pic.depth[0],
-            chroma_depth: pic.depth[1],
-            stride: pic.stride,
-            planes: pic.planes,
+            depth,
+            chroma_depth,
+            stride: [width, width / 2, width / 2],
+            planes,
             color: sps.color_signal(),
         })
     }
 }
 
-/// Whether the pictures are ones this decoder makes.
+/// Whether the pictures are ones this decoder makes, and not too large to be made beside the film.
 fn makes_sense(sps: &Sps) -> Result<()> {
     let (w, h) = (sps.coded_width(), sps.coded_height());
-    if sps.chroma_format_idc != 1 {
-        return Err(refused("not 4:2:0"));
-    }
     if w > MOST_SIDE || h > MOST_SIDE || w * h > MOST {
         return Err(refused("too large"));
     }
-    if sps.bit_depth_luma_minus8 > 6 || sps.bit_depth_chroma_minus8 > 6 {
-        return Err(refused("its depth"));
-    }
-    if sps.mb_adaptive_frame_field_flag {
-        return Err(refused("fields among frames"));
-    }
-    if sps.qpprime_y_zero_transform_bypass_flag {
-        return Err(refused("samples without a transform"));
-    }
-    Ok(())
+    possible(sps)
 }

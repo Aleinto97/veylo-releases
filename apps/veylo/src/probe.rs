@@ -10,37 +10,14 @@ pub fn run(require_hardware: bool) -> Result<()> {
             include_bytes!("../assets/selftest-hdr.mp4").as_slice(),
         ),
     ] {
-        // The HDR10 clip is H.264 High 10, which only libavcodec decodes in software (no GPU
-        // decoder takes 10-bit H.264). Without it the clip proves nothing about this build.
-        if name == "HDR10" && !veylo_player::swdec::probe_software_10bit().contains(&"h264") {
-            println!(
-                "HDR10  skipped: no 10-bit H.264 software decoder (libavcodec) on this machine"
-            );
-            continue;
-        }
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("clip.mp4");
         std::fs::write(&path, bytes)?;
         let mut cfg = EngineConfig::new(path.to_string_lossy());
         cfg.enable_audio_output = false;
         cfg.prefer_hwdec = true;
-        // A stock CI machine has no GPU decoder and may ship without libavcodec and OpenH264:
-        // then nothing here can decode H.264 and the clip proves nothing about the build.
-        // `--require-hardware` keeps it a failure.
-        let may_skip = name == "H.264"
-            && !require_hardware
-            && !veylo_player::swdec::probe_software().contains(&"h264");
-        const NO_DECODER: &str =
-            "H.264  skipped: no H.264 decoder on this machine (no hardware decoder, libavcodec or OpenH264)";
         let start = Instant::now();
-        let (handle, frames, _events) = match PlayerEngine::start(cfg) {
-            Ok(started) => started,
-            Err(_) if may_skip => {
-                println!("{NO_DECODER}");
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (handle, frames, _events) = PlayerEngine::start(cfg)?;
         let mut count = 0;
         let mut first = 0;
         let mut hw = true;
@@ -66,12 +43,11 @@ pub fn run(require_hardware: bool) -> Result<()> {
             "{name}  {}  hardware={hw}  frames={count}  dropped={}  first={first}ms",
             state.hwdec, state.dropped_frames
         );
-        let played = state.ended && count > 0 && state.error.is_none();
-        if !played && may_skip {
-            println!("{NO_DECODER}");
-            continue;
-        }
-        ensure!(played, "clip failed");
+        // (No machine is without a decoder for these: ours needs no help.)
+        ensure!(
+            state.ended && count > 0 && state.error.is_none(),
+            "clip failed"
+        );
         if name == "H.264" {
             ensure!(!require_hardware || hw, "hardware decode unavailable");
         } else {

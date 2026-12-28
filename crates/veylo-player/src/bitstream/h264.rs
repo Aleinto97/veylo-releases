@@ -1067,10 +1067,6 @@ impl SliceHeader {
         let mut num_ref_idx_active_override_flag = false;
         let mut l0 = pps.num_ref_idx_l0_default_active_minus1;
         let mut l1 = pps.num_ref_idx_l1_default_active_minus1;
-        if field_pic_flag {
-            l0 = 2 * l0 + 1;
-            l1 = 2 * l1 + 1;
-        }
         if slice_type.is_p() || slice_type.is_b() {
             num_ref_idx_active_override_flag = r.read_flag()?;
             if num_ref_idx_active_override_flag {

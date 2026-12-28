@@ -298,8 +298,9 @@ pub fn hdr_display_decodes_10bit(decoders: &mut [AndroidDecoder]) {
     }
 }
 
-/// What the video decoders of an Android device take. `None` for a list
-/// without a decoder the player knows, which says nothing.
+/// What the video decoders of an Android device take, and our own on its
+/// processor. `None` for a list without a decoder the player knows, which
+/// says nothing.
 pub fn from_android(decoders: &[AndroidDecoder], emulator: bool) -> Option<DecodeCaps> {
     let mut caps = DecodeCaps::default();
     for d in decoders {
@@ -328,7 +329,13 @@ pub fn from_android(decoders: &[AndroidDecoder], emulator: bool) -> Option<Decod
             *ten = MaxPicture::larger(*ten, Some(limit));
         }
     }
-    (caps != DecodeCaps::default()).then_some(caps)
+    if caps == DecodeCaps::default() {
+        return None;
+    }
+    for software in [&mut caps.h264.software, &mut caps.h264.software_10bit] {
+        *software = MaxPicture::larger(*software, Some(MaxPicture::FULL_HD));
+    }
+    Some(caps)
 }
 
 #[cfg(test)]
@@ -392,7 +399,9 @@ a line of something else";
         let caps = from_android(&list, false).unwrap();
         assert_eq!(caps.hevc.path(true, UHD.0, UHD.1), DecodePath::Hardware);
         assert_eq!(caps.h264.path(false, UHD.0, UHD.1), DecodePath::Hardware);
-        assert_eq!(caps.h264.path(true, HD.0, HD.1), DecodePath::Unsupported);
+        // Ours has the 10 bits its chip does not.
+        assert_eq!(caps.h264.path(true, HD.0, HD.1), DecodePath::Software);
+        assert_eq!(caps.h264.path(true, UHD.0, UHD.1), DecodePath::Unsupported);
         // Its processor is good for 1080p, whatever the decoder says.
         assert_eq!(caps.av1.path(true, HD.0, HD.1), DecodePath::Software);
         assert_eq!(caps.av1.path(true, UHD.0, UHD.1), DecodePath::Unsupported);

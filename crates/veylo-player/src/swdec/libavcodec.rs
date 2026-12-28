@@ -1,8 +1,7 @@
 //! Software decoding through FFmpeg's `libavcodec` / `libavutil`, loaded at
 //! run time (no FFmpeg crate, no headers, no link-time dependency). It is
-//! the first choice for HEVC and H.264 (FFmpeg's decoders are much faster
-//! than libde265 / OpenH264, and decode 10-bit H.264), and a fallback for
-//! VP9 and AV1.
+//! the first choice for HEVC (FFmpeg's decoder is much faster than libde265)
+//! and VP9, a fallback for AV1, and has the kinds of H.264 ours has not.
 //!
 //! # ABI
 //!
@@ -37,8 +36,8 @@
 //!
 //! H.264 / HEVC go in as Annex B: length-prefixed packets are rewritten
 //! with start codes and the `avcC` / `hvcC` parameter sets go in front of
-//! the first packet (and again after a reset), like the OpenH264 backend,
-//! so no `extradata` field has to be written. Colour comes from the SPS,
+//! the first packet (and again after a reset), so no `extradata` field has
+//! to be written. Colour comes from the SPS,
 //! HDR metadata from SEI. VP9 and AV1 packets pass through unchanged. VC-1
 //! alone wants its headers when it opens: they go in through an
 //! `AVCodecParameters`, out of the container or the first packet with them.

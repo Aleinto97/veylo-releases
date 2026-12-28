@@ -8,7 +8,10 @@ use veylo_player::audio::AudioDecoder;
 use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dpb, vp9};
 use veylo_player::demux;
 use veylo_player::subs::{self, SubtitleEngine};
-use veylo_player::{Demuxer, Packet, SubtitleCodec, TrackKind};
+use veylo_player::swdec::H264Decoder;
+use veylo_player::{
+    Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
+};
 
 /// Packets one input may produce before the demuxer counts as stuck.
 const MAX_PACKETS: usize = 200_000;
@@ -138,6 +141,68 @@ pub fn demux_wav(data: &[u8]) {
     if let Ok(d) = demux::wav::WavDemuxer::open_reader(Box::new(Cursor::new(data.to_vec()))) {
         exercise_demuxer(Box::new(d));
     }
+}
+
+/// An Annex B stream through our own decoder, with a jump at the end of it.
+pub fn h264_pictures(data: &[u8]) {
+    let track = VideoTrackInfo {
+        track_id: 1,
+        codec: VideoCodec::H264,
+        width: 0,
+        height: 0,
+        fps: 25.0,
+        timescale: 1000,
+        duration_secs: 0.0,
+        extra_data: Vec::new(),
+        nal_length_size: 0,
+        color_space: None,
+        color_range: None,
+        transfer: None,
+        hdr_metadata: Default::default(),
+        sar: (1, 1),
+        rotation_deg: 0,
+        dolby_vision_profile: None,
+        dolby_vision_base: None,
+    };
+    // A packet is a picture: it ends before the first slice of the next one and what comes before it.
+    let mut packets: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut slices = false;
+    for nal in bitstream::split_annexb_nals(data) {
+        let slice = matches!(nal.first().map(|b| b & 31), Some(1 | 5));
+        let first = !slice || nal.get(1).is_some_and(|b| b & 0x80 != 0);
+        if slices && first {
+            packets.push(Vec::new());
+            slices = false;
+        }
+        slices |= slice;
+        if let Some(packet) = packets.last_mut() {
+            packet.extend_from_slice(&[0, 0, 0, 1]);
+            packet.extend_from_slice(nal);
+        }
+    }
+    let Ok(mut decoder) = H264Decoder::new(&track) else {
+        return;
+    };
+    let packet = |(i, data): (usize, &Vec<u8>)| Packet {
+        track_id: 1,
+        kind: TrackKind::Video,
+        pts_secs: i as f64 / 25.0,
+        dts_secs: i as f64 / 25.0,
+        duration_secs: 0.04,
+        is_keyframe: false,
+        data: data.clone(),
+    };
+    let packets: Vec<Packet> = packets.iter().enumerate().map(packet).collect();
+    for packet in &packets {
+        let _ = decoder.decode(packet);
+    }
+    let _ = decoder.flush();
+    let _ = decoder.reset();
+    decoder.set_seek_floor(Some(packets.len() as f64 / 50.0));
+    for packet in &packets[packets.len() / 3..] {
+        let _ = decoder.decode(packet);
+    }
+    let _ = decoder.flush();
 }
 
 /// An Annex B stream through SPS/PPS/slice parsing and the DPB, keeping
