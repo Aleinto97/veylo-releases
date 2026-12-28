@@ -55,6 +55,7 @@ use stretch::TimeStretch;
 
 pub use dsp::AudioDspSettings;
 
+#[cfg(not(any(target_os = "android", feature = "webos")))]
 fn audio_err(context: &str, e: impl std::fmt::Display) -> PlayerError {
     PlayerError::Audio(format!("{context}: {e}"))
 }

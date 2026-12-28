@@ -242,9 +242,11 @@ impl Sample for i32 {
     }
 }
 impl Sample for i64 {
+    /// (34 bits of it, one more than any sample has: whatever damage makes of them, no sum below
+    /// is too large.)
     #[inline(always)]
     fn of(v: i64) -> Self {
-        v
+        v << 30 >> 30
     }
     #[inline(always)]
     fn wide(self) -> i64 {
@@ -353,11 +355,10 @@ fn residual<S: Sample>(b: &mut Bits, out: &mut [S], order: usize) -> Res<()> {
 }
 /// The predictors everybody knows: a straight line through the last samples, a parabola and so on.
 fn fixed<S: Sample>(out: &mut [S], order: usize) {
-    // (Sums of damaged samples may be too large for any number: they wrap.)
     let mut run = |f: fn(&[S]) -> i64| {
         for i in order..out.len() {
             let from = f(&out[i - order..i]);
-            out[i] = S::of(out[i].wide().wrapping_add(from));
+            out[i] = S::of(out[i].wide() + from);
         }
     };
     match order {
@@ -376,29 +377,24 @@ fn predict<S: Sample>(out: &mut [S], weights: &[i32], shift: u32) {
         };
         let sum = |from: &[S], weights: &[i32]| {
             let each = from.iter().zip(weights);
-            each.fold(0i64, |sum, (s, w)| {
-                sum.wrapping_add(s.wide().wrapping_mul(i64::from(*w)))
-            })
+            each.fold(0i64, |sum, (s, w)| sum + s.wide() * i64::from(*w))
         };
         let mut i = N;
         // Two at a time: what the second one needs of the first is added when that is there.
         while i + 1 < out.len() {
-            let Some(part) = out[i - N..].first_chunk_mut::<N>() else {
+            let Some(before) = out[i - N..].first_chunk::<N>() else {
                 return;
             };
-            let (one, two) = (
-                sum(&part[..], &weights[..]),
-                sum(&part[1..], &weights[..N - 1]),
-            );
-            let first = out[i].wide().wrapping_add(one >> shift);
-            out[i] = S::of(first);
-            let two = two.wrapping_add(out[i].wide().wrapping_mul(i64::from(weights[N - 1])));
-            out[i + 1] = S::of(out[i + 1].wide().wrapping_add(two >> shift));
+            let one = sum(before, weights);
+            let two = sum(&before[1..], &weights[..N - 1]);
+            out[i] = S::of(out[i].wide() + (one >> shift));
+            let two = two + out[i].wide() * i64::from(weights[N - 1]);
+            out[i + 1] = S::of(out[i + 1].wide() + (two >> shift));
             i += 2;
         }
         if i < out.len() {
-            let last = sum(&out[i - N..i], &weights[..]);
-            out[i] = S::of(out[i].wide().wrapping_add(last >> shift));
+            let last = sum(&out[i - N..i], weights);
+            out[i] = S::of(out[i].wide() + (last >> shift));
         }
     }
     macro_rules! by_order {
