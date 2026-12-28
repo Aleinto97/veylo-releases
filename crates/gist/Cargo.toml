@@ -1,0 +1,13 @@
+[package]
+name = "veylo-gist"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "What a text is about, in 256 numbers: Veylo's own small model and what reads it"
+
+[lints]
+workspace = true
+
+[dependencies]

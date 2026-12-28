@@ -9,6 +9,7 @@ mod awake;
 mod backend;
 mod brain;
 mod engine;
+mod gist;
 /// The shared look: tokens, glass controls, focus and motion (also for the player).
 pub(crate) mod glass;
 // The open path uses the core of it; prewarming, audio outputs, subtitle fetches and source
@@ -20,7 +21,6 @@ mod gpu;
 mod gpu_windows;
 #[cfg(target_os = "macos")]
 mod links_macos;
-mod picks_ai;
 mod picks_metadata;
 mod picks_rules;
 /// `VEYLO_PICTURE_TEST`: the CI colour-bar check of what the renderer drew.

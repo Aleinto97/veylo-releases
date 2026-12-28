@@ -235,18 +235,6 @@ pub(crate) fn reason(text: &str) -> String {
 pub(crate) fn italian_of(english: &str) -> &str {
     WORDS.get(english).map_or(english, String::as_str)
 }
-/// The English a line on screen was said from, for what only knows English (the on-device model
-/// behind the moods); the text itself when it is no line of ours.
-pub(crate) fn english(said: &str) -> &str {
-    if !italian() {
-        return said;
-    }
-    WORDS
-        .iter()
-        .find(|(_, it)| it.as_str() == said)
-        .map_or(said, |(en, _)| table::said(en))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,8 +284,6 @@ mod tests {
             // A name with no Italian is said as it came; one kept apart by its meaning is said
             // without the note.
             assert_eq!(say("Some catalog"), "Some catalog");
-            assert_eq!(english("Commedia"), "Comedy");
-            assert_eq!(english("un film mio"), "un film mio");
         });
         assert_eq!(italian_of("Comedy"), "Commedia");
     }

@@ -170,8 +170,8 @@ jobs:
       - run: cargo test -p rustmedia-core -p rustmedia-media-proxy --locked
       - run: cargo clippy -p veylo-http --all-features --all-targets --locked -- -D warnings
       - run: cargo test -p veylo-http --all-features --locked
-      - run: cargo clippy -p veylo-lang --all-targets --locked -- -D warnings
-      - run: cargo test -p veylo-lang --locked
+      - run: cargo clippy -p veylo-lang -p veylo-gist --all-targets --locked -- -D warnings
+      - run: cargo test -p veylo-lang -p veylo-gist --locked
 
   test-player:
     needs: changes
@@ -236,7 +236,7 @@ jobs:
           shared-key: ci-32bit
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Core crates
-        run: cargo test --locked --target "$TARGET" -p rustmedia-core -p rustmedia-media-proxy -p veylo-http
+        run: cargo test --locked --target "$TARGET" -p rustmedia-core -p rustmedia-media-proxy -p veylo-http -p veylo-gist
       - name: Player (no default features, as the app builds it)
         run: cargo test --locked --target "$TARGET" -p veylo-player --no-default-features --lib
 
@@ -259,12 +259,6 @@ jobs:
           workspaces: . -> target
           shared-key: ci-app-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: Picks assets (the model tests run against the real model)
-        run: python3 tools/picks-ai/fetch.py linux-x64 >/dev/null
       - name: Clippy (all targets)
         run: cargo clippy --manifest-path "$MANIFEST" --locked --all-targets -- -D warnings
       # libavcodec (the system's, as on a desktop) plays the silent clip of the player's own tests:
@@ -285,10 +279,8 @@ jobs:
         include:
           - os: windows
             runner: windows-2022
-            picks: windows-x64
           - os: macos
             runner: macos-15
-            picks: macos-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
@@ -305,12 +297,6 @@ jobs:
           workspaces: . -> target
           shared-key: ci-check-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: Picks assets
-        run: '"$(command -v python3 || command -v python)" tools/picks-ai/fetch.py ${{ matrix.picks }} >/dev/null'
       - name: Player clippy + unit tests (as the app builds it)
         run: |
           cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --tests -- -D warnings
@@ -354,11 +340,7 @@ jobs:
           workspaces: . -> target
           shared-key: ci-check-android-${{ matrix.abi }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: NDK and Picks assets (android.rs embeds them)
+      - name: NDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
@@ -368,7 +350,6 @@ jobs:
             echo "AR_${{ matrix.env_target }}=$bin/llvm-ar"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
           } >> "$GITHUB_ENV"
-          python3 tools/picks-ai/fetch.py android-arm64 android-armv7 android-x86_64 >/dev/null
       - name: Player clippy (no default features, as the app builds it)
         run: cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --target ${{ matrix.rust_target }} -- -D warnings
       - name: App clippy
@@ -436,10 +417,6 @@ jobs:
           # release.yml's key: the release build reuses these compiled dependencies and vice versa.
           shared-key: native-linux-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Package (tools/release.sh, unsigned, not published)
         env:
           VEYLO_TARGET: linux-${{ matrix.arch }}
@@ -455,7 +432,6 @@ jobs:
           grep -q 'x-scheme-handler/veylo;' ~/.local/share/applications/veylo.desktop
           test -s ~/.local/share/icons/hicolor/512x512/apps/veylo.png
           test -s "$lib/licenses/THIRD_PARTY_LICENSES.md"
-          test -s "$lib/picks-ai/model.onnx" && test -s "$lib/picks-ai/runtime/libonnxruntime.so"
           mkdir -p "$OUT"
       - name: --version and --self-test (installed copy, no display)
         run: |
@@ -528,10 +504,6 @@ jobs:
           workspaces: . -> target
           shared-key: native-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Package (tools/release.sh, not published)
         env:
           VEYLO_TARGET: windows-x64
@@ -545,7 +517,7 @@ jobs:
           ./install.ps1
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Veylo'
           $exe = Join-Path $dir 'veylo-dx.exe'
-          foreach ($f in @('veylo-dx.exe', '.veylo-bundle', 'licenses\THIRD_PARTY_LICENSES.md', 'picks-ai\model.onnx', 'picks-ai\runtime\onnxruntime.dll')) {
+          foreach ($f in @('veylo-dx.exe', '.veylo-bundle', 'licenses\THIRD_PARTY_LICENSES.md')) {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "The install lacks $f" }
           }
           if ((Get-Content (Join-Path $dir '.veylo-bundle') -Raw).Trim() -ne $version) { throw '.veylo-bundle is not this version' }
@@ -669,10 +641,6 @@ jobs:
           workspaces: . -> target
           shared-key: native-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Package (tools/release.sh, not published)
         env:
           VEYLO_TARGET: macos-arm64
@@ -688,7 +656,6 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$version"
           codesign --verify --deep --strict "$app"
           test -s "$app/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
-          test -s "$app/Contents/Resources/picks-ai/runtime/libonnxruntime.dylib"
           echo "VEYLO_EXE=$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" >> "$GITHUB_ENV"
           mkdir -p "$OUT"
       - name: --version and --self-test (installed copy)
@@ -752,10 +719,6 @@ jobs:
           # arm64/armv7: release.yml's keys; the test APK has its own.
           shared-key: ${{ matrix.abi == 'x86_64-test' && 'ci-android-x86_64' || format('native-android-{0}', matrix.abi) }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Android SDK pieces
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools

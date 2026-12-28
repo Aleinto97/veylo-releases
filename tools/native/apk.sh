@@ -11,8 +11,7 @@
 #
 # Inputs (apps/veylo/android/): AndroidManifest.xml with @VERSION_CODE@, @VERSION_NAME@ and
 # @DEBUGGABLE@; res/ (aapt2 compile); java/**/*.java (plain Java against android.jar: no AndroidX,
-# no Kotlin). The Picks model and ONNX Runtime are compiled into libveylo.so (src/android.rs), so
-# all three Android runtimes are fetched first (tools/picks-ai/fetch.py).
+# no Kotlin).
 # Needs: Rust with the aarch64-linux-android / armv7-linux-androideabi / x86_64-linux-android
 # targets, JDK 17 (javac, jar), and an Android SDK (ANDROID_HOME) with
 #   build-tools  BUILD_TOOLS_VERSION (default: the newest installed; release.yml installs 36.0.0)
@@ -59,9 +58,6 @@ echo "APK tools: $(basename "$bt") build-tools, android-$api, NDK $(basename "$n
 work=$(mktemp -d)
 trap 'rm -rf -- "${work:?}"' EXIT
 
-# The Picks model and every Android ONNX Runtime: src/android.rs include_bytes!s them all.
-"$py" "$root/tools/picks-ai/fetch.py" android-arm64 android-armv7 android-x86_64 >/dev/null
-
 # --- Once: Java -> classes.dex ---------------------------------------------------------------
 java_src="$app/android/java"
 mapfile -t java_files < <(find "$java_src" -name '*.java' -type f 2>/dev/null | sort)
@@ -83,12 +79,10 @@ jar --create --file "$work/classes.jar" -C "$work/classes" .
 [ -d "$app/android/res" ] || { echo "No $app/android/res" >&2; exit 1; }
 "$bt/aapt2" compile --dir "$app/android/res" -o "$work/res.zip"
 
-# Licences: every file of licenses/INDEX.txt, plus ONNX Runtime's own notices (built into libveylo.so).
-ort="$app/picks-ai/android-arm64"
+# Licences: every file of licenses/INDEX.txt.
 mkdir -p "$work/assets/licenses"
-check licences copy "$work/assets/licenses" "$ort/LICENSE=ONNXRUNTIME-LICENSE.txt" \
-    "$ort/ThirdPartyNotices.txt=ONNXRUNTIME-ThirdPartyNotices.txt"
-licence_list="$(check licences names),ONNXRUNTIME-LICENSE.txt,ONNXRUNTIME-ThirdPartyNotices.txt"
+check licences copy "$work/assets/licenses"
+licence_list=$(check licences names)
 
 # Manifest -> base APK (manifest, resources.arsc, res/, assets/) for release or debuggable builds.
 link_base() {   # $1 release|test

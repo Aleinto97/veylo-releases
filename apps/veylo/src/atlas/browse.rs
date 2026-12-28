@@ -496,7 +496,7 @@ const GENRE_WORDS: &[(&str, &str)] = &[
     ("oscar", "Best Picture Oscar"),
     ("oscars", "Best Picture Oscar"),
 ];
-const COUNTRY_WORDS: &[(&str, &str)] = &[
+pub(super) const COUNTRY_WORDS: &[(&str, &str)] = &[
     ("italiano", "Italy"),
     ("italiana", "Italy"),
     ("italiani", "Italy"),
@@ -583,7 +583,7 @@ const ABOUT_WORDS: &[(&str, &str)] = &[
     ("dc", "Superheroes"),
 ];
 /// Words between the others that ask for nothing.
-const FILLERS: &[&str] = &[
+pub(super) const FILLERS: &[&str] = &[
     "di",
     "da",
     "del",
@@ -870,7 +870,7 @@ fn said_years(years: &RangeInclusive<u16>) -> String {
     tr!("the {decade}s")
 }
 /// "80", "1980" and "2010" are decades, and so are "ottanta" and "eighties".
-fn decade(figures: &str) -> Option<u16> {
+pub(super) fn decade(figures: &str) -> Option<u16> {
     let spelled = match figures {
         "venti" | "twentie" => 1920,
         "trenta" | "thirtie" => 1930,

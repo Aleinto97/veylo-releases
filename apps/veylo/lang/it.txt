@@ -366,8 +366,8 @@ A slow atmospheric science-fiction film
 = Un film di fantascienza lento e pieno d’atmosfera
 Something like Arrival
 = Qualcosa come Arrival
-A comforting film under two hours
-= Un film rassicurante sotto le due ore
+Old friends on a road trip, under two hours
+= Vecchi amici in viaggio, sotto le due ore
 A tense thriller that happens in one night
 = Un thriller teso che si svolge in una notte
 {shown} of {total}
@@ -402,16 +402,12 @@ Searching catalogs…
 = Cerco nei cataloghi…
 The search did not finish
 = La ricerca non è arrivata in fondo
-On-device matching is unavailable right now. Nothing was lost; your words are still above.
-= Il confronto sul dispositivo non è disponibile adesso. Non hai perso nulla: le tue parole sono ancora qui sopra.
 The catalogs could not be reached. Nothing was lost; your words are still above.
 = I cataloghi non rispondono. Non hai perso nulla: le tue parole sono ancora qui sopra.
-Search by title instead
-= Cerca invece per titolo
 Nothing matched “{}”
 = Nessun risultato per “{}”
-No film in the installed catalogs sits close to those words. Try describing the mood or story, or search the exact name.
-= Nessun film nei cataloghi installati si avvicina a quelle parole. Prova a descrivere l’umore o la storia, oppure cerca il nome esatto.
+Those words say nothing about a film here. Describe a mood or a story, or search the exact name.
+= Quelle parole qui non dicono nulla di un film. Descrivi un umore o una storia, oppure cerca il nome esatto.
 No title in the catalogs carries that name. Check the spelling, or describe it instead.
 = Nessun titolo nei cataloghi ha quel nome. Controlla come è scritto, oppure descrivilo.
 Try it as a title
@@ -440,8 +436,8 @@ Best match: {}, {}
 = Risultato migliore: {}, {}
 Best match
 = Risultato migliore
-Say what you want in plain words. Veylo ranks the films in your installed catalogs by meaning, on this device. It is not a chatbot and cannot tell where a title streams; years and lengths in your words are hints, not filters.
-= Di’ cosa vuoi con parole tue (meglio in inglese). Veylo ordina i film dei cataloghi installati in base al significato, su questo dispositivo. Non è un chatbot e non sa dire dove si guarda un titolo; anni e durate nelle tue parole sono indizi, non filtri.
+Say what you want in plain words. Veylo knows what thirty thousand films and series are about, and looks for yours on this device. “Under two hours”, “from the 80s” and “something like Arrival” are taken at their word.
+= Di’ cosa vuoi con parole tue. Veylo sa di che cosa parlano trentamila film e serie, e cerca il tuo su questo dispositivo. “Sotto le due ore”, “anni 80” e “qualcosa come Arrival” sono presi alla lettera.
 Try asking
 = Prova a chiedere
 Recent searches
@@ -458,8 +454,8 @@ Search by mood
 = Cerca per umore
 Quiet science fiction
 = Fantascienza silenziosa
-A neon city after midnight
-= Una città al neon dopo mezzanotte
+One last heist
+= Un’ultima rapina
 A slow-burning mystery
 = Un mistero a fuoco lento
 A summer in Italy
@@ -1000,8 +996,8 @@ Pick a mood or describe one. Picks leans toward it all night; tap again to drop 
 = Scegli un umore o descrivilo. I Consigli lo seguono per tutta la serata; toccalo di nuovo per toglierlo.
 Add
 = Aggiungi
-Describe a mood: “slow-burn heist in the snow”
-= Descrivi un umore: “slow-burn heist in the snow”
+Describe a mood: “old friends on a road trip”
+= Descrivi un umore: “vecchi amici in viaggio”
 Clear moods
 = Togli gli umori
 Both
@@ -1818,8 +1814,6 @@ This clip could not be opened.
 = Non è stato possibile aprire questa clip.
 Could not remove from history.
 = Non è stato possibile toglierlo dalla cronologia.
-Vibe search unavailable. Try a title instead.
-= La ricerca per atmosfera non è disponibile. Prova con un titolo.
 Catalog search unavailable. Try again.
 = La ricerca nei cataloghi non è disponibile. Riprova.
 Provider installed.

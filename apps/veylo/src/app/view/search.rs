@@ -4,7 +4,7 @@ use super::*;
 const PROMPTS: [&str; 4] = [
     word!("A slow atmospheric science-fiction film"),
     word!("Something like Arrival"),
-    word!("A comforting film under two hours"),
+    word!("Old friends on a road trip, under two hours"),
     word!("A tense thriller that happens in one night"),
 ];
 /// The search field: a glass capsule this tall.
@@ -585,35 +585,23 @@ impl App {
             &icons::ALERT,
             AMBER,
             tr!("The search did not finish"),
-            if self.vibe {
-                tr!("On-device matching is unavailable right now. Nothing was lost; your words are still above.")
-            } else {
-                tr!("The catalogs could not be reached. Nothing was lost; your words are still above.")
-            },
+            tr!("The catalogs could not be reached. Nothing was lost; your words are still above."),
         );
         let size = if ui.available_width() < 520. {
             Size::Small
         } else {
             Size::Normal
         };
-        let other = tr!("Search by title instead");
-        let mut width = pill_width(ui, tr!("Try again"), true, size);
-        if self.vibe {
-            width += 10. + pill_width(ui, other, false, size);
-        }
-        let (mut again, mut title) = (false, false);
+        let width = pill_width(ui, tr!("Try again"), true, size);
+        let mut again = false;
         centre_row(ui, width, |ui| {
             let retry = Pill::new(tr!("Try again"))
                 .icon(&icons::REFRESH)
                 .size(size)
                 .on(true);
             again = activate(pill(ui, MIST, retry));
-            title = self.vibe && activate(pill(ui, MIST, Pill::new(other).size(size)));
         });
         if again {
-            self.search();
-        } else if title {
-            self.change_mode(false);
             self.search();
         }
     }
@@ -625,7 +613,7 @@ impl App {
             GREY,
             &tr!("Nothing matched “{}”", clip(&self.submitted, 40)),
             if self.vibe {
-                tr!("No film in the installed catalogs sits close to those words. Try describing the mood or story, or search the exact name.")
+                tr!("Those words say nothing about a film here. Describe a mood or a story, or search the exact name.")
             } else {
                 tr!("No title in the catalogs carries that name. Check the spelling, or describe it instead.")
             },
@@ -1101,7 +1089,7 @@ impl App {
                 ui.set_max_width(room.min(760.));
                 ui.add(
                     Label::new(
-                        RichText::new(tr!("Say what you want in plain words. Veylo ranks the films in your installed catalogs by meaning, on this device. It is not a chatbot and cannot tell where a title streams; years and lengths in your words are hints, not filters."))
+                        RichText::new(tr!("Say what you want in plain words. Veylo knows what thirty thousand films and series are about, and looks for yours on this device. “Under two hours”, “from the 80s” and “something like Arrival” are taken at their word."))
                             .size(14.)
                             .color(GREY),
                     )
@@ -1279,7 +1267,7 @@ impl App {
         ui.add_space(4.);
         let choices = [
             (word!("Quiet science fiction"), "Sci-Fi"),
-            (word!("A neon city after midnight"), word!("Crime")),
+            (word!("One last heist"), word!("Crime")),
             (word!("A slow-burning mystery"), word!("Mystery")),
             (word!("A summer in Italy"), word!("Romance")),
         ];

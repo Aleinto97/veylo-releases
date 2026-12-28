@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::runtime::Runtime;
@@ -197,8 +197,16 @@ pub fn init() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    // The log that versions until 0.25 left here.
-    let _ = std::fs::remove_file(dir.join("dev-log.txt"));
+    // What earlier versions left here: their log, and what their model said of each title.
+    for old in [
+        "dev-log.txt",
+        "picks-embeddings-v1.json",
+        "picks-brain-space.json",
+        "picks-traits-v1.json",
+        "picks-metadata-v1.json",
+    ] {
+        let _ = std::fs::remove_file(dir.join(old));
+    }
     #[cfg(target_os = "android")]
     std::thread::spawn(crate::android::remove_old_models);
     // Some Android builds (Huawei) hide app logs: keep the last panic in the app's own folder.
@@ -498,54 +506,6 @@ pub fn group_label(kind: &str) -> String {
 }
 
 // ---------------------------------------------------------------- catalogs
-
-/// Loads the bundled public catalogs concurrently so Picks has candidates to rank quickly.
-/// Failures are tolerated: whatever arrives is still usable.
-pub async fn seed_catalogs() -> Vec<Media> {
-    let bp_on = better_posters_on();
-    on_runtime(async move {
-        let mut jobs = tokio::task::JoinSet::new();
-        let mut idx = 0usize;
-        if bp_on {
-            for (kind, id) in [("movie", "trakt-trending"), ("series", "trakt-trending")] {
-                let order = idx;
-                idx += 1;
-                jobs.spawn(async move {
-                    let items = bp_chart(format!("{kind}/{id}.json"))
-                        .await
-                        .map(|v| bp_titles(&v, CINEMETA))
-                        .unwrap_or_default();
-                    (order, items)
-                });
-            }
-        }
-        for (addon, kind, id) in [(CINEMETA, "movie", "top"), (CINEMETA, "series", "top")] {
-            let order = idx;
-            idx += 1;
-            jobs.spawn(async move {
-                let req = json!({"op":"catalog","addon_url":addon,"type":kind,"id":id});
-                let items = backend()
-                    .core
-                    .execute(req)
-                    .await
-                    .ok()
-                    .map(|v| metas(&v, addon))
-                    .unwrap_or_default();
-                (order, items)
-            });
-        }
-        let mut results: Vec<(usize, Vec<Media>)> = Vec::new();
-        while let Some(done) = jobs.join_next().await {
-            if let Ok(pair) = done {
-                results.push(pair);
-            }
-        }
-        results.sort_by_key(|(o, _)| *o);
-        results.into_iter().flat_map(|(_, items)| items).collect()
-    })
-    .await
-    .unwrap_or_default()
-}
 
 fn metas(v: &Value, origin: &str) -> Vec<Media> {
     v.get("metas")
@@ -1682,65 +1642,6 @@ pub fn disliked_among<'a>(library: impl IntoIterator<Item = &'a Media>) -> HashS
     disliked.filter_map(imdb_of).collect()
 }
 
-/// On-device semantic / "Vibe" search using `bge-small-en-v1.5` query embeddings against the
-/// local catalog, library, and Picks pools (zero cloud calls).
-pub async fn semantic_search(query: String) -> Result<Vec<Arc<Media>>> {
-    if crate::picks_ai::failed() {
-        anyhow::bail!("Local AI model is unavailable on this device");
-    }
-    let q_emb = crate::picks_ai::embed_query(&query).await?;
-    let (lib_res, picks_res, seeds) = tokio::join!(library(), picks(), seed_catalogs());
-    let library = lib_res.unwrap_or_default();
-    let mut pool = Vec::new();
-    let mut seen = HashSet::new();
-    for m in library
-        .clone()
-        .into_iter()
-        .chain(picks_res.map(|p| p.items).unwrap_or_default())
-        .chain(seeds)
-    {
-        if m.liked >= 0 && seen.insert(m.key()) {
-            pool.push(Arc::new(m));
-        }
-    }
-    // Embed up to 48 unembedded titles from the pool quickly so cold caches still return great matches.
-    crate::picks_ai::embed_now(pool.clone(), 48).await;
-    let ranked = on_runtime(async move {
-        tokio::task::spawn_blocking(move || {
-            rank_vibe(pool, &q_emb, crate::brain::load(0), &library)
-        })
-        .await
-        .unwrap_or_default()
-    })
-    .await?;
-    Ok(ranked)
-}
-
-/// The titles whose synopsis fits the words `q_emb` stands for, best first, leaning a little to
-/// the viewer's lasting taste (their library's likes, dislikes and finishes with it).
-fn rank_vibe(
-    pool: Vec<Arc<Media>>,
-    q_emb: &[f32],
-    mut taste: crate::brain::Brain,
-    library: &[Media],
-) -> Vec<Arc<Media>> {
-    taste.set_facts(crate::brain::facts(library));
-    let mut scored: Vec<(f64, Arc<Media>)> = pool
-        .into_iter()
-        .filter_map(|m| {
-            let emb = crate::picks_ai::embedding(&m)?;
-            let sim = crate::picks_ai::cosine(q_emb, &emb);
-            if sim < 0.30 {
-                return None;
-            }
-            let score = sim + taste.lasting(&m) * 0.04;
-            Some((score, m))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored.into_iter().map(|(_, m)| m).take(24).collect()
-}
-
 /// Mark a film watched or not: the core's own mutation.
 pub async fn set_watched(media: &Media, watched: bool) -> Result<()> {
     exec(json!({"op":"mark_watched","type":media.kind,"id":media.id,"addon_url":media.addon_url,"watched":watched,"meta":media.raw})).await?;
@@ -2513,35 +2414,6 @@ mod subtitle_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Regression: the list was ordered by a taste that never saw the library, so a like, a
-    /// dislike or a finished film did not change it.
-    #[test]
-    fn vibe_search_follows_the_library() {
-        let film = |name: &str, genre: &str| {
-            let raw = json!({"id": format!("library-taste:{name}"), "type": "movie", "name": name,
-                "releaseInfo": "2020", "genres": [genre],
-                "description": format!("A synopsis long enough to be embedded, of {name}.")});
-            Media::from_json(&raw, "fixture").unwrap()
-        };
-        let list = [film("Near a", "Horror"), film("Near b", "Comedy")].map(Arc::new);
-        let mut embedding = vec![0f32; crate::picks_ai::DIM];
-        embedding[0] = 1.;
-        for m in &list {
-            crate::picks_ai::cache_test_embedding(m, embedding.clone());
-        }
-        let names = |v: Vec<Arc<Media>>| v.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
-        let taste = crate::brain::Brain::default;
-        let vibe = |lib: &[Media]| names(rank_vibe(list.to_vec(), &embedding, taste(), lib));
-        assert_eq!(vibe(&[]), ["Near a", "Near b"]);
-        let mut disliked = film("Disliked", "Horror");
-        disliked.liked = -1;
-        let mut finished = film("Finished", "Comedy");
-        finished.watched = true;
-        for library in [[disliked], [finished]] {
-            assert_eq!(vibe(&library), ["Near b", "Near a"]);
-        }
-    }
 
     #[test]
     fn keyless_elfhosted_artwork_and_wikidata_collections_parse() {

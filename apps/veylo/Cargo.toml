@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.26.1"
+version = "0.27.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -59,10 +59,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 unicode-normalization = "0.1"
 # The order the words of a subtitle in Arabic or Hebrew stand in.
 unicode-bidi = "0.3.18"
-# CPU inference on Linux, Windows and Android; runtime shipped beside the app.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
-# `convert` reads the pinned tokenizer.json, which is in the format tokenizers 0.x wrote.
-tokenizers = { version = "1", default-features = false, features = ["convert", "normalizers", "wordpiece"] }
+# What a title or a few words are about, for Picks and Search: our own model and what reads it.
+veylo-gist = { path = "../../crates/gist" }
 sha2 = "0.11"
 httpdate = "1"
 # Accounts: the link a phone hands a computer is sealed (AES-256-GCM); the computer shows it as a QR code.
@@ -95,7 +93,7 @@ jni = "0.22"
 ndk-sys = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 # eframe's own egui-wgpu, with the interface presented into a DirectComposition visual above the
 # window's content (premultiplied alpha): the player's picture goes in a visual underneath
 # (src/gpu_windows.rs).

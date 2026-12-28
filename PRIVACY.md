@@ -25,8 +25,8 @@ downloads (with the links of unfinished ones) and installed add-on links are sto
 app data folder (on Unix with owner-only permissions; user-only ACLs on Windows). So are a few small
 frames of what you watch, at most seventeen a title and forty titles, for Continue watching and for
 when you come back to a film; they are never synced, and turning **Settings → Scenes to come back
-to** off deletes them. Picks recommendations are computed on your device by a small bundled AI model (ONNX Runtime); your
-history and taste are never sent anywhere for them. Add-on links and credentials are masked in the
+to** off deletes them. Picks recommendations and the search by vibe are computed on your device by a small model inside
+the app; your history, taste and words are never sent anywhere for them. Add-on links and credentials are masked in the
 interface and removed from logs and diagnostics.
 
 On Android none of it goes into a cloud backup, or over to a new phone when you copy the old one:

@@ -81,6 +81,30 @@ pub(super) fn films_with(who: Person) -> Films {
     all.extend(more);
     films_of(all.into_iter().take(40))
 }
+/// The titles that fit a description best: of the whole index and, of `others` (the library and
+/// what the shelves show: new, or their own), those it lacks. The viewer's lasting taste has a
+/// little say too, and what they disliked stays out.
+pub(super) fn by_vibe(words: &str, others: &Films, taste: &brain::Brain) -> Films {
+    let Some(wish) = atlas::Wish::read(words) else {
+        return vec![];
+    };
+    let index = wish.best(150).into_iter();
+    let index = index.filter_map(|(fits, t)| Some((fits, Arc::new(t.media()?))));
+    let mut all: Vec<(f32, Film)> = index.collect();
+    // (An add-on may list one of those without its IMDb number.)
+    let title = crate::picks_rules::title_key;
+    let mut there: HashSet<String> = all.iter().map(|(_, m)| title(m)).collect();
+    let own = others.iter().filter(|m| m.liked >= 0);
+    let own = own.filter_map(|m| Some((wish.fits(m)? + 0.04, m.clone())));
+    all.extend(own.filter(|(_, m)| there.insert(title(m))));
+    let disliked = backend::disliked_among(others.iter().map(|m| &**m));
+    all.retain(|(_, m)| !disliked.contains(&m.id));
+    for (fits, m) in &mut all {
+        *fits += 0.04 * taste.lasting(m) as f32;
+    }
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all.into_iter().take(40).map(|(_, m)| m).collect()
+}
 /// What the row of those is called.
 pub(super) fn work_name(who: Person) -> String {
     let name = who.name();
@@ -331,6 +355,26 @@ impl App {
                 }
             });
         }
+    }
+    /// Ask for what fits the description `words`: search number `id`.
+    pub(super) fn ask_vibe(&mut self, id: u64, words: String) {
+        let library: Films = self.library.iter().cloned().collect();
+        let shelves = self.rows.values().flat_map(|(_, list)| list);
+        let shown: Films = self.picks.iter().chain(shelves).cloned().collect();
+        let (taste, session) = (self.brain.clone(), self.picks_session);
+        self.jobs.run(async move {
+            let find = move || {
+                let taste = taste.unwrap_or_else(|| {
+                    let mut taste = brain::load(session);
+                    taste.set_facts(brain::facts(library.iter().map(|m| &**m)));
+                    taste
+                });
+                let others = library.into_iter().chain(shown).collect();
+                by_vibe(&words, &others, &taste)
+            };
+            let found = tokio::task::spawn_blocking(find).await;
+            Msg::Results(id, Ok((found.unwrap_or_default(), vec![])), false)
+        });
     }
     /// What the services online are asked beside `query`, when the index has answered it already.
     pub(super) fn beyond(&self, query: &str) -> Option<Beyond> {
@@ -645,5 +689,49 @@ mod tests {
         assert!(atlas::near_name("Spider-Man: Brand New Day", "spiderman").is_some());
         assert!(atlas::near_name("Top Gun: Another One", "topgun").is_some());
         assert!(atlas::near_name("Something else", "spiderman").is_none());
+    }
+
+    /// Regression: the list was ordered by a taste that never saw the library, so a like, a
+    /// dislike or a finished film did not change it.
+    #[test]
+    fn a_search_by_vibe_follows_the_library_and_knows_more_than_it() {
+        // (Names that the model knows no word of.)
+        let other = |id: &str, genre: &str| {
+            let raw = serde_json::json!({"id": id, "type": "movie", "name": format!("Xyzzyq {id}"),
+                "releaseInfo": "2020", "genres": [genre],
+                "description": "Bank robbers plan the heist of their lives in a snowed-in town."});
+            Media::from_json(&raw, "fixture").unwrap()
+        };
+        let heist = "bank robbers plan a heist in a snowed-in town";
+        let find = |others: &[&Media], taste: &brain::Brain| -> Vec<String> {
+            let others = others.iter().map(|m| Arc::new((*m).clone())).collect();
+            let found = by_vibe(heist, &others, taste);
+            found.iter().map(|m| m.id.clone()).collect()
+        };
+        let (a, b) = (other("qa", "Horror"), other("qb", "Comedy"));
+        let found = find(&[&a, &b], &brain::Brain::default());
+        assert_eq!(found[..2], ["qa", "qb"], "the nearest of all");
+        assert_eq!(found.iter().collect::<HashSet<_>>().len(), 40);
+        let mut taste = brain::Brain::default();
+        let scary = Media {
+            liked: -1,
+            ..other("qc", "Horror")
+        };
+        taste.set_facts(brain::facts([&scary]));
+        let found = find(&[&a, &b, &scary], &taste);
+        assert_eq!(found[..2], ["qb", "qa"]);
+        assert!(!found.contains(&scary.id));
+        // What was disliked of the index stays out as well, and what an add-on lists of it under
+        // a number of its own is no other title.
+        let first = atlas::entry(&found[2]).unwrap();
+        let again = Media {
+            id: "tmdb:1".into(),
+            description: a.description.clone(),
+            ..first.clone()
+        };
+        assert!(!find(&[&again], &taste).contains(&again.id));
+        let not_that = Media { liked: -1, ..first };
+        assert!(!find(&[&not_that], &taste).contains(&not_that.id));
+        assert!(by_vibe("xyzzyq", &vec![], &taste).is_empty());
     }
 }

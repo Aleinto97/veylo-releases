@@ -3,14 +3,14 @@
 tables tools/atlas/fetch.py keeps in a folder. Wikidata (CC0) says who made what, when, where and
 of which genre; the page views of Wikipedia (CC0) say how well known it is, in the world and in
 Italy, and its clickstream (CC0) which title its readers go on to; the categories its English articles stand in say what a film is like, the boxes on its pages
-which genres it is first and who plays the leads. How near two stories are is told by the model
-inside the app (bge-small, which Picks uses), run once here over the plots of the articles.
+which genres it is first and who plays the leads. How near two titles are in what they are about is
+told by the model inside the app (`crates/gist`), as it learns from their stories.
 
     tools/atlas/fetch.py ~/.cache/veylo-atlas        # hours: the services are asked politely
-    tools/atlas/build.py ~/.cache/veylo-atlas --stories      # writes stories.json for the model
-    VEYLO_STORIES=~/.cache/veylo-atlas VEYLO_PICKS_AI_TEST_ASSETS=<model.onnx, tokenizer.json, runtime> \\
-        cargo test --release -p veylo --lib stories_side -- --ignored --nocapture   # a quarter of an hour
-    tools/atlas/build.py ~/.cache/veylo-atlas        # a few minutes
+    tools/atlas/build.py ~/.cache/veylo-atlas        # a few minutes: which titles there are
+    tools/gist/prepare.py ~/.cache/veylo-atlas       # and what it says at its head: the model is
+                                                     # taught anew, and writes gist/near.tsv
+    tools/atlas/build.py ~/.cache/veylo-atlas        # now with what each title is like
 
 Prints what went in; `--show "The Godfather"` prints what a title is like without writing. `--names`
 gives the titles of the index as it is their other names anew (`also_called`), a matter of seconds."""
@@ -518,7 +518,7 @@ def fame(titles):
 # How much a near story counts beside what two titles share, and from how near on it does; how much
 # it counts that readers went from the one title's article to the other's, and how many of them
 # make half of that.
-STORY, STORY_FROM = 0.55, 0.2
+STORY, STORY_FROM = 0.46, 0.36
 READERS, HALF = 0.3, 60
 
 
@@ -900,12 +900,6 @@ def main():
     names = raw.json("who_all")
     for t in titles.values():
         t["hidden"] = adult(t, names)
-    if "--stories" in sys.argv:
-        plots = {**raw.json("plot_film_en"), **raw.json("plot_tv_en")}
-        told = {q: plots[q][0] for q in titles if plots.get(q)}
-        (raw.dir / "stories.json").write_text(json.dumps(told, ensure_ascii=False))
-        print("stories.json", len(told))
-        return
     # One entry for each IMDb number: the better covered of two items.
     by_number = {}
     for t in sorted(titles.values(), key=lambda t: -t["links"]):
@@ -924,9 +918,9 @@ def main():
         rest = [p for p in t["cast"] if p in people and p not in billed]
         rest.sort(key=lambda p: -max(people[p]["fame"], people[p]["fame_it"]))
         t["top"], t["billed"] = (billed + rest)[:CAST], len(billed)
-    near = raw.dir / "near.tsv"
+    near = raw.dir / "gist/near.tsv"
     if not near.exists():
-        print("missing near.tsv: no story is compared", file=sys.stderr)
+        print("missing gist/near.tsv: no story is compared", file=sys.stderr)
     # Kept as it is written until it is asked for: four million pairs.
     stories = dict(line.rstrip("\n").split("\t") for line in open(near, encoding="utf-8")) if near.exists() else {}
     if "--show" in sys.argv:
