@@ -246,7 +246,9 @@ pub(in crate::app) fn reading_box(
     } else {
         area
     };
-    let out = area.id_salt(id).max_height(height).show(ui, |ui| {
+    // (Low on a page that scrolls itself, a scroller is given only what is left of the window.)
+    let area = area.max_height(height).min_scrolled_height(height);
+    let out = area.id_salt(id).show(ui, |ui| {
         if turn != 0. {
             ui.scroll_with_delta(egui::vec2(0., turn * height * 0.85));
         }
@@ -503,6 +505,33 @@ mod tests {
         // The first row is as far as it goes.
         assert_eq!(walked(3, Go::PageUp), Some(Step::To(Id::unique(0u32))));
         assert_eq!(walked(0, Go::PageUp), None);
+    }
+    /// Regression: the licences were a slit of four lines, being low on a page that scrolls.
+    #[test]
+    fn a_reading_box_is_as_tall_as_it_may_be_wherever_it_stands() {
+        let tall = |text: f32| {
+            let ctx = Context::default();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 300.))),
+                ..Default::default()
+            };
+            let mut tall = 0.;
+            let _ = crate::run_headless(&ctx, input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.allocate_space(vec2(100., 250.));
+                        let from = ui.cursor().top();
+                        reading_box(ui, "low", 200., |ui| {
+                            ui.allocate_space(vec2(100., text));
+                        });
+                        tall = ui.min_rect().bottom() - from;
+                    });
+                });
+            });
+            tall
+        };
+        assert_eq!(tall(500.), 200.);
+        assert_eq!(tall(40.), 40.);
     }
     /// Regression: only the first page of the licences could be read with a remote.
     #[test]
