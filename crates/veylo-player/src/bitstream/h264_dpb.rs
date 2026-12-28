@@ -1,16 +1,63 @@
-//! H.264 decoded picture buffer for frame (progressive or MBAFF) coding:
-//! picture order count (8.2.1, types 0/1/2), frame_num gap handling
-//! (8.2.5.2), reference picture list initialisation and modification
-//! (8.2.4), reference marking with sliding window and MMCOs (8.2.5) and the
-//! C.4.5.3 "bumping" output process that yields pictures in presentation
-//! order. It is hardware-agnostic: pictures carry an opaque `id` (e.g. a
-//! VA surface) chosen by the caller.
+//! H.264 decoded picture buffer: picture order count (8.2.1, types 0/1/2),
+//! frame_num gap handling (8.2.5.2), reference picture list initialisation
+//! and modification (8.2.4), reference marking with sliding window and MMCOs
+//! (8.2.5) and the C.4.5.3 "bumping" output process that yields pictures in
+//! presentation order, of frames and of single fields. It is
+//! hardware-agnostic: pictures carry an opaque `id` (e.g. a VA surface)
+//! chosen by the caller, the same for both fields of a frame.
 
-use super::h264::{DecRefPicMarking, SliceHeader, Sps};
+use super::h264::{DecRefPicMarking, RefPicListModification, SliceHeader, Sps};
 use crate::{PlayerError, Result};
 
 /// `id` of frames inferred for gaps in `frame_num` (no decoded samples).
 pub const NON_EXISTING: u32 = u32::MAX;
+
+/// A frame, or one of its two fields: every other line of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    Whole,
+    Top,
+    Bottom,
+}
+
+impl Part {
+    /// What a slice is a slice of.
+    pub fn of(sh: &SliceHeader) -> Self {
+        match (sh.field_pic_flag, sh.bottom_field_flag) {
+            (false, _) => Self::Whole,
+            (true, false) => Self::Top,
+            (true, true) => Self::Bottom,
+        }
+    }
+
+    /// The other field.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Whole => Self::Whole,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    /// Whether the top field (0) or the bottom one (1) is in it.
+    pub fn has(self, field: usize) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Top => field == 0,
+            Self::Bottom => field == 1,
+        }
+    }
+
+    /// PicOrderCnt of it, by those of both fields.
+    pub fn order(self, top: i32, bottom: i32) -> i32 {
+        match self {
+            Self::Whole => top.min(bottom),
+            Self::Top => top,
+            Self::Bottom => bottom,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reference {
@@ -27,46 +74,101 @@ pub struct DpbPicture {
     pub long_term_frame_idx: u32,
     pub top_field_order_cnt: i32,
     pub bottom_field_order_cnt: i32,
-    pub reference: Reference,
+    /// How its top and its bottom field are marked.
+    pub fields: [Reference; 2],
+    /// What of it was decoded: a field may have come alone.
+    pub there: Part,
+    /// What an entry of a reference list means: a field picture's lists name
+    /// single fields.
+    pub part: Part,
     pub needed_for_output: bool,
     pub non_existing: bool,
 }
 
 impl DpbPicture {
     pub fn poc(&self) -> i32 {
-        self.top_field_order_cnt.min(self.bottom_field_order_cnt)
+        let part = match self.part {
+            Part::Whole => self.there,
+            field => field,
+        };
+        part.order(self.top_field_order_cnt, self.bottom_field_order_cnt)
     }
 
+    /// How the picture (or the field that is meant) is marked: a frame is
+    /// marked when both of its fields are, and alike.
+    pub fn reference(&self) -> Reference {
+        let [top, bottom] = self.fields;
+        match self.part {
+            Part::Top => top,
+            Part::Bottom => bottom,
+            Part::Whole if top == bottom => top,
+            Part::Whole => Reference::None,
+        }
+    }
+
+    /// Whether any of it is marked.
     pub fn is_reference(&self) -> bool {
-        self.reference != Reference::None
+        self.fields != [Reference::None; 2]
     }
 
-    /// FrameNumWrap (= PicNum for frames) relative to the current frame_num.
-    pub fn pic_num(&self, curr_frame_num: u32, max_frame_num: u32) -> i32 {
-        // A parsed frame_num is below max_frame_num; clamp so a hostile
-        // header cannot overflow the arithmetic.
-        let wrap = if self.frame_num > curr_frame_num {
+    /// Whether any of it is marked so.
+    fn has(&self, how: Reference) -> bool {
+        self.fields.contains(&how)
+    }
+
+    fn mark(&mut self, part: Part, how: Reference) {
+        for (i, field) in self.fields.iter_mut().enumerate() {
+            if part.has(i) {
+                *field = how;
+            }
+        }
+    }
+
+    /// Takes the mark from the fields that have this one.
+    fn unmark(&mut self, how: Reference) {
+        for field in self.fields.iter_mut().filter(|field| **field == how) {
+            *field = Reference::None;
+        }
+    }
+
+    /// FrameNumWrap relative to the current frame_num.
+    fn frame_num_wrap(&self, curr_frame_num: u32, max_frame_num: u32) -> i64 {
+        if self.frame_num > curr_frame_num {
             i64::from(self.frame_num) - i64::from(max_frame_num)
         } else {
             i64::from(self.frame_num)
-        };
-        wrap.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+    }
+
+    /// The same picture, or one of its fields.
+    fn part(&self, part: Part) -> Self {
+        Self {
+            part,
+            ..self.clone()
+        }
     }
 
     fn same_ref(&self, other: &DpbPicture) -> bool {
-        self.reference == other.reference
+        self.fields == other.fields
             && self.frame_num == other.frame_num
             && self.long_term_frame_idx == other.long_term_frame_idx
             && self.id == other.id
+            && self.part == other.part
     }
 }
 
 /// POC and marking state of the picture being decoded.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CurrentPicture {
+    /// A frame or a field.
+    pub part: Part,
+    /// The field that makes a frame with this one came before it: the `id`
+    /// of that frame, which this field goes to as well.
+    pub first: Option<u32>,
     pub frame_num: u32,
     pub is_idr: bool,
     pub nal_ref_idc: u8,
+    /// (Of a field only its own count means anything.)
     pub top_field_order_cnt: i32,
     pub bottom_field_order_cnt: i32,
     pub pic_order_cnt_msb: i32,
@@ -77,7 +179,8 @@ pub struct CurrentPicture {
 
 impl CurrentPicture {
     pub fn poc(&self) -> i32 {
-        self.top_field_order_cnt.min(self.bottom_field_order_cnt)
+        self.part
+            .order(self.top_field_order_cnt, self.bottom_field_order_cnt)
     }
 
     pub fn is_reference(&self) -> bool {
@@ -86,6 +189,14 @@ impl CurrentPicture {
 
     pub fn has_mmco5(&self) -> bool {
         self.marking.mmcos.iter().any(|m| m.op == 5)
+    }
+
+    /// CurrPicNum: fields are counted by twos.
+    fn pic_num(&self) -> i64 {
+        match self.part {
+            Part::Whole => i64::from(self.frame_num),
+            _ => 2 * i64::from(self.frame_num) + 1,
+        }
     }
 }
 
@@ -100,6 +211,15 @@ enum LongTermLimit {
     UpTo(u32),
 }
 
+/// A field that waits for the other one of its frame.
+#[derive(Debug, Clone, Copy)]
+struct FirstField {
+    id: u32,
+    part: Part,
+    is_reference: bool,
+    is_idr: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Dpb {
     pictures: Vec<DpbPicture>,
@@ -107,7 +227,10 @@ pub struct Dpb {
     max_num_ref_frames: usize,
     max_reorder: usize,
     max_frame_num: u32,
+    /// Frames inferred for gaps have a picture order count.
+    gaps_have_poc: bool,
     long_term: LongTermLimit,
+    first_field: Option<FirstField>,
     has_prev: bool,
     prev_poc_msb: i32,
     prev_poc_lsb: i32,
@@ -140,7 +263,9 @@ impl Dpb {
             max_num_ref_frames: 16,
             max_reorder: 16,
             max_frame_num: 16,
+            gaps_have_poc: false,
             long_term: LongTermLimit::Unknown,
+            first_field: None,
             has_prev: false,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
@@ -157,6 +282,7 @@ impl Dpb {
         self.max_num_ref_frames = (sps.max_num_ref_frames as usize).max(1);
         self.max_reorder = sps.max_reorder_frames();
         self.max_frame_num = sps.max_frame_num();
+        self.gaps_have_poc = sps.pic_order_cnt_type != 0;
     }
 
     pub fn max_frames(&self) -> usize {
@@ -167,7 +293,8 @@ impl Dpb {
         &self.pictures
     }
 
-    /// Reference pictures (short- and long-term) currently in the DPB.
+    /// Pictures of which anything is marked as a reference (short- or
+    /// long-term).
     pub fn references(&self) -> impl Iterator<Item = &DpbPicture> {
         self.pictures.iter().filter(|p| p.is_reference())
     }
@@ -189,6 +316,7 @@ impl Dpb {
     pub fn clear(&mut self) {
         self.pictures.clear();
         self.long_term = LongTermLimit::Unknown;
+        self.first_field = None;
         self.has_prev = false;
         self.prev_poc_msb = 0;
         self.prev_poc_lsb = 0;
@@ -228,11 +356,6 @@ impl Dpb {
         sps: &Sps,
         sh: &SliceHeader,
     ) -> Result<(CurrentPicture, Vec<DpbPicture>)> {
-        if sh.field_pic_flag {
-            return Err(PlayerError::UnsupportedCodec(
-                "H.264 field pictures (PAFF) are not supported".into(),
-            ));
-        }
         self.configure(sps);
         let mut output = Vec::new();
         let max_frame_num = sps.max_frame_num();
@@ -242,24 +365,45 @@ impl Dpb {
                 sh.frame_num
             )));
         }
+        let waited = self.first_field.take();
+        let first = waited.filter(|first| self.is_completed_by(first, sh));
+        if waited.is_some() && first.is_none() {
+            // That field stays alone.
+            output.extend(self.bump());
+        }
         if sh.is_idr() {
             self.has_prev = true;
-        } else if self.has_prev
+        } else if first.is_none()
+            && self.has_prev
             && sh.frame_num != self.prev_ref_frame_num
             && sh.frame_num != (self.prev_ref_frame_num + 1) % max_frame_num
         {
-            output.extend(self.fill_frame_num_gap(sps, sh.frame_num));
+            output.extend(self.fill_frame_num_gap(sps, sh)?);
         }
-        let cur = self.compute_poc(sps, sh)?;
+        let mut cur = self.compute_poc(sps, sh)?;
+        cur.first = first.map(|first| first.id);
         self.has_prev = true;
         Ok((cur, output))
+    }
+
+    /// Whether the picture that begins makes a frame with the field before
+    /// it (a complementary field pair, 3.36 and 3.37).
+    fn is_completed_by(&self, first: &FirstField, sh: &SliceHeader) -> bool {
+        let part = Part::of(sh);
+        let frame = self.pictures.iter().rfind(|p| p.id == first.id);
+        part != Part::Whole
+            && part == first.part.other()
+            && first.is_reference == (sh.nal_ref_idc != 0)
+            && (first.is_idr || !sh.is_idr())
+            && !sh.has_mmco5()
+            && frame.is_some_and(|p| p.frame_num == sh.frame_num)
     }
 
     /// Decoding begins at a picture that needs others (an SEI recovery point
     /// on a P picture): `id`, a surface with anything on it, stands in for
     /// all of them. Call after [`Self::begin_picture`]; it is never shown.
     pub fn stand_in(&mut self, id: u32, cur: &CurrentPicture) {
-        let before = |poc: i32| poc.saturating_sub(2);
+        let before = cur.poc().saturating_sub(2);
         self.pictures.push(DpbPicture {
             id,
             pts_secs: f64::NAN,
@@ -268,27 +412,43 @@ impl Dpb {
                 .checked_sub(1)
                 .unwrap_or(self.max_frame_num - 1),
             long_term_frame_idx: 0,
-            top_field_order_cnt: before(cur.top_field_order_cnt),
-            bottom_field_order_cnt: before(cur.bottom_field_order_cnt),
-            reference: Reference::ShortTerm,
+            top_field_order_cnt: before,
+            bottom_field_order_cnt: before,
+            fields: [Reference::ShortTerm; 2],
+            there: Part::Whole,
+            part: Part::Whole,
             needed_for_output: false,
             non_existing: false,
         });
     }
 
     /// 8.2.5.2: infer "non-existing" short-term frames for skipped frame_num values.
-    fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) -> Vec<DpbPicture> {
+    fn fill_frame_num_gap(&mut self, sps: &Sps, sh: &SliceHeader) -> Result<Vec<DpbPicture>> {
         let max_frame_num = sps.max_frame_num();
         let mut output = Vec::new();
         let mut unused = (self.prev_ref_frame_num + 1) % max_frame_num;
         let mut guard = 0;
-        while unused != frame_num && guard < max_frame_num {
+        while unused != sh.frame_num && guard < max_frame_num {
             guard += 1;
-            let offset = if self.prev_frame_num > unused {
-                self.prev_frame_num_offset
-                    .saturating_add(max_frame_num as i32)
-            } else {
-                self.prev_frame_num_offset
+            // (With type 0 nobody knows when they would have been shown.)
+            let inferred = match sps.pic_order_cnt_type {
+                0 => CurrentPicture {
+                    frame_num_offset: self.prev_frame_num_offset,
+                    ..Default::default()
+                },
+                _ => self.compute_poc(
+                    sps,
+                    &SliceHeader {
+                        nal_unit_type: super::h264::NAL_SLICE,
+                        nal_ref_idc: 1,
+                        frame_num: unused,
+                        field_pic_flag: false,
+                        bottom_field_flag: false,
+                        delta_pic_order_cnt: [0; 2],
+                        dec_ref_pic_marking: Default::default(),
+                        ..sh.clone()
+                    },
+                )?,
             };
             self.sliding_window(unused);
             self.pictures
@@ -298,27 +458,32 @@ impl Dpb {
                 pts_secs: 0.0,
                 frame_num: unused,
                 long_term_frame_idx: 0,
-                top_field_order_cnt: 0,
-                bottom_field_order_cnt: 0,
-                reference: Reference::ShortTerm,
+                top_field_order_cnt: inferred.top_field_order_cnt,
+                bottom_field_order_cnt: inferred.bottom_field_order_cnt,
+                fields: [Reference::ShortTerm; 2],
+                there: Part::Whole,
+                part: Part::Whole,
                 needed_for_output: false,
                 non_existing: true,
             });
             output.extend(self.bump());
-            self.prev_frame_num_offset = offset;
+            self.prev_frame_num_offset = inferred.frame_num_offset;
             self.prev_frame_num = unused;
             self.prev_ref_frame_num = unused;
             self.prev_has_mmco5 = false;
             unused = (unused + 1) % max_frame_num;
         }
-        output
+        Ok(output)
     }
 
-    /// 8.2.1: TopFieldOrderCnt / BottomFieldOrderCnt of the current frame.
+    /// 8.2.1: TopFieldOrderCnt / BottomFieldOrderCnt of the current picture.
     fn compute_poc(&self, sps: &Sps, sh: &SliceHeader) -> Result<CurrentPicture> {
         let idr = sh.is_idr();
+        let part = Part::of(sh);
         let max_frame_num = sps.max_frame_num() as i32;
         let mut cur = CurrentPicture {
+            part,
+            first: None,
             frame_num: sh.frame_num,
             is_idr: idr,
             nal_ref_idc: sh.nal_ref_idc,
@@ -366,6 +531,7 @@ impl Dpb {
                 };
                 cur.pic_order_cnt_msb = to_i32(msb)?;
                 cur.top_field_order_cnt = to_i32(msb + lsb)?;
+                // (Said for frames only.)
                 cur.bottom_field_order_cnt = to_i32(
                     i64::from(cur.top_field_order_cnt) + i64::from(sh.delta_pic_order_cnt_bottom),
                 )?;
@@ -401,6 +567,7 @@ impl Dpb {
                 }
                 let top = expected + i64::from(sh.delta_pic_order_cnt[0]);
                 cur.top_field_order_cnt = to_i32(top)?;
+                // (The second difference is said for frames only.)
                 cur.bottom_field_order_cnt = to_i32(
                     top + i64::from(sps.offset_for_top_to_bottom_field)
                         + i64::from(sh.delta_pic_order_cnt[1]),
@@ -424,51 +591,60 @@ impl Dpb {
         Ok(cur)
     }
 
-    fn short_term_refs(&self) -> impl Iterator<Item = &DpbPicture> {
+    /// The frames a list of the current picture is made of: for a frame those
+    /// marked so as a whole, for a field those with any field marked so.
+    fn marked(&self, cur: &CurrentPicture, how: Reference) -> Vec<DpbPicture> {
         self.pictures
             .iter()
-            .filter(|p| p.reference == Reference::ShortTerm)
+            .filter(|p| match cur.part {
+                Part::Whole => p.reference() == how,
+                _ => p.has(how),
+            })
+            .cloned()
+            .collect()
     }
 
-    fn long_term_refs(&self) -> impl Iterator<Item = &DpbPicture> {
-        self.pictures
-            .iter()
-            .filter(|p| p.reference == Reference::LongTerm)
-    }
-
-    /// Initial RefPicList0/1 (8.2.4.2.1 / 8.2.4.2.3), before truncation.
+    /// Initial RefPicList0/1 (8.2.4.2), before truncation.
     pub fn initial_ref_lists(
         &self,
         cur: &CurrentPicture,
         sh: &SliceHeader,
     ) -> [Vec<DpbPicture>; 2] {
-        let mut long: Vec<DpbPicture> = self.long_term_refs().cloned().collect();
+        let mut long = self.marked(cur, Reference::LongTerm);
         long.sort_by_key(|p| p.long_term_frame_idx);
+        let mut short = self.marked(cur, Reference::ShortTerm);
+        // In a field picture the fields of these frames take turns.
+        let list = |short: Vec<DpbPicture>| -> Vec<DpbPicture> {
+            if cur.part == Part::Whole {
+                return short.into_iter().chain(long.iter().cloned()).collect();
+            }
+            let mut fields = by_turns(&short, Reference::ShortTerm, cur.part);
+            fields.extend(by_turns(&long, Reference::LongTerm, cur.part));
+            fields
+        };
         if sh.slice_type.is_p() {
-            let mut short: Vec<DpbPicture> = self.short_term_refs().cloned().collect();
-            short.sort_by_key(|p| std::cmp::Reverse(p.pic_num(cur.frame_num, self.max_frame_num)));
-            short.extend(long);
-            [short, Vec::new()]
+            short.sort_by_key(|p| {
+                std::cmp::Reverse(p.frame_num_wrap(cur.frame_num, self.max_frame_num))
+            });
+            [list(short), Vec::new()]
         } else if sh.slice_type.is_b() {
-            let poc = cur.poc();
-            let mut before: Vec<DpbPicture> = self
-                .short_term_refs()
-                .filter(|p| !p.non_existing && p.poc() < poc)
-                .cloned()
-                .collect();
-            before.sort_by_key(|p| std::cmp::Reverse(p.poc()));
-            let mut after: Vec<DpbPicture> = self
-                .short_term_refs()
-                .filter(|p| !p.non_existing && p.poc() > poc)
-                .cloned()
-                .collect();
-            after.sort_by_key(|p| p.poc());
-            let mut l0 = before.clone();
-            l0.extend(after.iter().cloned());
-            l0.extend(long.iter().cloned());
-            let mut l1 = after;
-            l1.extend(before);
-            l1.extend(long);
+            // (With type 0 nobody knows when those that do not exist would
+            // have been shown.)
+            short.retain(|p| !p.non_existing || self.gaps_have_poc);
+            let now = i64::from(cur.poc());
+            // A field may have the count of the one before it in its frame.
+            let field = i64::from(cur.part != Part::Whole);
+            short.sort_by_key(|p| {
+                let poc = i64::from(p.poc());
+                let before = poc < now + field;
+                (!before, if before { -poc } else { poc })
+            });
+            let l0 = list(short.clone());
+            short.sort_by_key(|p| {
+                let poc = i64::from(p.poc());
+                (poc <= now, if poc <= now { -poc } else { poc })
+            });
+            let mut l1 = list(short);
             if l1.len() > 1
                 && l0.len() == l1.len()
                 && l0.iter().zip(&l1).all(|(a, b)| a.same_ref(b))
@@ -516,70 +692,79 @@ impl Dpb {
         Ok(out)
     }
 
+    /// PicNum or LongTermPicNum (8.2.4.1) of a picture, or of the field that
+    /// is meant, if it is marked so.
+    fn number(&self, cur: &CurrentPicture, p: &DpbPicture, how: Reference) -> Option<i64> {
+        if how == Reference::None || p.reference() != how {
+            return None;
+        }
+        let frame = match how {
+            Reference::LongTerm => i64::from(p.long_term_frame_idx),
+            _ => p.frame_num_wrap(cur.frame_num, self.max_frame_num),
+        };
+        Some(match cur.part {
+            Part::Whole => frame,
+            _ => 2 * frame + i64::from(p.part == cur.part),
+        })
+    }
+
+    /// Where the reference with that number is, and which part of it that is.
+    fn find(&self, cur: &CurrentPicture, how: Reference, number: i64) -> Option<(usize, Part)> {
+        let parts: &[Part] = match cur.part {
+            Part::Whole => &[Part::Whole],
+            _ => &[Part::Top, Part::Bottom],
+        };
+        self.pictures.iter().enumerate().find_map(|(i, p)| {
+            let part = parts
+                .iter()
+                .find(|part| self.number(cur, &p.part(**part), how) == Some(number))?;
+            Some((i, *part))
+        })
+    }
+
     fn modify_list(
         &self,
         list: &mut Vec<Option<DpbPicture>>,
         n: usize,
         cur: &CurrentPicture,
-        mods: &[super::h264::RefPicListModification],
+        mods: &[RefPicListModification],
     ) -> Result<()> {
-        let max_pic_num = self.max_frame_num as i64;
-        let curr_pic_num = cur.frame_num as i64;
-        let mut pred = curr_pic_num;
+        let max_pic_num = match cur.part {
+            Part::Whole => i64::from(self.max_frame_num),
+            _ => 2 * i64::from(self.max_frame_num),
+        };
+        let mut pred = cur.pic_num();
         for (ref_idx, m) in mods.iter().enumerate() {
             if ref_idx >= n {
                 return Err(err(
                     "more ref_pic_list_modification operations than active references",
                 ));
             }
-            let target: Option<DpbPicture>;
-            let is_dup: Box<dyn Fn(&DpbPicture) -> bool>;
-            match m.idc {
+            let (how, number) = match m.idc {
                 0 | 1 => {
-                    let abs_diff = m.value as i64 + 1;
+                    let abs_diff = i64::from(m.value) + 1;
                     if abs_diff > max_pic_num {
                         return Err(err("abs_diff_pic_num out of range"));
                     }
-                    let mut no_wrap = if m.idc == 0 {
-                        pred - abs_diff
-                    } else {
-                        pred + abs_diff
-                    };
-                    if no_wrap < 0 {
-                        no_wrap += max_pic_num;
-                    } else if no_wrap >= max_pic_num {
-                        no_wrap -= max_pic_num;
+                    pred += if m.idc == 0 { -abs_diff } else { abs_diff };
+                    if pred < 0 {
+                        pred += max_pic_num;
+                    } else if pred >= max_pic_num {
+                        pred -= max_pic_num;
                     }
-                    pred = no_wrap;
-                    let pic_num = if no_wrap > curr_pic_num {
-                        no_wrap - max_pic_num
-                    } else {
-                        no_wrap
-                    } as i32;
-                    let (cf, mf) = (cur.frame_num, self.max_frame_num);
-                    target = self
-                        .short_term_refs()
-                        .find(|p| p.pic_num(cf, mf) == pic_num)
-                        .cloned();
-                    is_dup = Box::new(move |p: &DpbPicture| {
-                        p.reference == Reference::ShortTerm && p.pic_num(cf, mf) == pic_num
-                    });
+                    let wrapped = pred > cur.pic_num();
+                    let number = pred - if wrapped { max_pic_num } else { 0 };
+                    (Reference::ShortTerm, number)
                 }
-                _ => {
-                    let lt = m.value;
-                    target = self
-                        .long_term_refs()
-                        .find(|p| p.long_term_frame_idx == lt)
-                        .cloned();
-                    is_dup = Box::new(move |p: &DpbPicture| {
-                        p.reference == Reference::LongTerm && p.long_term_frame_idx == lt
-                    });
-                }
-            }
+                _ => (Reference::LongTerm, i64::from(m.value)),
+            };
+            let found = self.find(cur, how, number);
+            let target = found.map(|(i, part)| self.pictures[i].part(part));
             list.insert(ref_idx, target);
             let mut kept: Vec<Option<DpbPicture>> = list[..=ref_idx].to_vec();
             for e in &list[ref_idx + 1..] {
-                if !matches!(e, Some(p) if is_dup(p)) {
+                let again = e.as_ref().and_then(|p| self.number(cur, p, how)) == Some(number);
+                if !again {
                     kept.push(e.clone());
                 }
             }
@@ -590,37 +775,43 @@ impl Dpb {
     }
 
     /// 8.2.5.3: drop the short-term frame with the smallest FrameNumWrap
-    /// while the reference count is at the limit.
+    /// while the reference count is at the limit. (A frame with a field of
+    /// either kind counts for both.)
     fn sliding_window(&mut self, curr_frame_num: u32) {
         loop {
-            let refs = self.pictures.iter().filter(|p| p.is_reference()).count();
-            if refs < self.max_num_ref_frames {
+            let count = |how| self.pictures.iter().filter(|p| p.has(how)).count();
+            let refs = count(Reference::ShortTerm) + count(Reference::LongTerm);
+            if refs < self.max_num_ref_frames || !self.drop_oldest(curr_frame_num) {
                 return;
             }
-            let mf = self.max_frame_num;
-            let oldest = self
-                .pictures
-                .iter_mut()
-                .filter(|p| p.reference == Reference::ShortTerm)
-                .min_by_key(|p| p.pic_num(curr_frame_num, mf));
-            match oldest {
-                Some(p) => p.reference = Reference::None,
-                None => {
-                    // Only long-term frames are left (a stream whose MMCOs
-                    // overfill the DPB): drop the lowest index so the
-                    // reference set stays within max_num_ref_frames.
-                    let lowest = self
-                        .pictures
-                        .iter_mut()
-                        .filter(|p| p.reference == Reference::LongTerm)
-                        .min_by_key(|p| p.long_term_frame_idx);
-                    match lowest {
-                        Some(p) => p.reference = Reference::None,
-                        None => return,
-                    }
-                }
-            }
         }
+    }
+
+    /// The oldest reference is one no longer; false if there is none.
+    fn drop_oldest(&mut self, curr_frame_num: u32) -> bool {
+        let mf = self.max_frame_num;
+        let oldest = self
+            .pictures
+            .iter_mut()
+            .filter(|p| p.has(Reference::ShortTerm))
+            .min_by_key(|p| p.frame_num_wrap(curr_frame_num, mf));
+        if let Some(p) = oldest {
+            p.mark(Part::Whole, Reference::None);
+            return true;
+        }
+        // Only long-term frames are left (a stream whose MMCOs overfill the
+        // DPB): drop the lowest index so the reference set stays within
+        // max_num_ref_frames.
+        let lowest = self
+            .pictures
+            .iter_mut()
+            .filter(|p| p.has(Reference::LongTerm))
+            .min_by_key(|p| p.long_term_frame_idx);
+        match lowest {
+            Some(p) => p.mark(Part::Whole, Reference::None),
+            None => return false,
+        }
+        true
     }
 
     /// Whether `idx` is a long-term frame index the DPB currently allows
@@ -634,70 +825,60 @@ impl Dpb {
         }
     }
 
-    /// 8.2.5.4: adaptive memory control. Returns true when the current
-    /// picture was marked long-term (mmco 6).
-    fn apply_mmcos(&mut self, cur: &CurrentPicture) -> Option<u32> {
-        let curr_pic_num = cur.frame_num as i32;
-        let mf = self.max_frame_num;
+    /// A long-term index goes to a new picture: nothing keeps it but the
+    /// frame that picture is a field of.
+    fn free_long_term_idx(&mut self, idx: u32, but: Option<usize>) {
+        for (i, p) in self.pictures.iter_mut().enumerate() {
+            if Some(i) != but && p.long_term_frame_idx == idx {
+                p.unmark(Reference::LongTerm);
+            }
+        }
+    }
+
+    /// 8.2.5.4: adaptive memory control. Returns the long-term index of the
+    /// current picture (mmco 6). `first`: where the other field of its frame
+    /// is.
+    fn apply_mmcos(&mut self, cur: &CurrentPicture, first: Option<usize>) -> Option<u32> {
+        let field = cur.part != Part::Whole;
         let mut current_long_term = None;
         for m in &cur.marking.mmcos {
+            let short = cur.pic_num() - (i64::from(m.difference_of_pic_nums_minus1) + 1);
             match m.op {
                 1 => {
-                    let pic_num_x =
-                        i64::from(curr_pic_num) - (i64::from(m.difference_of_pic_nums_minus1) + 1);
-                    for p in &mut self.pictures {
-                        if p.reference == Reference::ShortTerm
-                            && i64::from(p.pic_num(cur.frame_num, mf)) == pic_num_x
-                        {
-                            p.reference = Reference::None;
-                        }
+                    if let Some((i, part)) = self.find(cur, Reference::ShortTerm, short) {
+                        self.pictures[i].mark(part, Reference::None);
                     }
                 }
                 2 => {
-                    for p in &mut self.pictures {
-                        if p.reference == Reference::LongTerm
-                            && p.long_term_frame_idx == m.long_term_pic_num
-                        {
-                            p.reference = Reference::None;
-                        }
+                    let number = i64::from(m.long_term_pic_num);
+                    if let Some((i, part)) = self.find(cur, Reference::LongTerm, number) {
+                        self.pictures[i].mark(part, Reference::None);
                     }
                 }
                 3 => {
-                    if !self.long_term_idx_allowed(m.long_term_frame_idx) {
+                    let idx = m.long_term_frame_idx;
+                    if !self.long_term_idx_allowed(idx) {
                         continue;
                     }
-                    let pic_num_x =
-                        i64::from(curr_pic_num) - (i64::from(m.difference_of_pic_nums_minus1) + 1);
-                    for p in &mut self.pictures {
-                        if p.reference == Reference::LongTerm
-                            && p.long_term_frame_idx == m.long_term_frame_idx
-                        {
-                            p.reference = Reference::None;
-                        }
-                    }
-                    for p in &mut self.pictures {
-                        if p.reference == Reference::ShortTerm
-                            && i64::from(p.pic_num(cur.frame_num, mf)) == pic_num_x
-                        {
-                            p.reference = Reference::LongTerm;
-                            p.long_term_frame_idx = m.long_term_frame_idx;
-                        }
+                    let found = self.find(cur, Reference::ShortTerm, short);
+                    self.free_long_term_idx(idx, found.map(|(i, _)| i).filter(|_| field));
+                    if let Some((i, part)) = found {
+                        self.pictures[i].mark(part, Reference::LongTerm);
+                        self.pictures[i].long_term_frame_idx = idx;
                     }
                 }
                 4 => {
                     let max = m.max_long_term_frame_idx_plus1.checked_sub(1);
                     self.long_term = max.map_or(LongTermLimit::None, LongTermLimit::UpTo);
                     for p in &mut self.pictures {
-                        if p.reference == Reference::LongTerm
-                            && max.is_none_or(|max| p.long_term_frame_idx > max)
-                        {
-                            p.reference = Reference::None;
+                        if max.is_none_or(|max| p.long_term_frame_idx > max) {
+                            p.unmark(Reference::LongTerm);
                         }
                     }
                 }
                 5 => {
                     for p in &mut self.pictures {
-                        p.reference = Reference::None;
+                        p.mark(Part::Whole, Reference::None);
                     }
                     self.long_term = LongTermLimit::None;
                     current_long_term = None;
@@ -706,13 +887,7 @@ impl Dpb {
                     if !self.long_term_idx_allowed(m.long_term_frame_idx) {
                         continue;
                     }
-                    for p in &mut self.pictures {
-                        if p.reference == Reference::LongTerm
-                            && p.long_term_frame_idx == m.long_term_frame_idx
-                        {
-                            p.reference = Reference::None;
-                        }
-                    }
+                    self.free_long_term_idx(m.long_term_frame_idx, first);
                     current_long_term = Some(m.long_term_frame_idx);
                 }
                 _ => {}
@@ -722,8 +897,10 @@ impl Dpb {
     }
 
     /// Finish the current picture: reference marking, storage in the DPB
-    /// under `id`, and the bumping output process. Returns the pictures to
-    /// display now, in presentation order.
+    /// under `id` (that of the first field, for a second one), and the
+    /// bumping output process. Returns the pictures to display now, in
+    /// presentation order; a frame whose second field may still come waits
+    /// for the next picture.
     pub fn end_picture(
         &mut self,
         mut cur: CurrentPicture,
@@ -734,8 +911,12 @@ impl Dpb {
         let mmco5 = cur.has_mmco5();
         let mut reference = Reference::None;
         let mut long_term_frame_idx = 0;
+        // Where the first field of its frame is.
+        let first = cur
+            .first
+            .and_then(|id| self.pictures.iter().rposition(|p| p.id == id));
 
-        if cur.is_idr || mmco5 {
+        if (cur.is_idr || mmco5) && first.is_none() {
             // C.4.4: prior pictures are output (no_output_of_prior_pics_flag
             // is ignored so nothing decoded is lost) and the DPB emptied.
             output.extend(self.drain_output());
@@ -751,17 +932,24 @@ impl Dpb {
                     self.long_term = LongTermLimit::None;
                 }
             } else if cur.marking.adaptive_ref_pic_marking_mode_flag {
-                match self.apply_mmcos(&cur) {
+                match self.apply_mmcos(&cur, first) {
                     Some(idx) => {
                         reference = Reference::LongTerm;
                         long_term_frame_idx = idx;
                     }
                     None => reference = Reference::ShortTerm,
                 }
-                // Keep the stream within max_num_ref_frames even if its MMCOs do not.
-                self.sliding_window(cur.frame_num);
+                // Keep the stream within max_num_ref_frames even if its MMCOs
+                // do not. (A second field has a place where the first has one.)
+                let placed = first.is_some_and(|i| self.pictures[i].is_reference());
+                while self.references().count() + usize::from(!placed) > self.max_num_ref_frames
+                    && self.drop_oldest(cur.frame_num)
+                {}
             } else {
-                self.sliding_window(cur.frame_num);
+                let placed = first.is_some_and(|i| self.pictures[i].has(Reference::ShortTerm));
+                if !placed {
+                    self.sliding_window(cur.frame_num);
+                }
                 reference = Reference::ShortTerm;
             }
         }
@@ -776,7 +964,10 @@ impl Dpb {
         if cur.is_reference() {
             if mmco5 {
                 self.prev_poc_msb = 0;
-                self.prev_poc_lsb = cur.top_field_order_cnt;
+                self.prev_poc_lsb = match cur.part {
+                    Part::Bottom => 0,
+                    _ => cur.top_field_order_cnt,
+                };
                 self.prev_ref_frame_num = 0;
             } else {
                 self.prev_poc_msb = cur.pic_order_cnt_msb;
@@ -789,20 +980,48 @@ impl Dpb {
         self.prev_has_mmco5 = mmco5;
         self.has_prev = true;
 
+        if let Some(frame) = first.map(|i| &mut self.pictures[i]) {
+            frame.there = Part::Whole;
+            frame.mark(cur.part, reference);
+            if reference == Reference::LongTerm {
+                frame.long_term_frame_idx = long_term_frame_idx;
+            }
+            match cur.part {
+                Part::Bottom => frame.bottom_field_order_cnt = cur.bottom_field_order_cnt,
+                _ => frame.top_field_order_cnt = cur.top_field_order_cnt,
+            }
+            self.pictures
+                .retain(|p| p.is_reference() || p.needed_for_output);
+            output.extend(self.bump());
+            return output;
+        }
         self.pictures
             .retain(|p| p.is_reference() || p.needed_for_output);
-        self.pictures.push(DpbPicture {
+        let mut picture = DpbPicture {
             id,
             pts_secs,
             frame_num: if mmco5 { 0 } else { cur.frame_num },
             long_term_frame_idx,
             top_field_order_cnt: cur.top_field_order_cnt,
             bottom_field_order_cnt: cur.bottom_field_order_cnt,
-            reference,
+            fields: [Reference::None; 2],
+            there: cur.part,
+            part: Part::Whole,
             needed_for_output: true,
             non_existing: false,
-        });
-        output.extend(self.bump());
+        };
+        picture.mark(cur.part, reference);
+        self.pictures.push(picture);
+        if cur.part == Part::Whole {
+            output.extend(self.bump());
+        } else {
+            self.first_field = Some(FirstField {
+                id,
+                part: cur.part,
+                is_reference: cur.is_reference(),
+                is_idr: cur.is_idr,
+            });
+        }
         output
     }
 
@@ -832,6 +1051,28 @@ impl Dpb {
             }
         }
         output
+    }
+}
+
+/// 8.2.4.2.5: the fields of `frames` that are marked `how`, one of the parity
+/// of the current field and one of the other by turns, each in the order of
+/// its frames; what is left of one parity at the end.
+fn by_turns(frames: &[DpbPicture], how: Reference, current: Part) -> Vec<DpbPicture> {
+    let of = |part: Part| {
+        frames
+            .iter()
+            .map(move |p| p.part(part))
+            .filter(move |p| p.reference() == how)
+    };
+    let (mut same, mut other) = (of(current), of(current.other()));
+    let mut out = Vec::new();
+    loop {
+        let (a, b) = (same.next(), other.next());
+        if a.is_none() && b.is_none() {
+            return out;
+        }
+        out.extend(a);
+        out.extend(b);
     }
 }
 
@@ -1038,7 +1279,7 @@ mod tests {
             assert!(dpb.references().count() <= 3, "picture {i}");
             assert!(dpb
                 .references()
-                .all(|p| p.reference == Reference::ShortTerm));
+                .all(|p| p.reference() == Reference::ShortTerm));
         }
     }
 
@@ -1094,7 +1335,7 @@ mod tests {
         decode(&mut dpb, &s, &sh, 1);
         let mut refs: Vec<(u32, Reference, u32)> = dpb
             .references()
-            .map(|p| (p.id, p.reference, p.long_term_frame_idx))
+            .map(|p| (p.id, p.reference(), p.long_term_frame_idx))
             .collect();
         refs.sort();
         assert_eq!(
@@ -1140,6 +1381,188 @@ mod tests {
             last = cur.poc();
             assert_eq!(out, vec![i]);
         }
+    }
+
+    /// The fields of an interlaced stream, the top one first unless said.
+    fn field(ty: SliceType, idr: bool, ref_idc: u8, frame_num: u32, poc_lsb: u32) -> SliceHeader {
+        SliceHeader {
+            field_pic_flag: true,
+            bottom_field_flag: poc_lsb % 2 == 1,
+            num_ref_idx_l0_active_minus1: 7,
+            num_ref_idx_l1_active_minus1: 7,
+            ..slice(ty, idr, ref_idc, frame_num, poc_lsb)
+        }
+    }
+
+    fn interlaced(max_refs: u32, reorder: u32) -> Sps {
+        Sps {
+            frame_mbs_only_flag: false,
+            ..sps(0, max_refs, Some(reorder))
+        }
+    }
+
+    /// What the entries of a list are: ids, and "T" or "B" for a field.
+    fn told(list: &[Option<DpbPicture>]) -> String {
+        let one = |p: &DpbPicture| match p.part {
+            Part::Whole => format!("{}", p.id),
+            Part::Top => format!("{}T", p.id),
+            Part::Bottom => format!("{}B", p.id),
+        };
+        let list: Vec<String> = list.iter().flatten().map(one).collect();
+        list.join(" ")
+    }
+
+    #[test]
+    fn two_fields_are_one_picture() {
+        let s = interlaced(2, 0);
+        let mut dpb = Dpb::new();
+        let (cur, out) = decode(&mut dpb, &s, &field(SliceType::I, true, 3, 0, 0), 10);
+        assert_eq!((cur.part, cur.first), (Part::Top, None));
+        assert!(out.is_empty(), "its other field is still to come");
+        // That one is made from the first.
+        let sh = field(SliceType::P, false, 3, 0, 1);
+        let (cur, out) = dpb.begin_picture(&s, &sh).unwrap();
+        assert_eq!((cur.part, cur.first), (Part::Bottom, Some(10)));
+        assert!(out.is_empty());
+        assert_eq!(told(&dpb.ref_pic_lists(&cur, &sh).unwrap()[0]), "10T");
+        let out = dpb.end_picture(cur, 10, 0.5);
+        let [frame] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(
+            (frame.id, frame.there, frame.pts_secs),
+            (10, Part::Whole, 10.0)
+        );
+        assert_eq!((frame.poc(), frame.bottom_field_order_cnt), (0, 1));
+        assert_eq!(frame.reference(), Reference::ShortTerm);
+        // Both together are a reference of the next frame.
+        let sh = slice(SliceType::P, false, 3, 1, 2);
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        assert_eq!(told(&dpb.ref_pic_lists(&cur, &sh).unwrap()[0]), "10");
+    }
+
+    /// The last picture of a list is the oldest; the field of its own frame
+    /// comes among the others as its frame does.
+    #[test]
+    fn fields_take_turns_in_the_lists() {
+        let s = interlaced(3, 2);
+        let mut dpb = Dpb::new();
+        for n in 0..3 {
+            let kind = if n == 0 { SliceType::I } else { SliceType::P };
+            decode(&mut dpb, &s, &field(kind, n == 0, 3, n, 4 * n), n);
+            decode(
+                &mut dpb,
+                &s,
+                &field(SliceType::P, false, 3, n, 4 * n + 1),
+                n,
+            );
+        }
+        let sh = field(SliceType::P, false, 3, 3, 12);
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        let [list, _] = dpb.ref_pic_lists(&cur, &sh).unwrap();
+        assert_eq!(told(&list), "2T 2B 1T 1B 0T 0B");
+        dpb.end_picture(cur, 3, 3.0);
+        // (The oldest of them made room.)
+        let mut sh = field(SliceType::P, false, 3, 3, 13);
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        let [list, _] = dpb.ref_pic_lists(&cur, &sh).unwrap();
+        assert_eq!(told(&list), "2B 3T 1B 2T 1T");
+        // By number: CurrPicNum is 7, 7 - 3 the other parity of frame 2.
+        sh.ref_pic_list_modification_flag[0] = true;
+        sh.ref_pic_list_modifications[0] = vec![RefPicListModification { idc: 0, value: 2 }];
+        let [list, _] = dpb.ref_pic_lists(&cur, &sh).unwrap();
+        assert_eq!(told(&list), "2T 2B 3T 1B 1T");
+        dpb.end_picture(cur, 3, 3.0);
+        // Between two others, as they are shown: what comes before it first.
+        let sh = field(SliceType::B, false, 0, 4, 10);
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        let lists = dpb.ref_pic_lists(&cur, &sh).unwrap();
+        assert_eq!(told(&lists[0]), "2T 2B 1T 1B 3T 3B");
+        assert_eq!(told(&lists[1]), "3T 3B 2T 2B 1T 1B");
+    }
+
+    #[test]
+    fn a_field_whose_other_one_never_comes_stays_alone() {
+        let s = interlaced(4, 0);
+        let mut dpb = Dpb::new();
+        decode(&mut dpb, &s, &field(SliceType::I, true, 3, 0, 0), 0);
+        decode(&mut dpb, &s, &field(SliceType::P, false, 3, 0, 1), 0);
+        decode(&mut dpb, &s, &field(SliceType::P, false, 3, 1, 4), 1);
+        // The next one is a top field again.
+        let sh = field(SliceType::P, false, 3, 2, 8);
+        let (cur, out) = dpb.begin_picture(&s, &sh).unwrap();
+        assert_eq!(cur.first, None);
+        let [alone] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!((alone.id, alone.there, alone.poc()), (1, Part::Top, 4));
+        assert_eq!(told(&dpb.ref_pic_lists(&cur, &sh).unwrap()[0]), "1T 0B 0T");
+        dpb.end_picture(cur, 2, 2.0);
+        // One that nobody needs is no second field of one that is kept.
+        let sh = field(SliceType::P, false, 0, 2, 9);
+        assert_eq!(dpb.begin_picture(&s, &sh).unwrap().0.first, None);
+        // Whole frames are made from whole frames.
+        let sh = slice(SliceType::P, false, 3, 3, 12);
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        assert_eq!(told(&dpb.ref_pic_lists(&cur, &sh).unwrap()[0]), "0");
+    }
+
+    /// Marks for one field leave the other one as it is.
+    #[test]
+    fn a_mark_is_for_one_field() {
+        let s = interlaced(3, 0);
+        let mut dpb = Dpb::new();
+        decode(&mut dpb, &s, &field(SliceType::I, true, 3, 0, 0), 0);
+        decode(&mut dpb, &s, &field(SliceType::P, false, 3, 0, 1), 0);
+        let marks = |sh: SliceHeader, mmcos: Vec<Mmco>| SliceHeader {
+            dec_ref_pic_marking: DecRefPicMarking {
+                adaptive_ref_pic_marking_mode_flag: true,
+                mmcos,
+                ..Default::default()
+            },
+            ..sh
+        };
+        let op = |op: u32| Mmco {
+            op,
+            ..Default::default()
+        };
+        // CurrPicNum is 3: the top field of frame 0 (its own parity) is 1.
+        let sh = marks(
+            field(SliceType::P, false, 3, 1, 4),
+            vec![Mmco {
+                difference_of_pic_nums_minus1: 1,
+                ..op(1)
+            }],
+        );
+        decode(&mut dpb, &s, &sh, 1);
+        let fields = |dpb: &Dpb| dpb.pictures().iter().map(|p| p.fields).collect::<Vec<_>>();
+        use Reference::{LongTerm, None, ShortTerm};
+        assert_eq!(fields(&dpb), [[None, ShortTerm], [ShortTerm, None]]);
+        // The second field: that other one, and itself, are kept for long.
+        let sh = marks(
+            field(SliceType::P, false, 3, 1, 5),
+            vec![
+                Mmco {
+                    max_long_term_frame_idx_plus1: 2,
+                    ..op(4)
+                },
+                Mmco {
+                    difference_of_pic_nums_minus1: 1,
+                    long_term_frame_idx: 1,
+                    ..op(3)
+                },
+                Mmco {
+                    long_term_frame_idx: 0,
+                    ..op(6)
+                },
+            ],
+        );
+        decode(&mut dpb, &s, &sh, 1);
+        assert_eq!(fields(&dpb), [[None, LongTerm], [ShortTerm, LongTerm]]);
+        // Those kept for long come last, by their index.
+        let sh = field(SliceType::P, false, 3, 2, 9);
+        let (cur, _) = dpb.begin_picture(&s, &sh).unwrap();
+        assert_eq!(told(&dpb.ref_pic_lists(&cur, &sh).unwrap()[0]), "1T 1B 0B");
     }
 
     #[test]
@@ -1189,6 +1612,8 @@ mod tests {
                         rng.below(16) as u32
                     };
                     let mut sh = slice(ty, idr, rng.below(4) as u8, frame_num, rng.edge());
+                    sh.field_pic_flag = rng.below(2) == 0;
+                    sh.bottom_field_flag = rng.below(2) == 0;
                     sh.delta_pic_order_cnt = [rng.edge() as i32, rng.edge() as i32];
                     sh.delta_pic_order_cnt_bottom = rng.edge() as i32;
                     sh.num_ref_idx_l0_active_minus1 = rng.below(32) as u32;
@@ -1221,7 +1646,8 @@ mod tests {
                     }
                     if let Ok((cur, _)) = dpb.begin_picture(&s, &sh) {
                         let _ = dpb.ref_pic_lists(&cur, &sh);
-                        let _ = dpb.end_picture(cur, i, f64::from(i));
+                        let id = cur.first.unwrap_or(i);
+                        let _ = dpb.end_picture(cur, id, f64::from(i));
                     }
                     assert!(
                         dpb.pictures().len() <= 40,
@@ -1252,11 +1678,16 @@ mod tests {
             sh
         };
         decode(&mut dpb, &s, &long_term(0, 6), 1);
-        let kept: Vec<_> = dpb.references().map(|p| (p.id, p.reference)).collect();
+        let kept: Vec<_> = dpb.references().map(|p| (p.id, p.reference())).collect();
         assert_eq!(kept, [(0, Reference::ShortTerm), (1, Reference::LongTerm)]);
         // No more of them than the stream has references for.
         decode(&mut dpb, &s, &long_term(3, 7), 2);
-        assert_eq!(dpb.long_term_refs().count(), 1);
+        let long = |dpb: &Dpb| {
+            dpb.references()
+                .filter(|p| p.reference() == Reference::LongTerm)
+                .count()
+        };
+        assert_eq!(long(&dpb), 1);
         for i in 0..20 {
             decode(&mut dpb, &s, &long_term(i % 3, 8 + i % 8), 3 + i);
             assert!(dpb.references().count() <= 3);
@@ -1264,7 +1695,7 @@ mod tests {
         // From an IDR on it is known that there are none.
         decode(&mut dpb, &s, &slice(SliceType::I, true, 3, 0, 0), 40);
         decode(&mut dpb, &s, &long_term(0, 1), 41);
-        assert_eq!(dpb.long_term_refs().count(), 0);
+        assert_eq!(long(&dpb), 0);
     }
 
     /// A start at a recovery point on a P picture: something stands in for

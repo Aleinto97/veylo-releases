@@ -1026,7 +1026,7 @@ mod tests {
     #[test]
     fn full_trace_channel_counts_drops_without_blocking() {
         let path = temp_trace("burst.jsonl");
-        let sink = TraceSink::open(&path, "sw-h264 (openh264)").expect("open");
+        let sink = TraceSink::open(&path, "sw-h264 (veylo)").expect("open");
         let start = Instant::now();
         for i in 0..50_000u32 {
             sink.emit(TraceKind::Deliver, f64::from(i), 1.0, 0.0, 0, 0);

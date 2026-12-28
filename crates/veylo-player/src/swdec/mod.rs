@@ -1,15 +1,16 @@
-//! Runtime-loaded software video decoders: the fallback when VA-API is
-//! absent, does not support a codec / profile (AV1 on older GPUs, H.264
-//! High 10, ...) or fails mid-stream.
+//! Software video decoders: the fallback when the hardware is absent, does
+//! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
+//! fails mid-stream.
 //!
-//! Every backend is a system C library opened with `libloading` at run
-//! time, so the build needs no C headers and the binary does not link
-//! them. FFmpeg's libavcodec comes first for HEVC and H.264 (fastest, and
-//! the only one with 10-bit H.264), with libde265 and OpenH264 behind it.
-//! VP9 goes through libavcodec's native decoder first (bit-exact with
-//! libvpx and faster), with libvpx as the fallback; AV1 goes through
-//! dav1d with libavcodec as the fallback. A library that is not installed only disables its
-//! backend ([`probe_software`] lists the codecs left usable).
+//! H.264 is decoded by our own code ([`h264`]), on every system. The others
+//! are system C libraries opened with `libloading` at run time, so the build
+//! needs no C headers and the binary does not link them. FFmpeg's libavcodec
+//! comes first for HEVC (fastest), with libde265 behind it. VP9 goes through
+//! libavcodec's native decoder first (bit-exact with libvpx and faster), with
+//! libvpx as the fallback; AV1 goes through dav1d with libavcodec as the
+//! fallback. H.264 of a kind no film has (4:2:2, 4:4:4, slice groups) goes to
+//! libavcodec too. A library that is not installed only disables its backend
+//! ([`probe_software`] lists the codecs left usable).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -19,8 +20,8 @@
 
 mod dav1d;
 mod de265;
+pub(crate) mod h264;
 mod libavcodec;
-mod openh264;
 mod vpx;
 
 use libloading::Library;
@@ -33,8 +34,8 @@ use crate::{
 
 pub use dav1d::Dav1dDecoder;
 pub use de265::De265Decoder;
+pub use h264::H264Decoder;
 pub use libavcodec::LibavcodecDecoder;
-pub use openh264::OpenH264Decoder;
 pub use vpx::VpxDecoder;
 
 /// Create a software decoder for `track`.
@@ -45,12 +46,9 @@ pub use vpx::VpxDecoder;
 pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     crate::hwdec::check_dolby_vision(track)?;
     let backends: &[Opener] = match track.codec {
-        #[cfg(target_os = "macos")]
-        VideoCodec::H264 => &[open_libavcodec, open_videotoolbox, open_openh264],
+        VideoCodec::H264 => &[open_h264, open_h264_library],
         #[cfg(target_os = "macos")]
         VideoCodec::Hevc => &[open_libavcodec, open_videotoolbox, open_de265],
-        #[cfg(not(target_os = "macos"))]
-        VideoCodec::H264 => &[open_libavcodec, open_openh264],
         #[cfg(not(target_os = "macos"))]
         VideoCodec::Hevc => &[open_libavcodec, open_de265],
         // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
@@ -68,15 +66,12 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     open_first(track, backends)
 }
 
-/// Codecs whose software library loads on this machine, out of `"h264"`,
-/// `"hevc"`, `"vp9"` and `"av1"`.
+/// Codecs with a software decoder on this machine, out of `"h264"` (ours),
+/// `"hevc"`, `"vp9"` and `"av1"` (libraries, where they load).
 pub fn probe_software() -> Vec<&'static str> {
     // macOS brings its own (`open_videotoolbox`).
     let system = cfg!(target_os = "macos");
-    let mut codecs = Vec::new();
-    if system || libavcodec::supports(&VideoCodec::H264) || openh264::available() {
-        codecs.push("h264");
-    }
+    let mut codecs = vec!["h264"];
     if system || libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
         codecs.push("hevc");
     }
@@ -89,15 +84,10 @@ pub fn probe_software() -> Vec<&'static str> {
     codecs
 }
 
-/// The [`probe_software`] codecs that decode 10-bit pictures here too:
-/// H.264 High 10 needs libavcodec (OpenH264 is 8-bit only); libde265,
-/// libvpx, dav1d and libavcodec take 10-bit HEVC, VP9 and AV1.
+/// The [`probe_software`] codecs that decode 10-bit pictures here too: all of
+/// them, as ours, libde265, libvpx, dav1d and libavcodec do.
 pub fn probe_software_10bit() -> Vec<&'static str> {
-    let mut codecs = probe_software();
-    if !libavcodec::supports(&VideoCodec::H264) {
-        codecs.retain(|c| *c != "h264");
-    }
-    codecs
+    probe_software()
 }
 
 /// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
@@ -122,8 +112,17 @@ fn open_videotoolbox(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(decoder))
 }
 
-fn open_openh264(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(OpenH264Decoder::new(track)?))
+/// Our own.
+fn open_h264(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(H264Decoder::new(track)?))
+}
+
+/// A library for the H.264 that ours does not decode.
+fn open_h264_library(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    #[cfg(target_os = "macos")]
+    return open_first(track, &[open_libavcodec, open_videotoolbox]);
+    #[cfg(not(target_os = "macos"))]
+    open_libavcodec(track)
 }
 
 fn open_de265(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
@@ -2050,41 +2049,6 @@ mod tests {
     }
 
     #[test]
-    fn live_h264_openh264() {
-        if !live("OpenH264", openh264::available(), "libx264") {
-            return;
-        }
-        let mut files = TempFiles(Vec::new());
-        // High profile with B-frames exercises reordering and the flush.
-        let clip = make_clip(
-            &[
-                "-c:v",
-                "libx264",
-                "-profile:v",
-                "high",
-                "-bf",
-                "2",
-                "-g",
-                "15",
-            ],
-            "yuv420p",
-            1.0,
-            &mut files,
-        )
-        .expect("encode H.264");
-        assert!(
-            !clip.track.extra_data.is_empty(),
-            "MKV H.264 should carry avcC"
-        );
-        check_clip(
-            &clip,
-            open_openh264,
-            "sw-h264 (openh264)",
-            PixelFormat::Nv12,
-        );
-    }
-
-    #[test]
     fn live_hevc_de265_8bit() {
         if !live("libde265", de265::available(), "libx265") {
             return;
@@ -2415,6 +2379,24 @@ mod tests {
     ];
 
     #[test]
+    fn live_pre_roll_our_h264() {
+        if !live("our H.264", true, "libx264") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| H264Decoder::new(t);
+        // (Of the 120 pictures of the clip.)
+        let skipped = |d: &H264Decoder| 120 - d.pictures_made();
+        check_pre_roll("ours", X264_PYRAMID, "yuv420p", open, skipped, true);
+        let fields = [
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            "interlaced=1:bframes=3:b-pyramid=normal:ref=4:keyint=60:min-keyint=60:scenecut=0",
+        ];
+        check_pre_roll("ours, pairs", &fields, "yuv420p", open, skipped, true);
+    }
+
+    #[test]
     fn live_pre_roll_libavcodec_h264() {
         if !lavc(VideoCodec::H264, "libx264") {
             return;
@@ -2462,17 +2444,6 @@ mod tests {
             skipped,
             true,
         );
-    }
-
-    #[test]
-    fn live_pre_roll_openh264() {
-        if !live("OpenH264", openh264::available(), "libx264") {
-            return;
-        }
-        let open = |t: &VideoTrackInfo| OpenH264Decoder::new(t);
-        let skipped = |d: &OpenH264Decoder| d.skipped_decodes;
-        let args = [X264_PYRAMID, &["-profile:v", "high"]].concat();
-        check_pre_roll("openh264", &args, "yuv420p", open, skipped, true);
     }
 
     #[test]
@@ -2600,34 +2571,129 @@ mod tests {
         ]
     }
 
+    /// The decoders of H.264, ours and the library behind it, if it is there.
+    fn h264_openers() -> Vec<(Opener, &'static str)> {
+        let library = libavcodec::supports(&VideoCodec::H264);
+        let library = library.then_some((open_libavcodec as Opener, "sw-h264 (libavcodec)"));
+        std::iter::once((open_h264 as Opener, "sw-h264 (veylo)"))
+            .chain(library)
+            .collect()
+    }
+
     #[test]
-    fn live_h264_libavcodec_8bit() {
-        if !lavc(VideoCodec::H264, "libx264") {
+    fn live_h264_8bit() {
+        if !live("H.264", true, "libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
         let mut args = x264_args();
         args.extend(["-profile:v", "high"]);
         let clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-h264 (libavcodec)",
-            PixelFormat::Nv12,
-        );
-        // open_software prefers libavcodec for H.264.
-        assert_eq!(
-            open_software(&clip.track).unwrap().name(),
-            "sw-h264 (libavcodec)"
-        );
+        for (open, name) in h264_openers() {
+            check_clip(&clip, open, name, PixelFormat::Nv12);
+        }
+        let first = open_software(&clip.track).unwrap();
+        assert_eq!(first.name(), "sw-h264 (veylo)");
+    }
+
+    /// Whatever a stream makes use of, our pictures are FFmpeg's to the bit.
+    #[test]
+    fn live_our_h264_is_exact() {
+        if !live("our H.264", true, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        for (pix_fmt, params) in [
+            (
+                "yuv420p",
+                "8x8dct=1:bframes=3:b-pyramid=normal:ref=4:weightp=2:direct=spatial:partitions=all",
+            ),
+            (
+                "yuv420p",
+                "cabac=0:8x8dct=1:bframes=2:ref=3:direct=temporal:partitions=all:slices=3",
+            ),
+            (
+                "yuv420p",
+                "bframes=2:constrained-intra=1:cqm=jvt:deblock=-2,3:chroma-qp-offset=5",
+            ),
+            (
+                "yuv420p",
+                "interlaced=1:8x8dct=1:bframes=3:b-pyramid=normal:ref=4:direct=temporal:partitions=all",
+            ),
+            (
+                "yuv420p",
+                "interlaced=1:cabac=0:bframes=2:ref=2:direct=spatial:constrained-intra=1",
+            ),
+            ("yuv420p", "keyint=1:qp=2"),
+            ("yuv420p", "crf=45:bframes=8"),
+            ("yuv420p10le", "8x8dct=1:bframes=3:ref=4:partitions=all"),
+            ("yuv420p10le", "interlaced=1:cabac=0:bframes=2:ref=3"),
+        ] {
+            let args = ["-c:v", "libx264", "-x264-params", params];
+            let Some(clip) = make_clip(&args, pix_fmt, 0.5, &mut files) else {
+                skip(&format!("this libx264 does not encode {pix_fmt} {params}"));
+                continue;
+            };
+            let high = pix_fmt.contains("10");
+            let format = if high {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            };
+            check_clip(&clip, open_h264, "sw-h264 (veylo)", format);
+            let mut dec = open_h264(&clip.track).unwrap();
+            let frames = decode_all(dec.as_mut(), &clip.packets);
+            for (i, (frame, (y, uv))) in frames.iter().zip(&clip.reference).enumerate() {
+                assert!(
+                    *frame.y_plane == y[..] && *frame.uv_plane == uv[..],
+                    "{pix_fmt} {params}: picture {i}"
+                );
+            }
+        }
+    }
+
+    /// A stream without a whole picture after the first one: each mends a
+    /// part of it. A jump into it shows nothing until all of it is mended,
+    /// and what is right from then on.
+    #[test]
+    fn live_our_h264_begins_where_a_picture_is_mended_bit_by_bit() {
+        if !live("our H.264", true, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        // A round is 12 pictures long, of those others are made from.
+        for (params, round) in [
+            ("intra-refresh=1:keyint=12:bframes=0", 12),
+            ("intra-refresh=1:keyint=12:bframes=2", 36),
+        ] {
+            let args = ["-c:v", "libx264", "-x264-params", params];
+            let clip = make_clip(&args, "yuv420p", 2.0, &mut files).expect("encode H.264");
+            let mut dec = H264Decoder::new(&clip.track).unwrap();
+            let full = decode_all(&mut dec, &clip.packets);
+            assert_eq!(full.len(), clip.packets.len());
+            let mut shown = 0;
+            for from in 1..clip.packets.len() - 2 * round.min(12) {
+                dec.reset().unwrap();
+                let after = decode_all(&mut dec, &clip.packets[from..]);
+                for frame in &after {
+                    let whole = full.iter().find(|f| f.pts_secs == frame.pts_secs);
+                    assert!(whole == Some(frame), "{params}: {} s", frame.pts_secs);
+                }
+                // (The next round begins within one of them.)
+                let waited = full.len() - from - after.len();
+                assert!(waited <= 2 * round, "{params} from {from}: {waited}");
+                shown += after.len();
+            }
+            assert!(shown > 100, "{params}: {shown}");
+        }
     }
 
     /// The test picture inside a larger one whose border the stream hides:
     /// it comes out alone, without the hidden columns on its left that
     /// libavcodec keeps when it is not told otherwise.
     #[test]
-    fn live_h264_libavcodec_cropped_on_the_left() {
-        if !lavc(VideoCodec::H264, "libx264") {
+    fn live_h264_cropped_on_the_left() {
+        if !live("H.264", true, "libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2639,18 +2705,15 @@ mod tests {
             "h264_metadata=crop_left=2:crop_right=14:crop_top=4:crop_bottom=8",
         ]);
         let clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-h264 (libavcodec)",
-            PixelFormat::Nv12,
-        );
+        for (open, name) in h264_openers() {
+            check_clip(&clip, open, name, PixelFormat::Nv12);
+        }
     }
 
     /// A stream that does not say how far its pictures are reordered: the
     /// first ones are not lost while the decoder finds out.
     #[test]
-    fn live_h264_libavcodec_unsaid_reordering_loses_no_picture() {
+    fn live_h264_unsaid_reordering_loses_no_picture() {
         /// A Main profile SPS (progressive, POC type 0) without its VUI.
         fn without_vui(nal: &[u8]) -> Vec<u8> {
             let rbsp = bitstream::rbsp_from_ebsp(&nal[1..]);
@@ -2682,7 +2745,7 @@ mod tests {
             out
         }
 
-        if !lavc(VideoCodec::H264, "libx264") {
+        if !live("H.264", true, "libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2709,17 +2772,14 @@ mod tests {
             }
         }
         clip.track.extra_data = avcc;
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-h264 (libavcodec)",
-            PixelFormat::Nv12,
-        );
+        for (open, name) in h264_openers() {
+            check_clip(&clip, open, name, PixelFormat::Nv12);
+        }
     }
 
     #[test]
-    fn live_h264_libavcodec_10bit() {
-        if !lavc(VideoCodec::H264, "libx264") {
+    fn live_h264_10bit() {
+        if !live("H.264", true, "libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2729,12 +2789,9 @@ mod tests {
             skip("this ffmpeg's libx264 cannot encode 10-bit");
             return;
         };
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-h264 (libavcodec)",
-            PixelFormat::P010,
-        );
+        for (open, name) in h264_openers() {
+            check_clip(&clip, open, name, PixelFormat::P010);
+        }
     }
 
     #[test]
@@ -2816,40 +2873,46 @@ mod tests {
         );
     }
 
-    /// OpenH264 takes every stream and says nothing where it can do nothing
-    /// with one: it is not opened for those.
+    /// H.264 of a kind ours has not is told before the film begins where the
+    /// container says it, and goes to a library in the middle of it otherwise.
     #[test]
-    fn openh264_is_not_opened_for_what_it_cannot_decode() {
-        if !openh264::available() {
-            skip("libopenh264 is not installed");
+    fn h264_of_another_kind_goes_to_a_library() {
+        if !live("our H.264", true, "libx264") {
             return;
         }
+        let library = libavcodec::supports(&VideoCodec::H264);
         let mut files = TempFiles(Vec::new());
-        for (args, pix_fmt, fine) in [
-            (&["-c:v", "libx264"][..], "yuv420p", true),
-            (&["-c:v", "libx264"], "yuv420p10le", false),
-            (&["-c:v", "libx264"], "yuv422p", false),
-            (
-                &["-c:v", "libx264", "-x264-params", "interlaced=1"],
-                "yuv420p",
-                false,
-            ),
-        ] {
-            let Some(clip) = make_clip(args, pix_fmt, 0.2, &mut files) else {
+        for (pix_fmt, ours) in [("yuv420p", true), ("yuv422p", false), ("yuv444p", false)] {
+            let args = ["-c:v", "libx264", "-bf", "0"];
+            let Some(clip) = make_clip(&args, pix_fmt, 0.5, &mut files) else {
                 skip("this libx264 does not encode it");
                 continue;
             };
-            let opened = open_openh264(&clip.track);
-            assert_eq!(opened.is_ok(), fine, "{pix_fmt} {args:?}");
+            let opened = open_h264(&clip.track);
+            assert_eq!(opened.is_ok(), ours, "{pix_fmt}");
+            assert_eq!(
+                open_software(&clip.track).is_ok(),
+                ours || library,
+                "{pix_fmt}"
+            );
             // Without a record the first keyframe tells.
             let mut track = clip.track.clone();
             let sets = bitstream::TrackUnits::of(&track).unwrap().annexb(|_| true);
             track.extra_data.clear();
-            let mut first = clip.packets[0].clone();
-            first.data = [sets, bitstream::avcc_to_annexb(&first.data, 4).unwrap()].concat();
-            let decoded = open_openh264(&track).unwrap().decode(&first);
-            let refused = matches!(decoded, Err(PlayerError::UnsupportedCodec(_)));
-            assert_eq!(refused, !fine, "in band: {pix_fmt} {args:?}");
+            let mut packets = clip.packets.clone();
+            for p in &mut packets {
+                p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();
+            }
+            packets[0].data = [sets, packets[0].data.clone()].concat();
+            let mut dec = open_h264(&track).unwrap();
+            if ours || library {
+                let frames = decode_all(dec.as_mut(), &packets);
+                assert_eq!(frames.len(), packets.len(), "{pix_fmt}");
+                assert_eq!(dec.name() == "sw-h264 (veylo)", ours, "{pix_fmt}");
+            } else {
+                let refused = dec.decode(&packets[0]);
+                assert!(matches!(refused, Err(PlayerError::UnsupportedCodec(_))));
+            }
         }
     }
 
@@ -2988,16 +3051,7 @@ mod tests {
     /// `hvcC` record belongs, and packets like them.
     #[test]
     fn live_annexb_parameter_sets_in_place_of_the_record() {
-        type Open = (Opener, &'static str, bool);
-        let h264: [Open; 2] = [
-            (
-                open_libavcodec,
-                "sw-h264 (libavcodec)",
-                libavcodec::supports(&VideoCodec::H264),
-            ),
-            (open_openh264, "sw-h264 (openh264)", openh264::available()),
-        ];
-        let hevc: [Open; 2] = [
+        let hevc: [(Opener, &'static str, bool); 2] = [
             (
                 open_libavcodec,
                 "sw-hevc (libavcodec)",
@@ -3005,7 +3059,11 @@ mod tests {
             ),
             (open_de265, "sw-hevc (libde265)", de265::available()),
         ];
-        for (args, openers) in [(x264_args(), h264), (x265_args(), hevc)] {
+        let hevc = hevc.into_iter().filter(|o| o.2).map(|o| (o.0, o.1));
+        for (args, openers) in [
+            (x264_args(), h264_openers()),
+            (x265_args(), hevc.collect::<Vec<_>>()),
+        ] {
             let mut files = TempFiles(Vec::new());
             let Some(mut clip) = make_clip(&args, "yuv420p", 0.5, &mut files) else {
                 skip("no encoder");
@@ -3018,8 +3076,8 @@ mod tests {
             for p in &mut clip.packets {
                 p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();
             }
-            for (open, name, _) in openers.iter().filter(|o| o.2) {
-                check_clip(&clip, *open, name, PixelFormat::Nv12);
+            for (open, name) in openers {
+                check_clip(&clip, open, name, PixelFormat::Nv12);
             }
         }
     }
@@ -3044,13 +3102,18 @@ mod tests {
 
     /// A seek: reset mid-stream, then decode from a later keyframe on.
     #[test]
-    fn live_libavcodec_reset_and_resume_at_a_keyframe() {
-        if !lavc(VideoCodec::H264, "libx264") {
+    fn live_h264_reset_and_resume_at_a_keyframe() {
+        if !live("H.264", true, "libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
         let clip = make_clip(&x264_args(), "yuv420p", 2.0, &mut files).expect("encode H.264");
-        let mut dec = open_libavcodec(&clip.track).unwrap();
+        for (open, _) in h264_openers() {
+            check_resume(&clip, open(&clip.track).unwrap());
+        }
+    }
+
+    fn check_resume(clip: &Clip, mut dec: Box<dyn VideoDecoder>) {
         let full = decode_all(dec.as_mut(), &clip.packets);
         let key = clip
             .packets

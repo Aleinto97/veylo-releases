@@ -51,6 +51,6 @@ const INIT: [u8; CONTEXTS] = [
 pub(super) fn fresh(slice_qp: i32) -> Contexts {
     INIT.map(|v| {
         let (slope, offset) = (i32::from(v >> 4) * 5 - 45, i32::from(v & 15) * 8 - 16);
-        crate::stills::cabac::first_state(slope, offset, slice_qp)
+        crate::bitstream::cabac::first_state(slope, offset, slice_qp)
     })
 }

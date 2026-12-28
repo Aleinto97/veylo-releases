@@ -4,7 +4,6 @@
 //! processor, so the frames to choose from come the same way on every system and never take the
 //! hardware decoder from the film.
 
-mod cabac;
 mod h264;
 mod hevc;
 mod shelf;

@@ -1,12 +1,20 @@
 //! The arithmetic decoder H.264 (9.3.1.2) and HEVC (9.3.4.3) share.
 
-/// What is read at a time, and how few bits ahead of the 9 it compares with it goes on with: all in
-/// 32 bits, for a television's processor takes three steps for each on wider numbers.
-const STEP: usize = 2;
+use std::hint::select_unpredictable as either;
+
+/// What the bits are kept in: as many as the processor takes at once, for a television's takes three
+/// steps for each on wider numbers.
+#[cfg(target_pointer_width = "64")]
+type Word = u64;
+#[cfg(not(target_pointer_width = "64"))]
+type Word = u32;
+/// How many bytes are read at a time, and how few bits ahead of the 9 it compares with it goes on
+/// with.
+const STEP: usize = size_of::<Word>() / 2;
 const LOW: i32 = 8;
 
 /// A context's state at the start: how far it leans and, in the last bit, to which symbol.
-pub(super) fn first_state(slope: i32, offset: i32, qp: i32) -> u8 {
+pub(crate) fn first_state(slope: i32, offset: i32, qp: i32) -> u8 {
     let pre = (((slope * qp.clamp(0, 51)) >> 4) + offset).clamp(1, 126);
     if pre <= 63 {
         ((63 - pre) << 1) as u8
@@ -38,32 +46,63 @@ const TRANS_LPS: [u8; 64] = [
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-const fn next_tables() -> ([u8; 128], [u8; 128]) {
-    let mut mps = [0u8; 128];
-    let mut lps = [0u8; 128];
+/// What follows from a state, by two bits of the range or by which symbol it was: all of it side by
+/// side, for each bin needs it.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct State {
+    /// The range of the less probable symbol.
+    less: [u8; 4],
+    /// The same made 9 bits wide again, and above those by how many bits it was moved for that.
+    after: [u16; 4],
+    /// The next state after the more probable symbol, and after the less probable one.
+    next: [u8; 2],
+}
+/// (Those from 128 on do not exist: with them no number of 8 bits lies outside.)
+static STATES: [State; 256] = {
+    const NONE: State = State {
+        less: [0; 4],
+        after: [0; 4],
+        next: [0; 2],
+    };
+    let mut states = [NONE; 256];
     let mut s = 0;
     while s < 128 {
-        let state = s >> 1;
-        let m = s & 1;
-        let nm = if state < 62 { state + 1 } else { state };
-        mps[s] = ((nm << 1) | m) as u8;
-        let nl = TRANS_LPS[state] as usize;
-        let m2 = if state == 0 { 1 - m } else { m };
-        lps[s] = ((nl << 1) | m2) as u8;
+        let (state, symbol) = (s >> 1, (s & 1) as u8);
+        let it = &mut states[s];
+        it.less = LPS[state];
+        let mut i = 0;
+        while i < 4 {
+            let range = LPS[state][i] as u16;
+            let shift = range.leading_zeros() as u16 - 7;
+            it.after[i] = (shift << 9) | (range << shift);
+            i += 1;
+        }
+        let more = if state < 62 { state + 1 } else { state };
+        let turned = if state == 0 { 1 - symbol } else { symbol };
+        it.next = [(more as u8) << 1 | symbol, TRANS_LPS[state] << 1 | turned];
         s += 1;
     }
-    (mps, lps)
-}
-/// The next state after the more and after the less probable symbol.
-const NEXT: ([u8; 128], [u8; 128]) = next_tables();
+    states
+};
 
-pub(super) struct Cabac<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct Cabac<'a> {
     data: &'a [u8],
     pos: usize,
-    value: u32,
+    value: Word,
     range: u32,
     /// Bits in `value` below the 9 of the offset register.
     bits: i32,
+}
+
+/// The bytes from `pos` on, and zeros after the last one.
+#[cold]
+#[inline(never)]
+fn last_bytes(data: &[u8], pos: usize) -> Word {
+    (0..STEP).fold(0, |v, i| {
+        (v << 8) | Word::from(data.get(pos + i).copied().unwrap_or(0))
+    })
 }
 
 impl<'a> Cabac<'a> {
@@ -83,12 +122,13 @@ impl<'a> Cabac<'a> {
 
     #[inline(always)]
     fn refill(&mut self) {
-        let next = match self.data.get(self.pos..self.pos + STEP) {
-            Some(b) => b.iter().fold(0, |v, b| (v << 8) | u32::from(*b)),
-            None => (0..STEP).fold(0, |v, i| {
-                let byte = self.data.get(self.pos + i).copied().unwrap_or(0);
-                (v << 8) | u32::from(byte)
-            }),
+        let next = match self
+            .data
+            .get(self.pos..)
+            .and_then(|d| d.first_chunk::<STEP>())
+        {
+            Some(b) => b.iter().fold(0, |v, b| (v << 8) | Word::from(*b)),
+            None => last_bytes(self.data, self.pos),
         };
         self.value = (self.value << (STEP * 8)) | next;
         self.pos += STEP;
@@ -105,25 +145,21 @@ impl<'a> Cabac<'a> {
         if self.bits < LOW {
             self.refill();
         }
-        let s = usize::from(*ctx & 127);
-        let lps = u32::from(LPS[s >> 1][((self.range >> 6) & 3) as usize]);
-        self.range -= lps;
-        let scaled = self.range << self.bits;
-        if self.value < scaled {
-            *ctx = NEXT.0[s];
-            if self.range < 256 {
-                self.range <<= 1;
-                self.bits -= 1;
-            }
-            s & 1 != 0
-        } else {
-            self.value -= scaled;
-            let shift = lps.leading_zeros() - 23;
-            self.range = lps << shift;
-            self.bits -= shift as i32;
-            *ctx = NEXT.1[s];
-            s & 1 == 0
-        }
+        let state = &STATES[usize::from(*ctx)];
+        let step = ((self.range >> 6) & 3) as usize;
+        let mps = self.range - u32::from(state.less[step]);
+        let scaled = Word::from(mps) << self.bits;
+        // Without a branch: which of the two it is cannot be guessed, by the processor either. What
+        // the range becomes is worked out for both meanwhile, for the next one waits for it.
+        let less = self.value >= scaled;
+        let after = u32::from(state.after[step]);
+        let short = u32::from(mps < 256);
+        self.value -= either(less, scaled, 0);
+        self.range = either(less, after & 511, mps << short);
+        self.bits -= either(less, after >> 9, short) as i32;
+        let likely = *ctx & 1 == 1;
+        *ctx = state.next[usize::from(less)];
+        likely != less
     }
 
     #[inline(always)]
@@ -132,11 +168,9 @@ impl<'a> Cabac<'a> {
             self.refill();
         }
         self.bits -= 1;
-        let scaled = self.range << self.bits;
+        let scaled = Word::from(self.range) << self.bits;
         let one = self.value >= scaled;
-        if one {
-            self.value -= scaled;
-        }
+        self.value -= scaled & Word::from(one).wrapping_neg();
         one
     }
 
@@ -150,7 +184,7 @@ impl<'a> Cabac<'a> {
             self.refill();
         }
         self.range -= 2;
-        let scaled = self.range << self.bits;
+        let scaled = Word::from(self.range) << self.bits;
         if self.value >= scaled {
             return true;
         }

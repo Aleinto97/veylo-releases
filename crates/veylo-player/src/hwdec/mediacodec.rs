@@ -343,6 +343,9 @@ fn fits(c: &AndroidDecoder, w: u32, h: u32) -> bool {
 /// do not say they take such a picture (its size, 10 bits). Pictures of the
 /// 4K class are far too much for software: where the device has hardware for
 /// the codec there is only that. Never `.secure` or `goldfish`.
+///
+/// 10-bit H.264 is only for those that say they take it: the others show
+/// garbage for it or nothing at all, and the player has a decoder of its own.
 fn candidate_names(
     codecs: &[AndroidDecoder],
     emulator: bool,
@@ -355,6 +358,15 @@ fn candidate_names(
         c.mime.eq_ignore_ascii_case(kind.mime()) && !is_secure(&c.name) && !is_goldfish(&c.name)
     };
     let usable = |c: &&AndroidDecoder| ours(c) && fits(c, width, height);
+    if kind == Kind::H264 && ten_bit {
+        let mut names: Vec<&AndroidDecoder> = codecs
+            .iter()
+            .filter(usable)
+            .filter(|c| c.supports_10bit && !(c.hardware && emulator))
+            .collect();
+        names.sort_by_key(|c| !c.hardware);
+        return names.into_iter().map(|c| c.name.clone()).collect();
+    }
     fn push(names: &mut Vec<String>, name: &str) {
         if !names.iter().any(|n| n == name) {
             names.push(name.to_owned());
@@ -1974,6 +1986,7 @@ impl MediaCodecDecoder {
         // guess the mode and open twice when the guess is wrong. A refusal
         // then fails the first decodes, which the engine answers with the
         // software decoder.
+        dec.refuse_without(&dec.candidates())?;
         Ok(dec)
     }
 
@@ -2117,11 +2130,26 @@ impl MediaCodecDecoder {
             return vec![None];
         };
         let (w, h) = (self.track.width, self.track.height);
-        candidate_names(&c.codecs, c.emulator, self.kind, self.ten_bit, w, h)
+        let ten_bit = match self.kind {
+            // (By its parameter sets alone.)
+            Kind::H264 => self.csd.as_ref().is_some_and(|c| c.ten_bit),
+            _ => self.ten_bit,
+        };
+        candidate_names(&c.codecs, c.emulator, self.kind, ten_bit, w, h)
             .into_iter()
             .filter(|n| !self.software_only || is_android_software(n))
             .map(Some)
             .collect()
+    }
+
+    /// A stream that no decoder of the device takes is for the player's own.
+    fn refuse_without(&self, names: &[Option<String>]) -> Result<()> {
+        if self.kind == Kind::H264 && !self.software_only && names.is_empty() {
+            return Err(PlayerError::UnsupportedCodec(
+                "no decoder of this device takes 10-bit H.264".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The device's decoder took the stream and gives errors instead of
@@ -2143,6 +2171,7 @@ impl MediaCodecDecoder {
     fn open_codec(&mut self) -> Result<()> {
         self.direct.single_layer = None;
         let names = self.candidates();
+        self.refuse_without(&names)?;
         let surface = self.surface_mode;
         let mut last = hwdec(format!("no MediaCodec decoder for {}", self.kind.mime()));
         for (i, names) in runs(&names).enumerate() {
@@ -4146,6 +4175,16 @@ mod tests {
                 "c2.qti.hevc.decoder"
             ]
         );
+        // 10-bit H.264: nothing here says it takes that, though one takes 8.
+        let of = |codecs: &[AndroidDecoder], emulator: bool, ten: bool| {
+            candidate_names(codecs, emulator, Kind::H264, ten, 1920, 1080)
+        };
+        assert_eq!(of(&codecs, false, false)[0], "c2.qti.avc.decoder");
+        assert!(of(&codecs, false, true).is_empty());
+        let mut deep = codecs.clone();
+        deep.push(desc("c2.other.avc.decoder", "video/avc", true, true));
+        assert_eq!(of(&deep, false, true), ["c2.other.avc.decoder"]);
+        assert!(of(&deep, true, true).is_empty());
         // Nothing registered for AV1: Android's software names.
         let names = candidate_names(&codecs, false, Kind::Av1, false, 1920, 1080);
         assert_eq!(

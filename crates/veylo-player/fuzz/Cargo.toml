@@ -69,6 +69,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h264_pictures"
+path = "fuzz_targets/h264_pictures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "hevc_stream"
 path = "fuzz_targets/hevc_stream.rs"
 test = false

@@ -1040,17 +1040,7 @@ impl VaapiH264Decoder {
             self.current = Some(PendingPicture {
                 sps: Arc::clone(sps),
                 pps: Arc::clone(pps),
-                cur: CurrentPicture {
-                    frame_num: sh.frame_num,
-                    is_idr: false,
-                    nal_ref_idc: sh.nal_ref_idc,
-                    top_field_order_cnt: 0,
-                    bottom_field_order_cnt: 0,
-                    pic_order_cnt_msb: 0,
-                    pic_order_cnt_lsb: 0,
-                    frame_num_offset: 0,
-                    marking: Default::default(),
-                },
+                cur: CurrentPicture::default(),
                 pts_secs,
                 slices: Vec::new(),
                 skip: true,
@@ -1060,6 +1050,11 @@ impl VaapiH264Decoder {
         frames.extend(self.ensure_session(sps)?);
         if sh.is_idr() || sh.has_mmco5() {
             self.recovery_poc = None;
+        }
+        if sh.field_pic_flag {
+            return Err(PlayerError::UnsupportedCodec(
+                "H.264 field pictures (PAFF) are not supported".into(),
+            ));
         }
         let (cur, out) = self.dpb.begin_picture(sps, sh)?;
         for p in out {
@@ -1162,14 +1157,14 @@ impl VaapiH264Decoder {
     }
 
     fn va_picture(p: &DpbPicture) -> VAPictureH264 {
-        let flags = match p.reference {
+        let flags = match p.reference() {
             Reference::ShortTerm => VA_PICTURE_H264_SHORT_TERM_REFERENCE,
             Reference::LongTerm => VA_PICTURE_H264_LONG_TERM_REFERENCE,
             Reference::None => 0,
         };
         VAPictureH264 {
             picture_id: p.id,
-            frame_idx: if p.reference == Reference::LongTerm {
+            frame_idx: if p.reference() == Reference::LongTerm {
                 p.long_term_frame_idx
             } else {
                 p.frame_num

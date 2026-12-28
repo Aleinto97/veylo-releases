@@ -1,8 +1,12 @@
 //! The bits of a slice, and the coefficients written in variable-length codes (9.2).
 
-use super::macroblock::{Damaged, Done};
 use super::tables::*;
 use std::sync::OnceLock;
+
+/// What a slice says cannot be.
+#[derive(Debug)]
+pub(super) struct Damaged;
+pub(super) type Done<T = ()> = Result<T, Damaged>;
 
 pub(super) struct Bits<'a> {
     data: &'a [u8],

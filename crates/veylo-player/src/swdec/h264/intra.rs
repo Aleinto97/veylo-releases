@@ -1,28 +1,31 @@
-// The prediction of a macroblock and its parts from their neighbours (8.3); part of
-// `macroblock.rs`.
+//! The prediction of a macroblock and its parts from their neighbours (8.3).
 
-impl Slice<'_> {
+use super::frame::{side, Sample};
+use super::slice::{Seen, Slice};
+
+impl<S: Sample> Slice<'_, '_, S> {
     /// A luma part of `n` x `n` samples whose first 4 x 4 block is (`bx`, `by`).
-    fn predict_part(&mut self, bx: usize, by: usize, n: usize, mode: u8) {
+    pub fn predict_part(&mut self, bx: usize, by: usize, n: usize, mode: u8) {
         /// Where the corner stands among the neighbours: the row above goes on from it, the
         /// column to the left goes back from it.
         const O: usize = 8;
-        let stride = self.pic.stride[0];
-        let at = (self.y * 16 + by * 4) * stride + self.x * 16 + bx * 4;
-        let depth = self.pic.depth[0];
-        let plane = &mut self.pic.planes[0];
-        let (left, up) = (bx > 0 || self.left, by > 0 || self.up);
+        let seen = &self.seen;
+        let stride = self.step[0];
+        let at = self.first[0] + by * 4 * stride + bx * 4;
+        let depth = self.maker.depth[0];
+        let plane = &mut self.maker.band.planes[0];
+        let wide = n / 4;
+        let left = bx > 0 || seen.left[by] && seen.left[by + wide - 1];
+        let up = by > 0 || seen.up;
         let corner = match (bx, by) {
-            (0, 0) => self.up_left,
-            (0, _) => self.left,
-            (_, 0) => self.up,
+            (0, _) => seen.corner[by],
+            (_, 0) => seen.up,
             _ => true,
         };
-        let wide = n / 4;
         let right = if bx + wide > 3 {
-            by == 0 && self.up_right
+            by == 0 && seen.up_right
         } else if by == 0 {
-            self.up
+            seen.up
         } else {
             // Made before it, in the order of the blocks.
             matches!((n, bx, by), (8, ..) | (_, 0 | 2, _) | (_, 1, 2))
@@ -31,11 +34,11 @@ impl Slice<'_> {
         if up {
             let above = &plane[at - stride..];
             for (e, v) in e[O + 1..=O + n].iter_mut().zip(above) {
-                *e = i32::from(*v);
+                *e = v.get();
             }
             if right {
                 for (e, v) in e[O + 1 + n..=O + 2 * n].iter_mut().zip(&above[n..]) {
-                    *e = i32::from(*v);
+                    *e = v.get();
                 }
             } else {
                 let last = e[O + n];
@@ -44,11 +47,11 @@ impl Slice<'_> {
         }
         if left {
             for y in 0..n {
-                e[O - 1 - y] = i32::from(plane[at + y * stride - 1]);
+                e[O - 1 - y] = plane[at + y * stride - 1].get();
             }
         }
         if corner {
-            e[O] = i32::from(plane[at - stride - 1]);
+            e[O] = plane[at - stride - 1].get();
         }
         if n == 8 {
             smooth(&mut e, left, up, corner);
@@ -70,14 +73,23 @@ impl Slice<'_> {
         } else {
             0
         };
+        if mode < 3 {
+            // One sample goes on down its column, or along its line, or everywhere.
+            let line: [S; 8] = std::array::from_fn(|x| S::of(e[O + 1 + x]));
+            for (y, row) in plane[at..].chunks_mut(stride).take(n).enumerate() {
+                match mode {
+                    0 => row[..n].copy_from_slice(&line[..n]),
+                    1 => row[..n].fill(S::of(e[O - 1 - y])),
+                    _ => row[..n].fill(S::of(average)),
+                }
+            }
+            return;
+        }
         for y in 0..m {
             let row = &mut plane[at + y as usize * stride..][..n];
             for (x, v) in row.iter_mut().enumerate() {
                 let x = x as isize;
-                *v = match mode {
-                    0 => g(1 + x),
-                    1 => g(-1 - y),
-                    2 => average,
+                *v = S::of(match mode {
                     3 if x == m - 1 && y == m - 1 => three(2 * m - 1, 2 * m, 2 * m),
                     3 => three(x + y + 1, x + y + 2, x + y + 3),
                     4 => three(x - y - 1, x - y, x - y + 1),
@@ -122,43 +134,48 @@ impl Slice<'_> {
                             _ => three(-i - 1, -i - 2, -i - 3),
                         }
                     }
-                } as u16;
+                });
             }
         }
     }
 
     /// The luma of a whole macroblock, or one of its chroma planes. `mode`: 0 down from above, 1
     /// across from the left, 2 the average, 3 a slope.
-    fn predict_whole(&mut self, c: usize, mode: u32) {
-        let n = if c == 0 { 16 } else { 8 };
-        let stride = self.pic.stride[c];
-        let at = self.y * n * stride + self.x * n;
-        let depth = self.pic.depth[usize::from(c > 0)];
+    pub fn predict_whole(&mut self, c: usize, mode: u32) {
+        let Seen {
+            left: rows_beside,
+            up,
+            corner: [up_left, ..],
+            ..
+        } = self.seen;
+        let left = rows_beside == [true; 4];
+        let n = side(c);
+        let (at, stride) = (self.first[c], self.step[c]);
+        let depth = self.maker.depth[usize::from(c > 0)];
         let middle = 1i32 << (depth - 1);
-        let plane = &mut self.pic.planes[c];
+        let plane = &mut self.maker.band.planes[c];
         let (mut above, mut beside) = ([middle; 16], [middle; 16]);
-        if self.up {
+        if up {
             for (a, v) in above[..n].iter_mut().zip(&plane[at - stride..]) {
-                *a = i32::from(*v);
+                *a = v.get();
             }
         }
-        if self.left {
+        if self.around.left {
             for (y, b) in beside[..n].iter_mut().enumerate() {
-                *b = i32::from(plane[at + y * stride - 1]);
+                *b = plane[at + y * stride - 1].get();
             }
         }
         let rows = plane[at..].chunks_mut(stride).take(n);
         match mode {
             0 => {
+                let line = above.map(S::of);
                 for row in rows {
-                    for (v, a) in row.iter_mut().zip(&above[..n]) {
-                        *v = *a as u16;
-                    }
+                    row[..n].copy_from_slice(&line[..n]);
                 }
             }
             1 => {
                 for (row, b) in rows.zip(beside) {
-                    row[..n].fill(b as u16);
+                    row[..n].fill(S::of(b));
                 }
             }
             2 => {
@@ -166,14 +183,15 @@ impl Slice<'_> {
                 let part: usize = if c == 0 { 16 } else { 4 };
                 let shift = part.trailing_zeros();
                 let half = part as i32 / 2;
-                let sum = |edge: &[i32; 16], from: usize| -> i32 {
-                    edge[from..from + part].iter().sum()
-                };
+                let sum =
+                    |edge: &[i32; 16], from: usize| -> i32 { edge[from..from + part].iter().sum() };
                 let mut averages = [[0i32; 4]; 4];
                 for (y, line) in averages[..n / part].iter_mut().enumerate() {
                     for (x, v) in line[..n / part].iter_mut().enumerate() {
-                        let a = self.up.then(|| sum(&above, x * part));
-                        let b = self.left.then(|| sum(&beside, y * part));
+                        let a = up.then(|| sum(&above, x * part));
+                        // (Two rows of blocks of luma are one of chroma.)
+                        let seen = left || c > 0 && rows_beside[2 * y] && rows_beside[2 * y + 1];
+                        let b = seen.then(|| sum(&beside, y * part));
                         // Off the diagonal the nearer edge alone counts.
                         let (a, b) = match (x > 0, y > 0) {
                             (true, false) if a.is_some() => (a, None),
@@ -187,15 +205,19 @@ impl Slice<'_> {
                         };
                     }
                 }
+                let mut line = [S::default(); 16];
                 for (y, row) in rows.enumerate() {
-                    for (x, v) in row[..n].iter_mut().enumerate() {
-                        *v = averages[y / part][x / part] as u16;
+                    if y % part == 0 {
+                        for (four, v) in line.chunks_exact_mut(part).zip(averages[y / part]) {
+                            four.fill(S::of(v));
+                        }
                     }
+                    row[..n].copy_from_slice(&line[..n]);
                 }
             }
             _ => {
-                let corner = if self.up_left {
-                    i32::from(plane[at - stride - 1])
+                let corner = if up_left {
+                    plane[at - stride - 1].get()
                 } else {
                     middle
                 };
@@ -203,7 +225,11 @@ impl Slice<'_> {
                 let lean = |edge: &[i32; 16]| -> i32 {
                     let sum: i32 = (0..half)
                         .map(|k| {
-                            let near = if half > k + 1 { edge[half - 2 - k] } else { corner };
+                            let near = if half > k + 1 {
+                                edge[half - 2 - k]
+                            } else {
+                                corner
+                            };
                             (k as i32 + 1) * (edge[half + k] - near)
                         })
                         .sum();
@@ -220,7 +246,7 @@ impl Slice<'_> {
                     for (x, v) in row[..n].iter_mut().enumerate() {
                         let x = across * (x as i32 + 1 - half as i32);
                         let y = down * (y as i32 + 1 - half as i32);
-                        *v = ((base + x + y) >> 5).clamp(0, top) as u16;
+                        *v = S::of(((base + x + y) >> 5).clamp(0, top));
                     }
                 }
             }

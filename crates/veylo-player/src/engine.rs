@@ -11887,10 +11887,6 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
 
     #[test]
     fn software_engine_plays_a_real_clip() {
-        if !crate::swdec::probe_software().contains(&"h264") {
-            eprintln!("skipping: no OpenH264");
-            return;
-        }
         let Some(path) = test_util::ffmpeg_sample("engine_sw.mkv", &test_util::h264_aac_args())
         else {
             return;

@@ -11,6 +11,7 @@
 //! what holds of it as a stream goes on in [`light`].
 
 pub mod av1;
+pub(crate) mod cabac;
 pub mod dovi_rpu;
 pub mod h264;
 pub mod h264_dpb;

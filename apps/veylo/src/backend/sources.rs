@@ -4107,7 +4107,7 @@ mod unit_tests {
             });
             assert_eq!(decode_path(&big, caps.as_ref()), DecodePath::Unsupported);
         });
-        // Hi10P H.264: no hardware decoder takes it; a 10-bit software one (libavcodec) does.
+        // Hi10P H.264: hardly any chip takes it; our own decoder does.
         let hi10 = named("Film 2025 1080p WEB-DL Hi10P x264 💾 6 GB");
         let avc = named("Film 2025 1080p WEB-DL x264 💾 6 GB");
         let h264 = CodecDecode {
