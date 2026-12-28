@@ -557,7 +557,8 @@ jobs:
           VEYLO_PUBLISH: ${{ needs.plan.outputs.publish == 'true' && '1' || '0' }}
           VEYLO_EXTRA_ASSETS: ${{ runner.temp }}/extra
           NOTES_SHA: ${{ needs.plan.outputs.notes_sha }}
-        run: tools/release.sh "$(git log -1 --format=%B "$NOTES_SHA")"
+        # (Without the lines about who wrote the commit: "What is new" is for viewers.)
+        run: tools/release.sh "$(git log -1 --format=%B "$NOTES_SHA" | sed '/^Co-Authored-By:/d')"
       - if: needs.plan.outputs.publish != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -120,7 +120,8 @@ public class VeyloActivity extends NativeActivity {
     /**
      * The process ends with the activity. The Rust side cannot run a second time in one process
      * (its event loop is made once), and NativeActivity's own onDestroy waits for a Rust side that
-     * is never told to stop: Veylo would hang here. Android starts a fresh process next time.
+     * is never told to stop: Veylo would hang here. Android starts a fresh process next time, or
+     * at once when it only wanted the activity anew (stateNotNeeded in the manifest).
      * After a normal exit everything is saved already; otherwise what still waits is written now.
      * Downloads under way go on at the next start, and an update handed to Android's installer
      * does not need Veylo any more.

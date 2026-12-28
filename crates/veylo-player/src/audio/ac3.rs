@@ -31,6 +31,8 @@
 // lockstep, exactly as the standard's pseudo-code does; indexing reads best.
 #![allow(clippy::needless_range_loop)]
 
+use super::crc::crc16;
+use super::imdct::Imdct;
 use crate::{AudioFrame, Result};
 
 #[path = "ac3_tables.rs"]
@@ -163,37 +165,6 @@ impl<'a> Bits<'a> {
 /// 4 + ceil(log2(words per frame)).
 fn block_start_bits(frame_words: usize) -> usize {
     4 + frame_words.max(1).next_power_of_two().trailing_zeros() as usize
-}
-
-// ---------------------------------------------------------------------------
-// CRC-16 (x^16 + x^15 + x^2 + 1), as used by crc1 / crc2.
-// ---------------------------------------------------------------------------
-
-/// Byte-at-a-time table for [`crc16`] (MSB first, polynomial 0x8005).
-const CRC16_TABLE: [u16; 256] = {
-    let mut table = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = (i as u16) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-fn crc16(data: &[u8]) -> u16 {
-    data.iter().fold(0u16, |crc, &b| {
-        (crc << 8) ^ CRC16_TABLE[usize::from((crc >> 8) as u8 ^ b)]
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -380,121 +351,8 @@ pub(crate) fn ac3_alone(data: &[u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// IMDCT (A/52 section 7.9.4) via an N/4-point complex FFT
+// Window of the inverse transform (A/52 section 7.9.4)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Default)]
-struct Cpx {
-    re: f32,
-    im: f32,
-}
-
-pub(super) struct Imdct {
-    n: usize,
-    tcos: Vec<f32>,
-    tsin: Vec<f32>,
-    rev: Vec<usize>,
-    /// exp(+2*pi*i*k/M) for the M = n/4 point inverse FFT.
-    tw: Vec<Cpx>,
-    z: Vec<Cpx>,
-}
-
-impl Imdct {
-    pub(super) fn new(n: usize) -> Self {
-        let n4 = n / 4;
-        let bits = n4.trailing_zeros();
-        let mut tcos = Vec::with_capacity(n4);
-        let mut tsin = Vec::with_capacity(n4);
-        for i in 0..n4 {
-            let a = 2.0 * std::f64::consts::PI * (i as f64 + 0.125) / n as f64;
-            tcos.push(-a.cos() as f32);
-            tsin.push(-a.sin() as f32);
-        }
-        let rev = (0..n4)
-            .map(|i: usize| i.reverse_bits() >> (usize::BITS - bits))
-            .collect();
-        let tw = (0..n4 / 2)
-            .map(|k| {
-                let a = 2.0 * std::f64::consts::PI * k as f64 / n4 as f64;
-                Cpx {
-                    re: a.cos() as f32,
-                    im: a.sin() as f32,
-                }
-            })
-            .collect();
-        Self {
-            n,
-            tcos,
-            tsin,
-            rev,
-            tw,
-            z: vec![Cpx::default(); n4],
-        }
-    }
-
-    fn fft(&mut self) {
-        let m = self.z.len();
-        let z = &mut self.z;
-        let mut len = 2;
-        while len <= m {
-            let half = len / 2;
-            let step = m / len;
-            for start in (0..m).step_by(len) {
-                for k in 0..half {
-                    let w = self.tw[k * step];
-                    let a = z[start + k];
-                    let b = z[start + k + half];
-                    let t = Cpx {
-                        re: b.re * w.re - b.im * w.im,
-                        im: b.re * w.im + b.im * w.re,
-                    };
-                    z[start + k] = Cpx {
-                        re: a.re + t.re,
-                        im: a.im + t.im,
-                    };
-                    z[start + k + half] = Cpx {
-                        re: a.re - t.re,
-                        im: a.im - t.im,
-                    };
-                }
-            }
-            len <<= 1;
-        }
-    }
-
-    /// Middle half (n/2 samples) of the n-point IMDCT of `input` (n/2
-    /// coefficients): `out[i] = -sum_k X[k] cos(2pi/n (i + n/4 + 1/2 + n/4)(k + 1/2))`.
-    pub(super) fn half(&mut self, input: &[f32], out: &mut [f32]) {
-        let n2 = self.n / 2;
-        let n4 = self.n / 4;
-        let n8 = self.n / 8;
-        for k in 0..n4 {
-            let in1 = input[2 * k];
-            let in2 = input[n2 - 1 - 2 * k];
-            let (c, s) = (self.tcos[k], self.tsin[k]);
-            self.z[self.rev[k]] = Cpx {
-                re: in2 * c - in1 * s,
-                im: in2 * s + in1 * c,
-            };
-        }
-        self.fft();
-        for k in 0..n8 {
-            let (i0, i1) = (n8 - k - 1, n8 + k);
-            let a = self.z[i0];
-            let b = self.z[i1];
-            let r0 = a.im * self.tsin[i0] - a.re * self.tcos[i0];
-            let im1 = a.im * self.tcos[i0] + a.re * self.tsin[i0];
-            let r1 = b.im * self.tsin[i1] - b.re * self.tcos[i1];
-            let im0 = b.im * self.tcos[i1] + b.re * self.tsin[i1];
-            self.z[i0] = Cpx { re: r0, im: im0 };
-            self.z[i1] = Cpx { re: r1, im: im1 };
-        }
-        for (i, c) in self.z.iter().enumerate() {
-            out[2 * i] = c.re;
-            out[2 * i + 1] = c.im;
-        }
-    }
-}
 
 /// Rising half (256 taps) of the 512-point KBD window, alpha = 5 (A/52 7.9.4.1).
 fn kbd_window() -> [f32; 256] {
@@ -2481,7 +2339,7 @@ impl Ac3Decoder {
                 // Orphan dependent substream or another independent program.
                 continue;
             }
-            if crc16(&frame[2..]) != 0 {
+            if crc16(0, &frame[2..]) != 0 {
                 self.warn("syncframe CRC mismatch");
                 out.push(self.conceal(&h));
                 continue;
@@ -2495,7 +2353,7 @@ impl Ac3Decoder {
                 let whole = data.get(pos..pos + dep_h.frame_size);
                 pos += dep_h.frame_size;
                 match whole {
-                    Some(dep) if crc16(&dep[2..]) == 0 => Some((dep, dep_h)),
+                    Some(dep) if crc16(0, &dep[2..]) == 0 => Some((dep, dep_h)),
                     _ => {
                         self.warn("dependent syncframe damaged, left out");
                         None
@@ -2778,28 +2636,6 @@ mod tests {
             (1024, 10),
         ] {
             assert_eq!(block_start_bits(words), 4 + bits, "{words} words");
-        }
-    }
-
-    #[test]
-    fn table_crc16_matches_the_bitwise_definition() {
-        fn bitwise(data: &[u8]) -> u16 {
-            let mut crc: u16 = 0;
-            for &b in data {
-                crc ^= u16::from(b) << 8;
-                for _ in 0..8 {
-                    crc = if crc & 0x8000 != 0 {
-                        (crc << 1) ^ 0x8005
-                    } else {
-                        crc << 1
-                    };
-                }
-            }
-            crc
-        }
-        let data: Vec<u8> = (0..1500u32).map(|i| (i * 31 + i / 7) as u8).collect();
-        for n in [0, 1, 2, 17, 255, 1500] {
-            assert_eq!(crc16(&data[..n]), bitwise(&data[..n]), "len {n}");
         }
     }
     use std::path::{Path, PathBuf};
@@ -3418,37 +3254,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_imdct_matches_definition() {
-        for n in [256usize, 512] {
-            let mut t = Imdct::new(n);
-            let x: Vec<f32> = (0..n / 2)
-                .map(|k| ((k * 7919 % 113) as f32 / 56.0) - 1.0)
-                .collect();
-            let mut fast = vec![0.0f32; n / 2];
-            t.half(&x, &mut fast);
-            for (i, &v) in fast.iter().enumerate() {
-                let m = (n / 4 + i) as f64;
-                let direct: f64 = x
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &xk)| {
-                        f64::from(xk)
-                            * (2.0 * std::f64::consts::PI / n as f64
-                                * (m + 0.5 + n as f64 / 4.0)
-                                * (k as f64 + 0.5))
-                                .cos()
-                    })
-                    .sum();
-                assert!(
-                    (f64::from(v) + direct).abs() < 1e-3,
-                    "n={n} i={i}: {v} vs {}",
-                    -direct
-                );
-            }
-        }
-    }
-
-    #[test]
     fn output_maps_follow_remixer_layouts() {
         assert_eq!(output_map(7, true).0, 6);
         assert_eq!(output_map(7, false).0, 5);
@@ -3562,7 +3367,7 @@ mod tests {
                 }
                 out[i] = byte;
             }
-            let crc = crc16(&out[2..frame_len_bytes - 2]);
+            let crc = crc16(0, &out[2..frame_len_bytes - 2]);
             out[frame_len_bytes - 2] = (crc >> 8) as u8;
             out[frame_len_bytes - 1] = crc as u8;
             out
@@ -3878,7 +3683,7 @@ mod tests {
         let mut combined = Vec::new();
         for (c, d) in core_frames.iter().zip(dep_frames.iter()) {
             let dep = stereo_eac3_to_dependent(d, Some(CHANMAP_LRS_RRS));
-            assert_eq!(crc16(&dep[2..]), 0, "rewritten dependent CRC");
+            assert_eq!(crc16(0, &dep[2..]), 0, "rewritten dependent CRC");
             combined.extend_from_slice(c);
             combined.extend_from_slice(&dep);
         }
