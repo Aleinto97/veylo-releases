@@ -12,8 +12,10 @@
 # Inputs (apps/veylo/android/): AndroidManifest.xml with @VERSION_CODE@, @VERSION_NAME@ and
 # @DEBUGGABLE@; res/ (aapt2 compile); java/**/*.java (plain Java against android.jar: no AndroidX,
 # no Kotlin).
-# Needs: Rust with the aarch64-linux-android / armv7-linux-androideabi / x86_64-linux-android
-# targets, JDK 17 (javac, jar), and an Android SDK (ANDROID_HOME) with
+# Needs: Rust with the aarch64-linux-android / thumbv7neon-linux-androideabi / x86_64-linux-android
+# targets (the second is ARMv7 with the vector unit, which every television with Android 8 has and
+# the NDK's own compiler takes for granted: without it pictures are worked out one number at a
+# time), JDK 17 (javac, jar), and an Android SDK (ANDROID_HOME) with
 #   build-tools  BUILD_TOOLS_VERSION (default: the newest installed; release.yml installs 36.0.0)
 #   platforms    ANDROID_PLATFORM    (default: the newest installed android-NN, at least 34)
 #   NDK          ANDROID_NDK_HOME, else ndk/NDK_VERSION, else the newest installed
@@ -157,7 +159,7 @@ PY
 for v in "$@"; do
     case "$v" in
         arm64) assemble arm64 arm64-v8a aarch64-linux-android aarch64-linux-android veylo-android-arm64.apk release ;;
-        armv7) assemble armv7 armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi veylo-android-armv7.apk release ;;
+        armv7) assemble armv7 armeabi-v7a thumbv7neon-linux-androideabi armv7a-linux-androideabi veylo-android-armv7.apk release ;;
         x86_64-test) assemble x86_64-test x86_64 x86_64-linux-android x86_64-linux-android veylo-android-x86_64-test.apk test ;;
     esac
 done
