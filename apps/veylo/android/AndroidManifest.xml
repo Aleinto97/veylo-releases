@@ -55,11 +55,14 @@
              (onNewIntent). singleTask: there is never a second NativeActivity in the process,
              which the Rust activity glue does not support; a link reaches the running one.
              configChanges names every change it can, so that none of them destroys the activity (and
-             with it the process, see onDestroy) in the middle of a film. -->
+             with it the process, see onDestroy) in the middle of a film. One has no name to give:
+             the system's own look, which a new wallpaper changes. stateNotNeeded has Android start
+             Veylo anew then, where without it the app would be gone. -->
         <activity
             android:name="dev.veylo.nativeapp.VeyloActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:stateNotNeeded="true"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"

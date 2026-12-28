@@ -13,7 +13,8 @@
 # files/last-panic.txt (the test APK is debuggable, so run-as can read it), a screenshot that
 # shows a picture, and the log (tag veylo) free of panics, "Could not ..." start errors and Java
 # load failures. A veylo:// link sent to the running app must not start a second process or crash
-# it, and switching the system's Bold text must not restart it. TV: D-pad presses must not kill it.
+# it, switching the system's Bold text must not restart it, and a change of the system's whole look,
+# which does, must bring it back. TV: D-pad presses must not kill it.
 #
 # Then PLAYBACK, twice: the colour-bar clip with a silent sound (tools/ci/clips/bars-sound.mp4, copied
 # into the app's files; Android gives the headphones' button to who played sound last) opened with the test link veylo://debug-play (honoured by debuggable
@@ -321,5 +322,18 @@ bold=$(adb shell pidof "$pkg" | tr -d '\r' || true)
 adb shell settings delete secure font_weight_adjustment >/dev/null 2>&1 || true
 [ "$bold" = "$pids" ] || fail "switching Bold text restarted Veylo (process $pids, then '${bold:-none}')"
 LOG_ERRORS='panicked at' check_running "Bold text switched"
+# The system's own look changed while Veylo runs, as a new wallpaper does: no manifest can name that,
+# Android destroys the activity and Veylo ends with it (VeyloActivity). It must come back by itself.
+look=com.android.internal.display.cutout.emulation.corner
+if has "$look" "$(adb shell cmd overlay list 2>/dev/null | tr -d '\r' || true)"; then
+    adb shell cmd overlay enable "$look"
+    sleep 15
+    again=$(adb shell pidof "$pkg" | tr -d '\r' || true)
+    echo "the system's look changed: process $pids, then '${again:-none}'"
+    LOG_ERRORS='panicked at' check_running "the system's look changed"
+    adb shell cmd overlay disable "$look" || true
+else
+    echo "::notice::Android $profile: no overlay to change the system's look with; not tested"
+fi
 adb logcat -d >"$out/logcat-$profile.txt" 2>&1 || true
 echo "Android $profile: passed"
