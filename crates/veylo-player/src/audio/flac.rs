@@ -124,7 +124,7 @@ impl<'a> Bits<'a> {
 
 /// The checksum of a header (x^8 + x^2 + x + 1).
 fn crc8(data: &[u8]) -> u8 {
-    let bit = |c: u8, _| c << 1 ^ (c >> 7) * 7;
+    let bit = |c: u8, _| (c << 1) ^ ((c >> 7) * 7);
     data.iter().fold(0, |c, b| (0..8).fold(c ^ b, bit))
 }
 
@@ -421,7 +421,7 @@ fn part<S: Sample>(stereo: Stereo, a: &mut [S], b: &mut [S]) {
         Stereo::MidSide => both.for_each(|(m, s)| {
             // The mean lost its lowest bit, which the difference still has.
             let (sum, apart) = (m.wide() << 1 | s.wide() & 1, s.wide());
-            (*m, *s) = (S::of(sum + apart >> 1), S::of(sum - apart >> 1));
+            (*m, *s) = (S::of((sum + apart) >> 1), S::of((sum - apart) >> 1));
         }),
     }
 }
@@ -656,7 +656,7 @@ mod tests {
                 channels[0]
                     .iter()
                     .zip(&channels[1])
-                    .map(|(l, r)| l + r >> 1)
+                    .map(|(l, r)| (l + r) >> 1)
             };
             let (samples, more) = match (stereo, i) {
                 (Stereo::LeftSide | Stereo::MidSide, 1) | (Stereo::SideRight, 0) => {

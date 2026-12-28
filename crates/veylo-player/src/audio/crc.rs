@@ -47,7 +47,7 @@ mod tests {
                 })
             })
         };
-        let data: Vec<u8> = (0..100u32).map(|i| (i * i * 37 >> 3) as u8).collect();
+        let data: Vec<u8> = (0..100u32).map(|i| ((i * i * 37) >> 3) as u8).collect();
         for n in 0..data.len() {
             assert_eq!(crc16(0, &data[..n]), bit_by_bit(&data[..n]), "{n} bytes");
             let (one, two) = data.split_at(n);

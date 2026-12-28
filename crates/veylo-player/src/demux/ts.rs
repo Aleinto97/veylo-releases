@@ -852,65 +852,15 @@ pub fn parse_adts_header(b: &[u8]) -> Option<AudioFrameHeader> {
 
 /// Parses an MPEG-1/2/2.5 audio (Layer I/II/III) frame header.
 pub(crate) fn parse_mpeg_audio_header(b: &[u8]) -> Option<AudioFrameHeader> {
-    const BITRATES: [[u16; 15]; 5] = [
-        // V1 L1, V1 L2, V1 L3, V2 L1, V2 L2/L3 (kbit/s)
-        [
-            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
-        ],
-        [
-            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
-        ],
-        [
-            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
-        ],
-        [
-            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
-        ],
-        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-    ];
-    if b.len() < 4 || b[0] != 0xFF || b[1] & 0xE0 != 0xE0 {
-        return None;
-    }
-    let version = (b[1] >> 3) & 0x03; // 0: 2.5, 2: 2, 3: 1
-    let layer = (b[1] >> 1) & 0x03; // 1: III, 2: II, 3: I
-    if version == 1 || layer == 0 {
-        return None;
-    }
-    let bitrate_index = usize::from(b[2] >> 4);
-    let rate_index = usize::from((b[2] >> 2) & 0x03);
-    if bitrate_index == 0 || bitrate_index == 15 || rate_index == 3 {
-        return None;
-    }
-    let v1 = version == 3;
-    let table = match (v1, layer) {
-        (true, 3) => 0,
-        (true, 2) => 1,
-        (true, _) => 2,
-        (false, 3) => 3,
-        (false, _) => 4,
-    };
-    let bitrate = u32::from(BITRATES[table][bitrate_index]) * 1000;
-    let base = [44100u32, 48000, 32000][rate_index];
-    let sample_rate = match version {
-        3 => base,
-        2 => base / 2,
-        _ => base / 4,
-    };
-    let padding = u32::from((b[2] >> 1) & 0x01);
-    let (frame_len, samples) = match layer {
-        3 => ((12 * bitrate / sample_rate + padding) * 4, 384),
-        2 => (144 * bitrate / sample_rate + padding, 1152),
-        _ if v1 => (144 * bitrate / sample_rate + padding, 1152),
-        _ => (72 * bitrate / sample_rate + padding, 576),
-    };
-    let channels = if b[3] >> 6 == 3 { 1 } else { 2 };
-    (frame_len >= 4).then_some(AudioFrameHeader {
+    let h = crate::audio::mpeg::Header::read(b)?;
+    // (Where the stream leaves the length open, only the next frame would tell it.)
+    (h.length >= 4).then_some(AudioFrameHeader {
         object_type: 0,
-        sample_rate,
-        channels,
+        sample_rate: h.sample_rate,
+        channels: h.channels,
         header_len: 0,
-        frame_len: frame_len as usize,
-        samples,
+        frame_len: h.length,
+        samples: h.samples as u32,
     })
 }
 

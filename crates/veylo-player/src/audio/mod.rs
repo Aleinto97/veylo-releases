@@ -15,6 +15,7 @@ pub mod dts;
 mod flac;
 pub mod mix;
 pub mod mlp;
+pub(crate) mod mpeg;
 #[cfg(target_os = "android")]
 mod opensles;
 pub mod opus;
@@ -214,8 +215,10 @@ fn symphonia_options() -> AudioDecoderOptions {
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
-    /// MPEG audio Layer II and III, Vorbis.
+    /// Vorbis.
     Symphonia(SymphoniaBackend),
+    /// MP3 and its elder brothers, Layers I and II.
+    Mpeg(Box<mpeg::MpegDecoder>),
     Flac(flac::FlacDecoder),
     /// Raw PCM in any [`crate::PcmFormat`].
     Pcm(pcm::PcmDecoder),
@@ -276,6 +279,7 @@ pub(crate) fn probe_format(codec: &AudioCodec, data: &[u8]) -> Option<(u32, u16)
         AudioBackend::Dts(d) => d.decode(data, 0.0),
         AudioBackend::Symphonia(_)
         | AudioBackend::Flac(_)
+        | AudioBackend::Mpeg(_)
         | AudioBackend::Pcm(_)
         | AudioBackend::Opus(_)
         | AudioBackend::Aac(_) => return None,
@@ -322,6 +326,7 @@ impl std::fmt::Debug for AudioDecoder {
                 &match &self.backend {
                     AudioBackend::Symphonia(_) => "symphonia",
                     AudioBackend::Flac(_) => "flac",
+                    AudioBackend::Mpeg(_) => "mpeg",
                     AudioBackend::Pcm(_) => "pcm",
                     AudioBackend::Opus(_) => "opus",
                     AudioBackend::Aac(_) => "aac",
@@ -371,6 +376,7 @@ impl AudioDecoder {
             }
             AudioCodec::Opus => opus::OpusDecoder::new(&track.extra_data, track.channels)
                 .map(|d| AudioBackend::Opus(Box::new(d))),
+            AudioCodec::Mp3 => Ok(AudioBackend::Mpeg(Box::default())),
             AudioCodec::Flac => flac::FlacDecoder::new(&track.extra_data).map(AudioBackend::Flac),
             _ => Self::make_symphonia(track).map(AudioBackend::Symphonia),
         }
@@ -494,6 +500,14 @@ impl AudioDecoder {
                 self.muted = d.concealed();
                 return Ok(frames.unwrap_or_else(|what| self.silence(packet, what)));
             }
+            AudioBackend::Mpeg(d) => {
+                let frames = d.decode(&packet.data, packet.pts_secs);
+                self.muted = d.concealed();
+                if let Some(f) = frames.iter().flatten().last() {
+                    (self.sample_rate, self.channels) = (f.sample_rate, f.channels);
+                }
+                return Ok(frames.unwrap_or_else(|what| self.silence(packet, what)));
+            }
             AudioBackend::Symphonia(_) => {}
         }
         Ok(self
@@ -607,6 +621,7 @@ impl AudioDecoder {
         self.panics = 0;
         match &mut self.backend {
             AudioBackend::Symphonia(sym) => sym.decoder.reset(),
+            AudioBackend::Mpeg(d) => d.reset(),
             // (No frame needs the one before it.)
             AudioBackend::Flac(_) | AudioBackend::Pcm(_) => {}
             AudioBackend::Opus(d) => d.reset(),
@@ -3518,6 +3533,7 @@ mod tests {
             match dec.backend {
                 AudioBackend::Symphonia(_) => "symphonia",
                 AudioBackend::Flac(_) => "flac",
+                AudioBackend::Mpeg(_) => "mpeg",
                 AudioBackend::Pcm(_) => "pcm",
                 AudioBackend::Opus(_) => "opus",
                 AudioBackend::Ac3(_) => "ac3",
@@ -3548,7 +3564,7 @@ mod tests {
         ] {
             assert_eq!(backend(unknown(id)), "dts", "{id}");
         }
-        assert_eq!(backend(AudioCodec::Mp3), "symphonia");
+        assert_eq!(backend(AudioCodec::Mp3), "mpeg");
         let dec = AudioDecoder::new(&track(AudioCodec::Eac3, 48_000, 6, vec![])).unwrap();
         assert!(format!("{dec:?}").contains("\"ac3\""));
         // Garbage and empty packets are skipped, not fatal.
