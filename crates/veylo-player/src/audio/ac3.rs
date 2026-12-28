@@ -32,6 +32,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::crc::crc16;
+use super::imdct::Imdct;
 use crate::{AudioFrame, Result};
 
 #[path = "ac3_tables.rs"]
@@ -350,121 +351,8 @@ pub(crate) fn ac3_alone(data: &[u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// IMDCT (A/52 section 7.9.4) via an N/4-point complex FFT
+// Window of the inverse transform (A/52 section 7.9.4)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Default)]
-struct Cpx {
-    re: f32,
-    im: f32,
-}
-
-pub(super) struct Imdct {
-    n: usize,
-    tcos: Vec<f32>,
-    tsin: Vec<f32>,
-    rev: Vec<usize>,
-    /// exp(+2*pi*i*k/M) for the M = n/4 point inverse FFT.
-    tw: Vec<Cpx>,
-    z: Vec<Cpx>,
-}
-
-impl Imdct {
-    pub(super) fn new(n: usize) -> Self {
-        let n4 = n / 4;
-        let bits = n4.trailing_zeros();
-        let mut tcos = Vec::with_capacity(n4);
-        let mut tsin = Vec::with_capacity(n4);
-        for i in 0..n4 {
-            let a = 2.0 * std::f64::consts::PI * (i as f64 + 0.125) / n as f64;
-            tcos.push(-a.cos() as f32);
-            tsin.push(-a.sin() as f32);
-        }
-        let rev = (0..n4)
-            .map(|i: usize| i.reverse_bits() >> (usize::BITS - bits))
-            .collect();
-        let tw = (0..n4 / 2)
-            .map(|k| {
-                let a = 2.0 * std::f64::consts::PI * k as f64 / n4 as f64;
-                Cpx {
-                    re: a.cos() as f32,
-                    im: a.sin() as f32,
-                }
-            })
-            .collect();
-        Self {
-            n,
-            tcos,
-            tsin,
-            rev,
-            tw,
-            z: vec![Cpx::default(); n4],
-        }
-    }
-
-    fn fft(&mut self) {
-        let m = self.z.len();
-        let z = &mut self.z;
-        let mut len = 2;
-        while len <= m {
-            let half = len / 2;
-            let step = m / len;
-            for start in (0..m).step_by(len) {
-                for k in 0..half {
-                    let w = self.tw[k * step];
-                    let a = z[start + k];
-                    let b = z[start + k + half];
-                    let t = Cpx {
-                        re: b.re * w.re - b.im * w.im,
-                        im: b.re * w.im + b.im * w.re,
-                    };
-                    z[start + k] = Cpx {
-                        re: a.re + t.re,
-                        im: a.im + t.im,
-                    };
-                    z[start + k + half] = Cpx {
-                        re: a.re - t.re,
-                        im: a.im - t.im,
-                    };
-                }
-            }
-            len <<= 1;
-        }
-    }
-
-    /// Middle half (n/2 samples) of the n-point IMDCT of `input` (n/2
-    /// coefficients): `out[i] = -sum_k X[k] cos(2pi/n (i + n/4 + 1/2 + n/4)(k + 1/2))`.
-    pub(super) fn half(&mut self, input: &[f32], out: &mut [f32]) {
-        let n2 = self.n / 2;
-        let n4 = self.n / 4;
-        let n8 = self.n / 8;
-        for k in 0..n4 {
-            let in1 = input[2 * k];
-            let in2 = input[n2 - 1 - 2 * k];
-            let (c, s) = (self.tcos[k], self.tsin[k]);
-            self.z[self.rev[k]] = Cpx {
-                re: in2 * c - in1 * s,
-                im: in2 * s + in1 * c,
-            };
-        }
-        self.fft();
-        for k in 0..n8 {
-            let (i0, i1) = (n8 - k - 1, n8 + k);
-            let a = self.z[i0];
-            let b = self.z[i1];
-            let r0 = a.im * self.tsin[i0] - a.re * self.tcos[i0];
-            let im1 = a.im * self.tcos[i0] + a.re * self.tsin[i0];
-            let r1 = b.im * self.tsin[i1] - b.re * self.tcos[i1];
-            let im0 = b.im * self.tcos[i1] + b.re * self.tsin[i1];
-            self.z[i0] = Cpx { re: r0, im: im0 };
-            self.z[i1] = Cpx { re: r1, im: im1 };
-        }
-        for (i, c) in self.z.iter().enumerate() {
-            out[2 * i] = c.re;
-            out[2 * i + 1] = c.im;
-        }
-    }
-}
 
 /// Rising half (256 taps) of the 512-point KBD window, alpha = 5 (A/52 7.9.4.1).
 fn kbd_window() -> [f32; 256] {
@@ -3362,37 +3250,6 @@ mod tests {
             assert!(m.samples.iter().all(|&s| s == 0.0));
             // Valid frames still decode afterwards.
             assert_eq!(dec.decode(frames[5], 0.0).expect("ok").len(), 1);
-        }
-    }
-
-    #[test]
-    fn fast_imdct_matches_definition() {
-        for n in [256usize, 512] {
-            let mut t = Imdct::new(n);
-            let x: Vec<f32> = (0..n / 2)
-                .map(|k| ((k * 7919 % 113) as f32 / 56.0) - 1.0)
-                .collect();
-            let mut fast = vec![0.0f32; n / 2];
-            t.half(&x, &mut fast);
-            for (i, &v) in fast.iter().enumerate() {
-                let m = (n / 4 + i) as f64;
-                let direct: f64 = x
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &xk)| {
-                        f64::from(xk)
-                            * (2.0 * std::f64::consts::PI / n as f64
-                                * (m + 0.5 + n as f64 / 4.0)
-                                * (k as f64 + 0.5))
-                                .cos()
-                    })
-                    .sum();
-                assert!(
-                    (f64::from(v) + direct).abs() < 1e-3,
-                    "n={n} i={i}: {v} vs {}",
-                    -direct
-                );
-            }
         }
     }
 

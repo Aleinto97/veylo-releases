@@ -4,9 +4,10 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use super::synthesis::{add_product, Slot};
+use super::synthesis::Slot;
 use super::tables::{Words, BANDS, BOOK_OF, MORE_BITS, PAIRS, QUADS};
 use super::{Bits, Header, Res, CHANNELS};
+use crate::audio::imdct::add_product;
 
 /// Lines of a granule: 18 of each of the filter bank's 32 bands.
 const LINES: usize = 576;

@@ -3,8 +3,8 @@
 
 const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// Speaker position of an interleaved channel, in the order symphonia emits
-/// them (ascending `Channels` bit order) for a given channel count.
+/// Speaker position of an interleaved channel: the order of a WAV file, which every decoder
+/// here gives, for a given channel count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pos {
     FrontLeft,

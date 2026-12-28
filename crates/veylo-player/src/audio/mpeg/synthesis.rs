@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use super::tables::WINDOW;
+use crate::audio::imdct::add_product;
 
 /// One value of each band, which come to 32 samples.
 pub(super) type Slot = [f32; 32];
@@ -39,17 +40,6 @@ fn tables() -> &'static Tables {
             }),
         }
     })
-}
-
-/// `sum + a * b`: in one step where every processor of the kind has one for it (elsewhere asking for
-/// that is a call into a library, a hundred times as slow).
-#[inline(always)]
-pub(super) fn add_product(sum: f32, a: f32, b: f32) -> f32 {
-    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
-        a.mul_add(b, sum)
-    } else {
-        sum + a * b
-    }
 }
 
 /// What the filter bank keeps of one channel.

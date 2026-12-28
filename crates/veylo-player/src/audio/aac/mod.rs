@@ -37,7 +37,7 @@ mod tests;
 
 use std::sync::OnceLock;
 
-use super::ac3::Imdct;
+use super::imdct::Imdct;
 use crate::{AudioFrame, PlayerError, Result};
 use sbr::Sbr;
 use tables::{Bands, Book, BANDS};

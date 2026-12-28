@@ -13,6 +13,7 @@ mod crc;
 pub mod dsp;
 pub mod dts;
 mod flac;
+mod imdct;
 pub mod mix;
 pub mod mlp;
 pub(crate) mod mpeg;
@@ -30,6 +31,7 @@ mod ring;
 #[cfg(feature = "webos")]
 mod starfish;
 pub mod stretch;
+mod vorbis;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -40,19 +42,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use symphonia::core::audio::{Channels, Position};
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS};
-use symphonia::core::codecs::audio::{
-    AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
-};
-use symphonia::core::errors::Error as SymError;
-use symphonia::core::packet::PacketRef;
-
 use crate::diag::{Ring, WindowStats};
 use crate::sync::MasterClock;
 use crate::{AudioCodec, AudioFrame, AudioTrackInfo, Packet, PlayerError, Result};
+#[cfg(not(any(target_os = "android", feature = "webos")))]
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dsp::{NightMode, SourceDsp};
 use mix::Remixer;
 use resample::{RateConverter, Resampler};
@@ -65,158 +59,8 @@ fn audio_err(context: &str, e: impl std::fmt::Display) -> PlayerError {
     PlayerError::Audio(format!("{context}: {e}"))
 }
 
-/// Channel mask for an interleaved channel count, in the order symphonia and
-/// the WAV/SMPTE convention use (FL FR FC LFE BL BR SL SR ...).
-fn channels_for_count(count: u16) -> Option<Channels> {
-    use Position as C;
-    let mask = match count {
-        0 => return None,
-        1 => C::FRONT_LEFT,
-        2 => C::FRONT_LEFT | C::FRONT_RIGHT,
-        3 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTER,
-        4 => C::FRONT_LEFT | C::FRONT_RIGHT | C::REAR_LEFT | C::REAR_RIGHT,
-        5 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTER | C::REAR_LEFT | C::REAR_RIGHT,
-        6 => {
-            C::FRONT_LEFT
-                | C::FRONT_RIGHT
-                | C::FRONT_CENTER
-                | C::LFE1
-                | C::REAR_LEFT
-                | C::REAR_RIGHT
-        }
-        7 => {
-            C::FRONT_LEFT
-                | C::FRONT_RIGHT
-                | C::FRONT_CENTER
-                | C::LFE1
-                | C::REAR_CENTER
-                | C::SIDE_LEFT
-                | C::SIDE_RIGHT
-        }
-        8 => {
-            C::FRONT_LEFT
-                | C::FRONT_RIGHT
-                | C::FRONT_CENTER
-                | C::LFE1
-                | C::REAR_LEFT
-                | C::REAR_RIGHT
-                | C::SIDE_LEFT
-                | C::SIDE_RIGHT
-        }
-        n if n <= 26 => C::from_bits_truncate((1u64 << n) - 1),
-        _ => return None,
-    };
-    Some(Channels::Positioned(mask))
-}
-
-/// Vorbis decoders want the identification header followed by the setup
-/// header. Accept that, Xiph-laced Matroska `CodecPrivate`, or all three
-/// headers concatenated.
-fn vorbis_headers(extra: &[u8]) -> Vec<u8> {
-    let is_header = |p: &[u8], kind: u8| p.len() > 7 && p[0] == kind && &p[1..7] == b"vorbis";
-    // Xiph lacing: count-1, lacing sizes, packets.
-    if extra.len() > 3 && !is_header(extra, 1) {
-        let count = usize::from(extra[0]) + 1;
-        let mut pos = 1;
-        let mut sizes = Vec::with_capacity(count);
-        while sizes.len() + 1 < count && pos < extra.len() {
-            let mut size = 0usize;
-            while pos < extra.len() {
-                let b = extra[pos];
-                pos += 1;
-                size += usize::from(b);
-                if b != 255 {
-                    break;
-                }
-            }
-            sizes.push(size);
-        }
-        let mut packets = Vec::new();
-        for size in sizes {
-            if pos + size > extra.len() {
-                return extra.to_vec();
-            }
-            packets.push(&extra[pos..pos + size]);
-            pos += size;
-        }
-        packets.push(&extra[pos..]);
-        let ident = packets.iter().find(|p| is_header(p, 1));
-        let setup = packets.iter().find(|p| is_header(p, 5));
-        if let (Some(i), Some(s)) = (ident, setup) {
-            return [*i, *s].concat();
-        }
-        return extra.to_vec();
-    }
-    // Plain concatenation: the identification header is a fixed 30 bytes.
-    if is_header(extra, 1) && extra.len() > 30 && is_header(&extra[30..], 3) {
-        if let Some(at) = extra[30..].windows(7).position(|w| w == b"\x05vorbis") {
-            return [&extra[..30], &extra[30 + at..]].concat();
-        }
-    }
-    extra.to_vec()
-}
-
-fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
-    Ok(match codec {
-        AudioCodec::Mp3 => CODEC_ID_MP3,
-        AudioCodec::Vorbis => CODEC_ID_VORBIS,
-        other => return Err(PlayerError::UnsupportedCodec(format!("audio {other:?}"))),
-    })
-}
-
-/// Symphonia decoder state.
-struct SymphoniaBackend {
-    decoder: Box<dyn SymDecoder>,
-    params: AudioCodecParameters,
-    /// MPEG audio: layer, rate and channels of the frames `decoder` is for
-    /// (`None` before the first).
-    mpeg: Option<(AudioCodecId, u32, u16)>,
-}
-
-impl SymphoniaBackend {
-    fn recreate(&mut self) -> std::result::Result<(), SymError> {
-        self.decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&self.params, &symphonia_options())?;
-        Ok(())
-    }
-
-    /// The containers do not tell MPEG Layer II from III reliably, and a
-    /// joined stream may change rate or channels; one symphonia decoder
-    /// takes one format only. So the frame's own header decides: another
-    /// format gets a new decoder. Returns the rate and channels.
-    fn follow_mpeg(&mut self, data: &[u8]) -> std::result::Result<Option<(u32, u16)>, SymError> {
-        let Some(h) = crate::demux::ts::parse_mpeg_audio_header(data) else {
-            return Ok(None); // the decoder says what is wrong
-        };
-        let layer = match data[1] >> 1 & 3 {
-            2 => CODEC_ID_MP2,
-            _ => CODEC_ID_MP3,
-        };
-        let format = (layer, h.sample_rate, h.channels);
-        if self.mpeg != Some(format) {
-            if self.mpeg.is_some() || layer != CODEC_ID_MP3 {
-                self.params.for_codec(layer).with_sample_rate(h.sample_rate);
-                if let Some(ch) = channels_for_count(h.channels) {
-                    self.params.with_channels(ch);
-                }
-                self.recreate()?;
-            }
-            self.mpeg = Some(format);
-        }
-        Ok(Some((h.sample_rate, h.channels)))
-    }
-}
-
-/// Decoder options: no gapless trimming, since packet timestamps come from our
-/// own demuxers and already place every decoded frame on the media timeline.
-fn symphonia_options() -> AudioDecoderOptions {
-    AudioDecoderOptions::default().gapless(false)
-}
-
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
-    /// Vorbis.
-    Symphonia(SymphoniaBackend),
     /// MP3 and its elder brothers, Layers I and II.
     Mpeg(Box<mpeg::MpegDecoder>),
     Flac(flac::FlacDecoder),
@@ -228,6 +72,7 @@ enum AudioBackend {
     Aac(Box<aac::AacDecoder>),
     /// AC-3 and E-AC-3.
     Ac3(Box<ac3::Ac3Decoder>),
+    Vorbis(Box<vorbis::VorbisDecoder>),
     /// Dolby TrueHD and MLP.
     Mlp(Box<mlp::MlpDecoder>),
     /// DTS Coherent Acoustics core (the core of DTS-HD streams too).
@@ -277,9 +122,9 @@ pub(crate) fn probe_format(codec: &AudioCodec, data: &[u8]) -> Option<(u32, u16)
         AudioBackend::Ac3(d) => d.decode(data, 0.0),
         AudioBackend::Mlp(d) => d.decode(data, 0.0),
         AudioBackend::Dts(d) => d.decode(data, 0.0),
-        AudioBackend::Symphonia(_)
-        | AudioBackend::Flac(_)
+        AudioBackend::Flac(_)
         | AudioBackend::Mpeg(_)
+        | AudioBackend::Vorbis(_)
         | AudioBackend::Pcm(_)
         | AudioBackend::Opus(_)
         | AudioBackend::Aac(_) => return None,
@@ -324,7 +169,7 @@ impl std::fmt::Debug for AudioDecoder {
             .field(
                 "backend",
                 &match &self.backend {
-                    AudioBackend::Symphonia(_) => "symphonia",
+                    AudioBackend::Vorbis(_) => "vorbis",
                     AudioBackend::Flac(_) => "flac",
                     AudioBackend::Mpeg(_) => "mpeg",
                     AudioBackend::Pcm(_) => "pcm",
@@ -378,45 +223,10 @@ impl AudioDecoder {
                 .map(|d| AudioBackend::Opus(Box::new(d))),
             AudioCodec::Mp3 => Ok(AudioBackend::Mpeg(Box::default())),
             AudioCodec::Flac => flac::FlacDecoder::new(&track.extra_data).map(AudioBackend::Flac),
-            _ => Self::make_symphonia(track).map(AudioBackend::Symphonia),
+            AudioCodec::Vorbis => vorbis::VorbisDecoder::new(&track.extra_data)
+                .map(|d| AudioBackend::Vorbis(Box::new(d))),
+            ref other => Err(PlayerError::UnsupportedCodec(format!("audio {other:?}"))),
         }
-    }
-
-    fn make_symphonia(track: &AudioTrackInfo) -> Result<SymphoniaBackend> {
-        let codec = codec_type(&track.codec)?;
-        let mut params = AudioCodecParameters::new();
-        params.for_codec(codec);
-        if track.sample_rate > 0 {
-            params.with_sample_rate(track.sample_rate);
-        }
-        if let Some(ch) = channels_for_count(track.channels) {
-            params.with_channels(ch);
-        }
-        let extra = match track.codec {
-            AudioCodec::Vorbis if !track.extra_data.is_empty() => vorbis_headers(&track.extra_data),
-            _ => track.extra_data.clone(),
-        };
-        if !extra.is_empty() {
-            params.with_extra_data(extra.into_boxed_slice());
-        }
-        // (Damaged Vorbis headers make it panic, which would end the film.)
-        let make = std::panic::AssertUnwindSafe(|| {
-            symphonia::default::get_codecs().make_audio_decoder(&params, &symphonia_options())
-        });
-        let decoder = std::panic::catch_unwind(make)
-            .unwrap_or(Err(SymError::DecodeError("its headers are damaged")))
-            .map_err(|e| match e {
-                SymError::Unsupported(what) => {
-                    PlayerError::UnsupportedCodec(format!("{:?}: {what}", track.codec))
-                }
-                other => audio_err("creating decoder", other),
-            })?;
-
-        Ok(SymphoniaBackend {
-            decoder,
-            params,
-            mpeg: None,
-        })
     }
 
     pub fn codec(&self) -> &AudioCodec {
@@ -476,44 +286,25 @@ impl AudioDecoder {
     }
 
     fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<AudioFrame>> {
-        match &mut self.backend {
-            AudioBackend::Aac(d) => {
-                let frames = d.decode(&packet.data, packet.pts_secs)?;
-                self.muted = d.concealed();
-                return Ok(frames);
-            }
-            AudioBackend::Ac3(d) => {
-                let frames = d.decode(&packet.data, packet.pts_secs)?;
-                self.muted = d.concealed();
-                return Ok(frames);
-            }
-            AudioBackend::Mlp(d) => return d.decode(&packet.data, packet.pts_secs),
-            AudioBackend::Dts(d) => {
-                let frames = d.decode(&packet.data, packet.pts_secs)?;
-                self.muted = d.concealed();
-                return Ok(frames);
-            }
-            AudioBackend::Pcm(d) => return Ok(d.decode(&packet.data, packet.pts_secs)),
-            AudioBackend::Opus(d) => return d.decode(&packet.data, packet.pts_secs),
-            AudioBackend::Flac(d) => {
-                let frames = d.decode(&packet.data, packet.pts_secs);
-                self.muted = d.concealed();
-                return Ok(frames.unwrap_or_else(|what| self.silence(packet, what)));
-            }
-            AudioBackend::Mpeg(d) => {
-                let frames = d.decode(&packet.data, packet.pts_secs);
-                self.muted = d.concealed();
-                if let Some(f) = frames.iter().flatten().last() {
-                    (self.sample_rate, self.channels) = (f.sample_rate, f.channels);
-                }
-                return Ok(frames.unwrap_or_else(|what| self.silence(packet, what)));
-            }
-            AudioBackend::Symphonia(_) => {}
+        let (data, pts) = (&packet.data[..], packet.pts_secs);
+        let (frames, muted) = match &mut self.backend {
+            AudioBackend::Aac(d) => (Ok(d.decode(data, pts)?), d.concealed()),
+            AudioBackend::Ac3(d) => (Ok(d.decode(data, pts)?), d.concealed()),
+            AudioBackend::Dts(d) => (Ok(d.decode(data, pts)?), d.concealed()),
+            AudioBackend::Mlp(d) => (Ok(d.decode(data, pts)?), false),
+            AudioBackend::Opus(d) => (Ok(d.decode(data, pts)?), false),
+            AudioBackend::Pcm(d) => (Ok(d.decode(data, pts)), false),
+            AudioBackend::Flac(d) => (d.decode(data, pts), d.concealed()),
+            AudioBackend::Mpeg(d) => (d.decode(data, pts), d.concealed()),
+            AudioBackend::Vorbis(d) => (d.decode(data, pts), d.concealed()),
+        };
+        self.muted = muted;
+        let frames = frames.unwrap_or_else(|what| self.silence(packet, what));
+        // (A joined stream may change.)
+        if let Some(f) = frames.last() {
+            (self.sample_rate, self.channels) = (f.sample_rate, f.channels);
         }
-        Ok(self
-            .decode_slice(&packet.data, packet.pts_secs, packet.duration_secs)?
-            .into_iter()
-            .collect())
+        Ok(frames)
     }
 
     /// A packet that cannot be decoded plays as silence for its duration (when the container
@@ -535,92 +326,12 @@ impl AudioDecoder {
         }]
     }
 
-    fn decode_slice(&mut self, data: &[u8], pts: f64, dur: f64) -> Result<Option<AudioFrame>> {
-        if let (AudioCodec::Mp3, AudioBackend::Symphonia(sym)) = (&self.codec, &mut self.backend) {
-            let format = sym
-                .follow_mpeg(data)
-                .map_err(|e| audio_err("recreating decoder", e))?;
-            if let Some((rate, channels)) = format {
-                (self.sample_rate, self.channels) = (rate, channels);
-            }
-        }
-        let rate = f64::from(self.sample_rate.max(1));
-        let ts = if pts.is_finite() && pts > 0.0 {
-            (pts * rate).round() as i64
-        } else {
-            0
-        };
-        let dur_ts = if dur.is_finite() && dur > 0.0 {
-            (dur * rate).round() as u64
-        } else {
-            0
-        };
-        // Borrowed: the packet bytes are decoded in place, never copied.
-        let pkt = PacketRef::new(self.track_id, ts.into(), dur_ts.into(), data);
-        let AudioBackend::Symphonia(sym) = &mut self.backend else {
-            return Ok(None);
-        };
-
-        // A packet that cannot be decoded plays as silence for its
-        // duration (when the container says it), so everything after it
-        // stays on the timeline instead of arriving early.
-        let channels = self.channels;
-        let muted = &mut self.muted;
-        let mut silence = |what: &str, e: &dyn std::fmt::Display| {
-            *muted = true;
-            log::warn!("audio: {what} packet at {pts:.3}s muted: {e}");
-            let frames = (dur_ts as usize).min(rate as usize);
-            (frames > 0 && channels > 0).then(|| AudioFrame {
-                pts_secs: pts,
-                sample_rate: rate as u32,
-                channels,
-                samples: vec![0.0; frames * usize::from(channels)],
-            })
-        };
-        let decoded = match sym.decoder.decode_ref(&pkt) {
-            Ok(buf) => buf,
-            Err(SymError::DecodeError(e)) => return Ok(silence("undecodable", &e)),
-            Err(SymError::IoError(e)) => return Ok(silence("truncated", &e)),
-            Err(SymError::ResetRequired) => {
-                log::warn!("audio: decoder reset required at {pts:.3}s; recreating");
-                sym.recreate()
-                    .map_err(|e| audio_err("recreating decoder", e))?;
-                return Ok(None);
-            }
-            Err(e) => return Err(audio_err("decoding", e)),
-        };
-
-        let frames = decoded.frames();
-        let channels = decoded.spec().channels().count();
-        if frames == 0 || channels == 0 {
-            return Ok(None);
-        }
-        // Straight into the frame's own buffer: one conversion, no
-        // intermediate sample buffer.
-        let mut samples = Vec::with_capacity(frames * channels);
-        decoded.copy_to_vec_interleaved::<f32>(&mut samples);
-        // A damaged Vorbis packet can come out as no numbers at all, which
-        // whatever filters it afterwards would keep hearing.
-        for s in &mut samples {
-            if !s.is_finite() {
-                *s = 0.0;
-            }
-        }
-
-        Ok(Some(AudioFrame {
-            pts_secs: pts,
-            sample_rate: decoded.spec().rate(),
-            channels: channels as u16,
-            samples,
-        }))
-    }
-
     /// Drop decoder history (call after a seek).
     pub fn reset(&mut self) {
         self.failing = None;
         self.panics = 0;
         match &mut self.backend {
-            AudioBackend::Symphonia(sym) => sym.decoder.reset(),
+            AudioBackend::Vorbis(d) => d.reset(),
             AudioBackend::Mpeg(d) => d.reset(),
             // (No frame needs the one before it.)
             AudioBackend::Flac(_) | AudioBackend::Pcm(_) => {}
@@ -3531,7 +3242,7 @@ mod tests {
             let dec = AudioDecoder::new(&track(codec.clone(), 48_000, 6, vec![]))
                 .unwrap_or_else(|e| panic!("{codec:?}: {e}"));
             match dec.backend {
-                AudioBackend::Symphonia(_) => "symphonia",
+                AudioBackend::Vorbis(_) => "vorbis",
                 AudioBackend::Flac(_) => "flac",
                 AudioBackend::Mpeg(_) => "mpeg",
                 AudioBackend::Pcm(_) => "pcm",
@@ -3716,31 +3427,6 @@ mod tests {
     }
 
     #[test]
-    fn vorbis_extra_data_variants_normalise() {
-        let mut ident = b"\x01vorbis".to_vec();
-        ident.resize(30, 0);
-        let comment = b"\x03vorbis-comment".to_vec();
-        let setup = b"\x05vorbis-setup".to_vec();
-        let want = [ident.clone(), setup.clone()].concat();
-        // Xiph laced (Matroska CodecPrivate).
-        let laced = [
-            vec![2u8, 30, comment.len() as u8],
-            ident.clone(),
-            comment.clone(),
-            setup.clone(),
-        ]
-        .concat();
-        assert_eq!(vorbis_headers(&laced), want);
-        // Three headers concatenated.
-        assert_eq!(
-            vorbis_headers(&[ident.clone(), comment, setup.clone()].concat()),
-            want
-        );
-        // Already ident + setup.
-        assert_eq!(vorbis_headers(&want), want);
-    }
-
-    #[test]
     fn pcm_decodes_to_interleaved_f32() {
         let mut dec = AudioDecoder::new(&track(AudioCodec::Pcm, 48_000, 2, vec![])).unwrap();
         let samples: [i16; 4] = [16_384, -16_384, 0, i16::MAX];
@@ -3789,15 +3475,6 @@ mod tests {
         assert_eq!((out[0].pts_secs, out[0].channels), (1.0, 2));
         assert_eq!(out[0].samples.len(), 1152 * 2);
         assert!(out[0].samples.iter().all(|&s| s == 0.0));
-    }
-
-    #[test]
-    fn channel_masks_match_counts() {
-        for n in 1..=26u16 {
-            assert_eq!(channels_for_count(n).unwrap().count(), usize::from(n));
-        }
-        assert!(channels_for_count(0).is_none());
-        assert!(channels_for_count(27).is_none());
     }
 
     fn frame(pts: f64, rate: u32, ch: u16, frames: usize, value: f32) -> AudioFrame {
@@ -4815,6 +4492,24 @@ mod tests {
         let args = ["-f", "lavfi", "-i", &src, "-c:a", "aac", "-b:a", "640k"];
         let (frames, _) = decode_file("aac71.mkv", &args).unwrap();
         assert_tones("7.1", &frames, 8);
+    }
+
+    #[test]
+    fn vorbis_plays_from_mono_to_eight_channels() {
+        for (name, layout, channels) in [
+            ("vorbis1.mka", "mono", 1),
+            ("vorbis2.webm", "stereo", 2),
+            ("vorbis6.mka", "5.1", 6),
+            ("vorbis8.mka", "7.1", 8),
+        ] {
+            let src = tones(layout, channels);
+            let args = ["-f", "lavfi", "-i", &src, "-c:a", "libvorbis", "-q:a", "6"];
+            let Some((frames, dec)) = decode_file(name, &args) else {
+                return;
+            };
+            assert_tones(name, &frames, channels);
+            assert_eq!(dec.failing_secs(), 0.0);
+        }
     }
 
     #[test]
