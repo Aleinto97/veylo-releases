@@ -806,13 +806,15 @@ fn android_outcome(status: &str) -> Outcome {
 /// What `veylo-windows-x64.zip` holds at its root: the apply script below and install.ps1 rely on
 /// these names (`veylo-dx.exe` is the installed identity; shortcuts and link handlers name it).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub const WINDOWS_PACKAGE: &[&str] = &["veylo-dx.exe", ".veylo-bundle", "picks-ai", "licenses"];
+pub const WINDOWS_PACKAGE: &[&str] = &["veylo-dx.exe", ".veylo-bundle", "licenses"];
 
-/// Entries an earlier Veylo for Windows left in its folder (the Dioxus client's libmpv, the
-/// Flutter client's engine, plugins, ANGLE and runtime DLLs). A folder holding nothing but these
-/// and [`WINDOWS_PACKAGE`] is Veylo's own, so the update replaces it whole and they go.
+/// Entries an earlier Veylo for Windows left in its folder (the model of Picks until 0.26, the
+/// Dioxus client's libmpv, the Flutter client's engine, plugins, ANGLE and runtime DLLs). A folder
+/// holding nothing but these and [`WINDOWS_PACKAGE`] is Veylo's own, so the update replaces it
+/// whole and they go.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub const WINDOWS_LEGACY: &[&str] = &[
+    "picks-ai",
     "libmpv-2.dll",
     "flutter_windows.dll",
     "veylo_bridge.dll",
@@ -1059,7 +1061,10 @@ fn clear_old_copy(dest: &Path) {
     for entry in std::fs::read_dir(dest).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(".veylo-prev.") || name.starts_with(".veylo-new.") {
+        // (Where only Veylo's own entries of a folder were exchanged, the model that versions
+        // until 0.26 had there is still in it.)
+        let model = name == "picks-ai" && entry.path().join("model.onnx").is_file();
+        if model || name.starts_with(".veylo-prev.") || name.starts_with(".veylo-new.") {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -1789,7 +1794,7 @@ mod tests {
             }
             /// The native package: veylo/veylo, veylo/.veylo-bundle, veylo/icons/*.
             fn good(&self, dir: &Path, then: &str) {
-                std::fs::create_dir_all(dir.join("picks-ai/runtime")).unwrap();
+                std::fs::create_dir_all(dir.join("licenses")).unwrap();
                 std::fs::write(dir.join(".veylo-bundle"), "0.15.0\n").unwrap();
                 std::fs::write(dir.join("icons/veylo.png"), "png").unwrap();
                 std::fs::write(dir.join("icons/veylo.svg"), "svg").unwrap();
@@ -1811,7 +1816,7 @@ mod tests {
                 !fake.at("my lib/veylo.old").exists(),
                 "the backup is removed"
             );
-            assert!(dest.join("picks-ai/runtime").is_dir() && fake.note().is_none());
+            assert!(dest.join("licenses").is_dir() && fake.note().is_none());
             let icon = fake.at("home/icons/hicolor/512x512/apps/veylo.png");
             assert_eq!(std::fs::read_to_string(icon).unwrap(), "png");
         }

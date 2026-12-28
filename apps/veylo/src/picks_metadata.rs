@@ -1,7 +1,7 @@
-//! Cleaning the text of titles before the model reads it.
+//! Cleaning the text of titles before the model reads it (`gist.rs`).
 use std::sync::OnceLock;
 
-/// Remove markup and decode common named/numeric entities before it is embedded.
+/// Remove markup and decode common named/numeric entities.
 /// Entities are decoded in a single pass, so "&amp;#39;" stays the text "&#39;" and is never
 /// decoded twice; a reference to NUL or another control character is dropped.
 pub fn clean(input: &str, max_chars: usize) -> String {

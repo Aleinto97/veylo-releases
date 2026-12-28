@@ -62,11 +62,6 @@ enum Msg {
     Library(u64, Option<(Films, Vec<backend::Seen>, Option<Film>)>),
     /// The films ranked, and the taste that did it; none when it could not.
     Picks(u64, Option<Box<(Films, brain::Brain)>>),
-    /// The model has read titles that count since: a ranking now says more.
-    PicksRead(u64),
-    /// A projection fitted to the titles embedded since that ranking.
-    PicksSpace(u64, Box<brain::Space>),
-    MoodApplied(String, Option<crate::picks_ai::Vector>),
     /// What the catalogs found so far for a search that goes on.
     SoFar(u64, Films),
     /// The catalogs' answer to a search; `true` when TMDB is asked too.
@@ -535,44 +530,33 @@ fn film_key<'a>(buf: &'a mut String, m: &Media) -> &'a str {
 /// Home's place for the "From the archive" shelf, after the catalogues' (at most 16).
 const ARCHIVE_ROW: usize = 90;
 /// One ranking of `rec` (what the store suggests) and `pool` (what the shelves show) by the taste:
-/// the one in use, else as it was written down. No model runs here.
-async fn ranked_picks(
-    library: Films,
-    rec: Films,
-    pool: Films,
+/// the one in use, else as it was written down.
+fn ranked_picks(
+    library: &Films,
+    rec: &Films,
+    pool: &Films,
     taste: Option<brain::Brain>,
     session: u64,
-) -> Option<(Films, brain::Brain)> {
-    let taste = tokio::task::spawn_blocking(move || {
-        let mut taste = taste.unwrap_or_else(|| brain::load(session));
-        taste.refresh_anchors();
-        taste
-    });
-    let mut taste = taste.await.ok()?;
-    if let Some(space) = brain::refresh_space(taste.space.clone(), taste.titles()).await {
-        taste.set_space(Some(space));
-    }
-    let ranked = tokio::task::spawn_blocking(move || {
-        let all = library.iter().chain(&rec).chain(&pool);
-        taste.refresh_items(all.map(|m| &**m));
-        taste.set_facts(brain::facts(library.iter().map(|m| &**m)));
-        let done = library.iter().filter(|m| m.liked != 0 || m.watched);
-        let mut seen: HashSet<String> = done.map(|m| brain::id(m)).collect();
-        let fresh = rec.iter().chain(&pool).filter(|m| m.liked >= 0);
-        let fresh: Films = fresh
-            .filter(|m| seen.insert(brain::id(m)))
-            .cloned()
-            .collect();
-        let mut ranked = taste.ranked(&fresh);
-        ranked.truncate(90);
-        for m in &mut ranked {
-            if let Some(reason) = taste.home_reason(m) {
-                Arc::make_mut(m).reason = reason;
-            }
+) -> (Films, brain::Brain) {
+    let mut taste = taste.unwrap_or_else(|| brain::load(session));
+    let all = library.iter().chain(rec).chain(pool);
+    taste.refresh_items(all.map(|m| &**m));
+    taste.set_facts(brain::facts(library.iter().map(|m| &**m)));
+    let done = library.iter().filter(|m| m.liked != 0 || m.watched);
+    let mut seen: HashSet<String> = done.map(|m| brain::id(m)).collect();
+    let fresh = rec.iter().chain(pool).filter(|m| m.liked >= 0);
+    let fresh: Films = fresh
+        .filter(|m| seen.insert(brain::id(m)))
+        .cloned()
+        .collect();
+    let mut ranked = taste.ranked(&fresh);
+    ranked.truncate(90);
+    for m in &mut ranked {
+        if let Some(reason) = taste.home_reason(m) {
+            Arc::make_mut(m).reason = reason;
         }
-        (ranked, taste)
-    });
-    ranked.await.ok()
+    }
+    (ranked, taste)
 }
 fn films(items: Vec<Media>) -> Films {
     items.into_iter().map(Arc::new).collect()
@@ -843,8 +827,6 @@ pub struct App {
     /// The ranking under way, and whether another was asked for meanwhile.
     ranking: Option<tokio::task::JoinHandle<()>>,
     rank_again: bool,
-    /// What the last one still does behind the screen (see `rank`).
-    warming: Option<tokio::task::JoinHandle<()>>,
     /// The titles a change of which is being stored, and what else was asked of them meanwhile.
     pending: std::collections::HashMap<String, std::collections::VecDeque<Change>>,
     filter: usize,
@@ -1018,7 +1000,6 @@ impl App {
             history: backend::load_history(),
             ranking: None,
             rank_again: false,
-            warming: None,
             pending: Default::default(),
             filter: 0,
             channel: None,
@@ -1293,13 +1274,10 @@ impl App {
         self.jobs
             .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
     }
-    /// The ranking under way, and what the last one still does, are of use to nobody any more.
+    /// The ranking under way is of use to nobody any more.
     fn drop_ranking(&mut self) {
         self.rank_id += 1;
-        for task in [self.ranking.take(), self.warming.take()]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(task) = self.ranking.take() {
             task.abort();
         }
         self.rank_at = None;
@@ -1311,9 +1289,6 @@ impl App {
         if self.ranking.is_some() {
             self.rank_again = true;
             return;
-        }
-        if let Some(task) = self.warming.take() {
-            task.abort();
         }
         self.rank_id += 1;
         let id = self.rank_id;
@@ -1327,42 +1302,9 @@ impl App {
         let jobs = self.jobs.clone();
         self.ranking = Some(backend::runtime().unwrap().spawn(async move {
             let rec = films(backend::picks().await.map(|p| p.items).unwrap_or_default());
-            let made =
-                ranked_picks(library.clone(), rec.clone(), pool.clone(), taste, session).await;
-            let known = made
-                .as_ref()
-                .map(|(_, taste)| (taste.space.clone(), taste.titles()));
+            let rank = move || ranked_picks(&library, &rec, &pool, taste, session);
+            let made = tokio::task::spawn_blocking(rank).await.ok();
             jobs.post(Msg::Picks(id, made.map(Box::new)));
-            // The model reads behind the screen (see `picks_ai::warm`), first what the taste is
-            // made of and the top of each shelf: with those read the ranking is worth making
-            // again. A title without an embedding follows no mood; what else is read counts from
-            // the next vote, mood or ranking on, and the films on screen stay where they are.
-            let tv = crate::is_tv();
-            let says = |m: &&Film| brain::says(m);
-            if tv && !library.iter().any(|m| brain::says(m)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let first = library.iter().filter(says).take(16);
-            let first: Films = first.chain(pool.iter().take(32)).cloned().collect();
-            if crate::picks_ai::warm(first, 48).await > 0 {
-                jobs.post(Msg::PicksRead(id));
-                return;
-            }
-            // (A television has no moods to tap.)
-            if !tv {
-                crate::picks_ai::warm_moods().await;
-            }
-            let kept = library.iter().filter(says);
-            let rest: Films = kept.chain(&rec).chain(&pool).cloned().collect();
-            crate::picks_ai::warm(rest, if tv { 32 } else { 240 }).await;
-            // Moods need a projection fitted to all that: at once where there are moods to tap,
-            // else at the next ranking.
-            if let Some((space, titles)) = known.filter(|_| !tv) {
-                if let Some(space) = brain::refresh_space(space, titles).await {
-                    jobs.post(Msg::PicksSpace(id, Box::new(space)));
-                }
-            }
         }));
     }
     /// Tell the taste something said in Picks. Before it has loaded, the word is kept for it
@@ -1508,65 +1450,58 @@ impl App {
         if record_history {
             backend::remember_query(&mut self.history, &query, self.vibe);
         }
-        let vibe = self.vibe;
+        if self.vibe {
+            self.ask_vibe(id, query);
+            return;
+        }
         // (Worked out with the index's answer to these words, when that one is here.)
         let beyond = self.beyond(&query);
         let jobs = self.jobs.clone();
         self.search_job = Some(backend::runtime().unwrap().spawn(async move {
-            let mut wider = false;
-            let result = if vibe {
-                // The model on this device reads English: a prompt of ours goes to it in English.
-                backend::semantic_search(crate::lang::english(&query).to_owned())
-                    .await
-                    .map(|list| (list, Vec::new()))
-            } else {
-                let beyond = match beyond {
-                    Some(known) => known,
-                    None => {
-                        let words = query.clone();
-                        tokio::task::spawn_blocking(move || finder::Beyond::typed(&words))
-                            .await
-                            .unwrap_or_default()
-                    }
-                };
-                wider = beyond.unsure;
-                // Slower than the catalogs, so their answer does not wait for it; given up with
-                // this search, as everything in here is.
-                let mut beside = tokio::task::JoinSet::new();
-                if wider {
-                    let (jobs, words) = (jobs.clone(), query.clone());
-                    beside.spawn(async move {
-                        let more = films(backend::tmdb_search(words).await);
-                        jobs.post(Msg::Wider(id, more));
-                    });
+            let beyond = match beyond {
+                Some(known) => known,
+                None => {
+                    let words = query.clone();
+                    tokio::task::spawn_blocking(move || finder::Beyond::typed(&words))
+                        .await
+                        .unwrap_or_default()
                 }
-                let ranked = {
-                    let query = query.clone();
-                    move |results| -> Films {
-                        let ranked = backend::rank_search_results(&query, results);
-                        ranked.into_iter().map(|(_, m)| Arc::new(m)).collect()
-                    }
-                };
-                // Each add-on's titles are shown as they come.
-                let so_far = || {
-                    let (jobs, ranked) = (jobs.clone(), ranked.clone());
-                    move |some: backend::SearchOutcome| {
-                        jobs.post(Msg::SoFar(id, ranked(some.results)));
-                    }
-                };
-                let mut answer = backend::search(query.clone(), so_far()).await;
-                // A misspelt name means nothing to a catalog: it is asked for the right one.
-                if let Some(read) = beyond.read_as {
-                    if answer.as_ref().is_ok_and(|a| a.results.is_empty()) {
-                        answer = backend::search(read, so_far()).await;
-                    }
-                }
-                let answer = answer.map(|r| (ranked(r.results), r.failed));
-                jobs.post(Msg::Results(id, answer.map_err(|_| ()), wider));
-                while beside.join_next().await.is_some() {}
-                return;
             };
-            jobs.post(Msg::Results(id, result.map_err(|_| ()), wider));
+            let wider = beyond.unsure;
+            // Slower than the catalogs, so their answer does not wait for it; given up with this
+            // search, as everything in here is.
+            let mut beside = tokio::task::JoinSet::new();
+            if wider {
+                let (jobs, words) = (jobs.clone(), query.clone());
+                beside.spawn(async move {
+                    let more = films(backend::tmdb_search(words).await);
+                    jobs.post(Msg::Wider(id, more));
+                });
+            }
+            let ranked = {
+                let query = query.clone();
+                move |results| -> Films {
+                    let ranked = backend::rank_search_results(&query, results);
+                    ranked.into_iter().map(|(_, m)| Arc::new(m)).collect()
+                }
+            };
+            // Each add-on's titles are shown as they come.
+            let so_far = || {
+                let (jobs, ranked) = (jobs.clone(), ranked.clone());
+                move |some: backend::SearchOutcome| {
+                    jobs.post(Msg::SoFar(id, ranked(some.results)));
+                }
+            };
+            let mut answer = backend::search(query.clone(), so_far()).await;
+            // A misspelt name means nothing to a catalog: it is asked for the right one.
+            if let Some(read) = beyond.read_as {
+                if answer.as_ref().is_ok_and(|a| a.results.is_empty()) {
+                    answer = backend::search(read, so_far()).await;
+                }
+            }
+            let answer = answer.map(|r| (ranked(r.results), r.failed));
+            jobs.post(Msg::Results(id, answer.map_err(|_| ()), wider));
+            while beside.join_next().await.is_some() {}
         }));
     }
     fn open(&mut self, m: Film) {
@@ -2778,7 +2713,7 @@ impl App {
                     self.episode_progress = (k, map);
                 }
                 Msg::Picks(id, made) if id == self.rank_id => {
-                    self.warming = self.ranking.take();
+                    self.ranking = None;
                     if std::mem::take(&mut self.rank_again) {
                         self.rank_at = Some(Instant::now());
                     }
@@ -2806,26 +2741,6 @@ impl App {
                     self.programme = None;
                     self.picks = list;
                 }
-                Msg::PicksRead(id) if id == self.rank_id => {
-                    self.rank_at = Some(Instant::now());
-                }
-                Msg::PicksSpace(id, space) if id == self.rank_id => {
-                    if let Some(b) = self.brain.as_mut() {
-                        b.set_space(Some(*space));
-                    }
-                }
-                // Not for a mood turned off (or a night cleared) while its words were embedded:
-                // the taste would rank by a mood no chip shows.
-                Msg::MoodApplied(label, emb) if self.duel.mood_at(&label).is_some() => {
-                    // The films for that mood, not the pair it found.
-                    self.duel.deal();
-                    match emb {
-                        Some(_) => self.teach(brain::Lesson::Mood(label, emb)),
-                        // Words that could not be embedded steer by the words alone
-                        // (see `build_programme`).
-                        None => self.programme = None,
-                    }
-                }
                 Msg::SoFar(id, list) if id == self.search_id && !self.vibe => {
                     self.submitted = self.query.trim().to_owned();
                     self.catalogs_so_far(list);
@@ -2842,18 +2757,14 @@ impl App {
                             self.searching = self.asked.waits(wider, self.results.is_empty());
                         }
                         // The index has answered already: the catalogs are not missed.
-                        Err(_) if !self.vibe && !self.answer.is_empty() => {
+                        Err(_) if !self.answer.is_empty() => {
                             self.submitted = self.query.trim().to_owned();
                         }
                         Err(_) => {
                             self.submitted.clear();
                             self.results.clear();
                             self.search_failed_addons.clear();
-                            self.notify(if self.vibe {
-                                tr!("Vibe search unavailable. Try a title instead.")
-                            } else {
-                                tr!("Catalog search unavailable. Try again.")
-                            });
+                            self.notify(tr!("Catalog search unavailable. Try again."));
                         }
                     }
                 }
@@ -3269,7 +3180,7 @@ impl App {
             }
         }
         if let Some((typed_at, ref pending)) = self.search_debounce {
-            let delay = Duration::from_millis(if self.vibe { 420 } else { 280 });
+            let delay = Duration::from_millis(280);
             if self.page != Page::Search || pending.is_empty() {
                 self.search_debounce = None;
             } else if typed_at.elapsed() >= delay {
@@ -3577,7 +3488,6 @@ impl eframe::App for App {
         if let Some(target) = crate::webos::take_open() {
             self.open_video(target, "Test clip".into());
         }
-        crate::picks_ai::hold(self.player.is_some() || self.opening);
         // A set's memory is the film's for as long as it plays (see `art::Cache::let_go`).
         let small = crate::is_tv() || cfg!(target_os = "android");
         let plays = self.player.is_some() && self.lights.is_none();

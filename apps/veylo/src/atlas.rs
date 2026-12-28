@@ -10,9 +10,11 @@
 mod browse;
 mod find;
 mod heard;
+mod vibe;
 mod who;
 pub(crate) use browse::{asked, themes, themes_for, Browse, Theme};
 pub(crate) use find::{fold, near_name, ready, spelled, Found, Looked, PARTS};
+pub(crate) use vibe::Wish;
 pub(crate) use who::{person_named, person_of, Role};
 
 use crate::backend::{imdb_number, Media};

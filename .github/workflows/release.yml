@@ -30,7 +30,6 @@ on:
       - "licenses/**"
       - "tools/release.sh"
       - "tools/native/**"
-      - "tools/picks-ai/**"
       - "tools/licenses/**"
       - "tools/ci/**"
       - "LICENSE"
@@ -144,10 +143,6 @@ jobs:
           workspaces: . -> target
           shared-key: native-android-${{ matrix.abi }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Tools
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
@@ -297,10 +292,6 @@ jobs:
           workspaces: . -> target
           shared-key: native-linux-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Build the Linux package
         env:
           VEYLO_TARGET: linux-${{ matrix.arch }}
@@ -321,7 +312,6 @@ jobs:
           test "$(cat "$lib/.veylo-bundle")" = "$VERSION"
           test -s ~/.local/share/icons/hicolor/512x512/apps/veylo.png
           test -s "$lib/licenses/THIRD_PARTY_LICENSES.md"
-          test -s "$lib/picks-ai/model.onnx" && test -s "$lib/picks-ai/runtime/libonnxruntime.so"
           "$HOME/.local/bin/veylo" --version | grep -qwF "$VERSION"
           log="$RUNNER_TEMP/launch.log"
           status=0
@@ -362,10 +352,6 @@ jobs:
           workspaces: . -> target
           shared-key: native-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Build the Windows zip
         env:
           VEYLO_TARGET: windows-x64
@@ -390,7 +376,7 @@ jobs:
           foreach ($folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
             if (-not (Test-Path (Join-Path $folder 'Veylo.lnk'))) { throw "No Veylo.lnk in $folder" }
           }
-          foreach ($f in @('.veylo-bundle', 'licenses\THIRD_PARTY_LICENSES.md', 'picks-ai\model.onnx', 'picks-ai\runtime\onnxruntime.dll')) {
+          foreach ($f in @('.veylo-bundle', 'licenses\THIRD_PARTY_LICENSES.md')) {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "The install lacks $f" }
           }
           # The C runtime is linked into veylo-dx.exe: no MSVC DLLs at the root.
@@ -437,10 +423,6 @@ jobs:
           workspaces: . -> target
           shared-key: native-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Build Veylo.app
         env:
           VEYLO_TARGET: macos-arm64
@@ -460,7 +442,6 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$VERSION"
           codesign --verify --deep --strict "$app"
           test -s "$app/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
-          test -s "$app/Contents/Resources/picks-ai/runtime/libonnxruntime.dylib"
           exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")
           "$app/Contents/MacOS/$exe" --version | grep -qwF "$VERSION"
           log="$RUNNER_TEMP/launch.log"

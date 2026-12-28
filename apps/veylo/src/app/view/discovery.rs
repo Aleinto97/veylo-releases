@@ -131,8 +131,8 @@ impl App {
                 Some(b) => b.ranked(&filtered),
                 None => filtered,
             };
-            // Lightweight lexical boost for the moods the taste cannot rank by: it is not
-            // loaded, embeddings aren't yet warmed, or the mood's words could not be embedded.
+            // The words themselves decide for a mood the taste cannot rank by: it is not loaded
+            // yet, or the model knows none of them.
             let unread = self.duel.moods_unread(self.brain.as_ref());
             if !unread.is_empty() {
                 let terms: Vec<String> = unread
@@ -194,14 +194,11 @@ impl App {
             ]);
             if let Some(anchor) = &self.anchor {
                 pool.retain(|m| !same(m, anchor));
-                pool.sort_by_cached_key(|m| {
-                    std::cmp::Reverse(
-                        m.genres
-                            .iter()
-                            .filter(|g| anchor.genres.contains(g))
-                            .count(),
-                    )
-                });
+                let like = crate::gist::likeness(anchor);
+                let mut near: Vec<(f32, Film)> =
+                    pool.iter().map(|m| (like(m), m.clone())).collect();
+                near.sort_by(|a, b| b.0.total_cmp(&a.0));
+                pool = near.into_iter().map(|(_, m)| m).collect();
             }
             match self.channel {
                 Some(SHORT) => pool.retain(|m| short(m)),
@@ -1101,7 +1098,7 @@ impl Duel {
     fn moods_unread(&self, taste: Option<&brain::Brain>) -> Vec<&(String, String)> {
         self.moods
             .iter()
-            .filter(|(l, _)| taste.is_none_or(|b| b.space.is_none() || !b.has_mood(l)))
+            .filter(|(l, _)| taste.is_none_or(|b| !b.has_mood(l)))
             .collect()
     }
     /// A new night: forget every vote, shortlist and active moods, keeping filters & view choice.
@@ -1648,22 +1645,14 @@ impl Reading {
 }
 impl App {
     fn toggle_picks_mood(&mut self, label: String, phrase: String) {
-        if let Some(i) = self.duel.mood_at(&label) {
-            self.duel.moods.remove(i);
-            self.duel.deal();
-            self.teach(brain::Lesson::Mood(label, None));
-        } else {
-            // The films follow once the words are embedded (`Msg::MoodApplied`).
-            self.duel.moods.push((label.clone(), phrase.clone()));
-            self.jobs.run(async move {
-                let emb = if crate::picks_ai::failed() {
-                    None
-                } else {
-                    crate::picks_ai::embed_query(&phrase).await.ok()
-                };
-                Msg::MoodApplied(label, emb)
-            });
+        let at = self.duel.mood_at(&label);
+        match at {
+            Some(i) => drop(self.duel.moods.remove(i)),
+            None => self.duel.moods.push((label.clone(), phrase)),
         }
+        // The films for that mood, not the pair it found.
+        self.duel.deal();
+        self.teach(brain::Lesson::Mood(label, at.is_none()));
     }
     fn clear_picks_moods(&mut self) {
         let moods = std::mem::take(&mut self.duel.moods);
@@ -1674,7 +1663,7 @@ impl App {
             }
         } else {
             for (label, _) in moods {
-                self.teach(brain::Lesson::Mood(label, None));
+                self.teach(brain::Lesson::Mood(label, false));
             }
         }
         self.programme = None;
@@ -2006,7 +1995,7 @@ impl App {
                                         ui,
                                         Id::unique("picks-mood-input"),
                                         &mut self.duel.mood_input,
-                                        tr!("Describe a mood: \u{201c}slow-burn heist in the snow\u{201d}"),
+                                        tr!("Describe a mood: \u{201c}old friends on a road trip\u{201d}"),
                                         false,
                                         fw,
                                         None,
@@ -3303,23 +3292,25 @@ mod tests {
             ["Film 12", "Film 11", "Film 13", "Film 14"]
         );
     }
-    /// Regression: with a fitted taste a mood whose words could not be embedded did nothing at
-    /// all, while its chip stayed lit.
+    /// Regression: a mood whose words the model could not read did nothing at all, while its chip
+    /// stayed lit.
     #[test]
     fn a_mood_the_taste_does_not_have_falls_back_to_its_words() {
         let mut duel = Duel::default();
-        duel.moods.push(("Cosy".into(), "warm and gentle".into()));
-        duel.moods.push(("Dark".into(), "grim".into()));
+        for mood in ["Dark", "una rapina in banca", "Xyzzyq"] {
+            duel.moods.push((mood.into(), mood.into()));
+        }
         let unread = |b: Option<&brain::Brain>| {
             let of = duel.moods_unread(b);
             of.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>()
         };
-        assert_eq!(unread(None), ["Cosy", "Dark"]);
+        assert_eq!(unread(None).len(), 3);
         let mut taste = brain::Brain::default();
-        taste.set_mood("dark", Some(vec![0.; crate::picks_ai::DIM].into()));
-        assert_eq!(unread(Some(&taste)), ["Cosy", "Dark"], "nothing fitted yet");
-        taste.space = Some(brain::Space::default());
-        assert_eq!(unread(Some(&taste)), ["Cosy"]);
+        assert_eq!(unread(Some(&taste)).len(), 3);
+        for (mood, _) in &duel.moods {
+            taste.set_mood(&mood.to_lowercase(), true);
+        }
+        assert_eq!(unread(Some(&taste)), ["Xyzzyq"]);
     }
     /// Regression: the whole reading (140 feature vectors, and every liked title for each card)
     /// was made again on every frame.

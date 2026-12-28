@@ -121,23 +121,6 @@ if [ "$target_mode" != publish ]; then
     [ -n "${VEYLO_FIREBASE_API_KEY:-}" ] || echo "note: no Firebase config; sign-in will be unavailable in this build" >&2
 fi
 
-picks() { "$py" "$root/tools/picks-ai/fetch.py" "$@" >/dev/null; }
-
-# Picks files into <dest> (model beside, runtime in runtime/), straight from apps/veylo/picks-ai
-# (not build.rs's copy in target/, which a cached build may have skipped).
-picks_into() {   # $1 dest, $2 picks target, $3 runtime files...
-    local dest=$1 target=$2 f
-    shift 2
-    mkdir -p "$dest/runtime"
-    for f in model.onnx tokenizer.json LICENSE NOTICE; do cp "$app/picks-ai/model/$f" "$dest/$f"; done
-    for f in "$@"; do cp "$app/picks-ai/$target/$f" "$dest/runtime/$f"; done
-}
-picks_expected() {   # $1 prefix, $2 runtime files...
-    local prefix=$1 f
-    shift
-    for f in model.onnx tokenizer.json LICENSE NOTICE; do echo "$prefix/$f"; done
-    for f in "$@"; do echo "$prefix/runtime/$f"; done
-}
 licences_expected() {   # $1 prefix
     local n list
     IFS=, read -r -a list <<< "$(check licences names)"
@@ -156,17 +139,16 @@ strip_debug() {   # $1 in, $2 out
 }
 
 # --- Linux ---------------------------------------------------------------------------------------
-# veylo/{veylo, .veylo-bundle, icons/, picks-ai/, licenses/}: install.sh and the in-app updater
-# take exactly this folder.
+# veylo/{veylo, .veylo-bundle, icons/, licenses/}: install.sh and the in-app updater take exactly
+# this folder.
 build_linux() {   # $1 x64|arm64
-    local arch=$1 machine picks_target asset
+    local arch=$1 machine asset
     machine=$(uname -m)
     case "$arch" in
-        x64) asset=$LINUX_X64_ASSET; picks_target=linux-x64; [[ "$machine" =~ ^(x86_64|amd64)$ ]] || { echo "Build linux-x64 on an x86_64 Linux machine." >&2; exit 1; } ;;
-        arm64) asset=$LINUX_ARM64_ASSET; picks_target=linux-aarch64; [[ "$machine" =~ ^(aarch64|arm64)$ ]] || { echo "Build linux-arm64 on an ARM64 Linux machine." >&2; exit 1; } ;;
+        x64) asset=$LINUX_X64_ASSET; [[ "$machine" =~ ^(x86_64|amd64)$ ]] || { echo "Build linux-x64 on an x86_64 Linux machine." >&2; exit 1; } ;;
+        arm64) asset=$LINUX_ARM64_ASSET; [[ "$machine" =~ ^(aarch64|arm64)$ ]] || { echo "Build linux-arm64 on an ARM64 Linux machine." >&2; exit 1; } ;;
     esac
     [ "$host_os" = Linux ] || { echo "Build Linux packages on Linux." >&2; exit 1; }
-    picks "$picks_target"
     cargo_app -- build --release --locked --bin veylo
     local bin="$target_dir/release/veylo"
     local bundle="$work/linux/veylo"
@@ -177,11 +159,9 @@ build_linux() {   # $1 x64|arm64
     printf '%s\n' "$version" > "$bundle/.veylo-bundle"
     cp "$root/branding/veylo-icon.png" "$bundle/icons/veylo.png"
     cp "$root/branding/veylo-icon.svg" "$bundle/icons/veylo.svg"
-    local runtime=(libonnxruntime.so LICENSE ThirdPartyNotices.txt)
-    picks_into "$bundle/picks-ai" "$picks_target" "${runtime[@]}"
     check licences copy "$bundle/licenses"
     lines_into expected < <(printf '%s\n' veylo .veylo-bundle icons/veylo.png icons/veylo.svg
-        picks_expected picks-ai "${runtime[@]}"; licences_expected licenses)
+        licences_expected licenses)
     check tree "$bundle" "${expected[@]}"
     check elf "$bundle/veylo" --no-debug --max-glibc "${VEYLO_MAX_GLIBC:-2.39}" --contains "$version_marker" \
         --needed libc.so.6,libm.so.6,libgcc_s.so.1,libasound.so.2,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,ld-linux-aarch64.so.1
@@ -195,10 +175,9 @@ build_linux() {   # $1 x64|arm64
 
 # --- Windows -------------------------------------------------------------------------------------
 # veylo-dx.exe (the name every installed copy restarts and every shortcut points at) and .veylo-bundle
-# at the root; the C runtime is linked in, so only ONNX Runtime's own copy rides in picks-ai/runtime/.
+# at the root; the C runtime is linked in.
 build_windows() {
     [ "$host_os" = Windows ] || { echo "Build the Windows package on Windows (Git Bash)." >&2; exit 1; }
-    picks windows-x64
     # CARGO_ENCODED_RUSTFLAGS replaces apps/veylo/.cargo/config.toml's flags: keep the static CRT here.
     cargo_app -C target-feature=+crt-static -- build --release --locked --bin veylo
     local rel="$target_dir/release"
@@ -207,18 +186,14 @@ build_windows() {
     mkdir -p "$win"
     cp "$rel/veylo.exe" "$win/veylo-dx.exe"
     printf '%s\n' "$version" > "$win/.veylo-bundle"
-    local runtime=(onnxruntime.dll msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll
-        Microsoft-VC-Redist-License.rtf LICENSE ThirdPartyNotices.txt)
-    picks_into "$win/picks-ai" windows-x64 "${runtime[@]}"
     check licences copy "$win/licenses"
-    lines_into expected < <(printf '%s\n' veylo-dx.exe .veylo-bundle
-        picks_expected picks-ai "${runtime[@]}"; licences_expected licenses)
+    lines_into expected < <(printf '%s\n' veylo-dx.exe .veylo-bundle; licences_expected licenses)
     check tree "$win" "${expected[@]}"
     # Load-time imports: only what every Windows has (no VC++ runtime, no Media Foundation, which
     # N editions lack, no codec or GL libraries); the player opens those at run time.
     # d3dcompiler_47.dll is allowed: the Direct3D 12 renderer imports it and Windows 10/11 ship it.
     check pe "$win/veylo-dx.exe" --gui --contains "$version_marker" \
-        --deny-import 'vcruntime.*\.dll,msvcp.*\.dll,api-ms-win-crt-.*\.dll,ucrtbase\.dll,mfplat\.dll,mf\.dll,mfreadwrite\.dll,onnxruntime\.dll,libegl\.dll,libglesv2\.dll,av(codec|format|util).*\.dll,libmpv.*\.dll'
+        --deny-import 'vcruntime.*\.dll,msvcp.*\.dll,api-ms-win-crt-.*\.dll,ucrtbase\.dll,mfplat\.dll,mf\.dll,mfreadwrite\.dll,libegl\.dll,libglesv2\.dll,av(codec|format|util).*\.dll,libmpv.*\.dll'
     check run-version "$win/veylo-dx.exe" "$version"
     "$py" - "$win" "$stage/$WIN_ASSET" <<'PY'
 import os, sys, zipfile
@@ -237,7 +212,6 @@ PY
 # Veylo.app (dev.veylo.dx) at the zip root, signed ad hoc after its last change.
 build_macos() {
     [ "$host_os" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo "Build the macOS app on an Apple Silicon Mac." >&2; exit 1; }
-    picks macos-arm64
     MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS cargo_app -- build --release --locked --bin veylo
     local bin="$target_dir/release/veylo"
     local bundle="$work/mac/Veylo.app"
@@ -265,13 +239,9 @@ PY
         sips -z $((size * 2)) $((size * 2)) "$root/branding/veylo-icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
     done
     iconutil -c icns "$iconset" -o "$c/Resources/veylo.icns"
-    local runtime=(libonnxruntime.dylib LICENSE ThirdPartyNotices.txt)
-    picks_into "$c/Resources/picks-ai" macos-arm64 "${runtime[@]}"
-    # ONNX Runtime is opened by path (picks_ai.rs): its own install name only has to be valid.
-    install_name_tool -id @loader_path/libonnxruntime.dylib "$c/Resources/picks-ai/runtime/libonnxruntime.dylib"
     check licences copy "$c/Resources/licenses"
     lines_into expected < <(printf '%s\n' Contents/Info.plist Contents/MacOS/veylo Contents/Resources/veylo.icns
-        picks_expected Contents/Resources/picks-ai "${runtime[@]}"; licences_expected Contents/Resources/licenses)
+        licences_expected Contents/Resources/licenses)
     check tree "$bundle" "${expected[@]}"
     # Nothing it loads may live outside the system (Homebrew is not on other Macs).
     local leak
@@ -282,12 +252,7 @@ PY
     "$py" -c 'import sys; a,b=(tuple(int(x) for x in v.split(".")) for v in sys.argv[1:3]); sys.exit(a > b)' "${minos:-99}" "$MIN_MACOS" \
         || { echo "veylo needs macOS ${minos:-?}, above the $MIN_MACOS the app promises" >&2; exit 1; }
     grep -qF "$version_marker" "$c/MacOS/veylo" || { echo "Contents/MacOS/veylo is not the $version binary" >&2; exit 1; }
-    # Ad hoc signatures (Apple Silicon runs only signed code): the library first, then the bundle.
-    # No hardened runtime: library validation would refuse the ad hoc ONNX Runtime.
-    # Microsoft's own timestamped signature goes first: replacing it in place compares the
-    # runner's clock with that timestamp and fails on a few minutes of skew.
-    codesign --remove-signature "$c/Resources/picks-ai/runtime/libonnxruntime.dylib"
-    codesign --force --sign - "$c/Resources/picks-ai/runtime/libonnxruntime.dylib"
+    # An ad hoc signature (Apple Silicon runs only signed code).
     codesign --force --sign - "$bundle"
     codesign --verify --deep --strict "$bundle"
     check run-version "$c/MacOS/veylo" "$version"

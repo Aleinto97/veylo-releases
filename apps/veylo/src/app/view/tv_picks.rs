@@ -75,17 +75,14 @@ impl App {
             1,
         ));
         for liked in self.library.iter().filter(|f| f.liked > 0).take(3) {
-            let mut near: Vec<(usize, Film)> = pool
+            let like = crate::gist::likeness(liked);
+            let mut near: Vec<(f32, Film)> = pool
                 .iter()
                 .filter(|m| !same(m, liked))
-                .map(|m| {
-                    let shared = m.genres.iter().filter(|g| liked.genres.contains(g)).count();
-                    (shared, m.clone())
-                })
-                .filter(|(n, _)| *n > 0)
+                .map(|m| (like(m), m.clone()))
+                .filter(|(near, _)| *near > crate::gist::ALIKE)
                 .collect();
-            // Stable: the pool's own order among titles as near as each other.
-            near.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            near.sort_by(|a, b| b.0.total_cmp(&a.0));
             out.push((
                 tr!("Because you liked {}", liked.title()),
                 near.into_iter().map(|(_, m)| m).take(20).collect(),

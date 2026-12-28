@@ -243,14 +243,6 @@ class CheckTests(unittest.TestCase):
             Path(apk).write_bytes(data[:cd] + block + data[cd:eocd] + bytes(new_eocd))
             check.signed_apk([apk])
 
-    def test_pe_reads_imports_of_a_real_dll_when_fetched(self):
-        dll = Path(__file__).resolve().parents[2] / "apps/veylo/picks-ai/windows-x64/onnxruntime.dll"
-        if not dll.is_file():
-            self.skipTest("picks-ai windows-x64 not fetched")
-        info = check.pe_info(dll.read_bytes())
-        self.assertIn("KERNEL32.dll", info["imports"])
-        self.assertEqual(info["machine"], 0x8664)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ Paste this line in your terminal:
 curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/install.sh | sh
 ```
 
-* **What it installs:** self-contained bundle in `~/.local/lib/veylo` (including the Picks AI model and ONNX Runtime), CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
+* **What it installs:** self-contained bundle in `~/.local/lib/veylo`, CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
 * **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API; a format the GPU cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
 * **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop ~/.local/share/icons/hicolor/*/apps/veylo.*` (your library & settings stay in `~/.local/share/veylo-dx`).
 
@@ -96,7 +96,8 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | **Android, Tablet & TV** | One APK layout for phones, tablets and Android TV (`arm64` + 32-bit `armv7`): remote-first D-pad navigation with a visible focus ring and a Leanback banner, touch gestures in the player (double-tap seek, brightness and volume swipes), headphone and remote media keys, and Picture-in-Picture. |
 | **Search** | Answers every letter, offline first: an index of thirty thousand films and series and the people who made them is inside the app, and the add-ons' catalogs and TMDB (through a keyless add-on) join in. Titles are found by their English, Italian or original name, written wrong or as it sounds ("harry poter", "sofia loren"); an actor or a director shows with their picture and opens a page of what they made, and two of them with what they made together; genres and themes are tiles to press, and words ask for them too ("italian comedy 80s", "thriller with brad pitt"). |
 | **English and Italian** | The whole interface, titles, synopses, episode names and posters where they exist, following the system's language or your choice in **Settings → Display**. |
-| **Local AI Picks** | An endless two-card taste duel powered by an on-device INT8 `bge-small-en-v1.5` embedding model (ONNX Runtime, no cloud inference) and online Bayesian preference learning with moods, match reasons, and a live shortlist. Search has a **Vibe** mode that ranks catalog descriptions by meaning. |
+| **Picks** | An endless two-card taste duel over what films are about, as told by Veylo's own small model (8 MB, inside the app, English and Italian; no cloud, nothing to download), with online Bayesian preference learning, moods to tap or describe, match reasons, and a live shortlist. |
+| **Search by vibe** | Describe a film ("a tense thriller that happens in one night", "qualcosa come Arrival") and the ones that fit best come out of the 30,000 titles of the index inside the app, at once and offline. |
 | **Coming back to a film** | Continue watching shows the very frame a film was left at, and a series that goes on stands there with its next episode. After some days away the last scenes come back like photographs while the film opens, and the last one becomes the film. Whoever fell asleep is asked for the last thing they remember, over several episodes too; what played to nobody is unwatched again. |
 | **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads that stand back while a film needs the line, and the whole watch history as a file, out and in (Veylo JSON, Trakt JSON, IMDb CSV). |
 | **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. Each account's library stays its own on a shared device, and every other device can be signed out at once. |
@@ -108,14 +109,15 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 
 | Path | What |
 | --- | --- |
-| `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
+| `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, the decoders of the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/lang/` | The macros that hold every line of the interface in English and Italian |
+| `crates/gist/` | Our own small model of what a text is about: what reads it (no dependencies) and what teaches it (`examples/train/`) |
 | `crates/http/` | The HTTP client builders every crate uses: rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
-| `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `fonts/` (cuts the typefaces), `ci/` (launch checks, UI walk, privacy gate) |
+| `tools/` | `release.sh` and `native/` (packages for every platform), `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `gist/` (what the Picks model learns from), `fonts/` (cuts the typefaces), `ci/` (launch checks, UI walk, privacy gate) |
 | `licenses/` | The licence texts every package carries |
 | `branding/` | App icon and Android TV banner sources |
 
@@ -128,7 +130,6 @@ Requires a recent stable Rust toolchain and Python 3.
 ### Desktop (Linux, Windows, macOS)
 
 ```sh
-python3 tools/picks-ai/fetch.py linux-x64        # or linux-aarch64, windows-x64, macos-arm64
 cd apps/veylo && cargo run --release --locked
 ```
 
@@ -171,12 +172,12 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every
 Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bump-version.sh <version>`) triggers `.github/workflows/release.yml`: signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`), Linux (`x64` + `arm64`) and LG (`veylo-webos.ipk`) packages plus `SHA256SUMS.txt` and its signature `SHA256SUMS.txt.sig`, built in parallel. It publishes only after the CI above and an install-and-launch check of every package pass. The files keep the names, the Android id (`dev.veylo.dx`) and the signing key of every earlier Veylo, so installed copies take a new release as their next in-app update and keep their library. `tools/release.sh` runs the same build locally and checks each package before it is written: its exact file list, the libraries it links, and that no local path or key is inside it.
 
 <details>
-<summary><strong>How on-device Picks AI works</strong></summary>
+<summary><strong>How Picks works</strong></summary>
 
-* **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.32.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
-* **Embedding & caching**: Titles are embedded from their name, year and synopsis, a few at a time in the background (never while something plays), and kept in one bounded local file (`picks-embeddings-v1.json`, at most 4,096 titles; no API keys or URLs written). Nothing is looked up online for this.
-* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's moods and votes; every launch and every **New night** starts a fresh night from the lasting taste. The pool is ranked again after each vote: the film you keep stays, and the best one not shown yet stands against it.
-* **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` drops both, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
+* **Our own model (`crates/gist`, `apps/veylo/assets/gist.bin`)**: a table with a row of 256 numbers for each of 50,000 English and Italian words. A text is the sum of its words' rows, and what is about alike points the same way; reading one takes microseconds and no library, on every device alike. The 30,600 titles of the search index have their rows in it, made from more than the few sentences an add-on tells of them. It was taught on a laptop in a few minutes: by the plots of both Wikipedias, by the themes films are filed under, by what readers go on to, and by an older open model (bge-small-en-v1.5, 34 MB) that it has replaced. On 3,400 films it had not learned from, and 138 descriptions, it does better than that one in English (0.27 against 0.23 of a full mark; 0.31 where the index knows the title) and in Italian (0.24 against 0.04), and it learns a taste from fewer likes.
+* **Nothing to wait for or keep**: titles are read when they are needed. Only what an add-on's description said of a voted title that the index lacks is written down with the vote; no API keys or URLs are. Nothing is looked up online for this.
+* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Sees each title along the 96 directions in which titles differ the most, together with its genre, type, style, decade and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's moods and votes; every launch and every **New night** starts a fresh night from the lasting taste. The pool is ranked again after each vote: the film you keep stays, and the best one not shown yet stands against it.
+* **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` drops both, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences.
 
 </details>
 
@@ -186,4 +187,4 @@ Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bu
 
 Veylo's source code is licensed under the [MIT License](LICENSE). Releases contain no libmpv, FFmpeg or other GPL / LGPL code: video is decoded by the operating system's own decoders and everything else is Veylo's Rust code and its crates.
 
-Every release carries all licence texts (`licenses/`, or `assets/licenses/` in the APK, and the in-app licence page). Components, versions and sources: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The on-device Picks model and ONNX Runtime are MIT licensed, the **Outfit** and **Inter** fonts are under the [SIL Open Font License 1.1](licenses/Inter-OFL.txt), the icons are **Lucide** (ISC), and the Rust crates' notices are in `licenses/THIRD_PARTY_RUST.html` (`tools/licenses/rust-notices.sh`). Metadata comes from keyless public sources (Cinemeta, Kitsu, BetterPosters, ElfHosted, TVmaze, Wikidata, Wikipedia, AniList). See [PRIVACY.md](PRIVACY.md) for what is sent where.
+Every release carries all licence texts (`licenses/`, or `assets/licenses/` in the APK, and the in-app licence page). Components, versions and sources: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The **Outfit** and **Inter** fonts are under the [SIL Open Font License 1.1](licenses/Inter-OFL.txt), the icons are **Lucide** (ISC), and the Rust crates' notices are in `licenses/THIRD_PARTY_RUST.html` (`tools/licenses/rust-notices.sh`). Metadata comes from keyless public sources (Cinemeta, Kitsu, BetterPosters, ElfHosted, TVmaze, Wikidata, Wikipedia, AniList). See [PRIVACY.md](PRIVACY.md) for what is sent where.

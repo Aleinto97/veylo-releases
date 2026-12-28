@@ -32,11 +32,9 @@ function Has([string]$Path) { [IO.File]::Exists($Path) -or [IO.Directory]::Exist
 function Text([string]$Path) { if ([IO.File]::Exists($Path)) { [IO.File]::ReadAllText($Path).Trim() } else { '' } }
 # A folder as a package has it: $Is is what its .veylo-bundle says.
 function New-Copy([string]$Folder, [string]$Is) {
-    [void][IO.Directory]::CreateDirectory("$Folder\picks-ai\runtime")
     [void][IO.Directory]::CreateDirectory("$Folder\licenses")
     [IO.File]::Copy($stub, "$Folder\veylo-dx.exe")
     [IO.File]::WriteAllText("$Folder\.veylo-bundle", $Is)
-    [IO.File]::WriteAllText("$Folder\picks-ai\model.onnx", $Is)
     [IO.File]::WriteAllText("$Folder\licenses\THIRD_PARTY_LICENSES.md", $Is)
 }
 # Puts "2 $Does" in the place of what is in $Dest.
@@ -58,7 +56,7 @@ function Update([string]$Dest, [string]$Does, [int]$Restart = 1) {
     Check 'nothing half made is left' (@([IO.Directory]::GetFileSystemEntries((Split-Path $Dest)) | Where-Object { $_ -like '*.new.*' }).Count -eq 0)
 }
 function Is-Version([string]$Dest, [string]$Is) {
-    Check "it is $Is" ((Text "$Dest\.veylo-bundle") -eq $Is -and (Text "$Dest\picks-ai\model.onnx") -eq $Is)
+    Check "it is $Is" ((Text "$Dest\.veylo-bundle") -eq $Is -and (Text "$Dest\licenses\THIRD_PARTY_LICENSES.md") -eq $Is)
 }
 
 try {
