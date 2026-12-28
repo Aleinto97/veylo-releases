@@ -97,11 +97,8 @@ try {
         } catch {
             throw "Refusing to install: couldn't download SHA256SUMS.txt to verify the release."
         }
-        # (0.25.1 is the last release from before the list was signed.)
-        if ($label -ne 'v0.25.1') {
-            try { Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile "$sumsFile.sig" } catch {}
-            Test-ListSignature $sumsFile
-        }
+        try { Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile "$sumsFile.sig" } catch {}
+        Test-ListSignature $sumsFile
         $sumsText = [IO.File]::ReadAllText($sumsFile)
         $expected = $null
         foreach ($line in ($sumsText -split "`r?`n")) {
