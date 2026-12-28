@@ -31,6 +31,7 @@
 // lockstep, exactly as the standard's pseudo-code does; indexing reads best.
 #![allow(clippy::needless_range_loop)]
 
+use super::crc::crc16;
 use crate::{AudioFrame, Result};
 
 #[path = "ac3_tables.rs"]
@@ -163,37 +164,6 @@ impl<'a> Bits<'a> {
 /// 4 + ceil(log2(words per frame)).
 fn block_start_bits(frame_words: usize) -> usize {
     4 + frame_words.max(1).next_power_of_two().trailing_zeros() as usize
-}
-
-// ---------------------------------------------------------------------------
-// CRC-16 (x^16 + x^15 + x^2 + 1), as used by crc1 / crc2.
-// ---------------------------------------------------------------------------
-
-/// Byte-at-a-time table for [`crc16`] (MSB first, polynomial 0x8005).
-const CRC16_TABLE: [u16; 256] = {
-    let mut table = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = (i as u16) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-fn crc16(data: &[u8]) -> u16 {
-    data.iter().fold(0u16, |crc, &b| {
-        (crc << 8) ^ CRC16_TABLE[usize::from((crc >> 8) as u8 ^ b)]
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2481,7 +2451,7 @@ impl Ac3Decoder {
                 // Orphan dependent substream or another independent program.
                 continue;
             }
-            if crc16(&frame[2..]) != 0 {
+            if crc16(0, &frame[2..]) != 0 {
                 self.warn("syncframe CRC mismatch");
                 out.push(self.conceal(&h));
                 continue;
@@ -2495,7 +2465,7 @@ impl Ac3Decoder {
                 let whole = data.get(pos..pos + dep_h.frame_size);
                 pos += dep_h.frame_size;
                 match whole {
-                    Some(dep) if crc16(&dep[2..]) == 0 => Some((dep, dep_h)),
+                    Some(dep) if crc16(0, &dep[2..]) == 0 => Some((dep, dep_h)),
                     _ => {
                         self.warn("dependent syncframe damaged, left out");
                         None
@@ -2778,28 +2748,6 @@ mod tests {
             (1024, 10),
         ] {
             assert_eq!(block_start_bits(words), 4 + bits, "{words} words");
-        }
-    }
-
-    #[test]
-    fn table_crc16_matches_the_bitwise_definition() {
-        fn bitwise(data: &[u8]) -> u16 {
-            let mut crc: u16 = 0;
-            for &b in data {
-                crc ^= u16::from(b) << 8;
-                for _ in 0..8 {
-                    crc = if crc & 0x8000 != 0 {
-                        (crc << 1) ^ 0x8005
-                    } else {
-                        crc << 1
-                    };
-                }
-            }
-            crc
-        }
-        let data: Vec<u8> = (0..1500u32).map(|i| (i * 31 + i / 7) as u8).collect();
-        for n in [0, 1, 2, 17, 255, 1500] {
-            assert_eq!(crc16(&data[..n]), bitwise(&data[..n]), "len {n}");
         }
     }
     use std::path::{Path, PathBuf};
@@ -3562,7 +3510,7 @@ mod tests {
                 }
                 out[i] = byte;
             }
-            let crc = crc16(&out[2..frame_len_bytes - 2]);
+            let crc = crc16(0, &out[2..frame_len_bytes - 2]);
             out[frame_len_bytes - 2] = (crc >> 8) as u8;
             out[frame_len_bytes - 1] = crc as u8;
             out
@@ -3878,7 +3826,7 @@ mod tests {
         let mut combined = Vec::new();
         for (c, d) in core_frames.iter().zip(dep_frames.iter()) {
             let dep = stereo_eac3_to_dependent(d, Some(CHANMAP_LRS_RRS));
-            assert_eq!(crc16(&dep[2..]), 0, "rewritten dependent CRC");
+            assert_eq!(crc16(0, &dep[2..]), 0, "rewritten dependent CRC");
             combined.extend_from_slice(c);
             combined.extend_from_slice(&dep);
         }

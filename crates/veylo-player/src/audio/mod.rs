@@ -9,8 +9,10 @@ pub mod aac;
 #[cfg(target_os = "android")]
 mod aaudio;
 pub mod ac3;
+mod crc;
 pub mod dsp;
 pub mod dts;
+mod flac;
 pub mod mix;
 pub mod mlp;
 #[cfg(target_os = "android")]
@@ -40,9 +42,7 @@ use std::time::Instant;
 #[cfg(not(any(target_os = "android", feature = "webos")))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::audio::{Channels, Position};
-use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_FLAC, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
-};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{
     AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
 };
@@ -108,40 +108,6 @@ fn channels_for_count(count: u16) -> Option<Channels> {
     Some(Channels::Positioned(mask))
 }
 
-/// The bits of a sample, as a FLAC STREAMINFO block says.
-fn flac_bits(info: &[u8]) -> Option<u32> {
-    let (high, low) = (*info.get(12)?, *info.get(13)?);
-    Some((u32::from(high & 1) << 4 | u32::from(low) >> 4) + 1)
-}
-
-/// FLAC decoders want the bare 34-byte STREAMINFO body. Accept that, a
-/// Matroska `CodecPrivate` (`fLaC` + metadata blocks) or an MP4 `dfLa` body
-/// (version/flags + metadata blocks).
-fn flac_streaminfo(extra: &[u8]) -> Vec<u8> {
-    const LEN: usize = 34;
-    let mut body = extra;
-    let mkv_marker = body.starts_with(b"fLaC");
-    let mp4_full_box =
-        body.len() >= 4 + 4 + LEN && body[..4] == [0, 0, 0, 0] && body[4] & 0x7f == 0;
-    if mkv_marker || mp4_full_box {
-        body = &body[4..];
-    }
-    // Walk metadata blocks: 1 byte (last flag + type), 3 bytes length.
-    let mut rest = body;
-    while rest.len() >= 4 && rest.len() != LEN {
-        let kind = rest[0] & 0x7f;
-        let len = usize::from(rest[1]) << 16 | usize::from(rest[2]) << 8 | usize::from(rest[3]);
-        if kind == 0 && len == LEN && rest.len() >= 4 + LEN {
-            return rest[4..4 + LEN].to_vec();
-        }
-        if rest.len() < 4 + len || rest[0] & 0x80 != 0 {
-            break;
-        }
-        rest = &rest[4 + len..];
-    }
-    extra.to_vec()
-}
-
 /// Vorbis decoders want the identification header followed by the setup
 /// header. Accept that, Xiph-laced Matroska `CodecPrivate`, or all three
 /// headers concatenated.
@@ -192,7 +158,6 @@ fn vorbis_headers(extra: &[u8]) -> Vec<u8> {
 fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
     Ok(match codec {
         AudioCodec::Mp3 => CODEC_ID_MP3,
-        AudioCodec::Flac => CODEC_ID_FLAC,
         AudioCodec::Vorbis => CODEC_ID_VORBIS,
         other => return Err(PlayerError::UnsupportedCodec(format!("audio {other:?}"))),
     })
@@ -249,8 +214,9 @@ fn symphonia_options() -> AudioDecoderOptions {
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
-    /// MPEG audio Layer II and III, FLAC, Vorbis.
+    /// MPEG audio Layer II and III, Vorbis.
     Symphonia(SymphoniaBackend),
+    Flac(flac::FlacDecoder),
     /// Raw PCM in any [`crate::PcmFormat`].
     Pcm(pcm::PcmDecoder),
     /// Opus through the system libopus.
@@ -309,6 +275,7 @@ pub(crate) fn probe_format(codec: &AudioCodec, data: &[u8]) -> Option<(u32, u16)
         AudioBackend::Mlp(d) => d.decode(data, 0.0),
         AudioBackend::Dts(d) => d.decode(data, 0.0),
         AudioBackend::Symphonia(_)
+        | AudioBackend::Flac(_)
         | AudioBackend::Pcm(_)
         | AudioBackend::Opus(_)
         | AudioBackend::Aac(_) => return None,
@@ -354,6 +321,7 @@ impl std::fmt::Debug for AudioDecoder {
                 "backend",
                 &match &self.backend {
                     AudioBackend::Symphonia(_) => "symphonia",
+                    AudioBackend::Flac(_) => "flac",
                     AudioBackend::Pcm(_) => "pcm",
                     AudioBackend::Opus(_) => "opus",
                     AudioBackend::Aac(_) => "aac",
@@ -403,6 +371,7 @@ impl AudioDecoder {
             }
             AudioCodec::Opus => opus::OpusDecoder::new(&track.extra_data, track.channels)
                 .map(|d| AudioBackend::Opus(Box::new(d))),
+            AudioCodec::Flac => flac::FlacDecoder::new(&track.extra_data).map(AudioBackend::Flac),
             _ => Self::make_symphonia(track).map(AudioBackend::Symphonia),
         }
     }
@@ -418,15 +387,9 @@ impl AudioDecoder {
             params.with_channels(ch);
         }
         let extra = match track.codec {
-            AudioCodec::Flac if !track.extra_data.is_empty() => flac_streaminfo(&track.extra_data),
             AudioCodec::Vorbis if !track.extra_data.is_empty() => vorbis_headers(&track.extra_data),
             _ => track.extra_data.clone(),
         };
-        // The difference of two channels of 32 bits takes 33: more than the
-        // decoder reads at once, and it panics.
-        if track.codec == AudioCodec::Flac && flac_bits(&extra).is_some_and(|bits| bits >= 32) {
-            return Err(PlayerError::UnsupportedCodec("FLAC of 32 bits".into()));
-        }
         if !extra.is_empty() {
             params.with_extra_data(extra.into_boxed_slice());
         }
@@ -526,12 +489,36 @@ impl AudioDecoder {
             }
             AudioBackend::Pcm(d) => return Ok(d.decode(&packet.data, packet.pts_secs)),
             AudioBackend::Opus(d) => return d.decode(&packet.data, packet.pts_secs),
+            AudioBackend::Flac(d) => {
+                let frames = d.decode(&packet.data, packet.pts_secs);
+                self.muted = d.concealed();
+                return Ok(frames.unwrap_or_else(|what| self.silence(packet, what)));
+            }
             AudioBackend::Symphonia(_) => {}
         }
         Ok(self
             .decode_slice(&packet.data, packet.pts_secs, packet.duration_secs)?
             .into_iter()
             .collect())
+    }
+
+    /// A packet that cannot be decoded plays as silence for its duration (when the container
+    /// says it), so everything after it stays on the timeline instead of arriving early.
+    fn silence(&mut self, packet: &Packet, what: &str) -> Vec<AudioFrame> {
+        self.muted = true;
+        let (codec, at) = (&self.codec, packet.pts_secs);
+        log::warn!("audio: {codec:?} packet at {at:.3}s muted: {what}");
+        let secs = packet.duration_secs.clamp(0.0, 1.0);
+        let frames = (secs * f64::from(self.sample_rate)).round() as usize;
+        if frames == 0 || self.channels == 0 {
+            return Vec::new();
+        }
+        vec![AudioFrame {
+            pts_secs: at,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            samples: vec![0.0; frames * usize::from(self.channels)],
+        }]
     }
 
     fn decode_slice(&mut self, data: &[u8], pts: f64, dur: f64) -> Result<Option<AudioFrame>> {
@@ -620,7 +607,8 @@ impl AudioDecoder {
         self.panics = 0;
         match &mut self.backend {
             AudioBackend::Symphonia(sym) => sym.decoder.reset(),
-            AudioBackend::Pcm(_) => {}
+            // (No frame needs the one before it.)
+            AudioBackend::Flac(_) | AudioBackend::Pcm(_) => {}
             AudioBackend::Opus(d) => d.reset(),
             AudioBackend::Aac(d) => d.reset(),
             AudioBackend::Ac3(d) => d.reset(),
@@ -3529,6 +3517,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{codec:?}: {e}"));
             match dec.backend {
                 AudioBackend::Symphonia(_) => "symphonia",
+                AudioBackend::Flac(_) => "flac",
                 AudioBackend::Pcm(_) => "pcm",
                 AudioBackend::Opus(_) => "opus",
                 AudioBackend::Ac3(_) => "ac3",
@@ -3687,25 +3676,6 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn flac_extra_data_variants_normalise() {
-        let si = streaminfo();
-        assert_eq!(flac_streaminfo(&si), si);
-        // Matroska CodecPrivate: marker + last-block STREAMINFO header.
-        let mkv = [&b"fLaC"[..], &[0x80, 0, 0, 34], &si].concat();
-        assert_eq!(flac_streaminfo(&mkv), si);
-        // MP4 dfLa: version/flags, STREAMINFO, then a padding block.
-        let mp4 = [
-            &[0u8, 0, 0, 0][..],
-            &[0x00, 0, 0, 34],
-            &si,
-            &[0x81, 0, 0, 2, 0, 0],
-        ]
-        .concat();
-        assert_eq!(flac_streaminfo(&mp4), si);
-        assert!(AudioDecoder::new(&track(AudioCodec::Flac, 44_100, 2, mkv)).is_ok());
     }
 
     #[test]
@@ -4715,50 +4685,22 @@ mod tests {
         Some((frames, dec))
     }
 
-    /// Regression: 32-bit FLAC made the decoder panic, and with it the film's
-    /// thread.
     #[test]
-    fn a_decoder_that_panics_is_a_track_that_does_not_decode() {
-        let args = [
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=440:d=1",
-            "-ac",
-            "2",
-            "-sample_fmt",
-            "s32",
-            "-c:a",
-            "flac",
-            "-bits_per_raw_sample",
-            "32",
-            "-strict",
-            "-2",
-        ];
-        let Some(path) = crate::demux::test_util::ffmpeg_sample("flac-32.mkv", &args) else {
-            return;
-        };
-        let mut demux = crate::demux::open_file(&path).unwrap();
-        let mut track = demux.info().audio.clone().expect("audio track");
-        let info = flac_streaminfo(&track.extra_data);
-        if flac_bits(&info) != Some(32) {
-            // An ffmpeg that writes 24 whatever it is asked for.
-            std::fs::remove_file(&path).ok();
-            return;
+    fn flac_plays_from_every_container() {
+        for (name, layout, channels, more) in [
+            ("flac.mkv", "5.1", 6, ["-sample_fmt", "s16"]),
+            ("flac.mp4", "7.1", 8, ["-sample_fmt", "s32"]),
+            ("flac-32.mkv", "stereo", 2, ["-bits_per_raw_sample", "32"]),
+        ] {
+            let src = tones(layout, channels);
+            let mut args = vec!["-f", "lavfi", "-i", &src, "-c:a", "flac", "-strict", "-2"];
+            args.extend(more);
+            let Some((frames, dec)) = decode_file(name, &args) else {
+                return;
+            };
+            assert_tones(name, &frames, channels);
+            assert_eq!(dec.failing_secs(), 0.0);
         }
-        let refused = AudioDecoder::new(&track);
-        assert!(matches!(refused, Err(PlayerError::UnsupportedCodec(_))));
-        // It says 24 bits, and has 32.
-        track.extra_data = info;
-        track.extra_data[13] = 0x70 | track.extra_data[13] & 0x0f;
-        assert_eq!(flac_bits(&track.extra_data), Some(24));
-        let mut dec = AudioDecoder::new(&track).unwrap();
-        while let Some(p) = demux.next_packet().unwrap() {
-            let _ = dec.decode(&p);
-        }
-        // (Whether it panics or refuses is its own business; nothing got out.)
-        assert!(dec.panics <= MAX_DECODER_PANICS);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
