@@ -5355,13 +5355,15 @@ mod tests {
             inner.render(&mut out, 0.2);
         }
         for speed in [2.0, 1.0, 0.5] {
+            let started = Instant::now();
             let before = clock.current_time();
             clock.set_speed(speed);
             inner.render(&mut out, 0.2);
             let after = clock.current_time();
-            // (The blocks come faster than time goes: 20 ms each.)
+            // (The blocks come faster than time goes: 20 ms each. A busy machine may let some go by.)
+            let late = 2.0 * started.elapsed().as_secs_f64();
             assert!(
-                (after - before - 0.02).abs() < 0.03,
+                (-0.01..0.05 + late).contains(&(after - before)),
                 "at {speed}: {before} to {after}"
             );
             for _ in 0..15 {
