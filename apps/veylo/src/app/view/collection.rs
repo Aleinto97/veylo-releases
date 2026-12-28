@@ -960,7 +960,8 @@ impl App {
         act
     }
     pub(super) fn library_view(&mut self, ui: &mut Ui) {
-        let mut armed = armed(ui.ctx());
+        let was_armed = armed(ui.ctx());
+        let mut armed = was_armed.clone();
         let mut to_unsave: Option<Film> = None;
         let mut to_forget: Option<Film> = None;
         let mut pick_from_saved = false;
@@ -1159,7 +1160,7 @@ impl App {
             }
         });
 
-        arm(ui.ctx(), armed);
+        rearm(ui.ctx(), was_armed, armed);
         if let Some(m) = to_unsave {
             self.change(&m, Change::Saved);
         }
@@ -1178,7 +1179,8 @@ impl App {
     /// and Delete (two presses: the second, in red, removes the file).
     fn finished_downloads(&mut self, ui: &mut Ui, entries: &[backend::DownloadEntry]) {
         let seat_id = Id::unique("veylo-download-seat");
-        let mut confirming = armed(ui.ctx());
+        let was_armed = armed(ui.ctx());
+        let mut confirming = was_armed.clone();
         let mut seat = ui.data(|d| d.get_temp::<bool>(seat_id)).unwrap_or(false);
         let mut action: Option<(DownloadAct, backend::DownloadEntry)> = None;
         for entry in entries {
@@ -1280,7 +1282,7 @@ impl App {
                 });
             ui.add_space(8.);
         }
-        arm(ui.ctx(), confirming);
+        rearm(ui.ctx(), was_armed, confirming);
         ui.data_mut(|d| d.insert_temp(seat_id, seat));
         match action {
             Some((DownloadAct::Play, entry)) => {
@@ -2531,7 +2533,8 @@ impl App {
         // The row whose Remove or Confirm pill takes the keyboard focus when it next appears,
         // so arming and disarming with a remote does not drop the focus.
         let seat_id = Id::unique("veylo-remove-focus");
-        let mut confirming = armed(ui.ctx());
+        let was_armed = armed(ui.ctx());
+        let mut confirming = was_armed.clone();
         let mut seat = ui.data(|d| d.get_temp::<String>(seat_id));
         let busy = shared.lock().ok().and_then(|w| w.busy.clone());
         if self.providers.is_empty() {
@@ -2652,7 +2655,7 @@ impl App {
                 );
             });
         }
-        arm(ui.ctx(), confirming);
+        rearm(ui.ctx(), was_armed, confirming);
         ui.data_mut(|d| match &seat {
             Some(key) => {
                 d.insert_temp(seat_id, key.clone());

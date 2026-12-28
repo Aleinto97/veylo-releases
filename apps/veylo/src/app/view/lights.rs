@@ -525,8 +525,10 @@ impl App {
             self.lights = self.lit(ctx, lights);
         }
         let tells = self.lights.as_ref().is_some_and(Lights::tells);
+        let covers = self.lights.as_ref().is_some_and(Lights::covers);
+        curtain(ctx, covers);
         if let Some(p) = self.player.as_mut() {
-            p.veil(self.lights.as_ref().is_some_and(Lights::covers));
+            p.veil(covers);
             if p.held() && !tells {
                 // Nothing is told of it any more.
                 p.begin();

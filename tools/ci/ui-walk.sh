@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A scripted walk through the real UI on Linux (Xvfb + xdotool), on a small seeded store:
-# every tab, a title page and back, Search, Settings, then the player on the bundled clip.
+# every tab, a title page and back, Search, Settings, the player on the bundled clip, and a large
+# download that is cancelled in the Library.
 # Fails on a panic or exit, on a screen that is black or flat, on a screen that did not change when
 # it should have, and on an idle screen that keeps repainting (VEYLO_PROFILE prints one line per
 # 60 UI updates; an idle screen must print almost none).
@@ -25,9 +26,10 @@ export VEYLO_DX_DATA="$data" VEYLO_PROFILE=1 RUST_BACKTRACE=1
 unset WAYLAND_DISPLAY
 export DISPLAY=":$display"
 log="$out/app.log"
-xvfb= pid=
+xvfb= pid= server=
 cleanup() {
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    [ -n "$server" ] && kill "$server" 2>/dev/null
     [ -n "$xvfb" ] && kill "$xvfb" 2>/dev/null
     rm -rf "$data"
 }
@@ -141,4 +143,22 @@ grep -E 'Veylo profile (GL|WGPU)' "$log" | head -1 || true
 key Escape
 shot 11-player-closed change
 check_alive "closing the player"
+kill "$pid"; wait "$pid" 2>/dev/null || true; pid=
+
+# What asks "are you sure" has to be able to hear the answer: a large film that is still coming is
+# cancelled in the Library, and nothing of it stays.
+echo "A download cancelled in the Library"
+python3 "$here/endless-film.py" "$data/downloads-queue.json" >"$out/film-server.log" 2>&1 &
+server=$!
+for _ in $(seq 1 50); do [ -s "$data/downloads-queue.json" ] && break; sleep 0.2; done
+launch
+here_now() { find "$data/downloads" -name '*.part' -size "${1:-+0}" 2>/dev/null | grep -q .; }
+for _ in $(seq 1 60); do here_now +55M && break; sleep 0.5; done
+here_now +55M || fail "the queued download did not start: $(cat "$out/film-server.log")"
+home; tap 300 42; shot 12-downloading
+# Cancel, and then the red one in its place.
+tap 1168 283; shot 13-cancel-asked
+tap 1118 283; shot 14-cancelled change
+! here_now || fail "the download is still there after Cancel was pressed twice"
+kill "$server" 2>/dev/null || true; server=
 echo "UI walk passed: $(ls "$out"/*.png | wc -l) screenshots in $out"
