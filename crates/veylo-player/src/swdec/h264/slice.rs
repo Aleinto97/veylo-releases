@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::bits::{levels, Bits, Damaged, Done};
 use super::frame::{side, Frame, Motion, Sample};
-use super::inter::Weight;
+use super::inter::{Room, Weight};
 use super::motion::{Near, Shape};
 use super::picture::{Kind, Maker, Mb};
 use super::residual::{add_4x4, add_8x8, add_average, hadamard, scale, Factors};
@@ -215,12 +215,17 @@ pub(super) struct Slice<'a, 'p, S: Sample> {
     pub near: Near,
     /// For each pair of lists, by the entries of both, where the slice weighs them.
     pub weights: Vec<Vec<Weight>>,
+    /// Where blocks from other pictures are worked out.
+    pub room: Option<Box<Room<S>>>,
 }
 
 impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
     pub fn new(job: &'a Job<S>, maker: &'a mut Maker<'p, S>) -> Done<Self> {
         let (header, pps) = (&job.header, &job.pps);
-        let qp = 26 + pps.pic_init_qp_minus26 + header.slice_qp_delta;
+        let qp = pps
+            .pic_init_qp_minus26
+            .saturating_add(header.slice_qp_delta)
+            .saturating_add(26);
         if !(-maker.deeper(0)..=51).contains(&qp) {
             return Err(Damaged);
         }
@@ -262,6 +267,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
             moves: Motion::NONE,
             near: Near::default(),
             weights: Vec::new(),
+            room: None,
             job,
             maker,
             coded,
@@ -1426,7 +1432,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
             pps.second_chroma_qp_index_offset,
         ]
         .map(|offset| {
-            let i = (qp + offset).clamp(-deeper, 51);
+            let i = qp.saturating_add(offset).clamp(-deeper, 51);
             if i < 0 {
                 i
             } else {

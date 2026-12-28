@@ -2,7 +2,7 @@
 
 use super::bits::{Damaged, Done};
 use super::frame::{field_of, side, Motion, Rows, Sample, NOBODY};
-use super::inter::{chroma, luma, mix, weigh, Block, Weight};
+use super::inter::{chroma, luma, mix, weigh, Room, Weight};
 use super::slice::{numbered, Lists, Reference, Slice, PLACES};
 use crate::bitstream::h264_dpb::Part;
 
@@ -565,7 +565,8 @@ impl<S: Sample> Slice<'_, '_, S> {
         let block = by * 4 + bx;
         let lists = self.lists();
         let header = &self.job.header;
-        let mut made: [Block<S>; 2] = [[[S::default(); 16]; 16]; 2];
+        let mut room = self.room.take().unwrap_or_else(|| Box::new(Room::new()));
+        let Room { made, work } = &mut *room;
         for c in 0..self.maker.size.planes {
             let (n, top) = (side(c) / 4, self.maker.top[usize::from(c > 0)]);
             let size = (wide * n, high * n);
@@ -582,7 +583,7 @@ impl<S: Sample> Slice<'_, '_, S> {
                 let made = &mut made[list];
                 if c == 0 {
                     let at = (place[0] * 4 + far[0], place[1] * 4 + far[1]);
-                    luma(from, at, size, top, made);
+                    luma(from, at, size, top, work, made);
                 } else {
                     // The chroma of one field lies elsewhere than that of the other (table 8-10).
                     let off = match (from.part, self.part) {
@@ -591,7 +592,7 @@ impl<S: Sample> Slice<'_, '_, S> {
                         _ => 0,
                     };
                     let at = (place[0] * 8 + far[0], place[1] * 8 + far[1] + off);
-                    chroma(from, c, at, size.1, top, made);
+                    chroma(from, c, at, size.1, top, work, made);
                 }
             }
             // How much the slice says that each one counts.
@@ -615,7 +616,7 @@ impl<S: Sample> Slice<'_, '_, S> {
                 };
                 Some((i32::from(by), i32::from(offset) << depth, shift))
             };
-            let [one, two] = &mut made;
+            let [one, two] = &mut *made;
             let out = match (refs[0] >= 0, refs[1] >= 0) {
                 (true, true) => {
                     let pair = refs[0] as usize * lists[1].len() + refs[1] as usize;
@@ -631,7 +632,7 @@ impl<S: Sample> Slice<'_, '_, S> {
                             .and_then(|w| w.get(pair))
                             .copied(),
                     };
-                    mix(one, two, size.1, weight.as_ref(), top);
+                    mix(one, two, size, weight.as_ref(), top);
                     one
                 }
                 (first, _) => {
@@ -652,6 +653,7 @@ impl<S: Sample> Slice<'_, '_, S> {
                 _ => put::<S, 2>(to, stride, &out[..size.1]),
             }
         }
+        self.room = Some(room);
     }
 }
 

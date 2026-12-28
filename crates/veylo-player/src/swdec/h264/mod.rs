@@ -857,13 +857,13 @@ impl H264Decoder {
         self.refresh = None;
     }
 }
-/// As many as there are cores, but for one that the rest of the player has, and no more than what
-/// makes up for the memory each picture under way takes. (After a jump all of them are needed, however
-/// few pictures a second the film has.)
+/// As many as there are cores, and no more than what makes up for the memory each picture under way
+/// takes. (After a jump all of them are needed, however few pictures a second the film has; and a
+/// computer with two weak cores needs both for the film itself. The rest of the player takes little.)
 fn threads(track: &VideoTrackInfo) -> usize {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let large = u64::from(track.width) * u64::from(track.height) > 1920 * 1088;
-    (cores - 1).clamp(1, if large { 6 } else { 4 })
+    cores.clamp(2, if large { 6 } else { 4 })
 }
 
 impl VideoDecoder for H264Decoder {

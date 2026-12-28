@@ -283,48 +283,140 @@ impl<S: Sample> Frame<S> {
         &self.bands[band].wait().planes[c][line * stride..][..stride]
     }
 
+    /// Hands over `many` lines of plane `c` of a part from line `y` on, each with its number; beyond
+    /// an edge, that of the edge.
+    #[inline(always)]
+    fn each_line<'a>(
+        &'a self,
+        part: Part,
+        c: usize,
+        y: i32,
+        many: usize,
+        mut with: impl FnMut(usize, &'a [S]),
+    ) {
+        let (first, step) = lines_of(part);
+        let (stride, side) = (self.size.stride(c), side(c));
+        let last = (self.size.lines(c) / step) as i32 - 1;
+        let mut i = 0;
+        while i < many {
+            let at = y + i as i32;
+            let inside = at.clamp(0, last);
+            let (band, line) = self.place(c, inside as usize * step + first);
+            // How far apart those of this part are in the band, and how many of them follow there.
+            let (apart, left) = match (self.rows, part) {
+                _ if inside != at => (1, 1),
+                (Rows::Fields, Part::Whole) => (1, 1),
+                (Rows::Fields, _) => (1, side + 1 - line),
+                (Rows::Single, _) => (step, (side + step - line) / step),
+                (Rows::Pairs, _) => (step, (2 * side + 1 + step - line) / step),
+            };
+            let plane = &self.bands[band].wait().planes[c][line * stride..];
+            for line in plane.chunks(stride * apart).take(left.min(many - i)) {
+                with(i, &line[..stride]);
+                i += 1;
+            }
+        }
+    }
     /// The samples of a part from a place on, `W` to each line of `out`; beyond an edge, those of
     /// the edge.
     #[inline]
     pub fn copy<const W: usize>(&self, part: Part, c: usize, at: (i32, i32), out: &mut [[S; W]]) {
-        if part == Part::Whole && self.rows == Rows::Single {
-            let shift = side(c).trailing_zeros();
-            let last = self.size.rows * side(c) - 1;
-            let place = |y: usize| (y >> shift, (y & (side(c) - 1)) + 1);
-            return self.copy_lines(c, at, last, place, out);
-        }
-        let (first, step) = lines_of(part);
-        let last = self.size.rows * side(c) / step - 1;
-        self.copy_lines(c, at, last, |y| self.place(c, y * step + first), out);
-    }
-    #[inline(always)]
-    fn copy_lines<const W: usize>(
-        &self,
-        c: usize,
-        (x, y): (i32, i32),
-        last: usize,
-        place: impl Fn(usize) -> (usize, usize),
-        out: &mut [[S; W]],
-    ) {
-        let stride = self.size.stride(c);
-        let mut known: Option<(usize, &[S])> = None;
-        for (y, out) in (y..).zip(out) {
-            let (band, line) = place(y.clamp(0, last as i32) as usize);
-            // (Most lines are in the same band as the one before.)
-            let plane = match known {
-                Some((known, plane)) if known == band => plane,
-                _ => &self.bands[band].wait().planes[c][..],
-            };
-            known = Some((band, plane));
-            let line = &plane[line * stride..][..stride];
-            let part = usize::try_from(x)
-                .ok()
-                .and_then(|x| line.get(x..)?.first_chunk::<W>());
-            if let Some(part) = part {
-                *out = *part;
+        let (x, y) = at;
+        let inside = usize::try_from(x).ok();
+        self.each_line(part, c, y, out.len(), |i, line| {
+            let samples = inside.and_then(|x| line.get(x..)?.first_chunk::<W>());
+            if let Some(samples) = samples {
+                out[i] = *samples;
             } else {
-                for (x, out) in (x..).zip(out) {
-                    *out = line[x.clamp(0, stride as i32 - 1) as usize];
+                let last = line.len() as i32 - 1;
+                for (x, out) in (x..).zip(&mut out[i]) {
+                    *out = line[x.clamp(0, last) as usize];
+                }
+            }
+        });
+    }
+    /// The same `many` lines of up to `N` as they lie there, or, where an edge is near, made in
+    /// `own`. (To read what was just written takes a processor longer than to read from the picture.)
+    #[inline]
+    pub fn lines<'a, const W: usize, const N: usize>(
+        &'a self,
+        part: Part,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> [&'a [S; W]; N] {
+        let (own, _) = own.as_chunks_mut::<W>();
+        let (x, y) = at;
+        let inside = usize::try_from(x).ok();
+        if let Some(x) = inside.filter(|x| x + W <= self.size.stride(c)) {
+            let mut lines = [&own[0]; N];
+            self.each_line(part, c, y, many.min(N), |i, line| {
+                if let Some(samples) = line.get(x..).and_then(|line| line.first_chunk()) {
+                    lines[i] = samples;
+                }
+            });
+            lines
+        } else {
+            self.copy(part, c, at, &mut own[..many]);
+            let own = &*own;
+            std::array::from_fn(|i| &own[i])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However a picture is kept, its lines are the right ones, and so are those of its fields;
+    /// beyond an edge there is that of the edge.
+    #[test]
+    fn lines_are_where_they_belong() {
+        let size = Size {
+            columns: 3,
+            rows: 4,
+            planes: 3,
+        };
+        let value = |c: usize, x: usize, y: usize| (c * 7919 + y * 101 + x) as u16;
+        for rows in [Rows::Single, Rows::Pairs, Rows::Fields] {
+            let frame = Frame::<u16>::new(size, 1, rows);
+            let mut bands: Vec<_> = (0..size.rows / rows.unit())
+                .map(|_| Band::<u16>::new(size, rows.unit()))
+                .collect();
+            for c in 0..3 {
+                for y in 0..size.lines(c) {
+                    let (band, line) = frame.place(c, y);
+                    let line = &mut bands[band].planes[c][line * size.stride(c)..];
+                    for (x, v) in line[..size.stride(c)].iter_mut().enumerate() {
+                        *v = value(c, x, y);
+                    }
+                }
+            }
+            for (i, band) in bands.into_iter().enumerate() {
+                frame.give(i, band);
+            }
+            for part in [Part::Whole, Part::Top, Part::Bottom] {
+                let (first, step) = lines_of(part);
+                for c in 0..3 {
+                    let last = [size.stride(c), size.lines(c) / step].map(|n| n as i32 - 1);
+                    for (x, y) in (-24..60).flat_map(|x| (-24..80).map(move |y| (x, y))) {
+                        let right = |i: usize, k: usize| {
+                            let x = (x + i as i32).clamp(0, last[0]) as usize;
+                            let y = (y + k as i32).clamp(0, last[1]) as usize;
+                            value(c, x, y * step + first)
+                        };
+                        let right = |lines: &[&[u16; 13]]| {
+                            let mut all = lines.iter().enumerate();
+                            all.all(|(k, line)| (0..13).all(|i| line[i] == right(i, k)))
+                        };
+                        let (mut own, mut copy) = ([0; 13 * 21], [[0; 13]; 21]);
+                        let lines: [&[u16; 13]; 21] = frame.lines(part, c, (x, y), 21, &mut own);
+                        assert!(right(&lines), "{rows:?} {part:?} {c}: {x}, {y}");
+                        frame.copy(part, c, (x, y), &mut copy);
+                        let copy: Vec<_> = copy.iter().collect();
+                        assert!(right(&copy), "{rows:?} {part:?} {c}: {x}, {y}, copied");
+                    }
                 }
             }
         }

@@ -31,8 +31,9 @@ impl Smooth {
         Self {
             off: header.disable_deblocking_filter_idc == 1,
             inside: header.disable_deblocking_filter_idc == 2,
-            alpha: header.slice_alpha_c0_offset_div2 * 2,
-            beta: header.slice_beta_offset_div2 * 2,
+            // (A stream that is right has no others; a damaged one may have any.)
+            alpha: header.slice_alpha_c0_offset_div2.clamp(-6, 6) * 2,
+            beta: header.slice_beta_offset_div2.clamp(-6, 6) * 2,
             chroma,
         }
     }
@@ -390,23 +391,23 @@ impl<S: Sample> Bands<'_, S> {
             match (c, filter.top <= 4095, across) {
                 (0, true, true) => cut.lines::<S, i16, 16, 8>(own, above, 3, |v| luma(v, &filter)),
                 (0, true, false) => {
-                    cut.columns::<S, i16, 16, 8, false>(own, 3, |v| luma(v, &filter))
+                    cut.columns::<S, i16, 16, 8, 128, false>(own, |v| luma(v, &filter))
                 }
                 (0, false, true) => {
                     cut.lines::<S, i32, 16, 8>(own, above, 3, |v| luma_deep(v, &filter));
                 }
                 (0, false, false) => {
-                    cut.columns::<S, i32, 16, 8, false>(own, 3, |v| luma_deep(v, &filter));
+                    cut.columns::<S, i32, 16, 8, 128, false>(own, |v| luma_deep(v, &filter));
                 }
                 (_, true, true) => cut.lines::<S, i16, 8, 4>(own, above, 1, |v| chroma(v, &filter)),
                 (_, true, false) => {
-                    cut.columns::<S, i16, 8, 4, false>(own, 1, |v| chroma(v, &filter));
+                    cut.columns::<S, i16, 8, 4, 32, false>(own, |v| chroma(v, &filter));
                 }
                 (_, false, true) => {
                     cut.lines::<S, i32, 8, 4>(own, above, 1, |v| chroma_deep(v, &filter));
                 }
                 (_, false, false) => {
-                    cut.columns::<S, i32, 8, 4, false>(own, 1, |v| chroma_deep(v, &filter));
+                    cut.columns::<S, i32, 8, 4, 32, false>(own, |v| chroma_deep(v, &filter));
                 }
             }
         }
@@ -434,17 +435,21 @@ impl<S: Sample> Bands<'_, S> {
             };
             let own = &mut self.band.planes[c];
             match (c, filter.top <= 4095) {
-                (0, true) => cut.columns::<S, i16, 16, 8, true>(own, 3, |v| luma(v, &filter)),
-                (0, false) => cut.columns::<S, i32, 16, 8, true>(own, 3, |v| luma_deep(v, &filter)),
-                (_, true) => cut.columns::<S, i16, 8, 4, true>(own, 1, |v| chroma(v, &filter)),
+                (0, true) => cut.columns::<S, i16, 16, 8, 128, true>(own, |v| luma(v, &filter)),
+                (0, false) => {
+                    cut.columns::<S, i32, 16, 8, 128, true>(own, |v| luma_deep(v, &filter))
+                }
+                (_, true) => cut.columns::<S, i16, 8, 4, 32, true>(own, |v| chroma(v, &filter)),
                 (_, false) => {
-                    cut.columns::<S, i32, 8, 4, true>(own, 1, |v| chroma_deep(v, &filter));
+                    cut.columns::<S, i32, 8, 4, 32, true>(own, |v| chroma_deep(v, &filter));
                 }
             }
         }
     }
 
-    /// What an edge of a plane is smoothed with (8.7.2.2), if at all.
+    /// What an edge of a plane is smoothed with (8.7.2.2), if at all. (Made where it is used: some
+    /// processors wait when what was written piece by piece is moved at once.)
+    #[inline(always)]
     fn filter(&self, c: usize, strength: &Strength, how: &Smooth, qp: (i8, i8)) -> Option<Filter> {
         if *strength == [0; 4] {
             return None;
@@ -553,17 +558,22 @@ impl Cut {
             write(to, &v[half - 1 - i]);
         }
     }
-    /// The same for an upright one. `HALF`: half as many lines long, each of which stands for two.
+    /// The same for an upright one; `ALL`: `N` times `L`. `HALF`: half as many lines long, each of
+    /// which stands for two.
     #[inline(always)]
-    fn columns<S: Sample, V: Number, const N: usize, const L: usize, const HALF: bool>(
+    fn columns<
+        S: Sample,
+        V: Number,
+        const N: usize,
+        const L: usize,
+        const ALL: usize,
+        const HALF: bool,
+    >(
         &self,
         own: &mut [S],
-        changed: usize,
         smooth: impl Fn(&mut [[V; N]; L]),
     ) {
-        let mut v = [[V::default(); N]; L];
-        let half = L / 2;
-        let own = &mut own[self.at - half..];
+        let own = &mut own[self.at - L / 2..];
         // (Each of the four parts of the edge is so many places long.)
         let part = N / 4;
         let place = |line: usize| {
@@ -574,19 +584,50 @@ impl Cut {
             }
         };
         let lines = if HALF { N / 2 } else { N };
+        let mut all = [S::default(); ALL];
         for (y, line) in own.chunks(self.stride).take(lines).enumerate() {
             if let Some(line) = line.first_chunk::<L>() {
-                (0..L).for_each(|i| v[i][place(y)] = V::from_sample(line[i]));
+                all.as_chunks_mut::<L>().0[place(y)] = *line;
             }
         }
+        // Rows become columns when the halves are mixed as often as `N` can be halved, and columns
+        // rows again when as often as `L` can.
+        for _ in 0..N.ilog2() {
+            all = mixed(&all);
+        }
+        let mut v = [[V::default(); N]; L];
+        for (v, all) in v.as_flattened_mut().iter_mut().zip(&all) {
+            *v = V::from_sample(*all);
+        }
         smooth(&mut v);
+        for (all, v) in all.iter_mut().zip(v.as_flattened()) {
+            *all = v.sample();
+        }
+        for _ in 0..L.ilog2() {
+            all = mixed(&all);
+        }
         for (y, line) in own.chunks_mut(self.stride).take(lines).enumerate() {
             if let Some(line) = line.first_chunk_mut::<L>() {
-                let changed = half - changed..half + changed;
-                changed.for_each(|i| line[i] = v[i][place(y)].sample());
+                *line = all.as_chunks::<L>().0[place(y)];
             }
         }
     }
+}
+
+/// The first half and the second one mixed, one by one.
+#[inline(always)]
+fn mixed<S: Sample, const ALL: usize>(all: &[S; ALL]) -> [S; ALL] {
+    let mut out = [S::default(); ALL];
+    let (one, two) = all.split_at(ALL / 2);
+    for (out, (one, two)) in out
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(one.iter().zip(two))
+    {
+        *out = [*one, *two];
+    }
+    out
 }
 
 /// What the filter reckons with: 16 bits hold every sum of samples of up to 12.
@@ -649,6 +690,7 @@ macro_rules! filters {
             let &Filter { strong, limits, .. } = filter;
             let [alpha, beta, top] = [filter.alpha, filter.beta, filter.top].map(|v| v as $int);
             let [p1, p0, q0, q1] = *v;
+            let keep = |yes: bool, new: $int, old: $int| if yes { new } else { old };
             let limits: [$int; 8] = std::array::from_fn(|i| limits[i / 2] as $int);
             for i in 0..8 {
                 let (p1, p0, q0, q1) = (p1[i], p0[i], q0[i], q1[i]);
@@ -658,13 +700,10 @@ macro_rules! filters {
                     & (limits[i] >= 0);
                 let most = limits[i] + 1;
                 let by = (((q0 - p0) * 4 + p1 - q1 + 4) >> 3).max(-most).min(most);
-                let (p, q) = if strong {
-                    ((2 * p1 + p0 + q1 + 2) >> 2, (2 * q1 + q0 + p1 + 2) >> 2)
-                } else {
-                    ((p0 + by).max(0).min(top), (q0 - by).max(0).min(top))
-                };
-                v[1][i] = if near { p } else { p0 };
-                v[2][i] = if near { q } else { q0 };
+                let by = keep(near, by, 0);
+                let (p, q) = ((2 * p1 + p0 + q1 + 2) >> 2, (2 * q1 + q0 + p1 + 2) >> 2);
+                v[1][i] = keep(strong, keep(near, p, p0), (p0 + by).max(0).min(top));
+                v[2][i] = keep(strong, keep(near, q, q0), (q0 - by).max(0).min(top));
             }
         }
     };

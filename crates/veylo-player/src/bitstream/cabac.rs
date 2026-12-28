@@ -1,5 +1,7 @@
 //! The arithmetic decoder H.264 (9.3.1.2) and HEVC (9.3.4.3) share.
 
+use std::hint::select_unpredictable as either;
+
 /// What the bits are kept in: as many as the processor takes at once, for a television's takes three
 /// steps for each on wider numbers.
 #[cfg(target_pointer_width = "64")]
@@ -44,23 +46,45 @@ const TRANS_LPS: [u8; 64] = [
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-const fn next_states() -> [u8; 256] {
-    let mut next = [0u8; 256];
+/// What follows from a state, by two bits of the range or by which symbol it was: all of it side by
+/// side, for each bin needs it.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct State {
+    /// The range of the less probable symbol.
+    less: [u8; 4],
+    /// The same made 9 bits wide again, and above those by how many bits it was moved for that.
+    after: [u16; 4],
+    /// The next state after the more probable symbol, and after the less probable one.
+    next: [u8; 2],
+}
+/// (Those from 128 on do not exist: with them no number of 8 bits lies outside.)
+static STATES: [State; 256] = {
+    const NONE: State = State {
+        less: [0; 4],
+        after: [0; 4],
+        next: [0; 2],
+    };
+    let mut states = [NONE; 256];
     let mut s = 0;
     while s < 128 {
-        let state = s >> 1;
-        let m = s & 1;
-        let nm = if state < 62 { state + 1 } else { state };
-        next[s] = ((nm << 1) | m) as u8;
-        let nl = TRANS_LPS[state] as usize;
-        let m2 = if state == 0 { 1 - m } else { m };
-        next[128 + s] = ((nl << 1) | m2) as u8;
+        let (state, symbol) = (s >> 1, (s & 1) as u8);
+        let it = &mut states[s];
+        it.less = LPS[state];
+        let mut i = 0;
+        while i < 4 {
+            let range = LPS[state][i] as u16;
+            let shift = range.leading_zeros() as u16 - 7;
+            it.after[i] = (shift << 9) | (range << shift);
+            i += 1;
+        }
+        let more = if state < 62 { state + 1 } else { state };
+        let turned = if state == 0 { 1 - symbol } else { symbol };
+        it.next = [(more as u8) << 1 | symbol, TRANS_LPS[state] << 1 | turned];
         s += 1;
     }
-    next
-}
-/// The next state after the more probable symbol, and from 128 on after the less probable one.
-static NEXT: [u8; 256] = next_states();
+    states
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Cabac<'a> {
@@ -70,6 +94,15 @@ pub(crate) struct Cabac<'a> {
     range: u32,
     /// Bits in `value` below the 9 of the offset register.
     bits: i32,
+}
+
+/// The bytes from `pos` on, and zeros after the last one.
+#[cold]
+#[inline(never)]
+fn last_bytes(data: &[u8], pos: usize) -> Word {
+    (0..STEP).fold(0, |v, i| {
+        (v << 8) | Word::from(data.get(pos + i).copied().unwrap_or(0))
+    })
 }
 
 impl<'a> Cabac<'a> {
@@ -89,12 +122,13 @@ impl<'a> Cabac<'a> {
 
     #[inline(always)]
     fn refill(&mut self) {
-        let next = match self.data.get(self.pos..self.pos + STEP) {
+        let next = match self
+            .data
+            .get(self.pos..)
+            .and_then(|d| d.first_chunk::<STEP>())
+        {
             Some(b) => b.iter().fold(0, |v, b| (v << 8) | Word::from(*b)),
-            None => (0..STEP).fold(0, |v, i| {
-                let byte = self.data.get(self.pos + i).copied().unwrap_or(0);
-                (v << 8) | Word::from(byte)
-            }),
+            None => last_bytes(self.data, self.pos),
         };
         self.value = (self.value << (STEP * 8)) | next;
         self.pos += STEP;
@@ -111,19 +145,21 @@ impl<'a> Cabac<'a> {
         if self.bits < LOW {
             self.refill();
         }
-        let s = usize::from(*ctx & 127);
-        let lps = u32::from(LPS[s >> 1][((self.range >> 6) & 3) as usize]);
-        let mps = self.range - lps;
+        let state = &STATES[usize::from(*ctx)];
+        let step = ((self.range >> 6) & 3) as usize;
+        let mps = self.range - u32::from(state.less[step]);
         let scaled = Word::from(mps) << self.bits;
-        // Without a branch: which of the two it is cannot be guessed, by the processor either.
-        let less = u32::from(self.value >= scaled);
-        self.value -= scaled & Word::from(less).wrapping_neg();
-        let range = mps ^ ((mps ^ lps) & less.wrapping_neg());
-        let shift = range.leading_zeros() - 23;
-        self.range = range << shift;
-        self.bits -= shift as i32;
-        *ctx = NEXT[s | (less as usize) << 7];
-        s as u32 & 1 != less
+        // Without a branch: which of the two it is cannot be guessed, by the processor either. What
+        // the range becomes is worked out for both meanwhile, for the next one waits for it.
+        let less = self.value >= scaled;
+        let after = u32::from(state.after[step]);
+        let short = u32::from(mps < 256);
+        self.value -= either(less, scaled, 0);
+        self.range = either(less, after & 511, mps << short);
+        self.bits -= either(less, after >> 9, short) as i32;
+        let likely = *ctx & 1 == 1;
+        *ctx = state.next[usize::from(less)];
+        likely != less
     }
 
     #[inline(always)]
