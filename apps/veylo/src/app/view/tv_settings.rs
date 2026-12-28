@@ -23,10 +23,11 @@ pub(in crate::app) struct SettingsNav {
     pub cat: usize,
     /// The remote is in the category's rows.
     pub inside: bool,
-    /// Give the rows' first control the focus once they are laid out.
+    /// Give one of the rows' controls the focus once they are laid out.
     enter: bool,
-    /// Where the focused row was, to find it again when a changed value redraws it anew.
-    at: Option<Pos2>,
+    /// Where the focused control of each category was: to find it again when a changed value
+    /// redraws it anew, and when the remote comes back from the list (each keeps its scroll too).
+    at: [Option<Pos2>; CATS.len()],
 }
 #[derive(Debug, PartialEq)]
 enum Ask {
@@ -61,6 +62,20 @@ impl SettingsNav {
         });
         ctx.request_repaint();
     }
+    /// From the categories into the rows on show: on where the remote was in them, or at the first
+    /// control the page laid out.
+    fn go_in(&mut self, ctx: &Context) {
+        let stops = tvnav::stops(ctx);
+        let there = self.at[self.cat].and_then(|p| tvnav::near(&stops, p));
+        match there.or_else(|| tvnav::first(&stops)) {
+            Some(id) => {
+                ctx.memory_mut(|m| m.request_focus(id));
+                // (The page follows the focus from the next frame on.)
+                ctx.request_repaint();
+            }
+            None => self.inside = false,
+        }
+    }
     /// Keep the remote on a control of the rows, or give it back to the categories.
     fn follow(&mut self, ctx: &Context) {
         let stops = tvnav::stops(ctx);
@@ -70,13 +85,13 @@ impl SettingsNav {
             // (A field that has just opened is no stop yet: it keeps the remote.)
             Some(f) => {
                 if let Some(s) = stops.iter().find(|s| s.id == f) {
-                    self.at = Some(s.rect.center());
+                    self.at[self.cat] = Some(s.rect.center());
                 }
             }
             // A row whose value changed can come back as a new control, and a button that was
             // pressed may be greyed out for now: the remote stays on whatever stands there or
             // nearest. With nothing left to press, the list has it again.
-            None => match self.at.and_then(|p| tvnav::near(&stops, p)) {
+            None => match self.at[self.cat].and_then(|p| tvnav::near(&stops, p)) {
                 Some(id) => ctx.memory_mut(|m| m.request_focus(id)),
                 None => self.inside = false,
             },
@@ -100,17 +115,12 @@ impl App {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
         }
-        // Into the rows: the first control the page laid out takes the remote.
         if std::mem::take(&mut self.tv.settings.enter) {
-            match tvnav::first(&tvnav::stops(&ctx)) {
-                Some(id) => ctx.memory_mut(|m| m.request_focus(id)),
-                None => self.tv.settings.inside = false,
-            }
+            self.tv.settings.go_in(&ctx);
         }
         if self.tv.settings.inside {
             self.tv.settings.follow(&ctx);
         } else {
-            self.tv.settings.at = None;
             // While the list has the remote no row wears a focus ring (one the spine handed
             // back would also take OK).
             if keys {
@@ -325,6 +335,59 @@ mod tests {
             frame(&mut nav, Some(Key::ArrowLeft));
             assert_eq!((nav.inside, focused()), (false, None), "from {from}");
         }
+        crate::TEST_TV.set(false);
+    }
+
+    /// Regression: Left to the categories and Right again lit nothing until the next press, and
+    /// then the first control, far above where the remote had been.
+    #[test]
+    fn the_remote_goes_back_into_the_rows_where_it_was() {
+        crate::TEST_TV.set(true);
+        let ctx = Context::default();
+        let mut nav = SettingsNav {
+            inside: true,
+            cat: 2,
+            ..Default::default()
+        };
+        let id = |i: usize| Id::unique(("stop", i));
+        // A page scrolled down: its first control is out of sight. Tells whether another frame comes.
+        let frame = |nav: &mut SettingsNav| {
+            let out = crate::run_headless(&ctx, egui::RawInput::default(), |ui| {
+                tvnav::page_layer(ui.ctx(), ui.layer_id());
+                if std::mem::take(&mut nav.enter) {
+                    nav.go_in(ui.ctx());
+                }
+                if nav.inside {
+                    nav.follow(ui.ctx());
+                }
+                for (i, y) in [-300., 60., 120.].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(0., y), vec2(90., 40.));
+                    tvnav::note(&ui.interact(r, id(i), Sense::click()));
+                }
+                tvnav::close_frame(ui.ctx());
+            });
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero()
+        };
+        let focused = || ctx.memory(|m| m.focused());
+        ctx.memory_mut(|m| m.request_focus(id(2)));
+        for _ in 0..4 {
+            frame(&mut nav);
+        }
+        assert!(!frame(&mut nav), "nothing moves");
+        nav.leave(&ctx);
+        frame(&mut nav);
+        assert_eq!(focused(), None);
+        step(&mut nav, TvKey::Right);
+        assert!(frame(&mut nav), "the page has yet to follow");
+        assert_eq!(focused(), Some(id(2)));
+        // Another category has a place of its own, the first time its first control.
+        nav.leave(&ctx);
+        step(&mut nav, TvKey::Down);
+        step(&mut nav, TvKey::Right);
+        frame(&mut nav);
+        assert_eq!(focused(), Some(id(0)));
         crate::TEST_TV.set(false);
     }
 
