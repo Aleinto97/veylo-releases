@@ -12,8 +12,6 @@ pub(super) struct Left {
     all: Vec<(Far, u8)>,
     /// The numbers of the seven pictures it was made from, from place 1 on.
     hints: [u32; 8],
-    /// It was made of itself alone.
-    intra: bool,
 }
 impl Left {
     /// One of a picture of so many rows and columns of blocks of 4 x 4.
@@ -24,7 +22,6 @@ impl Left {
             columns,
             all: vec![([0; 2], 0); rows * columns],
             hints: header.order_hints,
-            intra: header.is_intra(),
         }
     }
     /// Notes those of a tile, whose blocks of 4 x 4 `moves` has row by row. `before`: which of the
@@ -36,7 +33,7 @@ impl Left {
         columns: std::ops::Range<usize>,
         before: &[bool; 8],
     ) {
-        if self.intra || columns.is_empty() {
+        if columns.is_empty() {
             return;
         }
         // (The lower right one of each four. No motion of more than 12 bits stays.)
@@ -85,7 +82,7 @@ impl Field {
         let hint = |i: usize| header.order_hints[i];
         let after = |i: usize| between(sequence, hint(i), header.order_hint) > 0;
         let mut follow = |i: usize, back: bool| -> bool {
-            let of = left[i - 1].filter(|of| !of.intra && (of.rows, of.columns) == (rows, columns));
+            let of = left[i - 1].filter(|of| (of.rows, of.columns) == (rows, columns));
             let Some(of) = of else {
                 return false;
             };

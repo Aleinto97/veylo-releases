@@ -35,6 +35,16 @@ impl<'a> Symbols<'a> {
     pub fn overrun(&self) -> bool {
         self.ahead - self.over < -14
     }
+    /// What is left of the bits is what a tile ends with: a one, and nothing but zeros after it
+    /// (8.2.4).
+    #[cfg(test)]
+    pub fn ended(&self, data: &[u8]) -> bool {
+        let left = 8 * self.rest.len() as i64 + i64::from(self.ahead - self.over);
+        let at = 8 * data.len() as i64 - left - 15;
+        let bit = |i: i64| data[i as usize / 8] >> (7 - i % 8) & 1;
+        let end = 8 * data.len() as i64;
+        (0..end).contains(&at) && bit(at) == 1 && (at + 1..end).all(|i| bit(i) == 0)
+    }
     /// Reads whole bytes, as many as there is room for.
     #[inline(always)]
     fn fill(&mut self) {

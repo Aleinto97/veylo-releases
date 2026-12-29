@@ -2,6 +2,8 @@
 //! there are, from the last to the first how large each is, then their signs, and what the quantiser
 //! makes of them.
 
+use std::cmp::Ordering;
+
 use super::odds::Coefficients;
 use super::scan::{order, Way};
 use super::sizes::{TX_HIGH, TX_LEAST, TX_MOST, TX_WIDE};
@@ -52,6 +54,8 @@ impl Residue<'_> {
         let of = usize::from(self.tx);
         let (wide, high) = (usize::from(TX_WIDE[of]).min(8) * 4, usize::from(TX_HIGH[of]).min(8) * 4);
         let down = high.trailing_zeros();
+        // (By all of its sides: a long one of 64 goes as a long one, though only 32 x 32 are told.)
+        let shape = TX_WIDE[of].cmp(&TX_HIGH[of]);
         let size = usize::from((TX_LEAST[of] + TX_MOST[of] + 1) >> 1);
         let kind = usize::from(self.chroma);
         let last = self.last(bits, odds, wide * high, size) - 1;
@@ -81,7 +85,7 @@ impl Residue<'_> {
                 let by = usize::from(five >> 8).div_ceil(2).min(4);
                 let by = match self.way {
                     Way::Both if place == 0 => 0,
-                    Way::Both => by + usize::from(offset(wide, high, column, row)),
+                    Way::Both => by + usize::from(offset(shape, column, row)),
                     Way::Across => by + 26 + 5 * column.min(2),
                     Way::Down => by + 26 + 5 * row.min(2),
                 };
@@ -190,13 +194,14 @@ const SHIFT: [u32; 19] = {
     }
     out
 };
-/// What the place of a coefficient adds to what those beside it say.
+/// What the place of a coefficient adds to what those beside it say. `shape`: how wide the transform is
+/// against its height.
 #[inline(always)]
-fn offset(wide: usize, high: usize, column: usize, row: usize) -> u8 {
-    let near = match (wide > high, high > wide) {
-        (true, _) => (column < 2).then_some(16),
-        (_, true) => (row < 2).then_some(11),
-        _ => (column + row < 2).then_some(1),
+fn offset(shape: Ordering, column: usize, row: usize) -> u8 {
+    let near = match shape {
+        Ordering::Greater => (column < 2).then_some(16),
+        Ordering::Less => (row < 2).then_some(11),
+        Ordering::Equal => (column + row < 2).then_some(1),
     };
     near.unwrap_or(if column + row < 4 { 6 } else { 21 })
 }

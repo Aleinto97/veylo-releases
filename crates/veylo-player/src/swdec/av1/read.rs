@@ -403,6 +403,9 @@ pub(super) struct Column {
     /// Its rows of superblocks.
     pub parts: Vec<Part>,
     pub whole: bool,
+    /// The bits ended where the last symbol did.
+    #[cfg(test)]
+    pub ended: bool,
 }
 impl Column {
     /// Makes ready for a tile. (What lies there from another picture is not asked for before it is
@@ -454,6 +457,10 @@ impl Column {
             kinds: Box::new([0; 1024]),
         };
         self.whole = reading.tile(&mut tile, &mut self.parts).is_ok();
+        #[cfg(test)]
+        {
+            self.ended = tile.bits.ended(data);
+        }
     }
 }
 

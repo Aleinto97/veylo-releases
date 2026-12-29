@@ -10,4 +10,7 @@ mod scan;
 mod sizes;
 mod symbol;
 mod tables;
+#[cfg(test)]
+mod tests;
+mod told;
 mod warp;
