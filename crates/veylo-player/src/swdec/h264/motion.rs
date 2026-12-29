@@ -1,7 +1,8 @@
 //! Where the parts of an inter macroblock come from (8.4.1), and the samples taken from there.
 
+use super::super::bands::Sample;
 use super::bits::{Damaged, Done};
-use super::frame::{field_of, side, Motion, Rows, Sample, NOBODY};
+use super::frame::{field_of, side, Motion, Rows, NOBODY};
 use super::inter::{chroma, luma, mix, weigh, Room, Weight};
 use super::slice::{numbered, Lists, Reference, Slice, PLACES};
 use crate::bitstream::h264_dpb::Part;

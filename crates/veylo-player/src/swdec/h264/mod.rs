@@ -20,25 +20,24 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
-use super::{below_seek_floor, decode_error, make_frame, Packed};
+use super::bands::Sample;
+use super::grain::GrainNow;
+use super::reel::{pack, threads, Flight, Looks, Reel, Whole};
+use super::threads::{Room as AnyRoom, Workers};
+use super::{decode_error, Packed};
 use crate::bitstream::h264::{
     recovery_frame_cnt, ParsedNal, Pps, SliceHeader, SliceType, Sps, NAL_END_SEQUENCE,
     NAL_END_STREAM, NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_IDR, NAL_SPS,
 };
 use crate::bitstream::h264_dpb::{self, CurrentPicture, Dpb, DpbPicture, Part};
-use crate::bitstream::{
-    packet_nals, ColorSignal, NalHeader, PictureColor, StreamLight, TrackUnits,
-};
-use crate::{
-    Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
-};
-use frame::{Frame, Rows, Sample, Size};
+use crate::bitstream::{packet_nals, ColorSignal, NalHeader, StreamLight, TrackUnits};
+use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
+use frame::{Frame, Rows, Size};
 use picture::{Maker, Picture, Room, Spare};
 use residual::Factors;
 use slice::{lists_of_pairs, Job, Reference};
@@ -70,78 +69,6 @@ fn makes(sps: &Sps) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Threads
-// ---------------------------------------------------------------------------
-
-type Task = Box<dyn FnOnce(&mut Room) + Send>;
-
-/// The threads that make pictures, in the order they are given.
-struct Workers {
-    queue: Arc<(Mutex<Queue>, Condvar)>,
-    threads: Vec<JoinHandle<()>>,
-}
-#[derive(Default)]
-struct Queue {
-    tasks: VecDeque<Task>,
-    over: bool,
-}
-impl Workers {
-    fn new(count: usize) -> Self {
-        let queue = Arc::<(Mutex<Queue>, Condvar)>::default();
-        let work = |queue: Arc<(Mutex<Queue>, Condvar)>| {
-            let mut room = Room::default();
-            let (queue, changed) = &*queue;
-            loop {
-                let mut now = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                let task = loop {
-                    if now.over {
-                        return;
-                    }
-                    if let Some(task) = now.tasks.pop_front() {
-                        break task;
-                    }
-                    now = changed.wait(now).unwrap_or_else(PoisonError::into_inner);
-                };
-                drop(now);
-                task(&mut room);
-            }
-        };
-        let threads = (0..count).filter_map(|i| {
-            let queue = Arc::clone(&queue);
-            let thread = std::thread::Builder::new().name(format!("h264-{i}"));
-            thread.spawn(move || work(queue)).ok()
-        });
-        Self {
-            threads: threads.collect(),
-            queue,
-        }
-    }
-    fn give(&self, task: Task) {
-        if self.threads.is_empty() {
-            // (No thread to be had: then here.)
-            return task(&mut Room::default());
-        }
-        let (queue, changed) = &*self.queue;
-        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.tasks.push_back(task);
-        changed.notify_one();
-    }
-}
-impl Drop for Workers {
-    fn drop(&mut self) {
-        let (queue, changed) = &*self.queue;
-        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.over = true;
-        queue.tasks.clear();
-        changed.notify_all();
-        drop(queue);
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Pictures of one kind of sample
 // ---------------------------------------------------------------------------
 
@@ -159,8 +86,8 @@ struct Pictures<S: Sample> {
     size: Size,
     depth: [u32; 2],
     kept: HashMap<u32, Arc<Frame<S>>>,
-    /// Those that may not be whole yet, or a field of them, the oldest first.
-    flying: VecDeque<(Arc<Frame<S>>, Part)>,
+    /// Those that may not be whole yet, or a field of them.
+    flight: Flight,
 }
 impl<S: Sample> Pictures<S> {
     fn new(sps: &Sps) -> Self {
@@ -168,7 +95,7 @@ impl<S: Sample> Pictures<S> {
             size: size_of(sps),
             depth: depth_of(sps),
             kept: HashMap::new(),
-            flying: VecDeque::new(),
+            flight: Flight::default(),
         }
     }
     /// Gives a picture, or a field of one, to a thread. `spare`: what stands in for a part nobody can
@@ -236,9 +163,9 @@ impl<S: Sample> Pictures<S> {
             .entry(number)
             .or_insert_with(|| Arc::new(Frame::new(self.size, number, rows)));
         let frame = Arc::clone(frame);
-        self.flying.push_back((Arc::clone(&frame), part));
+        let own = Arc::new(Made(Arc::clone(&frame), part));
         let (depth, sps, stop) = (self.depth, Arc::clone(sps), Arc::clone(stop));
-        workers.give(Box::new(move |room| {
+        workers.give(Box::new(move |room: &mut AnyRoom| {
             let promise = Promise(&frame, part, depth);
             let make = AssertUnwindSafe(|| {
                 let picture = Picture {
@@ -246,7 +173,7 @@ impl<S: Sample> Pictures<S> {
                     orders,
                     smooth: true,
                 };
-                Maker::new(&frame, picture, &sps, room, spare, &stop).make(&jobs);
+                Maker::new(&frame, picture, &sps, room.of::<Room>(), spare, &stop).make(&jobs);
             });
             if catch_unwind(make).is_err() {
                 log::error!("H.264: a picture was given up");
@@ -256,18 +183,7 @@ impl<S: Sample> Pictures<S> {
             drop(promise);
         }));
         // No more under way than there are threads, and one that waits for the next free one.
-        while self.flying.len() > workers.threads.len() + 1 {
-            if let Some((oldest, part)) = self.flying.pop_front() {
-                oldest.wait(part);
-            }
-        }
-        while self
-            .flying
-            .front()
-            .is_some_and(|(frame, part)| frame.whole(*part))
-        {
-            self.flying.pop_front();
-        }
+        self.flight.begin(own, workers.count() + 1);
     }
     /// Something to begin with, where the picture before is not there: nothing made from it is shown.
     fn stand_in(&mut self, number: u32) {
@@ -313,15 +229,28 @@ fn depth_of(sps: &Sps) -> [u32; 2] {
     }
 }
 
+/// A picture, or a field of one, that is made or being made.
+struct Made<S: Sample>(Arc<Frame<S>>, Part);
+impl<S: Sample> Whole for Made<S> {
+    fn ready(&self) -> bool {
+        self.0.whole(self.1)
+    }
+    fn wait(&self) {
+        self.0.wait(self.1);
+    }
+    fn pack(&self, looks: &Looks) -> Packed {
+        pack(
+            (self.0.size.planes, [1; 2]),
+            |c, y| self.0.line(c, y),
+            looks,
+        )
+    }
+}
+
 /// The two kinds.
 enum Engine {
     Eight(Pictures<u8>),
     Deep(Pictures<u16>),
-}
-/// A picture on its way out.
-enum Whole {
-    Eight(Arc<Frame<u8>>),
-    Deep(Arc<Frame<u16>>),
 }
 impl Engine {
     fn new(sps: &Sps) -> Self {
@@ -338,10 +267,14 @@ impl Engine {
         };
         size == size_of(sps) && depth == depth_of(sps)
     }
-    fn whole(&self, id: u32) -> Option<Whole> {
+    fn whole(&self, id: u32) -> Option<Arc<dyn Whole>> {
+        fn of<S: Sample>(p: &Pictures<S>, id: u32) -> Option<Arc<dyn Whole>> {
+            let frame = Arc::clone(p.kept.get(&id)?);
+            Some(Arc::new(Made(frame, Part::Whole)))
+        }
         match self {
-            Self::Eight(p) => p.kept.get(&id).cloned().map(Whole::Eight),
-            Self::Deep(p) => p.kept.get(&id).cloned().map(Whole::Deep),
+            Self::Eight(p) => of(p, id),
+            Self::Deep(p) => of(p, id),
         }
     }
     fn leave_alone(&self, pictures: &[DpbPicture]) {
@@ -357,78 +290,6 @@ impl Engine {
         }
     }
 }
-impl Whole {
-    fn ready(&self) -> bool {
-        match self {
-            Self::Eight(frame) => frame.whole(Part::Whole),
-            Self::Deep(frame) => frame.whole(Part::Whole),
-        }
-    }
-}
-
-/// The part that is shown, as the renderer wants it: chroma interleaved, deeper samples with their
-/// value in the upper bits. Waits for rows that are not there yet.
-fn pack(whole: &Whole, crop: [usize; 4], depth: [u32; 2]) -> Packed {
-    let [left, top, wide, high] = crop;
-    let bytes = match whole {
-        Whole::Eight(_) => 1,
-        Whole::Deep(_) => 2,
-    };
-    let (y_stride, uv_stride) = (wide * bytes, wide.div_ceil(2) * 2 * bytes);
-    let mut y_plane = crate::pool::take_plane_writable(y_stride * high);
-    let mut uv_plane = crate::pool::take_plane_writable(uv_stride * high.div_ceil(2));
-    let rows = y_plane.chunks_exact_mut(y_stride.max(1)).enumerate();
-    let pairs = uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate();
-    let (left_c, top_c, wide_c) = (left / 2, top / 2, wide.div_ceil(2));
-    match whole {
-        Whole::Eight(frame) => {
-            for (y, out) in rows {
-                out.copy_from_slice(&frame.line(0, top + y)[left..][..wide]);
-            }
-            for (y, out) in pairs {
-                let of = |c: usize| &frame.line(c, top_c + y)[left_c..][..wide_c];
-                if frame.size.planes > 1 {
-                    super::interleave_row_8(out, of(1), of(2));
-                } else {
-                    out.fill(0x80);
-                }
-            }
-        }
-        Whole::Deep(frame) => {
-            let up = depth.map(|depth| 16 - depth);
-            for (y, out) in rows {
-                let line = &frame.line(0, top + y)[left..][..wide];
-                for (out, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(line) {
-                    *out = (v << up[0]).to_le_bytes();
-                }
-            }
-            for (y, out) in pairs {
-                let of = |c: usize| &frame.line(c, top_c + y)[left_c..][..wide_c];
-                if frame.size.planes == 1 {
-                    out.as_chunks_mut::<2>().0.fill(0x8000u16.to_le_bytes());
-                    continue;
-                }
-                let both = of(1).iter().zip(of(2));
-                for (out, (u, v)) in out.as_chunks_mut::<4>().0.iter_mut().zip(both) {
-                    let ([a, b], [c, d]) = ((u << up[1]).to_le_bytes(), (v << up[1]).to_le_bytes());
-                    *out = [a, b, c, d];
-                }
-            }
-        }
-    }
-    Packed {
-        format: if bytes == 2 {
-            PixelFormat::P010
-        } else {
-            PixelFormat::Nv12
-        },
-        y_plane,
-        y_stride: y_stride as u32,
-        uv_plane,
-        uv_stride: uv_stride as u32,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The stream
 // ---------------------------------------------------------------------------
@@ -441,18 +302,6 @@ struct Pending {
     slices: Vec<Slices>,
     /// It is not to be made.
     skip: bool,
-}
-/// How a picture is to be shown, known when its slices come.
-#[derive(Clone, Copy)]
-struct Looks {
-    color: PictureColor,
-    crop: [usize; 4],
-    depth: [u32; 2],
-}
-struct Output {
-    whole: Whole,
-    looks: Looks,
-    pts_secs: f64,
 }
 /// The stream was entered where it has no whole picture: each one mends a part of what the next are
 /// made from, and from the `count`th on they are right.
@@ -482,23 +331,20 @@ pub struct H264Decoder {
     /// The number of the next picture.
     number: u32,
     looks: HashMap<u32, Looks>,
-    /// In the order they are shown, until they are whole.
-    out: VecDeque<Output>,
+    reel: Reel,
     need_keyframe: bool,
     recovery_point: Option<u32>,
     refresh: Option<Refresh>,
     /// Pictures shown before this one lean on what was before the place we began at.
     recovery_order: Option<i32>,
-    seek_floor: Option<f64>,
-    /// The last one before a seek's target, should nothing come after it.
-    held: Option<Output>,
     light: StreamLight,
+    grain: GrainNow,
     signal: ColorSignal,
 }
 
 impl H264Decoder {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
-        Self::with_threads(track, threads(track))
+        Self::with_threads(track, threads(track.width, track.height))
     }
     fn with_threads(track: &VideoTrackInfo, threads: usize) -> Result<Self> {
         if track.codec != VideoCodec::H264 {
@@ -516,17 +362,16 @@ impl H264Decoder {
             current: None,
             stop: Arc::default(),
             engine: None,
-            workers: Workers::new(threads),
+            workers: Workers::new("h264", threads),
             number: 0,
             looks: HashMap::new(),
-            out: VecDeque::new(),
+            reel: Reel::default(),
             need_keyframe: true,
             recovery_point: None,
             refresh: None,
             recovery_order: None,
-            seek_floor: None,
-            held: None,
             light: StreamLight::default(),
+            grain: GrainNow::default(),
             signal: ColorSignal::from_track(track),
         };
         for nal in &units.nals {
@@ -592,6 +437,7 @@ impl H264Decoder {
                 },
                 NAL_SEI => {
                     self.light.take_sei(&raw[1..]);
+                    self.grain.take_sei(&raw[1..], true);
                     self.recovery_point = recovery_frame_cnt(&raw[1..]).or(self.recovery_point);
                 }
                 NAL_END_SEQUENCE | NAL_END_STREAM => self.finish(),
@@ -654,7 +500,7 @@ impl H264Decoder {
         // One nobody needs, before the place a seek goes to, is not made at all.
         let passed = !self.need_keyframe
             && header.nal_ref_idc == 0
-            && crate::bitstream::seek_skips_decode(self.seek_floor, pts_secs);
+            && crate::bitstream::seek_skips_decode(self.reel.floor(), pts_secs);
         if passed || self.need_keyframe && !intra && refresh.is_none() {
             self.current = Some(Pending {
                 sps: Arc::clone(sps),
@@ -778,12 +624,18 @@ impl H264Decoder {
             sps.cropped_width(),
             sps.cropped_height(),
         ];
+        // (The second field has the grain of the first.)
+        let grain = match cur.first {
+            Some(_) => self.looks.get(&number).and_then(|l| l.grain.clone()),
+            None => self.grain.next(cur.is_idr),
+        };
         self.looks.insert(
             number,
             Looks {
                 color: color.or(&self.signal).resolve(sps.guess_color_space()),
                 crop: crop.map(|v| v as usize),
                 depth: depth_of(&sps),
+                grain,
             },
         );
         let shown = self.dpb.end_picture(cur, number, pts_secs);
@@ -800,7 +652,7 @@ impl H264Decoder {
             engine.leave_alone(&pictures);
         }
         for picture in pictures {
-            let looks = self.looks.get(&picture.id).copied();
+            let looks = self.looks.get(&picture.id).cloned();
             let whole = self
                 .engine
                 .as_ref()
@@ -812,34 +664,8 @@ impl H264Decoder {
             if self.refresh.is_some_and(|r| pts_secs < r.shown_from) {
                 continue;
             }
-            let output = Output {
-                whole,
-                looks,
-                pts_secs,
-            };
-            if below_seek_floor(self.seek_floor, pts_secs) {
-                self.held = Some(output);
-                continue;
-            }
-            self.held = None;
-            self.out.push_back(output);
+            self.reel.show(whole, looks, pts_secs);
         }
-    }
-
-    /// Those that are whole, and as many of the others as are too many to keep.
-    fn ready(&mut self, all: bool) -> Vec<VideoFrame> {
-        let most = if all { 0 } else { self.workers.threads.len() };
-        let mut frames = Vec::new();
-        while self.out.front().is_some_and(|o| o.whole.ready()) || self.out.len() > most {
-            let Some(output) = self.out.pop_front() else {
-                break;
-            };
-            let Looks { color, crop, depth } = output.looks;
-            let packed = pack(&output.whole, crop, depth);
-            let (wide, high) = (crop[2] as u32, crop[3] as u32);
-            frames.push(make_frame(packed, wide, high, output.pts_secs, color));
-        }
-        frames
     }
 
     fn forget(&mut self) {
@@ -850,22 +676,13 @@ impl H264Decoder {
         self.dpb.clear();
         self.engine = None;
         self.looks.clear();
-        self.out.clear();
-        self.held = None;
+        self.reel.clear();
+        self.grain = GrainNow::default();
         self.need_keyframe = true;
         self.recovery_order = None;
         self.refresh = None;
     }
 }
-/// As many as there are cores, and no more than what makes up for the memory each picture under way
-/// takes. (After a jump all of them are needed, however few pictures a second the film has; and a
-/// computer with two weak cores needs both for the film itself. The rest of the player takes little.)
-fn threads(track: &VideoTrackInfo) -> usize {
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let large = u64::from(track.width) * u64::from(track.height) > 1920 * 1088;
-    cores.clamp(2, if large { 6 } else { 4 })
-}
-
 impl VideoDecoder for H264Decoder {
     fn name(&self) -> &str {
         match &self.instead {
@@ -880,15 +697,15 @@ impl VideoDecoder for H264Decoder {
         match self.read(packet) {
             Err(e @ PlayerError::UnsupportedCodec(_)) => {
                 let mut other = super::open_h264_library(&self.track).map_err(|_| e)?;
-                other.set_seek_floor(self.seek_floor);
-                let mut frames = self.ready(true);
+                other.set_seek_floor(self.reel.floor());
+                let mut frames = self.reel.ready(0);
                 frames.extend(other.decode(packet)?);
                 self.forget();
                 self.instead = Some(other);
                 Ok(frames)
             }
             Err(e) => Err(e),
-            Ok(()) => Ok(self.ready(false)),
+            Ok(()) => Ok(self.reel.ready(self.workers.count())),
         }
     }
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
@@ -898,30 +715,23 @@ impl VideoDecoder for H264Decoder {
         self.finish();
         let rest = self.dpb.flush();
         self.show(rest);
-        // A jump past the last picture: this one is all there is to show.
-        if self.out.is_empty() {
-            self.out.extend(self.held.take());
-        }
-        let frames = self.ready(true);
+        self.reel.end();
         self.need_keyframe = true;
         self.recovery_order = None;
-        Ok(frames)
+        Ok(self.reel.ready(0))
     }
     fn reset(&mut self) -> Result<()> {
         if let Some(other) = &mut self.instead {
             return other.reset();
         }
         self.forget();
-        self.seek_floor = None;
+        self.reel.set_floor(None);
         Ok(())
     }
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
-        self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        self.reel.set_floor(floor_secs);
         if let Some(other) = &mut self.instead {
             other.set_seek_floor(floor_secs);
-        }
-        if self.seek_floor.is_none() {
-            self.held = None;
         }
     }
     /// Its pictures are shown like any other.

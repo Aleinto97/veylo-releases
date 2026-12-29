@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use super::bands::{Frame, Shape, Shelf};
 use super::decode_error;
+use super::grain::GrainNow;
 use super::reel::{threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room, Workers};
 use crate::bitstream::hevc::{
@@ -345,6 +346,7 @@ pub struct HevcDecoder {
     reel: Reel,
     need_keyframe: bool,
     light: StreamLight,
+    grain: GrainNow,
     signal: ColorSignal,
     /// The base layer of Dolby Vision's profile 5, whatever the stream says of its colours.
     dolby_vision_ipt: bool,
@@ -378,6 +380,7 @@ impl HevcDecoder {
             reel: Reel::default(),
             need_keyframe: true,
             light: StreamLight::default(),
+            grain: GrainNow::default(),
             signal: ColorSignal::from_track(track),
             dolby_vision_ipt: track.dolby_vision_ipt(),
             agreed: None,
@@ -408,6 +411,7 @@ impl HevcDecoder {
             }
             kind @ (NAL_PREFIX_SEI | NAL_SUFFIX_SEI) => {
                 self.light.take_sei(&raw[2..]);
+                self.grain.take_sei(&raw[2..], false);
                 if let (NAL_SUFFIX_SEI, Some(_), Some(current)) = (kind, self.agreed, &self.current)
                 {
                     let planes = shape_of(&current.set.sps).planes;
@@ -647,6 +651,7 @@ impl HevcDecoder {
                 },
                 crop: crop.map(|v| v as usize),
                 depth: depth_of(&sps),
+                grain: self.grain.next(cur.no_rasl_output_flag),
             },
         );
         if let (Some(agreed), Some(told)) = (&mut self.agreed, self.told.take()) {
@@ -665,7 +670,7 @@ impl HevcDecoder {
 
     fn show(&mut self, pictures: Vec<HevcPicture>) {
         for picture in pictures {
-            let looks = self.looks.get(&picture.id).copied();
+            let looks = self.looks.get(&picture.id).cloned();
             let engine = self.engine.as_ref();
             let whole = engine.and_then(|engine| engine.whole(picture.id));
             if let (Some(looks), Some(whole)) = (looks, whole) {
@@ -683,6 +688,7 @@ impl HevcDecoder {
         self.engine = None;
         self.looks.clear();
         self.reel.clear();
+        self.grain = GrainNow::default();
         self.need_keyframe = true;
     }
 }

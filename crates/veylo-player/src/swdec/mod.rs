@@ -19,6 +19,7 @@
 
 mod bands;
 mod dav1d;
+mod grain;
 pub(crate) mod h264;
 pub(crate) mod hevc;
 mod lanes;
@@ -2719,52 +2720,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn live_hevc_libavcodec_8bit() {
-        if !lavc(VideoCodec::Hevc, "libx265") {
-            return;
-        }
-        let mut files = TempFiles(Vec::new());
-        let clip = make_clip(&x265_args(), "yuv420p", 1.0, &mut files).expect("encode HEVC");
-        assert!(
-            !clip.track.extra_data.is_empty(),
-            "MKV HEVC should carry hvcC"
-        );
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-hevc (libavcodec)",
-            PixelFormat::Nv12,
-        );
-        assert_eq!(
-            open_software(&clip.track).unwrap().name(),
-            "sw-hevc (libavcodec)"
-        );
-    }
-
-    #[test]
-    fn live_hevc_libavcodec_10bit() {
-        if !lavc(VideoCodec::Hevc, "libx265") {
-            return;
-        }
-        let mut files = TempFiles(Vec::new());
-        let Some(clip) = make_clip(&x265_args(), "yuv420p10le", 1.0, &mut files) else {
-            skip("this ffmpeg's libx265 cannot encode 10-bit");
-            return;
-        };
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-hevc (libavcodec)",
-            PixelFormat::P010,
-        );
-    }
-
     /// Raw Annex B packets with no configuration record (an MPEG-TS style
     /// track): parameter sets arrive in-band.
     #[test]
-    fn live_hevc_libavcodec_annexb_without_hvcc() {
-        if !lavc(VideoCodec::Hevc, "libx265") {
+    fn live_hevc_annexb_without_hvcc() {
+        if !live("HEVC", true, "libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2790,12 +2750,7 @@ mod tests {
         }
         clip.track.extra_data.clear();
         clip.track.nal_length_size = 0;
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-hevc (libavcodec)",
-            PixelFormat::Nv12,
-        );
+        check_clip(&clip, open_software, "sw-hevc (veylo)", PixelFormat::Nv12);
     }
 
     /// H.264 of a kind ours has not is told before the film begins where the

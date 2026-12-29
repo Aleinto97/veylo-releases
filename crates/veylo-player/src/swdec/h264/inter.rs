@@ -3,7 +3,7 @@
 //! A block is worked out 8 or 16 samples wide, whichever holds it: with a width known beforehand the
 //! processor takes a whole line in one or two steps. What lies beyond the block is nobody's.
 
-use super::frame::Sample;
+use super::super::bands::Sample;
 use super::slice::Reference;
 
 /// A block of up to 16 x 16 samples.

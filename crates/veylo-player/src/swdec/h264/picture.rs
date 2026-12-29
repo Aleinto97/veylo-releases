@@ -5,10 +5,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use super::super::bands::Sample;
 use super::bits::{Damaged, Done};
 use super::depth_of;
 use super::edges::Smooth;
-use super::frame::{field_of, lines_of, side, Band, Frame, Motion, Rows, Sample, Size};
+use super::frame::{field_of, lines_of, side, Band, Frame, Motion, Rows, Size};
 use super::slice::{Job, Slice};
 use crate::bitstream::h264::{Pps, SliceHeader, Sps};
 use crate::bitstream::h264_dpb::Part;

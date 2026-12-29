@@ -8,9 +8,24 @@ use crate::{demux, TrackKind};
 /// its own as well, from whoever encoded it.
 type Clip = (&'static str, &'static [u8], usize, Option<u64>);
 const CLIPS: [Clip; 6] = [
-    ("frames", include_bytes!("clips/frames.mkv"), 14, Some(0)),
-    ("deep", include_bytes!("clips/deep.mkv"), 12, Some(0)),
-    ("tiles", include_bytes!("clips/tiles.mkv"), 9, Some(0)),
+    (
+        "frames",
+        include_bytes!("clips/frames.mkv"),
+        14,
+        Some(0xa073_9431_21e5_fe86),
+    ),
+    (
+        "deep",
+        include_bytes!("clips/deep.mkv"),
+        12,
+        Some(0xfdf6_0c77_c5f3_eff7),
+    ),
+    (
+        "tiles",
+        include_bytes!("clips/tiles.mkv"),
+        9,
+        Some(0xeb2f_4c96_5dc0_2b69),
+    ),
     // (What becomes of chroma that has more samples than ours is our own affair.)
     ("half", include_bytes!("clips/half.mkv"), 8, None),
     ("full", include_bytes!("clips/full.mkv"), 8, None),
@@ -58,7 +73,7 @@ fn every_picture_is_the_right_one() {
         assert_eq!(decoder.sums_compared(), [clip.2 as u32, 0], "{}", clip.0);
         let right = clip.3.unwrap_or_else(|| sum(&first));
         // On as many threads as there are, on one, and on none at all.
-        for threads in [threads(&track), 1, 0] {
+        for threads in [threads(track.width, track.height), 1, 0] {
             let mut decoder = HevcDecoder::with_threads(&track, threads).unwrap();
             let frames = play(&mut decoder, &packets);
             assert_eq!(frames.len(), clip.2, "{}, {threads} threads", clip.0);

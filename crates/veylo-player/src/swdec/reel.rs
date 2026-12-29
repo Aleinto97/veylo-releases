@@ -5,18 +5,21 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::bands::{Frame, Sample};
+use super::grain::Grain;
 use super::{below_seek_floor, interleave_row_8, make_frame, Packed};
 use crate::bitstream::PictureColor;
 use crate::{PixelFormat, VideoFrame};
 
 /// How a picture is to be shown, known when its bits come.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Looks {
     pub color: PictureColor,
     /// The part that is shown: left, top, width, height.
     pub crop: [usize; 4],
     /// The bits of a sample, of luma and of chroma.
     pub depth: [u32; 2],
+    /// What is put on it for show.
+    pub grain: Option<Arc<Grain>>,
 }
 
 /// A picture that is made, or being made.
@@ -36,23 +39,29 @@ impl<S: Sample, N: Send + Sync> Whole for Frame<S, N> {
         Frame::wait(self);
     }
     fn pack(&self, looks: &Looks) -> Packed {
-        pack(self, looks.crop, looks.depth)
+        let (planes, halved) = (self.shape.planes, self.shape.halved);
+        pack((planes, halved), |c, y| self.line(c, y), looks)
     }
 }
 
 /// Chroma interleaved and at half the size, deeper samples with their value in the upper bits.
-fn pack<S: Sample, N>(frame: &Frame<S, N>, crop: [usize; 4], depth: [u32; 2]) -> Packed {
-    let [left, top, wide, high] = crop;
+/// `line`: a line of a plane; of planes there are one or three, chroma halved so often.
+pub(super) fn pack<'a, S: Sample>(
+    (planes, halved): (usize, [u32; 2]),
+    line: impl Fn(usize, usize) -> &'a [S],
+    looks: &Looks,
+) -> Packed {
+    let ([left, top, wide, high], depth) = (looks.crop, looks.depth);
     let bytes = if S::SMALL { 1 } else { 2 };
     let (y_stride, uv_stride) = (wide * bytes, wide.div_ceil(2) * 2 * bytes);
     let mut y_plane = crate::pool::take_plane_writable(y_stride * high);
     let mut uv_plane = crate::pool::take_plane_writable(uv_stride * high.div_ceil(2));
     let up = depth.map(|depth| 16 - depth.min(16));
     for (y, out) in y_plane.chunks_exact_mut(y_stride.max(1)).enumerate() {
-        put_line(out, &frame.line(0, top + y)[left..][..wide], up[0]);
+        put_line(out, &line(0, top + y)[left..][..wide], up[0]);
     }
     let pairs = uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate();
-    if frame.shape.planes == 1 {
+    if planes == 1 {
         for (_, out) in pairs {
             if S::SMALL {
                 out.fill(0x80);
@@ -61,13 +70,12 @@ fn pack<S: Sample, N>(frame: &Frame<S, N>, crop: [usize; 4], depth: [u32; 2]) ->
             }
         }
     } else {
-        let halved = frame.shape.halved;
         let (left_c, top_c) = (left >> halved[0], top >> halved[1]);
         let (wide_c, high_c) = (
             (wide + (1 << halved[0]) - 1) >> halved[0],
             (high + (1 << halved[1]) - 1) >> halved[1],
         );
-        let line = |c: usize, y: usize| &frame.line(c, top_c + y)[left_c..][..wide_c];
+        let line = |c: usize, y: usize| &line(c, top_c + y)[left_c..][..wide_c];
         // Where chroma has all lines, two of them become one.
         let mut both = [vec![S::default(); wide_c], vec![S::default(); wide_c]];
         for (y, out) in pairs {
@@ -202,7 +210,11 @@ impl Reel {
                 break;
             };
             let looks = &output.looks;
-            let packed = output.whole.pack(looks);
+            let mut packed = output.whole.pack(looks);
+            if let Some(grain) = &looks.grain {
+                // (The same picture has the same grain, however often it is shown.)
+                grain.onto(&mut packed, looks, (output.pts_secs * 1000.0) as i64 as u32);
+            }
             let (wide, high) = (looks.crop[2] as u32, looks.crop[3] as u32);
             let frame = make_frame(packed, wide, high, output.pts_secs, looks.color);
             frames.push(frame);
@@ -291,8 +303,17 @@ mod tests {
                     planes: [&bytes[0], &bytes[1], &bytes[2]],
                     strides: [0, 1, 2].map(|c| shape.wide(c) * each),
                 };
-                let ours = pack(&frame, [0, 0, wide, high], [depth; 2]);
-                assert_eq!(ours, pack_planar(&planar), "{chroma:?} {depth}");
+                let looks = Looks {
+                    color: PictureColor::default(),
+                    crop: [0, 0, wide, high],
+                    depth: [depth; 2],
+                    grain: None,
+                };
+                assert_eq!(
+                    frame.pack(&looks),
+                    pack_planar(&planar),
+                    "{chroma:?} {depth}"
+                );
             }
         }
         let mut rng = Rng(11);

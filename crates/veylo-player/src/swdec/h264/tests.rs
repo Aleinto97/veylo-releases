@@ -69,7 +69,7 @@ fn every_picture_is_the_right_one() {
     for clip in &CLIPS {
         let (track, packets) = open(clip);
         // On as many threads as there are, on one, and on none at all.
-        for threads in [threads(&track), 1, 0] {
+        for threads in [threads(track.width, track.height), 1, 0] {
             let mut decoder = H264Decoder::with_threads(&track, threads).unwrap();
             let frames = play(&mut decoder, &packets);
             assert_eq!(frames.len(), clip.2, "{}, {threads} threads", clip.0);

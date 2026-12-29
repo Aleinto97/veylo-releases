@@ -7,8 +7,9 @@ use std::io::Cursor;
 use veylo_player::audio::AudioDecoder;
 use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dpb, vp9};
 use veylo_player::demux;
+use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
-use veylo_player::swdec::H264Decoder;
+use veylo_player::swdec::{H264Decoder, HevcDecoder};
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -143,11 +144,37 @@ pub fn demux_wav(data: &[u8]) {
     }
 }
 
-/// An Annex B stream through our own decoder, with a jump at the end of it.
+/// An Annex B stream through our own decoder of H.264.
 pub fn h264_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(H264Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::H264, data, open, |nal| {
+        let slice = matches!(nal.first().map(|b| b & 31), Some(1 | 5));
+        (slice, nal.get(1).is_some_and(|b| b & 0x80 != 0))
+    });
+}
+/// And one through that of HEVC.
+pub fn hevc_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(HevcDecoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Hevc, data, open, |nal| {
+        let slice = nal.first().is_some_and(|b| b >> 1 & 63 < 32);
+        (slice, nal.get(2).is_some_and(|b| b & 0x80 != 0))
+    });
+}
+/// A stream through a decoder, with a jump at the end of it, and its key pictures alone. `kind`
+/// says of a unit whether it is a slice, and whether then the first one of a picture.
+fn pictures(
+    codec: VideoCodec,
+    data: &[u8],
+    open: impl Fn(&VideoTrackInfo) -> Option<Box<dyn VideoDecoder>>,
+    kind: impl Fn(&[u8]) -> (bool, bool),
+) {
     let track = VideoTrackInfo {
         track_id: 1,
-        codec: VideoCodec::H264,
+        codec,
         width: 0,
         height: 0,
         fps: 25.0,
@@ -168,9 +195,8 @@ pub fn h264_pictures(data: &[u8]) {
     let mut packets: Vec<Vec<u8>> = vec![Vec::new()];
     let mut slices = false;
     for nal in bitstream::split_annexb_nals(data) {
-        let slice = matches!(nal.first().map(|b| b & 31), Some(1 | 5));
-        let first = !slice || nal.get(1).is_some_and(|b| b & 0x80 != 0);
-        if slices && first {
+        let (slice, first) = kind(nal);
+        if slices && (first || !slice) {
             packets.push(Vec::new());
             slices = false;
         }
@@ -180,7 +206,7 @@ pub fn h264_pictures(data: &[u8]) {
             packet.extend_from_slice(nal);
         }
     }
-    let Ok(mut decoder) = H264Decoder::new(&track) else {
+    let Some(mut decoder) = open(&track) else {
         return;
     };
     let packet = |(i, data): (usize, &Vec<u8>)| Packet {
@@ -203,6 +229,11 @@ pub fn h264_pictures(data: &[u8]) {
         let _ = decoder.decode(packet);
     }
     let _ = decoder.flush();
+    if let Ok(mut stills) = KeyPictures::new(&track) {
+        for packet in &packets {
+            let _ = stills.small(&packet.data, 160);
+        }
+    }
 }
 
 /// An Annex B stream through SPS/PPS/slice parsing and the DPB, keeping

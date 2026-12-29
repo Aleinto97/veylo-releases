@@ -25,10 +25,10 @@ clip deep yuv420p10le 136x72 12 "crf=28:ctu=64:bframes=3:ref=3:scaling-list=defa
 clip half yuv422p10le 72x64 8 "crf=28:ctu=16:bframes=2:cbqpoffs=-4:crqpoffs=5"
 clip full yuv444p12le 72x64 8 "crf=26:ctu=32:bframes=2:tskip=1"
 clip grey gray 72x64 6 "crf=28:ctu=32:bframes=2"
-ffmpeg -hide_banner -loglevel error -y -f lavfi -i "$(source 192x128)" -frames:v 9 -pix_fmt yuv420p -f rawvideo tiles.yuv </dev/null
-kvazaar -i tiles.yuv --input-res 192x128 -o tiles.hevc --preset medium -q 32 --tiles 3x2 --slices tiles --hash md5 \
-  --gop 8 --period 16 --ref 3 --transform-skip --threads 0 2>/dev/null
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i "$(source 512x128)" -frames:v 9 -pix_fmt yuv420p -f rawvideo tiles.yuv </dev/null
+kvazaar -i tiles.yuv --input-res 512x128 -o tiles.hevc --preset medium -q 37 --tiles 2x2 --slices tiles --hash md5 \
+  --gop 8 --period 16 --ref 3 --transform-skip --threads 0 2>kvazaar.log || { cat kvazaar.log; exit 1; }
 ffmpeg -hide_banner -loglevel error -y -framerate 25 -i tiles.hevc -c copy \
   -bsf:v "setts=dts=N*40:pts=N*40:duration=40:time_base=1/1000" tiles.mkv </dev/null
-rm tiles.yuv tiles.hevc
+rm tiles.yuv tiles.hevc kvazaar.log
 said tiles

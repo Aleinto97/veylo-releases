@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
+use super::super::bands::Sample;
 use super::bits::{levels, Bits, Damaged, Done};
-use super::frame::{side, Frame, Motion, Sample};
+use super::frame::{side, Frame, Motion};
 use super::inter::{Room, Weight};
 use super::motion::{Near, Shape};
 use super::picture::{Kind, Maker, Mb};

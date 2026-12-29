@@ -2,7 +2,7 @@
 //! public test streams do, and whoever makes one can ask for them.
 
 use super::super::bands::Sample;
-use crate::bitstream::rbsp_from_ebsp;
+use crate::bitstream::sei_payload;
 
 /// The sums of the planes of a picture, as its stream tells them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,23 +13,9 @@ pub(super) struct Sums {
 
 /// Those in a suffix SEI unit, without its header.
 pub(super) fn told(ebsp: &[u8], planes: usize) -> Option<Sums> {
-    let rbsp = rbsp_from_ebsp(ebsp);
-    let mut at = 0;
-    let mut number = || {
-        let mut v = 0usize;
-        loop {
-            let byte = *rbsp.get(at)?;
-            at += 1;
-            v += usize::from(byte);
-            if byte != 255 {
-                return Some((v, at));
-            }
-        }
-    };
-    let (kind, _) = number()?;
-    let (size, start) = number()?;
-    let body = rbsp.get(start..start + size)?;
-    let (method, sums) = body.split_first().filter(|_| kind == 132)?;
+    const DECODED_PICTURE_HASH: u32 = 132;
+    let body = sei_payload(ebsp, DECODED_PICTURE_HASH)?;
+    let (method, sums) = body.split_first()?;
     let each = match method {
         0 => 16,
         1 => 2,
