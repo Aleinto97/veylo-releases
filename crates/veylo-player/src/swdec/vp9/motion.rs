@@ -66,12 +66,9 @@ impl Reading<'_> {
         }
         b.filter = self.filter;
         if self.filter == 4 {
-            let of = |moved: Option<Moved>, filter: u8| match moved {
-                Some(moved) if !moved.still() => filter,
-                _ => 3,
-            };
-            let above = of(beside.0, self.above.filter[usize::from(b.column)]);
-            let left = of(beside.1, tile.left.filter[usize::from(b.row) & 7]);
+            // (One that is not taken from anywhere has none either: 3.)
+            let of = |moved: Option<Moved>| moved.map_or(3, |moved| moved.filter);
+            let (above, left) = (of(beside.0), of(beside.1));
             let ctx = usize::from(match (left, above) {
                 _ if left == above => left,
                 (3, _) => above,
@@ -213,8 +210,8 @@ impl Reading<'_> {
         for i in 0..1 + usize::from(b.refs[1] != 0) {
             let next = usize::from(mode == NEAR);
             out[i] = match quarter {
-                Some(quarter) if mode != ANEW => self.like_a_quarter(tile, b, i, quarter)[next],
-                _ => self.like_others(tile, b, b.refs[i])[next],
+                Some(quarter) if mode != ANEW => self.like_a_quarter(tile, b, i, quarter, next),
+                _ => self.like_others(tile, b, b.refs[i], next),
             };
             if mode == ANEW {
                 out[i] = self.anew(&mut tile.bools, out[i])?;
@@ -258,14 +255,29 @@ impl Reading<'_> {
         }
         self.moves.get(row * self.columns + column)
     }
-    /// The two most likely motions of a block from `picture`: as others from the same one, near ones
-    /// first, then as others from other ones.
-    fn likely(&self, tile: &Tile, b: &Block, picture: u8, quarter: Option<usize>) -> [Far; 2] {
+    /// The most likely motions of a block from `picture`, the first `many` of two: as others from the
+    /// same one, near ones first, then as others from other ones.
+    fn likely(
+        &self,
+        tile: &Tile,
+        b: &Block,
+        picture: u8,
+        quarter: Option<usize>,
+        many: usize,
+    ) -> [Far; 2] {
         let mut found = Found::default();
-        self.look(tile, b, picture, quarter, &mut found);
+        self.look(tile, b, picture, quarter, many, &mut found);
         found.far.map(|far| self.within(b, far, 128))
     }
-    fn look(&self, tile: &Tile, b: &Block, picture: u8, quarter: Option<usize>, found: &mut Found) {
+    fn look(
+        &self,
+        tile: &Tile,
+        b: &Block,
+        picture: u8,
+        quarter: Option<usize>,
+        many: usize,
+        found: &mut Found,
+    ) {
         let (row, column) = (usize::from(b.row), usize::from(b.column));
         let places = &PLACES[usize::from(b.size)];
         let before = self
@@ -275,20 +287,22 @@ impl Reading<'_> {
             let Some(m) = self.moved(tile, b, *place) else {
                 continue;
             };
-            let Some(which) = m.refs.iter().position(|of| *of == picture) else {
-                continue;
+            let which = match m.refs {
+                [one, _] if one == picture => 0,
+                [_, two] if two == picture => 1,
+                _ => continue,
             };
             // (Next to a quarter there is a quarter.)
             found.add(match quarter {
-                Some(quarter) if i < 2 && place[1] == 0 && quarter & 1 == 0 => {
+                Some(quarter) if i < 2 && m.small && place[1] == 0 && quarter & 1 == 0 => {
                     self.above.far[column][which]
                 }
-                Some(quarter) if i < 2 && place[1] != 0 && quarter < 2 => {
+                Some(quarter) if i < 2 && m.small && place[1] != 0 && quarter < 2 => {
                     tile.left.far[row & 7][which]
                 }
                 _ => m.far[which],
             });
-            if found.many == 2 {
+            if found.many == many {
                 return;
             }
         }
@@ -302,6 +316,9 @@ impl Reading<'_> {
             .iter()
             .filter_map(|place| self.moved(tile, b, *place));
         for m in others.chain(before) {
+            if found.many >= many {
+                return;
+            }
             for (i, of) in m.refs.into_iter().enumerate() {
                 if of == 0 || of == picture || i == 1 && m.far[0] == m.far[1] {
                     continue;
@@ -312,9 +329,6 @@ impl Reading<'_> {
                     true => far,
                     false => far.map(|v| -v),
                 });
-            }
-            if found.many == 2 {
-                return;
             }
         }
     }
@@ -331,26 +345,42 @@ impl Reading<'_> {
             clamp(far[1], b.column, WIDE[of], self.columns),
         ]
     }
-    /// The two most likely motions of a whole block.
-    fn like_others(&self, tile: &Tile, b: &Block, picture: u8) -> [Far; 2] {
-        self.likely(tile, b, picture, None).map(|far| {
-            let fine = self.header.allow_high_precision_mv && short(far);
-            // (Without fine steps: the next even one towards zero.)
-            let far = if fine { far } else { far.map(|v| v - v % 2) };
-            self.within(b, far, (160 - 4) << 3)
-        })
+    /// The most likely motion of a whole block, or the next one.
+    fn like_others(&self, tile: &Tile, b: &Block, picture: u8, next: usize) -> Far {
+        let far = self.likely(tile, b, picture, None, next + 1)[next];
+        let fine = self.header.allow_high_precision_mv && short(far);
+        // (Without fine steps: the next even one towards zero.)
+        let far = if fine { far } else { far.map(|v| v - v % 2) };
+        self.within(b, far, (160 - 4) << 3)
     }
     /// And of a quarter of one, whose other quarters may be known.
-    fn like_a_quarter(&self, tile: &Tile, b: &Block, which: usize, quarter: usize) -> [Far; 2] {
-        let likely = self.likely(tile, b, b.refs[which], Some(quarter));
+    fn like_a_quarter(
+        &self,
+        tile: &Tile,
+        b: &Block,
+        which: usize,
+        quarter: usize,
+        next: usize,
+    ) -> Far {
         let of = |quarter: usize| b.far[quarter][which];
-        let (first, others) = match quarter {
-            0 => return likely,
-            1 | 2 => (of(0), [likely[0], likely[1], [0; 2], [0; 2]]),
-            _ => (of(2), [of(1), of(0), likely[0], likely[1]]),
+        let first = match quarter {
+            0 => None,
+            1 | 2 => Some(of(0)),
+            _ => Some(of(2)),
+        };
+        if let (Some(first), 0) = (first, next) {
+            return first;
+        }
+        let likely = self.likely(tile, b, b.refs[which], Some(quarter), 2);
+        let Some(first) = first else {
+            return likely[next];
+        };
+        let others = match quarter {
+            3 => [of(1), of(0), likely[0], likely[1]],
+            _ => [likely[0], likely[1], [0; 2], [0; 2]],
         };
         let next = others.into_iter().find(|far| *far != first);
-        [first, next.unwrap_or_default()]
+        next.unwrap_or_default()
     }
 }
 

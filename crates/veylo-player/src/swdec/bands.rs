@@ -4,8 +4,8 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::kit::{Eights, Kit};
-use super::lanes::I16x8;
+use super::kit::{by_turns, Eights, Kit};
+use super::lanes::{means_of_bytes, I16x8};
 
 /// A sample: one byte, or two where a picture has more than 8 bits.
 pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
@@ -42,17 +42,27 @@ pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
         by: &Self::Weights<K, N>,
         down: u32,
     ) -> Eights<i16, E>;
-    /// Eight weights that come to 128 together, made ready likewise ([`Self::blend`]).
-    type Taps<K: Kit>: Copy;
+    /// Eight weights that come to 128 together, made ready likewise ([`Self::along`]).
+    type Taps<K: Kit>: Copy + Send;
     fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> Self::Taps<K>;
-    /// Sums of eight samples, each times its weight, divided by 128 and rounded: samples of up to
-    /// `top`.
-    fn blend<K: Kit, const E: usize>(
+    /// Sums of eight samples in a row, each times its weight, divided by 128 and rounded: samples of
+    /// up to `top` ([`Kit::along`]).
+    fn along<K: Kit, const E: usize>(
         kit: K,
-        from: [&Eights<Self, E>; 8],
+        line: &[Self],
         by: &Self::Taps<K>,
         top: i32,
     ) -> Eights<Self, E>;
+    /// And one below the other ([`Kit::down`]).
+    fn down<'a, K: Kit, const E: usize>(
+        kit: K,
+        lines: impl Iterator<Item = &'a Eights<Self, E>>,
+        by: &Self::Taps<K>,
+        top: i32,
+        out: impl FnMut(Eights<Self, E>),
+    );
+    /// The means of two times as many, rounded up. (Of those with two bytes, 14 bits count.)
+    fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E>;
     /// The sum of two on their way, divided by `2^down` and rounded, as samples of up to `top`. (For
     /// those of one byte `down` is 6 or 7.)
     fn settle<K: Kit, const E: usize>(
@@ -116,13 +126,31 @@ impl Sample for u8 {
         kit.taps(by)
     }
     #[inline(always)]
-    fn blend<K: Kit, const E: usize>(
+    fn along<K: Kit, const E: usize>(
         kit: K,
-        from: [&Eights<Self, E>; 8],
+        line: &[Self],
         by: &K::Taps,
         _: i32,
     ) -> Eights<Self, E> {
-        kit.blend_bytes(from, by)
+        kit.along(line, by)
+    }
+    #[inline(always)]
+    fn down<'a, K: Kit, const E: usize>(
+        kit: K,
+        lines: impl Iterator<Item = &'a Eights<Self, E>>,
+        by: &K::Taps,
+        _: i32,
+        out: impl FnMut(Eights<Self, E>),
+    ) {
+        kit.down(lines, by, out);
+    }
+    #[inline(always)]
+    fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E> {
+        let mut out = *one;
+        for (out, other) in out.iter_mut().zip(other) {
+            *out = means_of_bytes(*out, *other);
+        }
+        out
     }
     #[inline(always)]
     fn settle<K: Kit, const E: usize>(
@@ -201,15 +229,41 @@ impl Sample for u16 {
         kit.of_numbers(by)
     }
     #[inline(always)]
-    fn blend<K: Kit, const E: usize>(
+    fn along<K: Kit, const E: usize>(
         kit: K,
-        from: [&Eights<Self, E>; 8],
+        line: &[Self],
         by: &K::OfNumbers<8>,
         top: i32,
     ) -> Eights<Self, E> {
-        let from = from.map(|line| line.map(|v| v.map(|v| v as i16)));
+        let line = &line[..8 * E + 7];
+        let from = std::array::from_fn(|k| {
+            let from = line[k..k + 8 * E].as_chunks::<8>().0;
+            let from: &Eights<Self, E> = from.first_chunk().expect("as many");
+            from.map(|v| v.map(|v| v as i16))
+        });
         let v = kit.blend(from, by, top as i16);
         v.map(|v| v.map(|v| v as Self))
+    }
+    #[inline(always)]
+    fn down<'a, K: Kit, const E: usize>(
+        kit: K,
+        lines: impl Iterator<Item = &'a Eights<Self, E>>,
+        by: &K::OfNumbers<8>,
+        top: i32,
+        mut out: impl FnMut(Eights<Self, E>),
+    ) {
+        let mut lines = lines.map(|line| line.map(|v| v.map(|v| v as i16)));
+        by_turns!(lines, |all| {
+            let v = kit.blend(all, by, top as i16);
+            out(v.map(|v| v.map(|v| v as Self)));
+        });
+    }
+    #[inline(always)]
+    fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E> {
+        std::array::from_fn(|e| {
+            let sum = Self::lanes(&one[e]).add(Self::lanes(&other[e]));
+            Self::of_lanes(sum.add(I16x8::all(1)).down::<1>())
+        })
     }
     #[inline(always)]
     fn settle<K: Kit, const E: usize>(
@@ -459,58 +513,75 @@ impl<S: Sample, N> Frame<S, N> {
     pub fn lines<'a, const W: usize>(
         &'a self,
         c: usize,
-        at: (i32, i32),
+        (x, y): (i32, i32),
         many: usize,
         own: &'a mut [S],
     ) -> Lines<'a, S> {
-        let (x, y) = at;
-        let (wide, high) = (self.shape.wide(c), self.shape.high(c));
-        let mut parts = [(&[][..], 0); PARTS];
+        let stride = self.shape.stride(c);
         let inside = usize::try_from(x).ok().zip(usize::try_from(y).ok());
-        let inside = inside.filter(|(x, y)| x + W <= wide && y + many <= high);
+        let inside =
+            inside.filter(|(x, y)| x + W <= self.shape.wide(c) && y + many <= self.shape.high(c));
         let Some((x, y)) = inside else {
-            let (lines, _) = own.as_chunks_mut::<W>();
-            self.copy(c, at, &mut lines[..many]);
-            parts[0] = (own, many);
-            return Lines { parts, stride: W };
+            self.at_an_edge::<W>(c, (x, y), &mut own[..many * W]);
+            return Lines {
+                first: &own[..many * W],
+                bands: &[],
+                many,
+                stride: W,
+                c,
+                x: 0,
+            };
         };
-        let (stride, band) = (self.shape.stride(c), self.shape.band(c));
-        let (mut y, mut left) = (y, many);
-        for part in &mut parts {
-            let line = y & ((1 << band) - 1);
-            let here = left.min((1 << band) - line);
-            let plane = &self.bands[y >> band].wait()[c];
-            *part = (&plane[line * stride + x..], here);
-            (y, left) = (y + here, left - here);
-            if left == 0 {
-                break;
-            }
+        let band = self.shape.band(c);
+        let line = y & ((1 << band) - 1);
+        let at = y >> band;
+        Lines {
+            first: &self.bands[at].wait()[c][line * stride..],
+            bands: &self.bands[at + 1..],
+            many,
+            stride,
+            c,
+            x,
         }
-        Lines { parts, stride }
+    }
+    #[cold]
+    #[inline(never)]
+    fn at_an_edge<const W: usize>(&self, c: usize, at: (i32, i32), own: &mut [S]) {
+        self.copy(c, at, own.as_chunks_mut::<W>().0);
     }
 }
-/// How many bands the lines for a block may lie in: 71 of them, eight to a band at least.
-const PARTS: usize = 10;
 
 /// Some lines of a picture, one below the other.
 pub(super) struct Lines<'a, S> {
-    /// Those in one band: from the first sample of the first one on, and how many they are.
-    parts: [(&'a [S], usize); PARTS],
+    /// The first of them and those after it in the same band, from their beginning on; and the bands
+    /// with the others.
+    first: &'a [S],
+    bands: &'a [OnceLock<Band<S>>],
+    many: usize,
     stride: usize,
+    /// The plane, and the first sample.
+    c: usize,
+    x: usize,
 }
 impl<'a, S: Sample> Lines<'a, S> {
     /// Hands them over one after the other, `W` samples of each.
     #[inline(always)]
     pub fn each<const W: usize>(&self, mut with: impl FnMut(&'a [S; W])) {
-        for (samples, many) in &self.parts {
-            if *many == 0 {
+        // (All lines of a band are as long: what is checked of one holds for all.)
+        let mut give = |lines: &'a [S], many: usize| {
+            for line in lines.chunks_exact(self.stride).take(many) {
+                with(line[self.x..].first_chunk().expect("inside the picture"));
+            }
+        };
+        give(self.first, self.many);
+        let mut left = self.many.saturating_sub(self.first.len() / self.stride);
+        for band in self.bands {
+            if left == 0 {
                 return;
             }
-            for line in samples.chunks(self.stride).take(*many) {
-                if let Some(line) = line.first_chunk() {
-                    with(line);
-                }
-            }
+            let plane = &band.wait()[self.c];
+            give(plane, left);
+            left = left.saturating_sub(plane.len() / self.stride);
         }
     }
 }

@@ -1,32 +1,111 @@
 //! The filter over the edges of blocks and of transforms (8.8): a row of blocks of 64 x 64 after the
-//! other, once all of it is made. In each of them the upright edges come first, then the level ones.
+//! other, once all of it is made. In each of them the upright edges come first, then the level ones,
+//! sixteen samples along them at a time.
 
 use super::super::bands::{Sample, Shape};
-use super::super::lanes::{turned, I16x8};
-use super::tables::{HIGH, WIDE};
+use super::super::lanes::{columns_of, rows_of, turned, I16x8, U8x16};
 
-/// What the filter asks about a block of 8 x 8.
+/// What is to be done with eight samples along an edge: the level in the lower six bits (0: nothing),
+/// and above them how far: by the narrow filter alone (0), also by that over 8 samples (1), or by that
+/// over 16 (2).
+type Kind = u8;
+/// One for each of eight units (blocks of 8 x 8 samples of a plane) beside each other, the first one
+/// in the lowest byte.
+type Kinds = u64;
+const EACH: u64 = 0x0101_0101_0101_0101;
+/// Which of eight units have an edge of a transform at their beginning, by its size.
+const BEGIN: [Kinds; 4] = [!0, !0, 0x00ff_00ff_00ff_00ff, 0x0000_00ff_0000_00ff];
+/// How far such an edge is smoothed. (Between blocks of 32 x 32 that is never by the narrow filter
+/// alone.)
+const REACH: [Kinds; 4] = [0x0000_0040_0000_0040, 0x40 * EACH, 0x80 * EACH, 0x80 * EACH];
+/// Those of the units of a block of 64 x 64, line by line, of the upright edges and of the level ones:
+/// the edge that each unit begins with, and the one within it, between transforms of 4 x 4.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Unit {
-    /// Of the block it is part of.
-    pub size: u8,
-    pub tx: [u8; 2],
+pub(super) struct Edges {
+    first: [[Kinds; 8]; 2],
+    inner: [[Kinds; 8]; 2],
+}
+/// What the edges of a block go by.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Outline {
+    /// Its first row and column in blocks of 8 x 8, and how many there are of them.
+    pub at: [usize; 2],
+    pub size: [usize; 2],
+    pub tx: u8,
     /// The edges of its transforms are smoothed, too, not only its own.
     pub inside: bool,
     pub level: u8,
 }
-/// Blocks of 16 x 16.
-const SIXTEEN: u8 = 6;
+impl Edges {
+    /// Adds those of a block of a plane (8.8.2). `end`: the rows and columns of the picture, and
+    /// `halved`: whether the plane has half its lines, and half its samples to a line.
+    pub fn add(&mut self, b: &Outline, end: [usize; 2], halved: [bool; 2]) {
+        // Of chroma at half the size only every other block of 8 x 8 says something.
+        let half = halved.map(usize::from);
+        if b.level == 0 || b.at[0] & half[0] != 0 || b.at[1] & half[1] != 0 {
+            return;
+        }
+        let place = |i: usize| {
+            let first = (b.at[i] & 7) >> half[i];
+            let many = b.size[i].min(end[i] - b.at[i]);
+            (first, (many + half[i]) >> half[i])
+        };
+        let ((y, high), (x, wide)) = (place(0), place(1));
+        let tx = usize::from(b.tx & 3);
+        // The last one of an odd number: beyond its middle there is no picture any more.
+        let last = |i: usize| (halved[i] && end[i] % 2 == 1).then(|| end[i] - 1);
+        let own = |i: usize| last(i).filter(|last| last & !7 == b.at[i] & !7);
+        let [last_y, last_x] = [own(0), own(1)].map(|at| at.map(|at| (at & 7) >> 1));
+        let across = (!0 >> (64 - 8 * wide)) << (8 * x);
+        let kinds = u64::from(b.level) * EACH;
+        // Upright ones: the same in every line.
+        let mut line = (kinds | REACH[tx]) & across;
+        let first = 0xff << (8 * x);
+        let begins = if b.inside { BEGIN[tx] } else { 0 };
+        line &= if b.at[1] > 0 {
+            begins | first
+        } else {
+            begins & !first
+        };
+        if let (Some(last), 2..) = (last_x, tx) {
+            // (A wide filter would look beyond the picture.)
+            let last = 0xc0 << (8 * last);
+            line = line & !last | (line & last) >> 1;
+        }
+        let small = tx == 0 && b.inside;
+        let mut inner = if small { kinds & across } else { 0 };
+        if let Some(last) = last_x {
+            // (Of the level ones, too, none is smoothed along that column.)
+            inner &= !(0xff << (8 * last));
+        }
+        for y in y..y + high {
+            self.first[0][y & 7] |= line;
+            self.inner[0][y & 7] |= inner;
+        }
+        // Level ones.
+        for i in 0..high {
+            let (y, at) = (y + i, b.at[0] > 0);
+            let begins = b.inside && BEGIN[tx] >> (8 * y) & 1 == 1;
+            if at && (i == 0 || begins) || !at && i > 0 && begins {
+                let mut reach = (REACH[tx] >> (8 * y)) as u8;
+                if last_y == Some(y) {
+                    reach = reach.min(0x40);
+                }
+                self.first[1][y & 7] |= (kinds | u64::from(reach) * EACH) & across;
+            }
+            if last_y != Some(y) {
+                self.inner[1][y & 7] |= inner;
+            }
+        }
+    }
+}
 
 /// How strongly edges are smoothed, by level.
 pub(super) struct Smooth {
     /// How far neighbours may differ for an edge to be one of coding: next to each other, and across
-    /// the edge; and from where on they are rough.
-    limits: [[i16; 3]; 64],
+    /// the edge; and from where on they are rough. (Of level 0 none may.) Each eight times.
+    limits: [[[u8; 8]; 3]; 64],
     depth: u32,
-    /// The picture, in blocks of 8 x 8.
-    pub rows: usize,
-    pub columns: usize,
 }
 /// The lines of a plane that a row of blocks changes: its own, and the last ones of the row above.
 pub(super) struct Lines<'a, S> {
@@ -34,214 +113,402 @@ pub(super) struct Lines<'a, S> {
     pub before: &'a mut [S],
     pub stride: usize,
 }
-impl<S: Sample> Lines<'_, S> {
-    /// Eight samples from place `x` of line `y - 8` on.
-    #[inline(always)]
-    fn at(&mut self, x: usize, y: usize) -> Option<&mut [S; 8]> {
-        let (plane, y) = match y.checked_sub(8) {
-            Some(y) => (&mut *self.now, y),
-            None => {
-                let lines = self.before.len() / self.stride;
-                (&mut *self.before, (lines + y).checked_sub(8)?)
-            }
-        };
-        plane.get_mut(y * self.stride + x..)?.first_chunk_mut()
-    }
-}
 
 impl Smooth {
-    pub fn new(sharpness: u8, depth: u32, (rows, columns): (usize, usize)) -> Self {
+    pub fn new(sharpness: u8, depth: u32) -> Self {
         let less = match sharpness {
             0 => 0,
             1..=4 => 1,
             _ => 2,
         };
-        let mut limits = [[0; 3]; 64];
-        for (level, out) in limits.iter_mut().enumerate() {
-            let level = level as i16;
+        let mut limits = [[[0; 8]; 3]; 64];
+        for (level, out) in (0..).zip(&mut limits).skip(1) {
             let mut limit = level >> less;
             if sharpness > 0 {
-                limit = limit.min(9 - i16::from(sharpness));
+                limit = limit.min(9 - sharpness);
             }
             let limit = limit.max(1);
-            *out = [limit, 2 * (level + 2) + limit, level >> 4].map(|v| v << (depth - 8));
+            *out = [limit, 2 * (level + 2) + limit, level >> 4].map(|v| [v; 8]);
         }
-        Self {
-            limits,
-            depth,
-            rows,
-            columns,
-        }
+        Self { limits, depth }
     }
 
-    /// Smooths a row of blocks of 64 x 64. `units`: what is in it, eight lines of them, `across` to a
-    /// line. `planes`: which ones there are, with their lines.
-    pub fn row<S: Sample>(
-        &self,
-        row: usize,
-        units: &[Unit],
-        across: usize,
-        shape: Shape,
-        planes: &mut [Lines<S>],
-    ) {
-        for first in (0..self.columns).step_by(8) {
+    /// Smooths a row of blocks of 64 x 64. `edges`: those of luma and those of chroma, for each of
+    /// them. `planes`: which ones there are, with their lines.
+    pub fn row<S: Smoothed>(&self, edges: &[[Edges; 2]], shape: Shape, planes: &mut [Lines<S>]) {
+        for (i, edges) in edges.iter().enumerate() {
             for (c, lines) in planes.iter_mut().enumerate() {
-                let halved = shape.halved(c).map(|v| v as usize);
-                self.block::<S, false>((row, first), units, across, c, halved, lines);
-                self.block::<S, true>((row, first), units, across, c, halved, lines);
-            }
-        }
-    }
-    /// The upright edges of a block of 64 x 64, or its level ones.
-    fn block<S: Sample, const LEVEL: bool>(
-        &self,
-        (row, first): (usize, usize),
-        units: &[Unit],
-        across: usize,
-        c: usize,
-        halved: [usize; 2],
-        lines: &mut Lines<S>,
-    ) {
-        let half = halved[usize::from(LEVEL)];
-        for y in (0..8.min(self.rows - row)).step_by(1 << halved[1]) {
-            let line = &units[y * across..][..across];
-            for x in (first..self.columns.min(first + 8)).step_by(1 << halved[0]) {
-                let unit = &line[x];
-                if unit.level == 0 {
-                    continue;
-                }
-                let tx = unit.tx[usize::from(c > 0)];
-                // Of chroma at half the size, blocks have twice that side at least.
-                let size = usize::from(match half {
-                    0 => unit.size,
-                    _ => unit.size.max(SIXTEEN),
-                });
-                let (at, long, end) = match LEVEL {
-                    false => (x, WIDE[size], self.columns),
-                    true => (row + y, HIGH[size], self.rows),
-                };
-                // Its place in the block of 64 x 64, in edges of blocks of 8 x 8 of the plane.
-                let place = (at & 7) >> half;
-                let own = at % usize::from(long) == 0;
-                let edge = place * 2 % (1 << tx) == 0 && unit.inside;
-                let limits = &self.limits[usize::from(unit.level) & 63];
-                let (px, py) = ((x << 3) >> halved[0], (y << 3) >> halved[1]);
-                if at > 0 && (own || edge) {
-                    let mut reach = match tx {
-                        0 if place % 4 == 0 => 1,
-                        tx => tx.min(2),
-                    };
-                    // (A wide one would look beyond the picture.)
-                    if half == 1 && at + 1 == end {
-                        reach = reach.min(1);
-                    }
-                    self.edge::<S, LEVEL>(lines, px, py, reach, limits);
-                }
-                // Between transforms of 4 x 4. (Of chroma at half the size the one after the last
-                // block of 8 x 8 lies beyond the picture; and none is smoothed along that column.)
-                let beyond = half == 1 && at + 1 == end;
-                let last = LEVEL && halved[0] == 1 && x + 1 == self.columns;
-                if tx == 0 && unit.inside && !beyond && !last {
-                    let (px, py) = if LEVEL { (px, py + 4) } else { (px + 4, py) };
-                    self.edge::<S, LEVEL>(lines, px, py, 0, limits);
+                let halved = shape.halved(c);
+                let edges = &edges[usize::from(c > 0)];
+                let (x, high) = ((i * 64) >> halved[0], 64 >> halved[1]);
+                // (With its size known beforehand there is less to check.)
+                if halved[0] == 0 {
+                    self.upright::<S, 72>(lines, x, high, edges);
+                    self.level::<S, 4>(lines, x, high, edges);
+                } else {
+                    self.upright::<S, 40>(lines, x, high, edges);
+                    self.level::<S, 2>(lines, x, high, edges);
                 }
             }
         }
     }
 
-    /// Eight samples along an edge that lies before place `x` or above line `y`.
-    #[inline(always)]
-    fn edge<S: Sample, const LEVEL: bool>(
+    /// Two lines of units at a time, from left to right. `W`: as many samples to a line as there are,
+    /// and eight before them (or behind, where the picture begins).
+    fn upright<S: Smoothed, const W: usize>(
         &self,
         lines: &mut Lines<S>,
         x: usize,
-        y: usize,
-        reach: u8,
-        limits: &[i16; 3],
+        high: usize,
+        edges: &Edges,
     ) {
-        // (Less a half of the largest: so 16 bits hold every sum, and the ends are those of the
-        // narrow filter.)
-        let half = I16x8::all(1 << (self.depth - 1));
-        let none = I16x8::all(0);
-        let of = |line: &[S; 8]| S::lanes(line).sub(half);
-        let to = |v: I16x8| S::of_lanes(v.add(half));
-        let (mut p, mut q) = ([none; 8], [none; 8]);
-        let y = y + 8;
-        if LEVEL {
-            let far = if reach == 2 { 8 } else { 4 };
-            for i in 0..far {
-                let (Some(one), Some(two)) = (
-                    lines.at(x, y - 1 - i).map(|line| of(line)),
-                    lines.at(x, y + i).map(|line| of(line)),
-                ) else {
-                    return;
-                };
-                (p[i], q[i]) = (one, two);
+        let before = x.min(8);
+        for y in (0..high / 8).step_by(2) {
+            let of = |kinds: &[[Kinds; 8]; 2]| [kinds[0][y], kinds[0][y + 1]];
+            let (first, inner) = (of(&edges.first), of(&edges.inner));
+            if first[0] | first[1] | inner[0] | inner[1] == 0 {
+                continue;
             }
-            let far = self.smooth(&mut p, &mut q, reach, limits);
-            for i in 0..far {
-                if let Some(line) = lines.at(x, y - 1 - i) {
-                    *line = to(p[i]);
+            let [first, inner] = [first, inner].map(|kinds| kinds.map(Kinds::to_le_bytes));
+            let mut rows = lines.now[y * 8 * lines.stride..].chunks_exact_mut(lines.stride);
+            let mut rows: [&mut [S; W]; 16] = std::array::from_fn(|_| {
+                let row = rows
+                    .next()
+                    .and_then(|row| row[x - before..].first_chunk_mut());
+                row.expect("lines have room")
+            });
+            for i in 0..W / 8 - 1 {
+                let at = before + i * 8;
+                let kinds = [first[0][i], first[1][i]];
+                if kinds != [0; 2] {
+                    self.upright_edge(&mut rows, at, kinds);
                 }
-                if let Some(line) = lines.at(x, y + i) {
-                    *line = to(q[i]);
+                let kinds = [inner[0][i], inner[1][i]];
+                if kinds != [0; 2] {
+                    self.upright_edge(&mut rows, at + 4, kinds);
                 }
             }
-            return;
         }
-        let take = |lines: &mut Lines<S>, x: usize| {
-            let mut rows = [none; 8];
-            for (i, row) in rows.iter_mut().enumerate() {
-                if let Some(line) = lines.at(x, y + i) {
-                    *row = of(line);
-                }
+    }
+    #[inline(always)]
+    fn upright_edge<S: Smoothed, const W: usize>(
+        &self,
+        rows: &mut [&mut [S; W]; 16],
+        x: usize,
+        kinds: [Kind; 2],
+    ) {
+        #[inline(always)]
+        fn eight<S: Smoothed, const W: usize>(rows: &[&mut [S; W]; 16], x: usize) -> [S::Row; 8] {
+            S::columns(std::array::from_fn(|y| {
+                *rows[y][x..].first_chunk().expect("eight")
+            }))
+        }
+        #[inline(always)]
+        fn put<S: Smoothed, const W: usize>(
+            rows: &mut [&mut [S; W]; 16],
+            x: usize,
+            columns: [S::Row; 8],
+        ) {
+            for (row, new) in rows.iter_mut().zip(S::rows(columns)) {
+                *row[x..].first_chunk_mut().expect("eight") = new;
             }
-            turned(rows)
-        };
-        let put = |lines: &mut Lines<S>, x: usize, columns: [I16x8; 8]| {
-            for (i, row) in turned(columns).into_iter().enumerate() {
-                if let Some(line) = lines.at(x, y + i) {
-                    *line = to(row);
-                }
-            }
-        };
-        if reach == 2 {
-            p = take(lines, x - 8);
+        }
+        let far = kinds[0].max(kinds[1]) >> 6 == 2;
+        let (mut p, mut q);
+        if far {
+            (p, q) = (eight(rows, x - 8), eight(rows, x));
             p.reverse();
-            q = take(lines, x);
         } else {
-            let near = take(lines, x - 4);
-            for i in 0..4 {
-                (p[i], q[i]) = (near[3 - i], near[4 + i]);
-            }
+            let near = eight(rows, x - 4);
+            let [a, b, c, d, e, f, g, h] = near;
+            (p, q) = ([d, c, b, a, a, a, a, a], [e, f, g, h, h, h, h, h]);
         }
-        match self.smooth(&mut p, &mut q, reach, limits) {
+        match S::smooth(&mut p, &mut q, kinds, self) {
             0 => {}
             1..=3 => put(
-                lines,
+                rows,
                 x - 4,
                 [p[3], p[2], p[1], p[0], q[0], q[1], q[2], q[3]],
             ),
             _ => {
                 p.reverse();
-                put(lines, x - 8, p);
-                put(lines, x, q);
+                put(rows, x - 8, p);
+                put(rows, x, q);
             }
         }
     }
 
-    /// Eight times the samples before an edge and behind it, the nearest first (8.8.5). `reach`: by
-    /// the narrow filter alone (0), also by that over 8 samples (1), or by that over 16 (2). Says how
-    /// many on either side are changed.
+    /// Two units side by side at a time, line by line. `P`: how many pairs there are.
+    fn level<S: Smoothed, const P: usize>(
+        &self,
+        lines: &mut Lines<S>,
+        x: usize,
+        high: usize,
+        edges: &Edges,
+    ) {
+        let stride = lines.stride;
+        for y in 0..high / 8 {
+            let (first, inner) = (edges.first[1][y], edges.inner[1][y]);
+            if first != 0 {
+                let (above, below) = match y {
+                    0 => {
+                        let from = lines.before.len().saturating_sub(8 * stride);
+                        (&mut lines.before[from..], &mut *lines.now)
+                    }
+                    _ => {
+                        let (above, below) = lines.now.split_at_mut(y * 8 * stride);
+                        (&mut above[(y * 8 - 8) * stride..], below)
+                    }
+                };
+                let mut above: [_; 8] = pieces(above, stride, x);
+                above.reverse();
+                let mut below: [_; 8] = pieces(below, stride, x);
+                self.level_edge::<S, P, 8>(&mut above, &mut below, first);
+            }
+            if inner != 0 {
+                let (above, below) = lines.now.split_at_mut((y * 8 + 4) * stride);
+                // (The four nearest: the narrow filter asks for no more.)
+                let mut above: [_; 4] = pieces(&mut above[y * 8 * stride..], stride, x);
+                above.reverse();
+                let mut below: [_; 4] = pieces(below, stride, x);
+                self.level_edge::<S, P, 4>(&mut above, &mut below, inner);
+            }
+        }
+    }
+    /// `N`: how many lines there are on either side.
+    #[inline(always)]
+    fn level_edge<S: Smoothed, const P: usize, const N: usize>(
+        &self,
+        above: &mut [&mut [[S; 16]; P]; N],
+        below: &mut [&mut [[S; 16]; P]; N],
+        kinds: Kinds,
+    ) {
+        let kinds = kinds.to_le_bytes();
+        for i in 0..P {
+            let kinds = [kinds[2 * i], kinds[2 * i + 1]];
+            if kinds == [0; 2] {
+                continue;
+            }
+            let far = if N == 8 && kinds[0].max(kinds[1]) >> 6 == 2 {
+                8
+            } else {
+                4
+            };
+            let none = S::row(&[S::default(); 16]);
+            let (mut p, mut q) = ([none; 8], [none; 8]);
+            for k in 0..far {
+                (p[k], q[k]) = (S::row(&above[k][i]), S::row(&below[k][i]));
+            }
+            let changed = S::smooth(&mut p, &mut q, kinds, self);
+            for k in 0..changed {
+                (above[k][i], below[k][i]) = (S::out(p[k]), S::out(q[k]));
+            }
+        }
+    }
+}
+/// `N` lines from sample `x` on, sixteen to a piece.
+#[inline(always)]
+fn pieces<S, const P: usize, const N: usize>(
+    plane: &mut [S],
+    stride: usize,
+    x: usize,
+) -> [&mut [[S; 16]; P]; N] {
+    let mut lines = plane.chunks_exact_mut(stride);
+    std::array::from_fn(|_| {
+        let line = lines.next().map(|line| line[x..].as_chunks_mut().0);
+        line.and_then(|line| line.first_chunk_mut())
+            .expect("lines have room")
+    })
+}
+
+/// Samples the filter works on.
+pub(super) trait Smoothed: Sample {
+    /// Sixteen of them.
+    type Row: Copy;
+    fn row(v: &[Self; 16]) -> Self::Row;
+    fn out(row: Self::Row) -> [Self; 16];
+    /// Of sixteen lines of eight, and the way back.
+    fn columns(rows: [[Self; 8]; 16]) -> [Self::Row; 8];
+    fn rows(columns: [Self::Row; 8]) -> [[Self; 8]; 16];
+    /// Sixteen times the samples before an edge and behind it, the nearest first (8.8.5): the first
+    /// eight of one kind, and the others of theirs. Says how many on either side are changed. (Only
+    /// where one of them reaches over 16 there are more than four on either side.)
+    fn smooth(
+        p: &mut [Self::Row; 8],
+        q: &mut [Self::Row; 8],
+        kinds: [Kind; 2],
+        with: &Smooth,
+    ) -> usize;
+}
+impl Smoothed for u8 {
+    type Row = U8x16;
+    #[inline(always)]
+    fn row(v: &[u8; 16]) -> U8x16 {
+        U8x16::of(*v)
+    }
+    #[inline(always)]
+    fn out(row: U8x16) -> [u8; 16] {
+        row.get()
+    }
+    #[inline(always)]
+    fn columns(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
+        columns_of(rows)
+    }
+    #[inline(always)]
+    fn rows(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
+        rows_of(columns)
+    }
+    #[inline(always)]
+    fn smooth(p: &mut [U8x16; 8], q: &mut [U8x16; 8], kinds: [Kind; 2], with: &Smooth) -> usize {
+        let limits = kinds.map(|kind| &with.limits[usize::from(kind & 63)]);
+        let of = |i: usize| U8x16::halves(limits.map(|limits| &limits[i]));
+        let step = p[0].apart(q[0]);
+        let step = step.add_most_8(step).add_most_8(p[1].apart(q[1]).half());
+        let near = p[1].apart(p[0]).max_8(q[1].apart(q[0]));
+        let mut far = near;
+        for side in [&*p, &*q] {
+            far = far.max_8(side[2].apart(side[1]).max_8(side[3].apart(side[2])));
+        }
+        let on = far.up_to(of(0)).and_8(step.up_to(of(1)));
+        if !on.any() {
+            return 0;
+        }
+        // Where the filter over 8 samples works, and where that over 16.
+        let one = U8x16::all(1);
+        let none = U8x16::all(0);
+        let (mut flat, mut flatter) = (none, none);
+        let reaches = |least: usize| {
+            const YES: [[[u8; 8]; 4]; 3] = [
+                [[255; 8]; 4],
+                [[0; 8], [255; 8], [255; 8], [255; 8]],
+                [[0; 8], [0; 8], [255; 8], [255; 8]],
+            ];
+            U8x16::halves(kinds.map(|kind| &YES[least][usize::from(kind >> 6)]))
+        };
+        let reach = kinds[0].max(kinds[1]) >> 6;
+        let like_the_first = |from: std::ops::Range<usize>, first: U8x16| {
+            let each = from.map(|i| p[i].apart(p[0]).max_8(q[i].apart(q[0])));
+            each.fold(first, U8x16::max_8).up_to(one)
+        };
+        if reach > 0 {
+            flat = like_the_first(2..4, near).and_8(on).and_8(reaches(1));
+        }
+        let some_flat = reach > 0 && flat.any();
+        if reach > 1 && some_flat {
+            flatter = like_the_first(4..8, none).and_8(flat).and_8(reaches(2));
+        }
+        let mut changed = 2;
+        let (p_old, q_old) = (*p, *q);
+        if !some_flat || on.and_not(flat).any() {
+            let high = U8x16::all(255).and_not(near.up_to(of(2)));
+            let [p1, p0, q0, q1] = [p[1], p[0], q[0], q[1]].map(U8x16::around_half);
+            let inner = q0.sub_signed(p0);
+            let by = high.and_8(p1.sub_signed(q1));
+            let by = by.add_signed(inner).add_signed(inner).add_signed(inner);
+            let by = by.and_8(on);
+            let ahead = by.add_signed(U8x16::all(4)).down_signed::<3>();
+            let back = by.add_signed(U8x16::all(3)).down_signed::<3>();
+            let outer = ahead.add_signed(one).down_signed::<1>().and_not(high);
+            q[0] = q0.sub_signed(ahead).around_half();
+            p[0] = p0.add_signed(back).around_half();
+            q[1] = q1.sub_signed(outer).around_half();
+            p[1] = p1.add_signed(outer).around_half();
+        }
+        let halves = |v: &[U8x16; 8]| {
+            let both = v.map(U8x16::wide);
+            [both.map(|both| both[0]), both.map(|both| both[1])]
+        };
+        if some_flat {
+            changed = 3;
+            let (p_wide, q_wide) = (halves(&p_old), halves(&q_old));
+            let made = [0, 1].map(|h| wide::<4, 3>(&p_wide[h], &q_wide[h]));
+            let of = |i: usize| U8x16::of_rounded::<3>([made[0][i], made[1][i]]);
+            for i in 0..3 {
+                p[i] = flat.choose(of(2 - i), p[i]);
+                q[i] = flat.choose(of(3 + i), q[i]);
+            }
+            if reach > 1 && flatter.any() {
+                changed = 7;
+                let made = [0, 1].map(|h| wide::<8, 7>(&p_wide[h], &q_wide[h]));
+                let of = |i: usize| U8x16::of_rounded::<4>([made[0][i], made[1][i]]);
+                for i in 0..7 {
+                    p[i] = flatter.choose(of(6 - i), p[i]);
+                    q[i] = flatter.choose(of(7 + i), q[i]);
+                }
+            }
+        }
+        changed
+    }
+}
+impl Smoothed for u16 {
+    type Row = [I16x8; 2];
+    #[inline(always)]
+    fn row(v: &[u16; 16]) -> [I16x8; 2] {
+        let (one, other) = v.split_at(8);
+        [one, other].map(|v| Self::lanes(v.first_chunk().expect("eight")))
+    }
+    #[inline(always)]
+    fn out(row: [I16x8; 2]) -> [u16; 16] {
+        let mut out = [0; 16];
+        for (out, row) in out.as_chunks_mut().0.iter_mut().zip(row) {
+            *out = Self::of_lanes(row);
+        }
+        out
+    }
+    #[inline(always)]
+    fn columns(rows: [[u16; 8]; 16]) -> [[I16x8; 2]; 8] {
+        let half = |from: usize| turned(std::array::from_fn(|i| Self::lanes(&rows[from + i])));
+        let (one, other) = (half(0), half(8));
+        std::array::from_fn(|i| [one[i], other[i]])
+    }
+    #[inline(always)]
+    fn rows(columns: [[I16x8; 2]; 8]) -> [[u16; 8]; 16] {
+        let half = [0, 1].map(|h| turned(columns.map(|column| column[h])));
+        std::array::from_fn(|i| Self::of_lanes(half[i / 8][i % 8]))
+    }
     #[inline(always)]
     fn smooth(
-        &self,
-        p: &mut [I16x8; 8],
-        q: &mut [I16x8; 8],
-        reach: u8,
-        limits: &[i16; 3],
+        p: &mut [[I16x8; 2]; 8],
+        q: &mut [[I16x8; 2]; 8],
+        kinds: [Kind; 2],
+        with: &Smooth,
     ) -> usize {
+        let mut changed = 0;
+        for (h, kind) in kinds.into_iter().enumerate() {
+            if kind == 0 {
+                continue;
+            }
+            let (mut one, mut other) = (p.map(|p| p[h]), q.map(|q| q[h]));
+            changed = changed.max(with.smooth_deep(&mut one, &mut other, kind));
+            for i in 0..8 {
+                (p[i][h], q[i][h]) = (one[i], other[i]);
+            }
+        }
+        changed
+    }
+}
+impl Smooth {
+    /// Eight times the samples before an edge and behind it, of more than 8 bits.
+    #[inline(never)]
+    fn smooth_deep(&self, p: &mut [I16x8; 8], q: &mut [I16x8; 8], kind: Kind) -> usize {
+        // (Less a half of the largest: so 16 bits hold every sum, and the ends are those of the
+        // narrow filter.)
+        let half = I16x8::all(1 << (self.depth - 1));
+        for v in p.iter_mut().chain(q.iter_mut()) {
+            *v = v.sub(half);
+        }
+        let changed = self.smooth_around_zero(p, q, kind);
+        for v in p.iter_mut().chain(q.iter_mut()) {
+            *v = v.add(half);
+        }
+        changed
+    }
+    #[inline(always)]
+    fn smooth_around_zero(&self, p: &mut [I16x8; 8], q: &mut [I16x8; 8], kind: Kind) -> usize {
+        let limits = &self.limits[usize::from(kind & 63)];
+        let limits = [0, 1, 2].map(|i| i16::from(limits[i][0]) << (self.depth - 8));
         let [limit, across, rough] = limits.map(I16x8::all);
+        let reach = kind >> 6;
         let over = |a: I16x8, b: I16x8, most: I16x8| most.less(a.sub(b).abs());
         // (All ones is less than zeros: the least of two says whether either is.)
         let step = p[0].sub(q[0]).abs();
@@ -252,22 +519,22 @@ impl Smooth {
                 off = off.min(over(side[i + 1], side[i], limit));
             }
         }
-        if !off.add(I16x8::all(1)).any() {
+        let some = |not: I16x8| not.add(I16x8::all(1)).any();
+        if !some(off) {
             return 0;
         }
         let none = I16x8::all(0);
-        let all = I16x8::all(-1);
         let one = I16x8::all(1 << (self.depth - 8));
         let far = |from: std::ops::Range<usize>| {
             let each = from.map(|i| over(p[i], p[0], one).min(over(q[i], q[0], one)));
             each.fold(none, I16x8::min)
         };
         // Where not even the filter over 8 samples is to work, and where not that over 16.
+        let all = I16x8::all(-1);
         let steep = if reach > 0 { off.min(far(1..4)) } else { all };
         let steeper = if reach > 1 { steep.min(far(4..8)) } else { all };
-        let some = |not: I16x8| not.add(I16x8::all(1)).any();
         let (p_old, q_old) = (*p, *q);
-        let mut far = 2;
+        let mut changed = 2;
         if off.choose(none, steep).any() {
             let ends = 1i16 << (self.depth - 1);
             let (least, most) = (I16x8::all(-ends), I16x8::all(ends - 1));
@@ -276,59 +543,61 @@ impl Smooth {
             let inner = q[0].sub(p[0]);
             let by = high.and(within(p[1].sub(q[1])));
             let by = within(by.add(inner).add(inner).add(inner));
-            let one = within(by.add(I16x8::all(4))).down::<3>();
-            let two = within(by.add(I16x8::all(3))).down::<3>();
-            let outer = high.choose(none, one.add(I16x8::all(1)).down::<1>());
-            q[0] = within(q[0].sub(one));
-            p[0] = within(p[0].add(two));
+            let ahead = within(by.add(I16x8::all(4))).down::<3>();
+            let back = within(by.add(I16x8::all(3))).down::<3>();
+            let outer = high.choose(none, ahead.add(I16x8::all(1)).down::<1>());
+            q[0] = within(q[0].sub(ahead));
+            p[0] = within(p[0].add(back));
             q[1] = within(q[1].sub(outer));
             p[1] = within(p[1].add(outer));
         }
         if some(steep) {
-            far = 3;
-            let made = wide::<4, 3>(&p_old, &q_old, 4);
+            changed = 3;
+            let made = wide::<4, 3>(&p_old, &q_old);
+            let of = |i: usize| made[i].add(I16x8::all(4)).down::<3>();
             for i in 0..3 {
-                p[i] = steep.choose(p[i], made[2 - i].down::<3>());
-                q[i] = steep.choose(q[i], made[3 + i].down::<3>());
+                p[i] = steep.choose(p[i], of(2 - i));
+                q[i] = steep.choose(q[i], of(3 + i));
             }
         }
         if some(steeper) {
-            far = 7;
-            let made = wide::<8, 7>(&p_old, &q_old, 8);
+            changed = 7;
+            let made = wide::<8, 7>(&p_old, &q_old);
+            let of = |i: usize| made[i].add(I16x8::all(8)).down::<4>();
             for i in 0..7 {
-                p[i] = steeper.choose(p[i], made[6 - i].down::<4>());
-                q[i] = steeper.choose(q[i], made[7 + i].down::<4>());
+                p[i] = steeper.choose(p[i], of(6 - i));
+                q[i] = steeper.choose(q[i], of(7 + i));
             }
         }
-        for i in 0..far {
+        for i in 0..changed {
             p[i] = off.choose(p_old[i], p[i]);
             q[i] = off.choose(q_old[i], q[i]);
         }
-        far
+        changed
     }
 }
 /// The sums of `2 * H` neighbours of each sample, itself twice and those beyond the last one `H - 1`
 /// steps from the edge as that one; from the farthest changed before the edge to that behind it.
 #[inline(always)]
-fn wide<const H: usize, const N: usize>(p: &[I16x8; 8], q: &[I16x8; 8], round: i16) -> [I16x8; 14] {
+fn wide<const H: usize, const N: usize>(p: &[I16x8; 8], q: &[I16x8; 8]) -> [I16x8; 14] {
     // Place `i` counts from the farthest one before the edge.
     let v = |i: usize| if i < H { p[H - 1 - i] } else { q[i - H] };
     let last = 2 * H - 1;
-    // Around place 1: the first one counts `N` times.
-    let mut sum = I16x8::all(round).add(v(1));
-    for _ in 0..N {
-        sum = sum.add(v(0));
+    // Around place 1: the first one counts `N` times, which is once less than a power of two.
+    let mut first = v(0);
+    for _ in 0..H.ilog2() {
+        first = first.add(first);
     }
+    let mut sum = first.sub(v(0)).add(v(1));
     for i in 1..=H {
         sum = sum.add(v(i));
     }
     let mut out = [sum; 14];
     for i in 1..2 * N {
         // From around place `i` to around place `i + 1`.
-        sum = sum.sub(v(i)).add(v(i + 1));
-        sum = sum
-            .sub(v(i.saturating_sub(N)))
-            .add(v((i + 1 + N).min(last)));
+        let more = v(i + 1).sub(v(i));
+        let ends = v((i + 1 + N).min(last)).sub(v(i.saturating_sub(N)));
+        sum = sum.add(more).add(ends);
         out[i] = sum;
     }
     out
@@ -385,20 +654,23 @@ mod tests {
         }
     }
 
-    fn check<S: Sample>(depth: u32) {
+    fn check<S: Smoothed>(depth: u32) {
         let mut rng = Rng(17);
         let mut changed = [0; 3];
         for round in 0..6000 {
             let sharpness = rng.below(8) as u8;
-            let smooth = Smooth::new(sharpness, depth, (8, 8));
-            let level = 1 + rng.below(63);
-            let limits = &smooth.limits[level];
-            let (reach, level_edge) = ((round % 3) as u8, round % 2 == 0);
+            let smooth = Smooth::new(sharpness, depth);
+            // (One of the two units may have nothing to be done.)
+            let kinds: [Kind; 2] = std::array::from_fn(|i| match rng.below(4) {
+                0 if i == 1 => 0,
+                _ => (1 + rng.below(63) + 64 * rng.below(3)) as Kind,
+            });
+            let level_edge = round % 2 == 0;
             // Two flat sides, more or less.
             let top = (1usize << depth) - 1;
             let (rough, high) = ([1, 2, 5, 40][rng.below(4)], rng.below(30) << (depth - 8));
             let base = rng.below(top - high);
-            let stride = 24;
+            let stride = 32;
             let mut lines: Vec<S> = (0..stride * 24)
                 .map(|i| {
                     let (x, y) = (i % stride, i / stride);
@@ -409,6 +681,15 @@ mod tests {
                 })
                 .collect();
             let first = lines.clone();
+            // The units it is about: two beside each other below line 8, or two below each other right
+            // of column 8, from line 8 on.
+            let mut edges = Edges::default();
+            let [one, other] = kinds.map(u64::from);
+            if level_edge {
+                edges.first[1][0] = one | other << 8;
+            } else {
+                (edges.first[0][0], edges.first[0][1]) = (one, other);
+            }
             let (before, now) = lines.split_at_mut(stride * 8);
             let mut planes = Lines {
                 now,
@@ -416,24 +697,30 @@ mod tests {
                 stride,
             };
             if level_edge {
-                smooth.edge::<S, true>(&mut planes, 8, 0, reach, limits);
+                smooth.level::<S, 1>(&mut planes, 8, 8, &edges);
             } else {
-                smooth.edge::<S, false>(&mut planes, 8, 0, reach, limits);
+                smooth.upright::<S, 24>(&mut planes, 8, 16, &edges);
             }
             let mut right = first.clone();
-            for k in 0..8 {
+            for k in 0..16 {
+                let kind = kinds[k / 8];
+                if kind == 0 {
+                    continue;
+                }
                 let at = |i: usize| match level_edge {
                     true => i * stride + 8 + k,
                     false => (8 + k) * stride + i,
                 };
                 let mut v = std::array::from_fn(|i| first[at(i)].get());
                 let old = v;
-                book(&mut v, reach, limits.map(i32::from), depth);
-                changed[usize::from(reach)] += usize::from(v != old);
+                let limits = smooth.limits[usize::from(kind & 63)];
+                let limits = limits.map(|v| i32::from(v[0]) << (depth - 8));
+                book(&mut v, kind >> 6, limits, depth);
+                changed[usize::from(kind >> 6)] += usize::from(v != old);
                 (0..16).for_each(|i| right[at(i)] = S::of(v[i]));
             }
             let same = lines.iter().zip(&right).all(|(a, b)| a.get() == b.get());
-            assert!(same, "{reach}, level {level_edge}, {limits:?}, {depth}");
+            assert!(same, "{kinds:?}, level {level_edge}, {depth}");
         }
         assert!(changed.iter().all(|many| *many > 1000), "{changed:?}");
     }
@@ -443,5 +730,116 @@ mod tests {
         check::<u16>(8);
         check::<u16>(10);
         check::<u16>(12);
+    }
+
+    /// Whether an edge is smoothed, and how far, is what the standard says (8.8.2, 8.8.3), for blocks
+    /// of all sizes in pictures of all sizes.
+    #[test]
+    fn edges_are_those_of_the_book() {
+        use crate::swdec::vp9::tables::{HIGH, WIDE};
+        let mut rng = Rng(5);
+        for round in 0..3000 {
+            let end = [1 + rng.below(8), 1 + rng.below(20)];
+            let halved = [round & 1 == 1, round & 2 == 2];
+            // Blocks of 64 x 64 beside each other, each in pieces of one size.
+            let mut edges = [Edges::default(); 3];
+            let mut of: Vec<Option<(usize, Outline)>> = vec![None; 8 * 24];
+            for sb in 0..end[1].div_ceil(8) {
+                let size = 3 + rng.below(10);
+                let (wide, high) = (usize::from(WIDE[size]), usize::from(HIGH[size]));
+                for (y, x) in (0..8).step_by(high).flat_map(|y| {
+                    let xs = (0..8).step_by(wide);
+                    xs.map(move |x| (y, x + 8 * sb))
+                }) {
+                    if y >= end[0] || x >= end[1] {
+                        continue;
+                    }
+                    let most = [1, 1, 1, 2, 2, 2, 3, 3, 3, 3][size - 3];
+                    let outline = Outline {
+                        at: [y, x],
+                        size: [high, wide],
+                        tx: rng.below(most + 1) as u8,
+                        inside: rng.below(2) == 1,
+                        level: rng.below(5) as u8,
+                    };
+                    // (Of chroma a transform is no larger than the block.)
+                    let mut outline = outline;
+                    let least =
+                        (wide >> usize::from(halved[1])).min(high >> usize::from(halved[0]));
+                    outline.tx = outline.tx.min(match least {
+                        0 | 1 => 1,
+                        2 => 2,
+                        _ => 3,
+                    });
+                    edges[sb].add(&outline, end, halved);
+                    for (v, u) in (0..high).flat_map(|v| (0..wide).map(move |u| (v, u))) {
+                        of[((y + v) & 7) * 24 + x + u] = Some((size, outline));
+                    }
+                }
+            }
+            for level in [false, true] {
+                let (sub, other) = (
+                    usize::from(halved[usize::from(!level)]),
+                    usize::from(halved[usize::from(level)]),
+                );
+                for (edge, unit, sb) in (0..16usize >> sub)
+                    .flat_map(|e| (0..8usize >> other).map(move |u| (e, u)))
+                    .flat_map(|(e, u)| (0..3).map(move |sb| (e, u, sb)))
+                {
+                    // In samples of luma.
+                    let along = edge * (4 << sub);
+                    let across = (unit * 8) << other;
+                    let (x, y) = match level {
+                        false => (sb * 64 + along, across),
+                        true => (sb * 64 + across, along),
+                    };
+                    let (half_y, half_x) = (usize::from(halved[0]), usize::from(halved[1]));
+                    let (row, column) =
+                        ((y >> 3 >> half_y) << half_y, (x >> 3 >> half_x) << half_x);
+                    let block = of.get(row * 24 + column).copied().flatten();
+                    let on = x < 8 * end[1] && y < 8 * end[0] && if level { y > 0 } else { x > 0 };
+                    let mut right = 0;
+                    if let (Some((size, b)), true) = (block, on) {
+                        let size = if sub == 1 { size.max(6) } else { size };
+                        let own = match level {
+                            false => x % (8 * usize::from(WIDE[size])) == 0,
+                            true => y % (8 * usize::from(HIGH[size])) == 0,
+                        };
+                        let odd = level && half_x == 1 && end[1] % 2 == 1 && edge % 2 == 1;
+                        let tx = edge % (1 << b.tx) == 0 && !(odd && x + 8 >= end[1] * 8);
+                        if b.level > 0 && (own || tx && b.inside) {
+                            let mut reach = if b.tx == 0 && edge % 8 == 0 {
+                                1
+                            } else {
+                                b.tx.min(2)
+                            };
+                            let last = match level {
+                                false => half_x == 1 && x >> 3 == end[1] - 1,
+                                true => half_y == 1 && y >> 3 == end[0] - 1,
+                            };
+                            if last && reach == 2 {
+                                reach = 1;
+                            }
+                            right = b.level | reach << 6;
+                        }
+                    }
+                    let kinds = if edge % 2 == 0 {
+                        &edges[sb].first
+                    } else {
+                        &edges[sb].inner
+                    };
+                    let (line, place) = if level {
+                        (edge / 2, unit)
+                    } else {
+                        (unit, edge / 2)
+                    };
+                    let made = kinds[usize::from(level)][line].to_le_bytes()[place];
+                    assert_eq!(
+                        made, right,
+                        "{level} {edge} {unit} of {sb}, {end:?} {halved:?} {block:?}"
+                    );
+                }
+            }
+        }
     }
 }

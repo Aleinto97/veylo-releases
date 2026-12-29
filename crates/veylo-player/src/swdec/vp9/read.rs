@@ -10,13 +10,19 @@ use crate::bitstream::vp9::Vp9FrameHeader;
 /// How far a block is moved, in eighths of a sample: down, and across.
 pub(super) type Far = [i16; 2];
 
-/// What the motion of other blocks goes by.
+/// What is known of a block of 8 x 8, for those after it and for the next picture.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Moved {
     pub far: [Far; 2],
     /// From which of the three pictures: 1 to 3; 0 for none.
     pub refs: [u8; 2],
     pub mode: u8,
+    pub tx: u8,
+    pub filter: u8,
+    /// It has no coefficients.
+    pub skip: bool,
+    /// Its quarters are blocks of their own.
+    pub small: bool,
 }
 
 /// The modes of a block that is taken from other pictures: as the nearest neighbour, as the next one,
@@ -60,8 +66,7 @@ pub(super) struct Part {
     /// For each transform of those that are not empty and lie in the picture: how many of its
     /// coefficients are not zero, and of what kind it is, in the upper two bits.
     pub counts: Vec<u16>,
-    /// Those: the place in the lower ten bits, and the value.
-    pub coefficients: Vec<u32>,
+    pub coefficients: Coefficients,
     /// All of it could be read.
     pub whole: bool,
 }
@@ -70,8 +75,28 @@ impl Part {
     fn clear(&mut self) {
         self.blocks.clear();
         self.counts.clear();
-        self.coefficients.clear();
+        self.coefficients.many = 0;
         self.whole = false;
+    }
+}
+/// Coefficients that are not zero: the place of each in the lower ten bits, and the value.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Coefficients {
+    /// With room for more: what lies beyond the last one is nobody's.
+    all: Vec<u32>,
+    many: usize,
+}
+impl Coefficients {
+    pub fn get(&self) -> &[u32] {
+        &self.all[..self.many]
+    }
+    /// Room for the largest transform.
+    #[inline(always)]
+    fn room(&mut self) -> &mut [u32; 1024] {
+        if self.all.len() < self.many + 1024 {
+            self.all.resize((self.many + 1024).next_power_of_two(), 0);
+        }
+        self.all[self.many..].first_chunk_mut().expect("as many")
     }
 }
 
@@ -80,11 +105,9 @@ impl Part {
 pub(super) struct Above {
     /// By blocks of 8 x 8.
     parts: Vec<u8>,
-    skip: Vec<u8>,
-    tx: Vec<u8>,
-    pub filter: Vec<u8>,
     predicted: Vec<u8>,
-    /// The modes of the lower two quarters, and the motion of the left one of them.
+    /// The modes of the lower two quarters (of a picture made of itself alone), and the motion of the
+    /// left one of them (of a small block).
     modes: Vec<[u8; 2]>,
     pub far: Vec<[Far; 2]>,
     /// By blocks of 4 x 4 of each plane.
@@ -94,9 +117,6 @@ pub(super) struct Above {
 #[derive(Clone, Default)]
 pub(super) struct Left {
     parts: [u8; 8],
-    skip: [u8; 8],
-    tx: [u8; 8],
-    pub filter: [u8; 8],
     predicted: [u8; 8],
     /// The modes of the right two quarters, and the motion of the upper one of them.
     modes: [[u8; 2]; 8],
@@ -125,6 +145,7 @@ pub(super) struct Reader {
 pub(super) struct Reading<'a> {
     pub header: &'a Vp9FrameHeader,
     pub odds: Odds,
+    likely: Box<[[[Likely; 2]; 2]; 4]>,
     pub counts: Counts,
     tx_mode: u8,
     /// The filter for samples between others (4: each block says its own).
@@ -230,6 +251,7 @@ impl Reader {
         };
         let mut it = Reading {
             header,
+            likely: odds.likely(),
             odds,
             counts: Counts::default(),
             tx_mode,
@@ -285,13 +307,7 @@ impl Above {
     fn clear(&mut self, columns: usize) {
         // (Blocks may reach beyond the picture.)
         let wide = columns.next_multiple_of(8) + 8;
-        for line in [
-            &mut self.parts,
-            &mut self.skip,
-            &mut self.tx,
-            &mut self.filter,
-            &mut self.predicted,
-        ] {
+        for line in [&mut self.parts, &mut self.predicted] {
             line.clear();
             line.resize(wide, 0);
         }
@@ -430,8 +446,8 @@ impl<'a> Reading<'a> {
         // (How many blocks of 4 x 4 the parts are wide and high, as a mask.)
         let narrow = |four: usize| 15u8 >> four.trailing_zeros();
         let (across, down) = fours(parts);
-        self.above.parts[column..column + wide].fill(narrow(across));
-        tile.left.parts[row & 7..][..wide].fill(narrow(down));
+        fill(&mut self.above.parts[column..], wide, narrow(across));
+        fill(&mut tile.left.parts[row & 7..], wide, narrow(down));
         Ok(())
     }
 
@@ -470,8 +486,8 @@ impl<'a> Reading<'a> {
         let (fixed_ref, always_skip) = (feature(2), feature(3).is_some());
         let mut skip = always_skip;
         if !skip {
-            let ctx = usize::from(there[0] && self.above.skip[column] != 0)
-                + usize::from(there[1] && tile.left.skip[line] != 0);
+            let of = |beside: &Option<Moved>| usize::from(beside.is_some_and(|b| b.skip));
+            let ctx = of(&up) + of(&beside);
             skip = tile.bools.read(self.odds.skip[ctx]);
             self.counts.skip[ctx][usize::from(skip)] += 1;
         }
@@ -497,18 +513,12 @@ impl<'a> Reading<'a> {
         let most = MOST_TX[of];
         let mut tx = most.min(self.tx_mode.min(3));
         if (!skip || !inter) && self.tx_mode == 4 && size >= EIGHT {
-            let of = |there: bool, skip: u8, tx: u8| match there && skip == 0 {
-                true => tx,
-                false => most,
+            let of = |beside: Moved| if beside.skip { most } else { beside.tx };
+            let (above, left) = match (up, beside) {
+                (Some(a), Some(l)) => (of(a), of(l)),
+                (Some(one), None) | (None, Some(one)) => (of(one), of(one)),
+                (None, None) => (most, most),
             };
-            let mut above = of(there[0], self.above.skip[column], self.above.tx[column]);
-            let mut left = of(there[1], tile.left.skip[line], tile.left.tx[line]);
-            if !there[1] {
-                left = above;
-            }
-            if !there[0] {
-                above = left;
-            }
             let ctx = usize::from(above + left > most);
             let odds = &self.odds.tx[usize::from(most) - 1][ctx];
             tx = match most {
@@ -552,20 +562,25 @@ impl<'a> Reading<'a> {
             far: b.far[3],
             refs: b.refs,
             mode: b.modes[3],
+            tx,
+            filter: b.filter,
+            skip,
+            small: size < EIGHT,
         };
-        for y in 0..below {
-            self.moves[at + y * self.columns..][..inside].fill(moved);
+        for line in self.moves[at..].chunks_mut(self.columns).take(below) {
+            if inside == wide {
+                fill(line, wide, moved);
+            } else {
+                line[..inside].fill(moved);
+            }
         }
-        self.above.skip[column..column + wide].fill(u8::from(skip));
-        self.above.tx[column..column + wide].fill(tx);
-        self.above.filter[column..column + wide].fill(b.filter);
-        self.above.modes[column..column + wide].fill([b.modes[2], b.modes[3]]);
-        self.above.far[column..column + wide].fill(b.far[2]);
-        tile.left.skip[line..line + high].fill(u8::from(skip));
-        tile.left.tx[line..line + high].fill(tx);
-        tile.left.filter[line..line + high].fill(b.filter);
-        tile.left.modes[line..line + high].fill([b.modes[1], b.modes[3]]);
-        tile.left.far[line..line + high].fill(b.far[1]);
+        if self.intra {
+            self.above.modes[column..column + wide].fill([b.modes[2], b.modes[3]]);
+            tile.left.modes[line..line + high].fill([b.modes[1], b.modes[3]]);
+        } else if size < EIGHT {
+            self.above.far[column] = b.far[2];
+            tile.left.far[line] = b.far[1];
+        }
         b.empty = skip;
         part.blocks.push(b);
         Ok(())
@@ -668,8 +683,16 @@ impl<'a> Reading<'a> {
     ) {
         for c in 0..3 {
             let [x, y] = if c == 0 { [0; 2] } else { self.halved };
-            self.above.filled[c][(2 * column) >> x..][..(2 * wide) >> x].fill(0);
-            tile.left.filled[c][(2 * (row & 7)) >> y..][..(2 * high) >> y].fill(0);
+            fill(
+                &mut self.above.filled[c][(2 * column) >> x..],
+                (2 * wide) >> x,
+                0,
+            );
+            fill(
+                &mut tile.left.filled[c][(2 * (row & 7)) >> y..],
+                (2 * high) >> y,
+                0,
+            );
         }
     }
     /// Reads those of a block; says whether there are any.
@@ -681,105 +704,111 @@ impl<'a> Reading<'a> {
         inter: bool,
         quantisers: [[u32; 2]; 2],
     ) -> bool {
-        let of = usize::from(b.size.max(EIGHT));
-        let (row, column) = (usize::from(b.row), usize::from(b.column));
         let mut some = false;
         for c in 0..3 {
             let chroma = usize::from(c > 0);
-            let [half_x, half_y] = if c == 0 { [0; 2] } else { self.halved };
-            let tx = usize::from(b.tx[chroma]);
-            let step = 1 << tx;
-            let (wide, high) = (
-                (2 * usize::from(WIDE[of])) >> half_x,
-                (2 * usize::from(HIGH[of])) >> half_y,
-            );
-            // In blocks of 4 x 4 of the plane: where it begins, and where the picture ends.
-            let (x4, y4) = ((2 * column) >> half_x, (2 * (row & 7)) >> half_y);
-            let end_x = ((2 * self.columns) >> half_x).saturating_sub(x4).min(wide);
-            let end_y = ((2 * self.rows) >> half_y)
-                .saturating_sub((2 * row) >> half_y)
-                .min(high);
-            for y in (0..end_y).step_by(step) {
-                for x in (0..end_x).step_by(step) {
-                    let kind = match (c, tx) {
-                        (0, 0) if inter || self.lossless => 0,
-                        (0, 0) => {
-                            let quarter = if b.size < EIGHT { y * wide + x } else { 0 };
-                            KIND[usize::from(b.modes[quarter & 3])]
-                        }
-                        (0, 1 | 2) if !inter => KIND[usize::from(b.modes[3])],
-                        _ => 0,
-                    };
-                    let above = &mut self.above.filled[c][x4 + x..][..step];
-                    let left = &mut tile.left.filled[c][y4 + y..][..step];
-                    // (Only what lies in the picture counts, and only that is set.)
-                    let (across, down) = (step.min(end_x - x), step.min(end_y - y));
-                    let some_of = |line: &[u8]| usize::from(line.iter().any(|v| *v != 0));
-                    let ctx = some_of(&above[..across]) + some_of(&left[..down]);
-                    let tokens = Tokens {
-                        odds: &self.odds.coefficients[tx][chroma][usize::from(inter)],
-                        quantiser: quantisers[chroma],
-                        depth: self.depth,
-                        half: tx == 3,
-                    };
-                    let before = part.coefficients.len();
-                    let counts = &mut self.counts.coefficients[tx][chroma][usize::from(inter)];
-                    let energy = &mut self.energy;
-                    // (Both ways or neither: the usual order.)
-                    let order = usize::from(kind) % 3;
-                    let out = &mut part.coefficients;
-                    let filled = match tx {
-                        0 => tokens.read(
-                            &mut tile.bools,
-                            &PLACES_4[order],
-                            &BANDS_4,
-                            ctx,
-                            counts,
-                            energy,
-                            out,
-                        ),
-                        1 => tokens.read(
-                            &mut tile.bools,
-                            &PLACES_8[order],
-                            &BANDS,
-                            ctx,
-                            counts,
-                            energy,
-                            out,
-                        ),
-                        2 => tokens.read(
-                            &mut tile.bools,
-                            &PLACES_16[order],
-                            &BANDS,
-                            ctx,
-                            counts,
-                            energy,
-                            out,
-                        ),
-                        _ => tokens.read(
-                            &mut tile.bools,
-                            &PLACES_32,
-                            &BANDS,
-                            ctx,
-                            counts,
-                            energy,
-                            out,
-                        ),
-                    };
-                    let many = part.coefficients.len() - before;
-                    part.counts.push(many as u16 | u16::from(kind) << 14);
-                    some |= filled;
-                    above[..across].fill(u8::from(filled));
-                    above[across..].fill(0);
-                    left[..down].fill(u8::from(filled));
-                    left[down..].fill(0);
-                }
-            }
-            // Beyond the picture there are none.
-            self.above.filled[c][x4 + end_x.min(wide)..x4 + wide].fill(0);
-            tile.left.filled[c][y4 + end_y.min(high)..y4 + high].fill(0);
+            let by = quantisers[chroma];
+            some |= match b.tx[chroma] {
+                0 => self.plane::<16, 1>(tile, part, b, c, inter, by, &PLACES_4),
+                1 => self.plane::<64, 2>(tile, part, b, c, inter, by, &PLACES_8),
+                2 => self.plane::<256, 4>(tile, part, b, c, inter, by, &PLACES_16),
+                _ => self.plane::<1024, 8>(tile, part, b, c, inter, by, &PLACES_32),
+            };
         }
         some
+    }
+    /// Those of a plane, in transforms of `N` places, `SIDE` times 4 a side.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn plane<const N: usize, const SIDE: usize>(
+        &mut self,
+        tile: &mut Tile,
+        part: &mut Part,
+        b: &Block,
+        c: usize,
+        inter: bool,
+        quantiser: [u32; 2],
+        orders: &[[Place; N]],
+    ) -> bool {
+        let of = usize::from(b.size.max(EIGHT));
+        let (row, column) = (usize::from(b.row), usize::from(b.column));
+        let (tx, chroma) = (SIDE.ilog2() as usize, usize::from(c > 0));
+        let [half_x, half_y] = if c == 0 { [0; 2] } else { self.halved };
+        // In blocks of 4 x 4 of the plane: where it begins, how large it is, and where the picture
+        // ends.
+        let (x4, y4) = ((2 * column) >> half_x, (2 * (row & 7)) >> half_y);
+        let (wide, high) = (
+            (2 * usize::from(WIDE[of])) >> half_x,
+            (2 * usize::from(HIGH[of])) >> half_y,
+        );
+        let end_x = (((2 * self.columns) >> half_x) - x4).min(wide);
+        let end_y = (((2 * self.rows) >> half_y) - ((2 * row) >> half_y)).min(high);
+        let above = &mut self.above.filled[c][x4..x4 + wide];
+        let left = &mut tile.left.filled[c][y4..y4 + high];
+        let tokens = Tokens {
+            odds: &self.likely[tx][chroma][usize::from(inter)],
+            quantiser,
+            depth: self.depth,
+            half: tx == 3,
+        };
+        let counts = &mut self.counts.coefficients[tx][chroma][usize::from(inter)];
+        // The transform goes by how a block is made from the picture itself.
+        let one = match (c, tx) {
+            _ if inter || self.lossless => Some(0),
+            (0, 0) if b.size < EIGHT => None,
+            (0, 0..=2) => Some(KIND[usize::from(b.modes[3])]),
+            _ => Some(0),
+        };
+        let mut some = false;
+        for (y, left) in (0..end_y).step_by(SIDE).zip(left.as_chunks_mut::<SIDE>().0) {
+            for (x, above) in (0..end_x)
+                .step_by(SIDE)
+                .zip(above.as_chunks_mut::<SIDE>().0)
+            {
+                // (What lies beyond the picture is as its last ones, or nothing.)
+                let ctx = usize::from(*above != [0; SIDE]) + usize::from(*left != [0; SIDE]);
+                let kind = one.unwrap_or_else(|| KIND[usize::from(b.modes[(2 * y + x) & 3])]);
+                let more = tile.bools.read(tokens.odds[ctx][0]);
+                counts[ctx][4 + usize::from(more)] += 1;
+                let mut many = 0;
+                if more {
+                    // (Both ways or neither: the usual order.)
+                    let order = &orders[usize::from(kind) % 3 % orders.len()];
+                    let out = part.coefficients.room();
+                    many = tokens.read(&mut tile.bools, order, ctx, counts, &mut self.energy, out);
+                    part.coefficients.many += many;
+                }
+                part.counts.push(many as u16 | u16::from(kind) << 14);
+                some |= more;
+                *above = [u8::from(more); SIDE];
+                *left = [u8::from(more); SIDE];
+            }
+        }
+        // Beyond the picture there are none.
+        if end_x < wide {
+            above[end_x..].fill(0);
+        }
+        if end_y < high {
+            left[end_y..].fill(0);
+        }
+        some
+    }
+}
+
+/// Fills so many places, 16 at most and a power of two. (With a number known beforehand that is an
+/// instruction or two.)
+#[inline(always)]
+fn fill<T: Copy>(line: &mut [T], many: usize, v: T) {
+    #[inline(always)]
+    fn with<T: Copy, const N: usize>(line: &mut [T], v: T) {
+        *line.first_chunk_mut::<N>().expect("as many") = [v; N];
+    }
+    match many {
+        1 => with::<T, 1>(line, v),
+        2 => with::<T, 2>(line, v),
+        4 => with::<T, 4>(line, v),
+        8 => with::<T, 8>(line, v),
+        _ => with::<T, 16>(line, v),
     }
 }
 
@@ -793,108 +822,119 @@ pub(super) fn fours(size: u8) -> (usize, usize) {
 
 /// How the coefficients of a transform are read.
 struct Tokens<'a> {
-    odds: &'a [[[u8; 3]; 6]; 6],
+    odds: &'a Likely,
     quantiser: [u32; 2],
     depth: u32,
     /// Those of the largest transforms are divided by two.
     half: bool,
 }
 impl Tokens<'_> {
-    /// Adds those that are not zero to `out`. Says whether there was anything (which may be zeros).
-    #[allow(clippy::too_many_arguments)]
+    /// Writes those that are not zero to `out`, and says how many they are. (That there is anything
+    /// is known already.)
+    #[inline(never)]
     fn read<const N: usize>(
         &self,
         bools: &mut Bools,
         places: &[Place; N],
-        bands: &[u8],
-        mut ctx: usize,
-        counts: &mut [[([u32; 3], [u32; 2]); 6]; 6],
+        ctx: usize,
+        counts: &mut Seen,
         energy: &mut [u8; 1024],
-        out: &mut Vec<u32>,
-    ) -> bool {
-        let mut c = 0;
-        'more: while c < N {
-            let mut band = usize::from(bands[c]);
-            let more = bools.read(self.odds[band][ctx][0]);
-            counts[band][ctx].1[usize::from(more)] += 1;
-            if !more {
-                break;
-            }
-            while !bools.read(self.odds[band][ctx][1]) {
-                counts[band][ctx].0[0] += 1;
-                energy[usize::from(places[c].at) & 1023] = 0;
+        out: &mut [u32; 1024],
+    ) -> usize {
+        let mut b = *bools;
+        let (mut c, mut many) = (0, 0);
+        let mut quantiser = self.quantiser[0];
+        let (mut place, mut i) = (&places[0], ctx & 63);
+        'more: loop {
+            while !b.read(self.odds[i][1]) {
+                counts[i][0] += 1;
+                energy[usize::from(place.at) & 1023] = 0;
                 c += 1;
+                quantiser = self.quantiser[1];
                 let Some(next) = places.get(c) else {
                     break 'more;
                 };
-                ctx = around(energy, next);
-                band = usize::from(bands[c]);
+                place = next;
+                i = (usize::from(place.band) | place.around(energy)) & 63;
             }
-            let odds = self.odds[band][ctx][2];
-            let large = bools.read(odds);
-            counts[band][ctx].0[1 + usize::from(large)] += 1;
-            let (value, strong) = match large {
-                true => self.larger(bools, &LARGER[usize::from(odds)]),
-                false => (1, 1),
-            };
-            let at = u32::from(places[c].at);
-            let mut value = value.wrapping_mul(self.quantiser[usize::from(c > 0)]);
+            let odds = self.odds[i][2];
+            let large = b.read(odds);
+            counts[i][1 + usize::from(large)] += 1;
+            let at = usize::from(place.at) & 1023;
+            energy[at] = 1;
+            let mut value = 1;
+            if large {
+                let odds = &LARGER[usize::from(odds)];
+                let strong;
+                if b.read(odds[0]) {
+                    (b, value, strong) = self.larger(b, odds);
+                } else if b.read(odds[1]) {
+                    (value, strong) = (3 + u32::from(b.read(odds[2])), 3);
+                } else {
+                    (value, strong) = (2, 2);
+                }
+                energy[at] = strong;
+            }
+            let mut value = value.wrapping_mul(quantiser);
             if self.half {
                 value >>= 1;
             }
-            if bools.read(128) {
-                value = value.wrapping_neg();
-            }
-            out.push(value << 10 | at);
-            energy[at as usize & 1023] = strong;
+            let minus = u32::from(b.read(128)).wrapping_neg();
+            out[many & 1023] = ((value ^ minus).wrapping_sub(minus)) << 10 | at as u32;
+            many += 1;
             c += 1;
-            if let Some(next) = places.get(c) {
-                ctx = around(energy, next);
+            quantiser = self.quantiser[1];
+            let Some(next) = places.get(c) else {
+                break;
+            };
+            place = next;
+            i = (usize::from(place.band) | place.around(energy)) & 63;
+            let more = b.read(self.odds[i][0]);
+            counts[i][4 + usize::from(more)] += 1;
+            if !more {
+                break;
             }
         }
-        c > 0
+        *bools = b;
+        many
     }
-    /// One larger than one, and how much that says of those beside it.
-    fn larger(&self, bools: &mut Bools, odds: &[u8; 8]) -> (u32, u8) {
-        let rest = |bools: &mut Bools, odds: &[u8]| {
-            let bit = |v, odds: &u8| v << 1 | u32::from(bools.read(*odds));
-            odds.iter().fold(0, bit)
+    /// One larger than four, and how much that says of those beside it.
+    #[inline(never)]
+    fn larger<'b>(&self, mut b: Bools<'b>, odds: &[u8; 8]) -> (Bools<'b>, u32, u8) {
+        let rest = |b: &mut Bools, odds: &[u8]| {
+            odds.iter()
+                .fold(0, |v, odds| v << 1 | u32::from(b.read(*odds)))
         };
-        if !bools.read(odds[0]) {
-            return match bools.read(odds[1]) {
-                false => (2, 2),
-                true => (3 + u32::from(bools.read(odds[2])), 3),
-            };
-        }
-        if !bools.read(odds[3]) {
-            return match bools.read(odds[4]) {
-                false => (5 + rest(bools, &[159]), 4),
-                true => (7 + rest(bools, &[165, 145]), 4),
-            };
-        }
-        let value = if !bools.read(odds[5]) {
-            match bools.read(odds[6]) {
-                false => 11 + rest(bools, &[173, 148, 140]),
-                true => 19 + rest(bools, &[176, 155, 140, 135]),
+        let (value, strong) = if !b.read(odds[3]) {
+            match b.read(odds[4]) {
+                false => (5 + rest(&mut b, &[159]), 4),
+                true => (7 + rest(&mut b, &[165, 145]), 4),
             }
-        } else if !bools.read(odds[7]) {
-            35 + rest(bools, &[180, 157, 141, 134, 130])
+        } else if !b.read(odds[5]) {
+            match b.read(odds[6]) {
+                false => (11 + rest(&mut b, &[173, 148, 140]), 5),
+                true => (19 + rest(&mut b, &[176, 155, 140, 135]), 5),
+            }
+        } else if !b.read(odds[7]) {
+            (35 + rest(&mut b, &[180, 157, 141, 134, 130]), 5)
         } else {
-            let high = rest(bools, &[255; 4][..self.depth as usize - 8]);
-            67 + (high << 14) + rest(bools, &LONGEST)
+            let high = rest(&mut b, &[255; 4][..self.depth as usize - 8]);
+            (67 + (high << 14) + rest(&mut b, &LONGEST), 5)
         };
-        (value, 5)
+        (b, value, strong)
     }
 }
 /// The odds of the bits of the largest coefficients.
 const LONGEST: [u8; 14] = [
     254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129,
 ];
-/// How large those beside a coefficient are.
-#[inline(always)]
-fn around(energy: &[u8; 1024], place: &Place) -> usize {
-    let [a, b] = place
-        .near
-        .map(|at| usize::from(energy[usize::from(at) & 1023]));
-    (1 + a + b) >> 1
+impl Place {
+    /// How large those beside a coefficient are.
+    #[inline(always)]
+    fn around(&self, energy: &[u8; 1024]) -> usize {
+        let [a, b] = self
+            .near
+            .map(|at| usize::from(energy[usize::from(at) & 1023]));
+        (1 + a + b) >> 1
+    }
 }

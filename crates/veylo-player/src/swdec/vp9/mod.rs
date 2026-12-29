@@ -18,6 +18,8 @@ mod picture;
 mod read;
 mod scan;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod transform;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -34,6 +36,7 @@ use crate::bitstream::vp9::{
 };
 use crate::bitstream::PictureColor;
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
+use edges::Smoothed;
 use picture::{make, shape_of, Own, Plan, Reference, Turn};
 use read::Reader;
 
@@ -51,7 +54,7 @@ enum Kept {
     Small(Arc<Frame<u8, ()>>),
     Deep(Arc<Frame<u16, ()>>),
 }
-trait Kind: Sample {
+trait Kind: Smoothed {
     fn keep(frame: Arc<Frame<Self, ()>>) -> Kept;
     fn kept_in(kept: &Kept) -> Option<&Arc<Frame<Self, ()>>>;
 }

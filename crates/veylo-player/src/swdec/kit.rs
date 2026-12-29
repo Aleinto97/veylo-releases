@@ -2,7 +2,7 @@
 //! samples of other pictures. Every one makes them eight at a time ([`super::lanes`]); PCs since 2013
 //! have registers twice as wide, which a program may use after it has asked for them ([`Avx2`]).
 
-use super::lanes::{moved, moved_bytes, I16x8, Pair, Taps, Times};
+use super::lanes::{moved, moved_bytes, I16x8, Pair, Taps, Times, Weighed};
 
 /// `E` times eight numbers, one or two times.
 pub(super) type Eights<T, const E: usize> = [[T; 8]; E];
@@ -12,7 +12,7 @@ pub(super) trait Kit: Copy + 'static {
     /// Weights of `N` bytes, or of `N` numbers, as the processor wants them: an even number, eight at
     /// most. They are made once for all the lines of a block.
     type OfBytes<const N: usize>: Copy;
-    type OfNumbers<const N: usize>: Copy;
+    type OfNumbers<const N: usize>: Copy + Send;
     /// The signs take turns, as those of any filter between two samples do: the two weights in the
     /// middle are not below zero, those beside them not above it, and so on.
     fn of_bytes<const N: usize>(self, by: &[i16; N]) -> Self::OfBytes<N>;
@@ -46,15 +46,20 @@ pub(super) trait Kit: Copy + 'static {
         top: i16,
     ) -> Eights<i16, E>;
     /// Eight weights of bytes that come to 128 together.
-    type Taps: Copy;
+    type Taps: Copy + Send;
     fn taps(self, by: &[i16; 8]) -> Self::Taps;
-    /// Sums of eight bytes, each times its weight, divided by 128 and rounded: the nearest bytes.
-    fn blend_bytes<const E: usize>(
+    /// Sums of eight bytes in a row, each times its weight, divided by 128 and rounded: the nearest
+    /// bytes, from each of the first `E` times eight places of the line on. (It has eight more.)
+    fn along<const E: usize>(self, line: &[u8], by: &Self::Taps) -> Eights<u8, E>;
+    /// The same of eight lines one below the other: `out` gets a line from the eighth one on that
+    /// comes.
+    fn down<'a, const E: usize>(
         self,
-        from: [&Eights<u8, E>; 8],
+        lines: impl Iterator<Item = &'a Eights<u8, E>>,
         by: &Self::Taps,
-    ) -> Eights<u8, E>;
-    /// The same with numbers from 0 to `top`.
+        out: impl FnMut(Eights<u8, E>),
+    );
+    /// The same with numbers from 0 to `top`, each from where it lies.
     fn blend<const E: usize>(
         self,
         from: [Eights<i16, E>; 8],
@@ -195,11 +200,24 @@ impl Kit for Usual {
         Taps::of(by)
     }
     #[inline(always)]
-    fn blend_bytes<const E: usize>(self, from: [&Eights<u8, E>; 8], by: &Taps) -> Eights<u8, E> {
+    fn along<const E: usize>(self, line: &[u8], by: &Taps) -> Eights<u8, E> {
         if E == 2 {
-            return apart(by.sums_twice(from.map(joined)));
+            return apart(by.along(line.first_chunk().expect("as many")));
         }
-        std::array::from_fn(|e| by.sums(from.map(|line| line[e])))
+        [by.along_half(line.first_chunk().expect("as many")); E]
+    }
+    #[inline(always)]
+    fn down<'a, const E: usize>(
+        self,
+        lines: impl Iterator<Item = &'a Eights<u8, E>>,
+        by: &Taps,
+        mut out: impl FnMut(Eights<u8, E>),
+    ) {
+        let mut lines = lines.map(|line| Weighed::of(joined(line)));
+        by_turns!(lines, |all| out(match E {
+            2 => apart(by.down(&all)),
+            _ => [by.down_half(&all); E],
+        }));
     }
     #[inline(always)]
     fn blend<const E: usize>(
@@ -239,17 +257,58 @@ fn pairs<const N: usize>(by: &[i16; N]) -> [[i16; 2]; 4] {
         false => [0; 2],
     })
 }
+/// Hands over every eight lines that follow each other. Each new one takes the place of the oldest,
+/// eight steps written out: so all stay where they are, in registers.
+macro_rules! by_turns {
+    ($lines:ident, |$all:ident| $with:expr) => {{
+        let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) = (
+            $lines.next(),
+            $lines.next(),
+            $lines.next(),
+            $lines.next(),
+            $lines.next(),
+            $lines.next(),
+            $lines.next(),
+        ) else {
+            return;
+        };
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g) = (a, b, c, d, e, f, g);
+        let mut h;
+        macro_rules! step {
+            ($first:ident $two:ident $three:ident $four:ident $five:ident $six:ident $seven:ident
+                $new:ident) => {
+                let Some(line) = $lines.next() else { return };
+                $new = line;
+                let $all = [$first, $two, $three, $four, $five, $six, $seven, $new];
+                $with;
+            };
+        }
+        loop {
+            step!(a b c d e f g h);
+            step!(b c d e f g h a);
+            step!(c d e f g h a b);
+            step!(d e f g h a b c);
+            step!(e f g h a b c d);
+            step!(f g h a b c d e);
+            step!(g h a b c d e f);
+            step!(h a b c d e f g);
+        }
+    }};
+}
+pub(super) use by_turns;
 /// Sixteen bytes as two times eight.
 #[inline(always)]
 fn apart<const E: usize>(v: [u8; 16]) -> Eights<u8, E> {
     std::array::from_fn(|e| std::array::from_fn(|i| v[(e & 1) * 8 + i]))
 }
-/// Two times eight bytes as sixteen.
+/// Two times eight bytes as sixteen; or eight, and whatever.
 #[inline(always)]
 fn joined<const E: usize>(v: &Eights<u8, E>) -> [u8; 16] {
     let mut both = [0; 16];
     both[..8].copy_from_slice(&v[0]);
-    both[8..].copy_from_slice(&v[1]);
+    if E > 1 {
+        both[8..].copy_from_slice(&v[1]);
+    }
     both
 }
 #[cfg(target_arch = "x86_64")]
@@ -283,6 +342,23 @@ mod avx2 {
     #[inline(always)]
     fn both<const E: usize>(v: Eights<i16, E>) -> [[i16; 8]; 2] {
         [v[0], v[E - 1]]
+    }
+    /// Sums of bytes times weights that come to 128, divided by that and rounded.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[inline(always)]
+    unsafe fn settled<const E: usize>(sums: __m256i) -> Eights<u8, E> {
+        // SAFETY: as above.
+        unsafe {
+            // (Less 128 for each byte, as 16 bits hold it.)
+            let less = _mm256_set1_epi16(128 * 128 - 64);
+            let v = _mm256_srai_epi16::<7>(_mm256_sub_epi16(sums, less));
+            let v = _mm256_add_epi16(v, _mm256_set1_epi16(128));
+            let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let bytes = transmute::<__m128i, [[u8; 8]; 2]>(_mm_packus_epi16(low, high));
+            std::array::from_fn(|e| bytes[e & 1])
+        }
     }
     impl Kit for Avx2 {
         type OfBytes<const N: usize> = [__m256i; 4];
@@ -436,22 +512,66 @@ mod avx2 {
             self.of_bytes(by)
         }
         #[inline(always)]
-        fn blend_bytes<const E: usize>(
+        fn along<const E: usize>(self, line: &[u8], by: &[__m256i; 4]) -> Eights<u8, E> {
+            // SAFETY: as above; what is read lies in the slices.
+            unsafe {
+                let eight = |from: usize| _mm_loadu_si128(line[from..from + 16].as_ptr().cast());
+                let first = eight(0);
+                // (The second half only where there is one.)
+                let v = _mm256_set_m128i(if E > 1 { eight(8) } else { first }, first);
+                // Each byte and the one after it, from every place on; and the same two further on.
+                const NEXT: [i8; 16] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8];
+                let next = _mm256_broadcastsi128_si256(transmute::<[i8; 16], __m128i>(NEXT));
+                let mut sum = _mm256_setzero_si256();
+                for (k, by) in by.iter().enumerate() {
+                    let at = _mm256_add_epi8(next, _mm256_set1_epi8(2 * k as i8));
+                    let two = _mm256_shuffle_epi8(v, at);
+                    sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(two, *by));
+                }
+                settled(sum)
+            }
+        }
+        #[inline(always)]
+        fn down<'a, const E: usize>(
             self,
-            from: [&Eights<u8, E>; 8],
+            lines: impl Iterator<Item = &'a Eights<u8, E>>,
             by: &[__m256i; 4],
-        ) -> Eights<u8, E> {
-            let sums = self.weigh_bytes::<8, E>(from, by);
+            mut out: impl FnMut(Eights<u8, E>),
+        ) {
             // SAFETY: as above.
             unsafe {
-                // (Less 128 for each byte, as 16 bits hold it.)
-                let less = _mm256_set1_epi16(128 * 128 - 64);
-                let sums = transmute::<[[i16; 8]; 2], __m256i>(both(sums));
-                let v = _mm256_srai_epi16::<7>(_mm256_sub_epi16(sums, less));
-                let v = _mm256_add_epi16(v, _mm256_set1_epi16(128));
-                let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-                let bytes = transmute::<__m128i, [[u8; 8]; 2]>(_mm_packus_epi16(low, high));
-                std::array::from_fn(|e| bytes[e & 1])
+                let mut lines = lines.map(|line| transmute::<[u8; 16], __m128i>(joined(line)));
+                let Some(mut last) = lines.next() else {
+                    return;
+                };
+                // Two neighbouring lines each, mixed byte by byte: of seven such pairs every other
+                // one counts, and the next line begins with the ones between.
+                let mut pairs = lines.map(|line| {
+                    let both = _mm256_set_m128i(
+                        _mm_unpackhi_epi8(last, line),
+                        _mm_unpacklo_epi8(last, line),
+                    );
+                    last = line;
+                    both
+                });
+                let (Some(mut a), Some(mut b), Some(mut c), Some(mut d), Some(mut e), Some(mut f)) = (
+                    pairs.next(),
+                    pairs.next(),
+                    pairs.next(),
+                    pairs.next(),
+                    pairs.next(),
+                    pairs.next(),
+                ) else {
+                    return;
+                };
+                for next in pairs {
+                    let mut sum = _mm256_maddubs_epi16(a, by[0]);
+                    for (two, by) in [(c, by[1]), (e, by[2]), (next, by[3])] {
+                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(two, by));
+                    }
+                    out(settled(sum));
+                    (a, b, c, d, e, f) = (b, c, d, e, f, next);
+                }
             }
         }
         #[inline(always)]
@@ -611,9 +731,23 @@ mod tests {
                     std::array::from_fn(|i| ((sum(e, i) + 64) >> 7).clamp(0, 255) as u8)
                 });
                 let ready = kit.taps(&by);
-                assert_eq!(kit.blend_bytes(bytes.each_ref(), &ready), right);
-                let first = bytes.map(|line| [line[0]]);
-                assert_eq!(kit.blend_bytes(first.each_ref(), &ready), [right[0]]);
+                let (mut made, mut first) = (Vec::new(), Vec::new());
+                let more = [[[7; 8]; 2]; 3];
+                kit.down(bytes.iter().chain(&more), &ready, |line| made.push(line));
+                assert_eq!((made.len(), made[0]), (4, right));
+                let half: Vec<Eights<u8, 1>> = bytes.iter().map(|line| [line[1]]).collect();
+                kit.down(half.iter(), &ready, |line| first.push(line));
+                assert_eq!(first, [[right[1]]]);
+                let line: Vec<u8> = bytes.as_flattened().as_flattened()[..24].to_vec();
+                let sum = |at: usize| -> i32 {
+                    let each = line[at..].iter().zip(by);
+                    each.map(|(v, by)| i32::from(*v) * i32::from(by)).sum()
+                };
+                let right: Eights<u8, 2> = std::array::from_fn(|e| {
+                    std::array::from_fn(|i| ((sum(e * 8 + i) + 64) >> 7).clamp(0, 255) as u8)
+                });
+                assert_eq!(kit.along::<2>(&line, &ready), right);
+                assert_eq!(kit.along::<1>(&line[8..], &ready), [right[1]]);
                 let deep = numbers.map(|line| line.map(|eight| eight.map(|v| v & 4095)));
                 let sum = |e: usize, i: usize| -> i32 {
                     let each = deep.iter().zip(by);

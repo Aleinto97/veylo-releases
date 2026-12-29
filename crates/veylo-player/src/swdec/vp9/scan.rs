@@ -9,12 +9,14 @@ pub(super) struct Place {
     pub at: u16,
     /// Two before it, beside and above it.
     pub near: [u16; 2],
+    /// Eight times its band: with what is around it the place of its odds.
+    pub band: u16,
 }
 /// The orders of one size: the usual one, by rows and by columns.
 pub(super) static PLACES_4: [[Place; 16]; 3] = orders(&SCANS_4, 4);
 pub(super) static PLACES_8: [[Place; 64]; 3] = orders(&SCANS_8, 8);
 pub(super) static PLACES_16: [[Place; 256]; 3] = orders(&SCANS_16, 16);
-pub(super) static PLACES_32: [Place; 1024] = places(&SCAN_32, 32, 0);
+pub(super) static PLACES_32: [[Place; 1024]; 1] = [places(&SCAN_32, 32, 0)];
 
 const fn orders<const N: usize>(scans: &[[u16; N]; 3], wide: u16) -> [[Place; N]; 3] {
     [
@@ -27,6 +29,7 @@ const fn places<const N: usize>(scan: &[u16; N], wide: u16, kind: usize) -> [Pla
     let none = Place {
         at: 0,
         near: [0; 2],
+        band: 0,
     };
     let mut out = [none; N];
     let mut c = 0;
@@ -47,29 +50,25 @@ const fn places<const N: usize>(scan: &[u16; N], wide: u16, kind: usize) -> [Pla
         } else {
             [at - 1; 2]
         };
-        out[c] = Place { at, near };
+        let band = 8 * if N == 16 { BANDS_4[c] } else { band(c) };
+        out[c] = Place { at, near, band };
         c += 1;
     }
     out
 }
 
-/// The band of each place of 4 x 4, and of the first places of larger ones (5 from there on).
-pub(super) static BANDS_4: [u8; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
-pub(super) static BANDS: [u8; 1024] = {
-    let mut out = [5; 1024];
-    let mut c = 0;
-    while c < 21 {
-        out[c] = match c {
-            0 => 0,
-            1..=2 => 1,
-            3..=5 => 2,
-            6..=9 => 3,
-            _ => 4,
-        };
-        c += 1;
+/// The band of each place of 4 x 4, and of one of a larger block.
+const BANDS_4: [u16; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+const fn band(c: usize) -> u16 {
+    match c {
+        0 => 0,
+        1..=2 => 1,
+        3..=5 => 2,
+        6..=9 => 3,
+        10..=20 => 4,
+        _ => 5,
     }
-    out
-};
+}
 
 /// The odds of coefficients larger than one, by those that one is larger than one.
 pub(super) static LARGER: [[u8; 8]; 256] = {

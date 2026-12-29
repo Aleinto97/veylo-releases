@@ -1,12 +1,15 @@
 //! The arithmetic decoder (9.2): one yes or no after the other, each with its own odds.
 
-/// Reads the bits of one part of a picture.
+/// Reads the bits of one part of a picture. (Whoever reads many at once does so with a copy of his
+/// own: that way all of it stays in registers.)
+#[derive(Clone, Copy)]
 pub(super) struct Bools<'a> {
     data: &'a [u8],
     at: usize,
     /// What is left of the number that was sent, from its highest bit on, and how many bits of it.
     value: u64,
-    bits: i32,
+    bits: u32,
+    /// The range of the standard less one: from 127 to 254.
     range: u32,
 }
 impl<'a> Bools<'a> {
@@ -17,20 +20,20 @@ impl<'a> Bools<'a> {
             at: 0,
             value: 0,
             bits: 0,
-            range: 255,
+            range: 254,
         };
         (!data.is_empty() && !it.read(128)).then_some(it)
     }
     #[cold]
     #[inline(never)]
-    fn refill(&mut self) {
+    fn filled(mut self) -> Self {
         if let Some(next) = self.data.get(self.at..).and_then(|d| d.first_chunk::<8>()) {
             // Whole bytes, as many as there is room for. (What is more of the next one comes again.)
             let bytes = (64 - self.bits) / 8;
             self.value |= u64::from_be_bytes(*next) >> self.bits;
             self.at += bytes as usize;
             self.bits += bytes * 8;
-            return;
+            return self;
         }
         while self.bits <= 56 {
             // (Behind the end there are zeros.)
@@ -39,6 +42,7 @@ impl<'a> Bools<'a> {
             self.at += 1;
             self.bits += 8;
         }
+        self
     }
     /// Whether it read far beyond the end: what came of it means nothing.
     pub fn overrun(&self) -> bool {
@@ -47,20 +51,30 @@ impl<'a> Bools<'a> {
     /// One of which `odds` in 256 are for no.
     #[inline(always)]
     pub fn read(&mut self, odds: u8) -> bool {
-        if self.bits < 16 {
-            self.refill();
+        // (Eight are looked at.)
+        if self.bits < 8 {
+            *self = self.filled();
         }
-        let split = 1 + (((self.range - 1) * u32::from(odds)) >> 8);
-        let border = u64::from(split) << 56;
-        let yes = self.value >= border;
-        let range = if yes { self.range - split } else { split };
-        let value = if yes { self.value - border } else { self.value };
-        // Back to eight bits.
-        let up = (range as u8).leading_zeros();
-        self.range = range << up;
-        self.value = value << up;
-        self.bits -= up as i32;
-        yes
+        // The part of a no, times 256: `1 + (range * odds >> 8)`.
+        let product = self.range * u32::from(odds) | 0xff;
+        let part = product + 1;
+        let border = u64::from(part) << 48;
+        // What is left of the range goes back up to eight bits. (Every step here is one the next
+        // symbol waits for: there are as few as can be.)
+        if self.value >= border {
+            let left = self.range - (product >> 8);
+            let zeros = left.leading_zeros();
+            self.range = ((left << zeros) - 1) >> 24;
+            self.value = (self.value - border) << (zeros - 24);
+            self.bits -= zeros - 24;
+            true
+        } else {
+            let zeros = part.leading_zeros();
+            self.range = (product << zeros) >> 24;
+            self.value <<= zeros - 16;
+            self.bits -= zeros - 16;
+            false
+        }
     }
     /// A number of `bits` bits, each as likely as not.
     pub fn number(&mut self, bits: u32) -> u32 {

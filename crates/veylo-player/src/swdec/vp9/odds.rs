@@ -80,10 +80,13 @@ pub(super) struct WayCounts {
     pub class0_fine: [u32; 2],
     pub fine: [u32; 2],
 }
-/// Of the coefficients of one band and context: zeros, ones, larger ones; and how often there were no
-/// more, and how often there were.
-pub(super) type CoefficientCounts = [[[[[([u32; 3], [u32; 2]); 6]; 6]; 2]; 2]; 4];
-#[derive(Clone, Debug, Default)]
+/// Of the coefficients of one band (times eight) and context: zeros, ones, larger ones; from place 4
+/// on how often there were no more, and how often there were.
+pub(super) type CoefficientCounts = [[[Seen; 2]; 2]; 4];
+pub(super) type Seen = [[u32; 8]; 64];
+/// The odds of the coefficients of one kind of block, by the same places.
+pub(super) type Likely = [[u8; 4]; 64];
+#[derive(Clone, Debug)]
 pub(super) struct Counts {
     pub coefficients: Box<CoefficientCounts>,
     pub skip: [[u32; 2]; 3],
@@ -99,6 +102,27 @@ pub(super) struct Counts {
     pub partition: [[u32; 4]; 16],
     pub joint: [u32; 4],
     pub ways: [WayCounts; 2],
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            coefficients: Box::new([[[[[0; 8]; 64]; 2]; 2]; 4]),
+            skip: Default::default(),
+            tx: Default::default(),
+            inter_mode: Default::default(),
+            filter: Default::default(),
+            inter: Default::default(),
+            both: Default::default(),
+            reference: Default::default(),
+            both_ref: Default::default(),
+            mode: Default::default(),
+            chroma_mode: Default::default(),
+            partition: Default::default(),
+            joint: Default::default(),
+            ways: Default::default(),
+        }
+    }
 }
 
 /// Trees: what a no and a yes lead to; from 0 on another branch, below it the symbol -1 - n.
@@ -280,20 +304,35 @@ impl Odds {
         }
     }
 
+    /// The odds of coefficients as whoever reads them wants them.
+    pub fn likely(&self) -> Box<[[[Likely; 2]; 2]; 4]> {
+        let mut out = Box::new([[[[[0; 4]; 64]; 2]; 2]; 4]);
+        let kinds = self.coefficients.iter().flatten().flatten();
+        for (bands, out) in kinds.zip(out.iter_mut().flatten().flatten()) {
+            for (k, contexts) in bands.iter().enumerate() {
+                for (odds, out) in contexts.iter().zip(&mut out[8 * k..]) {
+                    out[..3].copy_from_slice(odds);
+                }
+            }
+        }
+        out
+    }
     /// The odds of coefficients after a picture: from `before` it, by what came. `eager`: it follows
     /// a key picture.
     pub fn learn_coefficients(&mut self, before: &Self, counts: &Counts, eager: bool) {
         let factor = if eager { 128 } else { 112 };
-        let own = self.coefficients.iter_mut().flatten().flatten().flatten();
-        let old = before.coefficients.iter().flatten().flatten().flatten();
-        let seen = counts.coefficients.iter().flatten().flatten().flatten();
-        for (k, ((own, old), seen)) in own.zip(old).zip(seen).enumerate() {
-            let contexts = if k % 6 == 0 { 3 } else { 6 };
-            for ((own, old), (tokens, more)) in own.iter_mut().zip(old).zip(seen).take(contexts) {
-                let [zero, one, larger] = *tokens;
-                let each = [*more, [zero, one + larger], [one, larger]];
-                for (i, counts) in each.into_iter().enumerate() {
-                    own[i] = learned(old[i], counts, 24, factor);
+        let own = self.coefficients.iter_mut().flatten().flatten();
+        let old = before.coefficients.iter().flatten().flatten();
+        let seen = counts.coefficients.iter().flatten().flatten();
+        for ((own, old), seen) in own.zip(old).zip(seen) {
+            for (k, (own, old)) in own.iter_mut().zip(old).enumerate() {
+                let contexts = own.iter_mut().zip(old).zip(&seen[8 * k..]);
+                for ((own, old), seen) in contexts.take(if k == 0 { 3 } else { 6 }) {
+                    let [zero, one, larger, _, no_more, more, ..] = *seen;
+                    let each = [[no_more, more], [zero, one + larger], [one, larger]];
+                    for (i, counts) in each.into_iter().enumerate() {
+                        own[i] = learned(old[i], counts, 24, factor);
+                    }
                 }
             }
         }

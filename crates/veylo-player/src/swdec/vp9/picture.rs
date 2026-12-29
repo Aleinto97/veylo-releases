@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
-use super::edges::{Lines, Smooth, Unit};
+use super::edges::{Edges, Lines, Outline, Smooth, Smoothed};
 use super::inter::{self, From};
 use super::intra::{looks_right, predict, Around};
 use super::read::{fours, Block, Far, Part, Reader, EIGHT};
@@ -66,8 +66,8 @@ pub(super) struct Plan<S: Sample> {
 /// What one thread needs for a picture, kept for the next one.
 pub(super) struct Own<S: Sample> {
     parts: Vec<Part>,
-    /// The blocks of 8 x 8 of the row at hand.
-    units: Vec<Unit>,
+    /// The edges of the blocks of the row at hand, of luma and of chroma.
+    edges: Vec<[Edges; 2]>,
     /// The lowest line of the row above, from before anything smoothed it, as the prediction inside
     /// the picture wants it.
     above: [Vec<S>; 3],
@@ -79,7 +79,7 @@ impl<S: Sample> Default for Own<S> {
     fn default() -> Self {
         Self {
             parts: Vec::new(),
-            units: Vec::new(),
+            edges: Vec::new(),
             above: Default::default(),
             around: Around::default(),
             transform: Box::default(),
@@ -96,7 +96,7 @@ pub(super) struct Turn {
 }
 
 /// Makes a picture. Says whether every block of it could be read.
-pub(super) fn make<S: Sample>(
+pub(super) fn make<S: Smoothed>(
     frame: &Frame<S, ()>,
     plan: &Plan<S>,
     turn: Turn,
@@ -116,7 +116,7 @@ pub(super) fn make<S: Sample>(
     let _ = next.send(reader);
     let Own {
         parts,
-        units,
+        edges,
         above,
         around,
         transform,
@@ -127,11 +127,9 @@ pub(super) fn make<S: Sample>(
     for (c, above) in above.iter_mut().enumerate() {
         above.resize(shape.stride(c), S::default());
     }
-    units.clear();
-    units.resize(8 * columns, Unit::default());
     let depth = u32::from(header.color.bit_depth);
     let sharpness = header.loop_filter.sharpness;
-    let smooth = Smooth::new(sharpness, depth, (rows, columns));
+    let smooth = Smooth::new(sharpness, depth);
     let mut maker = Maker {
         plan,
         shape,
@@ -156,10 +154,11 @@ pub(super) fn make<S: Sample>(
         maker.row = row * 8;
         if parts.iter().any(|part| !part.whole) {
             borrow(plan.spare.as_deref(), &mut now, shape, row, depth);
-            units.fill(Unit::default());
         }
+        edges.clear();
+        edges.resize(columns.div_ceil(8), Default::default());
         for part in parts {
-            maker.part(part, &mut now, units);
+            maker.part(part, &mut now, edges);
         }
         for (c, above) in maker.above.iter_mut().enumerate() {
             let lines = 1 << shape.band(c);
@@ -178,7 +177,7 @@ pub(super) fn make<S: Sample>(
                     stride: shape.stride(c),
                 })
                 .collect();
-            smooth.row(row * 8, units, columns, shape, &mut planes);
+            smooth.row(edges, shape, &mut planes);
         }
         if let Some(before) = before.replace(now) {
             frame.give(row - 1, before);
@@ -230,8 +229,8 @@ struct Maker<'a, S: Sample> {
 }
 impl<S: Sample> Maker<'_, S> {
     /// The blocks of a tile in the row at hand.
-    fn part(&mut self, part: &Part, now: &mut Band<S>, units: &mut [Unit]) {
-        let (mut counts, mut coefficients) = (part.counts.iter(), &part.coefficients[..]);
+    fn part(&mut self, part: &Part, now: &mut Band<S>, edges: &mut [[Edges; 2]]) {
+        let (mut counts, mut coefficients) = (part.counts.iter(), part.coefficients.get());
         let mut next = || {
             let count = counts.next().copied().unwrap_or(0);
             let list = coefficients.split_off(..usize::from(count & 0x7ff).min(coefficients.len()));
@@ -241,26 +240,27 @@ impl<S: Sample> Maker<'_, S> {
             let (row, column) = (usize::from(b.row), usize::from(b.column));
             let inter = b.refs[0] != 0;
             let of = usize::from(b.size);
-            let unit = Unit {
-                size: b.size,
-                tx: b.tx,
+            let mut outline = Outline {
+                at: [row, column],
+                size: [usize::from(HIGH[of]), usize::from(WIDE[of])],
+                tx: b.tx[0],
                 inside: !inter || !b.empty,
                 level: b.level,
             };
-            let wide = usize::from(WIDE[of]).min(self.columns - column);
-            for line in units[(row & 7) * self.columns + column..]
-                .chunks_mut(self.columns)
-                .take(usize::from(HIGH[of]))
-            {
-                line[..wide].fill(unit);
-            }
-            for (c, plane) in now.iter_mut().enumerate() {
-                if inter {
-                    self.taken(plane, c, b);
-                }
-                if inter && b.empty {
+            let end = [self.rows, self.columns];
+            let [luma, chroma] = &mut edges[column / 8];
+            luma.add(&outline, end, [false; 2]);
+            outline.tx = b.tx[1];
+            let [across, down] = self.shape.halved(1).map(|half| half == 1);
+            chroma.add(&outline, end, [down, across]);
+            if inter {
+                self.taken(now, 0, b);
+                self.taken(now, 1, b);
+                if b.empty {
                     continue;
                 }
+            }
+            for (c, plane) in now.iter_mut().enumerate() {
                 self.rest(plane, c, b, column > part.first, &mut next);
             }
         }
@@ -382,13 +382,13 @@ impl<S: Sample> Maker<'_, S> {
         }
     }
 
-    /// A block from one or two other pictures (8.5.2).
-    fn taken(&mut self, plane: &mut [S], c: usize, b: &Block) {
+    /// A block of luma (`c` is 0) or of both planes of chroma from one or two other pictures (8.5.2).
+    fn taken(&mut self, now: &mut Band<S>, c: usize, b: &Block) {
         let (at, size) = self.place(c, b);
         let pictures = 0..1 + usize::from(b.refs[1] != 0);
         if b.size >= EIGHT {
             for which in pictures {
-                self.from(plane, c, b, which, b.far[3][which], at, size);
+                self.from(now, c, b, which, b.far[3][which], at, size);
             }
             return;
         }
@@ -413,7 +413,7 @@ impl<S: Sample> Maker<'_, S> {
                 let at = [at[0] + 4 * x, at[1] + 4 * y];
                 for which in pictures.clone() {
                     let far = mean(of.iter().map(|quarter| b.far[quarter & 3][which]));
-                    self.from(plane, c, b, which, far, at, [4 * step_x, 4 * step_y]);
+                    self.from(now, c, b, which, far, at, [4 * step_x, 4 * step_y]);
                 }
             }
         }
@@ -421,7 +421,7 @@ impl<S: Sample> Maker<'_, S> {
     #[allow(clippy::too_many_arguments)]
     fn from(
         &mut self,
-        plane: &mut [S],
+        now: &mut Band<S>,
         c: usize,
         b: &Block,
         which: usize,
@@ -476,13 +476,31 @@ impl<S: Sample> Maker<'_, S> {
             high,
         };
         let stride = self.shape.stride(c);
-        let mut to = inter::To {
-            out: &mut plane[y * stride + x..],
-            stride,
-            top: (1 << self.depth) - 1,
-            second: which == 1,
-        };
-        from.make(self.inter, &mut to);
+        let top = (1 << self.depth) - 1;
+        fn to<S>(
+            plane: &mut [S],
+            y: usize,
+            x: usize,
+            stride: usize,
+            top: i32,
+            second: bool,
+        ) -> inter::To<'_, S> {
+            inter::To {
+                out: &mut plane[y * stride..],
+                stride,
+                x,
+                top,
+                second,
+            }
+        }
+        let [luma, u, v] = now;
+        match c {
+            0 => from.make(self.inter, &mut [to(luma, y, x, stride, top, which == 1)]),
+            _ => from.make(
+                self.inter,
+                &mut [u, v].map(|plane| to(plane, y, x, stride, top, which == 1)),
+            ),
+        }
     }
 }
 /// The mean of one, two or four motions, rounded away from zero.
