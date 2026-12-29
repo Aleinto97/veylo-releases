@@ -486,33 +486,38 @@ impl<S: Sample, N> Frame<S, N> {
         self.bands.last().is_none_or(|band| band.get().is_some())
     }
 
-    /// All samples of its three planes, chroma at half the size of luma whatever it has. `none`: what
-    /// stands in for chroma where there is none.
-    pub fn planes(&self, none: u16) -> [Vec<u16>; 3] {
+    /// All samples of its three planes, chroma at half the size of luma whatever it has, of a picture that
+    /// is whole. `none`: what stands in for chroma where there is none. (Each band goes as soon as it is
+    /// taken over: a picture in 4K has 25 MB of them.)
+    pub fn planes(mut self, none: u16) -> [Vec<u16>; 3] {
         let shape = self.shape;
         let half = [shape.wide.div_ceil(2), shape.high.div_ceil(2)];
-        [0, 1, 2].map(|c| {
-            if c == 0 {
-                let mut plane = Vec::with_capacity(shape.wide * shape.high);
-                for y in 0..shape.high {
-                    plane.extend(self.line(0, y).iter().map(|v| v.get() as u16));
+        let mut luma = Vec::with_capacity(shape.wide * shape.high);
+        let mut chroma = [0, 1].map(|_| vec![none; half[0] * half[1]]);
+        // Where chroma has more samples than that, the first of two counts, or of four.
+        let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
+        for (i, band) in std::mem::take(&mut self.bands).into_iter().enumerate() {
+            let band = band.into_inner().unwrap_or_default();
+            // (Each line with its number.)
+            let lines = |c: usize| {
+                let lines = band[c].chunks_exact(shape.stride(c).max(1));
+                (i << shape.band(c)..shape.high(c))
+                    .zip(lines.map(move |line| &line[..shape.wide(c)]))
+            };
+            for (_, line) in lines(0) {
+                luma.extend(line.iter().map(|v| v.get() as u16));
+            }
+            for (c, plane) in chroma.iter_mut().enumerate().take(shape.planes - 1) {
+                for (y, line) in lines(c + 1).filter(|(y, _)| y % down == 0) {
+                    let out = plane[y / down * half[0]..].iter_mut();
+                    for (out, v) in out.zip(line.iter().step_by(across)) {
+                        *out = v.get() as u16;
+                    }
                 }
-                return plane;
             }
-            let mut plane = vec![none; half[0] * half[1]];
-            if shape.planes == 1 {
-                return plane;
-            }
-            // Where chroma has more samples than that, the first of two does, or of four.
-            let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
-            for (y, out) in plane.chunks_exact_mut(half[0]).enumerate() {
-                let line = self.line(c, y * down);
-                for (out, v) in out.iter_mut().zip(line.iter().step_by(across)) {
-                    *out = v.get() as u16;
-                }
-            }
-            plane
-        })
+        }
+        let [u, v] = chroma;
+        [luma, u, v]
     }
     /// Line `y` of plane `c`.
     pub fn line(&self, c: usize, y: usize) -> &[S] {

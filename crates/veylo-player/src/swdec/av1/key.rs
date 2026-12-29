@@ -129,5 +129,6 @@ fn planes<S: Kind>(
     if !own.whole() {
         return Err(decode_error("AV1: not a whole picture"));
     }
+    drop((own, ending, now, before, room));
     Ok(frame.planes(1 << (sequence.color.bit_depth - 1)))
 }
