@@ -191,7 +191,7 @@ mod tests {
             (3, 2),
             (0, 2),
             (usize::MAX, 3),
-            (1 << 63, 3),
+            (1 << (usize::BITS - 1), 3),
         ] {
             assert!(asked(stride, many).is_err(), "{stride} {many}");
         }
