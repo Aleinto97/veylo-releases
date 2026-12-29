@@ -224,6 +224,10 @@ pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
 
 /// How each of them is written for a processor. (Every instruction used is one of those the target
 /// always has, and works on registers alone: that is all their `unsafe` asks for.)
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
 macro_rules! instructions {
     ($($name:ident $(<const $n:ident>)? ($($arg:ident: $of:ty),*) -> $out:ty = $body:expr;)+) => {$(
         #[inline(always)]

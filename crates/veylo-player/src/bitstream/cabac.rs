@@ -82,7 +82,7 @@ impl State {
         #[cfg(not(target_pointer_width = "64"))]
         let after = {
             let [low, high] = [self.after as u32, (self.after >> 32) as u32];
-            either(step & 0x10 != 0, high, low) >> (2 * step & 31)
+            either(step & 0x10 != 0, high, low) >> ((2 * step) & 31)
         };
         (self.less >> step & 0xff, after & 0xffff)
     }
@@ -262,6 +262,8 @@ impl<'a> Cabac<'a> {
         if self.bits < AHEAD as i32 {
             self.refill();
         }
+        // (The value has 64 bits where a processor does.)
+        #[allow(clippy::unnecessary_cast)]
         let there = (self.value >> (self.bits - AHEAD as i32)) as u32;
         // (Below 2^25, and the range below 2^9: 34 bits of the inverse give the exact number.)
         ((u64::from(there) * u64::from(INVERSE[(self.range & 511) as usize])) >> 34) as u32
