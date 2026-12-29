@@ -16,6 +16,7 @@
 //! signalling comes from the bitstream where the library exposes it, with
 //! the container's track description as the fallback.
 
+mod av1;
 mod bands;
 mod dav1d;
 mod grain;
