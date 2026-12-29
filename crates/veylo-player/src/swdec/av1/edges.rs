@@ -1,6 +1,7 @@
 //! The filter over the edges of blocks and of transforms (7.14): a row of superblocks after the other,
 //! once all of it is made: first its upright edges, then the level ones.
 
+use super::super::lanes::U8x16;
 use super::super::rows::RowsMut;
 use super::super::smooth::{Row, Smoothed};
 
@@ -8,27 +9,41 @@ use super::super::smooth::{Row, Smoothed};
 /// and above them how far: over 4 samples (0), over 8, or 6 in chroma (1), or over 14 (2).
 type Kind = u8;
 
-/// What lies on one side of an edge: how long its transform is towards it (0 for 4 samples, 1 for 8, 2
-/// for more), and how strongly its edges are smoothed.
-#[derive(Clone, Copy, Debug, Default)]
-struct Side {
-    long: u8,
-    levels: [u8; 2],
-}
+/// The most units that lie one below the other in a row of superblocks.
+const DEEP: usize = 32;
 /// Those of one row of superblocks, by units of 4 x 4 samples of a plane.
 #[derive(Default)]
 pub(super) struct Edges {
-    /// Of each plane the upright ones and the level ones: those every unit begins with, line by line.
+    /// Of each plane the upright ones, column by column with room for [`DEEP`] in each, and the level
+    /// ones, line by line: those every unit begins with.
     kinds: [[Vec<Kind>; 2]; 3],
     /// How many units there are in a line, and on the picture, for luma and for chroma.
     stride: [usize; 2],
     wide: [usize; 2],
 }
-/// What they lie between: what is above each column, and to the left of each line.
+/// What lies on the near side of edges to come, unit by unit: how long its transform is towards them (0
+/// for 4 samples, 64 for 8, 128 for more: as [`Kind`] has it), and how strongly its edges are smoothed,
+/// in luma or in either plane of chroma. (With room for sixteen more.)
+#[derive(Default)]
+struct Line {
+    long: Vec<u8>,
+    levels: [Vec<u8>; 2],
+}
+impl Line {
+    fn clear(&mut self, many: usize) {
+        let [one, other] = &mut self.levels;
+        for line in [&mut self.long, one, other] {
+            line.clear();
+            line.resize(many + 16, 0);
+        }
+    }
+}
+/// What they lie between: what is above each column, and to the left of each line, of luma and of
+/// chroma.
 #[derive(Default)]
 pub(super) struct Sides {
-    above: [Vec<Side>; 2],
-    left: [[Side; 32]; 2],
+    above: [Line; 2],
+    left: [Line; 2],
 }
 /// A transform, or many of one size that have no edges between them.
 #[derive(Clone, Copy, Debug)]
@@ -55,13 +70,12 @@ impl Sides {
     /// Makes ready for a picture.
     pub fn begin(&mut self, wide: usize, halved: u32) {
         for (c, above) in self.above.iter_mut().enumerate() {
-            above.clear();
-            above.resize(units(wide, c, halved).1, Side::default());
+            above.clear(units(wide, c, halved).1);
         }
     }
     /// And for a row of superblocks.
     pub fn row(&mut self) {
-        self.left = Default::default();
+        self.left.iter_mut().for_each(|left| left.clear(DEEP));
     }
 }
 impl Edges {
@@ -72,61 +86,88 @@ impl Edges {
             (self.wide[c], self.stride[c]) = units(wide, c, halved);
         }
         for (c, kinds) in self.kinds.iter_mut().enumerate() {
-            for kinds in kinds {
+            for (kinds, high) in kinds.iter_mut().zip([DEEP, lines]) {
                 kinds.clear();
-                kinds.resize(self.stride[usize::from(c > 0)] * lines, 0);
+                kinds.resize(self.stride[usize::from(c > 0)] * high, 0);
             }
         }
     }
     /// Adds the edges of a transform (7.14.2).
     pub fn add(&mut self, sides: &mut Sides, of: &Outline) {
         let ([x, y], [wide, high], c) = (of.at, of.size, usize::from(of.chroma));
-        let stride = self.stride[c];
         let most = if of.chroma { 1 } else { 2 };
-        let long = |units: usize| (units.ilog2() as u8).min(most);
-        let levels = |edge: usize| match of.chroma {
-            true => [of.levels[2], of.levels[3]],
-            false => [of.levels[edge]; 2],
-        };
-        // The level is that of this side, or, if there is none, of the other one.
-        let kind = |own: Side, other: Side, i: usize| {
-            let level = if own.levels[i] > 0 {
-                own.levels[i]
-            } else {
-                other.levels[i]
+        let [luma, one, other] = &mut self.kinds;
+        // Its left edge, and then its upper one.
+        for (way, line, first, many, at) in [
+            (0, &mut sides.left[c], y, high, x * DEEP + y),
+            (1, &mut sides.above[c], x, wide, y * self.stride[c] + x),
+        ] {
+            let long = (of.tx[way].ilog2() as u8).min(most) << 6;
+            let smoothed = of.edges[way];
+            let Line {
+                long: longs,
+                levels: [first_levels, others],
+            } = line;
+            let longs = &mut longs[first..];
+            let edge = |kinds: &mut [Kind], levels: &mut [u8], level: u8| {
+                between(kinds, longs, levels, many, (long, level), smoothed);
             };
-            match level {
-                0 => 0,
-                level => level | own.long.min(other.long) << 6,
+            if c == 0 {
+                edge(&mut luma[way][at..], &mut first_levels[first..], of.levels[way]);
+            } else {
+                edge(&mut one[way][at..], &mut first_levels[first..], of.levels[2]);
+                edge(&mut other[way][at..], &mut others[first..], of.levels[3]);
             }
-        };
-        let planes = if of.chroma { 1..3 } else { 0..1 };
-        let own = Side {
-            long: long(of.tx[0]),
-            levels: levels(0),
-        };
-        for (i, left) in sides.left[c][y..y + high].iter_mut().enumerate() {
-            if of.edges[0] {
-                for plane in planes.clone() {
-                    let which = usize::from(plane == 2);
-                    self.kinds[plane][0][(y + i) * stride + x] = kind(own, *left, which);
-                }
+            for i in (0..many).step_by(16) {
+                let longs = longs[i..].first_chunk_mut().expect("room");
+                let old = U8x16::of(*longs);
+                *longs = first_of(many - i).choose(U8x16::all(long), old).get();
             }
-            *left = own;
         }
-        let own = Side {
-            long: long(of.tx[1]),
-            levels: levels(1),
-        };
-        for (i, above) in sides.above[c][x..x + wide].iter_mut().enumerate() {
-            if of.edges[1] {
-                for plane in planes.clone() {
-                    let which = usize::from(plane == 2);
-                    self.kinds[plane][1][y * stride + x + i] = kind(own, *above, which);
-                }
-            }
-            *above = own;
+    }
+}
+/// All ones for so many of sixteen, zeros for the others.
+#[inline(always)]
+fn first_of(many: usize) -> U8x16 {
+    const FIRST: [[u8; 16]; 17] = {
+        let (mut all, mut i) = ([[0; 16]; 17], 0);
+        while i < 17 * 16 {
+            all[i / 16][i % 16] = if i % 16 < i / 16 { 255 } else { 0 };
+            i += 1;
         }
+        all
+    };
+    U8x16::of(FIRST[many.min(16)])
+}
+/// Notes what is to be done with an edge of so many units, if it is `smoothed`: `longs` and `levels` are
+/// those of the units before it, `own` those of the units behind it, whose level takes the other's
+/// place.
+#[inline(always)]
+fn between(
+    kinds: &mut [Kind],
+    longs: &[u8],
+    levels: &mut [u8],
+    many: usize,
+    (long, level): (u8, u8),
+    smoothed: bool,
+) {
+    for i in (0..many).step_by(16) {
+        let which = first_of(many - i);
+        let levels = levels[i..].first_chunk_mut().expect("room");
+        let before = U8x16::of(*levels);
+        if smoothed {
+            // The level is that of this side, or, if there is none, of the other one; and where there
+            // is none at all, nothing is to be done.
+            let longs = U8x16::of(*longs[i..].first_chunk().expect("room"));
+            let long = longs.min_8(U8x16::all(long));
+            let new = match level {
+                0 => before.add_8(long).and_not(before.up_to(U8x16::all(0))),
+                level => long.add_8(U8x16::all(level)),
+            };
+            let kinds = kinds[i..].first_chunk_mut().expect("room");
+            *kinds = which.choose(new, U8x16::of(*kinds)).get();
+        }
+        *levels = which.choose(U8x16::all(level), before).get();
     }
 }
 
@@ -173,10 +214,10 @@ impl Smooth {
         let (wide, units) = (edges.wide[of], edges.stride[of]);
         let [upright, level] = &edges.kinds[c];
         if c == 0 {
-            self.upright::<S, false>(&upright[..units * high], [wide, units], &mut lines[first..], stride);
+            self.upright::<S, false>(upright, [wide, high], &mut lines[first..], stride);
             self.level::<S, false>(&level[..units * high], [wide, units], lines, first, stride);
         } else {
-            self.upright::<S, true>(&upright[..units * high], [wide, units], &mut lines[first..], stride);
+            self.upright::<S, true>(upright, [wide, high], &mut lines[first..], stride);
             self.level::<S, true>(&level[..units * high], [wide, units], lines, first, stride);
         }
     }
@@ -185,25 +226,21 @@ impl Smooth {
     fn upright<S: Smoothed, const CHROMA: bool>(
         &self,
         kinds: &[Kind],
-        [wide, units]: [usize; 2],
+        [wide, high]: [usize; 2],
         lines: &mut [S],
         stride: usize,
     ) {
-        for (four, lines) in kinds.chunks(4 * units).zip(lines.chunks_mut(16 * stride)) {
-            // (Where there are fewer, nothing is to be done with the others.)
-            let line = |i: usize| four.get(i * units..i * units + wide);
-            let Some(one) = line(0) else {
-                return;
-            };
-            let others = [line(1), line(2), line(3)];
-            for (x, first) in one.iter().enumerate() {
-                let mut kinds = [*first, 0, 0, 0];
-                for (kind, line) in kinds[1..].iter_mut().zip(others) {
-                    *kind = line.map_or(0, |line| line[x]);
-                }
-                if kinds == [0; 4] {
+        for (y, lines) in (0..high).step_by(4).zip(lines.chunks_mut(16 * stride)) {
+            // (No unit below the last one counts.)
+            let some = u32::MAX >> (8 * (4 - (high - y).min(4)));
+            let columns = kinds.chunks_exact(DEEP).take(wide);
+            for (x, column) in columns.enumerate() {
+                let four = column[y..].first_chunk().expect("four units");
+                let four = u32::from_le_bytes(*four) & some;
+                if four == 0 {
                     continue;
                 }
+                let kinds = four.to_le_bytes();
                 let reach = kinds.iter().fold(0, |all, kind| all.max(kind >> 6));
                 if reach == 2 && !CHROMA {
                     self.columns::<S, 7, 16, false>(lines, x * 4 - 8, stride, kinds);
@@ -301,7 +338,7 @@ impl Smooth {
         kinds: [Kind; 4],
     ) {
         let rows = RowsMut::<S, 16>::new(&mut lines[at..], stride, H).some::<H>();
-        let mut rows: [&mut [S; 16]; H] = rows.expect("as many");
+        let rows: [&mut [S; 16]; H] = rows.expect("as many");
         let mut p: [S::Row; K] = std::array::from_fn(|i| S::row(rows[K - 1 - i]));
         let mut q: [S::Row; K] = std::array::from_fn(|i| S::row(rows[K + i]));
         let changed = smooth::<S::Row, K, CHROMA>(&mut p, &mut q, kinds, self);
@@ -489,7 +526,7 @@ mod tests {
                             let level = [0, 1, 20, 40, 63][rng.below(5)];
                             let kind = if level == 0 { 0 } else { level | reach << 6 };
                             let (x, y) = if way == 0 { (across, along) } else { (along, across) };
-                            edges.kinds[c][way][y * units + x] = kind;
+                            edges.kinds[c][way][if way == 0 { x * DEEP + y } else { y * units + x }] = kind;
                         }
                         before = long.ilog2() as u8;
                         across += long;
@@ -513,7 +550,7 @@ mod tests {
                 let (across, along) = if way == 0 { (1, stride) } else { (stride, 1) };
                 for y in 0..high {
                     for x in 0..wide / 4 {
-                        let kind = edges.kinds[c][way][y * units + x];
+                        let kind = edges.kinds[c][way][if way == 0 { x * DEEP + y } else { y * units + x }];
                         let at = first + y * 4 * stride + x * 4;
                         for i in 0..if kind == 0 { 0 } else { 4 } {
                             book(&mut right, at + i * along, across, kind, chroma, &with);

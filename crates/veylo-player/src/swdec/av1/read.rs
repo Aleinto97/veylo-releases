@@ -171,6 +171,15 @@ pub(super) struct Transform<'a> {
     /// The last column and row that have something.
     pub last: [u8; 2],
 }
+/// The first so many of sixteen bytes.
+const FEW: [u128; 17] = {
+    let (mut all, mut i) = ([0; 17], 1);
+    while i < 17 {
+        all[i] = all[i - 1] << 8 | 255;
+        i += 1;
+    }
+    all
+};
 impl<'a> Transform<'a> {
     fn word(tx: u8, kind: u8, many: usize, last: [u8; 2]) -> u32 {
         let [column, row] = last.map(u32::from);
@@ -2123,12 +2132,13 @@ impl Reading<'_> {
         let (wide, high) = (usize::from(TX_WIDE[t]), usize::from(TX_HIGH[t]));
         let from_x = x - (self.tile_columns.start >> half_x);
         let from_y = ((usize::from(b.row) & 31) >> half_y) + down;
-        let above = &mut self.above.line.levels[plane][from_x..from_x + wide];
-        let left = &mut tile.left.levels[plane][from_y..from_y + high];
+        // (Sixteen of either, as one number: there is room for more than there are.)
+        let above = self.above.line.levels[plane][from_x..].first_chunk_mut().expect("room");
+        let left = tile.left.levels[plane][from_y..].first_chunk_mut().expect("room");
+        let (up, side) = (u128::from_le_bytes(*above), u128::from_le_bytes(*left));
+        let near = [up & FEW[wide], side & FEW[high]];
 
         // Whether it has any, by how large those around it were.
-        let largest = |of: &[u8]| of.iter().map(|v| v & 63).max().unwrap_or(0);
-        let some = |of: &[u8]| of.iter().any(|v| *v != 0);
         let size = usize::from((TX_LEAST[t] + TX_MOST[t] + 1) >> 1);
         let own = match plane {
             0 => usize::from(b.size),
@@ -2136,20 +2146,16 @@ impl Reading<'_> {
         };
         let (all_x, all_y) = (usize::from(WIDE[own]), usize::from(HIGH[own]));
         let by = if plane > 0 {
-            let near = usize::from(some(above)) + usize::from(some(left));
+            let near = usize::from(near[0] != 0) + usize::from(near[1] != 0);
             7 + near + if all_x * all_y > wide * high { 3 } else { 0 }
         } else if (all_x, all_y) == (wide, high) {
             0
         } else {
-            let (a, b) = (largest(above), largest(left));
-            let (least, most) = (a.min(b), a.max(b));
-            match (least, most) {
-                (0, 0) => 1,
-                (0, _) => 2 + usize::from(most > 3),
-                (_, ..=3) => 4,
-                (..=3, _) => 5,
-                _ => 6,
-            }
+            // The largest on either side: nothing, up to three, or more.
+            const SOME: u128 = u128::from_le_bytes([63; 16]);
+            const LARGE: u128 = u128::from_le_bytes([60; 16]);
+            let [a, b] = near.map(|v| usize::from(v & SOME != 0) + usize::from(v & LARGE != 0));
+            [[1, 2, 3], [2, 4, 5], [3, 5, 6]][a][b]
         };
         let (bits, odds) = (&mut tile.bits, &mut *tile.odds);
         let none = bits.bool(&mut odds.coefficients.none[size][by]);
@@ -2183,8 +2189,15 @@ impl Reading<'_> {
             (level, many) = (0, 0);
             room[0] = Transform::word(tx, kind, 0, [0; 2]);
         } else {
-            let sign = |v: &u8| [0, -1, 1, 0][usize::from(v >> 6)];
-            let signs: i32 = above.iter().chain(&*left).map(sign).sum();
+            // (Those with the sign of one kind and of the other: which are more.)
+            const LESS: u128 = u128::from_le_bytes([64; 16]);
+            const MORE: u128 = u128::from_le_bytes([128; 16]);
+            let count = |kind: u128| near.iter().map(|v| (v & kind).count_ones()).sum::<u32>();
+            let signs = match count(LESS).cmp(&count(MORE)) {
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => 2,
+            };
             let way = match kind {
                 10 | 12 | 14 => Way::Down,
                 11 | 13 | 15 => Way::Across,
@@ -2206,11 +2219,7 @@ impl Reading<'_> {
             .read(
                 bits,
                 &mut odds.coefficients,
-                match signs.signum() {
-                    0 => 0,
-                    -1 => 1,
-                    _ => 2,
-                },
+                signs,
                 out.first_chunk_mut().expect("as many"),
             );
             *word = Transform::word(tx, kind, read.many, read.last);
@@ -2218,12 +2227,12 @@ impl Reading<'_> {
         }
         part.stream.many += 1 + many;
         // (Beyond the picture there is nothing.)
-        let inside = wide.min(columns - x);
-        above[..inside].fill(level);
-        above[inside..].fill(0);
-        let inside = high.min(rows - y);
-        left[..inside].fill(level);
-        left[inside..].fill(0);
+        let level = u128::from_le_bytes([level; 16]);
+        let new = |old: u128, all: usize, inside: usize| {
+            (old & !FEW[all] | level & FEW[all.min(inside)]).to_le_bytes()
+        };
+        *above = new(up, wide, columns - x);
+        *left = new(side, high, rows - y);
     }
 
     // -- restoration ----------------------------------------------------------------------------

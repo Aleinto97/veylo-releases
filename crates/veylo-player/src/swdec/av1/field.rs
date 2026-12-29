@@ -7,11 +7,9 @@ use super::moves::{between, part, projected, Far, Moved};
 use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader};
 
 /// What is kept of the motion of a block of 8 x 8: how far it goes, and to which picture (0: none).
+/// One number, for many that lie beside each other are the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Kept {
-    far: Far,
-    to: u8,
-}
+pub(super) struct Kept(u64);
 impl Kept {
     /// Of a block: the last of its motions that goes to a picture before this one (`before`), and has
     /// no more than 12 bits.
@@ -20,10 +18,17 @@ impl Kept {
             let (to, far) = (moved.refs[i], moved.far[i]);
             let short = far.iter().all(|v| v.unsigned_abs() < 1 << 12);
             if to > 0 && before[to as usize & 7] && short {
-                return Self { far, to: to as u8 };
+                let [down, across] = far.map(|v| u64::from(v as u16));
+                return Self(down | across << 16 | (to as u64) << 32);
             }
         }
         Self::default()
+    }
+    fn far(self) -> Far {
+        [self.0 as i16, (self.0 >> 16) as i16]
+    }
+    fn to(self) -> usize {
+        (self.0 >> 32) as usize & 7
     }
 }
 /// What a picture leaves: that of each block of 8 x 8.
@@ -139,28 +144,34 @@ impl Field {
         // (Whole blocks of 8 x 8, towards zero.)
         let whole = |v: i16| sign * i32::from(v / 64);
         for (row, line) in of.all.chunks_exact(columns).enumerate() {
-            // Many that lie beside each other are the same: what comes of the last one.
-            let mut last = Kept::default();
-            let mut leads: Option<(usize, i32, (Far, u8))> = None;
-            for (column, kept) in line.iter().enumerate() {
-                if *kept != last {
-                    last = *kept;
-                    leads = ways[usize::from(kept.to) & 7].and_then(|(steps, by)| {
-                        let [down, across] = projected(kept.far, by).map(whole);
-                        // None leaves its row of blocks of 64 x 64 (7.9.4).
-                        let to = usize::try_from(row as i32 + down).ok()?;
-                        let there = to >> 3 == row >> 3 && to < of.rows;
-                        there.then_some((to * columns, across, (kept.far, steps)))
-                    });
+            let mut from = 0;
+            while let Some(kept) = line.get(from) {
+                let first = from;
+                from += 1;
+                while line.get(from) == Some(kept) {
+                    from += 1;
                 }
-                let Some((line, across, there)) = leads else {
+                let Some((steps, by)) = ways[kept.to()] else {
                     continue;
                 };
-                // (Nor does it go farther to a side than into the next block of 64 x 64's near half.)
-                let to = column as i32 + across;
-                let near = (to - (column as i32 & !7) + 8) as u32 <= 23;
-                if near && (to as u32) < columns as u32 {
-                    self.all[line + to as usize] = there;
+                let [down, across] = projected(kept.far(), by).map(whole);
+                // None leaves its row of blocks of 64 x 64, nor does it go farther to a side than into
+                // the next of them (7.9.4).
+                let to = row as i32 + down;
+                if to >> 3 != row as i32 >> 3 || to >= of.rows as i32 {
+                    continue;
+                }
+                let out = &mut self.all[to as usize * columns..][..columns];
+                let (mut at, end) = (first as i32, from as i32);
+                while at < end {
+                    let block = at & !7;
+                    let next = end.min(block + 8);
+                    let least = (at + across).max(block - 8).max(0);
+                    let most = (next + across).min(block + 16).min(columns as i32);
+                    if least < most {
+                        out[least as usize..most as usize].fill((kept.far(), steps));
+                    }
+                    at = next;
                 }
             }
         }

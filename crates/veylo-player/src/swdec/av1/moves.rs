@@ -1,6 +1,7 @@
 //! Where blocks may have moved from: motions that others beside them have, or had in pictures before
 //! (sections 7.9 and 7.10), of which a block takes one or begins with it.
 
+use super::super::lanes::I16x8;
 use super::read::{Block, Reading};
 use super::sizes::{HIGH, WIDE};
 use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader};
@@ -550,17 +551,19 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
             _ => 2,
         };
     }
-    // No motion leads far out of the picture.
-    let limit = |v: i16, at: i32, long: i32, all: usize| {
+    // No motion leads far out of the picture. (All of them at once, those there are and others.)
+    let limits = |at: i32, long: i32, all: usize| {
         let border = 128 + long * 32;
-        let (least, most) = (-at * 32 - border, (all as i32 - long - at) * 32 + border);
-        i32::from(v).max(least).min(most) as i16
+        let short = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        [short(-at * 32 - border), short((all as i32 - long - at) * 32 + border)]
     };
-    for far in found.far[..many].iter_mut().flatten() {
-        *far = [
-            limit(far[0], row, high, of.rows),
-            limit(far[1], column, wide, of.columns),
-        ];
+    let (down, across) = (limits(row, high, of.rows), limits(column, wide, of.columns));
+    let turns = |a: i16, b: i16| I16x8::of([a, b, a, b, a, b, a, b]);
+    let (least, most) = (turns(down[0], across[0]), turns(down[1], across[1]));
+    for two in found.far.as_chunks_mut::<2>().0 {
+        let [[[a, b], [c, d]], [[e, f], [g, h]]] = *two;
+        let [a, b, c, d, e, f, g, h] = I16x8::of([a, b, c, d, e, f, g, h]).max(least).min(most).get();
+        *two = [[[a, b], [c, d]], [[e, f], [g, h]]];
     }
     (found.new, found.near) = match close {
         0 => (all.min(1), all),

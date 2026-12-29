@@ -1,7 +1,8 @@
 //! Small clips whose pictures are known (`clips/make.sh`), whole and damaged; and films that are named
 //! from outside (`VEYLO_AV1`), of which none is kept here.
 
-use super::told::{read, Others, Told};
+use super::told::{self, Others, Told};
+use crate::swdec::bands::Sample;
 use super::making::GIVEN_UP;
 use super::*;
 use crate::robust::Rng;
@@ -262,8 +263,11 @@ fn tiles_end_with_their_bits() {
                     sizes: from.each_ref().map(|from| from.as_ref().map_or([1; 2], |f| f.1)),
                 };
                 let each: Vec<&[u8]> = places.iter().map(|t| &data[t.clone()]).collect();
-                let mut columns = Vec::new();
-                read(&header, &sequence, &others, &each, &mut columns, &told);
+                let (mut columns, mut odds) = (Vec::new(), None);
+                let rules = told::begin(&header, &sequence, &others, &mut columns, &mut odds);
+                let each = each.into_iter().chain(std::iter::repeat(&[][..]));
+                columns.iter_mut().zip(each).for_each(|(tile, data)| tile.read(&rules, data));
+                told::end(&rules, &columns, &odds.unwrap(), &told);
                 tiles += columns.len();
                 wrong += columns.iter().filter(|c| !c.whole || !c.ended).count();
                 parser.finish_frame(&header);
