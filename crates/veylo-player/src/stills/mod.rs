@@ -98,7 +98,8 @@ impl KeyPictures {
             let rpu = rpu.and_then(|nal| self.dovi.parse(nal).ok());
             dovi = rpu.map(|rpu| Arc::new(rpu.reshape()));
         }
-        Ok(small::small(&yuv, width, color, dovi))
+        small::small(&yuv, width, color, dovi)
+            .ok_or_else(|| PlayerError::UnsupportedCodec("a still of nearly nothing".into()))
     }
     /// The key picture in a packet.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Yuv> {

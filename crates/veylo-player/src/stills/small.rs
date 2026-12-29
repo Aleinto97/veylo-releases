@@ -6,14 +6,18 @@ use super::Yuv;
 use crate::bitstream::PictureColor;
 use crate::{ChromaLocation, DoviReshape, PixelFormat, VideoFrame};
 
-/// The shown part of `yuv` at about `width` columns, each sample the average of a square.
+/// The shown part of `yuv` at about `width` columns, each sample the average of a square. `None` where
+/// not even two samples lie beside each other, or below.
 pub(super) fn small(
     yuv: &Yuv,
     width: usize,
     color: PictureColor,
     dovi: Option<Arc<DoviReshape>>,
-) -> VideoFrame {
+) -> Option<VideoFrame> {
     let [left, top, w, h] = yuv.crop;
+    if w.min(h) < 2 {
+        return None;
+    }
     let step = ((w + width / 2) / width.max(1)).max(1);
     // Whole pairs, for the chroma.
     let (cols, rows) = ((w / step / 2).max(1), (h / step / 2).max(1));
@@ -54,7 +58,7 @@ pub(super) fn small(
             put(&mut uv_plane, y * across + x * 2 + c, v);
         });
     }
-    VideoFrame {
+    Some(VideoFrame {
         width: across as u32,
         height: rows as u32 * 2,
         pts_secs: 0.0,
@@ -71,7 +75,7 @@ pub(super) fn small(
         uv_stride: stride as u32,
         chroma_location: ChromaLocation::Center,
         dovi,
-    }
+    })
 }
 
 /// A part of one plane, to be averaged in squares.
@@ -123,7 +127,7 @@ mod tests {
                 luma[(y + 4) * 16 + x + 2] = (400 + x / 2 * 4 + (x & 1) * 2) as u16;
             }
         }
-        let yuv = Yuv {
+        let mut yuv = Yuv {
             width: 16,
             height: 16,
             crop: [2, 4, 12, 8],
@@ -133,14 +137,20 @@ mod tests {
             stride: [16, 8, 8],
             color: ColorSignal::default(),
         };
-        let f = small(&yuv, 6, PictureColor::default(), None);
+        let f = small(&yuv, 6, PictureColor::default(), None).unwrap();
         assert_eq!((f.width, f.height, f.format), (6, 4, PixelFormat::P010));
         let at = |p: &[u8], i: usize| u16::from_le_bytes([p[i * 2], p[i * 2 + 1]]) >> 6;
         let row: Vec<u16> = (0..6).map(|x| at(&f.y_plane, 6 + x)).collect();
         assert_eq!(row, [401, 405, 409, 413, 417, 421]);
         assert_eq!((at(&f.uv_plane, 0), at(&f.uv_plane, 1)), (512, 600));
         // Larger than asked for by less than half: as it is.
-        let f = small(&yuv, 10, PictureColor::default(), None);
+        let f = small(&yuv, 10, PictureColor::default(), None).unwrap();
         assert_eq!((f.width, f.height), (12, 8));
+        // Down to the smallest there is.
+        for (w, h, there) in [(2, 2, true), (3, 5, true), (1, 8, false), (12, 1, false)] {
+            yuv.crop = [2, 4, w, h];
+            let f = small(&yuv, 10, PictureColor::default(), None);
+            assert_eq!(f.is_some(), there, "{w} x {h}");
+        }
     }
 }

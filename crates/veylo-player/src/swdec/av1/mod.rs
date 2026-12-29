@@ -419,9 +419,10 @@ impl Av1Decoder {
         };
         let making = Making::new(&frame, plan, &shelf, &stock, board, &self.stop);
         self.servants.give(self.number, Arc::new(making));
-        // (No more under way than may wait to be shown: more of them would be no faster.)
+        // (A picture that is shown may bring some with it that others are made from. To wait for these
+        // here would keep the ones that are whole from the screen.)
         let whole = Arc::clone(&frame) as Arc<dyn Whole>;
-        self.flight.begin(whole, self.ahead);
+        self.flight.begin(whole, self.ahead + 4);
         Ok(S::keep(frame))
     }
     /// How a picture is to be shown.
