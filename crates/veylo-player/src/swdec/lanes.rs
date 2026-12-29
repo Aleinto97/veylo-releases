@@ -97,11 +97,6 @@ impl I16x8 {
     pub fn down<const N: i32>(self) -> Self {
         Self(imp::down::<N>(self.0))
     }
-    /// The same by a number that is known only later.
-    #[inline(always)]
-    pub fn down_by(self, by: u32) -> Self {
-        Self(imp::down_by(self.0, by))
-    }
     /// Not below the first and not above the second.
     #[inline(always)]
     pub fn within(self, low: Self, high: Self) -> Self {
@@ -266,7 +261,6 @@ mod imp {
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
-        down_by(v: I16x8, by: u32) -> I16x8 = vshlq_s16(v, vdupq_n_s16(-(by as i16)));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             vbslq_s16(vreinterpretq_u16_s16(which), a, b);
         mix_low(a: I16x8, b: I16x8) -> I16x8 = vzip1q_s16(a, b);
@@ -386,7 +380,6 @@ mod imp {
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
-        down_by(v: I16x8, by: u32) -> I16x8 = _mm_sra_epi16(v, _mm_cvtsi32_si128(by as i32));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             _mm_or_si128(_mm_and_si128(which, a), _mm_andnot_si128(which, b));
         mix_low(a: I16x8, b: I16x8) -> I16x8 = _mm_unpacklo_epi16(a, b);
@@ -431,7 +424,8 @@ mod imp {
         };
         rounded_bytes<const N>(v: I16x8) -> [u8; 8] =
             bytes(_mm_srai_epi16::<N>(_mm_adds_epi16(v, _mm_set1_epi16(1 << (N - 1)))));
-        rounded(v: I16x8, by: u32) -> I16x8 = down_by(_mm_adds_epi16(v, all(1 << by >> 1)), by);
+        rounded(v: I16x8, by: u32) -> I16x8 =
+            _mm_sra_epi16(_mm_adds_epi16(v, all(1 << by >> 1)), _mm_cvtsi32_si128(by as i32));
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
             let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], __m128i>(v));
             // (Bytes compare as signed ones: both are moved for that.)
@@ -526,7 +520,6 @@ mod plain {
         less(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a < b));
         and(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a & b);
         abs(v: I16x8) -> I16x8 = v.map(i16::wrapping_abs);
-        down_by(v: I16x8, by: u32) -> I16x8 = v.map(|v| v >> by);
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 = {
             let (a, b) = (and(which, a), each(which, b, |w, b| !w & b));
             let mut out = [0; 8];
@@ -661,7 +654,6 @@ mod tests {
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
-            assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.bytes(), plain::bytes(a));
             assert_eq!(
                 I16x8::of_bytes(plain::bytes(a)).get(),

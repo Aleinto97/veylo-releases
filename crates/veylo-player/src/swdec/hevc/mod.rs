@@ -10,6 +10,7 @@ mod contexts;
 mod edges;
 mod inter;
 mod intra;
+pub(crate) mod key;
 mod motion;
 mod offsets;
 mod picture;
@@ -106,14 +107,27 @@ trait Engine: Send {
     /// Whether a picture has the sums its stream tells. Waits until it is whole.
     fn agrees(&self, number: u32, sums: &sums::Sums) -> Option<bool>;
 }
-fn engine_for(sps: &Sps) -> Box<dyn Engine> {
+/// Which [`Kind`] the pictures of a sequence are of.
+enum Size {
+    Eight,
+    Deep,
+    Deepest,
+}
+fn kind_of(sps: &Sps) -> Size {
     let depth = depth_of(sps);
     if sps.extended_precision_processing_flag || depth.iter().any(|depth| *depth > 12) {
-        Box::new(Pictures::<Deepest>::new(sps))
+        Size::Deepest
     } else if depth == [8; 2] {
-        Box::new(Pictures::<Eight>::new(sps))
+        Size::Eight
     } else {
-        Box::new(Pictures::<Deep>::new(sps))
+        Size::Deep
+    }
+}
+fn engine_for(sps: &Sps) -> Box<dyn Engine> {
+    match kind_of(sps) {
+        Size::Eight => Box::new(Pictures::<Eight>::new(sps)),
+        Size::Deep => Box::new(Pictures::<Deep>::new(sps)),
+        Size::Deepest => Box::new(Pictures::<Deepest>::new(sps)),
     }
 }
 struct Pictures<K: Kind> {
@@ -284,6 +298,23 @@ struct Set {
     layout: Arc<Layout>,
     factors: Option<Arc<Factors>>,
 }
+impl Set {
+    /// `raw`: the picture parameter set as it came.
+    fn new(raw: &[u8], sps: &Arc<Sps>) -> Result<Self> {
+        makes(sps)?;
+        let pps = Pps::parse(raw, sps)?;
+        let layout = Layout::new(sps, &pps).ok_or_else(|| decode_error("HEVC: tiles"))?;
+        let factors = sps
+            .scaling_list_enabled_flag
+            .then(|| Arc::new(Factors::new(&pps.scaling_list)));
+        Ok(Self {
+            sps: Arc::clone(sps),
+            pps: Arc::new(pps),
+            layout: Arc::new(layout),
+            factors,
+        })
+    }
+}
 /// The picture whose segments are coming in.
 struct Pending {
     set: Set,
@@ -422,18 +453,7 @@ impl HevcDecoder {
         let missing = || decode_error("HEVC: a slice without its parameter set");
         let raw = self.pps.get(&id).ok_or_else(missing)?;
         let sps = self.sps.get(&Pps::peek_ids(raw)?.1).ok_or_else(missing)?;
-        makes(sps)?;
-        let pps = Pps::parse(raw, sps)?;
-        let layout = Layout::new(sps, &pps).ok_or_else(|| decode_error("HEVC: tiles"))?;
-        let factors = sps
-            .scaling_list_enabled_flag
-            .then(|| Arc::new(Factors::new(&pps.scaling_list)));
-        let set = Set {
-            sps: Arc::clone(sps),
-            pps: Arc::new(pps),
-            layout: Arc::new(layout),
-            factors,
-        };
+        let set = Set::new(raw, sps)?;
         self.sets.insert(id, set.clone());
         Ok(set)
     }
