@@ -3,7 +3,8 @@
 //! decoder's, such as `ffmpeg -i FILE -map 0:v:0 -fps_mode passthrough -pix_fmt nv12 -f rawvideo -`,
 //! or with those of the library a system has (`library` as the last word). `planar` writes the two
 //! planes of chroma one after the other, as `vpxdec --i420` does, and pictures of a stream whose size
-//! changes each as large as it is. `sums` compares the pictures of an HEVC stream with the sums it
+//! changes each as large as it is. `fps=60` has the decoder work as for so many a second: for a film
+//! it keeps fewer pictures ahead. `sums` compares the pictures of an HEVC stream with the sums it
 //! brings of them itself.
 use std::io::Write;
 use veylo_player::swdec::{H264Decoder, HevcDecoder, LibavcodecDecoder, Vp9Decoder};
@@ -37,7 +38,10 @@ fn main() {
         return sums(file);
     }
     let mut demuxer = demux::open_source(file, &[]).expect("opens");
-    let track = demuxer.info().video.clone().expect("a picture");
+    let mut track = demuxer.info().video.clone().expect("a picture");
+    if let Some(fps) = words.iter().find_map(|w| w.strip_prefix("fps=")) {
+        track.fps = fps.parse().expect("a number");
+    }
     let mut decoder: Box<dyn VideoDecoder> = match track.codec {
         _ if library => Box::new(LibavcodecDecoder::new(&track).expect("a library")),
         VideoCodec::Hevc => Box::new(HevcDecoder::new(&track).expect("a stream we make")),

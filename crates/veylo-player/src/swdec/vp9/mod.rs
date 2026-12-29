@@ -2,9 +2,10 @@
 //! Specification", version 0.7): pictures of 8, 10 and 12 bits with chroma of any size, all four
 //! profiles.
 //!
-//! Every picture is made by one thread, several at a time. First it reads all of its bits: only one
-//! can do that at a time, for the odds of its symbols go by those of the picture before it. Then it
-//! makes the picture, and waits for the lines it needs of others ([`super::bands`]). Nothing here is
+//! Every picture is made by one thread, several at a time. First it reads all of its bits: that goes one
+//! picture after the other, for the odds of its symbols go by those of the picture before it, but
+//! whoever waits for his turn reads some of its tiles ([`super::threads::Relay`]). Then it makes the
+//! picture, and waits for the lines it needs of others ([`super::bands`]). Nothing here is
 //! `unsafe` but the call of what is made for one kind of processor, and whatever a damaged stream
 //! says, a picture always comes to its end.
 
@@ -24,20 +25,19 @@ mod transform;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
 use super::bands::{Frame, Sample, Shelf};
 use super::decode_error;
 use super::reel::{ahead, threads, Flight, Looks, Reel, Whole};
-use super::threads::{Room, Workers};
+use super::threads::{Relay, Room, Workers};
 use crate::bitstream::vp9::{
     split_vp9_superframe, Vp9ColorConfig, Vp9FrameHeader, Vp9Parser, Vp9RefPool, Vp9RefSlot,
 };
 use crate::bitstream::PictureColor;
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
 use edges::Smoothed;
-use picture::{make, shape_of, Own, Plan, Reference, Turn};
+use picture::{make, shape_of, Own, Plan, Reference};
 use read::Reader;
 
 /// The largest picture in samples: as large as those of films made to be looked around in, or as any
@@ -112,8 +112,9 @@ pub struct Vp9Decoder {
     slots: [Option<Slot>; 8],
     /// The last one that was made.
     last: Option<Kept>,
-    /// Who reads the next picture gets it from here.
-    turn: Receiver<Box<Reader>>,
+    /// Pictures are read one after the other, so many until now.
+    relay: Arc<Relay<Box<Reader>>>,
+    turns: u64,
     small: Arc<Shelf<u8>>,
     deep: Arc<Shelf<u16>>,
     // (Before the threads, so that they are told to stop before they are waited for.)
@@ -141,7 +142,8 @@ impl Vp9Decoder {
             pool: Vp9RefPool::new(),
             slots: Default::default(),
             last: None,
-            turn: first_turn(),
+            relay: Arc::default(),
+            turns: 0,
             small: Arc::default(),
             deep: Arc::default(),
             stop: Arc::default(),
@@ -262,15 +264,12 @@ impl Vp9Decoder {
         let depth = u32::from(header.color.bit_depth);
         let plan = Plan {
             header,
-            data: data.to_vec(),
+            data: Arc::new(data.to_vec()),
             references,
             spare: self.last.as_ref().and_then(S::kept_in).cloned(),
         };
-        let (next, theirs) = channel();
-        let turn = Turn {
-            mine: std::mem::replace(&mut self.turn, theirs),
-            next,
-        };
+        let turn = self.relay.turn(self.turns);
+        self.turns += 1;
         let (own, stop) = (Arc::clone(&frame), Arc::clone(&self.stop));
         self.workers.give(Box::new(move |room: &mut Room| {
             let promise = Promise(&*own, depth);
@@ -305,18 +304,13 @@ impl Vp9Decoder {
         self.pool.clear();
         self.slots = Default::default();
         self.last = None;
-        self.turn = first_turn();
+        (self.relay, self.turns) = (Arc::default(), 0);
         self.reel.clear();
     }
 }
 fn unsupported(what: &str) -> PlayerError {
     PlayerError::UnsupportedCodec(format!("VP9 {what}"))
 }
-/// Whoever reads the first picture begins with nothing.
-fn first_turn() -> Receiver<Box<Reader>> {
-    channel().1
-}
-
 impl VideoDecoder for Vp9Decoder {
     fn name(&self) -> &str {
         "sw-vp9 (veylo)"

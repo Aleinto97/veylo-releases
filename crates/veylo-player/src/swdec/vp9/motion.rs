@@ -59,7 +59,7 @@ impl Reading<'_> {
         if still && small {
             return Err(Damaged);
         }
-        let ctx = self.around(tile, b);
+        let ctx = self.around(b);
         let mut mode = STILL;
         if !still && !small {
             mode = self.inter_mode(&mut tile.bools, ctx);
@@ -118,7 +118,7 @@ impl Reading<'_> {
         };
         if both {
             let ctx = self.around_other(beside);
-            let which = usize::from(bools.read(self.odds.both_ref[ctx]));
+            let which = bools.bit(self.odds.both_ref[ctx]);
             self.counts.both_ref[ctx][which] += 1;
             let mut refs = [self.fixed; 2];
             refs[self.varies()] = self.other[which];
@@ -131,9 +131,9 @@ impl Reading<'_> {
             return [1, 0];
         }
         let ctx = around_second(beside);
-        let third = bools.read(self.odds.reference[ctx][1]);
-        self.counts.reference[ctx][1][usize::from(third)] += 1;
-        [2 + u8::from(third), 0]
+        let third = bools.bit(self.odds.reference[ctx][1]);
+        self.counts.reference[ctx][1][third] += 1;
+        [2 + third as u8, 0]
     }
     /// Which one of two pictures is the one that is not always the same.
     fn varies(&self) -> usize {
@@ -227,7 +227,12 @@ impl Reading<'_> {
         let mut out = from.map(i32::from);
         for (i, v) in out.iter_mut().enumerate() {
             if joint & (2 >> i) != 0 {
-                *v += way(bools, &self.odds.ways[i], &mut self.counts.ways[i], fine);
+                *v += way(
+                    bools,
+                    &self.rules.odds.ways[i],
+                    &mut self.counts.ways[i],
+                    fine,
+                );
             }
             if !(-(1 << 14) + 1..(1 << 14) - 1).contains(v) {
                 return Err(Damaged);
@@ -237,23 +242,21 @@ impl Reading<'_> {
     }
 
     /// What the modes of the two blocks next to one say of its own.
-    fn around(&self, tile: &Tile, b: &Block) -> usize {
+    fn around(&self, b: &Block) -> usize {
         let places = &PLACES[usize::from(b.size)];
-        let modes = places[..2]
-            .iter()
-            .filter_map(|place| self.moved(tile, b, *place));
+        let modes = places[..2].iter().filter_map(|place| self.moved(b, *place));
         let sum: u8 = modes.map(|m| COUNTER[usize::from(m.mode)]).sum();
         usize::from(CONTEXT[usize::from(sum)])
     }
     /// The block so many rows and columns from this one, if it may be asked.
     #[inline(always)]
-    fn moved(&self, tile: &Tile, b: &Block, [down, across]: [i8; 2]) -> Option<&Moved> {
+    fn moved(&self, b: &Block, [down, across]: [i8; 2]) -> Option<&Moved> {
         let row = usize::from(b.row).checked_add_signed(isize::from(down))?;
         let column = usize::from(b.column).checked_add_signed(isize::from(across))?;
-        if row >= self.rows || column < tile.first || column >= tile.end {
+        if row >= self.rows || column < self.first || column >= self.end {
             return None;
         }
-        self.moves.get(row * self.columns + column)
+        self.moves.get(self.at(row, column))
     }
     /// The most likely motions of a block from `picture`, the first `many` of two: as others from the
     /// same one, near ones first, then as others from other ones.
@@ -280,11 +283,9 @@ impl Reading<'_> {
     ) {
         let (row, column) = (usize::from(b.row), usize::from(b.column));
         let places = &PLACES[usize::from(b.size)];
-        let before = self
-            .earlier
-            .then(|| &self.last[row * self.columns + column]);
+        let before = self.earlier.as_ref().and_then(|last| last.at(row, column));
         for (i, place) in places.iter().enumerate() {
-            let Some(m) = self.moved(tile, b, *place) else {
+            let Some(m) = self.moved(b, *place) else {
                 continue;
             };
             let which = match m.refs {
@@ -295,7 +296,7 @@ impl Reading<'_> {
             // (Next to a quarter there is a quarter.)
             found.add(match quarter {
                 Some(quarter) if i < 2 && m.small && place[1] == 0 && quarter & 1 == 0 => {
-                    self.above.far[column][which]
+                    self.above.far[column - self.first][which]
                 }
                 Some(quarter) if i < 2 && m.small && place[1] != 0 && quarter < 2 => {
                     tile.left.far[row & 7][which]
@@ -312,9 +313,7 @@ impl Reading<'_> {
             }
         }
         let bias = |of: u8| self.header.ref_frame_sign_bias[usize::from(of) - 1];
-        let others = places
-            .iter()
-            .filter_map(|place| self.moved(tile, b, *place));
+        let others = places.iter().filter_map(|place| self.moved(b, *place));
         for m in others.chain(before) {
             if found.many >= many {
                 return;
@@ -386,18 +385,18 @@ impl Reading<'_> {
 
 /// One of the two directions of a motion.
 fn way(bools: &mut Bools, odds: &Way, counts: &mut WayCounts, fine: bool) -> i32 {
-    let back = bools.read(odds.sign);
-    counts.sign[usize::from(back)] += 1;
+    let back = bools.bit(odds.sign);
+    counts.sign[back] += 1;
     let class = symbol(bools, &CLASSES, &odds.class);
     counts.class[class] += 1;
     // (A step that is too fine to be told is one.)
     let last = |odds: u8, counts: &mut [u32; 2], bools: &mut Bools| {
-        let one = usize::from(!fine || bools.read(odds));
+        let one = if fine { bools.bit(odds) } else { 1 };
         counts[one] += 1;
         one
     };
     let far = if class == 0 {
-        let whole = usize::from(bools.read(odds.class0));
+        let whole = bools.bit(odds.class0);
         counts.class0[whole] += 1;
         let part = symbol(bools, &QUARTERS, &odds.class0_part[whole]);
         counts.class0_part[whole][part] += 1;
@@ -405,7 +404,7 @@ fn way(bools: &mut Bools, odds: &Way, counts: &mut WayCounts, fine: bool) -> i32
     } else {
         let mut whole = 0;
         for i in 0..class {
-            let one = usize::from(bools.read(odds.bits[i]));
+            let one = bools.bit(odds.bits[i]);
             counts.bits[i][one] += 1;
             whole |= one << i;
         }
@@ -415,7 +414,7 @@ fn way(bools: &mut Bools, odds: &Way, counts: &mut WayCounts, fine: bool) -> i32
         (2 << (class + 2)) + (whole << 3 | part << 1 | fine)
     };
     let far = far as i32 + 1;
-    if back {
+    if back == 1 {
         -far
     } else {
         far

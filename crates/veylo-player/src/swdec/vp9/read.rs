@@ -1,6 +1,10 @@
 //! What a picture says: its blocks and their coefficients, all of it before anything is made, for the
 //! next picture's odds depend on every symbol of this one (sections 6.4, 6.5 and 9.3).
 
+use std::ops::{Deref, Range};
+use std::sync::Arc;
+
+use super::super::threads::Turn;
 use super::boolean::Bools;
 use super::odds::*;
 use super::scan::*;
@@ -60,8 +64,6 @@ pub(super) struct Block {
 /// The blocks of a tile in one row of blocks of 64 x 64.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Part {
-    /// The first column of the tile.
-    pub first: usize,
     pub blocks: Vec<Block>,
     /// For each transform of those that are not empty and lie in the picture: how many of its
     /// coefficients are not zero, and of what kind it is, in the upper two bits.
@@ -100,7 +102,7 @@ impl Coefficients {
     }
 }
 
-/// What is known of the blocks above, by column of the picture.
+/// What is known of the blocks above, by column of the tile.
 #[derive(Default)]
 pub(super) struct Above {
     /// By blocks of 8 x 8.
@@ -124,29 +126,43 @@ pub(super) struct Left {
     filled: [[u8; 16]; 3],
 }
 
+/// How the blocks of a picture moved, by columns of tiles: from which column of the picture on, how many
+/// there are, and the blocks of 8 x 8 row by row.
+#[derive(Default)]
+pub(super) struct Moves {
+    tiles: Vec<(usize, usize, Vec<Moved>)>,
+    /// In which of them each eighth column lies.
+    of: Vec<u8>,
+}
+impl Moves {
+    #[inline(always)]
+    pub fn at(&self, row: usize, column: usize) -> Option<&Moved> {
+        let (first, wide, moves) = self.tiles.get(usize::from(*self.of.get(column / 8)?))?;
+        moves.get(row * wide + column - first)
+    }
+}
+
 /// What stays from one picture to the next.
 #[derive(Default)]
 pub(super) struct Reader {
     /// Odds that were kept for later pictures.
     kept: [Odds; 4],
     /// How the blocks of the last picture moved, and that one's size.
-    last: Vec<Moved>,
+    last: Arc<Moves>,
     last_size: [u32; 2],
     last_shown: bool,
     last_was_key: bool,
     /// Which segment each block of 8 x 8 is of.
-    segments: Vec<u8>,
-    above: Above,
-    moves: Vec<Moved>,
-    new_segments: Vec<u8>,
+    segments: Arc<Vec<u8>>,
+    /// Room for motions that nobody needs any more.
+    room: Vec<Vec<Moved>>,
 }
 
-/// One picture being read.
-pub(super) struct Reading<'a> {
-    pub header: &'a Vp9FrameHeader,
+/// What all tiles of a picture go by.
+pub(super) struct Rules {
+    pub header: Vp9FrameHeader,
     pub odds: Odds,
     likely: Box<[[[Likely; 2]; 2]; 4]>,
-    pub counts: Counts,
     tx_mode: u8,
     /// The filter for samples between others (4: each block says its own).
     pub filter: u8,
@@ -163,38 +179,82 @@ pub(super) struct Reading<'a> {
     depth: u32,
     lossless: bool,
     intra: bool,
-    /// The last picture's motion counts.
-    pub earlier: bool,
+    /// The last picture's motions, if they count.
+    pub earlier: Option<Arc<Moves>>,
+    segments: Arc<Vec<u8>>,
+    data: Arc<Vec<u8>>,
+    /// The bytes of each tile, row by row, as far as they are there.
+    tiles: Vec<Range<usize>>,
+}
+
+/// The tiles below each other in some columns of a picture: they have nothing to do with those beside
+/// them, and so they can be read at the same time.
+#[derive(Default)]
+pub(super) struct Column {
+    number: usize,
+    /// Its columns of blocks of 8 x 8.
+    pub first: usize,
+    end: usize,
+    above: Above,
+    moves: Vec<Moved>,
+    segments: Vec<u8>,
+    counts: Counts,
+    energy: Energy,
+    /// Its rows of blocks of 64 x 64.
+    pub parts: Vec<Part>,
+    whole: bool,
+}
+/// How large the coefficients of a transform were, by their places.
+struct Energy(Box<[u8; 1024]>);
+impl Default for Energy {
+    fn default() -> Self {
+        Self(Box::new([0; 1024]))
+    }
+}
+
+/// Some columns being read.
+pub(super) struct Reading<'a> {
+    pub rules: &'a Rules,
+    pub first: usize,
+    pub end: usize,
     pub above: &'a mut Above,
     pub moves: &'a mut [Moved],
-    pub last: &'a [Moved],
-    segments: &'a [u8],
-    new_segments: &'a mut [u8],
-    energy: Box<[u8; 1024]>,
+    segments_now: &'a mut [u8],
+    pub counts: &'a mut Counts,
+    energy: &'a mut [u8; 1024],
+}
+impl Deref for Reading<'_> {
+    type Target = Rules;
+    fn deref(&self) -> &Rules {
+        self.rules
+    }
 }
 /// A tile being read.
 pub(super) struct Tile<'a> {
     pub bools: Bools<'a>,
     pub left: Left,
-    /// Its columns.
-    pub first: usize,
-    pub end: usize,
 }
 /// Nothing sensible.
 pub(super) struct Damaged;
 pub(super) type Done<T = ()> = Result<T, Damaged>;
 
 impl Reader {
-    /// Reads a picture whose header is known: `parts` are its rows of blocks of 64 x 64, one after the
-    /// other, each with its tiles. `false` if it breaks off somewhere.
-    pub fn read(&mut self, header: &Vp9FrameHeader, data: &[u8], parts: &mut Vec<Part>) -> bool {
+    /// Reads a picture whose header is known into `columns`, one for each column of tiles. `false` if
+    /// it breaks off somewhere. Those who wait for their `turn` help.
+    pub fn read(
+        &mut self,
+        header: &Vp9FrameHeader,
+        data: &Arc<Vec<u8>>,
+        columns: &mut Vec<Box<Column>>,
+        turn: &Turn<Box<Self>>,
+    ) -> bool {
         let size = [header.width, header.height];
-        let [columns, rows] = size.map(|v| v.div_ceil(8) as usize);
-        let side_by_side = 1 << header.tile_cols_log2;
-        parts.iter_mut().for_each(Part::clear);
-        parts.resize_with(rows.div_ceil(8) * side_by_side, Part::default);
-        for (i, part) in parts.iter_mut().enumerate() {
-            part.first = tile_at(i % side_by_side, columns, header.tile_cols_log2);
+        let [wide, high] = size.map(|v| v.div_ceil(8) as usize);
+        columns.resize_with(1 << header.tile_cols_log2, Box::default);
+        for (i, column) in columns.iter_mut().enumerate() {
+            let [first, end] = [i, i + 1].map(|i| tile_at(i, wide, header.tile_cols_log2));
+            let moves = self.room.pop().unwrap_or_default();
+            column.begin(i, first..end, high, moves);
         }
         let intra = header.is_intra();
         let grown = self.last_size != size;
@@ -210,37 +270,116 @@ impl Reader {
                     *kept = Odds::default();
                 }
             }
-            self.segments.clear();
         }
-        if grown {
-            self.segments.clear();
+        if intra || header.error_resilient_mode || grown {
+            self.segments = Arc::new(vec![0; high * wide]);
         }
-        self.segments.resize(rows * columns, 0);
-        self.new_segments.clear();
-        self.new_segments.resize(rows * columns, 0);
-        std::mem::swap(&mut self.moves, &mut self.last);
-        self.moves.clear();
-        self.moves.resize(rows * columns, Moved::default());
         let earlier = !grown && self.last_shown && !header.error_resilient_mode && !intra;
         let after_key = self.last_was_key;
         (self.last_size, self.last_shown) = (size, header.show_frame);
         self.last_was_key = header.is_keyframe();
-
-        let start = header.uncompressed_header_size;
-        let split = start + usize::from(header.header_size_in_bytes);
-        let (Some(first), Some(tiles)) = (data.get(start..split), data.get(split..)) else {
-            return false;
-        };
         let index = usize::from(header.frame_context_idx);
-        let mut odds = self.kept[index].clone();
-        let Some(mut bools) = Bools::new(first) else {
+        let earlier = earlier.then(|| Arc::clone(&self.last));
+        let segments = Arc::clone(&self.segments);
+        let Some(rules) = Rules::new(header, data, self.kept[index].clone(), earlier, segments)
+        else {
             return false;
         };
-        let (tx_mode, both) = odds.read(&mut bools, header);
-        if bools.overrun() {
+        let rules = Arc::new(rules);
+        // (A short one is read before anybody else has come.)
+        let read = {
+            let rules = Arc::clone(&rules);
+            move |column: &mut Box<Column>| column.read(&rules)
+        };
+        if data.len() < 2_000 {
+            columns.iter_mut().for_each(read);
+        } else {
+            let all = columns.len();
+            *columns = turn.together(std::mem::take(columns), read);
+            if columns.len() < all {
+                // (One went down with whoever read it.)
+                return false;
+            }
+        }
+
+        // What the next picture goes by.
+        let mut moves = Moves::default();
+        for (i, column) in columns.iter_mut().enumerate() {
+            let wide = column.end - column.first;
+            moves.of.resize(column.end.div_ceil(8), i as u8);
+            let own = std::mem::take(&mut column.moves);
+            moves.tiles.push((column.first, wide, own));
+        }
+        let whole = columns.iter().all(|column| column.whole);
+        let (tx_mode, mut odds) = (rules.tx_mode, rules.odds.clone());
+        drop(rules);
+        if let Ok(old) = Arc::try_unwrap(std::mem::replace(&mut self.last, Arc::new(moves))) {
+            let old = old.tiles.into_iter().map(|(_, _, moves)| moves);
+            self.room.extend(old);
+            self.room.truncate(64);
+        }
+        if !whole {
             return false;
         }
-        self.above.clear(columns);
+        if !header.error_resilient_mode && !header.frame_parallel_decoding_mode {
+            let before = &self.kept[index];
+            let (first, others) = columns.split_at_mut(1);
+            let counts = &mut first[0].counts;
+            others.iter().for_each(|other| counts.add(&other.counts));
+            odds.learn_coefficients(before, counts, after_key && !intra);
+            if !intra {
+                odds.learn(before, counts, header, tx_mode);
+            }
+        }
+        if header.refresh_frame_context {
+            self.kept[index] = odds;
+        }
+        if header.segmentation.enabled && header.segmentation.update_map {
+            let mut segments = Vec::with_capacity(high * wide);
+            for row in 0..high {
+                for column in columns.iter() {
+                    let wide = column.end - column.first;
+                    segments.extend(&column.segments[row * wide..][..wide]);
+                }
+            }
+            self.segments = Arc::new(segments);
+        }
+        true
+    }
+}
+impl Rules {
+    fn new(
+        header: &Vp9FrameHeader,
+        data: &Arc<Vec<u8>>,
+        mut odds: Odds,
+        earlier: Option<Arc<Moves>>,
+        segments: Arc<Vec<u8>>,
+    ) -> Option<Self> {
+        let start = header.uncompressed_header_size;
+        let split = start + usize::from(header.header_size_in_bytes);
+        let mut bools = Bools::new(data.get(start..split)?)?;
+        let (tx_mode, both) = odds.read(&mut bools, header);
+        if bools.overrun() {
+            return None;
+        }
+        // Each tile is preceded by its length, but for the last one.
+        let all = 1usize << (header.tile_cols_log2 + header.tile_rows_log2);
+        let mut tiles = Vec::with_capacity(all);
+        let mut at = split;
+        for i in 0..all {
+            let mut long = data.len() - at;
+            if i + 1 < all {
+                let Some(bytes) = data[at..].first_chunk() else {
+                    break;
+                };
+                (at, long) = (at + 4, u32::from_be_bytes(*bytes) as usize);
+            }
+            if long > data.len() - at {
+                break;
+            }
+            tiles.push(at..at + long);
+            at += long;
+        }
         let bias = header.ref_frame_sign_bias;
         let (fixed, other) = if bias[0] == bias[1] {
             (3, [1, 2])
@@ -249,18 +388,17 @@ impl Reader {
         } else {
             (1, [2, 3])
         };
-        let mut it = Reading {
-            header,
+        Some(Self {
+            header: header.clone(),
             likely: odds.likely(),
             odds,
-            counts: Counts::default(),
             tx_mode,
             filter: header.interpolation_filter.libvpx_value() as u8,
             both,
             fixed,
             other,
-            rows,
-            columns,
+            rows: header.height.div_ceil(8) as usize,
+            columns: header.width.div_ceil(8) as usize,
             halved: [
                 usize::from(header.color.subsampling_x),
                 usize::from(header.color.subsampling_y),
@@ -272,35 +410,43 @@ impl Reader {
             levels: std::array::from_fn(|segment| header.segment_filter_levels(segment)),
             depth: u32::from(header.color.bit_depth),
             lossless: header.lossless(),
-            intra,
+            intra: header.is_intra(),
             earlier,
+            segments,
+            data: Arc::clone(data),
+            tiles,
+        })
+    }
+}
+impl Column {
+    /// Makes ready for some columns of a picture with so many rows. (What there is room for stays; and
+    /// what lies there from another picture is not asked for before it is written.)
+    fn begin(&mut self, number: usize, columns: Range<usize>, rows: usize, moves: Vec<Moved>) {
+        let wide = columns.len();
+        self.number = number;
+        (self.first, self.end) = (columns.start, columns.end);
+        self.above.clear(wide);
+        self.moves = moves;
+        self.moves.resize(rows * wide, Moved::default());
+        self.segments.clear();
+        self.segments.resize(rows * wide, 0);
+        self.counts.clear();
+        self.parts.iter_mut().for_each(Part::clear);
+        self.parts.resize_with(rows.div_ceil(8), Part::default);
+        self.whole = false;
+    }
+    fn read(&mut self, rules: &Rules) {
+        let mut reading = Reading {
+            rules,
+            first: self.first,
+            end: self.end,
             above: &mut self.above,
             moves: &mut self.moves,
-            last: &self.last,
-            segments: &self.segments,
-            new_segments: &mut self.new_segments,
-            energy: Box::new([0; 1024]),
+            segments_now: &mut self.segments,
+            counts: &mut self.counts,
+            energy: &mut self.energy.0,
         };
-        if !it.tiles(tiles, parts) {
-            return false;
-        }
-        let Reading {
-            mut odds, counts, ..
-        } = it;
-        if !header.error_resilient_mode && !header.frame_parallel_decoding_mode {
-            let before = &self.kept[index];
-            odds.learn_coefficients(before, &counts, after_key && !intra);
-            if !intra {
-                odds.learn(before, &counts, header, tx_mode);
-            }
-        }
-        if header.refresh_frame_context {
-            self.kept[index] = odds;
-        }
-        if header.segmentation.enabled && header.segmentation.update_map {
-            std::mem::swap(&mut self.segments, &mut self.new_segments);
-        }
-        true
+        self.whole = reading.tiles(self.number, &mut self.parts).is_ok();
     }
 }
 impl Above {
@@ -328,54 +474,40 @@ fn tile_at(tile: usize, blocks: usize, log2: u8) -> usize {
     (((tile * large) >> log2) << 3).min(blocks)
 }
 
-impl<'a> Reading<'a> {
-    fn tiles(&mut self, mut data: &[u8], parts: &mut [Part]) -> bool {
+impl Reading<'_> {
+    /// The tiles below each other in column `number` of them.
+    fn tiles(&mut self, number: usize, parts: &mut [Part]) -> Done {
         let (across, down) = (self.header.tile_cols_log2, self.header.tile_rows_log2);
-        let (across_all, all) = (1usize << across, 1usize << (across + down));
-        for i in 0..all {
-            let long = if i + 1 == all {
-                data.len()
-            } else {
-                let Some((long, rest)) = data.split_first_chunk::<4>() else {
-                    return false;
-                };
-                data = rest;
-                u32::from_be_bytes(*long) as usize
-            };
-            let Some((own, rest)) = data.split_at_checked(long) else {
-                return false;
-            };
-            data = rest;
-            let (column, row) = (i % across_all, i >> across);
-            let Some(bools) = Bools::new(own) else {
-                return false;
-            };
-            let mut tile = Tile {
-                bools,
+        for tile in 0..1usize << down {
+            let bytes = self.rules.tiles.get((tile << across) + number);
+            let bytes = bytes.and_then(|bytes| self.rules.data.get(bytes.clone()));
+            let mut tile_now = Tile {
+                bools: bytes.and_then(Bools::new).ok_or(Damaged)?,
                 left: Left::default(),
-                first: tile_at(column, self.columns, across),
-                end: tile_at(column + 1, self.columns, across),
             };
-            let rows = [row, row + 1].map(|row| tile_at(row, self.rows, down));
+            let rows = [tile, tile + 1].map(|tile| tile_at(tile, self.rows, down));
             for row in (rows[0]..rows[1]).step_by(8) {
-                let part = &mut parts[row / 8 * across_all + column];
-                if self.row(&mut tile, row, part).is_err() {
-                    return false;
-                }
+                let part = parts.get_mut(row / 8).ok_or(Damaged)?;
+                self.row(&mut tile_now, row, part)?;
                 part.whole = true;
             }
         }
-        true
+        Ok(())
     }
     fn row(&mut self, tile: &mut Tile, row: usize, part: &mut Part) -> Done {
         tile.left = Left::default();
-        for column in (tile.first..tile.end).step_by(8) {
+        for column in (self.first..self.end).step_by(8) {
             self.divided(tile, part, (row, column), 12)?;
             if tile.bools.overrun() {
                 return Err(Damaged);
             }
         }
         Ok(())
+    }
+    /// The place of a block of 8 x 8 among those of the tile.
+    #[inline(always)]
+    pub fn at(&self, row: usize, column: usize) -> usize {
+        row * (self.end - self.first) + column - self.first
     }
 
     /// A block of 64 x 64, or a quarter of the next larger one, which may be divided.
@@ -395,12 +527,10 @@ impl<'a> Reading<'a> {
         // Whether the blocks above and to the left are narrower than this one.
         let log2 = wide.trailing_zeros() as usize;
         let bit = 8 >> log2;
-        let above = self.above.parts[column..column + wide]
-            .iter()
-            .any(|v| v & bit != 0);
-        let left = tile.left.parts[row & 7..][..wide]
-            .iter()
-            .any(|v| v & bit != 0);
+        let x = column - self.first;
+        // (The first one tells it: either all of them are, or none.)
+        let above = self.above.parts[x] & bit != 0;
+        let left = tile.left.parts[row & 7] & bit != 0;
         let ctx = log2 * 4 + 2 * usize::from(left) + usize::from(above);
         let odds = match self.intra {
             true => &KEY_PARTITION[ctx],
@@ -446,7 +576,7 @@ impl<'a> Reading<'a> {
         // (How many blocks of 4 x 4 the parts are wide and high, as a mask.)
         let narrow = |four: usize| 15u8 >> four.trailing_zeros();
         let (across, down) = fours(parts);
-        fill(&mut self.above.parts[column..], wide, narrow(across));
+        fill(&mut self.above.parts[x..], wide, narrow(across));
         fill(&mut tile.left.parts[row & 7..], wide, narrow(down));
         Ok(())
     }
@@ -460,12 +590,13 @@ impl<'a> Reading<'a> {
     ) -> Done {
         let of = usize::from(size);
         let (wide, high) = (usize::from(WIDE[of]), usize::from(HIGH[of]));
-        let there = [row > 0, column > tile.first];
+        let there = [row > 0, column > self.first];
         // (Of those that lie in the picture.)
         let (inside, below) = (wide.min(self.columns - column), high.min(self.rows - row));
-        let at = row * self.columns + column;
+        let (at, x) = (self.at(row, column), column - self.first);
+        let long = self.end - self.first;
         let (up, beside) = (
-            there[0].then(|| self.moves[at - self.columns]),
+            there[0].then(|| self.moves[at - long]),
             there[1].then(|| self.moves[at - 1]),
         );
         let mut b = Block {
@@ -478,7 +609,7 @@ impl<'a> Reading<'a> {
         let line = row & 7;
 
         let segment = self.segment(tile, (row, column), (wide, high), (inside, below));
-        let features = &self.header.segmentation;
+        let features = &self.rules.header.segmentation;
         let feature = |which: usize| {
             (features.enabled && features.feature_enabled[segment][which])
                 .then(|| features.feature_data[segment][which])
@@ -567,7 +698,7 @@ impl<'a> Reading<'a> {
             skip,
             small: size < EIGHT,
         };
-        for line in self.moves[at..].chunks_mut(self.columns).take(below) {
+        for line in self.moves[at..].chunks_mut(long).take(below) {
             if inside == wide {
                 fill(line, wide, moved);
             } else {
@@ -575,10 +706,10 @@ impl<'a> Reading<'a> {
             }
         }
         if self.intra {
-            self.above.modes[column..column + wide].fill([b.modes[2], b.modes[3]]);
+            self.above.modes[x..x + wide].fill([b.modes[2], b.modes[3]]);
             tile.left.modes[line..line + high].fill([b.modes[1], b.modes[3]]);
         } else if size < EIGHT {
-            self.above.far[column] = b.far[2];
+            self.above.far[x] = b.far[2];
             tile.left.far[line] = b.far[1];
         }
         b.empty = skip;
@@ -594,25 +725,25 @@ impl<'a> Reading<'a> {
         (wide, high): (usize, usize),
         (inside, below): (usize, usize),
     ) -> usize {
-        let segmentation = &self.header.segmentation;
+        let segmentation = &self.rules.header.segmentation;
         if !segmentation.enabled {
             return 0;
         }
-        let at = row * self.columns + column;
         let segment = if self.intra {
             match segmentation.update_map {
                 true => symbol(&mut tile.bools, &SEGMENTS, &segmentation.tree_probs),
                 false => 0,
             }
         } else {
-            let lines = (0..below).map(|y| &self.segments[at + y * self.columns..][..inside]);
+            let lines = self.segments[row * self.columns + column..].chunks(self.columns);
+            let lines = lines.take(below).map(|line| &line[..inside]);
             let before = usize::from(lines.flatten().copied().min().unwrap_or(0));
             let mut as_before = !segmentation.update_map;
             if segmentation.update_map && segmentation.temporal_update {
-                let line = row & 7;
-                let ctx = self.above.predicted[column] + tile.left.predicted[line];
+                let (line, x) = (row & 7, column - self.first);
+                let ctx = self.above.predicted[x] + tile.left.predicted[line];
                 as_before = tile.bools.read(segmentation.pred_probs[usize::from(ctx)]);
-                self.above.predicted[column..column + wide].fill(u8::from(as_before));
+                self.above.predicted[x..x + wide].fill(u8::from(as_before));
                 tile.left.predicted[line..line + high].fill(u8::from(as_before));
             }
             match as_before {
@@ -620,15 +751,16 @@ impl<'a> Reading<'a> {
                 false => symbol(&mut tile.bools, &SEGMENTS, &segmentation.tree_probs),
             }
         };
-        for y in 0..below {
-            self.new_segments[at + y * self.columns..][..inside].fill(segment as u8);
+        let (at, long) = (self.at(row, column), self.end - self.first);
+        for line in self.segments_now[at..].chunks_mut(long).take(below) {
+            line[..inside].fill(segment as u8);
         }
         segment
     }
 
     /// The modes of a block made from its own picture (6.4.6, 6.4.15).
     fn modes(&mut self, tile: &mut Tile, b: &mut Block, there: [bool; 2]) {
-        let (line, column) = (usize::from(b.row) & 7, usize::from(b.column));
+        let (line, column) = (usize::from(b.row) & 7, usize::from(b.column) - self.first);
         let (across, down) = fours(b.size);
         // (Of a larger block all quarters are alike.)
         let (across, down) = (across.min(2), down.min(2));
@@ -681,6 +813,7 @@ impl<'a> Reading<'a> {
         (row, column): (usize, usize),
         (wide, high): (usize, usize),
     ) {
+        let column = column - self.first;
         for c in 0..3 {
             let [x, y] = if c == 0 { [0; 2] } else { self.halved };
             fill(
@@ -730,31 +863,35 @@ impl<'a> Reading<'a> {
         quantiser: [u32; 2],
         orders: &[[Place; N]],
     ) -> bool {
+        let rules = self.rules;
         let of = usize::from(b.size.max(EIGHT));
         let (row, column) = (usize::from(b.row), usize::from(b.column));
         let (tx, chroma) = (SIDE.ilog2() as usize, usize::from(c > 0));
         let [half_x, half_y] = if c == 0 { [0; 2] } else { self.halved };
         // In blocks of 4 x 4 of the plane: where it begins, how large it is, and where the picture
         // ends.
-        let (x4, y4) = ((2 * column) >> half_x, (2 * (row & 7)) >> half_y);
+        let (x4, y4) = (
+            (2 * (column - self.first)) >> half_x,
+            (2 * (row & 7)) >> half_y,
+        );
         let (wide, high) = (
             (2 * usize::from(WIDE[of])) >> half_x,
             (2 * usize::from(HIGH[of])) >> half_y,
         );
-        let end_x = (((2 * self.columns) >> half_x) - x4).min(wide);
+        let end_x = ((2 * (self.columns - column)) >> half_x).min(wide);
         let end_y = (((2 * self.rows) >> half_y) - ((2 * row) >> half_y)).min(high);
         let above = &mut self.above.filled[c][x4..x4 + wide];
         let left = &mut tile.left.filled[c][y4..y4 + high];
         let tokens = Tokens {
-            odds: &self.likely[tx][chroma][usize::from(inter)],
+            odds: &rules.likely[tx][chroma][usize::from(inter)],
             quantiser,
-            depth: self.depth,
+            depth: rules.depth,
             half: tx == 3,
         };
         let counts = &mut self.counts.coefficients[tx][chroma][usize::from(inter)];
         // The transform goes by how a block is made from the picture itself.
         let one = match (c, tx) {
-            _ if inter || self.lossless => Some(0),
+            _ if inter || rules.lossless => Some(0),
             (0, 0) if b.size < EIGHT => None,
             (0, 0..=2) => Some(KIND[usize::from(b.modes[3])]),
             _ => Some(0),
@@ -775,7 +912,7 @@ impl<'a> Reading<'a> {
                     // (Both ways or neither: the usual order.)
                     let order = &orders[usize::from(kind) % 3 % orders.len()];
                     let out = part.coefficients.room();
-                    many = tokens.read(&mut tile.bools, order, ctx, counts, &mut self.energy, out);
+                    many = tokens.read(&mut tile.bools, order, ctx, counts, self.energy, out);
                     part.coefficients.many += many;
                 }
                 part.counts.push(many as u16 | u16::from(kind) << 14);
@@ -869,7 +1006,7 @@ impl Tokens<'_> {
                 if b.read(odds[0]) {
                     (b, value, strong) = self.larger(b, odds);
                 } else if b.read(odds[1]) {
-                    (value, strong) = (3 + u32::from(b.read(odds[2])), 3);
+                    (value, strong) = (3 + b.bit(odds[2]) as u32, 3);
                 } else {
                     (value, strong) = (2, 2);
                 }
@@ -879,7 +1016,7 @@ impl Tokens<'_> {
             if self.half {
                 value >>= 1;
             }
-            let minus = u32::from(b.read(128)).wrapping_neg();
+            let minus = (b.bit(128) as u32).wrapping_neg();
             out[many & 1023] = ((value ^ minus).wrapping_sub(minus)) << 10 | at as u32;
             many += 1;
             c += 1;
@@ -902,8 +1039,7 @@ impl Tokens<'_> {
     #[inline(never)]
     fn larger<'b>(&self, mut b: Bools<'b>, odds: &[u8; 8]) -> (Bools<'b>, u32, u8) {
         let rest = |b: &mut Bools, odds: &[u8]| {
-            odds.iter()
-                .fold(0, |v, odds| v << 1 | u32::from(b.read(*odds)))
+            odds.iter().fold(0, |v, odds| v << 1 | b.bit(*odds) as u32)
         };
         let (value, strong) = if !b.read(odds[3]) {
             match b.read(odds[4]) {

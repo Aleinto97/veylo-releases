@@ -86,9 +86,9 @@ pub(super) type CoefficientCounts = [[[Seen; 2]; 2]; 4];
 pub(super) type Seen = [[u32; 8]; 64];
 /// The odds of the coefficients of one kind of block, by the same places.
 pub(super) type Likely = [[u8; 4]; 64];
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Counts {
-    pub coefficients: Box<CoefficientCounts>,
+    pub coefficients: SomeCounts,
     pub skip: [[u32; 2]; 3],
     pub tx: [[[u32; 4]; 2]; 3],
     pub inter_mode: [[u32; 4]; 7],
@@ -104,23 +104,90 @@ pub(super) struct Counts {
     pub ways: [WayCounts; 2],
 }
 
-impl Default for Counts {
+/// (With a beginning of its own: the standard library has none for arrays that long.)
+#[derive(Clone, Debug)]
+pub(super) struct SomeCounts(Box<CoefficientCounts>);
+const NONE: Seen = [[0; 8]; 64];
+impl Default for SomeCounts {
     fn default() -> Self {
-        Self {
-            coefficients: Box::new([[[[[0; 8]; 64]; 2]; 2]; 4]),
-            skip: Default::default(),
-            tx: Default::default(),
-            inter_mode: Default::default(),
-            filter: Default::default(),
-            inter: Default::default(),
-            both: Default::default(),
-            reference: Default::default(),
-            both_ref: Default::default(),
-            mode: Default::default(),
-            chroma_mode: Default::default(),
-            partition: Default::default(),
-            joint: Default::default(),
-            ways: Default::default(),
+        Self(Box::new([[[NONE; 2]; 2]; 4]))
+    }
+}
+impl std::ops::Deref for SomeCounts {
+    type Target = CoefficientCounts;
+    fn deref(&self) -> &CoefficientCounts {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SomeCounts {
+    fn deref_mut(&mut self) -> &mut CoefficientCounts {
+        &mut self.0
+    }
+}
+
+impl Counts {
+    pub fn clear(&mut self) {
+        self.coefficients
+            .as_flattened_mut()
+            .as_flattened_mut()
+            .fill(NONE);
+        macro_rules! each {
+            ($($field:ident)+) => { $(self.$field = Default::default();)+ };
+        }
+        each! { skip tx inter_mode filter inter both reference both_ref mode chroma_mode partition }
+        each! { joint ways }
+    }
+    /// Those of another part of the same picture as well.
+    pub fn add(&mut self, other: &Self) {
+        let own = self.coefficients.iter_mut().flatten().flatten().flatten();
+        let more = other.coefficients.iter().flatten().flatten().flatten();
+        for (own, more) in own.flatten().zip(more.flatten()) {
+            *own += more;
+        }
+        macro_rules! each {
+            ($($field:ident: $($flat:ident)*;)+) => {$(
+                let own = self.$field.iter_mut()$(.$flat())*;
+                let more = other.$field.iter()$(.$flat())*;
+                own.zip(more).for_each(|(own, more)| *own += more);
+            )+};
+        }
+        each! {
+            skip: flatten;
+            tx: flatten flatten;
+            inter_mode: flatten;
+            filter: flatten;
+            inter: flatten;
+            both: flatten;
+            reference: flatten flatten;
+            both_ref: flatten;
+            mode: flatten;
+            chroma_mode: flatten;
+            partition: flatten;
+            joint: ;
+        }
+        for (own, more) in self.ways.iter_mut().zip(&other.ways) {
+            own.add(more);
+        }
+    }
+}
+impl WayCounts {
+    fn add(&mut self, other: &Self) {
+        macro_rules! each {
+            ($($field:ident: $($flat:ident)*;)+) => {$(
+                let own = self.$field.iter_mut()$(.$flat())*;
+                let more = other.$field.iter()$(.$flat())*;
+                own.zip(more).for_each(|(own, more)| *own += more);
+            )+};
+        }
+        each! {
+            sign: ;
+            class: ;
+            class0: ;
+            bits: flatten;
+            class0_part: flatten;
+            part: ;
+            class0_fine: ;
+            fine: ;
         }
     }
 }
@@ -179,7 +246,7 @@ pub(super) const QUARTERS: Tree<3> = [[is(0), 1], [is(1), 2], [is(2), is(3)]];
 pub(super) fn symbol<const N: usize>(bools: &mut Bools, tree: &Tree<N>, odds: &[u8; N]) -> usize {
     let mut at = 0;
     loop {
-        let next = tree[at][usize::from(bools.read(odds[at]))];
+        let next = tree[at][bools.bit(odds[at])];
         if next < 0 {
             return (-1 - next) as usize;
         }

@@ -73,9 +73,30 @@ impl<'a> Bools<'a> {
             false
         }
     }
+    /// The same as a number, without a jump: for what is no question, but a part of something. (A
+    /// processor guesses where a jump leads, and a symbol is what cannot be guessed.)
+    #[inline(always)]
+    pub fn bit(&mut self, odds: u8) -> usize {
+        if self.bits < 15 {
+            *self = self.filled();
+        }
+        let up = self.range.leading_zeros() - 24;
+        self.bits -= up;
+        self.value <<= up;
+        let odds = u32::from(odds);
+        let part = (((self.range * odds) << up) + (256 - odds)) >> 8;
+        let border = u64::from(part) << 56;
+        let yes = self.value >= border;
+        // (All ones for a yes.)
+        let all = u64::from(yes).wrapping_neg();
+        self.value -= border & all;
+        let rest = (self.range << up) - part;
+        self.range = part ^ ((part ^ rest) & all as u32);
+        usize::from(yes)
+    }
     /// A number of `bits` bits, each as likely as not.
     pub fn number(&mut self, bits: u32) -> u32 {
-        (0..bits).fold(0, |v, _| v << 1 | u32::from(self.read(128)))
+        (0..bits).fold(0, |v, _| v << 1 | self.bit(128) as u32)
     }
 }
 
@@ -134,7 +155,11 @@ mod tests {
             let data = written(&bools);
             let mut read = Bools::new(&data).expect("begins with a no");
             for (i, (yes, odds)) in bools.iter().enumerate() {
-                assert_eq!(read.read(*odds), *yes, "{i} of {long}");
+                let made = match i % 3 {
+                    0 => read.bit(*odds) == 1,
+                    _ => read.read(*odds),
+                };
+                assert_eq!(made, *yes, "{i} of {long}");
             }
             assert!(!read.overrun());
             for _ in 0..500 {

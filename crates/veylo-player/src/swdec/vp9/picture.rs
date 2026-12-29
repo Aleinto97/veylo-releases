@@ -2,14 +2,14 @@
 //! after the other, each smoothed as soon as it is whole and handed over with the next one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
+use super::super::threads::Turn;
 use super::edges::{Edges, Lines, Outline, Smooth, Smoothed};
 use super::inter::{self, From};
 use super::intra::{looks_right, predict, Around};
-use super::read::{fours, Block, Far, Part, Reader, EIGHT};
+use super::read::{fours, Block, Column, Far, Part, Reader, EIGHT};
 use super::tables::{HIGH, WIDE};
 use super::transform;
 use crate::bitstream::vp9::Vp9FrameHeader;
@@ -57,7 +57,7 @@ impl<S: Sample> Reference<S> {
 /// All that a picture is made from.
 pub(super) struct Plan<S: Sample> {
     pub header: Vp9FrameHeader,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     pub references: [Option<Reference<S>>; 3],
     /// What stands in for a part nobody can read.
     pub spare: Option<Arc<Frame<S, ()>>>,
@@ -65,7 +65,8 @@ pub(super) struct Plan<S: Sample> {
 
 /// What one thread needs for a picture, kept for the next one.
 pub(super) struct Own<S: Sample> {
-    parts: Vec<Part>,
+    /// What the bits say, for each column of tiles.
+    columns: Vec<Box<Column>>,
     /// The edges of the blocks of the row at hand, of luma and of chroma.
     edges: Vec<[Edges; 2]>,
     /// The lowest line of the row above, from before anything smoothed it, as the prediction inside
@@ -78,7 +79,7 @@ pub(super) struct Own<S: Sample> {
 impl<S: Sample> Default for Own<S> {
     fn default() -> Self {
         Self {
-            parts: Vec::new(),
+            columns: Vec::new(),
             edges: Vec::new(),
             above: Default::default(),
             around: Around::default(),
@@ -88,34 +89,27 @@ impl<S: Sample> Default for Own<S> {
     }
 }
 
-/// Who reads the bits, from one picture to the next: the odds of one go by all symbols of the one
-/// before it.
-pub(super) struct Turn {
-    pub mine: Receiver<Box<Reader>>,
-    pub next: Sender<Box<Reader>>,
-}
-
-/// Makes a picture. Says whether every block of it could be read.
+/// Makes a picture. Says whether every block of it could be read. `turn`: when its bits are read, for
+/// the odds of one go by all symbols of the one before it.
 pub(super) fn make<S: Smoothed>(
     frame: &Frame<S, ()>,
     plan: &Plan<S>,
-    turn: Turn,
+    turn: Turn<Box<Reader>>,
     own: &mut Own<S>,
     shelf: &Shelf<S>,
     stop: &AtomicBool,
 ) -> bool {
-    let Turn { mine, next } = turn;
     // (Whoever had it before gave it up: then this one begins anew.)
-    let mut reader = mine.recv().unwrap_or_default();
+    let mut reader = turn.wait().unwrap_or_default();
     let stopped = || stop.load(Ordering::Relaxed);
     if stopped() {
         return false;
     }
     let header = &plan.header;
-    let whole = reader.read(header, &plan.data, &mut own.parts);
-    let _ = next.send(reader);
+    let whole = reader.read(header, &plan.data, &mut own.columns, &turn);
+    turn.pass(reader);
     let Own {
-        parts,
+        columns: tiles,
         edges,
         above,
         around,
@@ -144,21 +138,25 @@ pub(super) fn make<S: Smoothed>(
         inter,
         sound: true,
     };
-    let across = 1 << header.tile_cols_log2;
     let mut before: Option<Band<S>> = None;
-    for (row, parts) in parts.chunks(across).enumerate() {
+    for row in 0..rows.div_ceil(8) {
         if stopped() {
             return false;
         }
         let mut now = shelf.take(shape);
         maker.row = row * 8;
-        if parts.iter().any(|part| !part.whole) {
+        let parts = || {
+            tiles
+                .iter()
+                .filter_map(|tile| Some((tile.first, tile.parts.get(row)?)))
+        };
+        if parts().count() == 0 || parts().any(|(_, part)| !part.whole) {
             borrow(plan.spare.as_deref(), &mut now, shape, row, depth);
         }
         edges.clear();
         edges.resize(columns.div_ceil(8), Default::default());
-        for part in parts {
-            maker.part(part, &mut now, edges);
+        for (first, part) in parts() {
+            maker.part(first, part, &mut now, edges);
         }
         for (c, above) in maker.above.iter_mut().enumerate() {
             let lines = 1 << shape.band(c);
@@ -228,8 +226,8 @@ struct Maker<'a, S: Sample> {
     sound: bool,
 }
 impl<S: Sample> Maker<'_, S> {
-    /// The blocks of a tile in the row at hand.
-    fn part(&mut self, part: &Part, now: &mut Band<S>, edges: &mut [[Edges; 2]]) {
+    /// The blocks of a tile, which begins at column `first`, in the row at hand.
+    fn part(&mut self, first: usize, part: &Part, now: &mut Band<S>, edges: &mut [[Edges; 2]]) {
         let (mut counts, mut coefficients) = (part.counts.iter(), part.coefficients.get());
         let mut next = || {
             let count = counts.next().copied().unwrap_or(0);
@@ -261,7 +259,7 @@ impl<S: Sample> Maker<'_, S> {
                 }
             }
             for (c, plane) in now.iter_mut().enumerate() {
-                self.rest(plane, c, b, column > part.first, &mut next);
+                self.rest(plane, c, b, column > first, &mut next);
             }
         }
     }
