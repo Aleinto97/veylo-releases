@@ -1,25 +1,30 @@
-//! Blocks taken from other pictures (8.5.2.3, 8.5.2.4): between their samples, and the mean of two.
+//! Blocks taken from other pictures, as VP8 and VP9 do it (8.5.2.3 and 8.5.2.4 of the latter, 18.3 of
+//! the former): between their samples, and the mean of two.
 //!
 //! A block is worked out in strips of 8, 16, 32 or 64 samples, whichever hold it: with a width known
 //! beforehand the processor takes many samples of a line at once. What lies to the right of a block
 //! may be written to, for nothing is there yet.
 
-use super::super::bands::{Frame, Lines, Sample};
+use super::bands::{Frame, Lines, Sample};
 #[cfg(any(
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 ))]
-use super::super::kit::Best;
-use super::super::kit::{put, Eights, Kit, Usual};
-use super::super::rows::{Rows, RowsMut};
-use super::tables::FILTERS;
+use super::kit::Best;
+use super::kit::{put, Eights, Kit, Usual};
+use super::rows::{Rows, RowsMut};
 
 /// The most lines, and samples to each, that are read for a block of 64 x 64. (Of the samples one
 /// more than are needed: so they are read by eights.)
 const MOST: usize = 64 + 8;
 
+/// For four filters the weights of the eight samples around each sixteenth of the way from one sample
+/// to the next.
+pub(super) type Filters = [[[i16; 8]; 16]; 4];
+
 /// Room to work in, kept from one block to the next.
 pub(super) struct Work<S: Sample> {
+    filters: &'static Filters,
     room: Room<S>,
     way: Way<S>,
 }
@@ -29,22 +34,23 @@ struct Room<S> {
     /// Lines already worked out across, of a block that needs both ways.
     half: [S; MOST * 64],
 }
-impl<S: Sample> Default for Work<S> {
-    fn default() -> Self {
+impl<S: Sample> Work<S> {
+    pub fn new(filters: &'static Filters) -> Self {
         Self {
+            filters,
             room: Room {
                 own: [S::default(); MOST * MOST],
                 half: [S::default(); MOST * 64],
             },
-            way: Way::default(),
+            way: Way::new(filters),
         }
     }
 }
 
 /// The weights of every filter for every sixteenth between two samples, as a processor wants them.
 type Weights<S, K> = [[<S as Sample>::Taps<K>; 16]; 4];
-fn weights<S: Sample, K: Kit>(kit: K) -> Box<Weights<S, K>> {
-    Box::new(FILTERS.map(|filter| filter.map(|by| S::taps(kit, &by))))
+fn weights<S: Sample, K: Kit>(kit: K, filters: &Filters) -> Box<Weights<S, K>> {
+    Box::new(filters.map(|filter| filter.map(|by| S::taps(kit, &by))))
 }
 /// The sums of lines, the way this processor makes them best.
 struct Way<S: Sample> {
@@ -55,15 +61,15 @@ struct Way<S: Sample> {
     ))]
     best: Option<(Best, Box<Weights<S, Best>>)>,
 }
-impl<S: Sample> Default for Way<S> {
-    fn default() -> Self {
+impl<S: Sample> Way<S> {
+    fn new(filters: &Filters) -> Self {
         Self {
-            usual: weights::<S, Usual>(Usual),
+            usual: weights::<S, Usual>(Usual, filters),
             #[cfg(any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little")
             ))]
-            best: Best::there().map(|kit| (kit, weights::<S, Best>(kit))),
+            best: Best::there().map(|kit| (kit, weights::<S, Best>(kit, filters))),
         }
     }
 }
@@ -267,7 +273,7 @@ impl<S: Sample> From<'_, S> {
     /// Works a block of plane `c` out.
     pub fn make(&self, work: &mut Work<S>, c: usize, mut to: To<S>) {
         if self.step != [16; 2] {
-            self.scaled(c, &mut work.room, &mut to);
+            self.scaled(c, work, &mut to);
             return;
         }
         let mut x = 0;
@@ -306,7 +312,7 @@ impl<S: Sample> From<'_, S> {
             (self.at[1] >> 4) - above,
         );
         let many = self.high + if above == 0 { 0 } else { 7 };
-        let Work { room, way } = work;
+        let Work { room, way, .. } = work;
         let own = &mut room.own;
         let lines = match (before, above) {
             (0, 0) => self.frame.lines::<W>(c, at, many, own),
@@ -326,8 +332,8 @@ impl<S: Sample> From<'_, S> {
     }
     /// From a picture of another size: each sample has a place of its own between those there. (One
     /// after the other: few films change their size, and those only for a moment.)
-    fn scaled(&self, c: usize, room: &mut Room<S>, to: &mut To<S>) {
-        let filters = &FILTERS[usize::from(self.filter) & 3];
+    fn scaled(&self, c: usize, work: &mut Work<S>, to: &mut To<S>) {
+        let filters = &work.filters[usize::from(self.filter) & 3];
         let sum = |of: &dyn Fn(usize) -> i32, by: &[i16; 8]| {
             let sum: i32 = (0..8).map(|k| of(k) * i32::from(by[k])).sum();
             S::of(((sum + 64) >> 7).clamp(0, to.top))
@@ -336,7 +342,7 @@ impl<S: Sample> From<'_, S> {
         let last = [shape.wide(c), shape.high(c)].map(|v| v as i32 - 1);
         let ([x, y], [step_x, step_y]) = (self.at, self.step);
         // The eight lines around the one at hand, by turns in the same places.
-        let half = &mut room.half;
+        let half = &mut work.room.half;
         let mut there = 0;
         for row in 0..self.high {
             let place = (y & 15) + step_y * row as i32;
@@ -368,10 +374,11 @@ mod tests {
     use super::*;
     use crate::robust::Rng;
     use crate::swdec::bands::{Shape, Shelf};
+    use crate::swdec::{vp8, vp9};
     use std::sync::Arc;
 
     /// Blocks are those of the standard's two sums, wherever they lie and whatever their size.
-    fn check<S: Sample>(depth: u32) {
+    fn check<S: Sample>(depth: u32, all: &'static Filters) {
         let mut rng = Rng(31);
         let shape = Shape {
             wide: 90,
@@ -394,7 +401,7 @@ mod tests {
             }
             frame.give(i, band);
         }
-        let mut work = Work::default();
+        let mut work = Work::new(all);
         let top = (1 << depth) - 1;
         for round in 0..900 {
             let c = rng.below(2);
@@ -428,7 +435,7 @@ mod tests {
                 second,
             };
             from.make(&mut work, c, to);
-            let filters = &FILTERS[usize::from(from.filter)];
+            let filters = &all[usize::from(from.filter)];
             let ([x, y], [sx, sy]) = (from.at, from.step);
             let round = |sum: i32| ((sum + 64) >> 7).clamp(0, top);
             let line = |r: i32, i: i32| {
@@ -458,8 +465,10 @@ mod tests {
     }
     #[test]
     fn blocks_are_the_two_sums_of_the_book() {
-        check::<u8>(8);
-        check::<u16>(10);
-        check::<u16>(12);
+        for depth in [10, 12] {
+            check::<u16>(depth, &vp9::tables::FILTERS);
+        }
+        check::<u8>(8, &vp9::tables::FILTERS);
+        check::<u8>(8, &vp8::tables::BETWEEN);
     }
 }

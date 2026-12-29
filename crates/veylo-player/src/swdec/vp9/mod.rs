@@ -9,9 +9,7 @@
 //! `unsafe` but the call of what is made for one kind of processor, and whatever a damaged stream
 //! says, a picture always comes to its end.
 
-mod boolean;
 mod edges;
-mod inter;
 mod intra;
 pub(crate) mod key;
 mod motion;
@@ -19,7 +17,7 @@ mod odds;
 mod picture;
 mod read;
 mod scan;
-mod tables;
+pub(super) mod tables;
 #[cfg(test)]
 mod tests;
 mod transform;

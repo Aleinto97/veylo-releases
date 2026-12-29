@@ -1,7 +1,7 @@
 //! How likely each symbol is: what a stream begins with, what a picture says of it (6.3), and what is
 //! learned from the symbols of the last one (8.4).
 
-use super::boolean::Bools;
+use super::super::boolean::Bools;
 use super::tables::*;
 use crate::bitstream::vp9::{Vp9FrameHeader, Vp9InterpolationFilter};
 

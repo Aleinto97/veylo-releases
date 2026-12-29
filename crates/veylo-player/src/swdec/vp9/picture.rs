@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::super::bands::{Band, Frame, Plane, Sample, Shape, Shelf};
+use super::super::between::{self, From};
 use super::super::threads::Turn;
 use super::edges::{Edges, Lines, Outline, Smooth, Smoothed};
-use super::inter::{self, From};
 use super::intra::{looks_right, predict, Around};
 use super::read::{fours, Block, Columns, Far, Part, Reader, Residue, EIGHT};
-use super::tables::{HIGH, WIDE};
+use super::tables::{FILTERS, HIGH, WIDE};
 use super::transform;
 use crate::bitstream::vp9::Vp9FrameHeader;
 
@@ -77,7 +77,7 @@ pub(super) struct Own<S: Sample> {
     above: [Vec<S>; 3],
     around: Around<S>,
     transform: Box<transform::Work>,
-    inter: Box<inter::Work<S>>,
+    inter: Box<between::Work<S>>,
 }
 impl<S: Sample> Default for Own<S> {
     fn default() -> Self {
@@ -87,7 +87,7 @@ impl<S: Sample> Default for Own<S> {
             above: Default::default(),
             around: Around::default(),
             transform: Box::default(),
-            inter: Box::default(),
+            inter: Box::new(between::Work::new(&FILTERS)),
         }
     }
 }
@@ -224,7 +224,7 @@ struct Maker<'a, S: Sample> {
     above: &'a mut [Vec<S>; 3],
     around: &'a mut Around<S>,
     transform: &'a mut transform::Work,
-    inter: &'a mut inter::Work<S>,
+    inter: &'a mut between::Work<S>,
     /// Nothing was asked for that is not there.
     sound: bool,
 }
@@ -512,7 +512,7 @@ impl<S: Sample> Maker<'_, S> {
             _ => [Some((1, u)), Some((2, v))],
         };
         for (c, plane) in planes.into_iter().flatten() {
-            let to = inter::To {
+            let to = between::To {
                 out: &mut plane[at..],
                 stride,
                 top,

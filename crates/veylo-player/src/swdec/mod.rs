@@ -17,6 +17,8 @@
 
 pub(crate) mod av1;
 mod bands;
+mod between;
+mod boolean;
 mod grain;
 pub(crate) mod h264;
 pub(crate) mod hevc;
@@ -28,6 +30,7 @@ mod reel;
 mod rows;
 mod smooth;
 mod threads;
+pub(crate) mod vp8;
 pub(crate) mod vp9;
 
 use libloading::Library;
@@ -42,6 +45,7 @@ pub use av1::Av1Decoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
+pub use vp8::Vp8Decoder;
 pub use vp9::Vp9Decoder;
 
 /// Create a software decoder for `track`.
@@ -56,6 +60,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::Hevc => &[open_hevc],
         VideoCodec::Vp9 => &[open_vp9],
         VideoCodec::Av1 => &[open_av1],
+        VideoCodec::Unknown(_) if vp8::is_vp8(&track.codec) => &[open_vp8],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
@@ -118,6 +123,10 @@ fn open_hevc(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_vp9(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Vp9Decoder::new(track)?))
+}
+
+fn open_vp8(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Vp8Decoder::new(track)?))
 }
 
 fn open_av1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

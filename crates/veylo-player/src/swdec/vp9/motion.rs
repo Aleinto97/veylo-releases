@@ -1,7 +1,7 @@
 //! How a block is taken from other pictures: from which ones, how far it is moved, and what the blocks
 //! around it and the last picture say of that (6.4.16 to 6.5).
 
-use super::boolean::Bools;
+use super::super::boolean::Bools;
 use super::odds::*;
 use super::read::*;
 use super::tables::*;
