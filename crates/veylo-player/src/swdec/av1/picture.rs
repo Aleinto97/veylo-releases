@@ -10,7 +10,7 @@ use super::edges::{Edges, Outline, Smooth};
 use super::finish::Finish;
 use super::inter::{self, apart, filter_of, Between, From, Keep, Made, Put, Source, SIDE};
 use super::intra::{self, Around, How, Luma, FIRST};
-use super::mix::{self, by_distance, coarser, own_share, Mask, Onto};
+use super::mix::{self, by_distance, Mask, Onto};
 use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
 use super::ringing::Rung;
 use super::read::{Block, Column, Mix, Motion, Part, Rules, Transform, AS_LUMA, MEAN, SMOOTH};
@@ -147,7 +147,8 @@ struct Room<S> {
     transform: transform::Work,
     inter: inter::Work<S>,
     made: [Made; 2],
-    mask: Mask,
+    /// How two are mixed: that of the whole block, and what chroma has of it.
+    mask: [Mask; 2],
     /// Another prediction of the same block.
     other: [S; SIDE * SIDE],
 }
@@ -158,7 +159,7 @@ impl<S: Sample> Default for Room<S> {
             transform: transform::Work::default(),
             inter: inter::Work::default(),
             made: [[0; SIDE * SIDE]; 2],
-            mask: [0; SIDE * SIDE],
+            mask: [[0; SIDE * SIDE]; 2],
             other: [S::default(); SIDE * SIDE],
         }
     }
@@ -890,48 +891,49 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             }
         }
         let Room {
-            made, other, mask, ..
+            made,
+            other,
+            mask,
+            inter,
+            ..
         } = &mut *self.room;
         let mut onto = Onto {
             out: &mut self.window.planes[c][index..],
             stride,
             size,
             depth,
+            found: inter.found,
         };
-        let halved = spot.halved;
+        // A mask is made with luma; what chroma has of it, with the first of its planes.
+        let [whole, half] = mask;
+        let coarser = |half: &mut Mask, whole: &Mask| {
+            let size = [size[0] << spot.halved[0], size[1] << spot.halved[1]];
+            mix::coarser(half, whole, size, spot.halved);
+        };
         if let Some(mixed) = b.mixed {
             match mixed.wedge {
-                None => onto.mixed(other, own_share(mixed.mode, size)),
-                Some(which) => {
-                    if c == 0 {
-                        mix::wedge(mask, b.size, which, false);
-                    }
-                    onto.mixed(other, |x, y| coarser(mask, [x, y], halved));
-                }
+                None => mix::own_share(half, mixed.mode, size),
+                Some(which) if c == 0 => mix::wedge(whole, b.size, which, false),
+                Some(_) if c == 1 => coarser(half, whole),
+                Some(_) => {}
             }
+            let mask = if mixed.wedge.is_some() && c == 0 { whole } else { half };
+            onto.mixed(other, |y| &mask[y * apart(size[0])..]);
         } else if both {
+            let distance = |r: i8| self.rules.distances[r.max(0) as usize & 7];
             match b.mix {
-                Mix::Mean => onto.mean(made),
-                Mix::Distance => {
-                    let away = moved.refs.map(|r| self.rules.distances[r.max(0) as usize & 7]);
-                    onto.weighed(made, by_distance(away));
+                Mix::Mean => return onto.mean(made),
+                Mix::Distance => return onto.weighed(made, by_distance(moved.refs.map(distance))),
+                _ if c == 1 => coarser(half, whole),
+                Mix::Wedge(which, other) if c == 0 => mix::wedge(whole, b.size, which, other),
+                Mix::Difference(inverse) if c == 0 => {
+                    mix::difference(whole, made, size, depth, inverse);
                 }
-                Mix::Wedge(which, other) => {
-                    if c == 0 {
-                        mix::wedge(mask, b.size, which, other);
-                    }
-                    onto.masked(made, mask, halved);
-                }
-                Mix::Difference(inverse) => {
-                    if c == 0 {
-                        mix::difference(mask, made, size, depth, inverse);
-                    }
-                    onto.masked(made, mask, halved);
-                }
+                _ => {}
             }
+            onto.masked(made, if c == 0 { whole } else { half });
         }
     }
-    /// The blocks above and to the left go on into this one, less and less (7.11.3.9).
     fn overlapped(&mut self, tile: &Column, b: &Block, spot: &Spot) {
         let of = usize::from(b.size);
         let (row, column) = (usize::from(b.row), usize::from(b.column));
@@ -1018,6 +1020,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             stride: self.window.stride[c],
             size,
             depth,
+            found: self.room.inter.found,
         };
         onto.overlapped(&self.room.other, beside);
     }

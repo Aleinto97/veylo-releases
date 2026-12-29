@@ -3,84 +3,251 @@
 
 use std::sync::OnceLock;
 
-use super::inter::{apart, more_bits, Between, Made, SIDE};
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+use super::super::kit::Best;
+use super::super::kit::{go, Found, Kit, Usual};
+use super::super::rows::{Rows, RowsMut};
+use super::inter::{apart, more_bits, tiles, tiles_mut, Between, Made, SIDE};
 use super::read::{ACROSS, DOWN, SMOOTH};
 use super::sizes::{HIGH, WIDE};
 
-/// How much the first of two counts for each sample of luma, in parts of 64.
+/// How much the first of two counts for each sample of a block, in parts of 64. The lines follow each
+/// other as [`apart`] says.
 pub(super) type Mask = [u8; SIDE * SIDE];
 
 /// Where a block goes: from the first sample of `out` on, whose lines lie `stride` apart; how wide and
-/// how high it is; and the bits of a sample.
+/// how high it is; and the bits of a sample. What lies to its right may be written to.
 pub(super) struct Onto<'a, S> {
     pub out: &'a mut [S],
     pub stride: usize,
     pub size: [usize; 2],
     pub depth: u32,
+    pub found: Found,
+}
+/// How two blocks on their way are mixed.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    Half,
+    /// Weights that come to 16.
+    Weights([i16; 2]),
+    Mask(&'a Mask),
 }
 impl<S: Between> Onto<'_, S> {
-    /// Each line, with its number.
+    /// Calls a function for each strip of 8, 16, 32 or 64 samples, whichever hold the block.
     #[inline(always)]
-    fn lines(&mut self) -> impl Iterator<Item = (usize, &mut [S])> {
+    fn both(&mut self, made: &[Made; 2], by: By) {
         let [wide, high] = self.size;
-        let lines = self.out.chunks_mut(self.stride).take(high);
-        lines.map(move |line| &mut line[..wide]).enumerate()
-    }
-    fn top(&self) -> i32 {
-        (1 << self.depth) - 1
-    }
-    /// Both of a block on its way, the first times one number and the other times another, which come to
-    /// `2^down` together.
-    #[inline(always)]
-    fn sums(&mut self, made: &[Made; 2], down: u32, by: impl Fn(usize, usize) -> [i32; 2]) {
-        let down = down + more_bits(self.depth);
-        let more = (1 << down >> 1) + (S::MIDDLE << (down - more_bits(self.depth)));
-        let top = self.top();
-        let apart = apart(self.size[0]);
-        for (y, line) in self.lines() {
-            let [one, two] = made.each_ref().map(|made| &made[y * apart..][..line.len()]);
-            for (x, ((out, one), two)) in line.iter_mut().zip(one).zip(two).enumerate() {
-                let by = by(x, y);
-                let sum = i32::from(*one) * by[0] + i32::from(*two) * by[1];
-                *out = S::of(((sum + more) >> down).clamp(0, top));
+        let (apart, found) = (apart(wide), self.found);
+        let top = ((1i32 << self.depth) - 1) as i16;
+        let mut x = 0;
+        while x < wide {
+            macro_rules! strip {
+                ($w:literal, $e:literal) => {{
+                    let made = made.each_ref().map(|made| &made[x..]);
+                    let to = (&mut self.out[x..], self.stride, top);
+                    let by = match by {
+                        By::Mask(mask) => Strip::Mask(&mask[x..]),
+                        By::Weights(by) => Strip::Weights(by),
+                        By::Half => Strip::Half,
+                    };
+                    // (No loop ends here: this returns from a function of its own.)
+                    if S::SMALL || more_bits(self.depth) == 4 {
+                        strip::<S, $w, $e, 4, 5, 10>(found, made, apart, high, by, to);
+                    } else {
+                        strip::<S, $w, $e, 2, 3, 8>(found, made, apart, high, by, to);
+                    }
+                    x += $w;
+                }};
+            }
+            match wide - x {
+                64.. => strip!(64, 2),
+                32.. => strip!(32, 2),
+                9.. => strip!(16, 2),
+                _ => strip!(8, 1),
             }
         }
     }
     /// Their mean.
     pub fn mean(&mut self, made: &[Made; 2]) {
-        self.sums(made, 1, |_, _| [1, 1]);
+        self.both(made, By::Half);
     }
     /// Weighed in parts of 16.
     pub fn weighed(&mut self, made: &[Made; 2], by: [i32; 2]) {
-        self.sums(made, 4, |_, _| by);
+        self.both(made, By::Weights(by.map(|by| by as i16)));
     }
-    /// By a mask that luma has, of which chroma has every other column or line.
-    pub fn masked(&mut self, made: &[Made; 2], mask: &Mask, halved: [u32; 2]) {
-        self.sums(made, 6, |x, y| {
-            let m = i32::from(coarser(mask, [x, y], halved));
-            [m, 64 - m]
-        });
+    /// By a mask.
+    pub fn masked(&mut self, made: &[Made; 2], mask: &Mask) {
+        self.both(made, By::Mask(mask));
     }
-    /// A block made from the picture itself, which is there already, and one from another picture.
-    pub fn mixed(&mut self, other: &[S], m: impl Fn(usize, usize) -> u8) {
-        let apart = apart(self.size[0]);
-        for (y, line) in self.lines() {
-            let other = &other[y * apart..];
-            for (x, (out, other)) in line.iter_mut().zip(other).enumerate() {
-                let m = i32::from(m(x, y));
-                *out = S::of((m * out.get() + (64 - m) * other.get() + 32) >> 6);
+    /// A block made from the picture itself, which is there already, and one from another picture;
+    /// `line` says how much the first counts in each, for eight samples at a time.
+    pub fn mixed<'a>(&mut self, other: &[S], mut line: impl FnMut(usize) -> &'a [u8]) {
+        let [wide, high] = self.size;
+        let apart = apart(wide);
+        let lines = other.chunks(apart).zip(self.out.chunks_mut(self.stride));
+        for (y, (other, out)) in lines.take(high).enumerate() {
+            let (other, out) = (&other[..apart], &mut out[..apart]);
+            let line = &line(y)[..apart];
+            if S::SMALL {
+                let each = out.iter_mut().zip(other).zip(line);
+                for ((out, other), m) in each {
+                    let (a, b, m) = (out.get() as u16, other.get() as u16, u16::from(*m));
+                    *out = S::of(i32::from((m * a + (64 - m) * b + 32) >> 6));
+                }
+            } else {
+                let each = out.iter_mut().zip(other).zip(line);
+                for ((out, other), m) in each {
+                    let (a, b, m) = (out.get() as u32, other.get() as u32, u32::from(*m));
+                    *out = S::of(((m * a + (64 - m) * b + 32) >> 6) as i32);
+                }
             }
         }
     }
     /// What a neighbour's motion would have made of the first lines, or of the first columns
     /// (`beside`), the less of it the farther from him.
     pub fn overlapped(&mut self, other: &[S], beside: bool) {
-        let long = self.size[usize::from(!beside)];
-        // (Those of 2 come first, then those of 4, and so on.)
-        let weights = &NEAR[long - 2..2 * long - 2];
-        self.mixed(other, |x, y| weights[if beside { x } else { y }]);
+        let [wide, high] = self.size;
+        // (Those of 2 come first, then those of 4, and so on. What is beyond them stays as it is.)
+        let mut line = [64; SIDE];
+        if beside {
+            line[..wide].copy_from_slice(&NEAR[wide - 2..2 * wide - 2]);
+            return self.mixed(other, |_| &line);
+        }
+        let weights = &NEAR[high - 2..2 * high - 2];
+        let mut lines = [[64; 64]; 32];
+        for (line, by) in lines.iter_mut().zip(weights) {
+            line[..wide].fill(*by);
+        }
+        self.mixed(other, |y| &lines[y]);
     }
 }
+/// The same as [`By`], from the first sample of a strip on.
+#[derive(Clone, Copy)]
+enum Strip<'a> {
+    Half,
+    Weights([i16; 2]),
+    Mask(&'a [u8]),
+}
+/// `W` samples of each line of both, `E` times eight at a time.
+#[inline(always)]
+fn strip<
+    S: Between,
+    const W: usize,
+    const E: usize,
+    const UP: i32,
+    const HALF: i32,
+    const PARTS: i32,
+>(
+    found: Found,
+    made: [&[i16]; 2],
+    apart: usize,
+    high: usize,
+    by: Strip,
+    to: (&mut [S], usize, i16),
+) {
+    let from = (made, apart, high);
+    match by {
+        Strip::Half => {
+            go!(found, S::BEST[1], mean_usual / mean_best::<S, W, E, HALF>(from, to))
+        }
+        Strip::Weights(by) => {
+            go!(found, S::BEST[1], weighed_usual / weighed_best::<S, W, E, UP>(from, by, to))
+        }
+        Strip::Mask(mask) => {
+            go!(found, S::BEST[1], masked_usual / masked_best::<S, W, E, PARTS>(from, mask, to))
+        }
+    }
+}
+/// Works every `E` times eight of a strip of both blocks out by `$one`, of the two, their number, and
+/// that of the line.
+macro_rules! each_tile {
+    ($made:expr, $to:expr, |$y:ident, $i:ident, $a:ident, $b:ident| $one:expr) => {{
+        let (([one, two], apart, high), (out, stride, _)) = ($made, $to);
+        let one = Rows::<i16, W>::new(one, apart, high);
+        let two = Rows::<i16, W>::new(two, apart, high);
+        let both = one.onto(RowsMut::<S, W>::new(out, stride, high));
+        for ($y, ((one, out), two)) in both.zip(two).enumerate() {
+            let both = tiles::<i16, W, E>(one).iter().zip(tiles::<i16, W, E>(two));
+            for ($i, (out, ($a, $b))) in tiles_mut::<S, W, E>(out).iter_mut().zip(both).enumerate() {
+                *out = $one;
+            }
+        }
+    }};
+}
+type Two<'a> = ([&'a [i16]; 2], usize, usize);
+type To<'a, S> = (&'a mut [S], usize, i16);
+#[inline(always)]
+fn mean<S: Between, K: Kit, const W: usize, const E: usize, const BY: i32>(
+    kit: K,
+    made: Two,
+    to: To<S>,
+) {
+    let top = to.2;
+    each_tile!(made, to, |_y, _i, a, b| S::settled::<K, E, BY>(kit, kit.sum(a, b), top));
+}
+#[inline(always)]
+fn weighed<S: Between, K: Kit, const W: usize, const E: usize, const UP: i32>(
+    kit: K,
+    made: Two,
+    by: [i16; 2],
+    to: To<S>,
+) {
+    let (top, by) = (to.2, kit.of_numbers(&by));
+    each_tile!(made, to, |_y, _i, a, b| {
+        let rows = [kit.row(a, a), kit.row(a, b)];
+        S::second::<K, 2, E, UP, false, true>(kit, rows, &by, top)
+    });
+}
+#[inline(always)]
+fn masked<S: Between, K: Kit, const W: usize, const E: usize, const BY: i32>(
+    kit: K,
+    made: Two,
+    mask: &[u8],
+    to: To<S>,
+) {
+    let (top, apart) = (to.2, made.1);
+    each_tile!(made, to, |y, i, a, b| {
+        let by = mask[y * apart + i * 8 * E..][..8 * E].as_chunks().0.as_chunks().0;
+        S::moved::<K, E>(kit, kit.mixed::<E, BY>(a, b, &by[0]), top)
+    });
+}
+/// Each of them the usual way, and the best.
+macro_rules! two_ways {
+    ($($usual:ident, $best:ident: $of:ident::<$last:ident>($($by:ident: $type:ty)?);)+) => {$(
+        #[inline(never)]
+        fn $usual<S: Between, const W: usize, const E: usize, const $last: i32>(
+            made: Two,
+            $($by: $type,)?
+            to: To<S>,
+        ) {
+            $of::<S, Usual, W, E, $last>(Usual, made, $($by,)? to);
+        }
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
+        #[inline(never)]
+        fn $best<S: Between, const W: usize, const E: usize, const $last: i32>(
+            kit: Best,
+            made: Two,
+            $($by: $type,)?
+            to: To<S>,
+        ) {
+            $of::<S, Best, W, E, $last>(kit, made, $($by,)? to);
+        }
+    )+};
+}
+two_ways! {
+    mean_usual, mean_best: mean::<BY>();
+    weighed_usual, weighed_best: weighed::<UP>(by: [i16; 2]);
+    masked_usual, masked_best: masked::<BY>(mask: &[u8]);
+}
+
 const NEAR: [u8; 62] = [
     45, 64, //
     39, 50, 59, 64, //
@@ -90,23 +257,35 @@ const NEAR: [u8; 62] = [
     64, 64, 64, 64, 64, 64, 64, 64,
 ];
 
-/// That of luma, or the mean of those that lie where one sample of chroma does.
-#[inline(always)]
-pub(super) fn coarser(mask: &Mask, [x, y]: [usize; 2], halved: [u32; 2]) -> u8 {
-    let at = |x: usize, y: usize| u32::from(mask[y * SIDE + x]);
-    match halved {
-        [0, 0] => mask[y * SIDE + x],
-        [_, 0] => ((at(2 * x, y) + at(2 * x + 1, y) + 1) >> 1) as u8,
-        _ => {
-            let two = |y: usize| at(2 * x, y) + at(2 * x + 1, y);
-            ((two(2 * y) + two(2 * y + 1) + 2) >> 2) as u8
+/// Luma's mask for chroma, which has every other column or line: the mean of those that lie where one
+/// of its samples does.
+pub(super) fn coarser(
+    out: &mut Mask,
+    mask: &Mask,
+    [wide, high]: [usize; 2],
+    [halved, halved_down]: [u32; 2],
+) {
+    let (from, to) = (apart(wide), apart(wide >> halved));
+    let (wide, high) = (wide >> halved, high >> halved_down);
+    if halved == 0 {
+        out[..to * high].copy_from_slice(&mask[..to * high]);
+        return;
+    }
+    let lines = mask.chunks_exact(from << halved_down).take(high);
+    for (out, lines) in out.chunks_exact_mut(to).zip(lines) {
+        let one = lines[..2 * wide].as_chunks::<2>().0;
+        let other = lines[(from << halved_down) - from..][..2 * wide].as_chunks::<2>().0;
+        for ((out, a), b) in out.iter_mut().zip(one).zip(other) {
+            // (Of a single line twice: the same mean.)
+            let sum = u16::from(a[0]) + u16::from(a[1]) + u16::from(b[0]) + u16::from(b[1]);
+            *out = ((sum + 2) >> 2) as u8;
         }
     }
 }
 
 /// How much a prediction from the picture itself counts in a block of so many samples, by its mode
 /// (7.11.3.13).
-pub(super) fn own_share(mode: u8, [wide, high]: [usize; 2]) -> impl Fn(usize, usize) -> u8 {
+pub(super) fn own_share(mask: &mut Mask, mode: u8, [wide, high]: [usize; 2]) {
     const SHARES: [u8; 128] = [
         60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30, 29, 28,
         27, 26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12,
@@ -115,11 +294,23 @@ pub(super) fn own_share(mode: u8, [wide, high]: [usize; 2]) -> impl Fn(usize, us
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     ];
     let step = SIDE / wide.max(high);
-    move |x, y| match mode {
-        DOWN => SHARES[y * step],
-        ACROSS => SHARES[x * step],
-        SMOOTH => SHARES[x.min(y) * step],
-        _ => 32,
+    let mut each = [0; 32];
+    for (i, share) in each.iter_mut().enumerate().take(wide.max(high)) {
+        *share = SHARES[i * step];
+    }
+    for (y, line) in mask.chunks_exact_mut(apart(wide)).take(high).enumerate() {
+        let line = &mut line[..wide];
+        match mode {
+            DOWN => line.fill(each[y]),
+            ACROSS => line.copy_from_slice(&each[..wide]),
+            SMOOTH => {
+                line.copy_from_slice(&each[..wide]);
+                if y < wide {
+                    line[y..].fill(each[y]);
+                }
+            }
+            _ => line.fill(32),
+        }
     }
 }
 
@@ -132,13 +323,14 @@ pub(super) fn difference(
     inverse: bool,
 ) {
     let down = depth - 8 + more_bits(depth);
-    for y in 0..high {
-        let [one, two] = (made.each_ref()).map(|made| &made[y * apart(wide)..][..wide]);
-        let out = &mut mask[y * SIDE..][..wide];
+    let apart = apart(wide);
+    let lines = made[0].chunks_exact(apart).zip(made[1].chunks_exact(apart));
+    for (out, (one, two)) in mask.chunks_exact_mut(apart).zip(lines).take(high) {
         for ((out, one), two) in out.iter_mut().zip(one).zip(two) {
-            let far = (i32::from(*one) - i32::from(*two)).unsigned_abs();
+            // (16 bits hold it: neither is far from what samples can be.)
+            let far = one.abs_diff(*two);
             let far = (far + (1 << down >> 1)) >> down;
-            let m = (38 + far / 16).min(64) as u8;
+            let m = (38 + (far >> 4)).min(64) as u8;
             *out = if inverse { 64 - m } else { m };
         }
     }
@@ -229,7 +421,7 @@ pub(super) fn wedge(mask: &mut Mask, size: u8, which: u8, other: bool) {
     let below: u32 = square[y + 1..y + high].iter().map(|line| u32::from(line[x])).sum();
     let many = (wide + high - 1) as u32;
     let turned = (first + below + many / 2) / many < 32;
-    for (out, line) in mask.chunks_exact_mut(SIDE).zip(&square[y..y + high]) {
+    for (out, line) in mask.chunks_exact_mut(wide).zip(&square[y..y + high]) {
         for (out, v) in out.iter_mut().zip(&line[x..x + wide]) {
             *out = if turned == other { *v } else { 64 - *v };
         }
@@ -309,7 +501,7 @@ mod tests {
                         for j in 0..w {
                             let m = of[y + i][x + j];
                             let right = if sign == flip { m } else { 64 - m };
-                            let own = i32::from(mask[i * SIDE + j]);
+                            let own = i32::from(mask[i * w + j]);
                             assert_eq!(own, right, "size {size}, wedge {which}, {sign}");
                         }
                     }

@@ -15,7 +15,7 @@ use super::super::bands::{Frame, Lines, Sample};
     all(target_arch = "aarch64", target_endian = "little")
 ))]
 use super::super::kit::Best;
-use super::super::kit::{Eights, Kit, Usual};
+use super::super::kit::{go, Eights, Found, Kit, Usual};
 use super::super::lanes::I16x8;
 use super::super::rows::{Rows, RowsMut};
 use super::filters::{BETWEEN, WARPED};
@@ -34,11 +34,7 @@ pub(super) struct Work<S> {
     half: [i16; LINES * 64],
     /// The same for one from a picture of another size, which may have twice as many.
     more: Vec<i32>,
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    ))]
-    best: Option<Best>,
+    pub found: Found,
 }
 impl<S: Sample> Default for Work<S> {
     fn default() -> Self {
@@ -46,11 +42,7 @@ impl<S: Sample> Default for Work<S> {
             own: [S::default(); LINES * LONG],
             half: [0; LINES * 64],
             more: Vec::new(),
-            #[cfg(any(
-                target_arch = "x86_64",
-                all(target_arch = "aarch64", target_endian = "little")
-            ))]
-            best: Best::there(),
+            found: Found::default(),
         }
     }
 }
@@ -107,6 +99,8 @@ pub(super) trait Between: Sample {
         v: Eights<i16, E>,
         top: i16,
     ) -> Eights<Self, E>;
+    /// The samples of what is divided already, and less by the middle.
+    fn moved<K: Kit, const E: usize>(kit: K, v: Eights<i16, E>, top: i16) -> Eights<Self, E>;
     /// Sums of `N` lines on their way, times weights that come to 64, or to 16 (`SIXTEEN`).
     fn second<
         K: Kit,
@@ -177,6 +171,10 @@ impl Between for u8 {
         kit.bytes::<E, BY>(v)
     }
     #[inline(always)]
+    fn moved<K: Kit, const E: usize>(kit: K, v: Eights<i16, E>, _: i16) -> Eights<u8, E> {
+        kit.whole_bytes(v)
+    }
+    #[inline(always)]
     fn second<
         K: Kit,
         const N: usize,
@@ -190,10 +188,11 @@ impl Between for u8 {
         by: &K::OfNumbers<N>,
         _: i16,
     ) -> Eights<u8, E> {
-        kit.whole_bytes(match SIXTEEN {
+        let v = match SIXTEEN {
             true => kit.sum_rows::<N, E, 8, FEW>(rows, by),
             false => kit.sum_rows::<N, E, 10, FEW>(rows, by),
-        })
+        };
+        kit.whole_bytes(v)
     }
 }
 impl Between for u16 {
@@ -272,6 +271,12 @@ impl Between for u16 {
         })
     }
     #[inline(always)]
+    fn moved<K: Kit, const E: usize>(_: K, v: Eights<i16, E>, top: i16) -> Eights<u16, E> {
+        let middle = (top >> 1) + 1;
+        // (Whatever has no room there lies far beyond either end.)
+        v.map(|v| v.map(|v| v.saturating_add(middle).clamp(0, top) as u16))
+    }
+    #[inline(always)]
     fn second<
         K: Kit,
         const N: usize,
@@ -290,9 +295,7 @@ impl Between for u16 {
             (4, true) | (_, false) => kit.sum_rows::<N, E, 8, FEW>(rows, by),
             (_, true) => kit.sum_rows::<N, E, 6, FEW>(rows, by),
         };
-        let middle = (top >> 1) + 1;
-        // (Whatever has no room there lies far beyond either end.)
-        v.map(|v| v.map(|v| v.saturating_add(middle).clamp(0, top) as u16))
+        Self::moved(kit, v, top)
     }
 }
 
@@ -475,22 +478,6 @@ pub(super) struct From<'a, S: Sample> {
     pub size: [usize; 2],
 }
 
-/// Calls a function the best way this processor has, if it is another than the usual one there
-/// (`$best`), or the usual one: the first of its own kinds is the way.
-macro_rules! go {
-    ($best:expr, $kit:expr, $usual:ident / $better:ident::<$($kind:tt),+>($($with:expr),*)) => {{
-        #[cfg(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
-        ))]
-        if let Some(kit) = $kit.filter(|_| $best) {
-            // SAFETY: the processor has what the function is made for.
-            return unsafe { $better::<$($kind),+>(kit, $($with),*) };
-        }
-        $usual::<$($kind),+>($($with),*)
-    }};
-}
-
 /// `W` samples of each line, made of `L` that begin three before them, `N` of which count for each;
 /// `E` times eight at once. `FEW`: only the first four are asked for.
 #[inline(always)]
@@ -639,11 +626,13 @@ fn in_turn<X: Copy, O: Copy, L: Copy, const M: usize, const N: usize, const E: u
 }
 /// Samples of a line, `E` times eight at a time.
 #[inline(always)]
-fn tiles<S, const W: usize, const E: usize>(line: &[S; W]) -> &[Eights<S, E>] {
+pub(super) fn tiles<S, const W: usize, const E: usize>(line: &[S; W]) -> &[Eights<S, E>] {
     line.as_chunks().0.as_chunks().0
 }
 #[inline(always)]
-fn tiles_mut<S, const W: usize, const E: usize>(line: &mut [S; W]) -> &mut [Eights<S, E>] {
+pub(super) fn tiles_mut<S, const W: usize, const E: usize>(
+    line: &mut [S; W],
+) -> &mut [Eights<S, E>] {
     line.as_chunks_mut().0.as_chunks_mut().0
 }
 
@@ -748,17 +737,9 @@ impl<S: Between> From<'_, S> {
         let [many_across, many_down] = self.between.map(weighed);
         let (out, stride, top) = end.place();
         let out = &mut out[x..];
-        #[cfg(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
-        ))]
-        let kit = work.best;
-        #[cfg(not(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
-        )))]
-        let kit = ();
-        let Work { own, half, .. } = work;
+        let Work {
+            own, half, found, ..
+        } = work;
         if part == [0, 0] {
             for (y, lines) in self.lines::<W>(at, high, own, false).parts::<W>() {
                 let out = RowsMut::<T::One, W>::new(&mut out[y * stride..], stride, lines.many());
@@ -781,9 +762,9 @@ impl<S: Between> From<'_, S> {
             let (from, size, to) = (lines.first(), [W, high], (out, stride, top));
             let best = S::BEST[1];
             return match many_down {
-                8 => go!(best, kit, down_usual / down_best::<S, T, M, 8, E, UP>(from, size, below, to)),
-                6 => go!(best, kit, down_usual / down_best::<S, T, M, 6, E, UP>(from, size, below, to)),
-                _ => go!(best, kit, down_usual / down_best::<S, T, M, 4, E, UP>(from, size, below, to)),
+                8 => go!(found, best, down_usual / down_best::<S, T, M, 8, E, UP>(from, size, below, to)),
+                6 => go!(found, best, down_usual / down_best::<S, T, M, 6, E, UP>(from, size, below, to)),
+                _ => go!(found, best, down_usual / down_best::<S, T, M, 4, E, UP>(from, size, below, to)),
             };
         }
         let lines = &self.lines::<L>((at.0 - 3, at.1 - above), many, own, false);
@@ -793,9 +774,9 @@ impl<S: Between> From<'_, S> {
                 let best = S::BEST[0];
                 // (Four are weighed where only four are asked for, and where six are too many.)
                 match many_across {
-                    8 => go!(best, kit, along_usual / along_best::<S, $end, W, L, 8, E, UP, FEW>(lines, across, to)),
-                    4 if FEW => go!(best, kit, along_usual / along_best::<S, $end, W, L, 4, E, UP, FEW>(lines, across, to)),
-                    _ => go!(best, kit, along_usual / along_best::<S, $end, W, L, 6, E, UP, FEW>(lines, across, to)),
+                    8 => go!(found, best, along_usual / along_best::<S, $end, W, L, 8, E, UP, FEW>(lines, across, to)),
+                    4 if FEW => go!(found, best, along_usual / along_best::<S, $end, W, L, 4, E, UP, FEW>(lines, across, to)),
+                    _ => go!(found, best, along_usual / along_best::<S, $end, W, L, 6, E, UP, FEW>(lines, across, to)),
                 }
             }};
         }
@@ -807,9 +788,9 @@ impl<S: Between> From<'_, S> {
         let (from, size, to) = ((&*half, W), [W, high], (out, stride, top));
         let best = S::BEST[1];
         match many_down {
-            8 => go!(best, kit, second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, below, to)),
-            6 => go!(best, kit, second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, below, to)),
-            _ => go!(best, kit, second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, below, to)),
+            8 => go!(found, best, second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, below, to)),
+            6 => go!(found, best, second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, below, to)),
+            _ => go!(found, best, second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, below, to)),
         }
     }
     /// From a picture of another size: each sample has a place of its own between those there. (One

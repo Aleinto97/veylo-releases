@@ -220,6 +220,11 @@ impl I16x8 {
     pub fn products(self, other: Self, by: Pair) -> [I32x4; 2] {
         imp::products(self.0, other.0, by.0).map(I32x4)
     }
+    /// Products with other eight numbers, and of two others added to each.
+    #[inline(always)]
+    pub fn each_by(self, by: Self, other: Self, rest: Self) -> [I32x4; 2] {
+        imp::each_by(self.0, by.0, other.0, rest.0).map(I32x4)
+    }
     /// The same added to other sums.
     #[inline(always)]
     pub fn more_products(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
@@ -673,6 +678,14 @@ mod imp {
                 vmlal_high_s16(high, b, by[1]),
             ]
         };
+        each_by(a: I16x8, by: I16x8, b: I16x8, rest: I16x8) -> [I32x4; 2] = [
+            vmlal_s16(
+                vmull_s16(vget_low_s16(a), vget_low_s16(by)),
+                vget_low_s16(b),
+                vget_low_s16(rest),
+            ),
+            vmlal_high_s16(vmull_high_s16(a, by), b, rest),
+        ];
         more_products(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
             let low = vmlal_s16(sums[0], vget_low_s16(a), vget_low_s16(by[0]));
             let high = vmlal_high_s16(sums[1], a, by[0]);
@@ -1010,6 +1023,10 @@ mod imp {
             _mm_madd_epi16(_mm_unpacklo_epi16(a, b), by),
             _mm_madd_epi16(_mm_unpackhi_epi16(a, b), by),
         ];
+        each_by(a: I16x8, by: I16x8, b: I16x8, rest: I16x8) -> [I32x4; 2] = [
+            _mm_madd_epi16(_mm_unpacklo_epi16(a, b), _mm_unpacklo_epi16(by, rest)),
+            _mm_madd_epi16(_mm_unpackhi_epi16(a, b), _mm_unpackhi_epi16(by, rest)),
+        ];
         more_products(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
             let [low, high] = products(a, b, by);
             [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)]
@@ -1259,6 +1276,12 @@ mod plain {
                 out[i] = one.wrapping_add(i32::from(b[from + i]) * i32::from(by[1]));
             }
             out
+        });
+        each_by(a: I16x8, by: I16x8, b: I16x8, rest: I16x8) -> [I32x4; 2] = [0, 4].map(|from| {
+            std::array::from_fn(|i| {
+                let i = from + i;
+                i32::from(a[i]) * i32::from(by[i]) + i32::from(b[i]) * i32::from(rest[i])
+            })
         });
         more_products(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
             let [low, high] = products(a, b, by);
