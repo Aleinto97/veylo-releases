@@ -12036,11 +12036,19 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
     }
 
     fn pump_until(w: &mut Worker, what: &str, mut done: impl FnMut(&Worker) -> bool) {
-        for _ in 0..2000 {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut steps = 0;
+        while steps < 2000 {
             if done(w) {
                 return;
             }
             pump(w);
+            if w.packet_awaited && Instant::now() < until {
+                // (The thread that reads the file has not had its turn: that is no step.)
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                steps += 1;
+            }
         }
         panic!("{what} never happened");
     }

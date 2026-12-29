@@ -674,7 +674,8 @@ fn talking_film(name: &str, lines: &[(u64, u64, &str)]) -> (BuiltWorker, PathBuf
 
 /// What is said at `at`, once it is there.
 fn said_soon(w: &mut Worker, at: f64) -> Option<String> {
-    for _ in 0..200 {
+    let until = Instant::now() + TIMEOUT;
+    while Instant::now() < until {
         pump(w);
         if w.coming.is_none() {
             if let (Some(text), ..) = w.active_subtitle_all(at) {
