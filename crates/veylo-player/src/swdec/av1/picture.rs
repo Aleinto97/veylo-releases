@@ -426,6 +426,7 @@ struct Maker<'a, S: Sample> {
 }
 /// What is left of what a tile says of the row at hand.
 struct Rest<'a> {
+    others: &'a [Moved],
     stream: &'a [u32],
     palettes: &'a [[[u16; 8]; 3]],
     colors: &'a [u8],
@@ -464,6 +465,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
     /// All blocks of a tile in the row at hand.
     fn part(&mut self, tile: &Column, part: &Part) {
         let mut rest = Rest {
+            others: &part.others,
             stream: part.stream.get(),
             palettes: &part.palettes,
             colors: &part.colors,
@@ -516,7 +518,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             spot.there[1] && above[x] || spot.there[0] && left[y]
         });
         if taken {
-            self.taken(tile, b, spots, smooth, rest);
+            self.taken(b, spots, smooth, rest);
         } else {
             self.own(b, spots, smooth, rest);
         }
@@ -773,16 +775,10 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
 
     // -- taken from somewhere -------------------------------------------------------------------
 
-    fn taken(
-        &mut self,
-        tile: &Column,
-        b: &Block,
-        spots: &[Spot],
-        smooth: [bool; 2],
-        rest: &mut Rest,
-    ) {
+    fn taken(&mut self, b: &Block, spots: &[Spot], smooth: [bool; 2], rest: &mut Rest) {
+        let others = rest.others.get(b.others as usize..).unwrap_or(&[]);
         for spot in spots {
-            self.plane(tile, b, spot, smooth[usize::from(spot.c > 0)]);
+            self.plane(b, others, spot, smooth[usize::from(spot.c > 0)]);
         }
         let [wide, high] = spots[0].size;
         if b.skip {
@@ -836,7 +832,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
     }
 
     /// The prediction of a block in one plane (5.11.33).
-    fn plane(&mut self, tile: &Column, b: &Block, spot: &Spot, smooth: bool) {
+    fn plane(&mut self, b: &Block, others: &[Moved], spot: &Spot, smooth: bool) {
         let [wide, high] = spot.size.map(|v| v * 4);
         let [x, y] = spot.at.map(|v| v * 4);
         let own = Moved {
@@ -858,30 +854,25 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         // Chroma of the smallest blocks is taken from where each of those goes that share it, if all
         // of them are taken from another picture.
         let of = usize::from(b.size);
-        let (row, column) = (usize::from(b.row), usize::from(b.column));
         let shared = [
             spot.halved[0] == 1 && WIDE[of] == 1,
             spot.halved[1] == 1 && HIGH[of] == 1,
         ];
         if spot.c > 0 && shared != [false; 2] {
-            let before = shared.map(usize::from);
-            let others = |i: usize, j: usize| {
-                let (row, column) = (row - before[1] + i, column - before[0] + j);
-                tile.moved(row, column)
-            };
-            let all = || (0..=before[1]).flat_map(|i| (0..=before[0]).map(move |j| (i, j)));
-            if all().all(|(i, j)| others(i, j).refs[0] > 0) {
-                let size = [wide >> before[0], high >> before[1]];
-                for (i, j) in all() {
-                    let at = [x + j * size[0], y + i * size[1]];
-                    self.piece(b, spot, &others(i, j), at, size);
+            let [across, down] = shared.map(|shared| 1 + usize::from(shared));
+            let others = &others[..across * down];
+            if others.iter().all(|other| other.refs[0] > 0) {
+                let size = [wide / across, high / down];
+                for (i, other) in others.iter().enumerate() {
+                    let at = [x + i % across * size[0], y + i / across * size[1]];
+                    self.piece(b, spot, other, at, size);
                 }
                 return;
             }
         }
         self.piece(b, spot, &own, [x, y], [wide, high]);
         if b.motion == Motion::Overlapped {
-            self.overlapped(tile, b, spot);
+            self.overlapped(b, others, spot);
         }
     }
     /// So many samples of a plane from `at` on, moved as `moved` says (7.11.3.1).
@@ -1031,47 +1022,38 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             onto.masked(made, if c == 0 { whole } else { half });
         }
     }
-    fn overlapped(&mut self, tile: &Column, b: &Block, spot: &Spot) {
+    fn overlapped(&mut self, b: &Block, others: &[Moved], spot: &Spot) {
         let of = usize::from(b.size);
-        let (row, column) = (usize::from(b.row), usize::from(b.column));
-        let (wide, high) = (usize::from(WIDE[of]), usize::from(HIGH[of]));
+        let (mut x, mut y) = (usize::from(b.column), usize::from(b.row));
         let [half_x, half_y] = spot.halved;
         let size = spot.size.map(|v| v * 4);
         let kind = CHROMA[of][half_x as usize][half_y as usize];
         let own = if spot.c == 0 { b.size } else { kind };
-        if row > tile.rows.start && (BLOCK_8..NO_SIZE).contains(&own) {
-            let (mut x, mut many) = (column, 0);
-            while many < wide.ilog2().min(4) && x < (column + wide).min(self.rules.columns) {
-                let other = tile.moved(row - 1, x | 1);
+        let place = |x: usize, y: usize| [(x * 4) >> half_x, (y * 4) >> half_y];
+        let (first, [above, left]) = (place(x, y), b.beside.map(usize::from));
+        if (BLOCK_8..NO_SIZE).contains(&own) {
+            for other in &others[..above] {
                 let step = usize::from(WIDE[usize::from(other.size)]).clamp(2, 16);
                 if other.refs[0] > 0 {
-                    many += 1;
                     let part = [
                         size[0].min((step * 4) >> half_x),
                         (size[1] >> 1).min(32 >> half_y),
                     ];
-                    let at = [(x * 4) >> half_x, (row * 4) >> half_y];
-                    self.overlap(spot, &other, at, part, false);
+                    self.overlap(spot, other, [place(x, y)[0], first[1]], part, false);
                 }
                 x += step;
             }
         }
-        if column > tile.columns.start {
-            let (mut y, mut many) = (row, 0);
-            while many < high.ilog2().min(4) && y < (row + high).min(self.rules.rows) {
-                let other = tile.moved(y | 1, column - 1);
-                let step = usize::from(HIGH[usize::from(other.size)]).clamp(2, 16);
-                if other.refs[0] > 0 {
-                    many += 1;
-                    let part = [
-                        (size[0] >> 1).min(32 >> half_x),
-                        size[1].min((step * 4) >> half_y),
-                    ];
-                    let at = [(column * 4) >> half_x, (y * 4) >> half_y];
-                    self.overlap(spot, &other, at, part, true);
-                }
-                y += step;
+        for other in &others[above..above + left] {
+            let step = usize::from(HIGH[usize::from(other.size)]).clamp(2, 16);
+            if other.refs[0] > 0 {
+                let part = [
+                    (size[0] >> 1).min(32 >> half_x),
+                    size[1].min((step * 4) >> half_y),
+                ];
+                self.overlap(spot, other, [first[0], place(x, y)[1]], part, true);
             }
+            y += step;
         }
     }
     fn overlap(

@@ -75,6 +75,10 @@ pub(super) struct Block {
     /// How strongly its edges are smoothed: upright and level ones of luma, and those of either
     /// chroma.
     pub smooth: [u8; 4],
+    /// The neighbours whose motion counts for it, from this one of [`Part::others`] on: those that it
+    /// overlaps, so many above it and to its left; or of the smallest ones those that share its chroma.
+    pub others: u32,
+    pub beside: [u8; 2],
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Motion {
@@ -107,6 +111,7 @@ pub(super) struct Mixed {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Part {
     pub blocks: Vec<Block>,
+    pub others: Vec<Moved>,
     pub stream: Stream,
     /// The colours of each palette, those of luma and of both chroma planes, and for every sample
     /// which one it has.
@@ -126,6 +131,7 @@ impl Part {
     /// (What it has room for stays.)
     fn clear(&mut self) {
         self.blocks.clear();
+        self.others.clear();
         self.stream.many = 0;
         self.palettes.clear();
         self.colors.clear();
@@ -399,8 +405,8 @@ pub(super) struct Column {
     pub rows: Range<usize>,
     pub columns: Range<usize>,
     above: Above,
-    /// Row by row.
-    pub moves: Vec<Cell>,
+    /// How things move in the row of superblocks at hand and in the last rows before it, row by row.
+    moves: Vec<Cell>,
     /// What it leaves of them for other pictures, of each block of 8 x 8.
     pub left: Vec<Kept>,
     pub segments: Vec<u8>,
@@ -414,24 +420,29 @@ pub(super) struct Column {
     #[cfg(test)]
     pub ended: bool,
 }
+/// How many rows of blocks of 4 x 4 before those at hand are looked at.
+const BACK: usize = 8;
 impl Column {
-    /// What is known of the motion of a block of 4 x 4 of it.
-    pub fn moved(&self, row: usize, column: usize) -> Moved {
-        let line = (row - self.rows.start) * self.columns.len();
-        self.moves[line + column - self.columns.start].get()
-    }
-    /// Makes ready for a tile. (What lies there from another picture is not asked for before it is
-    /// written.)
-    pub fn begin(&mut self, rows: Range<usize>, columns: Range<usize>, wide: bool, odds: &Odds) {
+    /// Makes ready for a tile, which has large superblocks (`wide`) and more than one segment. (What
+    /// lies there from another picture is not asked for before it is written.)
+    pub fn begin(
+        &mut self,
+        rows: Range<usize>,
+        columns: Range<usize>,
+        (wide, segments): (bool, bool),
+        odds: &Odds,
+    ) {
         let (long, high) = (columns.len(), rows.len());
         self.above.line.clear(long);
         self.above.made.clear();
         self.above.made.resize(long + 32, rows.start as u16);
-        self.moves.resize(long * high, Cell::default());
+        self.moves.resize(long * (BACK + 32), Cell::default());
         self.left.clear();
         self.left.resize(long / 2 * (high / 2), Kept::default());
         self.segments.clear();
-        self.segments.resize(long * high, 0);
+        if segments {
+            self.segments.resize(long * high, 0);
+        }
         match &mut self.odds {
             Some(own) => (**own).clone_from(odds),
             own => *own = Some(Box::new(odds.clone())),
@@ -452,6 +463,7 @@ impl Column {
             tile_columns: self.columns.clone(),
             above: &mut self.above,
             moves: &mut self.moves,
+            first: self.rows.start,
             left: &mut self.left,
             segments: &mut self.segments,
             sizes: &mut self.sizes,
@@ -489,6 +501,8 @@ pub(super) struct Reading<'a> {
     tile_columns: Range<usize>,
     above: &'a mut Above,
     moves: &'a mut [Cell],
+    /// The first row of the superblocks at hand.
+    first: usize,
     left: &'a mut [Kept],
     segments: &'a mut [u8],
     sizes: &'a mut Sizes,
@@ -618,9 +632,15 @@ impl Reading<'_> {
     fn at(&self, row: usize, column: usize) -> usize {
         (row - self.tile_rows.start) * self.tile_columns.len() + column - self.tile_columns.start
     }
+    /// The same among [`Self::moves`].
+    #[inline(always)]
+    fn cell(&self, row: usize, column: usize) -> usize {
+        let line = (row + BACK).wrapping_sub(self.first);
+        line.wrapping_mul(self.tile_columns.len()) + column - self.tile_columns.start
+    }
     #[inline(always)]
     pub fn moved(&self, row: i32, column: i32) -> Moved {
-        self.moves[self.at(row as usize, column as usize)].get()
+        self.moves[self.cell(row as usize, column as usize)].get()
     }
     /// So many places of a row of the tile from one on, as far as they are there.
     #[inline(always)]
@@ -629,7 +649,7 @@ impl Reading<'_> {
         if !self.inside(row, column) || end <= column {
             return None;
         }
-        self.moves.get(self.at(row as usize, column as usize)..)?.get(..(end - column) as usize)
+        self.moves.get(self.cell(row as usize, column as usize)..)?.get(..(end - column) as usize)
     }
     /// And of a column: from the first on, how far each lies from the one before it, and how many.
     #[inline(always)]
@@ -638,7 +658,7 @@ impl Reading<'_> {
         if !self.inside(row, column) || end <= row {
             return None;
         }
-        let all = self.moves.get(self.at(row as usize, column as usize)..)?;
+        let all = self.moves.get(self.cell(row as usize, column as usize)..)?;
         Some((all, self.tile_columns.len(), (end - row) as usize))
     }
     /// That place of the tile is made already.
@@ -655,6 +675,12 @@ impl Reading<'_> {
         tile.left.clear(side);
         let (rows, columns) = (self.tile_rows.clone(), self.tile_columns.clone());
         for (row, part) in rows.step_by(side).zip(parts) {
+            if row > self.tile_rows.start {
+                // The last rows become those before the next ones.
+                let long = columns.len();
+                self.moves.copy_within(side * long..(side + BACK) * long, 0);
+            }
+            self.first = row;
             tile.left.clear(side);
             part.ringing
                 .resize(columns.len().div_ceil(16) * (side / 16), -1);
@@ -941,8 +967,7 @@ impl Reading<'_> {
         let at = self.at(row, column);
         let inside = wide.min(self.tile_columns.end - column);
         let lines = high.min(self.tile_rows.end - row);
-        let cell = Cell::of(&moved);
-        let mut line = at;
+        let (cell, mut line) = (Cell::of(&moved), self.cell(row, column));
         for _ in 0..lines {
             self.moves[line..line + inside].fill(cell);
             line += long;
@@ -961,6 +986,7 @@ impl Reading<'_> {
                 line[..inside].fill(segment);
             }
         }
+        self.neighbours(part, &mut b);
         for (from, far) in b.refs.into_iter().zip(b.far) {
             if from > 0 {
                 let reach = &mut part.reach[from as usize & 7];
@@ -975,6 +1001,60 @@ impl Reading<'_> {
             self.coefficients(tile, part, &b, segment, taken);
         }
         Ok(())
+    }
+    /// Notes those whose motion counts when a block is made.
+    #[inline(always)]
+    fn neighbours(&self, part: &mut Part, b: &mut Block) {
+        let of = usize::from(b.size);
+        let (wide, high) = (WIDE[of], HIGH[of]);
+        let overlaps = b.motion == Motion::Overlapped;
+        let shares = b.chroma && [wide, high].contains(&1);
+        if overlaps || shares {
+            self.these(part, b, overlaps);
+        }
+    }
+    #[inline(never)]
+    fn these(&self, part: &mut Part, b: &mut Block, overlaps: bool) {
+        let of = usize::from(b.size);
+        let (row, column) = (i32::from(b.row), i32::from(b.column));
+        let (wide, high) = (i32::from(WIDE[of]), i32::from(HIGH[of]));
+        b.others = part.others.len() as u32;
+        if !overlaps {
+            // The last of two or of four that share their chroma has all of them, itself as well.
+            let before = [
+                i32::from(self.halved[0] == 1 && wide == 1),
+                i32::from(self.halved[1] == 1 && high == 1),
+            ];
+            for down in 0..=before[1] {
+                for across in 0..=before[0] {
+                    let (row, column) = (row - before[1] + down, column - before[0] + across);
+                    part.others.push(self.moved(row, column));
+                }
+            }
+            return;
+        }
+        // (Four at most that are taken from other pictures; those between them count for their size.)
+        let far = |long: i32| long.ilog2().min(4);
+        if row > self.tile_rows.start as i32 {
+            let (mut x, mut many) = (column, 0);
+            while many < far(wide) && x < (column + wide).min(self.columns as i32) {
+                let other = self.moved(row - 1, x | 1);
+                x += i32::from(WIDE[usize::from(other.size)]).clamp(2, 16);
+                many += u32::from(other.refs[0] > 0);
+                part.others.push(other);
+                b.beside[0] += 1;
+            }
+        }
+        if column > self.tile_columns.start as i32 {
+            let (mut y, mut many) = (row, 0);
+            while many < far(high) && y < (row + high).min(self.rows as i32) {
+                let other = self.moved(y | 1, column - 1);
+                y += i32::from(HIGH[usize::from(other.size)]).clamp(2, 16);
+                many += u32::from(other.refs[0] > 0);
+                part.others.push(other);
+                b.beside[1] += 1;
+            }
+        }
     }
     fn feature(&self, segment: u8, which: usize) -> i16 {
         self.header.segmentation.feature_data[usize::from(segment & 7)][which]

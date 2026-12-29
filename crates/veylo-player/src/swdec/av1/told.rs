@@ -98,7 +98,11 @@ pub(super) fn begin(
     columns.resize_with(across.len() * down.len(), Column::default);
     let places = down.iter().flat_map(|rows| across.iter().map(move |columns| (rows, columns)));
     for (column, (rows, wide)) in columns.iter_mut().zip(places) {
-        column.begin(rows.clone(), wide.clone(), sequence.use_128x128_superblock, odds);
+        let kinds = (
+            sequence.use_128x128_superblock,
+            header.segmentation.enabled,
+        );
+        column.begin(rows.clone(), wide.clone(), kinds, odds);
     }
     Rules::new(
         header.clone(),

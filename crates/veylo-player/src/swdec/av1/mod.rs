@@ -168,7 +168,8 @@ impl Av1Decoder {
             stop: Arc::default(),
             servants: Servants::new("av1", threads),
             flight: Flight::default(),
-            ahead: ahead(track.fps, threads),
+            // (One more than others have: a picture of AV1 takes several others with it that are not shown.)
+            ahead: ahead(track.fps, threads) + 1,
             number: 0,
             begun: false,
             passed: None,
