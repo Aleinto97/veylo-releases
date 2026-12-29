@@ -45,7 +45,7 @@ use super::threads::Servants;
 use crate::bitstream::av1::*;
 use crate::bitstream::{self, PictureColor, StreamLight};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
-use making::{Making, Owns};
+use making::{Making, Sets};
 use picture::{shape_of, Plan, Reference};
 use told::Told;
 
@@ -124,7 +124,7 @@ pub struct Av1Decoder {
     light: StreamLight,
     small: Arc<Shelf<u8>>,
     deep: Arc<Shelf<u16>>,
-    owns: (Arc<Owns<u8>>, Arc<Owns<u16>>),
+    sets: (Arc<Sets<u8>>, Arc<Sets<u16>>),
     // (Before the threads, so that they are told to stop before they are waited for.)
     stop: Arc<AtomicBool>,
     servants: Servants,
@@ -164,7 +164,7 @@ impl Av1Decoder {
             light: StreamLight::default(),
             small: Arc::default(),
             deep: Arc::default(),
-            owns: Default::default(),
+            sets: Default::default(),
             stop: Arc::default(),
             servants: Servants::new("av1", threads),
             flight: Flight::default(),
@@ -345,10 +345,10 @@ impl Av1Decoder {
         let told = Arc::new(Told::new(&header));
         self.number = self.number.wrapping_add(1);
         let kept = if looks.depth[0] == 8 {
-            let with = (Arc::clone(&self.small), Arc::clone(&self.owns.0));
+            let with = (Arc::clone(&self.small), Arc::clone(&self.sets.0));
             self.begin::<u8>(header, data, tiles, &told, with)?
         } else {
-            let with = (Arc::clone(&self.deep), Arc::clone(&self.owns.1));
+            let with = (Arc::clone(&self.deep), Arc::clone(&self.sets.1));
             self.begin::<u16>(header, data, tiles, &told, with)?
         };
         Ok(Slot {
@@ -364,7 +364,7 @@ impl Av1Decoder {
         data: Vec<u8>,
         tiles: Vec<std::ops::Range<usize>>,
         told: &Arc<Told>,
-        (shelf, owns): (Arc<Shelf<S>>, Arc<Owns<S>>),
+        (shelf, sets): (Arc<Shelf<S>>, Arc<Sets<S>>),
     ) -> Result<Kept> {
         let sequence = self.parser.seq.clone();
         let sequence = Arc::new(sequence.ok_or_else(|| decode_error("AV1: no sequence"))?);
@@ -403,7 +403,7 @@ impl Av1Decoder {
             sizes,
             told: Arc::clone(told),
         };
-        let making = Making::new(&frame, plan, &shelf, &owns, board, &self.stop);
+        let making = Making::new(&frame, plan, &shelf, &sets, board, &self.stop);
         self.servants.give(self.number, Arc::new(making));
         // No more under way than there are threads, and one that waits for the next free one.
         let whole = Arc::clone(&frame) as Arc<dyn Whole>;

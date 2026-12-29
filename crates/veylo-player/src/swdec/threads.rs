@@ -120,6 +120,10 @@ struct Works {
     /// What those need who do a piece in the middle of another one.
     rooms: Vec<Room>,
 }
+thread_local! {
+    /// This thread serves a board.
+    static SERVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 impl Board {
     /// One more, whose number is above those of all that are there.
     pub fn give(&self, number: u32, work: Arc<dyn Work>) {
@@ -166,6 +170,7 @@ impl Board {
     }
     /// What a thread does all of its life.
     fn serve(&self) {
+        SERVES.set(true);
         let mut room = Room::default();
         loop {
             if locked(&self.works).over {
@@ -183,9 +188,19 @@ impl Board {
     }
     /// Until something is there that comes of a work of that number: whoever needs it does whatever
     /// can be done of that and of older ones meanwhile. (Those wait for older ones still, if at all: so
-    /// the oldest always goes on.)
+    /// the oldest always goes on.) Threads that do not serve the board have something else to do as soon
+    /// as it is there: they only wait.
     #[cold]
     pub fn until(&self, number: u32, there: impl Fn() -> bool) {
+        if !SERVES.get() {
+            while !there() {
+                let stirred = locked(&self.works).stirred;
+                if !there() {
+                    self.wait(stirred, |_| there());
+                }
+            }
+            return;
+        }
         let mut room = locked(&self.works).rooms.pop().unwrap_or_default();
         while !there() {
             if let Err(stirred) = self.step(&mut room, number) {
@@ -223,7 +238,9 @@ impl Servants {
         self.board.give(number, Arc::clone(&work));
         if self.threads.is_empty() {
             // (No thread to be had: then here.)
+            let served = SERVES.replace(true);
             self.board.until(number, || work.over());
+            SERVES.set(served);
         }
     }
 }
@@ -476,7 +493,6 @@ mod tests {
                 all.push(Arc::clone(&work));
                 servants.give(number, work);
             }
-            // (Whoever wants the last one helps, too.)
             servants.board.until(39, || all[39].over());
             for work in &all {
                 assert!((0..PIECES).eq(locked(&work.order).iter().copied()), "{threads}");

@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::bands::{Frame, Sample, Shape, Shelf};
-use super::edges::{Edges, Outline, Smooth};
-use super::finish::Finish;
+use super::edges::{Edges, Outline, Sides, Smooth};
+use super::finish::{Finish, Marks};
 use super::inter::{self, apart, filter_of, Between, From, Keep, Made, Put, Source, SIDE};
 use super::intra::{self, Around, How, Luma, FIRST};
 use super::mix::{self, by_distance, Mask, Onto};
@@ -99,33 +99,52 @@ impl<S: Sample> Window<S> {
             // (And two lines below them may be looked at, though they do not count.)
             let lines = (BEFORE + side * 4 + AFTER) >> down;
             self.stride[c] = stride;
-            self.planes[c].clear();
+            // (What is in it is nobody's.)
             self.planes[c].resize(if there { stride * lines } else { 0 }, S::default());
         }
     }
-    /// The last lines become those above the next row.
-    fn next(&mut self, shape: Shape) {
+    /// The last lines of the row before become those above this one.
+    fn after(&mut self, before: &Self, shape: Shape) {
         for c in 0..shape.planes {
             let down = shape.halved(c)[1];
             let many = (BEFORE >> down) * self.stride[c];
             let end = self.planes[c].len() - (AFTER >> down) * self.stride[c];
-            self.planes[c].copy_within(end - many..end, 0);
+            if before.planes[c].len() == self.planes[c].len() {
+                self.planes[c][..many].copy_from_slice(&before.planes[c][end - many..end]);
+            }
         }
     }
 }
 
-/// What a picture needs from one row to the next, kept for others after it.
+/// A row of superblocks, from when it is begun until it is finished and the next one, too.
+#[derive(Default)]
+pub(super) struct Row<S> {
+    window: Window<S>,
+    edges: Edges,
+    some: Marks,
+}
+/// How rows are finished, one after the other.
+pub(super) struct Ending<S: Sample> {
+    filter: Smooth,
+    finish: Finish<S>,
+}
+impl<S: Sample> Default for Ending<S> {
+    fn default() -> Self {
+        Self {
+            filter: Smooth::new(0, 8),
+            finish: Finish::default(),
+        }
+    }
+}
+/// How they are made: what a picture needs from one row to the next.
 pub(super) struct Own<S: Sample> {
     /// What the bits say, for each tile, and what every tile began with.
     pub columns: Vec<Column>,
     odds: Option<Box<Odds>>,
-    window: Window<S>,
     /// The lowest line of the row above, from before anything smoothed it, as the prediction inside
     /// the picture wants it.
     above: [Vec<S>; 3],
-    edges: Edges,
-    filter: Smooth,
-    finish: Finish<S>,
+    sides: Sides,
     /// The blocks above are of smooth modes, of luma and of chroma, by columns of 4 x 4.
     smooth: [Vec<bool>; 2],
     /// How the whole picture moves against each of the seven, where that is more than a shift.
@@ -138,11 +157,8 @@ impl<S: Sample> Default for Own<S> {
         Self {
             columns: Vec::new(),
             odds: None,
-            window: Window::default(),
             above: Default::default(),
-            edges: Edges::default(),
-            filter: Smooth::new(0, 8),
-            finish: Finish::default(),
+            sides: Sides::default(),
             smooth: Default::default(),
             globals: Default::default(),
             sound: true,
@@ -199,31 +215,29 @@ impl<S: Rung + Between> Own<S> {
             &mut self.odds,
         )
     }
-    /// They are read: says what the picture leaves for others, and makes ready to make it.
-    pub fn said(&mut self, shape: Shape, plan: &Plan<S>, rules: &Rules) {
+    /// They are read: says what the picture leaves for others, and makes ready to make it and to finish
+    /// it.
+    pub fn said(&mut self, ending: &mut Ending<S>, shape: Shape, plan: &Plan<S>, rules: &Rules) {
         if let Some(odds) = &self.odds {
             told::end(rules, &self.columns, odds, &plan.told);
         }
         let header = &plan.header;
-        let side = side(&plan.sequence);
-        self.window.begin(shape, rules.columns, side);
-        for (c, above) in self.above.iter_mut().enumerate() {
+        for above in &mut self.above {
             above.clear();
-            above.resize(self.window.stride[c], S::default());
         }
         for smooth in &mut self.smooth {
             smooth.clear();
             smooth.resize(rules.columns + 32, false);
         }
-        self.edges.begin(header.frame_width as usize, shape.halved[0]);
-        self.filter = Smooth::new(header.loop_filter.sharpness, rules.depth);
-        self.finish.begin(rules, shape, &self.columns, side);
+        self.sides.begin(header.frame_width as usize, shape.halved[0]);
         self.globals = std::array::from_fn(|i| {
             let warp = header.gm_params[i];
             let turned = header.gm_type[i] > TRANSLATION && !rules.scaled[i];
             turned.then(|| shear(&warp).map(|shear| (warp, shear)))?
         });
         self.sound = true;
+        ending.filter = Smooth::new(header.loop_filter.sharpness, rules.depth);
+        ending.finish.begin(rules, shape, &self.columns, side(&plan.sequence));
     }
     /// How many rows of superblocks there are.
     pub fn rows(rules: &Rules) -> usize {
@@ -249,40 +263,50 @@ impl<S: Rung + Between> Own<S> {
             })
         })
     }
-    /// Makes a row of superblocks, and finishes what can be of it.
+    /// Makes row `number` of superblocks.
     pub fn row(
         &mut self,
         frame: &Frame<S, ()>,
         plan: &Plan<S>,
         rules: &Rules,
         room: &mut Room<S>,
-        shelf: &Shelf<S>,
-        row: usize,
+        row: &mut Row<S>,
+        number: usize,
     ) {
         let (header, shape, side) = (&plan.header, frame.shape, side(&plan.sequence));
+        let Row {
+            window,
+            edges,
+            some,
+        } = row;
+        window.begin(shape, rules.columns, side);
+        edges.begin(header.frame_width as usize, shape.halved[0], side);
+        some.begin(rules.columns, side);
         let Self {
             columns,
-            window,
             above,
-            edges,
-            filter,
-            finish,
+            sides,
             smooth,
             globals,
             sound,
             ..
         } = self;
+        for (above, stride) in above.iter_mut().zip(window.stride) {
+            above.resize(stride, S::default());
+        }
+        sides.row();
         let mut maker = Maker {
             plan,
             rules,
             shape,
             side,
-            top: row * side,
+            top: number * side,
             window,
             above,
             frame,
             edges,
-            finish,
+            sides,
+            some,
             room,
             smooth: Beside {
                 above: smooth,
@@ -293,14 +317,37 @@ impl<S: Rung + Between> Own<S> {
             globals,
             sound,
         };
-        maker.edges.row(side);
-        for tile in columns.iter().filter(|tile| tile.rows.contains(&(row * side))) {
-            if let Some(part) = tile.parts.get(row - tile.rows.start / side) {
+        for tile in columns.iter().filter(|tile| tile.rows.contains(&(number * side))) {
+            if let Some(part) = tile.parts.get(number - tile.rows.start / side) {
                 maker.smooth.left = Default::default();
                 maker.part(tile, part);
             }
         }
         maker.keep_last();
+    }
+    /// Every block of it could be read, and made.
+    pub fn whole(&self) -> bool {
+        self.sound && self.columns.iter().all(|tile| tile.whole)
+    }
+}
+
+impl<S: Rung + Between> Ending<S> {
+    /// Finishes what can be of row `number`, which is made; `before`: the one before it, which is
+    /// finished as far as it could be.
+    pub fn row(
+        &mut self,
+        frame: &Frame<S, ()>,
+        plan: &Plan<S>,
+        shelf: &Shelf<S>,
+        row: &mut Row<S>,
+        before: Option<&Row<S>>,
+        number: usize,
+    ) {
+        let (header, shape, side) = (&plan.header, frame.shape, side(&plan.sequence));
+        let (top, window) = (number * side * 4, &mut row.window);
+        if let Some(before) = before {
+            window.after(&before.window, shape);
+        }
         let level = &header.loop_filter.level;
         if level[0] > 0 || level[1] > 0 {
             for c in 0..shape.planes {
@@ -308,22 +355,16 @@ impl<S: Rung + Between> Own<S> {
                     continue;
                 }
                 let [_, down] = shape.halved(c);
-                let stride = maker.window.stride[c];
+                let stride = window.stride[c];
                 let first = (BEFORE >> down) * stride;
                 // (No edge below the picture is smoothed, nor to the right of it.)
-                let left = shape.high - maker.top * 4;
-                let high = (side >> down).min(left.div_ceil(4 << down));
-                let lines = &mut maker.window.planes[c];
-                filter.row(maker.edges, c, lines, first, stride, high);
+                let high = (side >> down).min((shape.high - top).div_ceil(4 << down));
+                let lines = &mut window.planes[c];
+                self.filter.row(&row.edges, c, lines, first, stride, high);
             }
         }
-        let (top, last) = (maker.top * 4, row + 1 == Self::rows(rules));
-        maker.finish.row(maker.window, frame, shelf, top, last);
-        maker.window.next(shape);
-    }
-    /// Every block of it could be read, and made.
-    pub fn whole(&self) -> bool {
-        self.sound && self.columns.iter().all(|tile| tile.whole)
+        let last = top + side * 4 >= header.mi_rows as usize * 4;
+        self.finish.row(window, &row.some, frame, shelf, top, last);
     }
 }
 
@@ -372,7 +413,8 @@ struct Maker<'a, S: Sample> {
     above: &'a mut [Vec<S>; 3],
     frame: &'a Frame<S, ()>,
     edges: &'a mut Edges,
-    finish: &'a mut Finish<S>,
+    sides: &'a mut Sides,
+    some: &'a mut Marks,
     room: &'a mut Room<S>,
     smooth: Beside<'a>,
     decoded: [Decoded; 3],
@@ -445,7 +487,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let of = usize::from(b.size);
         let (wide, high) = (usize::from(WIDE[of]), usize::from(HIGH[of]));
         if !b.skip {
-            self.finish.some(row, column, [wide, high]);
+            self.some.add(row - self.top, column, [wide, high]);
         }
         let taken = b.copied || b.refs[0] > 0;
         let spot = |c: usize| {
@@ -717,14 +759,15 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let place = [at[0] - first[0], at[1] - first[1]];
         self.decoded[spot.c].add(place, size);
         if spot.c < 2 {
-            self.edges.add(&Outline {
+            let outline = Outline {
                 chroma: spot.c > 0,
                 at: [at[0], place[1]],
                 size,
                 tx: [usize::from(TX_WIDE[tx]), usize::from(TX_HIGH[tx])],
                 edges: [edges[0] && at[0] > 0, edges[1] && at[1] > 0],
                 levels: b.smooth,
-            });
+            };
+            self.edges.add(self.sides, &outline);
         }
     }
 

@@ -23,7 +23,10 @@ pub(super) struct Edges {
     /// How many units there are in a line, and on the picture, for luma and for chroma.
     stride: [usize; 2],
     wide: [usize; 2],
-    /// What lies above each column and to the left of each line.
+}
+/// What they lie between: what is above each column, and to the left of each line.
+#[derive(Default)]
+pub(super) struct Sides {
     above: [Vec<Side>; 2],
     left: [[Side; 32]; 2],
 }
@@ -42,30 +45,41 @@ pub(super) struct Outline {
     /// Upright ones of luma, level ones, and those of either chroma plane.
     pub levels: [u8; 4],
 }
-impl Edges {
-    /// Makes ready for a picture. `wide`: its samples to a line, of luma; `room`: units that blocks may
-    /// lie in beyond it.
+/// How many units of a plane there are in a line, and with those that blocks may lie in beyond it.
+/// `wide`: samples of luma.
+fn units(wide: usize, c: usize, halved: u32) -> (usize, usize) {
+    let wide = wide.div_ceil(4 << if c > 0 { halved } else { 0 });
+    (wide, wide + 32)
+}
+impl Sides {
+    /// Makes ready for a picture.
     pub fn begin(&mut self, wide: usize, halved: u32) {
         for (c, above) in self.above.iter_mut().enumerate() {
-            let halved = if c > 0 { halved } else { 0 };
-            self.wide[c] = wide.div_ceil(4 << halved);
-            self.stride[c] = self.wide[c] + 32;
             above.clear();
-            above.resize(self.stride[c], Side::default());
+            above.resize(units(wide, c, halved).1, Side::default());
         }
     }
-    /// And for a row of superblocks of so many lines of units of luma.
-    pub fn row(&mut self, lines: usize) {
+    /// And for a row of superblocks.
+    pub fn row(&mut self) {
+        self.left = Default::default();
+    }
+}
+impl Edges {
+    /// Makes ready for a row of superblocks of so many lines of units of luma. `wide`: samples of luma to
+    /// a line of the picture.
+    pub fn begin(&mut self, wide: usize, halved: u32, lines: usize) {
+        for c in 0..2 {
+            (self.wide[c], self.stride[c]) = units(wide, c, halved);
+        }
         for (c, kinds) in self.kinds.iter_mut().enumerate() {
             for kinds in kinds {
                 kinds.clear();
                 kinds.resize(self.stride[usize::from(c > 0)] * lines, 0);
             }
         }
-        self.left = Default::default();
     }
     /// Adds the edges of a transform (7.14.2).
-    pub fn add(&mut self, of: &Outline) {
+    pub fn add(&mut self, sides: &mut Sides, of: &Outline) {
         let ([x, y], [wide, high], c) = (of.at, of.size, usize::from(of.chroma));
         let stride = self.stride[c];
         let most = if of.chroma { 1 } else { 2 };
@@ -91,7 +105,7 @@ impl Edges {
             long: long(of.tx[0]),
             levels: levels(0),
         };
-        for (i, left) in self.left[c][y..y + high].iter_mut().enumerate() {
+        for (i, left) in sides.left[c][y..y + high].iter_mut().enumerate() {
             if of.edges[0] {
                 for plane in planes.clone() {
                     let which = usize::from(plane == 2);
@@ -104,7 +118,7 @@ impl Edges {
             long: long(of.tx[1]),
             levels: levels(1),
         };
-        for (i, above) in self.above[c][x..x + wide].iter_mut().enumerate() {
+        for (i, above) in sides.above[c][x..x + wide].iter_mut().enumerate() {
             if of.edges[1] {
                 for plane in planes.clone() {
                     let which = usize::from(plane == 2);
@@ -460,8 +474,7 @@ mod tests {
             let c = usize::from(chroma);
             let (wide, high) = (4 * (5 + rng.below(20)), 5 + rng.below(4));
             let mut edges = Edges::default();
-            edges.begin(wide << c, c as u32);
-            edges.row(16);
+            edges.begin(wide << c, c as u32, 16);
             let units = edges.stride[c];
             // Edges as transforms have them: no wide one next to a near one.
             for way in 0..2 {

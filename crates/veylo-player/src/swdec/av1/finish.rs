@@ -18,6 +18,38 @@ const LAG: usize = 8;
 /// many at once.
 const ROOM: usize = 72;
 
+/// Which blocks of 8 x 8 of luma of a row of superblocks have coefficients: a bit for each, by eights of
+/// a line.
+#[derive(Default)]
+pub(super) struct Marks {
+    bits: Vec<u8>,
+    /// How many blocks and how many eights there are in a line.
+    columns: usize,
+    eights: usize,
+}
+impl Marks {
+    /// Of so many columns and rows of blocks of 4 x 4.
+    pub fn begin(&mut self, columns: usize, rows: usize) {
+        self.columns = columns / 2;
+        self.eights = self.columns.div_ceil(8);
+        self.bits.clear();
+        self.bits.resize(self.eights * (rows / 2), 0);
+    }
+    /// A block has some, whose place is told in blocks of 4 x 4 like its size.
+    pub fn add(&mut self, row: usize, column: usize, [wide, high]: [usize; 2]) {
+        let first = column / 2;
+        let end = (first + wide.div_ceil(2)).min(self.columns);
+        for row in row / 2..row / 2 + high.div_ceil(2) {
+            for eight in first / 8..end.div_ceil(8) {
+                let (from, to) = (first.max(eight * 8) % 8, end.min(eight * 8 + 8) - eight * 8);
+                if let Some(bits) = self.bits.get_mut(row * self.eights + eight) {
+                    *bits |= 255 >> (8 - to) & 255 << from;
+                }
+            }
+        }
+    }
+}
+
 /// How strongly luma and chroma are filtered against ringing: along, and beside.
 type Strengths = [[i32; 2]; 2];
 
@@ -144,29 +176,20 @@ impl<S: Rung> Finish<S> {
         self.bands.clear();
         self.first = 0;
     }
-    /// A block has coefficients.
-    pub fn some(&mut self, row: usize, column: usize, [wide, high]: [usize; 2]) {
-        let first = column / 2;
-        let end = (first + wide.div_ceil(2)).min(self.columns);
-        let eights = self.columns.div_ceil(8);
-        for row in row / 2..row / 2 + high.div_ceil(2) {
-            for eight in first / 8..end.div_ceil(8) {
-                let (from, to) = (first.max(eight * 8) % 8, end.min(eight * 8 + 8) - eight * 8);
-                if let Some(some) = self.some.get_mut(row * eights + eight) {
-                    *some |= 255 >> (8 - to) & 255 << from;
-                }
-            }
-        }
-    }
     /// Finishes what can be of a row that begins at line `top` of luma, or all that is `last`.
     pub fn row(
         &mut self,
         window: &Window<S>,
+        some: &Marks,
         frame: &Frame<S, ()>,
         shelf: &Shelf<S>,
         top: usize,
         last: bool,
     ) {
+        let first = top / 8 * some.eights;
+        for (own, some) in self.some[first..].iter_mut().zip(&some.bits) {
+            *own = *some;
+        }
         let shape = frame.shape;
         let lag = if self.plain { 0 } else { LAG };
         let side = window.planes[0].len() / window.stride[0] - BEFORE - AFTER;

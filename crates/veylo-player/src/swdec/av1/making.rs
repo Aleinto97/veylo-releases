@@ -1,7 +1,9 @@
 //! A picture under way, piece by piece ([`super::super::threads::Work`]): it is made ready once those it
 //! is read with have told what they leave; then its tiles are read, side by side; and then it is made,
-//! a row of superblocks after the other, each as soon as the lines are there that it is made from.
+//! a row of superblocks after the other, each as soon as the lines are there that it is made from. While
+//! one is made, the one before it is finished: its edges are smoothed, and what comes after that.
 
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -9,18 +11,32 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use super::super::bands::{Frame, Shelf};
 use super::super::threads::{Board, Room, Work};
 use super::inter::Between;
-use super::picture::{self, Own, Plan};
+use super::picture::{self, Ending, Own, Plan, Row};
 use super::read::{Column, Rules};
 use super::ringing::Rung;
 
-/// What pictures need that are under way, for those after them.
-pub(super) type Owns<S> = Mutex<Vec<Box<Own<S>>>>;
+/// What a picture needs that is under way, for those after it.
+pub(super) struct Set<S: Rung + Between> {
+    own: Box<Own<S>>,
+    ending: Box<Ending<S>>,
+    rows: Vec<Box<Row<S>>>,
+}
+impl<S: Rung + Between> Default for Set<S> {
+    fn default() -> Self {
+        Self {
+            own: Box::default(),
+            ending: Box::default(),
+            rows: Vec::new(),
+        }
+    }
+}
+pub(super) type Sets<S> = Mutex<Vec<Set<S>>>;
 
 pub(super) struct Making<S: Rung + Between> {
     pub frame: Arc<Frame<S, ()>>,
     pub plan: Plan<S>,
     pub shelf: Arc<Shelf<S>>,
-    pub owns: Arc<Owns<S>>,
+    pub sets: Arc<Sets<S>>,
     pub board: Arc<Board>,
     /// Nobody wants it any more.
     pub stop: Arc<AtomicBool>,
@@ -30,17 +46,26 @@ pub(super) struct Making<S: Rung + Between> {
 /// What is to be done next, and what it takes: this is with whoever does it.
 struct Desk<S: Rung + Between> {
     next: Next,
-    own: Option<Box<Own<S>>>,
     /// Its tiles while they are read, and how many are not.
     tiles: Vec<Option<Column>>,
     left: usize,
+    own: Option<Box<Own<S>>>,
+    ending: Option<Box<Ending<S>>>,
+    /// How many rows are begun, and how many are finished.
+    begun: usize,
+    ended: usize,
+    /// Those that are made, the one that was finished last, and what nobody needs.
+    made: VecDeque<Box<Row<S>>>,
+    before: Option<Box<Row<S>>>,
+    free: Vec<Box<Row<S>>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
     Begin,
     /// Some tile is read, from this one on.
     Tile(usize),
-    Row(usize),
+    /// A row is made while the one before it is finished.
+    Rows,
     /// Somebody is at it.
     Taken,
     Over,
@@ -48,8 +73,10 @@ enum Next {
 enum Piece<S: Rung + Between> {
     Begin,
     Tile(usize, Column),
-    Row(usize, Box<Own<S>>),
-    End,
+    Make(usize, Box<Own<S>>, Box<Row<S>>),
+    /// A row is finished, and the one before it.
+    End(usize, Box<Ending<S>>, Box<Row<S>>, Option<Box<Row<S>>>),
+    GiveUp,
 }
 fn locked<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -63,7 +90,7 @@ impl<S: Rung + Between> Making<S> {
         frame: &Arc<Frame<S, ()>>,
         plan: Plan<S>,
         shelf: &Arc<Shelf<S>>,
-        owns: &Arc<Owns<S>>,
+        sets: &Arc<Sets<S>>,
         board: &Arc<Board>,
         stop: &Arc<AtomicBool>,
     ) -> Self {
@@ -71,14 +98,20 @@ impl<S: Rung + Between> Making<S> {
             frame: Arc::clone(frame),
             plan,
             shelf: Arc::clone(shelf),
-            owns: Arc::clone(owns),
+            sets: Arc::clone(sets),
             board: Arc::clone(board),
             stop: Arc::clone(stop),
             desk: Mutex::new(Desk {
                 next: Next::Begin,
-                own: None,
                 tiles: Vec::new(),
                 left: 0,
+                own: None,
+                ending: None,
+                begun: 0,
+                ended: 0,
+                made: VecDeque::new(),
+                before: None,
+                free: Vec::new(),
             }),
             rules: OnceLock::new(),
         }
@@ -88,7 +121,7 @@ impl<S: Rung + Between> Making<S> {
         let mut desk = locked(&self.desk);
         let stop = self.stop.load(Ordering::Relaxed);
         let piece = match desk.next {
-            Next::Begin | Next::Row(_) if stop => Piece::End,
+            Next::Begin if stop => Piece::GiveUp,
             Next::Begin => {
                 let mut others = self.plan.others.iter().flatten();
                 if !others.all(|told| told.there()) {
@@ -101,28 +134,54 @@ impl<S: Rung + Between> Making<S> {
                 desk.next = Next::Tile(i + 1);
                 return Some(Piece::Tile(i, tile));
             }
-            Next::Row(row) => {
-                if !desk.own.as_ref()?.there(&self.plan, row) {
-                    return None;
-                }
-                Piece::Row(row, desk.own.take()?)
+            Next::Rows if stop => {
+                // (As soon as nobody is at it.)
+                let _ = (desk.own.as_ref()?, desk.ending.as_ref()?);
+                Piece::GiveUp
             }
+            Next::Rows => return self.row(&mut desk),
             Next::Taken | Next::Over => return None,
         };
         desk.next = Next::Taken;
         Some(piece)
     }
-    /// Does it, and says what comes next; `None` if others are still at the same.
+    /// A row that can be finished, for others wait for it; or one that can be made.
+    fn row(&self, desk: &mut Desk<S>) -> Option<Piece<S>> {
+        if desk.ending.is_some() {
+            if let Some(row) = desk.made.pop_front() {
+                let ending = desk.ending.take()?;
+                return Some(Piece::End(desk.ended, ending, row, desk.before.take()));
+            }
+        }
+        let rows = Own::<S>::rows(self.rules.get()?);
+        let number = desk.begun;
+        // (The last but one finished must not be needed any more.)
+        let next = number < rows && number <= desk.ended + 1;
+        if !next || !desk.own.as_ref()?.there(&self.plan, number) {
+            return None;
+        }
+        desk.begun += 1;
+        Some(Piece::Make(
+            number,
+            desk.own.take()?,
+            desk.free.pop().unwrap_or_default(),
+        ))
+    }
+    /// Does it, and says what comes next; `None` if it is the same as before.
     fn done(&self, piece: Piece<S>, room: &mut Room) -> Option<Next> {
         match piece {
             Piece::Begin => {
-                let mut own = locked(&self.owns).pop().unwrap_or_default();
-                let rules = own.begin(&self.plan);
-                let _ = self.rules.set(rules);
+                let set = locked(&self.sets).pop();
+                let Set {
+                    mut own,
+                    ending,
+                    rows,
+                } = set.unwrap_or_default();
+                let _ = self.rules.set(own.begin(&self.plan));
                 let mut desk = locked(&self.desk);
                 desk.tiles = own.columns.drain(..).map(Some).collect();
                 desk.left = desk.tiles.len();
-                desk.own = Some(own);
+                (desk.own, desk.ending, desk.free) = (Some(own), Some(ending), rows);
                 Some(Next::Tile(0))
             }
             Piece::Tile(i, mut tile) => {
@@ -138,30 +197,46 @@ impl<S: Rung + Between> Making<S> {
                 if desk.left > 0 {
                     return None;
                 }
-                let mut own = desk.own.take()?;
+                let (mut own, mut ending) = (desk.own.take()?, desk.ending.take()?);
                 own.columns = desk.tiles.drain(..).flatten().collect();
                 desk.next = Next::Taken;
                 drop(desk);
-                own.said(self.frame.shape, &self.plan, rules);
-                locked(&self.desk).own = Some(own);
-                Some(Next::Row(0))
+                own.said(&mut ending, self.frame.shape, &self.plan, rules);
+                let mut desk = locked(&self.desk);
+                (desk.own, desk.ending) = (Some(own), Some(ending));
+                Some(Next::Rows)
             }
-            Piece::Row(row, mut own) => {
+            Piece::Make(number, mut own, mut row) => {
                 let rules = self.rules.get()?;
                 let room = room.of::<picture::Room<S>>();
-                own.row(&self.frame, &self.plan, rules, room, &self.shelf, row);
-                let next = row + 1;
-                if next < Own::<S>::rows(rules) {
-                    locked(&self.desk).own = Some(own);
-                    return Some(Next::Row(next));
+                own.row(&self.frame, &self.plan, rules, room, &mut row, number);
+                let mut desk = locked(&self.desk);
+                desk.own = Some(own);
+                desk.made.push_back(row);
+                None
+            }
+            Piece::End(number, mut ending, mut row, before) => {
+                let last = before.as_deref();
+                ending.row(&self.frame, &self.plan, &self.shelf, &mut row, last, number);
+                let mut desk = locked(&self.desk);
+                desk.ending = Some(ending);
+                desk.free.extend(before);
+                desk.before = Some(row);
+                desk.ended += 1;
+                if desk.ended < Own::<S>::rows(self.rules.get()?) {
+                    return None;
                 }
+                let (own, ending) = (desk.own.take()?, desk.ending.take()?);
+                let mut rows = std::mem::take(&mut desk.free);
+                rows.extend(desk.before.take());
+                drop(desk);
                 if !own.whole() {
                     log::debug!("AV1: a picture is damaged");
                 }
-                locked(&self.owns).push(own);
+                locked(&self.sets).push(Set { own, ending, rows });
                 Some(Next::Over)
             }
-            Piece::End => Some(Next::Over),
+            Piece::GiveUp => Some(Next::Over),
         }
     }
     /// Whatever became of it, it comes to its end: others wait for its lines, and for what it tells.
@@ -189,7 +264,11 @@ impl<S: Rung + Between> Work for Making<S> {
             if next == Next::Over {
                 self.end();
             }
-            locked(&self.desk).next = next;
+            let mut desk = locked(&self.desk);
+            // (What is given up stays so, though somebody may still be at another piece of it.)
+            if desk.next != Next::Over {
+                desk.next = next;
+            }
         }
         self.board.stir();
         true
