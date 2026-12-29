@@ -4,6 +4,7 @@
 use super::super::bands::Sample;
 use super::super::lanes::{turned, I16x8, U8x16};
 use super::super::rows::{Middle, Step};
+use super::super::smooth::Smoothed;
 
 /// The two steps along each direction, from the first to the last and on to the first two: what lies
 /// beside a direction is two before it and two after it.
@@ -215,7 +216,7 @@ fn filtered<S: Rung, const W: usize, const H: usize, const EDGE: bool>(
 }
 
 /// Samples that are filtered many at once.
-pub(super) trait Rung: Sample {
+pub(super) trait Rung: Smoothed {
     type Many: Copy;
     type Strength: Strengths;
     /// How many that is.

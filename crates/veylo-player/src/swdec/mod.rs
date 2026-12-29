@@ -28,6 +28,7 @@ mod libavcodec;
 mod noise;
 mod reel;
 mod rows;
+mod smooth;
 mod threads;
 pub(crate) mod vp9;
 
