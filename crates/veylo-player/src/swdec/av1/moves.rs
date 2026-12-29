@@ -568,7 +568,9 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
             _ => 2,
         };
     }
-    // No motion leads far out of the picture. (All of them at once, those there are and others.)
+    // No motion leads far out of the picture, of those that were found: what stands in for others may.
+    // (All of them at once, and then these again as they were.)
+    let others = [found.far[0], found.far[1]];
     let limits = |at: i32, long: i32, all: usize| {
         let border = 128 + long * 32;
         let short = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
@@ -587,6 +589,9 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
             .min(most)
             .get();
         *two = [[[a, b], [c, d]], [[e, f], [g, h]]];
+    }
+    for i in many..2 {
+        found.far[i] = others[i];
     }
     (found.new, found.near) = match close {
         0 => (all.min(1), all),

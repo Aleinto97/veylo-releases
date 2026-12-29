@@ -10,7 +10,7 @@ use crate::{demux, Demuxer, TrackKind};
 
 /// A clip, how many pictures it has, and the sum of them all by ffmpeg.
 type Clip = (&'static str, &'static [u8], usize, Option<u64>);
-const CLIPS: [Clip; 9] = [
+const CLIPS: [Clip; 10] = [
     (
         "frames",
         include_bytes!("clips/frames.mkv"),
@@ -36,6 +36,13 @@ const CLIPS: [Clip; 9] = [
         include_bytes!("clips/exact.mkv"),
         3,
         Some(0xa29e_d03b_fd68_f1aa),
+    ),
+    // Motions of the whole picture that lead far out of it.
+    (
+        "shaken",
+        include_bytes!("clips/shaken.mkv"),
+        16,
+        Some(0x90d6_4d1a_1b46_aed1),
     ),
     // Made less wide than it is shown, and some smaller than those they are made from.
     (

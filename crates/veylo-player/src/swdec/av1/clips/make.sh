@@ -39,6 +39,10 @@ clip deep "$(film 136x72)" yuv420p10le 10 --cq-level=44 --sb-size=64 --film-grai
 clip tiles "$(film 520x136)" yuv420p 6 --cq-level=58 --sb-size=64 --tile-columns=1 --tile-rows=1 \
   --num-tile-groups=2 --aq-mode=1 --deltaq-mode=2 --delta-lf-mode=1 --error-resilient=1
 clip exact "$(film 40x40)" yuv420p 3 --lossless=1
+# (A camera that is never still: so the whole picture has a motion of its own, which leads out of it.)
+shaken="testsrc2=size=640x360:rate=25,rotate='0.06*sin(n*0.9)':ow=600:oh=330"
+shaken="$shaken,crop=224:128:'200+80*sin(n*0.8)':'100+48*cos(n*1.1)',noise=alls=6:allf=t"
+clip shaken "$shaken" yuv420p 16 --cq-level=48 --sb-size=64
 clip narrow "$(film 170x90)" yuv420p10le 8 --cq-level=44 --superres-mode=2 --resize-mode=2 --sb-size=64
 clip screen "testsrc2=size=128x96:rate=25" yuv420p 6 --cq-level=20 --tune-content=screen
 # (Which aomenc does not take.)
