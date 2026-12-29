@@ -429,8 +429,8 @@ impl<'a> Maker<'a> {
             how,
             ..self.same_place(sides)
         };
-        for side in 0..2 {
-            if sides[side] || side == 0 && alone && picture.spare_motions {
+        for (side, moved) in sides.into_iter().enumerate() {
+            if moved || side == 0 && alone && picture.spare_motions {
                 self.motions(bits, state, &mut taken, side)?;
             }
         }

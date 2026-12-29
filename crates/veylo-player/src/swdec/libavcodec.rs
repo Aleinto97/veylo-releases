@@ -522,7 +522,6 @@ pub(super) fn supports(codec: &VideoCodec) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     H264,
-    Mpeg2,
     Mpeg4,
     Vc1,
 }
@@ -534,7 +533,6 @@ impl Kind {
             // (Ours.)
             VideoCodec::Hevc | VideoCodec::Vp9 | VideoCodec::Av1 => None,
             VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
-                "mpeg2" | "mpeg2video" | "v_mpeg2" => Some(Self::Mpeg2),
                 "mpeg4" | "v_mpeg4/iso/asp" | "v_mpeg4/iso/sp" | "v_mpeg4/iso/ap" | "mp4v" => {
                     Some(Self::Mpeg4)
                 }
@@ -548,7 +546,6 @@ impl Kind {
     fn decoder_names(self) -> &'static [&'static CStr] {
         match self {
             Self::H264 => &[c"h264"],
-            Self::Mpeg2 => &[c"mpeg2video"],
             Self::Mpeg4 => &[c"mpeg4"],
             Self::Vc1 => &[c"vc1"],
         }
@@ -559,7 +556,6 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::H264 => "sw-h264 (libavcodec)",
-            Self::Mpeg2 => "sw-mpeg2 (libavcodec)",
             Self::Mpeg4 => "sw-mpeg4 (libavcodec)",
             Self::Vc1 => "sw-vc1 (libavcodec)",
         }
@@ -1387,15 +1383,13 @@ mod tests {
         assert_eq!(paired_avutil_major(api.avcodec_major), api.avutil_major);
         assert!(supports(&VideoCodec::H264), "no h264 decoder");
         assert!(
-            supports(&VideoCodec::Unknown("mpeg2".into())),
-            "no mpeg2video decoder"
-        );
-        assert!(
             supports(&VideoCodec::Unknown("mpeg4".into())),
             "no mpeg4 decoder"
         );
         // (Ours.)
-        assert!(!supports(&VideoCodec::Unknown("vp8".into())));
+        for ours in ["vp8", "mpeg2"] {
+            assert!(!supports(&VideoCodec::Unknown(ours.into())));
+        }
         assert!(
             supports(&VideoCodec::Unknown("vc1".into())),
             "no vc1 decoder"

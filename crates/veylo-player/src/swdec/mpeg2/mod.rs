@@ -39,6 +39,17 @@ pub(crate) fn is_mpeg2(codec: &VideoCodec) -> bool {
         .contains(&name.trim().to_ascii_lowercase().as_str())
 }
 
+/// Whether the pictures of a stream may have two fields of two moments, by the first headers in `data`.
+/// (`None`: it does not say.)
+pub(crate) fn has_fields(data: &[u8]) -> Option<bool> {
+    let mut headers = Headers::default();
+    let units = split_annexb_nals(data);
+    for unit in units.iter().take_while(|unit| !SLICES.contains(&unit[0])) {
+        let _ = headers.read(unit);
+    }
+    headers.sequence.map(|sequence| !sequence.progressive)
+}
+
 type Kept = Arc<Frame<u8, ()>>;
 /// Whatever happens to its maker, a picture comes to its end: others wait for its lines.
 struct Promise<'a>(&'a Frame<u8, ()>);

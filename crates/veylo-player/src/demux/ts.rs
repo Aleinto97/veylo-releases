@@ -638,7 +638,8 @@ fn classify(s: &PmtStream, bluray: bool) -> Option<EsKind> {
     Some(match s.stream_type {
         0x1B => EsKind::Video(VideoCodec::H264),
         0x24 => EsKind::Video(VideoCodec::Hevc),
-        0x02 => EsKind::Video(VideoCodec::Unknown("mpeg2".into())),
+        // (MPEG-1 and MPEG-2, which have one decoder.)
+        0x01 | 0x02 => EsKind::Video(VideoCodec::Unknown("mpeg2".into())),
         0x10 => EsKind::Video(VideoCodec::Unknown("mpeg4".into())),
         0xEA => EsKind::Video(VideoCodec::Unknown("vc1".into())),
         0x06 if reg == Some(b"VC-1") => EsKind::Video(VideoCodec::Unknown("vc1".into())),

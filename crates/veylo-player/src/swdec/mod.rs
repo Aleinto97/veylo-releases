@@ -2,12 +2,13 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! H.264 ([`h264`]), HEVC ([`hevc`]), VP8 ([`vp8`]), VP9 ([`vp9`]) and AV1
-//! ([`av1`]) are decoded by our own code, on every system. H.264 of a kind no
-//! film has (4:2:2, 4:4:4, slice groups), MPEG-2, MPEG-4 and VC-1 go to
-//! libavcodec, a system library opened with `libloading` at run time, so the
-//! build needs no C headers and the binary does not link it. Where it is not
-//! installed those are not decoded ([`decodes_all`]).
+//! MPEG-1 and MPEG-2 ([`mpeg2`]), H.264 ([`h264`]), HEVC ([`hevc`]), VP8
+//! ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are decoded by our own code, on
+//! every system. H.264 of a kind no film has (4:2:2, 4:4:4, slice groups),
+//! MPEG-4 and VC-1 go to libavcodec, a system library opened with
+//! `libloading` at run time, so the build needs no C headers and the binary
+//! does not link it. Where it is not installed those are not decoded
+//! ([`decodes_all`]).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -90,12 +91,12 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
 }
 
 /// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
-/// here: VP8 by ours, wherever that is, the others by libavcodec, of which
-/// some systems leave out a few.
+/// here: VP8 and MPEG-2 by ours, wherever that is, the others by libavcodec,
+/// of which some systems leave out a few.
 pub fn decodes_all(names: &[&str]) -> bool {
     names.iter().all(|id| {
         let codec = VideoCodec::Unknown((*id).into());
-        vp8::is_vp8(&codec) || libavcodec::supports(&codec)
+        vp8::is_vp8(&codec) || mpeg2::is_mpeg2(&codec) || libavcodec::supports(&codec)
     })
 }
 
@@ -2747,7 +2748,7 @@ mod tests {
     /// else: 16:9 on 720x576 must not come out thin.
     #[test]
     fn the_shape_of_mpeg2_pictures_comes_with_them() {
-        if !lavc(VideoCodec::Unknown("mpeg2".into()), "mpeg2video") {
+        if !live("MPEG-2", true, "mpeg2video") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -3018,14 +3019,14 @@ mod tests {
             "ts",
             &["-bf", "0"],
             "mpeg2",
-            "sw-mpeg2 (libavcodec)",
+            "sw-mpeg2 (veylo)",
         );
         encode_and_decode_legacy(
             "mpeg2video",
             "mkv",
             &["-bf", "0"],
             "mpeg2",
-            "sw-mpeg2 (libavcodec)",
+            "sw-mpeg2 (veylo)",
         );
     }
 

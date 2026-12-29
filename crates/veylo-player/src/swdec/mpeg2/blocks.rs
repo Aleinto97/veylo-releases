@@ -93,7 +93,7 @@ fn some<const OWN: bool, const OLD: bool>(
             odd = v;
             at = 1;
         }
-        let (mut reach, mut size) = (0, 0);
+        let (mut reach, mut size) = (0, 0u32);
         loop {
             all.fill_to(17);
             let run = runs.of(all.peek(17));
@@ -119,8 +119,8 @@ fn some<const OWN: bool, const OLD: bool>(
             block.all[place] = v as i16;
             odd ^= v;
             reach |= place;
-            // (Less one where it is below zero.)
-            size += (v ^ sign) as u32;
+            // (Less one where it is said to be below zero.)
+            size = size.wrapping_add((v ^ sign) as u32);
         }
         if !OLD && odd & 1 == 0 {
             // (So that two transforms that are not quite the same do not drift apart.)
@@ -133,7 +133,7 @@ fn some<const OWN: bool, const OLD: bool>(
         } else {
             u32::from(block.all[0].unsigned_abs())
         };
-        block.size = (size + at as u32).saturating_sub(first);
+        block.size = size.wrapping_add(at as u32).saturating_sub(first);
     }
     *bits = all;
     Ok(())

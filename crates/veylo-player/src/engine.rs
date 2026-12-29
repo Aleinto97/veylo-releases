@@ -49,8 +49,8 @@ use crate::diag::{
 };
 use crate::io::{CancelToken, DiskCache, FilmFile, HttpConfig, HttpStats, HttpStatsHandle};
 use crate::render::deinterlace::{
-    deinterlace_in_place, interlace_hint, interlace_hint_in_band, CombMeter, DeinterlaceMode,
-    FieldOrder,
+    deinterlace_in_place, interlace_hint, interlace_hint_in_band, tells_fields, CombMeter,
+    DeinterlaceMode, FieldOrder,
 };
 use crate::stills::StillSource;
 use crate::subs::{pace::Pace, SubtitleEngine};
@@ -5767,14 +5767,14 @@ impl Worker {
             // this very call.
             dovi.push_packet(packet);
         }
-        // MPEG-TS has no configuration record: the first SPS tells.
+        // MPEG-TS has no configuration record: the first headers tell.
         if let Some(track) = self.video_track.as_ref().filter(|t| {
-            t.codec == VideoCodec::H264
+            tells_fields(&t.codec)
                 && t.extra_data.is_empty()
                 && self.interlace.is_none_or(|(id, _)| id != t.track_id)
         }) {
-            self.interlace =
-                interlace_hint_in_band(&packet.data).map(|hint| (track.track_id, hint));
+            self.interlace = interlace_hint_in_band(&track.codec, &packet.data)
+                .map(|hint| (track.track_id, hint));
         }
         if self.prefer_dmabuf && self.fields_need_copies() {
             log::info!("the stream may hold fields: its pictures are copied, to be looked at");
