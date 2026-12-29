@@ -17,6 +17,71 @@ fn packets(path: &str) -> Vec<Vec<u8>> {
     }
     out
 }
+/// Writes the pictures of films to a folder (`VEYLO_AV1_OUT`), each plane as it is kept: to compare
+/// them with what another decoder makes.
+#[test]
+fn pictures_as_they_are() {
+    let (Ok(films), Ok(out)) = (std::env::var("VEYLO_AV1"), std::env::var("VEYLO_AV1_OUT")) else {
+        return;
+    };
+    let mut films: Vec<String> = films.split_whitespace().map(String::from).collect();
+    films.sort();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(film) = films.get(i) else {
+                    return;
+                };
+                let name = film.rsplit('/').next().unwrap();
+                let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+                let mut file = std::io::BufWriter::new(
+                    std::fs::File::create(format!("{out}/{name}.yuv")).unwrap(),
+                );
+                as_they_are(film, &mut file);
+            });
+        }
+    });
+}
+fn as_they_are(film: &str, out: &mut impl std::io::Write) {
+    fn put<S: super::Sample>(frame: &super::Frame<S, ()>, out: &mut impl std::io::Write) {
+        for c in 0..frame.shape.planes {
+            for y in 0..frame.shape.high(c) {
+                for v in frame.line(c, y) {
+                    let v = v.get() as u16;
+                    if S::SMALL {
+                        out.write_all(&[v as u8]).unwrap();
+                    } else {
+                        out.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    let mut demuxer = crate::demux::open_source(film, &[]).unwrap();
+    let track = demuxer.info().video.clone().unwrap();
+    let mut decoder = super::Av1Decoder::with_threads(&track, 3).unwrap();
+    while let Ok(Some(packet)) = demuxer.next_packet() {
+        if packet.kind != crate::TrackKind::Video {
+            continue;
+        }
+        let mut shown = None;
+        if decoder.config_waits {
+            decoder.config_waits = false;
+            let config = decoder.config.clone();
+            let _ = decoder.units(&config, &mut None);
+        }
+        if let Err(e) = decoder.units(&packet.data, &mut shown) {
+            println!("{film}: {e}");
+        }
+        match shown.map(|slot: super::Slot| slot.kept) {
+            Some(super::Kept::Small(frame)) => put(&frame, out),
+            Some(super::Kept::Deep(frame)) => put(&frame, out),
+            None => {}
+        }
+    }
+}
 /// What a tile has, thing by thing, in its order.
 fn things(column: &super::read::Column) -> Vec<String> {
     use super::read::Transform;

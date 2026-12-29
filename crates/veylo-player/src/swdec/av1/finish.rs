@@ -367,6 +367,7 @@ impl<S: Sample> Finish<S> {
             if along > 0 {
                 let from = &window.planes[0][at(0, column * 8, row * 8)..];
                 (way, clear) = direction(from, window.stride[0], self.depth);
+                way = if c > 0 { of_chroma(way, halved) } else { way };
             }
             let up = self.depth - 8;
             let mut along = along << up;
@@ -379,7 +380,6 @@ impl<S: Sample> Finish<S> {
                 beside: beside << up,
                 damping: self.damping + up - u32::from(c > 0),
             };
-            let way = if c > 0 { of_chroma(way, halved) } else { way };
             block.filter(out, out_stride, way, by, self.depth);
         }
     }
