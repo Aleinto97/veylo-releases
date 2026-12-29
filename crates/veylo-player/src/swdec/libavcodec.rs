@@ -1,7 +1,6 @@
 //! Software decoding through FFmpeg's `libavcodec` / `libavutil`, loaded at
-//! run time (no FFmpeg crate, no headers, no link-time dependency). It is
-//! a fallback for AV1, and has the old codecs and the kinds of H.264 ours has
-//! not.
+//! run time (no FFmpeg crate, no headers, no link-time dependency). It has
+//! the old codecs, and the kinds of H.264 ours has not.
 //!
 //! # ABI
 //!
@@ -38,7 +37,7 @@
 //! with start codes and the `avcC` parameter sets go in front of
 //! the first packet (and again after a reset), so no `extradata` field has
 //! to be written. Colour comes from the SPS,
-//! HDR metadata from SEI. AV1 packets pass through unchanged. VC-1
+//! HDR metadata from SEI. VC-1
 //! alone wants its headers when it opens: they go in through an
 //! `AVCodecParameters`, out of the container or the first packet with them.
 //! The PTS goes in as integer microseconds in `AVPacket.pts` and comes
@@ -56,7 +55,7 @@ use super::{
     Chroma, SignalLog,
 };
 use crate::bitstream::{
-    self, av1, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight, TrackUnits,
+    self, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight, TrackUnits,
 };
 use crate::{
     ColorRange, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
@@ -523,7 +522,6 @@ pub(super) fn supports(codec: &VideoCodec) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     H264,
-    Av1,
     Mpeg2,
     Mpeg4,
     Vp8,
@@ -535,8 +533,7 @@ impl Kind {
         match codec {
             VideoCodec::H264 => Some(Self::H264),
             // (Ours.)
-            VideoCodec::Hevc | VideoCodec::Vp9 => None,
-            VideoCodec::Av1 => Some(Self::Av1),
+            VideoCodec::Hevc | VideoCodec::Vp9 | VideoCodec::Av1 => None,
             VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
                 "mpeg2" | "mpeg2video" | "v_mpeg2" => Some(Self::Mpeg2),
                 "mpeg4" | "v_mpeg4/iso/asp" | "v_mpeg4/iso/sp" | "v_mpeg4/iso/ap" | "mp4v" => {
@@ -549,12 +546,10 @@ impl Kind {
         }
     }
 
-    /// FFmpeg software decoders, best first. The native `av1` decoder is
-    /// hardware-only, so AV1 needs a wrapped library.
+    /// FFmpeg's software decoders, best first.
     fn decoder_names(self) -> &'static [&'static CStr] {
         match self {
             Self::H264 => &[c"h264"],
-            Self::Av1 => &[c"libdav1d", c"libaom-av1"],
             Self::Mpeg2 => &[c"mpeg2video"],
             Self::Mpeg4 => &[c"mpeg4"],
             Self::Vp8 => &[c"vp8"],
@@ -567,7 +562,6 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::H264 => "sw-h264 (libavcodec)",
-            Self::Av1 => "sw-av1 (libavcodec)",
             Self::Mpeg2 => "sw-mpeg2 (libavcodec)",
             Self::Mpeg4 => "sw-mpeg4 (libavcodec)",
             Self::Vp8 => "sw-vp8 (libavcodec)",
@@ -682,14 +676,12 @@ pub struct LibavcodecDecoder {
     keyframe_seen: bool,
     /// Access units dropped undecoded before the current seek floor.
     pub(super) skipped_decodes: u32,
-    /// AV1: the active sequence header, for reading frame headers.
-    av1_seq: Option<av1::Av1SequenceHeader>,
     /// Worker threads the context was opened with.
     threads: usize,
     /// Layout of the last `AVFrame.format` seen, so the name lookup and
     /// match run once per stream rather than per picture.
     last_pix_fmt: Option<(c_int, PixLayout, bool)>,
-    /// Context colour (AV1) read for the last picture's
+    /// Context colour read for the last picture's
     /// (width, height, format).
     ctx_signal: Option<((c_int, c_int, c_int), ColorSignal)>,
     /// Pictures still to re-read the context colour for after a key
@@ -730,7 +722,6 @@ impl LibavcodecDecoder {
             },
             keyframe_seen: false,
             skipped_decodes: 0,
-            av1_seq: None,
             threads: 0,
             last_pix_fmt: None,
             ctx_signal: None,
@@ -748,14 +739,6 @@ impl LibavcodecDecoder {
     /// Parameter sets of the `avcC` record as Annex B, and the
     /// NAL length size of the packets.
     fn read_config(&mut self, track: &VideoTrackInfo) -> Result<()> {
-        if self.kind == Kind::Av1 {
-            // av1C: marker/version byte, three header bytes, configOBUs.
-            if let [m, _, _, _, obus @ ..] = track.extra_data.as_slice() {
-                if m & 0x80 != 0 {
-                    self.inspect_av1(obus);
-                }
-            }
-        }
         if self.kind == Kind::Mpeg4 && !track.extra_data.is_empty() {
             self.config = track.extra_data.clone();
             self.config_pending = true;
@@ -862,26 +845,6 @@ impl LibavcodecDecoder {
         }
     }
 
-    /// Static HDR metadata of the metadata OBUs in an AV1 temporal unit
-    /// (or `av1C` configOBUs): libavcodec's AV1 wrappers do not hand it
-    /// back through the API used here.
-    fn inspect_av1(&mut self, data: &[u8]) {
-        let Ok(obus) = av1::split_obus(data) else {
-            return;
-        };
-        for obu in obus {
-            match obu.obu_type {
-                av1::OBU_METADATA => {
-                    let _ = self.light.take_av1(obu.payload);
-                }
-                av1::OBU_SEQUENCE_HEADER => {
-                    self.av1_seq = av1::Av1SequenceHeader::parse(obu.payload).ok();
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// Whether a pre-roll may drop this access unit: before the seek
     /// floor, after a key frame, and nothing later depends on it.
     fn pre_roll_skips(&self, scan: &AuScan, pts_secs: f64) -> bool {
@@ -889,17 +852,6 @@ impl LibavcodecDecoder {
             && !self.config_pending
             && bitstream::seek_skips_decode(self.seek_floor, pts_secs)
             && self.pre_roll.as_ref().is_some_and(|g| g.disposable(scan))
-    }
-
-    /// AV1: whether a pre-roll may drop this temporal unit (no frame in it
-    /// refreshes a reference slot).
-    fn av1_pre_roll_skips(&self, data: &[u8], pts_secs: f64) -> bool {
-        self.keyframe_seen
-            && bitstream::seek_skips_decode(self.seek_floor, pts_secs)
-            && self
-                .av1_seq
-                .as_ref()
-                .is_some_and(|seq| av1::temporal_unit_is_disposable(seq, data))
     }
 
     /// Send an H.264 packet, copied once: straight into the
@@ -1185,7 +1137,7 @@ impl LibavcodecDecoder {
         })
     }
 
-    /// Colour description the decoder exported on its context (AV1),
+    /// Colour description the decoder exported on its context,
     /// read through the AVOption table so no struct offset is involved.
     fn context_signal(&self) -> ColorSignal {
         let get = |name: &CStr| self.api.opt_int(self.ctx, name);
@@ -1294,13 +1246,6 @@ impl VideoDecoder for LibavcodecDecoder {
         } else {
             if packet.data.is_empty() {
                 return Ok(out);
-            }
-            if self.kind == Kind::Av1 {
-                self.inspect_av1(&packet.data);
-                if self.av1_pre_roll_skips(&packet.data, packet.pts_secs) {
-                    self.note_skipped_decode();
-                    return Ok(out);
-                }
             }
             if packet.is_keyframe {
                 self.ctx_signal_refresh = self.threads + 4;

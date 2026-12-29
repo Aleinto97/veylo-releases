@@ -15,6 +15,7 @@ mod filters;
 mod finish;
 mod inter;
 mod intra;
+pub(crate) mod key;
 mod making;
 mod mix;
 mod moves;
@@ -138,6 +139,8 @@ pub struct Av1Decoder {
     /// The last packet, if it was passed over on the way to the place that was asked for: should there
     /// be no more, its picture is the last there is to show.
     passed: Option<Packet>,
+    /// How many were passed over like that.
+    pub(super) skipped: u32,
     reel: Reel,
     track: VideoTrackInfo,
 }
@@ -173,6 +176,7 @@ impl Av1Decoder {
             number: 0,
             begun: false,
             passed: None,
+            skipped: 0,
             reel: Reel::default(),
             track: track.clone(),
         })
@@ -191,6 +195,7 @@ impl Av1Decoder {
         self.passed = None;
         if self.passes(packet) {
             self.passed = Some(packet.clone());
+            self.skipped += 1;
             return Ok(());
         }
         self.make(packet)
@@ -410,6 +415,7 @@ impl Av1Decoder {
             others,
             sizes,
             told: Arc::clone(told),
+            plain: false,
         };
         let making = Making::new(&frame, plan, &shelf, &sets, board, &self.stop);
         self.servants.give(self.number, Arc::new(making));

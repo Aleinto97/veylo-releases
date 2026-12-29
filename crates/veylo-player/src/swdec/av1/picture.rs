@@ -78,6 +78,8 @@ pub(super) struct Plan<S: Sample> {
     pub sizes: [[u32; 2]; 7],
     /// What this one does.
     pub told: Arc<Told>,
+    /// Nothing is smoothed or restored in the end.
+    pub plain: bool,
 }
 
 /// So many lines of luma above the row at hand are kept: what is finished with that row.
@@ -238,9 +240,8 @@ impl<S: Rung + Between> Own<S> {
         });
         self.sound = true;
         ending.filter = Smooth::new(header.loop_filter.sharpness, rules.depth);
-        ending
-            .finish
-            .begin(rules, shape, &self.columns, side(&plan.sequence));
+        let side = side(&plan.sequence);
+        (ending.finish).begin(rules, shape, &self.columns, side, plan.plain);
     }
     /// How many rows of superblocks there are.
     pub fn rows(rules: &Rules) -> usize {
@@ -360,7 +361,7 @@ impl<S: Rung + Between> Ending<S> {
             window.after(&before.window, shape);
         }
         let level = &header.loop_filter.level;
-        if level[0] > 0 || level[1] > 0 {
+        if (level[0] > 0 || level[1] > 0) && !plan.plain {
             for c in 0..shape.planes {
                 if c > 0 && level[1 + c] == 0 {
                     continue;

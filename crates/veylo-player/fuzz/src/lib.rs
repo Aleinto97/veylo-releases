@@ -9,7 +9,7 @@ use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dp
 use veylo_player::demux;
 use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
-use veylo_player::swdec::{H264Decoder, HevcDecoder, Vp9Decoder};
+use veylo_player::swdec::{Av1Decoder, H264Decoder, HevcDecoder, Vp9Decoder};
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -166,11 +166,8 @@ pub fn hevc_pictures(data: &[u8]) {
     });
     pictures(VideoCodec::Hevc, packets, open);
 }
-/// Packets through our own decoder of VP9: each after its length, four bytes, the lowest first.
-pub fn vp9_pictures(mut data: &[u8]) {
-    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
-        Some(Box::new(Vp9Decoder::new(track).ok()?))
-    };
+/// Packets, each after its length, four bytes, the lowest first.
+fn told(mut data: &[u8]) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     while let Some((long, rest)) = data.split_first_chunk::<4>() {
         let long = u32::from_le_bytes(*long) as usize;
@@ -178,7 +175,21 @@ pub fn vp9_pictures(mut data: &[u8]) {
         packets.push(packet.to_vec());
         data = rest;
     }
-    pictures(VideoCodec::Vp9, packets, open);
+    packets
+}
+/// Packets ([`told`]) through our own decoder of VP9.
+pub fn vp9_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Vp9Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Vp9, told(data), open);
+}
+/// And through that of AV1.
+pub fn av1_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Av1Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Av1, told(data), open);
 }
 /// The packets of an Annex B stream. `kind` says of a unit whether it is a slice, and whether then the
 /// first one of a picture.

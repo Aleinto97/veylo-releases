@@ -2,13 +2,12 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! H.264 ([`h264`]), HEVC ([`hevc`]) and VP9 ([`vp9`]) are decoded by our own
-//! code, on every system. The others are system C libraries opened with
-//! `libloading` at run time, so the build needs no C headers and the binary
-//! does not link them. AV1 goes through dav1d with libavcodec as the fallback.
-//! H.264 of a kind no film has (4:2:2, 4:4:4, slice groups) goes to libavcodec
-//! too. A library that is not installed only disables its backend
-//! ([`probe_software`] lists the codecs left usable).
+//! H.264 ([`h264`]), HEVC ([`hevc`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are
+//! decoded by our own code, on every system. H.264 of a kind no film has
+//! (4:2:2, 4:4:4, slice groups) and the old codecs go to libavcodec, a system
+//! library opened with `libloading` at run time, so the build needs no C
+//! headers and the binary does not link it. Where it is not installed those
+//! are not decoded ([`decodes_all`]).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -16,9 +15,8 @@
 //! signalling comes from the bitstream where the library exposes it, with
 //! the container's track description as the fallback.
 
-mod av1;
+pub(crate) mod av1;
 mod bands;
-mod dav1d;
 mod grain;
 pub(crate) mod h264;
 pub(crate) mod hevc;
@@ -41,7 +39,6 @@ use crate::{
 };
 
 pub use av1::Av1Decoder;
-pub use dav1d::Dav1dDecoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
@@ -58,7 +55,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::H264 => &[open_h264, open_h264_library],
         VideoCodec::Hevc => &[open_hevc],
         VideoCodec::Vp9 => &[open_vp9],
-        VideoCodec::Av1 => &[open_dav1d, open_libavcodec],
+        VideoCodec::Av1 => &[open_av1],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
@@ -69,18 +66,13 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     open_first(track, backends)
 }
 
-/// Codecs with a software decoder on this machine, out of `"h264"`, `"hevc"`
-/// and `"vp9"` (ours), and `"av1"` (a library, where it loads).
+/// Codecs with a software decoder on this machine: ours, wherever that is.
 pub fn probe_software() -> Vec<&'static str> {
-    let mut codecs = vec!["h264", "hevc", "vp9"];
-    if dav1d::available() || libavcodec::supports(&VideoCodec::Av1) {
-        codecs.push("av1");
-    }
-    codecs
+    vec!["h264", "hevc", "vp9", "av1"]
 }
 
 /// The [`probe_software`] codecs that decode 10-bit pictures here too: all of
-/// them, as ours, dav1d and libavcodec do.
+/// them, as ours do.
 pub fn probe_software_10bit() -> Vec<&'static str> {
     probe_software()
 }
@@ -128,8 +120,8 @@ fn open_vp9(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Vp9Decoder::new(track)?))
 }
 
-fn open_dav1d(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Dav1dDecoder::new(track)?))
+fn open_av1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Av1Decoder::new(track)?))
 }
 
 /// The first backend that opens. When none does, the first real failure
@@ -416,20 +408,6 @@ fn guess_color_space(height: u32) -> ColorSpace {
         ColorSpace::Bt601
     } else {
         ColorSpace::Bt709
-    }
-}
-
-/// Colour description from ITU-T H.273 codes (2 = unspecified). The range
-/// counts as signalled when the flag is set or a colour description is
-/// present (both live in the same VUI / colour config block).
-fn signal_from_h273(matrix: u8, transfer: u8, full_range: bool) -> ColorSignal {
-    let described = matrix != 2 || transfer != 2;
-    ColorSignal {
-        color_space: bitstream::color_space_from_matrix(matrix),
-        transfer: bitstream::transfer_from_characteristics(transfer),
-        color_range: (full_range || described)
-            .then(|| bitstream::color_range_from_flag(full_range)),
-        ..Default::default()
     }
 }
 
@@ -1654,6 +1632,19 @@ mod tests {
         assert!((us_to_pts(pts_to_us(-0.5)) + 0.5).abs() < 1e-9);
     }
 
+    /// Colour description from ITU-T H.273 codes (2 = unspecified). The range
+    /// counts as signalled when the flag is set or a colour description is
+    /// present (both live in the same VUI / colour config block).
+    fn signal_from_h273(matrix: u8, transfer: u8, full_range: bool) -> ColorSignal {
+        let described = matrix != 2 || transfer != 2;
+        ColorSignal {
+            color_space: bitstream::color_space_from_matrix(matrix),
+            transfer: bitstream::transfer_from_characteristics(transfer),
+            color_range: (full_range || described)
+                .then(|| bitstream::color_range_from_flag(full_range)),
+            ..Default::default()
+        }
+    }
     #[test]
     fn colour_resolution_prefers_bitstream_and_handles_dolby_vision_5() {
         let mut track = test_track(VideoCodec::Hevc);
@@ -2198,8 +2189,8 @@ mod tests {
     }
 
     #[test]
-    fn live_av1_dav1d_8bit() {
-        if !live("dav1d", dav1d::available(), "libaom-av1") {
+    fn live_av1_8bit() {
+        if !live("ours", true, "libaom-av1") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2219,12 +2210,12 @@ mod tests {
             &mut files,
         )
         .expect("encode AV1");
-        check_clip(&clip, open_dav1d, "sw-av1 (dav1d)", PixelFormat::Nv12);
+        check_clip(&clip, open_av1, "sw-av1 (veylo)", PixelFormat::Nv12);
     }
 
     #[test]
-    fn live_av1_dav1d_10bit() {
-        if !live("dav1d", dav1d::available(), "libaom-av1") {
+    fn live_av1_10bit() {
+        if !live("ours", true, "libaom-av1") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2246,7 +2237,7 @@ mod tests {
             skip("this ffmpeg's libaom cannot encode 10-bit AV1");
             return;
         };
-        check_clip(&clip, open_dav1d, "sw-av1 (dav1d)", PixelFormat::P010);
+        check_clip(&clip, open_av1, "sw-av1 (veylo)", PixelFormat::P010);
     }
 
     // ---- seek pre-roll -------------------------------------------------
@@ -2402,23 +2393,13 @@ mod tests {
     ];
 
     #[test]
-    fn live_pre_roll_dav1d() {
-        if !live("dav1d", dav1d::available(), "libaom-av1") {
+    fn live_pre_roll_our_av1() {
+        if !live("our AV1", true, "libaom-av1") {
             return;
         }
-        let open = |t: &VideoTrackInfo| Dav1dDecoder::new(t);
-        let skipped = |d: &Dav1dDecoder| d.skipped_decodes;
-        check_pre_roll("dav1d", AOM_ARGS, "yuv420p", open, skipped, true);
-    }
-
-    #[test]
-    fn live_pre_roll_libavcodec_av1() {
-        if !lavc(VideoCodec::Av1, "libaom-av1") {
-            return;
-        }
-        let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
-        let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
-        check_pre_roll("lavc-av1", AOM_ARGS, "yuv420p", open, skipped, true);
+        let open = |t: &VideoTrackInfo| Av1Decoder::new(t);
+        let skipped = |d: &Av1Decoder| d.skipped;
+        check_pre_roll("ours", AOM_ARGS, "yuv420p", open, skipped, true);
     }
 
     // ---- libavcodec ----------------------------------------------------

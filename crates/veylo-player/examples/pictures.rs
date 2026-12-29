@@ -7,9 +7,7 @@
 //! it keeps fewer pictures ahead. `sums` compares the pictures of an HEVC stream with the sums it
 //! brings of them itself.
 use std::io::Write;
-use veylo_player::swdec::{
-    Av1Decoder, Dav1dDecoder, H264Decoder, HevcDecoder, LibavcodecDecoder, Vp9Decoder,
-};
+use veylo_player::swdec::{Av1Decoder, H264Decoder, HevcDecoder, LibavcodecDecoder, Vp9Decoder};
 use veylo_player::{
     demux, Packet, PixelFormat, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -45,7 +43,6 @@ fn main() {
         track.fps = fps.parse().expect("a number");
     }
     let mut decoder: Box<dyn VideoDecoder> = match track.codec {
-        VideoCodec::Av1 if library => Box::new(Dav1dDecoder::new(&track).expect("a library")),
         _ if library => Box::new(LibavcodecDecoder::new(&track).expect("a library")),
         VideoCodec::Av1 => Box::new(Av1Decoder::new(&track).expect("a stream we make")),
         VideoCodec::Hevc => Box::new(HevcDecoder::new(&track).expect("a stream we make")),

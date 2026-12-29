@@ -17,8 +17,8 @@ use super::ringing::Rung;
 
 /// What a picture needs that is under way, for those after it.
 pub(super) struct Set<S: Rung + Between> {
-    own: Box<Own<S>>,
-    ending: Box<Ending<S>>,
+    pub own: Box<Own<S>>,
+    pub ending: Box<Ending<S>>,
     rows: Vec<Row<S>>,
 }
 impl<S: Rung + Between> Default for Set<S> {

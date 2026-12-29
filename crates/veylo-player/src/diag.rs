@@ -915,7 +915,7 @@ mod tests {
             decoder_label("vaapi-hevc (/dev/dri/renderD128, Intel)"),
             "vaapi-hevc"
         );
-        assert_eq!(decoder_label("sw-av1 (dav1d)"), "sw-av1");
+        assert_eq!(decoder_label("sw-av1 (veylo)"), "sw-av1");
         assert_eq!(decoder_label(""), "none");
         assert_eq!(decoder_label("https://example.com/x"), "other");
     }

@@ -114,8 +114,16 @@ impl<S: Sample> Default for Finish<S> {
     }
 }
 impl<S: Rung> Finish<S> {
-    /// Makes ready for a picture. `side`: how many blocks of 4 x 4 a superblock has a side.
-    pub fn begin(&mut self, rules: &Rules, shape: Shape, said: &[Column], side: usize) {
+    /// Makes ready for a picture. `side`: how many blocks of 4 x 4 a superblock has a side; `plain`:
+    /// whatever its headers say, it is only handed over.
+    pub fn begin(
+        &mut self,
+        rules: &Rules,
+        shape: Shape,
+        said: &[Column],
+        side: usize,
+        plain: bool,
+    ) {
         let header = &rules.header;
         self.columns = rules.columns / 2;
         self.some.clear();
@@ -138,7 +146,8 @@ impl<S: Rung> Finish<S> {
             }
         }
         let cdef = &header.cdef;
-        self.rings = rules.sequence.enable_cdef && !header.coded_lossless && !header.allow_intrabc;
+        let rings = rules.sequence.enable_cdef && !header.coded_lossless;
+        self.rings = rings && !header.allow_intrabc && !plain;
         self.damping = u32::from(cdef.damping_minus_3) + 3;
         self.strengths = std::array::from_fn(|i| {
             // (Three stands for four.)
@@ -156,6 +165,7 @@ impl<S: Rung> Finish<S> {
         });
         for c in 0..3 {
             let some = c < shape.planes && header.lr.frame_restoration_type[c] != 0;
+            let some = some && !plain;
             self.restored[c] = some && !header.allow_intrabc && !header.all_lossless;
             self.unit[c] = rules.unit(c);
             let [wide, high] = rules.units_of(c);
@@ -183,7 +193,7 @@ impl<S: Rung> Finish<S> {
         });
         self.whole = [rules.columns * 4, rules.rows * 4];
         let smoothed = header.loop_filter.level[0] > 0 || header.loop_filter.level[1] > 0;
-        self.plain = !smoothed && !self.rings && !header.lr.uses_lr;
+        self.plain = plain || !smoothed && !self.rings && !header.lr.uses_lr;
         self.depth = rules.depth;
         self.bands.clear();
         self.first = 0;

@@ -4,6 +4,7 @@
 //! processor, so the frames to choose from come the same way on every system and never take the
 //! hardware decoder from the film.
 
+mod av1;
 mod h264;
 mod hevc;
 mod shelf;
@@ -47,6 +48,8 @@ enum How {
     Hevc(hevc::Hevc),
     /// (Its pictures say all of themselves.)
     Vp9,
+    /// (What the container has of it goes with every picture.)
+    Av1,
 }
 impl KeyPictures {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
@@ -56,6 +59,7 @@ impl KeyPictures {
             VideoCodec::H264 => How::H264(h264::H264::new(&units.units())),
             VideoCodec::Hevc => How::Hevc(hevc::Hevc::new(&units.units())),
             VideoCodec::Vp9 => How::Vp9,
+            VideoCodec::Av1 => How::Av1,
             other => {
                 return Err(PlayerError::UnsupportedCodec(format!(
                     "no stills of {other:?}"
@@ -73,7 +77,7 @@ impl KeyPictures {
         match &self.how {
             How::H264(d) => d.possible(),
             How::Hevc(d) => d.possible(),
-            How::Vp9 => true,
+            How::Vp9 | How::Av1 => true,
         }
     }
     /// The key picture in a packet at about `width` columns, with the colours of the film's own.
@@ -103,6 +107,7 @@ impl KeyPictures {
             How::H264(d) => d.decode(&nals()?),
             How::Hevc(d) => d.decode(&nals()?),
             How::Vp9 => vp9::decode(packet),
+            How::Av1 => av1::decode(&self.track.extra_data, packet),
         }
     }
 }
@@ -159,6 +164,10 @@ mod tests {
                     "-crf",
                     "12",
                 ],
+            ),
+            (
+                "av1.mkv",
+                &["libaom-av1", "-g", "1", "-cpu-used", "8", "-crf", "20"],
             ),
         ] {
             let mut args = vec!["-f", "lavfi", "-i", busy, "-pix_fmt", "yuv420p", "-c:v"];
