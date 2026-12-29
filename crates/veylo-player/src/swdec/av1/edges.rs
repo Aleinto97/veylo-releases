@@ -1,6 +1,7 @@
 //! The filter over the edges of blocks and of transforms (7.14): a row of superblocks after the other,
 //! once all of it is made: first its upright edges, then the level ones.
 
+use super::super::kit::widest;
 use super::super::lanes::U8x16;
 use super::super::rows::RowsMut;
 use super::super::smooth::{Row, Smoothed};
@@ -213,16 +214,29 @@ impl Smooth {
         let of = usize::from(c > 0);
         let (wide, units) = (edges.wide[of], edges.stride[of]);
         let [upright, level] = &edges.kinds[c];
+        let (kinds, size) = (&level[..units * high], [wide, units]);
         if c == 0 {
-            self.upright::<S, false>(upright, [wide, high], &mut lines[first..], stride);
-            self.level::<S, false>(&level[..units * high], [wide, units], lines, first, stride);
+            widest(
+                #[inline(always)]
+                || self.upright::<S, false>(upright, [wide, high], &mut lines[first..], stride),
+            );
+            widest(
+                #[inline(always)]
+                || self.level::<S, false>(kinds, size, lines, first, stride),
+            );
         } else {
-            self.upright::<S, true>(upright, [wide, high], &mut lines[first..], stride);
-            self.level::<S, true>(&level[..units * high], [wide, units], lines, first, stride);
+            widest(
+                #[inline(always)]
+                || self.upright::<S, true>(upright, [wide, high], &mut lines[first..], stride),
+            );
+            widest(
+                #[inline(always)]
+                || self.level::<S, true>(kinds, size, lines, first, stride),
+            );
         }
     }
     /// Four lines of units at a time, from left to right.
-    #[inline(never)]
+    #[inline(always)]
     fn upright<S: Smoothed, const CHROMA: bool>(
         &self,
         kinds: &[Kind],
@@ -295,7 +309,7 @@ impl Smooth {
         }
     }
     /// Four units side by side at a time, line by line.
-    #[inline(never)]
+    #[inline(always)]
     fn level<S: Smoothed, const CHROMA: bool>(
         &self,
         kinds: &[Kind],

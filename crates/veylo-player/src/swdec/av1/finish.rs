@@ -5,6 +5,7 @@
 //! stripes of 64 lines that begin eight lines before a row of blocks of 64 x 64.
 
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
+use super::super::kit::widest;
 use super::picture::{Window, AFTER, BEFORE};
 use super::read::{Column, Restored, Rules};
 use super::restore::{self, Stretch, AROUND};
@@ -202,7 +203,10 @@ impl<S: Rung> Finish<S> {
                 self.bands.push(shelf.take(shape));
             }
             if self.rings {
-                self.directions(window, [from, to], top);
+                widest(
+                    #[inline(always)]
+                    || self.directions(window, [from, to], top),
+                );
             }
             for c in 0..shape.planes {
                 self.stripe(window, shape, c, [from, to], top);
@@ -354,6 +358,7 @@ impl<S: Rung> Finish<S> {
         (self.wide, self.clean, self.bands) = (grown, clean, bands);
     }
     /// Finds the directions of the blocks of a stripe that are filtered along them.
+    #[inline(always)]
     fn directions(&mut self, window: &Window<S>, [from, to]: [usize; 2], top: usize) {
         let stride = window.stride[0];
         let eights = self.columns.div_ceil(8);

@@ -2,6 +2,7 @@
 //! in, and evens them out along it, and a little beside it.
 
 use super::super::bands::Sample;
+use super::super::kit::widest;
 use super::super::lanes::{turned, I16x8, U8x16};
 use super::super::rows::{Middle, Step};
 use super::super::smooth::Smoothed;
@@ -28,6 +29,7 @@ pub(super) struct Strength {
 }
 
 /// The direction of 8 x 8 samples, and how clear it is (7.15.2).
+#[inline(always)]
 pub(super) fn direction<S: Sample>(from: &[S], stride: usize, depth: u32) -> (usize, i32) {
     let half = I16x8::all(128);
     let mut rows = [half; 8];
@@ -196,6 +198,27 @@ impl<S: Rung> Block<'_, S> {
 }
 #[inline(never)]
 fn filtered<
+    S: Rung,
+    const W: usize,
+    const H: usize,
+    const EDGE: bool,
+    const ALONG: bool,
+    const BESIDE: bool,
+>(
+    block: Middle<S, W, H>,
+    there: &[S; 144],
+    to: (&mut [S], usize),
+    way: usize,
+    by: Strength,
+    depth: u32,
+) {
+    widest(
+        #[inline(always)]
+        || evened_out::<S, W, H, EDGE, ALONG, BESIDE>(block, there, to, way, by, depth),
+    );
+}
+#[inline(always)]
+fn evened_out<
     S: Rung,
     const W: usize,
     const H: usize,

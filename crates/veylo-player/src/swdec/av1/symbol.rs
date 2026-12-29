@@ -91,7 +91,9 @@ impl<'a> Symbols<'a> {
     /// What is below `cur` goes, and what is left of the range takes all of its bits again.
     #[inline(always)]
     fn take(&mut self, cur: u32, range: u32) {
-        let up = range.leading_zeros() - 16;
+        // (It is never nothing; and PCs' processors have to be told so.)
+        let more = u32::from(cfg!(target_arch = "x86_64"));
+        let up = (range | more).leading_zeros() - 16;
         self.window = (self.window - (u64::from(cur) << 48)) << up;
         self.range = range << up;
         self.ahead -= up as i32;

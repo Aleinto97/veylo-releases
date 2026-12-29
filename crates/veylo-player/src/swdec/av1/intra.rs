@@ -2,6 +2,8 @@
 //! chroma from luma (7.11.5).
 
 use super::super::bands::Sample;
+use super::super::kit::widest;
+use super::super::lanes::I16x8;
 use super::read::{DOWN, LAST_DIRECTION, MEAN, SMOOTH};
 
 /// Where the first sample lies in the lines of [`Around`]: the corner is the one before it.
@@ -66,15 +68,19 @@ pub(super) fn predict<S: Sample>(
     how: &How,
     around: &mut Around<S>,
 ) {
-    match wide {
-        4 => predict_of::<S, 4>(out, stride, high, how, around),
-        8 => predict_of::<S, 8>(out, stride, high, how, around),
-        16 => predict_of::<S, 16>(out, stride, high, how, around),
-        32 => predict_of::<S, 32>(out, stride, high, how, around),
-        _ => predict_of::<S, 64>(out, stride, high, how, around),
-    }
+    widest(
+        #[inline(always)]
+        || match wide {
+            4 => predict_of::<S, 4>(out, stride, high, how, around),
+            8 => predict_of::<S, 8>(out, stride, high, how, around),
+            16 => predict_of::<S, 16>(out, stride, high, how, around),
+            32 => predict_of::<S, 32>(out, stride, high, how, around),
+            _ => predict_of::<S, 64>(out, stride, high, how, around),
+        },
+    );
 }
 
+#[inline(always)]
 fn predict_of<S: Sample, const W: usize>(
     out: &mut [S],
     stride: usize,
@@ -177,6 +183,7 @@ fn weights(long: usize) -> &'static [u8] {
 }
 
 /// Along a direction (7.11.2.4).
+#[inline(always)]
 fn slanted<S: Sample, const W: usize>(
     out: &mut [S],
     stride: usize,
@@ -385,6 +392,7 @@ fn refine<S: Sample>(line: &mut [S; FIRST + 192], many: usize, depth: u32) {
 
 /// Four samples of two lines at a time, each out of the seven above them and to their left
 /// (7.11.2.3).
+#[inline(always)]
 fn filtered<S: Sample, const W: usize>(
     out: &mut [S],
     stride: usize,
@@ -403,18 +411,34 @@ fn filtered<S: Sample, const W: usize>(
         above[0] = left[2 * y];
         let mut beside = [left[2 * y + 1], left[2 * y + 2]];
         for x in (0..W).step_by(4) {
-            let mut near = [0; 7];
-            for (near, v) in near.iter_mut().zip(above[x..x + 5].iter().chain(&beside)) {
-                *near = v.get();
-            }
-            let mut sums = [8; 8];
-            for (near, by) in near.iter().zip(taps) {
-                for (sum, by) in sums.iter_mut().zip(by) {
-                    *sum += near * i32::from(*by);
-                }
-            }
+            let near: [S; 5] = *above[x..].first_chunk().expect("five above");
+            let near = near.map(S::get);
+            let near = [
+                near[0],
+                near[1],
+                near[2],
+                near[3],
+                near[4],
+                beside[0].get(),
+                beside[1].get(),
+            ];
             // (To the nearest, halves away from zero; what is below zero is nothing anyway.)
-            let new = sums.map(|v| S::of((v >> 4).clamp(0, top)));
+            let new = if how.depth <= 10 {
+                // (No weights that are above zero come to more than 28 together: 16 bits hold it.)
+                let mut sum = I16x8::all(8);
+                for (near, by) in near.into_iter().zip(taps) {
+                    sum = sum.add(I16x8::of(*by).mul(I16x8::all(near as i16)));
+                }
+                S::of_lanes(sum.down::<4>().within(I16x8::all(0), I16x8::all(top as i16)))
+            } else {
+                let mut sums = [8; 8];
+                for (near, by) in near.iter().zip(taps) {
+                    for (sum, by) in sums.iter_mut().zip(by) {
+                        *sum += near * i32::from(*by);
+                    }
+                }
+                sums.map(|v| S::of((v >> 4).clamp(0, top)))
+            };
             one[x..x + 4].copy_from_slice(&new[..4]);
             two[x..x + 4].copy_from_slice(&new[4..]);
             beside = [new[3], new[7]];
@@ -424,7 +448,7 @@ fn filtered<S: Sample, const W: usize>(
 }
 /// For each filter and each of the seven samples, how much it counts for the eight that are made.
 #[rustfmt::skip]
-const FILTERS: [[[i8; 8]; 7]; 5] =
+const FILTERS: [[[i16; 8]; 7]; 5] =
     [[[-6, -5, -3, -3, -4, -3, -3, -3], [10, 2, 1, 1, 6, 2, 2, 1], [0, 10, 1, 1, 0, 6, 2, 2], [0,
     0, 10, 2, 0, 0, 6, 2], [0, 0, 0, 10, 0, 0, 0, 6], [12, 9, 7, 5, 2, 2, 2, 3], [0, 0, 0, 0, 12,
     9, 7, 5]], [[-10, -6, -4, -2, -10, -6, -4, -2], [16, 0, 0, 0, 16, 0, 0, 0], [0, 16, 0, 0, 0,

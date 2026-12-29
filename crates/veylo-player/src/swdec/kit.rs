@@ -519,6 +519,25 @@ impl Default for Found {
         }
     }
 }
+/// Does some work with AVX2's instructions where the processor has them: they say where a result goes,
+/// and so there are fewer, and what goes through plain lines of numbers takes twice as many at once.
+/// (The work must be all of one piece: whatever it calls has to be `inline(always)`.)
+#[inline(always)]
+pub(super) fn widest<R>(work: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        #[inline(never)]
+        fn wide<R>(work: impl FnOnce() -> R) -> R {
+            work()
+        }
+        if Avx2::there().is_some() {
+            // SAFETY: the processor has what the function is made for.
+            return unsafe { wide(work) };
+        }
+    }
+    work()
+}
 /// Goes the best way if there is one, and it is another than the usual one for this (`$if`): calls one
 /// of two functions, of which the better one wants the kit first.
 macro_rules! go {

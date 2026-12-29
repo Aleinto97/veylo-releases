@@ -2,6 +2,7 @@
 //! numbers at a time, over eight rows or columns at once.
 
 use super::super::bands::Sample;
+use super::super::kit::widest;
 use super::super::lanes::{turned, I16x8, I32x4, Pair};
 use super::super::rows::RowsMut;
 use super::sizes::{TX_HIGH, TX_WIDE};
@@ -448,9 +449,55 @@ struct Rows {
     /// The last one comes first.
     flipped: bool,
 }
-/// The rows of a block, whose columns `c` has one after the other. Of `N` columns only the first
-/// `MOST` have something, which is known beforehand: so the compiler leaves out what the others would
-/// have made. What comes out stands row by row.
+/// The numbers of eight rows or columns, `stride` apart: from `there` on there are none. `MOST`: nor
+/// from there on, which is known beforehand: so the compiler leaves out what they would have made. (Of
+/// fewer than all of them `MOST` are always read: zeros, where there are none.)
+#[inline(always)]
+fn load<T: Eight, const N: usize, const MOST: usize>(
+    from: &[T::One],
+    stride: usize,
+    at: usize,
+    there: usize,
+) -> [T; N] {
+    let none = T::of(&[T::One::default(); 8]);
+    let one = |i: usize| -> T {
+        if MOST == N && i >= there {
+            return none;
+        }
+        let line = &from[i * stride..];
+        if stride == 4 {
+            let mut four = [T::One::default(); 8];
+            four[..4].copy_from_slice(&line[..4]);
+            return T::of(&four);
+        }
+        T::of(line[at..].first_chunk().expect("eight of them"))
+    };
+    let mut out = [none; N];
+    if N == 4 {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = one(i);
+        }
+    }
+    // (Eight by eight: such short loops are written out, and only then is it known what is nothing.)
+    for (e, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let at = e * 8;
+        if at < MOST {
+            *out = [
+                one(at),
+                one(at + 1),
+                one(at + 2),
+                one(at + 3),
+                one(at + 4),
+                one(at + 5),
+                one(at + 6),
+                one(at + 7),
+            ];
+        }
+    }
+    out
+}
+/// The rows of a block, whose columns `c` has one after the other, of which only the first `MOST` have
+/// something. What comes out stands row by row.
 #[inline(always)]
 fn rows<T: Across, H: Between, const N: usize, const MOST: usize, const WAY: u8>(
     c: &[T::One],
@@ -460,16 +507,9 @@ fn rows<T: Across, H: Between, const N: usize, const MOST: usize, const WAY: u8>
     let none = T::of(&[T::One::default(); 8]);
     // (Four rows are read with four that are nobody's.)
     for y in (0..of.rows).step_by(8) {
-        let mut x = [none; N];
-        for (x, line) in x[..MOST].iter_mut().zip(c.chunks_exact(of.stride)).take(of.columns) {
-            *x = if of.stride == 4 {
-                let mut four = [T::One::default(); 8];
-                four[..4].copy_from_slice(line);
-                T::of(&four)
-            } else {
-                T::of(line[y..].first_chunk().expect("whole eights of rows"))
-            };
-            if of.oblong {
+        let mut x = load::<T, N, MOST>(c, of.stride, y, of.columns);
+        if of.oblong {
+            for x in &mut x[..MOST] {
                 *x = x.scaled(HALF, 0);
             }
         }
@@ -505,18 +545,8 @@ fn columns<H: Between, S: Sample, const N: usize, const MOST: usize, const WAY: 
     flipped: bool,
     to: &mut To<S>,
 ) {
-    let none = H::Down::of(&[H::default(); 8]);
     for from in (0..wide).step_by(8) {
-        let mut x = [none; N];
-        for (x, line) in x[..MOST].iter_mut().zip(half.chunks_exact(wide)).take(rows) {
-            *x = if wide == 4 {
-                let mut four = [H::default(); 8];
-                four[..4].copy_from_slice(line);
-                H::Down::of(&four)
-            } else {
-                H::Down::of(line[from..].first_chunk().expect("whole eights of columns"))
-            };
-        }
+        let x = load::<H::Down, N, MOST>(half, wide, from, rows);
         let mut made = dimension::<H::Down, N, WAY>(x, 0);
         if flipped {
             made.reverse();
@@ -646,7 +676,10 @@ fn both_ways<T: Across, H: Between, S: Sample>(
         of: Rows,
         half: &mut [H],
     ) {
-        rows::<T, H, N, MOST, WAY>(c, of, half);
+        widest(
+            #[inline(always)]
+            || rows::<T, H, N, MOST, WAY>(c, of, half),
+        );
     }
     #[inline(never)]
     fn down<H: Between, S: Sample, const N: usize, const MOST: usize, const WAY: u8>(
@@ -655,7 +688,10 @@ fn both_ways<T: Across, H: Between, S: Sample>(
         flipped: bool,
         to: &mut To<S>,
     ) {
-        columns::<H, S, N, MOST, WAY>(half, size, flipped, to);
+        widest(
+            #[inline(always)]
+            || columns::<H, S, N, MOST, WAY>(half, size, flipped, to),
+        );
     }
     let t = usize::from(tx);
     let (wide, high) = (usize::from(TX_WIDE[t]) * 4, usize::from(TX_HIGH[t]) * 4);
@@ -694,6 +730,10 @@ fn both_ways<T: Across, H: Between, S: Sample>(
         _ if columns <= 8 => across!(64, 8, COSINE),
         _ if columns <= 16 => across!(64, 16, COSINE),
         _ => across!(64, 32, COSINE),
+    }
+    if high == 64 && rows == 24 {
+        // (32 of them are read.)
+        half[24 * wide..32 * wide].fill(H::default());
     }
     let size = (wide, rows);
     macro_rules! down {

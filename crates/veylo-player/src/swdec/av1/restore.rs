@@ -2,6 +2,7 @@
 //! that the stream tells, or by how even the samples around each are.
 
 use super::super::bands::Sample;
+use super::super::kit::widest;
 use super::super::lanes::{I16x8, Pair, U8x16};
 use super::super::rows::{Rows, RowsMut};
 use super::inter::in_turn;
@@ -154,8 +155,14 @@ impl<S: Restore> Stretch<'_, S> {
                     }
                     continue;
                 }
-                Restored::Wiener(by) => self.weigh(work, x, long, by),
-                Restored::Guided(set, by) => self.guided(work, x, set, by),
+                Restored::Wiener(by) => widest(
+                    #[inline(always)]
+                    || self.weigh(work, x, long, by),
+                ),
+                Restored::Guided(set, by) => widest(
+                    #[inline(always)]
+                    || self.guided(work, x, set, by),
+                ),
             }
             for (y, line) in work.out[..high].iter().enumerate() {
                 with([x, y], &line[..long]);
@@ -165,7 +172,7 @@ impl<S: Restore> Stretch<'_, S> {
 
     /// By a filter down and one across, three numbers of each (7.17.4). What is on the way is less by as
     /// much as the middle between black and white is there.
-    #[inline(never)]
+    #[inline(always)]
     fn weigh(&self, work: &mut Work<S>, x: usize, long: usize, by: [[i8; 3]; 2]) {
         let [down, across] = by.map(|by| by.map(i16::from));
         let long = long.next_multiple_of(16);
@@ -202,7 +209,7 @@ impl<S: Restore> Stretch<'_, S> {
     }
 
     /// By what is around each sample: one of sixteen sets, and how much either filter counts (7.17.2).
-    #[inline(never)]
+    #[inline(always)]
     fn guided(&self, work: &mut Work<S>, x: usize, set: u8, by: [i8; 2]) {
         let [far, near] = SETS[usize::from(set & 15)];
         if far > 0 {
