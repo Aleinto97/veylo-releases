@@ -152,6 +152,8 @@ impl I16x8 {
         max,
         /// The mean, rounded up, of numbers that are not below zero.
         mean,
+        /// How much more the first is, nothing where it is less; of numbers that are not below zero.
+        above,
         /// How far they are from each other. (Not farther than the largest number.)
         away,
         /// All ones where the first is not above the other, zeros elsewhere.
@@ -759,6 +761,10 @@ mod imp {
         min(a: I16x8, b: I16x8) -> I16x8 = vminq_s16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = vmaxq_s16(a, b);
         mean(a: I16x8, b: I16x8) -> I16x8 = vrhaddq_s16(a, b);
+        above(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vqsubq_u16(
+            vreinterpretq_u16_s16(a),
+            vreinterpretq_u16_s16(b),
+        ));
         away(a: I16x8, b: I16x8) -> I16x8 = vabdq_s16(a, b);
         not_above(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcleq_s16(a, b));
         less(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcltq_s16(a, b));
@@ -1203,6 +1209,7 @@ mod imp {
         min(a: I16x8, b: I16x8) -> I16x8 = _mm_min_epi16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = _mm_max_epi16(a, b);
         mean(a: I16x8, b: I16x8) -> I16x8 = _mm_avg_epu16(a, b);
+        above(a: I16x8, b: I16x8) -> I16x8 = _mm_subs_epu16(a, b);
         away(a: I16x8, b: I16x8) -> I16x8 = _mm_sub_epi16(_mm_max_epi16(a, b), _mm_min_epi16(a, b));
         not_above(a: I16x8, b: I16x8) -> I16x8 =
             _mm_xor_si128(_mm_cmpgt_epi16(a, b), _mm_set1_epi16(-1));
@@ -1522,6 +1529,8 @@ mod plain {
         max(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a > b { a } else { b });
         mean(a: I16x8, b: I16x8) -> I16x8 =
             each(a, b, |a, b| ((i32::from(a) + i32::from(b) + 1) >> 1) as i16);
+        above(a: I16x8, b: I16x8) -> I16x8 =
+            each(a, b, |a, b| (a as u16).saturating_sub(b as u16) as i16);
         away(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a.abs_diff(b) as i16);
         not_above(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a <= b));
         less(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a < b));
@@ -1772,7 +1781,7 @@ mod tests {
                     assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
                 )+};
             }
-            same! { add sub add_most sub_most mul min max away not_above less and }
+            same! { add sub add_most sub_most mul min max above away not_above less and }
             same! { mix_low mix_high mix_low_2 mix_high_2 mix_low_4 mix_high_4 }
             assert_eq!(va.abs().get(), plain::abs(a));
             assert_eq!(va.first_of_four().get(), plain::first_of_four(a));

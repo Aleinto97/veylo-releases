@@ -165,8 +165,23 @@ impl<S: Rung> Block<'_, S> {
         let block = Middle::<S, W, H>::new(self.all, self.at, self.stride);
         let inner = self.before.iter().all(|before| *before >= 2)
             && (0..2).all(|i| self.after[i] >= self.size[i] + 2);
+        // (Most films have only one of the two, which is a third of the work, or two.)
+        macro_rules! filtered {
+            ($edge:literal, $there:expr) => {{
+                let to = (out, stride);
+                match (by.along > 0, by.beside > 0) {
+                    (true, false) => {
+                        filtered::<S, W, H, $edge, true, false>(block, $there, to, way, by, depth);
+                    }
+                    (false, _) => {
+                        filtered::<S, W, H, $edge, false, true>(block, $there, to, way, by, depth);
+                    }
+                    _ => filtered::<S, W, H, $edge, true, true>(block, $there, to, way, by, depth),
+                }
+            }};
+        }
         if inner {
-            return filtered::<S, W, H, false>(block, &[S::default(); 144], out, stride, way, by, depth);
+            return filtered!(false, &[S::default(); 144]);
         }
         // Which samples there are of those around it: what is not there does not count.
         let mut there = [S::default(); 144];
@@ -176,15 +191,21 @@ impl<S: Rung> Block<'_, S> {
                 *there = S::of(if inside(x, 0) && inside(y, 1) { -1 } else { 0 });
             }
         }
-        filtered::<S, W, H, true>(block, &there, out, stride, way, by, depth);
+        filtered!(true, &there);
     }
 }
 #[inline(never)]
-fn filtered<S: Rung, const W: usize, const H: usize, const EDGE: bool>(
+fn filtered<
+    S: Rung,
+    const W: usize,
+    const H: usize,
+    const EDGE: bool,
+    const ALONG: bool,
+    const BESIDE: bool,
+>(
     block: Middle<S, W, H>,
     there: &[S; 144],
-    out: &mut [S],
-    stride: usize,
+    (out, stride): (&mut [S], usize),
     way: usize,
     by: Strength,
     depth: u32,
@@ -205,12 +226,17 @@ fn filtered<S: Rung, const W: usize, const H: usize, const EDGE: bool>(
             }
         };
         // Four that lie as far as each other: along it, or beside it.
-        let near = along.map(|step| [take(step), take(step.back())]);
-        let far = [0, 1].map(|k| {
-            let [one, two] = beside.map(|steps| steps[k]);
-            [take(one), take(one.back()), take(two), take(two.back())]
-        });
-        let made = S::evened(own, near, far, &of);
+        let (mut near, mut far) = ([[own; 2]; 2], [[own; 4]; 2]);
+        if ALONG {
+            near = along.map(|step| [take(step), take(step.back())]);
+        }
+        if BESIDE {
+            far = [0, 1].map(|k| {
+                let [one, two] = beside.map(|steps| steps[k]);
+                [take(one), take(one.back()), take(two), take(two.back())]
+            });
+        }
+        let made = S::evened::<ALONG, BESIDE>(own, near, far, &of);
         S::spread::<W>(made, |i, line| out[(y + i) * stride..][..W].copy_from_slice(line));
     }
 }
@@ -228,8 +254,9 @@ pub(super) trait Rung: Smoothed {
     fn spread<const W: usize>(v: Self::Many, line: impl FnMut(usize, &[Self]));
     /// The first where all bits of `which` are set, elsewhere the other.
     fn or(which: Self::Many, one: Self::Many, other: Self::Many) -> Self::Many;
-    /// By two on either side along the direction, and four on either side beside it.
-    fn evened(
+    /// By two on either side along the direction, and four on either side beside it, where there are
+    /// these.
+    fn evened<const ALONG: bool, const BESIDE: bool>(
         own: Self::Many,
         near: [[Self::Many; 2]; 2],
         far: [[Self::Many; 4]; 2],
@@ -297,7 +324,7 @@ impl Rung for u8 {
     }
     // (No strength is above 15, and beside the direction none above 4: so 8 bits hold all of it.)
     #[inline(always)]
-    fn evened(
+    fn evened<const ALONG: bool, const BESIDE: bool>(
         own: U8x16,
         near: [[U8x16; 2]; 2],
         far: [[U8x16; 4]; 2],
@@ -315,8 +342,14 @@ impl Rung for u8 {
             let [a, b, c, d] = v.map(|v| less(v, by.beside));
             a.add_8(b).add_8(c.add_8(d))
         };
-        let (one, other) = (two(near[0]), two(near[1]));
-        let (step, further) = (four(far[0]), four(far[1]));
+        let none = U8x16::all(0);
+        let (mut one, mut other, mut step, mut further) = (none, none, none, none);
+        if ALONG {
+            (one, other) = (two(near[0]), two(near[1]));
+        }
+        if BESIDE {
+            (step, further) = (four(far[0]), four(far[1]));
+        }
         // Four times the first and twice the second, or three times both; and twice and once what is
         // beside it: half of all that, and what is left over.
         let beside = step.add_8(step).add_8(further);
@@ -333,6 +366,10 @@ impl Rung for u8 {
             .and_8(left.sub_8(U8x16::all(1)));
         let more = half.add_8(U8x16::all(4)).add_8(below).down_signed::<3>();
         let v = own.around_half().add_signed(more).around_half();
+        if !(ALONG && BESIDE) {
+            // (By one of them alone none leaves what those around it span.)
+            return v;
+        }
         let all = [near[0], near[1]].into_iter().flatten();
         let all = all.chain(far[0]).chain(far[1]);
         let (least, most) = all.fold((own, own), |(least, most), v| {
@@ -365,7 +402,7 @@ impl Rung for u16 {
         which.choose(one, other)
     }
     #[inline(always)]
-    fn evened(
+    fn evened<const ALONG: bool, const BESIDE: bool>(
         own: I16x8,
         near: [[I16x8; 2]; 2],
         far: [[I16x8; 4]; 2],
@@ -374,7 +411,7 @@ impl Rung for u16 {
         let none = I16x8::all(0);
         let less = |v: I16x8, (most, down): (I16x8, u32)| {
             let far = v.away(own);
-            let far = far.min(most.sub(far.down_by(down)).max(none));
+            let far = far.min(most.above(far.down_by(down)));
             v.less(own).choose(far.neg(), far)
         };
         let two = |v: [I16x8; 2]| less(v[0], by.along).add(less(v[1], by.along));
@@ -382,8 +419,13 @@ impl Rung for u16 {
             let [a, b, c, d] = v.map(|v| less(v, by.beside));
             a.add(b).add(c.add(d))
         };
-        let (one, other) = (two(near[0]), two(near[1]));
-        let (step, further) = (four(far[0]), four(far[1]));
+        let (mut one, mut other, mut step, mut further) = (none, none, none, none);
+        if ALONG {
+            (one, other) = (two(near[0]), two(near[1]));
+        }
+        if BESIDE {
+            (step, further) = (four(far[0]), four(far[1]));
+        }
         let both = one.add(other);
         let along = match by.odd {
             true => both.add(both).add(both),
@@ -392,6 +434,9 @@ impl Rung for u16 {
         let sum = along.add(step.add(step)).add(further);
         let below = sum.down::<15>();
         let v = own.add(sum.add(I16x8::all(8)).add(below).down::<4>());
+        if !(ALONG && BESIDE) {
+            return v;
+        }
         let all = [near[0], near[1]].into_iter().flatten();
         let all = all.chain(far[0]).chain(far[1]);
         let (least, most) = all.fold((own, own), |(least, most), v| {
