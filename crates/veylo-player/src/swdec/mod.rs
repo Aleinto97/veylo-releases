@@ -27,6 +27,7 @@ mod lanes;
 mod libavcodec;
 mod reel;
 mod threads;
+mod vp9;
 mod vpx;
 
 use libloading::Library;
@@ -41,6 +42,7 @@ pub use dav1d::Dav1dDecoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
+pub use vp9::Vp9Decoder;
 pub use vpx::VpxDecoder;
 
 /// Create a software decoder for `track`.
@@ -56,7 +58,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
         // (both are conformance decoders) and frame + slice threaded with
         // hand-written SIMD, so it goes first.
-        VideoCodec::Vp9 => &[open_libavcodec, open_vpx],
+        VideoCodec::Vp9 => &[open_vp9, open_libavcodec, open_vpx],
         VideoCodec::Av1 => &[open_dav1d, open_libavcodec],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
@@ -124,6 +126,10 @@ fn open_h264_library(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_hevc(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(HevcDecoder::new(track)?))
+}
+
+fn open_vp9(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Vp9Decoder::new(track)?))
 }
 
 fn open_vpx(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

@@ -42,6 +42,17 @@ pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
         by: &Self::Weights<K, N>,
         down: u32,
     ) -> Eights<i16, E>;
+    /// Eight weights that come to 128 together, made ready likewise ([`Self::blend`]).
+    type Taps<K: Kit>: Copy;
+    fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> Self::Taps<K>;
+    /// Sums of eight samples, each times its weight, divided by 128 and rounded: samples of up to
+    /// `top`.
+    fn blend<K: Kit, const E: usize>(
+        kit: K,
+        from: [&Eights<Self, E>; 8],
+        by: &Self::Taps<K>,
+        top: i32,
+    ) -> Eights<Self, E>;
     /// The sum of two on their way, divided by `2^down` and rounded, as samples of up to `top`. (For
     /// those of one byte `down` is 6 or 7.)
     fn settle<K: Kit, const E: usize>(
@@ -98,6 +109,20 @@ impl Sample for u8 {
         _: u32,
     ) -> Eights<i16, E> {
         kit.weigh_bytes(from, by)
+    }
+    type Taps<K: Kit> = K::Taps;
+    #[inline(always)]
+    fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> K::Taps {
+        kit.taps(by)
+    }
+    #[inline(always)]
+    fn blend<K: Kit, const E: usize>(
+        kit: K,
+        from: [&Eights<Self, E>; 8],
+        by: &K::Taps,
+        _: i32,
+    ) -> Eights<Self, E> {
+        kit.blend_bytes(from, by)
     }
     #[inline(always)]
     fn settle<K: Kit, const E: usize>(
@@ -170,6 +195,22 @@ impl Sample for u16 {
     ) -> Eights<i16, E> {
         kit.weigh(from.map(|line| line.map(|v| v.map(|v| v as i16))), by, down)
     }
+    type Taps<K: Kit> = K::OfNumbers<8>;
+    #[inline(always)]
+    fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> K::OfNumbers<8> {
+        kit.of_numbers(by)
+    }
+    #[inline(always)]
+    fn blend<K: Kit, const E: usize>(
+        kit: K,
+        from: [&Eights<Self, E>; 8],
+        by: &K::OfNumbers<8>,
+        top: i32,
+    ) -> Eights<Self, E> {
+        let from = from.map(|line| line.map(|v| v.map(|v| v as i16)));
+        let v = kit.blend(from, by, top as i16);
+        v.map(|v| v.map(|v| v as Self))
+    }
     #[inline(always)]
     fn settle<K: Kit, const E: usize>(
         kit: K,
@@ -195,6 +236,9 @@ pub(super) struct Shape {
     pub halved: [u32; 2],
     /// Lines of luma to a band, as a power of two.
     pub band: u32,
+    /// Places for more samples of luma at the end of a line, where whoever makes the picture writes
+    /// beyond its edge.
+    pub room: usize,
 }
 impl Shape {
     /// How often plane `c` is halved.
@@ -218,9 +262,14 @@ impl Shape {
         let halved = self.halved(c)[1];
         (self.high + (1 << halved) - 1) >> halved
     }
+    /// Samples from one line of it to the next.
+    #[inline(always)]
+    pub fn stride(self, c: usize) -> usize {
+        self.wide(c) + (self.room >> self.halved(c)[0])
+    }
     /// Its lines to a band, as a power of two.
     #[inline(always)]
-    fn band(self, c: usize) -> u32 {
+    pub fn band(self, c: usize) -> u32 {
         self.band - self.halved(c)[1]
     }
     pub fn bands(self) -> usize {
@@ -243,7 +292,7 @@ impl<S: Sample> Shelf<S> {
     /// (What is in it is nobody's.)
     pub fn take(&self, shape: Shape) -> Band<S> {
         let long = |c: usize| match c < shape.planes {
-            true => shape.wide(c) << shape.band(c),
+            true => shape.stride(c) << shape.band(c),
             false => 0,
         };
         let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -326,9 +375,9 @@ impl<S: Sample, N> Frame<S, N> {
 
     /// Line `y` of plane `c`.
     pub fn line(&self, c: usize, y: usize) -> &[S] {
-        let (wide, band) = (self.shape.wide(c), self.shape.band(c));
+        let (stride, band) = (self.shape.stride(c), self.shape.band(c));
         let line = y & ((1 << band) - 1);
-        &self.bands[y >> band].wait()[c][line * wide..][..wide]
+        &self.bands[y >> band].wait()[c][line * stride..][..self.shape.wide(c)]
     }
     /// Hands over `many` lines of plane `c` from line `y` on, each with its number; beyond an edge,
     /// that of the edge.
@@ -341,6 +390,7 @@ impl<S: Sample, N> Frame<S, N> {
         mut with: impl FnMut(usize, &'a [S]),
     ) {
         let (wide, band) = (self.shape.wide(c), self.shape.band(c));
+        let stride = self.shape.stride(c);
         let last = self.shape.high(c) as i32 - 1;
         let mut i = 0;
         while i < many {
@@ -352,9 +402,9 @@ impl<S: Sample, N> Frame<S, N> {
                 true => ((1 << band) - line).min((last - inside + 1) as usize),
                 false => 1,
             };
-            let plane = &self.bands[inside as usize >> band].wait()[c][line * wide..];
-            for line in plane.chunks_exact(wide).take(left.min(many - i)) {
-                with(i, line);
+            let plane = &self.bands[inside as usize >> band].wait()[c][line * stride..];
+            for line in plane.chunks_exact(stride).take(left.min(many - i)) {
+                with(i, &line[..wide]);
                 i += 1;
             }
         }
@@ -424,21 +474,19 @@ impl<S: Sample, N> Frame<S, N> {
             parts[0] = (own, many);
             return Lines { parts, stride: W };
         };
-        let band = self.shape.band(c);
+        let (stride, band) = (self.shape.stride(c), self.shape.band(c));
         let (mut y, mut left) = (y, many);
         for part in &mut parts {
             let line = y & ((1 << band) - 1);
             let here = left.min((1 << band) - line);
-            *part = (&self.bands[y >> band].wait()[c][line * wide + x..], here);
+            let plane = &self.bands[y >> band].wait()[c];
+            *part = (&plane[line * stride + x..], here);
             (y, left) = (y + here, left - here);
             if left == 0 {
                 break;
             }
         }
-        Lines {
-            parts,
-            stride: wide,
-        }
+        Lines { parts, stride }
     }
 }
 /// How many bands the lines for a block may lie in: 71 of them, eight to a band at least.
@@ -482,13 +530,18 @@ mod tests {
     #[test]
     fn lines_are_where_they_belong() {
         let value = |c: usize, x: usize, y: usize| (c * 7919 + y * 101 + x) as u16;
-        for (wide, high, halved) in [(50, 70, [1, 1]), (48, 33, [1, 0]), (41, 32, [0, 0])] {
+        for (wide, high, halved, room) in [
+            (50, 70, [1, 1], 0),
+            (48, 33, [1, 0], 16),
+            (41, 32, [0, 0], 7),
+        ] {
             let shape = Shape {
                 wide,
                 high,
                 planes: 3,
                 halved,
                 band: 4,
+                room,
             };
             let shelf = Arc::default();
             let frame = Frame::<u16, ()>::new(shape, 1, 0, &shelf);
@@ -496,7 +549,7 @@ mod tests {
                 let mut band = shelf.take(shape);
                 for (c, plane) in band.iter_mut().enumerate() {
                     let first = i << shape.band(c);
-                    for (y, line) in plane.chunks_exact_mut(shape.wide(c)).enumerate() {
+                    for (y, line) in plane.chunks_exact_mut(shape.stride(c)).enumerate() {
                         for (x, v) in line.iter_mut().enumerate() {
                             *v = value(c, x, first + y);
                         }
@@ -541,6 +594,7 @@ mod tests {
             planes: 1,
             halved: [1, 1],
             band: 4,
+            room: 0,
         };
         let shelf: Arc<Shelf<u8>> = Arc::default();
         let kept = |shelf: &Shelf<u8>| shelf.0.lock().unwrap().len();
