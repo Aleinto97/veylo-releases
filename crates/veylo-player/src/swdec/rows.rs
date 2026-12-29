@@ -91,6 +91,18 @@ impl<'a, S, const N: usize> RowsMut<'a, S, N> {
         }
     }
 }
+impl<'a, S, const N: usize> Iterator for RowsMut<'a, S, N> {
+    type Item = &'a mut [S; N];
+    #[inline(always)]
+    fn next(&mut self) -> Option<&'a mut [S; N]> {
+        self.left = self.left.checked_sub(1)?;
+        // SAFETY: `new` saw that as many lines as are left lie in the slice, which is lent for as long,
+        // and that they lie at least `N` samples apart: none is handed out twice.
+        let line = unsafe { &mut *self.at.cast::<[S; N]>() };
+        self.at = self.at.wrapping_add(self.stride);
+        Some(line)
+    }
+}
 
 /// Lines of one block, each with that of another it goes to.
 pub(super) struct Both<'a, S, const N: usize, const M: usize> {
@@ -146,6 +158,10 @@ mod tests {
             *out = [from[0], from[2]];
         }
         assert_eq!(out, [0, 2, 0, 0, 9, 11, 0, 0, 18, 20, 0]);
+        for (i, line) in RowsMut::<u8, 3>::new(&mut out, 4, 3).enumerate() {
+            line[2] = 50 + i as u8;
+        }
+        assert_eq!(out, [0, 2, 50, 0, 9, 11, 51, 0, 18, 20, 52]);
     }
     /// Lines that are not there are not handed out.
     #[test]

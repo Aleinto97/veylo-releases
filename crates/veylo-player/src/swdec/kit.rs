@@ -50,8 +50,9 @@ pub(super) trait Kit: Copy + 'static {
     type Taps: Copy + Send;
     fn taps(self, by: &[i16; 8]) -> Self::Taps;
     /// Sums of eight bytes in a row, each times its weight, divided by 128 and rounded: the nearest
-    /// bytes, from each of the first `E` times eight places of the line on. (It has eight more.)
-    fn along<const E: usize>(self, line: &[u8], by: &Self::Taps) -> Eights<u8, E>;
+    /// bytes, from each of the first `E` times eight places of the line on. (It has eight more.) `FEW`:
+    /// only the first four are asked for; what is in the places of the others is nobody's.
+    fn along<const E: usize, const FEW: bool>(self, line: &[u8], by: &Self::Taps) -> Eights<u8, E>;
     /// The same of eight lines one below the other: those before, and each new one with the line that
     /// is made then. `second`: what is left there is the mean of what was there and of this.
     fn down<'a, const E: usize>(
@@ -62,7 +63,7 @@ pub(super) trait Kit: Copy + 'static {
         second: bool,
     );
     /// The same with numbers from 0 to `top`, each from where it lies.
-    fn blend<const E: usize>(
+    fn blend<const E: usize, const FEW: bool>(
         self,
         from: [Eights<i16, E>; 8],
         by: &Self::OfNumbers<8>,
@@ -158,19 +159,9 @@ impl Kit for Usual {
     ) -> Eights<i16, E> {
         std::array::from_fn(|e| {
             let of = |k: usize| I16x8::of(from[k][e]);
-            // (Eight in two halves: every product waits for the sum before it, and a small processor
-            // has nothing else to do then.)
-            let two = |k: usize| of(k).weighed(of(k + 1), by.0[k / 2]);
-            let mut sums = two(0);
-            if N > 2 {
-                sums = of(2).more_weighed(of(3), by.0[1], sums);
-            }
-            if N > 4 {
-                let mut more = two(4);
-                if N > 6 {
-                    more = of(6).more_weighed(of(7), by.0[3], more);
-                }
-                sums = [0, 1].map(|i| sums[i].add(more[i]));
+            let mut sums = of(0).weighed(of(1), by.0[0]);
+            for k in (2..N).step_by(2) {
+                sums = of(k).more_weighed(of(k + 1), by.0[k / 2], sums);
             }
             let [low, high] = sums.map(|sum| sum.down(down));
             low.narrow(high).get()
@@ -212,7 +203,7 @@ impl Kit for Usual {
         Taps::of(by)
     }
     #[inline(always)]
-    fn along<const E: usize>(self, line: &[u8], by: &Taps) -> Eights<u8, E> {
+    fn along<const E: usize, const FEW: bool>(self, line: &[u8], by: &Taps) -> Eights<u8, E> {
         if E == 2 {
             return apart(by.along(line.first_chunk().expect("as many")));
         }
@@ -236,7 +227,7 @@ impl Kit for Usual {
         });
     }
     #[inline(always)]
-    fn blend<const E: usize>(
+    fn blend<const E: usize, const FEW: bool>(
         self,
         from: [Eights<i16, E>; 8],
         by: &Pairs<8>,
@@ -244,15 +235,19 @@ impl Kit for Usual {
     ) -> Eights<i16, E> {
         std::array::from_fn(|e| {
             let of = |k: usize| I16x8::of(from[k][e]);
-            // (In two halves, as above.)
-            let half = |k: usize| {
-                let two = of(k).weighed(of(k + 1), by.0[k / 2]);
-                of(k + 2).more_weighed(of(k + 3), by.0[k / 2 + 1], two)
-            };
-            let (one, other) = (half(0), half(4));
-            let [low, high] = [0, 1].map(|i| one[i].add(other[i]));
-            let v = low.narrow_rounded::<7>(high);
-            v.within(I16x8::all(0), I16x8::all(top)).get()
+            let top = I16x8::all(top);
+            if FEW {
+                let mut sum = of(0).few_weighed(of(1), by.0[0]);
+                for k in [2, 4, 6] {
+                    sum = of(k).more_few_weighed(of(k + 1), by.0[k / 2], sum);
+                }
+                return sum.few_within::<7>(top).get();
+            }
+            let mut sums = of(0).weighed(of(1), by.0[0]);
+            for k in [2, 4, 6] {
+                sums = of(k).more_weighed(of(k + 1), by.0[k / 2], sums);
+            }
+            sums[0].narrow_within::<7>(sums[1], top).get()
         })
     }
     #[inline(always)]
@@ -368,7 +363,7 @@ mod dot {
     /// # Safety
     /// The processor has the instructions.
     #[inline(always)]
-    unsafe fn sums(line: uint8x16_t, by: [int8x16_t; 2]) -> int16x8_t {
+    unsafe fn sums<const FEW: bool>(line: uint8x16_t, by: [int8x16_t; 2]) -> int16x8_t {
         // SAFETY: as above.
         unsafe {
             let line = vreinterpretq_s8_u8(veorq_u8(line, vdupq_n_u8(128)));
@@ -376,9 +371,14 @@ mod dot {
             const PLACES: [u8; 16] = [0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6];
             let first = transmute::<[u8; 16], uint8x16_t>(PLACES);
             let of = |more: u8| vqtbl1q_s8(line, vaddq_u8(first, vdupq_n_u8(more)));
-            let [a, b, c] = [of(0), of(4), of(8)];
+            let [a, b] = [of(0), of(4)];
             let zero = vdupq_n_s32(0);
             let low = vdotq_s32(vdotq_s32(zero, a, by[0]), b, by[1]);
+            if FEW {
+                let low = vreinterpretq_s16_s32(low);
+                return vuzp1q_s16(low, low);
+            }
+            let c = of(8);
             let high = vdotq_s32(vdotq_s32(zero, b, by[0]), c, by[1]);
             // (16 bits hold them.)
             vuzp1q_s16(vreinterpretq_s16_s32(low), vreinterpretq_s16_s32(high))
@@ -442,11 +442,11 @@ mod dot {
             Both(Taps::of(by), [of(four(0)), of(four(4))])
         }
         #[inline(always)]
-        fn along<const E: usize>(self, line: &[u8], by: &Both) -> Eights<u8, E> {
+        fn along<const E: usize, const FEW: bool>(self, line: &[u8], by: &Both) -> Eights<u8, E> {
             // SAFETY: whoever has a `Dot` was told that the processor has the instructions; what is read
             // lies in the slices.
             unsafe {
-                let of = |from: usize| sums(vld1q_u8(line[from..from + 16].as_ptr()), by.1);
+                let of = |from: usize| sums::<FEW>(vld1q_u8(line[from..from + 16].as_ptr()), by.1);
                 let low = vqrshrn_n_s16::<7>(of(0));
                 if E == 1 {
                     let v = veor_u8(vreinterpret_u8_s8(low), vdup_n_u8(128));
@@ -468,13 +468,13 @@ mod dot {
             Usual.down(before, lines, &by.0, second);
         }
         #[inline(always)]
-        fn blend<const E: usize>(
+        fn blend<const E: usize, const FEW: bool>(
             self,
             from: [Eights<i16, E>; 8],
             by: &Self::OfNumbers<8>,
             top: i16,
         ) -> Eights<i16, E> {
-            Usual.blend(from, by, top)
+            Usual.blend::<E, FEW>(from, by, top)
         }
         #[inline(always)]
         fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]) {
@@ -692,7 +692,11 @@ mod avx2 {
             self.of_bytes(by)
         }
         #[inline(always)]
-        fn along<const E: usize>(self, line: &[u8], by: &[__m256i; 4]) -> Eights<u8, E> {
+        fn along<const E: usize, const FEW: bool>(
+            self,
+            line: &[u8],
+            by: &[__m256i; 4],
+        ) -> Eights<u8, E> {
             // SAFETY: as above; what is read lies in the slices.
             unsafe {
                 let eight = |from: usize| _mm_loadu_si128(line[from..from + 16].as_ptr().cast());
@@ -744,7 +748,7 @@ mod avx2 {
             }
         }
         #[inline(always)]
-        fn blend<const E: usize>(
+        fn blend<const E: usize, const FEW: bool>(
             self,
             from: [Eights<i16, E>; 8],
             by: &[__m256i; 4],
@@ -920,8 +924,10 @@ mod tests {
                 let right: Eights<u8, 2> = std::array::from_fn(|e| {
                     std::array::from_fn(|i| ((sum(e * 8 + i) + 64) >> 7).clamp(0, 255) as u8)
                 });
-                assert_eq!(kit.along::<2>(&line, &ready), right);
-                assert_eq!(kit.along::<1>(&line[8..], &ready), [right[1]]);
+                assert_eq!(kit.along::<2, false>(&line, &ready), right);
+                assert_eq!(kit.along::<1, false>(&line[8..], &ready), [right[1]]);
+                let few = kit.along::<1, true>(&line[8..], &ready);
+                assert_eq!(few[0][..4], right[1][..4]);
                 let deep = numbers.map(|line| line.map(|eight| eight.map(|v| v & 4095)));
                 let sum = |e: usize, i: usize| -> i32 {
                     let each = deep.iter().zip(by);
@@ -931,9 +937,11 @@ mod tests {
                     std::array::from_fn(|i| ((sum(e, i) + 64) >> 7).clamp(0, 4095) as i16)
                 });
                 let ready = kit.of_numbers(&by);
-                assert_eq!(kit.blend(deep, &ready, 4095), right);
+                assert_eq!(kit.blend::<2, false>(deep, &ready, 4095), right);
+                let few = kit.blend::<2, true>(deep, &ready, 4095);
+                assert!((0..2).all(|e| few[e][..4] == right[e][..4]));
                 assert_eq!(
-                    kit.blend(deep.map(|line| [line[0]]), &ready, 4095),
+                    kit.blend::<1, false>(deep.map(|line| [line[0]]), &ready, 4095),
                     [right[0]]
                 );
             }

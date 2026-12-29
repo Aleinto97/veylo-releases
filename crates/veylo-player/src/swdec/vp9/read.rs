@@ -65,9 +65,6 @@ pub(super) struct Block {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Part {
     pub blocks: Vec<Block>,
-    /// For each transform of those that are not empty and lie in the picture: how many of its
-    /// coefficients are not zero, and of what kind it is, in the upper two bits.
-    pub counts: Vec<u16>,
     pub coefficients: Coefficients,
     /// All of it could be read.
     pub whole: bool,
@@ -76,12 +73,13 @@ impl Part {
     /// (What it has room for stays.)
     fn clear(&mut self) {
         self.blocks.clear();
-        self.counts.clear();
         self.coefficients.many = 0;
         self.whole = false;
     }
 }
-/// Coefficients that are not zero: the place of each in the lower ten bits, and the value.
+/// What the transforms have that lie in the picture and are not of an empty block, one after the
+/// other: a word that tells of it ([`Residue`]), 0 where there is nothing, and its coefficients that are
+/// not zero, each with its place in the lower ten bits.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Coefficients {
     /// With room for more: what lies beyond the last one is nobody's.
@@ -92,13 +90,42 @@ impl Coefficients {
     pub fn get(&self) -> &[u32] {
         &self.all[..self.many]
     }
-    /// Room for the largest transform.
+    /// Room for the largest transform, and the word before it.
     #[inline(always)]
-    fn room(&mut self) -> &mut [u32; 1024] {
-        if self.all.len() < self.many + 1024 {
-            self.all.resize((self.many + 1024).next_power_of_two(), 0);
+    fn room(&mut self) -> &mut [u32; 1025] {
+        if self.all.len() < self.many + 1025 {
+            self.all.resize((self.many + 1025).next_power_of_two(), 0);
         }
         self.all[self.many..].first_chunk_mut().expect("as many")
+    }
+}
+/// The coefficients of a transform that has any.
+#[derive(Clone, Copy)]
+pub(super) struct Residue<'a> {
+    pub list: &'a [u32],
+    /// Whether its columns (1) and its rows (2) are of the sine transform.
+    pub kind: u8,
+    /// How far they reach ([`Place::reach`]).
+    pub reach: u8,
+}
+impl<'a> Residue<'a> {
+    /// The word before them, which is not zero, for there is at least one.
+    #[inline(always)]
+    fn word(many: usize, kind: u8, reach: u8) -> u32 {
+        many as u32 | u32::from(kind) << 12 | u32::from(reach) << 16
+    }
+    /// Those of the next transform of a row, if it has any.
+    #[inline(always)]
+    pub fn next(rest: &mut &'a [u32]) -> Option<Self> {
+        let word = *rest.split_off_first()?;
+        if word == 0 {
+            return None;
+        }
+        Some(Self {
+            list: rest.split_off(..word as usize & 0xfff)?,
+            kind: (word >> 12) as u8 & 3,
+            reach: (word >> 16) as u8,
+        })
     }
 }
 
@@ -678,12 +705,12 @@ impl Reading<'_> {
         if skip {
             self.nothing(tile, (row, column), (wide, high));
         } else {
-            let before = part.counts.len();
+            let before = part.coefficients.many;
             let some = self.coefficients(tile, part, &b, inter, self.quantisers[segment]);
             // (What came to nothing is as if it had been said, but for the smallest blocks.)
             if inter && size >= EIGHT && !some {
                 skip = true;
-                part.counts.truncate(before);
+                part.coefficients.many = before;
             }
         }
         let kind = usize::from(b.modes[3] >= NEAREST && b.modes[3] != STILL);
@@ -886,6 +913,7 @@ impl Reading<'_> {
             odds: &rules.likely[tx][chroma][usize::from(inter)],
             quantiser,
             depth: rules.depth,
+            most: (1 << (rules.depth + 7)) - 1,
             half: tx == 3,
         };
         let counts = &mut self.counts.coefficients[tx][chroma][usize::from(inter)];
@@ -907,15 +935,18 @@ impl Reading<'_> {
                 let kind = one.unwrap_or_else(|| KIND[usize::from(b.modes[(2 * y + x) & 3])]);
                 let more = tile.bools.read(tokens.odds[ctx][0]);
                 counts[ctx][4 + usize::from(more)] += 1;
+                let [word, out @ ..] = part.coefficients.room();
                 let mut many = 0;
+                *word = 0;
                 if more {
                     // (Both ways or neither: the usual order.)
                     let order = &orders[usize::from(kind) % 3 % orders.len()];
-                    let out = part.coefficients.room();
-                    many = tokens.read(&mut tile.bools, order, ctx, counts, self.energy, out);
-                    part.coefficients.many += many;
+                    let reach;
+                    (many, reach) =
+                        tokens.read(&mut tile.bools, order, ctx, counts, self.energy, out);
+                    *word = Residue::word(many, kind, reach);
                 }
-                part.counts.push(many as u16 | u16::from(kind) << 14);
+                part.coefficients.many += 1 + many;
                 some |= more;
                 *above = [u8::from(more); SIDE];
                 *left = [u8::from(more); SIDE];
@@ -962,12 +993,14 @@ struct Tokens<'a> {
     odds: &'a Likely,
     quantiser: [u32; 2],
     depth: u32,
+    /// The largest one there may be.
+    most: u32,
     /// Those of the largest transforms are divided by two.
     half: bool,
 }
 impl Tokens<'_> {
-    /// Writes those that are not zero to `out`, and says how many they are. (That there is anything
-    /// is known already.)
+    /// Writes those that are not zero to `out`, and says how many they are and how far they reach.
+    /// (That there is anything is known already.)
     #[inline(never)]
     fn read<const N: usize>(
         &self,
@@ -977,7 +1010,7 @@ impl Tokens<'_> {
         counts: &mut Seen,
         energy: &mut [u8; 1024],
         out: &mut [u32; 1024],
-    ) -> usize {
+    ) -> (usize, u8) {
         let mut b = *bools;
         let (mut c, mut many) = (0, 0);
         let mut quantiser = self.quantiser[0];
@@ -1016,6 +1049,9 @@ impl Tokens<'_> {
             if self.half {
                 value >>= 1;
             }
+            if large {
+                value = value.min(self.most);
+            }
             let minus = (b.bit(128) as u32).wrapping_neg();
             out[many & 1023] = ((value ^ minus).wrapping_sub(minus)) << 10 | at as u32;
             many += 1;
@@ -1033,7 +1069,7 @@ impl Tokens<'_> {
             }
         }
         *bools = b;
-        many
+        (many, places[(c - 1) & (N - 1)].reach)
     }
     /// One larger than four, and how much that says of those beside it.
     #[inline(never)]

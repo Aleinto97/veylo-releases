@@ -191,6 +191,15 @@ impl I16x8 {
     pub fn more_weighed(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
         imp::more_weighed_16(self.0, other.0, by.0, sums.map(|sum| sum.0)).map(I32x4)
     }
+    /// The same two for the lower halves alone.
+    #[inline(always)]
+    pub fn few_weighed(self, other: Self, by: Pair) -> I32x4 {
+        I32x4(imp::few_weighed(self.0, other.0, by.0))
+    }
+    #[inline(always)]
+    pub fn more_few_weighed(self, other: Self, by: Pair, sum: I32x4) -> I32x4 {
+        I32x4(imp::more_few_weighed(self.0, other.0, by.0, sum.0))
+    }
     /// Eight bytes times a number, added; what does not fit is lost at the top, and comes back when
     /// as much is taken away.
     #[inline(always)]
@@ -387,6 +396,16 @@ impl I32x4 {
     #[inline(always)]
     pub fn narrow_rounded<const N: i32>(self, other: Self) -> I16x8 {
         I16x8(imp::narrow_rounded::<N>(self.0, other.0))
+    }
+    /// The first four of the next.
+    #[inline(always)]
+    pub fn few_within<const N: i32>(self, top: I16x8) -> I16x8 {
+        I16x8(imp::few_within::<N>(self.0, top.0))
+    }
+    /// The same, not below zero and not above `top`.
+    #[inline(always)]
+    pub fn narrow_within<const N: i32>(self, other: Self, top: I16x8) -> I16x8 {
+        I16x8(imp::narrow_within::<N>(self.0, other.0, top.0))
     }
 }
 
@@ -587,6 +606,18 @@ mod imp {
                 add_products_high_16(add_products_high_16(sums[1], a, by[0]), b, by[1]),
             ]
         };
+        few_weighed(a: I16x8, b: I16x8, by: Pair) -> I32x4 =
+            vmlal_s16(
+                vmull_s16(vget_low_s16(a), vget_low_s16(by[0])),
+                vget_low_s16(b),
+                vget_low_s16(by[1]),
+            );
+        more_few_weighed(a: I16x8, b: I16x8, by: Pair, sum: I32x4) -> I32x4 =
+            vmlal_s16(
+                vmlal_s16(sum, vget_low_s16(a), vget_low_s16(by[0])),
+                vget_low_s16(b),
+                vget_low_s16(by[1]),
+            );
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 = {
             let v = transmute::<[u8; 8], uint8x8_t>(v);
             vreinterpretq_s16_u16(vmlal_u8(vreinterpretq_u16_s16(sum), v, vget_low_u8(by)))
@@ -638,6 +669,14 @@ mod imp {
         sub_32(a: I32x4, b: I32x4) -> I32x4 = vsubq_s32(a, b);
         down_32(v: I32x4, by: u32) -> I32x4 = vshlq_s32(v, vdupq_n_s32(-(by as i32)));
         narrow(a: I32x4, b: I32x4) -> I16x8 = vqmovn_high_s32(vqmovn_s32(a), b);
+        few_within<const N>(a: I32x4, top: I16x8) -> I16x8 = {
+            let v = vmin_u16(vqrshrun_n_s32::<N>(a), vget_low_u16(vreinterpretq_u16_s16(top)));
+            vreinterpretq_s16_u16(vcombine_u16(v, vdup_n_u16(0)))
+        };
+        narrow_within<const N>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 = {
+            let v = vqrshrun_high_n_s32::<N>(vqrshrun_n_s32::<N>(a), b);
+            vreinterpretq_s16_u16(vminq_u16(v, vreinterpretq_u16_s16(top)))
+        };
         narrow_rounded<const N>(a: I32x4, b: I32x4) -> I16x8 =
             vqrshrn_high_n_s32::<N>(vqrshrn_n_s32::<N>(a), b);
         // (They are best kept in a table: a compiler that sees each to be sixteen times the same keeps
@@ -666,24 +705,19 @@ mod imp {
             );
             out
         };
-        // (Each four in a row of their own: every product waits for the sum before it, and a small
-        // processor has nothing else to do then.)
         sums_low(v: [Weighed; 8], by: Taps) -> int16x8_t = {
-            let four = |i: usize| {
-                let of = |i: usize| (vget_low_s8(v[i]), vget_low_s8(by[i]));
-                let [a, b, c, d] = [of(i), of(i + 1), of(i + 2), of(i + 3)];
-                let two = vmlal_s8(vmull_s8(a.0, a.1), b.0, b.1);
-                vmlal_s8(vmlal_s8(two, c.0, c.1), d.0, d.1)
-            };
-            vaddq_s16(four(0), four(4))
+            let mut sum = vmull_s8(vget_low_s8(v[0]), vget_low_s8(by[0]));
+            for i in 1..8 {
+                sum = vmlal_s8(sum, vget_low_s8(v[i]), vget_low_s8(by[i]));
+            }
+            sum
         };
         sums_high(v: [Weighed; 8], by: Taps) -> int16x8_t = {
-            let four = |i: usize| {
-                let two = add_products_high(products_high_8(v[i], by[i]), v[i + 1], by[i + 1]);
-                let three = add_products_high(two, v[i + 2], by[i + 2]);
-                add_products_high(three, v[i + 3], by[i + 3])
-            };
-            vaddq_s16(four(0), four(4))
+            let mut sum = products_high_8(v[0], by[0]);
+            for i in 1..8 {
+                sum = add_products_high(sum, v[i], by[i]);
+            }
+            sum
         };
         tapped(v: [Weighed; 8], by: Taps) -> [u8; 16] = {
             let (low, high) = (sums_low(v, by), sums_high(v, by));
@@ -827,6 +861,10 @@ mod imp {
         weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = products(a, b, by);
         more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] =
             more_products(a, b, by, sums);
+        few_weighed(a: I16x8, b: I16x8, by: Pair) -> I32x4 =
+            _mm_madd_epi16(_mm_unpacklo_epi16(a, b), by);
+        more_few_weighed(a: I16x8, b: I16x8, by: Pair, sum: I32x4) -> I32x4 =
+            _mm_add_epi32(sum, few_weighed(a, b, by));
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), by));
         sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
@@ -881,6 +919,11 @@ mod imp {
         sub_32(a: I32x4, b: I32x4) -> I32x4 = _mm_sub_epi32(a, b);
         down_32(v: I32x4, by: u32) -> I32x4 = _mm_sra_epi32(v, _mm_cvtsi32_si128(by as i32));
         narrow(a: I32x4, b: I32x4) -> I16x8 = _mm_packs_epi32(a, b);
+        few_within<const N>(a: I32x4, top: I16x8) -> I16x8 = narrow_within::<N>(a, a, top);
+        narrow_within<const N>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 = {
+            let v = narrow_rounded::<N>(a, b);
+            _mm_min_epi16(_mm_max_epi16(v, _mm_setzero_si128()), top)
+        };
         narrow_rounded<const N>(a: I32x4, b: I32x4) -> I16x8 = {
             let [a, b] = [a, b].map(|v| _mm_add_epi32(v, _mm_set1_epi32(1 << (N - 1))));
             _mm_packs_epi32(_mm_srai_epi32::<N>(a), _mm_srai_epi32::<N>(b))
@@ -1020,6 +1063,9 @@ mod plain {
         weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = products(a, b, by);
         more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] =
             more_products(a, b, by, sums);
+        few_weighed(a: I16x8, b: I16x8, by: Pair) -> I32x4 = products(a, b, by)[0];
+        more_few_weighed(a: I16x8, b: I16x8, by: Pair, sum: I32x4) -> I32x4 =
+            add_32(sum, products(a, b, by)[0]);
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             add(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
         sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
@@ -1117,6 +1163,12 @@ mod plain {
         std::array::from_fn(|i| if i < 8 { low[i] } else { high[i - 8] })
     }
     #[inline(always)]
+    pub(super) fn few_within<const N: i32>(a: I32x4, top: I16x8) -> I16x8 {
+        narrow_within::<N>(a, a, top)
+    }
+    pub(super) fn narrow_within<const N: i32>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 {
+        min(max(narrow_rounded::<N>(a, b), [0; 8]), top)
+    }
     pub(super) fn narrow_rounded<const N: i32>(a: I32x4, b: I32x4) -> I16x8 {
         let [a, b] = [a, b].map(|v| v.map(|v| v.wrapping_add(1 << (N - 1)) >> N));
         narrow(a, b)
@@ -1189,7 +1241,7 @@ mod tests {
     #[test]
     fn eight_at_once_are_as_one_by_one() {
         let mut rng = Rng(5);
-        for _ in 0..2000 {
+        for round in 0..2000 {
             // (Often at the ends, where numbers no longer fit.)
             let mut some = || -> [i16; 8] {
                 std::array::from_fn(|_| match rng.below(5) {
@@ -1252,6 +1304,11 @@ mod tests {
                 twice[0].narrow(twice[1]).get(),
                 plain::narrow(both[0], both[1])
             );
+            let few = vc.more_few_weighed(va, pair, va.few_weighed(vb, pair));
+            assert_eq!(
+                few.narrow(few).get()[..4],
+                plain::narrow(both[0], both[0])[..4]
+            );
             let bytes: [u8; 16] = std::array::from_fn(|i| b[i / 2].to_ne_bytes()[i % 2]);
             let (half, by) = (plain::halves(bytes)[0], c[3] as u8);
             let (times, by) = (Times::of(by), plain::times(by));
@@ -1273,6 +1330,15 @@ mod tests {
             assert_eq!(
                 low.narrow_rounded::<14>(high).get(),
                 plain::narrow_rounded::<14>(quarter[0], quarter[1])
+            );
+            let top = [1 << (10 + round % 5); 8];
+            assert_eq!(
+                low.few_within::<7>(I16x8::of(top)).get()[..4],
+                plain::few_within::<7>(quarter[0], top)[..4]
+            );
+            assert_eq!(
+                low.narrow_within::<7>(high, I16x8::of(top)).get(),
+                plain::narrow_within::<7>(quarter[0], quarter[1], top)
             );
             let more = I32x4::all(i32::from(c[2]));
             for down in [0, 7, 12] {

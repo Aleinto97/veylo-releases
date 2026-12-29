@@ -3,6 +3,8 @@
 
 use super::super::bands::Sample;
 use super::super::lanes::{turned, I16x8, I32x4, Pair};
+use super::super::rows::RowsMut;
+use super::read::Residue;
 
 /// `16384 * cos(angle * pi / 64)`.
 const fn cos(angle: usize) -> i16 {
@@ -421,16 +423,19 @@ fn columns<T: Eight, S: Sample, const N: usize, const MOST: usize, const SINE: b
     let down = (N.ilog2() + 2).min(6);
     // (Whole eights of them were made.)
     let rows = rows.next_multiple_of(8).min(N);
+    if N == 4 {
+        let made = dimension::<T, N, SINE>(load::<T, N, MOST>(c, 0, rows));
+        for (line, more) in RowsMut::<S, 4>::new(to.out, to.stride, N).zip(made) {
+            let mut eight = [S::default(); 8];
+            eight[..4].copy_from_slice(line);
+            line.copy_from_slice(&more.onto(&eight, down, to.top)[..4]);
+        }
+        return;
+    }
     for x in (0..N).step_by(8) {
         let made = dimension::<T, N, SINE>(load::<T, N, MOST>(c, x, rows));
-        for (line, more) in to.out.chunks_mut(to.stride).zip(made) {
-            if N == 4 {
-                let mut eight = [S::default(); 8];
-                eight[..4].copy_from_slice(&line[..4]);
-                line[..4].copy_from_slice(&more.onto(&eight, down, to.top)[..4]);
-            } else if let Some(line) = line[x..].first_chunk_mut() {
-                *line = more.onto(line, down, to.top);
-            }
+        for (line, more) in RowsMut::<S, 8>::new(&mut to.out[x..], to.stride, N).zip(made) {
+            *line = more.onto(line, down, to.top);
         }
     }
 }
@@ -460,49 +465,37 @@ impl Default for Work {
     }
 }
 
-/// Adds a block of `4 << tx` places a side to the picture. `list`: its coefficients that are not
-/// zero, each with its place in the lower ten bits. `kind`: whether its columns (1) and its rows (2)
-/// are of the sine transform.
-pub(super) fn add<S: Sample>(work: &mut Work, tx: u8, kind: u8, list: &[u32], mut to: To<S>) {
-    if let ([one], 0) = (list, kind) {
-        if one & 1023 == 0 {
-            return flat(tx, *one as i32 >> 10, &mut to);
+/// Adds a block of `4 << tx` places a side to the picture.
+pub(super) fn add<S: Sample>(work: &mut Work, tx: u8, residue: Residue, mut to: To<S>) {
+    let Residue { list, kind, reach } = residue;
+    if (reach, kind) == (0, 0) {
+        // (Of the largest blocks that may be the first four.)
+        if let [one] = list {
+            if one & 1023 == 0 {
+                return flat(tx, *one as i32 >> 10, &mut to);
+            }
         }
     }
-    // How far they reach, and how much they are together: what is on the way is never larger, but
-    // for what rounding adds.
-    let n = 4 << tx;
-    let (mut columns, mut rows, mut all) = (0, 0, 0);
+    let half = u32::from(tx == 3);
+    let size = [reach & 15, reach >> 4].map(|last| (usize::from(last) + 1) << half);
+    let size = (size[0], size[1]);
+    let place = |v: u32| v as usize & 1023;
+    let mut all = 0;
     for v in list {
-        let at = *v as usize & 1023;
-        (columns, rows) = (columns.max(at & (n - 1)), rows.max(at >> (tx + 2)));
-        all += (*v as i32 >> 10).unsigned_abs();
+        let one = *v as i32 >> 10;
+        work.c[place(*v)] = one as i16;
+        all += if S::SMALL { 0 } else { one.unsigned_abs() };
     }
-    let size = (columns + 1, rows + 1);
-    // Rows for columns: so eight rows are worked on at once.
-    let place = |v: u32| {
-        let at = v as usize & 1023;
-        ((at & (n - 1)) << (tx + 2) | at >> (tx + 2)) & 1023
-    };
-    if S::SMALL || all <= 32_000 {
-        let (c, half) = (&mut work.c, &mut work.half);
-        for v in list {
-            c[place(*v)] = (*v as i32 >> 10).clamp(-32768, 32767) as i16;
-        }
-        both_ways::<I16x8, S>(tx, kind, c, half, size, &mut to);
-        for v in list {
-            c[place(*v)] = 0;
-        }
+    // (What is on the way is never larger than all of them together, but for what rounding adds.)
+    if all <= 32_000 {
+        both_ways::<I16x8, S>(tx, kind, &work.c, &mut work.half, size, &mut to);
     } else {
         let [c, half] = &mut work.deep;
-        for v in list {
-            c[place(*v)] = *v as i32 >> 10;
-        }
+        list.iter().for_each(|v| c[place(*v)] = *v as i32 >> 10);
         both_ways::<Deep, S>(tx, kind, c, half, size, &mut to);
-        for v in list {
-            c[place(*v)] = 0;
-        }
+        list.iter().for_each(|v| c[place(*v)] = 0);
     }
+    list.iter().for_each(|v| work.c[place(*v)] = 0);
 }
 #[inline(always)]
 fn both_ways<T: Eight, S: Sample>(
@@ -567,18 +560,24 @@ fn flat<S: Sample>(tx: u8, v: i32, to: &mut To<S>) {
     let down = (u32::from(tx) + 4).min(6);
     let v = turned(turned(i64::from(v)));
     let v = ((v + (1 << down >> 1)) >> down).clamp(-32768, 32767) as i16;
-    let more = I16x8::all(v);
-    let n = 4 << tx;
-    for line in to.out.chunks_mut(to.stride).take(n) {
-        if n == 4 {
-            for v in &mut line[..4] {
-                *v = S::of((v.get() + i32::from(more.get()[0])).clamp(0, to.top));
+    #[inline(always)]
+    fn with<S: Sample, const N: usize>(more: I16x8, to: &mut To<S>) {
+        for line in RowsMut::<S, N>::new(to.out, to.stride, N) {
+            for eight in line.as_chunks_mut::<8>().0 {
+                *eight = more.onto(eight, 0, to.top);
             }
-            continue;
         }
-        for eight in line[..n].as_chunks_mut::<8>().0 {
-            *eight = more.onto(eight, 0, to.top);
+    }
+    let more = I16x8::all(v);
+    match tx {
+        0 => {
+            for line in RowsMut::<S, 4>::new(to.out, to.stride, 4) {
+                *line = line.map(|one| S::of((one.get() + i32::from(v)).clamp(0, to.top)));
+            }
         }
+        1 => with::<S, 8>(more, to),
+        2 => with::<S, 16>(more, to),
+        _ => with::<S, 32>(more, to),
     }
 }
 
@@ -596,7 +595,7 @@ pub(super) fn add_exact<S: Sample>(list: &[u32], to: To<S>) {
     let mut rows = [[0; 4]; 4];
     for v in list {
         let at = *v as usize & 15;
-        rows[at >> 2][at & 3] = *v as i32 >> 10;
+        rows[at & 3][at >> 2] = *v as i32 >> 10;
     }
     let rows = rows.map(|row| pass(row, 2));
     for x in 0..4 {
@@ -803,12 +802,16 @@ mod tests {
                 let most = if S::SMALL { most.min(room) } else { most };
                 c[at] = rng.below(2 * most + 1) as i64 - most as i64;
             }
-            let list: Vec<u32> = c
+            let some = c.iter().enumerate().filter(|(_, v)| **v != 0);
+            let some: Vec<_> = some.map(|(at, v)| (at % n, at / n, *v as i32)).collect();
+            let list: Vec<u32> = some
                 .iter()
-                .enumerate()
-                .filter(|(_, v)| **v != 0)
-                .map(|(at, v)| (*v as i32 as u32) << 10 | at as u32)
+                .map(|(x, y, v)| (*v as u32) << 10 | (x * n + y) as u32)
                 .collect();
+            let last = |of: fn(&(usize, usize, i32)) -> usize| {
+                let last = some.iter().map(of).max().unwrap_or(0);
+                (last >> usize::from(tx == 3)) as u8
+            };
             let stride = n + 9;
             let first: Vec<S> = (0..stride * n)
                 .map(|_| S::of(rng.below(top as usize + 1) as i32))
@@ -822,7 +825,12 @@ mod tests {
             if list.is_empty() {
                 continue;
             }
-            add(&mut work, tx, kind, &list, to);
+            let residue = Residue {
+                list: &list,
+                kind,
+                reach: last(|v| v.0) | last(|v| v.1) << 4,
+            };
+            add(&mut work, tx, residue, to);
             let more = Book::block(n, kind, &c);
             for (i, (made, first)) in out.iter().zip(&first).enumerate() {
                 let (y, x) = (i / stride, i % stride);
@@ -864,7 +872,7 @@ mod tests {
             }
             let c = c.map(there);
             let list: Vec<u32> = (0..16)
-                .map(|at| ((c[at / 4][at % 4] * 4) << 10) as u32 | at as u32)
+                .map(|at| ((c[at % 4][at / 4] * 4) << 10) as u32 | at as u32)
                 .filter(|v| v >> 10 != 0)
                 .collect();
             let mut out = [100u8; 16];

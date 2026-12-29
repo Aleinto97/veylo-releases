@@ -48,14 +48,14 @@ pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
     fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> Self::Taps<K>;
     /// Sums of eight samples in a row, each times its weight, divided by 128 and rounded: samples of
     /// up to `top` ([`Kit::along`]).
-    fn along<K: Kit, const E: usize>(
+    fn along<K: Kit, const E: usize, const FEW: bool>(
         kit: K,
         line: &[Self],
         by: &Self::Taps<K>,
         top: i32,
     ) -> Eights<Self, E>;
     /// And one below the other ([`Kit::down`]).
-    fn down<'a, K: Kit, const E: usize>(
+    fn down<'a, K: Kit, const E: usize, const FEW: bool>(
         kit: K,
         before: [&Eights<Self, E>; 7],
         lines: impl Iterator<Item = (&'a Eights<Self, E>, &'a mut Eights<Self, E>)>,
@@ -128,16 +128,16 @@ impl Sample for u8 {
         kit.taps(by)
     }
     #[inline(always)]
-    fn along<K: Kit, const E: usize>(
+    fn along<K: Kit, const E: usize, const FEW: bool>(
         kit: K,
         line: &[Self],
         by: &K::Taps,
         _: i32,
     ) -> Eights<Self, E> {
-        kit.along(line, by)
+        kit.along::<E, FEW>(line, by)
     }
     #[inline(always)]
-    fn down<'a, K: Kit, const E: usize>(
+    fn down<'a, K: Kit, const E: usize, const FEW: bool>(
         kit: K,
         before: [&Eights<Self, E>; 7],
         lines: impl Iterator<Item = (&'a Eights<Self, E>, &'a mut Eights<Self, E>)>,
@@ -232,7 +232,7 @@ impl Sample for u16 {
         kit.of_numbers(by)
     }
     #[inline(always)]
-    fn along<K: Kit, const E: usize>(
+    fn along<K: Kit, const E: usize, const FEW: bool>(
         kit: K,
         line: &[Self],
         by: &K::OfNumbers<8>,
@@ -244,11 +244,11 @@ impl Sample for u16 {
             let from: &Eights<Self, E> = from.first_chunk().expect("as many");
             from.map(|v| v.map(|v| v as i16))
         });
-        let v = kit.blend(from, by, top as i16);
+        let v = kit.blend::<E, FEW>(from, by, top as i16);
         v.map(|v| v.map(|v| v as Self))
     }
     #[inline(always)]
-    fn down<'a, K: Kit, const E: usize>(
+    fn down<'a, K: Kit, const E: usize, const FEW: bool>(
         kit: K,
         before: [&Eights<Self, E>; 7],
         lines: impl Iterator<Item = (&'a Eights<Self, E>, &'a mut Eights<Self, E>)>,
@@ -258,7 +258,7 @@ impl Sample for u16 {
     ) {
         let of = |line: &Eights<Self, E>| line.map(|v| v.map(|v| v as i16));
         by_turns!(before, lines, of, |all, out| {
-            let v = kit.blend(all, by, top as i16);
+            let v = kit.blend::<E, FEW>(all, by, top as i16);
             put(out, &v.map(|v| v.map(|v| v as Self)), second);
         });
     }
@@ -355,7 +355,9 @@ pub(super) struct Plane {
 pub(super) type Band<S> = [Vec<S>; 3];
 
 /// Bands nobody needs any more, for the pictures to come: new memory takes the system longer than it
-/// takes us to write to it.
+/// takes us to write to it. They are cleared before: the processor's cache has long forgotten them,
+/// and whoever writes to them here and there would wait for each piece to be read first, whereas zeros
+/// one after the other take their places without that. (A small processor is 6 % faster for it.)
 pub(super) struct Shelf<S>(Mutex<Vec<Band<S>>>);
 impl<S> Default for Shelf<S> {
     fn default() -> Self {
@@ -370,8 +372,12 @@ impl<S: Sample> Shelf<S> {
             false => 0,
         };
         let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(band) = shelf.pop() {
+        while let Some(mut band) = shelf.pop() {
             if (0..3).all(|c| band[c].len() == long(c)) {
+                drop(shelf);
+                for plane in &mut band {
+                    plane.fill(S::default());
+                }
                 return band;
             }
         }

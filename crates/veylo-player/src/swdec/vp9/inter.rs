@@ -85,9 +85,9 @@ struct Strip<'a, S> {
 }
 impl<S: Sample> Way<S> {
     /// Works a strip of `W` samples out, for which `L` are read; `N`, which are `E` times eight, at
-    /// once.
+    /// once. `FEW`: only the first four count.
     #[inline(always)]
-    fn make<const W: usize, const L: usize, const N: usize, const E: usize>(
+    fn make<const W: usize, const L: usize, const N: usize, const E: usize, const FEW: bool>(
         &self,
         filter: usize,
         strip: Strip<S>,
@@ -99,18 +99,25 @@ impl<S: Sample> Way<S> {
         ))]
         if let Some((kit, weights)) = &self.best {
             // SAFETY: the processor has what the function is made for.
-            return unsafe { best::<S, W, L, N, E>(*kit, &weights[filter], strip, half) };
+            return unsafe { best::<S, W, L, N, E, FEW>(*kit, &weights[filter], strip, half) };
         }
-        usual::<S, W, L, N, E>(&self.usual[filter], strip, half);
+        usual::<S, W, L, N, E, FEW>(&self.usual[filter], strip, half);
     }
 }
 #[inline(never)]
-fn usual<S: Sample, const W: usize, const L: usize, const N: usize, const E: usize>(
+fn usual<
+    S: Sample,
+    const W: usize,
+    const L: usize,
+    const N: usize,
+    const E: usize,
+    const FEW: bool,
+>(
     weights: &[S::Taps<Usual>; 16],
     strip: Strip<S>,
     half: &mut [S],
 ) {
-    made::<S, Usual, W, L, N, E>(Usual, weights, strip, half);
+    made::<S, Usual, W, L, N, E, FEW>(Usual, weights, strip, half);
 }
 #[cfg(any(
     target_arch = "x86_64",
@@ -119,16 +126,31 @@ fn usual<S: Sample, const W: usize, const L: usize, const N: usize, const E: usi
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
 #[inline(never)]
-fn best<S: Sample, const W: usize, const L: usize, const N: usize, const E: usize>(
+fn best<
+    S: Sample,
+    const W: usize,
+    const L: usize,
+    const N: usize,
+    const E: usize,
+    const FEW: bool,
+>(
     kit: Best,
     weights: &[S::Taps<Best>; 16],
     strip: Strip<S>,
     half: &mut [S],
 ) {
-    made::<S, Best, W, L, N, E>(kit, weights, strip, half);
+    made::<S, Best, W, L, N, E, FEW>(kit, weights, strip, half);
 }
 #[inline(always)]
-fn made<S: Sample, K: Kit, const W: usize, const L: usize, const N: usize, const E: usize>(
+fn made<
+    S: Sample,
+    K: Kit,
+    const W: usize,
+    const L: usize,
+    const N: usize,
+    const E: usize,
+    const FEW: bool,
+>(
     kit: K,
     weights: &[S::Taps<K>; 16],
     strip: Strip<S>,
@@ -158,7 +180,7 @@ fn made<S: Sample, K: Kit, const W: usize, const L: usize, const N: usize, const
         (_, 0) => {
             for (y, lines) in lines.parts::<L>() {
                 let out = RowsMut::<S, W>::new(&mut out[y * stride..], stride, lines.many());
-                across::<S, K, L, W, E>(kit, &weights[dx], lines, out, top, second);
+                across::<S, K, L, W, E, FEW>(kit, &weights[dx], lines, out, top, second);
             }
         }
         _ => {
@@ -168,7 +190,7 @@ fn made<S: Sample, K: Kit, const W: usize, const L: usize, const N: usize, const
                 _ => {
                     for (y, lines) in lines.parts::<L>() {
                         let half = RowsMut::<S, W>::new(&mut half[y * W..], W, lines.many());
-                        across::<S, K, L, W, E>(kit, &weights[dx], lines, half, top, false);
+                        across::<S, K, L, W, E, FEW>(kit, &weights[dx], lines, half, top, false);
                     }
                     (&half[..], W)
                 }
@@ -183,14 +205,14 @@ fn made<S: Sample, K: Kit, const W: usize, const L: usize, const N: usize, const
                 let before = before.map(|line| &tiles::<S, N, E>(line)[0]);
                 let both = lines.onto(out);
                 let both = both.map(|(line, out)| (&tiles(line)[0], &mut tiles_mut(out)[0]));
-                S::down::<K, E>(kit, before, both, by, top, second);
+                S::down::<K, E, FEW>(kit, before, both, by, top, second);
             }
         }
     }
 }
 /// `W` samples of each line, worked out of the `L` that begin three before them.
 #[inline(always)]
-fn across<S: Sample, K: Kit, const L: usize, const W: usize, const E: usize>(
+fn across<S: Sample, K: Kit, const L: usize, const W: usize, const E: usize, const FEW: bool>(
     kit: K,
     by: &S::Taps<K>,
     lines: Rows<S, L>,
@@ -204,7 +226,7 @@ fn across<S: Sample, K: Kit, const L: usize, const W: usize, const E: usize>(
         for (i, out) in tiles_mut::<S, W, E>(out).iter_mut().enumerate() {
             put(
                 out,
-                &S::along::<K, E>(kit, &line[i * 8 * E..], by, top),
+                &S::along::<K, E, FEW>(kit, &line[i * 8 * E..], by, top),
                 second,
             );
         }
@@ -252,23 +274,24 @@ impl<S: Sample> From<'_, S> {
         while x < self.wide {
             // (A strip that is worked out sixteen samples at a time, or eight.)
             macro_rules! strip {
-                ($w:literal, $n:literal, $e:literal) => {{
-                    self.strip::<$w, { $w + 8 }, $n, $e>(x, work, c, &mut to);
+                ($w:literal, $n:literal, $e:literal, $few:literal) => {{
+                    self.strip::<$w, { $w + 8 }, $n, $e, $few>(x, work, c, &mut to);
                     x += $w;
                 }};
             }
             match self.wide - x {
-                64.. => strip!(64, 16, 2),
-                32.. => strip!(32, 16, 2),
-                9.. => strip!(16, 16, 2),
-                _ => strip!(8, 8, 1),
+                64.. => strip!(64, 16, 2, false),
+                32.. => strip!(32, 16, 2, false),
+                9.. => strip!(16, 16, 2, false),
+                5.. => strip!(8, 8, 1, false),
+                _ => strip!(8, 8, 1, true),
             }
         }
     }
     /// `W` samples wide, for which `L` are read, and `N`, which are `E` times eight, worked out at
     /// once.
     #[inline(never)]
-    fn strip<const W: usize, const L: usize, const N: usize, const E: usize>(
+    fn strip<const W: usize, const L: usize, const N: usize, const E: usize, const FEW: bool>(
         &self,
         x: usize,
         work: &mut Work<S>,
@@ -299,7 +322,7 @@ impl<S: Sample> From<'_, S> {
             top: to.top,
             second: to.second,
         };
-        way.make::<W, L, N, E>(usize::from(self.filter) & 3, strip, &mut room.half);
+        way.make::<W, L, N, E, FEW>(usize::from(self.filter) & 3, strip, &mut room.half);
     }
     /// From a picture of another size: each sample has a place of its own between those there. (One
     /// after the other: few films change their size, and those only for a moment.)

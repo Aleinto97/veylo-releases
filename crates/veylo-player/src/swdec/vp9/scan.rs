@@ -5,12 +5,15 @@ use super::tables::*;
 /// One place of the order.
 #[derive(Clone, Copy)]
 pub(super) struct Place {
-    /// Its number in the block, line by line.
+    /// Its number in the block, column by column: so the rows are worked out eight at once.
     pub at: u16,
     /// Two before it, beside and above it.
     pub near: [u16; 2],
     /// Eight times its band: with what is around it the place of its odds.
-    pub band: u16,
+    pub band: u8,
+    /// The last column (in the lower four bits) and the last row that something may be in up to here;
+    /// of the largest blocks the half of it.
+    pub reach: u8,
 }
 /// The orders of one size: the usual one, by rows and by columns.
 pub(super) static PLACES_4: [[Place; 16]; 3] = orders(&SCANS_4, 4);
@@ -30,36 +33,49 @@ const fn places<const N: usize>(scan: &[u16; N], wide: u16, kind: usize) -> [Pla
         at: 0,
         near: [0; 2],
         band: 0,
+        reach: 0,
     };
     let mut out = [none; N];
     let mut c = 0;
+    let (mut last_row, mut last_column) = (0, 0);
     while c < N {
-        let at = scan[c];
-        let (row, column) = (at / wide, at % wide);
+        let (row, column) = (scan[c] / wide, scan[c] % wide);
+        if row > last_row {
+            last_row = row;
+        }
+        if column > last_column {
+            last_column = column;
+        }
+        let half = if wide == 32 { 2 } else { 1 };
+        let at = column * wide + row;
         let near = if c == 0 {
             [0; 2]
         } else if row > 0 && column > 0 {
             // By columns only the one above counts, by rows only the one beside it.
             match kind {
-                0 => [at - wide, at - 1],
-                1 => [at - 1; 2],
-                _ => [at - wide; 2],
+                0 => [at - 1, at - wide],
+                1 => [at - wide; 2],
+                _ => [at - 1; 2],
             }
         } else if row > 0 {
-            [at - wide; 2]
-        } else {
             [at - 1; 2]
+        } else {
+            [at - wide; 2]
         };
-        let band = 8 * if N == 16 { BANDS_4[c] } else { band(c) };
-        out[c] = Place { at, near, band };
+        out[c] = Place {
+            at,
+            near,
+            band: 8 * if N == 16 { BANDS_4[c] } else { band(c) },
+            reach: (last_column / half | (last_row / half) << 4) as u8,
+        };
         c += 1;
     }
     out
 }
 
 /// The band of each place of 4 x 4, and of one of a larger block.
-const BANDS_4: [u16; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
-const fn band(c: usize) -> u16 {
+const BANDS_4: [u8; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+const fn band(c: usize) -> u8 {
     match c {
         0 => 0,
         1..=2 => 1,

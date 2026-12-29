@@ -9,7 +9,7 @@ use super::super::threads::Turn;
 use super::edges::{Edges, Lines, Outline, Smooth, Smoothed};
 use super::inter::{self, From};
 use super::intra::{looks_right, predict, Around};
-use super::read::{fours, Block, Column, Far, Part, Reader, EIGHT};
+use super::read::{fours, Block, Column, Far, Part, Reader, Residue, EIGHT};
 use super::tables::{HIGH, WIDE};
 use super::transform;
 use crate::bitstream::vp9::Vp9FrameHeader;
@@ -244,30 +244,10 @@ impl Spot {
         (of(self.at), of(self.size))
     }
 }
-/// What the transforms of a row have, one after the other.
-struct Rest<'a> {
-    counts: std::slice::Iter<'a, u16>,
-    coefficients: &'a [u32],
-}
-impl<'a> Rest<'a> {
-    /// The coefficients of the next one, if it has any, and of what kind it is.
-    #[inline(always)]
-    fn next(&mut self) -> Option<(&'a [u32], u8)> {
-        let count = *self.counts.next()?;
-        let many = usize::from(count & 0x7ff);
-        if many == 0 {
-            return None;
-        }
-        Some((self.coefficients.split_off(..many)?, (count >> 14) as u8))
-    }
-}
 impl<S: Sample> Maker<'_, S> {
     /// The blocks of a tile, which begins at column `first`, in the row at hand.
     fn part(&mut self, first: usize, part: &Part, now: &mut Band<S>, edges: &mut [[Edges; 2]]) {
-        let mut rest = Rest {
-            counts: part.counts.iter(),
-            coefficients: part.coefficients.get(),
-        };
+        let mut rest = part.coefficients.get();
         let end = [self.rows, self.columns];
         let [across, down] = self.planes[1].halved.map(|half| half == 1);
         for b in &part.blocks {
@@ -310,7 +290,7 @@ impl<S: Sample> Maker<'_, S> {
         }
     }
     /// What the coefficients of a block add to a plane.
-    fn added(&mut self, plane: &mut [S], c: usize, b: &Block, spot: &Spot, rest: &mut Rest) {
+    fn added(&mut self, plane: &mut [S], c: usize, b: &Block, spot: &Spot, rest: &mut &[u32]) {
         let stride = self.planes[c].stride;
         let ([x0, y0], [wide, high]) = spot.within(&self.planes[c]);
         let tx = b.tx[usize::from(c > 0)];
@@ -319,7 +299,7 @@ impl<S: Sample> Maker<'_, S> {
         while y < high {
             let mut x = 0;
             while x < wide {
-                if let Some(some) = rest.next() {
+                if let Some(some) = Residue::next(rest) {
                     self.add(plane, (y0 + y) * stride + x0 + x, stride, tx, some);
                 }
                 x += side;
@@ -329,22 +309,15 @@ impl<S: Sample> Maker<'_, S> {
     }
     /// What some coefficients come to, from a place of a plane on.
     #[inline(always)]
-    fn add(
-        &mut self,
-        plane: &mut [S],
-        at: usize,
-        stride: usize,
-        tx: u8,
-        (list, kind): (&[u32], u8),
-    ) {
+    fn add(&mut self, plane: &mut [S], at: usize, stride: usize, tx: u8, some: Residue) {
         let to = transform::To {
             out: &mut plane[at..],
             stride,
             top: (1 << self.depth) - 1,
         };
         match self.lossless {
-            true => transform::add_exact(list, to),
-            false => transform::add(self.transform, tx, kind, list, to),
+            true => transform::add_exact(some.list, to),
+            false => transform::add(self.transform, tx, some, to),
         }
     }
     /// The transforms of a block made from the picture itself, one after the other: each is predicted,
@@ -356,7 +329,7 @@ impl<S: Sample> Maker<'_, S> {
         b: &Block,
         spot: &Spot,
         beside: bool,
-        rest: &mut Rest,
+        rest: &mut &[u32],
     ) {
         let stride = self.planes[c].stride;
         let ([x0, y0], [wide, high]) = spot.within(&self.planes[c]);
@@ -387,7 +360,7 @@ impl<S: Sample> Maker<'_, S> {
                 if b.empty {
                     continue;
                 }
-                if let Some(some) = rest.next() {
+                if let Some(some) = Residue::next(rest) {
                     self.add(plane, at, stride, tx, some);
                 }
             }
