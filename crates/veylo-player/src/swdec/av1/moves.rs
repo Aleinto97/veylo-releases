@@ -8,8 +8,10 @@ use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader};
 /// How far a block is moved, in eighths of a sample: down, and across.
 pub(super) type Far = [i16; 2];
 
-/// What is known of the motion of a block of 4 x 4, for those after it.
+/// What is known of the motion of a block of 4 x 4, for those after it. (Sixteen bytes, which a
+/// processor writes at once.)
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(8))]
 pub(super) struct Moved {
     pub far: [Far; 2],
     /// From which of the seven pictures: 1 to 7; 0 from its own; -1: from no other.
@@ -51,23 +53,24 @@ pub(super) fn between(sequence: &Av1SequenceHeader, a: u32, b: u32) -> i32 {
     (diff & (m - 1)) - (diff & m)
 }
 
-/// So many steps of a motion that took others (7.9.3).
-pub(super) fn projected(far: Far, steps: i32, of: i32) -> Far {
+/// What a motion that took so many steps is to be multiplied with for others (7.9.3).
+pub(super) fn part(steps: i32, of: i32) -> i32 {
     const PARTS: [i32; 32] = [
         0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
         1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
     ];
-    let by = steps.clamp(-31, 31) * PARTS[of.min(31) as usize];
+    steps.clamp(-31, 31) * PARTS[of.clamp(0, 31) as usize]
+}
+/// That motion.
+#[inline(always)]
+pub(super) fn projected(far: Far, by: i32) -> Far {
     far.map(|v| rounded(i32::from(v) * by, 14).clamp(-(1 << 14) + 1, (1 << 14) - 1) as i16)
 }
 /// Divided by `2^by`, to the nearest number, halves away from zero.
+#[inline(always)]
 fn rounded(v: i32, by: u32) -> i32 {
-    let half = 1 << by >> 1;
-    if v < 0 {
-        -((-v + half) >> by)
-    } else {
-        (v + half) >> by
-    }
+    // (One less than zero is one more before it is rounded down.)
+    (v + (1 << by >> 1) + (v >> 31)) >> by
 }
 
 /// What a motion of the whole picture comes to in the middle of a block (7.10.2.1).
@@ -145,106 +148,121 @@ struct Search<'a, 'b> {
     /// The size in blocks of 4 x 4.
     wide: i32,
     high: i32,
+    /// The whole picture turns against the pictures it is taken from.
+    turned: [bool; 2],
     found: Candidates,
     /// Some new motions are among them.
     anew: bool,
     matched: bool,
 }
 impl Search<'_, '_> {
-    fn at(&self, row: i32, column: i32) -> &Moved {
-        self.of.moved(row, column)
-    }
     /// The row above, or one of those above that (7.10.2.2).
     fn above(&mut self, up: i32) {
-        let end = self.wide.min(self.of.columns as i32 - self.column).min(16);
         let (mut row, mut column) = (self.row - up, self.column);
         if up > 1 {
             row += self.row & 1;
             column += 1 - (self.column & 1);
         }
+        let end = self.wide.min(self.of.columns as i32 - self.column).min(16);
+        let Some(line) = self.of.line(row, column, end) else {
+            return;
+        };
+        let least = if self.wide >= 16 { 4 } else { i32::from(up > 1) * 2 };
         let mut i = 0;
-        while i < end && self.of.inside(row, column + i) {
-            let other = i32::from(WIDE[usize::from(self.at(row, column + i).size)]);
-            let least = if self.wide >= 16 { 4 } else { i32::from(up > 1) * 2 };
-            let long = self.wide.min(other).max(least);
-            self.take(row, column + i, long as u16 * 2);
-            i += long;
+        while let Some(other) = line.get(i) {
+            let long = self.wide.min(i32::from(WIDE[usize::from(other.size)])).max(least);
+            self.take(other, long as u16 * 2);
+            i += long as usize;
         }
     }
     /// The column to the left, or one further on (7.10.2.3).
     fn beside(&mut self, left: i32) {
-        let end = self.high.min(self.of.rows as i32 - self.row).min(16);
         let (mut row, mut column) = (self.row, self.column - left);
         if left > 1 {
             row += 1 - (self.row & 1);
             column += self.column & 1;
         }
+        let end = self.high.min(self.of.rows as i32 - self.row).min(16);
+        let Some((all, apart, end)) = self.of.column(row, column, end) else {
+            return;
+        };
+        let least = if self.high >= 16 { 4 } else { i32::from(left > 1) * 2 };
         let mut i = 0;
-        while i < end && self.of.inside(row + i, column) {
-            let other = i32::from(HIGH[usize::from(self.at(row + i, column).size)]);
-            let least = if self.high >= 16 { 4 } else { i32::from(left > 1) * 2 };
-            let long = self.high.min(other).max(least);
-            self.take(row + i, column, long as u16 * 2);
-            i += long;
+        while i < end {
+            let other = &all[i * apart];
+            let long = self.high.min(i32::from(HIGH[usize::from(other.size)])).max(least);
+            self.take(other, long as u16 * 2);
+            i += long as usize;
         }
     }
     /// One place alone (7.10.2.4).
     fn corner(&mut self, row: i32, column: i32) {
         if self.of.inside(row, column) && self.of.made(row, column) {
-            self.take(row, column, 4);
+            self.take(self.of.moved(row, column), 4);
         }
     }
-    /// What a block there has, if it is taken from the same pictures (7.10.2.7 to 7.10.2.9).
-    fn take(&mut self, row: i32, column: i32, weight: u16) {
-        let other = *self.at(row, column);
+    /// What a block has, if it is taken from the same pictures (7.10.2.7 to 7.10.2.9). (All motions of
+    /// a picture are as fine as it has them: there is no need to make them so again.)
+    #[inline(always)]
+    fn take(&mut self, other: &Moved, weight: u16) {
+        const ALL_ANEW: u32 = 1 << ANEW
+            | 1 << ANEW_ANEW
+            | 1 << NEAR_ANEW
+            | 1 << ANEW_NEAR
+            | 1 << NEAREST_ANEW
+            | 1 << ANEW_NEAREST;
         if other.mode < NEAREST {
             return;
         }
-        let header = &self.of.header;
-        let warped = |i: usize| {
-            usize::try_from(self.b.refs[i]).is_ok_and(|r| header.gm_type[r] > TRANSLATION)
-        };
-        let anew = matches!(
-            other.mode,
-            ANEW | ANEW_ANEW | NEAR_ANEW | ANEW_NEAR | NEAREST_ANEW | ANEW_NEAREST
-        );
+        let anew = ALL_ANEW >> (other.mode & 31) & 1 != 0;
         if self.both {
             if other.refs != self.b.refs {
                 return;
             }
-            let far = [0, 1].map(|i| {
-                let far = match other.mode == GLOBAL_GLOBAL && warped(i) {
-                    true => self.found.global[i],
-                    false => other.far[i],
-                };
-                coarser(header, far)
-            });
+            let mut far = other.far;
+            if other.mode == GLOBAL_GLOBAL {
+                for ((far, turned), global) in far.iter_mut().zip(self.turned).zip(self.found.global) {
+                    if turned {
+                        *far = global;
+                    }
+                }
+            }
             self.matched = true;
             self.anew |= anew;
             self.found.add(far, weight);
             return;
         }
-        let of = usize::from(other.size);
-        let large = WIDE[of].min(HIGH[of]) >= 2;
         for i in 0..2 {
             if other.refs[i] != self.b.refs[0] {
                 continue;
             }
-            let whole = matches!(other.mode, GLOBAL | GLOBAL_GLOBAL) && large && warped(0);
-            let far = if whole { self.found.global[0] } else { other.far[i] };
+            let mut far = other.far[i];
+            if matches!(other.mode, GLOBAL | GLOBAL_GLOBAL) && self.turned[0] {
+                let of = usize::from(other.size);
+                if WIDE[of].min(HIGH[of]) >= 2 {
+                    far = self.found.global[0];
+                }
+            }
             self.anew |= anew;
             self.matched = true;
-            self.found.add([coarser(header, far), [0; 2]], weight);
+            self.found.add([far, [0; 2]], weight);
         }
     }
     /// Those that blocks had in other pictures, where they would be now (7.10.2.5).
     fn before(&mut self) {
+        let to = self.b.refs.map(|r| self.of.distances[r.max(0) as usize]);
+        // Where the last one is among those found: many that lie beside each other are the same.
+        let mut last = (([0; 2], 0), MOST);
         let step = |long: i32| if long >= 16 { 4 } else { 2 };
         let (step_down, step_across) = (step(self.high), step(self.wide));
-        for down in (0..self.high.min(16)).step_by(step_down) {
-            for across in (0..self.wide.min(16)).step_by(step_across) {
-                self.one_before(down, across);
+        let mut down = 0;
+        while down < self.high.min(16) {
+            let mut across = 0;
+            while across < self.wide.min(16) {
+                self.one_before(down, across, to, &mut last);
+                across += step_across;
             }
+            down += step_down;
         }
         // And around it, within the same block of 64 x 64.
         if (2..16).contains(&self.high) && (2..16).contains(&self.wide) {
@@ -252,13 +270,20 @@ impl Search<'_, '_> {
             for (down, across) in [(high, -2), (high, wide), (high - 2, wide)] {
                 let (row, column) = ((self.row & 15) + down, (self.column & 15) + across);
                 if (0..16).contains(&row) && (0..16).contains(&column) {
-                    self.one_before(down, across);
+                    self.one_before(down, across, to, &mut last);
                 }
             }
         }
     }
-    /// (7.10.2.6.)
-    fn one_before(&mut self, down: i32, across: i32) {
+    /// (7.10.2.6.) `to`: how far the pictures are that this block is taken from.
+    #[inline(always)]
+    fn one_before(
+        &mut self,
+        down: i32,
+        across: i32,
+        to: [i32; 2],
+        last: &mut ((Far, u8), usize),
+    ) {
         let (row, column) = ((self.row + down) | 1, (self.column + across) | 1);
         if !self.of.inside(row, column) {
             return;
@@ -267,21 +292,24 @@ impl Search<'_, '_> {
         if first {
             self.found.still = 1;
         }
-        let many = 1 + usize::from(self.both);
-        let Some((far, steps)) = self.of.field.at(row as usize >> 1, column as usize >> 1) else {
+        let Some(there) = self.of.field.at(row as usize >> 1, column as usize >> 1) else {
             return;
         };
-        let mut all = [[0; 2]; 2];
-        for (i, out) in all[..many].iter_mut().enumerate() {
-            let to = self.of.distances[self.b.refs[i].max(0) as usize];
-            *out = coarser(&self.of.header, projected(far, to, i32::from(steps)));
+        if there == last.0 && last.1 < MOST {
+            self.found.weight[last.1] += 2;
+            return;
         }
+        let (far, steps) = there;
+        let header = &self.of.header;
+        let one = |i: usize| coarser(header, projected(far, part(to[i], i32::from(steps))));
+        let all = [one(0), if self.both { one(1) } else { [0; 2] }];
         if first {
+            let many = 1 + usize::from(self.both);
             let mut all = all[..many].iter().zip(&self.found.global);
             let far = all.any(|(far, global)| (0..2).any(|k| (far[k] - global[k]).abs() >= 16));
             self.found.still = usize::from(far);
         }
-        self.found.add(all, 2);
+        *last = (there, self.found.add(all, 2));
     }
     /// If there are fewer than two: others of the neighbours, from whatever picture, and that of the
     /// whole one (7.10.2.12, 7.10.2.13).
@@ -300,7 +328,7 @@ impl Search<'_, '_> {
                 if !self.of.inside(row, column) {
                     break;
                 }
-                let other = *self.at(row, column);
+                let other = *self.of.moved(row, column);
                 for (from, far) in other.refs.into_iter().zip(other.far) {
                     if from <= 0 {
                         continue;
@@ -367,16 +395,22 @@ impl List {
     }
 }
 impl Candidates {
-    /// One more, or more weight for one that is there. (Of one picture the second motion is always
-    /// nothing.)
-    fn add(&mut self, far: [Far; 2], weight: u16) {
-        if let Some(i) = self.far[..self.many].iter().position(|there| *there == far) {
-            self.weight[i] += weight;
-        } else if self.many < MOST {
-            self.far[self.many] = far;
-            self.weight[self.many] = weight;
+    /// One more, or more weight for one that is there: says where it is, or [`MOST`]. (Of one picture
+    /// the second motion is always nothing.)
+    fn add(&mut self, far: [Far; 2], weight: u16) -> usize {
+        for i in 0..self.many.min(MOST) {
+            if self.far[i] == far {
+                self.weight[i] += weight;
+                return i;
+            }
+        }
+        let i = self.many;
+        if i < MOST {
+            self.far[i] = far;
+            self.weight[i] = weight;
             self.many += 1;
         }
+        i
     }
     fn add_new(&mut self, far: Far) {
         if self.many < MOST && !self.far[..self.many].iter().any(|there| there[0] == far) {
@@ -410,10 +444,12 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
         true => global(header, b.refs[i], b),
         false => [0; 2],
     };
+    let turned = b.refs.map(|r| header.gm_type[r.max(0) as usize & 7] > TRANSLATION);
     let mut search = Search {
         of,
         b,
         both,
+        turned,
         row: i32::from(b.row),
         column: i32::from(b.column),
         wide: i32::from(WIDE[usize::from(b.size)]),

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::coefficients::{Matrix, Residue, Sizes};
 use super::field::Field;
+use super::field::Kept;
 use super::moves::*;
 use super::odds::Odds;
 use super::scan::Way;
@@ -396,6 +397,8 @@ pub(super) struct Column {
     above: Above,
     /// Row by row.
     pub moves: Vec<Moved>,
+    /// What it leaves of them for other pictures, of each block of 8 x 8.
+    pub left: Vec<Kept>,
     pub segments: Vec<u8>,
     sizes: Sizes,
     /// What the symbols went by at the end.
@@ -421,6 +424,8 @@ impl Column {
         self.above.made.clear();
         self.above.made.resize(long + 32, rows.start as u16);
         self.moves.resize(long * high, Moved::default());
+        self.left.clear();
+        self.left.resize(long / 2 * (high / 2), Kept::default());
         self.segments.clear();
         self.segments.resize(long * high, 0);
         match &mut self.odds {
@@ -443,6 +448,7 @@ impl Column {
             tile_columns: self.columns.clone(),
             above: &mut self.above,
             moves: &mut self.moves,
+            left: &mut self.left,
             segments: &mut self.segments,
             sizes: &mut self.sizes,
         };
@@ -479,6 +485,7 @@ pub(super) struct Reading<'a> {
     tile_columns: Range<usize>,
     above: &'a mut Above,
     moves: &'a mut [Moved],
+    left: &'a mut [Kept],
     segments: &'a mut [u8],
     sizes: &'a mut Sizes,
 }
@@ -610,6 +617,25 @@ impl Reading<'_> {
     #[inline(always)]
     pub fn moved(&self, row: i32, column: i32) -> &Moved {
         &self.moves[self.at(row as usize, column as usize)]
+    }
+    /// So many places of a row of the tile from one on, as far as they are there.
+    #[inline(always)]
+    pub fn line(&self, row: i32, column: i32, many: i32) -> Option<&[Moved]> {
+        let end = (column + many).min(self.tile_columns.end as i32);
+        if !self.inside(row, column) || end <= column {
+            return None;
+        }
+        self.moves.get(self.at(row as usize, column as usize)..)?.get(..(end - column) as usize)
+    }
+    /// And of a column: from the first on, how far each lies from the one before it, and how many.
+    #[inline(always)]
+    pub fn column(&self, row: i32, column: i32, many: i32) -> Option<(&[Moved], usize, usize)> {
+        let end = (row + many).min(self.tile_rows.end as i32);
+        if !self.inside(row, column) || end <= row {
+            return None;
+        }
+        let all = self.moves.get(self.at(row as usize, column as usize)..)?;
+        Some((all, self.tile_columns.len(), (end - row) as usize))
     }
     /// That place of the tile is made already.
     pub fn made(&self, row: i32, column: i32) -> bool {
@@ -913,6 +939,15 @@ impl Reading<'_> {
         let lines = high.min(self.tile_rows.end - row);
         for line in self.moves[at..].chunks_mut(long).take(lines) {
             line[..inside].fill(moved);
+        }
+        if !self.intra {
+            // (The lower right one of each four that it has.)
+            let kept = Kept::of(&moved, &self.before_it);
+            let (y, x) = (row - self.tile_rows.start, column - self.tile_columns.start);
+            let (rows, columns) = (y / 2..(y + lines) / 2, x / 2..(x + inside) / 2);
+            for row in rows {
+                self.left[row * (long / 2)..][columns.clone()].fill(kept);
+            }
         }
         if self.header.segmentation.enabled {
             for line in self.segments[at..].chunks_mut(long).take(lines) {

@@ -1,15 +1,37 @@
 //! How things move, by what they did in pictures before (sections 7.9 and 7.19): each picture leaves a
 //! motion for every block of 8 x 8, and those of a later one are found where they lead.
 
-use super::moves::{between, projected, Far, Moved};
+use std::ops::Range;
+
+use super::moves::{between, part, projected, Far, Moved};
 use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader};
 
-/// What a picture leaves: of each block of 8 x 8 its motion, and from which picture (0: none).
+/// What is kept of the motion of a block of 8 x 8: how far it goes, and to which picture (0: none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Kept {
+    far: Far,
+    to: u8,
+}
+impl Kept {
+    /// Of a block: the last of its motions that goes to a picture before this one (`before`), and has
+    /// no more than 12 bits.
+    pub fn of(moved: &Moved, before: &[bool; 8]) -> Self {
+        for i in [1, 0] {
+            let (to, far) = (moved.refs[i], moved.far[i]);
+            let short = far.iter().all(|v| v.unsigned_abs() < 1 << 12);
+            if to > 0 && before[to as usize & 7] && short {
+                return Self { far, to: to as u8 };
+            }
+        }
+        Self::default()
+    }
+}
+/// What a picture leaves: that of each block of 8 x 8.
 #[derive(Default)]
 pub(super) struct Left {
     rows: usize,
     columns: usize,
-    all: Vec<(Far, u8)>,
+    all: Vec<Kept>,
     /// The numbers of the seven pictures it was made from, from place 1 on.
     hints: [u32; 8],
 }
@@ -20,36 +42,20 @@ impl Left {
         Self {
             rows,
             columns,
-            all: vec![([0; 2], 0); rows * columns],
+            all: vec![Kept::default(); rows * columns],
             hints: header.order_hints,
         }
     }
-    /// Notes those of a tile, whose blocks of 4 x 4 `moves` has row by row. `before`: which of the
-    /// pictures come before this one.
-    pub fn note(
-        &mut self,
-        moves: &[Moved],
-        rows: std::ops::Range<usize>,
-        columns: std::ops::Range<usize>,
-        before: &[bool; 8],
-    ) {
-        if columns.is_empty() {
+    /// Takes over what a tile has, whose place is told in blocks of 4 x 4.
+    pub fn note(&mut self, kept: &[Kept], rows: Range<usize>, columns: Range<usize>) {
+        let (first, long) = (columns.start / 2, columns.len() / 2);
+        if long == 0 {
             return;
         }
-        // (The lower right one of each four. No motion of more than 12 bits stays.)
-        let odd = moves.chunks_exact(columns.len()).skip(1).step_by(2);
-        for (row, line) in (rows.start / 2..).zip(odd) {
-            let Some(out) = self.all.get_mut(row * self.columns + columns.start / 2..) else {
-                return;
-            };
-            for (out, moved) in out.iter_mut().zip(line.iter().skip(1).step_by(2)) {
-                let own = moved.refs.into_iter().zip(moved.far);
-                let last = own.rev().find(|(from, far)| {
-                    let of = usize::try_from(*from).unwrap_or(0) & 7;
-                    before[of] && far.iter().all(|v| v.unsigned_abs() < 1 << 12)
-                });
-                *out = last.map_or(([0; 2], 0), |(from, far)| (far, from as u8));
-            }
+        let lines = self.all.chunks_exact_mut(self.columns.max(1));
+        let lines = lines.skip(rows.start / 2);
+        for (line, kept) in lines.zip(kept.chunks_exact(long)) {
+            line[first..first + long].copy_from_slice(kept);
         }
     }
 }
@@ -119,30 +125,43 @@ impl Field {
         to_here: i32,
         back: bool,
     ) {
-        if to_here.abs() > 31 {
+        let columns = self.columns;
+        if to_here.abs() > 31 || columns == 0 {
             return;
         }
-        let steps = of.hints.map(|other| between(sequence, hint, other));
         let sign = if back { -1 } else { 1 };
-        let (rows, columns) = (of.rows as i32, of.columns as i32);
-        // Where a place comes to lie, if that is near enough (7.9.4).
-        let place = |at: i32, far: i16, all: i32, most: i32| {
-            let far = i32::from(far);
-            let at_most = at & !7;
-            let to = at + sign * (far.signum() * (far.abs() >> 6));
-            let near = at_most - most..at_most + 8 + most;
-            ((0..all).contains(&to) && near.contains(&to)).then_some(to as usize)
-        };
-        for (i, (far, from)) in of.all.iter().enumerate() {
-            let steps = steps[usize::from(*from) & 7];
-            if *from == 0 || !(1..=31).contains(&steps) {
-                continue;
-            }
-            let here = projected(*far, to_here * sign, steps);
-            let (row, column) = (i as i32 / columns, i as i32 % columns);
-            let to = place(row, here[0], rows, 0).zip(place(column, here[1], columns, 8));
-            if let Some((row, column)) = to {
-                self.all[row * self.columns + column] = (*far, steps as u8);
+        // Over how many pictures each went, and what comes of it here.
+        let mut ways = of.hints.map(|other| {
+            let steps = between(sequence, hint, other);
+            (1..=31).contains(&steps).then(|| (steps as u8, part(to_here * sign, steps)))
+        });
+        ways[0] = None;
+        // (Whole blocks of 8 x 8, towards zero.)
+        let whole = |v: i16| sign * i32::from(v / 64);
+        for (row, line) in of.all.chunks_exact(columns).enumerate() {
+            // Many that lie beside each other are the same: what comes of the last one.
+            let mut last = Kept::default();
+            let mut leads: Option<(usize, i32, (Far, u8))> = None;
+            for (column, kept) in line.iter().enumerate() {
+                if *kept != last {
+                    last = *kept;
+                    leads = ways[usize::from(kept.to) & 7].and_then(|(steps, by)| {
+                        let [down, across] = projected(kept.far, by).map(whole);
+                        // None leaves its row of blocks of 64 x 64 (7.9.4).
+                        let to = usize::try_from(row as i32 + down).ok()?;
+                        let there = to >> 3 == row >> 3 && to < of.rows;
+                        there.then_some((to * columns, across, (kept.far, steps)))
+                    });
+                }
+                let Some((line, across, there)) = leads else {
+                    continue;
+                };
+                // (Nor does it go farther to a side than into the next block of 64 x 64's near half.)
+                let to = column as i32 + across;
+                let near = (to - (column as i32 & !7) + 8) as u32 <= 23;
+                if near && (to as u32) < columns as u32 {
+                    self.all[line + to as usize] = there;
+                }
             }
         }
     }
@@ -173,17 +192,22 @@ mod tests {
         };
         // Pictures 1 and 2 before it, and the one at hand is number 3.
         let mut left = Left::new(&header(2, [0, 1, 1, 1, 1, 1, 1, 1]));
-        let mut moves = vec![Moved::default(); 16 * 32];
+        let mut all = vec![Kept::default(); 8 * 16];
+        let before = [false, true, true, true, true, true, true, true];
         let mut put = |row: usize, column: usize, far: Far| {
-            let at = (2 * row + 1) * 32 + 2 * column + 1;
-            (moves[at].refs, moves[at].far[0]) = ([1, -1], far);
+            let moved = Moved {
+                refs: [1, -1],
+                far: [far, [0; 2]],
+                ..Moved::default()
+            };
+            all[row * 16 + column] = Kept::of(&moved, &before);
         };
         // (One block of 8 x 8 is 64 eighths of a sample.)
         put(3, 4, [0, -128]);
         put(3, 9, [0, -2000]);
         put(5, 2, [0, 0]);
         put(0, 2, [70, 0]);
-        left.note(&moves, 0..16, 0..32, &[false, true, true, true, true, true, true, true]);
+        left.note(&all, 0..16, 0..32);
         let own = header(3, [0, 2, 1, 1, 9, 1, 1, 1]);
         let mut all = [None; 7];
         all[0] = Some(&left);

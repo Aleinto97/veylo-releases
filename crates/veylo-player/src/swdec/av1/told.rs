@@ -126,7 +126,7 @@ pub(super) fn read(
         let mut left = Left::new(header);
         for column in columns.iter() {
             let (rows, wide) = (column.rows.clone(), column.columns.clone());
-            left.note(&column.moves, rows, wide, &rules.before_it);
+            left.note(&column.left, rows, wide);
         }
         left
     }));
