@@ -526,7 +526,7 @@ impl Default for Found {
 pub(super) fn widest<R>(work: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "x86_64")]
     {
-        #[target_feature(enable = "avx2")]
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
         #[inline(never)]
         fn wide<R>(work: impl FnOnce() -> R) -> R {
             work()
@@ -860,10 +860,14 @@ mod avx2 {
     #[derive(Clone, Copy)]
     pub(in super::super) struct Avx2(());
     impl Avx2 {
-        /// If it has. (Asked once; after that it is a look at a number.)
+        /// If it has. (Asked once; after that it is a look at a number. Whatever has AVX2 has the
+        /// others, too, which spare steps with single numbers.)
         #[inline(always)]
         pub fn there() -> Option<Self> {
-            std::arch::is_x86_feature_detected!("avx2").then_some(Self(()))
+            use std::arch::is_x86_feature_detected as has;
+            let all =
+                has!("avx2") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("popcnt");
+            all.then_some(Self(()))
         }
     }
     /// The two halves of a register, or the lower one.
@@ -890,6 +894,40 @@ mod avx2 {
             let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
             let bytes = transmute::<__m128i, [[u8; 8]; 2]>(_mm_packus_epi16(low, high));
             std::array::from_fn(|e| bytes[e & 1])
+        }
+    }
+    /// The weights of one place, and of four.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[inline(always)]
+    unsafe fn eight_bytes(by: &[i8; 8]) -> __m128i {
+        // SAFETY: as above; what is read lies behind the reference.
+        unsafe { _mm_loadl_epi64(by.as_ptr().cast()) }
+    }
+    #[inline(always)]
+    unsafe fn four_weights(by: [&[i8; 8]; 4]) -> __m256i {
+        // SAFETY: as above.
+        unsafe {
+            let low = _mm_unpacklo_epi64(eight_bytes(by[0]), eight_bytes(by[1]));
+            let high = _mm_unpacklo_epi64(eight_bytes(by[2]), eight_bytes(by[3]));
+            _mm256_set_m128i(high, low)
+        }
+    }
+    /// Sums of the places 0, 1, 4, 5 and 2, 3, 6, 7, one after the other and in 16 bits.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[inline(always)]
+    unsafe fn in_order(sums: __m256i) -> __m128i {
+        // SAFETY: as above.
+        unsafe {
+            let sums = _mm256_permutevar8x32_epi32(sums, _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7));
+            let (low, high) = (
+                _mm256_castsi256_si128(sums),
+                _mm256_extracti128_si256::<1>(sums),
+            );
+            _mm_packs_epi32(low, high)
         }
     }
     /// The nearest bytes.
@@ -1265,6 +1303,99 @@ mod avx2 {
                     sum = _mm256_add_epi16(sum, of(k));
                 }
                 sum
+            }
+        }
+        #[inline(always)]
+        fn own_sums(self, line: &[u8; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+            // Two and two bytes that do not lie beside each other: so no sum of two is too large. (No
+            // two weights that are both large do.)
+            const PLACES: [[u8; 16]; 4] = {
+                let (mut all, order) = ([[0; 16]; 4], [0, 2, 1, 3, 4, 6, 5, 7]);
+                let mut i = 0;
+                while i < 64 {
+                    all[i / 16][i % 16] = (i / 8) as u8 + order[i % 8];
+                    i += 1;
+                }
+                all
+            };
+            const ORDER: [u8; 16] = [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15];
+            // SAFETY: as above; what is read lies behind references.
+            unsafe {
+                let of = |v: [u8; 16]| transmute::<[u8; 16], __m128i>(v);
+                let line = _mm256_broadcastsi128_si256(of(*line));
+                let order = _mm256_broadcastsi128_si256(of(ORDER));
+                let ones = _mm256_set1_epi16(1);
+                let four = |i: usize| {
+                    let from = _mm256_set_m128i(of(PLACES[i / 2 + 1]), of(PLACES[i / 2]));
+                    let by = _mm256_shuffle_epi8(
+                        four_weights([by[i], by[i + 1], by[i + 2], by[i + 3]]),
+                        order,
+                    );
+                    let sums = _mm256_maddubs_epi16(_mm256_shuffle_epi8(line, from), by);
+                    _mm256_madd_epi16(sums, ones)
+                };
+                let sums = _mm256_hadd_epi32(four(0), four(4));
+                let sums = in_order(_mm256_sub_epi32(sums, _mm256_set1_epi32(128 * 128)));
+                transmute::<__m128i, [i16; 8]>(sums)
+            }
+        }
+        #[inline(always)]
+        fn own_numbers<const BY: i32>(self, line: &[i16; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+            // SAFETY: as above; what is read lies in the slices.
+            unsafe {
+                let two = |i: usize| {
+                    let of = |i: usize| _mm_loadu_si128(line[i..i + 8].as_ptr().cast());
+                    let by = _mm_unpacklo_epi64(eight_bytes(by[i]), eight_bytes(by[i + 1]));
+                    _mm256_madd_epi16(_mm256_set_m128i(of(i + 1), of(i)), _mm256_cvtepi8_epi16(by))
+                };
+                // (Of the first two and the next two, in either half: and so on.)
+                let one = _mm256_hadd_epi32(two(0), two(2));
+                let other = _mm256_hadd_epi32(two(4), two(6));
+                let sums = _mm256_hadd_epi32(one, other);
+                let more = _mm256_set1_epi32(1 << BY >> 1);
+                let sums = _mm256_srai_epi32::<BY>(_mm256_add_epi32(sums, more));
+                // (Places 0, 2, 4, 6 and then 1, 3, 5, 7.)
+                let both = _mm_packs_epi32(
+                    _mm256_castsi256_si128(sums),
+                    _mm256_extracti128_si256::<1>(sums),
+                );
+                const TURNS: [u8; 16] = [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15];
+                let turns = transmute::<[u8; 16], __m128i>(TURNS);
+                transmute::<__m128i, [i16; 8]>(_mm_shuffle_epi8(both, turns))
+            }
+        }
+        #[inline(always)]
+        fn own_down<const BY: i32>(self, rows: [&[i16; 8]; 8], by: [&[i8; 8]; 8]) -> [i16; 8] {
+            // SAFETY: as above.
+            unsafe {
+                // The weights turned: two of each place for every two lines.
+                let two = |i: usize| _mm_unpacklo_epi16(eight_bytes(by[i]), eight_bytes(by[i + 1]));
+                let (a, b, c, d) = (two(0), two(2), two(4), two(6));
+                let (ab, ab2) = (_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
+                let (cd, cd2) = (_mm_unpacklo_epi32(c, d), _mm_unpackhi_epi32(c, d));
+                let lines = |i: usize, by: __m128i| {
+                    let [one, other] =
+                        [rows[i], rows[i + 1]].map(|row| transmute::<[i16; 8], __m128i>(*row));
+                    let low = _mm_unpacklo_epi16(one, other);
+                    let both = _mm256_set_m128i(_mm_unpackhi_epi16(one, other), low);
+                    _mm256_madd_epi16(both, _mm256_cvtepi8_epi16(by))
+                };
+                let one = _mm256_add_epi32(
+                    lines(0, _mm_unpacklo_epi64(ab, cd)),
+                    lines(2, _mm_unpackhi_epi64(ab, cd)),
+                );
+                let other = _mm256_add_epi32(
+                    lines(4, _mm_unpacklo_epi64(ab2, cd2)),
+                    lines(6, _mm_unpackhi_epi64(ab2, cd2)),
+                );
+                let more = _mm256_set1_epi32(1 << BY >> 1);
+                let sums = _mm256_add_epi32(_mm256_add_epi32(one, other), more);
+                let sums = _mm256_srai_epi32::<BY>(sums);
+                let (low, high) = (
+                    _mm256_castsi256_si128(sums),
+                    _mm256_extracti128_si256::<1>(sums),
+                );
+                transmute::<__m128i, [i16; 8]>(_mm_packs_epi32(low, high))
             }
         }
         #[inline(always)]

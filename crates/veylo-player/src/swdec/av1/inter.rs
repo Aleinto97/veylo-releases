@@ -138,7 +138,8 @@ impl Between for u8 {
     }
     #[inline(always)]
     fn whole<const E: usize, const UP: i32>(v: &Eights<u8, E>) -> Eights<i16, E> {
-        v.map(|v| v.map(|v| (i16::from(v) - 128) << 4))
+        let middle = I16x8::all(128);
+        v.map(|v| I16x8::of_bytes(v).sub(middle).up::<4>().get())
     }
     #[inline(always)]
     fn in_row<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
@@ -222,7 +223,7 @@ impl Between for u16 {
     }
     #[inline(always)]
     fn whole<const E: usize, const UP: i32>(v: &Eights<u16, E>) -> Eights<i16, E> {
-        v.map(|v| v.map(|v| ((v as i16) << UP).wrapping_sub(8192)))
+        less(v.map(|v| I16x8::of(v.map(|v| v as i16)).up::<UP>().get()))
     }
     #[inline(always)]
     fn in_row<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
@@ -230,17 +231,29 @@ impl Between for u16 {
         line: &[u16],
         by: &K::OfNumbers<N>,
     ) -> Eights<i16, E> {
-        // (A copy of those read: so it is seen once that there are as many.)
+        // (A copy of those read: so it is seen once that there are as many. And each is written out: what
+        // a processor has instructions of its own for must not hide in the depths of a loop.)
         let of = |k: usize| -> Eights<u16, E> {
-            let line = &line[4 - N / 2 + k..][..8 * E];
+            let line = &line[4 - N / 2 + k.min(N - 1)..][..8 * E];
             std::array::from_fn(|e| *line[e * 8..].first_chunk().expect("as many"))
         };
-        let lines = std::array::from_fn(|k| Self::line(kit, &of(k.saturating_sub(1)), &of(k)));
+        let one = |k: usize| Self::line(kit, &of(k.saturating_sub(1)), &of(k));
+        let all = [
+            one(0),
+            one(1),
+            one(2),
+            one(3),
+            one(4),
+            one(5),
+            one(6),
+            one(7),
+        ];
+        let lines = std::array::from_fn(|k| all[k]);
         let v = match UP {
             4 => kit.sum_rows::<N, E, 2, FEW>(lines, by),
             _ => kit.sum_rows::<N, E, 4, FEW>(lines, by),
         };
-        v.map(|v| v.map(|v| v.wrapping_sub(8192)))
+        less(v)
     }
     #[inline(always)]
     fn begun<K: Kit, const N: usize, const E: usize, const UP: i32>(
@@ -252,7 +265,7 @@ impl Between for u16 {
             4 => kit.sum_rows::<N, E, 2, false>(lines, by),
             _ => kit.sum_rows::<N, E, 4, false>(lines, by),
         };
-        v.map(|v| v.map(|v| v.wrapping_sub(8192)))
+        less(v)
     }
     #[inline(always)]
     fn ended<K: Kit, const N: usize, const E: usize>(
@@ -261,8 +274,9 @@ impl Between for u16 {
         by: &K::OfNumbers<N>,
         top: i16,
     ) -> Eights<u16, E> {
-        kit.sum_rows::<N, E, 6, false>(lines, by)
-            .map(|v| v.map(|v| v.clamp(0, top) as u16))
+        let (none, top) = (I16x8::all(0), I16x8::all(top));
+        let v = kit.sum_rows::<N, E, 6, false>(lines, by);
+        v.map(|v| I16x8::of(v).within(none, top).get().map(|v| v as u16))
     }
     #[inline(always)]
     fn settled<K: Kit, const E: usize, const BY: i32>(
@@ -284,13 +298,14 @@ impl Between for u16 {
             4 => kit.own_numbers::<3>(&line, by),
             _ => kit.own_numbers::<5>(&line, by),
         };
-        v.map(|v| v.wrapping_sub(8192))
+        less([v])[0]
     }
     #[inline(always)]
     fn moved<K: Kit, const E: usize>(_: K, v: Eights<i16, E>, top: i16) -> Eights<u16, E> {
-        let middle = (top >> 1) + 1;
+        let (none, middle, top) = (I16x8::all(0), I16x8::all((top >> 1) + 1), I16x8::all(top));
         // (Whatever has no room there lies far beyond either end.)
-        v.map(|v| v.map(|v| v.saturating_add(middle).clamp(0, top) as u16))
+        let v = v.map(|v| I16x8::of(v).add_most(middle).within(none, top).get());
+        v.map(|v| v.map(|v| v as u16))
     }
     #[inline(always)]
     fn second<
@@ -313,6 +328,13 @@ impl Between for u16 {
         };
         Self::moved(kit, v, top)
     }
+}
+
+/// Less by the middle, as samples of more than 8 bits have it on their way.
+#[inline(always)]
+fn less<const E: usize>(v: Eights<i16, E>) -> Eights<i16, E> {
+    let middle = I16x8::all(8192);
+    v.map(|v| I16x8::of(v).sub(middle).get())
 }
 
 /// Where the lines of a block go once they are worked out.
@@ -667,6 +689,7 @@ pub(super) fn in_turn<X: Copy, O: Copy, L: Copy, const M: usize, const N: usize,
         8 => turns!((lines out of sum above) 7: a b c d e f g / h),
         7 => turns!((lines out of sum above) 6: a b c d e f / g),
         6 => turns!((lines out of sum above) 5: a b c d e / f),
+        5 => turns!((lines out of sum above) 4: a b c d / e),
         _ => turns!((lines out of sum above) 3: a b c / d),
     }
 }

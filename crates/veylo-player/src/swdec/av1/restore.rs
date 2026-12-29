@@ -3,7 +3,7 @@
 
 use super::super::bands::Sample;
 use super::super::kit::widest;
-use super::super::lanes::{I16x8, Pair, U8x16};
+use super::super::lanes::{I16x8, I32x4, Pair, U8x16};
 use super::super::rows::{Rows, RowsMut};
 use super::inter::in_turn;
 use super::read::Restored;
@@ -44,8 +44,8 @@ impl<S: Sample> Default for Work<S> {
 /// What samples of 8 bits and of more do each in their way.
 pub(super) trait Restore: Sample {
     /// Each line through the filter across: three weights, the same from either side, and what is left
-    /// of 128 for the middle one.
-    fn weigh_across(
+    /// of 128 for the middle one. `ALL`: the first is not nothing.
+    fn weigh_across<const ALL: bool>(
         lines: Rows<Self, { STRIP + 8 }>,
         out: &mut [[i16; STRIP]],
         long: usize,
@@ -57,7 +57,7 @@ pub(super) trait Restore: Sample {
 }
 impl Restore for u8 {
     #[inline(always)]
-    fn weigh_across(
+    fn weigh_across<const ALL: bool>(
         lines: Rows<u8, { STRIP + 8 }>,
         out: &mut [[i16; STRIP]],
         long: usize,
@@ -75,10 +75,14 @@ impl Restore for u8 {
             for (i, out) in out.iter_mut().enumerate().take(long / 16) {
                 let at = |k: usize| U8x16::of(*line[i * 16 + k..].first_chunk().expect("as many"));
                 let two = |k: usize| at(k).wide_sums(at(6 - k));
-                let (outer, next, inner, own) = (two(0), two(1), two(2), at(3).wide());
+                let (next, inner, own) = (two(1), two(2), at(3).wide());
+                let outer = if ALL { two(0) } else { own };
                 for (e, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    let sum = outer[e].mul(a).add(next[e].mul(b)).add(inner[e].mul(c));
-                    let sum = sum.add(own[e].mul(rest)).add(half);
+                    let mut sum = half.add(next[e].mul(b)).add(inner[e].mul(c));
+                    if ALL {
+                        sum = sum.add(outer[e].mul(a));
+                    }
+                    let sum = sum.add(own[e].mul(rest));
                     let own = own[e].sub(middle).up::<7>();
                     *out = sum.add_most(own).down::<3>().get();
                 }
@@ -93,7 +97,7 @@ impl Restore for u8 {
 }
 impl Restore for u16 {
     #[inline(always)]
-    fn weigh_across(
+    fn weigh_across<const ALL: bool>(
         lines: Rows<u16, { STRIP + 8 }>,
         out: &mut [[i16; STRIP]],
         long: usize,
@@ -184,17 +188,46 @@ impl<S: Restore> Stretch<'_, S> {
         let long = long.next_multiple_of(16);
         let high = self.size[1];
         let lines = Rows::<S, { STRIP + 8 }>::new(&self.from[x..], self.stride, high + 2 * AROUND);
-        S::weigh_across(lines, &mut work.rows[..], long, across, self.depth);
+        // (In chroma the outermost never count.)
+        match across[0] {
+            0 => S::weigh_across::<false>(lines, &mut work.rows[..], long, across, self.depth),
+            _ => S::weigh_across::<true>(lines, &mut work.rows[..], long, across, self.depth),
+        }
         // It is the same from both ends: the outer three, and the one in the middle, two by two.
         let [a, b, c] = down;
         let by = [Pair::of([a, b]), Pair::of([c, 128 - 2 * (a + b + c)])];
         let top = I16x8::all(((1 << self.depth) - 1) as i16);
         let rows = work.rows.as_flattened();
         let out = work.out.as_flattened_mut();
+        let settled = |sums: [I32x4; 2]| match self.depth {
+            12 => sums[0].narrow_rounded::<9>(sums[1]),
+            _ => sums[0].narrow_rounded::<11>(sums[1]),
+        };
         for x in (0..long).step_by(16) {
+            let out = RowsMut::<S, 16>::new(&mut out[x..], STRIP, high);
+            if a == 0 {
+                // (Of five lines: but for the first and the last.)
+                in_turn(
+                    Rows::<i16, 16>::new(&rows[STRIP + x..], STRIP, high + 4),
+                    out,
+                    #[inline(always)]
+                    |_, row: &[[i16; 8]; 2]| row.map(I16x8::of),
+                    #[inline(always)]
+                    |rows: [[I16x8; 2]; 5]| {
+                        let v = [0, 1].map(|e| {
+                            let two = |k: usize| rows[k][e].add(rows[4 - k][e]);
+                            let sums = two(0).weighed(two(1), Pair::of([b, c]));
+                            let own = Pair::of([128 - 2 * (b + c), 0]);
+                            settled(rows[2][e].more_weighed(rows[2][e], own, sums))
+                        });
+                        S::above_middle(v, top)
+                    },
+                );
+                continue;
+            }
             in_turn(
                 Rows::<i16, 16>::new(&rows[x..], STRIP, high + 2 * AROUND),
-                RowsMut::<S, 16>::new(&mut out[x..], STRIP, high),
+                out,
                 #[inline(always)]
                 |_, row: &[[i16; 8]; 2]| row.map(I16x8::of),
                 #[inline(always)]
@@ -202,11 +235,7 @@ impl<S: Restore> Stretch<'_, S> {
                     let v = [0, 1].map(|e| {
                         let two = |k: usize| rows[k][e].add(rows[6 - k][e]);
                         let sums = two(0).weighed(two(1), by[0]);
-                        let sums = two(2).more_weighed(rows[3][e], by[1], sums);
-                        match self.depth {
-                            12 => sums[0].narrow_rounded::<9>(sums[1]),
-                            _ => sums[0].narrow_rounded::<11>(sums[1]),
-                        }
+                        settled(two(2).more_weighed(rows[3][e], by[1], sums))
                     });
                     S::above_middle(v, top)
                 },

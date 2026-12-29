@@ -32,7 +32,7 @@ pub(crate) mod vp9;
 
 use libloading::Library;
 
-use crate::bitstream::{self, ColorSignal, PictureColor};
+use crate::bitstream::{ColorSignal, PictureColor};
 use crate::{
     ColorSpace, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
     VideoTrackInfo,
@@ -1262,6 +1262,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
+    use crate::bitstream;
     use crate::{ColorRange, Packet, TrackKind, TransferFunction};
 
     // ---- packing -------------------------------------------------------

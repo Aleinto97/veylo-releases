@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 
+use super::super::kit::widest;
 use super::odds::Coefficients;
 use super::scan::{order, Way, APART};
 use super::sizes::{TX_HIGH, TX_LEAST, TX_MOST, TX_WIDE};
@@ -126,6 +127,20 @@ impl Residue<'_> {
     /// how many are not zero. `size`: of the transform, for the odds, and `room`: how many it may have.
     #[inline(never)]
     fn sizes<const KIND: u8>(
+        &mut self,
+        bits: &mut Symbols,
+        odds: &mut Coefficients,
+        size: usize,
+        last: usize,
+        room: usize,
+    ) -> usize {
+        widest(
+            #[inline(always)]
+            || self.each_size::<KIND>(bits, odds, size, last, room),
+        )
+    }
+    #[inline(always)]
+    fn each_size<const KIND: u8>(
         &mut self,
         bits: &mut Symbols,
         odds: &mut Coefficients,

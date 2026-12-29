@@ -560,14 +560,15 @@ impl Around {
     }
     /// How often they are taken from each of the seven pictures (from place 1 on).
     fn pictures(&self) -> Pictures {
-        let mut all = [0; 8];
+        let mut all = 0;
         for beside in [&self.above, &self.left].into_iter().flatten() {
             for from in beside.refs {
                 // (Those of no other picture count at place 0.)
-                all[from.max(0) as usize & 7] += 1;
+                all += 1u64 << (8 * (from.max(0) as u32 & 7));
             }
         }
-        Pictures(all)
+        // (Each with all before it: there are four at most.)
+        Pictures(all.wrapping_mul(0x0101_0101_0101_0101))
     }
     /// What the symbol goes by that says whether a block is taken from two pictures.
     fn both(&self) -> usize {
@@ -612,14 +613,17 @@ impl Around {
         }
     }
 }
-struct Pictures([u8; 8]);
+/// How often each of the seven pictures (from place 1 on) and those before it were counted: a byte for
+/// each.
+struct Pictures(u64);
 impl Pictures {
-    /// Which of two kinds of pictures there are more of: 0 for the second, 1 for as many, 2 for the
-    /// first.
+    /// Of which there are more, of those after place `from` up to `middle` or of those after that up to
+    /// `end`: 0 for the second, 1 for as many, 2 for the first.
     #[inline(always)]
-    fn more<const N: usize, const M: usize>(&self, first: [usize; N], second: [usize; M]) -> usize {
-        let first: u8 = first.into_iter().map(|i| self.0[i]).sum();
-        let second: u8 = second.into_iter().map(|i| self.0[i]).sum();
+    fn more(&self, from: u32, middle: u32, end: u32) -> usize {
+        let up_to = |i: u32| (self.0 >> (8 * i)) as u8;
+        let first = up_to(middle) - up_to(from);
+        let second = up_to(end) - up_to(middle);
         1 + usize::from(first > second) - usize::from(first < second)
     }
 }
@@ -1712,12 +1716,12 @@ impl Reading<'_> {
             && WIDE[of].min(HIGH[of]) >= 2
             && bits.bool(&mut odds.both[around.both()]);
         // Whether it is a picture before this one or one after it, and which of either.
-        let any = near.more([1, 2, 3, 4], [5, 6, 7]);
-        let before = near.more([1, 2], [3, 4]);
-        let first = near.more([1], [2]);
-        let third = near.more([3], [4]);
-        let after = near.more([5, 6], [7]);
-        let fifth = near.more([5], [6]);
+        let any = near.more(0, 4, 7);
+        let before = near.more(0, 2, 4);
+        let first = near.more(0, 1, 2);
+        let third = near.more(2, 3, 4);
+        let after = near.more(4, 6, 7);
+        let fifth = near.more(4, 5, 6);
         if !both {
             let odds = &mut odds.single;
             let mut one = |by: usize, i: usize| bits.bool(&mut odds[by][i]);
@@ -1740,7 +1744,7 @@ impl Reading<'_> {
             let mut one = |by: usize, i: usize| bits.bool(&mut odds[by][i]);
             return if one(any, 0) {
                 [5, 7]
-            } else if !one(near.more([2], [3, 4]), 1) {
+            } else if !one(near.more(1, 2, 4), 1) {
                 [1, 2]
             } else {
                 [1, 3 + i8::from(one(third, 2))]
