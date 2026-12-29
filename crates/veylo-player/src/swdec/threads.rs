@@ -231,9 +231,6 @@ impl Servants {
             board,
         }
     }
-    pub fn count(&self) -> usize {
-        self.threads.len()
-    }
     pub fn give(&self, number: u32, work: Arc<dyn Work>) {
         self.board.give(number, Arc::clone(&work));
         if self.threads.is_empty() {

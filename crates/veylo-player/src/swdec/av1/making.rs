@@ -12,31 +12,45 @@ use super::super::bands::{Frame, Shelf};
 use super::super::threads::{Board, Room, Work};
 use super::inter::Between;
 use super::picture::{self, Ending, Own, Plan, Row};
-use super::read::{Column, Rules};
+use super::read::{Column, Parts, Rules};
 use super::ringing::Rung;
 
-/// What a picture needs that is under way, for those after it.
+/// What a picture needs from its beginning to its end.
 pub(super) struct Set<S: Rung + Between> {
     pub own: Box<Own<S>>,
     pub ending: Box<Ending<S>>,
-    rows: Vec<Row<S>>,
 }
 impl<S: Rung + Between> Default for Set<S> {
     fn default() -> Self {
         Self {
             own: Box::default(),
             ending: Box::default(),
-            rows: Vec::new(),
         }
     }
 }
-pub(super) type Sets<S> = Mutex<Vec<Set<S>>>;
+/// What no picture needs at the moment, for whichever comes to need it. (Rows go round between those
+/// that are under way: only some of them are made at once, and what was read of a row is of no use
+/// once it is made.)
+pub(super) struct Stock<S: Rung + Between> {
+    sets: Mutex<Vec<Set<S>>>,
+    rows: Mutex<Vec<Row<S>>>,
+    parts: Parts,
+}
+impl<S: Rung + Between> Default for Stock<S> {
+    fn default() -> Self {
+        Self {
+            sets: Mutex::default(),
+            rows: Mutex::default(),
+            parts: Parts::default(),
+        }
+    }
+}
 
 pub(super) struct Making<S: Rung + Between> {
     pub frame: Arc<Frame<S, ()>>,
     pub plan: Plan<S>,
     pub shelf: Arc<Shelf<S>>,
-    pub sets: Arc<Sets<S>>,
+    pub stock: Arc<Stock<S>>,
     pub board: Arc<Board>,
     /// Nobody wants it any more.
     pub stop: Arc<AtomicBool>,
@@ -54,10 +68,9 @@ struct Desk<S: Rung + Between> {
     /// How many rows are begun, and how many are finished.
     begun: usize,
     ended: usize,
-    /// Those that are made, the one that was finished last, and what nobody needs.
+    /// Those that are made, and the one that was finished last.
     made: VecDeque<Row<S>>,
     before: Option<Row<S>>,
-    free: Vec<Row<S>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
@@ -92,7 +105,7 @@ impl<S: Rung + Between> Making<S> {
         frame: &Arc<Frame<S, ()>>,
         plan: Plan<S>,
         shelf: &Arc<Shelf<S>>,
-        sets: &Arc<Sets<S>>,
+        stock: &Arc<Stock<S>>,
         board: &Arc<Board>,
         stop: &Arc<AtomicBool>,
     ) -> Self {
@@ -100,7 +113,7 @@ impl<S: Rung + Between> Making<S> {
             frame: Arc::clone(frame),
             plan,
             shelf: Arc::clone(shelf),
-            sets: Arc::clone(sets),
+            stock: Arc::clone(stock),
             board: Arc::clone(board),
             stop: Arc::clone(stop),
             desk: Mutex::new(Desk {
@@ -113,7 +126,6 @@ impl<S: Rung + Between> Making<S> {
                 ended: 0,
                 made: VecDeque::new(),
                 before: None,
-                free: Vec::new(),
             }),
             rules: OnceLock::new(),
         }
@@ -163,27 +175,20 @@ impl<S: Rung + Between> Making<S> {
             return None;
         }
         desk.begun += 1;
-        Some(Piece::Make(
-            number,
-            desk.own.take()?,
-            desk.free.pop().unwrap_or_default(),
-        ))
+        let row = locked(&self.stock.rows).pop().unwrap_or_default();
+        Some(Piece::Make(number, desk.own.take()?, row))
     }
     /// Does it, and says what comes next; `None` if it is the same as before.
     fn done(&self, piece: Piece<S>, room: &mut Room) -> Option<Next> {
         match piece {
             Piece::Begin => {
-                let set = locked(&self.sets).pop();
-                let Set {
-                    mut own,
-                    ending,
-                    rows,
-                } = set.unwrap_or_default();
+                let set = locked(&self.stock.sets).pop();
+                let Set { mut own, ending } = set.unwrap_or_default();
                 let _ = self.rules.set(own.begin(&self.plan));
                 let mut desk = locked(&self.desk);
                 desk.tiles = own.columns.drain(..).map(Some).collect();
                 desk.left = desk.tiles.len();
-                (desk.own, desk.ending, desk.free) = (Some(own), Some(ending), rows);
+                (desk.own, desk.ending) = (Some(own), Some(ending));
                 Some(Next::Tile(0))
             }
             Piece::Tile(i, mut tile) => {
@@ -191,7 +196,7 @@ impl<S: Rung + Between> Making<S> {
                 let data = self.plan.tiles.get(i);
                 let data = data.map_or(&[][..], |range| &self.plan.data[range.clone()]);
                 if !self.stop.load(Ordering::Relaxed) {
-                    tile.read(rules, data);
+                    tile.read(rules, data, &self.stock.parts);
                 }
                 let mut desk = locked(&self.desk);
                 desk.tiles[i] = Some(tile);
@@ -212,6 +217,7 @@ impl<S: Rung + Between> Making<S> {
                 let rules = self.rules.get()?;
                 let room = room.of::<picture::Room<S>>();
                 own.row(&self.frame, &self.plan, rules, room, &mut row, number);
+                own.made(&self.plan, number, &self.stock.parts);
                 let mut desk = locked(&self.desk);
                 desk.own = Some(own);
                 desk.made.push_back(row);
@@ -220,22 +226,22 @@ impl<S: Rung + Between> Making<S> {
             Piece::End(number, mut ending, mut row, before) => {
                 let last = before.as_ref();
                 ending.row(&self.frame, &self.plan, &self.shelf, &mut row, last, number);
+                locked(&self.stock.rows).extend(before);
                 let mut desk = locked(&self.desk);
                 desk.ending = Some(ending);
-                desk.free.extend(before);
                 desk.before = Some(row);
                 desk.ended += 1;
                 if desk.ended < Own::<S>::rows(self.rules.get()?) {
                     return None;
                 }
                 let (own, ending) = (desk.own.take()?, desk.ending.take()?);
-                let mut rows = std::mem::take(&mut desk.free);
-                rows.extend(desk.before.take());
+                let last = desk.before.take();
                 drop(desk);
+                locked(&self.stock.rows).extend(last);
                 if !own.whole() {
                     log::debug!("AV1: a picture is damaged");
                 }
-                locked(&self.sets).push(Set { own, ending, rows });
+                locked(&self.stock.sets).push(Set { own, ending });
                 Some(Next::Over)
             }
             Piece::GiveUp => Some(Next::Over),

@@ -12,7 +12,9 @@ use super::intra::{self, Around, How, Luma, FIRST};
 use super::mix::{self, by_distance, Mask, Onto};
 use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
 use super::odds::Odds;
-use super::read::{Block, Column, Mix, Motion, Part, Rules, Transform, AS_LUMA, MEAN, SMOOTH};
+use super::read::{
+    Block, Column, Mix, Motion, Part, Parts, Rules, Transforms, AS_LUMA, MEAN, SMOOTH,
+};
 use super::ringing::Rung;
 use super::sizes::*;
 use super::told::{self, Others, Told};
@@ -341,6 +343,18 @@ impl<S: Rung + Between> Own<S> {
         }
         maker.keep_last();
     }
+    /// Row `number` is made: what was read of it is of no use any more.
+    pub fn made(&mut self, plan: &Plan<S>, number: usize, spare: &Parts) {
+        let side = side(&plan.sequence);
+        for tile in &mut self.columns {
+            if tile.rows.contains(&(number * side)) {
+                let part = tile.parts.get_mut(number - tile.rows.start / side);
+                if let Some(part) = part {
+                    spare.put(std::mem::take(part));
+                }
+            }
+        }
+    }
     /// Every block of it could be read, and made.
     pub fn whole(&self) -> bool {
         self.sound && self.columns.iter().all(|tile| tile.whole)
@@ -443,7 +457,7 @@ struct Maker<'a, S: Sample> {
 /// What is left of what a tile says of the row at hand.
 struct Rest<'a> {
     others: &'a [Moved],
-    stream: &'a [u32],
+    transforms: Transforms<'a>,
     palettes: &'a [[[u16; 8]; 3]],
     colors: &'a [u8],
 }
@@ -482,17 +496,19 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
     fn part(&mut self, tile: &Column, part: &Part) {
         let mut rest = Rest {
             others: &part.others,
-            stream: part.stream.get(),
+            transforms: part.stream.all(),
             palettes: &part.palettes,
             colors: &part.colors,
         };
-        for (i, b) in part.blocks.iter().enumerate() {
-            if cfg!(target_arch = "x86_64") && !S::SMALL {
-                if let Some(next) = part.blocks.get(i + AHEAD) {
-                    self.fetch(next);
+        for blocks in &part.blocks {
+            for (i, b) in blocks.iter().enumerate() {
+                if cfg!(target_arch = "x86_64") && !S::SMALL {
+                    if let Some(next) = blocks.get(i + AHEAD) {
+                        self.fetch(next);
+                    }
                 }
+                self.block(tile, b, &mut rest);
             }
-            self.block(tile, b, &mut rest);
         }
     }
     /// Has the memory bring what a block will be made from.
@@ -791,7 +807,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
 
     /// Adds the next transform of the stream, whose place in the plane is `at`.
     fn next(&mut self, b: &Block, c: usize, at: [usize; 2], rest: &mut Rest) {
-        let Some(next) = Transform::next(&mut rest.stream) else {
+        let Some(next) = rest.transforms.next() else {
             return;
         };
         if next.list.is_empty() {
@@ -892,7 +908,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         }
         let of = usize::from(tx);
         let (wide, high) = (usize::from(TX_WIDE[of]), usize::from(TX_HIGH[of]));
-        if tx == TX_4 || Transform::size(rest.stream).is_none_or(|next| next == tx) {
+        if tx == TX_4 || rest.transforms.size().is_none_or(|next| next == tx) {
             self.next(b, spot.c, at, rest);
             self.after(b, spot, at, [wide, high], [true; 2], of);
             return;

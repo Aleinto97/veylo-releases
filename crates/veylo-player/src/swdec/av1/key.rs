@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::making::Set;
 use super::picture::{shape_of, Own, Plan, Room, Row};
+use super::read::Parts;
 use super::told::Told;
 use super::{unsupported, Kind};
 use crate::bitstream::av1::*;
@@ -109,19 +110,19 @@ fn planes<S: Kind>(
     let Set {
         mut own,
         mut ending,
-        ..
     } = Set::<S>::default();
     let rules = own.begin(&plan);
     let data = plan.tiles.iter().map(|range| &plan.data[range.clone()]);
-    let data = data.chain(std::iter::repeat(&[][..]));
+    let (data, spare) = (data.chain(std::iter::repeat(&[][..])), Parts::default());
     for (tile, data) in own.columns.iter_mut().zip(data) {
-        tile.read(&rules, data);
+        tile.read(&rules, data, &spare);
     }
     own.said(&mut ending, shape, &plan, &rules);
     let (mut now, mut before) = (Row::default(), None);
     let mut room = Box::<Room<S>>::default();
     for number in 0..Own::<S>::rows(&rules) {
         own.row(&frame, &plan, &rules, &mut room, &mut now, number);
+        own.made(&plan, number, &spare);
         ending.row(&frame, &plan, &shelf, &mut now, before.as_ref(), number);
         now = before.replace(now).unwrap_or_default();
     }

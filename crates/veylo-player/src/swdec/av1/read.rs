@@ -3,7 +3,7 @@
 //! time.
 
 use std::ops::{Deref, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::coefficients::{Matrix, Residue, Sizes};
 use super::field::Field;
@@ -107,9 +107,10 @@ pub(super) struct Mixed {
 }
 
 /// The blocks of a tile in one row of superblocks.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(super) struct Part {
-    pub blocks: Vec<Block>,
+    /// In pieces of up to so many ([`BLOCKS`]).
+    pub blocks: Vec<Vec<Block>>,
     pub others: Vec<Moved>,
     pub stream: Stream,
     /// The colours of each palette, those of luma and of both chroma planes, and for every sample
@@ -126,12 +127,43 @@ pub(super) struct Part {
     /// All of it could be read.
     pub whole: bool,
 }
+/// How many blocks there are in a piece of a row, and words of coefficients.
+const BLOCKS: usize = 128;
+const WORDS: usize = 4096;
+/// Such rows that nobody needs at the moment, and pieces of others: they are taken as a row is read,
+/// and are back as soon as it is made. (So a picture under way takes what it has to say, and not
+/// everywhere as much as the fullest row there ever was.)
+#[derive(Default)]
+pub(super) struct Parts {
+    parts: Mutex<Vec<Part>>,
+    blocks: Mutex<Vec<Vec<Block>>>,
+    words: Mutex<Vec<Words>>,
+}
+impl Parts {
+    fn take(&self) -> Part {
+        let mut part = taken(&self.parts).unwrap_or_default();
+        part.clear();
+        part
+    }
+    pub fn put(&self, mut part: Part) {
+        fn put<T>(all: &Mutex<Vec<T>>, more: impl Iterator<Item = T>) {
+            let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+            all.extend(more);
+        }
+        put(&self.blocks, part.blocks.drain(..));
+        put(&self.words, part.stream.0.drain(..));
+        put(&self.parts, std::iter::once(part));
+    }
+}
+fn taken<T>(from: &Mutex<Vec<T>>) -> Option<T> {
+    from.lock().unwrap_or_else(PoisonError::into_inner).pop()
+}
 impl Part {
     /// (What it has room for stays.)
     fn clear(&mut self) {
         self.blocks.clear();
         self.others.clear();
-        self.stream.many = 0;
+        self.stream.0.clear();
         self.palettes.clear();
         self.colors.clear();
         self.ringing.clear();
@@ -139,26 +171,87 @@ impl Part {
         self.reach = [i32::MIN; 8];
         self.whole = false;
     }
+    /// One more block.
+    #[inline(always)]
+    fn add(&mut self, block: Block, spare: &Parts) {
+        match self.blocks.last_mut() {
+            Some(piece) if piece.len() < BLOCKS => piece.push(block),
+            _ => self.blocks.push({
+                let mut piece = taken(&spare.blocks).unwrap_or_else(|| Vec::with_capacity(BLOCKS));
+                piece.clear();
+                piece.push(block);
+                piece
+            }),
+        }
+    }
 }
 /// The transforms of blocks that have coefficients, one after the other: a word that tells of each
 /// ([`Transform`]), and its coefficients that are not zero, each with its place in the lower ten bits.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Stream {
-    /// With room for more: what lies beyond the last one is nobody's.
-    all: Vec<u32>,
+/// In pieces, each of which ends with one of them.
+#[derive(Default)]
+pub(super) struct Stream(Vec<Words>);
+/// (What lies beyond the last one is nobody's.)
+struct Words {
+    all: Box<[u32; WORDS]>,
     many: usize,
 }
+/// The largest transform, and the word before it.
+const LARGEST: usize = 1025;
 impl Stream {
-    pub fn get(&self) -> &[u32] {
-        &self.all[..self.many]
+    pub fn all(&self) -> Transforms<'_> {
+        let mut all = Transforms {
+            now: &[],
+            later: self.0.iter(),
+        };
+        all.on();
+        all
     }
-    /// Room for the largest transform, and the word before it.
+    /// The piece that has room for one more.
     #[inline(always)]
-    fn room(&mut self) -> &mut [u32; 1025] {
-        if self.all.len() < self.many + 1025 {
-            self.all.resize((self.many + 1025).next_power_of_two(), 0);
+    fn room(&mut self, spare: &Parts) -> &mut Words {
+        if (self.0.last()).is_none_or(|piece| piece.many + LARGEST > WORDS) {
+            self.more(spare);
         }
-        self.all[self.many..].first_chunk_mut().expect("as many")
+        self.0.last_mut().expect("one")
+    }
+    #[cold]
+    fn more(&mut self, spare: &Parts) {
+        let piece = taken(&spare.words).map(|piece| piece.all);
+        let all = piece.unwrap_or_else(|| {
+            let all = vec![0; WORDS].into_boxed_slice();
+            all.try_into().expect("as many")
+        });
+        self.0.push(Words { all, many: 0 });
+    }
+}
+/// What is left of them for whoever makes the blocks.
+pub(super) struct Transforms<'a> {
+    now: &'a [u32],
+    later: std::slice::Iter<'a, Words>,
+}
+impl<'a> Transforms<'a> {
+    /// The size of the next one.
+    #[inline(always)]
+    pub fn size(&self) -> Option<u8> {
+        Some((self.now.first()? >> 15) as u8 & 31)
+    }
+    #[inline(always)]
+    pub fn next(&mut self) -> Option<Transform<'a>> {
+        let word = *self.now.split_off_first()?;
+        let next = Transform {
+            list: self.now.split_off(..word as usize & 0x7ff)?,
+            tx: (word >> 15) as u8 & 31,
+            kind: (word >> 11) as u8 & 15,
+            last: [(word >> 20) as u8 & 31, (word >> 25) as u8 & 31],
+        };
+        if self.now.is_empty() {
+            self.on();
+        }
+        Some(next)
+    }
+    /// The next piece.
+    fn on(&mut self) {
+        self.now = (self.later.next()).map_or(&[], |piece| &piece.all[..piece.many]);
     }
 }
 /// One of them.
@@ -179,24 +272,10 @@ const FEW: [u128; 17] = {
     }
     all
 };
-impl<'a> Transform<'a> {
+impl Transform<'_> {
     fn word(tx: u8, kind: u8, many: usize, last: [u8; 2]) -> u32 {
         let [column, row] = last.map(u32::from);
         many as u32 | u32::from(kind) << 11 | u32::from(tx) << 15 | column << 20 | row << 25
-    }
-    /// The size of the next one.
-    pub fn size(rest: &[u32]) -> Option<u8> {
-        Some((rest.first()? >> 15) as u8 & 31)
-    }
-    #[inline(always)]
-    pub fn next(rest: &mut &'a [u32]) -> Option<Self> {
-        let word = *rest.split_off_first()?;
-        Some(Self {
-            list: rest.split_off(..word as usize & 0x7ff)?,
-            tx: (word >> 15) as u8 & 31,
-            kind: (word >> 11) as u8 & 15,
-            last: [(word >> 20) as u8 & 31, (word >> 25) as u8 & 31],
-        })
     }
 }
 
@@ -456,14 +535,14 @@ impl Column {
             Some(own) => (**own).clone_from(odds),
             own => *own = Some(Box::new(odds.clone())),
         }
-        self.parts.iter_mut().for_each(Part::clear);
+        self.parts.clear();
         self.parts
             .resize_with(high.div_ceil(if wide { 32 } else { 16 }), Part::default);
         self.whole = false;
         (self.rows, self.columns) = (rows, columns);
     }
-    /// Reads it from its first bit to its last.
-    pub fn read(&mut self, rules: &Rules, data: &[u8]) {
+    /// Reads it from its first bit to its last. `spare`: where its rows are from.
+    pub fn read(&mut self, rules: &Rules, data: &[u8], spare: &Parts) {
         let mut reading = Reading {
             rules,
             rows: rules.rows,
@@ -476,6 +555,7 @@ impl Column {
             left: &mut self.left,
             segments: &mut self.segments,
             sizes: &mut self.sizes,
+            spare,
         };
         let Some(odds) = &mut self.odds else {
             return;
@@ -515,6 +595,7 @@ pub(super) struct Reading<'a> {
     left: &'a mut [Kept],
     segments: &'a mut [u8],
     sizes: &'a mut Sizes,
+    spare: &'a Parts,
 }
 impl Deref for Reading<'_> {
     type Target = Rules;
@@ -700,6 +781,7 @@ impl Reading<'_> {
             }
             self.first = row;
             tile.left.clear(side);
+            *part = self.spare.take();
             part.ringing
                 .resize(columns.len().div_ceil(16) * (side / 16), -1);
             for column in columns.clone().step_by(side) {
@@ -1011,7 +1093,7 @@ impl Reading<'_> {
                 *reach = (*reach).max((row + high) as i32 * 32 + i32::from(far[0]));
             }
         }
-        part.blocks.push(b);
+        part.add(b, self.spare);
 
         if b.skip {
             self.nothing(tile, &b);
@@ -2224,7 +2306,8 @@ impl Reading<'_> {
                 line[..long].fill(kind);
             }
         }
-        let room = part.stream.room();
+        let piece = part.stream.room(self.spare);
+        let room: &mut [u32; LARGEST] = piece.all[piece.many..].first_chunk_mut().expect("as many");
         let (level, many);
         if none {
             (level, many) = (0, 0);
@@ -2266,7 +2349,7 @@ impl Reading<'_> {
             *word = Transform::word(tx, kind, read.many, read.last);
             (level, many) = (read.level, read.many);
         }
-        part.stream.many += 1 + many;
+        piece.many += 1 + many;
         // (Beyond the picture there is nothing.)
         let level = u128::from_le_bytes([level; 16]);
         let new = |old: u128, all: usize, inside: usize| {

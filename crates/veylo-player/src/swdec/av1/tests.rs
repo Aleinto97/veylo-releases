@@ -285,7 +285,7 @@ fn tiles_end_with_their_bits() {
                 columns
                     .iter_mut()
                     .zip(each)
-                    .for_each(|(tile, data)| tile.read(&rules, data));
+                    .for_each(|(tile, data)| tile.read(&rules, data, &read::Parts::default()));
                 told::end(&rules, &columns, &odds.unwrap(), &told);
                 tiles += columns.len();
                 wrong += columns.iter().filter(|c| !c.whole || !c.ended).count();
