@@ -5323,9 +5323,10 @@ mod play_tests {
             "Film.2020.2160p.WEB-DL-A.mkv",
             20,
         )];
+        // (It takes a moment: by then the other one has failed, however busy the computer is.)
         list.push(film(
             port,
-            "/0/eng/b.mkv",
+            "/300/eng/b.mkv",
             "Film.2020.2160p.WEB-DL-B.mkv",
             10,
         ));
