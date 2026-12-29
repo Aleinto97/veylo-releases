@@ -1,5 +1,7 @@
 //! The coefficients of a block (7.3.8.11), and what they add to it (8.6).
 
+use std::ops::Range;
+
 use super::contexts::*;
 use super::picture::{Damaged, Done, Kind, Maker};
 use super::tables::{place_at, sub_block_at, sub_blocks, LEVEL_SCALE, SCAN4, SIG_CTX};
@@ -350,9 +352,27 @@ impl<K: Kind> Maker<'_, K> {
                     let near = &SIG_CTX[scan][right | below << 1];
                     (near, sig + area, (i == 0).then_some(sig))
                 };
-                for place in (1..from).rev() {
-                    let ctx = &mut ctx[base + usize::from(near[place & 15])];
-                    set |= u32::from(cabac.bin(ctx)) << place;
+                // Mostly many in a row have the same context: all of them where both neighbours hold
+                // something, and two stretches of the common scan where neither does.
+                let run = |cabac: &mut Cabac, ctx: &mut Contexts, places: Range<usize>, near: usize| {
+                    let many = places.len() as u32;
+                    cabac.bins(&mut ctx[base + near], many) << places.start
+                };
+                match (right | below << 1, scan) {
+                    _ if apart => set |= run(&mut cabac, ctx, 1..from, 0),
+                    (3, _) if log2 > 2 => set |= run(&mut cabac, ctx, 1..from, 2),
+                    (0, 0) if log2 > 2 => {
+                        if from > 6 {
+                            set |= run(&mut cabac, ctx, 6..from, 0);
+                        }
+                        set |= run(&mut cabac, ctx, 1..from.min(6), 1);
+                    }
+                    _ => {
+                        for place in (1..from).rev() {
+                            let ctx = &mut ctx[base + usize::from(near[place & 15])];
+                            set |= u32::from(cabac.bin(ctx)) << place;
+                        }
+                    }
                 }
                 if told && set == 0 {
                     set = 1;
@@ -365,31 +385,27 @@ impl<K: Kind> Maker<'_, K> {
                 continue;
             }
 
-            // The levels, from the last place to the first.
+            // The levels, from the last place to the first: which of the first eight are above one (the
+            // first in the highest bit), and whether the first of those is above two.
             let count = set.count_ones() as usize;
-            let mut level = [1i32; 16];
             let group = usize::from(i > 0 && c == 0) * 2 + usize::from(greater == 0);
-            greater = 1;
-            let mut first_above = usize::MAX;
-            let mut escapes = count > 8;
             let one = GT1 + chroma * 16 + group * 4;
-            for (k, level) in level[..count.min(8)].iter_mut().enumerate() {
+            let flags = count.min(8) as u32;
+            let mut above = 0u32;
+            greater = 1;
+            for k in 0..flags {
                 if cabac.bin(&mut ctx[one + greater]) {
-                    *level = 2;
+                    // From here on all have the first context.
+                    let rest = flags - k - 1;
+                    above = (1 << rest | cabac.bins(&mut ctx[one], rest)) << (32 - flags);
                     greater = 0;
-                    if first_above == usize::MAX {
-                        first_above = k;
-                    } else {
-                        escapes = true;
-                    }
-                } else if greater > 0 && greater < 3 {
-                    greater += 1;
+                    break;
                 }
+                greater = (greater + 1).min(3);
             }
-            if first_above != usize::MAX && cabac.bin(&mut ctx[GT2 + chroma * 4 + group]) {
-                level[first_above & 15] = 3;
-                escapes = true;
-            }
+            let first_above = above.leading_zeros() as usize;
+            let above_two = above != 0 && cabac.bin(&mut ctx[GT2 + chroma * 4 + group]);
+            let escapes = count > 8 || above_two || above.count_ones() > 1;
             let (highest, lowest) = (31 - set.leading_zeros(), set.trailing_zeros());
             let hidden = hides && highest - lowest > 3;
             if aligned && escapes {
@@ -401,13 +417,14 @@ impl<K: Kind> Maker<'_, K> {
             let mut rice = if adapts { u32::from(rices[kind]) / 4 } else { 0 };
             let mut first_beyond = adapts;
             let mut sum = 0;
-            for (k, level) in level[..count].iter().enumerate() {
-                let mut v = *level;
-                let most = match k {
-                    8.. => 1,
-                    _ if k == first_above => 3,
-                    _ => 2,
-                };
+            for k in 0..count {
+                let mut v = 1 + (above >> 31) as i32;
+                above <<= 1;
+                let mut most = if k < 8 { 2 } else { 1 };
+                if k == first_above {
+                    v += i32::from(above_two);
+                    most = 3;
+                }
                 if v == most {
                     let beyond = if limited {
                         level_beyond_limited(&mut cabac, rice, range)

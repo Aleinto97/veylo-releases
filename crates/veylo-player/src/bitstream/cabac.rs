@@ -59,41 +59,67 @@ const TRANS_LPS: [u8; 64] = [
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-/// What follows from a state, by two bits of the range or by which symbol it was: all of it side by
-/// side, for each bin needs it.
+/// What follows from a state: all of it is fetched at once, before the range is known, for each bin
+/// needs it.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct State {
-    /// The range of the less probable symbol.
-    less: [u8; 4],
-    /// The same made 9 bits wide again, and above those by how many bits it was moved for that.
-    after: [u16; 4],
-    /// The next state after the more probable symbol, and after the less probable one.
-    next: [u8; 2],
+    /// By two bits of the range: that of the less probable symbol made 9 bits wide again, and above
+    /// those by how many bits it was moved for that; 16 bits of each.
+    after: u64,
+    /// The same range as it is; 8 bits of each.
+    less: u32,
+    /// The next state after the more probable symbol, and above it that after the less probable one.
+    next: u16,
+}
+impl State {
+    /// The range of the less probable symbol by the range there is, and what `after` says of it.
+    #[inline(always)]
+    fn for_range(&self, range: u32) -> (u32, u32) {
+        let step = range >> 3 & 0x18;
+        #[cfg(target_pointer_width = "64")]
+        let after = (self.after >> (2 * step)) as u32;
+        #[cfg(not(target_pointer_width = "64"))]
+        let after = {
+            let [low, high] = [self.after as u32, (self.after >> 32) as u32];
+            either(step & 0x10 != 0, high, low) >> (2 * step & 31)
+        };
+        (self.less >> step & 0xff, after & 0xffff)
+    }
+    /// One of two.
+    #[inline(always)]
+    fn either(which: bool, one: &Self, other: &Self) -> Self {
+        Self {
+            after: either(which, one.after, other.after),
+            less: either(which, one.less, other.less),
+            next: either(which, one.next, other.next),
+        }
+    }
 }
 /// (Those from 128 on do not exist: with them no number of 8 bits lies outside.)
 static STATES: [State; 256] = {
     const NONE: State = State {
-        less: [0; 4],
-        after: [0; 4],
-        next: [0; 2],
+        after: 0,
+        less: 0,
+        next: 0,
     };
     let mut states = [NONE; 256];
     let mut s = 0;
     while s < 128 {
-        let (state, symbol) = (s >> 1, (s & 1) as u8);
+        let (state, symbol) = (s >> 1, (s & 1) as u16);
         let it = &mut states[s];
-        it.less = LPS[state];
         let mut i = 0;
         while i < 4 {
             let range = LPS[state][i] as u16;
             let shift = range.leading_zeros() as u16 - 7;
-            it.after[i] = (shift << 9) | (range << shift);
+            it.less |= (range as u32) << (8 * i);
+            it.after |= (((shift << 9) | (range << shift)) as u64) << (16 * i);
             i += 1;
         }
         let more = if state < 62 { state + 1 } else { state };
         let turned = if state == 0 { 1 - symbol } else { symbol };
-        it.next = [(more as u8) << 1 | symbol, TRANS_LPS[state] << 1 | turned];
+        let less = (TRANS_LPS[state] as u16) << 1 | turned;
+        it.next = less << 8 | (more as u16) << 1 | symbol;
         s += 1;
     }
     states
@@ -153,26 +179,49 @@ impl<'a> Cabac<'a> {
         self.pos > self.data.len() + 8
     }
 
+    /// Whether the next symbol is the less probable one of a state.
     #[inline(always)]
-    pub fn bin(&mut self, ctx: &mut u8) -> bool {
+    fn is_less(&mut self, state: &State) -> bool {
         if self.bits < LOW {
             self.refill();
         }
-        let state = &STATES[usize::from(*ctx)];
-        let step = ((self.range >> 6) & 3) as usize;
-        let mps = self.range - u32::from(state.less[step]);
-        let scaled = Word::from(mps) << self.bits;
         // Without a branch: which of the two it is cannot be guessed, by the processor either. What
         // the range becomes is worked out for both meanwhile, for the next one waits for it.
+        let (range_of_less, after) = state.for_range(self.range);
+        let mps = self.range - range_of_less;
+        let scaled = Word::from(mps) << self.bits;
         let less = self.value >= scaled;
-        let after = u32::from(state.after[step]);
         let short = u32::from(mps < 256);
         self.value -= either(less, scaled, 0);
         self.range = either(less, after & 511, mps << short);
         self.bits -= either(less, after >> 9, short) as i32;
+        less
+    }
+    #[inline(always)]
+    pub fn bin(&mut self, ctx: &mut u8) -> bool {
+        let state = &STATES[usize::from(*ctx)];
+        let less = self.is_less(state);
         let likely = *ctx & 1 == 1;
-        *ctx = state.next[usize::from(less)];
+        *ctx = (state.next >> (u32::from(less) << 3)) as u8;
         likely != less
+    }
+    /// `many` bins of one context, 32 at most, the first one in the highest place. (What follows from
+    /// either of its next states is fetched while the bin is worked out, so none waits for it.)
+    #[inline(always)]
+    pub fn bins(&mut self, ctx: &mut u8, many: u32) -> u32 {
+        let mut now = u16::from(*ctx);
+        let mut state = STATES[usize::from(*ctx)];
+        let mut out = 0;
+        for _ in 0..many {
+            let [more, less] = state.next.to_le_bytes().map(|s| &STATES[usize::from(s)]);
+            let next = state.next;
+            let is_less = self.is_less(&state);
+            out = out << 1 | (u32::from(now & 1) ^ u32::from(is_less));
+            now = next >> (u32::from(is_less) << 3) & 0xff;
+            state = State::either(is_less, less, more);
+        }
+        *ctx = now as u8;
+        out
     }
 
     #[inline(always)]

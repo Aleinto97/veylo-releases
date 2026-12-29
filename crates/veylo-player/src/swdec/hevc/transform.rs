@@ -2,6 +2,7 @@
 //! columns at a time.
 
 use super::super::bands::Sample;
+use super::super::lanes::{turned, I16x8, I32x4};
 use super::tables::{ODD16, ODD32, ODD8};
 
 /// What coefficients, what they add to the picture and predictions under way are kept in: 16 bits, or
@@ -14,7 +15,6 @@ pub(super) trait Wide: Copy + Default + PartialEq + Send + Sync + 'static {
     fn get(self) -> i32;
     fn times(self, by: i16) -> Self::Sum;
     fn plus(a: Self::Sum, b: Self::Sum) -> Self::Sum;
-    fn minus(a: Self::Sum, b: Self::Sum) -> Self::Sum;
     /// A sum divided by `2^down`, rounded, and cut off below `-most` - 1 and above `most`.
     fn round(v: Self::Sum, down: u32, most: i32) -> Self;
     /// Added to a sample of up to `top`.
@@ -27,6 +27,9 @@ pub(super) trait Wide: Copy + Default + PartialEq + Send + Sync + 'static {
     fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self;
     /// The sum of two, each times a weight, and of `more`, divided by `2^down`.
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32;
+    /// The cosine transform of a block of `N` x `N`, of which only so many columns and rows are not
+    /// zero. `by`: what its last sums are divided by, as a power of two, and the largest coefficient.
+    fn turn_back<const N: usize>(c: &mut Block<Self>, size: (usize, usize), by: (u32, i32));
 }
 impl Wide for i16 {
     type Sum = i32;
@@ -45,10 +48,6 @@ impl Wide for i16 {
     #[inline(always)]
     fn plus(a: i32, b: i32) -> i32 {
         a.wrapping_add(b)
-    }
-    #[inline(always)]
-    fn minus(a: i32, b: i32) -> i32 {
-        a.wrapping_sub(b)
     }
     #[inline(always)]
     fn round(v: i32, down: u32, _: i32) -> Self {
@@ -101,6 +100,10 @@ impl Wide for i16 {
         let sum = sum.wrapping_add(i32::from(other) * i32::from(other_by as Self));
         sum.wrapping_add(more) >> down
     }
+    #[inline(always)]
+    fn turn_back<const N: usize>(c: &mut Block<Self>, size: (usize, usize), by: (u32, i32)) {
+        eight_at_once::<N>(c, size, by.0);
+    }
 }
 impl Wide for i32 {
     type Sum = i64;
@@ -119,10 +122,6 @@ impl Wide for i32 {
     #[inline(always)]
     fn plus(a: i64, b: i64) -> i64 {
         a.wrapping_add(b)
-    }
-    #[inline(always)]
-    fn minus(a: i64, b: i64) -> i64 {
-        a.wrapping_sub(b)
     }
     #[inline(always)]
     fn round(v: i64, down: u32, most: i32) -> Self {
@@ -159,6 +158,10 @@ impl Wide for i32 {
         let sum = i64::from(self) * i64::from(by) + i64::from(other) * i64::from(other_by);
         ((sum + i64::from(more)) >> down) as i32
     }
+    #[inline(always)]
+    fn turn_back<const N: usize>(c: &mut Block<Self>, size: (usize, usize), by: (u32, i32)) {
+        by_the_book::<Self, N>(c, size, by);
+    }
 }
 
 /// What a block adds may be any number: only coefficients have a largest one.
@@ -166,206 +169,215 @@ const ANY: i32 = 1 << 30;
 
 /// Coefficients of up to 32 x 32, row by row, as many to a row as the block has.
 pub(super) type Block<T> = [T; 1024];
-/// `L` places side by side.
-type Lanes<V, const L: usize> = [V; L];
-
-#[inline(always)]
-fn each<A: Copy, B: Copy, V: Copy + Default, const L: usize>(
-    a: &Lanes<A, L>,
-    b: &Lanes<B, L>,
-    of: impl Fn(A, B) -> V,
-) -> Lanes<V, L> {
-    let mut out = [V::default(); L];
-    for i in 0..L {
-        out[i] = of(a[i], b[i]);
-    }
-    out
-}
-/// Adds `line` times `by`.
-#[inline(always)]
-fn add_times<T: Wide, const L: usize>(sum: &mut Lanes<T::Sum, L>, line: &Lanes<T, L>, by: i16) {
-    for i in 0..L {
-        sum[i] = T::plus(sum[i], line[i].times(by));
+/// What each coefficient of a transform of `N` places weighs at each of them (8-317).
+const fn weight(n: usize, k: usize, place: usize) -> i16 {
+    // The rows of the smaller ones are every other one of the next larger, and the second half of
+    // each is the first one back to front, with the other sign for the odd ones.
+    let (place, sign) = match place < n / 2 {
+        true => (place, 1),
+        false => (n - 1 - place, if k % 2 == 1 { -1 } else { 1 }),
+    };
+    sign * match (n, k % 2) {
+        (_, _) if k == 0 => 64,
+        (32, 1) => ODD32[k / 2][place],
+        (16, 1) => ODD16[k / 2][place],
+        (8, 1) => ODD8[k / 2][place],
+        (4, 1) => [[83, 36], [36, -83]][k / 2][place],
+        (2, _) => 64,
+        _ => weight(n / 2, k / 2, place),
     }
 }
-
-/// One dimension of the transform of `N` places, for `L` of them side by side. Of `c` only the first
-/// `there` lines are not zero.
-trait Turn<T: Wide, const N: usize> {
-    fn turn<const L: usize>(c: &[Lanes<T, L>; N], there: usize) -> [Lanes<T::Sum, L>; N];
-}
-struct Cosine;
-
-/// What the even lines and the odd ones come to are added for the first half and subtracted for the
-/// second one, back to front.
-macro_rules! butterflies {
-    ($n:literal, $half:literal, $even:expr, $odd:expr) => {{
-        let (even, odd) = ($even, $odd);
-        let mut out = [[T::Sum::default(); L]; $n];
-        for i in 0..$half {
-            out[i] = each(&even[i], &odd[i], T::plus);
-            out[$n - 1 - i] = each(&even[i], &odd[i], T::minus);
-        }
-        out
-    }};
-}
-/// Every other line, from the first.
-macro_rules! even_lines {
-    ($c:ident, $half:literal) => {{
-        let mut even = [[T::default(); L]; $half];
-        for i in 0..$half {
-            even[i] = $c[2 * i];
-        }
-        even
-    }};
-}
-/// The sums of the odd lines.
-macro_rules! odd_lines {
-    ($c:ident, $there:ident, $half:literal, $table:ident) => {{
-        let mut odd = [[T::Sum::default(); L]; $half];
-        for (i, by) in $table.iter().enumerate() {
-            if 2 * i + 1 >= $there {
-                break;
-            }
-            for (odd, by) in odd.iter_mut().zip(by) {
-                add_times::<T, L>(odd, &$c[2 * i + 1], *by);
-            }
-        }
-        odd
-    }};
-}
-impl<T: Wide> Turn<T, 4> for Cosine {
-    #[inline(always)]
-    fn turn<const L: usize>(c: &[Lanes<T, L>; 4], _: usize) -> [Lanes<T::Sum, L>; 4] {
-        let two = |a: usize, b: usize, by: [i16; 2]| {
-            each(&c[a], &c[b], |a: T, b: T| T::plus(a.times(by[0]), b.times(by[1])))
-        };
-        let even = [two(0, 2, [64, 64]), two(0, 2, [64, -64])];
-        let odd = [two(1, 3, [83, 36]), two(1, 3, [36, -83])];
-        butterflies!(4, 2, even, odd)
-    }
-}
-impl<T: Wide> Turn<T, 8> for Cosine {
-    #[inline(always)]
-    fn turn<const L: usize>(c: &[Lanes<T, L>; 8], there: usize) -> [Lanes<T::Sum, L>; 8] {
-        let even = <Self as Turn<T, 4>>::turn(&even_lines!(c, 4), there.div_ceil(2));
-        butterflies!(8, 4, even, odd_lines!(c, there, 4, ODD8))
-    }
-}
-impl<T: Wide> Turn<T, 16> for Cosine {
-    #[inline(always)]
-    fn turn<const L: usize>(c: &[Lanes<T, L>; 16], there: usize) -> [Lanes<T::Sum, L>; 16] {
-        let even = <Self as Turn<T, 8>>::turn(&even_lines!(c, 8), there.div_ceil(2));
-        butterflies!(16, 8, even, odd_lines!(c, there, 8, ODD16))
-    }
-}
-impl<T: Wide> Turn<T, 32> for Cosine {
-    #[inline(always)]
-    fn turn<const L: usize>(c: &[Lanes<T, L>; 32], there: usize) -> [Lanes<T::Sum, L>; 32] {
-        let even = <Self as Turn<T, 16>>::turn(&even_lines!(c, 16), there.div_ceil(2));
-        butterflies!(32, 16, even, odd_lines!(c, there, 16, ODD32))
-    }
-}
-/// The sine transform of luma of 4 x 4 in an intra block.
-struct Sine;
-impl<T: Wide> Turn<T, 4> for Sine {
-    #[inline(always)]
-    fn turn<const L: usize>(c: &[Lanes<T, L>; 4], _: usize) -> [Lanes<T::Sum, L>; 4] {
-        const M: [[i16; 4]; 4] = [
-            [29, 55, 74, 84],
-            [74, 74, 0, -74],
-            [84, -29, -74, 55],
-            [55, -84, 74, -29],
-        ];
-        let mut out = [[T::Sum::default(); L]; 4];
-        for (line, by) in c.iter().zip(M) {
-            for (out, by) in out.iter_mut().zip(by) {
-                add_times::<T, L>(out, line, by);
-            }
-        }
-        out
-    }
-}
-
-/// Rows for columns.
-#[inline(always)]
-pub(super) fn sideways<T: Copy + Default, const L: usize>(c: &[[T; L]; L]) -> [[T; L]; L] {
-    let mut out = *c;
-    // The first half and the second one mixed, one by one, as often as the side can be halved.
-    let mut half = 1;
-    while half < L {
-        let all = out;
-        let (one, two) = all.as_flattened().split_at(L * L / 2);
-        let both = one.iter().zip(two);
-        for (out, (one, two)) in out.as_flattened_mut().chunks_exact_mut(2).zip(both) {
-            out[0] = *one;
-            out[1] = *two;
-        }
-        half *= 2;
-    }
-    out
-}
-
-/// One dimension: down the first `columns` columns of `from`, of whose rows the first `rows` are not
-/// zero. What comes out lies on its side in `to`.
-#[inline(always)]
-fn dimension<T: Wide, W: Turn<T, N>, const N: usize, const L: usize>(
-    from: &[T],
-    to: &mut [T],
-    (columns, rows): (usize, usize),
-    (down, most): (u32, i32),
-) {
-    let (from, _) = from.as_chunks::<N>();
-    for x in (0..columns).step_by(L) {
-        let mut c = [[T::default(); L]; N];
-        for (c, row) in c.iter_mut().zip(&from[..rows]) {
-            c.copy_from_slice(&row[x..x + L]);
-        }
-        let sums = W::turn(&c, rows);
-        for (y, sums) in sums.as_chunks::<L>().0.iter().enumerate() {
-            let mut tile = [[T::default(); L]; L];
-            for (tile, sum) in tile.iter_mut().zip(sums) {
-                for i in 0..L {
-                    tile[i] = T::round(sum[i], down, most);
-                }
-            }
-            for (i, line) in sideways(&tile).iter().enumerate() {
-                to[(x + i) * N + y * L..][..L].copy_from_slice(line);
-            }
-        }
-    }
-}
-/// What the coefficients in `c` add to the picture, in their place. Only the first `columns` columns
-/// and `rows` rows of them are not zero (both multiples of 4).
-#[inline(never)]
-fn both<T: Wide, W: Turn<T, N>, const N: usize, const L: usize>(
+/// The same with sums as wide as need be, every product by itself: only streams that ask for more
+/// precision than any film has take this way.
+fn by_the_book<T: Wide, const N: usize>(
     c: &mut Block<T>,
     (columns, rows): (usize, usize),
     (down, most): (u32, i32),
 ) {
     let mut turned = [[T::default(); N]; N];
-    let turned = turned.as_flattened_mut();
-    dimension::<T, W, N, L>(c, turned, (columns, rows), (7, most));
-    dimension::<T, W, N, L>(turned, c, (N, columns.next_multiple_of(L)), (down, ANY));
+    let sum = |line: &dyn Fn(usize) -> T, many: usize, place: usize| {
+        (0..many).fold(T::Sum::default(), |sum, k| {
+            T::plus(sum, line(k).times(weight(N, k, place)))
+        })
+    };
+    for x in 0..columns.min(N) {
+        for (y, out) in turned[x].iter_mut().enumerate() {
+            *out = T::round(sum(&|k| c[k * N + x], rows.min(N), y), 7, most);
+        }
+    }
+    for y in 0..N {
+        for x in 0..N {
+            c[y * N + x] = T::round(sum(&|k| turned[k][y], columns.min(N), x), down, ANY);
+        }
+    }
 }
 
-/// Whose coefficients it takes: `down` is by how much the last sums are divided, and `most` the
-/// largest coefficient.
+/// Eight sums of 32 bits.
+type Sums = [I32x4; 2];
+#[inline(always)]
+fn plus(a: Sums, b: Sums) -> Sums {
+    [a[0].add(b[0]), a[1].add(b[1])]
+}
+#[inline(always)]
+fn minus(a: Sums, b: Sums) -> Sums {
+    [a[0].sub(b[0]), a[1].sub(b[1])]
+}
+/// The sums of the odd lines for the first `H` places: line `k` of them is `c[(2 * k + 1) * apart]`,
+/// and only the first `many` are not zero.
+#[inline(always)]
+fn odd_sums<const H: usize>(
+    c: &[I16x8; 32],
+    apart: usize,
+    many: usize,
+    table: &[[i16; H]; H],
+) -> [Sums; H] {
+    let mut out = [[I32x4::all(0); 2]; H];
+    for (place, out) in out.iter_mut().enumerate() {
+        for k in (0..many.min(H)).step_by(2) {
+            let (one, two) = (c[(2 * k + 1) * apart & 31], c[(2 * k + 3) * apart & 31]);
+            *out = plus(*out, one.products(two, [table[k][place], table[k + 1][place]]));
+        }
+    }
+    out
+}
+/// What the even lines come to for the first half of the places, and the odd ones, make all of them.
+macro_rules! both_halves {
+    ($even:expr, $odd:expr, $n:literal, $half:literal) => {{
+        let (even, odd) = ($even, $odd);
+        let mut out = [[I32x4::all(0); 2]; $n];
+        for i in 0..$half {
+            out[i] = plus(even[i], odd[i]);
+            out[$n - 1 - i] = minus(even[i], odd[i]);
+        }
+        out
+    }};
+}
+#[inline(always)]
+fn sums_of_4(c: &[I16x8; 32], apart: usize) -> [Sums; 4] {
+    let two = |a: usize, b: usize, by: [i16; 2]| c[a * apart & 31].products(c[b * apart & 31], by);
+    let even = [two(0, 2, [64, 64]), two(0, 2, [64, -64])];
+    let odd = [two(1, 3, [83, 36]), two(1, 3, [36, -83])];
+    both_halves!(even, odd, 4, 2)
+}
+/// (`there`: how many of the lines are not zero.)
+#[inline(always)]
+fn sums_of_8(c: &[I16x8; 32], apart: usize, there: usize) -> [Sums; 8] {
+    let odd = odd_sums(c, apart, there / 2, &ODD8);
+    both_halves!(sums_of_4(c, 2 * apart), odd, 8, 4)
+}
+#[inline(always)]
+fn sums_of_16(c: &[I16x8; 32], apart: usize, there: usize) -> [Sums; 16] {
+    let odd = odd_sums(c, apart, there / 2, &ODD16);
+    both_halves!(sums_of_8(c, 2 * apart, there.div_ceil(2)), odd, 16, 8)
+}
+#[inline(always)]
+fn sums_of_32(c: &[I16x8; 32], there: usize) -> [Sums; 32] {
+    let odd = odd_sums(c, 1, there / 2, &ODD32);
+    both_halves!(sums_of_16(c, 2, there.div_ceil(2)), odd, 32, 16)
+}
+
+/// One dimension: down the first `columns` columns of `from`, of whose rows the first `rows` are not
+/// zero (both multiples of 4). What comes out lies on its side in `to`.
+#[inline(always)]
+fn dimension<const N: usize>(
+    from: &[i16],
+    to: &mut [i16],
+    (columns, rows): (usize, usize),
+    down: u32,
+) {
+    let (from, _) = from.as_chunks::<N>();
+    let half = I32x4::all(1 << (down - 1));
+    for x in (0..columns).step_by(8) {
+        let mut c = [I16x8::all(0); 32];
+        for (c, row) in c.iter_mut().zip(&from[..rows]) {
+            if let Some(line) = row[x..].first_chunk() {
+                *c = I16x8::of(*line);
+            }
+        }
+        let settle = |sums: &Sums| {
+            let [low, high] = sums.map(|sum| sum.add(half).down(down));
+            low.narrow(high)
+        };
+        let mut put = |sums: &[Sums]| {
+            for (i, sums) in sums.as_chunks::<8>().0.iter().enumerate() {
+                let mut tile = [I16x8::all(0); 8];
+                for (tile, sums) in tile.iter_mut().zip(sums) {
+                    *tile = settle(sums);
+                }
+                for (k, line) in turned(tile).into_iter().enumerate() {
+                    if let Some(to) = to[(x + k) * N + i * 8..].first_chunk_mut() {
+                        *to = line.get();
+                    }
+                }
+            }
+        };
+        match N {
+            8 => put(&sums_of_8(&c, 1, rows)),
+            16 => put(&sums_of_16(&c, 1, rows)),
+            _ => put(&sums_of_32(&c, rows)),
+        }
+    }
+}
+/// Two dimensions of 8 places or more.
+#[inline(never)]
+fn eight_at_once<const N: usize>(c: &mut Block<i16>, (columns, rows): (usize, usize), down: u32) {
+    let mut turned = [[0; N]; N];
+    let turned = turned.as_flattened_mut();
+    dimension::<N>(c, turned, (columns, rows), 7);
+    dimension::<N>(turned, c, (N, columns.next_multiple_of(8)), down);
+}
+
+/// The two transforms of 4 x 4: `M` has a row for each coefficient.
+#[inline(always)]
+fn four<T: Wide>(c: &mut Block<T>, m: &[[i16; 4]; 4], (down, most): (u32, i32)) {
+    let pass = |c: &[T; 16], down: u32, most: i32| -> [T; 16] {
+        let mut sums = [T::Sum::default(); 16];
+        for (k, by) in m.iter().enumerate() {
+            for place in 0..4 {
+                for i in 0..4 {
+                    let more = c[k * 4 + i].times(by[place]);
+                    sums[i * 4 + place] = T::plus(sums[i * 4 + place], more);
+                }
+            }
+        }
+        sums.map(|sum| T::round(sum, down, most))
+    };
+    if let Some(c) = c.first_chunk_mut::<16>() {
+        *c = pass(&pass(c, 7, most), down, ANY);
+    }
+}
+
+/// What the coefficients in `c` add to the picture, in their place. Only the first `columns` columns
+/// and `rows` rows of them are not zero. `down` is by how much the last sums are divided, and `most`
+/// the largest coefficient.
 pub(super) fn inverse_cosine<T: Wide>(
     c: &mut Block<T>,
     log2: u32,
     (columns, rows): (usize, usize),
     by: (u32, i32),
 ) {
+    const M: [[i16; 4]; 4] = [
+        [64, 64, 64, 64],
+        [83, 36, -36, -83],
+        [64, -64, -64, 64],
+        [36, -83, 83, -36],
+    ];
     match log2 {
-        2 => both::<T, Cosine, 4, 4>(c, (4, 4), by),
-        3 => both::<T, Cosine, 8, 8>(c, (8, rows), by),
-        4 => both::<T, Cosine, 16, 8>(c, (columns, rows), by),
-        _ => both::<T, Cosine, 32, 8>(c, (columns, rows), by),
+        2 => four(c, &M, by),
+        3 => T::turn_back::<8>(c, (columns, rows), by),
+        4 => T::turn_back::<16>(c, (columns, rows), by),
+        _ => T::turn_back::<32>(c, (columns, rows), by),
     }
 }
+/// The sine transform of luma of 4 x 4 in an intra block.
 pub(super) fn inverse_sine<T: Wide>(c: &mut Block<T>, by: (u32, i32)) {
-    both::<T, Sine, 4, 4>(c, (4, 4), by);
+    const M: [[i16; 4]; 4] = [
+        [29, 55, 74, 84],
+        [74, 74, 0, -74],
+        [84, -29, -74, 55],
+        [55, -84, 74, -29],
+    ];
+    four(c, &M, by);
 }
 /// The same where there is only the first coefficient: it adds as much everywhere.
 pub(super) fn only_first<T: Wide>(v: T, (down, most): (u32, i32)) -> T {
@@ -424,7 +436,7 @@ mod tests {
     use crate::robust::Rng;
 
     /// The transform as the standard writes it, a sum over the whole matrix.
-    fn by_the_book(c: &[i32], n: usize, down: u32) -> Vec<i32> {
+    fn from_the_matrix(c: &[i32], n: usize, down: u32) -> Vec<i32> {
         const COS: [i32; 33] = [
             64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46,
             43, 38, 36, 31, 25, 22, 18, 13, 9, 4, 0,
@@ -466,7 +478,7 @@ mod tests {
                         }
                     }
                     let as_is: Vec<i32> = c[..n * n].iter().map(|v| v.get()).collect();
-                    let want = by_the_book(&as_is, n, 10);
+                    let want = from_the_matrix(&as_is, n, 10);
                     inverse_cosine(&mut c, log2, (columns, rows), (10, 32767));
                     let made: Vec<i32> = c[..n * n].iter().map(|v| v.get()).collect();
                     assert_eq!(made, want, "{n} with {columns} x {rows}");
@@ -484,13 +496,5 @@ mod tests {
             check::<i16>(&mut rng);
             check::<i32>(&mut rng);
         }
-    }
-
-    #[test]
-    fn what_is_turned_twice_is_as_before() {
-        let c: [[u16; 8]; 8] = std::array::from_fn(|y| std::array::from_fn(|x| (y * 8 + x) as u16));
-        let turned = sideways(&c);
-        assert!((0..64).all(|i| turned[i % 8][i / 8] == c[i / 8][i % 8]));
-        assert_eq!(sideways(&turned), c);
     }
 }
