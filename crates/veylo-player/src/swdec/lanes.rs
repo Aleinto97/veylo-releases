@@ -410,15 +410,11 @@ impl U8x16 {
         Self(imp::choose_8(self.0, one.0, other.0))
     }
 }
-/// Asks the memory for what lies there, for somebody who comes to it a little later.
+/// Asks the memory for what lies there, for somebody who comes to it a little later. (On PCs: others
+/// foresee by themselves what is wanted.)
 #[inline(always)]
 pub(super) fn fetch<T>(from: &T) {
-    // SAFETY: nothing is read; where the address leads makes no difference.
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) from, options(nostack, readonly, preserves_flags));
-    }
-    // SAFETY: as above.
+    // SAFETY: nothing is read, and where the address leads makes no difference.
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
