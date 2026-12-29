@@ -139,6 +139,11 @@ impl I16x8 {
     pub fn down<const N: i32>(self) -> Self {
         Self(imp::down::<N>(self.0))
     }
+    /// The same of numbers without a sign.
+    #[inline(always)]
+    pub fn down_unsigned<const N: i32>(self) -> Self {
+        Self(imp::down_unsigned::<N>(self.0))
+    }
     /// Not below the first and not above the second.
     #[inline(always)]
     pub fn within(self, low: Self, high: Self) -> Self {
@@ -240,6 +245,11 @@ impl U8x16 {
         /// As bytes with a sign; what does not fit is the nearest that does.
         add_signed,
         sub_signed,
+        /// With a sign or without one; what does not fit is lost at the top.
+        add_8,
+        sub_8,
+        /// Half the sum of two with a sign, rounded down.
+        half_sum,
     }
     /// Bytes without a sign as such with one, by their distance from 128, and back.
     #[inline(always)]
@@ -454,6 +464,10 @@ mod imp {
             vreinterpretq_u8_s8(vqaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
         sub_signed(a: U8x16, b: U8x16) -> U8x16 =
             vreinterpretq_u8_s8(vqsubq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+        add_8(a: U8x16, b: U8x16) -> U8x16 = vaddq_u8(a, b);
+        sub_8(a: U8x16, b: U8x16) -> U8x16 = vsubq_u8(a, b);
+        half_sum(a: U8x16, b: U8x16) -> U8x16 =
+            vreinterpretq_u8_s8(vhaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
         around_half(v: U8x16) -> U8x16 = veorq_u8(v, vdupq_n_u8(128));
         half_8(v: U8x16) -> U8x16 = vshrq_n_u8::<1>(v);
         down_signed<const N>(v: U8x16) -> U8x16 =
@@ -486,6 +500,8 @@ mod imp {
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
+        down_unsigned<const N>(v: I16x8) -> I16x8 =
+            vreinterpretq_s16_u16(vshrq_n_u16::<N>(vreinterpretq_u16_s16(v)));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             vbslq_s16(vreinterpretq_u16_s16(which), a, b);
         mix_low(a: I16x8, b: I16x8) -> I16x8 = vzip1q_s16(a, b);
@@ -584,12 +600,23 @@ mod imp {
         // Bytes less 128 are signed ones, and so 16 bits hold their sums: that is 128 less, too.
         weighed(v: [u8; 16]) -> Weighed =
             vreinterpretq_s8_u8(veorq_u8(transmute::<[u8; 16], uint8x16_t>(v), vdupq_n_u8(128)));
+        // (Written out: from `vmlal_high_s8` the compiler makes this only when it has no choice, and
+        // elsewhere takes the halves apart, for which there are not registers enough.)
+        add_products_high(sum: int16x8_t, a: Weighed, b: Weighed) -> int16x8_t = {
+            let mut sum = sum;
+            std::arch::asm!(
+                "smlal2 {sum:v}.8h, {a:v}.16b, {b:v}.16b",
+                sum = inout(vreg) sum, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            sum
+        };
         tapped(v: [Weighed; 8], by: Taps) -> [u8; 16] = {
             let mut low = vmull_s8(vget_low_s8(v[0]), vget_low_s8(by[0]));
-            let mut high = vmull_high_s8(v[0], by[0]);
+            let mut high = add_products_high(vdupq_n_s16(0), v[0], by[0]);
             for i in 1..8 {
                 low = vmlal_s8(low, vget_low_s8(v[i]), vget_low_s8(by[i]));
-                high = vmlal_high_s8(high, v[i], by[i]);
+                high = add_products_high(high, v[i], by[i]);
             }
             let sum = vqrshrn_high_n_s16::<7>(vqrshrn_n_s16::<7>(low), high);
             transmute::<uint8x16_t, [u8; 16]>(veorq_u8(vreinterpretq_u8_s8(sum), vdupq_n_u8(128)))
@@ -663,6 +690,14 @@ mod imp {
         mix_high_8(a: U8x16, b: U8x16) -> U8x16 = _mm_unpackhi_epi8(a, b);
         add_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_adds_epi8(a, b);
         sub_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_subs_epi8(a, b);
+        add_8(a: U8x16, b: U8x16) -> U8x16 = _mm_add_epi8(a, b);
+        sub_8(a: U8x16, b: U8x16) -> U8x16 = _mm_sub_epi8(a, b);
+        half_sum(a: U8x16, b: U8x16) -> U8x16 = {
+            // (There is only the mean of bytes without a sign, rounded up.)
+            let (a, b) = (around_half(a), around_half(b));
+            let odd = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1));
+            around_half(_mm_sub_epi8(_mm_avg_epu8(a, b), odd))
+        };
         around_half(v: U8x16) -> U8x16 = _mm_xor_si128(v, _mm_set1_epi8(-128));
         half_8(v: U8x16) -> U8x16 = _mm_and_si128(_mm_srli_epi16::<1>(v), _mm_set1_epi8(127));
         down_signed<const N>(v: U8x16) -> U8x16 = {
@@ -699,6 +734,7 @@ mod imp {
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
+        down_unsigned<const N>(v: I16x8) -> I16x8 = _mm_srli_epi16::<N>(v);
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             _mm_or_si128(_mm_and_si128(which, a), _mm_andnot_si128(which, b));
         mix_low(a: I16x8, b: I16x8) -> I16x8 = _mm_unpacklo_epi16(a, b);
@@ -984,6 +1020,10 @@ mod plain {
             std::array::from_fn(|i| if i % 2 == 0 { a[8 + i / 2] } else { b[8 + i / 2] });
         add_signed(a: U8x16, b: U8x16) -> U8x16 = signed(a, b, i8::saturating_add);
         sub_signed(a: U8x16, b: U8x16) -> U8x16 = signed(a, b, i8::saturating_sub);
+        add_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::wrapping_add);
+        sub_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::wrapping_sub);
+        half_sum(a: U8x16, b: U8x16) -> U8x16 =
+            signed(a, b, |a, b| ((i16::from(a) + i16::from(b)) >> 1) as i8);
         around_half(v: U8x16) -> U8x16 = v.map(|v| v ^ 128);
         half_8(v: U8x16) -> U8x16 = v.map(|v| v >> 1);
         any_8(v: U8x16) -> bool = v.iter().fold(0, |any, v| any | v) != 0;
@@ -1057,6 +1097,10 @@ mod plain {
         v.map(|v| v >> N)
     }
     #[inline(always)]
+    pub(super) fn down_unsigned<const N: i32>(v: I16x8) -> I16x8 {
+        v.map(|v| (v as u16 >> N) as i16)
+    }
+    #[inline(always)]
     fn nearest(v: i32) -> i16 {
         v.clamp(-32768, 32767) as i16
     }
@@ -1101,6 +1145,8 @@ mod tests {
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
+            let unsigned = va.down_unsigned::<3>().get();
+            assert_eq!(unsigned, plain::down_unsigned::<3>(a));
             assert_eq!(va.bytes(), plain::bytes(a));
             assert_eq!(
                 I16x8::of_bytes(plain::bytes(a)).get(),
@@ -1179,7 +1225,7 @@ mod tests {
                 )+};
             }
             same! { apart max_8 add_most_8 up_to and_8 and_not mix_low_8 mix_high_8 }
-            same! { add_signed sub_signed }
+            same! { add_signed sub_signed add_8 sub_8 half_sum }
             assert_eq!(U8x16::all(a[0]).get(), plain::all_8(a[0]));
             let (one, other) = (plain::halves(a), plain::halves(b));
             let both = [&one[0], &other[1]];

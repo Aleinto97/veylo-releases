@@ -525,7 +525,9 @@ impl<S: Sample, N> Frame<S, N> {
             self.at_an_edge::<W>(c, (x, y), &mut own[..many * W]);
             return Lines {
                 first: &own[..many * W],
+                here: many,
                 bands: &[],
+                band: 0,
                 many,
                 stride: W,
                 c,
@@ -537,7 +539,9 @@ impl<S: Sample, N> Frame<S, N> {
         let at = y >> band;
         Lines {
             first: &self.bands[at].wait()[c][line * stride..],
+            here: (1 << band) - line,
             bands: &self.bands[at + 1..],
+            band: 1 << band,
             many,
             stride,
             c,
@@ -553,10 +557,12 @@ impl<S: Sample, N> Frame<S, N> {
 
 /// Some lines of a picture, one below the other.
 pub(super) struct Lines<'a, S> {
-    /// The first of them and those after it in the same band, from their beginning on; and the bands
-    /// with the others.
+    /// The first of them and those after it in the same band, from their beginning on, and how many
+    /// lines that are; and the bands with the others, each of so many.
     first: &'a [S],
+    here: usize,
     bands: &'a [OnceLock<Band<S>>],
+    band: usize,
     many: usize,
     stride: usize,
     /// The plane, and the first sample.
@@ -567,21 +573,20 @@ impl<'a, S: Sample> Lines<'a, S> {
     /// Hands them over one after the other, `W` samples of each.
     #[inline(always)]
     pub fn each<const W: usize>(&self, mut with: impl FnMut(&'a [S; W])) {
-        // (All lines of a band are as long: what is checked of one holds for all.)
-        let mut give = |lines: &'a [S], many: usize| {
-            for line in lines.chunks_exact(self.stride).take(many) {
+        let (mut lines, mut here, mut left) = (self.first, self.here, self.many);
+        let mut bands = self.bands.iter();
+        // (One loop for all bands: what is handed over is part of it, then, whatever it is made of.)
+        loop {
+            // (All lines of a band are as long: what is checked of one holds for all.)
+            for line in lines.chunks_exact(self.stride).take(left.min(here)) {
                 with(line[self.x..].first_chunk().expect("inside the picture"));
             }
-        };
-        give(self.first, self.many);
-        let mut left = self.many.saturating_sub(self.first.len() / self.stride);
-        for band in self.bands {
-            if left == 0 {
+            if left <= here {
                 return;
             }
-            let plane = &band.wait()[self.c];
-            give(plane, left);
-            left = left.saturating_sub(plane.len() / self.stride);
+            left -= here;
+            let Some(band) = bands.next() else { return };
+            (lines, here) = (&band.wait()[self.c], self.band);
         }
     }
 }

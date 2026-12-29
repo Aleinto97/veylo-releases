@@ -5,8 +5,11 @@
 //! may be written to, for nothing is there yet.
 
 use super::super::bands::{Frame, Sample};
-#[cfg(target_arch = "x86_64")]
-use super::super::kit::Avx2;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+use super::super::kit::Best;
 use super::super::kit::{Eights, Kit, Usual};
 use super::tables::FILTERS;
 
@@ -23,8 +26,11 @@ fn weights<S: Sample, K: Kit>(kit: K) -> Box<Weights<S, K>> {
 pub(super) struct Work<S: Sample> {
     room: Room<S>,
     usual: Box<Weights<S, Usual>>,
-    #[cfg(target_arch = "x86_64")]
-    wide: Option<(Avx2, Box<Weights<S, Avx2>>)>,
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
+    best: Option<(Best, Box<Weights<S, Best>>)>,
 }
 /// (What is in it is nobody's.)
 struct Room<S> {
@@ -40,8 +46,11 @@ impl<S: Sample> Default for Work<S> {
                 half: [S::default(); MOST * 64],
             },
             usual: weights::<S, Usual>(Usual),
-            #[cfg(target_arch = "x86_64")]
-            wide: Avx2::there().map(|kit| (kit, weights::<S, Avx2>(kit))),
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ))]
+            best: Best::there().map(|kit| (kit, weights::<S, Best>(kit))),
         }
     }
 }
@@ -127,10 +136,13 @@ impl<S: Sample> From<'_, S> {
         work: &mut Work<S>,
         to: &mut [To<S>],
     ) {
-        #[cfg(target_arch = "x86_64")]
-        if let Some((kit, weights)) = &work.wide {
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        if let Some((kit, weights)) = &work.best {
             // SAFETY: the processor has what the function is made for.
-            return unsafe { self.strip_wide::<W, L, E>(*kit, weights, x, &mut work.room, to) };
+            return unsafe { self.strip_best::<W, L, E>(*kit, weights, x, &mut work.room, to) };
         }
         self.strip_usual::<W, L, E>(&work.usual, x, &mut work.room, to);
     }
@@ -144,18 +156,22 @@ impl<S: Sample> From<'_, S> {
     ) {
         self.strip_with::<Usual, W, L, E>(Usual, weights, x, room, to);
     }
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
     #[inline(never)]
-    fn strip_wide<const W: usize, const L: usize, const E: usize>(
+    fn strip_best<const W: usize, const L: usize, const E: usize>(
         &self,
-        kit: Avx2,
-        weights: &Weights<S, Avx2>,
+        kit: Best,
+        weights: &Weights<S, Best>,
         x: usize,
         room: &mut Room<S>,
         to: &mut [To<S>],
     ) {
-        self.strip_with::<Avx2, W, L, E>(kit, weights, x, room, to);
+        self.strip_with::<Best, W, L, E>(kit, weights, x, room, to);
     }
     #[inline(always)]
     fn strip_with<K: Kit, const W: usize, const L: usize, const E: usize>(

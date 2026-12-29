@@ -105,6 +105,8 @@ pub(super) struct Smooth {
     /// How far neighbours may differ for an edge to be one of coding: next to each other, and across
     /// the edge; and from where on they are rough. (Of level 0 none may.) Each eight times.
     limits: [[[u8; 8]; 3]; 64],
+    /// The same for samples of more than 8 bits.
+    deep: Box<[[[i16; 8]; 3]; 64]>,
     depth: u32,
 }
 /// The lines of a plane that a row of blocks changes: its own, and the last ones of the row above.
@@ -130,7 +132,12 @@ impl Smooth {
             let limit = limit.max(1);
             *out = [limit, 2 * (level + 2) + limit, level >> 4].map(|v| [v; 8]);
         }
-        Self { limits, depth }
+        let deep = limits.map(|each| each.map(|limit| limit.map(|v| i16::from(v) << (depth - 8))));
+        Self {
+            limits,
+            deep: Box::new(deep),
+            depth,
+        }
     }
 
     /// Smooths a row of blocks of 64 x 64. `edges`: those of luma and those of chroma, for each of
@@ -223,7 +230,7 @@ impl Smooth {
             let [a, b, c, d, e, f, g, h] = near;
             (p, q) = ([d, c, b, a, a, a, a, a], [e, f, g, h, h, h, h, h]);
         }
-        match S::smooth(&mut p, &mut q, kinds, self) {
+        match smooth(&mut p, &mut q, kinds, self) {
             0 => {}
             1..=3 => put(
                 rows,
@@ -299,7 +306,7 @@ impl Smooth {
             for k in 0..far {
                 (p[k], q[k]) = (S::row(&above[k][i]), S::row(&below[k][i]));
             }
-            let changed = S::smooth(&mut p, &mut q, kinds, self);
+            let changed = smooth(&mut p, &mut q, kinds, self);
             for k in 0..changed {
                 (above[k][i], below[k][i]) = (S::out(p[k]), S::out(q[k]));
             }
@@ -323,23 +330,104 @@ fn pieces<S, const P: usize, const N: usize>(
 
 /// Samples the filter works on.
 pub(super) trait Smoothed: Sample {
-    /// Sixteen of them.
-    type Row: Copy;
+    type Row: Row;
     fn row(v: &[Self; 16]) -> Self::Row;
     fn out(row: Self::Row) -> [Self; 16];
     /// Of sixteen lines of eight, and the way back.
     fn columns(rows: [[Self; 8]; 16]) -> [Self::Row; 8];
     fn rows(columns: [Self::Row; 8]) -> [[Self; 8]; 16];
-    /// Sixteen times the samples before an edge and behind it, the nearest first (8.8.5): the first
-    /// eight of one kind, and the others of theirs. Says how many on either side are changed. (Only
-    /// where one of them reaches over 16 there are more than four on either side.)
-    fn smooth(
-        p: &mut [Self::Row; 8],
-        q: &mut [Self::Row; 8],
-        kinds: [Kind; 2],
-        with: &Smooth,
-    ) -> usize;
 }
+/// Sixteen of them, as they are reckoned with. What compares gives all ones or zeros.
+pub(super) trait Row: Copy {
+    fn none() -> Self;
+    /// The limits of two levels ([`Smooth::limits`]), eight times each.
+    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self;
+    /// What of 8 bits is one.
+    fn one(with: &Smooth) -> Self;
+    /// Where the kinds reach so far at least.
+    fn reaches(kinds: [Kind; 2], least: usize) -> Self;
+    /// How far they are from each other.
+    fn apart(self, other: Self) -> Self;
+    fn most(self, other: Self) -> Self;
+    /// Twice this and half the other.
+    fn step(self, other: Self) -> Self;
+    /// Not above the other.
+    fn up_to(self, other: Self) -> Self;
+    fn both(self, other: Self) -> Self;
+    /// This and not the other.
+    fn but(self, other: Self) -> Self;
+    fn any(self) -> bool;
+    fn choose(self, one: Self, other: Self) -> Self;
+    /// The narrow filter (8.8.5.2) where `on` says so, for the four samples around the edge. `rough`:
+    /// where only the two inner ones are to change.
+    fn narrow(around: [Self; 4], on: Self, rough: Self, with: &Smooth) -> [Self; 4];
+    /// The wide ones (8.8.5.3): of the samples before the edge and behind it, from the farthest that
+    /// changes on.
+    fn wide_8(p: &[Self; 8], q: &[Self; 8]) -> [Self; 6];
+    fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14];
+}
+
+/// Sixteen times the samples before an edge and behind it, the nearest first (8.8.5): the first eight
+/// of one kind, and the others of theirs. Says how many on either side are changed. (Only where one of
+/// them reaches over 16 there are more than four on either side.)
+#[inline(always)]
+fn smooth<R: Row>(p: &mut [R; 8], q: &mut [R; 8], kinds: [Kind; 2], with: &Smooth) -> usize {
+    let near = p[1].apart(p[0]).most(q[1].apart(q[0]));
+    let mut far = near;
+    for side in [&*p, &*q] {
+        far = far.most(side[2].apart(side[1]).most(side[3].apart(side[2])));
+    }
+    let step = p[0].apart(q[0]).step(p[1].apart(q[1]));
+    let on = far
+        .up_to(R::limits(with, kinds, 0))
+        .both(step.up_to(R::limits(with, kinds, 1)));
+    if !on.any() {
+        return 0;
+    }
+    // Where the filter over 8 samples works, and where that over 16.
+    let reach = kinds[0].max(kinds[1]) >> 6;
+    let one = R::one(with);
+    let like_the_first = |from: std::ops::Range<usize>, first: R| {
+        let each = from.map(|i| p[i].apart(p[0]).most(q[i].apart(q[0])));
+        each.fold(first, R::most).up_to(one)
+    };
+    let mut flat = R::none();
+    if reach > 0 {
+        flat = like_the_first(2..4, near)
+            .both(on)
+            .both(R::reaches(kinds, 1));
+    }
+    let some_flat = reach > 0 && flat.any();
+    let mut flatter = R::none();
+    if reach > 1 && some_flat {
+        flatter = like_the_first(4..8, R::none())
+            .both(flat)
+            .both(R::reaches(kinds, 2));
+    }
+    let (p_old, q_old) = (*p, *q);
+    if !some_flat || on.but(flat).any() {
+        let rough = near.up_to(R::limits(with, kinds, 2));
+        [p[1], p[0], q[0], q[1]] = R::narrow([p[1], p[0], q[0], q[1]], on, on.but(rough), with);
+    }
+    if !some_flat {
+        return 2;
+    }
+    let made = R::wide_8(&p_old, &q_old);
+    for i in 0..3 {
+        p[i] = flat.choose(made[2 - i], p[i]);
+        q[i] = flat.choose(made[3 + i], q[i]);
+    }
+    if reach < 2 || !flatter.any() {
+        return 3;
+    }
+    let made = R::wide_16(&p_old, &q_old);
+    for i in 0..7 {
+        p[i] = flatter.choose(made[6 - i], p[i]);
+        q[i] = flatter.choose(made[7 + i], q[i]);
+    }
+    7
+}
+
 impl Smoothed for u8 {
     type Row = U8x16;
     #[inline(always)]
@@ -358,223 +446,277 @@ impl Smoothed for u8 {
     fn rows(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
         rows_of(columns)
     }
+}
+impl Row for U8x16 {
     #[inline(always)]
-    fn smooth(p: &mut [U8x16; 8], q: &mut [U8x16; 8], kinds: [Kind; 2], with: &Smooth) -> usize {
-        let limits = kinds.map(|kind| &with.limits[usize::from(kind & 63)]);
-        let of = |i: usize| U8x16::halves(limits.map(|limits| &limits[i]));
-        let step = p[0].apart(q[0]);
-        let step = step.add_most_8(step).add_most_8(p[1].apart(q[1]).half());
-        let near = p[1].apart(p[0]).max_8(q[1].apart(q[0]));
-        let mut far = near;
-        for side in [&*p, &*q] {
-            far = far.max_8(side[2].apart(side[1]).max_8(side[3].apart(side[2])));
-        }
-        let on = far.up_to(of(0)).and_8(step.up_to(of(1)));
-        if !on.any() {
-            return 0;
-        }
-        // Where the filter over 8 samples works, and where that over 16.
-        let one = U8x16::all(1);
-        let none = U8x16::all(0);
-        let (mut flat, mut flatter) = (none, none);
-        let reaches = |least: usize| {
-            const YES: [[[u8; 8]; 4]; 3] = [
-                [[255; 8]; 4],
-                [[0; 8], [255; 8], [255; 8], [255; 8]],
-                [[0; 8], [0; 8], [255; 8], [255; 8]],
-            ];
-            U8x16::halves(kinds.map(|kind| &YES[least][usize::from(kind >> 6)]))
+    fn none() -> Self {
+        Self::all(0)
+    }
+    #[inline(always)]
+    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self {
+        Self::halves(kinds.map(|kind| &with.limits[usize::from(kind & 63)][which]))
+    }
+    #[inline(always)]
+    fn one(_: &Smooth) -> Self {
+        Self::all(1)
+    }
+    #[inline(always)]
+    fn reaches(kinds: [Kind; 2], least: usize) -> Self {
+        const YES: [[[u8; 8]; 4]; 3] = [
+            [[255; 8]; 4],
+            [[0; 8], [255; 8], [255; 8], [255; 8]],
+            [[0; 8], [0; 8], [255; 8], [255; 8]],
+        ];
+        Self::halves(kinds.map(|kind| &YES[least][usize::from(kind >> 6)]))
+    }
+    #[inline(always)]
+    fn apart(self, other: Self) -> Self {
+        self.apart(other)
+    }
+    #[inline(always)]
+    fn most(self, other: Self) -> Self {
+        self.max_8(other)
+    }
+    #[inline(always)]
+    fn step(self, other: Self) -> Self {
+        self.add_most_8(self).add_most_8(other.half())
+    }
+    #[inline(always)]
+    fn up_to(self, other: Self) -> Self {
+        self.up_to(other)
+    }
+    #[inline(always)]
+    fn both(self, other: Self) -> Self {
+        self.and_8(other)
+    }
+    #[inline(always)]
+    fn but(self, other: Self) -> Self {
+        self.and_not(other)
+    }
+    #[inline(always)]
+    fn any(self) -> bool {
+        self.any()
+    }
+    #[inline(always)]
+    fn choose(self, one: Self, other: Self) -> Self {
+        self.choose(one, other)
+    }
+    #[inline(always)]
+    fn narrow(around: [Self; 4], on: Self, rough: Self, _: &Smooth) -> [Self; 4] {
+        let [p1, p0, q0, q1] = around.map(Self::around_half);
+        let inner = q0.sub_signed(p0);
+        let by = rough.and_8(p1.sub_signed(q1));
+        let by = by.add_signed(inner).add_signed(inner).add_signed(inner);
+        let by = by.and_8(on);
+        let ahead = by.add_signed(Self::all(4)).down_signed::<3>();
+        let back = by.add_signed(Self::all(3)).down_signed::<3>();
+        let outer = ahead.add_signed(Self::all(1)).down_signed::<1>();
+        let outer = outer.and_not(rough);
+        let out = [
+            p1.add_signed(outer),
+            p0.add_signed(back),
+            q0.sub_signed(ahead),
+            q1.sub_signed(outer),
+        ];
+        out.map(Self::around_half)
+    }
+    // Where the wide filters work, the samples on either side differ by one at most from the one at the
+    // edge, and these two by 77 (an edge with more than that is none of coding): so each result is that
+    // sample and a small number, which 8 bits hold as it is halved step by step.
+    #[inline(always)]
+    fn wide_8(p: &[Self; 8], q: &[Self; 8]) -> [Self; 6] {
+        // The three on one side, from the nearest on.
+        let side = |p: &[Self; 8], q: &[Self; 8]| {
+            let [_, d1, d2, d3] = [0, 1, 2, 3].map(|i| p[i].sub_8(p[0]));
+            let [e1, e2] = [1, 2].map(|i| q[i].sub_8(q[0]));
+            let across = q[0].sub_8(p[0]);
+            let two = d1.add_8(d2).add_8(Self::all(4));
+            let near = two.add_8(d3).add_8(e1);
+            // Each is eight times the first, and so much more: once, twice or three times the way
+            // across, and what the others differ.
+            let third = two.add_8(d2).add_8(d3).add_8(d3).add_8(d3).add_8(across);
+            let second = near.add_8(d1).add_8(d3).down_signed::<1>().add_8(across);
+            let first = near.add_8(e2).half_sum(across).add_8(across);
+            [
+                first.down_signed::<2>().add_8(p[0]),
+                second.down_signed::<2>().add_8(p[0]),
+                third.down_signed::<3>().add_8(p[0]),
+            ]
         };
-        let reach = kinds[0].max(kinds[1]) >> 6;
-        let like_the_first = |from: std::ops::Range<usize>, first: U8x16| {
-            let each = from.map(|i| p[i].apart(p[0]).max_8(q[i].apart(q[0])));
-            each.fold(first, U8x16::max_8).up_to(one)
-        };
-        if reach > 0 {
-            flat = like_the_first(2..4, near).and_8(on).and_8(reaches(1));
-        }
-        let some_flat = reach > 0 && flat.any();
-        if reach > 1 && some_flat {
-            flatter = like_the_first(4..8, none).and_8(flat).and_8(reaches(2));
-        }
-        let mut changed = 2;
-        let (p_old, q_old) = (*p, *q);
-        if !some_flat || on.and_not(flat).any() {
-            let high = U8x16::all(255).and_not(near.up_to(of(2)));
-            let [p1, p0, q0, q1] = [p[1], p[0], q[0], q[1]].map(U8x16::around_half);
-            let inner = q0.sub_signed(p0);
-            let by = high.and_8(p1.sub_signed(q1));
-            let by = by.add_signed(inner).add_signed(inner).add_signed(inner);
-            let by = by.and_8(on);
-            let ahead = by.add_signed(U8x16::all(4)).down_signed::<3>();
-            let back = by.add_signed(U8x16::all(3)).down_signed::<3>();
-            let outer = ahead.add_signed(one).down_signed::<1>().and_not(high);
-            q[0] = q0.sub_signed(ahead).around_half();
-            p[0] = p0.add_signed(back).around_half();
-            q[1] = q1.sub_signed(outer).around_half();
-            p[1] = p1.add_signed(outer).around_half();
-        }
-        let halves = |v: &[U8x16; 8]| {
-            let both = v.map(U8x16::wide);
-            [both.map(|both| both[0]), both.map(|both| both[1])]
-        };
-        if some_flat {
-            changed = 3;
-            let (p_wide, q_wide) = (halves(&p_old), halves(&q_old));
-            let made = [0, 1].map(|h| wide::<4, 3>(&p_wide[h], &q_wide[h]));
-            let of = |i: usize| U8x16::of_rounded::<3>([made[0][i], made[1][i]]);
-            for i in 0..3 {
-                p[i] = flat.choose(of(2 - i), p[i]);
-                q[i] = flat.choose(of(3 + i), q[i]);
-            }
-            if reach > 1 && flatter.any() {
-                changed = 7;
-                let made = [0, 1].map(|h| wide::<8, 7>(&p_wide[h], &q_wide[h]));
-                let of = |i: usize| U8x16::of_rounded::<4>([made[0][i], made[1][i]]);
-                for i in 0..7 {
-                    p[i] = flatter.choose(of(6 - i), p[i]);
-                    q[i] = flatter.choose(of(7 + i), q[i]);
+        let ([a, b, c], [d, e, f]) = (side(p, q), side(q, p));
+        [c, b, a, d, e, f]
+    }
+    #[inline(always)]
+    fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14] {
+        // The seven on one side, from the farthest on.
+        let side = |p: &[Self; 8], q: &[Self; 8]| {
+            let d: [Self; 8] = std::array::from_fn(|i| p[i].sub_8(p[0]));
+            let across = q[0].sub_8(p[0]);
+            // Sixteen times the first, and so much more: the way across so many times, and this.
+            let far = d[7].add_8(d[7]);
+            let far = far
+                .add_8(far)
+                .add_8(far)
+                .add_8(d[7])
+                .add_8(d[6])
+                .add_8(Self::all(8));
+            let mut more = (1..7).fold(far, |sum, i| sum.add_8(d[i]));
+            let mut out = [p[0]; 7];
+            for (i, out) in out.iter_mut().enumerate() {
+                // (The bits of how many times, from the lowest on.)
+                let times = i + 1;
+                let mut v = more;
+                for bit in 0..3 {
+                    v = match times >> bit & 1 {
+                        1 => v.half_sum(across),
+                        _ => v.down_signed::<1>(),
+                    };
+                }
+                *out = v.down_signed::<1>().add_8(p[0]);
+                if i < 6 {
+                    let (leaves, comes) = (d[6 - i], d[5 - i]);
+                    let next = q[i + 1].sub_8(q[0]);
+                    more = more.sub_8(d[7]).sub_8(leaves).add_8(comes).add_8(next);
                 }
             }
-        }
-        changed
+            out
+        };
+        let (before, behind) = (side(p, q), side(q, p));
+        std::array::from_fn(|i| if i < 7 { before[i] } else { behind[13 - i] })
+    }
+}
+
+/// Numbers of 16 bits, of which 12 are used at most.
+#[derive(Clone, Copy)]
+pub(super) struct Deep([I16x8; 2]);
+impl Deep {
+    #[inline(always)]
+    fn each(self, of: impl Fn(I16x8) -> I16x8) -> Self {
+        Self(self.0.map(of))
+    }
+    #[inline(always)]
+    fn with(self, other: Self, of: impl Fn(I16x8, I16x8) -> I16x8) -> Self {
+        Self([of(self.0[0], other.0[0]), of(self.0[1], other.0[1])])
     }
 }
 impl Smoothed for u16 {
-    type Row = [I16x8; 2];
+    type Row = Deep;
     #[inline(always)]
-    fn row(v: &[u16; 16]) -> [I16x8; 2] {
+    fn row(v: &[u16; 16]) -> Deep {
         let (one, other) = v.split_at(8);
-        [one, other].map(|v| Self::lanes(v.first_chunk().expect("eight")))
+        Deep([one, other].map(|v| Self::lanes(v.first_chunk().expect("eight"))))
     }
     #[inline(always)]
-    fn out(row: [I16x8; 2]) -> [u16; 16] {
+    fn out(row: Deep) -> [u16; 16] {
         let mut out = [0; 16];
-        for (out, row) in out.as_chunks_mut().0.iter_mut().zip(row) {
+        for (out, row) in out.as_chunks_mut().0.iter_mut().zip(row.0) {
             *out = Self::of_lanes(row);
         }
         out
     }
     #[inline(always)]
-    fn columns(rows: [[u16; 8]; 16]) -> [[I16x8; 2]; 8] {
+    fn columns(rows: [[u16; 8]; 16]) -> [Deep; 8] {
         let half = |from: usize| turned(std::array::from_fn(|i| Self::lanes(&rows[from + i])));
         let (one, other) = (half(0), half(8));
-        std::array::from_fn(|i| [one[i], other[i]])
+        std::array::from_fn(|i| Deep([one[i], other[i]]))
     }
     #[inline(always)]
-    fn rows(columns: [[I16x8; 2]; 8]) -> [[u16; 8]; 16] {
-        let half = [0, 1].map(|h| turned(columns.map(|column| column[h])));
+    fn rows(columns: [Deep; 8]) -> [[u16; 8]; 16] {
+        let half = [0, 1].map(|h| turned(columns.map(|column| column.0[h])));
         std::array::from_fn(|i| Self::of_lanes(half[i / 8][i % 8]))
     }
-    #[inline(always)]
-    fn smooth(
-        p: &mut [[I16x8; 2]; 8],
-        q: &mut [[I16x8; 2]; 8],
-        kinds: [Kind; 2],
-        with: &Smooth,
-    ) -> usize {
-        let mut changed = 0;
-        for (h, kind) in kinds.into_iter().enumerate() {
-            if kind == 0 {
-                continue;
-            }
-            let (mut one, mut other) = (p.map(|p| p[h]), q.map(|q| q[h]));
-            changed = changed.max(with.smooth_deep(&mut one, &mut other, kind));
-            for i in 0..8 {
-                (p[i][h], q[i][h]) = (one[i], other[i]);
-            }
-        }
-        changed
-    }
 }
-impl Smooth {
-    /// Eight times the samples before an edge and behind it, of more than 8 bits.
-    #[inline(never)]
-    fn smooth_deep(&self, p: &mut [I16x8; 8], q: &mut [I16x8; 8], kind: Kind) -> usize {
-        // (Less a half of the largest: so 16 bits hold every sum, and the ends are those of the
-        // narrow filter.)
-        let half = I16x8::all(1 << (self.depth - 1));
-        for v in p.iter_mut().chain(q.iter_mut()) {
-            *v = v.sub(half);
-        }
-        let changed = self.smooth_around_zero(p, q, kind);
-        for v in p.iter_mut().chain(q.iter_mut()) {
-            *v = v.add(half);
-        }
-        changed
+impl Row for Deep {
+    #[inline(always)]
+    fn none() -> Self {
+        Self([I16x8::all(0); 2])
     }
     #[inline(always)]
-    fn smooth_around_zero(&self, p: &mut [I16x8; 8], q: &mut [I16x8; 8], kind: Kind) -> usize {
-        let limits = &self.limits[usize::from(kind & 63)];
-        let limits = [0, 1, 2].map(|i| i16::from(limits[i][0]) << (self.depth - 8));
-        let [limit, across, rough] = limits.map(I16x8::all);
-        let reach = kind >> 6;
-        let over = |a: I16x8, b: I16x8, most: I16x8| most.less(a.sub(b).abs());
-        // (All ones is less than zeros: the least of two says whether either is.)
-        let step = p[0].sub(q[0]).abs();
-        let step = step.add(step).add(p[1].sub(q[1]).abs().down::<1>());
-        let mut off = across.less(step);
-        for side in [&*p, &*q] {
-            for i in 0..3 {
-                off = off.min(over(side[i + 1], side[i], limit));
-            }
-        }
-        let some = |not: I16x8| not.add(I16x8::all(1)).any();
-        if !some(off) {
-            return 0;
-        }
-        let none = I16x8::all(0);
-        let one = I16x8::all(1 << (self.depth - 8));
-        let far = |from: std::ops::Range<usize>| {
-            let each = from.map(|i| over(p[i], p[0], one).min(over(q[i], q[0], one)));
-            each.fold(none, I16x8::min)
-        };
-        // Where not even the filter over 8 samples is to work, and where not that over 16.
-        let all = I16x8::all(-1);
-        let steep = if reach > 0 { off.min(far(1..4)) } else { all };
-        let steeper = if reach > 1 { steep.min(far(4..8)) } else { all };
-        let (p_old, q_old) = (*p, *q);
-        let mut changed = 2;
-        if off.choose(none, steep).any() {
-            let ends = 1i16 << (self.depth - 1);
-            let (least, most) = (I16x8::all(-ends), I16x8::all(ends - 1));
-            let within = |v: I16x8| v.within(least, most);
-            let high = over(p[1], p[0], rough).min(over(q[1], q[0], rough));
-            let inner = q[0].sub(p[0]);
-            let by = high.and(within(p[1].sub(q[1])));
-            let by = within(by.add(inner).add(inner).add(inner));
+    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self {
+        Self(kinds.map(|kind| I16x8::of(with.deep[usize::from(kind & 63)][which])))
+    }
+    #[inline(always)]
+    fn one(with: &Smooth) -> Self {
+        Self([I16x8::all(1 << (with.depth - 8)); 2])
+    }
+    #[inline(always)]
+    fn reaches(kinds: [Kind; 2], least: usize) -> Self {
+        Self(kinds.map(|kind| I16x8::all(-i16::from(usize::from(kind >> 6) >= least))))
+    }
+    #[inline(always)]
+    fn apart(self, other: Self) -> Self {
+        self.with(other, |a, b| a.sub(b).abs())
+    }
+    #[inline(always)]
+    fn most(self, other: Self) -> Self {
+        self.with(other, I16x8::max)
+    }
+    #[inline(always)]
+    fn step(self, other: Self) -> Self {
+        self.with(other, |a, b| a.add(a).add(b.down::<1>()))
+    }
+    #[inline(always)]
+    fn up_to(self, other: Self) -> Self {
+        // (All ones and one more is nothing, and nothing less one all ones.)
+        self.with(other, |a, b| b.less(a).add(I16x8::all(1)).neg())
+    }
+    #[inline(always)]
+    fn both(self, other: Self) -> Self {
+        self.with(other, I16x8::and)
+    }
+    #[inline(always)]
+    fn but(self, other: Self) -> Self {
+        self.with(other, |a, b| b.choose(I16x8::all(0), a))
+    }
+    #[inline(always)]
+    fn any(self) -> bool {
+        self.0[0].min(self.0[1]).any()
+    }
+    #[inline(always)]
+    fn choose(self, one: Self, other: Self) -> Self {
+        Self([0, 1].map(|h| self.0[h].choose(one.0[h], other.0[h])))
+    }
+    #[inline(always)]
+    fn narrow(around: [Self; 4], on: Self, rough: Self, with: &Smooth) -> [Self; 4] {
+        // (Less a half of the largest: so the ends are those of numbers with a sign.)
+        let ends = 1i16 << (with.depth - 1);
+        let (least, most) = (I16x8::all(-ends), I16x8::all(ends - 1));
+        let within = |v: I16x8| v.within(least, most);
+        let made = [0, 1].map(|h| {
+            let [p1, p0, q0, q1] = around.map(|v| v.0[h].add(least));
+            let inner = q0.sub(p0);
+            let by = rough.0[h].and(within(p1.sub(q1)));
+            let by = within(by.add(inner).add(inner).add(inner)).and(on.0[h]);
             let ahead = within(by.add(I16x8::all(4))).down::<3>();
             let back = within(by.add(I16x8::all(3))).down::<3>();
-            let outer = high.choose(none, ahead.add(I16x8::all(1)).down::<1>());
-            q[0] = within(q[0].sub(ahead));
-            p[0] = within(p[0].add(back));
-            q[1] = within(q[1].sub(outer));
-            p[1] = within(p[1].add(outer));
-        }
-        if some(steep) {
-            changed = 3;
-            let made = wide::<4, 3>(&p_old, &q_old);
-            let of = |i: usize| made[i].add(I16x8::all(4)).down::<3>();
-            for i in 0..3 {
-                p[i] = steep.choose(p[i], of(2 - i));
-                q[i] = steep.choose(q[i], of(3 + i));
-            }
-        }
-        if some(steeper) {
-            changed = 7;
-            let made = wide::<8, 7>(&p_old, &q_old);
-            let of = |i: usize| made[i].add(I16x8::all(8)).down::<4>();
-            for i in 0..7 {
-                p[i] = steeper.choose(p[i], of(6 - i));
-                q[i] = steeper.choose(q[i], of(7 + i));
-            }
-        }
-        for i in 0..changed {
-            p[i] = off.choose(p_old[i], p[i]);
-            q[i] = off.choose(q_old[i], q[i]);
-        }
-        changed
+            let outer = ahead.add(I16x8::all(1)).down::<1>();
+            let outer = rough.0[h].choose(I16x8::all(0), outer);
+            let out = [p1.add(outer), p0.add(back), q0.sub(ahead), q1.sub(outer)];
+            out.map(|v| within(v).sub(least))
+        });
+        std::array::from_fn(|i| Self([made[0][i], made[1][i]]))
     }
+    #[inline(always)]
+    fn wide_8(p: &[Self; 8], q: &[Self; 8]) -> [Self; 6] {
+        let made = wide_halves::<4, 3>(p.map(|v| v.0), q.map(|v| v.0));
+        let sum = |i: usize| Self([made[0][i], made[1][i]]);
+        std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(4)).down_unsigned::<3>()))
+    }
+    #[inline(always)]
+    fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14] {
+        // (Sixteen times 12 bits: 16 without a sign hold them.)
+        let made = wide_halves::<8, 7>(p.map(|v| v.0), q.map(|v| v.0));
+        let sum = |i: usize| Self([made[0][i], made[1][i]]);
+        std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(8)).down_unsigned::<4>()))
+    }
+}
+/// The sums of a wide filter ([`wide`]) for two times eight samples.
+#[inline(always)]
+fn wide_halves<const H: usize, const N: usize>(
+    p: [[I16x8; 2]; 8],
+    q: [[I16x8; 2]; 8],
+) -> [[I16x8; 14]; 2] {
+    [0, 1].map(|h| wide::<H, N>(&p.map(|v| v[h]), &q.map(|v| v[h])))
 }
 /// The sums of `2 * H` neighbours of each sample, itself twice and those beyond the last one `H - 1`
 /// steps from the edge as that one; from the farthest changed before the edge to that behind it.

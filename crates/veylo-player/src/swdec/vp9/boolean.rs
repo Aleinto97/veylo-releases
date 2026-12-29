@@ -9,7 +9,7 @@ pub(super) struct Bools<'a> {
     /// What is left of the number that was sent, from its highest bit on, and how many bits of it.
     value: u64,
     bits: u32,
-    /// The range of the standard less one: from 127 to 254.
+    /// What is left of the range, not yet brought back up to eight bits: nor is the number.
     range: u32,
 }
 impl<'a> Bools<'a> {
@@ -20,7 +20,7 @@ impl<'a> Bools<'a> {
             at: 0,
             value: 0,
             bits: 0,
-            range: 254,
+            range: 255,
         };
         (!data.is_empty() && !it.read(128)).then_some(it)
     }
@@ -51,28 +51,25 @@ impl<'a> Bools<'a> {
     /// One of which `odds` in 256 are for no.
     #[inline(always)]
     pub fn read(&mut self, odds: u8) -> bool {
-        // (Eight are looked at.)
-        if self.bits < 8 {
+        // (Eight are looked at, after up to seven have gone.)
+        if self.bits < 15 {
             *self = self.filled();
         }
-        // The part of a no, times 256: `1 + (range * odds >> 8)`.
-        let product = self.range * u32::from(odds) | 0xff;
-        let part = product + 1;
-        let border = u64::from(part) << 48;
-        // What is left of the range goes back up to eight bits. (Every step here is one the next
-        // symbol waits for: there are as few as can be.)
+        let up = self.range.leading_zeros() - 24;
+        self.bits -= up;
+        self.value <<= up;
+        // The part of a no: `1 + ((range << up) - 1) * odds / 256`. (Every step from one range to the
+        // next is one the next symbol waits for: so the product, which takes longest, is begun before
+        // it is known how far up that goes.)
+        let odds = u32::from(odds);
+        let part = (((self.range * odds) << up) + (256 - odds)) >> 8;
+        let border = u64::from(part) << 56;
         if self.value >= border {
-            let left = self.range - (product >> 8);
-            let zeros = left.leading_zeros();
-            self.range = ((left << zeros) - 1) >> 24;
-            self.value = (self.value - border) << (zeros - 24);
-            self.bits -= zeros - 24;
+            self.value -= border;
+            self.range = (self.range << up) - part;
             true
         } else {
-            let zeros = part.leading_zeros();
-            self.range = (product << zeros) >> 24;
-            self.value <<= zeros - 16;
-            self.bits -= zeros - 16;
+            self.range = part;
             false
         }
     }

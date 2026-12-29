@@ -311,8 +311,166 @@ fn joined<const E: usize>(v: &Eights<u8, E>) -> [u8; 16] {
     }
     both
 }
+/// The best way there is where the processor has it: whoever wants to go it asks first ([`Best::there`]).
+#[cfg(target_arch = "x86_64")]
+pub(super) use avx2::Avx2 as Best;
 #[cfg(target_arch = "x86_64")]
 pub(super) use avx2::Avx2;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(super) use dot::Dot as Best;
+
+/// Sums of four products at once, which 64-bit ARM processors have since 2018 or so. That is for bytes
+/// in a row; all else goes the usual way.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod dot {
+    use super::super::lanes::Taps;
+    use super::{apart, Eights, Kit, Usual};
+    use std::arch::aarch64::*;
+    use std::mem::transmute;
+
+    /// The word that this processor has them.
+    #[derive(Clone, Copy)]
+    pub(in super::super) struct Dot(());
+    impl Dot {
+        /// If it has.
+        pub fn there() -> Option<Self> {
+            std::arch::is_aarch64_feature_detected!("dotprod").then_some(Self(()))
+        }
+    }
+    /// The weights for one below the other, and for those in a row: the first four, four times, and
+    /// the others.
+    #[derive(Clone, Copy)]
+    pub(in super::super) struct Both(Taps, [int8x16_t; 2]);
+
+    /// The sums from the first eight places of a line on, with 128 less for each byte.
+    ///
+    /// # Safety
+    /// The processor has the instructions.
+    #[inline(always)]
+    unsafe fn sums(line: uint8x16_t, by: [int8x16_t; 2]) -> int16x8_t {
+        // SAFETY: as above.
+        unsafe {
+            let line = vreinterpretq_s8_u8(veorq_u8(line, vdupq_n_u8(128)));
+            // Four bytes from each of four places on.
+            const PLACES: [u8; 16] = [0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6];
+            let first = transmute::<[u8; 16], uint8x16_t>(PLACES);
+            let of = |more: u8| vqtbl1q_s8(line, vaddq_u8(first, vdupq_n_u8(more)));
+            let [a, b, c] = [of(0), of(4), of(8)];
+            let zero = vdupq_n_s32(0);
+            let low = vdotq_s32(vdotq_s32(zero, a, by[0]), b, by[1]);
+            let high = vdotq_s32(vdotq_s32(zero, b, by[0]), c, by[1]);
+            // (16 bits hold them.)
+            vuzp1q_s16(vreinterpretq_s16_s32(low), vreinterpretq_s16_s32(high))
+        }
+    }
+
+    impl Kit for Dot {
+        type OfBytes<const N: usize> = <Usual as Kit>::OfBytes<N>;
+        type OfNumbers<const N: usize> = <Usual as Kit>::OfNumbers<N>;
+        #[inline(always)]
+        fn of_bytes<const N: usize>(self, by: &[i16; N]) -> Self::OfBytes<N> {
+            Usual.of_bytes(by)
+        }
+        #[inline(always)]
+        fn of_numbers<const N: usize>(self, by: &[i16; N]) -> Self::OfNumbers<N> {
+            Usual.of_numbers(by)
+        }
+        #[inline(always)]
+        fn weigh_bytes<const N: usize, const E: usize>(
+            self,
+            from: [&Eights<u8, E>; N],
+            by: &Self::OfBytes<N>,
+        ) -> Eights<i16, E> {
+            Usual.weigh_bytes(from, by)
+        }
+        #[inline(always)]
+        fn weigh<const N: usize, const E: usize>(
+            self,
+            from: [Eights<i16, E>; N],
+            by: &Self::OfNumbers<N>,
+            down: u32,
+        ) -> Eights<i16, E> {
+            Usual.weigh(from, by, down)
+        }
+        #[inline(always)]
+        fn settle_bytes<const E: usize>(
+            self,
+            v: Eights<i16, E>,
+            other: Eights<i16, E>,
+            down: u32,
+        ) -> Eights<u8, E> {
+            Usual.settle_bytes(v, other, down)
+        }
+        #[inline(always)]
+        fn settle<const E: usize>(
+            self,
+            v: Eights<i16, E>,
+            other: Eights<i16, E>,
+            down: u32,
+            top: i16,
+        ) -> Eights<i16, E> {
+            Usual.settle(v, other, down, top)
+        }
+        type Taps = Both;
+        #[inline(always)]
+        fn taps(self, by: &[i16; 8]) -> Both {
+            let four =
+                |from: usize| -> [i8; 16] { std::array::from_fn(|i| by[from + i % 4] as i8) };
+            // SAFETY: plain numbers of the same size.
+            let of = |v| unsafe { transmute::<[i8; 16], int8x16_t>(v) };
+            Both(Taps::of(by), [of(four(0)), of(four(4))])
+        }
+        #[inline(always)]
+        fn along<const E: usize>(self, line: &[u8], by: &Both) -> Eights<u8, E> {
+            // SAFETY: whoever has a `Dot` was told that the processor has the instructions; what is read
+            // lies in the slices.
+            unsafe {
+                let of = |from: usize| sums(vld1q_u8(line[from..from + 16].as_ptr()), by.1);
+                let low = vqrshrn_n_s16::<7>(of(0));
+                // (The second half only where there is one.)
+                let both = match E {
+                    2 => vqrshrn_high_n_s16::<7>(low, of(8)),
+                    _ => vcombine_s8(low, low),
+                };
+                let v = veorq_u8(vreinterpretq_u8_s8(both), vdupq_n_u8(128));
+                apart(transmute::<uint8x16_t, [u8; 16]>(v))
+            }
+        }
+        #[inline(always)]
+        fn down<'a, const E: usize>(
+            self,
+            lines: impl Iterator<Item = &'a Eights<u8, E>>,
+            by: &Both,
+            out: impl FnMut(Eights<u8, E>),
+        ) {
+            Usual.down(lines, &by.0, out);
+        }
+        #[inline(always)]
+        fn blend<const E: usize>(
+            self,
+            from: [Eights<i16, E>; 8],
+            by: &Self::OfNumbers<8>,
+            top: i16,
+        ) -> Eights<i16, E> {
+            Usual.blend(from, by, top)
+        }
+        #[inline(always)]
+        fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]) {
+            Usual.move_bytes(out, v, others, by);
+        }
+        #[inline(always)]
+        fn move_numbers(
+            self,
+            out: &mut [u16],
+            v: &[u16],
+            others: [&[u16]; 2],
+            by: [i16; 4],
+            top: i16,
+        ) {
+            Usual.move_numbers(out, v, others, by, top);
+        }
+    }
+}
 
 /// Sixteen at a time, in registers of 256 bits.
 ///
@@ -818,10 +976,13 @@ mod tests {
     fn eight_at_a_time_are_as_one_by_one() {
         check(Usual);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
     #[test]
-    fn sixteen_at_a_time_are_as_one_by_one() {
-        if let Some(kit) = Avx2::there() {
+    fn the_best_way_is_as_one_by_one() {
+        if let Some(kit) = Best::there() {
             check(kit);
         }
     }

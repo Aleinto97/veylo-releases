@@ -356,11 +356,21 @@ fn dimension<T: Eight, const N: usize, const SINE: bool>(x: [T; N]) -> [T; N] {
         _ => by!(32: cosine_32),
     }
 }
-/// The numbers of eight rows or columns; from `there` on there are none.
+/// The numbers of eight rows or columns; from `there` on there are none. `MOST`: nor from there on,
+/// which is known beforehand: so the compiler leaves out what they would have made.
 #[inline(always)]
-fn load<T: Eight, const N: usize>(from: &[T::One], at: usize, there: usize) -> [T; N] {
-    let mut out = [T::of(&[T::One::default(); 8]); N];
-    for (out, line) in out.iter_mut().zip(from.chunks_exact(N)).take(there) {
+fn load<T: Eight, const N: usize, const MOST: usize>(
+    from: &[T::One],
+    at: usize,
+    there: usize,
+) -> [T; N] {
+    let none = T::of(&[T::One::default(); 8]);
+    let mut out = [none; N];
+    let lines = from.chunks_exact(N);
+    for (i, (out, line)) in out[..MOST].iter_mut().zip(lines).enumerate() {
+        if MOST == N && i >= there {
+            break;
+        }
         if N == 4 {
             let mut four = [T::One::default(); 8];
             four[..4].copy_from_slice(line);
@@ -374,13 +384,13 @@ fn load<T: Eight, const N: usize>(from: &[T::One], at: usize, there: usize) -> [
 /// The rows of a block: `c` has them on their side, only the first `columns` and `rows` of them are
 /// not zero, and what comes out stands as it should.
 #[inline(always)]
-fn rows<T: Eight, const N: usize, const SINE: bool>(
+fn rows<T: Eight, const N: usize, const MOST: usize, const SINE: bool>(
     c: &[T::One],
     (columns, rows): (usize, usize),
     out: &mut [T::One],
 ) {
     for y in (0..rows).step_by(8) {
-        let made = dimension::<T, N, SINE>(load(c, y, columns));
+        let made = dimension::<T, N, SINE>(load::<T, N, MOST>(c, y, columns));
         if N == 4 {
             let four = T::turned_4([made[0], made[1], made[2], made[3]]);
             for (out, line) in out.chunks_exact_mut(4).zip(four) {
@@ -388,9 +398,13 @@ fn rows<T: Eight, const N: usize, const SINE: bool>(
             }
             return;
         }
+        // (Eight lines, of which each tile fills eight places.)
+        let Some(out) = out.get_mut(y * N..(y + 8) * N) else {
+            return;
+        };
         for (i, tile) in made.as_chunks::<8>().0.iter().enumerate() {
-            for (k, line) in T::turned(*tile).into_iter().enumerate() {
-                if let Some(out) = out[(y + k) * N + i * 8..].first_chunk_mut() {
+            for (out, line) in out.chunks_exact_mut(N).zip(T::turned(*tile)) {
+                if let Some(out) = out.as_chunks_mut::<8>().0.get_mut(i) {
                     *out = line.get();
                 }
             }
@@ -399,14 +413,16 @@ fn rows<T: Eight, const N: usize, const SINE: bool>(
 }
 /// And its columns, of which the first `rows` numbers are not zero, onto the picture.
 #[inline(always)]
-fn columns<T: Eight, S: Sample, const N: usize, const SINE: bool>(
+fn columns<T: Eight, S: Sample, const N: usize, const MOST: usize, const SINE: bool>(
     c: &[T::One],
     rows: usize,
     to: &mut To<S>,
 ) {
     let down = (N.ilog2() + 2).min(6);
+    // (Whole eights of them were made.)
+    let rows = rows.next_multiple_of(8).min(N);
     for x in (0..N).step_by(8) {
-        let made = dimension::<T, N, SINE>(load(c, x, rows));
+        let made = dimension::<T, N, SINE>(load::<T, N, MOST>(c, x, rows));
         for (line, more) in to.out.chunks_mut(to.stride).zip(made) {
             if N == 4 {
                 let mut eight = [S::default(); 8];
@@ -499,40 +515,49 @@ fn both_ways<T: Eight, S: Sample>(
 ) {
     /// (Each by itself: together they would be one very large function.)
     #[inline(never)]
-    fn across<T: Eight, const N: usize, const SINE: bool>(
+    fn across<T: Eight, const N: usize, const MOST: usize, const SINE: bool>(
         c: &[T::One],
         size: (usize, usize),
         half: &mut [T::One],
     ) {
-        rows::<T, N, SINE>(c, size, half);
+        rows::<T, N, MOST, SINE>(c, size, half);
     }
     #[inline(never)]
-    fn down<T: Eight, S: Sample, const N: usize, const SINE: bool>(
+    fn down<T: Eight, S: Sample, const N: usize, const MOST: usize, const SINE: bool>(
         half: &[T::One],
         rows: usize,
         to: &mut To<S>,
     ) {
-        columns::<T, S, N, SINE>(half, rows, to);
+        columns::<T, S, N, MOST, SINE>(half, rows, to);
     }
+    let few = (size.0 <= 8, size.1 <= 8);
     macro_rules! of {
-        ($n:literal) => {{
-            match kind & 2 {
-                0 => across::<T, $n, false>(c, size, half),
-                _ => across::<T, $n, true>(c, size, half),
+        ($n:literal, $most:literal) => {{
+            match (kind & 2, few.0) {
+                (0, true) => across::<T, $n, $most, false>(c, size, half),
+                (0, _) => across::<T, $n, $n, false>(c, size, half),
+                _ => across::<T, $n, $n, true>(c, size, half),
             }
-            match kind & 1 {
-                0 => down::<T, S, $n, false>(half, size.1, to),
-                _ => down::<T, S, $n, true>(half, size.1, to),
+            match (kind & 1, few.1) {
+                (0, true) => down::<T, S, $n, $most, false>(half, size.1, to),
+                (0, _) => down::<T, S, $n, $n, false>(half, size.1, to),
+                _ => down::<T, S, $n, $n, true>(half, size.1, to),
             }
         }};
     }
     match tx {
-        0 => of!(4),
-        1 => of!(8),
-        2 => of!(16),
+        0 => of!(4, 4),
+        1 => of!(8, 8),
+        2 => of!(16, 8),
         _ => {
-            across::<T, 32, false>(c, size, half);
-            down::<T, S, 32, false>(half, size.1, to);
+            match few.0 {
+                true => across::<T, 32, 8, false>(c, size, half),
+                _ => across::<T, 32, 32, false>(c, size, half),
+            }
+            match few.1 {
+                true => down::<T, S, 32, 8, false>(half, size.1, to),
+                _ => down::<T, S, 32, 32, false>(half, size.1, to),
+            }
         }
     }
 }
