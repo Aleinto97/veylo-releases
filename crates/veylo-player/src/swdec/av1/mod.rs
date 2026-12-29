@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use super::bands::{Frame, Sample, Shelf};
 use super::decode_error;
+use super::noise::Noise;
 use super::reel::{ahead, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room, Workers};
 use crate::bitstream::av1::*;
@@ -427,12 +428,18 @@ impl Av1Decoder {
     /// How a picture is to be shown.
     fn looks(&self, header: &Av1FrameHeader, size: [u32; 2]) -> Result<Looks> {
         let sequence = (self.parser.seq.as_ref()).ok_or_else(|| decode_error("AV1: no sequence"))?;
-        let _ = header;
+        let color = &sequence.color;
+        let depth = u32::from(color.bit_depth);
+        let halved = [color.subsampling_x, color.subsampling_y].map(u32::from);
+        // (A matrix of none: its planes are green, blue and red.)
+        let same = color.matrix_coefficients == 0;
+        let planes = (color.num_planes(), halved);
         Ok(Looks {
             color: self.color_of(sequence, size[1]),
             crop: [0, 0, size[0] as usize, size[1] as usize],
-            depth: [u32::from(sequence.color.bit_depth); 2],
+            depth: [depth; 2],
             grain: None,
+            noise: Noise::new(&header.film_grain, depth, planes, same).map(Arc::new),
         })
     }
     fn color_of(&self, sequence: &Av1SequenceHeader, high: u32) -> PictureColor {

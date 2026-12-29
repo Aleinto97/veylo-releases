@@ -662,6 +662,7 @@ impl HevcDecoder {
                 crop: crop.map(|v| v as usize),
                 depth: depth_of(&sps),
                 grain: self.grain.next(cur.no_rasl_output_flag),
+                noise: None,
             },
         );
         if let (Some(agreed), Some(told)) = (&mut self.agreed, self.told.take()) {

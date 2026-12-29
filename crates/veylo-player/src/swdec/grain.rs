@@ -419,6 +419,7 @@ mod tests {
             crop: [0, 0, wide, high],
             depth: [depth; 2],
             grain: None,
+            noise: None,
         };
         (packed, looks)
     }

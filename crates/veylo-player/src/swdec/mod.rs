@@ -25,6 +25,7 @@ pub(crate) mod hevc;
 mod kit;
 mod lanes;
 mod libavcodec;
+mod noise;
 mod reel;
 mod rows;
 mod threads;

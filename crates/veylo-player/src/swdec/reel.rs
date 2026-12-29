@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::bands::{Frame, Sample};
 use super::grain::Grain;
+use super::noise::{Noise, Work};
 use super::{below_seek_floor, interleave_row_8, make_frame, Packed};
 use crate::bitstream::PictureColor;
 use crate::{PixelFormat, VideoFrame};
@@ -20,6 +21,8 @@ pub(super) struct Looks {
     pub depth: [u32; 2],
     /// What is put on it for show.
     pub grain: Option<Arc<Grain>>,
+    /// The same as AV1 has it: made to the bit, of the samples as they are.
+    pub noise: Option<Arc<Noise>>,
 }
 
 /// A picture that is made, or being made.
@@ -39,37 +42,87 @@ impl<S: Sample, N: Send + Sync> Whole for Frame<S, N> {
         Frame::wait(self);
     }
     fn pack(&self, looks: &Looks) -> Packed {
-        let (planes, halved) = (self.shape.planes, self.shape.halved);
-        pack((planes, halved), |c, y| self.line(c, y), looks)
+        let shape = self.shape;
+        let kind = (shape.planes, shape.halved);
+        let Some(noise) = &looks.noise else {
+            return pack(kind, |c, y| self.line(c, y), looks);
+        };
+        // (32 lines after the other: so what has grain is still at hand when it is packed.)
+        let mut packing = Packing::new::<S>(looks);
+        let (mut work, mut made) = (Work::default(), <[Vec<S>; 3]>::default());
+        let size = [shape.wide, shape.high];
+        for number in 0..shape.high.div_ceil(32) {
+            let line = |c, y| self.line(c, y);
+            noise.onto(&mut work, (number, shape.planes), size, line, &mut made);
+            let line = |c: usize, y: usize| {
+                let (wide, down) = (shape.wide(c), shape.halved(c)[1]);
+                &made[c][(y - (number * 32 >> down)) * wide..][..wide]
+            };
+            packing.lines(kind, number * 32..(number * 32 + 32).min(shape.high), line, looks);
+        }
+        packing.end::<S>()
     }
 }
 
 /// Chroma interleaved and at half the size, deeper samples with their value in the upper bits.
 /// `line`: a line of a plane; of planes there are one or three, chroma halved so often.
 pub(super) fn pack<'a, S: Sample>(
-    (planes, halved): (usize, [u32; 2]),
+    kind: (usize, [u32; 2]),
     line: impl Fn(usize, usize) -> &'a [S],
     looks: &Looks,
 ) -> Packed {
-    let ([left, top, wide, high], depth) = (looks.crop, looks.depth);
-    let bytes = if S::SMALL { 1 } else { 2 };
-    let (y_stride, uv_stride) = (wide * bytes, wide.div_ceil(2) * 2 * bytes);
-    let mut y_plane = crate::pool::take_plane_writable(y_stride * high);
-    let mut uv_plane = crate::pool::take_plane_writable(uv_stride * high.div_ceil(2));
-    let up = depth.map(|depth| 16 - depth.min(16));
-    for (y, out) in y_plane.chunks_exact_mut(y_stride.max(1)).enumerate() {
-        put_line(out, &line(0, top + y)[left..][..wide], up[0]);
-    }
-    let pairs = uv_plane.chunks_exact_mut(uv_stride.max(1));
-    if planes == 1 {
-        for out in pairs {
-            if S::SMALL {
-                out.fill(0x80);
-            } else {
-                out.as_chunks_mut::<2>().0.fill(0x8000u16.to_le_bytes());
-            }
+    let mut packing = Packing::new::<S>(looks);
+    packing.lines(kind, 0..looks.crop[3], line, looks);
+    packing.end::<S>()
+}
+/// A picture that is being packed.
+struct Packing {
+    y_plane: Vec<u8>,
+    uv_plane: Vec<u8>,
+    y_stride: usize,
+    uv_stride: usize,
+}
+impl Packing {
+    fn new<S: Sample>(looks: &Looks) -> Self {
+        let [_, _, wide, high] = looks.crop;
+        let bytes = if S::SMALL { 1 } else { 2 };
+        let (y_stride, uv_stride) = (wide * bytes, wide.div_ceil(2) * 2 * bytes);
+        Self {
+            y_plane: crate::pool::take_plane_writable(y_stride * high),
+            uv_plane: crate::pool::take_plane_writable(uv_stride * high.div_ceil(2)),
+            y_stride,
+            uv_stride,
         }
-    } else {
+    }
+    /// Some lines of what is shown of it, from an even one on, and the chroma that belongs to them.
+    fn lines<'a, S: Sample>(
+        &mut self,
+        (planes, halved): (usize, [u32; 2]),
+        these: std::ops::Range<usize>,
+        line: impl Fn(usize, usize) -> &'a [S],
+        looks: &Looks,
+    ) {
+        let ([left, top, wide, high], depth) = (looks.crop, looks.depth);
+        let up = depth.map(|depth| 16 - depth.min(16));
+        let stride = self.y_stride.max(1);
+        let out = &mut self.y_plane[these.start * stride..these.end * stride];
+        for (out, y) in out.chunks_exact_mut(stride).zip(these.clone()) {
+            put_line(out, &line(0, top + y)[left..][..wide], up[0]);
+        }
+        let these = these.start / 2..these.end.div_ceil(2);
+        let stride = self.uv_stride.max(1);
+        let pairs = &mut self.uv_plane[these.start * stride..these.end * stride];
+        let pairs = pairs.chunks_exact_mut(stride);
+        if planes == 1 {
+            for out in pairs {
+                if S::SMALL {
+                    out.fill(0x80);
+                } else {
+                    out.as_chunks_mut::<2>().0.fill(0x8000u16.to_le_bytes());
+                }
+            }
+            return;
+        }
         let (left_c, top_c) = (left >> halved[0], top >> halved[1]);
         let (wide_c, high_c) = (
             (wide + (1 << halved[0]) - 1) >> halved[0],
@@ -78,7 +131,7 @@ pub(super) fn pack<'a, S: Sample>(
         let line = |c: usize, y: usize| &line(c, top_c + y)[left_c..][..wide_c];
         // Where chroma has all lines, two of them become one.
         let mut both = [vec![S::default(); wide_c], vec![S::default(); wide_c]];
-        for (y, out) in pairs.enumerate() {
+        for (out, y) in pairs.zip(these) {
             if halved[1] == 1 {
                 put_pairs(out, [line(1, y), line(2, y)], halved[0] == 1, up[1]);
                 continue;
@@ -93,16 +146,18 @@ pub(super) fn pack<'a, S: Sample>(
             put_pairs(out, [&both[0], &both[1]], halved[0] == 1, up[1]);
         }
     }
-    Packed {
-        format: if S::SMALL {
-            PixelFormat::Nv12
-        } else {
-            PixelFormat::P010
-        },
-        y_plane,
-        y_stride: y_stride as u32,
-        uv_plane,
-        uv_stride: uv_stride as u32,
+    fn end<S: Sample>(self) -> Packed {
+        Packed {
+            format: if S::SMALL {
+                PixelFormat::Nv12
+            } else {
+                PixelFormat::P010
+            },
+            y_plane: self.y_plane,
+            y_stride: self.y_stride as u32,
+            uv_plane: self.uv_plane,
+            uv_stride: self.uv_stride as u32,
+        }
     }
 }
 /// One byte to a sample, or two of its value times `2^up`.
@@ -317,6 +372,7 @@ mod tests {
                     crop: [0, 0, wide, high],
                     depth: [depth; 2],
                     grain: None,
+                    noise: None,
                 };
                 assert_eq!(
                     frame.pack(&looks),
