@@ -80,7 +80,8 @@ pub(super) fn make(
     if !half.whole() {
         return false;
     }
-    if let Some(second) = plan.parts.get(1) {
+    let second = plan.parts.get(1);
+    if let Some(second) = second.filter(|part| part.picture.lines == Lines::Field(1 - field)) {
         let maker = Maker::new(plan, second, frame, Some((&half, field)), shelf);
         return maker.make(own, stop) && sound;
     }

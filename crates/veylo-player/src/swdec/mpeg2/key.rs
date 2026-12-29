@@ -3,7 +3,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::header::{Headers, Kind, Sequence, SLICES};
+use super::header::{Headers, Kind, Lines, Sequence, SLICES};
 use super::picture::{make, shape_of, Own, Part, Plan};
 use super::{unsupported, MOST};
 use crate::bitstream::{split_annexb_nals, ColorSignal};
@@ -32,7 +32,12 @@ pub(crate) fn key_picture(
         }
         if let Some((now, picture)) = headers.ready() {
             headers.picture = None;
-            sequence.get_or_insert(now);
+            // (A frame, or its two fields.)
+            let first = parts.first().map(|part| part.picture.lines);
+            let whole = first == Some(Lines::All) || first == Some(picture.lines);
+            if whole || parts.len() == 2 || !sequence.get_or_insert(now).is_like(&now) {
+                break;
+            }
             parts.push(Part {
                 picture,
                 weights: now.weights,
@@ -47,8 +52,6 @@ pub(crate) fn key_picture(
                 .push((usize::from(unit[0]) - 1, from..part.data.len()));
         }
     }
-    // (A frame, or its two fields.)
-    parts.truncate(2);
     let sequence = sequence.ok_or_else(|| decode_error("MPEG-2: no picture"))?;
     if !matches!(parts[0].picture.kind, Kind::Own | Kind::Rough) {
         return Err(decode_error("MPEG-2: a picture made from others"));

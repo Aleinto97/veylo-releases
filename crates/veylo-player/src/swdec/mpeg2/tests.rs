@@ -85,6 +85,15 @@ fn a_field_alone_is_a_picture() {
         .collect();
     assert_eq!(pictures.len(), 2);
     packet.data.truncate(pictures[1]);
+    // (And the same field once more is not the other one: a key picture is made of the first alone.)
+    for more in [&packet.data[..], &packets[0].data] {
+        let both = [&packet.data[..], more].concat();
+        let ([wide, _], planes, _) = key::key_picture(&track.extra_data, &both).unwrap();
+        let wide = wide.next_multiple_of(16);
+        assert!(planes[0]
+            .chunks(2 * wide)
+            .all(|two| two[..wide] == two[wide..]));
+    }
     let frames = play(&mut *make(&track, 1), &[packet]);
     let whole = play(&mut *make(&track, 1), &packets[..1]);
     let ([alone], [whole]) = (&frames[..], &whole[..]) else {
