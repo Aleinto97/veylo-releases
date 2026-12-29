@@ -90,6 +90,11 @@ impl<'a, S, const N: usize> RowsMut<'a, S, N> {
             of: PhantomData,
         }
     }
+    /// The next `M`, if there are as many.
+    #[inline(always)]
+    pub fn some<const M: usize>(&mut self) -> Option<[&'a mut [S; N]; M]> {
+        (self.left >= M).then(|| std::array::from_fn(|_| self.next().expect("as many")))
+    }
 }
 impl<'a, S, const N: usize> Iterator for RowsMut<'a, S, N> {
     type Item = &'a mut [S; N];
@@ -162,6 +167,9 @@ mod tests {
             line[2] = 50 + i as u8;
         }
         assert_eq!(out, [0, 2, 50, 0, 9, 11, 51, 0, 18, 20, 52]);
+        let mut some = RowsMut::<u8, 2>::new(&mut out, 4, 3);
+        assert_eq!(some.some(), Some([&mut [0, 2], &mut [9, 11]]));
+        assert!(some.some::<2>().is_none() && some.some::<1>().is_some());
     }
     /// Lines that are not there are not handed out.
     #[test]

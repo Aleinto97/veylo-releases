@@ -4,6 +4,7 @@
 
 use super::super::bands::{Sample, Shape};
 use super::super::lanes::{columns_of, rows_of, turned, I16x8, U8x16};
+use super::super::rows::RowsMut;
 
 /// What is to be done with eight samples along an edge: the level in the lower six bits (0: nothing),
 /// and above them how far: by the narrow filter alone (0), also by that over 8 samples (1), or by that
@@ -151,10 +152,10 @@ impl Smooth {
                 // (With its size known beforehand there is less to check.)
                 if halved[0] == 0 {
                     self.upright::<S, 72>(lines, x, high, edges);
-                    self.level::<S, 4>(lines, x, high, edges);
+                    self.level::<S, 4, 64>(lines, x, high, edges);
                 } else {
                     self.upright::<S, 40>(lines, x, high, edges);
-                    self.level::<S, 2>(lines, x, high, edges);
+                    self.level::<S, 2, 32>(lines, x, high, edges);
                 }
             }
         }
@@ -177,13 +178,9 @@ impl Smooth {
                 continue;
             }
             let [first, inner] = [first, inner].map(|kinds| kinds.map(Kinds::to_le_bytes));
-            let mut rows = lines.now[y * 8 * lines.stride..].chunks_exact_mut(lines.stride);
-            let mut rows: [&mut [S; W]; 16] = std::array::from_fn(|_| {
-                let row = rows
-                    .next()
-                    .and_then(|row| row[x - before..].first_chunk_mut());
-                row.expect("lines have room")
-            });
+            let from = &mut lines.now[y * 8 * lines.stride + x - before..];
+            let rows = RowsMut::<S, W>::new(from, lines.stride, 16).some();
+            let mut rows: [&mut [S; W]; 16] = rows.expect("as many");
             for i in 0..W / 8 - 1 {
                 let at = before + i * 8;
                 let kinds = [first[0][i], first[1][i]];
@@ -220,33 +217,32 @@ impl Smooth {
                 *row[x..].first_chunk_mut().expect("eight") = new;
             }
         }
-        let far = kinds[0].max(kinds[1]) >> 6 == 2;
-        let (mut p, mut q);
-        if far {
-            (p, q) = (eight(rows, x - 8), eight(rows, x));
+        let (p, q, changed) = if kinds[0].max(kinds[1]) >> 6 == 2 {
+            let (mut p, mut q) = (eight(rows, x - 8), eight(rows, x));
             p.reverse();
-        } else {
-            let near = eight(rows, x - 4);
-            let [a, b, c, d, e, f, g, h] = near;
-            (p, q) = ([d, c, b, a, a, a, a, a], [e, f, g, h, h, h, h, h]);
-        }
-        match smooth(&mut p, &mut q, kinds, self) {
-            0 => {}
-            1..=3 => put(
-                rows,
-                x - 4,
-                [p[3], p[2], p[1], p[0], q[0], q[1], q[2], q[3]],
-            ),
-            _ => {
+            let changed = smooth(&mut p, &mut q, kinds, self);
+            if changed > 3 {
                 p.reverse();
                 put(rows, x - 8, p);
                 put(rows, x, q);
+                return;
             }
+            ([p[0], p[1], p[2], p[3]], [q[0], q[1], q[2], q[3]], changed)
+        } else {
+            let [a, b, c, d, e, f, g, h] = eight(rows, x - 4);
+            let (mut p, mut q) = ([d, c, b, a], [e, f, g, h]);
+            let changed = smooth(&mut p, &mut q, kinds, self);
+            (p, q, changed)
+        };
+        if changed > 0 {
+            let all = [p[3], p[2], p[1], p[0], q[0], q[1], q[2], q[3]];
+            put(rows, x - 4, all);
         }
     }
 
-    /// Two units side by side at a time, line by line. `P`: how many pairs there are.
-    fn level<S: Smoothed, const P: usize>(
+    /// Two units side by side at a time, line by line. `P`: how many pairs there are, which are `W`
+    /// samples to a line.
+    fn level<S: Smoothed, const P: usize, const W: usize>(
         &self,
         lines: &mut Lines<S>,
         x: usize,
@@ -267,17 +263,18 @@ impl Smooth {
                         (&mut above[(y * 8 - 8) * stride..], below)
                     }
                 };
-                let mut above: [_; 8] = pieces(above, stride, x);
+                let mut above: [_; 8] = pieces::<S, P, W, 8>(above, stride, x);
                 above.reverse();
-                let mut below: [_; 8] = pieces(below, stride, x);
+                let mut below: [_; 8] = pieces::<S, P, W, 8>(below, stride, x);
                 self.level_edge::<S, P, 8>(&mut above, &mut below, first);
             }
             if inner != 0 {
                 let (above, below) = lines.now.split_at_mut((y * 8 + 4) * stride);
                 // (The four nearest: the narrow filter asks for no more.)
-                let mut above: [_; 4] = pieces(&mut above[y * 8 * stride..], stride, x);
+                let above = &mut above[y * 8 * stride..];
+                let mut above: [_; 4] = pieces::<S, P, W, 4>(above, stride, x);
                 above.reverse();
-                let mut below: [_; 4] = pieces(below, stride, x);
+                let mut below: [_; 4] = pieces::<S, P, W, 4>(below, stride, x);
                 self.level_edge::<S, P, 4>(&mut above, &mut below, inner);
             }
         }
@@ -296,35 +293,42 @@ impl Smooth {
             if kinds == [0; 2] {
                 continue;
             }
-            let far = if N == 8 && kinds[0].max(kinds[1]) >> 6 == 2 {
-                8
+            // (Eight on either side are looked at only where the filter reaches over 16.)
+            if N == 8 && kinds[0].max(kinds[1]) >> 6 == 2 {
+                self.level_piece::<S, P, N, 8>(above, below, i, kinds);
             } else {
-                4
-            };
-            let none = S::row(&[S::default(); 16]);
-            let (mut p, mut q) = ([none; 8], [none; 8]);
-            for k in 0..far {
-                (p[k], q[k]) = (S::row(&above[k][i]), S::row(&below[k][i]));
-            }
-            let changed = smooth(&mut p, &mut q, kinds, self);
-            for k in 0..changed {
-                (above[k][i], below[k][i]) = (S::out(p[k]), S::out(q[k]));
+                self.level_piece::<S, P, N, 4>(above, below, i, kinds);
             }
         }
     }
+    /// Piece `i` of an edge, by the `K` nearest lines.
+    #[inline(always)]
+    fn level_piece<S: Smoothed, const P: usize, const N: usize, const K: usize>(
+        &self,
+        above: &mut [&mut [[S; 16]; P]; N],
+        below: &mut [&mut [[S; 16]; P]; N],
+        i: usize,
+        kinds: [Kind; 2],
+    ) {
+        let mut p: [_; K] = std::array::from_fn(|k| S::row(&above[k][i]));
+        let mut q: [_; K] = std::array::from_fn(|k| S::row(&below[k][i]));
+        let changed = smooth(&mut p, &mut q, kinds, self);
+        for k in 0..changed.min(K) {
+            (above[k][i], below[k][i]) = (S::out(p[k]), S::out(q[k]));
+        }
+    }
 }
-/// `N` lines from sample `x` on, sixteen to a piece.
+/// `N` lines from sample `x` on, `P` pieces of sixteen to each.
 #[inline(always)]
-fn pieces<S, const P: usize, const N: usize>(
+fn pieces<S, const P: usize, const W: usize, const N: usize>(
     plane: &mut [S],
     stride: usize,
     x: usize,
 ) -> [&mut [[S; 16]; P]; N] {
-    let mut lines = plane.chunks_exact_mut(stride);
-    std::array::from_fn(|_| {
-        let line = lines.next().map(|line| line[x..].as_chunks_mut().0);
-        line.and_then(|line| line.first_chunk_mut())
-            .expect("lines have room")
+    let lines = RowsMut::<S, W>::new(&mut plane[x..], stride, N).some::<N>();
+    lines.expect("as many").map(|line| {
+        let pieces = line.as_chunks_mut().0.first_chunk_mut();
+        pieces.expect("as many")
     })
 }
 
@@ -363,15 +367,20 @@ pub(super) trait Row: Copy {
     fn narrow(around: [Self; 4], on: Self, rough: Self, with: &Smooth) -> [Self; 4];
     /// The wide ones (8.8.5.3): of the samples before the edge and behind it, from the farthest that
     /// changes on.
-    fn wide_8(p: &[Self; 8], q: &[Self; 8]) -> [Self; 6];
+    fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6];
     fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14];
 }
 
 /// Sixteen times the samples before an edge and behind it, the nearest first (8.8.5): the first eight
-/// of one kind, and the others of theirs. Says how many on either side are changed. (Only where one of
-/// them reaches over 16 there are more than four on either side.)
+/// of one kind, and the others of theirs. Says how many on either side are changed. (`K`: eight on
+/// either side where one of them reaches over 16, four elsewhere.)
 #[inline(always)]
-fn smooth<R: Row>(p: &mut [R; 8], q: &mut [R; 8], kinds: [Kind; 2], with: &Smooth) -> usize {
+fn smooth<R: Row, const K: usize>(
+    p: &mut [R; K],
+    q: &mut [R; K],
+    kinds: [Kind; 2],
+    with: &Smooth,
+) -> usize {
     let near = p[1].apart(p[0]).most(q[1].apart(q[0]));
     let mut far = near;
     for side in [&*p, &*q] {
@@ -399,7 +408,7 @@ fn smooth<R: Row>(p: &mut [R; 8], q: &mut [R; 8], kinds: [Kind; 2], with: &Smoot
     }
     let some_flat = reach > 0 && flat.any();
     let mut flatter = R::none();
-    if reach > 1 && some_flat {
+    if K == 8 && some_flat {
         flatter = like_the_first(4..8, R::none())
             .both(flat)
             .both(R::reaches(kinds, 2));
@@ -412,15 +421,19 @@ fn smooth<R: Row>(p: &mut [R; 8], q: &mut [R; 8], kinds: [Kind; 2], with: &Smoot
     if !some_flat {
         return 2;
     }
-    let made = R::wide_8(&p_old, &q_old);
+    let four = |v: &[R; K]| *v.first_chunk().expect("four at least");
+    let made = R::wide_8(&four(&p_old), &four(&q_old));
     for i in 0..3 {
         p[i] = flat.choose(made[2 - i], p[i]);
         q[i] = flat.choose(made[3 + i], q[i]);
     }
-    if reach < 2 || !flatter.any() {
+    let (Some(p_old), Some(q_old)) = (p_old.first_chunk(), q_old.first_chunk()) else {
+        return 3;
+    };
+    if !flatter.any() {
         return 3;
     }
-    let made = R::wide_16(&p_old, &q_old);
+    let made = R::wide_16(p_old, q_old);
     for i in 0..7 {
         p[i] = flatter.choose(made[6 - i], p[i]);
         q[i] = flatter.choose(made[7 + i], q[i]);
@@ -524,9 +537,9 @@ impl Row for U8x16 {
     // edge, and these two by 77 (an edge with more than that is none of coding): so each result is that
     // sample and a small number, which 8 bits hold as it is halved step by step.
     #[inline(always)]
-    fn wide_8(p: &[Self; 8], q: &[Self; 8]) -> [Self; 6] {
+    fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6] {
         // The three on one side, from the nearest on.
-        let side = |p: &[Self; 8], q: &[Self; 8]| {
+        let side = |p: &[Self; 4], q: &[Self; 4]| {
             let [_, d1, d2, d3] = [0, 1, 2, 3].map(|i| p[i].sub_8(p[0]));
             let [e1, e2] = [1, 2].map(|i| q[i].sub_8(q[0]));
             let across = q[0].sub_8(p[0]);
@@ -645,7 +658,7 @@ impl Row for Deep {
     }
     #[inline(always)]
     fn apart(self, other: Self) -> Self {
-        self.with(other, |a, b| a.sub(b).abs())
+        self.with(other, I16x8::away)
     }
     #[inline(always)]
     fn most(self, other: Self) -> Self {
@@ -657,8 +670,7 @@ impl Row for Deep {
     }
     #[inline(always)]
     fn up_to(self, other: Self) -> Self {
-        // (All ones and one more is nothing, and nothing less one all ones.)
-        self.with(other, |a, b| b.less(a).add(I16x8::all(1)).neg())
+        self.with(other, I16x8::not_above)
     }
     #[inline(always)]
     fn both(self, other: Self) -> Self {
@@ -697,7 +709,7 @@ impl Row for Deep {
         std::array::from_fn(|i| Self([made[0][i], made[1][i]]))
     }
     #[inline(always)]
-    fn wide_8(p: &[Self; 8], q: &[Self; 8]) -> [Self; 6] {
+    fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6] {
         let made = wide_halves::<4, 3>(p.map(|v| v.0), q.map(|v| v.0));
         let sum = |i: usize| Self([made[0][i], made[1][i]]);
         std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(4)).down_unsigned::<3>()))
@@ -713,15 +725,15 @@ impl Row for Deep {
 /// The sums of a wide filter ([`wide`]) for two times eight samples.
 #[inline(always)]
 fn wide_halves<const H: usize, const N: usize>(
-    p: [[I16x8; 2]; 8],
-    q: [[I16x8; 2]; 8],
+    p: [[I16x8; 2]; H],
+    q: [[I16x8; 2]; H],
 ) -> [[I16x8; 14]; 2] {
     [0, 1].map(|h| wide::<H, N>(&p.map(|v| v[h]), &q.map(|v| v[h])))
 }
 /// The sums of `2 * H` neighbours of each sample, itself twice and those beyond the last one `H - 1`
 /// steps from the edge as that one; from the farthest changed before the edge to that behind it.
 #[inline(always)]
-fn wide<const H: usize, const N: usize>(p: &[I16x8; 8], q: &[I16x8; 8]) -> [I16x8; 14] {
+fn wide<const H: usize, const N: usize>(p: &[I16x8; H], q: &[I16x8; H]) -> [I16x8; 14] {
     // Place `i` counts from the farthest one before the edge.
     let v = |i: usize| if i < H { p[H - 1 - i] } else { q[i - H] };
     let last = 2 * H - 1;
@@ -839,7 +851,7 @@ mod tests {
                 stride,
             };
             if level_edge {
-                smooth.level::<S, 1>(&mut planes, 8, 8, &edges);
+                smooth.level::<S, 1, 16>(&mut planes, 8, 8, &edges);
             } else {
                 smooth.upright::<S, 24>(&mut planes, 8, 16, &edges);
             }
