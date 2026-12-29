@@ -82,6 +82,8 @@ pub(super) struct Plan<S: Sample> {
     pub plain: bool,
 }
 
+/// So many blocks ahead the memory is asked for what one will be made from.
+const AHEAD: usize = 2;
 /// So many lines of luma above the row at hand are kept: what is finished with that row.
 pub(super) const BEFORE: usize = 16;
 pub(super) const AFTER: usize = 8;
@@ -482,8 +484,33 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             palettes: &part.palettes,
             colors: &part.colors,
         };
-        for b in &part.blocks {
+        for (i, b) in part.blocks.iter().enumerate() {
+            if let Some(next) = part.blocks.get(i + AHEAD) {
+                self.fetch(next);
+            }
             self.block(tile, b, &mut rest);
+        }
+    }
+    /// Has the memory bring what a block will be made from.
+    #[inline(always)]
+    fn fetch(&self, b: &Block) {
+        let of = usize::from(b.size);
+        let size = [usize::from(WIDE[of]) * 4, usize::from(HIGH[of]) * 4];
+        let first = [i32::from(b.column) * 4, i32::from(b.row) * 4];
+        for (from, far) in b.refs.into_iter().zip(b.far) {
+            if from <= 0 {
+                continue;
+            }
+            let Some(reference) = &self.plan.references[(from as usize & 7).max(1) - 1] else {
+                continue;
+            };
+            for c in 0..if b.chroma { self.shape.planes } else { 1 } {
+                let [across, down] = self.shape.halved(c);
+                let x = ((first[0] + (i32::from(far[1]) >> 3)) >> across) - 3;
+                let y = ((first[1] + (i32::from(far[0]) >> 3)) >> down) - 3;
+                let size = [(size[0] >> across) + 8, (size[1] >> down) + 7];
+                reference.frame.fetch(c, (x, y), size);
+            }
         }
     }
     fn block(&mut self, tile: &Column, b: &Block, rest: &mut Rest) {

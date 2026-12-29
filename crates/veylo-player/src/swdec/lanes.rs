@@ -410,6 +410,22 @@ impl U8x16 {
         Self(imp::choose_8(self.0, one.0, other.0))
     }
 }
+/// Asks the memory for what lies there, for somebody who comes to it a little later.
+#[inline(always)]
+pub(super) fn fetch<T>(from: &T) {
+    // SAFETY: nothing is read; where the address leads makes no difference.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) from, options(nostack, readonly, preserves_flags));
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(from).cast());
+    }
+    let _ = from;
+}
 /// Of eight odds of a symbol, each above the one after it: where each part of the range ends
 /// (`((range >> 8) * (odds >> 6) >> 1) + least`), and which of these are above `value`: all ones.
 #[inline(always)]

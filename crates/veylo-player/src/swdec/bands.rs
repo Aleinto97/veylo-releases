@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::kit::{by_turns, put, Eights, Kit};
-use super::lanes::{means_of_bytes, I16x8};
+use super::lanes::{fetch, means_of_bytes, I16x8};
 use super::rows::Rows;
 use super::threads::Board;
 
@@ -629,6 +629,34 @@ impl<S: Sample, N> Frame<S, N> {
                 *part = (left.min(high), &self.band(i)[c][x..]);
                 left -= part.0;
             }
+        }
+    }
+    /// Has the memory bring so many samples of so many lines from a place on, if they are there: whoever
+    /// wants them comes soon.
+    #[inline(always)]
+    pub fn fetch(&self, c: usize, (x, y): (i32, i32), [wide, high]: [usize; 2]) {
+        let plane = self.planes[c];
+        let (x, y) = (x.max(0) as usize, y.max(0) as usize);
+        let (mut line, end) = (y, (y + high).min(plane.high));
+        let each = 64 / size_of::<S>();
+        while line < end {
+            let Some(band) = self.bands[line >> plane.band].get() else {
+                return;
+            };
+            let first = line & ((1 << plane.band) - 1);
+            let many = ((1 << plane.band) - first).min(end - line);
+            let from = &band[c][first * plane.stride..];
+            for i in 0..many {
+                let line = &from[i * plane.stride..];
+                let mut at = x;
+                while at < x + wide {
+                    if let Some(sample) = line.get(at) {
+                        fetch(sample);
+                    }
+                    at += each;
+                }
+            }
+            line += many;
         }
     }
     /// The same in one piece: made in `own` also where they lie in more than one band.
