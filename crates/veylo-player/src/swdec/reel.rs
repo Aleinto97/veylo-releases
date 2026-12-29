@@ -262,10 +262,13 @@ impl Reel {
             self.out.extend(self.held.take());
         }
     }
-    /// Those that are whole, and as many of the others as are more than `most`.
+    /// The next one, if it is whole, and as many as there are more than `most`. (No more than that: a
+    /// player with several of them at hand asks for none for a while. Nothing would be made meanwhile,
+    /// and those that come after them would be late.)
     pub fn ready(&mut self, most: usize) -> Vec<VideoFrame> {
         let mut frames = Vec::new();
-        while self.out.front().is_some_and(|o| o.whole.ready()) || self.out.len() > most {
+        let whole = |out: &VecDeque<Output>| out.front().is_some_and(|o| o.whole.ready());
+        while self.out.len() > most || frames.is_empty() && whole(&self.out) {
             let Some(output) = self.out.pop_front() else {
                 break;
             };
