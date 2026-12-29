@@ -341,7 +341,7 @@ fn split(bits: &mut Bools, odds: &Odds, square: &mut Square, around: &Around, be
 /// of luma are made of.
 pub(super) struct Coefficients {
     pub all: [[i16; 16]; 25],
-    /// How many of each may be something, the first ones first; nothing where there is none.
+    /// How many of each may be something, the first ones first, of those that have any.
     pub many: [u8; 25],
 }
 impl Default for Coefficients {
@@ -360,7 +360,9 @@ const PLACES: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 /// The band of each, and of what would come after the last one.
 const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
 
-/// Reads those of a square. Says whether it has any. (All of `out` must be nothing.)
+/// Reads those of a square. Says which of its blocks have some, a bit for each. (All of `out` must be
+/// nothing.)
+#[inline(never)]
 pub(super) fn coefficients(
     bits: &mut Bools,
     odds: &[[[[u8; 11]; 3]; 8]; 4],
@@ -368,36 +370,54 @@ pub(super) fn coefficients(
     by: &Quantisers,
     [above, left]: [&mut Beside; 2],
     out: &mut Coefficients,
-) -> bool {
-    // (A copy that stays in registers, for as long as this takes.)
+) -> u32 {
+    // (A copy that stays in registers, for as long as this takes: so what reads a block is written out in
+    // each of these places.)
     let mut own = *bits;
     let mut some = 0;
-    let mut block = |i: usize, kind: usize, first: usize, by: &[i16; 2], a: &mut u8, l: &mut u8| {
-        let near = usize::from(*a + *l);
-        let many = one_block(&mut own, &odds[kind], near, first, by, &mut out.all[i]);
-        let there = u8::from(many > first);
-        (*a, *l) = (there, there);
-        out.many[i] = many as u8 * there;
-        some |= there;
-    };
     let whole = square.luma != FOURS && square.luma != SPLIT_UP;
-    if whole {
-        block(24, 1, 0, &by[FIRST_OF], &mut above[8], &mut left[8]);
+    macro_rules! block {
+        ($i:expr, $kind:expr, $first:expr, $by:expr, $a:expr, $l:expr) => {{
+            let near = usize::from(*$a + *$l);
+            let (i, first) = ($i, $first);
+            let many = one_block(
+                &mut own,
+                &odds[$kind],
+                near,
+                first,
+                &by[$by],
+                &mut out.all[i],
+            );
+            let there = many > first;
+            (*$a, *$l) = (u8::from(there), u8::from(there));
+            out.many[i] = many as u8;
+            some |= u32::from(there) << i;
+        }};
     }
+    let (above_luma, above) = above.split_first_chunk_mut::<4>().expect("nine");
+    let (left_luma, left) = left.split_first_chunk_mut::<4>().expect("nine");
     let (kind, first) = if whole { (0, 1) } else { (3, 0) };
-    for y in 0..4 {
-        for x in 0..4 {
-            let (a, l) = (&mut above[x], &mut left[y]);
-            block(y * 4 + x, kind, first, &by[LUMA_OF], a, l);
+    if whole {
+        block!(24, 1, 0, FIRST_OF, &mut above[4], &mut left[4]);
+    }
+    for (y, left) in left_luma.iter_mut().enumerate() {
+        for (x, above) in above_luma.iter_mut().enumerate() {
+            block!(y * 4 + x, kind, first, LUMA_OF, above, left);
         }
     }
     for i in 0..8 {
-        let (plane, y, x) = (i / 4, i / 2 % 2, i % 2);
-        let (a, l) = (&mut above[4 + 2 * plane + x], &mut left[4 + 2 * plane + y]);
-        block(16 + i, 2, 0, &by[CHROMA_OF], a, l);
+        let (plane, y, x) = (i / 4 * 2, i / 2 % 2, i % 2);
+        block!(
+            16 + i,
+            2,
+            0,
+            CHROMA_OF,
+            &mut above[plane + x],
+            &mut left[plane + y]
+        );
     }
     *bits = own;
-    some > 0
+    some
 }
 /// Where a square says that it has none.
 pub(super) fn nothing(square: &Square, beside: [&mut Beside; 2]) {

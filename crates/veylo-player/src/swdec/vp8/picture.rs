@@ -148,6 +148,9 @@ pub(super) fn make(
     maker.sound && parts.iter().all(|part| !part.overrun())
 }
 
+/// The bit of the block that the first ones of luma are made of.
+const FIRST_ONES: u32 = 1 << 24;
+
 struct Maker<'a> {
     plan: &'a Plan,
     strides: [usize; 3],
@@ -168,10 +171,10 @@ impl Maker<'_> {
         self.own.inside.clear();
         for (column, square) in squares.iter().enumerate() {
             let beside = [&mut self.own.some[column], &mut left];
-            let some = match square.empty {
+            let mut some = match square.empty {
                 true => {
                     nothing(square, beside);
-                    false
+                    0
                 }
                 false => {
                     let by = &plan.header.quantisers[usize::from(square.segment & 3)];
@@ -180,28 +183,36 @@ impl Maker<'_> {
                 }
             };
             let split = matches!(square.luma, FOURS | SPLIT_UP);
-            self.own.inside.push(some || split);
-            if some && !split {
+            self.own.inside.push(some > 0 || split);
+            if some & FIRST_ONES > 0 {
                 let c = &mut *self.own.coefficients;
-                if c.many[24] > 0 {
-                    let first = first_ones(&c.all[24]);
-                    c.all[24] = [0; 16];
-                    for ((block, many), first) in c.all.iter_mut().zip(&mut c.many).zip(first) {
-                        block[0] = first;
-                        *many = (*many).max(u8::from(first != 0));
+                let first = first_ones(&c.all[24]);
+                c.all[24] = [0; 16];
+                for (i, first) in first.into_iter().enumerate() {
+                    if first != 0 {
+                        c.all[i][0] = first;
+                        c.many[i] = if some >> i & 1 > 0 { c.many[i] } else { 1 };
+                        some |= 1 << i;
                     }
                 }
+                some &= !FIRST_ONES;
             }
             if square.from > 0 {
                 self.taken(now, row, column, square);
             } else {
                 self.own(now, row, column, square, some);
             }
-            if some {
-                // (Those of 4 x 4 are done, each before the next one was made.)
-                let first = if square.luma == FOURS { 16 } else { 0 };
-                self.added(now, row, column, first..24);
-            }
+            // (Those of 4 x 4 are done, each before the next one was made.)
+            self.added(
+                now,
+                row,
+                column,
+                if square.luma == FOURS {
+                    some >> 16 << 16
+                } else {
+                    some
+                },
+            );
         }
         for (c, above) in self.own.above.iter_mut().enumerate() {
             let lines = if c == 0 { 16 } else { 8 };
@@ -222,22 +233,21 @@ impl Maker<'_> {
         let line = row % 4 * side + y * 4;
         (c, line * self.strides[c] + column * side + x * 4)
     }
-    /// Adds what the coefficients of some blocks come to.
-    fn added(&mut self, now: &mut Band<u8>, row: usize, column: usize, these: Range<usize>) {
-        for i in these {
-            let many = std::mem::take(&mut self.own.coefficients.many[i]);
-            if many == 0 {
-                continue;
-            }
+    /// Adds what the coefficients of some blocks come to: a bit for each.
+    fn added(&mut self, now: &mut Band<u8>, row: usize, column: usize, mut these: u32) {
+        while these > 0 {
+            let i = these.trailing_zeros() as usize;
+            these &= these - 1;
             let (c, at) = self.place(row, column, i);
-            let block = &mut self.own.coefficients.all[i];
-            add(block, many, &mut now[c][at..], self.strides[c]);
+            let Coefficients { all, many } = &mut *self.own.coefficients;
+            let block = &mut all[i];
+            add(block, many[i], &mut now[c][at..], self.strides[c]);
             *block = [0; 16];
         }
     }
 
     /// A square made from what lies around it.
-    fn own(&mut self, now: &mut Band<u8>, row: usize, column: usize, square: &Square, some: bool) {
+    fn own(&mut self, now: &mut Band<u8>, row: usize, column: usize, square: &Square, some: u32) {
         let there = [column > 0, row > 0];
         if square.luma == FOURS {
             self.fours(now, row, column, square, some);
@@ -278,14 +288,7 @@ impl Maker<'_> {
         );
     }
     /// Squares of 4 x 4, each made before the next one, for that is made from it.
-    fn fours(
-        &mut self,
-        now: &mut Band<u8>,
-        row: usize,
-        column: usize,
-        square: &Square,
-        some: bool,
-    ) {
+    fn fours(&mut self, now: &mut Band<u8>, row: usize, column: usize, square: &Square, some: u32) {
         let stride = self.strides[0];
         // The line above the square, with the four samples beyond it on its right: for all of its fours at
         // its right side these are what lies there.
@@ -316,9 +319,7 @@ impl Maker<'_> {
                 }
             }
             four(mode, &mut plane[at..], stride, &around);
-            if some {
-                self.added(now, row, column, i..i + 1);
-            }
+            self.added(now, row, column, some & 1 << i);
         }
     }
 
