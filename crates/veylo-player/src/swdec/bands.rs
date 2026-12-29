@@ -596,39 +596,71 @@ impl<S: Sample, N> Frame<S, N> {
         many: usize,
         own: &'a mut [S],
     ) -> Lines<'a, S> {
-        let plane = self.planes[c];
-        let mut lines = Lines {
-            parts: [(many, &[]), (0, &[]), (0, &[])],
-            stride: W,
+        let there = self.those_there::<W>(c, self.planes[c], 0, at, many);
+        there.unwrap_or_else(|| Lines::of(self.made::<W>(c, at, many, own), W, many))
+    }
+    /// The same of a field, which has every other line of the picture from line `first` on (0 or 1); its
+    /// lines are counted by themselves.
+    #[inline(always)]
+    pub fn lines_of_field<'a, const W: usize>(
+        &'a self,
+        first: usize,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> Lines<'a, S> {
+        let whole = self.planes[c];
+        let plane = Plane {
+            high: whole.high / 2,
+            stride: whole.stride * 2,
+            band: whole.band - 1,
+            ..whole
         };
+        let there = self.those_there::<W>(c, plane, first * whole.stride, at, many);
+        there.unwrap_or_else(|| {
+            let made = self.made_of_field::<W>(first, c, at, many, own);
+            Lines::of(made, W, many)
+        })
+    }
+    /// So many lines of a plane, if all of them lie in the picture. `from`: how far its first one is
+    /// from the beginning of a band.
+    #[inline(always)]
+    fn those_there<const W: usize>(
+        &self,
+        c: usize,
+        plane: Plane,
+        from: usize,
+        at: (i32, i32),
+        many: usize,
+    ) -> Option<Lines<'_, S>> {
         // (More lines than two bands have might lie in more than three.)
         let there = plane.inside::<W>(at, many);
-        let Some((x, y)) = there.filter(|_| many <= 2 << plane.band) else {
-            lines.parts[0].1 = self.made::<W>(c, at, many, own);
-            return lines;
-        };
+        let (x, y) = there.filter(|_| many <= 2 << plane.band)?;
         let (band, line) = (y >> plane.band, y & ((1 << plane.band) - 1));
-        lines.stride = plane.stride;
-        lines.parts[0].1 = &self.band(band)[c][line * plane.stride + x..];
+        let x = from + x;
+        let first = &self.band(band)[c][line * plane.stride + x..];
+        let mut lines = Lines::of(first, plane.stride, many);
         let here = (1 << plane.band) - line;
         if many > here {
             lines.parts[0].0 = here;
-            self.others(c, band + 1, x, many - here, &mut lines);
+            self.others(c, (band + 1, plane.band), x, many - here, &mut lines);
         }
-        lines
+        Some(lines)
     }
-    /// So many lines of a plane, from sample `x` on, that lie in band `first` and in the next one.
-    /// (All of them now: so whoever goes through the lines need not wait on the way.)
+    /// So many lines of a plane, from sample `x` on, that lie in band `first` and in the next one, each of
+    /// which has `2^log` of them. (All of them now: so whoever goes through the lines need not wait on the
+    /// way.)
     #[inline(never)]
     fn others<'a>(
         &'a self,
         c: usize,
-        first: usize,
+        (first, log): (usize, u32),
         x: usize,
         many: usize,
         lines: &mut Lines<'a, S>,
     ) {
-        let (high, mut left) = (1 << self.planes[c].band, many);
+        let (high, mut left) = (1 << log, many);
         for (part, i) in lines.parts[1..].iter_mut().zip(first..) {
             if left > 0 {
                 *part = (left.min(high), &self.band(i)[c][x..]);
@@ -700,6 +732,24 @@ impl<S: Sample, N> Frame<S, N> {
     ) -> &'a [S] {
         let own = &mut own[..many * W];
         self.copy(c, at, own.as_chunks_mut::<W>().0);
+        own
+    }
+    #[cold]
+    #[inline(never)]
+    fn made_of_field<'a, const W: usize>(
+        &self,
+        first: usize,
+        c: usize,
+        (x, y): (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> &'a [S] {
+        let own = &mut own[..many * W];
+        let last = (self.planes[c].high / 2) as i32 - 1;
+        for (out, y) in own.as_chunks_mut::<W>().0.iter_mut().zip(y..) {
+            let line = y.clamp(0, last.max(0)) as usize * 2 + first;
+            *out = some_of(self.line(c, line), x);
+        }
         own
     }
 }
@@ -795,6 +845,7 @@ mod tests {
             (50, 70, [1, 1], 0),
             (48, 33, [1, 0], 16),
             (41, 32, [0, 0], 7),
+            (48, 64, [1, 1], 16),
         ] {
             let shape = Shape {
                 wide,
@@ -841,6 +892,19 @@ mod tests {
                     frame.copy(c, (x, y), &mut copy);
                     let copy: Vec<_> = copy.iter().collect();
                     assert!(right(&copy), "{shape:?} {c}: {x}, {y}, copied");
+                    // The fields of it, where it has as many lines in both.
+                    for first in 0..if last[1] % 2 == 1 { 2 } else { 0 } {
+                        let there = frame.lines_of_field::<13>(first, c, (x, y), 23, &mut own);
+                        let mut k = 0;
+                        there.each::<13>(|line| {
+                            let y = (y + k).clamp(0, last[1] / 2) as usize * 2 + first;
+                            let right = |i: usize| (x + i as i32).clamp(0, last[0]) as usize;
+                            let right = (0..13).all(|i| line[i] == value(c, right(i), y));
+                            assert!(right, "{shape:?} {c}: {x}, {y}, field {first}");
+                            k += 1;
+                        });
+                        assert_eq!(k, 23);
+                    }
                 }
             }
         }

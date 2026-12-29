@@ -1,0 +1,85 @@
+//! The bits of a header or of a slice, one after the other.
+
+/// What a stream says cannot be.
+#[derive(Debug)]
+pub(super) struct Damaged;
+pub(super) type Done<T = ()> = Result<T, Damaged>;
+
+/// (Whoever reads many at once does so with a copy of his own: that way all of it stays in registers.)
+#[derive(Clone, Copy)]
+pub(super) struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+    /// The next ones, from the highest one down, and how many of them are there.
+    value: u64,
+    left: u32,
+}
+impl<'a> Bits<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        let mut it = Self {
+            data,
+            at: 0,
+            value: 0,
+            left: 0,
+        };
+        it.fill();
+        it
+    }
+    /// So that there are 32 at least. (Behind the end there are zeros.)
+    #[inline(always)]
+    pub fn fill(&mut self) {
+        if self.left >= 32 {
+            return;
+        }
+        if let Some(next) = self.data.get(self.at..).and_then(|d| d.first_chunk::<8>()) {
+            // Whole bytes, as many as there is room for. (What is more of the next one comes again.)
+            let bytes = (64 - self.left) / 8;
+            self.value |= u64::from_be_bytes(*next) >> self.left;
+            self.at += bytes as usize;
+            self.left += bytes * 8;
+        } else {
+            *self = self.filled();
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn filled(mut self) -> Self {
+        while self.left <= 56 {
+            let byte = self.data.get(self.at).copied().unwrap_or(0);
+            self.value |= u64::from(byte) << (56 - self.left);
+            self.at += 1;
+            self.left += 8;
+        }
+        self
+    }
+    /// The next `n`, 1 to 32, of those that are there.
+    #[inline(always)]
+    pub fn peek(&self, n: u32) -> u32 {
+        (self.value >> (64 - n)) as u32
+    }
+    #[inline(always)]
+    pub fn skip(&mut self, n: u32) {
+        self.value <<= n;
+        self.left = self.left.wrapping_sub(n);
+    }
+    /// The next `n`, up to 32, of those that are there.
+    #[inline(always)]
+    pub fn take(&mut self, n: u32) -> u32 {
+        // (In two steps, as there may be none at all.)
+        let v = (self.value >> 1 >> (63 - n)) as u32;
+        self.skip(n);
+        v
+    }
+    /// The next `n`, up to 32.
+    pub fn read(&mut self, n: u32) -> u32 {
+        self.fill();
+        self.take(n)
+    }
+    pub fn flag(&mut self) -> bool {
+        self.read(1) > 0
+    }
+    /// It read beyond the end.
+    pub fn overrun(&self) -> bool {
+        self.at * 8 > self.data.len() * 8 + self.left as usize
+    }
+}
