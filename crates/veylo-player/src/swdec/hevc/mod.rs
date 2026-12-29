@@ -93,8 +93,8 @@ struct Ready {
     layout: Arc<Layout>,
     factors: Option<Arc<Factors>>,
     segments: Vec<Arrived>,
-    /// Which picture stands in for a part nobody can read.
-    spare: Option<u32>,
+    /// Which picture stands in for a part nobody can read, if it is still there.
+    spare: u32,
 }
 
 /// What makes pictures of one kind of sample, and keeps those others are made from.
@@ -159,7 +159,7 @@ impl<K: Kind> Engine for Pictures<K> {
             segments: arrived,
             spare,
         } = picture;
-        let spare = spare.and_then(|id| self.kept.get(&id).cloned());
+        let spare = self.kept.get(&spare).cloned();
         let mut grey = None;
         // Which pictures this one is made from: each has a number of its own among them.
         let mut seats: Vec<u32> = Vec::new();
@@ -439,6 +439,9 @@ impl HevcDecoder {
     }
 
     fn read(&mut self, packet: &Packet) -> Result<()> {
+        // A picture has begun in this packet, and with it another one that does not belong there:
+        // some cameras leave one behind. (Where there are two on purpose, something stands between.)
+        let (mut begun, mut stray) = (false, false);
         for raw in packet_nals(&packet.data, self.nal_length_size)? {
             let Ok(header) = HevcNalHeader::parse(raw) else {
                 continue;
@@ -446,16 +449,30 @@ impl HevcDecoder {
             if header.nuh_layer_id != 0 {
                 continue;
             }
+            if matches!(
+                header.nal_unit_type,
+                NAL_SPS | NAL_PPS | NAL_AUD | NAL_EOS | NAL_EOB
+            ) {
+                (begun, stray) = (false, false);
+            }
             match header.nal_unit_type {
                 NAL_SPS | NAL_PPS => {
                     self.finish();
                     self.note(raw);
                 }
-                kind if is_slice(kind) => match self.segment(raw, packet.pts_secs) {
-                    Err(e @ PlayerError::UnsupportedCodec(_)) => return Err(e),
-                    Err(e) => log::warn!("dropping corrupt slice: {e}"),
-                    Ok(()) => {}
-                },
+                kind if is_slice(kind) => {
+                    if raw.get(2).is_some_and(|byte| byte >> 7 == 1) {
+                        (begun, stray) = (true, begun);
+                    }
+                    if stray {
+                        continue;
+                    }
+                    match self.segment(raw, packet.pts_secs) {
+                        Err(e @ PlayerError::UnsupportedCodec(_)) => return Err(e),
+                        Err(e) => log::warn!("dropping corrupt slice: {e}"),
+                        Ok(()) => {}
+                    }
+                }
                 NAL_AUD => self.finish(),
                 NAL_EOS | NAL_EOB => {
                     self.finish();
@@ -561,12 +578,12 @@ impl HevcDecoder {
         } = pending;
         self.number = self.number.wrapping_add(1);
         let number = self.number;
-        // The nearest picture is the likest.
+        // The nearest picture is the likest, or the last one, where a sequence begins.
         let nearest = self
             .dpb
             .references()
             .min_by_key(|p| p.poc.abs_diff(cur.poc));
-        let spare = nearest.map(|p| p.id);
+        let spare = nearest.map_or(number.wrapping_sub(1), |p| p.id);
         let sps = Arc::clone(&set.sps);
         engine.begin(
             &self.workers,
