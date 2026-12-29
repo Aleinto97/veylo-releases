@@ -9,7 +9,7 @@ use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dp
 use veylo_player::demux;
 use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
-use veylo_player::swdec::{Av1Decoder, H264Decoder, HevcDecoder, Vp9Decoder};
+use veylo_player::swdec::{Av1Decoder, H264Decoder, HevcDecoder, Vp8Decoder, Vp9Decoder};
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -183,6 +183,13 @@ pub fn vp9_pictures(data: &[u8]) {
         Some(Box::new(Vp9Decoder::new(track).ok()?))
     };
     pictures(VideoCodec::Vp9, told(data), open);
+}
+/// Through that of VP8.
+pub fn vp8_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Vp8Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Unknown("vp8".into()), told(data), open);
 }
 /// And through that of AV1.
 pub fn av1_pictures(data: &[u8]) {

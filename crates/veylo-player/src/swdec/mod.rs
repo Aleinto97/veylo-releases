@@ -19,6 +19,8 @@ pub(crate) mod av1;
 mod bands;
 mod between;
 mod boolean;
+#[cfg(test)]
+mod clips;
 mod grain;
 pub(crate) mod h264;
 pub(crate) mod hevc;
@@ -83,11 +85,13 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
 }
 
 /// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
-/// here: only libavcodec has them, and some systems leave out a few.
+/// here: VP8 by ours, wherever that is, the others by libavcodec, of which
+/// some systems leave out a few.
 pub fn decodes_all(names: &[&str]) -> bool {
-    names
-        .iter()
-        .all(|id| libavcodec::supports(&VideoCodec::Unknown((*id).into())))
+    names.iter().all(|id| {
+        let codec = VideoCodec::Unknown((*id).into());
+        vp8::is_vp8(&codec) || libavcodec::supports(&codec)
+    })
 }
 
 type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
@@ -3064,7 +3068,7 @@ mod tests {
             "webm",
             &["-b:v", "200k", "-deadline", "realtime"],
             "vp8",
-            "sw-vp8 (libavcodec)",
+            "sw-vp8 (veylo)",
         );
     }
 

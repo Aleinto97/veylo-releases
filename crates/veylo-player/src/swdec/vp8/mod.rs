@@ -34,7 +34,7 @@ use read::squares;
 const MOST: usize = 8_192 * 4_352;
 
 /// Whether that is what a track is called that has it.
-pub(super) fn is_vp8(codec: &VideoCodec) -> bool {
+pub(crate) fn is_vp8(codec: &VideoCodec) -> bool {
     let VideoCodec::Unknown(name) = codec else {
         return false;
     };

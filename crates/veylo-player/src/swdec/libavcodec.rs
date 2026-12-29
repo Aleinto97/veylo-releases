@@ -524,7 +524,6 @@ enum Kind {
     H264,
     Mpeg2,
     Mpeg4,
-    Vp8,
     Vc1,
 }
 
@@ -539,7 +538,6 @@ impl Kind {
                 "mpeg4" | "v_mpeg4/iso/asp" | "v_mpeg4/iso/sp" | "v_mpeg4/iso/ap" | "mp4v" => {
                     Some(Self::Mpeg4)
                 }
-                "vp8" | "v_vp8" | "vp08" => Some(Self::Vp8),
                 "vc1" | "wvc1" | "vc-1" => Some(Self::Vc1),
                 _ => None,
             },
@@ -552,7 +550,6 @@ impl Kind {
             Self::H264 => &[c"h264"],
             Self::Mpeg2 => &[c"mpeg2video"],
             Self::Mpeg4 => &[c"mpeg4"],
-            Self::Vp8 => &[c"vp8"],
             Self::Vc1 => &[c"vc1"],
         }
     }
@@ -564,7 +561,6 @@ impl Kind {
             Self::H264 => "sw-h264 (libavcodec)",
             Self::Mpeg2 => "sw-mpeg2 (libavcodec)",
             Self::Mpeg4 => "sw-mpeg4 (libavcodec)",
-            Self::Vp8 => "sw-vp8 (libavcodec)",
             Self::Vc1 => "sw-vc1 (libavcodec)",
         }
     }
@@ -1398,10 +1394,8 @@ mod tests {
             supports(&VideoCodec::Unknown("mpeg4".into())),
             "no mpeg4 decoder"
         );
-        assert!(
-            supports(&VideoCodec::Unknown("vp8".into())),
-            "no vp8 decoder"
-        );
+        // (Ours.)
+        assert!(!supports(&VideoCodec::Unknown("vp8".into())));
         assert!(
             supports(&VideoCodec::Unknown("vc1".into())),
             "no vc1 decoder"
