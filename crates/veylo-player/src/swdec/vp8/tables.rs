@@ -253,7 +253,7 @@ pub(super) const OTHERS: [i16; 128] =
 /// The weights of eight samples around a place between the fourth and the fifth, by sixteenths of the
 /// way (only every other one is ever asked for): of the usual pictures, and of simple ones.
 #[rustfmt::skip]
-pub(super) const BETWEEN: [[[i16; 8]; 16]; 4] =
+pub(in super::super) const BETWEEN: [[[i16; 8]; 16]; 4] =
     [[[0, 0, 0, 128, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, -6, 123, 12, -1, 0, 0], [0,
     0, 0, 0, 0, 0, 0, 0], [0, 2, -11, 108, 36, -8, 1, 0], [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, -9,
     93, 50, -6, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], [0, 3, -16, 77, 77, -16, 3, 0], [0, 0, 0, 0, 0,

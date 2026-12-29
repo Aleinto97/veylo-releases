@@ -70,13 +70,10 @@ impl Smooth {
         if self.simple {
             return simple(luma, [x, y], limits, inside, there);
         }
-        if there[0] {
-            luma.upright::<true>(x, y, limits);
-        }
-        if inside {
-            for x in [x + 4, x + 8, x + 12] {
-                luma.upright::<false>(x, y, limits);
-            }
+        match (there[0], inside) {
+            (true, false) => luma.upright(x, y, limits),
+            (_, true) => luma.all_upright(x, y, limits, there[0]),
+            _ => {}
         }
         if there[1] {
             luma.level::<true>(x, y, limits);
@@ -111,16 +108,49 @@ pub(super) struct Lines<'a> {
 type Across = [U8x16; 8];
 
 impl Lines<'_> {
-    /// Sixteen lines of eight samples around an edge at `x`.
+    /// The edge at `x` alone, sixteen lines of it.
     #[inline(always)]
-    fn upright<const OUTER: bool>(&mut self, x: usize, y: usize, limits: &Limits) {
+    fn upright(&mut self, x: usize, y: usize, limits: &Limits) {
         let from = y * self.stride + x - 4;
-        let lines = RowsMut::<u8, 8>::new(&mut self.now[from..], self.stride, 16).some::<16>();
-        let lines: [&mut [u8; 8]; 16] = lines.expect("as many");
+        let lines = RowsMut::<u8, 8>::new(&mut self.now[from..], self.stride, 16);
+        let lines: [&mut [u8; 8]; 16] = { lines }.some::<16>().expect("as many");
         let mut all = columns_of(std::array::from_fn(|i| *lines[i]));
-        if smooth::<OUTER>(&mut all, limits) {
+        if smooth::<true>(&mut all, limits) {
             for (line, new) in lines.into_iter().zip(rows_of(all)) {
                 *line = new;
+            }
+        }
+    }
+    /// And those within a square as well, which are turned but once for all four: from four samples before
+    /// it to four behind it (there is room for these).
+    #[inline(always)]
+    fn all_upright(&mut self, x: usize, y: usize, limits: &Limits, first: bool) {
+        let from = y * self.stride + x - if first { 4 } else { 0 };
+        let lines = RowsMut::<u8, 24>::new(&mut self.now[from..], self.stride, 16);
+        let mut lines: [&mut [u8; 24]; 16] = { lines }.some::<16>().expect("as many");
+        let mut all = [U8x16::all(0); 24];
+        for (i, eight) in all.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *eight = columns_of(std::array::from_fn(|y| {
+                *lines[y][i * 8..].first_chunk().expect("eight")
+            }));
+        }
+        let mut changed = [false; 4];
+        // (Where nothing is to the left there are no four before it.)
+        let edges = if first { 0..4 } else { 0..3 };
+        for (i, changed) in edges.zip(&mut changed) {
+            let around = all[i * 4..][..8].first_chunk_mut().expect("eight");
+            *changed = match first && i == 0 {
+                true => smooth::<true>(around, limits),
+                false => smooth::<false>(around, limits),
+            };
+        }
+        for (i, eight) in all.as_chunks::<8>().0.iter().enumerate() {
+            // (An edge lies in the middle of each eight, and one before and behind it.)
+            let near = [i * 2, (i * 2 + 1).min(3), (i * 2).saturating_sub(1)];
+            if near.iter().any(|edge| changed.get(*edge) == Some(&true)) {
+                for (line, new) in lines.iter_mut().zip(rows_of(*eight)) {
+                    *line[i * 8..].first_chunk_mut().expect("eight") = new;
+                }
             }
         }
     }
@@ -273,6 +303,89 @@ fn simple(luma: &mut Lines, [x, y]: [usize; 2], limits: &Limits, inside: bool, t
     if inside {
         for y in [y + 4, y + 8, y + 12] {
             level(luma, y, limits.inner);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::robust::Rng;
+
+    fn c(v: i32) -> i32 {
+        v.clamp(-128, 127)
+    }
+    /// The filter as the standard tells it, for one line across an edge.
+    fn book(s: &mut [i32; 8], outer: bool, limit: i32, side: i32, rough: i32) {
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = *s;
+        let apart = |a: i32, b: i32| (a - b).abs();
+        let on = apart(p0, q0) * 2 + apart(p1, q1) / 2 <= limit
+            && [(p3, p2), (p2, p1), (p1, p0), (q3, q2), (q2, q1), (q1, q0)]
+                .iter()
+                .all(|(a, b)| apart(*a, *b) <= side);
+        if !on {
+            return;
+        }
+        let rough = apart(p1, p0) > rough || apart(q1, q0) > rough;
+        let [p2, p1, p0, q0, q1, q2] = [p2, p1, p0, q0, q1, q2].map(|v| v - 128);
+        let back = |v: i32| c(v) + 128;
+        let adjust = |s: &mut [i32; 8], taps: bool| {
+            let a = c(if taps { c(p1 - q1) } else { 0 } + 3 * (q0 - p0));
+            let (b, a) = (c(a + 3) >> 3, c(a + 4) >> 3);
+            (s[4], s[3]) = (back(q0 - a), back(p0 + b));
+            a
+        };
+        if !outer {
+            let a = (adjust(s, rough) + 1) >> 1;
+            if !rough {
+                (s[5], s[2]) = (back(q1 - a), back(p1 + a));
+            }
+        } else if rough {
+            adjust(s, true);
+        } else {
+            let w = c(c(p1 - q1) + 3 * (q0 - p0));
+            for (i, times) in [27, 18, 9].into_iter().enumerate() {
+                let a = c((times * w + 63) >> 7);
+                let (p, q) = ([p0, p1, p2][i], [q0, q1, q2][i]);
+                (s[4 + i], s[3 - i]) = (back(q - a), back(p + a));
+            }
+        }
+    }
+    #[test]
+    fn edges_are_smoothed_as_the_book_says() {
+        let mut rng = Rng(5);
+        for round in 0..4000 {
+            let limits = Limits {
+                outer: 1 + rng.below(190) as u8,
+                inner: 1 + rng.below(190) as u8,
+                side: 1 + rng.below(63) as u8,
+                rough: rng.below(4) as u8,
+            };
+            let (middle, wide) = (rng.below(256) as i32, 1 + rng.below(40));
+            let mut lines = [[0i32; 8]; 16];
+            for v in lines.iter_mut().flatten() {
+                *v = (middle + rng.below(wide) as i32).min(255);
+            }
+            let mut all: Across =
+                std::array::from_fn(|k| U8x16::of(std::array::from_fn(|i| lines[i][k] as u8)));
+            let outer = round % 2 == 0;
+            match outer {
+                true => smooth::<true>(&mut all, &limits),
+                false => smooth::<false>(&mut all, &limits),
+            };
+            for (i, line) in lines.iter_mut().enumerate() {
+                let limit = if outer { limits.outer } else { limits.inner };
+                let before = *line;
+                book(
+                    line,
+                    outer,
+                    limit.into(),
+                    limits.side.into(),
+                    limits.rough.into(),
+                );
+                let made = all.map(|v| i32::from(v.get()[i]));
+                assert_eq!(made, *line, "{outer} of {before:?} with {}", limits.rough);
+            }
         }
     }
 }

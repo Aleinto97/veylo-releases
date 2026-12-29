@@ -250,8 +250,12 @@ fn of_segment(segments: &Segments, numbers: [i32; 4], own: i32) -> [i32; 4] {
         _ => own + v,
     })
 }
-/// (Section 9.3, and 9.6 of what the levels are.)
+/// (Sections 9.3 and 9.4.)
 fn levels(state: &State, own: i32) -> [[[u8; 4]; 4]; 4] {
+    // (Where the picture has none, no part of it has one, whatever that says.)
+    if own == 0 {
+        return Default::default();
+    }
     let State {
         segments, deltas, ..
     } = state;

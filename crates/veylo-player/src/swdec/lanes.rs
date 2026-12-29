@@ -292,6 +292,11 @@ impl I16x8 {
     pub fn sub_bytes_twice(sums: [Self; 2], v: [u8; 16], by: Times) -> [Self; 2] {
         imp::sub_bytes_twice(sums.map(|sum| sum.0), v, by.0).map(Self)
     }
+    /// The upper 16 bits of `BY` times each, which is below `2^16`, and an even one from `2^15` on.
+    #[inline(always)]
+    pub fn upper<const BY: i32>(self) -> Self {
+        Self(imp::upper::<BY>(self.0))
+    }
     /// Divided by `2^N` and rounded. (None of them is next to the largest number.)
     #[inline(always)]
     pub fn rounded_by<const N: i32>(self) -> Self {
@@ -640,6 +645,11 @@ mod imp {
         add_products_low(sum: I16x8, a: Weighed, b: Weighed) -> I16x8 =
             vmlal_s8(sum, vget_low_s8(a), vget_low_s8(b));
         rounded_by<const N>(v: I16x8) -> I16x8 = vrshrq_n_s16::<N>(v);
+        // (It gives those of twice the product.)
+        upper<const BY>(v: I16x8) -> I16x8 = match BY % 2 {
+            0 => vqdmulhq_n_s16(v, (BY / 2) as i16),
+            _ => vshrq_n_s16::<1>(vqdmulhq_n_s16(v, BY as i16)),
+        };
         own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 = {
             let places = places_half(line);
             let one = |i: usize| vmull_s8(vget_low_s8(places[i]), vld1_s8(by[i].as_ptr()));
@@ -1083,6 +1093,11 @@ mod imp {
     }
     instructions! {
         tap(by: i8) -> Tap = _mm_set1_epi16(i16::from(by));
+        // (From `2^15` on it takes the number for one below zero, which is `2^16` less.)
+        upper<const BY>(v: I16x8) -> I16x8 = {
+            let upper = _mm_mulhi_epi16(v, _mm_set1_epi16(BY as i16));
+            if BY < 1 << 15 { upper } else { _mm_add_epi16(upper, v) }
+        };
         rounded_by<const N>(v: I16x8) -> I16x8 =
             _mm_srai_epi16::<N>(_mm_add_epi16(v, _mm_set1_epi16(1 << (N - 1))));
         weights(by: &[i8; 8]) -> __m128i = {
@@ -1456,6 +1471,10 @@ mod plain {
             }
         }
         sums
+    }
+    #[inline(always)]
+    pub(super) fn upper<const BY: i32>(v: I16x8) -> I16x8 {
+        v.map(|v| ((i32::from(v) * BY) >> 16) as i16)
     }
     #[inline(always)]
     pub(super) fn rounded_by<const N: i32>(v: I16x8) -> I16x8 {
@@ -1847,6 +1866,8 @@ mod tests {
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.up::<7>().get(), plain::up::<7>(a));
+            assert_eq!(va.upper::<20091>().get(), plain::upper::<20091>(a));
+            assert_eq!(va.upper::<35468>().get(), plain::upper::<35468>(a));
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
             assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.slide::<1>(vb).get(), plain::slide::<1>(a, b));

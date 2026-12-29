@@ -378,7 +378,8 @@ mod tests {
     use std::sync::Arc;
 
     /// Blocks are those of the standard's two sums, wherever they lie and whatever their size.
-    fn check<S: Sample>(depth: u32, all: &'static Filters) {
+    /// `step`: every how many-th sixteenth there is a filter for.
+    fn check<S: Sample>(depth: u32, all: &'static Filters, step: i32) {
         let mut rng = Rng(31);
         let shape = Shape {
             wide: 90,
@@ -406,14 +407,14 @@ mod tests {
         for round in 0..900 {
             let c = rng.below(2);
             let last = [shape.wide(c) as i32 - 1, shape.high(c) as i32 - 1];
-            let step = match round % 3 {
+            let far = match round % 3 {
                 0 => [16, 16],
-                _ => [0, 1].map(|_| 1 + rng.below(80) as i32),
+                _ => [0, 1].map(|_| step * (1 + rng.below(80) as i32)),
             };
             let from = From {
                 frame: &frame,
                 at: last.map(|last| rng.below(16 * (last as usize + 160)) as i32 - 1280),
-                step,
+                step: far,
                 filter: rng.below(4) as u8,
                 wide: [4, 8, 16, 32, 64, 40][rng.below(6)],
                 high: [4, 8, 16, 32, 64][rng.below(5)],
@@ -422,6 +423,7 @@ mod tests {
                 0 => from.at,
                 _ => from.at.map(|v| if rng.below(2) == 0 { v & !15 } else { v }),
             };
+            let at = at.map(|v| v / step * step);
             let from = From { at, ..from };
             let second = rng.below(2) == 1;
             let first: Vec<S> = (0..64 * 80)
@@ -458,7 +460,7 @@ mod tests {
                     let old = first[r * 80 + i].get();
                     let right = if second { (old + v + 1) >> 1 } else { v };
                     let made = out[r * 80 + i].get();
-                    assert_eq!(made, right, "{:?} {step:?} {i}, {r}", from.at);
+                    assert_eq!(made, right, "{:?} {far:?} {i}, {r}", from.at);
                 }
             }
         }
@@ -466,9 +468,9 @@ mod tests {
     #[test]
     fn blocks_are_the_two_sums_of_the_book() {
         for depth in [10, 12] {
-            check::<u16>(depth, &vp9::tables::FILTERS);
+            check::<u16>(depth, &vp9::tables::FILTERS, 1);
         }
-        check::<u8>(8, &vp9::tables::FILTERS);
-        check::<u8>(8, &vp8::tables::BETWEEN);
+        check::<u8>(8, &vp9::tables::FILTERS, 1);
+        check::<u8>(8, &vp8::tables::BETWEEN, 2);
     }
 }
