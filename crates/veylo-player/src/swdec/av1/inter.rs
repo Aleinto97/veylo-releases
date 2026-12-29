@@ -4,13 +4,25 @@
 //! A block is worked out in strips of 8, 16, 32 or 64 samples, whichever hold it: with a width known
 //! beforehand the processor takes many samples of a line at once. What lies to the right of a block
 //! may be written to, for nothing is there yet.
+//!
+//! A block that is to be mixed with another, and one that is made both ways after its first, is on its
+//! way: with 4 more bits than the samples have (with 2 where they have 12), and less by as much as the
+//! middle between black and white, so that 16 bits hold it with its sign.
 
 use super::super::bands::{Frame, Lines, Sample};
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+use super::super::kit::Best;
+use super::super::kit::{Eights, Kit, Usual};
+use super::super::lanes::I16x8;
+use super::super::rows::{Rows, RowsMut};
 use super::filters::{BETWEEN, WARPED};
 use super::warp::{Shear, Warp};
 
 /// The most samples a block has across and down, and the lines and the samples to each that are read
-/// for a strip of one. (Of the samples one more than are needed.)
+/// for a strip of one. (Of the samples one more than are needed: so they are read by eights.)
 pub(super) const SIDE: usize = 128;
 const LINES: usize = SIDE + 7;
 const LONG: usize = 64 + 8;
@@ -22,6 +34,11 @@ pub(super) struct Work<S> {
     half: [i16; LINES * 64],
     /// The same for one from a picture of another size, which may have twice as many.
     more: Vec<i32>,
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
+    best: Option<Best>,
 }
 impl<S: Sample> Default for Work<S> {
     fn default() -> Self {
@@ -29,75 +46,381 @@ impl<S: Sample> Default for Work<S> {
             own: [S::default(); LINES * LONG],
             half: [0; LINES * 64],
             more: Vec::new(),
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            ))]
+            best: Best::there(),
         }
     }
 }
 
-/// A block on its way, one of two that are to be mixed: with 4 more bits than the samples have (with 2
-/// where they have 12), and with less by [`Keep::LESS`] where 16 bits would not hold it.
+/// A block on its way, whose lines follow each other as [`apart`] says.
 pub(super) type Made = [i16; SIDE * SIDE];
+/// How far the first sample of a line lies from that of the line before, in room for one block.
+#[inline(always)]
+pub(super) fn apart(wide: usize) -> usize {
+    wide.next_multiple_of(8)
+}
+
+/// What samples of 8 bits and of more do each in their way. `UP`: how many bits more a block on its way
+/// has.
+pub(super) trait Between: Sample {
+    /// What a sample in the middle between black and white is on its way.
+    const MIDDLE: i32;
+    /// Whether the best way there is on this processor is another than the usual one: for samples in a
+    /// row, and for lines one below the other.
+    const BEST: [bool; 2];
+    /// `N` weights, and a line that is to be weighed.
+    type By<K: Kit, const N: usize>: Copy;
+    type Line<K: Kit, const E: usize>: Copy;
+    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; N]) -> Self::By<K, N>;
+    fn line<K: Kit, const E: usize>(
+        kit: K,
+        above: &Eights<Self, E>,
+        v: &Eights<Self, E>,
+    ) -> Self::Line<K, E>;
+    /// Samples as they are there, on their way.
+    fn whole<const E: usize, const UP: i32>(v: &Eights<Self, E>) -> Eights<i16, E>;
+    /// Sums of `N` in a row, those in the middle of eight, on their way.
+    fn in_row<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
+        kit: K,
+        line: &[Self],
+        by: &Self::By<K, N>,
+    ) -> Eights<i16, E>;
+    /// Sums of `N` lines, on their way, and as samples.
+    fn begun<K: Kit, const N: usize, const E: usize, const UP: i32>(
+        kit: K,
+        lines: [Self::Line<K, E>; N],
+        by: &Self::By<K, N>,
+    ) -> Eights<i16, E>;
+    fn ended<K: Kit, const N: usize, const E: usize>(
+        kit: K,
+        lines: [Self::Line<K, E>; N],
+        by: &Self::By<K, N>,
+        top: i16,
+    ) -> Eights<Self, E>;
+    /// The samples of what was on its way: divided by `2^BY`, which is `UP` for one and one more for
+    /// the sum of two.
+    fn settled<K: Kit, const E: usize, const BY: i32>(
+        kit: K,
+        v: Eights<i16, E>,
+        top: i16,
+    ) -> Eights<Self, E>;
+    /// Sums of `N` lines on their way, times weights that come to 64, or to 16 (`SIXTEEN`).
+    fn second<
+        K: Kit,
+        const N: usize,
+        const E: usize,
+        const UP: i32,
+        const FEW: bool,
+        const SIXTEEN: bool,
+    >(
+        kit: K,
+        rows: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        top: i16,
+    ) -> Eights<Self, E>;
+}
+impl Between for u8 {
+    const MIDDLE: i32 = 2048;
+    const BEST: [bool; 2] = [true, cfg!(target_arch = "x86_64")];
+    type By<K: Kit, const N: usize> = K::Halved<N>;
+    type Line<K: Kit, const E: usize> = K::Line<E>;
+    #[inline(always)]
+    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; N]) -> K::Halved<N> {
+        kit.halved(by)
+    }
+    #[inline(always)]
+    fn line<K: Kit, const E: usize>(
+        kit: K,
+        above: &Eights<u8, E>,
+        v: &Eights<u8, E>,
+    ) -> K::Line<E> {
+        kit.line(above, v)
+    }
+    #[inline(always)]
+    fn whole<const E: usize, const UP: i32>(v: &Eights<u8, E>) -> Eights<i16, E> {
+        v.map(|v| v.map(|v| (i16::from(v) - 128) << 4))
+    }
+    #[inline(always)]
+    fn in_row<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
+        kit: K,
+        line: &[u8],
+        by: &K::Halved<N>,
+    ) -> Eights<i16, E> {
+        kit.begun(kit.sum_along::<N, E, FEW>(line, by))
+    }
+    #[inline(always)]
+    fn begun<K: Kit, const N: usize, const E: usize, const UP: i32>(
+        kit: K,
+        lines: [K::Line<E>; N],
+        by: &K::Halved<N>,
+    ) -> Eights<i16, E> {
+        kit.begun(kit.sum_lines::<N, E>(lines, by))
+    }
+    #[inline(always)]
+    fn ended<K: Kit, const N: usize, const E: usize>(
+        kit: K,
+        lines: [K::Line<E>; N],
+        by: &K::Halved<N>,
+        _: i16,
+    ) -> Eights<u8, E> {
+        kit.ended(kit.sum_lines::<N, E>(lines, by))
+    }
+    #[inline(always)]
+    fn settled<K: Kit, const E: usize, const BY: i32>(
+        kit: K,
+        v: Eights<i16, E>,
+        _: i16,
+    ) -> Eights<u8, E> {
+        kit.bytes::<E, BY>(v)
+    }
+    #[inline(always)]
+    fn second<
+        K: Kit,
+        const N: usize,
+        const E: usize,
+        const UP: i32,
+        const FEW: bool,
+        const SIXTEEN: bool,
+    >(
+        kit: K,
+        rows: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        _: i16,
+    ) -> Eights<u8, E> {
+        kit.whole_bytes(match SIXTEEN {
+            true => kit.sum_rows::<N, E, 8, FEW>(rows, by),
+            false => kit.sum_rows::<N, E, 10, FEW>(rows, by),
+        })
+    }
+}
+impl Between for u16 {
+    const MIDDLE: i32 = 8192;
+    const BEST: [bool; 2] = [cfg!(target_arch = "x86_64"); 2];
+    type By<K: Kit, const N: usize> = K::OfNumbers<N>;
+    type Line<K: Kit, const E: usize> = K::Row<E>;
+    #[inline(always)]
+    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; N]) -> K::OfNumbers<N> {
+        kit.of_numbers(&by.map(i16::from))
+    }
+    #[inline(always)]
+    fn line<K: Kit, const E: usize>(
+        kit: K,
+        above: &Eights<u16, E>,
+        v: &Eights<u16, E>,
+    ) -> K::Row<E> {
+        let of = |v: &Eights<u16, E>| v.map(|v| v.map(|v| v as i16));
+        kit.row(&of(above), &of(v))
+    }
+    #[inline(always)]
+    fn whole<const E: usize, const UP: i32>(v: &Eights<u16, E>) -> Eights<i16, E> {
+        v.map(|v| v.map(|v| ((v as i16) << UP).wrapping_sub(8192)))
+    }
+    #[inline(always)]
+    fn in_row<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
+        kit: K,
+        line: &[u16],
+        by: &K::OfNumbers<N>,
+    ) -> Eights<i16, E> {
+        // (A copy of those read: so it is seen once that there are as many.)
+        let of = |k: usize| -> Eights<u16, E> {
+            let line = &line[4 - N / 2 + k..][..8 * E];
+            std::array::from_fn(|e| *line[e * 8..].first_chunk().expect("as many"))
+        };
+        let lines = std::array::from_fn(|k| Self::line(kit, &of(k.saturating_sub(1)), &of(k)));
+        let v = match UP {
+            4 => kit.sum_rows::<N, E, 2, FEW>(lines, by),
+            _ => kit.sum_rows::<N, E, 4, FEW>(lines, by),
+        };
+        v.map(|v| v.map(|v| v.wrapping_sub(8192)))
+    }
+    #[inline(always)]
+    fn begun<K: Kit, const N: usize, const E: usize, const UP: i32>(
+        kit: K,
+        lines: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+    ) -> Eights<i16, E> {
+        let v = match UP {
+            4 => kit.sum_rows::<N, E, 2, false>(lines, by),
+            _ => kit.sum_rows::<N, E, 4, false>(lines, by),
+        };
+        v.map(|v| v.map(|v| v.wrapping_sub(8192)))
+    }
+    #[inline(always)]
+    fn ended<K: Kit, const N: usize, const E: usize>(
+        kit: K,
+        lines: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        top: i16,
+    ) -> Eights<u16, E> {
+        kit.sum_rows::<N, E, 6, false>(lines, by)
+            .map(|v| v.map(|v| v.clamp(0, top) as u16))
+    }
+    #[inline(always)]
+    fn settled<K: Kit, const E: usize, const BY: i32>(
+        _: K,
+        v: Eights<i16, E>,
+        top: i16,
+    ) -> Eights<u16, E> {
+        let middle = I16x8::all((top >> 1) + 1);
+        v.map(|v| {
+            let v = I16x8::of(v).rounded_by::<BY>().add(middle);
+            let v = v.within(I16x8::all(0), I16x8::all(top)).get();
+            v.map(|v| v as u16)
+        })
+    }
+    #[inline(always)]
+    fn second<
+        K: Kit,
+        const N: usize,
+        const E: usize,
+        const UP: i32,
+        const FEW: bool,
+        const SIXTEEN: bool,
+    >(
+        kit: K,
+        rows: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        top: i16,
+    ) -> Eights<u16, E> {
+        let v = match (UP, SIXTEEN) {
+            (4, false) => kit.sum_rows::<N, E, 10, FEW>(rows, by),
+            (4, true) | (_, false) => kit.sum_rows::<N, E, 8, FEW>(rows, by),
+            (_, true) => kit.sum_rows::<N, E, 6, FEW>(rows, by),
+        };
+        let middle = (top >> 1) + 1;
+        // (Whatever has no room there lies far beyond either end.)
+        v.map(|v| v.map(|v| v.saturating_add(middle).clamp(0, top) as u16))
+    }
+}
 
 /// Where the lines of a block go once they are worked out.
-pub(super) trait End<S: Sample> {
-    type One: Copy;
+pub(super) trait End<S: Between> {
+    type One: Copy + Default;
     /// It is mixed with another one.
     const KEPT: bool;
-    /// `W` places of line `y` from `x` on.
-    fn line<const W: usize>(&mut self, x: usize, y: usize) -> &mut [Self::One; W];
-    fn of(&self, v: i32) -> Self::One;
-    /// Of a sample as it is there. `up`: how many more bits it gets.
-    fn whole(&self, v: S, up: u32) -> Self::One;
+    /// From where on, how far one line is from the next, and the largest sample.
+    fn place(&mut self) -> (&mut [Self::One], usize, i16);
+    /// Of a number that is not less by anything, and has its bits if it is on its way.
+    fn of(v: i32, top: i16) -> Self::One;
+    /// Of samples as they are there.
+    fn whole<const E: usize, const UP: i32>(v: &Eights<S, E>) -> Eights<Self::One, E>;
+    /// Of what is on its way.
+    fn made<K: Kit, const E: usize, const UP: i32>(
+        kit: K,
+        v: Eights<i16, E>,
+        top: i16,
+    ) -> Eights<Self::One, E>;
+    /// Of lines of samples, and of lines on their way.
+    fn lines<K: Kit, const N: usize, const E: usize, const UP: i32>(
+        kit: K,
+        lines: [S::Line<K, E>; N],
+        by: &S::By<K, N>,
+        top: i16,
+    ) -> Eights<Self::One, E>;
+    fn rows<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
+        kit: K,
+        rows: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        top: i16,
+    ) -> Eights<Self::One, E>;
 }
 /// To the picture: from the first sample of `out` on, whose lines lie `stride` apart.
 pub(super) struct Put<'a, S> {
     pub out: &'a mut [S],
     pub stride: usize,
     /// The largest sample.
-    pub top: i32,
+    pub top: i16,
 }
-impl<S: Sample> End<S> for Put<'_, S> {
+impl<S: Between> End<S> for Put<'_, S> {
     type One = S;
     const KEPT: bool = false;
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize) -> &mut [S; W] {
-        let line = &mut self.out[y * self.stride + x..];
-        line.first_chunk_mut().expect("as many")
+    fn place(&mut self) -> (&mut [S], usize, i16) {
+        (self.out, self.stride, self.top)
     }
     #[inline(always)]
-    fn of(&self, v: i32) -> S {
-        S::of(v.max(0).min(self.top))
+    fn of(v: i32, top: i16) -> S {
+        S::of(v.max(0).min(i32::from(top)))
     }
     #[inline(always)]
-    fn whole(&self, v: S, _: u32) -> S {
-        v
+    fn whole<const E: usize, const UP: i32>(v: &Eights<S, E>) -> Eights<S, E> {
+        *v
+    }
+    #[inline(always)]
+    fn made<K: Kit, const E: usize, const UP: i32>(
+        kit: K,
+        v: Eights<i16, E>,
+        top: i16,
+    ) -> Eights<S, E> {
+        S::settled::<K, E, UP>(kit, v, top)
+    }
+    #[inline(always)]
+    fn lines<K: Kit, const N: usize, const E: usize, const UP: i32>(
+        kit: K,
+        lines: [S::Line<K, E>; N],
+        by: &S::By<K, N>,
+        top: i16,
+    ) -> Eights<S, E> {
+        S::ended::<K, N, E>(kit, lines, by, top)
+    }
+    #[inline(always)]
+    fn rows<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
+        kit: K,
+        rows: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        top: i16,
+    ) -> Eights<S, E> {
+        S::second::<K, N, E, UP, FEW, false>(kit, rows, by, top)
     }
 }
-/// To where it waits for the other one.
-pub(super) struct Keep<'a>(pub &'a mut Made);
-impl Keep<'_> {
-    pub const fn less<S: Sample>() -> i32 {
-        if S::SMALL {
-            0
-        } else {
-            8192
-        }
-    }
+/// To where it waits for the other one, or for its second way: room for one block.
+pub(super) struct Keep<'a> {
+    pub out: &'a mut [i16],
+    pub stride: usize,
 }
-impl<S: Sample> End<S> for Keep<'_> {
+impl<S: Between> End<S> for Keep<'_> {
     type One = i16;
     const KEPT: bool = true;
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize) -> &mut [i16; W] {
-        let line = &mut self.0[y * SIDE + x..];
-        line.first_chunk_mut().expect("as many")
+    fn place(&mut self) -> (&mut [i16], usize, i16) {
+        (self.out, self.stride, 0)
     }
     #[inline(always)]
-    fn of(&self, v: i32) -> i16 {
-        (v - Keep::less::<S>()) as i16
+    fn of(v: i32, _: i16) -> i16 {
+        (v - S::MIDDLE) as i16
     }
     #[inline(always)]
-    fn whole(&self, v: S, up: u32) -> i16 {
-        ((v.get() << up) - Keep::less::<S>()) as i16
+    fn whole<const E: usize, const UP: i32>(v: &Eights<S, E>) -> Eights<i16, E> {
+        S::whole::<E, UP>(v)
+    }
+    #[inline(always)]
+    fn made<K: Kit, const E: usize, const UP: i32>(
+        _: K,
+        v: Eights<i16, E>,
+        _: i16,
+    ) -> Eights<i16, E> {
+        v
+    }
+    #[inline(always)]
+    fn lines<K: Kit, const N: usize, const E: usize, const UP: i32>(
+        kit: K,
+        lines: [S::Line<K, E>; N],
+        by: &S::By<K, N>,
+        _: i16,
+    ) -> Eights<i16, E> {
+        S::begun::<K, N, E, UP>(kit, lines, by)
+    }
+    #[inline(always)]
+    fn rows<K: Kit, const N: usize, const E: usize, const UP: i32, const FEW: bool>(
+        kit: K,
+        rows: [K::Row<E>; N],
+        by: &K::OfNumbers<N>,
+        _: i16,
+    ) -> Eights<i16, E> {
+        kit.sum_rows::<N, E, 6, FEW>(rows, by)
     }
 }
 
@@ -116,6 +439,20 @@ pub(super) fn filter_of(asked: u8, long: usize) -> u8 {
         1 if long <= 4 => 5,
         _ => asked.min(3),
     }
+}
+/// How many samples such a filter weighs, those in the middle of eight.
+#[inline(always)]
+fn weighed(filter: u8) -> usize {
+    match filter {
+        2 => 8,
+        0 | 1 => 6,
+        _ => 4,
+    }
+}
+/// The weights of `N` in the middle of eight.
+#[inline(always)]
+fn middle<const N: usize>(by: &[i8; 8]) -> [i8; N] {
+    std::array::from_fn(|k| by[4 - N / 2 + k])
 }
 
 /// Where the samples of a block lie that others are made of.
@@ -137,146 +474,352 @@ pub(super) struct From<'a, S: Sample> {
     pub between: [u8; 2],
     pub size: [usize; 2],
 }
-impl<S: Sample> From<'_, S> {
+
+/// Calls a function the best way this processor has, if it is another than the usual one there
+/// (`$best`), or the usual one: the first of its own kinds is the way.
+macro_rules! go {
+    ($best:expr, $kit:expr, $usual:ident / $better:ident::<$($kind:tt),+>($($with:expr),*)) => {{
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        if let Some(kit) = $kit.filter(|_| $best) {
+            // SAFETY: the processor has what the function is made for.
+            return unsafe { $better::<$($kind),+>(kit, $($with),*) };
+        }
+        $usual::<$($kind),+>($($with),*)
+    }};
+}
+
+/// `W` samples of each line, made of `L` that begin three before them, `N` of which count for each;
+/// `E` times eight at once. `FEW`: only the first four are asked for.
+#[inline(always)]
+fn along<
+    S: Between,
+    K: Kit,
+    T: End<S>,
+    const W: usize,
+    const L: usize,
+    const N: usize,
+    const E: usize,
+    const UP: i32,
+    const FEW: bool,
+>(
+    kit: K,
+    lines: &Lines<S>,
+    by: &[i8; 8],
+    (out, stride, top): (&mut [T::One], usize, i16),
+) {
+    let by = S::by::<K, N>(kit, &middle(by));
+    for (y, lines) in lines.parts::<L>() {
+        let out = RowsMut::<T::One, W>::new(&mut out[y * stride..], stride, lines.many());
+        for (line, out) in lines.onto(out) {
+            for (i, out) in tiles_mut::<_, W, E>(out).iter_mut().enumerate() {
+                let v = S::in_row::<K, N, E, UP, FEW>(kit, &line[i * 8 * E..], &by);
+                *out = T::made::<K, E, UP>(kit, v, top);
+            }
+        }
+    }
+}
+/// So many lines, `M` samples of each at a time, made of `N` one below the other each.
+#[inline(always)]
+fn down<
+    S: Between,
+    K: Kit,
+    T: End<S>,
+    const M: usize,
+    const N: usize,
+    const E: usize,
+    const UP: i32,
+>(
+    kit: K,
+    (from, apart): (&[S], usize),
+    [wide, high]: [usize; 2],
+    by: &[i8; 8],
+    (out, stride, top): (&mut [T::One], usize, i16),
+) {
+    let by = S::by::<K, N>(kit, &middle(by));
+    for x in (0..wide).step_by(M) {
+        in_turn(
+            Rows::<S, M>::new(&from[x..], apart, high + N - 1),
+            RowsMut::<T::One, M>::new(&mut out[x..], stride, high),
+            #[inline(always)]
+            |above, line| S::line::<K, E>(kit, above, line),
+            #[inline(always)]
+            |lines: [_; N]| T::lines::<K, N, E, UP>(kit, lines, &by, top),
+        );
+    }
+}
+/// The same of lines on their way.
+#[inline(always)]
+fn second<
+    S: Between,
+    K: Kit,
+    T: End<S>,
+    const M: usize,
+    const N: usize,
+    const E: usize,
+    const UP: i32,
+    const FEW: bool,
+>(
+    kit: K,
+    (from, apart): (&[i16], usize),
+    [wide, high]: [usize; 2],
+    by: &[i8; 8],
+    (out, stride, top): (&mut [T::One], usize, i16),
+) {
+    let by = kit.of_numbers(&middle::<N>(by).map(i16::from));
+    for x in (0..wide).step_by(M) {
+        in_turn(
+            Rows::<i16, M>::new(&from[x..], apart, high + N - 1),
+            RowsMut::<T::One, M>::new(&mut out[x..], stride, high),
+            #[inline(always)]
+            |above, line| kit.row::<E>(above, line),
+            #[inline(always)]
+            |lines: [_; N]| T::rows::<K, N, E, UP, FEW>(kit, lines, &by, top),
+        );
+    }
+}
+/// So many places, all but the last of which have a line before the first step.
+macro_rules! turns {
+    (($lines:ident $out:ident $of:ident $sum:ident $above:ident)
+        $before:literal: $($place:ident)+ / $new:ident) => {{
+        let Some(first) = $lines.some::<$before>() else {
+            return;
+        };
+        let first = first.map(|line| &tiles::<X, M, E>(line)[0]);
+        let [$(mut $place),+] = {
+            let ready: [L; $before] =
+                std::array::from_fn(|k| $of(first[k.saturating_sub(1)], first[k]));
+            ready
+        };
+        let mut $above = first[$before - 1];
+        let mut $new;
+        let mut both = $lines.onto($out);
+        loop {
+            steps!((both $of $sum $above) [$($place)+] $new; $($place)+ $new);
+        }
+    }};
+}
+/// A step for each place, every time from the next one on.
+macro_rules! steps {
+    ($with:tt [$($place:ident)+] $new:ident;) => {};
+    ($with:tt [$first:ident $($place:ident)+] $new:ident; $one:ident $($more:ident)*) => {
+        step!($with [$first $($place)+] $new);
+        steps!($with [$($place)+ $new] $first; $($more)*);
+    };
+}
+macro_rules! step {
+    (($both:ident $of:ident $sum:ident $above:ident) [$($place:ident)+] $new:ident) => {
+        let Some((line, out)) = $both.next() else {
+            return;
+        };
+        let line = &tiles::<X, M, E>(line)[0];
+        $new = $of($above, line);
+        $above = line;
+        let all = [$($place,)+ $new];
+        tiles_mut::<O, M, E>(out)[0] = $sum(std::array::from_fn(|k| all[k]));
+    };
+}
+/// Hands every `N` lines that follow each other to `sum`, whose result goes to the next line of `out`.
+/// `of` makes a line ready, from the one above it and itself. A new line takes the place of the
+/// oldest, in as many steps written out as there are places: so all stay where they are, in registers.
+#[inline(always)]
+fn in_turn<X: Copy, O: Copy, L: Copy, const M: usize, const N: usize, const E: usize>(
+    mut lines: Rows<X, M>,
+    out: RowsMut<O, M>,
+    of: impl Fn(&Eights<X, E>, &Eights<X, E>) -> L,
+    sum: impl Fn([L; N]) -> Eights<O, E>,
+) {
+    match N {
+        8 => turns!((lines out of sum above) 7: a b c d e f g / h),
+        6 => turns!((lines out of sum above) 5: a b c d e / f),
+        _ => turns!((lines out of sum above) 3: a b c / d),
+    }
+}
+/// Samples of a line, `E` times eight at a time.
+#[inline(always)]
+fn tiles<S, const W: usize, const E: usize>(line: &[S; W]) -> &[Eights<S, E>] {
+    line.as_chunks().0.as_chunks().0
+}
+#[inline(always)]
+fn tiles_mut<S, const W: usize, const E: usize>(line: &mut [S; W]) -> &mut [Eights<S, E>] {
+    line.as_chunks_mut().0.as_chunks_mut().0
+}
+
+/// Each function the usual way, and the best.
+macro_rules! both_ways {
+    ($usual:ident, $better:ident = $of:ident::<$($kind:ident),+; $($n:ident: $t:ty),+>
+        ($($name:ident: $type:ty),+)) => {
+        #[inline(never)]
+        fn $usual<S: Between, T: End<S>, $(const $n: $t),+>($($name: $type),+) {
+            $of::<S, Usual, T, $($n),+>(Usual, $($name),+);
+        }
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
+        #[inline(never)]
+        fn $better<S: Between, T: End<S>, $(const $n: $t),+>(kit: Best, $($name: $type),+) {
+            $of::<S, Best, T, $($n),+>(kit, $($name),+);
+        }
+    };
+}
+both_ways!(along_usual, along_best = along::<S, T; W: usize, L: usize, N: usize, E: usize, UP: i32, FEW: bool>(
+    lines: &Lines<S>, by: &[i8; 8], out: (&mut [T::One], usize, i16)));
+both_ways!(down_usual, down_best = down::<S, T; M: usize, N: usize, E: usize, UP: i32>(
+    from: (&[S], usize), size: [usize; 2], by: &[i8; 8], out: (&mut [T::One], usize, i16)));
+both_ways!(second_usual, second_best = second::<S, T; M: usize, N: usize, E: usize, UP: i32, FEW: bool>(
+    from: (&[i16], usize), size: [usize; 2], by: &[i8; 8], out: (&mut [T::One], usize, i16)));
+
+impl<S: Between> From<'_, S> {
     /// Works the block out.
-    pub fn make(&self, work: &mut Work<S>, end: &mut impl End<S>) {
+    pub fn make<T: End<S>>(&self, work: &mut Work<S>, end: &mut T) {
         if self.step != [1024; 2] {
             return self.scaled(work, end);
         }
         let mut x = 0;
         while x < self.size[0] {
+            // (A strip that is worked out sixteen samples at a time, or eight.)
             macro_rules! strip {
-                ($w:literal) => {{
-                    self.strip::<$w, { $w + 8 }, _>(x, work, end);
+                ($w:literal, $m:literal, $e:literal, $few:literal) => {{
+                    if S::SMALL || more_bits(self.depth) == 4 {
+                        self.strip::<T, $w, { $w + 8 }, $m, $e, 4, $few>(x, work, end);
+                    } else {
+                        self.strip::<T, $w, { $w + 8 }, $m, $e, 2, $few>(x, work, end);
+                    }
                     x += $w;
                 }};
             }
             match self.size[0] - x {
-                64.. => strip!(64),
-                32.. => strip!(32),
-                9.. => strip!(16),
-                _ => strip!(8),
+                64.. => strip!(64, 16, 2, false),
+                32.. => strip!(32, 16, 2, false),
+                9.. => strip!(16, 16, 2, false),
+                5.. => strip!(8, 8, 1, false),
+                _ => strip!(8, 8, 1, true),
             }
         }
     }
-    /// So many lines of `W` samples from a place on: as they lie there, or made in `own`.
+    /// So many lines of `W` samples from a place on: as they lie there, or made in `own`. `one`: in one
+    /// piece.
     #[inline(always)]
     fn lines<'a, const W: usize>(
         &'a self,
         at: (i32, i32),
         many: usize,
         own: &'a mut [S],
+        one: bool,
     ) -> Lines<'a, S> {
         match &self.source {
+            Source::Frame(frame) if one => frame.in_one::<W>(self.c, at, many, own),
             Source::Frame(frame) => frame.lines::<W>(self.c, at, many, own),
-            Source::Own(line, [wide, high]) => {
-                for (y, out) in own.chunks_exact_mut(W).take(many).enumerate() {
-                    let y = (at.1 + y as i32).clamp(0, *high as i32 - 1) as usize;
-                    let line = line(y);
-                    for (x, out) in out.iter_mut().enumerate() {
-                        *out = line[(at.0 + x as i32).clamp(0, *wide as i32 - 1) as usize];
-                    }
-                }
+            Source::Own(line, all) => {
+                own_lines::<S, W>(*line, *all, at, many, own);
                 Lines::of(&own[..many * W], W, many)
             }
         }
     }
-    /// `W` samples wide, for which `L` are read.
+    /// `W` samples wide, for which `L` are read, and `M`, which are `E` times eight, worked out at
+    /// once. `FEW`: only the first four are asked for.
     #[inline(never)]
-    fn strip<const W: usize, const L: usize, E: End<S>>(
+    fn strip<
+        T: End<S>,
+        const W: usize,
+        const L: usize,
+        const M: usize,
+        const E: usize,
+        const UP: i32,
+        const FEW: bool,
+    >(
         &self,
         x: usize,
         work: &mut Work<S>,
-        end: &mut E,
+        end: &mut T,
     ) {
         let part = self.at.map(|at| (at >> 6 & 15) as usize);
-        let at = (((self.at[0] >> 10) + x as i32), self.at[1] >> 10);
+        let at = ((self.at[0] >> 10) + x as i32, self.at[1] >> 10);
         let high = self.size[1];
-        let [across, down] = [0, 1].map(|i| {
+        let [across, below] = [0, 1].map(|i| {
             let set = &BETWEEN[usize::from(self.between[i]).min(5)];
-            set[part[i]].map(i32::from)
+            &set[part[i]]
         });
-        let up = more_bits(self.depth);
-        // What the first of two ways divides by, and either of them alone.
-        let first = 6 - up;
-        let half = |by: u32| 1 << by >> 1;
-        let Work { own, half: rows, .. } = work;
-        let sum = |line: &[S], by: &[i32; 8]| -> i32 {
-            let line: &[S; 8] = line.first_chunk().expect("as many");
-            (0..8).map(|t| by[t] * line[t].get()).sum()
-        };
-        match part {
-            [0, 0] => {
-                let mut y = 0;
-                self.lines::<W>(at, high, own).each::<W>(|line| {
-                    let made = line.map(|v| end.whole(v, up));
-                    *end.line::<W>(x, y) = made;
-                    y += 1;
-                });
-            }
-            [_, 0] => {
-                let (more, by) = match E::KEPT {
-                    true => (half(first), first),
-                    false => (half(first) + 32, 6),
-                };
-                let mut y = 0;
-                self.lines::<L>((at.0 - 3, at.1), high, own).each::<L>(|line| {
-                    let made: [_; W] = std::array::from_fn(|i| {
-                        end.of((sum(&line[i..], &across) + more) >> by)
-                    });
-                    *end.line::<W>(x, y) = made;
-                    y += 1;
-                });
-            }
-            [0, _] => {
-                let by = if E::KEPT { first } else { 6 };
-                let lines = self.lines::<W>((at.0, at.1 - 3), high + 7, own);
-                let none = [S::default(); W];
-                let mut window = [&none; 8];
-                let mut there = 0;
-                lines.each::<W>(|line| {
-                    window.rotate_left(1);
-                    window[7] = line;
-                    there += 1;
-                    if there >= 8 {
-                        let made: [_; W] = std::array::from_fn(|i| {
-                            let sum: i32 = (0..8).map(|t| down[t] * window[t][i].get()).sum();
-                            end.of((sum + half(by)) >> by)
-                        });
-                        *end.line::<W>(x, there - 8) = made;
+        let [many_across, many_down] = self.between.map(weighed);
+        let (out, stride, top) = end.place();
+        let out = &mut out[x..];
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
+        let kit = work.best;
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        let kit = ();
+        let Work { own, half, .. } = work;
+        if part == [0, 0] {
+            for (y, lines) in self.lines::<W>(at, high, own, false).parts::<W>() {
+                let out = RowsMut::<T::One, W>::new(&mut out[y * stride..], stride, lines.many());
+                for (line, out) in lines.onto(out) {
+                    let tiles = tiles::<S, W, E>(line).iter();
+                    for (out, line) in tiles_mut::<T::One, W, E>(out).iter_mut().zip(tiles) {
+                        *out = T::whole::<E, UP>(line);
                     }
-                });
-            }
-            _ => {
-                let mut there = rows.chunks_exact_mut(W);
-                let lines = self.lines::<L>((at.0 - 3, at.1 - 3), high + 7, own);
-                lines.each::<L>(|line| {
-                    if let Some(out) = there.next() {
-                        for (i, out) in out.iter_mut().enumerate() {
-                            *out = ((sum(&line[i..], &across) + half(first)) >> first) as i16;
-                        }
-                    }
-                });
-                let by = if E::KEPT { 6 } else { 12 - first };
-                let rows = &rows.as_chunks::<W>().0[..high + 7];
-                for (y, window) in rows.array_windows::<8>().enumerate() {
-                    let made: [_; W] = std::array::from_fn(|i| {
-                        let sum: i32 = (0..8).map(|t| down[t] * i32::from(window[t][i])).sum();
-                        end.of((sum + half(by)) >> by)
-                    });
-                    *end.line::<W>(x, y) = made;
                 }
             }
+            return;
+        }
+        // How many lines are read before the first, and all of them.
+        let (above, many) = match part[1] {
+            0 => (0, high),
+            _ => (many_down as i32 / 2 - 1, high + many_down - 1),
+        };
+        if part[0] == 0 {
+            let lines = self.lines::<W>((at.0, at.1 - above), many, own, true);
+            let (from, size, to) = (lines.first(), [W, high], (out, stride, top));
+            let best = S::BEST[1];
+            return match many_down {
+                8 => go!(best, kit, down_usual / down_best::<S, T, M, 8, E, UP>(from, size, below, to)),
+                6 => go!(best, kit, down_usual / down_best::<S, T, M, 6, E, UP>(from, size, below, to)),
+                _ => go!(best, kit, down_usual / down_best::<S, T, M, 4, E, UP>(from, size, below, to)),
+            };
+        }
+        let lines = &self.lines::<L>((at.0 - 3, at.1 - above), many, own, false);
+        macro_rules! along {
+            ($end:ty, $to:expr) => {{
+                let to = $to;
+                let best = S::BEST[0];
+                // (Four are weighed where only four are asked for, and where six are too many.)
+                match many_across {
+                    8 => go!(best, kit, along_usual / along_best::<S, $end, W, L, 8, E, UP, FEW>(lines, across, to)),
+                    4 if FEW => go!(best, kit, along_usual / along_best::<S, $end, W, L, 4, E, UP, FEW>(lines, across, to)),
+                    _ => go!(best, kit, along_usual / along_best::<S, $end, W, L, 6, E, UP, FEW>(lines, across, to)),
+                }
+            }};
+        }
+        if part[1] == 0 {
+            return along!(T, (out, stride, top));
+        }
+        let half = &mut half[..];
+        (|| along!(Keep, (&mut *half, W, 0)))();
+        let (from, size, to) = ((&*half, W), [W, high], (out, stride, top));
+        let best = S::BEST[1];
+        match many_down {
+            8 => go!(best, kit, second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, below, to)),
+            6 => go!(best, kit, second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, below, to)),
+            _ => go!(best, kit, second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, below, to)),
         }
     }
     /// From a picture of another size: each sample has a place of its own between those there. (One
     /// after the other: few films change their size, and those only for a moment.)
     #[cold]
-    fn scaled<E: End<S>>(&self, work: &mut Work<S>, end: &mut E) {
+    fn scaled<T: End<S>>(&self, work: &mut Work<S>, end: &mut T) {
         let ([x, y], [step_x, step_y], [wide, high]) = (self.at, self.step, self.size);
         let sets = self.between.map(|set| &BETWEEN[usize::from(set).min(5)]);
         let first = 6 - more_bits(self.depth);
-        let by = if E::KEPT { 6 } else { 12 - first };
+        let by = if T::KEPT { 6 } else { 12 - first };
         let many = (((high as i32 - 1) * step_y + 1023 + (y & 1023)) >> 10) as usize + 8;
         work.more.clear();
         work.more.resize(many * wide, 0);
@@ -287,7 +830,7 @@ impl<S: Sample> From<'_, S> {
                 let filter = &sets[0][(place >> 6 & 15) as usize];
                 let from = ((place >> 10) - 3, (y >> 10) + r as i32 - 3);
                 let mut own = [S::default(); 8];
-                let line = self.lines::<8>(from, 1, &mut own);
+                let line = self.lines::<8>(from, 1, &mut own, false);
                 let line = &line.first().0[..8];
                 let sum: i32 = (line.iter().zip(filter))
                     .map(|(v, by)| v.get() * i32::from(*by))
@@ -296,33 +839,34 @@ impl<S: Sample> From<'_, S> {
                 place += step_x;
             }
         }
-        for r in 0..high {
+        let (out, stride, top) = end.place();
+        for (r, out) in out.chunks_mut(stride).take(high).enumerate() {
             let place = (y & 1023) + step_y * r as i32;
             let filter = &sets[1][(place >> 6 & 15) as usize];
             let rows = &work.more[(place >> 10) as usize * wide..];
-            for c in 0..wide {
+            for (c, out) in out[..wide].iter_mut().enumerate() {
                 let sum: i32 = (0..8)
                     .map(|t| rows[t * wide + c] * i32::from(filter[t]))
                     .sum();
-                let v = end.of((sum + (1 << by >> 1)) >> by);
-                end.line::<1>(c, r)[0] = v;
+                *out = T::of((sum + (1 << by >> 1)) >> by, top);
             }
         }
     }
     /// From where a warp leads each eight by eight samples (7.11.3.5). `first`: the first sample of the
     /// block in its plane.
-    pub fn warped<E: End<S>>(
+    pub fn warped<T: End<S>>(
         &self,
         work: &mut Work<S>,
         (warp, shear): (&Warp, &Shear),
         first: [usize; 2],
         halved: [u32; 2],
-        end: &mut E,
+        end: &mut T,
     ) {
         let up = more_bits(self.depth);
         // (Weights of 128, where the others here have 64.)
         let round = 7 - up;
-        let by = if E::KEPT { 7 } else { 14 - round };
+        let by = if T::KEPT { 7 } else { 14 - round };
+        let (out, stride, top) = end.place();
         for y in (0..self.size[1]).step_by(8) {
             for x in (0..self.size[0]).step_by(8) {
                 let from = |first: usize, at: usize, half: u32| ((first + at + 4) << half) as i64;
@@ -339,7 +883,7 @@ impl<S: Sample> From<'_, S> {
                 let filter = |at: i32| &WARPED[(((at + 512) >> 10) + 64).clamp(0, 192) as usize];
                 let mut rows = [[0i32; 8]; 15];
                 let mut r = 0;
-                let lines = self.lines::<16>((at.0 - 7, at.1 - 7), 15, &mut work.own);
+                let lines = self.lines::<16>((at.0 - 7, at.1 - 7), 15, &mut work.own, false);
                 lines.each::<16>(|line| {
                     let start = part[0] + shear.beta * (r - 7) - 4 * shear.alpha;
                     for (i, out) in rows[r as usize].iter_mut().enumerate() {
@@ -358,11 +902,27 @@ impl<S: Sample> From<'_, S> {
                         let sum: i32 = (0..8)
                             .map(|t| i32::from(filter[t]) * rows[r + t][i])
                             .sum();
-                        end.of((sum + (1 << by >> 1)) >> by)
+                        T::of((sum + (1 << by >> 1)) >> by, top)
                     });
-                    *end.line::<8>(x, y + r) = made;
+                    out[(y + r) * stride + x..][..8].copy_from_slice(&made);
                 }
             }
+        }
+    }
+}
+/// Lines of the picture at hand, `W` samples of each; beyond its edges, those of the edge.
+#[inline(never)]
+fn own_lines<'a, S: Sample, const W: usize>(
+    line: &dyn Fn(usize) -> &'a [S],
+    [wide, high]: [usize; 2],
+    at: (i32, i32),
+    many: usize,
+    out: &mut [S],
+) {
+    for (y, out) in out.chunks_exact_mut(W).take(many).enumerate() {
+        let line = line((at.1 + y as i32).clamp(0, high as i32 - 1) as usize);
+        for (x, out) in out.iter_mut().enumerate() {
+            *out = line[(at.0 + x as i32).clamp(0, wide as i32 - 1) as usize];
         }
     }
 }

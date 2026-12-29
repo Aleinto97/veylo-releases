@@ -62,7 +62,7 @@ enum Kept {
     Small(Arc<Frame<u8, ()>>),
     Deep(Arc<Frame<u16, ()>>),
 }
-trait Kind: ringing::Rung {
+trait Kind: ringing::Rung + inter::Between {
     fn keep(frame: Arc<Frame<Self, ()>>) -> Kept;
     fn kept_in(kept: &Kept) -> Option<&Arc<Frame<Self, ()>>>;
 }

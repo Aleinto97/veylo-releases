@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::super::bands::{Frame, Sample, Shape, Shelf};
 use super::edges::{Edges, Outline, Smooth};
 use super::finish::Finish;
-use super::inter::{self, filter_of, From, Keep, Made, Put, Source, SIDE};
+use super::inter::{self, apart, filter_of, Between, From, Keep, Made, Put, Source, SIDE};
 use super::intra::{self, Around, How, Luma, FIRST};
 use super::mix::{self, by_distance, coarser, own_share, Mask, Onto};
 use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
@@ -165,7 +165,7 @@ impl<S: Sample> Default for Room<S> {
 }
 
 /// Makes a picture. Says whether every block of it could be read.
-pub(super) fn make<S: Rung>(
+pub(super) fn make<S: Rung + Between>(
     frame: &Frame<S, ()>,
     plan: &Plan<S>,
     own: &mut Own<S>,
@@ -349,7 +349,7 @@ struct Spot {
     there: [bool; 2],
 }
 
-impl<'a, S: Rung> Maker<'a, S> {
+impl<'a, S: Rung + Between> Maker<'a, S> {
     fn halved(&self, c: usize) -> [u32; 2] {
         self.shape.halved(c)
     }
@@ -871,11 +871,14 @@ impl<'a, S: Rung> Maker<'a, S> {
                 }};
             }
             if both {
-                make!(Keep(&mut made[i]));
+                make!(Keep {
+                    out: &mut made[i],
+                    stride: apart(size[0]),
+                });
             } else if b.mixed.is_some() {
                 make!(Put {
                     out: &mut other[..],
-                    stride: SIDE,
+                    stride: apart(size[0]),
                     top,
                 });
             } else {
@@ -921,7 +924,7 @@ impl<'a, S: Rung> Maker<'a, S> {
                 }
                 Mix::Difference(inverse) => {
                     if c == 0 {
-                        mix::difference::<S>(mask, made, size, depth, inverse);
+                        mix::difference(mask, made, size, depth, inverse);
                     }
                     onto.masked(made, mask, halved);
                 }
@@ -1005,7 +1008,7 @@ impl<'a, S: Rung> Maker<'a, S> {
             &mut room.inter,
             &mut Put {
                 out: &mut room.other[..],
-                stride: SIDE,
+                stride: apart(size[0]),
                 top: (1 << depth) - 1,
             },
         );

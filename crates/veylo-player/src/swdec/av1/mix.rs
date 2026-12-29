@@ -3,8 +3,7 @@
 
 use std::sync::OnceLock;
 
-use super::super::bands::Sample;
-use super::inter::{more_bits, Keep, Made, SIDE};
+use super::inter::{apart, more_bits, Between, Made, SIDE};
 use super::read::{ACROSS, DOWN, SMOOTH};
 use super::sizes::{HIGH, WIDE};
 
@@ -19,7 +18,7 @@ pub(super) struct Onto<'a, S> {
     pub size: [usize; 2],
     pub depth: u32,
 }
-impl<S: Sample> Onto<'_, S> {
+impl<S: Between> Onto<'_, S> {
     /// Each line, with its number.
     #[inline(always)]
     fn lines(&mut self) -> impl Iterator<Item = (usize, &mut [S])> {
@@ -35,10 +34,11 @@ impl<S: Sample> Onto<'_, S> {
     #[inline(always)]
     fn sums(&mut self, made: &[Made; 2], down: u32, by: impl Fn(usize, usize) -> [i32; 2]) {
         let down = down + more_bits(self.depth);
-        let more = (1 << down >> 1) + (Keep::less::<S>() << (down - more_bits(self.depth)));
+        let more = (1 << down >> 1) + (S::MIDDLE << (down - more_bits(self.depth)));
         let top = self.top();
+        let apart = apart(self.size[0]);
         for (y, line) in self.lines() {
-            let [one, two] = made.each_ref().map(|made| &made[y * SIDE..][..line.len()]);
+            let [one, two] = made.each_ref().map(|made| &made[y * apart..][..line.len()]);
             for (x, ((out, one), two)) in line.iter_mut().zip(one).zip(two).enumerate() {
                 let by = by(x, y);
                 let sum = i32::from(*one) * by[0] + i32::from(*two) * by[1];
@@ -63,8 +63,9 @@ impl<S: Sample> Onto<'_, S> {
     }
     /// A block made from the picture itself, which is there already, and one from another picture.
     pub fn mixed(&mut self, other: &[S], m: impl Fn(usize, usize) -> u8) {
+        let apart = apart(self.size[0]);
         for (y, line) in self.lines() {
-            let other = &other[y * SIDE..];
+            let other = &other[y * apart..];
             for (x, (out, other)) in line.iter_mut().zip(other).enumerate() {
                 let m = i32::from(m(x, y));
                 *out = S::of((m * out.get() + (64 - m) * other.get() + 32) >> 6);
@@ -123,7 +124,7 @@ pub(super) fn own_share(mode: u8, [wide, high]: [usize; 2]) -> impl Fn(usize, us
 }
 
 /// By how much the two differ (7.11.3.12); `inverse`: the other way round.
-pub(super) fn difference<S: Sample>(
+pub(super) fn difference(
     mask: &mut Mask,
     made: &[Made; 2],
     [wide, high]: [usize; 2],
@@ -132,7 +133,7 @@ pub(super) fn difference<S: Sample>(
 ) {
     let down = depth - 8 + more_bits(depth);
     for y in 0..high {
-        let [one, two] = made.each_ref().map(|made| &made[y * SIDE..][..wide]);
+        let [one, two] = (made.each_ref()).map(|made| &made[y * apart(wide)..][..wide]);
         let out = &mut mask[y * SIDE..][..wide];
         for ((out, one), two) in out.iter_mut().zip(one).zip(two) {
             let far = (i32::from(*one) - i32::from(*two)).unsigned_abs();

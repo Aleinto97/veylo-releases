@@ -53,7 +53,7 @@ impl<'a, S, const N: usize> Rows<'a, S, N> {
     }
     /// Each with one of the others, as long as there are both.
     #[inline(always)]
-    pub fn onto<const M: usize>(self, out: RowsMut<'a, S, M>) -> Both<'a, S, N, M> {
+    pub fn onto<O, const M: usize>(self, out: RowsMut<'a, O, M>) -> Both<'a, S, O, N, M> {
         Both {
             from: self.at,
             to: out.at,
@@ -110,22 +110,22 @@ impl<'a, S, const N: usize> Iterator for RowsMut<'a, S, N> {
 }
 
 /// Lines of one block, each with that of another it goes to.
-pub(super) struct Both<'a, S, const N: usize, const M: usize> {
+pub(super) struct Both<'a, S, O, const N: usize, const M: usize> {
     from: *const S,
-    to: *mut S,
+    to: *mut O,
     strides: [usize; 2],
     left: usize,
-    of: PhantomData<(&'a [S], &'a mut [S])>,
+    of: PhantomData<(&'a [S], &'a mut [O])>,
 }
-impl<'a, S, const N: usize, const M: usize> Iterator for Both<'a, S, N, M> {
-    type Item = (&'a [S; N], &'a mut [S; M]);
+impl<'a, S, O, const N: usize, const M: usize> Iterator for Both<'a, S, O, N, M> {
+    type Item = (&'a [S; N], &'a mut [O; M]);
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
         // SAFETY: as many lines as are left lie in either slice ([`Rows::new`], [`RowsMut::new`]),
         // which are lent for as long; none of those written to is handed out twice, for they lie at
         // least `M` samples apart.
-        let lines = unsafe { (&*self.from.cast::<[S; N]>(), &mut *self.to.cast::<[S; M]>()) };
+        let lines = unsafe { (&*self.from.cast::<[S; N]>(), &mut *self.to.cast::<[O; M]>()) };
         self.from = self.from.wrapping_add(self.strides[0]);
         self.to = self.to.wrapping_add(self.strides[1]);
         Some(lines)
