@@ -114,6 +114,8 @@ impl I16x8 {
         mul,
         min,
         max,
+        /// The mean, rounded up, of numbers that are not below zero.
+        mean,
         /// All ones where the first is less than the other, zeros elsewhere.
         less,
         and,
@@ -178,6 +180,16 @@ impl I16x8 {
     #[inline(always)]
     pub fn more_products(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
         imp::more_products(self.0, other.0, by.0, sums.map(|sum| sum.0)).map(I32x4)
+    }
+    /// The same two for weights that stay in registers from one line to the next. (Of numbers that are
+    /// known beforehand, as those of a transform are, the others are made better.)
+    #[inline(always)]
+    pub fn weighed(self, other: Self, by: Pair) -> [I32x4; 2] {
+        imp::weighed_16(self.0, other.0, by.0).map(I32x4)
+    }
+    #[inline(always)]
+    pub fn more_weighed(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
+        imp::more_weighed_16(self.0, other.0, by.0, sums.map(|sum| sum.0)).map(I32x4)
     }
     /// Eight bytes times a number, added; what does not fit is lost at the top, and comes back when
     /// as much is taken away.
@@ -496,6 +508,7 @@ mod imp {
         mul(a: I16x8, b: I16x8) -> I16x8 = vmulq_s16(a, b);
         min(a: I16x8, b: I16x8) -> I16x8 = vminq_s16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = vmaxq_s16(a, b);
+        mean(a: I16x8, b: I16x8) -> I16x8 = vrhaddq_s16(a, b);
         less(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcltq_s16(a, b));
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
@@ -539,6 +552,39 @@ mod imp {
             [
                 vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
                 vmlal_high_s16(high, b, by[1]),
+            ]
+        };
+        // (See `add_products_high`.)
+        add_products_high_16(sum: int32x4_t, a: I16x8, b: I16x8) -> int32x4_t = {
+            let mut sum = sum;
+            std::arch::asm!(
+                "smlal2 {sum:v}.4s, {a:v}.8h, {b:v}.8h",
+                sum = inout(vreg) sum, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            sum
+        };
+        products_high_16(a: I16x8, b: I16x8) -> int32x4_t = {
+            let out: int32x4_t;
+            std::arch::asm!(
+                "smull2 {out:v}.4s, {a:v}.8h, {b:v}.8h",
+                out = lateout(vreg) out, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        };
+        weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = {
+            let low = vmull_s16(vget_low_s16(a), vget_low_s16(by[0]));
+            [
+                vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
+                add_products_high_16(products_high_16(a, by[0]), b, by[1]),
+            ]
+        };
+        more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
+            let low = vmlal_s16(sums[0], vget_low_s16(a), vget_low_s16(by[0]));
+            [
+                vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
+                add_products_high_16(add_products_high_16(sums[1], a, by[0]), b, by[1]),
             ]
         };
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 = {
@@ -611,22 +657,41 @@ mod imp {
             );
             sum
         };
+        products_high_8(a: Weighed, b: Weighed) -> int16x8_t = {
+            let out: int16x8_t;
+            std::arch::asm!(
+                "smull2 {out:v}.8h, {a:v}.16b, {b:v}.16b",
+                out = lateout(vreg) out, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        };
+        // (Each four in a row of their own: every product waits for the sum before it, and a small
+        // processor has nothing else to do then.)
+        sums_low(v: [Weighed; 8], by: Taps) -> int16x8_t = {
+            let four = |i: usize| {
+                let of = |i: usize| (vget_low_s8(v[i]), vget_low_s8(by[i]));
+                let [a, b, c, d] = [of(i), of(i + 1), of(i + 2), of(i + 3)];
+                let two = vmlal_s8(vmull_s8(a.0, a.1), b.0, b.1);
+                vmlal_s8(vmlal_s8(two, c.0, c.1), d.0, d.1)
+            };
+            vaddq_s16(four(0), four(4))
+        };
+        sums_high(v: [Weighed; 8], by: Taps) -> int16x8_t = {
+            let four = |i: usize| {
+                let two = add_products_high(products_high_8(v[i], by[i]), v[i + 1], by[i + 1]);
+                let three = add_products_high(two, v[i + 2], by[i + 2]);
+                add_products_high(three, v[i + 3], by[i + 3])
+            };
+            vaddq_s16(four(0), four(4))
+        };
         tapped(v: [Weighed; 8], by: Taps) -> [u8; 16] = {
-            let mut low = vmull_s8(vget_low_s8(v[0]), vget_low_s8(by[0]));
-            let mut high = add_products_high(vdupq_n_s16(0), v[0], by[0]);
-            for i in 1..8 {
-                low = vmlal_s8(low, vget_low_s8(v[i]), vget_low_s8(by[i]));
-                high = add_products_high(high, v[i], by[i]);
-            }
+            let (low, high) = (sums_low(v, by), sums_high(v, by));
             let sum = vqrshrn_high_n_s16::<7>(vqrshrn_n_s16::<7>(low), high);
             transmute::<uint8x16_t, [u8; 16]>(veorq_u8(vreinterpretq_u8_s8(sum), vdupq_n_u8(128)))
         };
         tapped_half(v: [Weighed; 8], by: Taps) -> [u8; 8] = {
-            let mut sum = vmull_s8(vget_low_s8(v[0]), vget_low_s8(by[0]));
-            for i in 1..8 {
-                sum = vmlal_s8(sum, vget_low_s8(v[i]), vget_low_s8(by[i]));
-            }
-            let sum = vreinterpret_u8_s8(vqrshrn_n_s16::<7>(sum));
+            let sum = vreinterpret_u8_s8(vqrshrn_n_s16::<7>(sums_low(v, by)));
             transmute::<uint8x8_t, [u8; 8]>(veor_u8(sum, vdup_n_u8(128)))
         };
         each_place(a: Weighed, b: Weighed) -> [Weighed; 8] = [
@@ -730,6 +795,7 @@ mod imp {
         mul(a: I16x8, b: I16x8) -> I16x8 = _mm_mullo_epi16(a, b);
         min(a: I16x8, b: I16x8) -> I16x8 = _mm_min_epi16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = _mm_max_epi16(a, b);
+        mean(a: I16x8, b: I16x8) -> I16x8 = _mm_avg_epu16(a, b);
         less(a: I16x8, b: I16x8) -> I16x8 = _mm_cmplt_epi16(a, b);
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
@@ -758,6 +824,9 @@ mod imp {
             let [low, high] = products(a, b, by);
             [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)]
         };
+        weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = products(a, b, by);
+        more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] =
+            more_products(a, b, by, sums);
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), by));
         sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
@@ -912,6 +981,8 @@ mod plain {
         mul(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_mul);
         min(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a < b { a } else { b });
         max(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a > b { a } else { b });
+        mean(a: I16x8, b: I16x8) -> I16x8 =
+            each(a, b, |a, b| ((i32::from(a) + i32::from(b) + 1) >> 1) as i16);
         less(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a < b));
         and(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a & b);
         abs(v: I16x8) -> I16x8 = v.map(i16::wrapping_abs);
@@ -946,6 +1017,9 @@ mod plain {
             let [low, high] = products(a, b, by);
             [add_32(sums[0], low), add_32(sums[1], high)]
         };
+        weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = products(a, b, by);
+        more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] =
+            more_products(a, b, by, sums);
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             add(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
         sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
@@ -1152,6 +1226,9 @@ mod tests {
                 I16x8::of_bytes(plain::bytes(a)).get(),
                 plain::of_bytes(plain::bytes(a))
             );
+            let [one, other] = [a, b].map(plain::abs).map(|v| plain::max(v, [0; 8]));
+            let mean = I16x8::of(one).mean(I16x8::of(other)).get();
+            assert_eq!(mean, plain::mean(one, other));
             let which = plain::less(a, b);
             let chosen = I16x8::of(which).choose(vb, vc).get();
             assert_eq!(chosen, plain::choose(which, b, c));
@@ -1166,6 +1243,11 @@ mod tests {
                 vc.more_products(va, pair, sums),
                 plain::more_products(c, a, by, right),
             );
+            assert_eq!(
+                twice[0].narrow(twice[1]).get(),
+                plain::narrow(both[0], both[1])
+            );
+            let twice = vc.more_weighed(va, pair, va.weighed(vb, pair));
             assert_eq!(
                 twice[0].narrow(twice[1]).get(),
                 plain::narrow(both[0], both[1])

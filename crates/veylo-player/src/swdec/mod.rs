@@ -26,6 +26,7 @@ mod kit;
 mod lanes;
 mod libavcodec;
 mod reel;
+mod rows;
 mod threads;
 mod vp9;
 mod vpx;

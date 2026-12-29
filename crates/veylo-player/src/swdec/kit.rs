@@ -2,6 +2,7 @@
 //! samples of other pictures. Every one makes them eight at a time ([`super::lanes`]); PCs since 2013
 //! have registers twice as wide, which a program may use after it has asked for them ([`Avx2`]).
 
+use super::bands::Sample;
 use super::lanes::{moved, moved_bytes, I16x8, Pair, Taps, Times, Weighed};
 
 /// `E` times eight numbers, one or two times.
@@ -51,13 +52,14 @@ pub(super) trait Kit: Copy + 'static {
     /// Sums of eight bytes in a row, each times its weight, divided by 128 and rounded: the nearest
     /// bytes, from each of the first `E` times eight places of the line on. (It has eight more.)
     fn along<const E: usize>(self, line: &[u8], by: &Self::Taps) -> Eights<u8, E>;
-    /// The same of eight lines one below the other: `out` gets a line from the eighth one on that
-    /// comes.
+    /// The same of eight lines one below the other: those before, and each new one with the line that
+    /// is made then. `second`: what is left there is the mean of what was there and of this.
     fn down<'a, const E: usize>(
         self,
-        lines: impl Iterator<Item = &'a Eights<u8, E>>,
+        before: [&Eights<u8, E>; 7],
+        lines: impl Iterator<Item = (&'a Eights<u8, E>, &'a mut Eights<u8, E>)>,
         by: &Self::Taps,
-        out: impl FnMut(Eights<u8, E>),
+        second: bool,
     );
     /// The same with numbers from 0 to `top`, each from where it lies.
     fn blend<const E: usize>(
@@ -156,9 +158,19 @@ impl Kit for Usual {
     ) -> Eights<i16, E> {
         std::array::from_fn(|e| {
             let of = |k: usize| I16x8::of(from[k][e]);
-            let mut sums = of(0).products(of(1), by.0[0]);
-            for k in (2..N).step_by(2) {
-                sums = of(k).more_products(of(k + 1), by.0[k / 2], sums);
+            // (Eight in two halves: every product waits for the sum before it, and a small processor
+            // has nothing else to do then.)
+            let two = |k: usize| of(k).weighed(of(k + 1), by.0[k / 2]);
+            let mut sums = two(0);
+            if N > 2 {
+                sums = of(2).more_weighed(of(3), by.0[1], sums);
+            }
+            if N > 4 {
+                let mut more = two(4);
+                if N > 6 {
+                    more = of(6).more_weighed(of(7), by.0[3], more);
+                }
+                sums = [0, 1].map(|i| sums[i].add(more[i]));
             }
             let [low, high] = sums.map(|sum| sum.down(down));
             low.narrow(high).get()
@@ -209,15 +221,19 @@ impl Kit for Usual {
     #[inline(always)]
     fn down<'a, const E: usize>(
         self,
-        lines: impl Iterator<Item = &'a Eights<u8, E>>,
+        before: [&Eights<u8, E>; 7],
+        lines: impl Iterator<Item = (&'a Eights<u8, E>, &'a mut Eights<u8, E>)>,
         by: &Taps,
-        mut out: impl FnMut(Eights<u8, E>),
+        second: bool,
     ) {
-        let mut lines = lines.map(|line| Weighed::of(joined(line)));
-        by_turns!(lines, |all| out(match E {
-            2 => apart(by.down(&all)),
-            _ => [by.down_half(&all); E],
-        }));
+        let of = |line: &Eights<u8, E>| Weighed::of(joined(line));
+        by_turns!(before, lines, of, |all, out| {
+            let made = match E {
+                2 => apart(by.down(&all)),
+                _ => [by.down_half(&all); E],
+            };
+            put(out, &made, second);
+        });
     }
     #[inline(always)]
     fn blend<const E: usize>(
@@ -228,11 +244,14 @@ impl Kit for Usual {
     ) -> Eights<i16, E> {
         std::array::from_fn(|e| {
             let of = |k: usize| I16x8::of(from[k][e]);
-            let mut sums = of(0).products(of(1), by.0[0]);
-            for k in [2, 4, 6] {
-                sums = of(k).more_products(of(k + 1), by.0[k / 2], sums);
-            }
-            let v = sums[0].narrow_rounded::<7>(sums[1]);
+            // (In two halves, as above.)
+            let half = |k: usize| {
+                let two = of(k).weighed(of(k + 1), by.0[k / 2]);
+                of(k + 2).more_weighed(of(k + 3), by.0[k / 2 + 1], two)
+            };
+            let (one, other) = (half(0), half(4));
+            let [low, high] = [0, 1].map(|i| one[i].add(other[i]));
+            let v = low.narrow_rounded::<7>(high);
             v.within(I16x8::all(0), I16x8::all(top)).get()
         })
     }
@@ -257,28 +276,30 @@ fn pairs<const N: usize>(by: &[i16; N]) -> [[i16; 2]; 4] {
         false => [0; 2],
     })
 }
-/// Hands over every eight lines that follow each other. Each new one takes the place of the oldest,
+/// What was worked out goes there, or the mean of it and of what was there.
+#[inline(always)]
+pub(super) fn put<S: Sample, const E: usize>(
+    out: &mut Eights<S, E>,
+    made: &Eights<S, E>,
+    second: bool,
+) {
+    *out = if second { S::means(out, made) } else { *made };
+}
+/// Hands over every eight lines that follow each other, made ready by `of`, and where they go: seven
+/// that come `before`, and each new one with its `out`. A new line takes the place of the oldest,
 /// eight steps written out: so all stay where they are, in registers.
 macro_rules! by_turns {
-    ($lines:ident, |$all:ident| $with:expr) => {{
-        let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) = (
-            $lines.next(),
-            $lines.next(),
-            $lines.next(),
-            $lines.next(),
-            $lines.next(),
-            $lines.next(),
-            $lines.next(),
-        ) else {
-            return;
-        };
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g) = (a, b, c, d, e, f, g);
+    ($before:ident, $lines:ident, $of:ident, |$all:ident, $out:ident| $with:expr) => {{
+        let mut lines = $lines;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g] = $before.map($of);
         let mut h;
         macro_rules! step {
             ($first:ident $two:ident $three:ident $four:ident $five:ident $six:ident $seven:ident
                 $new:ident) => {
-                let Some(line) = $lines.next() else { return };
-                $new = line;
+                let Some((line, $out)) = lines.next() else {
+                    return;
+                };
+                $new = $of(line);
                 let $all = [$first, $two, $three, $four, $five, $six, $seven, $new];
                 $with;
             };
@@ -427,11 +448,11 @@ mod dot {
             unsafe {
                 let of = |from: usize| sums(vld1q_u8(line[from..from + 16].as_ptr()), by.1);
                 let low = vqrshrn_n_s16::<7>(of(0));
-                // (The second half only where there is one.)
-                let both = match E {
-                    2 => vqrshrn_high_n_s16::<7>(low, of(8)),
-                    _ => vcombine_s8(low, low),
-                };
+                if E == 1 {
+                    let v = veor_u8(vreinterpret_u8_s8(low), vdup_n_u8(128));
+                    return [transmute::<uint8x8_t, [u8; 8]>(v); E];
+                }
+                let both = vqrshrn_high_n_s16::<7>(low, of(8));
                 let v = veorq_u8(vreinterpretq_u8_s8(both), vdupq_n_u8(128));
                 apart(transmute::<uint8x16_t, [u8; 16]>(v))
             }
@@ -439,11 +460,12 @@ mod dot {
         #[inline(always)]
         fn down<'a, const E: usize>(
             self,
-            lines: impl Iterator<Item = &'a Eights<u8, E>>,
+            before: [&Eights<u8, E>; 7],
+            lines: impl Iterator<Item = (&'a Eights<u8, E>, &'a mut Eights<u8, E>)>,
             by: &Both,
-            out: impl FnMut(Eights<u8, E>),
+            second: bool,
         ) {
-            Usual.down(lines, &by.0, out);
+            Usual.down(before, lines, &by.0, second);
         }
         #[inline(always)]
         fn blend<const E: usize>(
@@ -478,7 +500,7 @@ mod dot {
 /// AVX2: only there the compiler makes them the few instructions they are.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{joined, pairs, Eights, Kit, Usual};
+    use super::{joined, pairs, put, Eights, Kit, Usual};
     use std::arch::x86_64::*;
     use std::mem::transmute;
 
@@ -692,43 +714,32 @@ mod avx2 {
         #[inline(always)]
         fn down<'a, const E: usize>(
             self,
-            lines: impl Iterator<Item = &'a Eights<u8, E>>,
+            before: [&Eights<u8, E>; 7],
+            lines: impl Iterator<Item = (&'a Eights<u8, E>, &'a mut Eights<u8, E>)>,
             by: &[__m256i; 4],
-            mut out: impl FnMut(Eights<u8, E>),
+            second: bool,
         ) {
             // SAFETY: as above.
             unsafe {
-                let mut lines = lines.map(|line| transmute::<[u8; 16], __m128i>(joined(line)));
-                let Some(mut last) = lines.next() else {
-                    return;
-                };
+                let of = |line: &Eights<u8, E>| transmute::<[u8; 16], __m128i>(joined(line));
                 // Two neighbouring lines each, mixed byte by byte: of seven such pairs every other
                 // one counts, and the next line begins with the ones between.
-                let mut pairs = lines.map(|line| {
-                    let both = _mm256_set_m128i(
-                        _mm_unpackhi_epi8(last, line),
-                        _mm_unpacklo_epi8(last, line),
-                    );
-                    last = line;
-                    both
-                });
-                let (Some(mut a), Some(mut b), Some(mut c), Some(mut d), Some(mut e), Some(mut f)) = (
-                    pairs.next(),
-                    pairs.next(),
-                    pairs.next(),
-                    pairs.next(),
-                    pairs.next(),
-                    pairs.next(),
-                ) else {
-                    return;
+                let pair = |one: __m128i, two: __m128i| {
+                    _mm256_set_m128i(_mm_unpackhi_epi8(one, two), _mm_unpacklo_epi8(one, two))
                 };
-                for next in pairs {
+                let before = before.map(of);
+                let pairs = std::array::from_fn(|i| pair(before[i], before[i + 1]));
+                let [mut a, mut b, mut c, mut d, mut e, mut f] = pairs;
+                let mut last = before[6];
+                for (line, out) in lines {
+                    let line = of(line);
+                    let next = pair(last, line);
                     let mut sum = _mm256_maddubs_epi16(a, by[0]);
                     for (two, by) in [(c, by[1]), (e, by[2]), (next, by[3])] {
                         sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(two, by));
                     }
-                    out(settled(sum));
-                    (a, b, c, d, e, f) = (b, c, d, e, f, next);
+                    put(out, &settled(sum), second);
+                    (a, b, c, d, e, f, last) = (b, c, d, e, f, next, line);
                 }
             }
         }
@@ -889,13 +900,18 @@ mod tests {
                     std::array::from_fn(|i| ((sum(e, i) + 64) >> 7).clamp(0, 255) as u8)
                 });
                 let ready = kit.taps(&by);
-                let (mut made, mut first) = (Vec::new(), Vec::new());
-                let more = [[[7; 8]; 2]; 3];
-                kit.down(bytes.iter().chain(&more), &ready, |line| made.push(line));
-                assert_eq!((made.len(), made[0]), (4, right));
-                let half: Vec<Eights<u8, 1>> = bytes.iter().map(|line| [line[1]]).collect();
-                kit.down(half.iter(), &ready, |line| first.push(line));
-                assert_eq!(first, [[right[1]]]);
+                let all = bytes.each_ref();
+                let (before, last) = all.split_first_chunk().expect("eight");
+                let mut made = [[100; 8]; 2];
+                kit.down(*before, [(last[0], &mut made)].into_iter(), &ready, false);
+                assert_eq!(made, right);
+                let half = bytes.map(|line| [line[1]]);
+                let all = half.each_ref();
+                let (before, last) = all.split_first_chunk().expect("eight");
+                let mut made = [[100; 8]];
+                kit.down(*before, [(last[0], &mut made)].into_iter(), &ready, true);
+                let mean = right[1].map(|v| ((u16::from(v) + 101) >> 1) as u8);
+                assert_eq!(made, [mean]);
                 let line: Vec<u8> = bytes.as_flattened().as_flattened()[..24].to_vec();
                 let sum = |at: usize| -> i32 {
                     let each = line[at..].iter().zip(by);
