@@ -19,6 +19,7 @@ cargo +nightly fuzz run demux_mp4 # or any target below
 | `dash_manifest`, `hls_playlist` | the lists a stream in pieces is made of |
 | `h264_stream`, `hevc_stream` | an Annex B stream through SPS/PPS/slice parsing and the DPB |
 | `h264_pictures`, `hevc_pictures` | an Annex B stream through our own decoder, picture by picture, and its key pictures alone |
+| `vp9_pictures` | packets, each after its length, through our own decoder |
 | `av1_stream` | OBUs: sequence/frame headers, tile groups, metadata |
 | `vp9_headers` | frame headers and superframe splitting |
 | `sei_and_nal_framing` | HDR SEI, HDR10+ T.35, Annex B / AVCC splitting, the seek pre-roll gate |

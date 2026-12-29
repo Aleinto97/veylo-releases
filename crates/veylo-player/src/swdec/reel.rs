@@ -287,6 +287,7 @@ mod tests {
                     planes,
                     halved,
                     band: 3,
+                    room: 0,
                 };
                 let shelf: Arc<Shelf<S>> = Arc::default();
                 let frame = Frame::<S, ()>::new(shape, 1, 0, &shelf);

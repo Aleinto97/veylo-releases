@@ -18,6 +18,15 @@ pub(super) struct Pair(imp::Pair);
 /// A number that bytes are multiplied with.
 #[derive(Clone, Copy)]
 pub(super) struct Times(imp::Times);
+/// Eight weights of bytes that come to 128 together.
+#[derive(Clone, Copy)]
+pub(super) struct Taps(imp::Taps);
+/// Sixteen bytes that are weighed several times, as the processor wants them for that.
+#[derive(Clone, Copy)]
+pub(super) struct Weighed(imp::Weighed);
+/// Sixteen bytes.
+#[derive(Clone, Copy)]
+pub(super) struct U8x16(imp::U8x16);
 
 macro_rules! two {
     ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {$(
@@ -38,6 +47,39 @@ impl Times {
     #[inline(always)]
     pub fn of(by: u8) -> Self {
         Self(imp::times(by))
+    }
+}
+impl Taps {
+    /// (None of them is above 127.)
+    #[inline(always)]
+    pub fn of(by: &[i16; 8]) -> Self {
+        Self(imp::taps(by))
+    }
+    /// Sums of eight bytes, each times its weight, divided by 128 and rounded: the nearest bytes. Of
+    /// eight lines, one below the other.
+    #[inline(always)]
+    pub fn down(self, lines: &[Weighed; 8]) -> [u8; 16] {
+        imp::tapped(lines.map(|line| line.0), self.0)
+    }
+    /// The same for the first eight places alone.
+    #[inline(always)]
+    pub fn down_half(self, lines: &[Weighed; 8]) -> [u8; 8] {
+        imp::tapped_half(lines.map(|line| line.0), self.0)
+    }
+    /// And of eight bytes in a row, from each place on.
+    #[inline(always)]
+    pub fn along(self, line: &[u8; 24]) -> [u8; 16] {
+        imp::tapped_along(line, self.0)
+    }
+    #[inline(always)]
+    pub fn along_half(self, line: &[u8; 16]) -> [u8; 8] {
+        imp::tapped_along_half(line, self.0)
+    }
+}
+impl Weighed {
+    #[inline(always)]
+    pub fn of(v: [u8; 16]) -> Self {
+        Self(imp::weighed(v))
     }
 }
 impl I16x8 {
@@ -72,6 +114,12 @@ impl I16x8 {
         mul,
         min,
         max,
+        /// The mean, rounded up, of numbers that are not below zero.
+        mean,
+        /// How far they are from each other. (Not farther than the largest number.)
+        away,
+        /// All ones where the first is not above the other, zeros elsewhere.
+        not_above,
         /// All ones where the first is less than the other, zeros elsewhere.
         less,
         and,
@@ -96,6 +144,11 @@ impl I16x8 {
     #[inline(always)]
     pub fn down<const N: i32>(self) -> Self {
         Self(imp::down::<N>(self.0))
+    }
+    /// The same of numbers without a sign.
+    #[inline(always)]
+    pub fn down_unsigned<const N: i32>(self) -> Self {
+        Self(imp::down_unsigned::<N>(self.0))
     }
     /// Not below the first and not above the second.
     #[inline(always)]
@@ -132,6 +185,25 @@ impl I16x8 {
     pub fn more_products(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
         imp::more_products(self.0, other.0, by.0, sums.map(|sum| sum.0)).map(I32x4)
     }
+    /// The same two for weights that stay in registers from one line to the next. (Of numbers that are
+    /// known beforehand, as those of a transform are, the others are made better.)
+    #[inline(always)]
+    pub fn weighed(self, other: Self, by: Pair) -> [I32x4; 2] {
+        imp::weighed_16(self.0, other.0, by.0).map(I32x4)
+    }
+    #[inline(always)]
+    pub fn more_weighed(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
+        imp::more_weighed_16(self.0, other.0, by.0, sums.map(|sum| sum.0)).map(I32x4)
+    }
+    /// The same two for the lower halves alone.
+    #[inline(always)]
+    pub fn few_weighed(self, other: Self, by: Pair) -> I32x4 {
+        I32x4(imp::few_weighed(self.0, other.0, by.0))
+    }
+    #[inline(always)]
+    pub fn more_few_weighed(self, other: Self, by: Pair, sum: I32x4) -> I32x4 {
+        I32x4(imp::more_few_weighed(self.0, other.0, by.0, sum.0))
+    }
     /// Eight bytes times a number, added; what does not fit is lost at the top, and comes back when
     /// as much is taken away.
     #[inline(always)]
@@ -163,6 +235,134 @@ impl I16x8 {
         Self(imp::rounded(self.0, by))
     }
 }
+impl U8x16 {
+    #[inline(always)]
+    pub fn all(v: u8) -> Self {
+        Self(imp::all_8(v))
+    }
+    /// Of two times eight.
+    #[inline(always)]
+    pub fn halves(v: [&[u8; 8]; 2]) -> Self {
+        Self(imp::halves_8(v))
+    }
+    #[inline(always)]
+    pub fn of(v: [u8; 16]) -> Self {
+        Self(imp::of_8(v))
+    }
+    #[inline(always)]
+    pub fn get(self) -> [u8; 16] {
+        imp::get_8(self.0)
+    }
+    two! {
+        /// How far they are from each other.
+        apart,
+        max_8,
+        /// 255 where there is more than that.
+        add_most_8,
+        /// All ones where the first is not above the other, zeros elsewhere.
+        up_to,
+        and_8,
+        /// Those of the first where there are none of the other.
+        and_not,
+        /// The lower halves mixed, one by one, and the upper ones.
+        mix_low_8,
+        mix_high_8,
+        /// As bytes with a sign; what does not fit is the nearest that does.
+        add_signed,
+        sub_signed,
+        /// With a sign or without one; what does not fit is lost at the top.
+        add_8,
+        sub_8,
+        /// Half the sum of two with a sign, rounded down.
+        half_sum,
+    }
+    /// Bytes without a sign as such with one, by their distance from 128, and back.
+    #[inline(always)]
+    pub fn around_half(self) -> Self {
+        Self(imp::around_half(self.0))
+    }
+    #[inline(always)]
+    pub fn half(self) -> Self {
+        Self(imp::half_8(self.0))
+    }
+    /// Those with a sign divided by `2^N`, rounded down.
+    #[inline(always)]
+    pub fn down_signed<const N: i32>(self) -> Self {
+        Self(imp::down_signed::<N>(self.0))
+    }
+    /// Whether there are any, where each is all ones or zero.
+    #[inline(always)]
+    pub fn any(self) -> bool {
+        imp::any_8(self.0)
+    }
+    /// Where `self` is all ones the first, elsewhere the other.
+    #[inline(always)]
+    pub fn choose(self, one: Self, other: Self) -> Self {
+        Self(imp::choose_8(self.0, one.0, other.0))
+    }
+}
+/// The means of two times eight bytes, rounded up.
+#[inline(always)]
+pub(super) fn means_of_bytes(one: [u8; 8], other: [u8; 8]) -> [u8; 8] {
+    imp::means(one, other)
+}
+/// The columns of sixteen rows of eight bytes.
+#[inline(always)]
+pub(super) fn columns_of(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
+    let rows = rows.map(|row| {
+        let mut both = [0; 16];
+        both[..8].copy_from_slice(&row);
+        U8x16::of(both)
+    });
+    // Every step puts twice as many rows of half as many columns into each.
+    let two = |i: usize| rows[i].mix_low_8(rows[i + 8]);
+    let two = [0, 1, 2, 3, 4, 5, 6, 7].map(two);
+    let four = |i: usize| [two[i].mix_low_8(two[i + 4]), two[i].mix_high_8(two[i + 4])];
+    let four = [0, 1, 2, 3].map(four);
+    let pair = |h: usize| {
+        let eight = |i: usize| {
+            let (one, other) = (four[i][h], four[i + 2][h]);
+            [one.mix_low_8(other), one.mix_high_8(other)]
+        };
+        let ([a, b], [c, d]) = (eight(0), eight(1));
+        [
+            a.mix_low_8(c),
+            a.mix_high_8(c),
+            b.mix_low_8(d),
+            b.mix_high_8(d),
+        ]
+    };
+    let ([a, b, c, d], [e, f, g, h]) = (pair(0), pair(1));
+    [a, b, c, d, e, f, g, h]
+}
+/// And the way back.
+#[inline(always)]
+pub(super) fn rows_of(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
+    let c = columns;
+    let two = |i: usize| [c[i].mix_low_8(c[i + 4]), c[i].mix_high_8(c[i + 4])];
+    let two = [0, 1, 2, 3].map(two);
+    let mut out = [[0; 8]; 16];
+    for h in 0..2 {
+        let four = |i: usize| {
+            let (one, other) = (two[i][h], two[i + 2][h]);
+            [one.mix_low_8(other), one.mix_high_8(other)]
+        };
+        let ([a, b], [c, d]) = (four(0), four(1));
+        let eight = [
+            a.mix_low_8(c),
+            a.mix_high_8(c),
+            b.mix_low_8(d),
+            b.mix_high_8(d),
+        ];
+        for (i, both) in eight.into_iter().enumerate() {
+            let both = both.get();
+            let at = h * 8 + i * 2;
+            out[at].copy_from_slice(&both[..8]);
+            out[at + 1].copy_from_slice(&both[8..]);
+        }
+    }
+    out
+}
 impl I32x4 {
     #[inline(always)]
     pub fn all(v: i32) -> Self {
@@ -185,6 +385,21 @@ impl I32x4 {
     #[inline(always)]
     pub fn narrow(self, other: Self) -> I16x8 {
         I16x8(imp::narrow(self.0, other.0))
+    }
+    /// The same after they are divided by `2^N` and rounded.
+    #[inline(always)]
+    pub fn narrow_rounded<const N: i32>(self, other: Self) -> I16x8 {
+        I16x8(imp::narrow_rounded::<N>(self.0, other.0))
+    }
+    /// The first four of the next.
+    #[inline(always)]
+    pub fn few_within<const N: i32>(self, top: I16x8) -> I16x8 {
+        I16x8(imp::few_within::<N>(self.0, top.0))
+    }
+    /// The same, not below zero and not above `top`.
+    #[inline(always)]
+    pub fn narrow_within<const N: i32>(self, other: Self, top: I16x8) -> I16x8 {
+        I16x8(imp::narrow_within::<N>(self.0, other.0, top.0))
     }
 }
 
@@ -223,7 +438,7 @@ pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
 }
 
 /// How each of them is written for a processor. (Every instruction used is one of those the target
-/// always has, and works on registers alone: that is all their `unsafe` asks for.)
+/// always has, and works on registers alone: that is all their `unsafe` asks for. Some need none.)
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     target_arch = "x86_64"
@@ -231,9 +446,11 @@ pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
 macro_rules! instructions {
     ($($name:ident $(<const $n:ident>)? ($($arg:ident: $of:ty),*) -> $out:ty = $body:expr;)+) => {$(
         #[inline(always)]
+        #[allow(unused_unsafe)]
         pub(super) fn $name $(<const $n: i32>)? ($($arg: $of),*) -> $out {
             // SAFETY: NEON on 64-bit ARM and SSE2 on x86-64 are part of every such processor; the
-            // values are plain numbers of the same size, of which any bits are valid.
+            // values are plain numbers of the same size, of which any bits are valid; and what is
+            // read lies behind references.
             unsafe { $body }
         }
     )+};
@@ -248,7 +465,45 @@ mod imp {
     pub(super) type I32x4 = int32x4_t;
     pub(super) type Pair = [int16x8_t; 2];
     pub(super) type Times = uint8x16_t;
+    pub(super) type Taps = [int8x16_t; 8];
+    pub(super) type U8x16 = uint8x16_t;
+    pub(super) type Weighed = int8x16_t;
     instructions! {
+        means(a: [u8; 8], b: [u8; 8]) -> [u8; 8] = {
+            let [a, b] = [a, b].map(|v| transmute::<[u8; 8], uint8x8_t>(v));
+            transmute::<uint8x8_t, [u8; 8]>(vrhadd_u8(a, b))
+        };
+        all_8(v: u8) -> U8x16 = vdupq_n_u8(v);
+        halves_8(v: [&[u8; 8]; 2]) -> U8x16 =
+            vcombine_u8(vld1_u8(v[0].as_ptr()), vld1_u8(v[1].as_ptr()));
+        of_8(v: [u8; 16]) -> U8x16 = transmute::<[u8; 16], U8x16>(v);
+        get_8(v: U8x16) -> [u8; 16] = transmute::<U8x16, [u8; 16]>(v);
+        apart(a: U8x16, b: U8x16) -> U8x16 = vabdq_u8(a, b);
+        max_8(a: U8x16, b: U8x16) -> U8x16 = vmaxq_u8(a, b);
+        add_most_8(a: U8x16, b: U8x16) -> U8x16 = vqaddq_u8(a, b);
+        up_to(a: U8x16, b: U8x16) -> U8x16 = vcleq_u8(a, b);
+        and_8(a: U8x16, b: U8x16) -> U8x16 = vandq_u8(a, b);
+        and_not(a: U8x16, b: U8x16) -> U8x16 = vbicq_u8(a, b);
+        mix_low_8(a: U8x16, b: U8x16) -> U8x16 = vzip1q_u8(a, b);
+        mix_high_8(a: U8x16, b: U8x16) -> U8x16 = vzip2q_u8(a, b);
+        add_signed(a: U8x16, b: U8x16) -> U8x16 =
+            vreinterpretq_u8_s8(vqaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+        sub_signed(a: U8x16, b: U8x16) -> U8x16 =
+            vreinterpretq_u8_s8(vqsubq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+        add_8(a: U8x16, b: U8x16) -> U8x16 = vaddq_u8(a, b);
+        sub_8(a: U8x16, b: U8x16) -> U8x16 = vsubq_u8(a, b);
+        half_sum(a: U8x16, b: U8x16) -> U8x16 =
+            vreinterpretq_u8_s8(vhaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+        around_half(v: U8x16) -> U8x16 = veorq_u8(v, vdupq_n_u8(128));
+        half_8(v: U8x16) -> U8x16 = vshrq_n_u8::<1>(v);
+        down_signed<const N>(v: U8x16) -> U8x16 =
+            vreinterpretq_u8_s8(vshrq_n_s8::<N>(vreinterpretq_s8_u8(v)));
+        any_8(v: U8x16) -> bool = {
+            // (Four bits of each byte: enough to see one.)
+            let some = vshrn_n_u16::<4>(vreinterpretq_u16_u8(v));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(some)) != 0
+        };
+        choose_8(which: U8x16, a: U8x16, b: U8x16) -> U8x16 = vbslq_u8(which, a, b);
         all(v: i16) -> I16x8 = vdupq_n_s16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
         get(v: I16x8) -> [i16; 8] = transmute::<I16x8, [i16; 8]>(v);
@@ -261,10 +516,15 @@ mod imp {
         mul(a: I16x8, b: I16x8) -> I16x8 = vmulq_s16(a, b);
         min(a: I16x8, b: I16x8) -> I16x8 = vminq_s16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = vmaxq_s16(a, b);
+        mean(a: I16x8, b: I16x8) -> I16x8 = vrhaddq_s16(a, b);
+        away(a: I16x8, b: I16x8) -> I16x8 = vabdq_s16(a, b);
+        not_above(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcleq_s16(a, b));
         less(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcltq_s16(a, b));
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
+        down_unsigned<const N>(v: I16x8) -> I16x8 =
+            vreinterpretq_s16_u16(vshrq_n_u16::<N>(vreinterpretq_u16_s16(v)));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             vbslq_s16(vreinterpretq_u16_s16(which), a, b);
         mix_low(a: I16x8, b: I16x8) -> I16x8 = vzip1q_s16(a, b);
@@ -304,6 +564,51 @@ mod imp {
                 vmlal_high_s16(high, b, by[1]),
             ]
         };
+        // (See `add_products_high`.)
+        add_products_high_16(sum: int32x4_t, a: I16x8, b: I16x8) -> int32x4_t = {
+            let mut sum = sum;
+            std::arch::asm!(
+                "smlal2 {sum:v}.4s, {a:v}.8h, {b:v}.8h",
+                sum = inout(vreg) sum, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            sum
+        };
+        products_high_16(a: I16x8, b: I16x8) -> int32x4_t = {
+            let out: int32x4_t;
+            std::arch::asm!(
+                "smull2 {out:v}.4s, {a:v}.8h, {b:v}.8h",
+                out = lateout(vreg) out, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        };
+        weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = {
+            let low = vmull_s16(vget_low_s16(a), vget_low_s16(by[0]));
+            [
+                vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
+                add_products_high_16(products_high_16(a, by[0]), b, by[1]),
+            ]
+        };
+        more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
+            let low = vmlal_s16(sums[0], vget_low_s16(a), vget_low_s16(by[0]));
+            [
+                vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
+                add_products_high_16(add_products_high_16(sums[1], a, by[0]), b, by[1]),
+            ]
+        };
+        few_weighed(a: I16x8, b: I16x8, by: Pair) -> I32x4 =
+            vmlal_s16(
+                vmull_s16(vget_low_s16(a), vget_low_s16(by[0])),
+                vget_low_s16(b),
+                vget_low_s16(by[1]),
+            );
+        more_few_weighed(a: I16x8, b: I16x8, by: Pair, sum: I32x4) -> I32x4 =
+            vmlal_s16(
+                vmlal_s16(sum, vget_low_s16(a), vget_low_s16(by[0])),
+                vget_low_s16(b),
+                vget_low_s16(by[1]),
+            );
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 = {
             let v = transmute::<[u8; 8], uint8x8_t>(v);
             vreinterpretq_s16_u16(vmlal_u8(vreinterpretq_u16_s16(sum), v, vget_low_u8(by)))
@@ -355,6 +660,87 @@ mod imp {
         sub_32(a: I32x4, b: I32x4) -> I32x4 = vsubq_s32(a, b);
         down_32(v: I32x4, by: u32) -> I32x4 = vshlq_s32(v, vdupq_n_s32(-(by as i32)));
         narrow(a: I32x4, b: I32x4) -> I16x8 = vqmovn_high_s32(vqmovn_s32(a), b);
+        few_within<const N>(a: I32x4, top: I16x8) -> I16x8 = {
+            let v = vmin_u16(vqrshrun_n_s32::<N>(a), vget_low_u16(vreinterpretq_u16_s16(top)));
+            vreinterpretq_s16_u16(vcombine_u16(v, vdup_n_u16(0)))
+        };
+        narrow_within<const N>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 = {
+            let v = vqrshrun_high_n_s32::<N>(vqrshrun_n_s32::<N>(a), b);
+            vreinterpretq_s16_u16(vminq_u16(v, vreinterpretq_u16_s16(top)))
+        };
+        narrow_rounded<const N>(a: I32x4, b: I32x4) -> I16x8 =
+            vqrshrn_high_n_s32::<N>(vqrshrn_n_s32::<N>(a), b);
+        // (They are best kept in a table: a compiler that sees each to be sixteen times the same keeps
+        // half of them, and lacks the other for the instructions that work on the upper halves.)
+        taps(by: &[i16; 8]) -> Taps = by.map(|by| vdupq_n_s8(by as i8));
+        // Bytes less 128 are signed ones, and so 16 bits hold their sums: that is 128 less, too.
+        weighed(v: [u8; 16]) -> Weighed =
+            vreinterpretq_s8_u8(veorq_u8(transmute::<[u8; 16], uint8x16_t>(v), vdupq_n_u8(128)));
+        // (Written out: from `vmlal_high_s8` the compiler makes this only when it has no choice, and
+        // elsewhere takes the halves apart, for which there are not registers enough.)
+        add_products_high(sum: int16x8_t, a: Weighed, b: Weighed) -> int16x8_t = {
+            let mut sum = sum;
+            std::arch::asm!(
+                "smlal2 {sum:v}.8h, {a:v}.16b, {b:v}.16b",
+                sum = inout(vreg) sum, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            sum
+        };
+        products_high_8(a: Weighed, b: Weighed) -> int16x8_t = {
+            let out: int16x8_t;
+            std::arch::asm!(
+                "smull2 {out:v}.8h, {a:v}.16b, {b:v}.16b",
+                out = lateout(vreg) out, a = in(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+            out
+        };
+        sums_low(v: [Weighed; 8], by: Taps) -> int16x8_t = {
+            let mut sum = vmull_s8(vget_low_s8(v[0]), vget_low_s8(by[0]));
+            for i in 1..8 {
+                sum = vmlal_s8(sum, vget_low_s8(v[i]), vget_low_s8(by[i]));
+            }
+            sum
+        };
+        sums_high(v: [Weighed; 8], by: Taps) -> int16x8_t = {
+            let mut sum = products_high_8(v[0], by[0]);
+            for i in 1..8 {
+                sum = add_products_high(sum, v[i], by[i]);
+            }
+            sum
+        };
+        tapped(v: [Weighed; 8], by: Taps) -> [u8; 16] = {
+            let (low, high) = (sums_low(v, by), sums_high(v, by));
+            let sum = vqrshrn_high_n_s16::<7>(vqrshrn_n_s16::<7>(low), high);
+            transmute::<uint8x16_t, [u8; 16]>(veorq_u8(vreinterpretq_u8_s8(sum), vdupq_n_u8(128)))
+        };
+        tapped_half(v: [Weighed; 8], by: Taps) -> [u8; 8] = {
+            let sum = vreinterpret_u8_s8(vqrshrn_n_s16::<7>(sums_low(v, by)));
+            transmute::<uint8x8_t, [u8; 8]>(veor_u8(sum, vdup_n_u8(128)))
+        };
+        each_place(a: Weighed, b: Weighed) -> [Weighed; 8] = [
+            a,
+            vextq_s8::<1>(a, b),
+            vextq_s8::<2>(a, b),
+            vextq_s8::<3>(a, b),
+            vextq_s8::<4>(a, b),
+            vextq_s8::<5>(a, b),
+            vextq_s8::<6>(a, b),
+            vextq_s8::<7>(a, b),
+        ];
+        tapped_along(v: &[u8; 24], by: Taps) -> [u8; 16] = {
+            let half = vdupq_n_u8(128);
+            let first = veorq_u8(vld1q_u8(v.as_ptr()), half);
+            let rest = veor_u8(vld1_u8(v[16..].as_ptr()), vdup_n_u8(128));
+            let rest = vcombine_u8(rest, rest);
+            let [first, rest] = [first, rest].map(|v| vreinterpretq_s8_u8(v));
+            tapped(each_place(first, rest), by)
+        };
+        tapped_along_half(v: &[u8; 16], by: Taps) -> [u8; 8] = {
+            let v = weighed(*v);
+            tapped_half(each_place(v, v), by)
+        };
     }
 }
 
@@ -367,7 +753,56 @@ mod imp {
     pub(super) type I32x4 = __m128i;
     pub(super) type Pair = __m128i;
     pub(super) type Times = __m128i;
+    pub(super) type Taps = [__m128i; 8];
+    pub(super) type U8x16 = __m128i;
+    pub(super) type Weighed = [__m128i; 2];
     instructions! {
+        means(a: [u8; 8], b: [u8; 8]) -> [u8; 8] = {
+            let [a, b] = [a, b].map(|v| _mm_cvtsi64_si128(i64::from_le_bytes(v)));
+            _mm_cvtsi128_si64(_mm_avg_epu8(a, b)).to_le_bytes()
+        };
+        all_8(v: u8) -> U8x16 = _mm_set1_epi8(v as i8);
+        halves_8(v: [&[u8; 8]; 2]) -> U8x16 = {
+            let [one, other] = v.map(|v| _mm_cvtsi64_si128(i64::from_le_bytes(*v)));
+            _mm_unpacklo_epi64(one, other)
+        };
+        of_8(v: [u8; 16]) -> U8x16 = transmute::<[u8; 16], U8x16>(v);
+        get_8(v: U8x16) -> [u8; 16] = transmute::<U8x16, [u8; 16]>(v);
+        apart(a: U8x16, b: U8x16) -> U8x16 =
+            _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a));
+        max_8(a: U8x16, b: U8x16) -> U8x16 = _mm_max_epu8(a, b);
+        add_most_8(a: U8x16, b: U8x16) -> U8x16 = _mm_adds_epu8(a, b);
+        up_to(a: U8x16, b: U8x16) -> U8x16 =
+            _mm_cmpeq_epi8(_mm_subs_epu8(a, b), _mm_setzero_si128());
+        and_8(a: U8x16, b: U8x16) -> U8x16 = _mm_and_si128(a, b);
+        and_not(a: U8x16, b: U8x16) -> U8x16 = _mm_andnot_si128(b, a);
+        mix_low_8(a: U8x16, b: U8x16) -> U8x16 = _mm_unpacklo_epi8(a, b);
+        mix_high_8(a: U8x16, b: U8x16) -> U8x16 = _mm_unpackhi_epi8(a, b);
+        add_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_adds_epi8(a, b);
+        sub_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_subs_epi8(a, b);
+        add_8(a: U8x16, b: U8x16) -> U8x16 = _mm_add_epi8(a, b);
+        sub_8(a: U8x16, b: U8x16) -> U8x16 = _mm_sub_epi8(a, b);
+        half_sum(a: U8x16, b: U8x16) -> U8x16 = {
+            // (There is only the mean of bytes without a sign, rounded up.)
+            let (a, b) = (around_half(a), around_half(b));
+            let odd = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1));
+            around_half(_mm_sub_epi8(_mm_avg_epu8(a, b), odd))
+        };
+        around_half(v: U8x16) -> U8x16 = _mm_xor_si128(v, _mm_set1_epi8(-128));
+        half_8(v: U8x16) -> U8x16 = _mm_and_si128(_mm_srli_epi16::<1>(v), _mm_set1_epi8(127));
+        down_signed<const N>(v: U8x16) -> U8x16 = {
+            // (There is no such step for bytes: as if none had a sign, and less what that adds.)
+            let v = _mm_srl_epi16(around_half(v), _mm_cvtsi32_si128(N));
+            let v = _mm_and_si128(v, all_8(255 >> N));
+            _mm_sub_epi8(v, all_8(128 >> N))
+        };
+        any_8(v: U8x16) -> bool = _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0xffff;
+        choose_8(which: U8x16, a: U8x16, b: U8x16) -> U8x16 =
+            _mm_or_si128(_mm_and_si128(which, a), _mm_andnot_si128(which, b));
+        wide(v: U8x16) -> [I16x8; 2] = [
+            _mm_unpacklo_epi8(v, _mm_setzero_si128()),
+            _mm_unpackhi_epi8(v, _mm_setzero_si128()),
+        ];
         all(v: i16) -> I16x8 = _mm_set1_epi16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
         get(v: I16x8) -> [i16; 8] = transmute::<I16x8, [i16; 8]>(v);
@@ -380,10 +815,15 @@ mod imp {
         mul(a: I16x8, b: I16x8) -> I16x8 = _mm_mullo_epi16(a, b);
         min(a: I16x8, b: I16x8) -> I16x8 = _mm_min_epi16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = _mm_max_epi16(a, b);
+        mean(a: I16x8, b: I16x8) -> I16x8 = _mm_avg_epu16(a, b);
+        away(a: I16x8, b: I16x8) -> I16x8 = _mm_sub_epi16(_mm_max_epi16(a, b), _mm_min_epi16(a, b));
+        not_above(a: I16x8, b: I16x8) -> I16x8 =
+            _mm_xor_si128(_mm_cmpgt_epi16(a, b), _mm_set1_epi16(-1));
         less(a: I16x8, b: I16x8) -> I16x8 = _mm_cmplt_epi16(a, b);
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
+        down_unsigned<const N>(v: I16x8) -> I16x8 = _mm_srli_epi16::<N>(v);
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             _mm_or_si128(_mm_and_si128(which, a), _mm_andnot_si128(which, b));
         mix_low(a: I16x8, b: I16x8) -> I16x8 = _mm_unpacklo_epi16(a, b);
@@ -407,6 +847,13 @@ mod imp {
             let [low, high] = products(a, b, by);
             [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)]
         };
+        weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = products(a, b, by);
+        more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] =
+            more_products(a, b, by, sums);
+        few_weighed(a: I16x8, b: I16x8, by: Pair) -> I32x4 =
+            _mm_madd_epi16(_mm_unpacklo_epi16(a, b), by);
+        more_few_weighed(a: I16x8, b: I16x8, by: Pair, sum: I32x4) -> I32x4 =
+            _mm_add_epi32(sum, few_weighed(a, b, by));
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), by));
         sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
@@ -461,6 +908,48 @@ mod imp {
         sub_32(a: I32x4, b: I32x4) -> I32x4 = _mm_sub_epi32(a, b);
         down_32(v: I32x4, by: u32) -> I32x4 = _mm_sra_epi32(v, _mm_cvtsi32_si128(by as i32));
         narrow(a: I32x4, b: I32x4) -> I16x8 = _mm_packs_epi32(a, b);
+        few_within<const N>(a: I32x4, top: I16x8) -> I16x8 = narrow_within::<N>(a, a, top);
+        narrow_within<const N>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 = {
+            let v = narrow_rounded::<N>(a, b);
+            _mm_min_epi16(_mm_max_epi16(v, _mm_setzero_si128()), top)
+        };
+        narrow_rounded<const N>(a: I32x4, b: I32x4) -> I16x8 = {
+            let [a, b] = [a, b].map(|v| _mm_add_epi32(v, _mm_set1_epi32(1 << (N - 1))));
+            _mm_packs_epi32(_mm_srai_epi32::<N>(a), _mm_srai_epi32::<N>(b))
+        };
+        taps(by: &[i16; 8]) -> Taps = by.map(|by| _mm_set1_epi16(by));
+        // Sums that 16 bits hold if they are of bytes less 128 each, which makes them 128 less.
+        settled(sum: __m128i) -> __m128i = {
+            let sum = _mm_sub_epi16(sum, _mm_set1_epi16(128 * 128 - 64));
+            _mm_add_epi16(_mm_srai_epi16::<7>(sum), _mm_set1_epi16(128))
+        };
+        weighed(v: [u8; 16]) -> Weighed = wide(of_8(v));
+        tapped(v: [Weighed; 8], by: Taps) -> [u8; 16] = {
+            let sum = |h: usize| {
+                let mut sum = _mm_mullo_epi16(v[0][h], by[0]);
+                for i in 1..8 {
+                    sum = _mm_add_epi16(sum, _mm_mullo_epi16(v[i][h], by[i]));
+                }
+                settled(sum)
+            };
+            get_8(_mm_packus_epi16(sum(0), sum(1)))
+        };
+        tapped_half(v: [Weighed; 8], by: Taps) -> [u8; 8] = {
+            let mut sum = _mm_mullo_epi16(v[0][0], by[0]);
+            for i in 1..8 {
+                sum = _mm_add_epi16(sum, _mm_mullo_epi16(v[i][0], by[i]));
+            }
+            bytes(settled(sum))
+        };
+        tapped_along(v: &[u8; 24], by: Taps) -> [u8; 16] = {
+            let at = |i: usize| _mm_loadu_si128(v[i..i + 16].as_ptr().cast());
+            tapped([0, 1, 2, 3, 4, 5, 6, 7].map(|i| wide(at(i))), by)
+        };
+        tapped_along_half(v: &[u8; 16], by: Taps) -> [u8; 8] = {
+            let at = |i: usize| _mm_loadl_epi64(v[i..i + 8].as_ptr().cast());
+            let zero = _mm_setzero_si128();
+            tapped_half([0, 1, 2, 3, 4, 5, 6, 7].map(|i| [_mm_unpacklo_epi8(at(i), zero), zero]), by)
+        };
     }
 }
 
@@ -476,13 +965,18 @@ use plain as imp;
         all(target_arch = "aarch64", target_endian = "little"),
         target_arch = "x86_64"
     ),
-    cfg(test)
+    cfg(test),
+    // (Some are the same as others here, and need no test of their own.)
+    allow(dead_code)
 )]
 mod plain {
     pub(super) type I16x8 = [i16; 8];
     pub(super) type I32x4 = [i32; 4];
     pub(super) type Pair = [i16; 2];
     pub(super) type Times = u8;
+    pub(super) type Taps = [i16; 8];
+    pub(super) type U8x16 = [u8; 16];
+    pub(super) type Weighed = [u8; 16];
 
     #[inline(always)]
     fn each<A: Copy, B: Copy + Default, const N: usize>(
@@ -521,6 +1015,10 @@ mod plain {
         mul(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_mul);
         min(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a < b { a } else { b });
         max(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a > b { a } else { b });
+        mean(a: I16x8, b: I16x8) -> I16x8 =
+            each(a, b, |a, b| ((i32::from(a) + i32::from(b) + 1) >> 1) as i16);
+        away(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a.abs_diff(b) as i16);
+        not_above(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a <= b));
         less(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a < b));
         and(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a & b);
         abs(v: I16x8) -> I16x8 = v.map(i16::wrapping_abs);
@@ -555,6 +1053,12 @@ mod plain {
             let [low, high] = products(a, b, by);
             [add_32(sums[0], low), add_32(sums[1], high)]
         };
+        weighed_16(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = products(a, b, by);
+        more_weighed_16(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] =
+            more_products(a, b, by, sums);
+        few_weighed(a: I16x8, b: I16x8, by: Pair) -> I32x4 = products(a, b, by)[0];
+        more_few_weighed(a: I16x8, b: I16x8, by: Pair, sum: I32x4) -> I32x4 =
+            add_32(sum, products(a, b, by)[0]);
         add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             add(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
         sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
@@ -605,6 +1109,99 @@ mod plain {
             out
         };
     }
+    /// The same as numbers with a sign.
+    #[inline(always)]
+    fn signed(a: U8x16, b: U8x16, of: impl Fn(i8, i8) -> i8) -> U8x16 {
+        each(a, b, |a, b| of(a as i8, b as i8) as u8)
+    }
+    plain! {
+        means(a: [u8; 8], b: [u8; 8]) -> [u8; 8] =
+            each(a, b, |a, b| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8);
+        all_8(v: u8) -> U8x16 = [v; 16];
+        halves_8(v: [&[u8; 8]; 2]) -> U8x16 = std::array::from_fn(|i| v[i / 8][i % 8]);
+        of_8(v: [u8; 16]) -> U8x16 = v;
+        get_8(v: U8x16) -> [u8; 16] = v;
+        apart(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::abs_diff);
+        max_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| if a > b { a } else { b });
+        add_most_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::saturating_add);
+        up_to(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| u8::from(a <= b).wrapping_neg());
+        and_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| a & b);
+        and_not(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| a & !b);
+        mix_low_8(a: U8x16, b: U8x16) -> U8x16 =
+            std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] });
+        mix_high_8(a: U8x16, b: U8x16) -> U8x16 =
+            std::array::from_fn(|i| if i % 2 == 0 { a[8 + i / 2] } else { b[8 + i / 2] });
+        add_signed(a: U8x16, b: U8x16) -> U8x16 = signed(a, b, i8::saturating_add);
+        sub_signed(a: U8x16, b: U8x16) -> U8x16 = signed(a, b, i8::saturating_sub);
+        add_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::wrapping_add);
+        sub_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::wrapping_sub);
+        half_sum(a: U8x16, b: U8x16) -> U8x16 =
+            signed(a, b, |a, b| ((i16::from(a) + i16::from(b)) >> 1) as i8);
+        around_half(v: U8x16) -> U8x16 = v.map(|v| v ^ 128);
+        half_8(v: U8x16) -> U8x16 = v.map(|v| v >> 1);
+        any_8(v: U8x16) -> bool = v.iter().fold(0, |any, v| any | v) != 0;
+        choose_8(which: U8x16, a: U8x16, b: U8x16) -> U8x16 = {
+            let (a, b) = (and_8(which, a), and_not(b, which));
+            each(a, b, |a, b| a | b)
+        };
+    }
+    #[inline(always)]
+    pub(super) fn down_signed<const N: i32>(v: U8x16) -> U8x16 {
+        v.map(|v| (v as i8 >> N) as u8)
+    }
+    #[inline(always)]
+    pub(super) fn few_within<const N: i32>(a: I32x4, top: I16x8) -> I16x8 {
+        narrow_within::<N>(a, a, top)
+    }
+    #[inline(always)]
+    pub(super) fn narrow_within<const N: i32>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 {
+        min(max(narrow_rounded::<N>(a, b), [0; 8]), top)
+    }
+    pub(super) fn narrow_rounded<const N: i32>(a: I32x4, b: I32x4) -> I16x8 {
+        let [a, b] = [a, b].map(|v| v.map(|v| v.wrapping_add(1 << (N - 1)) >> N));
+        narrow(a, b)
+    }
+    #[inline(always)]
+    pub(super) fn taps(by: &[i16; 8]) -> Taps {
+        *by
+    }
+    #[inline(always)]
+    pub(super) fn weighed(v: [u8; 16]) -> Weighed {
+        v
+    }
+    #[inline(always)]
+    pub(super) fn tapped_half(v: [Weighed; 8], by: Taps) -> [u8; 8] {
+        // (Less 128 for each byte, as 16 bits hold it.)
+        let mut sums = [64 - 128 * 128; 8];
+        for (v, by) in v.iter().zip(by) {
+            for (sum, v) in sums.iter_mut().zip(v) {
+                *sum = i16::wrapping_add(*sum, i16::from(*v).wrapping_mul(by));
+            }
+        }
+        sums.map(|sum| ((sum >> 7) + 128).clamp(0, 255) as u8)
+    }
+    #[inline(always)]
+    pub(super) fn tapped(v: [Weighed; 8], by: Taps) -> [u8; 16] {
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&tapped_half(v, by));
+        let rest = v.map(|v| std::array::from_fn(|i| v[(i + 8) % 16]));
+        out[8..].copy_from_slice(&tapped_half(rest, by));
+        out
+    }
+    #[inline(always)]
+    pub(super) fn tapped_along(v: &[u8; 24], by: Taps) -> [u8; 16] {
+        tapped(
+            std::array::from_fn(|k| std::array::from_fn(|i| v[k + i])),
+            by,
+        )
+    }
+    #[inline(always)]
+    pub(super) fn tapped_along_half(v: &[u8; 16], by: Taps) -> [u8; 8] {
+        tapped_half(
+            std::array::from_fn(|k| std::array::from_fn(|i| v[(k + i) % 16])),
+            by,
+        )
+    }
     #[inline(always)]
     pub(super) fn rounded_bytes<const N: i32>(v: I16x8) -> [u8; 8] {
         v.map(|v| ((i32::from(v) + (1 << (N - 1))) >> N).clamp(0, 255) as u8)
@@ -612,6 +1209,10 @@ mod plain {
     #[inline(always)]
     pub(super) fn down<const N: i32>(v: I16x8) -> I16x8 {
         v.map(|v| v >> N)
+    }
+    #[inline(always)]
+    pub(super) fn down_unsigned<const N: i32>(v: I16x8) -> I16x8 {
+        v.map(|v| (v as u16 >> N) as i16)
     }
     #[inline(always)]
     fn nearest(v: i32) -> i16 {
@@ -628,7 +1229,7 @@ mod tests {
     #[test]
     fn eight_at_once_are_as_one_by_one() {
         let mut rng = Rng(5);
-        for _ in 0..2000 {
+        for round in 0..2000 {
             // (Often at the ends, where numbers no longer fit.)
             let mut some = || -> [i16; 8] {
                 std::array::from_fn(|_| match rng.below(5) {
@@ -647,7 +1248,7 @@ mod tests {
                     assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
                 )+};
             }
-            same! { add sub add_most mul min max less and }
+            same! { add sub add_most mul min max away not_above less and }
             same! { mix_low mix_high mix_low_2 mix_high_2 mix_low_4 mix_high_4 }
             assert_eq!(va.abs().get(), plain::abs(a));
             assert_eq!(va.first_of_four().get(), plain::first_of_four(a));
@@ -658,11 +1259,16 @@ mod tests {
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
+            let unsigned = va.down_unsigned::<3>().get();
+            assert_eq!(unsigned, plain::down_unsigned::<3>(a));
             assert_eq!(va.bytes(), plain::bytes(a));
             assert_eq!(
                 I16x8::of_bytes(plain::bytes(a)).get(),
                 plain::of_bytes(plain::bytes(a))
             );
+            let [one, other] = [a, b].map(plain::abs).map(|v| plain::max(v, [0; 8]));
+            let mean = I16x8::of(one).mean(I16x8::of(other)).get();
+            assert_eq!(mean, plain::mean(one, other));
             let which = plain::less(a, b);
             let chosen = I16x8::of(which).choose(vb, vc).get();
             assert_eq!(chosen, plain::choose(which, b, c));
@@ -681,6 +1287,16 @@ mod tests {
                 twice[0].narrow(twice[1]).get(),
                 plain::narrow(both[0], both[1])
             );
+            let twice = vc.more_weighed(va, pair, va.weighed(vb, pair));
+            assert_eq!(
+                twice[0].narrow(twice[1]).get(),
+                plain::narrow(both[0], both[1])
+            );
+            let few = vc.more_few_weighed(va, pair, va.few_weighed(vb, pair));
+            assert_eq!(
+                few.narrow(few).get()[..4],
+                plain::narrow(both[0], both[0])[..4]
+            );
             let bytes: [u8; 16] = std::array::from_fn(|i| b[i / 2].to_ne_bytes()[i % 2]);
             let (half, by) = (plain::halves(bytes)[0], c[3] as u8);
             let (times, by) = (Times::of(by), plain::times(by));
@@ -696,6 +1312,22 @@ mod tests {
             assert_eq!(made, plain::add_bytes_twice([a, c], bytes, by));
             let made = I16x8::sub_bytes_twice([va, vc], bytes, times).map(I16x8::get);
             assert_eq!(made, plain::sub_bytes_twice([a, c], bytes, by));
+            let quarter = |sums: [I32x4; 2]| sums.map(|sum| sum.down(1));
+            let [low, high] = quarter(sums);
+            let quarter = right.map(|sum| plain::down_32(sum, 1));
+            assert_eq!(
+                low.narrow_rounded::<14>(high).get(),
+                plain::narrow_rounded::<14>(quarter[0], quarter[1])
+            );
+            let top = [1 << (10 + round % 5); 8];
+            assert_eq!(
+                low.few_within::<7>(I16x8::of(top)).get()[..4],
+                plain::few_within::<7>(quarter[0], top)[..4]
+            );
+            assert_eq!(
+                low.narrow_within::<7>(high, I16x8::of(top)).get(),
+                plain::narrow_within::<7>(quarter[0], quarter[1], top)
+            );
             let more = I32x4::all(i32::from(c[2]));
             for down in [0, 7, 12] {
                 let made = sums.map(|sum| sum.add(more).down(down));
@@ -712,6 +1344,50 @@ mod tests {
                     plain::narrow(plain::sub_32(right[0], right[1]), right[1])
                 );
             }
+        }
+        for _ in 0..2000 {
+            let mut some = || -> [u8; 16] {
+                std::array::from_fn(|_| match rng.below(5) {
+                    0 => [0, 127, 128, 255][rng.below(4)],
+                    1 => 100 + rng.below(3) as u8,
+                    _ => rng.next() as u8,
+                })
+            };
+            let (a, b, c) = (some(), some(), some());
+            let (va, vb, vc) = (U8x16::of(a), U8x16::of(b), U8x16::of(c));
+            macro_rules! same {
+                ($($name:ident)+) => {$(
+                    assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
+                )+};
+            }
+            same! { apart max_8 add_most_8 up_to and_8 and_not mix_low_8 mix_high_8 }
+            same! { add_signed sub_signed add_8 sub_8 half_sum }
+            assert_eq!(U8x16::all(a[0]).get(), plain::all_8(a[0]));
+            let (one, other) = (plain::halves(a), plain::halves(b));
+            let both = [&one[0], &other[1]];
+            assert_eq!(
+                means_of_bytes(one[0], other[0]),
+                plain::means(one[0], other[0])
+            );
+            assert_eq!(U8x16::halves(both).get(), plain::halves_8(both));
+            assert_eq!(va.around_half().get(), plain::around_half(a));
+            assert_eq!(va.half().get(), plain::half_8(a));
+            assert_eq!(va.down_signed::<3>().get(), plain::down_signed::<3>(a));
+            assert_eq!(va.down_signed::<1>().get(), plain::down_signed::<1>(a));
+            let mut one = [0; 16];
+            assert!(!U8x16::of(one).any() && !plain::any_8(one));
+            one[usize::from(a[0]) % 16] = 255;
+            assert!(U8x16::of(one).any() && plain::any_8(one));
+            let which = plain::up_to(a, b);
+            let chosen = U8x16::of(which).choose(vb, vc).get();
+            assert_eq!(chosen, plain::choose_8(which, b, c));
+            let rows: [[u8; 8]; 16] =
+                std::array::from_fn(|y| std::array::from_fn(|x| a[(x + y) % 16] ^ b[y] ^ c[x]));
+            let columns = columns_of(rows);
+            for (x, column) in columns.iter().enumerate() {
+                assert!(column.get().iter().zip(rows).all(|(v, row)| *v == row[x]));
+            }
+            assert_eq!(rows_of(columns), rows);
         }
         for _ in 0..2000 {
             // (Often alike, or nearly.)
@@ -733,6 +1409,60 @@ mod tests {
             let made = moved(I16x8::of(v), others.map(I16x8::of), by, 16383).get();
             let right = plain::add(v, plain::by_place(v, others, by));
             assert_eq!(made, right.map(|v| v.clamp(0, 16383)));
+        }
+        for by in [
+            [-4, 11, -23, 80, 80, -23, 11, -4],
+            [-3, -1, 32, 64, 38, 1, -3, 0],
+            [0, 0, 0, 64, 64, 0, 0, 0],
+            [0, 1, -3, 8, 127, -7, 3, -1],
+        ] {
+            let taps = Taps::of(&by);
+            for _ in 0..500 {
+                // (Often those that make the largest sums, and the least.)
+                let kind = rng.below(4);
+                let v: [[u8; 16]; 8] = std::array::from_fn(|i| {
+                    std::array::from_fn(|_| match (kind, by[i] > 0) {
+                        (0, more) => {
+                            if more {
+                                255
+                            } else {
+                                0
+                            }
+                        }
+                        (1, more) => {
+                            if more {
+                                0
+                            } else {
+                                255
+                            }
+                        }
+                        _ => rng.next() as u8,
+                    })
+                });
+                let right: [u8; 16] = std::array::from_fn(|k| {
+                    let each = v.iter().zip(by);
+                    let sum: i32 = each.map(|(v, by)| i32::from(v[k]) * i32::from(by)).sum();
+                    ((sum + 64) >> 7).clamp(0, 255) as u8
+                });
+                let lines = v.map(Weighed::of);
+                assert_eq!(taps.down(&lines), right);
+                assert_eq!(taps.down_half(&lines), right[..8]);
+                assert_eq!(plain::tapped(v, plain::taps(&by)), right);
+                let line: [u8; 24] = std::array::from_fn(|i| match kind {
+                    0 | 1 => v[i % 8][0],
+                    _ => rng.next() as u8,
+                });
+                let right: [u8; 16] = std::array::from_fn(|k| {
+                    let each = line[k..].iter().zip(by);
+                    let sum: i32 = each.map(|(v, by)| i32::from(*v) * i32::from(by)).sum();
+                    ((sum + 64) >> 7).clamp(0, 255) as u8
+                });
+                assert_eq!(taps.along(&line), right);
+                assert_eq!(plain::tapped_along(&line, plain::taps(&by)), right);
+                let half = line.first_chunk().unwrap();
+                assert_eq!(taps.along_half(half), right[..8]);
+                assert_eq!(plain::tapped_along_half(half, plain::taps(&by)), right[..8]);
+            }
         }
         let rows: [[i16; 8]; 8] =
             std::array::from_fn(|y| std::array::from_fn(|x| (y * 8 + x) as i16));

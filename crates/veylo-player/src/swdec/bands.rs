@@ -4,8 +4,9 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::kit::{Eights, Kit};
-use super::lanes::I16x8;
+use super::kit::{by_turns, put, Eights, Kit};
+use super::lanes::{means_of_bytes, I16x8};
+use super::rows::Rows;
 
 /// A sample: one byte, or two where a picture has more than 8 bits.
 pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
@@ -42,6 +43,28 @@ pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
         by: &Self::Weights<K, N>,
         down: u32,
     ) -> Eights<i16, E>;
+    /// Eight weights that come to 128 together, made ready likewise ([`Self::along`]).
+    type Taps<K: Kit>: Copy + Send;
+    fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> Self::Taps<K>;
+    /// Sums of eight samples in a row, each times its weight, divided by 128 and rounded: samples of
+    /// up to `top` ([`Kit::along`]).
+    fn along<K: Kit, const E: usize, const FEW: bool>(
+        kit: K,
+        line: &[Self],
+        by: &Self::Taps<K>,
+        top: i32,
+    ) -> Eights<Self, E>;
+    /// And one below the other ([`Kit::down`]).
+    fn down<'a, K: Kit, const E: usize, const FEW: bool>(
+        kit: K,
+        before: [&Eights<Self, E>; 7],
+        lines: impl Iterator<Item = (&'a Eights<Self, E>, &'a mut Eights<Self, E>)>,
+        by: &Self::Taps<K>,
+        top: i32,
+        second: bool,
+    );
+    /// The means of two times as many, rounded up. (Of those with two bytes, 14 bits count.)
+    fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E>;
     /// The sum of two on their way, divided by `2^down` and rounded, as samples of up to `top`. (For
     /// those of one byte `down` is 6 or 7.)
     fn settle<K: Kit, const E: usize>(
@@ -98,6 +121,39 @@ impl Sample for u8 {
         _: u32,
     ) -> Eights<i16, E> {
         kit.weigh_bytes(from, by)
+    }
+    type Taps<K: Kit> = K::Taps;
+    #[inline(always)]
+    fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> K::Taps {
+        kit.taps(by)
+    }
+    #[inline(always)]
+    fn along<K: Kit, const E: usize, const FEW: bool>(
+        kit: K,
+        line: &[Self],
+        by: &K::Taps,
+        _: i32,
+    ) -> Eights<Self, E> {
+        kit.along::<E, FEW>(line, by)
+    }
+    #[inline(always)]
+    fn down<'a, K: Kit, const E: usize, const FEW: bool>(
+        kit: K,
+        before: [&Eights<Self, E>; 7],
+        lines: impl Iterator<Item = (&'a Eights<Self, E>, &'a mut Eights<Self, E>)>,
+        by: &K::Taps,
+        _: i32,
+        second: bool,
+    ) {
+        kit.down(before, lines, by, second);
+    }
+    #[inline(always)]
+    fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E> {
+        let mut out = *one;
+        for (out, other) in out.iter_mut().zip(other) {
+            *out = means_of_bytes(*out, *other);
+        }
+        out
     }
     #[inline(always)]
     fn settle<K: Kit, const E: usize>(
@@ -170,6 +226,46 @@ impl Sample for u16 {
     ) -> Eights<i16, E> {
         kit.weigh(from.map(|line| line.map(|v| v.map(|v| v as i16))), by, down)
     }
+    type Taps<K: Kit> = K::OfNumbers<8>;
+    #[inline(always)]
+    fn taps<K: Kit>(kit: K, by: &[i16; 8]) -> K::OfNumbers<8> {
+        kit.of_numbers(by)
+    }
+    #[inline(always)]
+    fn along<K: Kit, const E: usize, const FEW: bool>(
+        kit: K,
+        line: &[Self],
+        by: &K::OfNumbers<8>,
+        top: i32,
+    ) -> Eights<Self, E> {
+        let line = &line[..8 * E + 7];
+        let from = std::array::from_fn(|k| {
+            let from = line[k..k + 8 * E].as_chunks::<8>().0;
+            let from: &Eights<Self, E> = from.first_chunk().expect("as many");
+            from.map(|v| v.map(|v| v as i16))
+        });
+        let v = kit.blend::<E, FEW>(from, by, top as i16);
+        v.map(|v| v.map(|v| v as Self))
+    }
+    #[inline(always)]
+    fn down<'a, K: Kit, const E: usize, const FEW: bool>(
+        kit: K,
+        before: [&Eights<Self, E>; 7],
+        lines: impl Iterator<Item = (&'a Eights<Self, E>, &'a mut Eights<Self, E>)>,
+        by: &K::OfNumbers<8>,
+        top: i32,
+        second: bool,
+    ) {
+        let of = |line: &Eights<Self, E>| line.map(|v| v.map(|v| v as i16));
+        by_turns!(before, lines, of, |all, out| {
+            let v = kit.blend::<E, FEW>(all, by, top as i16);
+            put(out, &v.map(|v| v.map(|v| v as Self)), second);
+        });
+    }
+    #[inline(always)]
+    fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E> {
+        std::array::from_fn(|e| Self::of_lanes(Self::lanes(&one[e]).mean(Self::lanes(&other[e]))))
+    }
     #[inline(always)]
     fn settle<K: Kit, const E: usize>(
         kit: K,
@@ -195,6 +291,9 @@ pub(super) struct Shape {
     pub halved: [u32; 2],
     /// Lines of luma to a band, as a power of two.
     pub band: u32,
+    /// Places for more samples of luma at the end of a line, where whoever makes the picture writes
+    /// beyond its edge.
+    pub room: usize,
 }
 impl Shape {
     /// How often plane `c` is halved.
@@ -218,21 +317,47 @@ impl Shape {
         let halved = self.halved(c)[1];
         (self.high + (1 << halved) - 1) >> halved
     }
+    /// Samples from one line of it to the next.
+    #[inline(always)]
+    pub fn stride(self, c: usize) -> usize {
+        self.wide(c) + (self.room >> self.halved(c)[0])
+    }
     /// Its lines to a band, as a power of two.
     #[inline(always)]
-    fn band(self, c: usize) -> u32 {
+    pub fn band(self, c: usize) -> u32 {
         self.band - self.halved(c)[1]
     }
     pub fn bands(self) -> usize {
         self.high.div_ceil(1 << self.band)
     }
+    /// All of that of one plane.
+    pub fn plane(self, c: usize) -> Plane {
+        Plane {
+            wide: self.wide(c),
+            high: self.high(c),
+            stride: self.stride(c),
+            band: self.band(c),
+            halved: self.halved(c),
+        }
+    }
+}
+/// A plane as [`Shape`] has it, worked out once for whoever asks for every block.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Plane {
+    pub wide: usize,
+    pub high: usize,
+    pub stride: usize,
+    pub band: u32,
+    pub halved: [u32; 2],
 }
 
 /// So many lines of each plane, one after the other. (Those a picture does not have are empty.)
 pub(super) type Band<S> = [Vec<S>; 3];
 
 /// Bands nobody needs any more, for the pictures to come: new memory takes the system longer than it
-/// takes us to write to it.
+/// takes us to write to it. They are cleared before: the processor's cache has long forgotten them,
+/// and whoever writes to them here and there would wait for each piece to be read first, whereas zeros
+/// one after the other take their places without that. (A small processor is 6 % faster for it.)
 pub(super) struct Shelf<S>(Mutex<Vec<Band<S>>>);
 impl<S> Default for Shelf<S> {
     fn default() -> Self {
@@ -243,12 +368,16 @@ impl<S: Sample> Shelf<S> {
     /// (What is in it is nobody's.)
     pub fn take(&self, shape: Shape) -> Band<S> {
         let long = |c: usize| match c < shape.planes {
-            true => shape.wide(c) << shape.band(c),
+            true => shape.stride(c) << shape.band(c),
             false => 0,
         };
         let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(band) = shelf.pop() {
+        while let Some(mut band) = shelf.pop() {
             if (0..3).all(|c| band[c].len() == long(c)) {
+                drop(shelf);
+                for plane in &mut band {
+                    plane.fill(S::default());
+                }
                 return band;
             }
         }
@@ -266,6 +395,7 @@ impl<S: Sample> Shelf<S> {
 /// `N`: what is noted of a stretch of the picture, for those made from it.
 pub(super) struct Frame<S: Sample, N> {
     pub shape: Shape,
+    planes: [Plane; 3],
     /// One of its own among all pictures of the stream.
     pub number: u32,
     bands: Vec<OnceLock<Band<S>>>,
@@ -277,6 +407,7 @@ impl<S: Sample, N> Frame<S, N> {
     pub fn new(shape: Shape, number: u32, notes: usize, shelf: &Arc<Shelf<S>>) -> Self {
         Self {
             shape,
+            planes: [0, 1, 2].map(|c| shape.plane(c)),
             number,
             bands: (0..shape.bands()).map(|_| OnceLock::new()).collect(),
             notes: (0..notes).map(|_| OnceLock::new()).collect(),
@@ -324,11 +455,39 @@ impl<S: Sample, N> Frame<S, N> {
         self.bands.last().is_none_or(|band| band.get().is_some())
     }
 
+    /// All samples of its three planes, chroma at half the size of luma whatever it has. `none`: what
+    /// stands in for chroma where there is none.
+    pub fn planes(&self, none: u16) -> [Vec<u16>; 3] {
+        let shape = self.shape;
+        let half = [shape.wide.div_ceil(2), shape.high.div_ceil(2)];
+        [0, 1, 2].map(|c| {
+            if c == 0 {
+                let mut plane = Vec::with_capacity(shape.wide * shape.high);
+                for y in 0..shape.high {
+                    plane.extend(self.line(0, y).iter().map(|v| v.get() as u16));
+                }
+                return plane;
+            }
+            let mut plane = vec![none; half[0] * half[1]];
+            if shape.planes == 1 {
+                return plane;
+            }
+            // Where chroma has more samples than that, the first of two does, or of four.
+            let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
+            for (y, out) in plane.chunks_exact_mut(half[0]).enumerate() {
+                let line = self.line(c, y * down);
+                for (out, v) in out.iter_mut().zip(line.iter().step_by(across)) {
+                    *out = v.get() as u16;
+                }
+            }
+            plane
+        })
+    }
     /// Line `y` of plane `c`.
     pub fn line(&self, c: usize, y: usize) -> &[S] {
-        let (wide, band) = (self.shape.wide(c), self.shape.band(c));
+        let (stride, band) = (self.shape.stride(c), self.shape.band(c));
         let line = y & ((1 << band) - 1);
-        &self.bands[y >> band].wait()[c][line * wide..][..wide]
+        &self.bands[y >> band].wait()[c][line * stride..][..self.shape.wide(c)]
     }
     /// Hands over `many` lines of plane `c` from line `y` on, each with its number; beyond an edge,
     /// that of the edge.
@@ -341,6 +500,7 @@ impl<S: Sample, N> Frame<S, N> {
         mut with: impl FnMut(usize, &'a [S]),
     ) {
         let (wide, band) = (self.shape.wide(c), self.shape.band(c));
+        let stride = self.shape.stride(c);
         let last = self.shape.high(c) as i32 - 1;
         let mut i = 0;
         while i < many {
@@ -352,9 +512,9 @@ impl<S: Sample, N> Frame<S, N> {
                 true => ((1 << band) - line).min((last - inside + 1) as usize),
                 false => 1,
             };
-            let plane = &self.bands[inside as usize >> band].wait()[c][line * wide..];
-            for line in plane.chunks_exact(wide).take(left.min(many - i)) {
-                with(i, line);
+            let plane = &self.bands[inside as usize >> band].wait()[c][line * stride..];
+            for line in plane.chunks_exact(stride).take(left.min(many - i)) {
+                with(i, &line[..wide]);
                 i += 1;
             }
         }
@@ -363,17 +523,8 @@ impl<S: Sample, N> Frame<S, N> {
     #[inline]
     pub fn copy<const W: usize>(&self, c: usize, at: (i32, i32), out: &mut [[S; W]]) {
         let (x, y) = at;
-        let inside = usize::try_from(x).ok();
         self.each_line(c, y, out.len(), |i, line| {
-            let samples = inside.and_then(|x| line.get(x..)?.first_chunk::<W>());
-            if let Some(samples) = samples {
-                out[i] = *samples;
-            } else {
-                let last = line.len() as i32 - 1;
-                for (x, out) in (x..).zip(&mut out[i]) {
-                    *out = line[x.clamp(0, last) as usize];
-                }
-            }
+            out[i] = some_of(line, x);
         });
     }
     /// Writes them to `out`, whose lines lie `stride` samples apart, `W` to each of so many.
@@ -386,26 +537,16 @@ impl<S: Sample, N> Frame<S, N> {
         out: &mut [S],
         stride: usize,
     ) {
-        let inside = usize::try_from(x).ok();
         let mut lines = out.chunks_mut(stride);
         self.each_line(c, y, many, |_, line| {
-            let Some(out) = lines.next().and_then(|line| line.first_chunk_mut::<W>()) else {
-                return;
-            };
-            let samples = inside.and_then(|x| line.get(x..)?.first_chunk::<W>());
-            if let Some(samples) = samples {
-                *out = *samples;
-            } else {
-                let last = line.len() as i32 - 1;
-                for (x, out) in (x..).zip(out) {
-                    *out = line[x.clamp(0, last) as usize];
-                }
+            if let Some(out) = lines.next().and_then(|line| line.first_chunk_mut()) {
+                *out = some_of::<S, W>(line, x);
             }
         });
     }
     /// The same `many` lines as they lie there, or, where an edge is near, made in `own`. (To read
     /// what was just written takes a processor longer than to read from the picture.)
-    #[inline]
+    #[inline(always)]
     pub fn lines<'a, const W: usize>(
         &'a self,
         c: usize,
@@ -413,55 +554,146 @@ impl<S: Sample, N> Frame<S, N> {
         many: usize,
         own: &'a mut [S],
     ) -> Lines<'a, S> {
-        let (x, y) = at;
-        let (wide, high) = (self.shape.wide(c), self.shape.high(c));
-        let mut parts = [(&[][..], 0); PARTS];
-        let inside = usize::try_from(x).ok().zip(usize::try_from(y).ok());
-        let inside = inside.filter(|(x, y)| x + W <= wide && y + many <= high);
-        let Some((x, y)) = inside else {
-            let (lines, _) = own.as_chunks_mut::<W>();
-            self.copy(c, at, &mut lines[..many]);
-            parts[0] = (own, many);
-            return Lines { parts, stride: W };
+        let plane = self.planes[c];
+        let mut lines = Lines {
+            parts: [(many, &[]), (0, &[]), (0, &[])],
+            stride: W,
         };
-        let band = self.shape.band(c);
-        let (mut y, mut left) = (y, many);
-        for part in &mut parts {
-            let line = y & ((1 << band) - 1);
-            let here = left.min((1 << band) - line);
-            *part = (&self.bands[y >> band].wait()[c][line * wide + x..], here);
-            (y, left) = (y + here, left - here);
-            if left == 0 {
-                break;
+        // (More lines than two bands have might lie in more than three.)
+        let there = plane.inside::<W>(at, many);
+        let Some((x, y)) = there.filter(|_| many <= 2 << plane.band) else {
+            lines.parts[0].1 = self.made::<W>(c, at, many, own);
+            return lines;
+        };
+        let (band, line) = (y >> plane.band, y & ((1 << plane.band) - 1));
+        lines.stride = plane.stride;
+        lines.parts[0].1 = &self.bands[band].wait()[c][line * plane.stride + x..];
+        let here = (1 << plane.band) - line;
+        if many > here {
+            lines.parts[0].0 = here;
+            self.others(c, band + 1, x, many - here, &mut lines);
+        }
+        lines
+    }
+    /// So many lines of a plane, from sample `x` on, that lie in band `first` and in the next one.
+    /// (All of them now: so whoever goes through the lines need not wait on the way.)
+    #[inline(never)]
+    fn others<'a>(
+        &'a self,
+        c: usize,
+        first: usize,
+        x: usize,
+        many: usize,
+        lines: &mut Lines<'a, S>,
+    ) {
+        let (high, mut left) = (1 << self.planes[c].band, many);
+        for (part, band) in lines.parts[1..].iter_mut().zip(&self.bands[first..]) {
+            if left > 0 {
+                *part = (left.min(high), &band.wait()[c][x..]);
+                left -= part.0;
             }
         }
-        Lines {
-            parts,
-            stride: wide,
+    }
+    /// The same in one piece: made in `own` also where they lie in more than one band.
+    #[inline(always)]
+    pub fn in_one<'a, const W: usize>(
+        &'a self,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> Lines<'a, S> {
+        let plane = self.planes[c];
+        let mut lines = Lines {
+            parts: [(many, &[]), (0, &[]), (0, &[])],
+            stride: W,
+        };
+        let line = at.1 as usize & ((1 << plane.band) - 1);
+        let there = plane.inside::<W>(at, many);
+        if let Some((x, y)) = there.filter(|_| line + many <= 1 << plane.band) {
+            let band = self.bands[y >> plane.band].wait();
+            lines.parts[0].1 = &band[c][line * plane.stride + x..];
+            lines.stride = plane.stride;
+        } else {
+            lines.parts[0].1 = self.made::<W>(c, at, many, own);
         }
+        lines
+    }
+    #[cold]
+    #[inline(never)]
+    fn made<'a, const W: usize>(
+        &self,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> &'a [S] {
+        let own = &mut own[..many * W];
+        self.copy(c, at, own.as_chunks_mut::<W>().0);
+        own
     }
 }
-/// How many bands the lines for a block may lie in: 71 of them, eight to a band at least.
-const PARTS: usize = 10;
+impl Plane {
+    /// The place, if so many lines from there on, `W` samples of each, lie in the picture.
+    #[inline(always)]
+    fn inside<const W: usize>(&self, (x, y): (i32, i32), many: usize) -> Option<(usize, usize)> {
+        // (What lies before the first one is far beyond the last one here.)
+        let (x, y) = (x as u32 as usize, y as u32 as usize);
+        let fits = |at: usize, many: usize, all: usize| at < all && many <= all - at;
+        (fits(x, W, self.wide) && fits(y, many, self.high)).then_some((x, y))
+    }
+}
+
+/// `W` samples of a line from `x` on; beyond its ends, those of the ends.
+#[inline(always)]
+fn some_of<S: Sample, const W: usize>(line: &[S], x: i32) -> [S; W] {
+    let from = usize::try_from(x).ok();
+    if let Some(samples) = from.and_then(|x| line.get(x..)?.first_chunk()) {
+        return *samples;
+    }
+    let (Some(first), Some(last)) = (line.first(), line.last()) else {
+        return [S::default(); W];
+    };
+    // So many lie before the line, and so many in it.
+    let before = (-i64::from(x)).clamp(0, W as i64) as usize;
+    let mut out = [*first; W];
+    let inside = line.get(from.unwrap_or(0)..).unwrap_or_default();
+    let (there, after) = out[before..].split_at_mut(inside.len().min(W - before));
+    there.copy_from_slice(&inside[..there.len()]);
+    after.fill(*last);
+    out
+}
 
 /// Some lines of a picture, one below the other.
 pub(super) struct Lines<'a, S> {
-    /// Those in one band: from the first sample of the first one on, and how many they are.
-    parts: [(&'a [S], usize); PARTS],
+    /// They lie in up to three bands: how many there are in each, and these from the first sample on.
+    parts: [(usize, &'a [S]); 3],
     stride: usize,
 }
 impl<'a, S: Sample> Lines<'a, S> {
-    /// Hands them over one after the other, `W` samples of each.
+    /// Those of the first band, which are all if they lie in one, from the first sample on; and how
+    /// far it is from one line to the next.
+    #[inline(always)]
+    pub fn first(&self) -> (&'a [S], usize) {
+        (self.parts[0].1, self.stride)
+    }
+    /// Those of each band, `W` samples of each line, and which one is the first.
+    #[inline(always)]
+    pub fn parts<const W: usize>(&self) -> impl Iterator<Item = (usize, Rows<'a, S, W>)> {
+        let (mut first, stride) = (0, self.stride);
+        let parts = self.parts.into_iter().take_while(|(many, _)| *many > 0);
+        parts.map(move |(many, part)| {
+            let from = first;
+            first += many;
+            (from, Rows::new(part, stride, many))
+        })
+    }
+    /// Hands them over one after the other.
     #[inline(always)]
     pub fn each<const W: usize>(&self, mut with: impl FnMut(&'a [S; W])) {
-        for (samples, many) in &self.parts {
-            if *many == 0 {
-                return;
-            }
-            for line in samples.chunks(self.stride).take(*many) {
-                if let Some(line) = line.first_chunk() {
-                    with(line);
-                }
+        for (_, lines) in self.parts::<W>() {
+            for line in lines {
+                with(line);
             }
         }
     }
@@ -482,13 +714,18 @@ mod tests {
     #[test]
     fn lines_are_where_they_belong() {
         let value = |c: usize, x: usize, y: usize| (c * 7919 + y * 101 + x) as u16;
-        for (wide, high, halved) in [(50, 70, [1, 1]), (48, 33, [1, 0]), (41, 32, [0, 0])] {
+        for (wide, high, halved, room) in [
+            (50, 70, [1, 1], 0),
+            (48, 33, [1, 0], 16),
+            (41, 32, [0, 0], 7),
+        ] {
             let shape = Shape {
                 wide,
                 high,
                 planes: 3,
                 halved,
                 band: 4,
+                room,
             };
             let shelf = Arc::default();
             let frame = Frame::<u16, ()>::new(shape, 1, 0, &shelf);
@@ -496,7 +733,7 @@ mod tests {
                 let mut band = shelf.take(shape);
                 for (c, plane) in band.iter_mut().enumerate() {
                     let first = i << shape.band(c);
-                    for (y, line) in plane.chunks_exact_mut(shape.wide(c)).enumerate() {
+                    for (y, line) in plane.chunks_exact_mut(shape.stride(c)).enumerate() {
                         for (x, v) in line.iter_mut().enumerate() {
                             *v = value(c, x, first + y);
                         }
@@ -541,6 +778,7 @@ mod tests {
             planes: 1,
             halved: [1, 1],
             band: 4,
+            room: 0,
         };
         let shelf: Arc<Shelf<u8>> = Arc::default();
         let kept = |shelf: &Shelf<u8>| shelf.0.lock().unwrap().len();

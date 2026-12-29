@@ -1,11 +1,16 @@
 //! The pictures of a film by our own decoder, as the renderer gets them (NV12, or P010 for deeper
 //! ones) on the standard output (`-` for none), and how long they took. Compare them with another
 //! decoder's, such as `ffmpeg -i FILE -map 0:v:0 -fps_mode passthrough -pix_fmt nv12 -f rawvideo -`,
-//! or with those of the library a system has (`library` as the last word). `sums` compares the
-//! pictures of an HEVC stream with the sums it brings of them itself.
+//! or with those of the library a system has (`library` as the last word). `planar` writes the two
+//! planes of chroma one after the other, as `vpxdec --i420` does, and pictures of a stream whose size
+//! changes each as large as it is. `fps=60` has the decoder work as for so many a second: for a film
+//! it keeps fewer pictures ahead. `sums` compares the pictures of an HEVC stream with the sums it
+//! brings of them itself.
 use std::io::Write;
-use veylo_player::swdec::{H264Decoder, HevcDecoder, LibavcodecDecoder};
-use veylo_player::{demux, Packet, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo};
+use veylo_player::swdec::{H264Decoder, HevcDecoder, LibavcodecDecoder, Vp9Decoder};
+use veylo_player::{
+    demux, Packet, PixelFormat, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
+};
 
 /// What the decoders say, on the standard error, where `VEYLO_LOG` is set.
 struct Say;
@@ -28,14 +33,19 @@ fn main() {
     let file = words.first().expect("a file");
     let quiet = words.iter().any(|w| w == "-");
     let library = words.iter().any(|w| w == "library");
+    let planar = words.iter().any(|w| w == "planar");
     if words.iter().any(|w| w == "sums") {
         return sums(file);
     }
     let mut demuxer = demux::open_source(file, &[]).expect("opens");
-    let track = demuxer.info().video.clone().expect("a picture");
+    let mut track = demuxer.info().video.clone().expect("a picture");
+    if let Some(fps) = words.iter().find_map(|w| w.strip_prefix("fps=")) {
+        track.fps = fps.parse().expect("a number");
+    }
     let mut decoder: Box<dyn VideoDecoder> = match track.codec {
         _ if library => Box::new(LibavcodecDecoder::new(&track).expect("a library")),
         VideoCodec::Hevc => Box::new(HevcDecoder::new(&track).expect("a stream we make")),
+        VideoCodec::Vp9 => Box::new(Vp9Decoder::new(&track).expect("a stream we make")),
         _ => Box::new(H264Decoder::new(&track).expect("a stream we make")),
     };
     let mut out = std::io::stdout().lock();
@@ -44,9 +54,26 @@ fn main() {
     let mut write = |frames: Vec<veylo_player::VideoFrame>| {
         for frame in frames {
             count += 1;
-            if !quiet {
-                out.write_all(&frame.y_plane).unwrap();
+            if quiet {
+                continue;
+            }
+            out.write_all(&frame.y_plane).unwrap();
+            if !planar {
                 out.write_all(&frame.uv_plane).unwrap();
+                continue;
+            }
+            let bytes = if frame.format == PixelFormat::Nv12 {
+                1
+            } else {
+                2
+            };
+            for c in 0..2 {
+                let each = frame.uv_plane.chunks_exact(2 * bytes);
+                let plane: Vec<u8> = each
+                    .flat_map(|pair| &pair[c * bytes..][..bytes])
+                    .copied()
+                    .collect();
+                out.write_all(&plane).unwrap();
             }
         }
     };

@@ -69,6 +69,7 @@ pub(super) fn shape_of(sps: &Sps) -> Shape {
             _ => [0, 0],
         },
         band: sps.ctb_log2_size_y().min(5),
+        room: 0,
     }
 }
 
