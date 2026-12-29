@@ -14,6 +14,10 @@ use super::wider::Wider;
 /// How many lines of luma it lags behind.
 const LAG: usize = 8;
 
+/// How many samples more there are to each line of a stripe that is worked on, for whoever works out
+/// many at once.
+const ROOM: usize = 72;
+
 /// How strongly luma and chroma are filtered against ringing: along, and beside.
 type Strengths = [[i32; 2]; 2];
 
@@ -44,7 +48,7 @@ pub(super) struct Finish<S: Sample> {
     /// A stripe of a plane that is filtered, and that is as wide as it should be, with what is around.
     clean: Vec<S>,
     wide: Vec<S>,
-    work: restore::Work,
+    work: restore::Work<S>,
     /// The bands that are not whole yet, and the number of the first.
     bands: Vec<Band<S>>,
     first: usize,
@@ -202,7 +206,7 @@ impl<S: Rung> Finish<S> {
         let end = end.min(shape.high(c));
         let (direct, wide) = (!self.restored[c] && self.wider.is_none(), shape.wide(c));
         // Filtered against ringing: to where it belongs, or where it is worked on.
-        let room = whole[0] + 2 * AROUND + 8;
+        let room = whole[0] + 2 * AROUND + ROOM;
         let mut clean = std::mem::take(&mut self.clean);
         let mut bands = std::mem::take(&mut self.bands);
         if !direct {
@@ -237,7 +241,7 @@ impl<S: Rung> Finish<S> {
         let (mut own, mut own_room) = (&mut clean, room);
         let mut grown = std::mem::take(&mut self.wide);
         if let Some(wider) = &self.wider {
-            own_room = wide + 2 * AROUND + 8;
+            own_room = wide + 2 * AROUND + ROOM;
             grown.clear();
             grown.resize(own_room * (restore::LINES + 2 * AROUND), S::default());
             for y in AROUND..AROUND + end - first {
@@ -303,7 +307,6 @@ impl<S: Rung> Finish<S> {
             let row = ((from + LAG) / 64 * 64 >> down) / unit;
             let units = &self.units[c][row.min(units_high - 1) * self.units_wide[c]..];
             let units = &units[..self.units_wide[c]];
-            let mut made = vec![S::default(); (unit * 2).max(wide) * (end - first)];
             for (i, how) in units.iter().enumerate() {
                 let x = i * unit;
                 let long = if i + 1 == units.len() { wide - x } else { unit };
@@ -313,16 +316,9 @@ impl<S: Rung> Finish<S> {
                     size: [long, end - first],
                     depth: self.depth,
                 };
-                match how {
-                    Restored::Not => stretch.copy(&mut made, long),
-                    Restored::Wiener(by) => stretch.wiener(&mut self.work, *by, &mut made, long),
-                    Restored::Guided(set, by) => {
-                        stretch.guided(&mut self.work, *set, *by, &mut made, long);
-                    }
-                }
-                for (y, line) in (first..end).zip(made.chunks_exact(long)) {
-                    out(y, x, line);
-                }
+                stretch.restore(&mut self.work, *how, |[at_x, y], line| {
+                    out(first + y, x + at_x, line);
+                });
             }
         }
         (self.wide, self.clean, self.bands) = (grown, clean, bands);
