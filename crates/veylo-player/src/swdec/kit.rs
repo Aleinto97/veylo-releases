@@ -501,6 +501,13 @@ pub(super) use dot::Dot as Best;
 
 /// The best way, where this processor has it; on some systems there is none but the usual one.
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )),
+    derive(Default)
+)]
 pub(super) struct Found {
     #[cfg(any(
         target_arch = "x86_64",
@@ -508,13 +515,13 @@ pub(super) struct Found {
     ))]
     pub best: Option<Best>,
 }
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 impl Default for Found {
     fn default() -> Self {
         Self {
-            #[cfg(any(
-                target_arch = "x86_64",
-                all(target_arch = "aarch64", target_endian = "little")
-            ))]
             best: Best::there(),
         }
     }
@@ -550,6 +557,11 @@ macro_rules! go {
             // SAFETY: the processor has what the function is made for.
             return unsafe { $better::<$($kind),+>(kit, $($with),*) };
         }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        let _ = (&$found, $if);
         $usual::<$($kind),+>($($with),*)
     }};
 }

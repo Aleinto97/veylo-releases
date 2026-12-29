@@ -337,6 +337,9 @@ fn less<const E: usize>(v: Eights<i16, E>) -> Eights<i16, E> {
     v.map(|v| I16x8::of(v).sub(middle).get())
 }
 
+/// Where a block goes: from the first place on, how far one line lies from the next, and the largest
+/// sample.
+type To<'a, O> = (&'a mut [O], usize, i16);
 /// Where the lines of a block go once they are worked out.
 pub(super) trait End<S: Between> {
     type One: Copy + Default;
@@ -562,7 +565,7 @@ fn along<
     kit: K,
     lines: &Lines<S>,
     by: &[i8; 8],
-    (out, stride, top): (&mut [T::One], usize, i16),
+    (out, stride, top): To<T::One>,
 ) {
     let by = S::by::<K, N>(kit, by);
     for (y, lines) in lines.parts::<L>() {
@@ -590,7 +593,7 @@ fn down<
     (from, apart): (&[S], usize),
     [wide, high]: [usize; 2],
     by: &[i8; 8],
-    (out, stride, top): (&mut [T::One], usize, i16),
+    (out, stride, top): To<T::One>,
 ) {
     let by = S::by::<K, N>(kit, by);
     for x in (0..wide).step_by(M) {
@@ -620,7 +623,7 @@ fn second<
     (from, apart): (&[i16], usize),
     [wide, high]: [usize; 2],
     by: &[i8; 8],
-    (out, stride, top): (&mut [T::One], usize, i16),
+    (out, stride, top): To<T::One>,
 ) {
     let by = kit.of_numbers(&middle::<N>(by).map(i16::from));
     for x in (0..wide).step_by(M) {
@@ -726,14 +729,124 @@ macro_rules! both_ways {
     };
 }
 both_ways!(along_usual, along_best = along::<S, T; W: usize, L: usize, N: usize, E: usize, UP: i32, FEW: bool>(
-    lines: &Lines<S>, by: &[i8; 8], out: (&mut [T::One], usize, i16)));
+    lines: &Lines<S>, by: &[i8; 8], out: To<T::One>));
 both_ways!(down_usual, down_best = down::<S, T; M: usize, N: usize, E: usize, UP: i32>(
-    from: (&[S], usize), size: [usize; 2], by: &[i8; 8], out: (&mut [T::One], usize, i16)));
+    from: (&[S], usize), size: [usize; 2], by: &[i8; 8], out: To<T::One>));
 both_ways!(second_usual, second_best = second::<S, T; M: usize, N: usize, E: usize, UP: i32, FEW: bool>(
-    from: (&[i16], usize), size: [usize; 2], by: &[i8; 8], out: (&mut [T::One], usize, i16)));
+    from: (&[i16], usize), size: [usize; 2], by: &[i8; 8], out: To<T::One>));
 
 both_ways!(turn_usual, turn_best = turn::<S, T; UP: i32>(
-    lines: &Lines<S>, part: [i32; 2], shear: &Shear, to: (&mut [T::One], usize, i16)));
+    lines: &Lines<S>, part: [i32; 2], shear: &Shear, to: To<T::One>));
+
+/// Each of them with as many weights as the filter has that is asked for (`many`), the way this
+/// processor goes best. (Four are weighed where only four samples are asked for, too, and where six are
+/// too many.)
+#[inline(always)]
+fn along_by<
+    S: Between,
+    T: End<S>,
+    const W: usize,
+    const L: usize,
+    const E: usize,
+    const UP: i32,
+    const FEW: bool,
+>(
+    found: &Found,
+    many: usize,
+    lines: &Lines<S>,
+    by: &[i8; 8],
+    to: To<T::One>,
+) {
+    let best = S::BEST[0];
+    match many {
+        8 => go!(
+            found,
+            best,
+            along_usual / along_best::<S, T, W, L, 8, E, UP, FEW>(lines, by, to)
+        ),
+        4 if FEW => {
+            go!(
+                found,
+                best,
+                along_usual / along_best::<S, T, W, L, 4, E, UP, FEW>(lines, by, to)
+            )
+        }
+        _ => go!(
+            found,
+            best,
+            along_usual / along_best::<S, T, W, L, 6, E, UP, FEW>(lines, by, to)
+        ),
+    }
+}
+#[inline(always)]
+fn down_by<S: Between, T: End<S>, const M: usize, const E: usize, const UP: i32>(
+    found: &Found,
+    many: usize,
+    from: (&[S], usize),
+    size: [usize; 2],
+    by: &[i8; 8],
+    to: To<T::One>,
+) {
+    let best = S::BEST[1];
+    match many {
+        8 => go!(
+            found,
+            best,
+            down_usual / down_best::<S, T, M, 8, E, UP>(from, size, by, to)
+        ),
+        6 => go!(
+            found,
+            best,
+            down_usual / down_best::<S, T, M, 6, E, UP>(from, size, by, to)
+        ),
+        _ => go!(
+            found,
+            best,
+            down_usual / down_best::<S, T, M, 4, E, UP>(from, size, by, to)
+        ),
+    }
+}
+#[inline(always)]
+fn second_by<
+    S: Between,
+    T: End<S>,
+    const M: usize,
+    const E: usize,
+    const UP: i32,
+    const FEW: bool,
+>(
+    found: &Found,
+    many: usize,
+    from: (&[i16], usize),
+    size: [usize; 2],
+    by: &[i8; 8],
+    to: To<T::One>,
+) {
+    let best = S::BEST[1];
+    match many {
+        8 => {
+            go!(
+                found,
+                best,
+                second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, by, to)
+            )
+        }
+        6 => {
+            go!(
+                found,
+                best,
+                second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, by, to)
+            )
+        }
+        _ => {
+            go!(
+                found,
+                best,
+                second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, by, to)
+            )
+        }
+    }
+}
 
 impl<S: Between> From<'_, S> {
     /// Works the block out.
@@ -831,75 +944,18 @@ impl<S: Between> From<'_, S> {
         };
         if part[0] == 0 {
             let lines = self.lines::<W>((at.0, at.1 - above), many, own, true);
-            let (from, size, to) = (lines.first(), [W, high], (out, stride, top));
-            let best = S::BEST[1];
-            return match many_down {
-                8 => go!(
-                    found,
-                    best,
-                    down_usual / down_best::<S, T, M, 8, E, UP>(from, size, below, to)
-                ),
-                6 => go!(
-                    found,
-                    best,
-                    down_usual / down_best::<S, T, M, 6, E, UP>(from, size, below, to)
-                ),
-                _ => go!(
-                    found,
-                    best,
-                    down_usual / down_best::<S, T, M, 4, E, UP>(from, size, below, to)
-                ),
-            };
+            let (from, to) = (lines.first(), (out, stride, top));
+            return down_by::<S, T, M, E, UP>(found, many_down, from, [W, high], below, to);
         }
         let lines = &self.lines::<L>((at.0 - 3, at.1 - above), many, own, false);
-        macro_rules! along {
-            ($end:ty, $to:expr) => {{
-                let to = $to;
-                let best = S::BEST[0];
-                // (Four are weighed where only four are asked for, and where six are too many.)
-                match many_across {
-                    8 => go!(
-                        found,
-                        best,
-                        along_usual / along_best::<S, $end, W, L, 8, E, UP, FEW>(lines, across, to)
-                    ),
-                    4 if FEW => go!(
-                        found,
-                        best,
-                        along_usual / along_best::<S, $end, W, L, 4, E, UP, FEW>(lines, across, to)
-                    ),
-                    _ => go!(
-                        found,
-                        best,
-                        along_usual / along_best::<S, $end, W, L, 6, E, UP, FEW>(lines, across, to)
-                    ),
-                }
-            }};
-        }
         if part[1] == 0 {
-            return along!(T, (out, stride, top));
+            let to = (out, stride, top);
+            return along_by::<S, T, W, L, E, UP, FEW>(found, many_across, lines, across, to);
         }
-        let half = &mut half[..];
-        (|| along!(Keep, (&mut *half, W, 0)))();
-        let (from, size, to) = ((&*half, W), [W, high], (out, stride, top));
-        let best = S::BEST[1];
-        match many_down {
-            8 => go!(
-                found,
-                best,
-                second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, below, to)
-            ),
-            6 => go!(
-                found,
-                best,
-                second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, below, to)
-            ),
-            _ => go!(
-                found,
-                best,
-                second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, below, to)
-            ),
-        }
+        let to = (&mut half[..], W, 0);
+        along_by::<S, Keep, W, L, E, UP, FEW>(found, many_across, lines, across, to);
+        let (from, to) = ((&half[..], W), (out, stride, top));
+        second_by::<S, T, M, E, UP, FEW>(found, many_down, from, [W, high], below, to);
     }
     /// From a picture of another size: each sample has a place of its own between those there. (One
     /// after the other: few films change their size, and those only for a moment.)
@@ -983,7 +1039,7 @@ fn turned<S: Between, T: End<S>, const UP: i32>(
     lines: &Lines<S>,
     part: [i32; 2],
     shear: &Shear,
-    to: (&mut [T::One], usize, i16),
+    to: To<T::One>,
 ) {
     let best = S::BEST[0];
     go!(
@@ -1000,7 +1056,7 @@ fn turn<S: Between, K: Kit, T: End<S>, const UP: i32>(
     lines: &Lines<S>,
     part: [i32; 2],
     shear: &Shear,
-    (out, stride, top): (&mut [T::One], usize, i16),
+    (out, stride, top): To<T::One>,
 ) {
     // (A shear that turns more than these has room for is none: see `shear`.)
     let weights = |from: i32, step: i32| -> [&[i8; 8]; 8] {
