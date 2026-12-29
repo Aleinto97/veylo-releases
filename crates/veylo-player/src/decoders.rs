@@ -335,7 +335,7 @@ pub fn from_android(decoders: &[AndroidDecoder], emulator: bool) -> Option<Decod
     if caps == DecodeCaps::default() {
         return None;
     }
-    for codec in [&mut caps.h264, &mut caps.hevc, &mut caps.vp9] {
+    for codec in [&mut caps.h264, &mut caps.hevc, &mut caps.vp9, &mut caps.av1] {
         for software in [&mut codec.software, &mut codec.software_10bit] {
             *software = MaxPicture::larger(*software, Some(MaxPicture::FULL_HD));
         }
@@ -413,6 +413,10 @@ a line of something else";
         // It says nothing of VP9, which ours makes.
         assert_eq!(caps.vp9.path(true, HD.0, HD.1), DecodePath::Software);
         assert_eq!(caps.vp9.path(false, UHD.0, UHD.1), DecodePath::Unsupported);
+        // Nor do those from before there was AV1 say anything of that.
+        let old = android_decoders("OMX.google.h264.decoder video/avc 0 0 1920 1088");
+        let old = from_android(&old, false).unwrap();
+        assert_eq!(old.av1.path(true, HD.0, HD.1), DecodePath::Software);
         // The player has no path to its MPEG-2 decoder.
         assert_eq!(caps.older.path(false, HD.0, HD.1), DecodePath::Unsupported);
         // An emulator plays with the software ones alone.

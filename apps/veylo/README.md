@@ -16,7 +16,7 @@ Open a local film by dropping it onto the window, entering its path in Settings,
 cargo run --release --locked -- assets/colour-bars.mp4
 ```
 
-On Linux the build needs the ALSA development headers, pkg-config, and a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. H.264, HEVC and VP9 need no codec library: Veylo decodes them itself where the hardware does not. For the other formats, install compatible ones such as libavcodec for software fallback. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
+On Linux the build needs the ALSA development headers, pkg-config, and a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. H.264, HEVC, VP9 and AV1 need no codec library: Veylo decodes them itself where the hardware does not. For the other formats, install compatible ones such as libavcodec for software fallback. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
 
 ## Find a film
 
@@ -31,7 +31,7 @@ The [programme design notes](PROGRAMME.md) describe the look (it follows the Flu
 
 ## Playback
 
-Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device; Play asks it first (`src/backend/decodes.rs`). Software decoding handles streams the hardware does not, and takes over when the hardware's fails: H.264, HEVC and VP9 by Veylo's own decoders (`crates/veylo-player/src/swdec/`), other formats by installed libraries. The shader handles scaling, color conversion and HDR tone mapping to SDR. On a display that shows HDR (Android HDR10/HLG panels, Windows in HDR mode, macOS EDR screens) HDR videos leave as HDR, with no setting to turn on; Dolby Vision Profile 5 is converted to HDR10 where the device cannot show Dolby Vision itself.
+Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device; Play asks it first (`src/backend/decodes.rs`). Software decoding handles streams the hardware does not, and takes over when the hardware's fails: H.264, HEVC, VP9 and AV1 by Veylo's own decoders (`crates/veylo-player/src/swdec/`), other formats by installed libraries. The shader handles scaling, color conversion and HDR tone mapping to SDR. On a display that shows HDR (Android HDR10/HLG panels, Windows in HDR mode, macOS EDR screens) HDR videos leave as HDR, with no setting to turn on; Dolby Vision Profile 5 is converted to HDR10 where the device cannot show Dolby Vision itself.
 
 ## Rendering
 
