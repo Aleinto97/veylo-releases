@@ -5,10 +5,10 @@
 //! stripes of 64 lines that begin eight lines before a row of blocks of 64 x 64.
 
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
-use super::picture::{Window, BEFORE};
+use super::picture::{Window, AFTER, BEFORE};
 use super::read::{Column, Restored, Rules};
 use super::restore::{self, Stretch, AROUND};
-use super::ringing::{direction, of_chroma, Block, Strength};
+use super::ringing::{direction, of_chroma, Block, Rung, Strength};
 use super::wider::Wider;
 
 /// How many lines of luma it lags behind.
@@ -27,6 +27,8 @@ pub(super) struct Finish<S: Sample> {
     damping: u32,
     /// Something is filtered against ringing.
     rings: bool,
+    /// The direction of each block of 8 x 8 of the stripe at hand, and how clear it is.
+    ways: Vec<(u8, i32)>,
     /// How each unit of a plane is restored, how many there are in a line, and how long one is; and
     /// that there are any that are.
     units: [Vec<Restored>; 3],
@@ -56,6 +58,7 @@ impl<S: Sample> Default for Finish<S> {
             strengths: Default::default(),
             damping: 0,
             rings: false,
+            ways: Vec::new(),
             units: Default::default(),
             units_wide: [0; 3],
             unit: [0; 3],
@@ -72,7 +75,7 @@ impl<S: Sample> Default for Finish<S> {
         }
     }
 }
-impl<S: Sample> Finish<S> {
+impl<S: Rung> Finish<S> {
     /// Makes ready for a picture. `side`: how many blocks of 4 x 4 a superblock has a side.
     pub fn begin(&mut self, rules: &Rules, shape: Shape, said: &[Column], side: usize) {
         let header = &rules.header;
@@ -155,7 +158,7 @@ impl<S: Sample> Finish<S> {
     ) {
         let shape = frame.shape;
         let lag = if self.plain { 0 } else { LAG };
-        let side = window.planes[0].len() / window.stride[0] - BEFORE;
+        let side = window.planes[0].len() / window.stride[0] - BEFORE - AFTER;
         let mut from = if top == 0 { 0 } else { top - lag };
         let end = if last { shape.high } else { top + side - lag };
         while from < end {
@@ -163,6 +166,9 @@ impl<S: Sample> Finish<S> {
             let to = ((from + lag) / 64 * 64 + 64 - lag).min(end);
             while (self.first + self.bands.len()) * 64 < to {
                 self.bands.push(shelf.take(shape));
+            }
+            if self.rings {
+                self.directions(window, [from, to], top);
             }
             for c in 0..shape.planes {
                 self.stripe(window, shape, c, [from, to], top);
@@ -220,7 +226,7 @@ impl<S: Sample> Finish<S> {
                 }
                 continue;
             }
-            self.eights(window, shape, c, (y, top), out, out_stride);
+            self.eights(window, shape, c, (y, y - first, top), out, out_stride);
         }
         if direct {
             (self.clean, self.bands) = (clean, bands);
@@ -321,66 +327,108 @@ impl<S: Sample> Finish<S> {
         }
         (self.wide, self.clean, self.bands) = (grown, clean, bands);
     }
-    /// A line of blocks of 8 x 8 of luma, from line `y` of plane `c` on, filtered against ringing.
+    /// Finds the directions of the blocks of a stripe that are filtered along them.
+    fn directions(&mut self, window: &Window<S>, [from, to]: [usize; 2], top: usize) {
+        let stride = window.stride[0];
+        self.ways.clear();
+        for y in (from..to).step_by(8) {
+            let row = y / 8;
+            let empty = &self.empty[row * self.columns..][..self.columns];
+            let which = &self.ringing[row / 8 * self.columns.div_ceil(8)..];
+            let lines = &window.planes[0][(y + BEFORE - top) * stride..];
+            for (eights, which) in empty.chunks(8).enumerate().zip(which) {
+                let (first, empty) = (eights.0 * 8, eights.1);
+                let along = match which {
+                    0.. => self.strengths[*which as usize & 7].map(|by| by[0]),
+                    _ => [0; 2],
+                };
+                for (i, empty) in empty.iter().enumerate() {
+                    self.ways.push(match along != [0; 2] && !empty {
+                        true => {
+                            let from = &lines[(first + i) * 8..];
+                            let (way, clear) = direction(from, stride, self.depth);
+                            (way as u8, clear)
+                        }
+                        false => (0, 0),
+                    });
+                }
+            }
+        }
+    }
+    /// A line of blocks of 8 x 8 of luma, filtered against ringing: from line `y` of plane `c` on, the
+    /// `into`-th one of its stripe.
     fn eights(
         &self,
         window: &Window<S>,
         shape: Shape,
         c: usize,
-        (y, top): (usize, usize),
+        (y, into, top): (usize, usize, usize),
         out: &mut [S],
         out_stride: usize,
     ) {
         let halved = shape.halved(c);
         let [across, down] = halved;
-        let at = |c: usize, x: usize, y: usize| {
-            let down = shape.halved(c)[1];
-            (y + (BEFORE >> down) - (top >> down)) * window.stride[c] + x
-        };
         let row = (y << down) / 8;
         let whole = [self.whole[0] >> across, self.whole[1] >> down];
         let (wide, high) = (8 >> across, 8 >> down);
-        for column in 0..self.columns {
+        let stride = window.stride[c];
+        let from = (y + (BEFORE >> down) - (top >> down)) * stride;
+        let ways = &self.ways[(into << down) / 8 * self.columns..][..self.columns];
+        let empty = &self.empty[row * self.columns..][..self.columns];
+        let which = &self.ringing[row / 8 * self.columns.div_ceil(8)..];
+        let up = self.depth - 8;
+        // (Blocks that are not filtered are copied together, as many as lie beside each other.)
+        let copy = |out: &mut [S], these: std::ops::Range<usize>| {
+            let (first, end) = (these.start * wide, these.end * wide);
+            if first == end {
+                return;
+            }
+            let lines = window.planes[c][from..].chunks(stride).take(high);
+            for (out, line) in out.chunks_mut(out_stride).zip(lines) {
+                out[first..end].copy_from_slice(&line[first..end]);
+            }
+        };
+        let mut done = 0;
+        for (column, (empty, (way, clear))) in empty.iter().zip(ways).enumerate() {
+            let which = which[column / 8];
+            if *empty || which < 0 {
+                continue;
+            }
+            let [along, beside] = self.strengths[which as usize & 7][usize::from(c > 0)];
+            let mut along = along << up;
+            // Of luma the strength goes by how clear the direction is, too.
+            if c == 0 && along > 0 {
+                let clearer = clear >> 6;
+                let more = if clearer > 0 { clearer.ilog2().min(12) as i32 } else { 0 };
+                along = if *clear > 0 { (along * (4 + more) + 8) >> 4 } else { 0 };
+            }
+            if along == 0 && beside == 0 {
+                continue;
+            }
+            copy(out, done..column);
+            done = column + 1;
+            let mut way = usize::from(*way);
+            if self.strengths[which as usize & 7][usize::from(c > 0)][0] == 0 {
+                way = 0;
+            } else if c > 0 {
+                way = of_chroma(way, halved);
+            }
             let x = column * wide;
             let block = Block {
                 all: &window.planes[c],
-                at: at(c, x, y),
-                stride: window.stride[c],
+                at: from + x,
+                stride,
                 size: [wide, high],
                 before: [x, y],
                 after: [whole[0] - x, whole[1] - y],
             };
-            let out = &mut out[x..];
-            let which = self.ringing[row / 8 * self.columns.div_ceil(8) + column / 8];
-            let [along, beside] = match which {
-                0.. if !self.empty[row * self.columns + column] => {
-                    self.strengths[which as usize & 7][usize::from(c > 0)]
-                }
-                _ => [0; 2],
-            };
-            if along == 0 && beside == 0 {
-                block.copy(out, out_stride);
-                continue;
-            }
-            // (Of luma the strength goes by how clear the direction is, too.)
-            let (mut way, mut clear) = (0, 0);
-            if along > 0 {
-                let from = &window.planes[0][at(0, column * 8, row * 8)..];
-                (way, clear) = direction(from, window.stride[0], self.depth);
-                way = if c > 0 { of_chroma(way, halved) } else { way };
-            }
-            let up = self.depth - 8;
-            let mut along = along << up;
-            if c == 0 && along > 0 {
-                let more = if clear >> 6 > 0 { (clear >> 6).ilog2().min(12) as i32 } else { 0 };
-                along = if clear > 0 { (along * (4 + more) + 8) >> 4 } else { 0 };
-            }
             let by = Strength {
                 along,
                 beside: beside << up,
                 damping: self.damping + up - u32::from(c > 0),
             };
-            block.filter(out, out_stride, way, by, self.depth);
+            block.filter(&mut out[x..], out_stride, way, by, self.depth);
         }
+        copy(out, done..self.columns);
     }
 }

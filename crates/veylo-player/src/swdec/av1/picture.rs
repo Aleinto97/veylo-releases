@@ -12,6 +12,7 @@ use super::inter::{self, filter_of, From, Keep, Made, Put, Source, SIDE};
 use super::intra::{self, Around, How, Luma, FIRST};
 use super::mix::{self, by_distance, coarser, own_share, Mask, Onto};
 use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
+use super::ringing::Rung;
 use super::read::{Block, Column, Mix, Motion, Part, Rules, Transform, AS_LUMA, MEAN, SMOOTH};
 use super::sizes::*;
 use super::told::{read, Others, Told};
@@ -81,6 +82,7 @@ pub(super) struct Plan<S: Sample> {
 
 /// So many lines of luma above the row at hand are kept: what is finished with that row.
 pub(super) const BEFORE: usize = 16;
+pub(super) const AFTER: usize = 8;
 /// The lines at hand, of each plane: a row of superblocks, and the last ones before it.
 #[derive(Default)]
 pub(super) struct Window<S> {
@@ -94,7 +96,8 @@ impl<S: Sample> Window<S> {
             let [across, down] = shape.halved(c);
             // (Blocks end with their superblock, and are written to a little beyond that.)
             let stride = ((columns.next_multiple_of(side) * 4) >> across) + 16;
-            let lines = (BEFORE + side * 4) >> down;
+            // (And two lines below them may be looked at, though they do not count.)
+            let lines = (BEFORE + side * 4 + AFTER) >> down;
             self.stride[c] = stride;
             self.planes[c].clear();
             self.planes[c].resize(if there { stride * lines } else { 0 }, S::default());
@@ -103,9 +106,10 @@ impl<S: Sample> Window<S> {
     /// The last lines become those above the next row.
     fn next(&mut self, shape: Shape) {
         for c in 0..shape.planes {
-            let many = (BEFORE >> shape.halved(c)[1]) * self.stride[c];
-            let last = self.planes[c].len() - many;
-            self.planes[c].copy_within(last.., 0);
+            let down = shape.halved(c)[1];
+            let many = (BEFORE >> down) * self.stride[c];
+            let end = self.planes[c].len() - (AFTER >> down) * self.stride[c];
+            self.planes[c].copy_within(end - many..end, 0);
         }
     }
 }
@@ -161,7 +165,7 @@ impl<S: Sample> Default for Room<S> {
 }
 
 /// Makes a picture. Says whether every block of it could be read.
-pub(super) fn make<S: Sample>(
+pub(super) fn make<S: Rung>(
     frame: &Frame<S, ()>,
     plan: &Plan<S>,
     own: &mut Own<S>,
@@ -345,7 +349,7 @@ struct Spot {
     there: [bool; 2],
 }
 
-impl<'a, S: Sample> Maker<'a, S> {
+impl<'a, S: Rung> Maker<'a, S> {
     fn halved(&self, c: usize) -> [u32; 2] {
         self.shape.halved(c)
     }
@@ -358,9 +362,9 @@ impl<'a, S: Sample> Maker<'a, S> {
     /// The last line of the row, before it is smoothed.
     fn keep_last(&mut self) {
         for c in 0..self.shape.planes {
-            let stride = self.window.stride[c];
-            let last = self.window.planes[c].len() - stride;
-            self.above[c].copy_from_slice(&self.window.planes[c][last..]);
+            let (stride, down) = (self.window.stride[c], self.halved(c)[1]);
+            let last = ((BEFORE + self.side * 4) >> down) * stride - stride;
+            self.above[c].copy_from_slice(&self.window.planes[c][last..last + stride]);
         }
     }
 

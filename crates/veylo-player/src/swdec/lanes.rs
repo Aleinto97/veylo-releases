@@ -146,6 +146,16 @@ impl I16x8 {
     pub fn down<const N: i32>(self) -> Self {
         Self(imp::down::<N>(self.0))
     }
+    /// The same by a number that is not known beforehand.
+    #[inline(always)]
+    pub fn down_by(self, by: u32) -> Self {
+        Self(imp::down_by(self.0, by))
+    }
+    /// The last `N` of this and the first of the other.
+    #[inline(always)]
+    pub fn slide<const N: i32>(self, other: Self) -> Self {
+        Self(imp::slide::<N>(self.0, other.0))
+    }
     /// The same of numbers without a sign.
     #[inline(always)]
     pub fn down_unsigned<const N: i32>(self) -> Self {
@@ -263,6 +273,11 @@ impl U8x16 {
         /// How far they are from each other.
         apart,
         max_8,
+        min_8,
+        /// How much more the first is, nothing where it is less.
+        above_8,
+        /// Those bits that differ.
+        unlike_8,
         /// 255 where there is more than that.
         add_most_8,
         /// All ones where the first is not above the other, zeros elsewhere.
@@ -290,6 +305,11 @@ impl U8x16 {
     #[inline(always)]
     pub fn half(self) -> Self {
         Self(imp::half_8(self.0))
+    }
+    /// Divided by `2^by`, rounded down.
+    #[inline(always)]
+    pub fn down_by(self, by: u32) -> Self {
+        Self(imp::down_by_8(self.0, by))
     }
     /// Those with a sign divided by `2^N`, rounded down.
     #[inline(always)]
@@ -486,6 +506,10 @@ mod imp {
         get_8(v: U8x16) -> [u8; 16] = transmute::<U8x16, [u8; 16]>(v);
         apart(a: U8x16, b: U8x16) -> U8x16 = vabdq_u8(a, b);
         max_8(a: U8x16, b: U8x16) -> U8x16 = vmaxq_u8(a, b);
+        min_8(a: U8x16, b: U8x16) -> U8x16 = vminq_u8(a, b);
+        above_8(a: U8x16, b: U8x16) -> U8x16 = vqsubq_u8(a, b);
+        unlike_8(a: U8x16, b: U8x16) -> U8x16 = veorq_u8(a, b);
+        down_by_8(v: U8x16, by: u32) -> U8x16 = vshlq_u8(v, vdupq_n_s8(-(by as i8)));
         add_most_8(a: U8x16, b: U8x16) -> U8x16 = vqaddq_u8(a, b);
         up_to(a: U8x16, b: U8x16) -> U8x16 = vcleq_u8(a, b);
         and_8(a: U8x16, b: U8x16) -> U8x16 = vandq_u8(a, b);
@@ -530,6 +554,17 @@ mod imp {
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
+        down_by(v: I16x8, by: u32) -> I16x8 = vshlq_s16(v, vdupq_n_s16(-(by as i16)));
+        // (The instruction counts from the first on.)
+        slide<const N>(a: I16x8, b: I16x8) -> I16x8 = match N {
+            1 => vextq_s16::<7>(a, b),
+            2 => vextq_s16::<6>(a, b),
+            3 => vextq_s16::<5>(a, b),
+            4 => vextq_s16::<4>(a, b),
+            5 => vextq_s16::<3>(a, b),
+            6 => vextq_s16::<2>(a, b),
+            _ => vextq_s16::<1>(a, b),
+        };
         down_unsigned<const N>(v: I16x8) -> I16x8 =
             vreinterpretq_s16_u16(vshrq_n_u16::<N>(vreinterpretq_u16_s16(v)));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
@@ -779,6 +814,11 @@ mod imp {
         apart(a: U8x16, b: U8x16) -> U8x16 =
             _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a));
         max_8(a: U8x16, b: U8x16) -> U8x16 = _mm_max_epu8(a, b);
+        min_8(a: U8x16, b: U8x16) -> U8x16 = _mm_min_epu8(a, b);
+        above_8(a: U8x16, b: U8x16) -> U8x16 = _mm_subs_epu8(a, b);
+        unlike_8(a: U8x16, b: U8x16) -> U8x16 = _mm_xor_si128(a, b);
+        down_by_8(v: U8x16, by: u32) -> U8x16 =
+            _mm_and_si128(_mm_srl_epi16(v, _mm_cvtsi32_si128(by as i32)), all_8((255u32 >> by) as u8));
         add_most_8(a: U8x16, b: U8x16) -> U8x16 = _mm_adds_epu8(a, b);
         up_to(a: U8x16, b: U8x16) -> U8x16 =
             _mm_cmpeq_epi8(_mm_subs_epu8(a, b), _mm_setzero_si128());
@@ -832,6 +872,16 @@ mod imp {
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
+        down_by(v: I16x8, by: u32) -> I16x8 = _mm_sra_epi16(v, _mm_cvtsi32_si128(by as i32));
+        slide<const N>(a: I16x8, b: I16x8) -> I16x8 = match N {
+            1 => _mm_or_si128(_mm_srli_si128::<14>(a), _mm_slli_si128::<2>(b)),
+            2 => _mm_or_si128(_mm_srli_si128::<12>(a), _mm_slli_si128::<4>(b)),
+            3 => _mm_or_si128(_mm_srli_si128::<10>(a), _mm_slli_si128::<6>(b)),
+            4 => _mm_or_si128(_mm_srli_si128::<8>(a), _mm_slli_si128::<8>(b)),
+            5 => _mm_or_si128(_mm_srli_si128::<6>(a), _mm_slli_si128::<10>(b)),
+            6 => _mm_or_si128(_mm_srli_si128::<4>(a), _mm_slli_si128::<12>(b)),
+            _ => _mm_or_si128(_mm_srli_si128::<2>(a), _mm_slli_si128::<14>(b)),
+        };
         down_unsigned<const N>(v: I16x8) -> I16x8 = _mm_srli_epi16::<N>(v);
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             _mm_or_si128(_mm_and_si128(which, a), _mm_andnot_si128(which, b));
@@ -1143,6 +1193,11 @@ mod plain {
         get_8(v: U8x16) -> [u8; 16] = v;
         apart(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::abs_diff);
         max_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| if a > b { a } else { b });
+        min_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| if a < b { a } else { b });
+        above_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::saturating_sub);
+        unlike_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| a ^ b);
+        down_by_8(v: U8x16, by: u32) -> U8x16 = v.map(|v| v >> by);
+        down_by(v: I16x8, by: u32) -> I16x8 = v.map(|v| v >> by);
         add_most_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::saturating_add);
         up_to(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| u8::from(a <= b).wrapping_neg());
         and_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| a & b);
@@ -1235,6 +1290,10 @@ mod plain {
         v.map(|v| (v as u16 >> N) as i16)
     }
     #[inline(always)]
+    pub(super) fn slide<const N: i32>(a: I16x8, b: I16x8) -> I16x8 {
+        mix(a, b, std::array::from_fn(|i| i + 8 - N as usize))
+    }
+    #[inline(always)]
     fn nearest(v: i32) -> i16 {
         v.clamp(-32768, 32767) as i16
     }
@@ -1279,6 +1338,10 @@ mod tests {
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
+            assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
+            assert_eq!(va.slide::<1>(vb).get(), plain::slide::<1>(a, b));
+            assert_eq!(va.slide::<4>(vb).get(), plain::slide::<4>(a, b));
+            assert_eq!(va.slide::<7>(vb).get(), plain::slide::<7>(a, b));
             let unsigned = va.down_unsigned::<3>().get();
             assert_eq!(unsigned, plain::down_unsigned::<3>(a));
             assert_eq!(va.bytes(), plain::bytes(a));
@@ -1383,7 +1446,8 @@ mod tests {
                     assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
                 )+};
             }
-            same! { apart max_8 add_most_8 up_to and_8 and_not mix_low_8 mix_high_8 }
+            same! { apart max_8 min_8 above_8 unlike_8 add_most_8 up_to and_8 and_not }
+            same! { mix_low_8 mix_high_8 }
             same! { add_signed sub_signed add_8 sub_8 half_sum }
             assert_eq!(U8x16::all(a[0]).get(), plain::all_8(a[0]));
             let (one, other) = (plain::halves(a), plain::halves(b));
