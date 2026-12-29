@@ -38,14 +38,13 @@ pub(super) fn add(c: &[i16; 16], many: u8, out: &mut [u8], stride: usize) {
         (u64::from(u32::from_le_bytes(*a)) | u64::from(u32::from_le_bytes(*b)) << 32).to_le_bytes()
     };
     let (first, second) = (two(a, b), two(c_, d));
-    let made: [u8; 16];
-    if many < 2 {
+    let made = if many < 2 {
         // (Up and down, one of which is nothing.)
         let more = (i32::from(c[0]) + 4) >> 3;
         let up = U8x16::all(more.clamp(0, 255) as u8);
         let down = U8x16::all((-more).clamp(0, 255) as u8);
         let was = U8x16::halves([&first, &second]);
-        made = was.add_most_8(up).above_8(down).get();
+        was.add_most_8(up).above_8(down)
     } else {
         let row = |i: usize| I16x8::of(*c[i * 4..][..8].first_chunk().expect("eight"));
         let last = I16x8::of([c[12], c[13], c[14], c[15], 0, 0, 0, 0]);
@@ -54,8 +53,9 @@ pub(super) fn add(c: &[i16; 16], many: u8, out: &mut [u8], stride: usize) {
         let [low, high] = turned([a, b, c, d]).map(|v| v.add(I16x8::all(4)).down::<3>());
         let more = |was: &[u8; 8], more: I16x8| I16x8::of_bytes(*was).add_most(more).bytes();
         let (low, high) = (more(&first, low), more(&second, high));
-        made = U8x16::halves([&low, &high]).get();
-    }
+        U8x16::halves([&low, &high])
+    };
+    let made = made.get();
     let made = made.as_chunks::<4>().0;
     (*a, *b, *c_, *d) = (made[0], made[1], made[2], made[3]);
 }

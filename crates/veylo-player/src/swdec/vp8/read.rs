@@ -339,18 +339,11 @@ fn split(bits: &mut Bools, odds: &Odds, square: &mut Square, around: &Around, be
 
 /// The coefficients of a square: 16 blocks of 4 x 4 of luma, four of either chroma, and what the first ones
 /// of luma are made of.
+#[derive(Default)]
 pub(super) struct Coefficients {
     pub all: [[i16; 16]; 25],
     /// How many of each may be something, the first ones first, of those that have any.
     pub many: [u8; 25],
-}
-impl Default for Coefficients {
-    fn default() -> Self {
-        Self {
-            all: [[0; 16]; 25],
-            many: [0; 25],
-        }
-    }
 }
 /// Which blocks beside a square had some: four of luma, two of either chroma, and the first ones.
 pub(super) type Beside = [u8; 9];
