@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
 use super::contexts::{fresh, Contexts, CONTEXTS};
+use super::edges::Edges;
 use super::edges::Smooth;
 use super::inter::{Made, Weight, Work};
-use super::motion::{Lists, Motion, Notes};
+use super::motion::{Lists, Moves, Notes};
 use super::offsets::Offsets;
 use super::transform::{Block, Wide};
 use super::tree::Unit;
@@ -348,6 +349,33 @@ pub(super) struct Ctb {
     pub plain: bool,
 }
 
+/// Fills a block of `wide` x `high` places of a plane, whose lines lie `stride` apart: `plane` begins
+/// with its first one.
+#[inline(always)]
+pub(super) fn fill<T: Copy>(plane: &mut [T], stride: usize, (wide, high): (usize, usize), v: T) {
+    /// With a width known beforehand a line is one or two instructions.
+    #[inline(always)]
+    fn lines<T: Copy, const W: usize>(plane: &mut [T], stride: usize, high: usize, v: T) {
+        for line in plane.chunks_mut(stride).take(high) {
+            if let Some(line) = line.first_chunk_mut::<W>() {
+                *line = [v; W];
+            }
+        }
+    }
+    match wide {
+        1 => lines::<T, 1>(plane, stride, high, v),
+        2 => lines::<T, 2>(plane, stride, high, v),
+        4 => lines::<T, 4>(plane, stride, high, v),
+        8 => lines::<T, 8>(plane, stride, high, v),
+        16 => lines::<T, 16>(plane, stride, high, v),
+        _ => {
+            for line in plane.chunks_mut(stride).take(high) {
+                line[..wide].fill(v);
+            }
+        }
+    }
+}
+
 /// What of the neighbours of a coding tree block may be looked at: those of its slice and tile.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Near {
@@ -365,10 +393,12 @@ pub(super) struct Own<K: Kind> {
     pub before: Band<K::S>,
     /// Those lowest lines, for the row to come.
     below: Band<K::S>,
-    /// How the blocks of 4 x 4 of the row move, after those of the lowest line above.
-    pub motion: Vec<Motion>,
-    /// What the filter asks about them ([`super::edges`]), in the same places.
+    pub moves: Moves,
+    /// What the filter asks about the blocks of 4 x 4 of the row, after those of the lowest line
+    /// above ([`super::tree::mark`]).
     pub marks: Vec<u8>,
+    /// Where the filter has something to do.
+    pub edges: Edges,
     /// The modes of their prediction.
     pub modes: Vec<u8>,
     /// The blocks of 8 x 8 of the row, after those of the lowest line above.
@@ -389,8 +419,9 @@ impl<K: Kind> Default for Own<K> {
             now: Default::default(),
             before: Default::default(),
             below: Default::default(),
-            motion: Vec::new(),
+            moves: Moves::default(),
             marks: Vec::new(),
+            edges: Edges::default(),
             modes: Vec::new(),
             units: Vec::new(),
             ctbs: Vec::new(),
@@ -495,8 +526,8 @@ impl<'a, K: Kind> Maker<'a, K> {
             room.clear();
             room.resize(long, 0);
         }
-        own.motion.clear();
-        own.motion.resize(of4, Motion::NONE);
+        own.moves.clear(of4);
+        own.edges.clear(columns, ctb);
         own.units.clear();
         own.units.resize(w4 / 2 * (side / 8 + 1), Unit::default());
         own.ctbs.clear();
@@ -793,11 +824,11 @@ impl<'a, K: Kind> Maker<'a, K> {
         }
         // What the row below asks of this one lies in its lowest blocks.
         let (w4, h4) = (self.w4, side / 4);
-        own.motion.copy_within(h4 * w4.., 0);
         own.marks.copy_within(h4 * w4.., 0);
         own.marks[w4..].fill(0);
+        own.edges.clear(self.columns, self.ctb);
         if !self.all_still {
-            own.motion[w4..].fill(Motion::NONE);
+            own.moves.next_row(h4 * w4, w4);
         }
         own.units.copy_within(h4 / 2 * self.w8.., 0);
     }
@@ -859,11 +890,13 @@ impl<'a, K: Kind> Maker<'a, K> {
         for y in 0..side4 {
             let row = (y + 1) * self.w4 + x4..(y + 1) * self.w4 + x4 + side4;
             self.own.marks[row.clone()].fill(0);
-            self.own.motion[row].fill(Motion::NONE);
+            self.own.moves.cells[row].fill(0);
         }
         for y in 0..side4 / 2 {
             let row = (y + 1) * self.w8 + x8;
             self.own.units[row..row + side4 / 2].fill(Unit::default());
         }
+        let column = self.at % self.columns;
+        self.own.edges.clear_block(column, self.columns, self.ctb);
     }
 }

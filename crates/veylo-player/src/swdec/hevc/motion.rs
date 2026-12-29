@@ -26,8 +26,97 @@ impl Motion {
         refs: [-1; 2],
         seats: [NOBODY; 2],
     };
-    pub fn is_none(&self) -> bool {
+    fn is_none(&self) -> bool {
         self.refs == [-1; 2]
+    }
+    /// Whether another one is so different that the edge between two such blocks shows.
+    fn is_apart(&self, other: &Self) -> bool {
+        let (p, q) = (self, other);
+        if p == q {
+            return false;
+        }
+        let far = |a: [i16; 2], b: [i16; 2]| {
+            let by = |i: usize| (i32::from(a[i]) - i32::from(b[i])).abs() >= 4;
+            by(0) | by(1)
+        };
+        let two = |m: &Motion| m.refs[0] >= 0 && m.refs[1] >= 0;
+        match (two(p), two(q)) {
+            (true, true) => {
+                let straight =
+                    p.seats == q.seats && !far(p.far[0], q.far[0]) && !far(p.far[1], q.far[1]);
+                let crossed = p.seats[0] == q.seats[1]
+                    && p.seats[1] == q.seats[0]
+                    && !far(p.far[0], q.far[1])
+                    && !far(p.far[1], q.far[0]);
+                !straight && !crossed
+            }
+            (false, false) => {
+                let [a, b] = [p, q].map(|m| usize::from(m.refs[0] < 0));
+                p.seats[a] != q.seats[b] || far(p.far[a], q.far[b])
+            }
+            _ => true,
+        }
+    }
+}
+
+/// How the blocks of 4 x 4 of a row move, after those of the lowest line above it. Most blocks are
+/// larger than that, so each of these names an entry of a list.
+#[derive(Default)]
+pub(super) struct Moves {
+    /// The first entry is for those that do not move at all.
+    pub cells: Vec<u16>,
+    list: Vec<Motion>,
+    /// The list of the row before, for its room.
+    old: Vec<Motion>,
+}
+impl Moves {
+    /// Nothing moves in any of so many blocks.
+    pub fn clear(&mut self, blocks: usize) {
+        self.cells.clear();
+        self.cells.resize(blocks, 0);
+        self.list.clear();
+        self.list.push(Motion::NONE);
+    }
+    /// Adds a motion, and says which entry it is.
+    pub fn add(&mut self, motion: Motion) -> u16 {
+        // (Even a row 16384 samples wide has half as many blocks at most.)
+        let Ok(entry) = u16::try_from(self.list.len()) else {
+            return 0;
+        };
+        self.list.push(motion);
+        entry
+    }
+    #[inline(always)]
+    pub fn get(&self, block: usize) -> Option<&Motion> {
+        let entry = usize::from(*self.cells.get(block)?);
+        if entry == 0 {
+            return None;
+        }
+        self.list.get(entry)
+    }
+    /// Whether two blocks move so differently that their edge shows.
+    #[inline(always)]
+    pub fn apart(&self, p: usize, q: usize) -> bool {
+        let [p, q] = [p, q].map(|block| usize::from(self.cells[block]));
+        p != q && self.list[p].is_apart(&self.list[q])
+    }
+    /// The next row begins: of this one, only the `wide` blocks from `from` on are still asked for.
+    pub fn next_row(&mut self, from: usize, wide: usize) {
+        std::mem::swap(&mut self.list, &mut self.old);
+        self.list.clear();
+        self.list.push(Motion::NONE);
+        let (mut last, mut entry) = (0, 0);
+        for i in 0..wide {
+            let old = self.cells[from + i];
+            if old != last {
+                (last, entry) = (old, 0);
+                if old != 0 {
+                    entry = self.add(self.old[usize::from(old)]);
+                }
+            }
+            self.cells[i] = entry;
+        }
+        self.cells[wide..].fill(0);
     }
 }
 
@@ -104,7 +193,7 @@ impl<K: Kind> Maker<'_, K> {
     fn motion_at(&self, x: i32, y: i32) -> Option<&Motion> {
         let row = ((y - self.y0) >> 2) + 1;
         let at = row as usize * self.w4 + (x >> 2) as usize;
-        self.own.motion.get(at).filter(|m| !m.is_none())
+        self.own.moves.get(at)
     }
     /// The same for a neighbour of a part of the coding block at hand, which may be another part of
     /// it (6.4.2).
@@ -387,10 +476,9 @@ impl<K: Kind> Maker<'_, K> {
         let mut notes = vec![Moved::NONE; lines * self.w16].into_boxed_slice();
         for (i, note) in notes.iter_mut().enumerate() {
             let (x, line) = (i % self.w16, i / self.w16);
-            let m = &self.own.motion[(line * 4 + 1) * self.w4 + x * 4];
-            if m.is_none() {
+            let Some(m) = self.own.moves.get((line * 4 + 1) * self.w4 + x * 4) else {
                 continue;
-            }
+            };
             let ctb = self.columns * self.row + (x << 4 >> self.ctb);
             let Some(slice) = self.slice_of(ctb) else {
                 continue;

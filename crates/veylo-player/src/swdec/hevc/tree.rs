@@ -7,7 +7,7 @@ use super::inter::{From, Keep, Mix, Put, To, Weight};
 use super::intra::{complete, predict, Around, Manner, There};
 use super::motion::{Motion, Part};
 use super::offsets::Offsets;
-use super::picture::{Damaged, Done, Kind, Maker};
+use super::picture::{fill, Damaged, Done, Kind, Maker};
 use super::tables::{chroma_qp, MODE_422, ORDER};
 use crate::bitstream::cabac::Cabac;
 
@@ -25,16 +25,10 @@ pub(super) struct Unit {
 
 /// What the filter of the edges asks about a block of 4 x 4.
 pub(super) mod mark {
-    /// A transform begins at its left side, or a part taken from somewhere else.
-    pub const LEFT: u8 = 1;
-    pub const LEFT_PART: u8 = 2;
-    /// And at its top.
-    pub const TOP: u8 = 4;
-    pub const TOP_PART: u8 = 8;
     /// Its transform has coefficients.
-    pub const FILLED: u8 = 16;
+    pub const FILLED: u8 = 1;
     /// It is made from its own picture.
-    pub const STILL: u8 = 32;
+    pub const STILL: u8 = 2;
 }
 
 /// The coding unit at hand.
@@ -335,15 +329,11 @@ impl<K: Kind> Maker<'_, K> {
         let across = (size >> 3) as usize;
         if plain {
             self.own.ctbs[self.at].plain = true;
-            for y in (y..y + size).step_by(8) {
-                let at = (y >> 3) as usize * self.w8 + (x >> 3) as usize;
-                self.own.plain[at..at + across].fill(true);
-            }
+            let at = (y >> 3) as usize * self.w8 + (x >> 3) as usize;
+            fill(&mut self.own.plain[at..], self.w8, (across, across), true);
         }
-        for y in (y..y + size).step_by(8) {
-            let at = self.at8(x, y);
-            self.own.units[at..at + across].fill(unit);
-        }
+        let at = self.at8(x, y);
+        fill(&mut self.own.units[at..], self.w8, (across, across), unit);
         self.reader.last_qp = qp;
         Ok(())
     }
@@ -434,23 +424,11 @@ impl<K: Kind> Maker<'_, K> {
         } else {
             self.read_motion(&p)?
         };
-        let across = (wide >> 2) as usize;
-        for y in (y..y + high).step_by(4) {
-            let at = self.at4(x, y);
-            self.own.motion[at..at + across].fill(motion);
-        }
-        if x != self.cu.x && x & 7 == 0 {
-            for y in (y..y + high).step_by(4) {
-                let at = self.at4(x, y);
-                self.own.marks[at] |= mark::LEFT_PART;
-            }
-        }
-        if y != self.cu.y && y & 7 == 0 {
-            let at = self.at4(x, y);
-            for m in &mut self.own.marks[at..at + across] {
-                *m |= mark::TOP_PART;
-            }
-        }
+        let entry = self.own.moves.add(motion);
+        let (at, size) = (self.at4(x, y), ((wide >> 2) as usize, (high >> 2) as usize));
+        fill(&mut self.own.moves.cells[at..], self.w4, size, entry);
+        let sides = [x != self.cu.x, y != self.cu.y];
+        self.mark_edges((x, y), (wide, high), sides, 1);
         self.take(&p, &motion);
         Ok(merged)
     }
@@ -627,10 +605,8 @@ impl<K: Kind> Maker<'_, K> {
     // -- blocks made from their own picture ------------------------------------------------------
 
     fn set_modes(&mut self, x: i32, y: i32, size: i32, mode: u8) {
-        for y in (y..y + size).step_by(4) {
-            let at = self.at4(x, y);
-            self.own.modes[at..at + (size >> 2) as usize].fill(mode);
-        }
+        let (at, across) = (self.at4(x, y), (size >> 2) as usize);
+        fill(&mut self.own.modes[at..], self.w4, (across, across), mode);
     }
     /// The mode of a neighbour, or that of one that says nothing.
     fn mode_at(&self, there: bool, at: usize) -> u8 {
@@ -643,10 +619,13 @@ impl<K: Kind> Maker<'_, K> {
         let parted = self.cu.parts != (1, 1);
         let (count, part) = if parted { (4, size >> 1) } else { (1, size) };
         // (Those of the block itself are found by their marks as well.)
-        for y in (y..y + size).step_by(4) {
-            let at = self.at4(x, y);
-            self.own.marks[at..at + (size >> 2) as usize].fill(mark::STILL);
-        }
+        let (at, across) = (self.at4(x, y), (size >> 2) as usize);
+        fill(
+            &mut self.own.marks[at..],
+            self.w4,
+            (across, across),
+            mark::STILL,
+        );
         let inside = (1 << self.ctb) - 1;
         let mut likely = [false; 4];
         for l in &mut likely[..count] {
@@ -723,10 +702,13 @@ impl<K: Kind> Maker<'_, K> {
 
     /// Samples that stand in the stream as they are.
     fn raw_samples(&mut self, x: i32, y: i32, size: i32) -> Done {
-        for y in (y..y + size).step_by(4) {
-            let at = self.at4(x, y);
-            self.own.marks[at..at + (size >> 2) as usize].fill(mark::STILL);
-        }
+        let (at, across) = (self.at4(x, y), (size >> 2) as usize);
+        fill(
+            &mut self.own.marks[at..],
+            self.w4,
+            (across, across),
+            mark::STILL,
+        );
         let data = self.reader.cabac.data();
         let start = self.reader.cabac.byte_pos();
         let given = [
@@ -884,28 +866,34 @@ impl<K: Kind> Maker<'_, K> {
 
     // -- transforms ------------------------------------------------------------------------------
 
-    /// Marks the edges of a transform of luma, for the filter.
+    /// Marks a transform of luma, for the filter: its edges, and whether it has coefficients.
     fn mark_transform(&mut self, x: i32, y: i32, size: i32, filled: bool) {
-        let across = (size >> 2) as usize;
-        if x & 7 == 0 && (x != self.x0 || self.edges[0]) {
-            for y in (y..y + size).step_by(4) {
-                let at = self.at4(x, y);
-                self.own.marks[at] |= mark::LEFT;
-            }
-        }
-        if y & 7 == 0 && (y != self.y0 || self.edges[1]) {
-            let at = self.at4(x, y);
-            for m in &mut self.own.marks[at..at + across] {
-                *m |= mark::TOP;
-            }
-        }
+        let sides = [x != self.x0 || self.edges[0], y != self.y0 || self.edges[1]];
+        self.mark_edges((x, y), (size, size), sides, 0);
         if filled {
-            for y in (y..y + size).step_by(4) {
-                let at = self.at4(x, y);
-                for m in &mut self.own.marks[at..at + across] {
-                    *m |= mark::FILLED;
-                }
-            }
+            let mark = if self.cu.still { mark::STILL } else { 0 } | mark::FILLED;
+            let (at, across) = (self.at4(x, y), (size >> 2) as usize);
+            fill(&mut self.own.marks[at..], self.w4, (across, across), mark);
+        }
+    }
+    /// Marks the left side of a block and its top, if they are to be smoothed: as the edges of a
+    /// transform (`kind` 0) or of a part (1).
+    #[inline(always)]
+    fn mark_edges(
+        &mut self,
+        (x, y): (i32, i32),
+        (wide, high): (i32, i32),
+        sides: [bool; 2],
+        kind: usize,
+    ) {
+        let bits = |size: i32, from: i32| (((1u32 << (size >> 2)) - 1) << (from >> 2)) as u16;
+        let (dx, dy) = (x - self.x0, y - self.y0);
+        if x & 7 == 0 && sides[0] {
+            self.own.edges.upright[(x >> 3) as usize][kind] |= bits(high, dy);
+        }
+        if y & 7 == 0 && sides[1] {
+            let at = (dy >> 3) as usize * self.columns + (x >> self.ctb) as usize;
+            self.own.edges.level[at][kind] |= bits(wide, dx);
         }
     }
 

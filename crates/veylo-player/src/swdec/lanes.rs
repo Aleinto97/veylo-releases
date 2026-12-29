@@ -56,7 +56,6 @@ impl I16x8 {
         /// All ones where the first is less than the other, zeros elsewhere.
         less,
         and,
-        or,
         /// The lower halves mixed, one by one, and the upper ones.
         mix_low,
         mix_high,
@@ -88,6 +87,21 @@ impl I16x8 {
     #[inline(always)]
     pub fn within(self, low: Self, high: Self) -> Self {
         self.max(low).min(high)
+    }
+    /// The first of every four in the place of all four.
+    #[inline(always)]
+    pub fn first_of_four(self) -> Self {
+        Self(imp::first_of_four(self.0))
+    }
+    /// Every four of them the other way round.
+    #[inline(always)]
+    pub fn turned_in_four(self) -> Self {
+        Self(imp::turned_in_four(self.0))
+    }
+    /// Whether any of them is not zero.
+    #[inline(always)]
+    pub fn any(self) -> bool {
+        imp::any(self.0)
     }
     /// Where `self` is all ones the first, elsewhere the other.
     #[inline(always)]
@@ -210,7 +224,6 @@ mod imp {
         max(a: I16x8, b: I16x8) -> I16x8 = vmaxq_s16(a, b);
         less(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcltq_s16(a, b));
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
-        or(a: I16x8, b: I16x8) -> I16x8 = vorrq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
         down_by(v: I16x8, by: u32) -> I16x8 = vshlq_s16(v, vdupq_n_s16(-(by as i16)));
@@ -226,6 +239,15 @@ mod imp {
             transmute::<int64x2_t, I16x8>(vzip1q_s64(transmute::<I16x8, int64x2_t>(a), transmute::<I16x8, int64x2_t>(b)));
         mix_high_4(a: I16x8, b: I16x8) -> I16x8 =
             transmute::<int64x2_t, I16x8>(vzip2q_s64(transmute::<I16x8, int64x2_t>(a), transmute::<I16x8, int64x2_t>(b)));
+        first_of_four(v: I16x8) -> I16x8 = {
+            let twice = transmute::<I16x8, int32x4_t>(vtrn1q_s16(v, v));
+            transmute::<int32x4_t, I16x8>(vtrn1q_s32(twice, twice))
+        };
+        turned_in_four(v: I16x8) -> I16x8 = vrev64q_s16(v);
+        any(v: I16x8) -> bool = {
+            let halves = transmute::<I16x8, uint64x2_t>(v);
+            vgetq_lane_u64::<0>(halves) | vgetq_lane_u64::<1>(halves) != 0
+        };
         products(a: I16x8, b: I16x8, by: [i16; 2]) -> [I32x4; 2] = [
             vmlal_n_s16(vmull_n_s16(vget_low_s16(a), by[0]), vget_low_s16(b), by[1]),
             vmlal_high_n_s16(vmull_high_n_s16(a, by[0]), b, by[1]),
@@ -287,7 +309,6 @@ mod imp {
         max(a: I16x8, b: I16x8) -> I16x8 = _mm_max_epi16(a, b);
         less(a: I16x8, b: I16x8) -> I16x8 = _mm_cmplt_epi16(a, b);
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
-        or(a: I16x8, b: I16x8) -> I16x8 = _mm_or_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
         down_by(v: I16x8, by: u32) -> I16x8 = _mm_sra_epi16(v, _mm_cvtsi32_si128(by as i32));
@@ -299,6 +320,10 @@ mod imp {
         mix_high_2(a: I16x8, b: I16x8) -> I16x8 = _mm_unpackhi_epi32(a, b);
         mix_low_4(a: I16x8, b: I16x8) -> I16x8 = _mm_unpacklo_epi64(a, b);
         mix_high_4(a: I16x8, b: I16x8) -> I16x8 = _mm_unpackhi_epi64(a, b);
+        first_of_four(v: I16x8) -> I16x8 = _mm_shufflehi_epi16::<0>(_mm_shufflelo_epi16::<0>(v));
+        turned_in_four(v: I16x8) -> I16x8 =
+            _mm_shufflehi_epi16::<0b00_01_10_11>(_mm_shufflelo_epi16::<0b00_01_10_11>(v));
+        any(v: I16x8) -> bool = _mm_movemask_epi8(_mm_cmpeq_epi16(v, _mm_setzero_si128())) != 0xffff;
         products(a: I16x8, b: I16x8, by: [i16; 2]) -> [I32x4; 2] = {
             let by = _mm_set1_epi32(i32::from(by[1]) << 16 | i32::from(by[0] as u16));
             [
@@ -405,12 +430,15 @@ mod plain {
         max(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a > b { a } else { b });
         less(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| -i16::from(a < b));
         and(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a & b);
-        or(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a | b);
         abs(v: I16x8) -> I16x8 = v.map(i16::wrapping_abs);
         down_by(v: I16x8, by: u32) -> I16x8 = v.map(|v| v >> by);
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 = {
             let (a, b) = (and(which, a), each(which, b, |w, b| !w & b));
-            or(a, b)
+            let mut out = [0; 8];
+            for i in 0..8 {
+                out[i] = a[i] | b[i];
+            }
+            out
         };
         mix_low(a: I16x8, b: I16x8) -> I16x8 = mix(a, b, [0, 8, 1, 9, 2, 10, 3, 11]);
         mix_high(a: I16x8, b: I16x8) -> I16x8 = mix(a, b, [4, 12, 5, 13, 6, 14, 7, 15]);
@@ -418,6 +446,9 @@ mod plain {
         mix_high_2(a: I16x8, b: I16x8) -> I16x8 = mix(a, b, [4, 5, 12, 13, 6, 7, 14, 15]);
         mix_low_4(a: I16x8, b: I16x8) -> I16x8 = mix(a, b, [0, 1, 2, 3, 8, 9, 10, 11]);
         mix_high_4(a: I16x8, b: I16x8) -> I16x8 = mix(a, b, [4, 5, 6, 7, 12, 13, 14, 15]);
+        first_of_four(v: I16x8) -> I16x8 = [v[0], v[0], v[0], v[0], v[4], v[4], v[4], v[4]];
+        turned_in_four(v: I16x8) -> I16x8 = [v[3], v[2], v[1], v[0], v[7], v[6], v[5], v[4]];
+        any(v: I16x8) -> bool = v.iter().fold(0, |any, v| any | v) != 0;
         products(a: I16x8, b: I16x8, by: [i16; 2]) -> [I32x4; 2] = [0, 4].map(|from| {
             let mut out = [0; 4];
             for i in 0..4 {
@@ -504,9 +535,16 @@ mod tests {
                     assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
                 )+};
             }
-            same! { add sub add_most mul min max less and or }
+            same! { add sub add_most mul min max less and }
             same! { mix_low mix_high mix_low_2 mix_high_2 mix_low_4 mix_high_4 }
             assert_eq!(va.abs().get(), plain::abs(a));
+            assert_eq!(va.first_of_four().get(), plain::first_of_four(a));
+            assert_eq!(va.turned_in_four().get(), plain::turned_in_four(a));
+            assert!(va.any() && plain::any(a));
+            let mut one = [0; 8];
+            assert!(!I16x8::of(one).any() && !plain::any(one));
+            one[a[0] as usize % 8] = b[0];
+            assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
             assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.bytes(), plain::bytes(a));

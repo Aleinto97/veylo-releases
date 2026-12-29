@@ -3,42 +3,50 @@
 
 use super::super::bands::Sample;
 use super::super::lanes::{turned, I16x8};
-use super::motion::Motion;
 use super::picture::{Kind, Maker, Slice};
 use super::tables::{chroma_qp, BETA, TC};
 use super::tree::mark;
 use crate::bitstream::hevc::{Pps, SliceSegmentHeader, Sps};
 
 /// How a slice wants its edges.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Smooth {
     /// Not at all.
     pub off: bool,
-    /// What is added to the quantisers that say how much.
-    beta: i32,
+    /// For each quantiser, from [`LOWEST`] on: how flat a stretch of an edge of luma must be, and how
+    /// far its samples may be moved where its strength is 0, 1 and 2.
+    luma: Box<[[i32; 4]]>,
+    /// What is added to the quantiser that says how far samples of chroma may be moved.
     tc: i32,
-    /// And to that of either plane of chroma.
+    /// And to that of either plane.
     chroma: [i32; 2],
     /// Chroma has half the lines and columns, and so a scale of its own.
     halved: bool,
 }
+/// The lowest quantiser there is, with 16 bits to a sample.
+const LOWEST: i32 = -48;
 impl Smooth {
     pub fn new(header: &SliceSegmentHeader, pps: &Pps, sps: &Sps) -> Self {
+        // (A stream that is right has no others; a damaged one may have any.)
+        let beta = header.slice_beta_offset_div2.clamp(-6, 6) * 2;
+        let tc = header.slice_tc_offset_div2.clamp(-6, 6) * 2;
+        let deeper = sps.bit_depth_luma() - 8;
+        let row = |qp: i32| {
+            let tc = |more: i32| i32::from(TC[(qp + more + tc).clamp(0, 53) as usize]) << deeper;
+            let beta = BETA[(qp + beta).clamp(0, 51) as usize];
+            [i32::from(beta) << deeper, 0, tc(0), tc(2)]
+        };
         Self {
             off: header.slice_deblocking_filter_disabled_flag,
-            // (A stream that is right has no others; a damaged one may have any.)
-            beta: header.slice_beta_offset_div2.clamp(-6, 6) * 2,
-            tc: header.slice_tc_offset_div2.clamp(-6, 6) * 2,
+            luma: (LOWEST..=51).map(row).collect(),
+            tc,
             chroma: [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset],
             halved: sps.chroma_array_type() == 1,
         }
     }
-    /// How flat a stretch of an edge of luma must be, and how far its samples may be moved.
     #[inline(always)]
-    fn luma(&self, qp: i32, strength: i32, depth: u32) -> (i32, i32) {
-        let beta = BETA[(qp + self.beta).clamp(0, 51) as usize];
-        let tc = TC[(qp + 2 * (strength - 1) + self.tc).clamp(0, 53) as usize];
-        (i32::from(beta) << (depth - 8), i32::from(tc) << (depth - 8))
+    fn luma(&self, qp: i32) -> &[i32; 4] {
+        &self.luma[(qp - LOWEST).clamp(0, 51 - LOWEST) as usize]
     }
     fn chroma(&self, qp: i32, plane: usize, depth: u32) -> i32 {
         let qp = qp + self.chroma[plane];
@@ -52,52 +60,45 @@ impl Smooth {
     }
 }
 
-/// Whether two blocks move so differently that their edge shows.
-fn apart(p: &Motion, q: &Motion) -> bool {
-    if p == q {
-        return false;
+/// Where blocks of a row begin whose edges may have to be smoothed: a bit for each 4 samples along
+/// an edge, first for the edges of transforms, then for those of parts taken from elsewhere.
+#[derive(Default)]
+pub(super) struct Edges {
+    /// The upright ones, by column of 8 samples: the bits go down the row.
+    pub upright: Vec<[u16; 2]>,
+    /// Those between lines, by line of 8 samples and coding tree block: the bits go across it.
+    pub level: Vec<[u16; 2]>,
+}
+impl Edges {
+    /// None yet in a row of so many coding tree blocks of `2^ctb` samples.
+    pub fn clear(&mut self, columns: usize, ctb: u32) {
+        for edges in [&mut self.upright, &mut self.level] {
+            edges.clear();
+            edges.resize(columns << (ctb - 3), [0; 2]);
+        }
     }
-    let far = |a: [i16; 2], b: [i16; 2]| {
-        let by = |i: usize| (i32::from(a[i]) - i32::from(b[i])).abs() >= 4;
-        by(0) | by(1)
-    };
-    let two = |m: &Motion| m.refs[0] >= 0 && m.refs[1] >= 0;
-    match (two(p), two(q)) {
-        (true, true) => {
-            let straight =
-                p.seats == q.seats && !far(p.far[0], q.far[0]) && !far(p.far[1], q.far[1]);
-            let crossed = p.seats[0] == q.seats[1]
-                && p.seats[1] == q.seats[0]
-                && !far(p.far[0], q.far[1])
-                && !far(p.far[1], q.far[0]);
-            !straight && !crossed
+    /// None in one of the blocks.
+    pub fn clear_block(&mut self, column: usize, columns: usize, ctb: u32) {
+        for i in 0..1 << (ctb - 3) {
+            self.upright[(column << (ctb - 3)) + i] = [0; 2];
+            self.level[i * columns + column] = [0; 2];
         }
-        (false, false) => {
-            let [a, b] = [p, q].map(|m| usize::from(m.refs[0] < 0));
-            p.seats[a] != q.seats[b] || far(p.far[a], q.far[b])
-        }
-        _ => true,
     }
 }
 
-/// What two stretches of an edge, of four samples each, are smoothed with.
-#[derive(Clone, Copy, Debug, Default)]
+/// How an edge of eight samples is smoothed, which are two stretches.
+#[derive(Clone, Copy, Debug)]
 struct Two {
-    beta: [i32; 2],
+    /// How flat it must be for that, and how far a sample of either stretch may be moved.
+    beta: i32,
     tc: [i32; 2],
     /// The samples before the edge are to stay as they are, and those behind it.
     keep: [bool; 2],
-}
-impl Two {
-    fn nothing(&self) -> bool {
-        self.beta == [0; 2] && self.tc == [0; 2]
-    }
 }
 
 impl<K: Kind> Maker<'_, K> {
     /// The row at hand, and the lowest lines of the one above.
     pub fn smooth_row(&mut self) {
-        let side = 1usize << self.ctb;
         let some = |maker: &Self| {
             let slices = &maker.plan.slices;
             slices.iter().any(|slice| !slice.smooth.off)
@@ -105,59 +106,62 @@ impl<K: Kind> Maker<'_, K> {
         if !some(self) {
             return;
         }
-        // (The last row of a picture may have fewer lines.)
-        let lines = side.min(self.high as usize - self.y0 as usize);
         for upright in [true, false] {
             for x in 0..self.columns {
                 let at = self.row * self.columns + x;
                 let Some(slice) = self.slice_of(at).filter(|slice| !slice.smooth.off) else {
                     continue;
                 };
-                self.smooth_block(slice, x, lines, upright);
+                self.smooth_block(slice, x, upright);
             }
         }
     }
 
     /// The edges of one kind of a coding tree block.
-    fn smooth_block(&mut self, slice: &Slice<K>, x: usize, lines: usize, upright: bool) {
-        let side = 1usize << self.ctb;
-        let wide = side.min(self.wide as usize - (x << self.ctb));
-        let (w4, first) = (self.w4, (x << self.ctb) >> 2);
-        let any = match upright {
-            true => mark::LEFT | mark::LEFT_PART,
-            false => mark::TOP | mark::TOP_PART,
-        };
-        // An edge lies at every second block of 4 x 4 at most; two blocks of it at a time.
-        let (across, down) = (wide / 4, lines / 4);
-        for (i, k) in (0..down / 2).flat_map(|i| (0..across / 2).map(move |k| (i, k))) {
-            let (y4, x4) = (i * 2, k * 2);
-            let at = (y4 + 1) * w4 + first + x4;
-            // The other block along the edge, and what lies before it.
-            let (along, back) = if upright { (w4, 1) } else { (1, w4) };
-            let marks = &self.own.marks;
-            if (marks[at] | marks[at + along]) & any == 0 {
-                continue;
+    fn smooth_block(&mut self, slice: &Slice<K>, x: usize, upright: bool) {
+        let eights = 1usize << (self.ctb - 3);
+        let x4 = x * eights * 2;
+        // The other block along an edge, and what lies before it.
+        let (along, back) = if upright { (self.w4, 1) } else { (1, self.w4) };
+        for i in 0..eights {
+            let edges = &self.own.edges;
+            let [transforms, parts] = match upright {
+                true => edges.upright[x * eights + i],
+                false => edges.level[i * self.columns + x],
+            };
+            // Two stretches at a time, which lie in one block of 8 x 8 on either side.
+            let mut left = transforms | parts;
+            while left != 0 {
+                let first = left.trailing_zeros() & !1;
+                let of = |edges: u16| [edges >> first & 1 != 0, edges >> first & 2 != 0];
+                let (some, transforms) = (of(left), of(transforms));
+                left &= !(3 << first);
+                let at = match upright {
+                    true => (x4 + 2 * i, first as usize),
+                    false => (x4 + first as usize, 2 * i),
+                };
+                let q = (at.1 + 1) * self.w4 + at.0;
+                let strengths = [0, 1].map(|i| match some[i] {
+                    true => self.strength(q + i * along, back, transforms[i]),
+                    false => 0,
+                });
+                if strengths != [0; 2] {
+                    self.smooth_two(slice, at, strengths, upright);
+                }
             }
-            let strengths = [at, at + along].map(|at| self.strength(at, at - back, any));
-            if strengths == [0; 2] {
-                continue;
-            }
-            self.smooth_two(slice, (first + x4, y4), strengths, upright);
         }
     }
     /// How strongly the edge before a block of 4 x 4 is smoothed: 0 not at all, 2 the most.
     #[inline(always)]
-    fn strength(&self, q: usize, p: usize, any: u8) -> i32 {
-        let marks = &self.own.marks;
-        let (edge, both) = (marks[q] & any, marks[q] | marks[p]);
-        if edge == 0 {
-            0
-        } else if both & mark::STILL != 0 {
+    fn strength(&self, q: usize, back: usize, transform: bool) -> usize {
+        let p = q - back;
+        let both = self.own.marks[q] | self.own.marks[p];
+        if both & mark::STILL != 0 {
             2
-        } else if edge & (mark::LEFT | mark::TOP) != 0 && both & mark::FILLED != 0 {
+        } else if transform & (both & mark::FILLED != 0) {
             1
         } else {
-            i32::from(apart(&self.own.motion[p], &self.own.motion[q]))
+            usize::from(self.own.moves.apart(p, q))
         }
     }
 
@@ -166,10 +170,9 @@ impl<K: Kind> Maker<'_, K> {
         &mut self,
         slice: &Slice<K>,
         (x4, y4): (usize, usize),
-        strengths: [i32; 2],
+        strengths: [usize; 2],
         upright: bool,
     ) {
-        // Both lie in one block of 8 x 8, on either side.
         let q = (y4 / 2 + 1) * self.w8 + x4 / 2;
         let p = q - if upright { 1 } else { self.w8 };
         let (p, q) = (self.own.units[p], self.own.units[q]);
@@ -178,16 +181,13 @@ impl<K: Kind> Maker<'_, K> {
         if keep == [true; 2] {
             return;
         }
-        let mut two = Two {
+        let row = slice.smooth.luma(qp);
+        let two = Two {
+            beta: row[0],
+            tc: strengths.map(|strength| row[1 + strength]),
             keep,
-            ..Two::default()
         };
-        for i in 0..2 {
-            if strengths[i] > 0 {
-                (two.beta[i], two.tc[i]) = slice.smooth.luma(qp, strengths[i], self.depth[0]);
-            }
-        }
-        if !two.nothing() {
+        if two.tc != [0; 2] {
             let (top, small) = (self.top[0], self.depth[0] <= 10);
             let mut cut = self.cut(0, (x4 * 4, y4 * 4), upright);
             if small {
@@ -378,54 +378,39 @@ impl<S: Sample> Cut<'_, S> {
 }
 
 /// `v`: the lines from p3 to q3, eight places of each, which are two stretches (8.7.2.5.3 and
-/// 8.7.2.5.7). Says whether anything changed. (Every place is worked out whether it is smoothed or
-/// not.)
+/// 8.7.2.5.7). Says whether anything changed. (All eight are worked out at once, the weak way and
+/// the strong one, and each takes what is for it.)
 #[inline(always)]
 fn luma(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = *v;
     let all = I16x8::all;
-    // How much each place bends, on either side, how far it is from flat, and the step between.
+    let (nothing, top, beta) = (all(0), all(top as i16), two.beta as i16);
+    let tc = all(two.tc[0] as i16).mix_low_4(all(two.tc[1] as i16));
+    // How much each place bends, on either side. What a stretch is, its first and last place say.
     let bend = |a: I16x8, b: I16x8, c: I16x8| a.sub(b).add(c.sub(b)).abs();
-    let bends = [bend(p2, p1, p0), bend(q2, q1, q0)].map(I16x8::get);
-    let flat = p3.sub(p0).abs().add(q0.sub(q3).abs()).get();
-    let step = p0.sub(q0).abs().get();
-    // By stretch: how far a sample may be moved the weak way, and the strong one, and those beyond
-    // the first on either side.
-    let (mut weak, mut strong, mut sides) = ([0; 2], [0; 2], [[0; 2]; 2]);
-    for s in 0..2 {
-        let (a, b) = (s * 4, s * 4 + 3);
-        let (beta, tc) = (two.beta[s] as i16, two.tc[s] as i16);
-        let bend = [bends[0][a] + bends[0][b], bends[1][a] + bends[1][b]];
-        if bend[0] + bend[1] >= beta {
-            continue;
-        }
-        let is_flat = |i: usize| {
-            (2 * (bends[0][i] + bends[1][i]) < beta >> 2)
-                & (flat[i] < beta >> 3)
-                & (step[i] < (5 * tc + 1) >> 1)
-        };
-        if is_flat(a) & is_flat(b) {
-            strong[s] = 2 * tc;
-        } else {
-            weak[s] = tc;
-            for side in 0..2 {
-                if bend[side] < (beta + (beta >> 1)) >> 3 {
-                    sides[side][s] = tc >> 1;
-                }
-            }
-        }
+    let bends = [bend(p2, p1, p0), bend(q2, q1, q0)];
+    let sides = bends.map(|bend| bend.add(bend.turned_in_four()).first_of_four());
+    let on = sides[0].add(sides[1]).less(all(beta)).and(nothing.less(tc));
+    if !on.any() {
+        return false;
     }
-    let (nothing, top) = (all(0), all(top as i16));
-    // A number for each stretch, for all of its places.
-    let both = |of: [i16; 2]| all(of[0]).mix_low_4(all(of[1]));
-    if weak != [0; 2] {
-        let tc = both(weak);
-        let by = q0.sub(p0).mul(all(9)).sub(q1.sub(p1).mul(all(3)));
-        let by = by.add(all(8)).down::<4>();
-        let on = by.abs().less(tc.mul(all(10)));
-        let by = by.within(tc.neg(), tc).and(on);
-        let next = |far: I16x8, near: I16x8, it: I16x8, by: I16x8, side: [i16; 2]| {
-            let most = both(side).and(on);
+    // Flat on either side, and no more than a small step between: that is smoothed strongly.
+    let twice = |v: I16x8| v.add(v);
+    let flat = twice(bends[0].add(bends[1])).less(all(beta >> 2));
+    let far = p3.sub(p0).abs().add(q0.sub(q3).abs());
+    let flat = flat.and(far.less(all(beta >> 3)));
+    let most = twice(twice(tc)).add(tc).add(all(1)).down::<1>();
+    let flat = flat.and(p0.sub(q0).abs().less(most));
+    let strong = flat.and(flat.turned_in_four()).first_of_four().and(on);
+
+    let by = q0.sub(p0).mul(all(9)).sub(q1.sub(p1).mul(all(3)));
+    let by = by.add(all(8)).down::<4>();
+    let weak = strong.choose(nothing, by.abs().less(tc.mul(all(10))).and(on));
+    if weak.any() {
+        let by = by.within(tc.neg(), tc).and(weak);
+        let next = |far: I16x8, near: I16x8, it: I16x8, by: I16x8, side: I16x8| {
+            let on = side.less(all((beta + (beta >> 1)) >> 3)).and(weak);
+            let most = tc.down::<1>().and(on);
             let mean = far.add(near).add(all(1)).down::<1>();
             let by = mean.sub(it).add(by).down::<1>().within(most.neg(), most);
             it.add(by).within(nothing, top)
@@ -434,16 +419,12 @@ fn luma(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
         v[3] = p0.add(by).within(nothing, top);
         v[4] = q0.sub(by).within(nothing, top);
         v[5] = next(q2, q0, q1, by.neg(), sides[1]);
-    } else if strong == [0; 2] {
-        return false;
     }
-    if strong != [0; 2] {
-        let tc = both(strong);
-        let on = nothing.less(tc);
-        let near = |new: I16x8, old: I16x8| new.within(old.sub(tc), old.add(tc));
+    if strong.any() {
+        let most = twice(tc);
+        let near = |new: I16x8, old: I16x8| new.within(old.sub(most), old.add(most));
         let middle = p0.add(q0);
         let (p, q) = (middle.add(p1), middle.add(q1));
-        let twice = |v: I16x8| v.add(v);
         let sum = p.add(q1);
         // Three samples on either side, each from up to five around it.
         let made = [
@@ -455,7 +436,7 @@ fn luma(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
             twice(q3.add(q2)).add(q2).add(q).add(all(4)).down::<3>(),
         ];
         for ((v, made), old) in v[1..7].iter_mut().zip(made).zip([p2, p1, p0, q0, q1, q2]) {
-            *v = on.choose(near(made, old), *v);
+            *v = strong.choose(near(made, old), *v);
         }
     }
     if two.keep[0] {
@@ -476,14 +457,14 @@ fn luma_deep(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
     let mut changed = false;
     for s in 0..2 {
         let (a, b) = (s * 4, s * 4 + 3);
-        let (beta, tc) = (two.beta[s], two.tc[s]);
+        let (beta, tc) = (two.beta, two.tc[s]);
         // How much a place bends, on either side.
         let bend = |[far, middle, near]: [usize; 3], i: usize| {
             (old[far][i] - 2 * old[middle][i] + old[near][i]).abs()
         };
         let bends = [a, b].map(|i| [bend([1, 2, 3], i), bend([6, 5, 4], i)]);
         let sides = [0, 1].map(|side| bends[0][side] + bends[1][side]);
-        if sides[0] + sides[1] >= beta {
+        if sides[0] + sides[1] >= beta || tc == 0 {
             continue;
         }
         changed = true;
@@ -566,9 +547,7 @@ mod tests {
             let mut other = one;
             let old = one.map(I16x8::get);
             let two = Two {
-                beta: [0, 1]
-                    .map(|_| rng.below(65) as i32)
-                    .map(|v| v << (depth - 8)),
+                beta: (rng.below(65) << (depth - 8)) as i32,
                 tc: [0, 1]
                     .map(|_| rng.below(25) as i32)
                     .map(|v| v << (depth - 8)),
@@ -593,7 +572,7 @@ mod tests {
         ]
         .map(|v| I16x8::of([v as i16; 8]));
         let two = Two {
-            beta: [64 << 8; 2],
+            beta: 64 << 8,
             tc: [24 << 8; 2],
             keep: [false; 2],
         };

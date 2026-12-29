@@ -21,64 +21,77 @@ impl<K: Kind> Maker<'_, K> {
     /// Writes lines of plane `c` from line `from` of the picture on to `out`, through the filter.
     pub fn offset_lines(&self, c: usize, from: usize, out: &mut [K::S]) {
         let wide = self.frame.shape.wide(c);
-        let halved = self.halved_of(c);
-        let side = [0, 1].map(|i| (1usize << self.ctb) >> halved[i]);
-        let last = self.frame.shape.high(c) - 1;
-        // The lines from before this filter: of the row at hand, or of the one above it.
-        let stride = self.stride[c];
-        let first = (self.y0 >> halved[1]) as usize;
-        let line_at = |y: usize| -> &[K::S] {
-            let (rows, line) = match y.checked_sub(first) {
-                Some(line) => (&self.own.now, line),
-                None => (&self.own.before, y + side[1] - first),
-            };
-            &rows[c][(line + 1) * stride..][..wide]
+        for (y, out) in (from..).zip(out.chunks_exact_mut(wide)) {
+            out.copy_from_slice(self.line_before(c, y));
+        }
+        if !self.plan.smooth || !self.sps.sample_adaptive_offset_enabled_flag {
+            return;
+        }
+        // They may be of two rows of coding tree blocks.
+        let high = (1usize << self.ctb) >> self.halved_of(c)[1];
+        let to = from + out.len() / wide;
+        let mut y = from;
+        while y < to {
+            let row = y / high;
+            let end = to.min((row + 1) * high);
+            let out = &mut out[(y - from) * wide..(end - from) * wide];
+            for x in 0..self.columns {
+                if self.own.ctbs[row * self.columns + x].offsets[c].kind != 0 {
+                    self.offset_block(c, (x, row), y, out);
+                }
+            }
+            y = end;
+        }
+    }
+    /// A line of the picture from before this filter: of the row at hand, or of the one above it.
+    #[inline(always)]
+    fn line_before(&self, c: usize, y: usize) -> &[K::S] {
+        let halved = self.halved_of(c)[1];
+        let (first, high) = ((self.y0 >> halved) as usize, (1usize << self.ctb) >> halved);
+        let (rows, line) = match y.checked_sub(first) {
+            Some(line) => (&self.own.now, line),
+            None => (&self.own.before, y + high - first),
+        };
+        &rows[c][(line + 1) * self.stride[c]..][..self.frame.shape.wide(c)]
+    }
+    /// The lines of a coding tree block from line `from` of the picture on, as many as `out` has.
+    fn offset_block(&self, c: usize, (x, row): (usize, usize), from: usize, out: &mut [K::S]) {
+        let shape = self.frame.shape;
+        let (wide, last) = (shape.wide(c), shape.high(c) - 1);
+        let ctb = &self.own.ctbs[row * self.columns + x];
+        let offsets = &ctb.offsets[c];
+        let side = (1usize << self.ctb) >> self.halved_of(c)[0];
+        let own = x * side..((x + 1) * side).min(wide);
+        let chroma = usize::from(c > 0);
+        let (top, depth) = (self.top[chroma], self.depth[chroma]);
+        let (dx, dy) = match offsets.kind {
+            2 => (1, 0),
+            3 => (0, 1),
+            4 => (1, 1),
+            _ => (-1, 1),
+        };
+        // Nothing is known of what lies beyond the picture.
+        let inside = match dx {
+            0 => own.clone(),
+            _ => own.start.max(1)..own.end.min(wide - 1),
         };
         for (y, out) in (from..).zip(out.chunks_exact_mut(wide)) {
-            let line = line_at(y);
-            out.copy_from_slice(line);
-            if !self.plan.smooth || !self.sps.sample_adaptive_offset_enabled_flag {
-                continue;
-            }
-            let row = y / side[1];
-            let ctbs = &self.own.ctbs[row * self.columns..][..self.columns];
-            for (x, ctb) in ctbs.iter().enumerate() {
-                let offsets = &ctb.offsets[c];
-                if offsets.kind == 0 {
-                    continue;
-                }
-                let from = x * side[0];
-                let to = (from + side[0]).min(wide);
-                let top = self.top[usize::from(c > 0)];
-                if offsets.kind == 1 {
-                    let down = self.depth[usize::from(c > 0)] - 5;
-                    bands(&mut out[from..to], offsets, down, top);
-                } else {
-                    let (dx, dy) = match offsets.kind {
-                        2 => (1, 0),
-                        3 => (0, 1),
-                        4 => (1, 1),
-                        _ => (-1, 1),
-                    };
-                    // Nothing is known of what lies beyond the picture.
-                    if dy == 1 && (y == 0 || y == last) {
-                        continue;
-                    }
-                    let (above, below) = match dy {
-                        0 => (line, line),
-                        _ => (line_at(y - 1), line_at(y + 1)),
-                    };
-                    let lines = Lines { above, line, below };
-                    let inside = match dx {
-                        0 => from..to,
-                        _ => from.max(1)..to.min(wide - 1),
-                    };
-                    neighbours(out, &lines, inside, dx, offsets, top);
+            let line = self.line_before(c, y);
+            if offsets.kind == 1 {
+                bands(&mut out[own.clone()], offsets, depth - 5, top);
+            } else if dy == 0 || (y > 0 && y < last) {
+                let (above, below) = match dy {
+                    0 => (line, line),
+                    _ => (self.line_before(c, y - 1), self.line_before(c, y + 1)),
+                };
+                let lines = Lines { above, line, below };
+                neighbours(out, &lines, inside.clone(), dx, offsets, top);
+                if self.divided {
                     self.keep_apart(c, (x, y), (dx, dy), line, out);
                 }
-                if ctb.plain {
-                    self.keep_plain(c, y, line, out, from..to);
-                }
+            }
+            if ctb.plain {
+                self.keep_plain(c, y, line, out, own.clone());
             }
         }
     }
@@ -98,10 +111,6 @@ impl<K: Kind> Maker<'_, K> {
         let row = y / side[1];
         let (first, last) = (y % side[1] == 0, y % side[1] == side[1] - 1);
         let own = row * self.columns + x;
-        // (Mostly there is one slice, or its edges are smoothed as any other.)
-        if !self.divided {
-            return;
-        }
         let from = x * side[0];
         let to = (from + side[0]).min(line.len());
         let columns = self.columns;
