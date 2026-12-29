@@ -255,10 +255,11 @@ impl<S: Sample> Shelf<S> {
         drop(shelf);
         [0, 1, 2].map(|c| vec![S::default(); long(c)])
     }
-    fn put(&self, bands: impl Iterator<Item = Band<S>>, most: usize) {
+    /// (All of them: there are never more than were in use at once. Given back and asked for again on
+    /// other threads, they would take more.)
+    fn put(&self, bands: impl Iterator<Item = Band<S>>) {
         let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let room = most.saturating_sub(shelf.len());
-        shelf.extend(bands.take(room));
+        shelf.extend(bands);
     }
 }
 
@@ -467,10 +468,8 @@ impl<'a, S: Sample> Lines<'a, S> {
 }
 impl<S: Sample, N> Drop for Frame<S, N> {
     fn drop(&mut self) {
-        // As many as one picture has: the next one takes them.
-        let most = self.bands.len();
-        let bands = self.bands.drain(..).filter_map(OnceLock::into_inner);
-        self.shelf.put(bands, most);
+        self.shelf
+            .put(self.bands.drain(..).filter_map(OnceLock::into_inner));
     }
 }
 
