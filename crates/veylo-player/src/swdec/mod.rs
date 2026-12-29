@@ -23,6 +23,7 @@ mod dav1d;
 mod de265;
 pub(crate) mod h264;
 pub(crate) mod hevc;
+mod lanes;
 mod libavcodec;
 mod reel;
 mod threads;

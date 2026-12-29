@@ -4,6 +4,8 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use super::lanes::I16x8;
+
 /// A sample: one byte, or two where a picture has more than 8 bits.
 pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
     /// It has one byte.
@@ -13,6 +15,10 @@ pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
     fn get(self) -> i32;
     /// Of two, rounded up.
     fn mean(self, other: Self) -> Self;
+    /// Eight at once. (Of those with two bytes, 15 bits count.)
+    fn lanes(line: &[Self; 8]) -> I16x8;
+    /// The way back; those of one byte are cut off at its ends.
+    fn of_lanes(v: I16x8) -> [Self; 8];
 }
 impl Sample for u8 {
     const SMALL: bool = true;
@@ -28,6 +34,14 @@ impl Sample for u8 {
     fn mean(self, other: Self) -> Self {
         ((u16::from(self) + u16::from(other) + 1) >> 1) as Self
     }
+    #[inline(always)]
+    fn lanes(line: &[Self; 8]) -> I16x8 {
+        I16x8::of_bytes(*line)
+    }
+    #[inline(always)]
+    fn of_lanes(v: I16x8) -> [Self; 8] {
+        v.bytes()
+    }
 }
 impl Sample for u16 {
     const SMALL: bool = false;
@@ -42,6 +56,14 @@ impl Sample for u16 {
     #[inline(always)]
     fn mean(self, other: Self) -> Self {
         ((u32::from(self) + u32::from(other) + 1) >> 1) as Self
+    }
+    #[inline(always)]
+    fn lanes(line: &[Self; 8]) -> I16x8 {
+        I16x8::of(line.map(|v| v as i16))
+    }
+    #[inline(always)]
+    fn of_lanes(v: I16x8) -> [Self; 8] {
+        v.get().map(|v| v as Self)
     }
 }
 
@@ -264,31 +286,63 @@ impl<S: Sample, N> Frame<S, N> {
             }
         });
     }
-    /// The same `many` lines of up to `L` as they lie there, or, where an edge is near, made in
-    /// `own`. (To read what was just written takes a processor longer than to read from the picture.)
+    /// The same `many` lines as they lie there, or, where an edge is near, made in `own`. (To read
+    /// what was just written takes a processor longer than to read from the picture.)
     #[inline]
-    pub fn lines<'a, const W: usize, const L: usize>(
+    pub fn lines<'a, const W: usize>(
         &'a self,
         c: usize,
         at: (i32, i32),
         many: usize,
         own: &'a mut [S],
-    ) -> [&'a [S; W]; L] {
-        let (own, _) = own.as_chunks_mut::<W>();
+    ) -> Lines<'a, S> {
         let (x, y) = at;
-        let inside = usize::try_from(x).ok();
-        if let Some(x) = inside.filter(|x| x + W <= self.shape.wide(c)) {
-            let mut lines = [&own[0]; L];
-            self.each_line(c, y, many.min(L), |i, line| {
-                if let Some(samples) = line.get(x..).and_then(|line| line.first_chunk()) {
-                    lines[i] = samples;
+        let (wide, high) = (self.shape.wide(c), self.shape.high(c));
+        let mut parts = [(&[][..], 0); PARTS];
+        let inside = usize::try_from(x).ok().zip(usize::try_from(y).ok());
+        let inside = inside.filter(|(x, y)| x + W <= wide && y + many <= high);
+        let Some((x, y)) = inside else {
+            let (lines, _) = own.as_chunks_mut::<W>();
+            self.copy(c, at, &mut lines[..many]);
+            parts[0] = (own, many);
+            return Lines { parts, stride: W };
+        };
+        let band = self.shape.band(c);
+        let (mut y, mut left) = (y, many);
+        for part in &mut parts {
+            let line = y & ((1 << band) - 1);
+            let here = left.min((1 << band) - line);
+            *part = (&self.bands[y >> band].wait()[c][line * wide + x..], here);
+            (y, left) = (y + here, left - here);
+            if left == 0 {
+                break;
+            }
+        }
+        Lines { parts, stride: wide }
+    }
+}
+/// How many bands the lines for a block may lie in: 71 of them, eight to a band at least.
+const PARTS: usize = 10;
+
+/// Some lines of a picture, one below the other.
+pub(super) struct Lines<'a, S> {
+    /// Those in one band: from the first sample of the first one on, and how many they are.
+    parts: [(&'a [S], usize); PARTS],
+    stride: usize,
+}
+impl<'a, S: Sample> Lines<'a, S> {
+    /// Hands them over one after the other, `W` samples of each.
+    #[inline(always)]
+    pub fn each<const W: usize>(&self, mut with: impl FnMut(&'a [S; W])) {
+        for (samples, many) in &self.parts {
+            if *many == 0 {
+                return;
+            }
+            for line in samples.chunks(self.stride).take(*many) {
+                if let Some(line) = line.first_chunk() {
+                    with(line);
                 }
-            });
-            lines
-        } else {
-            self.copy(c, at, &mut own[..many]);
-            let own = &*own;
-            std::array::from_fn(|i| &own[i.min(many - 1)])
+            }
         }
     }
 }
@@ -345,8 +399,10 @@ mod tests {
                         all.all(|(k, line)| (0..13).all(|i| line[i] == right(i, k)))
                     };
                     let (mut own, mut copy) = ([0; 13 * 23], [[0; 13]; 23]);
-                    let lines: [&[u16; 13]; 23] = frame.lines(c, (x, y), 23, &mut own);
-                    assert!(right(&lines), "{shape:?} {c}: {x}, {y}");
+                    let mut lines = Vec::new();
+                    let there = frame.lines::<13>(c, (x, y), 23, &mut own);
+                    there.each::<13>(|line| lines.push(line));
+                    assert!(lines.len() == 23 && right(&lines), "{shape:?} {c}: {x}, {y}");
                     frame.copy(c, (x, y), &mut copy);
                     let copy: Vec<_> = copy.iter().collect();
                     assert!(right(&copy), "{shape:?} {c}: {x}, {y}, copied");

@@ -2,10 +2,10 @@
 //! the upright ones, then those between lines.
 
 use super::super::bands::Sample;
+use super::super::lanes::{turned, I16x8};
 use super::motion::Motion;
 use super::picture::{Kind, Maker, Slice};
 use super::tables::{chroma_qp, BETA, TC};
-use super::transform::sideways;
 use super::tree::mark;
 use crate::bitstream::hevc::{Pps, SliceSegmentHeader, Sps};
 
@@ -193,9 +193,14 @@ impl<K: Kind> Maker<'_, K> {
             let (top, small) = (self.top[0], self.depth[0] <= 10);
             let mut cut = self.cut(0, (x4 * 4, y4 * 4), upright);
             if small {
-                cut.smooth::<i16>(upright, |v| luma(v, &two, top));
+                cut.smooth(upright, |v| luma(v, &two, top));
             } else {
-                cut.smooth::<i32>(upright, |v| luma_deep(v, &two, top));
+                cut.smooth(upright, |v| {
+                    let mut wide = v.map(|line| line.get().map(i32::from));
+                    let changed = luma_deep(&mut wide, &two, top);
+                    *v = wide.map(|line| I16x8::of(line.map(|v| v as i16)));
+                    changed
+                });
             }
         }
         // Chroma only where a block is made from its own picture, and at every eighth sample.
@@ -256,27 +261,23 @@ impl<S: Sample> Cut<'_, S> {
     /// Smooths eight samples of an edge: `with` gets the lines from p3 to q3, and says whether it
     /// changed anything.
     #[inline(always)]
-    fn smooth<V: Number>(&mut self, upright: bool, with: impl Fn(&mut [[V; 8]; 8]) -> bool) {
+    fn smooth(&mut self, upright: bool, with: impl Fn(&mut [I16x8; 8]) -> bool) {
         let stride = self.stride;
-        let mut v = [[V::default(); 8]; 8];
+        let mut v = [I16x8::all(0); 8];
         if upright {
             let first = self.at - 4;
-            let mut rows = [[S::default(); 8]; 8];
-            for (row, line) in rows.iter_mut().zip(self.own[first..].chunks(stride)) {
+            for (v, line) in v.iter_mut().zip(self.own[first..].chunks(stride)) {
                 if let Some(line) = line.first_chunk() {
-                    *row = *line;
+                    *v = S::lanes(line);
                 }
             }
-            for (v, line) in v.iter_mut().zip(sideways(&rows)) {
-                *v = line.map(V::from_sample);
-            }
+            v = turned(v);
             if !with(&mut v) {
                 return;
             }
-            let rows = sideways(&v.map(|line| line.map(V::sample)));
-            for (row, line) in rows.iter().zip(self.own[first..].chunks_mut(stride)) {
+            for (v, line) in turned(v).into_iter().zip(self.own[first..].chunks_mut(stride)) {
                 if let Some(line) = line.first_chunk_mut() {
-                    *line = *row;
+                    *line = S::of_lanes(v);
                 }
             }
             return;
@@ -290,19 +291,19 @@ impl<S: Sample> Cut<'_, S> {
             let Some(line) = line.first_chunk() else {
                 return;
             };
-            *v = line.map(V::from_sample);
+            *v = S::lanes(line);
         }
         if !with(&mut v) {
             return;
         }
-        for (i, v) in v.iter().enumerate().take(7).skip(1) {
+        for (i, v) in v.into_iter().enumerate().take(7).skip(1) {
             let line = match (i.checked_sub(4), self.over) {
                 (Some(i), _) => &mut self.own[self.at + i * stride..],
                 (None, Some(over)) => &mut self.before[over - (4 - i) * stride..],
                 (None, None) => &mut self.own[self.at - (4 - i) * stride..],
             };
             if let Some(line) = line.first_chunk_mut() {
-                *line = v.map(V::sample);
+                *line = S::of_lanes(v);
             }
         }
     }
@@ -376,121 +377,177 @@ impl<S: Sample> Cut<'_, S> {
     }
 }
 
-/// A number the filter reckons with: 16 bits hold every sum of samples of up to 10.
-trait Number: Copy + Default {
-    fn from_sample<S: Sample>(v: S) -> Self;
-    fn sample<S: Sample>(self) -> S;
-}
-impl Number for i16 {
-    #[inline(always)]
-    fn from_sample<S: Sample>(v: S) -> Self {
-        v.get() as Self
+/// `v`: the lines from p3 to q3, eight places of each, which are two stretches (8.7.2.5.3 and
+/// 8.7.2.5.7). Says whether anything changed. (Every place is worked out whether it is smoothed or
+/// not.)
+#[inline(always)]
+fn luma(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = *v;
+    let all = I16x8::all;
+    // How much each place bends, on either side, how far it is from flat, and the step between.
+    let bend = |a: I16x8, b: I16x8, c: I16x8| a.sub(b).add(c.sub(b)).abs();
+    let bends = [bend(p2, p1, p0), bend(q2, q1, q0)].map(I16x8::get);
+    let flat = p3.sub(p0).abs().add(q0.sub(q3).abs()).get();
+    let step = p0.sub(q0).abs().get();
+    // By stretch: how far a sample may be moved the weak way, and the strong one, and those beyond
+    // the first on either side.
+    let (mut weak, mut strong, mut sides) = ([0; 2], [0; 2], [[0; 2]; 2]);
+    for s in 0..2 {
+        let (a, b) = (s * 4, s * 4 + 3);
+        let (beta, tc) = (two.beta[s] as i16, two.tc[s] as i16);
+        let bend = [bends[0][a] + bends[0][b], bends[1][a] + bends[1][b]];
+        if bend[0] + bend[1] >= beta {
+            continue;
+        }
+        let is_flat = |i: usize| {
+            (2 * (bends[0][i] + bends[1][i]) < beta >> 2)
+                & (flat[i] < beta >> 3)
+                & (step[i] < (5 * tc + 1) >> 1)
+        };
+        if is_flat(a) & is_flat(b) {
+            strong[s] = 2 * tc;
+        } else {
+            weak[s] = tc;
+            for side in 0..2 {
+                if bend[side] < (beta + (beta >> 1)) >> 3 {
+                    sides[side][s] = tc >> 1;
+                }
+            }
+        }
     }
-    #[inline(always)]
-    fn sample<S: Sample>(self) -> S {
-        S::of(i32::from(self))
+    let (nothing, top) = (all(0), all(top as i16));
+    // A number for each stretch, for all of its places.
+    let both = |of: [i16; 2]| all(of[0]).mix_low_4(all(of[1]));
+    if weak != [0; 2] {
+        let tc = both(weak);
+        let by = q0.sub(p0).mul(all(9)).sub(q1.sub(p1).mul(all(3)));
+        let by = by.add(all(8)).down::<4>();
+        let on = by.abs().less(tc.mul(all(10)));
+        let by = by.within(tc.neg(), tc).and(on);
+        let next = |far: I16x8, near: I16x8, it: I16x8, by: I16x8, side: [i16; 2]| {
+            let most = both(side).and(on);
+            let mean = far.add(near).add(all(1)).down::<1>();
+            let by = mean.sub(it).add(by).down::<1>().within(most.neg(), most);
+            it.add(by).within(nothing, top)
+        };
+        v[2] = next(p2, p0, p1, by, sides[0]);
+        v[3] = p0.add(by).within(nothing, top);
+        v[4] = q0.sub(by).within(nothing, top);
+        v[5] = next(q2, q0, q1, by.neg(), sides[1]);
+    } else if strong == [0; 2] {
+        return false;
     }
-}
-impl Number for i32 {
-    #[inline(always)]
-    fn from_sample<S: Sample>(v: S) -> Self {
-        v.get()
+    if strong != [0; 2] {
+        let tc = both(strong);
+        let on = nothing.less(tc);
+        let near = |new: I16x8, old: I16x8| new.within(old.sub(tc), old.add(tc));
+        let middle = p0.add(q0);
+        let (p, q) = (middle.add(p1), middle.add(q1));
+        let twice = |v: I16x8| v.add(v);
+        let sum = p.add(q1);
+        // Three samples on either side, each from up to five around it.
+        let made = [
+            twice(p3.add(p2)).add(p2).add(p).add(all(4)).down::<3>(),
+            p2.add(p).add(all(2)).down::<2>(),
+            p2.add(sum).add(p).add(all(4)).down::<3>(),
+            q2.add(sum).add(q).add(all(4)).down::<3>(),
+            q2.add(q).add(all(2)).down::<2>(),
+            twice(q3.add(q2)).add(q2).add(q).add(all(4)).down::<3>(),
+        ];
+        for ((v, made), old) in v[1..7].iter_mut().zip(made).zip([p2, p1, p0, q0, q1, q2]) {
+            *v = on.choose(near(made, old), *v);
+        }
     }
-    #[inline(always)]
-    fn sample<S: Sample>(self) -> S {
-        S::of(self)
+    if two.keep[0] {
+        (v[1], v[2], v[3]) = (p2, p1, p0);
     }
+    if two.keep[1] {
+        (v[4], v[5], v[6]) = (q0, q1, q2);
+    }
+    true
 }
 
-macro_rules! filter {
-    ($luma:ident, $int:ty) => {
-        /// `v`: the lines from p3 to q3, eight places of each, which are two stretches (8.7.2.5.3
-        /// and 8.7.2.5.7). Says whether anything changed. (Every place is worked out whether it is
-        /// smoothed or not: so the processor takes many at a time.)
-        #[inline(never)]
-        fn $luma(v: &mut [[$int; 8]; 8], two: &Two, top: i32) -> bool {
-            let [p3, p2, p1, p0, q0, q1, q2, q3] = *v;
-            // How much each place bends, on either side.
-            let bend = |a: &[$int; 8], b: &[$int; 8], c: &[$int; 8], i: usize| {
-                i32::from((a[i] - 2 * b[i] + c[i]).abs())
-            };
-            let step = |a: &[$int; 8], b: &[$int; 8], i: usize| i32::from((a[i] - b[i]).abs());
-            // By place: how far it may be moved at all, by the weak way and by the strong one, and
-            // the samples beyond the first on either side.
-            let mut weak = [0 as $int; 8];
-            let mut strong = [0 as $int; 8];
-            let mut sides = [[0 as $int; 8]; 2];
-            for s in 0..2 {
-                let (a, b) = (s * 4, s * 4 + 3);
-                let (beta, tc) = (two.beta[s], two.tc[s]);
-                let [pa, pb] = [a, b].map(|i| bend(&p2, &p1, &p0, i));
-                let [qa, qb] = [a, b].map(|i| bend(&q2, &q1, &q0, i));
-                if pa + pb + qa + qb >= beta {
-                    continue;
-                }
-                let flat = |i: usize, bend: i32| {
-                    2 * bend < beta >> 2
-                        && step(&p3, &p0, i) + step(&q0, &q3, i) < beta >> 3
-                        && step(&p0, &q0, i) < (5 * tc + 1) >> 1
-                };
-                if flat(a, pa + qa) && flat(b, pb + qb) {
-                    strong[a..=b].fill(2 * tc as $int);
-                } else {
-                    weak[a..=b].fill(tc as $int);
-                    for (side, bend) in [pa + pb, qa + qb].into_iter().enumerate() {
-                        if bend < (beta + (beta >> 1)) >> 3 {
-                            sides[side][a..=b].fill(tc as $int >> 1);
-                        }
-                    }
-                }
-            }
-            let top = top as $int;
-            if weak != [0; 8] {
-                for i in 0..8 {
-                    let (p2, p1, p0) = (p2[i], p1[i], p0[i]);
-                    let (q0, q1, q2) = (q0[i], q1[i], q2[i]);
-                    let tc = weak[i];
-                    let by = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
-                    let on = by.abs() < tc * 10;
-                    let by = if on { by.max(-tc).min(tc) } else { 0 };
-                    let one = if on { sides[0][i] } else { 0 };
-                    let other = if on { sides[1][i] } else { 0 };
-                    let p = ((((p2 + p0 + 1) >> 1) - p1 + by) >> 1).max(-one).min(one);
-                    let q = ((((q2 + q0 + 1) >> 1) - q1 - by) >> 1).max(-other).min(other);
-                    v[2][i] = (p1 + p).max(0).min(top);
-                    v[3][i] = (p0 + by).max(0).min(top);
-                    v[4][i] = (q0 - by).max(0).min(top);
-                    v[5][i] = (q1 + q).max(0).min(top);
-                }
-            } else if strong == [0; 8] {
-                return false;
-            }
-            if strong != [0; 8] {
-                let old = *v;
-                for i in 0..8 {
-                    let (p3, p2, p1, p0) = (p3[i], p2[i], p1[i], p0[i]);
-                    let (q0, q1, q2, q3) = (q0[i], q1[i], q2[i], q3[i]);
-                    let tc = strong[i];
-                    let near = |new: $int, old: $int| new.max(old - tc).min(old + tc);
-                    let keep = |line: usize, new: $int| if tc == 0 { old[line][i] } else { new };
-                    let sum = p1 + p0 + q0 + q1;
-                    v[1][i] = keep(1, near((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2));
-                    v[2][i] = keep(2, near((p2 + p1 + p0 + q0 + 2) >> 2, p1));
-                    v[3][i] = keep(3, near((p2 + sum + p1 + p0 + q0 + 4) >> 3, p0));
-                    v[4][i] = keep(4, near((q2 + sum + p0 + q0 + q1 + 4) >> 3, q0));
-                    v[5][i] = keep(5, near((p0 + q0 + q1 + q2 + 2) >> 2, q1));
-                    v[6][i] = keep(6, near((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2));
-                }
-            }
-            if two.keep[0] {
-                (v[1], v[2], v[3]) = (p2, p1, p0);
-            }
-            if two.keep[1] {
-                (v[4], v[5], v[6]) = (q0, q1, q2);
-            }
-            true
-        }
+/// The same for samples of more than 10 bits, whose sums 16 bits do not hold.
+#[inline(never)]
+fn luma_deep(v: &mut [[i32; 8]; 8], two: &Two, top: i32) -> bool {
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = *v;
+    // How much each place bends, on either side.
+    let bend = |a: &[i32; 8], b: &[i32; 8], c: &[i32; 8], i: usize| {
+        i32::from((a[i] - 2 * b[i] + c[i]).abs())
     };
+    let step = |a: &[i32; 8], b: &[i32; 8], i: usize| i32::from((a[i] - b[i]).abs());
+    // By place: how far it may be moved at all, by the weak way and by the strong one, and
+    // the samples beyond the first on either side.
+    let mut weak = [0i32; 8];
+    let mut strong = [0i32; 8];
+    let mut sides = [[0i32; 8]; 2];
+    for s in 0..2 {
+        let (a, b) = (s * 4, s * 4 + 3);
+        let (beta, tc) = (two.beta[s], two.tc[s]);
+        let [pa, pb] = [a, b].map(|i| bend(&p2, &p1, &p0, i));
+        let [qa, qb] = [a, b].map(|i| bend(&q2, &q1, &q0, i));
+        if pa + pb + qa + qb >= beta {
+            continue;
+        }
+        let flat = |i: usize, bend: i32| {
+            2 * bend < beta >> 2
+                && step(&p3, &p0, i) + step(&q0, &q3, i) < beta >> 3
+                && step(&p0, &q0, i) < (5 * tc + 1) >> 1
+        };
+        if flat(a, pa + qa) && flat(b, pb + qb) {
+            strong[a..=b].fill(2 * tc as i32);
+        } else {
+            weak[a..=b].fill(tc as i32);
+            for (side, bend) in [pa + pb, qa + qb].into_iter().enumerate() {
+                if bend < (beta + (beta >> 1)) >> 3 {
+                    sides[side][a..=b].fill(tc as i32 >> 1);
+                }
+            }
+        }
+    }
+    let top = top as i32;
+    if weak != [0; 8] {
+        for i in 0..8 {
+            let (p2, p1, p0) = (p2[i], p1[i], p0[i]);
+            let (q0, q1, q2) = (q0[i], q1[i], q2[i]);
+            let tc = weak[i];
+            let by = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+            let on = by.abs() < tc * 10;
+            let by = if on { by.max(-tc).min(tc) } else { 0 };
+            let one = if on { sides[0][i] } else { 0 };
+            let other = if on { sides[1][i] } else { 0 };
+            let p = ((((p2 + p0 + 1) >> 1) - p1 + by) >> 1).max(-one).min(one);
+            let q = ((((q2 + q0 + 1) >> 1) - q1 - by) >> 1).max(-other).min(other);
+            v[2][i] = (p1 + p).max(0).min(top);
+            v[3][i] = (p0 + by).max(0).min(top);
+            v[4][i] = (q0 - by).max(0).min(top);
+            v[5][i] = (q1 + q).max(0).min(top);
+        }
+    } else if strong == [0; 8] {
+        return false;
+    }
+    if strong != [0; 8] {
+        let old = *v;
+        for i in 0..8 {
+            let (p3, p2, p1, p0) = (p3[i], p2[i], p1[i], p0[i]);
+            let (q0, q1, q2, q3) = (q0[i], q1[i], q2[i], q3[i]);
+            let tc = strong[i];
+            let near = |new: i32, old: i32| new.max(old - tc).min(old + tc);
+            let keep = |line: usize, new: i32| if tc == 0 { old[line][i] } else { new };
+            let sum = p1 + p0 + q0 + q1;
+            v[1][i] = keep(1, near((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2));
+            v[2][i] = keep(2, near((p2 + p1 + p0 + q0 + 2) >> 2, p1));
+            v[3][i] = keep(3, near((p2 + sum + p1 + p0 + q0 + 4) >> 3, p0));
+            v[4][i] = keep(4, near((q2 + sum + p0 + q0 + q1 + 4) >> 3, q0));
+            v[5][i] = keep(5, near((p0 + q0 + q1 + q2 + 2) >> 2, q1));
+            v[6][i] = keep(6, near((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2));
+        }
+    }
+    if two.keep[0] {
+        (v[1], v[2], v[3]) = (p2, p1, p0);
+    }
+    if two.keep[1] {
+        (v[4], v[5], v[6]) = (q0, q1, q2);
+    }
+    true
 }
-filter!(luma, i16);
-filter!(luma_deep, i32);

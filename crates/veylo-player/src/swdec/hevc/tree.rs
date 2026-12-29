@@ -3,7 +3,7 @@
 
 use super::super::bands::Sample;
 use super::contexts::*;
-use super::inter::{From, To, Weight};
+use super::inter::{From, Keep, Mix, Put, To, Weight};
 use super::intra::{complete, predict, Around, Manner, There};
 use super::motion::{Motion, Part};
 use super::offsets::Offsets;
@@ -541,8 +541,6 @@ impl<K: Kind> Maker<'_, K> {
             let mut to = To {
                 out: &mut own.now[c][line * stride + x as usize..],
                 stride,
-                wide,
-                high,
                 depth,
             };
             // Luma is taken from between quarters of a sample, chroma from between eighths.
@@ -586,14 +584,19 @@ impl<K: Kind> Maker<'_, K> {
                 };
                 *of != [even; 2]
             });
+            let work = &mut *own.work;
+            let size = (wide, high);
             match (froms, weights) {
-                ([Some(one), Some(two)], weights) => {
-                    one.make(&mut own.work, &mut own.made[0]);
-                    two.make(&mut own.work, &mut own.made[1]);
-                    match weights {
-                        None => to.mix(&own.made),
-                        Some((of, shift)) => to.mix_weighed(&own.made, of, shift),
-                    }
+                ([Some(one), Some(two)], None) => {
+                    let [first, _] = &mut *own.made;
+                    one.make(work, Keep(first));
+                    two.make(work, Mix(to, first));
+                }
+                ([Some(one), Some(two)], Some((of, shift))) => {
+                    let [first, second] = &mut *own.made;
+                    one.make(work, Keep(first));
+                    two.make(work, Keep(second));
+                    to.mix_weighed(&own.made, size, of, shift);
                 }
                 ([None, None], _) => {}
                 ([one, two], weights) => {
@@ -602,14 +605,12 @@ impl<K: Kind> Maker<'_, K> {
                         continue;
                     };
                     match weights {
-                        None if from.part == (0, 0) => from.copy(to.out, stride),
-                        None => {
-                            from.make(&mut own.work, &mut own.made[0]);
-                            to.put(&own.made[0]);
-                        }
+                        None if from.part == (0, 0) => from.copy(to),
+                        None => from.make::<K::T>(work, Put(to)),
                         Some((of, shift)) => {
-                            from.make(&mut own.work, &mut own.made[0]);
-                            to.put_weighed(&own.made[0], of[list], shift);
+                            let [first, _] = &mut *own.made;
+                            from.make(work, Keep(first));
+                            to.put_weighed(first, size, of[list], shift);
                         }
                     }
                 }

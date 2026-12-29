@@ -21,6 +21,10 @@ pub(super) trait Wide: Copy + Default + PartialEq + Send + Sync + 'static {
     fn onto<S: Sample>(self, v: S, top: i32) -> S;
     /// The sum of two divided by `2^down`, rounded, as a sample of up to `top`.
     fn settle<S: Sample>(self, other: Self, down: u32, top: i32) -> S;
+    /// `N` samples, each times its weight, the sum divided by `2^down`.
+    fn weigh_samples<S: Sample, const N: usize>(v: [S; N], by: &[i16; N], down: u32) -> Self;
+    /// `N` of these, each times its weight, the sum divided by 64.
+    fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self;
     /// The sum of two, each times a weight, and of `more`, divided by `2^down`.
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32;
 }
@@ -60,6 +64,36 @@ impl Wide for i16 {
         // (Where 16 bits do not hold the sum, it is brighter than any sample.)
         let sum = self.saturating_add(other).saturating_add(1 << (down - 1));
         S::of(i32::from((sum >> down).max(0).min(top as Self)))
+    }
+    #[inline(always)]
+    fn weigh_samples<S: Sample, const N: usize>(v: [S; N], by: &[i16; N], down: u32) -> Self {
+        if S::SMALL {
+            // 16 bits hold any sum of samples of 8 bits. (The weights take turns: the two in the
+            // middle are above zero, those beside them below it, and so on.)
+            let mut sum = 0u16;
+            for k in 0..N {
+                let part = u16::from(v[k].get() as u8) * u16::from(by[k].unsigned_abs() as u8);
+                sum = if (k % 2 == 1) == (k < N / 2) {
+                    sum.wrapping_add(part)
+                } else {
+                    sum.wrapping_sub(part)
+                };
+            }
+            return sum as Self;
+        }
+        let mut sum = 0i32;
+        for k in 0..N {
+            sum = sum.wrapping_add(i32::from(v[k].get() as Self) * i32::from(by[k]));
+        }
+        (sum >> down) as Self
+    }
+    #[inline(always)]
+    fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self {
+        let mut sum = 0i32;
+        for k in 0..N {
+            sum = sum.wrapping_add(i32::from(v[k]) * i32::from(by[k]));
+        }
+        (sum >> 6) as Self
     }
     #[inline(always)]
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32 {
@@ -103,6 +137,22 @@ impl Wide for i32 {
     fn settle<S: Sample>(self, other: Self, down: u32, top: i32) -> S {
         let sum = self.wrapping_add(other).wrapping_add(1 << (down - 1));
         S::of((sum >> down).clamp(0, top))
+    }
+    #[inline(always)]
+    fn weigh_samples<S: Sample, const N: usize>(v: [S; N], by: &[i16; N], down: u32) -> Self {
+        let mut sum = 0i32;
+        for k in 0..N {
+            sum = sum.wrapping_add(v[k].get() * i32::from(by[k]));
+        }
+        sum >> down
+    }
+    #[inline(always)]
+    fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self {
+        let mut sum = 0i32;
+        for k in 0..N {
+            sum = sum.wrapping_add(v[k].wrapping_mul(i32::from(by[k])));
+        }
+        sum >> 6
     }
     #[inline(always)]
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32 {

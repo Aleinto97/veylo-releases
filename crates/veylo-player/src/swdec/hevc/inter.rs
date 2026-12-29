@@ -1,7 +1,7 @@
 //! Blocks taken from other pictures (8.5.3.3): between their samples, and two of them mixed.
 //!
-//! A block is worked out in strips of 8 or 16 samples, whichever hold it: with a width known
-//! beforehand the processor takes a whole line in one or two steps. What lies to the right of a block
+//! A block is worked out in strips of 8, 16, 32 or 64 samples, whichever hold it: with a width known
+//! beforehand the processor takes many samples of a line at once. What lies to the right of a block
 //! may be written to, for nothing is there yet.
 
 use super::super::bands::{Frame, Sample};
@@ -11,72 +11,104 @@ use super::transform::Wide;
 /// A block of up to 64 x 64 samples on its way: with 14 bits, whatever the picture has.
 pub(super) type Made<T> = [[T; 64]; 64];
 
-/// The most lines, and samples to each line of a strip, that are read for a block.
+/// The most lines, and samples to each, that are read for a block.
 const MOST: usize = 64 + 7;
-const LINE: usize = 16 + 7;
 
 /// Room to work in, kept from one block to the next: what is in it is nobody's.
 pub(super) struct Work<S, T> {
-    own: [S; MOST * LINE],
+    own: [S; MOST * MOST],
     /// Lines already worked out across, of a block that needs both ways.
-    half: [[T; 16]; MOST],
+    half: [T; MOST * 64],
 }
 impl<S: Sample, T: Wide> Default for Work<S, T> {
     fn default() -> Self {
         Self {
-            own: [S::default(); MOST * LINE],
-            half: [[T::default(); 16]; MOST],
+            own: [S::default(); MOST * MOST],
+            half: [T::default(); MOST * 64],
         }
     }
 }
 
-/// For the first `W` places of each line of `out` from `x` on, what `of` makes of the numbers that
-/// are there in `N` blocks: each begins at a line and a column. (Never a part of what calls it, which
-/// knows that the blocks lie in one another: with that the compiler no longer takes a line of each at
-/// once.)
-#[inline(never)]
-fn each<A: Copy, B, const N: usize, const W: usize, const L: usize, const O: usize>(
-    from: [(&[&[A; L]], usize); N],
-    out: &mut [[B; O]],
-    x: usize,
-    of: impl Fn([A; N]) -> B,
-) {
-    let from = from.map(|(lines, x)| (&lines[..out.len()], x.min(L - W)));
-    for (y, out) in out.iter_mut().enumerate() {
-        let lines = from.map(|(lines, x)| &lines[y][x..x + W]);
-        let out = &mut out[x..x + W];
-        for x in 0..W {
-            out[x] = of(lines.map(|line| line[x]));
+/// Where the lines of a block go once they are worked out.
+pub(super) trait End<T> {
+    /// `W` places of line `y` from `x` on.
+    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]);
+}
+/// They are kept, for the block is mixed with another one, or weighed.
+pub(super) struct Keep<'a, T>(pub &'a mut Made<T>);
+impl<T: Wide> End<T> for Keep<'_, T> {
+    #[inline(always)]
+    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]) {
+        if let Some(line) = self.0[y & 63].get_mut(x..x + W) {
+            line.copy_from_slice(v);
+        }
+    }
+}
+/// Where a block goes: from the first sample of `out` on, whose lines lie `stride` apart.
+pub(super) struct To<'a, S> {
+    pub out: &'a mut [S],
+    pub stride: usize,
+    pub depth: u32,
+}
+impl<S: Sample> To<'_, S> {
+    #[inline(always)]
+    fn at<const W: usize>(&mut self, x: usize, y: usize) -> Option<&mut [S; W]> {
+        self.out.get_mut(y * self.stride + x..)?.first_chunk_mut()
+    }
+    /// The largest sample.
+    fn top(&self) -> i32 {
+        (1 << self.depth) - 1
+    }
+    /// By how much a block on its way is divided (as a power of two).
+    fn down(&self) -> u32 {
+        14u32.saturating_sub(self.depth).max(2)
+    }
+}
+/// A block alone goes to the picture at once.
+pub(super) struct Put<'a, S>(pub To<'a, S>);
+impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
+    #[inline(always)]
+    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]) {
+        let (down, top) = (self.0.down(), self.0.top());
+        if let Some(out) = self.0.at::<W>(x, y) {
+            for i in 0..W {
+                out[i] = v[i].settle(T::default(), down, top);
+            }
+        }
+    }
+}
+/// The second of two: their mean goes there.
+pub(super) struct Mix<'a, S, T>(pub To<'a, S>, pub &'a Made<T>);
+impl<S: Sample, T: Wide> End<T> for Mix<'_, S, T> {
+    #[inline(always)]
+    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]) {
+        let (down, top) = (self.0.down() + 1, self.0.top());
+        let other = self.1[y & 63].get(x..).and_then(|line| line.first_chunk::<W>());
+        if let (Some(out), Some(other)) = (self.0.at::<W>(x, y), other) {
+            for i in 0..W {
+                out[i] = v[i].settle(other[i], down, top);
+            }
         }
     }
 }
 
-/// `N` samples weighed, the sum divided by `2^down`.
+/// `W` places of a line, each from `N` samples that begin at `of(k)`, weighed.
 #[inline(always)]
-fn weigh<S: Sample, T: Wide, const N: usize>(v: [S; N], by: [i16; N], down: u32) -> T {
-    if S::SMALL {
-        // 16 bits hold any sum of samples of 8 bits.
-        let mut sum = 0i16;
-        for i in 0..N {
-            sum = sum.wrapping_add((v[i].get() as i16).wrapping_mul(by[i]));
+fn weigh<'a, S: Sample, T: Wide, const N: usize, const W: usize>(
+    of: impl Fn(usize) -> &'a [S; W],
+    by: &[i16; N],
+    down: u32,
+) -> [T; W] {
+    let from: [&[S; W]; N] = std::array::from_fn(of);
+    let mut out = [T::default(); W];
+    for i in 0..W {
+        let mut v = [S::default(); N];
+        for k in 0..N {
+            v[k] = from[k][i];
         }
-        T::of(i32::from(sum))
-    } else {
-        let mut sum = 0;
-        for i in 0..N {
-            sum += v[i].get() * i32::from(by[i]);
-        }
-        T::of(sum >> down)
+        out[i] = T::weigh_samples(v, by, down);
     }
-}
-/// The same for lines worked out across already.
-#[inline(always)]
-fn weigh_again<T: Wide, const N: usize>(v: [T; N], by: [i16; N]) -> T {
-    let mut sum = 0i32;
-    for i in 0..N {
-        sum = sum.wrapping_add(v[i].get().wrapping_mul(i32::from(by[i])));
-    }
-    T::of(sum >> 6)
+    out
 }
 
 /// Where a block is taken from.
@@ -92,91 +124,122 @@ pub(super) struct From<'a, S: Sample, N> {
     pub high: usize,
 }
 impl<S: Sample, N> From<'_, S, N> {
-    /// Works a block out as [`Made`].
-    pub fn make<T: Wide>(&self, work: &mut Work<S, T>, out: &mut Made<T>) {
-        let luma = self.c == 0;
-        for x in (0..self.wide).step_by(16) {
-            match (self.wide - x > 8, luma) {
-                (true, true) => self.strip::<T, 8, 16, 23>(x, &LUMA, work, out),
-                (false, true) => self.strip::<T, 8, 8, 15>(x, &LUMA, work, out),
-                (true, false) => self.strip::<T, 4, 16, 19>(x, &CHROMA, work, out),
-                (false, false) => self.strip::<T, 4, 8, 11>(x, &CHROMA, work, out),
+    /// Works a block out.
+    pub fn make<T: Wide>(&self, work: &mut Work<S, T>, mut end: impl End<T>) {
+        let mut x = 0;
+        while x < self.wide {
+            let left = self.wide - x;
+            macro_rules! strip {
+                ($w:literal) => {{
+                    if self.c == 0 {
+                        self.strip::<T, 8, $w, { $w + 7 }>(x, &LUMA, work, &mut end);
+                    } else {
+                        self.strip::<T, 4, $w, { $w + 3 }>(x, &CHROMA, work, &mut end);
+                    }
+                    x += $w;
+                }};
+            }
+            match left {
+                64.. => strip!(64),
+                32.. => strip!(32),
+                9.. => strip!(16),
+                _ => strip!(8),
             }
         }
     }
+    /// `W` samples wide, for which `L` are read.
+    #[inline(never)]
     fn strip<T: Wide, const TAPS: usize, const W: usize, const L: usize>(
         &self,
         x: usize,
         weights: &[[i16; TAPS]],
         work: &mut Work<S, T>,
-        out: &mut Made<T>,
-    ) {
-        if self.high > 16 {
-            self.strip_of::<T, TAPS, W, L, { 64 + 7 }>(x, weights, work, out);
-        } else {
-            self.strip_of::<T, TAPS, W, L, { 16 + 7 }>(x, weights, work, out);
-        }
-    }
-    /// `W` samples wide, for which `L` are read, of up to `H` lines.
-    fn strip_of<T: Wide, const TAPS: usize, const W: usize, const L: usize, const H: usize>(
-        &self,
-        x: usize,
-        weights: &[[i16; TAPS]],
-        work: &mut Work<S, T>,
-        out: &mut Made<T>,
+        end: &mut impl End<T>,
     ) {
         let (dx, dy) = self.part;
         let high = self.high;
-        let out = &mut out[..high];
-        let before = TAPS / 2 - 1;
-        let more = TAPS - 1;
-        // (How many lines above the block and below it are needed, and samples beside it.)
-        let (up, lines) = if dy == 0 { (0, high) } else { (before, high + more) };
-        let corner = (
-            self.at.0 + (x as i32 - before as i32),
-            self.at.1 - up as i32,
-        );
         let Work { own, half } = work;
-        let around: [&[S; L]; H] = self.frame.lines(self.c, corner, lines, own);
+        let (before, more) = (TAPS / 2 - 1, TAPS - 1);
+        let at = (self.at.0 + x as i32, self.at.1);
+        let (frame, c) = (self.frame, self.c);
         let down = self.depth.min(12) - 8;
-        let column = |by: usize| -> [(&[&[S; L]], usize); TAPS] {
-            std::array::from_fn(|i| (&around[..], by + i))
-        };
+        // (How many lines above the block are needed, and samples before it.)
+        let ahead = before as i32;
         match (dx, dy) {
             (0, 0) => {
                 let up = 14u32.saturating_sub(self.depth).max(2);
-                each::<_, _, 1, W, L, 64>([(&around, before)], out, x, |[v]| T::of(v.get() << up));
+                let mut y = 0;
+                frame.lines::<W>(c, at, high, own).each::<W>(|line| {
+                    end.line(x, y, &line.map(|v| T::of(v.get() << up)));
+                    y += 1;
+                });
             }
             (_, 0) => {
-                let by = weights[dx];
-                each::<_, _, TAPS, W, L, 64>(column(0), out, x, |v| weigh(v, by, down));
+                let by = &weights[dx];
+                let mut y = 0;
+                let lines = frame.lines::<L>(c, (at.0 - ahead, at.1), high, own);
+                lines.each::<L>(|line| {
+                    end.line::<W>(x, y, &weigh(|k| sub::<S, L, W>(line, k), by, down));
+                    y += 1;
+                });
             }
             (0, _) => {
-                let by = weights[dy];
-                let from = std::array::from_fn(|i| (&around[i..], before));
-                each::<_, _, TAPS, W, L, 64>(from, out, x, |v| weigh(v, by, down));
+                let by = &weights[dy];
+                let lines = frame.lines::<W>(c, (at.0, at.1 - ahead), high + more, own);
+                let none = [S::default(); W];
+                let mut window = [&none; TAPS];
+                let mut there = 0;
+                lines.each::<W>(|line| {
+                    window.rotate_left(1);
+                    window[TAPS - 1] = line;
+                    there += 1;
+                    if there >= TAPS {
+                        end.line::<W>(x, there - TAPS, &weigh(|k| window[k], by, down));
+                    }
+                });
             }
             _ => {
-                let by = weights[dx];
-                let half = &mut half[..lines];
-                each::<_, _, TAPS, W, L, 16>(column(0), half, 0, |v| weigh(v, by, down));
-                let by = weights[dy];
-                let half: [&[T; 16]; H] = std::array::from_fn(|i| &half[i.min(lines - 1)]);
-                let from = std::array::from_fn(|i| (&half[i..], 0));
-                each::<_, _, TAPS, W, 16, 64>(from, out, x, |v| weigh_again(v, by));
+                let by = &weights[dx];
+                let (half, _) = half.as_chunks_mut::<W>();
+                let half = &mut half[..high + more];
+                let corner = (at.0 - ahead, at.1 - ahead);
+                let lines = frame.lines::<L>(c, corner, high + more, own);
+                let mut rows = half.iter_mut();
+                lines.each::<L>(|line| {
+                    if let Some(half) = rows.next() {
+                        *half = weigh(|k| sub::<S, L, W>(line, k), by, down);
+                    }
+                });
+                let by = &weights[dy];
+                for (y, lines) in half.array_windows::<TAPS>().enumerate() {
+                    let mut out = [T::default(); W];
+                    for i in 0..W {
+                        let mut v = [T::default(); TAPS];
+                        for k in 0..TAPS {
+                            v[k] = lines[k][i];
+                        }
+                        out[i] = T::weigh_again(v, by);
+                    }
+                    end.line::<W>(x, y, &out);
+                }
             }
         }
     }
     /// Writes a block that lies on whole samples to where it belongs, as it is.
-    pub fn copy(&self, out: &mut [S], stride: usize) {
+    pub fn copy(&self, to: To<S>) {
         let (frame, c, at, high) = (self.frame, self.c, self.at, self.high);
         match self.wide {
-            ..=8 => frame.copy_to::<8>(c, at, high, out, stride),
-            ..=16 => frame.copy_to::<16>(c, at, high, out, stride),
-            ..=32 => frame.copy_to::<32>(c, at, high, out, stride),
-            _ => frame.copy_to::<64>(c, at, high, out, stride),
+            ..=8 => frame.copy_to::<8>(c, at, high, to.out, to.stride),
+            ..=16 => frame.copy_to::<16>(c, at, high, to.out, to.stride),
+            ..=32 => frame.copy_to::<32>(c, at, high, to.out, to.stride),
+            _ => frame.copy_to::<64>(c, at, high, to.out, to.stride),
         }
     }
+}
+/// `W` samples of a line from the `k`th on.
+#[inline(always)]
+fn sub<S, const L: usize, const W: usize>(line: &[S; L], k: usize) -> &[S; W] {
+    line[k..k + W].first_chunk().expect("as many")
 }
 
 /// What a block from another picture is multiplied with (in parts of `2^shift`) and moved by.
@@ -185,57 +248,27 @@ pub(super) struct Weight {
     pub by: i32,
     pub offset: i32,
 }
-
-/// Where a block goes: from the first sample of `out` on, whose lines lie `stride` apart.
-pub(super) struct To<'a, S> {
-    pub out: &'a mut [S],
-    pub stride: usize,
-    pub wide: usize,
-    pub high: usize,
-    pub depth: u32,
-}
 impl<S: Sample> To<'_, S> {
     /// Eight samples of a line at a time.
     #[inline(always)]
-    fn each(&mut self, mut of: impl FnMut(usize, usize) -> [S; 8]) {
-        let wide = self.wide.div_ceil(8);
-        for (y, line) in self.out.chunks_mut(self.stride).take(self.high).enumerate() {
+    fn each(&mut self, (wide, high): (usize, usize), of: impl Fn(usize, usize) -> [S; 8]) {
+        let wide = wide.div_ceil(8);
+        for (y, line) in self.out.chunks_mut(self.stride).take(high).enumerate() {
             for (x, out) in line.as_chunks_mut::<8>().0[..wide].iter_mut().enumerate() {
                 *out = of(y, x);
             }
         }
     }
-    /// A block alone.
-    pub fn put<T: Wide>(&mut self, made: &Made<T>) {
-        let down = 14u32.saturating_sub(self.depth).max(2);
-        let top = (1 << self.depth) - 1;
-        self.each(|y, x| {
-            let made = &made[y].as_chunks::<8>().0[x];
-            let mut out = [S::default(); 8];
-            for i in 0..8 {
-                out[i] = made[i].settle(T::default(), down, top);
-            }
-            out
-        });
-    }
-    /// The mean of two.
-    pub fn mix<T: Wide>(&mut self, made: &[Made<T>; 2]) {
-        let down = 15u32.saturating_sub(self.depth).max(3);
-        let top = (1 << self.depth) - 1;
-        self.each(|y, x| {
-            let [one, two] = [0, 1].map(|i| &made[i][y].as_chunks::<8>().0[x]);
-            let mut out = [S::default(); 8];
-            for i in 0..8 {
-                out[i] = one[i].settle(two[i], down, top);
-            }
-            out
-        });
-    }
     /// One that weighs otherwise, in parts of `2^shift`.
-    pub fn put_weighed<T: Wide>(&mut self, made: &Made<T>, weight: Weight, shift: u32) {
-        let down = shift + 14u32.saturating_sub(self.depth).max(2);
-        let top = (1 << self.depth) - 1;
-        self.each(|y, x| {
+    pub fn put_weighed<T: Wide>(
+        &mut self,
+        made: &Made<T>,
+        size: (usize, usize),
+        weight: Weight,
+        shift: u32,
+    ) {
+        let (down, top) = (shift + self.down(), self.top());
+        self.each(size, |y, x| {
             let made = &made[y].as_chunks::<8>().0[x];
             let mut out = [S::default(); 8];
             for i in 0..8 {
@@ -245,12 +278,18 @@ impl<S: Sample> To<'_, S> {
             out
         });
     }
-    pub fn mix_weighed<T: Wide>(&mut self, made: &[Made<T>; 2], weights: [Weight; 2], shift: u32) {
-        let down = shift + 14u32.saturating_sub(self.depth).max(2);
-        let top = (1 << self.depth) - 1;
+    /// Two of them.
+    pub fn mix_weighed<T: Wide>(
+        &mut self,
+        made: &[Made<T>; 2],
+        size: (usize, usize),
+        weights: [Weight; 2],
+        shift: u32,
+    ) {
+        let (down, top) = (shift + self.down(), self.top());
         let more = (weights[0].offset + weights[1].offset + 1) << down;
         let [by_one, by_two] = weights.map(|weight| weight.by);
-        self.each(|y, x| {
+        self.each(size, |y, x| {
             let [one, two] = [0, 1].map(|i| &made[i][y].as_chunks::<8>().0[x]);
             let mut out = [S::default(); 8];
             for i in 0..8 {
