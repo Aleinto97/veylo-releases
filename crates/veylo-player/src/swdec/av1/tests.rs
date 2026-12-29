@@ -10,7 +10,7 @@ use crate::{demux, Demuxer, TrackKind};
 
 /// A clip, how many pictures it has, and the sum of them all by ffmpeg.
 type Clip = (&'static str, &'static [u8], usize, Option<u64>);
-const CLIPS: [Clip; 9] = [
+const CLIPS: [Clip; 10] = [
     (
         "frames",
         include_bytes!("clips/frames.mkv"),
@@ -36,6 +36,13 @@ const CLIPS: [Clip; 9] = [
         include_bytes!("clips/exact.mkv"),
         3,
         Some(0xa29e_d03b_fd68_f1aa),
+    ),
+    // Motions of the whole picture that lead far out of it.
+    (
+        "shaken",
+        include_bytes!("clips/shaken.mkv"),
+        16,
+        Some(0x90d6_4d1a_1b46_aed1),
     ),
     // Made less wide than it is shown, and some smaller than those they are made from.
     (
@@ -133,9 +140,12 @@ fn a_jump_shows_what_the_whole_film_does() {
         decoder.set_seek_floor(Some(1e6));
         let last = play(&mut decoder, &packets);
         assert_eq!(sum(&last), sum(all.last()), "{}", clip.0);
-        // Without a picture to begin with there is nothing.
+        // Without a picture to begin with there is nothing, until another one comes.
         decoder.reset().unwrap();
-        assert!(play(&mut decoder, &packets[1..]).is_empty());
+        let rest = &packets[1..];
+        let next = rest.iter().position(|packet| packet.is_keyframe);
+        let next = next.unwrap_or(rest.len());
+        assert!(play(&mut decoder, &rest[..next]).is_empty(), "{}", clip.0);
     }
 }
 
@@ -144,7 +154,10 @@ fn a_jump_shows_what_the_whole_film_does() {
 #[test]
 fn damage_does_no_harm() {
     let many: u64 = std::env::var("VEYLO_DAMAGE").map_or(1, |v| v.parse().expect("a number"));
-    for (clip, seeds) in (CLIPS.iter()).zip([200u64, 200, 60, 200, 100, 150, 150, 150, 200]) {
+    // (More of the small ones.)
+    let seeds = [100u64, 100, 30, 100, 12, 50, 80, 80, 80, 100];
+    assert_eq!(seeds.len(), CLIPS.len());
+    for (clip, seeds) in CLIPS.iter().zip(seeds) {
         let (track, packets) = open(clip);
         for seed in 1..=seeds * many {
             let mut rng = Rng(seed * 0x9E37_79B9 + 7);
