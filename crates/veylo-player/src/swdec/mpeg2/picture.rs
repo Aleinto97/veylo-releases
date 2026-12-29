@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::super::bands::{Band, Frame, Shape, Shelf};
+use super::super::codes::{Bits, Damaged, Done};
 use super::super::cosine::Block;
 use super::super::halves::between;
-use super::bits::{Bits, Damaged, Done};
 use super::blocks::blocks;
 use super::header::{Kind, Lines, Picture, Sequence, Weights};
 use super::tables::*;

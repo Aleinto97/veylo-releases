@@ -6,7 +6,6 @@
 //! each of which waits for the lines it needs of others ([`super::bands`]). Nothing here is `unsafe`, and
 //! whatever a damaged stream says, a frame always comes to its end.
 
-mod bits;
 mod blocks;
 mod header;
 pub(crate) mod key;

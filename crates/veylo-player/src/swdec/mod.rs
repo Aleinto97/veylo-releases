@@ -22,6 +22,7 @@ mod between;
 mod boolean;
 #[cfg(test)]
 mod clips;
+mod codes;
 mod cosine;
 mod grain;
 pub(crate) mod h264;

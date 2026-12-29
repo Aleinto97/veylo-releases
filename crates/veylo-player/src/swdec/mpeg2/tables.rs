@@ -1,6 +1,6 @@
-//! The tables of the standard (annex B, 6.3.11, 7.3 and 7.4.2.2 of H.262), and how codes are looked up.
+//! The tables of the standard (annex B, 6.3.11, 7.3 and 7.4.2.2 of H.262).
 
-use super::bits::{Bits, Damaged, Done};
+use super::super::codes::Look;
 
 /// How far it is to the next macroblock that is told of (table B.1); nothing: 33, and more to come.
 pub(super) const STEPS: [(u8, u16, u8); 34] = [
@@ -498,37 +498,6 @@ pub(super) const OWN_WEIGHTS: [u8; 64] = {
     out
 };
 
-/// What the next bits say: how many of them belong to a code, by all numbers that as many as the longest
-/// one may be, and what it stands for. (No bits: there is no such code.)
-pub(super) struct Look<const SIZE: usize>([(u8, u8); SIZE]);
-impl<const SIZE: usize> Look<SIZE> {
-    const fn new(codes: &[(u8, u16, u8)]) -> Self {
-        let (mut all, long) = ([(0, 0); SIZE], SIZE.trailing_zeros());
-        let mut i = 0;
-        while i < codes.len() {
-            let (bits, code, v) = codes[i];
-            let more = long - bits as u32;
-            let mut at = (code as usize) << more;
-            let end = (code as usize + 1) << more;
-            while at < end {
-                all[at] = (bits, v);
-                at += 1;
-            }
-            i += 1;
-        }
-        Self(all)
-    }
-    #[inline(always)]
-    pub fn read(&self, bits: &mut Bits) -> Done<u8> {
-        let (long, v) = self.0[bits.peek(SIZE.trailing_zeros()) as usize & (SIZE - 1)];
-        bits.skip(u32::from(long));
-        if long > 0 {
-            Ok(v)
-        } else {
-            Err(Damaged)
-        }
-    }
-}
 pub(super) static STEP: Look<2048> = Look::new(&STEPS);
 /// By the kind of the picture: whole by itself, from one before, from both sides.
 pub(super) static KIND: [Look<64>; 3] = [

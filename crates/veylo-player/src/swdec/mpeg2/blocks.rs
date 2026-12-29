@@ -1,7 +1,7 @@
 //! The coefficients of a macroblock (7.2 to 7.4 of H.262).
 
+use super::super::codes::{Bits, Damaged, Done};
 use super::super::cosine::Block;
-use super::bits::{Bits, Damaged, Done};
 use super::header::{Kind, Picture, Weights};
 use super::tables::*;
 

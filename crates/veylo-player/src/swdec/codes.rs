@@ -1,13 +1,13 @@
-//! The bits of a header or of a slice, one after the other.
+//! The bits of MPEG's first formats, one after the other, and codes of several of them.
 
 /// What a stream says cannot be.
 #[derive(Debug)]
-pub(super) struct Damaged;
-pub(super) type Done<T = ()> = Result<T, Damaged>;
+pub struct Damaged;
+pub type Done<T = ()> = Result<T, Damaged>;
 
 /// (Whoever reads many at once does so with a copy of his own: that way all of it stays in registers.)
 #[derive(Clone, Copy)]
-pub(super) struct Bits<'a> {
+pub struct Bits<'a> {
     data: &'a [u8],
     at: usize,
     /// The next ones, from the highest one down, and how many of them are there.
@@ -87,5 +87,37 @@ impl<'a> Bits<'a> {
     /// It read beyond the end.
     pub fn overrun(&self) -> bool {
         self.at * 8 > self.data.len() * 8 + self.left as usize
+    }
+}
+
+/// What the next bits say: how many of them belong to a code, by all numbers that as many as the longest
+/// one may be, and what it stands for. (No bits: there is no such code.)
+pub struct Look<const SIZE: usize>([(u8, u8); SIZE]);
+impl<const SIZE: usize> Look<SIZE> {
+    pub const fn new(codes: &[(u8, u16, u8)]) -> Self {
+        let (mut all, long) = ([(0, 0); SIZE], SIZE.trailing_zeros());
+        let mut i = 0;
+        while i < codes.len() {
+            let (bits, code, v) = codes[i];
+            let more = long - bits as u32;
+            let mut at = (code as usize) << more;
+            let end = (code as usize + 1) << more;
+            while at < end {
+                all[at] = (bits, v);
+                at += 1;
+            }
+            i += 1;
+        }
+        Self(all)
+    }
+    #[inline(always)]
+    pub fn read(&self, bits: &mut Bits) -> Done<u8> {
+        let (long, v) = self.0[bits.peek(SIZE.trailing_zeros()) as usize & (SIZE - 1)];
+        bits.skip(u32::from(long));
+        if long > 0 {
+            Ok(v)
+        } else {
+            Err(Damaged)
+        }
     }
 }

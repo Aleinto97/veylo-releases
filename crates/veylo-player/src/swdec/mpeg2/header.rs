@@ -1,7 +1,7 @@
 //! What a stream says of its pictures before their slices come (6.2.2 and 6.2.3 of H.262; what MPEG-1 has
 //! otherwise is in its clause D.9).
 
-use super::bits::{Bits, Damaged, Done};
+use super::super::codes::{Bits, Damaged, Done};
 use super::tables::{OWN_WEIGHTS, PLACES};
 use crate::bitstream::{color_space_from_matrix, transfer_from_characteristics, ColorSignal};
 use crate::ChromaLocation;
