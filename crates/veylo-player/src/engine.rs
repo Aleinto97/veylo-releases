@@ -1406,7 +1406,8 @@ impl PlayerEngine {
 /// it cannot open (most systems bring no software decoder at all). Also says
 /// whether the decoder is the hardware one.
 fn open_video(track: &VideoTrackInfo, prefer_hwdec: bool) -> Result<(Box<dyn VideoDecoder>, bool)> {
-    if !prefer_hwdec {
+    let hopeless = software_decode_hopeless(crate::decoders::WEAK_PROCESSOR, track);
+    if !prefer_hwdec && !hopeless {
         match crate::swdec::open_software(track) {
             Ok(dec) => return Ok((dec, false)),
             Err(e) => log::info!("no software decoder ({e}); using the hardware one"),
@@ -1414,6 +1415,14 @@ fn open_video(track: &VideoTrackInfo, prefer_hwdec: bool) -> Result<(Box<dyn Vid
     }
     match crate::hwdec::create_video_decoder(track) {
         Ok(dec) => Ok((dec, true)),
+        Err(hw_err) if hopeless => {
+            log::warn!(
+                "no hardware decoder for {}x{} ({hw_err}), and this processor is far too slow",
+                track.width,
+                track.height
+            );
+            Err(hw_err)
+        }
         Err(hw_err) => {
             log::info!("hardware decoder unavailable ({hw_err}); trying the software decoder");
             match crate::swdec::open_software(track) {
@@ -1469,14 +1478,14 @@ fn prefer_software_start(
     }
 }
 
-/// Whether software decoding of `track` could never keep up on `android`:
-/// 4K-class pictures, or 10-bit HEVC above 1080p, run at about 1 fps on
-/// phone and TV CPUs. MediaCodec already moves from zero-copy to
-/// system-memory output by itself, so hardware errors that still reach
-/// the engine there end playback (the host may hand the title to another
-/// player) instead of starting a software decoder.
-fn software_decode_hopeless(android: bool, track: &VideoTrackInfo) -> bool {
-    if !android {
+/// Whether software decoding of `track` could never keep up on a `weak`
+/// processor ([`crate::decoders::WEAK_PROCESSOR`]): 4K-class pictures, or
+/// 10-bit HEVC above 1080p, run at a few pictures a second there. MediaCodec
+/// already moves from zero-copy to system-memory output by itself, so
+/// hardware errors that still reach the engine end playback (the host may try
+/// another source) instead of starting a software decoder.
+fn software_decode_hopeless(weak: bool, track: &VideoTrackInfo) -> bool {
+    if !weak {
         return false;
     }
     let pixels = u64::from(track.width) * u64::from(track.height);
@@ -6088,7 +6097,7 @@ impl Worker {
         let Some(track) = self.video_track.clone() else {
             return false;
         };
-        if software_decode_hopeless(cfg!(target_os = "android"), &track) {
+        if software_decode_hopeless(crate::decoders::WEAK_PROCESSOR, &track) {
             log::warn!(
                 "not switching {}x{} video to software decoding (far too slow on this CPU)",
                 track.width,
@@ -12061,7 +12070,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
     }
 
     #[test]
-    fn android_never_decodes_4k_or_10_bit_hevc_above_1080p_in_software() {
+    fn weak_processors_never_decode_4k_or_10_bit_hevc_above_1080p() {
         let mut t = track(VideoCodec::Hevc);
         (t.width, t.height) = (3840, 2160);
         assert!(software_decode_hopeless(true, &t));

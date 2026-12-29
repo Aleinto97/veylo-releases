@@ -17,6 +17,8 @@ mod picture;
 mod residual;
 mod sums;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod transform;
 mod tree;
 
@@ -425,6 +427,11 @@ impl HevcDecoder {
     #[doc(hidden)]
     pub fn sums_compared(&self) -> [u32; 2] {
         self.agreed.unwrap_or_default()
+    }
+    /// How many pictures were made since it began.
+    #[cfg(test)]
+    pub(super) fn pictures_made(&self) -> u32 {
+        self.number
     }
     fn note_set(&mut self, raw: &[u8]) -> Result<()> {
         let nal = ParsedNal::new(raw)?;

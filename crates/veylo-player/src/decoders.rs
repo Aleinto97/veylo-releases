@@ -202,10 +202,13 @@ impl fmt::Display for DecodeCaps {
     }
 }
 
+/// This is a phone or a television, whose processor makes no 4K pictures.
+pub const WEAK_PROCESSOR: bool = cfg!(any(target_os = "android", target_abi = "eabi"));
+
 /// As large as is worth decoding on the processor, at the 24 pictures a second
 /// of a film: 1080p on a phone's or a television's, 4K on six cores and more.
 pub(crate) fn on_the_processor() -> MaxPicture {
-    if cfg!(any(target_os = "android", target_abi = "eabi")) {
+    if WEAK_PROCESSOR {
         return MaxPicture::FULL_HD;
     }
     match std::thread::available_parallelism() {
@@ -332,8 +335,10 @@ pub fn from_android(decoders: &[AndroidDecoder], emulator: bool) -> Option<Decod
     if caps == DecodeCaps::default() {
         return None;
     }
-    for software in [&mut caps.h264.software, &mut caps.h264.software_10bit] {
-        *software = MaxPicture::larger(*software, Some(MaxPicture::FULL_HD));
+    for codec in [&mut caps.h264, &mut caps.hevc] {
+        for software in [&mut codec.software, &mut codec.software_10bit] {
+            *software = MaxPicture::larger(*software, Some(MaxPicture::FULL_HD));
+        }
     }
     Some(caps)
 }
@@ -409,7 +414,8 @@ a line of something else";
         assert_eq!(caps.older.path(false, HD.0, HD.1), DecodePath::Unsupported);
         // An emulator plays with the software ones alone.
         let caps = from_android(&list, true).unwrap();
-        assert_eq!(caps.hevc.path(false, HD.0, HD.1), DecodePath::Unsupported);
+        assert_eq!(caps.hevc.path(false, HD.0, HD.1), DecodePath::Software);
+        assert_eq!(caps.hevc.path(true, UHD.0, UHD.1), DecodePath::Unsupported);
         assert_eq!(caps.h264.path(false, HD.0, HD.1), DecodePath::Software);
         assert_eq!(from_android(&[], false), None);
         let other = android_decoders("x video/mpeg2 1 0 1920 1088\nnot a decoder");

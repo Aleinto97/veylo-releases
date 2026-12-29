@@ -2,15 +2,14 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! H.264 is decoded by our own code ([`h264`]), on every system. The others
-//! are system C libraries opened with `libloading` at run time, so the build
-//! needs no C headers and the binary does not link them. FFmpeg's libavcodec
-//! comes first for HEVC (fastest), with libde265 behind it. VP9 goes through
-//! libavcodec's native decoder first (bit-exact with libvpx and faster), with
-//! libvpx as the fallback; AV1 goes through dav1d with libavcodec as the
-//! fallback. H.264 of a kind no film has (4:2:2, 4:4:4, slice groups) goes to
-//! libavcodec too. A library that is not installed only disables its backend
-//! ([`probe_software`] lists the codecs left usable).
+//! H.264 ([`h264`]) and HEVC ([`hevc`]) are decoded by our own code, on every
+//! system. The others are system C libraries opened with `libloading` at run
+//! time, so the build needs no C headers and the binary does not link them.
+//! VP9 goes through FFmpeg's libavcodec first (bit-exact with libvpx and
+//! faster), with libvpx as the fallback; AV1 goes through dav1d with
+//! libavcodec as the fallback. H.264 of a kind no film has (4:2:2, 4:4:4,
+//! slice groups) goes to libavcodec too. A library that is not installed only
+//! disables its backend ([`probe_software`] lists the codecs left usable).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -20,7 +19,6 @@
 
 mod bands;
 mod dav1d;
-mod de265;
 pub(crate) mod h264;
 pub(crate) mod hevc;
 mod lanes;
@@ -38,7 +36,6 @@ use crate::{
 };
 
 pub use dav1d::Dav1dDecoder;
-pub use de265::De265Decoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
@@ -53,10 +50,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     crate::hwdec::check_dolby_vision(track)?;
     let backends: &[Opener] = match track.codec {
         VideoCodec::H264 => &[open_h264, open_h264_library],
-        #[cfg(target_os = "macos")]
-        VideoCodec::Hevc => &[open_libavcodec, open_videotoolbox, open_de265],
-        #[cfg(not(target_os = "macos"))]
-        VideoCodec::Hevc => &[open_libavcodec, open_de265],
+        VideoCodec::Hevc => &[open_hevc],
         // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
         // (both are conformance decoders) and frame + slice threaded with
         // hand-written SIMD, so it goes first.
@@ -72,15 +66,10 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     open_first(track, backends)
 }
 
-/// Codecs with a software decoder on this machine, out of `"h264"` (ours),
-/// `"hevc"`, `"vp9"` and `"av1"` (libraries, where they load).
+/// Codecs with a software decoder on this machine, out of `"h264"` and
+/// `"hevc"` (ours), `"vp9"` and `"av1"` (libraries, where they load).
 pub fn probe_software() -> Vec<&'static str> {
-    // macOS brings its own (`open_videotoolbox`).
-    let system = cfg!(target_os = "macos");
-    let mut codecs = vec!["h264"];
-    if system || libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
-        codecs.push("hevc");
-    }
+    let mut codecs = vec!["h264", "hevc"];
     if vpx::available() || libavcodec::supports(&VideoCodec::Vp9) {
         codecs.push("vp9");
     }
@@ -91,7 +80,7 @@ pub fn probe_software() -> Vec<&'static str> {
 }
 
 /// The [`probe_software`] codecs that decode 10-bit pictures here too: all of
-/// them, as ours, libde265, libvpx, dav1d and libavcodec do.
+/// them, as ours, libvpx, dav1d and libavcodec do.
 pub fn probe_software_10bit() -> Vec<&'static str> {
     probe_software()
 }
@@ -110,8 +99,8 @@ fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(LibavcodecDecoder::new(track)?))
 }
 
-/// macOS's own decoder on the processor, for a film the graphics chip takes
-/// and then fails.
+/// macOS's own decoder on the processor, for the H.264 that ours does not
+/// decode.
 #[cfg(target_os = "macos")]
 fn open_videotoolbox(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     let decoder = crate::hwdec::videotoolbox::VideoToolboxDecoder::software(track)?;
@@ -131,8 +120,8 @@ fn open_h264_library(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     open_libavcodec(track)
 }
 
-fn open_de265(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(De265Decoder::new(track)?))
+fn open_hevc(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(HevcDecoder::new(track)?))
 }
 
 fn open_vpx(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
@@ -354,13 +343,6 @@ fn library_error(what: &str, err: &str) -> PlayerError {
 
 fn decode_error(msg: impl Into<String>) -> PlayerError {
     PlayerError::Bitstream(msg.into())
-}
-
-/// Worker threads for one decoder: every core, but at least 2 and at most 8.
-fn decoder_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(2, |n| n.get())
-        .clamp(2, 8)
 }
 
 /// Worker threads for one decoder of a `width` x `height` stream. Every
@@ -2055,8 +2037,8 @@ mod tests {
     }
 
     #[test]
-    fn live_hevc_de265_8bit() {
-        if !live("libde265", de265::available(), "libx265") {
+    fn live_hevc_8bit() {
+        if !live("HEVC", true, "libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2076,12 +2058,13 @@ mod tests {
             !clip.track.extra_data.is_empty(),
             "MKV HEVC should carry hvcC"
         );
-        check_clip(&clip, open_de265, "sw-hevc (libde265)", PixelFormat::Nv12);
+        check_clip(&clip, open_software, "sw-hevc (veylo)", PixelFormat::Nv12);
+        check_resume(&clip, open_software(&clip.track).unwrap());
     }
 
     #[test]
-    fn live_hevc_de265_10bit() {
-        if !live("libde265", de265::available(), "libx265") {
+    fn live_hevc_10bit() {
+        if !live("HEVC", true, "libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2099,7 +2082,7 @@ mod tests {
             skip("this ffmpeg's libx265 cannot encode 10-bit");
             return;
         };
-        check_clip(&clip, open_de265, "sw-hevc (libde265)", PixelFormat::P010);
+        check_clip(&clip, open_software, "sw-hevc (veylo)", PixelFormat::P010);
     }
 
     /// A new MaxCLL in mid-stream belongs to the pictures decoded from
@@ -2138,21 +2121,8 @@ mod tests {
         max_cll_from(12, 1000);
         let first: Vec<f64> = clip.packets[..12].iter().map(|p| p.pts_secs).collect();
 
-        let mut decoders = Vec::new();
-        for (what, there, open) in [
-            (
-                "libavcodec",
-                libavcodec::supports(&VideoCodec::Hevc),
-                open_libavcodec as Opener,
-            ),
-            ("libde265", de265::available(), open_de265),
-        ] {
-            if there {
-                decoders.push(open(&clip.track).expect("open"));
-            } else {
-                skip(&format!("{what} not installed"));
-            }
-        }
+        #[allow(unused_mut)]
+        let mut decoders = vec![open_software(&clip.track).expect("open")];
         #[cfg(target_os = "linux")]
         if let Ok(dec) = crate::hwdec::create_video_decoder(&clip.track) {
             decoders.push(dec);
@@ -2171,30 +2141,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn live_hevc_dolby_vision_5_is_tagged_ipt() {
-        if !live("libde265", de265::available(), "libx265") {
-            return;
-        }
-        let mut files = TempFiles(Vec::new());
-        let mut clip = make_clip(
-            &["-c:v", "libx265", "-x265-params", "log-level=error"],
-            "yuv420p",
-            0.4,
-            &mut files,
-        )
-        .expect("encode HEVC");
-        clip.track.dolby_vision_profile = Some(5);
-        let mut dec = open_de265(&clip.track).expect("open");
-        let frames = decode_all(dec.as_mut(), &clip.packets);
-        assert!(!frames.is_empty());
-        assert!(frames
-            .iter()
-            .all(|f| f.color_space == ColorSpace::DolbyVisionIpt
-                && f.transfer == TransferFunction::Pq
-                && f.color_range == ColorRange::Full));
     }
 
     #[test]
@@ -2427,47 +2373,20 @@ mod tests {
     }
 
     #[test]
-    fn live_pre_roll_libavcodec_hevc() {
-        if !lavc(VideoCodec::Hevc, "libx265") {
+    fn live_pre_roll_our_hevc() {
+        if !live("our HEVC", true, "libx265") {
             return;
         }
-        let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
-        let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
-        check_pre_roll("lavc-hevc", X265_PYRAMID, "yuv420p", open, skipped, true);
-        check_pre_roll(
-            "lavc-hevc-tl",
-            X265_TEMPORAL_LAYERS,
-            "yuv420p",
-            open,
-            skipped,
-            true,
-        );
-        check_pre_roll(
-            "lavc-hevc-10",
-            X265_PYRAMID,
-            "yuv420p10le",
-            open,
-            skipped,
-            true,
-        );
-    }
-
-    #[test]
-    fn live_pre_roll_de265() {
-        if !live("libde265", de265::available(), "libx265") {
-            return;
+        let open = |t: &VideoTrackInfo| HevcDecoder::new(t);
+        // (Of the 120 pictures of the clip.)
+        let skipped = |d: &HevcDecoder| 120 - d.pictures_made();
+        for (label, args, pix_fmt) in [
+            ("hevc", X265_PYRAMID, "yuv420p"),
+            ("hevc in layers", X265_TEMPORAL_LAYERS, "yuv420p"),
+            ("hevc of 10 bits", X265_PYRAMID, "yuv420p10le"),
+        ] {
+            check_pre_roll(label, args, pix_fmt, open, skipped, true);
         }
-        let open = |t: &VideoTrackInfo| De265Decoder::new(t);
-        let skipped = |d: &De265Decoder| d.skipped_decodes;
-        check_pre_roll("de265", X265_PYRAMID, "yuv420p", open, skipped, true);
-        check_pre_roll(
-            "de265-tl",
-            X265_TEMPORAL_LAYERS,
-            "yuv420p",
-            open,
-            skipped,
-            true,
-        );
     }
 
     /// libaom with alt-refs codes shown frames that refresh no slot.
@@ -3057,19 +2976,8 @@ mod tests {
     /// `hvcC` record belongs, and packets like them.
     #[test]
     fn live_annexb_parameter_sets_in_place_of_the_record() {
-        let hevc: [(Opener, &'static str, bool); 2] = [
-            (
-                open_libavcodec,
-                "sw-hevc (libavcodec)",
-                libavcodec::supports(&VideoCodec::Hevc),
-            ),
-            (open_de265, "sw-hevc (libde265)", de265::available()),
-        ];
-        let hevc = hevc.into_iter().filter(|o| o.2).map(|o| (o.0, o.1));
-        for (args, openers) in [
-            (x264_args(), h264_openers()),
-            (x265_args(), hevc.collect::<Vec<_>>()),
-        ] {
+        let hevc: (Opener, &'static str) = (open_software, "sw-hevc (veylo)");
+        for (args, openers) in [(x264_args(), h264_openers()), (x265_args(), vec![hevc])] {
             let mut files = TempFiles(Vec::new());
             let Some(mut clip) = make_clip(&args, "yuv420p", 0.5, &mut files) else {
                 skip("no encoder");
@@ -3089,14 +2997,14 @@ mod tests {
     }
 
     #[test]
-    fn live_hevc_libavcodec_dolby_vision_5_is_tagged_ipt() {
-        if !lavc(VideoCodec::Hevc, "libx265") {
+    fn live_hevc_dolby_vision_5_is_tagged_ipt() {
+        if !live("HEVC", true, "libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
         let mut clip = make_clip(&x265_args(), "yuv420p", 0.4, &mut files).expect("encode HEVC");
         clip.track.dolby_vision_profile = Some(5);
-        let mut dec = open_libavcodec(&clip.track).expect("open");
+        let mut dec = open_software(&clip.track).expect("open");
         let frames = decode_all(dec.as_mut(), &clip.packets);
         assert!(!frames.is_empty());
         assert!(frames
@@ -3361,24 +3269,18 @@ mod tests {
             packets.len(),
             bytes as f64 * 8.0 / secs as f64 / 1e6
         );
-        let mut backends: Vec<(&str, Opener)> = vec![("open_software", open_software)];
-        if de265::available() {
-            backends.push(("libde265", open_de265));
-        }
-        for (label, open) in backends {
-            let mut dec = open(&track).expect("open");
-            let t = std::time::Instant::now();
-            let frames = decode_all(dec.as_mut(), &packets);
-            let dt = t.elapsed().as_secs_f64();
-            assert_eq!(frames.len(), packets.len());
-            assert_eq!((frames[0].width, frames[0].height), (3840, 2160));
-            eprintln!(
-                "4K HEVC {}-bit via {label} [{}]: {} frames in {dt:.2}s = {:.1} fps",
-                if ten { 10 } else { 8 },
-                dec.name(),
-                frames.len(),
-                frames.len() as f64 / dt
-            );
-        }
+        let mut dec = open_software(&track).expect("open");
+        let t = std::time::Instant::now();
+        let frames = decode_all(dec.as_mut(), &packets);
+        let dt = t.elapsed().as_secs_f64();
+        assert_eq!(frames.len(), packets.len());
+        assert_eq!((frames[0].width, frames[0].height), (3840, 2160));
+        eprintln!(
+            "4K HEVC {}-bit via [{}]: {} frames in {dt:.2}s = {:.1} fps",
+            if ten { 10 } else { 8 },
+            dec.name(),
+            frames.len(),
+            frames.len() as f64 / dt
+        );
     }
 }
