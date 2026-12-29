@@ -9,7 +9,7 @@ use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dp
 use veylo_player::demux;
 use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
-use veylo_player::swdec::{H264Decoder, HevcDecoder};
+use veylo_player::swdec::{H264Decoder, HevcDecoder, Vp9Decoder};
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -149,28 +149,62 @@ pub fn h264_pictures(data: &[u8]) {
     let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
         Some(Box::new(H264Decoder::new(track).ok()?))
     };
-    pictures(VideoCodec::H264, data, open, |nal| {
+    let packets = annexb(data, |nal| {
         let slice = matches!(nal.first().map(|b| b & 31), Some(1 | 5));
         (slice, nal.get(1).is_some_and(|b| b & 0x80 != 0))
     });
+    pictures(VideoCodec::H264, packets, open);
 }
 /// And one through that of HEVC.
 pub fn hevc_pictures(data: &[u8]) {
     let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
         Some(Box::new(HevcDecoder::new(track).ok()?))
     };
-    pictures(VideoCodec::Hevc, data, open, |nal| {
+    let packets = annexb(data, |nal| {
         let slice = nal.first().is_some_and(|b| b >> 1 & 63 < 32);
         (slice, nal.get(2).is_some_and(|b| b & 0x80 != 0))
     });
+    pictures(VideoCodec::Hevc, packets, open);
 }
-/// A stream through a decoder, with a jump at the end of it, and its key pictures alone. `kind`
-/// says of a unit whether it is a slice, and whether then the first one of a picture.
+/// Packets through our own decoder of VP9: each after its length, four bytes, the lowest first.
+pub fn vp9_pictures(mut data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Vp9Decoder::new(track).ok()?))
+    };
+    let mut packets = Vec::new();
+    while let Some((long, rest)) = data.split_first_chunk::<4>() {
+        let long = u32::from_le_bytes(*long) as usize;
+        let (packet, rest) = rest.split_at(long.min(rest.len()));
+        packets.push(packet.to_vec());
+        data = rest;
+    }
+    pictures(VideoCodec::Vp9, packets, open);
+}
+/// The packets of an Annex B stream. `kind` says of a unit whether it is a slice, and whether then the
+/// first one of a picture.
+fn annexb(data: &[u8], kind: impl Fn(&[u8]) -> (bool, bool)) -> Vec<Vec<u8>> {
+    // A packet is a picture: it ends before the first slice of the next one and what comes before it.
+    let mut packets: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut slices = false;
+    for nal in bitstream::split_annexb_nals(data) {
+        let (slice, first) = kind(nal);
+        if slices && (first || !slice) {
+            packets.push(Vec::new());
+            slices = false;
+        }
+        slices |= slice;
+        if let Some(packet) = packets.last_mut() {
+            packet.extend_from_slice(&[0, 0, 0, 1]);
+            packet.extend_from_slice(nal);
+        }
+    }
+    packets
+}
+/// A stream through a decoder, with a jump at the end of it, and its key pictures alone.
 fn pictures(
     codec: VideoCodec,
-    data: &[u8],
+    packets: Vec<Vec<u8>>,
     open: impl Fn(&VideoTrackInfo) -> Option<Box<dyn VideoDecoder>>,
-    kind: impl Fn(&[u8]) -> (bool, bool),
 ) {
     let track = VideoTrackInfo {
         track_id: 1,
@@ -191,21 +225,6 @@ fn pictures(
         dolby_vision_profile: None,
         dolby_vision_base: None,
     };
-    // A packet is a picture: it ends before the first slice of the next one and what comes before it.
-    let mut packets: Vec<Vec<u8>> = vec![Vec::new()];
-    let mut slices = false;
-    for nal in bitstream::split_annexb_nals(data) {
-        let (slice, first) = kind(nal);
-        if slices && (first || !slice) {
-            packets.push(Vec::new());
-            slices = false;
-        }
-        slices |= slice;
-        if let Some(packet) = packets.last_mut() {
-            packet.extend_from_slice(&[0, 0, 0, 1]);
-            packet.extend_from_slice(nal);
-        }
-    }
     let Some(mut decoder) = open(&track) else {
         return;
     };

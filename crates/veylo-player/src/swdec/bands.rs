@@ -455,6 +455,34 @@ impl<S: Sample, N> Frame<S, N> {
         self.bands.last().is_none_or(|band| band.get().is_some())
     }
 
+    /// All samples of its three planes, chroma at half the size of luma whatever it has. `none`: what
+    /// stands in for chroma where there is none.
+    pub fn planes(&self, none: u16) -> [Vec<u16>; 3] {
+        let shape = self.shape;
+        let half = [shape.wide.div_ceil(2), shape.high.div_ceil(2)];
+        [0, 1, 2].map(|c| {
+            if c == 0 {
+                let mut plane = Vec::with_capacity(shape.wide * shape.high);
+                for y in 0..shape.high {
+                    plane.extend(self.line(0, y).iter().map(|v| v.get() as u16));
+                }
+                return plane;
+            }
+            let mut plane = vec![none; half[0] * half[1]];
+            if shape.planes == 1 {
+                return plane;
+            }
+            // Where chroma has more samples than that, the first of two does, or of four.
+            let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
+            for (y, out) in plane.chunks_exact_mut(half[0]).enumerate() {
+                let line = self.line(c, y * down);
+                for (out, v) in out.iter_mut().zip(line.iter().step_by(across)) {
+                    *out = v.get() as u16;
+                }
+            }
+            plane
+        })
+    }
     /// Line `y` of plane `c`.
     pub fn line(&self, c: usize, y: usize) -> &[S] {
         let (stride, band) = (self.shape.stride(c), self.shape.band(c));

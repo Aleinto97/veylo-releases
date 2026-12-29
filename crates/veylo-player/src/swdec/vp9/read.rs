@@ -214,6 +214,9 @@ pub(super) struct Rules {
     tiles: Vec<Range<usize>>,
 }
 
+/// All columns of a picture. (Each by itself: they go from thread to thread, and are large.)
+#[allow(clippy::vec_box)]
+pub(super) type Columns = Vec<Box<Column>>;
 /// The tiles below each other in some columns of a picture: they have nothing to do with those beside
 /// them, and so they can be read at the same time.
 #[derive(Default)]
@@ -272,7 +275,7 @@ impl Reader {
         &mut self,
         header: &Vp9FrameHeader,
         data: &Arc<Vec<u8>>,
-        columns: &mut Vec<Box<Column>>,
+        columns: &mut Columns,
         turn: &Turn<Box<Self>>,
     ) -> bool {
         let size = [header.width, header.height];

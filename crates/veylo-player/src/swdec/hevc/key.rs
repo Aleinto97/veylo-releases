@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::picture::{Deep, Deepest, Eight, Kind, Maker, Own, Plan, Segment, Slice};
 use super::{depth_of, kind_of, makes, parts_of, unsupported, Set, Size};
 use crate::bitstream::hevc::{ParsedNal, SliceSegmentHeader, SliceType, Sps};
-use crate::swdec::bands::{Frame, Sample, Shelf};
+use crate::swdec::bands::{Frame, Shelf};
 use crate::{PlayerError, Result};
 
 /// Whether the pictures of a sequence are ones we make.
@@ -84,28 +84,5 @@ fn make<K: Kind>(set: Set, units: Vec<ParsedNal>) -> Result<[Vec<u16>; 3]> {
     if !Maker::<K>::new(&frame, &plan, &mut Own::default(), &shelf, &stop).make() {
         return Err(PlayerError::Bitstream("HEVC: not a whole picture".into()));
     }
-    let shape = frame.shape;
-    let half = [shape.wide.div_ceil(2), shape.high.div_ceil(2)];
-    Ok([0, 1, 2].map(|c| {
-        if c == 0 {
-            let mut plane = Vec::with_capacity(shape.wide * shape.high);
-            for y in 0..shape.high {
-                plane.extend(frame.line(0, y).iter().map(|v| v.get() as u16));
-            }
-            return plane;
-        }
-        let mut plane = vec![1 << (depth[1] - 1); half[0] * half[1]];
-        if shape.planes == 1 {
-            return plane;
-        }
-        // Where chroma has more samples than that, the first of two does, or of four.
-        let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
-        for (y, out) in plane.chunks_exact_mut(half[0]).enumerate() {
-            let line = frame.line(c, y * down);
-            for (out, v) in out.iter_mut().zip(line.iter().step_by(across)) {
-                *out = v.get() as u16;
-            }
-        }
-        plane
-    }))
+    Ok(frame.planes(1 << (depth[1] - 1)))
 }

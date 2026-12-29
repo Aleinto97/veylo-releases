@@ -98,6 +98,42 @@ fn every_picture_is_the_right_one() {
     }
 }
 
+/// A key picture by itself is that of the film, but for the filter over its edges; no other picture
+/// is made by itself.
+#[test]
+fn key_pictures_come_alone() {
+    for clip in &CLIPS {
+        let (track, packets) = open(clip);
+        let first = &play(&mut Vp9Decoder::new(&track).unwrap(), &packets)[0];
+        let (header, planes) = key::key_picture(&packets[0].data).expect("a key picture");
+        assert_eq!((header.width, header.height), (first.width, first.height));
+        let (wide, high) = (first.width as usize, first.height as usize);
+        let half = [wide.div_ceil(2), high.div_ceil(2)];
+        let sizes = planes.each_ref().map(Vec::len);
+        let chroma = half[0] * half[1];
+        assert_eq!(sizes, [wide * high, chroma, chroma], "{}", clip.0);
+        // (Those with two bytes have their bits at the top.)
+        let deep = first.format == crate::PixelFormat::P010;
+        let up = 16 - u32::from(header.color.bit_depth);
+        let (mut far, step) = (0u64, 1 + usize::from(deep));
+        for (line, own) in first
+            .y_plane
+            .chunks(first.y_plane.len() / high)
+            .zip(planes[0].chunks(wide))
+        {
+            for (v, own) in line.chunks_exact(step).zip(own) {
+                let v = match v {
+                    [low, high] => u16::from_le_bytes([*low, *high]) >> up,
+                    _ => u16::from(v[0]),
+                };
+                far += u64::from(v.abs_diff(*own) >> (header.color.bit_depth - 8));
+            }
+        }
+        assert!(far < 2 * (wide * high) as u64, "{}: {far} off", clip.0);
+        assert!(key::key_picture(&packets[1].data).is_err(), "{}", clip.0);
+    }
+}
+
 /// A picture is as large as it is, whatever those before it were.
 #[test]
 fn sizes_change() {

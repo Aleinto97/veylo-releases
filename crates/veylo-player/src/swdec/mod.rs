@@ -2,14 +2,13 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! H.264 ([`h264`]) and HEVC ([`hevc`]) are decoded by our own code, on every
-//! system. The others are system C libraries opened with `libloading` at run
-//! time, so the build needs no C headers and the binary does not link them.
-//! VP9 goes through FFmpeg's libavcodec first (bit-exact with libvpx and
-//! faster), with libvpx as the fallback; AV1 goes through dav1d with
-//! libavcodec as the fallback. H.264 of a kind no film has (4:2:2, 4:4:4,
-//! slice groups) goes to libavcodec too. A library that is not installed only
-//! disables its backend ([`probe_software`] lists the codecs left usable).
+//! H.264 ([`h264`]), HEVC ([`hevc`]) and VP9 ([`vp9`]) are decoded by our own
+//! code, on every system. The others are system C libraries opened with
+//! `libloading` at run time, so the build needs no C headers and the binary
+//! does not link them. AV1 goes through dav1d with libavcodec as the fallback.
+//! H.264 of a kind no film has (4:2:2, 4:4:4, slice groups) goes to libavcodec
+//! too. A library that is not installed only disables its backend
+//! ([`probe_software`] lists the codecs left usable).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -28,8 +27,7 @@ mod libavcodec;
 mod reel;
 mod rows;
 mod threads;
-mod vp9;
-mod vpx;
+pub(crate) mod vp9;
 
 use libloading::Library;
 
@@ -44,7 +42,6 @@ pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
 pub use vp9::Vp9Decoder;
-pub use vpx::VpxDecoder;
 
 /// Create a software decoder for `track`.
 ///
@@ -56,10 +53,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     let backends: &[Opener] = match track.codec {
         VideoCodec::H264 => &[open_h264, open_h264_library],
         VideoCodec::Hevc => &[open_hevc],
-        // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
-        // (both are conformance decoders) and frame + slice threaded with
-        // hand-written SIMD, so it goes first.
-        VideoCodec::Vp9 => &[open_vp9, open_libavcodec, open_vpx],
+        VideoCodec::Vp9 => &[open_vp9],
         VideoCodec::Av1 => &[open_dav1d, open_libavcodec],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
@@ -71,13 +65,10 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     open_first(track, backends)
 }
 
-/// Codecs with a software decoder on this machine, out of `"h264"` and
-/// `"hevc"` (ours), `"vp9"` and `"av1"` (libraries, where they load).
+/// Codecs with a software decoder on this machine, out of `"h264"`, `"hevc"`
+/// and `"vp9"` (ours), and `"av1"` (a library, where it loads).
 pub fn probe_software() -> Vec<&'static str> {
-    let mut codecs = vec!["h264", "hevc"];
-    if vpx::available() || libavcodec::supports(&VideoCodec::Vp9) {
-        codecs.push("vp9");
-    }
+    let mut codecs = vec!["h264", "hevc", "vp9"];
     if dav1d::available() || libavcodec::supports(&VideoCodec::Av1) {
         codecs.push("av1");
     }
@@ -85,7 +76,7 @@ pub fn probe_software() -> Vec<&'static str> {
 }
 
 /// The [`probe_software`] codecs that decode 10-bit pictures here too: all of
-/// them, as ours, libvpx, dav1d and libavcodec do.
+/// them, as ours, dav1d and libavcodec do.
 pub fn probe_software_10bit() -> Vec<&'static str> {
     probe_software()
 }
@@ -131,10 +122,6 @@ fn open_hevc(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_vp9(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Vp9Decoder::new(track)?))
-}
-
-fn open_vpx(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(VpxDecoder::new(track)?))
 }
 
 fn open_dav1d(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
@@ -2153,8 +2140,8 @@ mod tests {
     }
 
     #[test]
-    fn live_vp9_libvpx_8bit() {
-        if !live("libvpx", vpx::available(), "libvpx-vp9") {
+    fn live_vp9_8bit() {
+        if !live("ours", true, "libvpx-vp9") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2174,12 +2161,12 @@ mod tests {
             &mut files,
         )
         .expect("encode VP9");
-        check_clip(&clip, open_vpx, "sw-vp9 (libvpx)", PixelFormat::Nv12);
+        check_clip(&clip, open_vp9, "sw-vp9 (veylo)", PixelFormat::Nv12);
     }
 
     #[test]
-    fn live_vp9_libvpx_10bit() {
-        if !live("libvpx", vpx::available(), "libvpx-vp9") {
+    fn live_vp9_10bit() {
+        if !live("ours", true, "libvpx-vp9") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2203,7 +2190,7 @@ mod tests {
             skip("this ffmpeg's libvpx cannot encode 10-bit VP9");
             return;
         };
-        check_clip(&clip, open_vpx, "sw-vp9 (libvpx)", PixelFormat::P010);
+        check_clip(&clip, open_vp9, "sw-vp9 (veylo)", PixelFormat::P010);
     }
 
     #[test]
@@ -2428,62 +2415,6 @@ mod tests {
         let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
         let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
         check_pre_roll("lavc-av1", AOM_ARGS, "yuv420p", open, skipped, true);
-    }
-
-    /// VP9 is never dropped (later frames use the previous frame's motion
-    /// vectors and the frame contexts it updates), so the floor only
-    /// withholds output; libavcodec's VP9 matches libvpx bit for bit.
-    #[test]
-    fn live_vp9_libavcodec_matches_libvpx_bit_for_bit() {
-        if !lavc(VideoCodec::Vp9, "libvpx-vp9") || !vpx::available() {
-            return;
-        }
-        for (pix_fmt, profile) in [("yuv420p", "0"), ("yuv420p10le", "2")] {
-            let mut files = TempFiles(Vec::new());
-            let Some(clip) = make_clip(
-                &[
-                    "-c:v",
-                    "libvpx-vp9",
-                    "-profile:v",
-                    profile,
-                    "-deadline",
-                    "realtime",
-                    "-cpu-used",
-                    "8",
-                    "-g",
-                    "30",
-                    "-auto-alt-ref",
-                    "1",
-                    "-lag-in-frames",
-                    "10",
-                ],
-                pix_fmt,
-                2.0,
-                &mut files,
-            ) else {
-                skip(&format!("VP9 {pix_fmt}: could not encode"));
-                continue;
-            };
-            let mut lavc = open_libavcodec(&clip.track).unwrap();
-            let mut vpx = open_vpx(&clip.track).unwrap();
-            assert_eq!(
-                open_software(&clip.track).unwrap().name(),
-                "sw-vp9 (libavcodec)"
-            );
-            let a = decode_all(lavc.as_mut(), &clip.packets);
-            let b = decode_all(vpx.as_mut(), &clip.packets);
-            assert_eq!(a.len(), b.len(), "VP9 {pix_fmt}: frame count");
-            assert!(!a.is_empty());
-            for (x, y) in a.iter().zip(&b) {
-                assert_eq!(x.pts_secs, y.pts_secs);
-                assert_eq!(x.format, y.format);
-                assert!(
-                    x.y_plane == y.y_plane && x.uv_plane == y.uv_plane,
-                    "VP9 {pix_fmt}: libavcodec and libvpx differ at {:.3} s",
-                    x.pts_secs
-                );
-            }
-        }
     }
 
     // ---- libavcodec ----------------------------------------------------
@@ -3013,40 +2944,6 @@ mod tests {
         assert_eq!(resumed.len(), expected.len(), "frames after the keyframe");
         assert!(resumed.iter().zip(&expected).all(|(a, b)| a == *b));
         assert!(resumed.windows(2).all(|w| w[1].pts_secs > w[0].pts_secs));
-    }
-
-    #[test]
-    fn live_vp9_libavcodec_10bit() {
-        if !lavc(VideoCodec::Vp9, "libvpx-vp9") {
-            return;
-        }
-        let mut files = TempFiles(Vec::new());
-        let Some(clip) = make_clip(
-            &[
-                "-c:v",
-                "libvpx-vp9",
-                "-profile:v",
-                "2",
-                "-deadline",
-                "realtime",
-                "-cpu-used",
-                "8",
-                "-g",
-                "15",
-            ],
-            "yuv420p10le",
-            1.0,
-            &mut files,
-        ) else {
-            skip("this ffmpeg's libvpx cannot encode 10-bit VP9");
-            return;
-        };
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-vp9 (libavcodec)",
-            PixelFormat::P010,
-        );
     }
 
     #[test]

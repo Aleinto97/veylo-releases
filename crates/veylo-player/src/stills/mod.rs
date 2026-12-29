@@ -8,6 +8,7 @@ mod h264;
 mod hevc;
 mod shelf;
 mod small;
+mod vp9;
 
 use std::sync::Arc;
 
@@ -44,6 +45,8 @@ pub struct KeyPictures {
 enum How {
     H264(h264::H264),
     Hevc(hevc::Hevc),
+    /// (Its pictures say all of themselves.)
+    Vp9,
 }
 impl KeyPictures {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
@@ -52,6 +55,7 @@ impl KeyPictures {
         let how = match &track.codec {
             VideoCodec::H264 => How::H264(h264::H264::new(&units.units())),
             VideoCodec::Hevc => How::Hevc(hevc::Hevc::new(&units.units())),
+            VideoCodec::Vp9 => How::Vp9,
             other => {
                 return Err(PlayerError::UnsupportedCodec(format!(
                     "no stills of {other:?}"
@@ -69,6 +73,7 @@ impl KeyPictures {
         match &self.how {
             How::H264(d) => d.possible(),
             How::Hevc(d) => d.possible(),
+            How::Vp9 => true,
         }
     }
     /// The key picture in a packet at about `width` columns, with the colours of the film's own.
@@ -93,10 +98,11 @@ impl KeyPictures {
     }
     /// The key picture in a packet.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Yuv> {
-        let nals = packet_nals(packet, self.track.nal_length_size)?;
+        let nals = || packet_nals(packet, self.track.nal_length_size);
         match &mut self.how {
-            How::H264(d) => d.decode(&nals),
-            How::Hevc(d) => d.decode(&nals),
+            How::H264(d) => d.decode(&nals()?),
+            How::Hevc(d) => d.decode(&nals()?),
+            How::Vp9 => vp9::decode(packet),
         }
     }
 }
@@ -142,6 +148,18 @@ mod tests {
                     "log-level=none:keyint=1",
                 ],
             ),
+            (
+                "vp9.mkv",
+                &[
+                    "libvpx-vp9",
+                    "-g",
+                    "1",
+                    "-deadline",
+                    "realtime",
+                    "-crf",
+                    "12",
+                ],
+            ),
         ] {
             let mut args = vec!["-f", "lavfi", "-i", busy, "-pix_fmt", "yuv420p", "-c:v"];
             args.extend(codec);
@@ -167,8 +185,11 @@ mod tests {
                             1 => data[at] ^= 1 << random(8),
                             2 => data.truncate(at + 1),
                             _ => {
+                                // (VP9 has none.)
                                 let at = random(track.extra_data.len());
-                                track.extra_data[at] ^= 1 << random(8);
+                                if let Some(byte) = track.extra_data.get_mut(at) {
+                                    *byte ^= 1 << random(8);
+                                }
                             }
                         }
                     }

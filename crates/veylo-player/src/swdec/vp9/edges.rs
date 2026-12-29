@@ -92,7 +92,7 @@ impl Edges {
                 if last_y == Some(y) {
                     reach = reach.min(0x40);
                 }
-                self.first[1][y & 7] |= (kinds | u64::from(reach) * EACH) & across;
+                self.first[1][y & 7] |= (kinds | (u64::from(reach) * EACH)) & across;
             }
             if last_y != Some(y) {
                 self.inner[1][y & 7] |= inner;
@@ -747,12 +747,12 @@ fn wide<const H: usize, const N: usize>(p: &[I16x8; H], q: &[I16x8; H]) -> [I16x
         sum = sum.add(v(i));
     }
     let mut out = [sum; 14];
-    for i in 1..2 * N {
+    for (i, out) in out[..2 * N].iter_mut().enumerate().skip(1) {
         // From around place `i` to around place `i + 1`.
         let more = v(i + 1).sub(v(i));
         let ends = v((i + 1 + N).min(last)).sub(v(i.saturating_sub(N)));
         sum = sum.add(more).add(ends);
-        out[i] = sum;
+        *out = sum;
     }
     out
 }
@@ -898,7 +898,7 @@ mod tests {
             // Blocks of 64 x 64 beside each other, each in pieces of one size.
             let mut edges = [Edges::default(); 3];
             let mut of: Vec<Option<(usize, Outline)>> = vec![None; 8 * 24];
-            for sb in 0..end[1].div_ceil(8) {
+            for (sb, edges) in edges[..end[1].div_ceil(8)].iter_mut().enumerate() {
                 let size = 3 + rng.below(10);
                 let (wide, high) = (usize::from(WIDE[size]), usize::from(HIGH[size]));
                 for (y, x) in (0..8).step_by(high).flat_map(|y| {
@@ -925,7 +925,7 @@ mod tests {
                         2 => 2,
                         _ => 3,
                     });
-                    edges[sb].add(&outline, end, halved);
+                    edges.add(&outline, end, halved);
                     for (v, u) in (0..high).flat_map(|v| (0..wide).map(move |u| (v, u))) {
                         of[((y + v) & 7) * 24 + x + u] = Some((size, outline));
                     }

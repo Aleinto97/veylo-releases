@@ -9,7 +9,7 @@ use super::super::threads::Turn;
 use super::edges::{Edges, Lines, Outline, Smooth, Smoothed};
 use super::inter::{self, From};
 use super::intra::{looks_right, predict, Around};
-use super::read::{fours, Block, Column, Far, Part, Reader, Residue, EIGHT};
+use super::read::{fours, Block, Columns, Far, Part, Reader, Residue, EIGHT};
 use super::tables::{HIGH, WIDE};
 use super::transform;
 use crate::bitstream::vp9::Vp9FrameHeader;
@@ -69,7 +69,7 @@ pub(super) struct Plan<S: Sample> {
 /// What one thread needs for a picture, kept for the next one.
 pub(super) struct Own<S: Sample> {
     /// What the bits say, for each column of tiles.
-    columns: Vec<Box<Column>>,
+    columns: Columns,
     /// The edges of the blocks of the row at hand, of luma and of chroma.
     edges: Vec<[Edges; 2]>,
     /// The lowest line of the row above, from before anything smoothed it, as the prediction inside

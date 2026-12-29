@@ -454,7 +454,7 @@ pub(super) static FIRST_FINE: [u8; 2] = [128, 128];
 /// See [`FIRST_PARTITION`]: by the size of the transform, luma or chroma, intra or not, band and
 /// context.
 #[rustfmt::skip]
-pub(super) static FIRST_COEFFICIENTS: [[[[[[u8; 3]; 6]; 6]; 2]; 2]; 4] = 
+pub(super) static FIRST_COEFFICIENTS: super::odds::Coefficients = 
     [[[[[[195, 29, 183], [84, 49, 136], [8, 42, 71], [0, 0, 0], [0, 0, 0], [0, 0, 0]], [[31, 107,
     169], [35, 99, 159], [17, 82, 140], [8, 66, 114], [2, 44, 76], [1, 19, 32]], [[40, 132, 201],
     [29, 114, 187], [13, 91, 157], [7, 75, 127], [3, 58, 95], [1, 28, 47]], [[69, 142, 221], [42,

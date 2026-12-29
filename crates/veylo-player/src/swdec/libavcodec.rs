@@ -1,7 +1,7 @@
 //! Software decoding through FFmpeg's `libavcodec` / `libavutil`, loaded at
 //! run time (no FFmpeg crate, no headers, no link-time dependency). It is
-//! the first choice for VP9, a fallback for AV1, and has the old codecs and
-//! the kinds of H.264 ours has not.
+//! a fallback for AV1, and has the old codecs and the kinds of H.264 ours has
+//! not.
 //!
 //! # ABI
 //!
@@ -38,7 +38,7 @@
 //! with start codes and the `avcC` parameter sets go in front of
 //! the first packet (and again after a reset), so no `extradata` field has
 //! to be written. Colour comes from the SPS,
-//! HDR metadata from SEI. VP9 and AV1 packets pass through unchanged. VC-1
+//! HDR metadata from SEI. AV1 packets pass through unchanged. VC-1
 //! alone wants its headers when it opens: they go in through an
 //! `AVCodecParameters`, out of the container or the first packet with them.
 //! The PTS goes in as integer microseconds in `AVPacket.pts` and comes
@@ -523,7 +523,6 @@ pub(super) fn supports(codec: &VideoCodec) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     H264,
-    Vp9,
     Av1,
     Mpeg2,
     Mpeg4,
@@ -535,8 +534,8 @@ impl Kind {
     fn of(codec: &VideoCodec) -> Option<Self> {
         match codec {
             VideoCodec::H264 => Some(Self::H264),
-            VideoCodec::Hevc => None,
-            VideoCodec::Vp9 => Some(Self::Vp9),
+            // (Ours.)
+            VideoCodec::Hevc | VideoCodec::Vp9 => None,
             VideoCodec::Av1 => Some(Self::Av1),
             VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
                 "mpeg2" | "mpeg2video" | "v_mpeg2" => Some(Self::Mpeg2),
@@ -555,7 +554,6 @@ impl Kind {
     fn decoder_names(self) -> &'static [&'static CStr] {
         match self {
             Self::H264 => &[c"h264"],
-            Self::Vp9 => &[c"vp9"],
             Self::Av1 => &[c"libdav1d", c"libaom-av1"],
             Self::Mpeg2 => &[c"mpeg2video"],
             Self::Mpeg4 => &[c"mpeg4"],
@@ -569,7 +567,6 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::H264 => "sw-h264 (libavcodec)",
-            Self::Vp9 => "sw-vp9 (libavcodec)",
             Self::Av1 => "sw-av1 (libavcodec)",
             Self::Mpeg2 => "sw-mpeg2 (libavcodec)",
             Self::Mpeg4 => "sw-mpeg4 (libavcodec)",
@@ -692,7 +689,7 @@ pub struct LibavcodecDecoder {
     /// Layout of the last `AVFrame.format` seen, so the name lookup and
     /// match run once per stream rather than per picture.
     last_pix_fmt: Option<(c_int, PixLayout, bool)>,
-    /// Context colour (VP9, AV1) read for the last picture's
+    /// Context colour (AV1) read for the last picture's
     /// (width, height, format).
     ctx_signal: Option<((c_int, c_int, c_int), ColorSignal)>,
     /// Pictures still to re-read the context colour for after a key
@@ -1188,7 +1185,7 @@ impl LibavcodecDecoder {
         })
     }
 
-    /// Colour description the decoder exported on its context (VP9, AV1),
+    /// Colour description the decoder exported on its context (AV1),
     /// read through the AVOption table so no struct offset is involved.
     fn context_signal(&self) -> ColorSignal {
         let get = |name: &CStr| self.api.opt_int(self.ctx, name);

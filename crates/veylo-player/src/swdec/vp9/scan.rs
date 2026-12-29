@@ -66,7 +66,7 @@ const fn places<const N: usize>(scan: &[u16; N], wide: u16, kind: usize) -> [Pla
             at,
             near,
             band: 8 * if N == 16 { BANDS_4[c] } else { band(c) },
-            reach: (last_column / half | (last_row / half) << 4) as u8,
+            reach: ((last_column / half) | ((last_row / half) << 4)) as u8,
         };
         c += 1;
     }

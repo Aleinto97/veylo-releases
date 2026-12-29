@@ -13,6 +13,7 @@ mod boolean;
 mod edges;
 mod inter;
 mod intra;
+pub(crate) mod key;
 mod motion;
 mod odds;
 mod picture;

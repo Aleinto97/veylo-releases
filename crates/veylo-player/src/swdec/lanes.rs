@@ -300,16 +300,6 @@ impl U8x16 {
     pub fn choose(self, one: Self, other: Self) -> Self {
         Self(imp::choose_8(self.0, one.0, other.0))
     }
-    /// As numbers of 16 bits: the lower half, and the upper one.
-    #[inline(always)]
-    pub fn wide(self) -> [I16x8; 2] {
-        imp::wide(self.0).map(I16x8)
-    }
-    /// Sixteen numbers divided by `2^N` and rounded: the nearest bytes.
-    #[inline(always)]
-    pub fn of_rounded<const N: i32>(v: [I16x8; 2]) -> Self {
-        Self(imp::of_rounded::<N>(v.map(|v| v.0)))
-    }
 }
 /// The means of two times eight bytes, rounded up.
 #[inline(always)]
@@ -448,7 +438,7 @@ pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
 }
 
 /// How each of them is written for a processor. (Every instruction used is one of those the target
-/// always has, and works on registers alone: that is all their `unsafe` asks for.)
+/// always has, and works on registers alone: that is all their `unsafe` asks for. Some need none.)
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
     target_arch = "x86_64"
@@ -456,6 +446,7 @@ pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
 macro_rules! instructions {
     ($($name:ident $(<const $n:ident>)? ($($arg:ident: $of:ty),*) -> $out:ty = $body:expr;)+) => {$(
         #[inline(always)]
+        #[allow(unused_unsafe)]
         pub(super) fn $name $(<const $n: i32>)? ($($arg: $of),*) -> $out {
             // SAFETY: NEON on 64-bit ARM and SSE2 on x86-64 are part of every such processor; the
             // values are plain numbers of the same size, of which any bits are valid; and what is
@@ -513,12 +504,6 @@ mod imp {
             vget_lane_u64::<0>(vreinterpret_u64_u8(some)) != 0
         };
         choose_8(which: U8x16, a: U8x16, b: U8x16) -> U8x16 = vbslq_u8(which, a, b);
-        wide(v: U8x16) -> [I16x8; 2] = [
-            vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
-            vreinterpretq_s16_u16(vmovl_high_u8(v)),
-        ];
-        of_rounded<const N>(v: [I16x8; 2]) -> U8x16 =
-            vqrshrun_high_n_s16::<N>(vqrshrun_n_s16::<N>(v[0]), v[1]);
         all(v: i16) -> I16x8 = vdupq_n_s16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
         get(v: I16x8) -> [i16; 8] = transmute::<I16x8, [i16; 8]>(v);
@@ -818,11 +803,6 @@ mod imp {
             _mm_unpacklo_epi8(v, _mm_setzero_si128()),
             _mm_unpackhi_epi8(v, _mm_setzero_si128()),
         ];
-        of_rounded<const N>(v: [I16x8; 2]) -> U8x16 = {
-            let half = _mm_set1_epi16(1 << (N - 1));
-            let [low, high] = v.map(|v| _mm_srai_epi16::<N>(_mm_adds_epi16(v, half)));
-            _mm_packus_epi16(low, high)
-        };
         all(v: i16) -> I16x8 = _mm_set1_epi16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
         get(v: I16x8) -> [i16; 8] = transmute::<I16x8, [i16; 8]>(v);
@@ -985,7 +965,9 @@ use plain as imp;
         all(target_arch = "aarch64", target_endian = "little"),
         target_arch = "x86_64"
     ),
-    cfg(test)
+    cfg(test),
+    // (Some are the same as others here, and need no test of their own.)
+    allow(dead_code)
 )]
 mod plain {
     pub(super) type I16x8 = [i16; 8];
@@ -1162,21 +1144,16 @@ mod plain {
             let (a, b) = (and_8(which, a), and_not(b, which));
             each(a, b, |a, b| a | b)
         };
-        wide(v: U8x16) -> [I16x8; 2] = halves(v).map(of_bytes);
     }
     #[inline(always)]
     pub(super) fn down_signed<const N: i32>(v: U8x16) -> U8x16 {
         v.map(|v| (v as i8 >> N) as u8)
     }
     #[inline(always)]
-    pub(super) fn of_rounded<const N: i32>(v: [I16x8; 2]) -> U8x16 {
-        let [low, high] = v.map(rounded_bytes::<N>);
-        std::array::from_fn(|i| if i < 8 { low[i] } else { high[i - 8] })
-    }
-    #[inline(always)]
     pub(super) fn few_within<const N: i32>(a: I32x4, top: I16x8) -> I16x8 {
         narrow_within::<N>(a, a, top)
     }
+    #[inline(always)]
     pub(super) fn narrow_within<const N: i32>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 {
         min(max(narrow_rounded::<N>(a, b), [0; 8]), top)
     }
@@ -1404,10 +1381,6 @@ mod tests {
             let which = plain::up_to(a, b);
             let chosen = U8x16::of(which).choose(vb, vc).get();
             assert_eq!(chosen, plain::choose_8(which, b, c));
-            assert_eq!(va.wide().map(I16x8::get), plain::wide(a));
-            let sums = [0, 1].map(|i| plain::mul(plain::wide(a)[i], plain::all(16)));
-            let made = U8x16::of_rounded::<4>(sums.map(I16x8::of)).get();
-            assert_eq!(made, plain::of_rounded::<4>(sums));
             let rows: [[u8; 8]; 16] =
                 std::array::from_fn(|y| std::array::from_fn(|x| a[(x + y) % 16] ^ b[y] ^ c[x]));
             let columns = columns_of(rows);
