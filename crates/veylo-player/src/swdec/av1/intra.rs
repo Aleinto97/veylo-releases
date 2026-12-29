@@ -442,38 +442,59 @@ pub(super) struct Luma {
     v: [i16; 1024],
     wide: usize,
 }
+impl Default for Luma {
+    fn default() -> Self {
+        Self {
+            v: [0; 1024],
+            wide: 4,
+        }
+    }
+}
 impl Luma {
     /// `luma`: from the first sample on that belongs to this chroma. `there`: how many samples of luma
     /// there are across and down; beyond them, the last one goes on.
-    pub fn new<S: Sample>(
+    pub fn gather<S: Sample>(
+        &mut self,
         luma: &[S],
         stride: usize,
         [wide, high]: [usize; 2],
-        halved: [u32; 2],
+        [across, down]: [u32; 2],
         there: [usize; 2],
-    ) -> Self {
-        let mut v = [0; 1024];
-        let [across, down] = halved;
-        let up = 3 - across - down;
-        let last = |i: usize| there[i] - (1 << halved[i]);
-        let mut sum = 0;
-        for (y, line) in v.chunks_exact_mut(wide).take(high).enumerate() {
-            let y = (y << down).min(last(1));
-            for (x, out) in line.iter_mut().enumerate() {
-                let x = (x << across).min(last(0));
-                let mut all = 0;
-                for y in y..=y + down as usize {
-                    let line = &luma[y * stride + x..];
-                    all += line[..=across as usize].iter().map(|v| v.get()).sum::<i32>();
-                }
-                *out = (all << up) as i16;
-                sum += all << up;
+    ) {
+        self.wide = wide;
+        let inside = [(there[0] >> across).min(wide), (there[1] >> down).min(high)];
+        for y in 0..high {
+            let line = (y + 1) * wide;
+            if y >= inside[1] {
+                self.v.copy_within(line - 2 * wide..line - wide, line - wide);
+                continue;
             }
+            let (own, more) = self.v[line - wide..line].split_at_mut(inside[0]);
+            let lines = &luma[(y << down) * stride..];
+            let one = &lines[..inside[0] << across];
+            let of = |v: &[S; 2]| (v[0].get() + v[1].get()) as i16;
+            if across == 0 {
+                for (out, v) in own.iter_mut().zip(one) {
+                    *out = (v.get() << 3) as i16;
+                }
+            } else if down == 0 {
+                for (out, v) in own.iter_mut().zip(one.as_chunks::<2>().0) {
+                    *out = of(v) << 2;
+                }
+            } else {
+                let other = &lines[stride..][..inside[0] << across];
+                let both = one.as_chunks::<2>().0.iter().zip(other.as_chunks::<2>().0);
+                for (out, (a, b)) in own.iter_mut().zip(both) {
+                    *out = (of(a) + of(b)) << 1;
+                }
+            }
+            more.fill(own.last().copied().unwrap_or(0));
         }
+        let own = &mut self.v[..wide * high];
+        let sum: i32 = own.iter().map(|v| i32::from(*v)).sum();
         let many = (wide * high) as i32;
         let mean = ((sum + many / 2) >> many.trailing_zeros()) as i16;
-        v[..wide * high].iter_mut().for_each(|v| *v -= mean);
-        Self { v, wide }
+        own.iter_mut().for_each(|v| *v -= mean);
     }
     /// Adds so many eighths of it to a prediction.
     pub fn add<S: Sample>(&self, out: &mut [S], stride: usize, high: usize, by: i8, depth: u32) {
@@ -683,13 +704,14 @@ mod tests {
     fn chroma_follows_luma() {
         // Luma that rises to the right: chroma rises by its share.
         let luma: Vec<u8> = (0..16 * 16).map(|i| 100 + (i % 16) as u8).collect();
-        let of = Luma::new(&luma, 16, [8, 8], [1, 1], [16, 16]);
+        let mut of = Luma::default();
+        of.gather(&luma, 16, [8, 8], [1, 1], [16, 16]);
         let mut out = [50u8; 64];
         of.add(&mut out, 8, 8, 8, 8);
         // (An eighth of eight times what luma has beside its mean: 107.5 there.)
         assert_eq!(out[..8], [43, 45, 47, 49, 51, 53, 55, 57]);
         // Where there is no more luma, the last goes on.
-        let of = Luma::new(&luma, 16, [8, 8], [1, 1], [8, 8]);
+        of.gather(&luma, 16, [8, 8], [1, 1], [8, 8]);
         let mut out = [50u8; 64];
         of.add(&mut out, 8, 8, -8, 8);
         assert_eq!(out[4..8], [out[3]; 4]);

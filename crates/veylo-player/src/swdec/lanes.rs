@@ -178,6 +178,11 @@ impl I16x8 {
     pub fn neg(self) -> Self {
         Self::all(0).sub(self)
     }
+    /// `2^N` times as much; what does not fit is lost at the top.
+    #[inline(always)]
+    pub fn up<const N: i32>(self) -> Self {
+        Self(imp::up::<N>(self.0))
+    }
     /// Divided by `2^N`, rounded down.
     #[inline(always)]
     pub fn down<const N: i32>(self) -> Self {
@@ -320,6 +325,16 @@ impl I16x8 {
     }
 }
 impl U8x16 {
+    /// As numbers: the first eight, and the others.
+    #[inline(always)]
+    pub fn wide(self) -> [I16x8; 2] {
+        imp::wide(self.0).map(I16x8)
+    }
+    /// The sums of each two.
+    #[inline(always)]
+    pub fn wide_sums(self, other: Self) -> [I16x8; 2] {
+        imp::wide_sums(self.0, other.0).map(I16x8)
+    }
     #[inline(always)]
     pub fn all(v: u8) -> Self {
         Self(imp::all_8(v))
@@ -717,6 +732,14 @@ mod imp {
             vcombine_u8(vld1_u8(v[0].as_ptr()), vld1_u8(v[1].as_ptr()));
         of_8(v: [u8; 16]) -> U8x16 = transmute::<[u8; 16], U8x16>(v);
         get_8(v: U8x16) -> [u8; 16] = transmute::<U8x16, [u8; 16]>(v);
+        wide(v: U8x16) -> [I16x8; 2] = [
+            vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
+            vreinterpretq_s16_u16(vmovl_high_u8(v)),
+        ];
+        wide_sums(a: U8x16, b: U8x16) -> [I16x8; 2] = [
+            vreinterpretq_s16_u16(vaddl_u8(vget_low_u8(a), vget_low_u8(b))),
+            vreinterpretq_s16_u16(vaddl_high_u8(a, b)),
+        ];
         apart(a: U8x16, b: U8x16) -> U8x16 = vabdq_u8(a, b);
         max_8(a: U8x16, b: U8x16) -> U8x16 = vmaxq_u8(a, b);
         min_8(a: U8x16, b: U8x16) -> U8x16 = vminq_u8(a, b);
@@ -770,6 +793,7 @@ mod imp {
         less(a: I16x8, b: I16x8) -> I16x8 = vreinterpretq_s16_u16(vcltq_s16(a, b));
         and(a: I16x8, b: I16x8) -> I16x8 = vandq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
+        up<const N>(v: I16x8) -> I16x8 = vshlq_n_s16::<N>(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
         down_by(v: I16x8, by: u32) -> I16x8 = vshlq_s16(v, vdupq_n_s16(-(by as i16)));
         // (The instruction counts from the first on.)
@@ -1195,6 +1219,10 @@ mod imp {
             _mm_unpacklo_epi8(v, _mm_setzero_si128()),
             _mm_unpackhi_epi8(v, _mm_setzero_si128()),
         ];
+        wide_sums(a: U8x16, b: U8x16) -> [I16x8; 2] = {
+            let ([a, c], [b, d]) = (wide(a), wide(b));
+            [_mm_add_epi16(a, b), _mm_add_epi16(c, d)]
+        };
         all(v: i16) -> I16x8 = _mm_set1_epi16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
         get(v: I16x8) -> [i16; 8] = transmute::<I16x8, [i16; 8]>(v);
@@ -1216,6 +1244,7 @@ mod imp {
         less(a: I16x8, b: I16x8) -> I16x8 = _mm_cmplt_epi16(a, b);
         and(a: I16x8, b: I16x8) -> I16x8 = _mm_and_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
+        up<const N>(v: I16x8) -> I16x8 = _mm_slli_epi16::<N>(v);
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
         down_by(v: I16x8, by: u32) -> I16x8 = _mm_sra_epi16(v, _mm_cvtsi32_si128(by as i32));
         slide<const N>(a: I16x8, b: I16x8) -> I16x8 = match N {
@@ -1419,6 +1448,15 @@ mod plain {
     #[inline(always)]
     pub(super) fn rounded_by<const N: i32>(v: I16x8) -> I16x8 {
         v.map(|v| v.wrapping_add(1 << (N - 1)) >> N)
+    }
+    #[inline(always)]
+    pub(super) fn wide(v: U8x16) -> [I16x8; 2] {
+        [0, 8].map(|from| std::array::from_fn(|i| i16::from(v[from + i])))
+    }
+    #[inline(always)]
+    pub(super) fn wide_sums(a: U8x16, b: U8x16) -> [I16x8; 2] {
+        let (a, b) = (wide(a), wide(b));
+        [0, 1].map(|half| std::array::from_fn(|i| a[half][i] + b[half][i]))
     }
     #[inline(always)]
     pub(super) fn own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 {
@@ -1736,6 +1774,10 @@ mod plain {
         v.map(|v| ((i32::from(v) + (1 << (N - 1))) >> N).clamp(0, 255) as u8)
     }
     #[inline(always)]
+    pub(super) fn up<const N: i32>(v: I16x8) -> I16x8 {
+        v.map(|v| v << N)
+    }
+    #[inline(always)]
     pub(super) fn down<const N: i32>(v: I16x8) -> I16x8 {
         v.map(|v| v >> N)
     }
@@ -1791,6 +1833,7 @@ mod tests {
             assert!(!I16x8::of(one).any() && !plain::any(one));
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
+            assert_eq!(va.up::<7>().get(), plain::up::<7>(a));
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
             assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.slide::<1>(vb).get(), plain::slide::<1>(a, b));
@@ -1961,6 +2004,9 @@ mod tests {
             }
             assert_eq!(sums[0].rounded_by::<2>().get(), plain::rounded_by::<2>(right[0]));
             assert_eq!(U8x16::all(a[0]).get(), plain::all_8(a[0]));
+            assert_eq!(U8x16::of(a).wide().map(I16x8::get), plain::wide(a));
+            let sums = U8x16::of(a).wide_sums(U8x16::of(b)).map(I16x8::get);
+            assert_eq!(sums, plain::wide_sums(a, b));
             let (one, other) = (plain::halves(a), plain::halves(b));
             let both = [&one[0], &other[1]];
             assert_eq!(

@@ -242,7 +242,7 @@ fn filtered<
 }
 
 /// Samples that are filtered many at once.
-pub(super) trait Rung: Smoothed {
+pub(super) trait Rung: Smoothed + super::restore::Restore {
     type Many: Copy;
     type Strength: Strengths;
     /// How many that is.

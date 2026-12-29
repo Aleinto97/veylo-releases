@@ -2,8 +2,9 @@
 //! that the stream tells, or by how even the samples around each are.
 
 use super::super::bands::Sample;
-use super::super::lanes::{I16x8, I32x4, Pair};
-use super::super::rows::Rows;
+use super::super::lanes::{I16x8, Pair, U8x16};
+use super::super::rows::{Rows, RowsMut};
+use super::inter::in_turn;
 use super::read::Restored;
 
 /// How many samples around a stretch are looked at, and the most lines it has.
@@ -39,6 +40,93 @@ impl<S: Sample> Default for Work<S> {
     }
 }
 
+/// What samples of 8 bits and of more do each in their way.
+pub(super) trait Restore: Sample {
+    /// Each line through the filter across: three weights, the same from either side, and what is left
+    /// of 128 for the middle one.
+    fn weigh_across(
+        lines: Rows<Self, { STRIP + 8 }>,
+        out: &mut [[i16; STRIP]],
+        long: usize,
+        by: [i16; 3],
+        depth: u32,
+    );
+    /// Numbers that are less by half the largest sample and one: the nearest samples.
+    fn above_middle(v: [I16x8; 2], top: I16x8) -> [[Self; 8]; 2];
+}
+impl Restore for u8 {
+    #[inline(always)]
+    fn weigh_across(
+        lines: Rows<u8, { STRIP + 8 }>,
+        out: &mut [[i16; STRIP]],
+        long: usize,
+        by: [i16; 3],
+        _: u32,
+    ) {
+        // The one in the middle counts 128, and less by twice what the others do: that is a number of
+        // its own, and without it no sum is too large for 16 bits. What is on the way is cut off at
+        // both ends, just where the sum of the two would be.
+        let [a, b, c] = by.map(I16x8::all);
+        let rest = I16x8::all(-2 * (by[0] + by[1] + by[2]));
+        let (middle, half) = (I16x8::all(128), I16x8::all(4));
+        for (line, out) in lines.zip(out) {
+            let out = out.as_chunks_mut::<16>().0;
+            for (i, out) in out.iter_mut().enumerate().take(long / 16) {
+                let at = |k: usize| U8x16::of(*line[i * 16 + k..].first_chunk().expect("as many"));
+                let two = |k: usize| at(k).wide_sums(at(6 - k));
+                let (outer, next, inner, own) = (two(0), two(1), two(2), at(3).wide());
+                for (e, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let sum = outer[e].mul(a).add(next[e].mul(b)).add(inner[e].mul(c));
+                    let sum = sum.add(own[e].mul(rest)).add(half);
+                    let own = own[e].sub(middle).up::<7>();
+                    *out = sum.add_most(own).down::<3>().get();
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn above_middle(v: [I16x8; 2], _: I16x8) -> [[u8; 8]; 2] {
+        let v = I16x8::moved_up(v);
+        [0, 8].map(|from| std::array::from_fn(|i| v[from + i]))
+    }
+}
+impl Restore for u16 {
+    #[inline(always)]
+    fn weigh_across(
+        lines: Rows<u16, { STRIP + 8 }>,
+        out: &mut [[i16; STRIP]],
+        long: usize,
+        by: [i16; 3],
+        depth: u32,
+    ) {
+        let [a, b, c] = by;
+        let by = [Pair::of([a, b]), Pair::of([c, 128 - 2 * (a + b + c)])];
+        // (Cut off at both ends, and less by the middle, it is as far from nothing either way.)
+        let (least, most, less) = (I16x8::all(-8192), I16x8::all(24575), I16x8::all(8192));
+        for (line, out) in lines.zip(out) {
+            for (i, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate().take(long / 8) {
+                let at = |k: usize| u16::lanes(line[i * 8 + k..].first_chunk().expect("eight"));
+                let two = |k: usize| at(k).add(at(6 - k));
+                let sums = two(0).weighed(two(1), by[0]);
+                let sums = two(2).more_weighed(at(3), by[1], sums);
+                let v = match depth {
+                    12 => sums[0].narrow_rounded::<5>(sums[1]),
+                    _ => sums[0].narrow_rounded::<3>(sums[1]),
+                };
+                *out = v.within(least, most).sub(less).get();
+            }
+        }
+    }
+    #[inline(always)]
+    fn above_middle(v: [I16x8; 2], top: I16x8) -> [[u16; 8]; 2] {
+        let middle = top.down::<1>().add(I16x8::all(1));
+        v.map(|v| {
+            let v = v.add_most(middle).within(I16x8::all(0), top).get();
+            v.map(|v| v as u16)
+        })
+    }
+}
+
 /// A stretch of a plane: `from` has it with [`AROUND`] samples and lines on every side, whose lines lie
 /// `stride` apart. (Up to the next eighth sample there is something, whatever it is.)
 pub(super) struct Stretch<'a, S> {
@@ -47,7 +135,7 @@ pub(super) struct Stretch<'a, S> {
     pub size: [usize; 2],
     pub depth: u32,
 }
-impl<S: Sample> Stretch<'_, S> {
+impl<S: Restore> Stretch<'_, S> {
     /// Hands over what it comes to: some samples of a line from one place on, across and down.
     pub fn restore(
         &self,
@@ -75,53 +163,41 @@ impl<S: Sample> Stretch<'_, S> {
         }
     }
 
-    /// By a filter down and one across, three numbers of each (7.17.4).
+    /// By a filter down and one across, three numbers of each (7.17.4). What is on the way is less by as
+    /// much as the middle between black and white is there.
     #[inline(never)]
     fn weigh(&self, work: &mut Work<S>, x: usize, long: usize, by: [[i8; 3]; 2]) {
-        // Either is the same from both ends: the outer three, and the one in the middle, two by two.
-        let [down, across] = by.map(|by| {
-            let [a, b, c] = by.map(i16::from);
-            [Pair::of([a, b]), Pair::of([c, 128 - 2 * (a + b + c)])]
-        });
-        let eights = long.div_ceil(8);
+        let [down, across] = by.map(|by| by.map(i16::from));
+        let long = long.next_multiple_of(16);
         let high = self.size[1];
-        let deepest = self.depth == 12;
-        // What is on the way is cut off at both ends; and for deeper samples it is less by as much as
-        // it may be below nothing, and so 16 bits hold any two of them.
-        let (least, most, less) = match S::SMALL {
-            true => (-2048, 6143, 0),
-            false => (-8192, 24575, 8192),
-        };
-        let (least, most, less) = (I16x8::all(least), I16x8::all(most), I16x8::all(less));
         let lines = Rows::<S, { STRIP + 8 }>::new(&self.from[x..], self.stride, high + 2 * AROUND);
-        for (line, out) in lines.zip(work.rows.iter_mut()) {
-            for (i, out) in out.as_chunks_mut::<8>().0[..eights].iter_mut().enumerate() {
-                let at = |k: usize| S::lanes(line[i * 8 + k..].first_chunk().expect("eight"));
-                let two = |k: usize| at(k).add(at(6 - k));
-                let sums = two(0).weighed(two(1), across[0]);
-                let sums = two(2).more_weighed(at(3), across[1], sums);
-                let v = match deepest {
-                    true => sums[0].narrow_rounded::<5>(sums[1]),
-                    false => sums[0].narrow_rounded::<3>(sums[1]),
-                };
-                *out = v.within(least, most).sub(less).get();
-            }
-        }
+        S::weigh_across(lines, &mut work.rows[..], long, across, self.depth);
+        // It is the same from both ends: the outer three, and the one in the middle, two by two.
+        let [a, b, c] = down;
+        let by = [Pair::of([a, b]), Pair::of([c, 128 - 2 * (a + b + c)])];
         let top = I16x8::all(((1 << self.depth) - 1) as i16);
-        let more = I32x4::all(if S::SMALL { 0 } else { 128 * 8192 });
-        for (y, out) in work.out[..high].iter_mut().enumerate() {
-            let rows: &[_; 7] = work.rows[y..].first_chunk().expect("as many");
-            for (i, out) in out.as_chunks_mut::<8>().0[..eights].iter_mut().enumerate() {
-                let at = |k: usize| I16x8::of(rows[k].as_chunks::<8>().0[i]);
-                let two = |k: usize| at(k).add(at(6 - k));
-                let sums = two(0).weighed(two(1), down[0]);
-                let sums = two(2).more_weighed(at(3), down[1], sums);
-                let sums = sums.map(|sum| sum.add(more));
-                *out = S::of_lanes(match deepest {
-                    true => sums[0].narrow_within::<9>(sums[1], top),
-                    false => sums[0].narrow_within::<11>(sums[1], top),
-                });
-            }
+        let rows = work.rows.as_flattened();
+        let out = work.out.as_flattened_mut();
+        for x in (0..long).step_by(16) {
+            in_turn(
+                Rows::<i16, 16>::new(&rows[x..], STRIP, high + 2 * AROUND),
+                RowsMut::<S, 16>::new(&mut out[x..], STRIP, high),
+                #[inline(always)]
+                |_, row: &[[i16; 8]; 2]| row.map(I16x8::of),
+                #[inline(always)]
+                |rows: [[I16x8; 2]; 7]| {
+                    let v = [0, 1].map(|e| {
+                        let two = |k: usize| rows[k][e].add(rows[6 - k][e]);
+                        let sums = two(0).weighed(two(1), by[0]);
+                        let sums = two(2).more_weighed(rows[3][e], by[1], sums);
+                        match self.depth {
+                            12 => sums[0].narrow_rounded::<9>(sums[1]),
+                            _ => sums[0].narrow_rounded::<11>(sums[1]),
+                        }
+                    });
+                    S::above_middle(v, top)
+                },
+            );
         }
     }
 
@@ -418,7 +494,7 @@ mod tests {
             }
         }
     }
-    fn check<S: Sample>(depth: u32) {
+    fn check<S: Restore>(depth: u32) {
         let mut rng = Rng(51);
         let mut work = Work::default();
         for round in 0..90 {

@@ -8,10 +8,8 @@ use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader};
 /// How far a block is moved, in eighths of a sample: down, and across.
 pub(super) type Far = [i16; 2];
 
-/// What is known of the motion of a block of 4 x 4, for those after it. (Sixteen bytes, which a
-/// processor writes at once.)
+/// What is known of the motion of a block of 4 x 4, for those after it.
 #[derive(Clone, Copy, Debug, Default)]
-#[repr(C, align(8))]
 pub(super) struct Moved {
     pub far: [Far; 2],
     /// From which of the seven pictures: 1 to 7; 0 from its own; -1: from no other.
@@ -21,6 +19,38 @@ pub(super) struct Moved {
     pub mode: u8,
     /// The filters between samples, for those that overlap it.
     pub between: [u8; 2],
+}
+
+/// The same in two numbers, as it is kept for every such block: so a processor writes many of them with
+/// few steps.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cell([u64; 2]);
+impl Cell {
+    pub fn of(moved: &Moved) -> Self {
+        let [[a, b], [c, d]] = moved.far.map(|far| far.map(|v| u64::from(v as u16)));
+        let [one, other] = moved.refs.map(|v| u64::from(v as u8));
+        let [down, across] = moved.between.map(u64::from);
+        let (size, mode) = (u64::from(moved.size), u64::from(moved.mode));
+        Self([
+            a | b << 16 | c << 32 | d << 48,
+            one | other << 8 | size << 16 | mode << 24 | down << 32 | across << 40,
+        ])
+    }
+    #[inline(always)]
+    pub fn get(self) -> Moved {
+        let Self([far, rest]) = self;
+        let byte = |i: u32| (rest >> (8 * i)) as u8;
+        Moved {
+            far: [
+                [far as i16, (far >> 16) as i16],
+                [(far >> 32) as i16, (far >> 48) as i16],
+            ],
+            refs: [byte(0) as i8, byte(1) as i8],
+            size: byte(2),
+            mode: byte(3),
+            between: [byte(4), byte(5)],
+        }
+    }
 }
 
 /// The modes of a block that is taken from another picture: of one motion, and of two. Below them are
@@ -170,8 +200,9 @@ impl Search<'_, '_> {
         let least = if self.wide >= 16 { 4 } else { i32::from(up > 1) * 2 };
         let mut i = 0;
         while let Some(other) = line.get(i) {
+            let other = other.get();
             let long = self.wide.min(i32::from(WIDE[usize::from(other.size)])).max(least);
-            self.take(other, long as u16 * 2);
+            self.take(&other, long as u16 * 2);
             i += long as usize;
         }
     }
@@ -189,16 +220,16 @@ impl Search<'_, '_> {
         let least = if self.high >= 16 { 4 } else { i32::from(left > 1) * 2 };
         let mut i = 0;
         while i < end {
-            let other = &all[i * apart];
+            let other = all[i * apart].get();
             let long = self.high.min(i32::from(HIGH[usize::from(other.size)])).max(least);
-            self.take(other, long as u16 * 2);
+            self.take(&other, long as u16 * 2);
             i += long as usize;
         }
     }
     /// One place alone (7.10.2.4).
     fn corner(&mut self, row: i32, column: i32) {
         if self.of.inside(row, column) && self.of.made(row, column) {
-            self.take(self.of.moved(row, column), 4);
+            self.take(&self.of.moved(row, column), 4);
         }
     }
     /// What a block has, if it is taken from the same pictures (7.10.2.7 to 7.10.2.9). (All motions of
@@ -328,7 +359,7 @@ impl Search<'_, '_> {
                 if !self.of.inside(row, column) {
                     break;
                 }
-                let other = *self.of.moved(row, column);
+                let other = self.of.moved(row, column);
                 for (from, far) in other.refs.into_iter().zip(other.far) {
                     if from <= 0 {
                         continue;

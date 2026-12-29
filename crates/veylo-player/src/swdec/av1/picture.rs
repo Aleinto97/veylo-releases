@@ -151,6 +151,8 @@ struct Room<S> {
     mask: [Mask; 2],
     /// Another prediction of the same block.
     other: [S; SIDE * SIDE],
+    /// What luma has beside its mean, for both planes of chroma.
+    luma: Luma,
 }
 impl<S: Sample> Default for Room<S> {
     fn default() -> Self {
@@ -161,6 +163,7 @@ impl<S: Sample> Default for Room<S> {
             made: [[0; SIDE * SIDE]; 2],
             mask: [[0; SIDE * SIDE]; 2],
             other: [S::default(); SIDE * SIDE],
+            luma: Luma::default(),
         }
     }
 }
@@ -582,13 +585,17 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let [x, y] = [0, 1].map(|i| (spot.at[i] * 4) << halved[i]);
         let from = self.index(0, x, y);
         let (luma, chroma) = self.window.planes.split_at_mut(1);
-        let there = [end[0] - x, end[1] - y];
-        let luma = Luma::new(&luma[0][from..], self.window.stride[0], [wide, high], halved, there);
+        // (It is the same for both of them, and the first is made first.)
+        let own = &mut self.room.luma;
+        if spot.c == 1 {
+            let there = [end[0] - x, end[1] - y];
+            own.gather(&luma[0][from..], self.window.stride[0], [wide, high], halved, there);
+        }
         let stride = self.window.stride[spot.c];
         let down = halved[1];
         let line = spot.at[1] * 4 + (BEFORE >> down) - ((self.top * 4) >> down);
         let out = &mut chroma[spot.c - 1][line * stride + spot.at[0] * 4..];
-        luma.add(out, stride, high, b.share[spot.c - 1], self.rules.depth);
+        own.add(out, stride, high, b.share[spot.c - 1], self.rules.depth);
     }
     /// A block of few colours (7.11.4).
     fn colored(&mut self, b: &Block, spots: &[Spot], rest: &mut Rest) {
@@ -770,7 +777,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             let before = shared.map(usize::from);
             let others = |i: usize, j: usize| {
                 let (row, column) = (row - before[1] + i, column - before[0] + j);
-                *tile.moved(row, column)
+                tile.moved(row, column)
             };
             let all = || (0..=before[1]).flat_map(|i| (0..=before[0]).map(move |j| (i, j)));
             if all().all(|(i, j)| others(i, j).refs[0] > 0) {
@@ -945,7 +952,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         if row > tile.rows.start && (BLOCK_8..NO_SIZE).contains(&own) {
             let (mut x, mut many) = (column, 0);
             while many < wide.ilog2().min(4) && x < (column + wide).min(self.rules.columns) {
-                let other = *tile.moved(row - 1, x | 1);
+                let other = tile.moved(row - 1, x | 1);
                 let step = usize::from(WIDE[usize::from(other.size)]).clamp(2, 16);
                 if other.refs[0] > 0 {
                     many += 1;
@@ -962,7 +969,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         if column > tile.columns.start {
             let (mut y, mut many) = (row, 0);
             while many < high.ilog2().min(4) && y < (row + high).min(self.rules.rows) {
-                let other = *tile.moved(y | 1, column - 1);
+                let other = tile.moved(y | 1, column - 1);
                 let step = usize::from(HIGH[usize::from(other.size)]).clamp(2, 16);
                 if other.refs[0] > 0 {
                     many += 1;
@@ -1028,6 +1035,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
 
 /// Where a block lies in another picture, in parts of 1024 of a sample, and how far it is from one
 /// sample to the next (7.11.3.3).
+#[inline(always)]
 fn place(at: [usize; 2], far: Far, halved: [u32; 2], scale: [i32; 2]) -> ([i32; 2], [i32; 2]) {
     // (A motion is told down first.)
     let far = [far[1], far[0]];

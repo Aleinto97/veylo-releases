@@ -396,7 +396,7 @@ pub(super) struct Column {
     pub columns: Range<usize>,
     above: Above,
     /// Row by row.
-    pub moves: Vec<Moved>,
+    pub moves: Vec<Cell>,
     /// What it leaves of them for other pictures, of each block of 8 x 8.
     pub left: Vec<Kept>,
     pub segments: Vec<u8>,
@@ -412,9 +412,9 @@ pub(super) struct Column {
 }
 impl Column {
     /// What is known of the motion of a block of 4 x 4 of it.
-    pub fn moved(&self, row: usize, column: usize) -> &Moved {
+    pub fn moved(&self, row: usize, column: usize) -> Moved {
         let line = (row - self.rows.start) * self.columns.len();
-        &self.moves[line + column - self.columns.start]
+        self.moves[line + column - self.columns.start].get()
     }
     /// Makes ready for a tile. (What lies there from another picture is not asked for before it is
     /// written.)
@@ -423,7 +423,7 @@ impl Column {
         self.above.line.clear(long);
         self.above.made.clear();
         self.above.made.resize(long + 32, rows.start as u16);
-        self.moves.resize(long * high, Moved::default());
+        self.moves.resize(long * high, Cell::default());
         self.left.clear();
         self.left.resize(long / 2 * (high / 2), Kept::default());
         self.segments.clear();
@@ -484,7 +484,7 @@ pub(super) struct Reading<'a> {
     tile_rows: Range<usize>,
     tile_columns: Range<usize>,
     above: &'a mut Above,
-    moves: &'a mut [Moved],
+    moves: &'a mut [Cell],
     left: &'a mut [Kept],
     segments: &'a mut [u8],
     sizes: &'a mut Sizes,
@@ -615,12 +615,12 @@ impl Reading<'_> {
         (row - self.tile_rows.start) * self.tile_columns.len() + column - self.tile_columns.start
     }
     #[inline(always)]
-    pub fn moved(&self, row: i32, column: i32) -> &Moved {
-        &self.moves[self.at(row as usize, column as usize)]
+    pub fn moved(&self, row: i32, column: i32) -> Moved {
+        self.moves[self.at(row as usize, column as usize)].get()
     }
     /// So many places of a row of the tile from one on, as far as they are there.
     #[inline(always)]
-    pub fn line(&self, row: i32, column: i32, many: i32) -> Option<&[Moved]> {
+    pub fn line(&self, row: i32, column: i32, many: i32) -> Option<&[Cell]> {
         let end = (column + many).min(self.tile_columns.end as i32);
         if !self.inside(row, column) || end <= column {
             return None;
@@ -629,7 +629,7 @@ impl Reading<'_> {
     }
     /// And of a column: from the first on, how far each lies from the one before it, and how many.
     #[inline(always)]
-    pub fn column(&self, row: i32, column: i32, many: i32) -> Option<(&[Moved], usize, usize)> {
+    pub fn column(&self, row: i32, column: i32, many: i32) -> Option<(&[Cell], usize, usize)> {
         let end = (row + many).min(self.tile_rows.end as i32);
         if !self.inside(row, column) || end <= row {
             return None;
@@ -937,8 +937,11 @@ impl Reading<'_> {
         let at = self.at(row, column);
         let inside = wide.min(self.tile_columns.end - column);
         let lines = high.min(self.tile_rows.end - row);
-        for line in self.moves[at..].chunks_mut(long).take(lines) {
-            line[..inside].fill(moved);
+        let cell = Cell::of(&moved);
+        let mut line = at;
+        for _ in 0..lines {
+            self.moves[line..line + inside].fill(cell);
+            line += long;
         }
         if !self.intra {
             // (The lower right one of each four that it has.)

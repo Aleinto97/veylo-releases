@@ -78,7 +78,8 @@ pub(super) trait Kit: Copy + 'static {
     type Sums<const E: usize>: Copy;
     /// A line of numbers, like that of bytes.
     type Row<const E: usize>: Copy;
-    fn halved<const N: usize>(self, by: &[i8; N]) -> Self::Halved<N>;
+    /// Those of `N` in the middle of eight.
+    fn halved<const N: usize>(self, by: &[i8; 8]) -> Self::Halved<N>;
     fn line<const E: usize>(self, above: &Eights<u8, E>, v: &Eights<u8, E>) -> Self::Line<E>;
     fn row<const E: usize>(self, above: &Eights<i16, E>, v: &Eights<i16, E>) -> Self::Row<E>;
     /// Sums of `N` lines, one below the other.
@@ -324,8 +325,8 @@ impl Kit for Usual {
     type Sums<const E: usize> = [I16x8; 2];
     type Row<const E: usize> = [I16x8; E];
     #[inline(always)]
-    fn halved<const N: usize>(self, by: &[i8; N]) -> [Tap; N] {
-        by.map(Tap::of)
+    fn halved<const N: usize>(self, by: &[i8; 8]) -> [Tap; N] {
+        std::array::from_fn(|k| Tap::of(by[4 - N / 2 + k]))
     }
     #[inline(always)]
     fn line<const E: usize>(self, _: &Eights<u8, E>, v: &Eights<u8, E>) -> Weighed {
@@ -700,17 +701,19 @@ mod dot {
         type Sums<const E: usize> = [I16x8; 2];
         type Row<const E: usize> = <Usual as Kit>::Row<E>;
         #[inline(always)]
-        fn halved<const N: usize>(self, by: &[i8; N]) -> Self::Halved<N> {
-            // (Four in the middle are taken by themselves, others with nothing before and after them.)
-            let skip = if N == 4 { 0 } else { 4 - N / 2 };
-            let eight: [i8; 8] = std::array::from_fn(|i| match i.checked_sub(skip) {
-                Some(k) if k < N => by[k],
-                _ => 0,
-            });
-            let four = |from: usize| -> [i8; 16] { std::array::from_fn(|i| eight[from + i % 4]) };
-            // SAFETY: plain numbers of the same size.
-            let of = |v| unsafe { transmute::<[i8; 16], int8x16_t>(v) };
-            (Usual.halved(by), [of(four(0)), of(four(4))])
+        fn halved<const N: usize>(self, by: &[i8; 8]) -> Self::Halved<N> {
+            // (Four in the middle are taken by themselves, others with what there is before and after
+            // them, which is nothing.)
+            let four = |i: usize| {
+                let by = i32::from_le_bytes([by[i], by[i + 1], by[i + 2], by[i + 3]].map(|v| v as u8));
+                // SAFETY: NEON is part of every such processor.
+                unsafe { vreinterpretq_s8_s32(vdupq_n_s32(by)) }
+            };
+            let all = match N {
+                4 => [four(2); 2],
+                _ => [four(0), four(4)],
+            };
+            (Usual.halved(by), all)
         }
         #[inline(always)]
         fn line<const E: usize>(self, above: &Eights<u8, E>, v: &Eights<u8, E>) -> Self::Line<E> {
@@ -1157,9 +1160,9 @@ mod avx2 {
         type Row<const E: usize> = [__m256i; 2];
         type Sums<const E: usize> = __m256i;
         #[inline(always)]
-        fn halved<const N: usize>(self, by: &[i8; N]) -> [__m256i; 4] {
+        fn halved<const N: usize>(self, by: &[i8; 8]) -> [__m256i; 4] {
             std::array::from_fn(|i| {
-                let of = |i: usize| if i < N { by[i] as u8 } else { 0 };
+                let of = |i: usize| if i < N { by[4 - N / 2 + i] as u8 } else { 0 };
                 let pair = i16::from_le_bytes([of(i * 2), of(i * 2 + 1)]);
                 // SAFETY: as above.
                 unsafe { _mm256_set1_epi16(pair) }
@@ -1421,7 +1424,9 @@ mod tests {
     ) {
         let begun = |sum: i32| (((sum + 2) >> 2) - 2048) as i16;
         let ended = |sum: i32| ((sum + 32) >> 6).clamp(0, 255) as u8;
-        let ready = kit.halved(&by);
+        let mut eight = [0; 8];
+        eight[4 - N / 2..4 + N / 2].copy_from_slice(&by);
+        let ready = kit.halved(&eight);
         let above = |k: usize| k.saturating_sub(1);
         let sum = |e: usize, i: usize| -> i32 {
             let each = bytes.iter().zip(by);

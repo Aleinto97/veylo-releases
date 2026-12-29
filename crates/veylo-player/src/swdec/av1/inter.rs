@@ -63,10 +63,10 @@ pub(super) trait Between: Sample {
     /// Whether the best way there is on this processor is another than the usual one: for samples in a
     /// row, and for lines one below the other.
     const BEST: [bool; 2];
-    /// `N` weights, and a line that is to be weighed.
+    /// `N` weights, those in the middle of eight, and a line that is to be weighed.
     type By<K: Kit, const N: usize>: Copy;
     type Line<K: Kit, const E: usize>: Copy;
-    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; N]) -> Self::By<K, N>;
+    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; 8]) -> Self::By<K, N>;
     fn line<K: Kit, const E: usize>(
         kit: K,
         above: &Eights<Self, E>,
@@ -129,7 +129,7 @@ impl Between for u8 {
     type By<K: Kit, const N: usize> = K::Halved<N>;
     type Line<K: Kit, const E: usize> = K::Line<E>;
     #[inline(always)]
-    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; N]) -> K::Halved<N> {
+    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; 8]) -> K::Halved<N> {
         kit.halved(by)
     }
     #[inline(always)]
@@ -212,8 +212,8 @@ impl Between for u16 {
     type By<K: Kit, const N: usize> = K::OfNumbers<N>;
     type Line<K: Kit, const E: usize> = K::Row<E>;
     #[inline(always)]
-    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; N]) -> K::OfNumbers<N> {
-        kit.of_numbers(&by.map(i16::from))
+    fn by<K: Kit, const N: usize>(kit: K, by: &[i8; 8]) -> K::OfNumbers<N> {
+        kit.of_numbers(&middle(by).map(i16::from))
     }
     #[inline(always)]
     fn line<K: Kit, const E: usize>(
@@ -546,7 +546,7 @@ fn along<
     by: &[i8; 8],
     (out, stride, top): (&mut [T::One], usize, i16),
 ) {
-    let by = S::by::<K, N>(kit, &middle(by));
+    let by = S::by::<K, N>(kit, by);
     for (y, lines) in lines.parts::<L>() {
         let out = RowsMut::<T::One, W>::new(&mut out[y * stride..], stride, lines.many());
         for (line, out) in lines.onto(out) {
@@ -574,7 +574,7 @@ fn down<
     by: &[i8; 8],
     (out, stride, top): (&mut [T::One], usize, i16),
 ) {
-    let by = S::by::<K, N>(kit, &middle(by));
+    let by = S::by::<K, N>(kit, by);
     for x in (0..wide).step_by(M) {
         in_turn(
             Rows::<S, M>::new(&from[x..], apart, high + N - 1),
@@ -661,7 +661,14 @@ macro_rules! step {
 /// `of` makes a line ready, from the one above it and itself. A new line takes the place of the
 /// oldest, in as many steps written out as there are places: so all stay where they are, in registers.
 #[inline(always)]
-fn in_turn<X: Copy, O: Copy, L: Copy, const M: usize, const N: usize, const E: usize>(
+pub(super) fn in_turn<
+    X: Copy,
+    O: Copy,
+    L: Copy,
+    const M: usize,
+    const N: usize,
+    const E: usize,
+>(
     mut lines: Rows<X, M>,
     out: RowsMut<O, M>,
     of: impl Fn(&Eights<X, E>, &Eights<X, E>) -> L,
@@ -669,6 +676,7 @@ fn in_turn<X: Copy, O: Copy, L: Copy, const M: usize, const N: usize, const E: u
 ) {
     match N {
         8 => turns!((lines out of sum above) 7: a b c d e f g / h),
+        7 => turns!((lines out of sum above) 6: a b c d e f / g),
         6 => turns!((lines out of sum above) 5: a b c d e / f),
         _ => turns!((lines out of sum above) 3: a b c / d),
     }
