@@ -38,6 +38,7 @@ use crate::{
     VideoTrackInfo,
 };
 
+pub use av1::Av1Decoder;
 pub use dav1d::Dav1dDecoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;

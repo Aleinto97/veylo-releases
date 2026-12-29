@@ -408,6 +408,11 @@ pub(super) struct Column {
     pub ended: bool,
 }
 impl Column {
+    /// What is known of the motion of a block of 4 x 4 of it.
+    pub fn moved(&self, row: usize, column: usize) -> &Moved {
+        let line = (row - self.rows.start) * self.columns.len();
+        &self.moves[line + column - self.columns.start]
+    }
     /// Makes ready for a tile. (What lies there from another picture is not asked for before it is
     /// written.)
     pub fn begin(&mut self, rows: Range<usize>, columns: Range<usize>, wide: bool, odds: &Odds) {

@@ -489,6 +489,12 @@ impl<S: Sample, N> Frame<S, N> {
         let line = y & ((1 << band) - 1);
         &self.bands[y >> band].wait()[c][line * stride..][..self.shape.wide(c)]
     }
+    /// The same with what lies beyond its last sample.
+    pub fn line_with_room(&self, c: usize, y: usize) -> &[S] {
+        let (stride, band) = (self.shape.stride(c), self.shape.band(c));
+        let line = y & ((1 << band) - 1);
+        &self.bands[y >> band].wait()[c][line * stride..][..stride]
+    }
     /// Hands over `many` lines of plane `c` from line `y` on, each with its number; beyond an edge,
     /// that of the edge.
     #[inline(always)]
@@ -671,6 +677,13 @@ pub(super) struct Lines<'a, S> {
     stride: usize,
 }
 impl<'a, S: Sample> Lines<'a, S> {
+    /// So many of a block that lies in one piece.
+    pub fn of(all: &'a [S], stride: usize, many: usize) -> Self {
+        Self {
+            parts: [(many, all), (0, &[]), (0, &[])],
+            stride,
+        }
+    }
     /// Those of the first band, which are all if they lie in one, from the first sample on; and how
     /// far it is from one line to the next.
     #[inline(always)]

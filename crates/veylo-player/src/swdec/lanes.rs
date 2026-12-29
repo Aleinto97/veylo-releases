@@ -111,6 +111,7 @@ impl I16x8 {
         sub,
         /// What does not fit is the nearest number that does.
         add_most,
+        sub_most,
         mul,
         min,
         max,
@@ -233,6 +234,11 @@ impl I16x8 {
     #[inline(always)]
     pub fn rounded(self, by: u32) -> Self {
         Self(imp::rounded(self.0, by))
+    }
+    /// The same to the last bit of every number.
+    #[inline(always)]
+    pub fn rounded_up(self, by: u32) -> Self {
+        Self(imp::rounded_up(self.0, by))
     }
 }
 impl U8x16 {
@@ -513,6 +519,7 @@ mod imp {
         add(a: I16x8, b: I16x8) -> I16x8 = vaddq_s16(a, b);
         sub(a: I16x8, b: I16x8) -> I16x8 = vsubq_s16(a, b);
         add_most(a: I16x8, b: I16x8) -> I16x8 = vqaddq_s16(a, b);
+        sub_most(a: I16x8, b: I16x8) -> I16x8 = vqsubq_s16(a, b);
         mul(a: I16x8, b: I16x8) -> I16x8 = vmulq_s16(a, b);
         min(a: I16x8, b: I16x8) -> I16x8 = vminq_s16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = vmaxq_s16(a, b);
@@ -636,6 +643,7 @@ mod imp {
         rounded_bytes<const N>(v: I16x8) -> [u8; 8] =
             transmute::<uint8x8_t, [u8; 8]>(vqrshrun_n_s16::<N>(v));
         rounded(v: I16x8, by: u32) -> I16x8 = vrshlq_s16(v, vdupq_n_s16(-(by as i16)));
+        rounded_up(v: I16x8, by: u32) -> I16x8 = rounded(v, by);
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
             let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], uint8x16_t>(v));
             // (All ones is one less than nothing.)
@@ -812,6 +820,7 @@ mod imp {
         add(a: I16x8, b: I16x8) -> I16x8 = _mm_add_epi16(a, b);
         sub(a: I16x8, b: I16x8) -> I16x8 = _mm_sub_epi16(a, b);
         add_most(a: I16x8, b: I16x8) -> I16x8 = _mm_adds_epi16(a, b);
+        sub_most(a: I16x8, b: I16x8) -> I16x8 = _mm_subs_epi16(a, b);
         mul(a: I16x8, b: I16x8) -> I16x8 = _mm_mullo_epi16(a, b);
         min(a: I16x8, b: I16x8) -> I16x8 = _mm_min_epi16(a, b);
         max(a: I16x8, b: I16x8) -> I16x8 = _mm_max_epi16(a, b);
@@ -877,6 +886,14 @@ mod imp {
             bytes(_mm_srai_epi16::<N>(_mm_adds_epi16(v, _mm_set1_epi16(1 << (N - 1)))));
         rounded(v: I16x8, by: u32) -> I16x8 =
             _mm_sra_epi16(_mm_adds_epi16(v, all(1 << by >> 1)), _mm_cvtsi32_si128(by as i32));
+        rounded_up(v: I16x8, by: u32) -> I16x8 = {
+            if by == 0 {
+                return v;
+            }
+            // (Divided by half as much first: then no sum is too large.)
+            let v = _mm_sra_epi16(v, _mm_cvtsi32_si128(by as i32 - 1));
+            _mm_add_epi16(_mm_srai_epi16::<1>(v), _mm_and_si128(v, all(1)))
+        };
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
             let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], __m128i>(v));
             // (Bytes compare as signed ones: both are moved for that.)
@@ -1012,6 +1029,7 @@ mod plain {
         add(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_add);
         sub(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_sub);
         add_most(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::saturating_add);
+        sub_most(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::saturating_sub);
         mul(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_mul);
         min(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a < b { a } else { b });
         max(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| if a > b { a } else { b });
@@ -1073,6 +1091,8 @@ mod plain {
             let [low, high] = halves(v);
             [sub_bytes(sums[0], low, by), sub_bytes(sums[1], high, by)]
         };
+        rounded_up(v: I16x8, by: u32) -> I16x8 =
+            v.map(|v| ((i32::from(v) + (1 << by >> 1)) >> by) as i16);
         rounded(v: I16x8, by: u32) -> I16x8 =
             v.map(|v| ((i32::from(v) + (1 << by >> 1)) >> by) as i16);
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
@@ -1248,7 +1268,7 @@ mod tests {
                     assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
                 )+};
             }
-            same! { add sub add_most mul min max away not_above less and }
+            same! { add sub add_most sub_most mul min max away not_above less and }
             same! { mix_low mix_high mix_low_2 mix_high_2 mix_low_4 mix_high_4 }
             assert_eq!(va.abs().get(), plain::abs(a));
             assert_eq!(va.first_of_four().get(), plain::first_of_four(a));
@@ -1275,6 +1295,9 @@ mod tests {
             assert_eq!(va.rounded_bytes::<7>(), plain::rounded_bytes::<7>(a));
             let least = plain::min(a, [i16::MAX - 16; 8]);
             assert_eq!(I16x8::of(least).rounded(5).get(), plain::rounded(least, 5));
+            for by in 0..6 {
+                assert_eq!(va.rounded_up(by).get(), plain::rounded_up(a, by), "{by}");
+            }
             let by = [c[0], c[1]];
             let pair = Pair::of(by);
             let by = plain::pair(by);
