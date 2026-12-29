@@ -249,6 +249,23 @@ impl Row for U8x16 {
     }
 }
 
+/// The same for the first eight and for the other eight. (Written out for both: what `map` is given
+/// stays a call where a processor's newer instructions are used.)
+macro_rules! halves {
+    (|$h:ident| $of:expr) => {
+        [
+            {
+                let $h = 0;
+                $of
+            },
+            {
+                let $h = 1;
+                $of
+            },
+        ]
+    };
+}
+
 /// Numbers of 16 bits, of which 12 are used at most.
 #[derive(Clone, Copy)]
 pub(super) struct Deep(pub [I16x8; 2]);
@@ -285,7 +302,7 @@ impl Smoothed for u16 {
     }
     #[inline(always)]
     fn rows(columns: [Deep; 8]) -> [[u16; 8]; 16] {
-        let half = [0, 1].map(|h| turned(columns.map(|column| column.0[h])));
+        let half = halves!(|h| turned(columns.map(|column| column.0[h])));
         std::array::from_fn(|i| Self::of_lanes(half[i / 8][i % 8]))
     }
 }
@@ -340,7 +357,7 @@ impl Row for Deep {
     }
     #[inline(always)]
     fn choose(self, one: Self, other: Self) -> Self {
-        Self([0, 1].map(|h| self.0[h].choose(one.0[h], other.0[h])))
+        Self(halves!(|h| self.0[h].choose(one.0[h], other.0[h])))
     }
     #[inline(always)]
     fn narrow(around: [Self; 4], on: Self, rough: Self, depth: u32) -> [Self; 4] {
@@ -348,7 +365,7 @@ impl Row for Deep {
         let ends = 1i16 << (depth - 1);
         let (least, most) = (I16x8::all(-ends), I16x8::all(ends - 1));
         let within = |v: I16x8| v.within(least, most);
-        let made = [0, 1].map(|h| {
+        let made = halves!(|h| {
             let [p1, p0, q0, q1] = around.map(|v| v.0[h].add(least));
             let inner = q0.sub(p0);
             let by = rough.0[h].and(within(p1.sub(q1)));
@@ -364,7 +381,7 @@ impl Row for Deep {
     }
     #[inline(always)]
     fn wide_6(p: &[Self; 3], q: &[Self; 3]) -> [Self; 4] {
-        let made = [0, 1].map(|h| {
+        let made = halves!(|h| {
             let [p, q] = [p, q].map(|side| side.map(|v| v.0[h]));
             let side = |p: [I16x8; 3], q: [I16x8; 3]| {
                 let both = p[1].add(p[0]).add(I16x8::all(2));
@@ -388,7 +405,7 @@ impl Row for Deep {
     #[inline(always)]
     fn wide_14(p: &[Self; 7], q: &[Self; 7]) -> [Self; 12] {
         // (Sixteen times 12 bits: 16 without a sign hold them.)
-        let made = [0, 1].map(|h| {
+        let made = halves!(|h| {
             // Place `i` counts from the farthest one before the edge.
             let v = |i: usize| if i < 7 { p[6 - i].0[h] } else { q[i - 7].0[h] };
             // Around place 1: thirteen of them, of which the three in the middle count twice, and the
@@ -426,7 +443,7 @@ fn wide_halves<const H: usize, const N: usize>(
     p: [[I16x8; 2]; H],
     q: [[I16x8; 2]; H],
 ) -> [[I16x8; 14]; 2] {
-    [0, 1].map(|h| wide::<H, N>(&p.map(|v| v[h]), &q.map(|v| v[h])))
+    halves!(|h| wide::<H, N>(&p.map(|v| v[h]), &q.map(|v| v[h])))
 }
 /// The sums of `2 * H` neighbours of each sample, itself twice and those beyond the last one `H - 1`
 /// steps from the edge as that one; from the farthest changed before the edge to that behind it.

@@ -251,13 +251,16 @@ fn evened_out<
         // Four that lie as far as each other: along it, or beside it.
         let (mut near, mut far) = ([[own; 2]; 2], [[own; 4]; 2]);
         if ALONG {
-            near = along.map(|step| [take(step), take(step.back())]);
+            let [one, two] = along;
+            near = [[take(one), take(one.back())], [take(two), take(two.back())]];
         }
         if BESIDE {
-            far = [0, 1].map(|k| {
-                let [one, two] = beside.map(|steps| steps[k]);
-                [take(one), take(one.back()), take(two), take(two.back())]
-            });
+            // (Written out: what `map` is given stays a call where newer instructions are used.)
+            let [[a, b], [c, d]] = beside;
+            far = [
+                [take(a), take(a.back()), take(c), take(c.back())],
+                [take(b), take(b.back()), take(d), take(d.back())],
+            ];
         }
         let made = S::evened::<ALONG, BESIDE>(own, near, far, &of);
         S::spread::<W>(made, |i, line| {
