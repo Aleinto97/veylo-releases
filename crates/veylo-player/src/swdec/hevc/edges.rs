@@ -215,7 +215,7 @@ impl<K: Kind> Maker<'_, K> {
                 continue;
             }
             let tcs = strengths.map(|strength| if strength == 2 { tc } else { 0 });
-            let at = (x4 * 4 >> halved[0], y4 * 4 >> halved[1]);
+            let at = ((x4 * 4) >> halved[0], (y4 * 4) >> halved[1]);
             let top = self.top[1];
             let mut cut = self.cut(c, at, upright);
             // (Half as long where chroma has half the samples along the edge.)

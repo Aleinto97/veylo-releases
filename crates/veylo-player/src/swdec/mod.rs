@@ -22,6 +22,7 @@ mod dav1d;
 mod grain;
 pub(crate) mod h264;
 pub(crate) mod hevc;
+mod kit;
 mod lanes;
 mod libavcodec;
 mod reel;

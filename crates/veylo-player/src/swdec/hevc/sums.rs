@@ -72,7 +72,7 @@ fn crc(bytes: &[u8]) -> u16 {
     bytes.iter().chain(&[0, 0]).fold(0xffff, |crc, byte| {
         (0..8).rev().fold(crc, |crc: u16, bit| {
             let turned = (crc << 1) | u16::from(byte >> bit & 1);
-            turned ^ (crc >> 15) * 0x1021
+            turned ^ ((crc >> 15) * 0x1021)
         })
     })
 }

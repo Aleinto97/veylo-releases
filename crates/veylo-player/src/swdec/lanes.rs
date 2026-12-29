@@ -510,7 +510,7 @@ mod plain {
         of(v: [i16; 8]) -> I16x8 = v;
         get(v: I16x8) -> [i16; 8] = v;
         of_bytes(v: [u8; 8]) -> I16x8 = v.map(i16::from);
-        bytes(v: I16x8) -> [u8; 8] = v.map(|v| v.max(0).min(255) as u8);
+        bytes(v: I16x8) -> [u8; 8] = v.map(|v| v.clamp(0, 255) as u8);
         add(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_add);
         sub(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::wrapping_sub);
         add_most(a: I16x8, b: I16x8) -> I16x8 = each(a, b, i16::saturating_add);
@@ -572,7 +572,7 @@ mod plain {
             for i in 0..16 {
                 let sign = |other: u8| i16::from(v[i] > other) - i16::from(v[i] < other);
                 let more = of_place(sign(others[0][i]) + sign(others[1][i]), by.map(i16::from));
-                out[i] = (i16::from(v[i]) + more).max(0).min(255) as u8;
+                out[i] = (i16::from(v[i]) + more).clamp(0, 255) as u8;
             }
             out
         };
@@ -603,7 +603,7 @@ mod plain {
     }
     #[inline(always)]
     pub(super) fn rounded_bytes<const N: i32>(v: I16x8) -> [u8; 8] {
-        v.map(|v| ((i32::from(v) + (1 << (N - 1))) >> N).max(0).min(255) as u8)
+        v.map(|v| ((i32::from(v) + (1 << (N - 1))) >> N).clamp(0, 255) as u8)
     }
     #[inline(always)]
     pub(super) fn down<const N: i32>(v: I16x8) -> I16x8 {
@@ -611,7 +611,7 @@ mod plain {
     }
     #[inline(always)]
     fn nearest(v: i32) -> i16 {
-        v.max(-32768).min(32767) as i16
+        v.clamp(-32768, 32767) as i16
     }
 }
 

@@ -5,6 +5,9 @@
 //! may be written to, for nothing is there yet.
 
 use super::super::bands::{Frame, Sample};
+#[cfg(target_arch = "x86_64")]
+use super::super::kit::Avx2;
+use super::super::kit::{Eights, Kit, Usual};
 use super::tables::{CHROMA, LUMA};
 use super::transform::Wide;
 
@@ -32,22 +35,24 @@ impl<S: Sample, T: Wide> Default for Work<S, T> {
 /// Where the lines of a block go once they are worked out.
 pub(super) trait End<T> {
     /// `W` places of line `y` from `x` on, `E` times eight at once: `of` works them out.
-    fn line<const W: usize, const E: usize>(
+    fn line<K: Kit, const W: usize, const E: usize>(
         &mut self,
+        kit: K,
         x: usize,
         y: usize,
-        of: impl Fn(usize) -> [[T; 8]; E],
+        of: impl Fn(usize) -> Eights<T, E>,
     );
 }
 /// They are kept, for the block is mixed with another one, or weighed.
 pub(super) struct Keep<'a, T>(pub &'a mut Made<T>);
 impl<T: Wide> End<T> for Keep<'_, T> {
     #[inline(always)]
-    fn line<const W: usize, const E: usize>(
+    fn line<K: Kit, const W: usize, const E: usize>(
         &mut self,
+        _: K,
         x: usize,
         y: usize,
-        of: impl Fn(usize) -> [[T; 8]; E],
+        of: impl Fn(usize) -> Eights<T, E>,
     ) {
         let line = self.0[y & 63].get_mut(x..);
         if let Some(line) = line.and_then(|line| line.first_chunk_mut::<W>()) {
@@ -85,18 +90,17 @@ impl<S: Sample> To<'_, S> {
 pub(super) struct Put<'a, S>(pub To<'a, S>);
 impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
     #[inline(always)]
-    fn line<const W: usize, const E: usize>(
+    fn line<K: Kit, const W: usize, const E: usize>(
         &mut self,
+        kit: K,
         x: usize,
         y: usize,
-        of: impl Fn(usize) -> [[T; 8]; E],
+        of: impl Fn(usize) -> Eights<T, E>,
     ) {
         let (down, top) = (self.0.down(), self.0.top());
         if let Some(line) = self.0.at::<W>(x, y) {
             for (i, out) in tiles_mut::<S, W, E>(line).iter_mut().enumerate() {
-                for (out, v) in out.iter_mut().zip(of(i)) {
-                    *out = T::settle(v, [T::default(); 8], down, top);
-                }
+                *out = T::settle(kit, of(i), [[T::default(); 8]; E], down, top);
             }
         }
     }
@@ -105,11 +109,12 @@ impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
 pub(super) struct Mix<'a, S, T>(pub To<'a, S>, pub &'a Made<T>);
 impl<S: Sample, T: Wide> End<T> for Mix<'_, S, T> {
     #[inline(always)]
-    fn line<const W: usize, const E: usize>(
+    fn line<K: Kit, const W: usize, const E: usize>(
         &mut self,
+        kit: K,
         x: usize,
         y: usize,
-        of: impl Fn(usize) -> [[T; 8]; E],
+        of: impl Fn(usize) -> Eights<T, E>,
     ) {
         let (down, top) = (self.0.down() + 1, self.0.top());
         let other = self.1[y & 63]
@@ -119,9 +124,7 @@ impl<S: Sample, T: Wide> End<T> for Mix<'_, S, T> {
             let lines = tiles_mut::<S, W, E>(line).iter_mut();
             let others = other.as_chunks::<8>().0.as_chunks::<E>().0;
             for (i, (out, other)) in lines.zip(others).enumerate() {
-                for ((out, v), other) in out.iter_mut().zip(of(i)).zip(other) {
-                    *out = T::settle(v, *other, down, top);
-                }
+                *out = T::settle(kit, of(i), *other, down, top);
             }
         }
     }
@@ -175,10 +178,57 @@ impl<S: Sample, N> From<'_, S, N> {
             }
         }
     }
-    /// `W` samples wide, for which `L` are read, and `E` times eight worked out at once.
-    #[inline(never)]
+    /// `W` samples wide, for which `L` are read, and `E` times eight worked out at once, as this
+    /// processor does it best.
+    #[inline(always)]
     fn strip<T: Wide, const TAPS: usize, const W: usize, const L: usize, const E: usize>(
         &self,
+        x: usize,
+        weights: &[[i16; TAPS]],
+        work: &mut Work<S, T>,
+        end: &mut impl End<T>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(kit) = Avx2::there() {
+            // SAFETY: the processor has what the function is made for.
+            return unsafe { self.strip_wide::<T, TAPS, W, L, E>(kit, x, weights, work, end) };
+        }
+        self.strip_usual::<T, TAPS, W, L, E>(x, weights, work, end);
+    }
+    #[inline(never)]
+    fn strip_usual<T: Wide, const TAPS: usize, const W: usize, const L: usize, const E: usize>(
+        &self,
+        x: usize,
+        weights: &[[i16; TAPS]],
+        work: &mut Work<S, T>,
+        end: &mut impl End<T>,
+    ) {
+        self.strip_with::<Usual, T, TAPS, W, L, E>(Usual, x, weights, work, end);
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn strip_wide<T: Wide, const TAPS: usize, const W: usize, const L: usize, const E: usize>(
+        &self,
+        kit: Avx2,
+        x: usize,
+        weights: &[[i16; TAPS]],
+        work: &mut Work<S, T>,
+        end: &mut impl End<T>,
+    ) {
+        self.strip_with::<Avx2, T, TAPS, W, L, E>(kit, x, weights, work, end);
+    }
+    #[inline(always)]
+    fn strip_with<
+        K: Kit,
+        T: Wide,
+        const TAPS: usize,
+        const W: usize,
+        const L: usize,
+        const E: usize,
+    >(
+        &self,
+        kit: K,
         x: usize,
         weights: &[[i16; TAPS]],
         work: &mut Work<S, T>,
@@ -198,27 +248,27 @@ impl<S: Sample, N> From<'_, S, N> {
                 let up = 14u32.saturating_sub(self.depth).max(2);
                 let mut y = 0;
                 frame.lines::<W>(c, at, high, own).each::<W>(|line| {
-                    end.line::<W, E>(x, y, |i| {
-                        let from: &[[S; 8]; E] = tiles(line, i * 8 * E);
+                    end.line::<K, W, E>(kit, x, y, |i| {
+                        let from: &Eights<S, E> = tiles(line, i * 8 * E);
                         from.map(|v| v.map(|v| T::of(v.get() << up)))
                     });
                     y += 1;
                 });
             }
             (_, 0) => {
-                let by = T::weights::<S, TAPS>(&weights[dx]);
+                let by = T::weights::<K, S, TAPS>(kit, &weights[dx]);
                 let mut y = 0;
                 let lines = frame.lines::<L>(c, (at.0 - ahead, at.1), high, own);
                 lines.each::<L>(|line| {
-                    end.line::<W, E>(x, y, |i| {
+                    end.line::<K, W, E>(kit, x, y, |i| {
                         let from = std::array::from_fn(|k| tiles(line, i * 8 * E + k));
-                        T::weigh_samples::<S, TAPS, E>(from, &by, down)
+                        T::weigh_samples::<K, S, TAPS, E>(kit, from, &by, down)
                     });
                     y += 1;
                 });
             }
             (0, _) => {
-                let by = T::weights::<S, TAPS>(&weights[dy]);
+                let by = T::weights::<K, S, TAPS>(kit, &weights[dy]);
                 let lines = frame.lines::<W>(c, (at.0, at.1 - ahead), high + more, own);
                 let none = [S::default(); W];
                 let mut window = [&none; TAPS];
@@ -228,15 +278,15 @@ impl<S: Sample, N> From<'_, S, N> {
                     window[TAPS - 1] = line;
                     there += 1;
                     if there >= TAPS {
-                        end.line::<W, E>(x, there - TAPS, |i| {
+                        end.line::<K, W, E>(kit, x, there - TAPS, |i| {
                             let from = window.map(|line| tiles(line, i * 8 * E));
-                            T::weigh_samples::<S, TAPS, E>(from, &by, down)
+                            T::weigh_samples::<K, S, TAPS, E>(kit, from, &by, down)
                         });
                     }
                 });
             }
             _ => {
-                let by = T::weights::<S, TAPS>(&weights[dx]);
+                let by = T::weights::<K, S, TAPS>(kit, &weights[dx]);
                 let (half, _) = half.as_chunks_mut::<W>();
                 let half = &mut half[..high + more];
                 let corner = (at.0 - ahead, at.1 - ahead);
@@ -248,14 +298,14 @@ impl<S: Sample, N> From<'_, S, N> {
                     };
                     for (i, out) in tiles_mut::<T, W, E>(half).iter_mut().enumerate() {
                         let from = std::array::from_fn(|k| tiles(line, i * 8 * E + k));
-                        *out = T::weigh_samples::<S, TAPS, E>(from, &by, down);
+                        *out = T::weigh_samples::<K, S, TAPS, E>(kit, from, &by, down);
                     }
                 });
-                let by = T::again::<TAPS>(&weights[dy]);
+                let by = T::again::<K, TAPS>(kit, &weights[dy]);
                 for (y, lines) in half.array_windows::<TAPS>().enumerate() {
-                    end.line::<W, E>(x, y, |i| {
+                    end.line::<K, W, E>(kit, x, y, |i| {
                         let from = std::array::from_fn(|k| tiles(&lines[k], i * 8 * E));
-                        T::weigh_again::<TAPS, E>(from, &by)
+                        T::weigh_again::<K, TAPS, E>(kit, from, &by)
                     });
                 }
             }
@@ -265,9 +315,9 @@ impl<S: Sample, N> From<'_, S, N> {
     pub fn copy(&self, to: To<S>) {
         let (frame, c, at, high) = (self.frame, self.c, self.at, self.high);
         match self.wide {
-            ..=8 => frame.copy_to::<8>(c, at, high, to.out, to.stride),
-            ..=16 => frame.copy_to::<16>(c, at, high, to.out, to.stride),
-            ..=32 => frame.copy_to::<32>(c, at, high, to.out, to.stride),
+            0..=8 => frame.copy_to::<8>(c, at, high, to.out, to.stride),
+            9..=16 => frame.copy_to::<16>(c, at, high, to.out, to.stride),
+            17..=32 => frame.copy_to::<32>(c, at, high, to.out, to.stride),
             _ => frame.copy_to::<64>(c, at, high, to.out, to.stride),
         }
     }

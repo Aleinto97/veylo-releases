@@ -2,6 +2,9 @@
 //! or higher than their neighbours, or those of some brightnesses.
 
 use super::super::bands::Sample;
+#[cfg(target_arch = "x86_64")]
+use super::super::kit::Avx2;
+use super::super::kit::Usual;
 use super::picture::{Kind, Maker};
 
 /// What is done to a plane of a coding tree block.
@@ -230,5 +233,27 @@ fn neighbours<S: Sample>(
     };
     let others = [&lines.above[of(-dx)], &lines.below[of(dx)]];
     let line = &lines.line[inside.clone()];
-    S::lift(&mut out[inside], line, others, offsets.by, top);
+    lift(&mut out[inside], line, others, offsets.by, top);
+}
+/// [`Sample::lift`] as this processor does it best.
+fn lift<S: Sample>(out: &mut [S], v: &[S], others: [&[S]; 2], by: [i16; 4], top: i32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn wide<S: Sample>(
+            kit: Avx2,
+            out: &mut [S],
+            v: &[S],
+            others: [&[S]; 2],
+            by: [i16; 4],
+            top: i32,
+        ) {
+            S::lift(kit, out, v, others, by, top);
+        }
+        if let Some(kit) = Avx2::there() {
+            // SAFETY: the processor has what the function is made for.
+            return unsafe { wide(kit, out, v, others, by, top) };
+        }
+    }
+    S::lift(Usual, out, v, others, by, top);
 }

@@ -60,9 +60,9 @@ pub(super) fn pack<'a, S: Sample>(
     for (y, out) in y_plane.chunks_exact_mut(y_stride.max(1)).enumerate() {
         put_line(out, &line(0, top + y)[left..][..wide], up[0]);
     }
-    let pairs = uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate();
+    let pairs = uv_plane.chunks_exact_mut(uv_stride.max(1));
     if planes == 1 {
-        for (_, out) in pairs {
+        for out in pairs {
             if S::SMALL {
                 out.fill(0x80);
             } else {
@@ -78,7 +78,7 @@ pub(super) fn pack<'a, S: Sample>(
         let line = |c: usize, y: usize| &line(c, top_c + y)[left_c..][..wide_c];
         // Where chroma has all lines, two of them become one.
         let mut both = [vec![S::default(); wide_c], vec![S::default(); wide_c]];
-        for (y, out) in pairs {
+        for (y, out) in pairs.enumerate() {
             if halved[1] == 1 {
                 put_pairs(out, [line(1, y), line(2, y)], halved[0] == 1, up[1]);
                 continue;

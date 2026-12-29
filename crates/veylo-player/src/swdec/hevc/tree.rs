@@ -1015,12 +1015,12 @@ impl<K: Kind> Maker<'_, K> {
             if alike && (!still || as_luma) {
                 scale = self.read_likeness(c - 1);
             }
-            for i in 0..blocks {
+            for (i, filled) in chroma[c - 1].into_iter().enumerate().take(blocks) {
                 let at = (x, line + (i << log2));
                 if still {
                     self.predict(c, at, log2, mode);
                 }
-                if chroma[c - 1][i] {
+                if filled {
                     self.residual_like(c, at, log2, mode, scale)?;
                 } else if scale != 0 {
                     self.only_like(c, at, log2, scale);

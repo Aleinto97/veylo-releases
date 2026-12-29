@@ -139,8 +139,8 @@ static NOISES: Mutex<Option<HashMap<Band, Arc<Noise>>>> = Mutex::new(None);
 
 /// A number without a pattern to it, from another one.
 fn scrambled(v: u32) -> u32 {
-    let v = (v ^ v >> 16).wrapping_mul(0x45d9_f3b);
-    let v = (v ^ v >> 16).wrapping_mul(0x45d9_f3b);
+    let v = (v ^ v >> 16).wrapping_mul(0x045d_9f3b);
+    let v = (v ^ v >> 16).wrapping_mul(0x045d_9f3b);
     v ^ v >> 16
 }
 fn noise(band: Band) -> Arc<Noise> {
