@@ -1,0 +1,558 @@
+//! How a processor makes the sums that take most of a film's time: those of samples from between the
+//! samples of other pictures. Every one makes them eight at a time ([`super::lanes`]); PCs since 2013
+//! have registers twice as wide, which a program may use after it has asked for them ([`Avx2`]).
+
+use super::lanes::{moved, moved_bytes, I16x8, Pair, Times};
+
+/// `E` times eight numbers, one or two times.
+pub(super) type Eights<T, const E: usize> = [[T; 8]; E];
+
+/// The ways of a processor. Whoever has one of these may go them.
+pub(super) trait Kit: Copy + 'static {
+    /// Weights of `N` bytes, or of `N` numbers, as the processor wants them: an even number, eight at
+    /// most. They are made once for all the lines of a block.
+    type OfBytes<const N: usize>: Copy;
+    type OfNumbers<const N: usize>: Copy;
+    /// The signs take turns, as those of any filter between two samples do: the two weights in the
+    /// middle are not below zero, those beside them not above it, and so on.
+    fn of_bytes<const N: usize>(self, by: &[i16; N]) -> Self::OfBytes<N>;
+    fn of_numbers<const N: usize>(self, by: &[i16; N]) -> Self::OfNumbers<N>;
+    /// Sums of `N` bytes, each times its weight, which 16 bits hold.
+    fn weigh_bytes<const N: usize, const E: usize>(
+        self,
+        from: [&Eights<u8, E>; N],
+        by: &Self::OfBytes<N>,
+    ) -> Eights<i16, E>;
+    /// Sums of `N` numbers, each times its weight, divided by `2^down`.
+    fn weigh<const N: usize, const E: usize>(
+        self,
+        from: [Eights<i16, E>; N],
+        by: &Self::OfNumbers<N>,
+        down: u32,
+    ) -> Eights<i16, E>;
+    /// The sum of two divided by `2^6` or `2^7` (`down`) and rounded: the nearest byte.
+    fn settle_bytes<const E: usize>(
+        self,
+        v: Eights<i16, E>,
+        other: Eights<i16, E>,
+        down: u32,
+    ) -> Eights<u8, E>;
+    /// The same with numbers from 0 to `top`.
+    fn settle<const E: usize>(
+        self,
+        v: Eights<i16, E>,
+        other: Eights<i16, E>,
+        down: u32,
+        top: i16,
+    ) -> Eights<i16, E>;
+    /// Each of `v` moved by how it lies to the two others in its place ([`moved_bytes`], [`moved`]).
+    /// All are as long as `out`.
+    fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]);
+    fn move_numbers(self, out: &mut [u16], v: &[u16], others: [&[u16]; 2], by: [i16; 4], top: i16);
+}
+
+/// So many numbers of three lines after the other become as many of `out`; the last ones with what is
+/// left. (No function: what is made for some processors only cannot be handed to one for all.)
+macro_rules! in_steps {
+    ($of:ty; $many:literal, $out:ident, $v:ident, $others:ident, |$x:ident, $a:ident, $b:ident| $new:expr) => {{
+        let (steps, rest) = $out.as_chunks_mut::<$many>();
+        let from = [$v, $others[0], $others[1]].map(|line| line.as_chunks::<$many>());
+        let steps = steps
+            .iter_mut()
+            .zip(from[0].0)
+            .zip(from[1].0)
+            .zip(from[2].0);
+        for (((out, x), a), b) in steps {
+            let ($x, $a, $b) = (*x, *a, *b);
+            *out = $new;
+        }
+        if !rest.is_empty() {
+            let mut last = [[<$of>::default(); $many]; 3];
+            for (last, (_, rest)) in last.iter_mut().zip(from) {
+                for (last, v) in last.iter_mut().zip(rest) {
+                    *last = *v;
+                }
+            }
+            let [$x, $a, $b] = last;
+            let new: [$of; $many] = $new;
+            for (out, new) in rest.iter_mut().zip(new) {
+                *out = new;
+            }
+        }
+    }};
+}
+
+/// Eight at a time.
+#[derive(Clone, Copy)]
+pub(super) struct Usual;
+/// Weights two by two.
+#[derive(Clone, Copy)]
+pub(super) struct Pairs<const N: usize>([Pair; 4]);
+impl Kit for Usual {
+    type OfBytes<const N: usize> = [Times; N];
+    type OfNumbers<const N: usize> = Pairs<N>;
+    #[inline(always)]
+    fn of_bytes<const N: usize>(self, by: &[i16; N]) -> [Times; N] {
+        by.map(|by| Times::of(by.unsigned_abs() as u8))
+    }
+    #[inline(always)]
+    fn of_numbers<const N: usize>(self, by: &[i16; N]) -> Pairs<N> {
+        Pairs(pairs(by).map(Pair::of))
+    }
+    #[inline(always)]
+    fn weigh_bytes<const N: usize, const E: usize>(
+        self,
+        from: [&Eights<u8, E>; N],
+        by: &[Times; N],
+    ) -> Eights<i16, E> {
+        let mut sums = [I16x8::all(0); E];
+        for k in 0..N {
+            let (more, by) = ((k % 2 == 1) == (k < N / 2), by[k]);
+            if E == 2 {
+                let (old, both) = ([sums[0], sums[1]], joined(from[k]));
+                let new = match more {
+                    true => I16x8::add_bytes_twice(old, both, by),
+                    false => I16x8::sub_bytes_twice(old, both, by),
+                };
+                (sums[0], sums[1]) = (new[0], new[1]);
+                continue;
+            }
+            for (sum, from) in sums.iter_mut().zip(from[k]) {
+                *sum = match more {
+                    true => sum.add_bytes(*from, by),
+                    false => sum.sub_bytes(*from, by),
+                };
+            }
+        }
+        sums.map(I16x8::get)
+    }
+    #[inline(always)]
+    fn weigh<const N: usize, const E: usize>(
+        self,
+        from: [Eights<i16, E>; N],
+        by: &Pairs<N>,
+        down: u32,
+    ) -> Eights<i16, E> {
+        std::array::from_fn(|e| {
+            let of = |k: usize| I16x8::of(from[k][e]);
+            let mut sums = of(0).products(of(1), by.0[0]);
+            for k in (2..N).step_by(2) {
+                sums = of(k).more_products(of(k + 1), by.0[k / 2], sums);
+            }
+            let [low, high] = sums.map(|sum| sum.down(down));
+            low.narrow(high).get()
+        })
+    }
+    #[inline(always)]
+    fn settle_bytes<const E: usize>(
+        self,
+        v: Eights<i16, E>,
+        other: Eights<i16, E>,
+        down: u32,
+    ) -> Eights<u8, E> {
+        std::array::from_fn(|e| {
+            // (Where 16 bits do not hold the sum, it is brighter than any sample.)
+            let sum = I16x8::of(v[e]).add_most(I16x8::of(other[e]));
+            match down {
+                6 => sum.rounded_bytes::<6>(),
+                _ => sum.rounded_bytes::<7>(),
+            }
+        })
+    }
+    #[inline(always)]
+    fn settle<const E: usize>(
+        self,
+        v: Eights<i16, E>,
+        other: Eights<i16, E>,
+        down: u32,
+        top: i16,
+    ) -> Eights<i16, E> {
+        std::array::from_fn(|e| {
+            let sum = I16x8::of(v[e]).add_most(I16x8::of(other[e]));
+            let v = sum.rounded(down);
+            v.within(I16x8::all(0), I16x8::all(top)).get()
+        })
+    }
+    #[inline(always)]
+    fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]) {
+        in_steps!(u8; 16, out, v, others, |v, a, b| moved_bytes(v, [a, b], by));
+    }
+    #[inline(always)]
+    fn move_numbers(self, out: &mut [u16], v: &[u16], others: [&[u16]; 2], by: [i16; 4], top: i16) {
+        let of = |v: [u16; 8]| I16x8::of(v.map(|v| v as i16));
+        in_steps!(u16; 8, out, v, others, |v, a, b| {
+            moved(of(v), [of(a), of(b)], by, top).get().map(|v| v as u16)
+        });
+    }
+}
+
+/// Weights two by two, as many as there may be.
+#[inline(always)]
+fn pairs<const N: usize>(by: &[i16; N]) -> [[i16; 2]; 4] {
+    std::array::from_fn(|i| match i * 2 < N {
+        true => [by[i * 2], by[i * 2 + 1]],
+        false => [0; 2],
+    })
+}
+/// Two times eight bytes as sixteen.
+#[inline(always)]
+fn joined<const E: usize>(v: &Eights<u8, E>) -> [u8; 16] {
+    let mut both = [0; 16];
+    both[..8].copy_from_slice(&v[0]);
+    both[8..].copy_from_slice(&v[1]);
+    both
+}
+#[cfg(target_arch = "x86_64")]
+pub(super) use avx2::Avx2;
+
+/// Sixteen at a time, in registers of 256 bits.
+///
+/// Its functions are small and always part of a larger one, which is made for processors that have
+/// AVX2: only there the compiler makes them the few instructions they are.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{joined, pairs, Eights, Kit, Usual};
+    use std::arch::x86_64::*;
+    use std::mem::transmute;
+
+    /// The word that this processor has AVX2.
+    #[derive(Clone, Copy)]
+    pub(in super::super) struct Avx2(());
+    impl Avx2 {
+        /// If it has. (Asked once; after that it is a look at a number.)
+        #[inline(always)]
+        pub fn there() -> Option<Self> {
+            std::arch::is_x86_feature_detected!("avx2").then_some(Self(()))
+        }
+    }
+    /// The two halves of a register, or the lower one.
+    #[inline(always)]
+    fn halves<const E: usize>(both: [[i16; 8]; 2]) -> Eights<i16, E> {
+        std::array::from_fn(|e| both[e & 1])
+    }
+    #[inline(always)]
+    fn both<const E: usize>(v: Eights<i16, E>) -> [[i16; 8]; 2] {
+        [v[0], v[E - 1]]
+    }
+    impl Kit for Avx2 {
+        type OfBytes<const N: usize> = [__m256i; 4];
+        type OfNumbers<const N: usize> = [__m256i; 4];
+        #[inline(always)]
+        fn of_bytes<const N: usize>(self, by: &[i16; N]) -> [__m256i; 4] {
+            pairs(by).map(|[a, b]| {
+                let pair = i16::from_le_bytes([a as u8, b as u8]);
+                // SAFETY: whoever has an `Avx2` was told that the processor has it.
+                unsafe { _mm256_set1_epi16(pair) }
+            })
+        }
+        #[inline(always)]
+        fn of_numbers<const N: usize>(self, by: &[i16; N]) -> [__m256i; 4] {
+            pairs(by).map(|[a, b]| {
+                let pair = i32::from(b) << 16 | i32::from(a as u16);
+                // SAFETY: as above.
+                unsafe { _mm256_set1_epi32(pair) }
+            })
+        }
+        #[inline(always)]
+        fn weigh_bytes<const N: usize, const E: usize>(
+            self,
+            from: [&Eights<u8, E>; N],
+            by: &[__m256i; 4],
+        ) -> Eights<i16, E> {
+            // SAFETY: the processor has the instructions (as above); the values are plain numbers of
+            // the same size, of which any bits are valid.
+            unsafe {
+                if E == 1 {
+                    let eight = |k: usize| _mm_cvtsi64_si128(i64::from_le_bytes(from[k][0]));
+                    let mut sum = _mm_setzero_si128();
+                    for k in (0..N).step_by(2) {
+                        let two = _mm_unpacklo_epi8(eight(k), eight(k + 1));
+                        let by = _mm256_castsi256_si128(by[k / 2]);
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(two, by));
+                    }
+                    let sum = transmute::<__m128i, [i16; 8]>(sum);
+                    return halves([sum; 2]);
+                }
+                let line = |k: usize| transmute::<[u8; 16], __m128i>(joined(from[k]));
+                let mut sum = _mm256_setzero_si256();
+                for k in (0..N).step_by(2) {
+                    let (a, b) = (line(k), line(k + 1));
+                    let two = _mm256_set_m128i(_mm_unpackhi_epi8(a, b), _mm_unpacklo_epi8(a, b));
+                    sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(two, by[k / 2]));
+                }
+                halves(transmute::<__m256i, [[i16; 8]; 2]>(sum))
+            }
+        }
+        #[inline(always)]
+        fn weigh<const N: usize, const E: usize>(
+            self,
+            from: [Eights<i16, E>; N],
+            by: &[__m256i; 4],
+            down: u32,
+        ) -> Eights<i16, E> {
+            // SAFETY: as above.
+            unsafe {
+                let down = _mm_cvtsi32_si128(down as i32);
+                if E == 1 {
+                    let eight = |k: usize| transmute::<[i16; 8], __m128i>(from[k][0]);
+                    let mut sums = [_mm_setzero_si128(); 2];
+                    for k in (0..N).step_by(2) {
+                        let (a, b, by) =
+                            (eight(k), eight(k + 1), _mm256_castsi256_si128(by[k / 2]));
+                        let low = _mm_madd_epi16(_mm_unpacklo_epi16(a, b), by);
+                        let high = _mm_madd_epi16(_mm_unpackhi_epi16(a, b), by);
+                        sums = [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)];
+                    }
+                    let [low, high] = [_mm_sra_epi32(sums[0], down), _mm_sra_epi32(sums[1], down)];
+                    let v = transmute::<__m128i, [i16; 8]>(_mm_packs_epi32(low, high));
+                    return halves([v; 2]);
+                }
+                let line = |k: usize| transmute::<[[i16; 8]; 2], __m256i>(both(from[k]));
+                let mut sums = [_mm256_setzero_si256(); 2];
+                for k in (0..N).step_by(2) {
+                    let (a, b, by) = (line(k), line(k + 1), by[k / 2]);
+                    let low = _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), by);
+                    let high = _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), by);
+                    sums = [
+                        _mm256_add_epi32(sums[0], low),
+                        _mm256_add_epi32(sums[1], high),
+                    ];
+                }
+                // (Each half of a register was taken apart by itself, and so it is put together.)
+                let [low, high] = [
+                    _mm256_sra_epi32(sums[0], down),
+                    _mm256_sra_epi32(sums[1], down),
+                ];
+                halves(transmute::<__m256i, [[i16; 8]; 2]>(_mm256_packs_epi32(
+                    low, high,
+                )))
+            }
+        }
+        #[inline(always)]
+        fn settle_bytes<const E: usize>(
+            self,
+            v: Eights<i16, E>,
+            other: Eights<i16, E>,
+            down: u32,
+        ) -> Eights<u8, E> {
+            if E == 1 {
+                return Usual.settle_bytes(v, other, down);
+            }
+            // SAFETY: as above.
+            unsafe {
+                let [v, other] = [v, other].map(|v| transmute::<[[i16; 8]; 2], __m256i>(both(v)));
+                let sum = _mm256_adds_epi16(
+                    _mm256_adds_epi16(v, other),
+                    _mm256_set1_epi16(1 << down >> 1),
+                );
+                let v = match down {
+                    6 => _mm256_srai_epi16::<6>(sum),
+                    _ => _mm256_srai_epi16::<7>(sum),
+                };
+                let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                let bytes = transmute::<__m128i, [[u8; 8]; 2]>(_mm_packus_epi16(low, high));
+                std::array::from_fn(|e| bytes[e & 1])
+            }
+        }
+        #[inline(always)]
+        fn settle<const E: usize>(
+            self,
+            v: Eights<i16, E>,
+            other: Eights<i16, E>,
+            down: u32,
+            top: i16,
+        ) -> Eights<i16, E> {
+            if E == 1 {
+                return Usual.settle(v, other, down, top);
+            }
+            // SAFETY: as above.
+            unsafe {
+                let [v, other] = [v, other].map(|v| transmute::<[[i16; 8]; 2], __m256i>(both(v)));
+                let sum = _mm256_adds_epi16(
+                    _mm256_adds_epi16(v, other),
+                    _mm256_set1_epi16(1 << down >> 1),
+                );
+                let v = _mm256_sra_epi16(sum, _mm_cvtsi32_si128(down as i32));
+                let v = _mm256_min_epi16(
+                    _mm256_max_epi16(v, _mm256_setzero_si256()),
+                    _mm256_set1_epi16(top),
+                );
+                halves(transmute::<__m256i, [[i16; 8]; 2]>(v))
+            }
+        }
+        #[inline(always)]
+        fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]) {
+            let [low, lower, higher, high] = by;
+            let table = [low, lower, 0, higher, high, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            in_steps!(u8; 32, out, v, others, |v, a, b| {
+                // SAFETY: as above.
+                unsafe {
+                    let table = _mm256_broadcastsi128_si256(transmute::<[i8; 16], __m128i>(table));
+                    // (Bytes compare as signed ones: all are moved for that.)
+                    let half = _mm256_set1_epi8(-128);
+                    let [v, a, b] = [v, a, b]
+                        .map(|v| _mm256_xor_si256(transmute::<[u8; 32], __m256i>(v), half));
+                    let sign = |other| {
+                        _mm256_sub_epi8(_mm256_cmpgt_epi8(other, v), _mm256_cmpgt_epi8(v, other))
+                    };
+                    let place =
+                        _mm256_add_epi8(_mm256_add_epi8(sign(a), sign(b)), _mm256_set1_epi8(2));
+                    let moved = _mm256_adds_epi8(v, _mm256_shuffle_epi8(table, place));
+                    transmute::<__m256i, [u8; 32]>(_mm256_xor_si256(moved, half))
+                }
+            });
+        }
+        #[inline(always)]
+        fn move_numbers(
+            self,
+            out: &mut [u16],
+            v: &[u16],
+            others: [&[u16]; 2],
+            by: [i16; 4],
+            top: i16,
+        ) {
+            let [low, lower, higher, high] = by;
+            let table = [low, lower, 0, higher, high, 0, 0, 0];
+            in_steps!(u16; 16, out, v, others, |v, a, b| {
+                // SAFETY: as above.
+                unsafe {
+                    let table = _mm256_broadcastsi128_si256(transmute::<[i16; 8], __m128i>(table));
+                    let [v, a, b] = [v, a, b].map(|v| transmute::<[u16; 16], __m256i>(v));
+                    let sign = |other| {
+                        _mm256_sub_epi16(_mm256_cmpgt_epi16(other, v), _mm256_cmpgt_epi16(v, other))
+                    };
+                    let place = _mm256_add_epi16(sign(a), sign(b));
+                    // The two bytes of the number in that place of the table.
+                    let bytes = _mm256_add_epi16(
+                        _mm256_mullo_epi16(place, _mm256_set1_epi16(0x0202)),
+                        _mm256_set1_epi16(0x0504),
+                    );
+                    let moved = _mm256_add_epi16(v, _mm256_shuffle_epi8(table, bytes));
+                    let (zero, top) = (_mm256_setzero_si256(), _mm256_set1_epi16(top));
+                    let moved = _mm256_min_epi16(_mm256_max_epi16(moved, zero), top);
+                    transmute::<__m256i, [u16; 16]>(moved)
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::robust::Rng;
+
+    /// Every way gives what the plain one does.
+    fn check<K: Kit>(kit: K) {
+        let mut rng = Rng(9);
+        for round in 0..3000 {
+            let bytes: [Eights<u8, 2>; 8] = [0; 8].map(|_| {
+                [0; 2].map(|_| {
+                    [0; 8].map(|_| (rng.next() as u8) | if round % 7 == 0 { 0xf0 } else { 0 })
+                })
+            });
+            let numbers: [Eights<i16, 2>; 8] =
+                [0; 8].map(|_| [0; 2].map(|_| [0; 8].map(|_| rng.next() as i16 >> (round % 4))));
+            for by in [
+                [-1, 4, -10, 58, 17, -5, 1, 0],
+                [-1, 4, -11, 40, 40, -11, 4, -1],
+            ] {
+                let sum = |e: usize, i: usize| -> i32 {
+                    (0..8)
+                        .map(|k| i32::from(bytes[k][e][i]) * i32::from(by[k]))
+                        .sum()
+                };
+                let right: Eights<i16, 2> =
+                    std::array::from_fn(|e| std::array::from_fn(|i| sum(e, i) as i16));
+                let ready = kit.of_bytes(&by);
+                assert_eq!(kit.weigh_bytes(bytes.each_ref(), &ready), right);
+                let first = bytes.map(|line| [line[0]]);
+                assert_eq!(kit.weigh_bytes(first.each_ref(), &ready), [right[0]]);
+                let sum = |e: usize, i: usize| -> i16 {
+                    let sum: i32 = (0..8)
+                        .map(|k| i32::from(numbers[k][e][i]) * i32::from(by[k]))
+                        .sum();
+                    (sum >> 6).clamp(-32768, 32767) as i16
+                };
+                let right: Eights<i16, 2> =
+                    std::array::from_fn(|e| std::array::from_fn(|i| sum(e, i)));
+                let ready = kit.of_numbers(&by);
+                assert_eq!(kit.weigh(numbers, &ready, 6), right);
+                assert_eq!(
+                    kit.weigh(numbers.map(|line| [line[0]]), &ready, 6),
+                    [right[0]]
+                );
+            }
+            let four = [-4, 36, 36, -4];
+            let some: [&Eights<u8, 2>; 4] = std::array::from_fn(|k| &bytes[k]);
+            let sum = |e: usize, i: usize| -> i32 {
+                (0..4)
+                    .map(|k| i32::from(bytes[k][e][i]) * i32::from(four[k]))
+                    .sum()
+            };
+            let right: Eights<i16, 2> =
+                std::array::from_fn(|e| std::array::from_fn(|i| sum(e, i) as i16));
+            assert_eq!(kit.weigh_bytes(some, &kit.of_bytes(&four)), right);
+            // (Not so near the largest number that rounding has no room.)
+            let [one, two] = [0, 1].map(|k| numbers[k].map(|eight| eight.map(|v| v >> 2)));
+            let sum = |e: usize, i: usize| i32::from(one[e][i]) + i32::from(two[e][i]);
+            for down in [6, 7] {
+                let right: Eights<u8, 2> = std::array::from_fn(|e| {
+                    std::array::from_fn(|i| {
+                        ((sum(e, i) + (1 << down >> 1)) >> down).clamp(0, 255) as u8
+                    })
+                });
+                assert_eq!(kit.settle_bytes(one, two, down), right);
+                assert_eq!(kit.settle_bytes([one[0]], [two[0]], down), [right[0]]);
+            }
+            for (down, top) in [(4, 1023), (5, 1023), (2, 4095)] {
+                let right: Eights<i16, 2> = std::array::from_fn(|e| {
+                    std::array::from_fn(|i| {
+                        ((sum(e, i) + (1 << down >> 1)) >> down).clamp(0, i32::from(top)) as i16
+                    })
+                });
+                assert_eq!(kit.settle(one, two, down, top), right);
+                assert_eq!(kit.settle([one[0]], [two[0]], down, top), [right[0]]);
+            }
+        }
+        for _ in 0..500 {
+            // (Often alike.)
+            let long = 1 + rng.below(80);
+            let mut some = || -> Vec<u16> { (0..long).map(|_| 60 + rng.below(3) as u16).collect() };
+            let (v, a, b) = (some(), some(), some());
+            let by = [0; 4].map(|_| rng.below(141) as i16 - 70);
+            let right = |top: i32| -> Vec<u16> {
+                let one = |i: usize| {
+                    let sign = |other: u16| i32::from(v[i] > other) - i32::from(v[i] < other);
+                    let place = sign(a[i]) + sign(b[i]);
+                    let more = match place {
+                        0 => 0,
+                        p if p < 0 => by[(p + 2) as usize],
+                        p => by[(p + 1) as usize],
+                    };
+                    (i32::from(v[i]) + i32::from(more)).clamp(0, top) as u16
+                };
+                (0..long).map(one).collect()
+            };
+            let mut out = vec![0; long];
+            kit.move_numbers(&mut out, &v, [&a, &b], by, 100);
+            assert_eq!(out, right(100));
+            let small = |v: &[u16]| -> Vec<u8> { v.iter().map(|v| *v as u8).collect() };
+            let mut out = vec![0; long];
+            let (v8, a8, b8) = (small(&v), small(&a), small(&b));
+            kit.move_bytes(&mut out, &v8, [&a8, &b8], by.map(|by| by as i8));
+            assert_eq!(out, small(&right(255)));
+        }
+    }
+    #[test]
+    fn eight_at_a_time_are_as_one_by_one() {
+        check(Usual);
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sixteen_at_a_time_are_as_one_by_one() {
+        if let Some(kit) = Avx2::there() {
+            check(kit);
+        }
+    }
+}

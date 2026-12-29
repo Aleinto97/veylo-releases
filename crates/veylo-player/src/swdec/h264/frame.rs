@@ -7,42 +7,7 @@ use std::sync::OnceLock;
 use crate::bitstream::h264::Sps;
 use crate::bitstream::h264_dpb::Part;
 
-/// A sample: one byte, or two where a picture has more than 8 bits.
-pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
-    /// Of a number that fits it.
-    fn of(v: i32) -> Self;
-    fn get(self) -> i32;
-    /// Of two, rounded up.
-    fn mean(self, other: Self) -> Self;
-}
-impl Sample for u8 {
-    #[inline(always)]
-    fn of(v: i32) -> Self {
-        v as u8
-    }
-    #[inline(always)]
-    fn get(self) -> i32 {
-        i32::from(self)
-    }
-    #[inline(always)]
-    fn mean(self, other: Self) -> Self {
-        ((u16::from(self) + u16::from(other) + 1) >> 1) as Self
-    }
-}
-impl Sample for u16 {
-    #[inline(always)]
-    fn of(v: i32) -> Self {
-        v as u16
-    }
-    #[inline(always)]
-    fn get(self) -> i32 {
-        i32::from(self)
-    }
-    #[inline(always)]
-    fn mean(self, other: Self) -> Self {
-        ((u32::from(self) + u32::from(other) + 1) >> 1) as Self
-    }
-}
+use super::super::bands::Sample;
 
 /// In macroblocks.
 #[derive(Clone, Copy, Debug, PartialEq)]

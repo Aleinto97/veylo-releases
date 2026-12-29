@@ -1,0 +1,333 @@
+//! Pictures between their makers and the screen: those under way, and those whose turn it is to be
+//! shown, until they are whole and packed as the renderer wants them.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use super::bands::{Frame, Sample};
+use super::grain::Grain;
+use super::{below_seek_floor, interleave_row_8, make_frame, Packed};
+use crate::bitstream::PictureColor;
+use crate::{PixelFormat, VideoFrame};
+
+/// How a picture is to be shown, known when its bits come.
+#[derive(Clone, Debug)]
+pub(super) struct Looks {
+    pub color: PictureColor,
+    /// The part that is shown: left, top, width, height.
+    pub crop: [usize; 4],
+    /// The bits of a sample, of luma and of chroma.
+    pub depth: [u32; 2],
+    /// What is put on it for show.
+    pub grain: Option<Arc<Grain>>,
+}
+
+/// A picture that is made, or being made.
+pub(super) trait Whole: Send + Sync {
+    /// All of it is there.
+    fn ready(&self) -> bool;
+    /// Until all of it is.
+    fn wait(&self);
+    /// The part that is shown. Waits for lines that are not there yet.
+    fn pack(&self, looks: &Looks) -> Packed;
+}
+impl<S: Sample, N: Send + Sync> Whole for Frame<S, N> {
+    fn ready(&self) -> bool {
+        self.whole()
+    }
+    fn wait(&self) {
+        Frame::wait(self);
+    }
+    fn pack(&self, looks: &Looks) -> Packed {
+        let (planes, halved) = (self.shape.planes, self.shape.halved);
+        pack((planes, halved), |c, y| self.line(c, y), looks)
+    }
+}
+
+/// Chroma interleaved and at half the size, deeper samples with their value in the upper bits.
+/// `line`: a line of a plane; of planes there are one or three, chroma halved so often.
+pub(super) fn pack<'a, S: Sample>(
+    (planes, halved): (usize, [u32; 2]),
+    line: impl Fn(usize, usize) -> &'a [S],
+    looks: &Looks,
+) -> Packed {
+    let ([left, top, wide, high], depth) = (looks.crop, looks.depth);
+    let bytes = if S::SMALL { 1 } else { 2 };
+    let (y_stride, uv_stride) = (wide * bytes, wide.div_ceil(2) * 2 * bytes);
+    let mut y_plane = crate::pool::take_plane_writable(y_stride * high);
+    let mut uv_plane = crate::pool::take_plane_writable(uv_stride * high.div_ceil(2));
+    let up = depth.map(|depth| 16 - depth.min(16));
+    for (y, out) in y_plane.chunks_exact_mut(y_stride.max(1)).enumerate() {
+        put_line(out, &line(0, top + y)[left..][..wide], up[0]);
+    }
+    let pairs = uv_plane.chunks_exact_mut(uv_stride.max(1));
+    if planes == 1 {
+        for out in pairs {
+            if S::SMALL {
+                out.fill(0x80);
+            } else {
+                out.as_chunks_mut::<2>().0.fill(0x8000u16.to_le_bytes());
+            }
+        }
+    } else {
+        let (left_c, top_c) = (left >> halved[0], top >> halved[1]);
+        let (wide_c, high_c) = (
+            (wide + (1 << halved[0]) - 1) >> halved[0],
+            (high + (1 << halved[1]) - 1) >> halved[1],
+        );
+        let line = |c: usize, y: usize| &line(c, top_c + y)[left_c..][..wide_c];
+        // Where chroma has all lines, two of them become one.
+        let mut both = [vec![S::default(); wide_c], vec![S::default(); wide_c]];
+        for (y, out) in pairs.enumerate() {
+            if halved[1] == 1 {
+                put_pairs(out, [line(1, y), line(2, y)], halved[0] == 1, up[1]);
+                continue;
+            }
+            let (one, two) = (2 * y, (2 * y + 1).min(high_c - 1));
+            for (c, mean) in both.iter_mut().enumerate() {
+                let two = line(c + 1, one).iter().zip(line(c + 1, two));
+                for (mean, (one, two)) in mean.iter_mut().zip(two) {
+                    *mean = one.mean(*two);
+                }
+            }
+            put_pairs(out, [&both[0], &both[1]], halved[0] == 1, up[1]);
+        }
+    }
+    Packed {
+        format: if S::SMALL {
+            PixelFormat::Nv12
+        } else {
+            PixelFormat::P010
+        },
+        y_plane,
+        y_stride: y_stride as u32,
+        uv_plane,
+        uv_stride: uv_stride as u32,
+    }
+}
+/// One byte to a sample, or two of its value times `2^up`.
+fn put_line<S: Sample>(out: &mut [u8], line: &[S], up: u32) {
+    if S::SMALL {
+        for (out, v) in out.iter_mut().zip(line) {
+            *out = v.get() as u8;
+        }
+    } else {
+        for (out, v) in out.as_chunks_mut::<2>().0.iter_mut().zip(line) {
+            *out = ((v.get() as u16) << up).to_le_bytes();
+        }
+    }
+}
+/// Pairs of the two planes of chroma. Where these have as many columns as luma, every other one of
+/// them, with half of its neighbours (as 4:2:0 lies: beside every other sample of luma).
+fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], halved: bool, up: u32) {
+    if halved && S::SMALL {
+        // (Bytes already: the vector unit has a way of its own for them.)
+        let mut lines = [[0u8; 256]; 2];
+        for (out, (u, v)) in out.chunks_mut(512).zip(u.chunks(256).zip(v.chunks(256))) {
+            for (line, plane) in lines.iter_mut().zip([u, v]) {
+                for (line, v) in line.iter_mut().zip(plane) {
+                    *line = v.get() as u8;
+                }
+            }
+            interleave_row_8(out, &lines[0][..u.len()], &lines[1][..v.len()]);
+        }
+        return;
+    }
+    let mut put = |k: usize, u: i32, v: i32| {
+        if S::SMALL {
+            out[2 * k..2 * k + 2].copy_from_slice(&[u as u8, v as u8]);
+        } else {
+            let [a, b] = ((u as u16) << up).to_le_bytes();
+            let [c, d] = ((v as u16) << up).to_le_bytes();
+            out[4 * k..4 * k + 4].copy_from_slice(&[a, b, c, d]);
+        }
+    };
+    if halved {
+        for (k, (u, v)) in u.iter().zip(v).enumerate() {
+            put(k, u.get(), v.get());
+        }
+        return;
+    }
+    let of = |line: &[S], k: usize| {
+        let before = line[(2 * k).saturating_sub(1)].get();
+        let after = line[(2 * k + 1).min(line.len() - 1)].get();
+        (before + 2 * line[2 * k].get() + after + 2) >> 2
+    };
+    for k in 0..u.len().div_ceil(2) {
+        put(k, of(u, k), of(v, k));
+    }
+}
+
+struct Output {
+    whole: Arc<dyn Whole>,
+    looks: Looks,
+    pts_secs: f64,
+}
+/// Pictures in the order they are shown, until they are whole.
+#[derive(Default)]
+pub(super) struct Reel {
+    out: VecDeque<Output>,
+    /// Nothing before this time is shown: a jump goes there.
+    floor: Option<f64>,
+    /// The last one before it, should nothing come after it.
+    held: Option<Output>,
+}
+impl Reel {
+    pub fn floor(&self) -> Option<f64> {
+        self.floor
+    }
+    pub fn set_floor(&mut self, floor_secs: Option<f64>) {
+        self.floor = floor_secs.filter(|f| f.is_finite());
+        if self.floor.is_none() {
+            self.held = None;
+        }
+    }
+    /// It is a picture's turn.
+    pub fn show(&mut self, whole: Arc<dyn Whole>, looks: Looks, pts_secs: f64) {
+        let output = Output {
+            whole,
+            looks,
+            pts_secs,
+        };
+        if below_seek_floor(self.floor, pts_secs) {
+            self.held = Some(output);
+        } else {
+            self.held = None;
+            self.out.push_back(output);
+        }
+    }
+    /// The film is over. After a jump past its last picture this one is all there is to show.
+    pub fn end(&mut self) {
+        if self.out.is_empty() {
+            self.out.extend(self.held.take());
+        }
+    }
+    /// Those that are whole, and as many of the others as are more than `most`.
+    pub fn ready(&mut self, most: usize) -> Vec<VideoFrame> {
+        let mut frames = Vec::new();
+        while self.out.front().is_some_and(|o| o.whole.ready()) || self.out.len() > most {
+            let Some(output) = self.out.pop_front() else {
+                break;
+            };
+            let looks = &output.looks;
+            let mut packed = output.whole.pack(looks);
+            if let Some(grain) = &looks.grain {
+                // (The same picture has the same grain, however often it is shown.)
+                grain.onto(&mut packed, looks, (output.pts_secs * 1000.0) as i64 as u32);
+            }
+            let (wide, high) = (looks.crop[2] as u32, looks.crop[3] as u32);
+            let frame = make_frame(packed, wide, high, output.pts_secs, looks.color);
+            frames.push(frame);
+        }
+        frames
+    }
+    pub fn clear(&mut self) {
+        self.out.clear();
+        self.held = None;
+    }
+}
+
+/// Pictures that may not be whole yet, the oldest first.
+#[derive(Default)]
+pub(super) struct Flight(VecDeque<Arc<dyn Whole>>);
+impl Flight {
+    /// One more is under way; waits while there are more than `most`.
+    pub fn begin(&mut self, picture: Arc<dyn Whole>, most: usize) {
+        self.0.push_back(picture);
+        while self.0.len() > most {
+            if let Some(oldest) = self.0.pop_front() {
+                oldest.wait();
+            }
+        }
+        while self.0.front().is_some_and(|picture| picture.ready()) {
+            self.0.pop_front();
+        }
+    }
+}
+
+/// How many threads make pictures of a size: as many as there are cores, and no more than what makes
+/// up for the memory each picture under way takes. (After a jump all of them are needed, however few
+/// pictures a second the film has; and a computer with two weak cores needs both for the film itself.
+/// The rest of the player takes little.)
+pub(super) fn threads(wide: u32, high: u32) -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let large = u64::from(wide) * u64::from(high) > 1920 * 1088;
+    cores.clamp(2, if large { 6 } else { 4 })
+}
+
+/// How many pictures may wait to be shown while they are made, of a video with so many a second. A
+/// film needs no more than a few, and each is 25 MB in 4K; one with more to do takes all threads.
+/// (After a jump none of them is shown before its place is reached: then all threads work anyway.)
+pub(super) fn ahead(fps: f64, threads: usize) -> usize {
+    let film = fps > 0.0 && fps <= 35.0;
+    threads.min(if film { 3 } else { usize::MAX })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{pack as pack_planar, Chroma, Planar};
+    use super::*;
+    use crate::robust::Rng;
+    use crate::swdec::bands::{Shape, Shelf};
+
+    /// Whatever the format, a picture is packed as one of a library is.
+    #[test]
+    fn a_picture_is_packed_as_ever() {
+        fn check<S: Sample>(rng: &mut Rng, depth: u32) {
+            for (chroma, planes, halved) in [
+                (Chroma::Mono, 1, [1, 1]),
+                (Chroma::I420, 3, [1, 1]),
+                (Chroma::I422, 3, [1, 0]),
+                (Chroma::I444, 3, [0, 0]),
+            ] {
+                let (wide, high) = (38, 22);
+                let shape = Shape {
+                    wide,
+                    high,
+                    planes,
+                    halved,
+                    band: 3,
+                };
+                let shelf: Arc<Shelf<S>> = Arc::default();
+                let frame = Frame::<S, ()>::new(shape, 1, 0, &shelf);
+                let mut bytes: [Vec<u8>; 3] = Default::default();
+                for i in 0..shape.bands() {
+                    let mut band = shelf.take(shape);
+                    for (c, plane) in band.iter_mut().enumerate() {
+                        for v in plane.iter_mut() {
+                            *v = S::of(rng.below(1 << depth) as i32);
+                            let two = (v.get() as u16).to_le_bytes();
+                            bytes[c].extend(&two[..if S::SMALL { 1 } else { 2 }]);
+                        }
+                    }
+                    frame.give(i, band);
+                }
+                let each = if S::SMALL { 1 } else { 2 };
+                let planar = Planar {
+                    width: wide,
+                    height: high,
+                    bit_depth: depth,
+                    chroma,
+                    planes: [&bytes[0], &bytes[1], &bytes[2]],
+                    strides: [0, 1, 2].map(|c| shape.wide(c) * each),
+                };
+                let looks = Looks {
+                    color: PictureColor::default(),
+                    crop: [0, 0, wide, high],
+                    depth: [depth; 2],
+                    grain: None,
+                };
+                assert_eq!(
+                    frame.pack(&looks),
+                    pack_planar(&planar),
+                    "{chroma:?} {depth}"
+                );
+            }
+        }
+        let mut rng = Rng(11);
+        check::<u8>(&mut rng, 8);
+        for depth in [10, 12] {
+            check::<u16>(&mut rng, depth);
+        }
+    }
+}

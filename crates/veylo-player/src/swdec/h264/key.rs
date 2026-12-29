@@ -4,7 +4,8 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::frame::{Frame, Rows, Sample};
+use super::super::bands::Sample;
+use super::frame::{Frame, Rows};
 use super::picture::{Maker, Picture, Room};
 use super::residual::Factors;
 use super::slice::{lists_of_pairs, Job, Lists};

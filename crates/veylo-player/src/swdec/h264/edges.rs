@@ -1,6 +1,7 @@
 //! The filter that smooths the edges of blocks (8.7), a row of macroblocks at a time.
 
-use super::frame::{field_of, side, Band, Motion, Sample};
+use super::super::bands::Sample;
+use super::frame::{field_of, side, Band, Motion};
 use super::picture::{Kind, Maker, Mb};
 use super::slice::Slice;
 use super::tables::{ALPHA, BETA, TC0};

@@ -1,6 +1,7 @@
 //! The prediction of a macroblock and its parts from their neighbours (8.3).
 
-use super::frame::{side, Sample};
+use super::super::bands::Sample;
+use super::frame::side;
 use super::slice::{Seen, Slice};
 
 impl<S: Sample> Slice<'_, '_, S> {

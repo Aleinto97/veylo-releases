@@ -4703,9 +4703,7 @@ mod tests {
     /// row of an open one, and with the controls down only showed them.
     #[test]
     fn the_remotes_play_pause_only_pauses_and_plays() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         assert!(!tv.state().paused);
@@ -4733,9 +4731,7 @@ mod tests {
     /// The row under the bar has the next episode, in front of its panels.
     #[test]
     fn a_television_goes_on_to_the_next_episode_when_asked() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         tv.session.last_input = Instant::now();
@@ -4761,9 +4757,7 @@ mod tests {
     /// from where the film was.
     #[test]
     fn a_frame_is_chosen_and_the_film_goes_on_from_it() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         // Its key pictures are ten seconds apart.
         let mut tv = Sofa::new(41.);
@@ -4800,9 +4794,7 @@ mod tests {
     /// What the dark room tells has the film wait at its first picture, and may send it elsewhere.
     #[test]
     fn a_held_film_stands_until_it_begins() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(41.);
         let ctx = tv.ctx.clone();
@@ -4827,9 +4819,7 @@ mod tests {
 
     #[test]
     fn a_film_leaves_a_picture_where_it_is_paused() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(41.);
         let film = serde_json::json!({"id": "tt-moment", "type": "series", "video_id": "e2"});
@@ -4857,9 +4847,7 @@ mod tests {
     /// with the remote still on the button used last.
     #[test]
     fn a_resting_pointer_lets_the_controls_go() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         let mut raw = input(&[]);
@@ -4877,9 +4865,7 @@ mod tests {
     /// only put them away again: leaving took six presses.
     #[test]
     fn two_backs_leave_with_a_pointer_in_the_hand() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         let trembles = |tv: &mut Sofa, x: f32| {
@@ -4901,9 +4887,7 @@ mod tests {
     /// Up Next card offered the next one; and the card could not be put away.
     #[test]
     fn at_the_end_ok_goes_on_to_the_next_episode() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(177.);
         tv.until("the end", |t| t.state().ended);
@@ -4930,9 +4914,7 @@ mod tests {
     /// reach, and a press towards the controls behind them lost it for good.
     #[test]
     fn the_remote_stays_on_retry_and_close() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(177.);
         tv.until("the end", |t| t.state().ended);
@@ -5059,32 +5041,6 @@ mod tests {
         assert_eq!(up_next_shown(-1., 0., f64::NAN), 0);
     }
 
-    /// Whether this machine can play the silent clip: its H.264 needs a library of the system.
-    /// CI's Linux job has one and says so with `VEYLO_TEST_VIDEO`; elsewhere these tests pass.
-    fn no_video() -> bool {
-        use super::*;
-        static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *NO.get_or_init(|| {
-            crate::init_test_backend();
-            let opened = Session::open(
-                Link::to(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/assets/colour-bars.mp4"
-                )),
-                "Bars".into(),
-                None,
-                0.,
-                false,
-                &VideoPresenter::new_unavailable(),
-                egui::Context::default(),
-                CancelToken::new(),
-            );
-            if let Err(e) = &opened {
-                assert!(std::env::var_os("VEYLO_TEST_VIDEO").is_none(), "{e}");
-            }
-            opened.is_err()
-        })
-    }
     /// One test at a time plays: which session is the newest is told for the whole program.
     fn one_session() -> std::sync::MutexGuard<'static, ()> {
         ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner())
@@ -5094,9 +5050,7 @@ mod tests {
     /// the presenter, nor take the newest session's place.
     #[test]
     fn a_late_cancelled_open_leaves_the_playing_film_alone() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let _one = one_session();
         crate::init_test_backend();
@@ -5240,9 +5194,7 @@ mod tests {
     /// next episode all the same.
     #[test]
     fn the_end_of_video_sleep_timer_stops_the_next_episode() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let _one = one_session();
         let mut session = playing(None);
@@ -5259,9 +5211,7 @@ mod tests {
     /// Regression: dragging the bar of a paused film to its end opened the next episode.
     #[test]
     fn a_paused_film_moved_to_its_end_stays() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         let _one = one_session();
         let mut session = playing(None);
         assert!(drawn_past_the_end(&mut session, true).is_none());
@@ -5272,9 +5222,7 @@ mod tests {
     /// the player thinking it was in a window.
     #[test]
     fn the_next_session_keeps_what_the_viewer_set() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let _one = one_session();
         let series = |id: &str| {
@@ -5327,9 +5275,7 @@ mod tests {
     /// newest, so it undid what was watched on another device meanwhile. Closing it did too.
     #[test]
     fn a_player_left_paused_does_not_undo_progress_made_elsewhere() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let _one = one_session();
         let v = serde_json::json!({"id": "tt-paused", "type": "movie", "name": "Bars"});
@@ -7187,9 +7133,7 @@ mod tests {
     /// more, and the app closed.
     #[test]
     fn two_presses_in_one_picture_are_taken_one_after_the_other() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(41.);
         tv.until("it plays", |t| !t.state().paused && !t.state().buffering);
@@ -7214,9 +7158,7 @@ mod tests {
     /// it over.
     #[test]
     fn back_wakes_the_quiet_screen_and_ok_at_the_end_only_shows_the_controls() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         let ago = |secs| {
@@ -7248,9 +7190,7 @@ mod tests {
     /// Regression: Back while the next episode was being opened closed the film too.
     #[test]
     fn back_gives_up_only_what_is_being_opened() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         tv.until("it plays", |t| !t.state().paused);
@@ -7275,9 +7215,7 @@ mod tests {
     /// Regression: a film began to play, and was heard, before its window had it.
     #[test]
     fn a_film_waits_for_the_screen() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let _turn = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
         crate::init_test_backend();
@@ -7310,9 +7248,7 @@ mod tests {
     /// nothing followed.
     #[test]
     fn a_film_goes_on_behind_another_window() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(170.);
         tv.session.auto_next = true;
@@ -7337,9 +7273,7 @@ mod tests {
     /// Regression: a film that could not go on where it was left lost that place ten seconds later.
     #[test]
     fn a_place_that_could_not_be_reached_is_kept() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(1.);
         let film = serde_json::json!({"id": "tt-unreached", "type": "movie"});
@@ -7394,9 +7328,10 @@ mod tests {
     /// paused.
     #[test]
     fn a_double_click_never_pauses() {
-        if no_video() || super::ALWAYS_FULL {
+        if super::ALWAYS_FULL {
             return;
         }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(10.);
         crate::TEST_TV.set(false);
@@ -7428,9 +7363,7 @@ mod tests {
     /// tap moved the film by up to two minutes.
     #[test]
     fn a_touch_taken_away_leaves_nothing_behind() {
-        if no_video() {
-            return;
-        }
+        crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(60.);
         crate::TEST_TV.set(false);

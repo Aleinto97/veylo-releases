@@ -515,6 +515,12 @@ impl ProfileTierLevel {
         Ok(p)
     }
 
+    /// Main, Main 10 or Main Still Picture: to the decoders of those, whatever a parameter set has
+    /// after its extension flag means nothing.
+    fn knows_no_extensions(&self) -> bool {
+        matches!(self.general_profile_idc, 1..=3)
+    }
+
     /// True when the general profile (or its compatibility flag) is `idc`.
     pub fn is_profile(&self, idc: u8) -> bool {
         self.general_profile_idc == idc
@@ -1377,7 +1383,7 @@ impl Sps {
     }
 
     fn parse_extensions(&mut self, r: &mut BitReader) -> Result<()> {
-        if !r.read_flag()? {
+        if !r.read_flag()? || self.profile_tier_level.knows_no_extensions() {
             return Ok(());
         }
         self.sps_range_extension_flag = r.read_flag()?;
@@ -1828,7 +1834,9 @@ impl Pps {
             log2_sao_offset_scale_chroma: 0,
         };
         // Extensions are optional; a truncated tail keeps the defaults.
-        let _ = pps.parse_extensions(&mut r);
+        if !sps.profile_tier_level.knows_no_extensions() {
+            let _ = pps.parse_extensions(&mut r);
+        }
         Ok(pps)
     }
 
@@ -2613,10 +2621,14 @@ pub(crate) mod tests {
     }
 
     fn write_main10_sps() -> Vec<u8> {
+        write_sps_of(2)
+    }
+    /// With a range extension, which only profiles from 4 on have.
+    fn write_sps_of(profile: u8) -> Vec<u8> {
         let mut w = BitWriter::new();
         let n = 1; // sps_max_sub_layers_minus1
         w.u(4, 0).u(3, n as u64).f(true);
-        write_ptl(&mut w, 2, n);
+        write_ptl(&mut w, profile, n);
         w.ue(0).ue(1).ue(1920).ue(1088);
         w.f(true).ue(0).ue(0).ue(0).ue(4); // conf window: bottom 8 rows
         w.ue(2).ue(2).ue(4); // 10-bit, MaxPicOrderCntLsb 256
@@ -2905,6 +2917,9 @@ pub(crate) mod tests {
         assert_eq!(color.chroma_location, crate::ChromaLocation::TopLeft);
         assert_eq!(sps.color_space(), ColorSpace::Bt2020);
         assert_eq!(sps.transfer(), TransferFunction::Pq);
+        // What comes after the extension flag is not for a Main 10 decoder.
+        assert!(!sps.sps_range_extension_flag && !sps.high_precision_offsets_enabled_flag);
+        let sps = Sps::parse(&write_sps_of(4)).unwrap();
         assert!(sps.sps_range_extension_flag && sps.high_precision_offsets_enabled_flag);
         assert!(!sps.implicit_rdpcm_enabled_flag);
     }
@@ -2991,7 +3006,7 @@ pub(crate) mod tests {
     /// A Main10 SPS, a tiled PPS and a P slice segment header with
     /// long-term references, list modification, weights and entry points.
     fn lt_refs_slice_fixture() -> (Sps, Pps, HevcNalHeader, Vec<u8>, usize) {
-        let sps = Sps::parse(&write_main10_sps()).unwrap();
+        let sps = Sps::parse(&write_sps_of(4)).unwrap();
         let pps = Pps::parse(&write_tiled_pps(), &sps).unwrap();
         let nal = HevcNalHeader {
             nal_unit_type: NAL_TRAIL_R,

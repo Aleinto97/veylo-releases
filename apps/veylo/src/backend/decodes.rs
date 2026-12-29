@@ -44,10 +44,11 @@ fn ask() -> Option<DecodeCaps> {
     Some(veylo_player::decoders::probe())
 }
 
-/// Whether this device plays films without its hardware decoders: that takes decoders of the
-/// system, which only Linux has as a rule. (Android's own go by the hardware's way.)
+/// Whether this device plays films without its hardware decoders: a computer does, by our own. (A
+/// phone's or a television's processor is too slow for most of them.)
 pub fn plays_in_software() -> bool {
-    let known = KNOWN.get().filter(|_| !cfg!(target_os = "android"));
+    use veylo_player::decoders::WEAK_PROCESSOR;
+    let known = KNOWN.get().filter(|_| !WEAK_PROCESSOR);
     known.is_some_and(|c| c.h264.software.is_some() && c.hevc.software.is_some())
 }
 

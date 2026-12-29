@@ -1,7 +1,7 @@
 //! Software decoding through FFmpeg's `libavcodec` / `libavutil`, loaded at
 //! run time (no FFmpeg crate, no headers, no link-time dependency). It is
-//! the first choice for HEVC (FFmpeg's decoder is much faster than libde265)
-//! and VP9, a fallback for AV1, and has the kinds of H.264 ours has not.
+//! the first choice for VP9, a fallback for AV1, and has the old codecs and
+//! the kinds of H.264 ours has not.
 //!
 //! # ABI
 //!
@@ -34,8 +34,8 @@
 //!
 //! # Bitstream
 //!
-//! H.264 / HEVC go in as Annex B: length-prefixed packets are rewritten
-//! with start codes and the `avcC` / `hvcC` parameter sets go in front of
+//! H.264 goes in as Annex B: length-prefixed packets are rewritten
+//! with start codes and the `avcC` parameter sets go in front of
 //! the first packet (and again after a reset), so no `extradata` field has
 //! to be written. Colour comes from the SPS,
 //! HDR metadata from SEI. VP9 and AV1 packets pass through unchanged. VC-1
@@ -56,7 +56,7 @@ use super::{
     Chroma, SignalLog,
 };
 use crate::bitstream::{
-    self, av1, hevc, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight, TrackUnits,
+    self, av1, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight, TrackUnits,
 };
 use crate::{
     ColorRange, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
@@ -96,9 +96,6 @@ const AVERROR_INVALIDDATA: c_int = fferrtag(b'I', b'N', b'D', b'A');
 /// `AVERROR(EAGAIN)`: FFmpeg negates the platform's errno value.
 const AVERROR_EAGAIN: c_int = -libc::EAGAIN;
 
-const HEVC_NAL_SPS: u8 = 33;
-const HEVC_NAL_PREFIX_SEI: u8 = 39;
-const HEVC_NAL_SUFFIX_SEI: u8 = 40;
 const H264_NAL_SEI: u8 = 6;
 const H264_NAL_SPS: u8 = 7;
 
@@ -526,7 +523,6 @@ pub(super) fn supports(codec: &VideoCodec) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     H264,
-    Hevc,
     Vp9,
     Av1,
     Mpeg2,
@@ -539,7 +535,7 @@ impl Kind {
     fn of(codec: &VideoCodec) -> Option<Self> {
         match codec {
             VideoCodec::H264 => Some(Self::H264),
-            VideoCodec::Hevc => Some(Self::Hevc),
+            VideoCodec::Hevc => None,
             VideoCodec::Vp9 => Some(Self::Vp9),
             VideoCodec::Av1 => Some(Self::Av1),
             VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
@@ -559,7 +555,6 @@ impl Kind {
     fn decoder_names(self) -> &'static [&'static CStr] {
         match self {
             Self::H264 => &[c"h264"],
-            Self::Hevc => &[c"hevc"],
             Self::Vp9 => &[c"vp9"],
             Self::Av1 => &[c"libdav1d", c"libaom-av1"],
             Self::Mpeg2 => &[c"mpeg2video"],
@@ -574,7 +569,6 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::H264 => "sw-h264 (libavcodec)",
-            Self::Hevc => "sw-hevc (libavcodec)",
             Self::Vp9 => "sw-vp9 (libavcodec)",
             Self::Av1 => "sw-av1 (libavcodec)",
             Self::Mpeg2 => "sw-mpeg2 (libavcodec)",
@@ -585,7 +579,7 @@ impl Kind {
     }
 
     fn is_nal_based(self) -> bool {
-        matches!(self, Self::H264 | Self::Hevc)
+        self == Self::H264
     }
 }
 
@@ -666,14 +660,14 @@ pub struct LibavcodecDecoder {
     pkt: *mut AvPacket,
     frame: *mut AvFrame,
     track: VideoTrackInfo,
-    /// NAL length prefix of H.264 / HEVC packets (0: Annex B).
+    /// NAL length prefix of H.264 packets (0: Annex B).
     nal_length_size: u8,
-    /// Annex B parameter sets (and HEVC SEI) of the configuration record,
+    /// Annex B parameter sets of the configuration record,
     /// put in front of the first packet and again after every reset; VC-1's
     /// headers.
     config: Vec<u8>,
     config_pending: bool,
-    /// Colour description of the latest SPS (H.264 / HEVC).
+    /// Colour description of the latest SPS (H.264).
     signal: ColorSignal,
     /// What the stream's SEI messages (metadata OBUs) said so far.
     light: StreamLight,
@@ -684,8 +678,7 @@ pub struct LibavcodecDecoder {
     draining: bool,
     /// PTS of the last picture handed out, for pictures without one.
     last_pts: Option<f64>,
-    /// Which access units a seek pre-roll may leave undecoded (H.264 /
-    /// HEVC).
+    /// Which access units a seek pre-roll may leave undecoded (H.264).
     pre_roll: Option<PreRollGate>,
     /// A key frame went in since open / the last reset: pre-roll skips
     /// only start after one.
@@ -736,7 +729,6 @@ impl LibavcodecDecoder {
             last_pts: None,
             pre_roll: match kind {
                 Kind::H264 => Some(PreRollGate::new(NalCodec::H264)),
-                Kind::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
                 _ => None,
             },
             keyframe_seen: false,
@@ -756,7 +748,7 @@ impl LibavcodecDecoder {
         Ok(dec)
     }
 
-    /// Parameter sets of the `avcC` / `hvcC` record as Annex B, and the
+    /// Parameter sets of the `avcC` record as Annex B, and the
     /// NAL length size of the packets.
     fn read_config(&mut self, track: &VideoTrackInfo) -> Result<()> {
         if self.kind == Kind::Av1 {
@@ -859,20 +851,6 @@ impl LibavcodecDecoder {
     fn inspect_nal(&mut self, nal: &[u8]) {
         let Some(&first) = nal.first() else { return };
         match self.kind {
-            Kind::Hevc => match (first >> 1) & 0x3f {
-                HEVC_NAL_SPS => {
-                    if let Ok(parsed) = hevc::ParsedNal::new(nal) {
-                        if let Ok(sps) = hevc::Sps::parse(&parsed.rbsp) {
-                            self.signal = sps.color_signal();
-                            self.light.new_sequence();
-                        }
-                    }
-                }
-                HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI if nal.len() > 2 => {
-                    self.light.take_sei(&nal[2..]);
-                }
-                _ => {}
-            },
             Kind::H264 if first & 0x1f == H264_NAL_SPS => {
                 use crate::bitstream::h264::{ParsedNal, Sps};
                 if let Ok(parsed) = ParsedNal::new(nal) {
@@ -927,7 +905,7 @@ impl LibavcodecDecoder {
                 .is_some_and(|seq| av1::temporal_unit_is_disposable(seq, data))
     }
 
-    /// Send an H.264 / HEVC packet, copied once: straight into the
+    /// Send an H.264 packet, copied once: straight into the
     /// `AVPacket`, after the pending parameter sets.
     fn send_annexb(
         &mut self,
@@ -1469,7 +1447,6 @@ mod tests {
             api.avcodec_major, api.avutil_major, api.frame_pts_offset
         );
         assert_eq!(paired_avutil_major(api.avcodec_major), api.avutil_major);
-        assert!(supports(&VideoCodec::Hevc), "no hevc decoder");
         assert!(supports(&VideoCodec::H264), "no h264 decoder");
         assert!(
             supports(&VideoCodec::Unknown("mpeg2".into())),

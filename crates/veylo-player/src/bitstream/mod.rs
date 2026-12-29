@@ -474,35 +474,39 @@ fn parse_hdr10_plus_app_data(data: &[u8]) -> Option<Hdr10PlusMetadata> {
     })
 }
 
-/// Dynamic HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
-/// HEVC 7.3.5, without the NAL header): returns the first recognized
-/// ITU-T T.35 (`payloadType == 4`) message carrying HDR10+ or a Dolby Vision marker.
+/// The messages of one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 / HEVC 7.3.5,
+/// without the NAL header): the `payloadType` of each and its payload. One
+/// that is cut off ends them.
+pub(crate) fn sei_messages(rbsp: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let mut rest = rbsp;
+    std::iter::from_fn(move || {
+        // (A message has two bytes at least; the trailing `0x80` ends them.)
+        if rest.len() < 2 || rest[0] == 0x80 && rest[1..].iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut coded = || {
+            let more = rest.iter().take_while(|&&b| b == 0xff).count();
+            let last = u32::from(*rest.get(more)?);
+            rest = &rest[more + 1..];
+            u32::try_from(more)
+                .ok()?
+                .checked_mul(255)?
+                .checked_add(last)
+        };
+        let (kind, size) = (coded()?, coded()? as usize);
+        let payload = rest.get(..size)?;
+        rest = &rest[size..];
+        Some((kind, payload))
+    })
+}
+
+/// Dynamic HDR metadata from one SEI RBSP ([`sei_messages`]): returns the
+/// first recognized ITU-T T.35 (`payloadType == 4`) message carrying HDR10+
+/// or a Dolby Vision marker.
 pub fn parse_sei_dynamic_hdr_metadata(rbsp: &[u8]) -> Option<DynamicHdrMetadata> {
-    let mut pos = 0usize;
-    let read_ff_coded = |pos: &mut usize| -> Option<u32> {
-        let mut value = 0u32;
-        loop {
-            let b = *rbsp.get(*pos)?;
-            *pos += 1;
-            value = value.checked_add(u32::from(b))?;
-            if b != 0xff {
-                return Some(value);
-            }
-        }
-    };
-    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0)) {
-        let payload_type = read_ff_coded(&mut pos)?;
-        let size = read_ff_coded(&mut pos)? as usize;
-        let end = pos.checked_add(size)?;
-        let payload = rbsp.get(pos..end)?;
-        pos = end;
-        if payload_type == SEI_USER_DATA_REGISTERED_ITU_T_T35 {
-            if let Some(meta) = parse_t35_payload(payload) {
-                return Some(meta);
-            }
-        }
-    }
-    None
+    sei_messages(rbsp)
+        .filter(|(kind, _)| *kind == SEI_USER_DATA_REGISTERED_ITU_T_T35)
+        .find_map(|(_, payload)| parse_t35_payload(payload))
 }
 
 /// What [`sei_without_hdr10_plus`] left of an SEI RBSP.
@@ -583,39 +587,15 @@ pub fn mastering_chromaticity_gbr(b: &[u8]) -> (Option<[[f32; 2]; 3]>, Option<[f
     mastering_chromaticity([gbr[2], gbr[0], gbr[1]], [v(6), v(7)])
 }
 
-/// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
-/// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
-/// volume` (137), `content_light_level_info` (144), `alternative_transfer_
-/// characteristics` (147) and `ambient_viewing_environment` (148) message.
-/// Other payloads are skipped; a truncated message ends the walk keeping
-/// what was read before it.
+/// Static HDR metadata from one SEI RBSP ([`sei_messages`]): every
+/// `mastering_display_colour_volume` (137), `content_light_level_info` (144),
+/// `alternative_transfer_characteristics` (147) and
+/// `ambient_viewing_environment` (148) message. Other payloads are skipped; a
+/// truncated message ends the walk keeping what was read before it.
 pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
     let mut hdr = HdrMetadata::default();
-    let mut pos = 0usize;
-    let read_ff_coded = |pos: &mut usize| -> Option<u32> {
-        let mut value = 0u32;
-        loop {
-            let b = *rbsp.get(*pos)?;
-            *pos += 1;
-            value = value.checked_add(u32::from(b))?;
-            if b != 0xff {
-                return Some(value);
-            }
-        }
-    };
-    // A message needs at least type + size bytes before the trailing 0x80.
-    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0)) {
-        let Some(payload_type) = read_ff_coded(&mut pos) else {
-            break;
-        };
-        let Some(size) = read_ff_coded(&mut pos) else {
-            break;
-        };
-        let size = size as usize;
-        let Some(payload) = rbsp.get(pos..pos + size) else {
-            break;
-        };
-        pos += size;
+    for (payload_type, payload) in sei_messages(rbsp) {
+        let size = payload.len();
         let be16 = |o: usize| u16::from_be_bytes([payload[o], payload[o + 1]]);
         let be32 = |o: usize| {
             u32::from_be_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]])
@@ -1040,6 +1020,16 @@ pub fn sei_dynamic_hdr_metadata_from_ebsp(ebsp: &[u8]) -> Option<DynamicHdrMetad
         return None;
     }
     parse_sei_dynamic_hdr_metadata(&rbsp_from_ebsp(ebsp))
+}
+
+/// The payload of the last message of one kind in an SEI payload (EBSP,
+/// without the NAL header), which is not unescaped if there is none.
+pub(crate) fn sei_payload(ebsp: &[u8], wanted: u32) -> Option<Vec<u8>> {
+    let mut there = false;
+    for_each_sei_payload_type(ebsp, |kind| there |= kind == wanted);
+    let rbsp = there.then(|| rbsp_from_ebsp(ebsp))?;
+    let of_kind = sei_messages(&rbsp).filter(|(kind, _)| *kind == wanted);
+    of_kind.last().map(|(_, payload)| payload.to_vec())
 }
 
 /// Calls `f` with the `payloadType` of every message of an SEI payload

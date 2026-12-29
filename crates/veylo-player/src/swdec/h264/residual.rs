@@ -1,6 +1,6 @@
 //! What a macroblock adds to its prediction: coefficients, and the samples they stand for (8.5).
 
-use super::frame::Sample;
+use super::super::bands::Sample;
 use super::tables::{NORM_ADJUST_4X4, NORM_ADJUST_8X8};
 use crate::bitstream::h264::Pps;
 
