@@ -119,6 +119,25 @@ pub(super) trait Kit: Copy + 'static {
         rows: [Self::Row<E>; N],
         by: &Self::OfNumbers<N>,
     ) -> Eights<i16, E>;
+    /// From each of the first eight places of a line on, eight bytes in a row, each times its own
+    /// weight; less 128 for each byte ([`Weighed::own_sums`]).
+    #[inline(always)]
+    fn own_sums(self, line: &[u8; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+        Weighed::own_sums(line, by).get()
+    }
+    /// The same of numbers, divided by `2^BY` and rounded.
+    #[inline(always)]
+    fn own_numbers<const BY: i32>(self, line: &[i16; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+        let [low, high] = I16x8::own_sums(line, by);
+        low.narrow_rounded::<BY>(high).get()
+    }
+    /// In each of eight places the numbers one below the other, each times its own weight, divided by
+    /// `2^BY` and rounded.
+    #[inline(always)]
+    fn own_down<const BY: i32>(self, rows: [&[i16; 8]; 8], by: [&[i8; 8]; 8]) -> [i16; 8] {
+        let [low, high] = I16x8::own_sums_down(rows.map(|row| I16x8::of(*row)), by);
+        low.narrow_rounded::<BY>(high).get()
+    }
     /// Each of `v` moved by how it lies to the two others in its place ([`moved_bytes`], [`moved`]).
     /// All are as long as `out`.
     fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]);
@@ -728,6 +747,25 @@ mod dot {
                 };
                 let first = of(0);
                 [first, if E == 1 { first } else { of(8) }]
+            }
+        }
+        #[inline(always)]
+        fn own_sums(self, line: &[u8; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+            // SAFETY: whoever has a `Dot` was told that the processor has the instructions; what is read
+            // lies in the slices; plain numbers of the same size.
+            unsafe {
+                let line = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(line.as_ptr()), vdupq_n_u8(128)));
+                const PLACES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8];
+                let first = transmute::<[u8; 16], uint8x16_t>(PLACES);
+                let two = |i: usize| {
+                    let by = vcombine_s8(vld1_s8(by[i].as_ptr()), vld1_s8(by[i + 1].as_ptr()));
+                    let from = vqtbl1q_s8(line, vaddq_u8(first, vdupq_n_u8(i as u8)));
+                    vdotq_s32(vdupq_n_s32(0), from, by)
+                };
+                let low = vpaddq_s32(two(0), two(2));
+                let high = vpaddq_s32(two(4), two(6));
+                let sums = vuzp1q_s16(vreinterpretq_s16_s32(low), vreinterpretq_s16_s32(high));
+                transmute::<int16x8_t, [i16; 8]>(sums)
             }
         }
         #[inline(always)]
@@ -1555,6 +1593,18 @@ mod tests {
                     [right[0]]
                 );
             }
+            const OWN: [[i8; 8]; 3] = [
+                [-2, 8, -21, 79, 79, -21, 8, -2],
+                [0, 0, 1, -3, 8, 126, -5, 1],
+                [0, 127, 1, 0, 0, 0, 0, 0],
+            ];
+            let by: [&[i8; 8]; 8] = std::array::from_fn(|_| &OWN[rng.below(3)]);
+            let line: [u8; 16] = joined(&bytes[3]);
+            assert_eq!(kit.own_sums(&line, by), Usual.own_sums(&line, by));
+            let line = std::array::from_fn(|i| numbers[2][i / 8][i % 8]);
+            let rows = std::array::from_fn(|i| &numbers[i][1]);
+            assert_eq!(kit.own_numbers::<7>(&line, by), Usual.own_numbers::<7>(&line, by));
+            assert_eq!(kit.own_down::<7>(rows, by), Usual.own_down::<7>(rows, by));
             check_halved::<K, 8>(kit, &bytes, &numbers, [-2, 6, -12, 40, 40, -12, 6, -2]);
             check_halved::<K, 8>(kit, &bytes, &numbers, [-1, 3, -6, 62, 8, -3, 2, -1]);
             check_halved::<K, 6>(kit, &bytes, &numbers, [-1, 7, 26, 26, 7, -1]);

@@ -36,9 +36,18 @@ pub(super) static BETWEEN: [[[i8; 8]; 16]; 6] =
     27, 7, 0, 0], [0, 0, 5, 23, 28, 8, 0, 0], [0, 0, 4, 22, 29, 9, 0, 0], [0, 0, 3, 21, 30, 10, 0,
     0], [0, 0, 2, 20, 31, 11, 0, 0], [0, 0, 2, 18, 31, 13, 0, 0], [0, 0, 1, 17, 31, 15, 0, 0]]];
 
-/// And of warped blocks, in parts of 128, from one sample before to two after (7.11.3.5).
+/// And of warped blocks, in parts of 128, from one sample before to two after (7.11.3.5): 193, and
+/// nothing for what else a byte can ask for.
+pub(super) static WARPED: [[i8; 8]; 256] = {
+    let (mut all, mut i) = ([[0; 8]; 256], 0);
+    while i < ALL.len() {
+        all[i] = ALL[i];
+        i += 1;
+    }
+    all
+};
 #[rustfmt::skip]
-pub(super) static WARPED: [[i8; 8]; 193] =
+const ALL: [[i8; 8]; 193] =
     [[0, 0, 127, 1, 0, 0, 0, 0], [0, -1, 127, 2, 0, 0, 0, 0], [1, -3, 127, 4, -1, 0, 0, 0], [1, -4,
     126, 6, -2, 1, 0, 0], [1, -5, 126, 8, -3, 1, 0, 0], [1, -6, 125, 11, -4, 1, 0, 0], [1, -7, 124,
     13, -4, 1, 0, 0], [2, -8, 123, 15, -5, 1, 0, 0], [2, -9, 122, 18, -6, 1, 0, 0], [2, -10, 121,

@@ -99,6 +99,13 @@ pub(super) trait Between: Sample {
         v: Eights<i16, E>,
         top: i16,
     ) -> Eights<Self, E>;
+    /// From each of the first eight places of a line on, eight samples in a row, each times its own
+    /// weight of 128 together: on their way.
+    fn own_row<K: Kit, const UP: i32>(
+        kit: K,
+        line: &[Self; 16],
+        by: [&[i8; 8]; 8],
+    ) -> [i16; 8];
     /// The samples of what is divided already, and less by the middle.
     fn moved<K: Kit, const E: usize>(kit: K, v: Eights<i16, E>, top: i16) -> Eights<Self, E>;
     /// Sums of `N` lines on their way, times weights that come to 64, or to 16 (`SIXTEEN`).
@@ -169,6 +176,10 @@ impl Between for u8 {
         _: i16,
     ) -> Eights<u8, E> {
         kit.bytes::<E, BY>(v)
+    }
+    #[inline(always)]
+    fn own_row<K: Kit, const UP: i32>(kit: K, line: &[u8; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+        I16x8::of(kit.own_sums(line, by)).rounded_by::<3>().get()
     }
     #[inline(always)]
     fn moved<K: Kit, const E: usize>(kit: K, v: Eights<i16, E>, _: i16) -> Eights<u8, E> {
@@ -271,6 +282,15 @@ impl Between for u16 {
         })
     }
     #[inline(always)]
+    fn own_row<K: Kit, const UP: i32>(kit: K, line: &[u16; 16], by: [&[i8; 8]; 8]) -> [i16; 8] {
+        let line = line.map(|v| v as i16);
+        let v = match UP {
+            4 => kit.own_numbers::<3>(&line, by),
+            _ => kit.own_numbers::<5>(&line, by),
+        };
+        v.map(|v| v.wrapping_sub(8192))
+    }
+    #[inline(always)]
     fn moved<K: Kit, const E: usize>(_: K, v: Eights<i16, E>, top: i16) -> Eights<u16, E> {
         let middle = (top >> 1) + 1;
         // (Whatever has no room there lies far beyond either end.)
@@ -329,6 +349,13 @@ pub(super) trait End<S: Between> {
         by: &K::OfNumbers<N>,
         top: i16,
     ) -> Eights<Self::One, E>;
+    /// Of lines on their way, each place of which has weights of its own, 128 together.
+    fn turned<K: Kit, const UP: i32>(
+        kit: K,
+        rows: [&[i16; 8]; 8],
+        by: [&[i8; 8]; 8],
+        top: i16,
+    ) -> [Self::One; 8];
 }
 /// To the picture: from the first sample of `out` on, whose lines lie `stride` apart.
 pub(super) struct Put<'a, S> {
@@ -378,6 +405,19 @@ impl<S: Between> End<S> for Put<'_, S> {
     ) -> Eights<S, E> {
         S::second::<K, N, E, UP, FEW, false>(kit, rows, by, top)
     }
+    #[inline(always)]
+    fn turned<K: Kit, const UP: i32>(
+        kit: K,
+        rows: [&[i16; 8]; 8],
+        by: [&[i8; 8]; 8],
+        top: i16,
+    ) -> [S; 8] {
+        let v = match UP {
+            4 => kit.own_down::<11>(rows, by),
+            _ => kit.own_down::<9>(rows, by),
+        };
+        S::moved::<K, 1>(kit, [v], top)[0]
+    }
 }
 /// To where it waits for the other one, or for its second way: room for one block.
 pub(super) struct Keep<'a> {
@@ -424,6 +464,15 @@ impl<S: Between> End<S> for Keep<'_> {
         _: i16,
     ) -> Eights<i16, E> {
         kit.sum_rows::<N, E, 6, FEW>(rows, by)
+    }
+    #[inline(always)]
+    fn turned<K: Kit, const UP: i32>(
+        kit: K,
+        rows: [&[i16; 8]; 8],
+        by: [&[i8; 8]; 8],
+        _: i16,
+    ) -> [i16; 8] {
+        kit.own_down::<7>(rows, by)
     }
 }
 
@@ -663,6 +712,9 @@ both_ways!(down_usual, down_best = down::<S, T; M: usize, N: usize, E: usize, UP
 both_ways!(second_usual, second_best = second::<S, T; M: usize, N: usize, E: usize, UP: i32, FEW: bool>(
     from: (&[i16], usize), size: [usize; 2], by: &[i8; 8], out: (&mut [T::One], usize, i16)));
 
+both_ways!(turn_usual, turn_best = turn::<S, T; UP: i32>(
+    lines: &Lines<S>, part: [i32; 2], shear: &Shear, to: (&mut [T::One], usize, i16)));
+
 impl<S: Between> From<'_, S> {
     /// Works the block out.
     pub fn make<T: End<S>>(&self, work: &mut Work<S>, end: &mut T) {
@@ -843,11 +895,8 @@ impl<S: Between> From<'_, S> {
         halved: [u32; 2],
         end: &mut T,
     ) {
-        let up = more_bits(self.depth);
-        // (Weights of 128, where the others here have 64.)
-        let round = 7 - up;
-        let by = if T::KEPT { 7 } else { 14 - round };
         let (out, stride, top) = end.place();
+        let Work { own, found, .. } = work;
         for y in (0..self.size[1]).step_by(8) {
             for x in (0..self.size[0]).step_by(8) {
                 let from = |first: usize, at: usize, half: u32| ((first + at + 4) << half) as i64;
@@ -860,35 +909,58 @@ impl<S: Between> From<'_, S> {
                 // (Whoever leads nowhere near the picture sees its edge, wherever that is.)
                 let whole = |v: i64| (v >> 16).clamp(-(1 << 20), 1 << 20) as i32;
                 let part = |v: i64| (v & 0xffff) as i32;
-                let (at, part) = ((whole(to_x), whole(to_y)), [part(to_x), part(to_y)]);
-                let filter = |at: i32| &WARPED[(((at + 512) >> 10) + 64).clamp(0, 192) as usize];
-                let mut rows = [[0i32; 8]; 15];
-                let mut r = 0;
-                let lines = self.lines::<16>((at.0 - 7, at.1 - 7), 15, &mut work.own, false);
-                lines.each::<16>(|line| {
-                    let start = part[0] + shear.beta * (r - 7) - 4 * shear.alpha;
-                    for (i, out) in rows[r as usize].iter_mut().enumerate() {
-                        let filter = filter(start + shear.alpha * i as i32);
-                        let sum: i32 = (0..8)
-                            .map(|t| i32::from(filter[t]) * line[i + t].get())
-                            .sum();
-                        *out = (sum + (1 << round >> 1)) >> round;
-                    }
-                    r += 1;
-                });
-                for r in 0..8 {
-                    let start = part[1] + shear.delta * (r as i32 - 4) - 4 * shear.gamma;
-                    let made: [_; 8] = std::array::from_fn(|i| {
-                        let filter = filter(start + shear.gamma * i as i32);
-                        let sum: i32 = (0..8)
-                            .map(|t| i32::from(filter[t]) * rows[r + t][i])
-                            .sum();
-                        T::of((sum + (1 << by >> 1)) >> by, top)
-                    });
-                    out[(y + r) * stride + x..][..8].copy_from_slice(&made);
+                let at = (whole(to_x) - 7, whole(to_y) - 7);
+                let part = [part(to_x), part(to_y)];
+                let lines = &self.lines::<16>(at, 15, own, false);
+                let to = (&mut out[y * stride + x..], stride, top);
+                if S::SMALL || more_bits(self.depth) == 4 {
+                    turned::<S, T, 4>(found, lines, part, shear, to);
+                } else {
+                    turned::<S, T, 2>(found, lines, part, shear, to);
                 }
             }
         }
+    }
+}
+fn turned<S: Between, T: End<S>, const UP: i32>(
+    found: &Found,
+    lines: &Lines<S>,
+    part: [i32; 2],
+    shear: &Shear,
+    to: (&mut [T::One], usize, i16),
+) {
+    let best = S::BEST[0];
+    go!(found, best, turn_usual / turn_best::<S, T, UP>(lines, part, shear, to))
+}
+/// Eight by eight samples, first across, each line eight samples on from eight before, then down. The
+/// weights of each sample lie so many parts of a sample from those of the one before it.
+#[inline(always)]
+fn turn<S: Between, K: Kit, T: End<S>, const UP: i32>(
+    kit: K,
+    lines: &Lines<S>,
+    part: [i32; 2],
+    shear: &Shear,
+    (out, stride, top): (&mut [T::One], usize, i16),
+) {
+    // (A shear that turns more than these has room for is none: see `shear`.)
+    let weights = |from: i32, step: i32| -> [&[i8; 8]; 8] {
+        std::array::from_fn(|i| &WARPED[usize::from((from + step * i as i32 >> 10) as u8)])
+    };
+    let first = |part: i32, step: i32| part - 4 * step + 512 + (64 << 10);
+    let mut rows = [[0; 8]; 15];
+    let mut from = first(part[0], shear.alpha) - 7 * shear.beta;
+    let mut row = rows.iter_mut();
+    lines.each::<16>(|line| {
+        if let Some(row) = row.next() {
+            *row = S::own_row::<K, UP>(kit, line, weights(from, shear.alpha));
+            from += shear.beta;
+        }
+    });
+    let mut from = first(part[1], shear.gamma) - 4 * shear.delta;
+    let out = RowsMut::<T::One, 8>::new(out, stride, 8);
+    for (rows, out) in rows.array_windows::<8>().zip(out) {
+        *out = T::turned::<K, UP>(kit, rows.each_ref(), weights(from, shear.gamma), top);
+        from += shear.delta;
     }
 }
 /// Lines of the picture at hand, `W` samples of each; beyond its edges, those of the edge.

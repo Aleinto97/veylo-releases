@@ -84,6 +84,12 @@ impl Weighed {
     pub fn of(v: [u8; 16]) -> Self {
         Self(imp::weighed(v))
     }
+    /// From each of the first eight places on, eight bytes in a row, each times its own weight; less
+    /// 128 for each byte. (Weights that come to 128, and no sums are farther from it than 16 bits.)
+    #[inline(always)]
+    pub fn own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 {
+        I16x8(imp::own_sums(line, by))
+    }
     /// Sixteen in a row from each of the first eight places on.
     #[inline(always)]
     pub fn places(line: &[u8; 24]) -> [Self; 8] {
@@ -219,6 +225,16 @@ impl I16x8 {
     #[inline(always)]
     pub fn products(self, other: Self, by: Pair) -> [I32x4; 2] {
         imp::products(self.0, other.0, by.0).map(I32x4)
+    }
+    /// From each of the first eight places on, eight numbers in a row, each times its own weight.
+    #[inline(always)]
+    pub fn own_sums(line: &[i16; 16], by: [&[i8; 8]; 8]) -> [I32x4; 2] {
+        imp::own_sums_16(line, by).map(I32x4)
+    }
+    /// In each of eight places the numbers one below the other, each times its own weight.
+    #[inline(always)]
+    pub fn own_sums_down(rows: [Self; 8], by: [&[i8; 8]; 8]) -> [I32x4; 2] {
+        imp::own_sums_down(rows.map(|row| row.0), by).map(I32x4)
     }
     /// Products with other eight numbers, and of two others added to each.
     #[inline(always)]
@@ -567,6 +583,60 @@ mod imp {
         add_products_low(sum: I16x8, a: Weighed, b: Weighed) -> I16x8 =
             vmlal_s8(sum, vget_low_s8(a), vget_low_s8(b));
         rounded_by<const N>(v: I16x8) -> I16x8 = vrshrq_n_s16::<N>(v);
+        own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 = {
+            let places = places_half(line);
+            let one = |i: usize| vmull_s8(vget_low_s8(places[i]), vld1_s8(by[i].as_ptr()));
+            let two = |i: usize| vpaddq_s16(one(i), one(i + 1));
+            vpaddq_s16(vpaddq_s16(two(0), two(2)), vpaddq_s16(two(4), two(6)))
+        };
+        own_sums_16(line: &[i16; 16], by: [&[i8; 8]; 8]) -> [I32x4; 2] = {
+            let (a, b) = (vld1q_s16(line.as_ptr()), vld1q_s16(line[8..].as_ptr()));
+            let places = [
+                a,
+                vextq_s16::<1>(a, b),
+                vextq_s16::<2>(a, b),
+                vextq_s16::<3>(a, b),
+                vextq_s16::<4>(a, b),
+                vextq_s16::<5>(a, b),
+                vextq_s16::<6>(a, b),
+                vextq_s16::<7>(a, b),
+            ];
+            let one = |i: usize| {
+                let by = vmovl_s8(vld1_s8(by[i].as_ptr()));
+                vmlal_high_s16(vmull_s16(vget_low_s16(places[i]), vget_low_s16(by)), places[i], by)
+            };
+            let two = |i: usize| vpaddq_s32(one(i), one(i + 1));
+            [vpaddq_s32(two(0), two(2)), vpaddq_s32(two(4), two(6))]
+        };
+        own_sums_down(rows: [I16x8; 8], by: [&[i8; 8]; 8]) -> [I32x4; 2] = {
+            // The weights turned: those of all places for each line.
+            let two = |i: usize| vcombine_s8(vld1_s8(by[i].as_ptr()), vld1_s8(by[i + 4].as_ptr()));
+            let (a, b, c, d) = (two(0), two(1), two(2), two(3));
+            let [ab, ab2] = [vtrn1q_s8(a, b), vtrn2q_s8(a, b)].map(|v| vreinterpretq_s16_s8(v));
+            let [cd, cd2] = [vtrn1q_s8(c, d), vtrn2q_s8(c, d)].map(|v| vreinterpretq_s16_s8(v));
+            let [e, f, g, h] = [
+                vtrn1q_s16(ab, cd),
+                vtrn1q_s16(ab2, cd2),
+                vtrn2q_s16(ab, cd),
+                vtrn2q_s16(ab2, cd2),
+            ]
+            .map(|v| vreinterpretq_s32_s16(v));
+            // (Each holds the weights of the line `i` and of the one four after it, in fours.)
+            let pair = |v: int32x4_t| {
+                let both = vreinterpretq_s8_s32(vuzp1q_s32(v, v));
+                let rest = vreinterpretq_s8_s32(vuzp2q_s32(v, v));
+                [vmovl_s8(vget_low_s8(both)), vmovl_s8(vget_low_s8(rest))]
+            };
+            let [[w0, w4], [w1, w5], [w2, w6], [w3, w7]] = [e, f, g, h].map(pair);
+            let by = [w0, w1, w2, w3, w4, w5, w6, w7];
+            let mut low = vmull_s16(vget_low_s16(rows[0]), vget_low_s16(by[0]));
+            let mut high = products_high_16(rows[0], by[0]);
+            for i in 1..8 {
+                low = vmlal_s16(low, vget_low_s16(rows[i]), vget_low_s16(by[i]));
+                high = add_products_high_16(high, rows[i], by[i]);
+            }
+            [low, high]
+        };
         moved_up(both: [I16x8; 2]) -> [u8; 16] = {
             let v = vqmovn_high_s16(vqmovn_s16(both[0]), both[1]);
             transmute::<uint8x16_t, [u8; 16]>(veorq_u8(vreinterpretq_u8_s8(v), vdupq_n_u8(128)))
@@ -912,6 +982,57 @@ mod imp {
         tap(by: i8) -> Tap = _mm_set1_epi16(i16::from(by));
         rounded_by<const N>(v: I16x8) -> I16x8 =
             _mm_srai_epi16::<N>(_mm_add_epi16(v, _mm_set1_epi16(1 << (N - 1))));
+        weights(by: &[i8; 8]) -> __m128i = {
+            // (Each byte twice, of which the lower one goes: so its sign stays.)
+            let v = _mm_loadl_epi64(by.as_ptr().cast());
+            _mm_srai_epi16::<8>(_mm_unpacklo_epi8(v, v))
+        };
+        // The sums of the four numbers in each.
+        sums_of_four(v: [__m128i; 4]) -> __m128i = {
+            let two = |a, b| _mm_add_epi32(_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
+            let (one, other) = (two(v[0], v[1]), two(v[2], v[3]));
+            _mm_add_epi32(_mm_unpacklo_epi64(one, other), _mm_unpackhi_epi64(one, other))
+        };
+        own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 = {
+            let line = std::array::from_fn(|i| i16::from(line[i]));
+            let [low, high] = own_sums_16(&line, by);
+            _mm_packs_epi32(
+                _mm_sub_epi32(low, _mm_set1_epi32(128 * 128)),
+                _mm_sub_epi32(high, _mm_set1_epi32(128 * 128)),
+            )
+        };
+        own_sums_16(line: &[i16; 16], by: [&[i8; 8]; 8]) -> [I32x4; 2] = {
+            let one = |i: usize| {
+                _mm_madd_epi16(_mm_loadu_si128(line[i..i + 8].as_ptr().cast()), weights(by[i]))
+            };
+            [0, 4].map(|i| sums_of_four([one(i), one(i + 1), one(i + 2), one(i + 3)]))
+        };
+        own_sums_down(rows: [I16x8; 8], by: [&[i8; 8]; 8]) -> [I32x4; 2] = {
+            // The weights turned: two of each place for every two lines.
+            let load = |i: usize| _mm_loadl_epi64(by[i].as_ptr().cast());
+            let two = |i: usize| _mm_unpacklo_epi16(load(i), load(i + 1));
+            let four = |i: usize| {
+                let (a, b) = (two(i), two(i + 2));
+                [_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b)]
+            };
+            let ([a, b], [c, d]) = (four(0), four(4));
+            let by = [
+                _mm_unpacklo_epi64(a, c),
+                _mm_unpackhi_epi64(a, c),
+                _mm_unpacklo_epi64(b, d),
+                _mm_unpackhi_epi64(b, d),
+            ];
+            let mut sums = [_mm_setzero_si128(); 2];
+            for (i, by) in by.into_iter().enumerate() {
+                let (one, other) = (rows[i * 2], rows[i * 2 + 1]);
+                let low = _mm_srai_epi16::<8>(_mm_unpacklo_epi8(by, by));
+                let high = _mm_srai_epi16::<8>(_mm_unpackhi_epi8(by, by));
+                let low = _mm_madd_epi16(_mm_unpacklo_epi16(one, other), low);
+                let high = _mm_madd_epi16(_mm_unpackhi_epi16(one, other), high);
+                sums = [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)];
+            }
+            sums
+        };
         moved_up(both: [I16x8; 2]) -> [u8; 16] = {
             let [low, high] = both.map(|v| _mm_adds_epi16(v, all(128)));
             get_8(_mm_packus_epi16(low, high))
@@ -1195,6 +1316,34 @@ mod plain {
     #[inline(always)]
     pub(super) fn rounded_by<const N: i32>(v: I16x8) -> I16x8 {
         v.map(|v| v.wrapping_add(1 << (N - 1)) >> N)
+    }
+    #[inline(always)]
+    pub(super) fn own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 {
+        std::array::from_fn(|i| {
+            let each = line[i..i + 8].iter().zip(by[i]);
+            let sum: i32 = each.map(|(v, by)| i32::from(*v) * i32::from(*by)).sum();
+            (sum - 128 * 128) as i16
+        })
+    }
+    #[inline(always)]
+    pub(super) fn own_sums_16(line: &[i16; 16], by: [&[i8; 8]; 8]) -> [I32x4; 2] {
+        [0, 4].map(|from| {
+            std::array::from_fn(|i| {
+                let i = from + i;
+                let each = line[i..i + 8].iter().zip(by[i]);
+                each.map(|(v, by)| i32::from(*v) * i32::from(*by)).sum()
+            })
+        })
+    }
+    #[inline(always)]
+    pub(super) fn own_sums_down(rows: [I16x8; 8], by: [&[i8; 8]; 8]) -> [I32x4; 2] {
+        [0, 4].map(|from| {
+            std::array::from_fn(|i| {
+                let i = from + i;
+                let each = rows.iter().zip(by[i]);
+                each.map(|(row, by)| i32::from(row[i]) * i32::from(*by)).sum()
+            })
+        })
     }
     #[inline(always)]
     pub(super) fn moved_up(both: [I16x8; 2]) -> [u8; 16] {
@@ -1629,6 +1778,25 @@ mod tests {
             assert_eq!(half.get(), right[0]);
             assert_eq!(I16x8::settled::<6>(sums), plain::settled_by::<6>(right));
             assert_eq!(I16x8::settled::<5>(sums), plain::settled_by::<5>(right));
+            // (Weights of a warp's filters, of which no sum of bytes is too large.)
+            const OWN: [[i8; 8]; 4] = [
+                [-2, 8, -21, 79, 79, -21, 8, -2],
+                [0, 0, 0, 1, 127, 0, 0, 0],
+                [0, 0, 3, -14, 114, 32, -10, 3],
+                [0, 127, 1, 0, 0, 0, 0, 0],
+            ];
+            let by: [&[i8; 8]; 8] = std::array::from_fn(|i| &OWN[usize::from(c[i] % 4)]);
+            assert_eq!(Weighed::own_sums(&a, by).get(), plain::own_sums(&a, by));
+            let deep: [i16; 16] = std::array::from_fn(|i| (rng.next() as i16) >> (i % 3));
+            let four = |v: [I32x4; 2]| v[0].narrow_rounded::<9>(v[1]).get();
+            let plainly = |v: [[i32; 4]; 2]| plain::narrow_rounded::<9>(v[0], v[1]);
+            assert_eq!(four(I16x8::own_sums(&deep, by)), plainly(plain::own_sums_16(&deep, by)));
+            let rows: [[i16; 8]; 8] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as i16));
+            assert_eq!(
+                four(I16x8::own_sums_down(rows.map(I16x8::of), by)),
+                plainly(plain::own_sums_down(rows, by))
+            );
             let small = right.map(|v| v.map(|v| v >> 5));
             assert_eq!(I16x8::moved_up(small.map(I16x8::of)), plain::moved_up(small));
             let row: [u8; 24] = std::array::from_fn(|i| if i < 16 { a[i] } else { b[i - 16] });
