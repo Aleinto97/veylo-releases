@@ -590,9 +590,8 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
             .get();
         *two = [[[a, b], [c, d]], [[e, f], [g, h]]];
     }
-    for i in many..2 {
-        found.far[i] = others[i];
-    }
+    let stand_ins = many.min(2)..2;
+    found.far[stand_ins.clone()].copy_from_slice(&others[stand_ins]);
     (found.new, found.near) = match close {
         0 => (all.min(1), all),
         1 => (3 - usize::from(anew), 2 + all),
