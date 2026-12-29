@@ -1,11 +1,13 @@
 //! The orders the coefficients of a transform come in (sections 5.11.41 and 9.3.1): along its
-//! diagonals, or row by row, or column by column. Places are numbered column by column here: so the
-//! rows are worked out eight at once.
+//! diagonals, or row by row, or column by column. Places are numbered column by column here, for the
+//! rows are worked out eight at once: with room for 64 in each, whatever a transform has.
 
 use super::sizes::{TX_64, TX_64_16, TX_16_64};
 
 /// Places of a transform of 1024, 512, 256 and so on.
 type Order<const N: usize> = [u16; N];
+/// How far one column lies from the next.
+pub(super) const APART: usize = 64;
 
 /// Along the diagonals: of a square one down one and up the next, of a high one always down, of a wide
 /// one always up.
@@ -20,7 +22,7 @@ const fn diagonal<const N: usize>(wide: usize, high: usize) -> Order<N> {
         let mut k = 0;
         while first + k <= last {
             let row = if down { first + k } else { last - k };
-            out[i] = ((d - row) * high + row) as u16;
+            out[i] = ((d - row) * APART + row) as u16;
             i += 1;
             k += 1;
         }
@@ -28,20 +30,20 @@ const fn diagonal<const N: usize>(wide: usize, high: usize) -> Order<N> {
     }
     out
 }
-const fn row_by_row<const N: usize>(wide: usize, high: usize) -> Order<N> {
+const fn row_by_row<const N: usize>(wide: usize) -> Order<N> {
     let mut out = [0; N];
     let mut i = 0;
     while i < N {
-        out[i] = (i % wide * high + i / wide) as u16;
+        out[i] = (i % wide * APART + i / wide) as u16;
         i += 1;
     }
     out
 }
-const fn in_order<const N: usize>() -> Order<N> {
+const fn in_order<const N: usize>(high: usize) -> Order<N> {
     let mut out = [0; N];
     let mut i = 0;
     while i < N {
-        out[i] = i as u16;
+        out[i] = (i / high * APART + i % high) as u16;
         i += 1;
     }
     out
@@ -63,8 +65,8 @@ pub(super) fn order(tx: u8, way: Way) -> &'static [u16] {
                 $($tx => {
                     const N: usize = $wide * $high;
                     static BOTH: Order<N> = diagonal::<N>($wide, $high);
-                    static ROWS: Order<N> = row_by_row::<N>($wide, $high);
-                    static COLUMNS: Order<N> = in_order::<N>();
+                    static ROWS: Order<N> = row_by_row::<N>($wide);
+                    static COLUMNS: Order<N> = in_order::<N>($high);
                     match way {
                         Way::Both => &BOTH,
                         Way::Down => &ROWS,
@@ -108,11 +110,13 @@ mod tests {
     fn orders_have_every_place_once() {
         for tx in 0..19 {
             let of = usize::from(tx);
-            let many = usize::from(TX_WIDE[of].min(8)) * usize::from(TX_HIGH[of].min(8)) * 16;
+            let high = usize::from(TX_HIGH[of].min(8)) * 4;
+            let many = usize::from(TX_WIDE[of].min(8)) * 4 * high;
             for way in [Way::Both, Way::Across, Way::Down] {
                 let mut places = order(tx, way).to_vec();
                 places.sort();
-                assert!(places.iter().map(|v| usize::from(*v)).eq(0..many), "{tx}");
+                let all = (0..many).map(|i| i / high * APART + i % high);
+                assert!(places.iter().map(|v| usize::from(*v)).eq(all), "{tx}");
             }
         }
     }
@@ -120,13 +124,10 @@ mod tests {
     #[test]
     fn orders_are_those_of_the_book() {
         let there = |tx: u8, way: Way, right: &[u16]| {
-            let (wide, high) = (
-                u16::from(TX_WIDE[usize::from(tx)]) * 4,
-                u16::from(TX_HIGH[usize::from(tx)]) * 4,
-            );
+            let wide = u16::from(TX_WIDE[usize::from(tx)]) * 4;
             let own: Vec<u16> = order(tx, way)[..right.len()]
                 .iter()
-                .map(|at| at % high * wide + at / high)
+                .map(|at| at % 64 * wide + at / 64)
                 .collect();
             assert_eq!(own, right, "{tx}");
         };

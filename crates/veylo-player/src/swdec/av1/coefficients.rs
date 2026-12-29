@@ -5,18 +5,22 @@
 use std::cmp::Ordering;
 
 use super::odds::Coefficients;
-use super::scan::{order, Way};
+use super::scan::{order, Way, APART};
 use super::sizes::{TX_HIGH, TX_LEAST, TX_MOST, TX_WIDE};
 use super::symbol::Symbols;
 
-/// More than any has to a column and to a row, for whoever looks beyond them.
-const STRIDE: usize = 32 + 4;
-/// How large each is while they are read, column by column: up to 15, and above that up to 3. All zeros
-/// between one transform and the next.
-pub(super) struct Sizes(Box<[u16; STRIDE * STRIDE]>);
+/// How large each is while they are read, by its place as [`order`] has it: up to 15, and above that
+/// up to 3; all zeros between one transform and the next. And the places of those that are not zero.
+pub(super) struct Sizes {
+    all: Box<[u16; 4096]>,
+    found: Box<[u16; 1024]>,
+}
 impl Default for Sizes {
     fn default() -> Self {
-        Self(Box::new([0; STRIDE * STRIDE]))
+        Self {
+            all: Box::new([0; 4096]),
+            found: Box::new([0; 1024]),
+        }
     }
 }
 
@@ -41,6 +45,14 @@ pub(super) struct Read {
     pub last: [u8; 2],
 }
 
+/// What the odds of a coefficient go by, by the ways of a transform and by its shape: a place of it has
+/// others beside it that are known already.
+const SQUARE: u8 = 0;
+const WIDE: u8 = 1;
+const HIGH: u8 = 2;
+const ACROSS: u8 = 3;
+const DOWN: u8 = 4;
+
 impl Residue<'_> {
     /// Reads them, for it is known that there are some. `signs`: what those around say of the first
     /// one's. `out`: each that is not zero, its place in the lower ten bits.
@@ -53,106 +65,148 @@ impl Residue<'_> {
     ) -> Read {
         let of = usize::from(self.tx);
         let (wide, high) = (usize::from(TX_WIDE[of]).min(8) * 4, usize::from(TX_HIGH[of]).min(8) * 4);
-        let down = high.trailing_zeros();
-        // (By all of its sides: a long one of 64 goes as a long one, though only 32 x 32 are told.)
-        let shape = TX_WIDE[of].cmp(&TX_HIGH[of]);
         let size = usize::from((TX_LEAST[of] + TX_MOST[of] + 1) >> 1);
-        let kind = usize::from(self.chroma);
         let last = self.last(bits, odds, wide * high, size) - 1;
-        let order = order(self.tx, self.way);
-
-        // How large they are, by those already known after them.
-        let sizes = &mut *self.sizes.0;
-        let beside: [usize; 5] = match self.way {
-            Way::Both => [STRIDE, 1, STRIDE + 1, 2 * STRIDE, 2],
-            Way::Across => [STRIDE, 1, 2 * STRIDE, 3 * STRIDE, 4 * STRIDE],
-            Way::Down => [STRIDE, 1, 2, 3, 4],
+        // (By all of its sides: a long one of 64 goes as a long one, though only 32 x 32 are told.)
+        let many = match (self.way, TX_WIDE[of].cmp(&TX_HIGH[of])) {
+            (Way::Both, Ordering::Equal) => self.sizes::<SQUARE>(bits, odds, size, last, wide * high),
+            (Way::Both, Ordering::Greater) => self.sizes::<WIDE>(bits, odds, size, last, wide * high),
+            (Way::Both, Ordering::Less) => self.sizes::<HIGH>(bits, odds, size, last, wide * high),
+            (Way::Across, _) => self.sizes::<ACROSS>(bits, odds, size, last, wide * high),
+            (Way::Down, _) => self.sizes::<DOWN>(bits, odds, size, last, wide * high),
         };
-        let (base, more) = (&mut odds.base[size][kind], &mut odds.more[size.min(3)][kind]);
-        let mut many = 0;
-        for c in (0..=last).rev() {
-            let place = usize::from(order[c]) & 1023;
-            let (column, row) = (place >> down, place & (high - 1));
-            let at = column * STRIDE + row;
-            let there = |k: usize| sizes[(at + beside[k]) % (STRIDE * STRIDE)];
-            let three = there(0) + there(1) + there(2);
-            let mut level = if c == last {
-                let near = [0, wide * high / 8, wide * high / 4];
-                let near = near.iter().filter(|most| c > **most).count();
-                1 + bits.symbol(&mut odds.last[size][kind][near], 3)
-            } else {
-                let five = three + there(3) + there(4);
-                let by = usize::from(five >> 8).div_ceil(2).min(4);
-                let by = match self.way {
-                    Way::Both if place == 0 => 0,
-                    Way::Both => by + usize::from(offset(shape, column, row)),
-                    Way::Across => by + 26 + 5 * column.min(2),
-                    Way::Down => by + 26 + 5 * row.min(2),
-                };
-                bits.symbol(&mut base[by], 4)
-            };
-            if level > 2 {
-                let by = usize::from(three & 255).div_ceil(2).min(6);
-                let by = by
-                    + match self.way {
-                        _ if place == 0 => 0,
-                        Way::Both if row < 2 && column < 2 => 7,
-                        Way::Across if column == 0 => 7,
-                        Way::Down if row == 0 => 7,
-                        _ => 14,
-                    };
-                for _ in 0..4 {
-                    let further = bits.symbol(&mut more[by], 4);
-                    level += further;
-                    if further < 3 {
-                        break;
-                    }
-                }
-            }
-            if level > 0 {
-                sizes[at] = (level | level.min(3) << 8) as u16;
-                out[many] = place as u32;
-                many += 1;
-            }
-        }
 
         // Their signs, from the first one on, and how much larger the largest are.
-        out[..many].reverse();
+        let (sizes, found) = (&mut *self.sizes.all, &*self.sizes.found);
+        let down = high.trailing_zeros();
         let (mut all, mut first) = (0u32, 0);
         let (mut last_column, mut last_row) = (0, 0);
         let most = 1u32 << (7 + self.depth);
-        for out in &mut out[..many] {
-            let place = *out as usize;
-            let (column, row) = (place >> down, place & (high - 1));
+        let kind = usize::from(self.chroma);
+        for (at, out) in found[..many.min(1024)].iter().rev().zip(out) {
+            let at = usize::from(*at) & 2047;
+            let (column, row) = (at / APART, at % APART);
             (last_column, last_row) = (last_column.max(column), last_row.max(row));
-            let at = column * STRIDE + row;
             let mut level = u32::from(std::mem::take(&mut sizes[at]) & 255);
-            let minus = if place == 0 {
+            let minus = if at == 0 {
                 bits.bool(&mut odds.sign[kind][signs])
             } else {
                 bits.bit() == 1
             };
             if level > 14 {
-                level = golomb(bits).wrapping_add(14);
+                level = golomb(bits).wrapping_add(14) & 0xf_ffff;
             }
-            level &= 0xf_ffff;
             all = all.saturating_add(level);
-            if place == 0 && level > 0 {
+            if at == 0 && level > 0 {
                 first = 2 - u8::from(minus);
             }
-            let mut by = self.quantiser[usize::from(place > 0)];
+            let mut by = self.quantiser[usize::from(at > 0)];
             if let Some(matrix) = &self.matrix {
                 by = (by * matrix.at(column, row) + 16) >> 5;
             }
             let value = (level.wrapping_mul(by) & 0xff_ffff) >> SHIFT[of];
             let value = value.min(most - u32::from(!minus)) as i32;
-            *out = (if minus { -value } else { value } as u32) << 10 | place as u32;
+            let place = (column << down | row) as u32;
+            *out = (if minus { -value } else { value } as u32) << 10 | place;
         }
         Read {
             many,
             level: all.min(63) as u8 | first << 6,
             last: [last_column as u8, last_row as u8],
         }
+    }
+    /// How large they are, from the last one to the first, each by those already known after it. Says
+    /// how many are not zero. `size`: of the transform, for the odds, and `room`: how many it may have.
+    #[inline(never)]
+    fn sizes<const KIND: u8>(
+        &mut self,
+        bits: &mut Symbols,
+        odds: &mut Coefficients,
+        size: usize,
+        last: usize,
+        room: usize,
+    ) -> usize {
+        let chroma = usize::from(self.chroma);
+        let (base, more) = (&mut odds.base[size][chroma], &mut odds.more[size.min(3)][chroma]);
+        let order = order(self.tx, self.way);
+        let Sizes { all, found } = &mut *self.sizes;
+        // (A copy that stays in registers, for as long as this takes.)
+        let mut own = *bits;
+        let mut many = 0;
+        // One of them, whose first symbol says whether it is more than two.
+        macro_rules! one {
+            ($at:expr, $three:expr, $level:expr, $further:expr) => {{
+                let mut level = $level;
+                if level > 2 {
+                    let by = ($three + 1 >> 1).min(6) as usize + $further;
+                    for _ in 0..4 {
+                        let further = own.four(&mut more[by], 4);
+                        level += further;
+                        if further < 3 {
+                            break;
+                        }
+                    }
+                }
+                all[$at] = (level | level.min(3) << 8) as u16;
+                found[many & 1023] = $at as u16;
+                many += usize::from(level > 0);
+            }};
+        }
+        let further = |at: usize| match KIND {
+            _ if at == 0 => 0,
+            ACROSS if at < APART => 7,
+            DOWN if at % APART == 0 => 7,
+            ACROSS | DOWN => 14,
+            _ if at / APART < 2 && at % APART < 2 => 7,
+            _ => 14,
+        };
+        let Some((at, before)) = order.get(..=last).and_then(|order| order.split_last()) else {
+            return 0;
+        };
+        let at = usize::from(*at) & 2047;
+        let near = usize::from(last > 0)
+            + usize::from(last > room / 8)
+            + usize::from(last > room / 4);
+        let level = 1 + own.four(&mut odds.last[size][chroma][near], 3);
+        one!(at, 0, level, further(at));
+
+        // (Along the diagonals ten are nearer to the first one than four steps, and those the odds tell
+        // apart.)
+        let (near, far) = before.split_at(before.len().min(10));
+        for at in far.iter().rev() {
+            let at = usize::from(*at) & 2047;
+            let (three, five) = beside::<KIND>(all, at);
+            let (column, row) = (at / APART, at % APART);
+            let place = match KIND {
+                SQUARE => 21,
+                WIDE => if column < 2 { 16 } else { 21 },
+                HIGH => if row < 2 { 11 } else { 21 },
+                ACROSS => 26 + 5 * column.min(2),
+                _ => 26 + 5 * row.min(2),
+            };
+            let level = own.four(&mut base[(five + 1 >> 1).min(4) as usize + place], 4);
+            let further = if KIND < ACROSS { 14 } else { further(at) };
+            one!(at, three, level, further);
+        }
+        for at in near.iter().rev() {
+            let at = usize::from(*at) & 2047;
+            let (three, five) = beside::<KIND>(all, at);
+            let (column, row) = (at / APART, at % APART);
+            let by = (five + 1 >> 1).min(4) as usize;
+            let by = match KIND {
+                ACROSS => by + 26 + 5 * column.min(2),
+                DOWN => by + 26 + 5 * row.min(2),
+                _ if at == 0 => 0,
+                WIDE if column < 2 => by + 16,
+                HIGH if row < 2 => by + 11,
+                SQUARE if column + row < 2 => by + 1,
+                _ => by + if column + row < 4 { 6 } else { 21 },
+            };
+            let level = own.four(&mut base[by], 4);
+            one!(at, three, level, further(at));
+        }
+        *bits = own;
+        many
     }
     /// How many there are up to the last one.
     fn last(
@@ -194,18 +248,22 @@ const SHIFT: [u32; 19] = {
     }
     out
 };
-/// What the place of a coefficient adds to what those beside it say. `shape`: how wide the transform is
-/// against its height.
+/// How large those are together that are known beside a place: three of them up to 15 each, and those and
+/// two more up to 3 each.
 #[inline(always)]
-fn offset(shape: Ordering, column: usize, row: usize) -> u8 {
-    let near = match shape {
-        Ordering::Greater => (column < 2).then_some(16),
-        Ordering::Less => (row < 2).then_some(11),
-        Ordering::Equal => (column + row < 2).then_some(1),
+fn beside<const KIND: u8>(all: &[u16; 4096], at: usize) -> (u32, u32) {
+    const C: usize = APART;
+    let of = |more: usize| u32::from(all[at + more]);
+    let two = of(1) + of(C);
+    let (three, rest) = match KIND {
+        ACROSS => (two + of(2 * C), of(3 * C) + of(4 * C)),
+        DOWN => (two + of(2), of(3) + of(4)),
+        _ => (two + of(C + 1), of(2 * C) + of(2)),
     };
-    near.unwrap_or(if column + row < 4 { 6 } else { 21 })
+    (three & 255, (three + rest) >> 8)
 }
 /// A number without a limit: how many bits it has, and these.
+#[cold]
 fn golomb(bits: &mut Symbols) -> u32 {
     let mut more = 0;
     // (More than 20 no stream may have.)

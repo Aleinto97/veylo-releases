@@ -1,6 +1,23 @@
 //! Symbols out of the bits of a tile (section 8.2). Each may have some values, whose odds are kept as
 //! [`super::tables`] says; they follow what comes.
 
+use super::super::lanes::{first_chosen, followed, four_followed, parts_of_range};
+
+/// What each part of the range is at least, up to the last one.
+static LEAST: [u16; 32] = {
+    let (mut all, mut i) = ([0; 32], 0);
+    while i < 15 {
+        all[i] = 4 * (15 - i as u16);
+        i += 1;
+    }
+    all
+};
+/// How much the odds of a symbol of `n` values follow it, the less the oftener it was used.
+#[inline(always)]
+fn rate(n: usize, count: u16) -> u32 {
+    3 + n.ilog2().min(2) + u32::from(count >> 4)
+}
+
 /// The bits of a tile.
 #[derive(Clone, Copy)]
 pub(super) struct Symbols<'a> {
@@ -82,40 +99,107 @@ impl<'a> Symbols<'a> {
             self.fill();
         }
     }
-    /// A symbol of `n` values.
+    /// A symbol of `n` values. (Whatever it is, the same is done for it: no processor can guess it.)
     #[inline(always)]
     pub fn symbol<const L: usize>(&mut self, odds: &mut [u16; L], n: usize) -> usize {
+        let odds = &mut odds[..];
+        if L == 4 {
+            return self.four(odds.first_chunk_mut().expect("four"), n);
+        }
+        if L == 8 {
+            return self.eight(odds.first_chunk_mut().expect("eight"), n);
+        }
+        self.sixteen(odds.first_chunk_mut().expect("sixteen"), n)
+    }
+    /// One of four, or of three.
+    #[inline(always)]
+    pub fn four(&mut self, odds: &mut [u16; 4], n: usize) -> usize {
         let value = (self.window >> 48) as u32;
         let range = self.range >> 8;
-        let (mut prev, mut cur, mut i) = (self.range, 0, 0);
-        for (k, odds) in odds[..n - 1].iter().enumerate() {
-            cur = ((range * (u32::from(*odds) >> 6)) >> 1) + 4 * (n - 1 - k) as u32;
-            if value >= cur {
-                break;
-            }
-            (prev, cur, i) = (cur, 0, i + 1);
-        }
+        let [a, b, c, count] = *odds;
+        let least = 4 * n as u32;
+        let part = |odds: u16, least: u32| ((range * (u32::from(odds) >> 6)) >> 1) + least;
+        let (a, b, c) = (part(a, least - 4), part(b, least - 8), part(c, least - 12));
+        let (one, two, three) = (value < a, value < b, value < c);
+        let i = usize::from(one) + usize::from(two) + usize::from(three);
+        let (cur, prev) = if one { (b, a) } else { (a, self.range) };
+        let (cur, prev) = if two { (c, b) } else { (cur, prev) };
+        let (cur, prev) = if three { (0, c) } else { (cur, prev) };
         self.take(cur, prev - cur);
         if self.follow {
-            let count = odds[L - 1];
-            let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
-            for (k, odds) in odds[..n - 1].iter_mut().enumerate() {
-                if k < i {
-                    *odds += (32768 - *odds) >> rate;
-                } else {
-                    *odds -= *odds >> rate;
-                }
-            }
-            odds[L - 1] = count + u16::from(count < 32);
+            *odds = four_followed(odds, i, 1 + n as u32 + u32::from(count >> 4));
+            odds[3] = count + 1 - (count >> 5);
         }
         i
+    }
+    /// One of eight at most.
+    #[inline(never)]
+    fn eight(&mut self, odds: &mut [u16; 8], n: usize) -> usize {
+        let count = std::mem::take(&mut odds[7]);
+        let least = LEAST[16 - n..].first_chunk().expect("eight");
+        let value = (self.window >> 48) as u16;
+        let (parts, above) = parts_of_range(odds, self.range as u16, value, least);
+        let i = first_chosen(above);
+        self.took(i, parts);
+        if self.follow {
+            *odds = followed(odds, above, rate(n, count));
+        }
+        odds[7] = count + u16::from(self.follow) * (1 - (count >> 5));
+        i
+    }
+    /// One of sixteen at most.
+    #[inline(never)]
+    fn sixteen(&mut self, odds: &mut [u16; 16], n: usize) -> usize {
+        let count = std::mem::take(&mut odds[15]);
+        let least = LEAST[16 - n..].as_chunks::<8>().0;
+        let value = (self.window >> 48) as u16;
+        let range = self.range as u16;
+        let ([low, high], _) = odds.as_chunks_mut::<8>() else {
+            return 0;
+        };
+        let (parts, above) = parts_of_range(low, range, value, &least[0]);
+        let (more, beyond) = parts_of_range(high, range, value, &least[1]);
+        let mut i = first_chosen(above);
+        if i < 8 {
+            self.took(i, parts);
+        } else {
+            i = first_chosen(beyond);
+            let prev = if i == 0 { parts[7] } else { more[(i - 1) & 7] };
+            let cur = if i < 8 { more[i & 7] } else { 0 };
+            self.take(cur.into(), u32::from(prev) - u32::from(cur));
+            i += 8;
+        }
+        if self.follow {
+            let rate = rate(n, count);
+            *low = followed(low, above, rate);
+            *high = followed(high, beyond, rate);
+        }
+        odds[15] = count + u16::from(self.follow) * (1 - (count >> 5));
+        i
+    }
+    /// The symbol whose part of the range follows `i` others.
+    #[inline(always)]
+    fn took(&mut self, i: usize, parts: [u16; 8]) {
+        let mut all = [0; 16];
+        all[0] = self.range as u16;
+        all[1..9].copy_from_slice(&parts);
+        let (prev, cur) = (u32::from(all[i & 7]), u32::from(all[(i & 7) + 1]));
+        self.take(cur, prev - cur);
     }
     /// A symbol of two.
     #[inline(always)]
     pub fn bool(&mut self, odds: &mut [u16; 2]) -> bool {
-        self.symbol(odds, 2) == 1
+        let [own, count] = *odds;
+        let one = self.once(own);
+        if self.follow {
+            let rate = 4 + u32::from(count >> 4);
+            let (up, down) = (own + ((32768 - own) >> rate), own - (own >> rate));
+            *odds = [if one { up } else { down }, count + 1 - (count >> 5)];
+        }
+        one
     }
     /// One of two whose odds are worked out and do not follow what comes.
+    #[inline(always)]
     pub fn once(&mut self, odds: u16) -> bool {
         let value = (self.window >> 48) as u32;
         let cur = (((self.range >> 8) * (u32::from(odds) >> 6)) >> 1) + 4;
@@ -253,7 +337,30 @@ mod tests {
                 .collect();
             for _ in 0..200 {
                 let (n, own, cdf) = &mut all[rng.below(5)];
-                assert_eq!(ours.symbol(own, *n), book.symbol(cdf, follow));
+                let symbol = match *n {
+                    2 => {
+                        let mut two = [own[0], own[15]];
+                        let one = ours.bool(&mut two);
+                        [own[0], own[15]] = two;
+                        usize::from(one)
+                    }
+                    3 | 4 => {
+                        let mut four = [own[0], own[1], own[2], own[15]];
+                        let symbol = ours.symbol(&mut four, *n);
+                        [own[0], own[1], own[2], own[15]] = four;
+                        symbol
+                    }
+                    5..=8 => {
+                        let mut eight: [u16; 8] = std::array::from_fn(|i| own[i]);
+                        eight[7] = own[15];
+                        let symbol = ours.symbol(&mut eight, *n);
+                        own[..7].copy_from_slice(&eight[..7]);
+                        own[15] = eight[7];
+                        symbol
+                    }
+                    n => ours.symbol(own, n),
+                };
+                assert_eq!(symbol, book.symbol(cdf, follow), "of {n}");
                 assert!((0..*n - 1).all(|i| u32::from(own[i]) == 32768 - cdf[i]));
                 assert_eq!(u32::from(own[15]), cdf[*n]);
                 let half = &mut [1 << 14, 1 << 15, 0];

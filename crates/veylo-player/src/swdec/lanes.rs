@@ -393,6 +393,34 @@ impl U8x16 {
         Self(imp::choose_8(self.0, one.0, other.0))
     }
 }
+/// Of eight odds of a symbol, each above the one after it: where each part of the range ends
+/// (`((range >> 8) * (odds >> 6) >> 1) + least`), and which of these are above `value`: all ones.
+#[inline(always)]
+pub(super) fn parts_of_range(
+    odds: &[u16; 8],
+    range: u16,
+    value: u16,
+    least: &[u16; 8],
+) -> ([u16; 8], I16x8) {
+    let (parts, above) = imp::parts_of_range(odds, range, value, least);
+    (parts, I16x8(above))
+}
+/// How many of the first ones are chosen: those after them are not.
+#[inline(always)]
+pub(super) fn first_chosen(which: I16x8) -> usize {
+    imp::first_chosen(which.0)
+}
+/// Odds that follow what came: those chosen go up by a part of what they lack of 32768, the others down
+/// by a part of what they are, `1 / 2^rate` of it.
+#[inline(always)]
+pub(super) fn followed(odds: &[u16; 8], which: I16x8, rate: u32) -> [u16; 8] {
+    imp::followed(odds, which.0, rate)
+}
+/// The same with four, of which the first `up` go up.
+#[inline(always)]
+pub(super) fn four_followed(odds: &[u16; 4], up: usize, rate: u32) -> [u16; 4] {
+    imp::four_followed(odds, up, rate)
+}
 /// The means of two times eight bytes, rounded up.
 #[inline(always)]
 pub(super) fn means_of_bytes(one: [u8; 8], other: [u8; 8]) -> [u8; 8] {
@@ -636,6 +664,39 @@ mod imp {
                 high = add_products_high_16(high, rows[i], by[i]);
             }
             [low, high]
+        };
+        parts_of_range(odds: &[u16; 8], range: u16, value: u16, least: &[u16; 8]) -> ([u16; 8], I16x8) = {
+            let odds = vshrq_n_u16::<6>(vld1q_u16(odds.as_ptr()));
+            let range = vdupq_n_u16(range >> 8);
+            let low = vmull_u16(vget_low_u16(odds), vget_low_u16(range));
+            let high = vmull_high_u16(odds, range);
+            let parts = vshrn_high_n_u32::<1>(vshrn_n_u32::<1>(low), high);
+            let parts = vaddq_u16(parts, vld1q_u16(least.as_ptr()));
+            let above = vcgtq_u16(parts, vdupq_n_u16(value));
+            (transmute::<uint16x8_t, [u16; 8]>(parts), vreinterpretq_s16_u16(above))
+        };
+        first_chosen(which: I16x8) -> usize = {
+            let some = vshrn_n_u16::<4>(vreinterpretq_u16_s16(which));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(some)).trailing_ones() as usize / 8
+        };
+        followed(odds: &[u16; 8], which: I16x8, rate: u32) -> [u16; 8] = {
+            // (How far each is from where it goes: that is what grows less.)
+            let to = vandq_u16(vreinterpretq_u16_s16(which), vdupq_n_u16(1 << 15));
+            let far = vabdq_u16(vld1q_u16(odds.as_ptr()), to);
+            let far = vsubq_u16(far, vshlq_u16(far, vdupq_n_s16(-(rate as i16))));
+            transmute::<uint16x8_t, [u16; 8]>(vabdq_u16(far, to))
+        };
+        four_followed(odds: &[u16; 4], up: usize, rate: u32) -> [u16; 4] = {
+            const TO: [[u16; 4]; 4] = [
+                [0; 4],
+                [1 << 15, 0, 0, 0],
+                [1 << 15, 1 << 15, 0, 0],
+                [1 << 15, 1 << 15, 1 << 15, 0],
+            ];
+            let to = vld1_u16(TO[up & 3].as_ptr());
+            let far = vabd_u16(vld1_u16(odds.as_ptr()), to);
+            let far = vsub_u16(far, vshl_u16(far, vdup_n_s16(-(rate as i16))));
+            transmute::<uint16x4_t, [u16; 4]>(vabd_u16(far, to))
         };
         moved_up(both: [I16x8; 2]) -> [u8; 16] = {
             let v = vqmovn_high_s16(vqmovn_s16(both[0]), both[1]);
@@ -1033,6 +1094,41 @@ mod imp {
             }
             sums
         };
+        parts_of_range(odds: &[u16; 8], range: u16, value: u16, least: &[u16; 8]) -> ([u16; 8], I16x8) = {
+            // (The upper half of a product that is `2^15` times too large.)
+            let odds = _mm_loadu_si128(odds.as_ptr().cast());
+            let odds = _mm_slli_epi16::<1>(_mm_and_si128(odds, all(!63)));
+            let parts = _mm_mulhi_epu16(odds, all((range & 0xff00) as i16));
+            let parts = _mm_add_epi16(parts, _mm_loadu_si128(least.as_ptr().cast()));
+            let above = _mm_subs_epu16(parts, all(value as i16));
+            let none = _mm_cmpeq_epi16(above, _mm_setzero_si128());
+            (transmute::<__m128i, [u16; 8]>(parts), _mm_xor_si128(none, all(-1)))
+        };
+        first_chosen(which: I16x8) -> usize =
+            (_mm_movemask_epi8(which) as u32).trailing_ones() as usize / 2;
+        followed(odds: &[u16; 8], which: I16x8, rate: u32) -> [u16; 8] = {
+            let to = _mm_and_si128(which, all(i16::MIN));
+            let odds = _mm_loadu_si128(odds.as_ptr().cast());
+            transmute::<__m128i, [u16; 8]>(nearer(odds, to, rate))
+        };
+        // How far each is from where it goes: that is what grows less.
+        nearer(v: __m128i, to: __m128i, rate: u32) -> __m128i = {
+            let apart = |a, b| _mm_or_si128(_mm_subs_epu16(a, b), _mm_subs_epu16(b, a));
+            let far = apart(v, to);
+            let far = _mm_sub_epi16(far, _mm_srl_epi16(far, _mm_cvtsi32_si128(rate as i32)));
+            apart(far, to)
+        };
+        four_followed(odds: &[u16; 4], up: usize, rate: u32) -> [u16; 4] = {
+            const TO: [[u16; 4]; 4] = [
+                [0; 4],
+                [1 << 15, 0, 0, 0],
+                [1 << 15, 1 << 15, 0, 0],
+                [1 << 15, 1 << 15, 1 << 15, 0],
+            ];
+            let of = |v: &[u16; 4]| _mm_loadl_epi64(v.as_ptr().cast());
+            let v = _mm_cvtsi128_si64(nearer(of(odds), of(&TO[up & 3]), rate));
+            transmute::<i64, [u16; 4]>(v)
+        };
         moved_up(both: [I16x8; 2]) -> [u8; 16] = {
             let [low, high] = both.map(|v| _mm_adds_epi16(v, all(128)));
             get_8(_mm_packus_epi16(low, high))
@@ -1343,6 +1439,38 @@ mod plain {
                 let each = rows.iter().zip(by[i]);
                 each.map(|(row, by)| i32::from(row[i]) * i32::from(*by)).sum()
             })
+        })
+    }
+    #[inline(always)]
+    pub(super) fn parts_of_range(
+        odds: &[u16; 8],
+        range: u16,
+        value: u16,
+        least: &[u16; 8],
+    ) -> ([u16; 8], I16x8) {
+        let one = |i: usize| {
+            let part = u32::from(range >> 8) * u32::from(odds[i] >> 6) >> 1;
+            part as u16 + least[i]
+        };
+        let parts = std::array::from_fn(one);
+        (parts, parts.map(|part| -i16::from(part > value)))
+    }
+    #[inline(always)]
+    pub(super) fn first_chosen(which: I16x8) -> usize {
+        which.iter().take_while(|v| **v != 0).count()
+    }
+    #[inline(always)]
+    pub(super) fn followed(odds: &[u16; 8], which: I16x8, rate: u32) -> [u16; 8] {
+        std::array::from_fn(|i| match which[i] {
+            0 => odds[i] - (odds[i] >> rate),
+            _ => odds[i] + ((32768 - odds[i]) >> rate),
+        })
+    }
+    #[inline(always)]
+    pub(super) fn four_followed(odds: &[u16; 4], up: usize, rate: u32) -> [u16; 4] {
+        std::array::from_fn(|i| match i < up & 3 {
+            false => odds[i] - (odds[i] >> rate),
+            true => odds[i] + ((32768 - odds[i]) >> rate),
         })
     }
     #[inline(always)]
@@ -1778,6 +1906,20 @@ mod tests {
             assert_eq!(half.get(), right[0]);
             assert_eq!(I16x8::settled::<6>(sums), plain::settled_by::<6>(right));
             assert_eq!(I16x8::settled::<5>(sums), plain::settled_by::<5>(right));
+            // (Odds as symbols have them: each no larger than the one before.)
+            let mut odds: [u16; 8] = std::array::from_fn(|_| rng.next() as u16 >> 1);
+            odds.sort_by(|a, b| b.cmp(a));
+            let least = [28, 24, 20, 16, 12, 8, 4, 0];
+            let (range, value) = (1 << 15 | rng.next() as u16, rng.next() as u16);
+            let (parts, above) = parts_of_range(&odds, range, value, &least);
+            let (own, which) = plain::parts_of_range(&odds, range, value, &least);
+            assert_eq!((parts, above.get()), (own, which));
+            assert_eq!(first_chosen(above), plain::first_chosen(which));
+            let rate = 4 + u32::from(a[1] % 4);
+            assert_eq!(followed(&odds, above, rate), plain::followed(&odds, which, rate));
+            let four = odds.first_chunk().expect("four");
+            let up = usize::from(a[0] % 4);
+            assert_eq!(four_followed(four, up, rate), plain::four_followed(four, up, rate));
             // (Weights of a warp's filters, of which no sum of bytes is too large.)
             const OWN: [[i8; 8]; 4] = [
                 [-2, 8, -21, 79, 79, -21, 8, -2],
