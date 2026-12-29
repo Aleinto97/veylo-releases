@@ -639,6 +639,7 @@ impl H264Decoder {
                 crop: crop.map(|v| v as usize),
                 depth: depth_of(&sps),
                 grain,
+                noise: None,
             },
         );
         let shown = self.dpb.end_picture(cur, number, pts_secs);

@@ -1,1 +1,2 @@
 licenses/** text eol=lf
+*.bin binary

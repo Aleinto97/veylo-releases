@@ -2,9 +2,10 @@
 //! other, once all of it is made. In each of them the upright edges come first, then the level ones,
 //! sixteen samples along them at a time.
 
-use super::super::bands::{Sample, Shape};
-use super::super::lanes::{columns_of, rows_of, turned, I16x8, U8x16};
+use super::super::bands::Shape;
+use super::super::lanes::{I16x8, U8x16};
 use super::super::rows::RowsMut;
+use super::super::smooth::{self, Deep, Row};
 
 /// What is to be done with eight samples along an edge: the level in the lower six bits (0: nothing),
 /// and above them how far: by the narrow filter alone (0), also by that over 8 samples (1), or by that
@@ -351,49 +352,57 @@ fn pieces<S, const P: usize, const W: usize, const N: usize>(
 }
 
 /// Samples the filter works on.
-pub(super) trait Smoothed: Sample {
-    type Row: Row;
-    fn row(v: &[Self; 16]) -> Self::Row;
-    fn out(row: Self::Row) -> [Self; 16];
-    /// Of sixteen lines of eight, and the way back.
-    fn columns(rows: [[Self; 8]; 16]) -> [Self::Row; 8];
-    fn rows(columns: [Self::Row; 8]) -> [[Self; 8]; 16];
-}
-/// Sixteen of them, as they are reckoned with. What compares gives all ones or zeros.
-pub(super) trait Row: Copy {
-    fn none() -> Self;
+pub(super) trait Smoothed: smooth::Smoothed<Row: Limited> {}
+impl Smoothed for u8 {}
+impl Smoothed for u16 {}
+/// These as they are reckoned with, by the kinds of edges there are here.
+pub(super) trait Limited: Row {
     /// The limits of two levels ([`Smooth::limits`]), eight times each.
     fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self;
     /// What of 8 bits is one.
     fn one(with: &Smooth) -> Self;
     /// Where the kinds reach so far at least.
     fn reaches(kinds: [Kind; 2], least: usize) -> Self;
-    /// How far they are from each other.
-    fn apart(self, other: Self) -> Self;
-    fn most(self, other: Self) -> Self;
-    /// Twice this and half the other.
-    fn step(self, other: Self) -> Self;
-    /// Not above the other.
-    fn up_to(self, other: Self) -> Self;
-    fn both(self, other: Self) -> Self;
-    /// This and not the other.
-    fn but(self, other: Self) -> Self;
-    fn any(self) -> bool;
-    fn choose(self, one: Self, other: Self) -> Self;
-    /// The narrow filter (8.8.5.2) where `on` says so, for the four samples around the edge. `rough`:
-    /// where only the two inner ones are to change.
-    fn narrow(around: [Self; 4], on: Self, rough: Self, with: &Smooth) -> [Self; 4];
-    /// The wide ones (8.8.5.3): of the samples before the edge and behind it, from the farthest that
-    /// changes on.
-    fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6];
-    fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14];
+}
+impl Limited for U8x16 {
+    #[inline(always)]
+    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self {
+        Self::halves(kinds.map(|kind| &with.limits[usize::from(kind & 63)][which]))
+    }
+    #[inline(always)]
+    fn one(_: &Smooth) -> Self {
+        Self::all(1)
+    }
+    #[inline(always)]
+    fn reaches(kinds: [Kind; 2], least: usize) -> Self {
+        const YES: [[[u8; 8]; 4]; 3] = [
+            [[255; 8]; 4],
+            [[0; 8], [255; 8], [255; 8], [255; 8]],
+            [[0; 8], [0; 8], [255; 8], [255; 8]],
+        ];
+        Self::halves(kinds.map(|kind| &YES[least][usize::from(kind >> 6)]))
+    }
+}
+impl Limited for Deep {
+    #[inline(always)]
+    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self {
+        Self(kinds.map(|kind| I16x8::of(with.deep[usize::from(kind & 63)][which])))
+    }
+    #[inline(always)]
+    fn one(with: &Smooth) -> Self {
+        Self([I16x8::all(1 << (with.depth - 8)); 2])
+    }
+    #[inline(always)]
+    fn reaches(kinds: [Kind; 2], least: usize) -> Self {
+        Self(kinds.map(|kind| I16x8::all(-i16::from(usize::from(kind >> 6) >= least))))
+    }
 }
 
 /// Sixteen times the samples before an edge and behind it, the nearest first (8.8.5): the first eight
 /// of one kind, and the others of theirs. Says how many on either side are changed. (`K`: eight on
 /// either side where one of them reaches over 16, four elsewhere.)
 #[inline(always)]
-fn smooth<R: Row, const K: usize>(
+fn smooth<R: Limited, const K: usize>(
     p: &mut [R; K],
     q: &mut [R; K],
     kinds: [Kind; 2],
@@ -434,7 +443,8 @@ fn smooth<R: Row, const K: usize>(
     let (p_old, q_old) = (*p, *q);
     if !some_flat || on.but(flat).any() {
         let rough = near.up_to(R::limits(with, kinds, 2));
-        [p[1], p[0], q[0], q[1]] = R::narrow([p[1], p[0], q[0], q[1]], on, on.but(rough), with);
+        [p[1], p[0], q[0], q[1]] =
+            R::narrow([p[1], p[0], q[0], q[1]], on, on.but(rough), with.depth);
     }
     if !some_flat {
         return 2;
@@ -457,322 +467,6 @@ fn smooth<R: Row, const K: usize>(
         q[i] = flatter.choose(made[7 + i], q[i]);
     }
     7
-}
-
-impl Smoothed for u8 {
-    type Row = U8x16;
-    #[inline(always)]
-    fn row(v: &[u8; 16]) -> U8x16 {
-        U8x16::of(*v)
-    }
-    #[inline(always)]
-    fn out(row: U8x16) -> [u8; 16] {
-        row.get()
-    }
-    #[inline(always)]
-    fn columns(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
-        columns_of(rows)
-    }
-    #[inline(always)]
-    fn rows(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
-        rows_of(columns)
-    }
-}
-impl Row for U8x16 {
-    #[inline(always)]
-    fn none() -> Self {
-        Self::all(0)
-    }
-    #[inline(always)]
-    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self {
-        Self::halves(kinds.map(|kind| &with.limits[usize::from(kind & 63)][which]))
-    }
-    #[inline(always)]
-    fn one(_: &Smooth) -> Self {
-        Self::all(1)
-    }
-    #[inline(always)]
-    fn reaches(kinds: [Kind; 2], least: usize) -> Self {
-        const YES: [[[u8; 8]; 4]; 3] = [
-            [[255; 8]; 4],
-            [[0; 8], [255; 8], [255; 8], [255; 8]],
-            [[0; 8], [0; 8], [255; 8], [255; 8]],
-        ];
-        Self::halves(kinds.map(|kind| &YES[least][usize::from(kind >> 6)]))
-    }
-    #[inline(always)]
-    fn apart(self, other: Self) -> Self {
-        self.apart(other)
-    }
-    #[inline(always)]
-    fn most(self, other: Self) -> Self {
-        self.max_8(other)
-    }
-    #[inline(always)]
-    fn step(self, other: Self) -> Self {
-        self.add_most_8(self).add_most_8(other.half())
-    }
-    #[inline(always)]
-    fn up_to(self, other: Self) -> Self {
-        self.up_to(other)
-    }
-    #[inline(always)]
-    fn both(self, other: Self) -> Self {
-        self.and_8(other)
-    }
-    #[inline(always)]
-    fn but(self, other: Self) -> Self {
-        self.and_not(other)
-    }
-    #[inline(always)]
-    fn any(self) -> bool {
-        self.any()
-    }
-    #[inline(always)]
-    fn choose(self, one: Self, other: Self) -> Self {
-        self.choose(one, other)
-    }
-    #[inline(always)]
-    fn narrow(around: [Self; 4], on: Self, rough: Self, _: &Smooth) -> [Self; 4] {
-        let [p1, p0, q0, q1] = around.map(Self::around_half);
-        let inner = q0.sub_signed(p0);
-        let by = rough.and_8(p1.sub_signed(q1));
-        let by = by.add_signed(inner).add_signed(inner).add_signed(inner);
-        let by = by.and_8(on);
-        let ahead = by.add_signed(Self::all(4)).down_signed::<3>();
-        let back = by.add_signed(Self::all(3)).down_signed::<3>();
-        let outer = ahead.add_signed(Self::all(1)).down_signed::<1>();
-        let outer = outer.and_not(rough);
-        let out = [
-            p1.add_signed(outer),
-            p0.add_signed(back),
-            q0.sub_signed(ahead),
-            q1.sub_signed(outer),
-        ];
-        out.map(Self::around_half)
-    }
-    // Where the wide filters work, the samples on either side differ by one at most from the one at the
-    // edge, and these two by 77 (an edge with more than that is none of coding): so each result is that
-    // sample and a small number, which 8 bits hold as it is halved step by step.
-    #[inline(always)]
-    fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6] {
-        // The three on one side, from the nearest on.
-        let side = |p: &[Self; 4], q: &[Self; 4]| {
-            let [_, d1, d2, d3] = [0, 1, 2, 3].map(|i| p[i].sub_8(p[0]));
-            let [e1, e2] = [1, 2].map(|i| q[i].sub_8(q[0]));
-            let across = q[0].sub_8(p[0]);
-            let two = d1.add_8(d2).add_8(Self::all(4));
-            let near = two.add_8(d3).add_8(e1);
-            // Each is eight times the first, and so much more: once, twice or three times the way
-            // across, and what the others differ.
-            let third = two.add_8(d2).add_8(d3).add_8(d3).add_8(d3).add_8(across);
-            let second = near.add_8(d1).add_8(d3).down_signed::<1>().add_8(across);
-            let first = near.add_8(e2).half_sum(across).add_8(across);
-            [
-                first.down_signed::<2>().add_8(p[0]),
-                second.down_signed::<2>().add_8(p[0]),
-                third.down_signed::<3>().add_8(p[0]),
-            ]
-        };
-        let ([a, b, c], [d, e, f]) = (side(p, q), side(q, p));
-        [c, b, a, d, e, f]
-    }
-    #[inline(always)]
-    fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14] {
-        // The seven on one side, from the farthest on.
-        let side = |p: &[Self; 8], q: &[Self; 8]| {
-            let d: [Self; 8] = std::array::from_fn(|i| p[i].sub_8(p[0]));
-            let across = q[0].sub_8(p[0]);
-            // Sixteen times the first, and so much more: the way across so many times, and this.
-            let far = d[7].add_8(d[7]);
-            let far = far
-                .add_8(far)
-                .add_8(far)
-                .add_8(d[7])
-                .add_8(d[6])
-                .add_8(Self::all(8));
-            let mut more = (1..7).fold(far, |sum, i| sum.add_8(d[i]));
-            let mut out = [p[0]; 7];
-            for (i, out) in out.iter_mut().enumerate() {
-                // (The bits of how many times, from the lowest on.)
-                let times = i + 1;
-                let mut v = more;
-                for bit in 0..3 {
-                    v = match times >> bit & 1 {
-                        1 => v.half_sum(across),
-                        _ => v.down_signed::<1>(),
-                    };
-                }
-                *out = v.down_signed::<1>().add_8(p[0]);
-                if i < 6 {
-                    let (leaves, comes) = (d[6 - i], d[5 - i]);
-                    let next = q[i + 1].sub_8(q[0]);
-                    more = more.sub_8(d[7]).sub_8(leaves).add_8(comes).add_8(next);
-                }
-            }
-            out
-        };
-        let (before, behind) = (side(p, q), side(q, p));
-        std::array::from_fn(|i| if i < 7 { before[i] } else { behind[13 - i] })
-    }
-}
-
-/// Numbers of 16 bits, of which 12 are used at most.
-#[derive(Clone, Copy)]
-pub(super) struct Deep([I16x8; 2]);
-impl Deep {
-    #[inline(always)]
-    fn each(self, of: impl Fn(I16x8) -> I16x8) -> Self {
-        Self(self.0.map(of))
-    }
-    #[inline(always)]
-    fn with(self, other: Self, of: impl Fn(I16x8, I16x8) -> I16x8) -> Self {
-        Self([of(self.0[0], other.0[0]), of(self.0[1], other.0[1])])
-    }
-}
-impl Smoothed for u16 {
-    type Row = Deep;
-    #[inline(always)]
-    fn row(v: &[u16; 16]) -> Deep {
-        let (one, other) = v.split_at(8);
-        Deep([one, other].map(|v| Self::lanes(v.first_chunk().expect("eight"))))
-    }
-    #[inline(always)]
-    fn out(row: Deep) -> [u16; 16] {
-        let mut out = [0; 16];
-        for (out, row) in out.as_chunks_mut().0.iter_mut().zip(row.0) {
-            *out = Self::of_lanes(row);
-        }
-        out
-    }
-    #[inline(always)]
-    fn columns(rows: [[u16; 8]; 16]) -> [Deep; 8] {
-        let half = |from: usize| turned(std::array::from_fn(|i| Self::lanes(&rows[from + i])));
-        let (one, other) = (half(0), half(8));
-        std::array::from_fn(|i| Deep([one[i], other[i]]))
-    }
-    #[inline(always)]
-    fn rows(columns: [Deep; 8]) -> [[u16; 8]; 16] {
-        let half = [0, 1].map(|h| turned(columns.map(|column| column.0[h])));
-        std::array::from_fn(|i| Self::of_lanes(half[i / 8][i % 8]))
-    }
-}
-impl Row for Deep {
-    #[inline(always)]
-    fn none() -> Self {
-        Self([I16x8::all(0); 2])
-    }
-    #[inline(always)]
-    fn limits(with: &Smooth, kinds: [Kind; 2], which: usize) -> Self {
-        Self(kinds.map(|kind| I16x8::of(with.deep[usize::from(kind & 63)][which])))
-    }
-    #[inline(always)]
-    fn one(with: &Smooth) -> Self {
-        Self([I16x8::all(1 << (with.depth - 8)); 2])
-    }
-    #[inline(always)]
-    fn reaches(kinds: [Kind; 2], least: usize) -> Self {
-        Self(kinds.map(|kind| I16x8::all(-i16::from(usize::from(kind >> 6) >= least))))
-    }
-    #[inline(always)]
-    fn apart(self, other: Self) -> Self {
-        self.with(other, I16x8::away)
-    }
-    #[inline(always)]
-    fn most(self, other: Self) -> Self {
-        self.with(other, I16x8::max)
-    }
-    #[inline(always)]
-    fn step(self, other: Self) -> Self {
-        self.with(other, |a, b| a.add(a).add(b.down::<1>()))
-    }
-    #[inline(always)]
-    fn up_to(self, other: Self) -> Self {
-        self.with(other, I16x8::not_above)
-    }
-    #[inline(always)]
-    fn both(self, other: Self) -> Self {
-        self.with(other, I16x8::and)
-    }
-    #[inline(always)]
-    fn but(self, other: Self) -> Self {
-        self.with(other, |a, b| b.choose(I16x8::all(0), a))
-    }
-    #[inline(always)]
-    fn any(self) -> bool {
-        self.0[0].min(self.0[1]).any()
-    }
-    #[inline(always)]
-    fn choose(self, one: Self, other: Self) -> Self {
-        Self([0, 1].map(|h| self.0[h].choose(one.0[h], other.0[h])))
-    }
-    #[inline(always)]
-    fn narrow(around: [Self; 4], on: Self, rough: Self, with: &Smooth) -> [Self; 4] {
-        // (Less a half of the largest: so the ends are those of numbers with a sign.)
-        let ends = 1i16 << (with.depth - 1);
-        let (least, most) = (I16x8::all(-ends), I16x8::all(ends - 1));
-        let within = |v: I16x8| v.within(least, most);
-        let made = [0, 1].map(|h| {
-            let [p1, p0, q0, q1] = around.map(|v| v.0[h].add(least));
-            let inner = q0.sub(p0);
-            let by = rough.0[h].and(within(p1.sub(q1)));
-            let by = within(by.add(inner).add(inner).add(inner)).and(on.0[h]);
-            let ahead = within(by.add(I16x8::all(4))).down::<3>();
-            let back = within(by.add(I16x8::all(3))).down::<3>();
-            let outer = ahead.add(I16x8::all(1)).down::<1>();
-            let outer = rough.0[h].choose(I16x8::all(0), outer);
-            let out = [p1.add(outer), p0.add(back), q0.sub(ahead), q1.sub(outer)];
-            out.map(|v| within(v).sub(least))
-        });
-        std::array::from_fn(|i| Self([made[0][i], made[1][i]]))
-    }
-    #[inline(always)]
-    fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6] {
-        let made = wide_halves::<4, 3>(p.map(|v| v.0), q.map(|v| v.0));
-        let sum = |i: usize| Self([made[0][i], made[1][i]]);
-        std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(4)).down_unsigned::<3>()))
-    }
-    #[inline(always)]
-    fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14] {
-        // (Sixteen times 12 bits: 16 without a sign hold them.)
-        let made = wide_halves::<8, 7>(p.map(|v| v.0), q.map(|v| v.0));
-        let sum = |i: usize| Self([made[0][i], made[1][i]]);
-        std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(8)).down_unsigned::<4>()))
-    }
-}
-/// The sums of a wide filter ([`wide`]) for two times eight samples.
-#[inline(always)]
-fn wide_halves<const H: usize, const N: usize>(
-    p: [[I16x8; 2]; H],
-    q: [[I16x8; 2]; H],
-) -> [[I16x8; 14]; 2] {
-    [0, 1].map(|h| wide::<H, N>(&p.map(|v| v[h]), &q.map(|v| v[h])))
-}
-/// The sums of `2 * H` neighbours of each sample, itself twice and those beyond the last one `H - 1`
-/// steps from the edge as that one; from the farthest changed before the edge to that behind it.
-#[inline(always)]
-fn wide<const H: usize, const N: usize>(p: &[I16x8; H], q: &[I16x8; H]) -> [I16x8; 14] {
-    // Place `i` counts from the farthest one before the edge.
-    let v = |i: usize| if i < H { p[H - 1 - i] } else { q[i - H] };
-    let last = 2 * H - 1;
-    // Around place 1: the first one counts `N` times, which is once less than a power of two.
-    let mut first = v(0);
-    for _ in 0..H.ilog2() {
-        first = first.add(first);
-    }
-    let mut sum = first.sub(v(0)).add(v(1));
-    for i in 1..=H {
-        sum = sum.add(v(i));
-    }
-    let mut out = [sum; 14];
-    for (i, out) in out[..2 * N].iter_mut().enumerate().skip(1) {
-        // From around place `i` to around place `i + 1`.
-        let more = v(i + 1).sub(v(i));
-        let ends = v((i + 1 + N).min(last)).sub(v(i.saturating_sub(N)));
-        sum = sum.add(more).add(ends);
-        *out = sum;
-    }
-    out
 }
 
 #[cfg(test)]

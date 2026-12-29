@@ -94,6 +94,169 @@ impl Drop for Workers {
     }
 }
 
+/// Something that is done piece by piece, by whichever thread is free.
+pub(super) trait Work: Send + Sync {
+    /// Does a piece of it, if there is one that can be done now without waiting for anybody. Says
+    /// whether it did.
+    fn step(&self, room: &mut Room) -> bool;
+    /// Nothing of it is left.
+    fn over(&self) -> bool;
+}
+/// Works under way, in the order they were given. Every thread does whatever can be done of the oldest
+/// ones first, a piece at a time: so none of them hangs on a slow processor while faster ones wait.
+/// Each is made of what older ones made.
+#[derive(Default)]
+pub(super) struct Board {
+    works: Mutex<Works>,
+    changed: Condvar,
+}
+#[derive(Default)]
+struct Works {
+    all: VecDeque<(u32, Arc<dyn Work>)>,
+    /// How often something changed: whoever found nothing to do looks again after that.
+    stirred: u64,
+    waiting: usize,
+    over: bool,
+    /// What those need who do a piece in the middle of another one.
+    rooms: Vec<Room>,
+}
+thread_local! {
+    /// This thread serves a board.
+    static SERVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+impl Board {
+    /// One more, whose number is above those of all that are there.
+    pub fn give(&self, number: u32, work: Arc<dyn Work>) {
+        let mut works = locked(&self.works);
+        works.all.retain(|(_, work)| !work.over());
+        works.all.push_back((number, work));
+        self.stirred(works);
+    }
+    /// Something was done that others may have waited for.
+    pub fn stir(&self) {
+        self.stirred(locked(&self.works));
+    }
+    fn stirred(&self, mut works: MutexGuard<Works>) {
+        works.stirred += 1;
+        let waiting = works.waiting > 0;
+        drop(works);
+        if waiting {
+            self.changed.notify_all();
+        }
+    }
+    /// Does a piece of the oldest work that has one, of those up to a number. Or says how often there
+    /// had been a change when it looked.
+    fn step(&self, room: &mut Room, most: u32) -> Result<(), u64> {
+        let works = locked(&self.works);
+        let stirred = works.stirred;
+        let some: Vec<_> = (works.all.iter())
+            .filter(|(number, _)| number.wrapping_sub(most) as i32 <= 0)
+            .map(|(_, work)| Arc::clone(work))
+            .collect();
+        drop(works);
+        match some.iter().any(|work| work.step(room)) {
+            true => Ok(()),
+            false => Err(stirred),
+        }
+    }
+    /// Until something changes that had not when it was looked for.
+    fn wait(&self, stirred: u64, enough: impl Fn(&Works) -> bool) {
+        let mut works = locked(&self.works);
+        while works.stirred == stirred && !enough(&works) {
+            works.waiting += 1;
+            works = (self.changed.wait(works)).unwrap_or_else(PoisonError::into_inner);
+            works.waiting -= 1;
+        }
+    }
+    /// What a thread does all of its life.
+    fn serve(&self) {
+        SERVES.set(true);
+        let mut room = Room::default();
+        loop {
+            if locked(&self.works).over {
+                return;
+            }
+            let last = locked(&self.works).all.back().map(|(number, _)| *number);
+            let done = last.map_or_else(
+                || Err(locked(&self.works).stirred),
+                |last| self.step(&mut room, last),
+            );
+            if let Err(stirred) = done {
+                self.wait(stirred, |works| works.over);
+            }
+        }
+    }
+    /// Until something is there that comes of a work of that number: whoever needs it does whatever
+    /// can be done of that and of older ones meanwhile. (Those wait for older ones still, if at all: so
+    /// the oldest always goes on.) Threads that do not serve the board have something else to do as soon
+    /// as it is there: they only wait.
+    #[cold]
+    pub fn until(&self, number: u32, there: impl Fn() -> bool) {
+        if !SERVES.get() {
+            while !there() {
+                let stirred = locked(&self.works).stirred;
+                if !there() {
+                    self.wait(stirred, |_| there());
+                }
+            }
+            return;
+        }
+        let mut room = locked(&self.works).rooms.pop().unwrap_or_default();
+        while !there() {
+            if let Err(stirred) = self.step(&mut room, number) {
+                if !there() {
+                    self.wait(stirred, |_| there());
+                }
+            }
+        }
+        locked(&self.works).rooms.push(room);
+    }
+}
+/// The threads that serve a board.
+pub(super) struct Servants {
+    pub board: Arc<Board>,
+    threads: Vec<JoinHandle<()>>,
+}
+impl Servants {
+    /// `name`: what the threads are called, with a number after it.
+    pub fn new(name: &str, count: usize) -> Self {
+        let board = Arc::<Board>::default();
+        let threads = (0..count).filter_map(|i| {
+            let board = Arc::clone(&board);
+            let thread = std::thread::Builder::new().name(format!("{name}-{i}"));
+            thread.spawn(move || board.serve()).ok()
+        });
+        Self {
+            threads: threads.collect(),
+            board,
+        }
+    }
+    pub fn give(&self, number: u32, work: Arc<dyn Work>) {
+        self.board.give(number, Arc::clone(&work));
+        if self.threads.is_empty() {
+            // (No thread to be had: then here.)
+            let served = SERVES.replace(true);
+            self.board.until(number, || work.over());
+            SERVES.set(served);
+        }
+    }
+}
+impl Drop for Servants {
+    fn drop(&mut self) {
+        let mut works = locked(&self.board.works);
+        works.over = true;
+        self.board.stirred(works);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        let mut works = locked(&self.board.works);
+        let left = std::mem::take(&mut works.all);
+        let rooms = std::mem::take(&mut works.rooms);
+        drop(works);
+        drop((left, rooms));
+    }
+}
+
 type Help = Box<dyn FnOnce() + Send>;
 /// Some things have to be done for one picture after the other, however many are under way: each has its
 /// turn, and hands on what the next one needs. Whoever waits for his helps the one who has it.
@@ -262,6 +425,83 @@ impl<I> Desk<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Works of some pieces each, which are done in their order, and of which every one waits for as
+    /// many of the one before it: some look for them before they begin, some in the middle.
+    #[test]
+    fn pieces_are_done_by_whoever_is_free() {
+        const PIECES: usize = 20;
+        struct Pieces {
+            number: u32,
+            board: Arc<Board>,
+            before: Option<Arc<Pieces>>,
+            next: Mutex<Option<usize>>,
+            done: AtomicUsize,
+            order: Mutex<Vec<usize>>,
+        }
+        impl Pieces {
+            fn there(&self, i: usize) -> bool {
+                let done = |before: &Arc<Pieces>| before.done.load(Ordering::Acquire);
+                self.before.as_ref().is_none_or(|before| done(before) > i)
+            }
+        }
+        impl Work for Pieces {
+            fn step(&self, room: &mut Room) -> bool {
+                let looks = self.number % 3 != 0;
+                let i = {
+                    let mut next = locked(&self.next);
+                    match *next {
+                        Some(i) if i < PIECES && (!looks || self.there(i)) => {
+                            *next = None;
+                            i
+                        }
+                        _ => return false,
+                    }
+                };
+                *room.of::<u64>() += 1;
+                if !self.there(i) {
+                    self.board.until(self.number - 1, || self.there(i));
+                }
+                locked(&self.order).push(i);
+                self.done.fetch_add(1, Ordering::Release);
+                *locked(&self.next) = Some(i + 1);
+                self.board.stir();
+                true
+            }
+            fn over(&self) -> bool {
+                self.done.load(Ordering::Acquire) == PIECES
+            }
+        }
+        for threads in [0, 1, 2, 5] {
+            let servants = Servants::new("pieces", threads);
+            let mut before = None;
+            let mut all = Vec::new();
+            for number in 0..40 {
+                let work = Arc::new(Pieces {
+                    number,
+                    board: Arc::clone(&servants.board),
+                    before: before.take(),
+                    next: Mutex::new(Some(0)),
+                    done: AtomicUsize::new(0),
+                    order: Mutex::default(),
+                });
+                before = Some(Arc::clone(&work));
+                all.push(Arc::clone(&work));
+                servants.give(number, work);
+            }
+            servants.board.until(39, || all[39].over());
+            for work in &all {
+                assert!(
+                    (0..PIECES).eq(locked(&work.order).iter().copied()),
+                    "{threads}"
+                );
+            }
+            // One that is left when all end is no harm.
+            drop(all);
+            drop(servants);
+        }
+    }
 
     /// Each gets what the one before him left, whoever gives up on the way; and all that is worked on
     /// together comes back in its order, but for what went wrong.

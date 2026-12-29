@@ -3945,7 +3945,7 @@ mod unit_tests {
                 vec![sdr_1080, av1.clone()]
             );
         });
-        // AV1 only in software (dav1d): hardware HEVC wins within the class, even when smaller...
+        // AV1 only in software: hardware HEVC wins within the class, even when smaller...
         let sw_av1 = DecodeCaps {
             av1: CodecDecode {
                 software: Some(MaxPicture::ANY),

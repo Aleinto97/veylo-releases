@@ -5,8 +5,9 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::kit::{by_turns, put, Eights, Kit};
-use super::lanes::{means_of_bytes, I16x8};
+use super::lanes::{fetch, means_of_bytes, I16x8};
 use super::rows::Rows;
+use super::threads::Board;
 
 /// A sample: one byte, or two where a picture has more than 8 bits.
 pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
@@ -401,6 +402,8 @@ pub(super) struct Frame<S: Sample, N> {
     bands: Vec<OnceLock<Band<S>>>,
     notes: Vec<OnceLock<N>>,
     shelf: Arc<Shelf<S>>,
+    /// Where those who wait for a band find something to do.
+    board: Option<Arc<Board>>,
 }
 impl<S: Sample, N> Frame<S, N> {
     /// `notes`: how many stretches there are that something is noted of.
@@ -412,7 +415,35 @@ impl<S: Sample, N> Frame<S, N> {
             bands: (0..shape.bands()).map(|_| OnceLock::new()).collect(),
             notes: (0..notes).map(|_| OnceLock::new()).collect(),
             shelf: Arc::clone(shelf),
+            board: None,
         }
+    }
+    /// It is made by a work of a board that has its number.
+    pub fn on(mut self, board: &Arc<Board>) -> Self {
+        self.board = Some(Arc::clone(board));
+        self
+    }
+    /// One of its bands, as soon as it is there.
+    #[inline(always)]
+    fn band(&self, i: usize) -> &Band<S> {
+        match self.bands[i].get() {
+            Some(band) => band,
+            None => self.late(i),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn late(&self, i: usize) -> &Band<S> {
+        if let Some(board) = &self.board {
+            board.until(self.number, || self.bands[i].get().is_some());
+        }
+        self.bands[i].wait()
+    }
+    /// All down to that line of luma is there.
+    pub fn there(&self, line: usize) -> bool {
+        // (They come in their order.)
+        let band = (line >> self.shape.band).min(self.bands.len().saturating_sub(1));
+        self.bands.get(band).is_none_or(|band| band.get().is_some())
     }
     /// Gives it whatever it still lacks: nobody may wait for what never comes.
     pub fn fill(&self, depth: [u32; 2], none: impl Fn() -> N) {
@@ -455,39 +486,50 @@ impl<S: Sample, N> Frame<S, N> {
         self.bands.last().is_none_or(|band| band.get().is_some())
     }
 
-    /// All samples of its three planes, chroma at half the size of luma whatever it has. `none`: what
-    /// stands in for chroma where there is none.
-    pub fn planes(&self, none: u16) -> [Vec<u16>; 3] {
+    /// All samples of its three planes, chroma at half the size of luma whatever it has, of a picture that
+    /// is whole. `none`: what stands in for chroma where there is none. (Each band goes as soon as it is
+    /// taken over: a picture in 4K has 25 MB of them.)
+    pub fn planes(mut self, none: u16) -> [Vec<u16>; 3] {
         let shape = self.shape;
         let half = [shape.wide.div_ceil(2), shape.high.div_ceil(2)];
-        [0, 1, 2].map(|c| {
-            if c == 0 {
-                let mut plane = Vec::with_capacity(shape.wide * shape.high);
-                for y in 0..shape.high {
-                    plane.extend(self.line(0, y).iter().map(|v| v.get() as u16));
+        let mut luma = Vec::with_capacity(shape.wide * shape.high);
+        let mut chroma = [0, 1].map(|_| vec![none; half[0] * half[1]]);
+        // Where chroma has more samples than that, the first of two counts, or of four.
+        let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
+        for (i, band) in std::mem::take(&mut self.bands).into_iter().enumerate() {
+            let band = band.into_inner().unwrap_or_default();
+            // (Each line with its number.)
+            let lines = |c: usize| {
+                let lines = band[c].chunks_exact(shape.stride(c).max(1));
+                (i << shape.band(c)..shape.high(c))
+                    .zip(lines.map(move |line| &line[..shape.wide(c)]))
+            };
+            for (_, line) in lines(0) {
+                luma.extend(line.iter().map(|v| v.get() as u16));
+            }
+            for (c, plane) in chroma.iter_mut().enumerate().take(shape.planes - 1) {
+                for (y, line) in lines(c + 1).filter(|(y, _)| y % down == 0) {
+                    let out = plane[y / down * half[0]..].iter_mut();
+                    for (out, v) in out.zip(line.iter().step_by(across)) {
+                        *out = v.get() as u16;
+                    }
                 }
-                return plane;
             }
-            let mut plane = vec![none; half[0] * half[1]];
-            if shape.planes == 1 {
-                return plane;
-            }
-            // Where chroma has more samples than that, the first of two does, or of four.
-            let [across, down] = shape.halved.map(|halved| 1usize << (1 - halved));
-            for (y, out) in plane.chunks_exact_mut(half[0]).enumerate() {
-                let line = self.line(c, y * down);
-                for (out, v) in out.iter_mut().zip(line.iter().step_by(across)) {
-                    *out = v.get() as u16;
-                }
-            }
-            plane
-        })
+        }
+        let [u, v] = chroma;
+        [luma, u, v]
     }
     /// Line `y` of plane `c`.
     pub fn line(&self, c: usize, y: usize) -> &[S] {
         let (stride, band) = (self.shape.stride(c), self.shape.band(c));
         let line = y & ((1 << band) - 1);
-        &self.bands[y >> band].wait()[c][line * stride..][..self.shape.wide(c)]
+        &self.band(y >> band)[c][line * stride..][..self.shape.wide(c)]
+    }
+    /// The same with what lies beyond its last sample.
+    pub fn line_with_room(&self, c: usize, y: usize) -> &[S] {
+        let (stride, band) = (self.shape.stride(c), self.shape.band(c));
+        let line = y & ((1 << band) - 1);
+        &self.band(y >> band)[c][line * stride..][..stride]
     }
     /// Hands over `many` lines of plane `c` from line `y` on, each with its number; beyond an edge,
     /// that of the edge.
@@ -512,7 +554,7 @@ impl<S: Sample, N> Frame<S, N> {
                 true => ((1 << band) - line).min((last - inside + 1) as usize),
                 false => 1,
             };
-            let plane = &self.bands[inside as usize >> band].wait()[c][line * stride..];
+            let plane = &self.band(inside as usize >> band)[c][line * stride..];
             for line in plane.chunks_exact(stride).take(left.min(many - i)) {
                 with(i, &line[..wide]);
                 i += 1;
@@ -567,7 +609,7 @@ impl<S: Sample, N> Frame<S, N> {
         };
         let (band, line) = (y >> plane.band, y & ((1 << plane.band) - 1));
         lines.stride = plane.stride;
-        lines.parts[0].1 = &self.bands[band].wait()[c][line * plane.stride + x..];
+        lines.parts[0].1 = &self.band(band)[c][line * plane.stride + x..];
         let here = (1 << plane.band) - line;
         if many > here {
             lines.parts[0].0 = here;
@@ -587,11 +629,39 @@ impl<S: Sample, N> Frame<S, N> {
         lines: &mut Lines<'a, S>,
     ) {
         let (high, mut left) = (1 << self.planes[c].band, many);
-        for (part, band) in lines.parts[1..].iter_mut().zip(&self.bands[first..]) {
+        for (part, i) in lines.parts[1..].iter_mut().zip(first..) {
             if left > 0 {
-                *part = (left.min(high), &band.wait()[c][x..]);
+                *part = (left.min(high), &self.band(i)[c][x..]);
                 left -= part.0;
             }
+        }
+    }
+    /// Has the memory bring so many samples of so many lines from a place on, if they are there: whoever
+    /// wants them comes soon.
+    #[inline(always)]
+    pub fn fetch(&self, c: usize, (x, y): (i32, i32), [wide, high]: [usize; 2]) {
+        let plane = self.planes[c];
+        let (x, y) = (x.max(0) as usize, y.max(0) as usize);
+        let (mut line, end) = (y, (y + high).min(plane.high));
+        let each = 64 / size_of::<S>();
+        while line < end {
+            let Some(band) = self.bands[line >> plane.band].get() else {
+                return;
+            };
+            let first = line & ((1 << plane.band) - 1);
+            let many = ((1 << plane.band) - first).min(end - line);
+            let from = &band[c][first * plane.stride..];
+            for i in 0..many {
+                let line = &from[i * plane.stride..];
+                let mut at = x;
+                while at < x + wide {
+                    if let Some(sample) = line.get(at) {
+                        fetch(sample);
+                    }
+                    at += each;
+                }
+            }
+            line += many;
         }
     }
     /// The same in one piece: made in `own` also where they lie in more than one band.
@@ -611,7 +681,7 @@ impl<S: Sample, N> Frame<S, N> {
         let line = at.1 as usize & ((1 << plane.band) - 1);
         let there = plane.inside::<W>(at, many);
         if let Some((x, y)) = there.filter(|_| line + many <= 1 << plane.band) {
-            let band = self.bands[y >> plane.band].wait();
+            let band = self.band(y >> plane.band);
             lines.parts[0].1 = &band[c][line * plane.stride + x..];
             lines.stride = plane.stride;
         } else {
@@ -671,6 +741,13 @@ pub(super) struct Lines<'a, S> {
     stride: usize,
 }
 impl<'a, S: Sample> Lines<'a, S> {
+    /// So many of a block that lies in one piece.
+    pub fn of(all: &'a [S], stride: usize, many: usize) -> Self {
+        Self {
+            parts: [(many, all), (0, &[]), (0, &[])],
+            stride,
+        }
+    }
     /// Those of the first band, which are all if they lie in one, from the first sample on; and how
     /// far it is from one line to the next.
     #[inline(always)]

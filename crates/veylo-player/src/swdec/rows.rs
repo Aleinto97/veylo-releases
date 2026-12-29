@@ -53,7 +53,7 @@ impl<'a, S, const N: usize> Rows<'a, S, N> {
     }
     /// Each with one of the others, as long as there are both.
     #[inline(always)]
-    pub fn onto<const M: usize>(self, out: RowsMut<'a, S, M>) -> Both<'a, S, N, M> {
+    pub fn onto<O, const M: usize>(self, out: RowsMut<'a, O, M>) -> Both<'a, S, O, N, M> {
         Both {
             from: self.at,
             to: out.at,
@@ -110,25 +110,84 @@ impl<'a, S, const N: usize> Iterator for RowsMut<'a, S, N> {
 }
 
 /// Lines of one block, each with that of another it goes to.
-pub(super) struct Both<'a, S, const N: usize, const M: usize> {
+pub(super) struct Both<'a, S, O, const N: usize, const M: usize> {
     from: *const S,
-    to: *mut S,
+    to: *mut O,
     strides: [usize; 2],
     left: usize,
-    of: PhantomData<(&'a [S], &'a mut [S])>,
+    of: PhantomData<(&'a [S], &'a mut [O])>,
 }
-impl<'a, S, const N: usize, const M: usize> Iterator for Both<'a, S, N, M> {
-    type Item = (&'a [S; N], &'a mut [S; M]);
+impl<'a, S, O, const N: usize, const M: usize> Iterator for Both<'a, S, O, N, M> {
+    type Item = (&'a [S; N], &'a mut [O; M]);
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
         // SAFETY: as many lines as are left lie in either slice ([`Rows::new`], [`RowsMut::new`]),
         // which are lent for as long; none of those written to is handed out twice, for they lie at
         // least `M` samples apart.
-        let lines = unsafe { (&*self.from.cast::<[S; N]>(), &mut *self.to.cast::<[S; M]>()) };
+        let lines = unsafe { (&*self.from.cast::<[S; N]>(), &mut *self.to.cast::<[O; M]>()) };
         self.from = self.from.wrapping_add(self.strides[0]);
         self.to = self.to.wrapping_add(self.strides[1]);
         Some(lines)
+    }
+}
+
+/// How far one sample lies from another: two lines at most, and two samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Step {
+    down: i8,
+    across: i8,
+}
+impl Step {
+    pub const fn new(down: i8, across: i8) -> Self {
+        assert!(-2 <= down && down <= 2 && -2 <= across && across <= 2);
+        Self { down, across }
+    }
+    /// The same the other way.
+    pub const fn back(self) -> Self {
+        Self {
+            down: -self.down,
+            across: -self.across,
+        }
+    }
+}
+/// `H` lines of `W` samples with two more on every side.
+#[derive(Clone, Copy)]
+pub(super) struct Middle<'a, S, const W: usize, const H: usize> {
+    at: *const S,
+    stride: usize,
+    of: PhantomData<&'a [S]>,
+}
+impl<'a, S, const W: usize, const H: usize> Middle<'a, S, W, H> {
+    /// Whose first line begins at `at`.
+    #[inline(always)]
+    pub fn new(of: &'a [S], at: usize, stride: usize) -> Self {
+        let first = at.checked_sub(2 * stride + 2).expect("what lies before it");
+        let lines = &of[first..];
+        assert!(
+            fit(lines.len(), stride, H + 4, W + 4),
+            "there is not as much around it"
+        );
+        Self {
+            at: of[at..].as_ptr(),
+            stride,
+            of: PhantomData,
+        }
+    }
+    /// The samples that lie a step from those of a line.
+    #[inline(always)]
+    pub fn line(&self, y: usize, step: Step) -> &'a [S; W] {
+        assert!(y < H);
+        let off = (y as isize + isize::from(step.down)) * self.stride as isize;
+        // SAFETY: `new` saw that two lines before the first one and two after the last lie in the
+        // slice, which is lent for as long, each with two samples more before and behind; no step
+        // leads farther.
+        unsafe {
+            &*self
+                .at
+                .offset(off + isize::from(step.across))
+                .cast::<[S; W]>()
+        }
     }
 }
 
@@ -170,6 +229,22 @@ mod tests {
         let mut some = RowsMut::<u8, 2>::new(&mut out, 4, 3);
         assert_eq!(some.some(), Some([&mut [0, 2], &mut [9, 11]]));
         assert!(some.some::<2>().is_none() && some.some::<1>().is_some());
+    }
+    /// What lies around a block is asked for once, and no more is handed out than there is.
+    #[test]
+    fn a_block_has_what_is_around_it() {
+        let from: Vec<u8> = (0..60).collect();
+        let block = Middle::<u8, 3, 2>::new(&from, 22, 10);
+        assert_eq!(block.line(0, Step::new(0, 0)), &[22, 23, 24]);
+        let step = Step::new(-2, 1);
+        assert_eq!(block.line(1, step), &[13, 14, 15]);
+        assert_eq!(block.line(1, step.back()), &[51, 52, 53]);
+        for at in [0, 12, 21, 24, 32] {
+            let asked = std::panic::catch_unwind(|| {
+                Middle::<u8, 3, 2>::new(&from[..57], at, 10).line(1, Step::new(2, 2))[2]
+            });
+            assert_eq!(asked.ok(), (at == 22).then_some(56), "{at}");
+        }
     }
     /// Lines that are not there are not handed out.
     #[test]
