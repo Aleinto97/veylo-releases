@@ -12,6 +12,19 @@ type Word = u32;
 /// with.
 const STEP: usize = size_of::<Word>() / 2;
 const LOW: i32 = 8;
+/// How many bypass bins are looked at together.
+pub(crate) const AHEAD: u32 = STEP as u32 * 4;
+
+/// 2^34 divided by each number, rounded up.
+static INVERSE: [u32; 512] = {
+    let mut inverse = [0; 512];
+    let mut i = 256;
+    while i < 512 {
+        inverse[i] = (1u64 << 34).div_ceil(i as u64) as u32;
+        i += 1;
+    }
+    inverse
+};
 
 /// A context's state at the start: how far it leans and, in the last bit, to which symbol.
 pub(crate) fn first_state(slope: i32, offset: i32, qp: i32) -> u8 {
@@ -174,9 +187,45 @@ impl<'a> Cabac<'a> {
         one
     }
 
+    /// The next `n` of them, the first one in the highest bit.
     #[inline]
-    pub fn bypass_bits(&mut self, n: u32) -> u32 {
-        (0..n).fold(0, |v, _| (v << 1) | u32::from(self.bypass()))
+    pub fn bypass_bits(&mut self, mut n: u32) -> u32 {
+        let mut v = 0;
+        while n > AHEAD {
+            let ahead = self.ahead();
+            self.skip(ahead, AHEAD);
+            v = (v << AHEAD) | (ahead & ((1 << AHEAD) - 1));
+            n -= AHEAD;
+        }
+        if n > 0 {
+            let ahead = self.ahead();
+            self.skip(ahead, n);
+            v = (v << n) | ((ahead >> (AHEAD - n)) & ((1 << n) - 1));
+        }
+        v
+    }
+
+    /// The next [`AHEAD`] bypass bins, which are not taken yet: [`Self::skip`] does that. (All of them
+    /// are one division: how often the range goes into what is there. Where a damaged slice begins
+    /// with more than the range, there is a one above them.)
+    #[inline(always)]
+    pub fn ahead(&mut self) -> u32 {
+        if self.bits < AHEAD as i32 {
+            self.refill();
+        }
+        let there = (self.value >> (self.bits - AHEAD as i32)) as u32;
+        // (Below 2^25, and the range below 2^9: 34 bits of the inverse give the exact number.)
+        ((u64::from(there) * u64::from(INVERSE[(self.range & 511) as usize])) >> 34) as u32
+    }
+    /// Takes the first `n` of the bins that are `ahead`.
+    #[inline(always)]
+    pub fn skip(&mut self, ahead: u32, n: u32) {
+        self.bits -= n as i32;
+        self.value -= Word::from((ahead >> (AHEAD - n)) * self.range) << self.bits;
+    }
+    /// Makes the bypass bins that follow plain bits (cabac_bypass_alignment).
+    pub fn align(&mut self) {
+        self.range = 256;
     }
 
     pub fn terminate(&mut self) -> bool {

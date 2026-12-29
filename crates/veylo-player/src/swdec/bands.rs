@@ -1,0 +1,380 @@
+//! A picture that some threads read while another one still makes it: its lines come from the top
+//! down, a band of them at a time, each once and for good, and whoever needs one that is not there
+//! waits for it.
+
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+/// A sample: one byte, or two where a picture has more than 8 bits.
+pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
+    /// It has one byte.
+    const SMALL: bool;
+    /// Of a number that fits it.
+    fn of(v: i32) -> Self;
+    fn get(self) -> i32;
+    /// Of two, rounded up.
+    fn mean(self, other: Self) -> Self;
+}
+impl Sample for u8 {
+    const SMALL: bool = true;
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        i32::from(self)
+    }
+    #[inline(always)]
+    fn mean(self, other: Self) -> Self {
+        ((u16::from(self) + u16::from(other) + 1) >> 1) as Self
+    }
+}
+impl Sample for u16 {
+    const SMALL: bool = false;
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        i32::from(self)
+    }
+    #[inline(always)]
+    fn mean(self, other: Self) -> Self {
+        ((u32::from(self) + u32::from(other) + 1) >> 1) as Self
+    }
+}
+
+/// How large a picture is, and how it is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Shape {
+    /// Samples of luma to a line, and lines.
+    pub wide: usize,
+    pub high: usize,
+    /// Three, or one where there is no colour.
+    pub planes: usize,
+    /// How often chroma is halved, across and down.
+    pub halved: [u32; 2],
+    /// Lines of luma to a band, as a power of two.
+    pub band: u32,
+}
+impl Shape {
+    /// How often plane `c` is halved.
+    #[inline(always)]
+    pub fn halved(self, c: usize) -> [u32; 2] {
+        if c == 0 {
+            [0; 2]
+        } else {
+            self.halved
+        }
+    }
+    /// Samples to a line of plane `c`.
+    #[inline(always)]
+    pub fn wide(self, c: usize) -> usize {
+        let halved = self.halved(c)[0];
+        (self.wide + (1 << halved) - 1) >> halved
+    }
+    /// Its lines.
+    #[inline(always)]
+    pub fn high(self, c: usize) -> usize {
+        let halved = self.halved(c)[1];
+        (self.high + (1 << halved) - 1) >> halved
+    }
+    /// Its lines to a band, as a power of two.
+    #[inline(always)]
+    fn band(self, c: usize) -> u32 {
+        self.band - self.halved(c)[1]
+    }
+    pub fn bands(self) -> usize {
+        self.high.div_ceil(1 << self.band)
+    }
+}
+
+/// So many lines of each plane, one after the other. (Those a picture does not have are empty.)
+pub(super) type Band<S> = [Vec<S>; 3];
+
+/// Bands nobody needs any more, for the pictures to come: new memory takes the system longer than it
+/// takes us to write to it.
+pub(super) struct Shelf<S>(Mutex<Vec<Band<S>>>);
+impl<S> Default for Shelf<S> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+impl<S: Sample> Shelf<S> {
+    /// (What is in it is nobody's.)
+    pub fn take(&self, shape: Shape) -> Band<S> {
+        let long = |c: usize| match c < shape.planes {
+            true => shape.wide(c) << shape.band(c),
+            false => 0,
+        };
+        let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(band) = shelf.pop() {
+            if (0..3).all(|c| band[c].len() == long(c)) {
+                return band;
+            }
+        }
+        drop(shelf);
+        [0, 1, 2].map(|c| vec![S::default(); long(c)])
+    }
+    fn put(&self, bands: impl Iterator<Item = Band<S>>, most: usize) {
+        let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = most.saturating_sub(shelf.len());
+        shelf.extend(bands.take(room));
+    }
+}
+
+/// `N`: what is noted of a stretch of the picture, for those made from it.
+pub(super) struct Frame<S: Sample, N> {
+    pub shape: Shape,
+    /// One of its own among all pictures of the stream.
+    pub number: u32,
+    bands: Vec<OnceLock<Band<S>>>,
+    notes: Vec<OnceLock<N>>,
+    shelf: Arc<Shelf<S>>,
+}
+impl<S: Sample, N> Frame<S, N> {
+    /// `notes`: how many stretches there are that something is noted of.
+    pub fn new(shape: Shape, number: u32, notes: usize, shelf: &Arc<Shelf<S>>) -> Self {
+        Self {
+            shape,
+            number,
+            bands: (0..shape.bands()).map(|_| OnceLock::new()).collect(),
+            notes: (0..notes).map(|_| OnceLock::new()).collect(),
+            shelf: Arc::clone(shelf),
+        }
+    }
+    /// Gives it whatever it still lacks: nobody may wait for what never comes.
+    pub fn fill(&self, depth: [u32; 2], none: impl Fn() -> N) {
+        for note in &self.notes {
+            note.get_or_init(&none);
+        }
+        for band in &self.bands {
+            band.get_or_init(|| {
+                let mut band = self.shelf.take(self.shape);
+                for (c, plane) in band.iter_mut().enumerate() {
+                    plane.fill(S::of(1 << (depth[usize::from(c > 0)] - 1)));
+                }
+                band
+            });
+        }
+    }
+    pub fn give(&self, band: usize, lines: Band<S>) {
+        if let Some(place) = self.bands.get(band) {
+            let _ = place.set(lines);
+        }
+    }
+    pub fn give_note(&self, at: usize, note: N) {
+        if let Some(place) = self.notes.get(at) {
+            let _ = place.set(note);
+        }
+    }
+    /// What is noted of a stretch, as soon as it is.
+    pub fn note(&self, at: usize) -> &N {
+        self.notes[at].wait()
+    }
+    /// Until all of it is there.
+    pub fn wait(&self) {
+        // (They come in their order.)
+        if let Some(last) = self.bands.last() {
+            last.wait();
+        }
+    }
+    /// All of it is there.
+    pub fn whole(&self) -> bool {
+        self.bands.last().is_none_or(|band| band.get().is_some())
+    }
+
+    /// Line `y` of plane `c`.
+    pub fn line(&self, c: usize, y: usize) -> &[S] {
+        let (wide, band) = (self.shape.wide(c), self.shape.band(c));
+        let line = y & ((1 << band) - 1);
+        &self.bands[y >> band].wait()[c][line * wide..][..wide]
+    }
+    /// Hands over `many` lines of plane `c` from line `y` on, each with its number; beyond an edge,
+    /// that of the edge.
+    #[inline(always)]
+    fn each_line<'a>(
+        &'a self,
+        c: usize,
+        y: i32,
+        many: usize,
+        mut with: impl FnMut(usize, &'a [S]),
+    ) {
+        let (wide, band) = (self.shape.wide(c), self.shape.band(c));
+        let last = self.shape.high(c) as i32 - 1;
+        let mut i = 0;
+        while i < many {
+            let at = y + i as i32;
+            let inside = at.clamp(0, last);
+            let line = inside as usize & ((1 << band) - 1);
+            // How many of them follow in the same band.
+            let left = match inside == at {
+                true => ((1 << band) - line).min((last - inside + 1) as usize),
+                false => 1,
+            };
+            let plane = &self.bands[inside as usize >> band].wait()[c][line * wide..];
+            for line in plane.chunks_exact(wide).take(left.min(many - i)) {
+                with(i, line);
+                i += 1;
+            }
+        }
+    }
+    /// The samples from a place on, `W` to each line of `out`; beyond an edge, those of the edge.
+    #[inline]
+    pub fn copy<const W: usize>(&self, c: usize, at: (i32, i32), out: &mut [[S; W]]) {
+        let (x, y) = at;
+        let inside = usize::try_from(x).ok();
+        self.each_line(c, y, out.len(), |i, line| {
+            let samples = inside.and_then(|x| line.get(x..)?.first_chunk::<W>());
+            if let Some(samples) = samples {
+                out[i] = *samples;
+            } else {
+                let last = line.len() as i32 - 1;
+                for (x, out) in (x..).zip(&mut out[i]) {
+                    *out = line[x.clamp(0, last) as usize];
+                }
+            }
+        });
+    }
+    /// Writes them to `out`, whose lines lie `stride` samples apart, `W` to each of so many.
+    #[inline]
+    pub fn copy_to<const W: usize>(
+        &self,
+        c: usize,
+        (x, y): (i32, i32),
+        many: usize,
+        out: &mut [S],
+        stride: usize,
+    ) {
+        let inside = usize::try_from(x).ok();
+        let mut lines = out.chunks_mut(stride);
+        self.each_line(c, y, many, |_, line| {
+            let Some(out) = lines.next().and_then(|line| line.first_chunk_mut::<W>()) else {
+                return;
+            };
+            let samples = inside.and_then(|x| line.get(x..)?.first_chunk::<W>());
+            if let Some(samples) = samples {
+                *out = *samples;
+            } else {
+                let last = line.len() as i32 - 1;
+                for (x, out) in (x..).zip(out) {
+                    *out = line[x.clamp(0, last) as usize];
+                }
+            }
+        });
+    }
+    /// The same `many` lines of up to `L` as they lie there, or, where an edge is near, made in
+    /// `own`. (To read what was just written takes a processor longer than to read from the picture.)
+    #[inline]
+    pub fn lines<'a, const W: usize, const L: usize>(
+        &'a self,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> [&'a [S; W]; L] {
+        let (own, _) = own.as_chunks_mut::<W>();
+        let (x, y) = at;
+        let inside = usize::try_from(x).ok();
+        if let Some(x) = inside.filter(|x| x + W <= self.shape.wide(c)) {
+            let mut lines = [&own[0]; L];
+            self.each_line(c, y, many.min(L), |i, line| {
+                if let Some(samples) = line.get(x..).and_then(|line| line.first_chunk()) {
+                    lines[i] = samples;
+                }
+            });
+            lines
+        } else {
+            self.copy(c, at, &mut own[..many]);
+            let own = &*own;
+            std::array::from_fn(|i| &own[i.min(many - 1)])
+        }
+    }
+}
+impl<S: Sample, N> Drop for Frame<S, N> {
+    fn drop(&mut self) {
+        // As many as three pictures have.
+        let most = 3 * self.bands.len();
+        let bands = self.bands.drain(..).filter_map(OnceLock::into_inner);
+        self.shelf.put(bands, most);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lines of a picture are the right ones, whichever band they are in; beyond an edge there
+    /// is that of the edge.
+    #[test]
+    fn lines_are_where_they_belong() {
+        let value = |c: usize, x: usize, y: usize| (c * 7919 + y * 101 + x) as u16;
+        for (wide, high, halved) in [(50, 70, [1, 1]), (48, 33, [1, 0]), (41, 32, [0, 0])] {
+            let shape = Shape {
+                wide,
+                high,
+                planes: 3,
+                halved,
+                band: 4,
+            };
+            let shelf = Arc::default();
+            let frame = Frame::<u16, ()>::new(shape, 1, 0, &shelf);
+            for i in 0..shape.bands() {
+                let mut band = shelf.take(shape);
+                for (c, plane) in band.iter_mut().enumerate() {
+                    let first = i << shape.band(c);
+                    for (y, line) in plane.chunks_exact_mut(shape.wide(c)).enumerate() {
+                        for (x, v) in line.iter_mut().enumerate() {
+                            *v = value(c, x, first + y);
+                        }
+                    }
+                }
+                frame.give(i, band);
+            }
+            assert!(frame.whole());
+            for c in 0..3 {
+                let last = [shape.wide(c) as i32 - 1, shape.high(c) as i32 - 1];
+                for (x, y) in (-24..60).flat_map(|x| (-24..80).map(move |y| (x, y))) {
+                    let right = |i: usize, k: usize| {
+                        let x = (x + i as i32).clamp(0, last[0]) as usize;
+                        value(c, x, (y + k as i32).clamp(0, last[1]) as usize)
+                    };
+                    let right = |lines: &[&[u16; 13]]| {
+                        let mut all = lines.iter().enumerate();
+                        all.all(|(k, line)| (0..13).all(|i| line[i] == right(i, k)))
+                    };
+                    let (mut own, mut copy) = ([0; 13 * 23], [[0; 13]; 23]);
+                    let lines: [&[u16; 13]; 23] = frame.lines(c, (x, y), 23, &mut own);
+                    assert!(right(&lines), "{shape:?} {c}: {x}, {y}");
+                    frame.copy(c, (x, y), &mut copy);
+                    let copy: Vec<_> = copy.iter().collect();
+                    assert!(right(&copy), "{shape:?} {c}: {x}, {y}, copied");
+                }
+            }
+        }
+    }
+
+    /// What a picture leaves goes to the next one of its size, and never to one of another.
+    #[test]
+    fn bands_are_used_again() {
+        let shape = |wide: usize| Shape {
+            wide,
+            high: 64,
+            planes: 1,
+            halved: [1, 1],
+            band: 4,
+        };
+        let shelf: Arc<Shelf<u8>> = Arc::default();
+        let kept = |shelf: &Shelf<u8>| shelf.0.lock().unwrap().len();
+        let frame = Frame::<u8, u8>::new(shape(32), 1, 2, &shelf);
+        frame.fill([8; 2], || 7);
+        assert!(frame.whole() && *frame.note(1) == 7 && frame.line(0, 63) == [128; 32]);
+        drop(frame);
+        assert_eq!(kept(&shelf), 4);
+        assert_eq!(shelf.take(shape(32))[0].len(), 32 * 16);
+        assert_eq!(kept(&shelf), 3);
+        assert_eq!(shelf.take(shape(40))[0].len(), 40 * 16);
+        assert_eq!(kept(&shelf), 0);
+    }
+}

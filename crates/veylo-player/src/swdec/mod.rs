@@ -18,10 +18,14 @@
 //! signalling comes from the bitstream where the library exposes it, with
 //! the container's track description as the fallback.
 
+mod bands;
 mod dav1d;
 mod de265;
 pub(crate) mod h264;
+pub(crate) mod hevc;
 mod libavcodec;
+mod reel;
+mod threads;
 mod vpx;
 
 use libloading::Library;
@@ -35,6 +39,7 @@ use crate::{
 pub use dav1d::Dav1dDecoder;
 pub use de265::De265Decoder;
 pub use h264::H264Decoder;
+pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
 pub use vpx::VpxDecoder;
 
