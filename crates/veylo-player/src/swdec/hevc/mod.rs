@@ -30,7 +30,7 @@ use std::sync::Arc;
 use super::bands::{Frame, Shape, Shelf};
 use super::decode_error;
 use super::grain::GrainNow;
-use super::reel::{threads, Flight, Looks, Reel, Whole};
+use super::reel::{ahead, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room, Workers};
 use crate::bitstream::hevc::{
     is_irap, is_slice, is_sub_layer_non_ref, HevcNalHeader, ParsedNal, Pps, SliceSegmentHeader,
@@ -45,10 +45,16 @@ use picture::{
     Slice,
 };
 
-/// The largest picture any level allows, in samples (table A.8), and what all that are kept for
-/// others may have together: sixteen of a quarter of that, or six of the largest.
-const MOST: u64 = 35_651_584;
-const MOST_KEPT: u64 = 6 * MOST;
+/// The largest picture any level allows, in samples (table A.8: level 7, 16384 x 8704), and what all
+/// that are kept for others may have together: six of 8192 x 9792, as films made to be looked around
+/// in have at most, or of 8192 x 4352 where a program has little memory to itself.
+const MOST: u64 = 142_606_336;
+const MOST_SIDE: u32 = 16_384;
+const MOST_KEPT: u64 = if cfg!(target_pointer_width = "64") {
+    6 * 80_216_064
+} else {
+    6 * 35_651_584
+};
 
 fn unsupported(what: &str) -> PlayerError {
     PlayerError::UnsupportedCodec(format!("HEVC {what}"))
@@ -64,7 +70,8 @@ fn makes(sps: &Sps) -> Result<()> {
         return Err(unsupported("of a size that is no whole number of blocks"));
     }
     let size = u64::from(wide) * u64::from(high);
-    if size > MOST || size * sps.max_dec_pic_buffering() as u64 > MOST_KEPT {
+    let kept = size * sps.max_dec_pic_buffering() as u64;
+    if wide.max(high) > MOST_SIDE || size > MOST || kept > MOST_KEPT {
         return Err(unsupported("of that size"));
     }
     if sps.ctb_log2_size_y() < 4 {
@@ -340,6 +347,8 @@ pub struct HevcDecoder {
     stop: Arc<AtomicBool>,
     engine: Option<Box<dyn Engine>>,
     workers: Workers,
+    /// How many pictures may wait to be shown while they are made.
+    ahead: usize,
     /// The number of the next picture.
     number: u32,
     looks: HashMap<u32, Looks>,
@@ -374,6 +383,7 @@ impl HevcDecoder {
             current: None,
             stop: Arc::default(),
             engine: None,
+            ahead: ahead(track.fps, threads),
             workers: Workers::new("hevc", threads),
             number: 0,
             looks: HashMap::new(),
@@ -717,7 +727,7 @@ impl VideoDecoder for HevcDecoder {
     }
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
         self.read(packet)?;
-        Ok(self.reel.ready(self.workers.count()))
+        Ok(self.reel.ready(self.ahead))
     }
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
         self.finish();

@@ -255,6 +255,14 @@ pub(super) fn threads(wide: u32, high: u32) -> usize {
     cores.clamp(2, if large { 6 } else { 4 })
 }
 
+/// How many pictures may wait to be shown while they are made, of a video with so many a second. A
+/// film needs no more than a few, and each is 25 MB in 4K; one with more to do takes all threads.
+/// (After a jump none of them is shown before its place is reached: then all threads work anyway.)
+pub(super) fn ahead(fps: f64, threads: usize) -> usize {
+    let film = fps > 0.0 && fps <= 35.0;
+    threads.min(if film { 3 } else { usize::MAX })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{pack as pack_planar, Chroma, Planar};

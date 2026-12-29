@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use super::bands::Sample;
 use super::grain::GrainNow;
-use super::reel::{pack, threads, Flight, Looks, Reel, Whole};
+use super::reel::{ahead, pack, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room as AnyRoom, Workers};
 use super::{decode_error, Packed};
 use crate::bitstream::h264::{
@@ -328,6 +328,8 @@ pub struct H264Decoder {
     stop: Arc<AtomicBool>,
     engine: Option<Engine>,
     workers: Workers,
+    /// How many pictures may wait to be shown while they are made.
+    ahead: usize,
     /// The number of the next picture.
     number: u32,
     looks: HashMap<u32, Looks>,
@@ -362,6 +364,7 @@ impl H264Decoder {
             current: None,
             stop: Arc::default(),
             engine: None,
+            ahead: ahead(track.fps, threads),
             workers: Workers::new("h264", threads),
             number: 0,
             looks: HashMap::new(),
@@ -705,7 +708,7 @@ impl VideoDecoder for H264Decoder {
                 Ok(frames)
             }
             Err(e) => Err(e),
-            Ok(()) => Ok(self.reel.ready(self.workers.count())),
+            Ok(()) => Ok(self.reel.ready(self.ahead)),
         }
     }
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {

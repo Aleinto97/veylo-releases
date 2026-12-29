@@ -467,8 +467,8 @@ impl<'a, S: Sample> Lines<'a, S> {
 }
 impl<S: Sample, N> Drop for Frame<S, N> {
     fn drop(&mut self) {
-        // As many as three pictures have.
-        let most = 3 * self.bands.len();
+        // As many as one picture has: the next one takes them.
+        let most = self.bands.len();
         let bands = self.bands.drain(..).filter_map(OnceLock::into_inner);
         self.shelf.put(bands, most);
     }
