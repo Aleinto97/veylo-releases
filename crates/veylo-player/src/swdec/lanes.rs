@@ -11,6 +11,13 @@ pub(super) struct I16x8(imp::I16x8);
 /// Four of 32.
 #[derive(Clone, Copy)]
 pub(super) struct I32x4(imp::I32x4);
+/// Two numbers that two rows are multiplied with, as the processor wants them: made once for all the
+/// rows of a block.
+#[derive(Clone, Copy)]
+pub(super) struct Pair(imp::Pair);
+/// A number that bytes are multiplied with.
+#[derive(Clone, Copy)]
+pub(super) struct Times(imp::Times);
 
 macro_rules! two {
     ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {$(
@@ -20,6 +27,18 @@ macro_rules! two {
             Self(imp::$name(self.0, other.0))
         }
     )+};
+}
+impl Pair {
+    #[inline(always)]
+    pub fn of(by: [i16; 2]) -> Self {
+        Self(imp::pair(by))
+    }
+}
+impl Times {
+    #[inline(always)]
+    pub fn of(by: u8) -> Self {
+        Self(imp::times(by))
+    }
 }
 impl I16x8 {
     /// The same one eight times.
@@ -110,24 +129,43 @@ impl I16x8 {
     }
     /// The products of the two with two numbers, summed up: of the lower halves, and of the upper.
     #[inline(always)]
-    pub fn products(self, other: Self, by: [i16; 2]) -> [I32x4; 2] {
-        imp::products(self.0, other.0, by).map(I32x4)
+    pub fn products(self, other: Self, by: Pair) -> [I32x4; 2] {
+        imp::products(self.0, other.0, by.0).map(I32x4)
     }
     /// The same added to other sums.
     #[inline(always)]
-    pub fn more_products(self, other: Self, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] {
-        imp::more_products(self.0, other.0, by, sums.map(|sum| sum.0)).map(I32x4)
+    pub fn more_products(self, other: Self, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] {
+        imp::more_products(self.0, other.0, by.0, sums.map(|sum| sum.0)).map(I32x4)
     }
     /// Eight bytes times a number, added; what does not fit is lost at the top, and comes back when
     /// as much is taken away.
     #[inline(always)]
-    pub fn add_bytes(self, v: [u8; 8], by: u8) -> Self {
-        Self(imp::add_bytes(self.0, v, by))
+    pub fn add_bytes(self, v: [u8; 8], by: Times) -> Self {
+        Self(imp::add_bytes(self.0, v, by.0))
     }
     /// Taken away.
     #[inline(always)]
-    pub fn sub_bytes(self, v: [u8; 8], by: u8) -> Self {
-        Self(imp::sub_bytes(self.0, v, by))
+    pub fn sub_bytes(self, v: [u8; 8], by: Times) -> Self {
+        Self(imp::sub_bytes(self.0, v, by.0))
+    }
+    /// The same with sixteen bytes at once.
+    #[inline(always)]
+    pub fn add_bytes_twice(sums: [Self; 2], v: [u8; 16], by: Times) -> [Self; 2] {
+        imp::add_bytes_twice(sums.map(|sum| sum.0), v, by.0).map(Self)
+    }
+    #[inline(always)]
+    pub fn sub_bytes_twice(sums: [Self; 2], v: [u8; 16], by: Times) -> [Self; 2] {
+        imp::sub_bytes_twice(sums.map(|sum| sum.0), v, by.0).map(Self)
+    }
+    /// Divided by `2^N` and rounded: the nearest byte to each.
+    #[inline(always)]
+    pub fn rounded_bytes<const N: i32>(self) -> [u8; 8] {
+        imp::rounded_bytes::<N>(self.0)
+    }
+    /// Divided by `2^by` and rounded. (Of those next to the largest number the last bit is not said.)
+    #[inline(always)]
+    pub fn rounded(self, by: u32) -> Self {
+        Self(imp::rounded(self.0, by))
     }
 }
 impl I32x4 {
@@ -209,6 +247,8 @@ mod imp {
 
     pub(super) type I16x8 = int16x8_t;
     pub(super) type I32x4 = int32x4_t;
+    pub(super) type Pair = [int16x8_t; 2];
+    pub(super) type Times = uint8x16_t;
     instructions! {
         all(v: i16) -> I16x8 = vdupq_n_s16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
@@ -248,18 +288,51 @@ mod imp {
             let halves = transmute::<I16x8, uint64x2_t>(v);
             vgetq_lane_u64::<0>(halves) | vgetq_lane_u64::<1>(halves) != 0
         };
-        products(a: I16x8, b: I16x8, by: [i16; 2]) -> [I32x4; 2] = [
-            vmlal_n_s16(vmull_n_s16(vget_low_s16(a), by[0]), vget_low_s16(b), by[1]),
-            vmlal_high_n_s16(vmull_high_n_s16(a, by[0]), b, by[1]),
-        ];
-        more_products(a: I16x8, b: I16x8, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] = [
-            vmlal_n_s16(vmlal_n_s16(sums[0], vget_low_s16(a), by[0]), vget_low_s16(b), by[1]),
-            vmlal_high_n_s16(vmlal_high_n_s16(sums[1], a, by[0]), b, by[1]),
-        ];
-        add_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
-            vreinterpretq_s16_u16(vmlal_u8(vreinterpretq_u16_s16(sum), transmute::<[u8; 8], uint8x8_t>(v), vdup_n_u8(by)));
-        sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
-            vreinterpretq_s16_u16(vmlsl_u8(vreinterpretq_u16_s16(sum), transmute::<[u8; 8], uint8x8_t>(v), vdup_n_u8(by)));
+        pair(by: [i16; 2]) -> Pair = [vdupq_n_s16(by[0]), vdupq_n_s16(by[1])];
+        times(by: u8) -> Times = vdupq_n_u8(by);
+        products(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = {
+            let low = vmull_s16(vget_low_s16(a), vget_low_s16(by[0]));
+            let high = vmull_high_s16(a, by[0]);
+            [
+                vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
+                vmlal_high_s16(high, b, by[1]),
+            ]
+        };
+        more_products(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
+            let low = vmlal_s16(sums[0], vget_low_s16(a), vget_low_s16(by[0]));
+            let high = vmlal_high_s16(sums[1], a, by[0]);
+            [
+                vmlal_s16(low, vget_low_s16(b), vget_low_s16(by[1])),
+                vmlal_high_s16(high, b, by[1]),
+            ]
+        };
+        add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 = {
+            let v = transmute::<[u8; 8], uint8x8_t>(v);
+            vreinterpretq_s16_u16(vmlal_u8(vreinterpretq_u16_s16(sum), v, vget_low_u8(by)))
+        };
+        sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 = {
+            let v = transmute::<[u8; 8], uint8x8_t>(v);
+            vreinterpretq_s16_u16(vmlsl_u8(vreinterpretq_u16_s16(sum), v, vget_low_u8(by)))
+        };
+        add_bytes_twice(sums: [I16x8; 2], v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let v = transmute::<[u8; 16], uint8x16_t>(v);
+            let [low, high] = [sums[0], sums[1]].map(|sum| vreinterpretq_u16_s16(sum));
+            [
+                vreinterpretq_s16_u16(vmlal_u8(low, vget_low_u8(v), vget_low_u8(by))),
+                vreinterpretq_s16_u16(vmlal_high_u8(high, v, by)),
+            ]
+        };
+        sub_bytes_twice(sums: [I16x8; 2], v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let v = transmute::<[u8; 16], uint8x16_t>(v);
+            let [low, high] = [sums[0], sums[1]].map(|sum| vreinterpretq_u16_s16(sum));
+            [
+                vreinterpretq_s16_u16(vmlsl_u8(low, vget_low_u8(v), vget_low_u8(by))),
+                vreinterpretq_s16_u16(vmlsl_high_u8(high, v, by)),
+            ]
+        };
+        rounded_bytes<const N>(v: I16x8) -> [u8; 8] =
+            transmute::<uint8x8_t, [u8; 8]>(vqrshrun_n_s16::<N>(v));
+        rounded(v: I16x8, by: u32) -> I16x8 = vrshlq_s16(v, vdupq_n_s16(-(by as i16)));
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
             let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], uint8x16_t>(v));
             // (All ones is one less than nothing.)
@@ -294,6 +367,8 @@ mod imp {
 
     pub(super) type I16x8 = __m128i;
     pub(super) type I32x4 = __m128i;
+    pub(super) type Pair = __m128i;
+    pub(super) type Times = __m128i;
     instructions! {
         all(v: i16) -> I16x8 = _mm_set1_epi16(v);
         of(v: [i16; 8]) -> I16x8 = transmute::<[i16; 8], I16x8>(v);
@@ -324,21 +399,39 @@ mod imp {
         turned_in_four(v: I16x8) -> I16x8 =
             _mm_shufflehi_epi16::<0b00_01_10_11>(_mm_shufflelo_epi16::<0b00_01_10_11>(v));
         any(v: I16x8) -> bool = _mm_movemask_epi8(_mm_cmpeq_epi16(v, _mm_setzero_si128())) != 0xffff;
-        products(a: I16x8, b: I16x8, by: [i16; 2]) -> [I32x4; 2] = {
-            let by = _mm_set1_epi32(i32::from(by[1]) << 16 | i32::from(by[0] as u16));
-            [
-                _mm_madd_epi16(_mm_unpacklo_epi16(a, b), by),
-                _mm_madd_epi16(_mm_unpackhi_epi16(a, b), by),
-            ]
-        };
-        more_products(a: I16x8, b: I16x8, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] = {
+        pair(by: [i16; 2]) -> Pair =
+            _mm_set1_epi32(i32::from(by[1]) << 16 | i32::from(by[0] as u16));
+        times(by: u8) -> Times = _mm_set1_epi16(i16::from(by));
+        products(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = [
+            _mm_madd_epi16(_mm_unpacklo_epi16(a, b), by),
+            _mm_madd_epi16(_mm_unpackhi_epi16(a, b), by),
+        ];
+        more_products(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
             let [low, high] = products(a, b, by);
             [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)]
         };
-        add_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
-            _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), _mm_set1_epi16(i16::from(by))));
-        sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
-            _mm_sub_epi16(sum, _mm_mullo_epi16(of_bytes(v), _mm_set1_epi16(i16::from(by))));
+        add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
+            _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), by));
+        sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
+            _mm_sub_epi16(sum, _mm_mullo_epi16(of_bytes(v), by));
+        both_halves(v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let (v, zero) = (transmute::<[u8; 16], __m128i>(v), _mm_setzero_si128());
+            [
+                _mm_mullo_epi16(_mm_unpacklo_epi8(v, zero), by),
+                _mm_mullo_epi16(_mm_unpackhi_epi8(v, zero), by),
+            ]
+        };
+        add_bytes_twice(sums: [I16x8; 2], v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let [low, high] = both_halves(v, by);
+            [_mm_add_epi16(sums[0], low), _mm_add_epi16(sums[1], high)]
+        };
+        sub_bytes_twice(sums: [I16x8; 2], v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let [low, high] = both_halves(v, by);
+            [_mm_sub_epi16(sums[0], low), _mm_sub_epi16(sums[1], high)]
+        };
+        rounded_bytes<const N>(v: I16x8) -> [u8; 8] =
+            bytes(_mm_srai_epi16::<N>(_mm_adds_epi16(v, _mm_set1_epi16(1 << (N - 1)))));
+        rounded(v: I16x8, by: u32) -> I16x8 = down_by(_mm_adds_epi16(v, all(1 << by >> 1)), by);
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
             let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], __m128i>(v));
             // (Bytes compare as signed ones: both are moved for that.)
@@ -390,6 +483,8 @@ use plain as imp;
 mod plain {
     pub(super) type I16x8 = [i16; 8];
     pub(super) type I32x4 = [i32; 4];
+    pub(super) type Pair = [i16; 2];
+    pub(super) type Times = u8;
 
     #[inline(always)]
     fn each<A: Copy, B: Copy + Default, const N: usize>(
@@ -449,7 +544,9 @@ mod plain {
         first_of_four(v: I16x8) -> I16x8 = [v[0], v[0], v[0], v[0], v[4], v[4], v[4], v[4]];
         turned_in_four(v: I16x8) -> I16x8 = [v[3], v[2], v[1], v[0], v[7], v[6], v[5], v[4]];
         any(v: I16x8) -> bool = v.iter().fold(0, |any, v| any | v) != 0;
-        products(a: I16x8, b: I16x8, by: [i16; 2]) -> [I32x4; 2] = [0, 4].map(|from| {
+        pair(by: [i16; 2]) -> Pair = by;
+        times(by: u8) -> Times = by;
+        products(a: I16x8, b: I16x8, by: Pair) -> [I32x4; 2] = [0, 4].map(|from| {
             let mut out = [0; 4];
             for i in 0..4 {
                 let one = i32::from(a[from + i]) * i32::from(by[0]);
@@ -457,14 +554,26 @@ mod plain {
             }
             out
         });
-        more_products(a: I16x8, b: I16x8, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] = {
+        more_products(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; 2]) -> [I32x4; 2] = {
             let [low, high] = products(a, b, by);
             [add_32(sums[0], low), add_32(sums[1], high)]
         };
-        add_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+        add_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             add(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
-        sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+        sub_bytes(sum: I16x8, v: [u8; 8], by: Times) -> I16x8 =
             sub(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
+        halves(v: [u8; 16]) -> [[u8; 8]; 2] =
+            [std::array::from_fn(|i| v[i]), std::array::from_fn(|i| v[i + 8])];
+        add_bytes_twice(sums: [I16x8; 2], v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let [low, high] = halves(v);
+            [add_bytes(sums[0], low, by), add_bytes(sums[1], high, by)]
+        };
+        sub_bytes_twice(sums: [I16x8; 2], v: [u8; 16], by: Times) -> [I16x8; 2] = {
+            let [low, high] = halves(v);
+            [sub_bytes(sums[0], low, by), sub_bytes(sums[1], high, by)]
+        };
+        rounded(v: I16x8, by: u32) -> I16x8 =
+            v.map(|v| ((i32::from(v) + (1 << by >> 1)) >> by) as i16);
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
             let mut out = v;
             for i in 0..16 {
@@ -500,6 +609,10 @@ mod plain {
         };
     }
     #[inline(always)]
+    pub(super) fn rounded_bytes<const N: i32>(v: I16x8) -> [u8; 8] {
+        v.map(|v| ((i32::from(v) + (1 << (N - 1))) >> N).max(0).min(255) as u8)
+    }
+    #[inline(always)]
     pub(super) fn down<const N: i32>(v: I16x8) -> I16x8 {
         v.map(|v| v >> N)
     }
@@ -530,6 +643,8 @@ mod tests {
             };
             let (a, b, c) = (some(), some(), some());
             let (va, vb, vc) = (I16x8::of(a), I16x8::of(b), I16x8::of(c));
+            assert_eq!(va.get(), plain::get(plain::of(a)));
+            assert_eq!(I16x8::all(a[0]).get(), plain::all(a[0]));
             macro_rules! same {
                 ($($name:ident)+) => {$(
                     assert_eq!(va.$name(vb).get(), plain::$name(a, b), stringify!($name));
@@ -555,25 +670,36 @@ mod tests {
             let which = plain::less(a, b);
             let chosen = I16x8::of(which).choose(vb, vc).get();
             assert_eq!(chosen, plain::choose(which, b, c));
+            assert_eq!(va.rounded_bytes::<7>(), plain::rounded_bytes::<7>(a));
+            let least = plain::min(a, [i16::MAX - 16; 8]);
+            assert_eq!(I16x8::of(least).rounded(5).get(), plain::rounded(least, 5));
             let by = [c[0], c[1]];
-            let (sums, right) = (va.products(vb, by), plain::products(a, b, by));
+            let pair = Pair::of(by);
+            let by = plain::pair(by);
+            let (sums, right) = (va.products(vb, pair), plain::products(a, b, by));
             let (twice, both) = (
-                vc.more_products(va, by, sums),
+                vc.more_products(va, pair, sums),
                 plain::more_products(c, a, by, right),
             );
             assert_eq!(
                 twice[0].narrow(twice[1]).get(),
                 plain::narrow(both[0], both[1])
             );
-            let bytes = plain::bytes(b);
+            let bytes: [u8; 16] = std::array::from_fn(|i| b[i / 2].to_ne_bytes()[i % 2]);
+            let (half, by) = (plain::halves(bytes)[0], c[3] as u8);
+            let (times, by) = (Times::of(by), plain::times(by));
             assert_eq!(
-                va.add_bytes(bytes, c[3] as u8).get(),
-                plain::add_bytes(a, bytes, c[3] as u8)
+                va.add_bytes(half, times).get(),
+                plain::add_bytes(a, half, by)
             );
             assert_eq!(
-                va.sub_bytes(bytes, c[4] as u8).get(),
-                plain::sub_bytes(a, bytes, c[4] as u8)
+                va.sub_bytes(half, times).get(),
+                plain::sub_bytes(a, half, by)
             );
+            let made = I16x8::add_bytes_twice([va, vc], bytes, times).map(I16x8::get);
+            assert_eq!(made, plain::add_bytes_twice([a, c], bytes, by));
+            let made = I16x8::sub_bytes_twice([va, vc], bytes, times).map(I16x8::get);
+            assert_eq!(made, plain::sub_bytes_twice([a, c], bytes, by));
             let more = I32x4::all(i32::from(c[2]));
             for down in [0, 7, 12] {
                 let made = sums.map(|sum| sum.add(more).down(down));

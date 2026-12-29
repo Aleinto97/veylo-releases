@@ -31,17 +31,27 @@ impl<S: Sample, T: Wide> Default for Work<S, T> {
 
 /// Where the lines of a block go once they are worked out.
 pub(super) trait End<T> {
-    /// `W` places of line `y` from `x` on, eight at a time: `of` works them out.
-    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]);
+    /// `W` places of line `y` from `x` on, `E` times eight at once: `of` works them out.
+    fn line<const W: usize, const E: usize>(
+        &mut self,
+        x: usize,
+        y: usize,
+        of: impl Fn(usize) -> [[T; 8]; E],
+    );
 }
 /// They are kept, for the block is mixed with another one, or weighed.
 pub(super) struct Keep<'a, T>(pub &'a mut Made<T>);
 impl<T: Wide> End<T> for Keep<'_, T> {
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
+    fn line<const W: usize, const E: usize>(
+        &mut self,
+        x: usize,
+        y: usize,
+        of: impl Fn(usize) -> [[T; 8]; E],
+    ) {
         let line = self.0[y & 63].get_mut(x..);
         if let Some(line) = line.and_then(|line| line.first_chunk_mut::<W>()) {
-            for (i, out) in line.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            for (i, out) in tiles_mut::<T, W, E>(line).iter_mut().enumerate() {
                 *out = of(i);
             }
         }
@@ -63,19 +73,30 @@ impl<S: Sample> To<'_, S> {
         (1 << self.depth) - 1
     }
     /// By how much a block on its way is divided (as a power of two).
+    #[inline(always)]
     fn down(&self) -> u32 {
-        14u32.saturating_sub(self.depth).max(2)
+        match S::SMALL {
+            true => 6,
+            false => 14u32.saturating_sub(self.depth).max(2),
+        }
     }
 }
 /// A block alone goes to the picture at once.
 pub(super) struct Put<'a, S>(pub To<'a, S>);
 impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
+    fn line<const W: usize, const E: usize>(
+        &mut self,
+        x: usize,
+        y: usize,
+        of: impl Fn(usize) -> [[T; 8]; E],
+    ) {
         let (down, top) = (self.0.down(), self.0.top());
         if let Some(line) = self.0.at::<W>(x, y) {
-            for (i, out) in line.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                *out = T::settle(of(i), [T::default(); 8], down, top);
+            for (i, out) in tiles_mut::<S, W, E>(line).iter_mut().enumerate() {
+                for (out, v) in out.iter_mut().zip(of(i)) {
+                    *out = T::settle(v, [T::default(); 8], down, top);
+                }
             }
         }
     }
@@ -84,24 +105,38 @@ impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
 pub(super) struct Mix<'a, S, T>(pub To<'a, S>, pub &'a Made<T>);
 impl<S: Sample, T: Wide> End<T> for Mix<'_, S, T> {
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
+    fn line<const W: usize, const E: usize>(
+        &mut self,
+        x: usize,
+        y: usize,
+        of: impl Fn(usize) -> [[T; 8]; E],
+    ) {
         let (down, top) = (self.0.down() + 1, self.0.top());
         let other = self.1[y & 63]
             .get(x..)
             .and_then(|line| line.first_chunk::<W>());
         if let (Some(line), Some(other)) = (self.0.at::<W>(x, y), other) {
-            let lines = line.as_chunks_mut::<8>().0.iter_mut();
-            for (i, (out, other)) in lines.zip(other.as_chunks::<8>().0).enumerate() {
-                *out = T::settle(of(i), *other, down, top);
+            let lines = tiles_mut::<S, W, E>(line).iter_mut();
+            let others = other.as_chunks::<8>().0.as_chunks::<E>().0;
+            for (i, (out, other)) in lines.zip(others).enumerate() {
+                for ((out, v), other) in out.iter_mut().zip(of(i)).zip(other) {
+                    *out = T::settle(v, *other, down, top);
+                }
             }
         }
     }
 }
 
-/// Eight numbers of a line of them.
+/// `E` times eight numbers of a line of them.
 #[inline(always)]
-fn eight<S, const L: usize>(line: &[S; L], at: usize) -> &[S; 8] {
-    line[at..at + 8].first_chunk().expect("as many")
+fn tiles<S, const L: usize, const E: usize>(line: &[S; L], at: usize) -> &[[S; 8]; E] {
+    let eights = line[at..at + 8 * E].as_chunks::<8>().0;
+    eights.first_chunk().expect("as many")
+}
+/// All of a line, `E` times eight at a time.
+#[inline(always)]
+fn tiles_mut<S, const W: usize, const E: usize>(line: &mut [S; W]) -> &mut [[[S; 8]; E]] {
+    line.as_chunks_mut::<8>().0.as_chunks_mut::<E>().0
 }
 
 /// Where a block is taken from.
@@ -123,26 +158,26 @@ impl<S: Sample, N> From<'_, S, N> {
         while x < self.wide {
             let left = self.wide - x;
             macro_rules! strip {
-                ($w:literal) => {{
+                ($w:literal, $e:literal) => {{
                     if self.c == 0 {
-                        self.strip::<T, 8, $w, { $w + 7 }>(x, &LUMA, work, &mut end);
+                        self.strip::<T, 8, $w, { $w + 7 }, $e>(x, &LUMA, work, &mut end);
                     } else {
-                        self.strip::<T, 4, $w, { $w + 3 }>(x, &CHROMA, work, &mut end);
+                        self.strip::<T, 4, $w, { $w + 3 }, $e>(x, &CHROMA, work, &mut end);
                     }
                     x += $w;
                 }};
             }
             match left {
-                64.. => strip!(64),
-                32.. => strip!(32),
-                9.. => strip!(16),
-                _ => strip!(8),
+                64.. => strip!(64, 2),
+                32.. => strip!(32, 2),
+                9.. => strip!(16, 2),
+                _ => strip!(8, 1),
             }
         }
     }
-    /// `W` samples wide, for which `L` are read.
+    /// `W` samples wide, for which `L` are read, and `E` times eight worked out at once.
     #[inline(never)]
-    fn strip<T: Wide, const TAPS: usize, const W: usize, const L: usize>(
+    fn strip<T: Wide, const TAPS: usize, const W: usize, const L: usize, const E: usize>(
         &self,
         x: usize,
         weights: &[[i16; TAPS]],
@@ -163,24 +198,27 @@ impl<S: Sample, N> From<'_, S, N> {
                 let up = 14u32.saturating_sub(self.depth).max(2);
                 let mut y = 0;
                 frame.lines::<W>(c, at, high, own).each::<W>(|line| {
-                    end.line::<W>(x, y, |i| eight(line, i * 8).map(|v| T::of(v.get() << up)));
+                    end.line::<W, E>(x, y, |i| {
+                        let from: &[[S; 8]; E] = tiles(line, i * 8 * E);
+                        from.map(|v| v.map(|v| T::of(v.get() << up)))
+                    });
                     y += 1;
                 });
             }
             (_, 0) => {
-                let by = &weights[dx];
+                let by = T::weights::<S, TAPS>(&weights[dx]);
                 let mut y = 0;
                 let lines = frame.lines::<L>(c, (at.0 - ahead, at.1), high, own);
                 lines.each::<L>(|line| {
-                    end.line::<W>(x, y, |i| {
-                        let from = std::array::from_fn(|k| eight(line, i * 8 + k));
-                        T::weigh_samples::<S, TAPS>(from, by, down)
+                    end.line::<W, E>(x, y, |i| {
+                        let from = std::array::from_fn(|k| tiles(line, i * 8 * E + k));
+                        T::weigh_samples::<S, TAPS, E>(from, &by, down)
                     });
                     y += 1;
                 });
             }
             (0, _) => {
-                let by = &weights[dy];
+                let by = T::weights::<S, TAPS>(&weights[dy]);
                 let lines = frame.lines::<W>(c, (at.0, at.1 - ahead), high + more, own);
                 let none = [S::default(); W];
                 let mut window = [&none; TAPS];
@@ -190,18 +228,15 @@ impl<S: Sample, N> From<'_, S, N> {
                     window[TAPS - 1] = line;
                     there += 1;
                     if there >= TAPS {
-                        end.line::<W>(x, there - TAPS, |i| {
-                            T::weigh_samples::<S, TAPS>(
-                                window.map(|line| eight(line, i * 8)),
-                                by,
-                                down,
-                            )
+                        end.line::<W, E>(x, there - TAPS, |i| {
+                            let from = window.map(|line| tiles(line, i * 8 * E));
+                            T::weigh_samples::<S, TAPS, E>(from, &by, down)
                         });
                     }
                 });
             }
             _ => {
-                let by = &weights[dx];
+                let by = T::weights::<S, TAPS>(&weights[dx]);
                 let (half, _) = half.as_chunks_mut::<W>();
                 let half = &mut half[..high + more];
                 let corner = (at.0 - ahead, at.1 - ahead);
@@ -211,16 +246,16 @@ impl<S: Sample, N> From<'_, S, N> {
                     let Some(half) = rows.next() else {
                         return;
                     };
-                    for (i, out) in half.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                        let from = std::array::from_fn(|k| eight(line, i * 8 + k));
-                        *out = T::weigh_samples::<S, TAPS>(from, by, down);
+                    for (i, out) in tiles_mut::<T, W, E>(half).iter_mut().enumerate() {
+                        let from = std::array::from_fn(|k| tiles(line, i * 8 * E + k));
+                        *out = T::weigh_samples::<S, TAPS, E>(from, &by, down);
                     }
                 });
-                let by = &weights[dy];
+                let by = T::again::<TAPS>(&weights[dy]);
                 for (y, lines) in half.array_windows::<TAPS>().enumerate() {
-                    end.line::<W>(x, y, |i| {
-                        let from = std::array::from_fn(|k| eight(&lines[k], i * 8));
-                        T::weigh_again::<TAPS>(from, by)
+                    end.line::<W, E>(x, y, |i| {
+                        let from = std::array::from_fn(|k| tiles(&lines[k], i * 8 * E));
+                        T::weigh_again::<TAPS, E>(from, &by)
                     });
                 }
             }

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::lanes::{moved, moved_bytes, I16x8};
+use super::lanes::{moved, moved_bytes, I16x8, Pair, Times};
 
 /// A sample: one byte, or two where a picture has more than 8 bits.
 pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
@@ -22,11 +22,22 @@ pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
     /// Moves each sample of `v` by how it lies to the two others in its place, and writes it to `out`
     /// ([`moved`]): all of them as long as `out`, and `by` is for less than both up to more than both.
     fn lift(out: &mut [Self], v: &[Self], others: [&[Self]; 2], by: [i16; 4], top: i32);
-    /// Eight sums of `N` samples, each times its weight, divided by `2^down`. The weights take
-    /// turns, as those of any filter between two samples do: the two in the middle are not below
+    /// What samples are weighed with ([`Self::weigh`]), as the processor wants it: made once for all
+    /// the lines of a block.
+    type Weights<const N: usize>: Copy;
+    fn weights<const N: usize>(by: &[i16; N]) -> Self::Weights<N>;
+    /// `E` times eight sums of `N` samples, each times its weight, divided by `2^down`. The weights
+    /// take turns, as those of any filter between two samples do: the two in the middle are not below
     /// zero, those beside them not above it, and so on. (15 bits of a sample count, and with one
     /// byte `down` is nothing.)
-    fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], down: u32) -> I16x8;
+    fn weigh<const N: usize, const E: usize>(
+        from: [&[[Self; 8]; E]; N],
+        by: &Self::Weights<N>,
+        down: u32,
+    ) -> [I16x8; E];
+    /// Sums on their way, divided by `2^down` and rounded, as samples of up to `top`. (For those of
+    /// one byte `down` is 6 or 7.)
+    fn settled(v: I16x8, down: u32, top: i32) -> [Self; 8];
 }
 impl Sample for u8 {
     const SMALL: bool = true;
@@ -55,19 +66,48 @@ impl Sample for u8 {
         let by = by.map(|by| by as i8);
         in_steps::<Self, 16>(out, v, others, |v, a, b| moved_bytes(v, [a, b], by));
     }
+    type Weights<const N: usize> = [Times; N];
     #[inline(always)]
-    fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], _: u32) -> I16x8 {
+    fn weights<const N: usize>(by: &[i16; N]) -> [Times; N] {
+        by.map(|by| Times::of(by.unsigned_abs() as u8))
+    }
+    #[inline(always)]
+    fn weigh<const N: usize, const E: usize>(
+        from: [&[[Self; 8]; E]; N],
+        by: &[Times; N],
+        _: u32,
+    ) -> [I16x8; E] {
         // (16 bits hold any such sum.)
-        let mut sum = I16x8::all(0);
+        let mut sums = [I16x8::all(0); E];
         for k in 0..N {
-            let by = by[k].unsigned_abs() as u8;
-            sum = if (k % 2 == 1) == (k < N / 2) {
-                sum.add_bytes(*from[k], by)
-            } else {
-                sum.sub_bytes(*from[k], by)
-            };
+            let (more, by) = ((k % 2 == 1) == (k < N / 2), by[k]);
+            if E == 2 {
+                let mut both = [0; 16];
+                both[..8].copy_from_slice(&from[k][0]);
+                both[8..].copy_from_slice(&from[k][1]);
+                let old = [sums[0], sums[1]];
+                let new = match more {
+                    true => I16x8::add_bytes_twice(old, both, by),
+                    false => I16x8::sub_bytes_twice(old, both, by),
+                };
+                (sums[0], sums[1]) = (new[0], new[1]);
+                continue;
+            }
+            for (sum, from) in sums.iter_mut().zip(from[k]) {
+                *sum = match more {
+                    true => sum.add_bytes(*from, by),
+                    false => sum.sub_bytes(*from, by),
+                };
+            }
         }
-        sum
+        sums
+    }
+    #[inline(always)]
+    fn settled(v: I16x8, down: u32, _: i32) -> [Self; 8] {
+        match down {
+            6 => v.rounded_bytes::<6>(),
+            _ => v.rounded_bytes::<7>(),
+        }
     }
 }
 impl Sample for u16 {
@@ -113,9 +153,23 @@ impl Sample for u16 {
             Self::of_lanes(moved(Self::lanes(&v), others, by, top as i16))
         });
     }
+    type Weights<const N: usize> = Pairs<N>;
     #[inline(always)]
-    fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], down: u32) -> I16x8 {
-        weigh_lanes(from.map(Self::lanes), by, down)
+    fn weights<const N: usize>(by: &[i16; N]) -> Pairs<N> {
+        Pairs::of(by)
+    }
+    #[inline(always)]
+    fn weigh<const N: usize, const E: usize>(
+        from: [&[[Self; 8]; E]; N],
+        by: &Pairs<N>,
+        down: u32,
+    ) -> [I16x8; E] {
+        std::array::from_fn(|i| by.weigh(from.map(|line| Self::lanes(&line[i])), down))
+    }
+    #[inline(always)]
+    fn settled(v: I16x8, down: u32, top: i32) -> [Self; 8] {
+        let v = v.rounded(down);
+        Self::of_lanes(v.within(I16x8::all(0), I16x8::all(top as i16)))
     }
 }
 /// `L` samples of three lines after the other become as many of `out`; the last ones with what is
@@ -146,15 +200,29 @@ fn in_steps<S: Sample, const L: usize>(
         }
     }
 }
-/// Eight sums of `N` numbers (an even number of them), each times its weight, divided by `2^down`.
-#[inline(always)]
-pub(super) fn weigh_lanes<const N: usize>(from: [I16x8; N], by: &[i16; N], down: u32) -> I16x8 {
-    let mut sums = from[0].products(from[1], [by[0], by[1]]);
-    for k in (2..N).step_by(2) {
-        sums = from[k].more_products(from[k + 1], [by[k], by[k + 1]], sums);
+/// Weights of `N` numbers, two by two: an even number of them, up to eight.
+#[derive(Clone, Copy)]
+pub(super) struct Pairs<const N: usize>([Pair; 4]);
+impl<const N: usize> Pairs<N> {
+    #[inline(always)]
+    pub fn of(by: &[i16; N]) -> Self {
+        Self(std::array::from_fn(|i| {
+            Pair::of(match i * 2 < N {
+                true => [by[i * 2], by[i * 2 + 1]],
+                false => [0; 2],
+            })
+        }))
     }
-    let [low, high] = sums.map(|sum| sum.down(down));
-    low.narrow(high)
+    /// Eight sums of `N` numbers, each times its weight, divided by `2^down`.
+    #[inline(always)]
+    pub fn weigh(&self, from: [I16x8; N], down: u32) -> I16x8 {
+        let mut sums = from[0].products(from[1], self.0[0]);
+        for k in (2..N).step_by(2) {
+            sums = from[k].more_products(from[k + 1], self.0[k / 2], sums);
+        }
+        let [low, high] = sums.map(|sum| sum.down(down));
+        low.narrow(high)
+    }
 }
 
 /// How large a picture is, and how it is kept.
