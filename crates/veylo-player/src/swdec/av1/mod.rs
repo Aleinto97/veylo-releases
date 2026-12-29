@@ -45,7 +45,7 @@ use super::threads::{Room, Workers};
 use crate::bitstream::av1::*;
 use crate::bitstream::{self, PictureColor, StreamLight};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
-use picture::{make, shape_of, Own, Plan, Reference};
+use picture::{shape_of, Own, Plan, Reference};
 use told::Told;
 
 /// The largest picture in samples: as large as those of films made to be looked around in, or as any
@@ -146,6 +146,9 @@ pub struct Av1Decoder {
     number: u32,
     /// A key picture went in since the beginning or the last jump.
     begun: bool,
+    /// The last packet, if it was passed over on the way to the place that was asked for: should there
+    /// be no more, its picture is the last there is to show.
+    passed: Option<Packet>,
     reel: Reel,
     track: VideoTrackInfo,
 }
@@ -178,6 +181,7 @@ impl Av1Decoder {
             ahead: ahead(track.fps, threads),
             number: 0,
             begun: false,
+            passed: None,
             reel: Reel::default(),
             track: track.clone(),
         })
@@ -193,9 +197,14 @@ impl Av1Decoder {
                 .is_some_and(|seq| temporal_unit_is_disposable(seq, &packet.data))
     }
     fn read(&mut self, packet: &Packet) -> Result<()> {
+        self.passed = None;
         if self.passes(packet) {
+            self.passed = Some(packet.clone());
             return Ok(());
         }
+        self.make(packet)
+    }
+    fn make(&mut self, packet: &Packet) -> Result<()> {
         self.begun |= packet.is_keyframe;
         if std::mem::take(&mut self.config_waits) {
             let config = std::mem::take(&mut self.config);
@@ -407,7 +416,7 @@ impl Av1Decoder {
         self.workers.give(Box::new(move |room: &mut Room| {
             let promise = Promise(&*own, &plan.told, depth);
             let made = catch_unwind(AssertUnwindSafe(|| {
-                make::<S>(&own, &plan, room.of::<Own<S>>(), &shelf, &stop)
+                picture::make::<S>(&own, &plan, room.of::<Own<S>>(), &shelf, &stop)
             }));
             match made {
                 Ok(true) => {}
@@ -457,6 +466,7 @@ impl Av1Decoder {
         self.pending = None;
         self.slots = Default::default();
         self.begun = false;
+        self.passed = None;
         self.reel.clear();
     }
 }
@@ -472,6 +482,9 @@ impl VideoDecoder for Av1Decoder {
         Ok(self.reel.ready(self.ahead))
     }
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        if let Some(last) = self.passed.take() {
+            self.make(&last)?;
+        }
         self.reel.end();
         Ok(self.reel.ready(0))
     }
