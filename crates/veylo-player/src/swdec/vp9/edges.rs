@@ -443,7 +443,8 @@ fn smooth<R: Limited, const K: usize>(
     let (p_old, q_old) = (*p, *q);
     if !some_flat || on.but(flat).any() {
         let rough = near.up_to(R::limits(with, kinds, 2));
-        [p[1], p[0], q[0], q[1]] = R::narrow([p[1], p[0], q[0], q[1]], on, on.but(rough), with.depth);
+        [p[1], p[0], q[0], q[1]] =
+            R::narrow([p[1], p[0], q[0], q[1]], on, on.but(rough), with.depth);
     }
     if !some_flat {
         return 2;

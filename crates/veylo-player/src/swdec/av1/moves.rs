@@ -118,7 +118,9 @@ pub(super) fn global(header: &Av1FrameHeader, from: i8, block: &Block) -> Far {
             let x = middle(block.column, WIDE[usize::from(block.size)]);
             let y = middle(block.row, HIGH[usize::from(block.size)]);
             let sum = |a: i32, b: i32, c: i32| {
-                a.wrapping_mul(x).wrapping_add(b.wrapping_mul(y)).wrapping_add(c)
+                a.wrapping_mul(x)
+                    .wrapping_add(b.wrapping_mul(y))
+                    .wrapping_add(c)
             };
             let across = sum(of[2] - (1 << 16), of[3], of[0]);
             let down = sum(of[4], of[5] - (1 << 16), of[1]);
@@ -198,11 +200,18 @@ impl Search<'_, '_> {
         let Some(line) = self.of.line(row, column, end) else {
             return;
         };
-        let least = if self.wide >= 16 { 4 } else { i32::from(up > 1) * 2 };
+        let least = if self.wide >= 16 {
+            4
+        } else {
+            i32::from(up > 1) * 2
+        };
         let mut i = 0;
         while let Some(other) = line.get(i) {
             let other = other.get();
-            let long = self.wide.min(i32::from(WIDE[usize::from(other.size)])).max(least);
+            let long = self
+                .wide
+                .min(i32::from(WIDE[usize::from(other.size)]))
+                .max(least);
             self.take(&other, long as u16 * 2);
             i += long as usize;
         }
@@ -218,11 +227,18 @@ impl Search<'_, '_> {
         let Some((all, apart, end)) = self.of.column(row, column, end) else {
             return;
         };
-        let least = if self.high >= 16 { 4 } else { i32::from(left > 1) * 2 };
+        let least = if self.high >= 16 {
+            4
+        } else {
+            i32::from(left > 1) * 2
+        };
         let mut i = 0;
         while i < end {
             let other = all[i * apart].get();
-            let long = self.high.min(i32::from(HIGH[usize::from(other.size)])).max(least);
+            let long = self
+                .high
+                .min(i32::from(HIGH[usize::from(other.size)]))
+                .max(least);
             self.take(&other, long as u16 * 2);
             i += long as usize;
         }
@@ -253,7 +269,9 @@ impl Search<'_, '_> {
             }
             let mut far = other.far;
             if other.mode == GLOBAL_GLOBAL {
-                for ((far, turned), global) in far.iter_mut().zip(self.turned).zip(self.found.global) {
+                for ((far, turned), global) in
+                    far.iter_mut().zip(self.turned).zip(self.found.global)
+                {
                     if turned {
                         *far = global;
                     }
@@ -309,13 +327,7 @@ impl Search<'_, '_> {
     }
     /// (7.10.2.6.) `to`: how far the pictures are that this block is taken from.
     #[inline(always)]
-    fn one_before(
-        &mut self,
-        down: i32,
-        across: i32,
-        to: [i32; 2],
-        last: &mut ((Far, u8), usize),
-    ) {
+    fn one_before(&mut self, down: i32, across: i32, to: [i32; 2], last: &mut ((Far, u8), usize)) {
         let (row, column) = ((self.row + down) | 1, (self.column + across) | 1);
         if !self.of.inside(row, column) {
             return;
@@ -349,7 +361,10 @@ impl Search<'_, '_> {
         let end = self.wide.min(self.of.columns as i32 - self.column).min(16);
         let end = end.min(self.high.min(self.of.rows as i32 - self.row).min(16));
         // Of either picture: those of the same, and those of others.
-        let (mut same, mut others) = ([List::default(), List::default()], [List::default(), List::default()]);
+        let (mut same, mut others) = (
+            [List::default(), List::default()],
+            [List::default(), List::default()],
+        );
         for above in [true, false] {
             let mut i = 0;
             while i < end && self.found.many < 2 {
@@ -476,7 +491,9 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
         true => global(header, b.refs[i], b),
         false => [0; 2],
     };
-    let turned = b.refs.map(|r| header.gm_type[r.max(0) as usize & 7] > TRANSLATION);
+    let turned = b
+        .refs
+        .map(|r| header.gm_type[r.max(0) as usize & 7] > TRANSLATION);
     let mut search = Search {
         of,
         b,
@@ -555,14 +572,20 @@ pub(super) fn candidates(of: &Reading, b: &Block) -> Candidates {
     let limits = |at: i32, long: i32, all: usize| {
         let border = 128 + long * 32;
         let short = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        [short(-at * 32 - border), short((all as i32 - long - at) * 32 + border)]
+        [
+            short(-at * 32 - border),
+            short((all as i32 - long - at) * 32 + border),
+        ]
     };
     let (down, across) = (limits(row, high, of.rows), limits(column, wide, of.columns));
     let turns = |a: i16, b: i16| I16x8::of([a, b, a, b, a, b, a, b]);
     let (least, most) = (turns(down[0], across[0]), turns(down[1], across[1]));
     for two in found.far.as_chunks_mut::<2>().0 {
         let [[[a, b], [c, d]], [[e, f], [g, h]]] = *two;
-        let [a, b, c, d, e, f, g, h] = I16x8::of([a, b, c, d, e, f, g, h]).max(least).min(most).get();
+        let [a, b, c, d, e, f, g, h] = I16x8::of([a, b, c, d, e, f, g, h])
+            .max(least)
+            .min(most)
+            .get();
         *two = [[[a, b], [c, d]], [[e, f], [g, h]]];
     }
     (found.new, found.near) = match close {

@@ -1,11 +1,11 @@
 //! Small clips whose pictures are known (`clips/make.sh`), whole and damaged; and films that are named
 //! from outside (`VEYLO_AV1`), of which none is kept here.
 
-use super::told::{self, Others, Told};
-use crate::swdec::bands::Sample;
 use super::making::GIVEN_UP;
+use super::told::{self, Others, Told};
 use super::*;
 use crate::robust::Rng;
+use crate::swdec::bands::Sample;
 use crate::{demux, Demuxer, TrackKind};
 
 /// A clip, how many pictures it has, and the sum of them all by ffmpeg.
@@ -186,7 +186,12 @@ fn damage_does_no_harm() {
             count += decoder.flush().map_or(0, |frames| frames.len());
             assert!(count <= packets.len(), "{} {seed}: {count}", clip.0);
             drop(decoder);
-            assert_eq!(GIVEN_UP.load(Ordering::Relaxed), before, "{} {seed}", clip.0);
+            assert_eq!(
+                GIVEN_UP.load(Ordering::Relaxed),
+                before,
+                "{} {seed}",
+                clip.0
+            );
         }
     }
 }
@@ -244,7 +249,10 @@ fn tiles_end_with_their_bits() {
                 let group = Av1TileGroup::parse(data, &now.header).unwrap();
                 let first = now.data.len();
                 now.data.extend_from_slice(data);
-                let places = group.tiles.iter().map(|t| first + t.offset..first + t.offset + t.size);
+                let places = group
+                    .tiles
+                    .iter()
+                    .map(|t| first + t.offset..first + t.offset + t.size);
                 now.tiles.extend(places);
                 if !group.is_last(&now.header) {
                     continue;
@@ -256,17 +264,28 @@ fn tiles_end_with_their_bits() {
                 } = pending.take().unwrap();
                 let sequence = Arc::new(parser.seq.clone().unwrap());
                 let told = Arc::new(Told::new(&header));
-                let from = header.ref_frame_idx.map(|slot| slots[usize::from(slot)].clone());
-                let from = if header.is_intra() { Default::default() } else { from };
+                let from = header
+                    .ref_frame_idx
+                    .map(|slot| slots[usize::from(slot)].clone());
+                let from = if header.is_intra() {
+                    Default::default()
+                } else {
+                    from
+                };
                 let others = Others {
                     told: from.each_ref().map(|from| Some(&*from.as_ref()?.0)),
-                    sizes: from.each_ref().map(|from| from.as_ref().map_or([1; 2], |f| f.1)),
+                    sizes: from
+                        .each_ref()
+                        .map(|from| from.as_ref().map_or([1; 2], |f| f.1)),
                 };
                 let each: Vec<&[u8]> = places.iter().map(|t| &data[t.clone()]).collect();
                 let (mut columns, mut odds) = (Vec::new(), None);
                 let rules = told::begin(&header, &sequence, &others, &mut columns, &mut odds);
                 let each = each.into_iter().chain(std::iter::repeat(&[][..]));
-                columns.iter_mut().zip(each).for_each(|(tile, data)| tile.read(&rules, data));
+                columns
+                    .iter_mut()
+                    .zip(each)
+                    .for_each(|(tile, data)| tile.read(&rules, data));
                 told::end(&rules, &columns, &odds.unwrap(), &told);
                 tiles += columns.len();
                 wrong += columns.iter().filter(|c| !c.whole || !c.ended).count();
@@ -312,7 +331,8 @@ fn as_they_are(film: &str, out: &mut impl std::io::Write) {
         for (c, y) in (0..shape.planes).flat_map(|c| (0..shape.high(c)).map(move |y| (c, y))) {
             for v in frame.line(c, y) {
                 let bytes = (v.get() as u16).to_le_bytes();
-                out.write_all(&bytes[..if S::SMALL { 1 } else { 2 }]).unwrap();
+                out.write_all(&bytes[..if S::SMALL { 1 } else { 2 }])
+                    .unwrap();
             }
         }
     }

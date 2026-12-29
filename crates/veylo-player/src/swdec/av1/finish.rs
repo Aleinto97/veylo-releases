@@ -119,7 +119,8 @@ impl<S: Rung> Finish<S> {
         let header = &rules.header;
         self.columns = rules.columns / 2;
         self.some.clear();
-        self.some.resize(self.columns.div_ceil(8) * (rules.rows / 2), 0);
+        self.some
+            .resize(self.columns.div_ceil(8) * (rules.rows / 2), 0);
         let columns = rules.columns.div_ceil(16);
         self.ringing.clear();
         self.ringing.resize(columns * rules.rows.div_ceil(16), -1);
@@ -143,8 +144,14 @@ impl<S: Rung> Finish<S> {
             // (Three stands for four.)
             let beside = |v: u8| i32::from(v) + i32::from(v == 3);
             [
-                [i32::from(cdef.y_pri_strength[i]), beside(cdef.y_sec_strength[i])],
-                [i32::from(cdef.uv_pri_strength[i]), beside(cdef.uv_sec_strength[i])],
+                [
+                    i32::from(cdef.y_pri_strength[i]),
+                    beside(cdef.y_sec_strength[i]),
+                ],
+                [
+                    i32::from(cdef.uv_pri_strength[i]),
+                    beside(cdef.uv_sec_strength[i]),
+                ],
             ]
         });
         for c in 0..3 {
@@ -156,7 +163,11 @@ impl<S: Rung> Finish<S> {
             self.units[c].clear();
             self.units[c].resize(if some { wide * high } else { 0 }, Restored::Not);
         }
-        for unit in said.iter().flat_map(|tile| &tile.parts).flat_map(|part| &part.units) {
+        for unit in said
+            .iter()
+            .flat_map(|tile| &tile.parts)
+            .flat_map(|part| &part.units)
+        {
             let c = usize::from(unit.plane);
             let at = usize::from(unit.row) * self.units_wide[c] + usize::from(unit.column);
             if let Some(place) = self.units[c].get_mut(at) {
@@ -338,7 +349,7 @@ impl<S: Rung> Finish<S> {
             }
             let unit = self.unit[c];
             let units_high = self.units[c].len() / self.units_wide[c];
-            let row = ((from + LAG) / 64 * 64 >> down) / unit;
+            let row = (((from + LAG) / 64 * 64) >> down) / unit;
             let units = &self.units[c][row.min(units_high - 1) * self.units_wide[c]..];
             let units = &units[..self.units_wide[c]];
             for (i, how) in units.iter().enumerate() {
@@ -444,8 +455,16 @@ impl<S: Rung> Finish<S> {
                 } else {
                     // Of luma the strength goes by how clear the direction is, too.
                     let clearer = clear >> 6;
-                    let more = if clearer > 0 { clearer.ilog2().min(12) as i32 } else { 0 };
-                    along = if clear > 0 { (along * (4 + more) + 8) >> 4 } else { 0 };
+                    let more = if clearer > 0 {
+                        clearer.ilog2().min(12) as i32
+                    } else {
+                        0
+                    };
+                    along = if clear > 0 {
+                        (along * (4 + more) + 8) >> 4
+                    } else {
+                        0
+                    };
                     if along == 0 && beside == 0 {
                         continue;
                     }

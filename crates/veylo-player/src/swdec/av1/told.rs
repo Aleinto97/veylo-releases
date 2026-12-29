@@ -96,12 +96,11 @@ pub(super) fn begin(
     };
     let (across, down) = (ranges(&info.mi_col_starts), ranges(&info.mi_row_starts));
     columns.resize_with(across.len() * down.len(), Column::default);
-    let places = down.iter().flat_map(|rows| across.iter().map(move |columns| (rows, columns)));
+    let places = down
+        .iter()
+        .flat_map(|rows| across.iter().map(move |columns| (rows, columns)));
     for (column, (rows, wide)) in columns.iter_mut().zip(places) {
-        let kinds = (
-            sequence.use_128x128_superblock,
-            header.segmentation.enabled,
-        );
+        let kinds = (sequence.use_128x128_superblock, header.segmentation.enabled);
         column.begin(rows.clone(), wide.clone(), kinds, odds);
     }
     Rules::new(
@@ -117,7 +116,9 @@ pub(super) fn end(rules: &Rules, columns: &[Column], odds: &Odds, told: &Told) {
     let header = &rules.header;
     let last = columns.get(header.tile_info.context_update_tile_id as usize);
     let last = last.filter(|_| !header.disable_frame_end_update_cdf);
-    let odds = last.and_then(|column| column.odds.as_deref()).unwrap_or(odds);
+    let odds = last
+        .and_then(|column| column.odds.as_deref())
+        .unwrap_or(odds);
     let _ = told.odds.set(Arc::new(odds.clone()));
     let _ = told.segments.set(match &header.segmentation {
         of if !of.enabled => None,

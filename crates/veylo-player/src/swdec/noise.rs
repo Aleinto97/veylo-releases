@@ -155,7 +155,11 @@ impl Noise {
             down: u32::from(of.grain_scaling_minus_8) + 8,
             overlaps: of.overlap_flag,
             range: match of.clip_to_restricted_range {
-                true => [16 << up, 235 << up, if same { 235 << up } else { 240 << up }],
+                true => [
+                    16 << up,
+                    235 << up,
+                    if same { 235 << up } else { 240 << up },
+                ],
                 false => [0, (1 << depth) - 1, (1 << depth) - 1],
             },
             depth,

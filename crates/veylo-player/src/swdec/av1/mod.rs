@@ -255,8 +255,11 @@ impl Av1Decoder {
                     return Ok(None);
                 }
                 self.pending = None;
-                let header =
-                    (self.parser).parse_frame_header(obu.payload, obu.temporal_id, obu.spatial_id)?;
+                let header = (self.parser).parse_frame_header(
+                    obu.payload,
+                    obu.temporal_id,
+                    obu.spatial_id,
+                )?;
                 if header.show_existing_frame {
                     return self.again(&header).map(Some);
                 }
@@ -281,12 +284,16 @@ impl Av1Decoder {
             return Err(decode_error("AV1: tiles without a picture"));
         };
         let group = Av1TileGroup::parse(data, &pending.header);
-        let last = group.as_ref().map_or(true, |group| group.is_last(&pending.header));
+        let last = group
+            .as_ref()
+            .map_or(true, |group| group.is_last(&pending.header));
         if let Ok(group) = &group {
             let first = pending.data.len();
             pending.tiles.resize(group.tg_start as usize, 0..0);
             for tile in &group.tiles {
-                pending.tiles.push(first + tile.offset..first + tile.offset + tile.size);
+                pending
+                    .tiles
+                    .push(first + tile.offset..first + tile.offset + tile.size);
             }
             pending.data.extend_from_slice(data);
         }
@@ -413,7 +420,8 @@ impl Av1Decoder {
     }
     /// How a picture is to be shown.
     fn looks(&self, header: &Av1FrameHeader, size: [u32; 2]) -> Result<Looks> {
-        let sequence = (self.parser.seq.as_ref()).ok_or_else(|| decode_error("AV1: no sequence"))?;
+        let sequence =
+            (self.parser.seq.as_ref()).ok_or_else(|| decode_error("AV1: no sequence"))?;
         let color = &sequence.color;
         let depth = u32::from(color.bit_depth);
         let halved = [color.subsampling_x, color.subsampling_y].map(u32::from);

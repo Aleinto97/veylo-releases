@@ -1482,7 +1482,8 @@ mod plain {
             std::array::from_fn(|i| {
                 let i = from + i;
                 let each = rows.iter().zip(by[i]);
-                each.map(|(row, by)| i32::from(row[i]) * i32::from(*by)).sum()
+                each.map(|(row, by)| i32::from(row[i]) * i32::from(*by))
+                    .sum()
             })
         })
     }
@@ -1494,7 +1495,7 @@ mod plain {
         least: &[u16; 8],
     ) -> ([u16; 8], I16x8) {
         let one = |i: usize| {
-            let part = u32::from(range >> 8) * u32::from(odds[i] >> 6) >> 1;
+            let part = (u32::from(range >> 8) * u32::from(odds[i] >> 6)) >> 1;
             part as u16 + least[i]
         };
         let parts = std::array::from_fn(one);
@@ -1968,10 +1969,16 @@ mod tests {
             assert_eq!((parts, above.get()), (own, which));
             assert_eq!(first_chosen(above), plain::first_chosen(which));
             let rate = 4 + u32::from(a[1] % 4);
-            assert_eq!(followed(&odds, above, rate), plain::followed(&odds, which, rate));
+            assert_eq!(
+                followed(&odds, above, rate),
+                plain::followed(&odds, which, rate)
+            );
             let four = odds.first_chunk().expect("four");
             let up = usize::from(a[0] % 4);
-            assert_eq!(four_followed(four, up, rate), plain::four_followed(four, up, rate));
+            assert_eq!(
+                four_followed(four, up, rate),
+                plain::four_followed(four, up, rate)
+            );
             // (Weights of a warp's filters, of which no sum of bytes is too large.)
             const OWN: [[i8; 8]; 4] = [
                 [-2, 8, -21, 79, 79, -21, 8, -2],
@@ -1984,7 +1991,10 @@ mod tests {
             let deep: [i16; 16] = std::array::from_fn(|i| (rng.next() as i16) >> (i % 3));
             let four = |v: [I32x4; 2]| v[0].narrow_rounded::<9>(v[1]).get();
             let plainly = |v: [[i32; 4]; 2]| plain::narrow_rounded::<9>(v[0], v[1]);
-            assert_eq!(four(I16x8::own_sums(&deep, by)), plainly(plain::own_sums_16(&deep, by)));
+            assert_eq!(
+                four(I16x8::own_sums(&deep, by)),
+                plainly(plain::own_sums_16(&deep, by))
+            );
             let rows: [[i16; 8]; 8] =
                 std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as i16));
             assert_eq!(
@@ -1992,17 +2002,26 @@ mod tests {
                 plainly(plain::own_sums_down(rows, by))
             );
             let small = right.map(|v| v.map(|v| v >> 5));
-            assert_eq!(I16x8::moved_up(small.map(I16x8::of)), plain::moved_up(small));
+            assert_eq!(
+                I16x8::moved_up(small.map(I16x8::of)),
+                plain::moved_up(small)
+            );
             let row: [u8; 24] = std::array::from_fn(|i| if i < 16 { a[i] } else { b[i - 16] });
             for k in 0..8 {
                 let one = [Tap::of(64)];
                 let from: [u8; 16] = std::array::from_fn(|i| row[k + i]);
                 let right = plain::sums([from], [64]);
-                assert_eq!(Weighed::sums([Weighed::places(&row)[k]], &one).map(I16x8::get), right);
+                assert_eq!(
+                    Weighed::sums([Weighed::places(&row)[k]], &one).map(I16x8::get),
+                    right
+                );
                 let half = Weighed::sums_half([Weighed::places_half(&a)[k]], &one).get();
                 assert_eq!(half[..8 - k], right[0][..8 - k]);
             }
-            assert_eq!(sums[0].rounded_by::<2>().get(), plain::rounded_by::<2>(right[0]));
+            assert_eq!(
+                sums[0].rounded_by::<2>().get(),
+                plain::rounded_by::<2>(right[0])
+            );
             assert_eq!(U8x16::all(a[0]).get(), plain::all_8(a[0]));
             assert_eq!(U8x16::of(a).wide().map(I16x8::get), plain::wide(a));
             let sums = U8x16::of(a).wide_sums(U8x16::of(b)).map(I16x8::get);

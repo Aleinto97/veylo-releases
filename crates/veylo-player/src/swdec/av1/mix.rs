@@ -151,13 +151,25 @@ fn strip<
     let from = (made, apart, high);
     match by {
         Strip::Half => {
-            go!(found, S::BEST[1], mean_usual / mean_best::<S, W, E, HALF>(from, to))
+            go!(
+                found,
+                S::BEST[1],
+                mean_usual / mean_best::<S, W, E, HALF>(from, to)
+            )
         }
         Strip::Weights(by) => {
-            go!(found, S::BEST[1], weighed_usual / weighed_best::<S, W, E, UP>(from, by, to))
+            go!(
+                found,
+                S::BEST[1],
+                weighed_usual / weighed_best::<S, W, E, UP>(from, by, to)
+            )
         }
         Strip::Mask(mask) => {
-            go!(found, S::BEST[1], masked_usual / masked_best::<S, W, E, PARTS>(from, mask, to))
+            go!(
+                found,
+                S::BEST[1],
+                masked_usual / masked_best::<S, W, E, PARTS>(from, mask, to)
+            )
         }
     }
 }
@@ -186,7 +198,11 @@ fn mean<S: Between, K: Kit, const W: usize, const E: usize, const BY: i32>(
     to: To<S>,
 ) {
     let top = to.2;
-    each_tile!(made, to, |_y, _i, a, b| S::settled::<K, E, BY>(kit, kit.sum(a, b), top));
+    each_tile!(made, to, |_y, _i, a, b| S::settled::<K, E, BY>(
+        kit,
+        kit.sum(a, b),
+        top
+    ));
 }
 #[inline(always)]
 fn weighed<S: Between, K: Kit, const W: usize, const E: usize, const UP: i32>(
@@ -210,7 +226,11 @@ fn masked<S: Between, K: Kit, const W: usize, const E: usize, const BY: i32>(
 ) {
     let (top, apart) = (to.2, made.1);
     each_tile!(made, to, |y, i, a, b| {
-        let by = mask[y * apart + i * 8 * E..][..8 * E].as_chunks().0.as_chunks().0;
+        let by = mask[y * apart + i * 8 * E..][..8 * E]
+            .as_chunks()
+            .0
+            .as_chunks()
+            .0;
         S::moved::<K, E>(kit, kit.mixed::<E, BY>(a, b, &by[0]), top)
     });
 }
@@ -274,7 +294,9 @@ pub(super) fn coarser(
     let lines = mask.chunks_exact(from << halved_down).take(high);
     for (out, lines) in out.chunks_exact_mut(to).zip(lines) {
         let one = lines[..2 * wide].as_chunks::<2>().0;
-        let other = lines[(from << halved_down) - from..][..2 * wide].as_chunks::<2>().0;
+        let other = lines[(from << halved_down) - from..][..2 * wide]
+            .as_chunks::<2>()
+            .0;
         for ((out, a), b) in out.iter_mut().zip(one).zip(other) {
             // (Of a single line twice: the same mean.)
             let sum = u16::from(a[0]) + u16::from(a[1]) + u16::from(b[0]) + u16::from(b[1]);
@@ -289,9 +311,9 @@ pub(super) fn own_share(mask: &mut Mask, mode: u8, [wide, high]: [usize; 2]) {
     const SHARES: [u8; 128] = [
         60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30, 29, 28,
         27, 26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12,
-        12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4,
-        4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5,
+        4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     ];
     let step = SIDE / wide.max(high);
     let mut each = [0; 32];
@@ -368,8 +390,18 @@ const WEDGES: [[(u8, usize, usize); 16]; 3] = {
     }
     [
         all([(LEVEL, 4, 2), (LEVEL, 4, 4), (LEVEL, 4, 6), (UPRIGHT, 4, 4)]),
-        all([(UPRIGHT, 2, 4), (UPRIGHT, 4, 4), (UPRIGHT, 6, 4), (LEVEL, 4, 4)]),
-        all([(LEVEL, 4, 2), (LEVEL, 4, 6), (UPRIGHT, 2, 4), (UPRIGHT, 6, 4)]),
+        all([
+            (UPRIGHT, 2, 4),
+            (UPRIGHT, 4, 4),
+            (UPRIGHT, 6, 4),
+            (LEVEL, 4, 4),
+        ]),
+        all([
+            (LEVEL, 4, 2),
+            (LEVEL, 4, 6),
+            (UPRIGHT, 2, 4),
+            (UPRIGHT, 6, 4),
+        ]),
     ]
 };
 /// Each way in a square of 64 x 64, its middle in the middle, of which every wedge is a part.
@@ -415,10 +447,13 @@ pub(super) fn wedge(mask: &mut Mask, size: u8, which: u8, other: bool) {
     };
     let (way, x, y) = WEDGES[shape][usize::from(which & 15)];
     let square = &squares()[usize::from(way)];
-    let (x, y) = (32 - (x * wide >> 3), 32 - (y * high >> 3));
+    let (x, y) = (32 - ((x * wide) >> 3), 32 - ((y * high) >> 3));
     // The side that has more of the first line and column is the first one.
     let first: u32 = square[y][x..x + wide].iter().map(|v| u32::from(*v)).sum();
-    let below: u32 = square[y + 1..y + high].iter().map(|line| u32::from(line[x])).sum();
+    let below: u32 = square[y + 1..y + high]
+        .iter()
+        .map(|line| u32::from(line[x]))
+        .sum();
     let many = (wide + high - 1) as u32;
     let turned = (first + below + many / 2) / many < 32;
     for (out, line) in mask.chunks_exact_mut(wide).zip(&square[y..y + high]) {
@@ -451,6 +486,8 @@ pub(super) fn by_distance(away: [i32; 2]) -> [i32; 2] {
 }
 
 #[cfg(test)]
+// (As the standard writes its loops.)
+#[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
 
@@ -458,7 +495,12 @@ mod tests {
     #[test]
     fn wedges_are_those_of_the_book() {
         let odd: Vec<i32> = [vec![0; 28], vec![1, 2, 6, 18, 37, 53, 60, 63], vec![64; 28]].concat();
-        let even: Vec<i32> = [vec![0; 28], vec![1, 4, 11, 27, 46, 58, 62, 63], vec![64; 28]].concat();
+        let even: Vec<i32> = [
+            vec![0; 28],
+            vec![1, 4, 11, 27, 46, 58, 62, 63],
+            vec![64; 28],
+        ]
+        .concat();
         let upright: Vec<i32> = [vec![0; 29], vec![2, 7, 21, 43, 57, 62], vec![64; 29]].concat();
         let mut master = vec![vec![vec![0i32; 64]; 64]; 6];
         for j in 0..64i32 {
@@ -521,7 +563,10 @@ mod tests {
             for b in 0..40 {
                 let [one, other] = by_distance([a, b]);
                 assert_eq!(one + other, 16);
-                assert!(a == b || (a.min(31) < b.min(31)) <= (one > other), "{a}, {b}");
+                assert!(
+                    a == b || (a.min(31) < b.min(31)) <= (one > other),
+                    "{a}, {b}"
+                );
             }
         }
     }

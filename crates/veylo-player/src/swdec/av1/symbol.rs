@@ -206,7 +206,11 @@ impl<'a> Symbols<'a> {
         let value = (self.window >> 48) as u32;
         let cur = (((self.range >> 8) * (u32::from(odds) >> 6)) >> 1) + 4;
         let one = value < cur;
-        let (cur, range) = if one { (0, cur) } else { (cur, self.range - cur) };
+        let (cur, range) = if one {
+            (0, cur)
+        } else {
+            (cur, self.range - cur)
+        };
         self.take(cur, range);
         one
     }
@@ -216,7 +220,11 @@ impl<'a> Symbols<'a> {
         let value = (self.window >> 48) as u32;
         let cur = ((self.range >> 8) << 7) + 4;
         let one = value < cur;
-        let (cur, range) = if one { (0, cur) } else { (cur, self.range - cur) };
+        let (cur, range) = if one {
+            (0, cur)
+        } else {
+            (cur, self.range - cur)
+        };
         self.take(cur, range);
         u32::from(one)
     }
@@ -326,8 +334,7 @@ mod tests {
             let mut all: Vec<(usize, [u16; 16], Vec<u32>)> = (0..5)
                 .map(|_| {
                     let n = 2 + rng.below(15);
-                    let mut cdf: Vec<u32> =
-                        (1..n).map(|_| 1 + rng.below(32767) as u32).collect();
+                    let mut cdf: Vec<u32> = (1..n).map(|_| 1 + rng.below(32767) as u32).collect();
                     cdf.sort();
                     let mut own = [0; 16];
                     for (own, v) in own.iter_mut().zip(&cdf) {

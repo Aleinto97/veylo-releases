@@ -26,7 +26,7 @@ fn divisor(d: i64) -> (i64, u32) {
         let mut out = [0; 257];
         let mut i = 0;
         while i < 257 {
-            out[i] = (((1 << 23) / (256 + i as u32) + 1) / 2) as u16;
+            out[i] = ((1 << 23) / (256 + i as u32)).div_ceil(2) as u16;
             i += 1;
         }
         out
@@ -61,7 +61,8 @@ pub(super) fn shear(warp: &Warp) -> Option<Shear> {
     let (by, down) = divisor(i64::from(warp[2]));
     let whole = |v: i64| rounded(i128::from(v) * i128::from(by), down);
     let gamma = whole(i64::from(warp[4]) << 16);
-    let delta = i64::from(warp[5]) - whole(i64::from(warp[3]) * i64::from(warp[4])) - i64::from(ONE);
+    let delta =
+        i64::from(warp[5]) - whole(i64::from(warp[3]) * i64::from(warp[4])) - i64::from(ONE);
     let coarse = |v: i32| (rounded(i128::from(v), 6) << 6) as i32;
     let it = Shear {
         alpha: coarse(short(i64::from(warp[2]) - i64::from(ONE))),
@@ -80,7 +81,7 @@ pub(super) type Sample = [i32; 4];
 /// What fits the motions of its neighbours best (7.11.3.8). `middle`: that of the block, down and
 /// across, in samples.
 pub(super) fn fitted(samples: &[Sample], middle: [i32; 2], far: Far) -> Option<Warp> {
-    let product = |a: i32, b: i32| i64::from((a * b >> 2) + (a + b));
+    let product = |a: i32, b: i32| i64::from(((a * b) >> 2) + (a + b));
     let (mut a, mut x, mut y) = ([[0i64; 2]; 2], [0i64; 2], [0i64; 2]);
     let from = middle.map(|v| v * 8);
     let to = [from[0] + i32::from(far[0]), from[1] + i32::from(far[1])];
@@ -148,7 +149,10 @@ mod tests {
             for v in [0i64, 1 << 20, 12_345_678, -(1 << 30)] {
                 let (made, right) = (rounded(i128::from(v) * i128::from(by), down), v / d);
                 let off = (made - right).unsigned_abs();
-                assert!(off <= right.unsigned_abs() / 256 + 1, "{v} / {d}: {made}, {right}");
+                assert!(
+                    off <= right.unsigned_abs() / 256 + 1,
+                    "{v} / {d}: {made}, {right}"
+                );
             }
         }
     }
@@ -180,7 +184,10 @@ mod tests {
             })
         });
         let warp = fitted(&turned, middle, [0, 0]).unwrap();
-        assert!(near(warp[3], -ONE / 32) && near(warp[4], ONE / 32), "{warp:?}");
+        assert!(
+            near(warp[3], -ONE / 32) && near(warp[4], ONE / 32),
+            "{warp:?}"
+        );
         assert!(near(warp[2], ONE) && near(warp[5], ONE), "{warp:?}");
         assert!(shear(&warp).is_some());
         assert_eq!(shear(&[0, 0, ONE, ONE / 4, 0, ONE]), None);

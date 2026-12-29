@@ -21,14 +21,13 @@ use crate::bitstream::av1::{
 };
 
 /// Modes of a block made from its own picture: a mean, straight down, straight across, others along
-/// some direction up to the eighth, smooth ones, and one of three neighbours. And of chroma alone: as
-/// luma goes.
+/// some direction up to the eighth, smooth ones, and (12) one of three neighbours. And of chroma alone:
+/// as luma goes.
 pub(super) const MEAN: u8 = 0;
 pub(super) const DOWN: u8 = 1;
 pub(super) const ACROSS: u8 = 2;
 pub(super) const LAST_DIRECTION: u8 = 8;
 pub(super) const SMOOTH: u8 = 9;
-pub(super) const PAETH: u8 = 12;
 pub(super) const AS_LUMA: u8 = 13;
 
 /// The kinds of transforms: cosine both ways, and the one that leaves numbers as they are.
@@ -379,7 +378,8 @@ impl Rules {
 fn quantiser(header: &Av1FrameHeader, segment: usize, own: u8) -> u8 {
     let segmentation = &header.segmentation;
     if segmentation.enabled && segmentation.feature_enabled[segment][0] {
-        return (i32::from(own) + i32::from(segmentation.feature_data[segment][0])).clamp(0, 255) as u8;
+        return (i32::from(own) + i32::from(segmentation.feature_data[segment][0])).clamp(0, 255)
+            as u8;
     }
     own
 }
@@ -658,7 +658,9 @@ impl Reading<'_> {
         if !self.inside(row, column) || end <= column {
             return None;
         }
-        self.moves.get(self.cell(row as usize, column as usize)..)?.get(..(end - column) as usize)
+        self.moves
+            .get(self.cell(row as usize, column as usize)..)?
+            .get(..(end - column) as usize)
     }
     /// And of a column: from the first on, how far each lies from the one before it, and how many.
     #[inline(always)]
@@ -672,7 +674,10 @@ impl Reading<'_> {
     }
     /// That place of the tile is made already.
     pub fn made(&self, row: i32, column: i32) -> bool {
-        let there = self.above.made.get(column as usize - self.tile_columns.start);
+        let there = self
+            .above
+            .made
+            .get(column as usize - self.tile_columns.start);
         there.is_some_and(|made| row < i32::from(*made))
     }
 
@@ -724,8 +729,8 @@ impl Reading<'_> {
         let narrow = |beside: Option<Beside>, long: &[u8; 22]| {
             beside.is_some_and(|b| usize::from(long[usize::from(b.size)]) < wide)
         };
-        let by = 2 * usize::from(narrow(around.left, &HIGH))
-            + usize::from(narrow(around.above, &WIDE));
+        let by =
+            2 * usize::from(narrow(around.left, &HIGH)) + usize::from(narrow(around.above, &WIDE));
         let how = if size < BLOCK_8 {
             0
         } else if rows && columns {
@@ -1192,8 +1197,13 @@ impl Reading<'_> {
         let header = &self.header;
         let of = usize::from(b.size);
         let (row, column) = (usize::from(b.row), usize::from(b.column));
-        if !(b.skip || header.coded_lossless || !self.sequence.enable_cdef || header.allow_intrabc) {
-            let side = if self.sequence.use_128x128_superblock { 32 } else { 16 };
+        if !(b.skip || header.coded_lossless || !self.sequence.enable_cdef || header.allow_intrabc)
+        {
+            let side = if self.sequence.use_128x128_superblock {
+                32
+            } else {
+                16
+            };
             let long = self.tile_columns.len().div_ceil(16);
             let at = (row % side / 16) * long + (column - self.tile_columns.start) / 16;
             if part.ringing.get(at).is_some_and(|v| *v < 0) {
@@ -1379,7 +1389,11 @@ impl Reading<'_> {
     ) {
         // Those of the blocks above, if that is within the same 64 lines, and to the left.
         let many = |beside: Option<Beside>| usize::from(beside.map_or(0, |b| b.palette[plane]));
-        let above = if b.row % 16 > 0 { many(around.above) } else { 0 };
+        let above = if b.row % 16 > 0 {
+            many(around.above)
+        } else {
+            0
+        };
         let x = usize::from(b.column) - self.tile_columns.start;
         let above = &self.above.line.colors[x][plane][..above];
         let left = &tile.left.colors[usize::from(b.row) & 31][plane][..many(around.left)];
@@ -1389,7 +1403,9 @@ impl Reading<'_> {
         near[above.len()..both].copy_from_slice(left);
         near[..both].sort_unstable();
         let mut last = None;
-        let near = near[..both].iter().filter(|v| last.replace(**v) != Some(**v));
+        let near = near[..both]
+            .iter()
+            .filter(|v| last.replace(**v) != Some(**v));
 
         let bits = &mut tile.bits;
         let mut i = 0;
@@ -1406,7 +1422,11 @@ impl Reading<'_> {
         if let Some((first, rest)) = new.split_first_mut() {
             *first = bits.bits(self.depth) as u16;
             let mut last = u32::from(*first);
-            let mut long = if rest.is_empty() { 0 } else { self.depth - 3 + bits.bits(2) };
+            let mut long = if rest.is_empty() {
+                0
+            } else {
+                self.depth - 3 + bits.bits(2)
+            };
             // (Of luma no two are the same.)
             let least = u32::from(plane == 0);
             for color in rest {
@@ -1449,11 +1469,15 @@ impl Reading<'_> {
             }
             let long = |all: u8, left: usize, half: usize| {
                 let half = if kind == 0 { 0 } else { half };
-                let long = [usize::from(all), usize::from(all).min(left)].map(|v| v * 4 >> half);
+                let long = [usize::from(all), usize::from(all).min(left)].map(|v| (v * 4) >> half);
                 // (The smallest ones share their chroma.)
                 long.map(|v| if long[0] < 4 { v + 2 } else { v })
             };
-            let [wide, across] = long(WIDE[of], self.columns - usize::from(b.column), self.halved[0]);
+            let [wide, across] = long(
+                WIDE[of],
+                self.columns - usize::from(b.column),
+                self.halved[0],
+            );
             let [high, down] = long(HIGH[of], self.rows - usize::from(b.row), self.halved[1]);
             let odds = match kind {
                 0 => &mut tile.odds.color[many - 2],
@@ -1603,8 +1627,16 @@ impl Reading<'_> {
         );
         let (bottom, right) = (top + high, left + wide);
         if b.chroma {
-            left -= if wide < 8 && self.halved[0] == 1 { 4 } else { 0 };
-            top -= if high < 8 && self.halved[1] == 1 { 4 } else { 0 };
+            left -= if wide < 8 && self.halved[0] == 1 {
+                4
+            } else {
+                0
+            };
+            top -= if high < 8 && self.halved[1] == 1 {
+                4
+            } else {
+                0
+            };
         }
         let of = |range: &Range<usize>| [range.start as i32 * 4, range.end as i32 * 4];
         let ([first, last], [first_x, last_x]) = (of(&self.tile_rows), of(&self.tile_columns));
@@ -1764,9 +1796,10 @@ impl Reading<'_> {
         };
         // Which of those that were found: the first one, or one further on.
         let second = matches!(b.mode, NEAR | NEAR_NEAR | NEAR_ANEW | ANEW_NEAR);
-        let mut which = usize::from(second);
+        let first = usize::from(second);
+        let mut which = first;
         if second || matches!(b.mode, ANEW | ANEW_ANEW) {
-            for i in which..which + 2 {
+            for i in first..first + 2 {
                 if found.many > i + 1 {
                     if !bits.bool(&mut odds.further[usize::from(found.further[i])]) {
                         break;
@@ -1872,10 +1905,7 @@ impl Reading<'_> {
         }
         let (samples, many) = self.samples(b);
         let (bits, odds) = (&mut tile.bits, &mut *tile.odds);
-        if header.force_integer_mv
-            || many == 0
-            || !header.allow_warped_motion
-            || self.scaled[from]
+        if header.force_integer_mv || many == 0 || !header.allow_warped_motion || self.scaled[from]
         {
             return match bits.bool(&mut odds.overlap[of]) {
                 true => Motion::Overlapped,
@@ -1898,11 +1928,14 @@ impl Reading<'_> {
         let (row, column) = (i32::from(b.row), i32::from(b.column));
         let across = i32::from(WIDE[of]).min(self.columns as i32 - column);
         let down = i32::from(HIGH[of]).min(self.rows as i32 - row);
-        let there = |row: i32, column: i32| {
-            self.inside(row, column) && self.moved(row, column).refs[0] > 0
-        };
-        (0..across).step_by(2).any(|i| there(row - 1, (column + i) | 1))
-            || (0..down).step_by(2).any(|i| there((row + i) | 1, column - 1))
+        let there =
+            |row: i32, column: i32| self.inside(row, column) && self.moved(row, column).refs[0] > 0;
+        (0..across)
+            .step_by(2)
+            .any(|i| there(row - 1, (column + i) | 1))
+            || (0..down)
+                .step_by(2)
+                .any(|i| there((row + i) | 1, column - 1))
     }
     /// How the blocks around it move that are taken from the same picture (7.10.4), and how many of
     /// them there are.
@@ -2133,8 +2166,12 @@ impl Reading<'_> {
         let from_x = x - (self.tile_columns.start >> half_x);
         let from_y = ((usize::from(b.row) & 31) >> half_y) + down;
         // (Sixteen of either, as one number: there is room for more than there are.)
-        let above = self.above.line.levels[plane][from_x..].first_chunk_mut().expect("room");
-        let left = tile.left.levels[plane][from_y..].first_chunk_mut().expect("room");
+        let above = self.above.line.levels[plane][from_x..]
+            .first_chunk_mut()
+            .expect("room");
+        let left = tile.left.levels[plane][from_y..]
+            .first_chunk_mut()
+            .expect("room");
         let (up, side) = (u128::from_le_bytes(*above), u128::from_le_bytes(*left));
         let near = [up & FEW[wide], side & FEW[high]];
 

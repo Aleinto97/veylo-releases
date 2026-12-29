@@ -172,8 +172,8 @@ fn weights(long: usize) -> &'static [u8] {
         255, 149, 85, 64, //
         255, 197, 146, 105, 73, 50, 37, 32, //
         255, 225, 196, 170, 145, 123, 102, 84, 68, 54, 43, 33, 26, 20, 17, 16, //
-        255, 240, 225, 210, 196, 182, 169, 157, 145, 133, 122, 111, 101, 92, 83, 74, 66, 59, 52, 45,
-        39, 34, 29, 25, 21, 17, 14, 12, 10, 9, 8, 8, //
+        255, 240, 225, 210, 196, 182, 169, 157, 145, 133, 122, 111, 101, 92, 83, 74, 66, 59, 52,
+        45, 39, 34, 29, 25, 21, 17, 14, 12, 10, 9, 8, 8, //
         255, 248, 240, 233, 225, 218, 210, 203, 196, 189, 182, 176, 169, 163, 156, 150, 144, 138,
         133, 127, 121, 116, 111, 106, 101, 96, 91, 86, 82, 77, 73, 69, 65, 61, 57, 54, 50, 47, 44,
         41, 38, 35, 32, 29, 27, 25, 22, 20, 18, 16, 15, 13, 12, 10, 9, 8, 7, 6, 6, 5, 5, 4, 4, 4,
@@ -288,8 +288,8 @@ fn slanted<S: Sample, const W: usize>(
 /// How far a direction is from one line to the next, in 64ths of a sample. (There is one at most to
 /// every three degrees.)
 const STEPS: [u16; 32] = [
-    0, 1023, 547, 372, 273, 215, 178, 151, 132, 116, 102, 0, 90, 80, 71, 64, 57, 51, 45, 40,
-    35, 31, 27, 23, 19, 15, 0, 11, 7, 3, 0, 0,
+    0, 1023, 547, 372, 273, 215, 178, 151, 132, 116, 102, 0, 90, 80, 71, 64, 57, 51, 45, 40, 35,
+    31, 27, 23, 19, 15, 0, 11, 7, 3, 0, 0,
 ];
 
 /// Makes the samples around it more even, or twice as fine: then the first of either line lie two by
@@ -302,7 +302,11 @@ fn prepare<S: Sample>(
 ) -> [bool; 2] {
     let both = wide + high;
     if (91..180).contains(&angle) && both >= 24 {
-        let [a, b, c] = [around.left[FIRST], around.above[FIRST - 1], around.above[FIRST]];
+        let [a, b, c] = [
+            around.left[FIRST],
+            around.above[FIRST - 1],
+            around.above[FIRST],
+        ];
         let corner = S::of((5 * a.get() + 6 * b.get() + 5 * c.get() + 8) >> 4);
         around.above[FIRST - 1] = corner;
         around.left[FIRST - 1] = corner;
@@ -318,7 +322,11 @@ fn prepare<S: Sample>(
         let other = if further { other } else { 0 };
         if there {
             let many = long.min(how.inside[i]) + other + 1;
-            smoothen(&mut line[FIRST - 1..], many, strength(both, how.smooth, off));
+            smoothen(
+                &mut line[FIRST - 1..],
+                many,
+                strength(both, how.smooth, off),
+            );
         }
         fine[i] = off < 40 && both <= if how.smooth { 8 } else { 16 };
         if fine[i] {
@@ -429,7 +437,10 @@ fn filtered<S: Sample, const W: usize>(
                 for (near, by) in near.into_iter().zip(taps) {
                     sum = sum.add(I16x8::of(*by).mul(I16x8::all(near as i16)));
                 }
-                S::of_lanes(sum.down::<4>().within(I16x8::all(0), I16x8::all(top as i16)))
+                S::of_lanes(
+                    sum.down::<4>()
+                        .within(I16x8::all(0), I16x8::all(top as i16)),
+                )
             } else {
                 let mut sums = [8; 8];
                 for (near, by) in near.iter().zip(taps) {
@@ -490,7 +501,8 @@ impl Luma {
         for y in 0..high {
             let line = (y + 1) * wide;
             if y >= inside[1] {
-                self.v.copy_within(line - 2 * wide..line - wide, line - wide);
+                self.v
+                    .copy_within(line - 2 * wide..line - wide, line - wide);
                 continue;
             }
             let (own, more) = self.v[line - wide..line].split_at_mut(inside[0]);
@@ -557,10 +569,10 @@ mod tests {
     }
     fn derivative(angle: i32) -> i32 {
         const ALL: [i32; 90] = [
-            0, 0, 0, 1023, 0, 0, 547, 0, 0, 372, 0, 0, 0, 0, 273, 0, 0, 215, 0, 0, 178, 0, 0, 151, 0,
-            0, 132, 0, 0, 116, 0, 0, 102, 0, 0, 0, 90, 0, 0, 80, 0, 0, 71, 0, 0, 64, 0, 0, 57, 0, 0,
-            51, 0, 0, 45, 0, 0, 0, 40, 0, 0, 35, 0, 0, 31, 0, 0, 27, 0, 0, 23, 0, 0, 19, 0, 0, 15, 0,
-            0, 0, 0, 11, 0, 0, 7, 0, 0, 3, 0, 0,
+            0, 0, 0, 1023, 0, 0, 547, 0, 0, 372, 0, 0, 0, 0, 273, 0, 0, 215, 0, 0, 178, 0, 0, 151,
+            0, 0, 132, 0, 0, 116, 0, 0, 102, 0, 0, 0, 90, 0, 0, 80, 0, 0, 71, 0, 0, 64, 0, 0, 57,
+            0, 0, 51, 0, 0, 45, 0, 0, 0, 40, 0, 0, 35, 0, 0, 31, 0, 0, 27, 0, 0, 23, 0, 0, 19, 0,
+            0, 15, 0, 0, 0, 0, 11, 0, 0, 7, 0, 0, 3, 0, 0,
         ];
         ALL[angle as usize]
     }
@@ -578,7 +590,9 @@ mod tests {
             let edge: Vec<i32> = (0..size).map(|i| line.at(i - 1)).collect();
             for i in 1..size {
                 let sum = |j: i32| edge[(i - 2 + j).clamp(0, size - 1) as usize];
-                let s: i32 = (0..5).map(|j| KERNEL[strength - 1][j as usize] * sum(j)).sum();
+                let s: i32 = (0..5)
+                    .map(|j| KERNEL[strength - 1][j as usize] * sum(j))
+                    .sum();
                 line.set(i - 1, (s + 8) >> 4);
             }
         };
@@ -604,7 +618,8 @@ mod tests {
                     above.set(-1, round2(s, 4));
                     left.set(-1, round2(s, 4));
                 }
-                let strength = |delta: i32| super::strength((w + h) as usize, how.smooth, delta.abs());
+                let strength =
+                    |delta: i32| super::strength((w + h) as usize, how.smooth, delta.abs());
                 if how.there[1] {
                     let many = w.min(how.inside[0] as i32) + if angle < 90 { h } else { 0 } + 1;
                     filter(&mut above, many, strength(angle - 90));
@@ -720,7 +735,10 @@ mod tests {
                 };
                 let mut out = vec![0; 32 * 16];
                 predict(&mut out, 32, [32, 16], &how, &mut around);
-                assert!(out.iter().all(|v| *v == 700), "mode {mode}, filter {filter}");
+                assert!(
+                    out.iter().all(|v| *v == 700),
+                    "mode {mode}, filter {filter}"
+                );
             }
         }
     }

@@ -105,7 +105,13 @@ impl Restore for u16 {
         // (Cut off at both ends, and less by the middle, it is as far from nothing either way.)
         let (least, most, less) = (I16x8::all(-8192), I16x8::all(24575), I16x8::all(8192));
         for (line, out) in lines.zip(out) {
-            for (i, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate().take(long / 8) {
+            for (i, out) in out
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .take(long / 8)
+            {
                 let at = |k: usize| u16::lanes(line[i * 8 + k..].first_chunk().expect("eight"));
                 let two = |k: usize| at(k).add(at(6 - k));
                 let sums = two(0).weighed(two(1), by[0]);
@@ -228,7 +234,10 @@ impl<S: Restore> Stretch<'_, S> {
         );
         // (Of one that is not there the sample itself stands in its place.)
         let own_share = two + if far > 0 { 0 } else { one } + if near > 0 { 0 } else { rest };
-        let (one, rest) = (if far > 0 { one } else { 0 }, if near > 0 { rest } else { 0 });
+        let (one, rest) = (
+            if far > 0 { one } else { 0 },
+            if near > 0 { rest } else { 0 },
+        );
         let Work { even, out, .. } = work;
         let [far, near] = even;
         for (((out, line), far), near) in out.iter_mut().zip(lines).zip(&**far).zip(&**near) {
@@ -305,9 +314,7 @@ impl<S: Restore> Stretch<'_, S> {
             let of = |all: &Around| -> [i32; STRIP] {
                 let [a, b, c] = [&all[y], &all[y + 1], &all[y + 2]];
                 std::array::from_fn(|i| match (REACH, y % 2) {
-                    (2, 0) => {
-                        6 * (a[i + 1] + c[i + 1]) + 5 * (a[i] + a[i + 2] + c[i] + c[i + 2])
-                    }
+                    (2, 0) => 6 * (a[i + 1] + c[i + 1]) + 5 * (a[i] + a[i + 2] + c[i] + c[i + 2]),
                     (2, _) => 6 * b[i + 1] + 5 * (b[i] + b[i + 2]),
                     _ => {
                         let near = a[i + 1] + b[i] + b[i + 1] + b[i + 2] + c[i + 1];

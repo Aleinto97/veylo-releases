@@ -19,7 +19,7 @@ use super::ringing::Rung;
 pub(super) struct Set<S: Rung + Between> {
     own: Box<Own<S>>,
     ending: Box<Ending<S>>,
-    rows: Vec<Box<Row<S>>>,
+    rows: Vec<Row<S>>,
 }
 impl<S: Rung + Between> Default for Set<S> {
     fn default() -> Self {
@@ -55,9 +55,9 @@ struct Desk<S: Rung + Between> {
     begun: usize,
     ended: usize,
     /// Those that are made, the one that was finished last, and what nobody needs.
-    made: VecDeque<Box<Row<S>>>,
-    before: Option<Box<Row<S>>>,
-    free: Vec<Box<Row<S>>>,
+    made: VecDeque<Row<S>>,
+    before: Option<Row<S>>,
+    free: Vec<Row<S>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
@@ -70,12 +70,14 @@ enum Next {
     Taken,
     Over,
 }
+// (There is one of it for each thread, on its way from one function to the next.)
+#[allow(clippy::large_enum_variant)]
 enum Piece<S: Rung + Between> {
     Begin,
     Tile(usize, Column),
-    Make(usize, Box<Own<S>>, Box<Row<S>>),
+    Make(usize, Box<Own<S>>, Row<S>),
     /// A row is finished, and the one before it.
-    End(usize, Box<Ending<S>>, Box<Row<S>>, Option<Box<Row<S>>>),
+    End(usize, Box<Ending<S>>, Row<S>, Option<Row<S>>),
     GiveUp,
 }
 fn locked<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -216,7 +218,7 @@ impl<S: Rung + Between> Making<S> {
                 None
             }
             Piece::End(number, mut ending, mut row, before) => {
-                let last = before.as_deref();
+                let last = before.as_ref();
                 ending.row(&self.frame, &self.plan, &self.shelf, &mut row, last, number);
                 let mut desk = locked(&self.desk);
                 desk.ending = Some(ending);

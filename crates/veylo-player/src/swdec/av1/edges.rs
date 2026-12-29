@@ -114,9 +114,17 @@ impl Edges {
                 between(kinds, longs, levels, many, (long, level), smoothed);
             };
             if c == 0 {
-                edge(&mut luma[way][at..], &mut first_levels[first..], of.levels[way]);
+                edge(
+                    &mut luma[way][at..],
+                    &mut first_levels[first..],
+                    of.levels[way],
+                );
             } else {
-                edge(&mut one[way][at..], &mut first_levels[first..], of.levels[2]);
+                edge(
+                    &mut one[way][at..],
+                    &mut first_levels[first..],
+                    of.levels[2],
+                );
                 edge(&mut other[way][at..], &mut others[first..], of.levels[3]);
             }
             for i in (0..many).step_by(16) {
@@ -296,7 +304,9 @@ impl Smooth {
         if W == 16 && changed <= 4 {
             // (Only the inner ones: four of either eight.)
             let [one, two] = eights;
-            let inner = [one[4], one[5], one[6], one[7], two[0], two[1], two[2], two[3]];
+            let inner = [
+                one[4], one[5], one[6], one[7], two[0], two[1], two[2], two[3],
+            ];
             for (row, new) in rows.iter_mut().zip(S::rows(inner)) {
                 *row[4..].first_chunk_mut().expect("eight") = new;
             }
@@ -506,15 +516,22 @@ mod tests {
             }
             return;
         }
-        let n = many as i32;
+        let n = many;
         let twice = if many == 3 { 0 } else { 1 };
         let down = if many == 6 { 4 } else { 3 };
-        let sample = |i: i32| if i < 0 { p((-1 - i) as usize) } else { q(i as usize) };
+        let sample = |i: i32| {
+            if i < 0 {
+                p((-1 - i) as usize)
+            } else {
+                q(i as usize)
+            }
+        };
         for i in -n..n {
             let sum: i32 = (-n..=n)
                 .map(|j| sample((i + j).clamp(-n - 1, n)) * if j.abs() <= twice { 2 } else { 1 })
                 .sum();
-            all[(at as isize + i as isize * step as isize) as usize] = (sum + (1 << down >> 1)) >> down;
+            all[(at as isize + i as isize * step as isize) as usize] =
+                (sum + (1 << down >> 1)) >> down;
         }
     }
     /// Planes of all kinds of edges, as the standard smooths them one line of samples after the other.
@@ -535,12 +552,23 @@ mod tests {
                     let mut before = 0;
                     while across < all {
                         let long = [1, 2, 4, 4][rng.below(4)].min(all - across);
-                        let reach = (long.ilog2() as u8).min(before).min(if chroma { 1 } else { 2 });
+                        let reach =
+                            (long.ilog2() as u8)
+                                .min(before)
+                                .min(if chroma { 1 } else { 2 });
                         if across > 0 && rng.below(5) > 0 {
                             let level = [0, 1, 20, 40, 63][rng.below(5)];
                             let kind = if level == 0 { 0 } else { level | reach << 6 };
-                            let (x, y) = if way == 0 { (across, along) } else { (along, across) };
-                            edges.kinds[c][way][if way == 0 { x * DEEP + y } else { y * units + x }] = kind;
+                            let (x, y) = if way == 0 {
+                                (across, along)
+                            } else {
+                                (along, across)
+                            };
+                            edges.kinds[c][way][if way == 0 {
+                                x * DEEP + y
+                            } else {
+                                y * units + x
+                            }] = kind;
                         }
                         before = long.ilog2() as u8;
                         across += long;
@@ -555,7 +583,11 @@ mod tests {
                 .map(|_| {
                     v += rng.below(2 * rough + 1) as i32 - rough as i32;
                     v = v.clamp(0, (1 << depth) - 1);
-                    S::of(if rng.below(30) == 0 { rng.below(1 << depth) as i32 } else { v })
+                    S::of(if rng.below(30) == 0 {
+                        rng.below(1 << depth) as i32
+                    } else {
+                        v
+                    })
                 })
                 .collect();
             let with = Smooth::new(rng.below(8) as u8, depth);
@@ -564,7 +596,11 @@ mod tests {
                 let (across, along) = if way == 0 { (1, stride) } else { (stride, 1) };
                 for y in 0..high {
                     for x in 0..wide / 4 {
-                        let kind = edges.kinds[c][way][if way == 0 { x * DEEP + y } else { y * units + x }];
+                        let kind = edges.kinds[c][way][if way == 0 {
+                            x * DEEP + y
+                        } else {
+                            y * units + x
+                        }];
                         let at = first + y * 4 * stride + x * 4;
                         for i in 0..if kind == 0 { 0 } else { 4 } {
                             book(&mut right, at + i * along, across, kind, chroma, &with);
@@ -577,7 +613,11 @@ mod tests {
             for y in 0..8 + high * 4 {
                 for x in 0..wide {
                     let at = y * stride + x;
-                    assert_eq!(own[at].get(), right[at], "round {round} at {x}, {y} of {depth}");
+                    assert_eq!(
+                        own[at].get(),
+                        right[at],
+                        "round {round} at {x}, {y} of {depth}"
+                    );
                 }
             }
         }

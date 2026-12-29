@@ -11,10 +11,10 @@ use super::inter::{self, apart, filter_of, Between, From, Keep, Made, Put, Sourc
 use super::intra::{self, Around, How, Luma, FIRST};
 use super::mix::{self, by_distance, Mask, Onto};
 use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
-use super::ringing::Rung;
-use super::read::{Block, Column, Mix, Motion, Part, Rules, Transform, AS_LUMA, MEAN, SMOOTH};
-use super::sizes::*;
 use super::odds::Odds;
+use super::read::{Block, Column, Mix, Motion, Part, Rules, Transform, AS_LUMA, MEAN, SMOOTH};
+use super::ringing::Rung;
+use super::sizes::*;
 use super::told::{self, Others, Told};
 use super::transform;
 use super::warp::{shear, Shear, Warp};
@@ -229,7 +229,8 @@ impl<S: Rung + Between> Own<S> {
             smooth.clear();
             smooth.resize(rules.columns + 32, false);
         }
-        self.sides.begin(header.frame_width as usize, shape.halved[0]);
+        self.sides
+            .begin(header.frame_width as usize, shape.halved[0]);
         self.globals = std::array::from_fn(|i| {
             let warp = header.gm_params[i];
             let turned = header.gm_type[i] > TRANSLATION && !rules.scaled[i];
@@ -237,7 +238,9 @@ impl<S: Rung + Between> Own<S> {
         });
         self.sound = true;
         ending.filter = Smooth::new(header.loop_filter.sharpness, rules.depth);
-        ending.finish.begin(rules, shape, &self.columns, side(&plan.sequence));
+        ending
+            .finish
+            .begin(rules, shape, &self.columns, side(&plan.sequence));
     }
     /// How many rows of superblocks there are.
     pub fn rows(rules: &Rules) -> usize {
@@ -245,22 +248,27 @@ impl<S: Rung + Between> Own<S> {
     }
     /// The parts of a row of superblocks, each with its tile.
     fn parts(&self, row: usize, side: usize) -> impl Iterator<Item = (&Column, &Part)> {
-        let tiles = self.columns.iter().filter(move |tile| tile.rows.contains(&(row * side)));
+        let tiles = self
+            .columns
+            .iter()
+            .filter(move |tile| tile.rows.contains(&(row * side)));
         tiles.filter_map(move |tile| Some((tile, tile.parts.get(row - tile.rows.start / side)?)))
     }
     /// All that a row is made from is there, as far as can be seen before.
     pub fn there(&self, plan: &Plan<S>, row: usize) -> bool {
         self.parts(row, side(&plan.sequence)).all(|(_, part)| {
             let reach = part.reach.iter().skip(1).zip(&plan.references);
-            reach.filter(|(reach, _)| **reach > i32::MIN).all(|(reach, reference)| {
-                let Some(reference) = reference else {
-                    return true;
-                };
-                // (A filter looks at four lines more.)
-                let line = i64::from((*reach >> 3) + 4) * i64::from(reference.scale[1]) >> 14;
-                let frame = &reference.frame;
-                frame.there(line.clamp(0, frame.shape.high as i64 - 1) as usize)
-            })
+            reach
+                .filter(|(reach, _)| **reach > i32::MIN)
+                .all(|(reach, reference)| {
+                    let Some(reference) = reference else {
+                        return true;
+                    };
+                    // (A filter looks at four lines more.)
+                    let line = (i64::from((*reach >> 3) + 4) * i64::from(reference.scale[1])) >> 14;
+                    let frame = &reference.frame;
+                    frame.there(line.clamp(0, frame.shape.high as i64 - 1) as usize)
+                })
         })
     }
     /// Makes row `number` of superblocks.
@@ -317,7 +325,10 @@ impl<S: Rung + Between> Own<S> {
             globals,
             sound,
         };
-        for tile in columns.iter().filter(|tile| tile.rows.contains(&(number * side))) {
+        for tile in columns
+            .iter()
+            .filter(|tile| tile.rows.contains(&(number * side)))
+        {
             if let Some(part) = tile.parts.get(number - tile.rows.start / side) {
                 maker.smooth.left = Default::default();
                 maker.part(tile, part);
@@ -479,7 +490,10 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let superblock = column / self.side;
         let planes = self.shape.planes;
         if self.superblock.replace(superblock) != Some(superblock) {
-            let there = [tile.columns.end - superblock * self.side, tile.rows.end - self.top];
+            let there = [
+                tile.columns.end - superblock * self.side,
+                tile.rows.end - self.top,
+            ];
             for c in 0..planes {
                 let halved = self.halved(c);
                 let of = |long: [usize; 2]| [long[0] >> halved[0], long[1] >> halved[1]];
@@ -495,7 +509,10 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let spot = |c: usize| {
             let halved = self.halved(c);
             let at = [column >> halved[0], row >> halved[1]];
-            let first = [tile.columns.start >> halved[0], tile.rows.start >> halved[1]];
+            let first = [
+                tile.columns.start >> halved[0],
+                tile.rows.start >> halved[1],
+            ];
             Spot {
                 c,
                 halved,
@@ -513,7 +530,10 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             let spot = spots.get(kind).unwrap_or(&spots[0]);
             let (x, y) = match kind {
                 0 => (column, line),
-                _ => (column | self.shape.halved[0] as usize, line | self.shape.halved[1] as usize),
+                _ => (
+                    column | self.shape.halved[0] as usize,
+                    line | self.shape.halved[1] as usize,
+                ),
             };
             spot.there[1] && above[x] || spot.there[0] && left[y]
         });
@@ -592,7 +612,10 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         there: [bool; 2],
         at: [usize; 2],
     ) -> How {
-        let all = [self.rules.columns >> spot.halved[0], self.rules.rows >> spot.halved[1]];
+        let all = [
+            self.rules.columns >> spot.halved[0],
+            self.rules.rows >> spot.halved[1],
+        ];
         How {
             mode: match (kind, b.chroma_mode) {
                 (0, _) => b.mode,
@@ -617,7 +640,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let index = self.index(c, x, y);
         // Where it lies in its superblock.
         let first = [
-            (at[0] << halved[0]) / self.side * self.side >> halved[0],
+            ((at[0] << halved[0]) / self.side * self.side) >> halved[0],
             self.top >> halved[1],
         ];
         let (place_x, place_y) = ((at[0] - first[0]) as isize, (at[1] - first[1]) as isize);
@@ -636,19 +659,27 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let long = if right { wide + high } else { wide };
         if above_there {
             let far = right && decoded.at(place_x + size[0] as isize, place_y - 1);
-            let many = if far { 2 * wide } else { wide }.min(how.inside[0]).min(long);
+            let many = if far { 2 * wide } else { wide }
+                .min(how.inside[0])
+                .min(long);
             above[..many].copy_from_slice(&line[x..x + many]);
             let last = above[many - 1];
             above[many..long].fill(last);
         } else {
-            let v = if left_there { plane[index - 1] } else { near(-1) };
+            let v = if left_there {
+                plane[index - 1]
+            } else {
+                near(-1)
+            };
             above[..long].fill(v);
         }
         let left = &mut around.left[FIRST..];
         let long = if below { wide + high } else { high };
         if left_there {
             let far = below && decoded.at(place_x - 1, place_y + size[1] as isize);
-            let many = if far { 2 * high } else { high }.min(how.inside[1]).min(long);
+            let many = if far { 2 * high } else { high }
+                .min(how.inside[1])
+                .min(long);
             let lines = plane[index - 1..].iter().step_by(stride);
             for (left, v) in left[..many].iter_mut().zip(lines) {
                 *left = *v;
@@ -680,7 +711,13 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let own = &mut self.room.luma;
         if spot.c == 1 {
             let there = [end[0] - x, end[1] - y];
-            own.gather(&luma[0][from..], self.window.stride[0], [wide, high], halved, there);
+            own.gather(
+                &luma[0][from..],
+                self.window.stride[0],
+                [wide, high],
+                halved,
+                there,
+            );
         }
         let stride = self.window.stride[spot.c];
         let down = halved[1];
@@ -740,7 +777,14 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             transform::add_exact(next.list, to);
         } else {
             let of = (next.tx, next.kind);
-            transform::add(&mut self.room.transform, of, next.list, next.last, depth, to);
+            transform::add(
+                &mut self.room.transform,
+                of,
+                next.list,
+                next.last,
+                depth,
+                to,
+            );
         }
     }
     /// Notes a transform, or many of one size: that it is there, and its edges.
@@ -755,7 +799,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
     ) {
         let halved = spot.halved;
         let first = [
-            (at[0] << halved[0]) / self.side * self.side >> halved[0],
+            ((at[0] << halved[0]) / self.side * self.side) >> halved[0],
             self.top >> halved[1],
         ];
         let place = [at[0] - first[0], at[1] - first[1]];
@@ -797,8 +841,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
                     let (from_x, from_y) = (across >> half_x, down >> half_y);
                     let to_x = (from_x + (16 >> half_x)).min(spot.size[0]);
                     let to_y = (from_y + (16 >> half_y)).min(spot.size[1]);
-                    let (tx_wide, tx_high) =
-                        (TX_WIDE[usize::from(tx)], TX_HIGH[usize::from(tx)]);
+                    let (tx_wide, tx_high) = (TX_WIDE[usize::from(tx)], TX_HIGH[usize::from(tx)]);
                     for y in (from_y..to_y).step_by(usize::from(tx_high)) {
                         for x in (from_x..to_x).step_by(usize::from(tx_wide)) {
                             let at = [spot.at[0] + x, spot.at[1] + y];
@@ -847,7 +890,14 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
                 mode: mixed.mode,
                 turned: 0,
                 filter: 0,
-                ..self.how(b, spot, usize::from(spot.c > 0), smooth, spot.there, spot.at)
+                ..self.how(
+                    b,
+                    spot,
+                    usize::from(spot.c > 0),
+                    smooth,
+                    spot.there,
+                    spot.at,
+                )
             };
             self.predict(spot.c, spot.at, spot.size, &how);
         }
@@ -1005,7 +1055,11 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
                 Some(_) if c == 1 => coarser(half, whole),
                 Some(_) => {}
             }
-            let mask = if mixed.wedge.is_some() && c == 0 { whole } else { half };
+            let mask = if mixed.wedge.is_some() && c == 0 {
+                whole
+            } else {
+                half
+            };
             onto.mixed(other, |y| &mask[y * apart(size[0])..]);
         } else if both {
             let distance = |r: i8| self.rules.distances[r.max(0) as usize & 7];

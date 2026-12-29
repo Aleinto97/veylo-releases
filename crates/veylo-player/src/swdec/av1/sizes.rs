@@ -11,7 +11,6 @@ pub(super) const BLOCK_64: u8 = 12;
 pub(super) const BLOCK_128: u8 = 15;
 /// And of transforms.
 pub(super) const TX_4: u8 = 0;
-pub(super) const TX_8: u8 = 1;
 pub(super) const TX_16: u8 = 2;
 pub(super) const TX_32: u8 = 3;
 pub(super) const TX_64: u8 = 4;

@@ -101,11 +101,7 @@ pub(super) trait Between: Sample {
     ) -> Eights<Self, E>;
     /// From each of the first eight places of a line on, eight samples in a row, each times its own
     /// weight of 128 together: on their way.
-    fn own_row<K: Kit, const UP: i32>(
-        kit: K,
-        line: &[Self; 16],
-        by: [&[i8; 8]; 8],
-    ) -> [i16; 8];
+    fn own_row<K: Kit, const UP: i32>(kit: K, line: &[Self; 16], by: [&[i8; 8]; 8]) -> [i16; 8];
     /// The samples of what is divided already, and less by the middle.
     fn moved<K: Kit, const E: usize>(kit: K, v: Eights<i16, E>, top: i16) -> Eights<Self, E>;
     /// Sums of `N` lines on their way, times weights that come to 64, or to 16 (`SIXTEEN`).
@@ -661,14 +657,7 @@ macro_rules! step {
 /// `of` makes a line ready, from the one above it and itself. A new line takes the place of the
 /// oldest, in as many steps written out as there are places: so all stay where they are, in registers.
 #[inline(always)]
-pub(super) fn in_turn<
-    X: Copy,
-    O: Copy,
-    L: Copy,
-    const M: usize,
-    const N: usize,
-    const E: usize,
->(
+pub(super) fn in_turn<X: Copy, O: Copy, L: Copy, const M: usize, const N: usize, const E: usize>(
     mut lines: Rows<X, M>,
     out: RowsMut<O, M>,
     of: impl Fn(&Eights<X, E>, &Eights<X, E>) -> L,
@@ -822,9 +811,21 @@ impl<S: Between> From<'_, S> {
             let (from, size, to) = (lines.first(), [W, high], (out, stride, top));
             let best = S::BEST[1];
             return match many_down {
-                8 => go!(found, best, down_usual / down_best::<S, T, M, 8, E, UP>(from, size, below, to)),
-                6 => go!(found, best, down_usual / down_best::<S, T, M, 6, E, UP>(from, size, below, to)),
-                _ => go!(found, best, down_usual / down_best::<S, T, M, 4, E, UP>(from, size, below, to)),
+                8 => go!(
+                    found,
+                    best,
+                    down_usual / down_best::<S, T, M, 8, E, UP>(from, size, below, to)
+                ),
+                6 => go!(
+                    found,
+                    best,
+                    down_usual / down_best::<S, T, M, 6, E, UP>(from, size, below, to)
+                ),
+                _ => go!(
+                    found,
+                    best,
+                    down_usual / down_best::<S, T, M, 4, E, UP>(from, size, below, to)
+                ),
             };
         }
         let lines = &self.lines::<L>((at.0 - 3, at.1 - above), many, own, false);
@@ -834,9 +835,21 @@ impl<S: Between> From<'_, S> {
                 let best = S::BEST[0];
                 // (Four are weighed where only four are asked for, and where six are too many.)
                 match many_across {
-                    8 => go!(found, best, along_usual / along_best::<S, $end, W, L, 8, E, UP, FEW>(lines, across, to)),
-                    4 if FEW => go!(found, best, along_usual / along_best::<S, $end, W, L, 4, E, UP, FEW>(lines, across, to)),
-                    _ => go!(found, best, along_usual / along_best::<S, $end, W, L, 6, E, UP, FEW>(lines, across, to)),
+                    8 => go!(
+                        found,
+                        best,
+                        along_usual / along_best::<S, $end, W, L, 8, E, UP, FEW>(lines, across, to)
+                    ),
+                    4 if FEW => go!(
+                        found,
+                        best,
+                        along_usual / along_best::<S, $end, W, L, 4, E, UP, FEW>(lines, across, to)
+                    ),
+                    _ => go!(
+                        found,
+                        best,
+                        along_usual / along_best::<S, $end, W, L, 6, E, UP, FEW>(lines, across, to)
+                    ),
                 }
             }};
         }
@@ -848,9 +861,21 @@ impl<S: Between> From<'_, S> {
         let (from, size, to) = ((&*half, W), [W, high], (out, stride, top));
         let best = S::BEST[1];
         match many_down {
-            8 => go!(found, best, second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, below, to)),
-            6 => go!(found, best, second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, below, to)),
-            _ => go!(found, best, second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, below, to)),
+            8 => go!(
+                found,
+                best,
+                second_usual / second_best::<S, T, M, 8, E, UP, FEW>(from, size, below, to)
+            ),
+            6 => go!(
+                found,
+                best,
+                second_usual / second_best::<S, T, M, 6, E, UP, FEW>(from, size, below, to)
+            ),
+            _ => go!(
+                found,
+                best,
+                second_usual / second_best::<S, T, M, 4, E, UP, FEW>(from, size, below, to)
+            ),
         }
     }
     /// From a picture of another size: each sample has a place of its own between those there. (One
@@ -938,7 +963,11 @@ fn turned<S: Between, T: End<S>, const UP: i32>(
     to: (&mut [T::One], usize, i16),
 ) {
     let best = S::BEST[0];
-    go!(found, best, turn_usual / turn_best::<S, T, UP>(lines, part, shear, to))
+    go!(
+        found,
+        best,
+        turn_usual / turn_best::<S, T, UP>(lines, part, shear, to)
+    )
 }
 /// Eight by eight samples, first across, each line eight samples on from eight before, then down. The
 /// weights of each sample lie so many parts of a sample from those of the one before it.
@@ -952,7 +981,7 @@ fn turn<S: Between, K: Kit, T: End<S>, const UP: i32>(
 ) {
     // (A shear that turns more than these has room for is none: see `shear`.)
     let weights = |from: i32, step: i32| -> [&[i8; 8]; 8] {
-        std::array::from_fn(|i| &WARPED[usize::from((from + step * i as i32 >> 10) as u8)])
+        std::array::from_fn(|i| &WARPED[usize::from(((from + step * i as i32) >> 10) as u8)])
     };
     let first = |part: i32, step: i32| part - 4 * step + 512 + (64 << 10);
     let mut rows = [[0; 8]; 15];

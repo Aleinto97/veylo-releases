@@ -56,9 +56,14 @@ impl<S: Sample, N: Send + Sync> Whole for Frame<S, N> {
             noise.onto(&mut work, (number, shape.planes), size, line, &mut made);
             let line = |c: usize, y: usize| {
                 let (wide, down) = (shape.wide(c), shape.halved(c)[1]);
-                &made[c][(y - (number * 32 >> down)) * wide..][..wide]
+                &made[c][(y - ((number * 32) >> down)) * wide..][..wide]
             };
-            packing.lines(kind, number * 32..(number * 32 + 32).min(shape.high), line, looks);
+            packing.lines(
+                kind,
+                number * 32..(number * 32 + 32).min(shape.high),
+                line,
+                looks,
+            );
         }
         packing.end::<S>()
     }

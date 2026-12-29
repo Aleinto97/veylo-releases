@@ -182,7 +182,12 @@ impl<'a, S, const W: usize, const H: usize> Middle<'a, S, W, H> {
         // SAFETY: `new` saw that two lines before the first one and two after the last lie in the
         // slice, which is lent for as long, each with two samples more before and behind; no step
         // leads farther.
-        unsafe { &*self.at.offset(off + isize::from(step.across)).cast::<[S; W]>() }
+        unsafe {
+            &*self
+                .at
+                .offset(off + isize::from(step.across))
+                .cast::<[S; W]>()
+        }
     }
 }
 

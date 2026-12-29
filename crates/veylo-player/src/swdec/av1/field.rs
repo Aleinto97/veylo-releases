@@ -138,7 +138,9 @@ impl Field {
         // Over how many pictures each went, and what comes of it here.
         let mut ways = of.hints.map(|other| {
             let steps = between(sequence, hint, other);
-            (1..=31).contains(&steps).then(|| (steps as u8, part(to_here * sign, steps)))
+            (1..=31)
+                .contains(&steps)
+                .then(|| (steps as u8, part(to_here * sign, steps)))
         });
         ways[0] = None;
         // (Whole blocks of 8 x 8, towards zero.)

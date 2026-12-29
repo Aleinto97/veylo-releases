@@ -64,13 +64,20 @@ impl Residue<'_> {
         out: &mut [u32; 1024],
     ) -> Read {
         let of = usize::from(self.tx);
-        let (wide, high) = (usize::from(TX_WIDE[of]).min(8) * 4, usize::from(TX_HIGH[of]).min(8) * 4);
+        let (wide, high) = (
+            usize::from(TX_WIDE[of]).min(8) * 4,
+            usize::from(TX_HIGH[of]).min(8) * 4,
+        );
         let size = usize::from((TX_LEAST[of] + TX_MOST[of] + 1) >> 1);
         let last = self.last(bits, odds, wide * high, size) - 1;
         // (By all of its sides: a long one of 64 goes as a long one, though only 32 x 32 are told.)
         let many = match (self.way, TX_WIDE[of].cmp(&TX_HIGH[of])) {
-            (Way::Both, Ordering::Equal) => self.sizes::<SQUARE>(bits, odds, size, last, wide * high),
-            (Way::Both, Ordering::Greater) => self.sizes::<WIDE>(bits, odds, size, last, wide * high),
+            (Way::Both, Ordering::Equal) => {
+                self.sizes::<SQUARE>(bits, odds, size, last, wide * high)
+            }
+            (Way::Both, Ordering::Greater) => {
+                self.sizes::<WIDE>(bits, odds, size, last, wide * high)
+            }
             (Way::Both, Ordering::Less) => self.sizes::<HIGH>(bits, odds, size, last, wide * high),
             (Way::Across, _) => self.sizes::<ACROSS>(bits, odds, size, last, wide * high),
             (Way::Down, _) => self.sizes::<DOWN>(bits, odds, size, last, wide * high),
@@ -127,7 +134,10 @@ impl Residue<'_> {
         room: usize,
     ) -> usize {
         let chroma = usize::from(self.chroma);
-        let (base, more) = (&mut odds.base[size][chroma], &mut odds.more[size.min(3)][chroma]);
+        let (base, more) = (
+            &mut odds.base[size][chroma],
+            &mut odds.more[size.min(3)][chroma],
+        );
         let order = order(self.tx, self.way);
         let Sizes { all, found } = &mut *self.sizes;
         // (A copy that stays in registers, for as long as this takes.)
@@ -155,7 +165,7 @@ impl Residue<'_> {
         let further = |at: usize| match KIND {
             _ if at == 0 => 0,
             ACROSS if at < APART => 7,
-            DOWN if at % APART == 0 => 7,
+            DOWN if at.is_multiple_of(APART) => 7,
             ACROSS | DOWN => 14,
             _ if at / APART < 2 && at % APART < 2 => 7,
             _ => 14,
@@ -164,9 +174,8 @@ impl Residue<'_> {
             return 0;
         };
         let at = usize::from(*at) & 2047;
-        let near = usize::from(last > 0)
-            + usize::from(last > room / 8)
-            + usize::from(last > room / 4);
+        let near =
+            usize::from(last > 0) + usize::from(last > room / 8) + usize::from(last > room / 4);
         let level = 1 + own.four(&mut odds.last[size][chroma][near], 3);
         one!(at, 0, level, further(at));
 
@@ -179,12 +188,24 @@ impl Residue<'_> {
             let (column, row) = (at / APART, at % APART);
             let place = match KIND {
                 SQUARE => 21,
-                WIDE => if column < 2 { 16 } else { 21 },
-                HIGH => if row < 2 { 11 } else { 21 },
+                WIDE => {
+                    if column < 2 {
+                        16
+                    } else {
+                        21
+                    }
+                }
+                HIGH => {
+                    if row < 2 {
+                        11
+                    } else {
+                        21
+                    }
+                }
                 ACROSS => 26 + 5 * column.min(2),
                 _ => 26 + 5 * row.min(2),
             };
-            let level = own.four(&mut base[(five + 1 >> 1).min(4) as usize + place], 4);
+            let level = own.four(&mut base[((five + 1) >> 1).min(4) as usize + place], 4);
             let further = if KIND < ACROSS { 14 } else { further(at) };
             one!(at, three, level, further);
         }
@@ -192,7 +213,7 @@ impl Residue<'_> {
             let at = usize::from(*at) & 2047;
             let (three, five) = beside::<KIND>(all, at);
             let (column, row) = (at / APART, at % APART);
-            let by = (five + 1 >> 1).min(4) as usize;
+            let by = ((five + 1) >> 1).min(4) as usize;
             let by = match KIND {
                 ACROSS => by + 26 + 5 * column.min(2),
                 DOWN => by + 26 + 5 * row.min(2),
@@ -243,7 +264,13 @@ const SHIFT: [u32; 19] = {
     let mut tx = 0;
     while tx < 19 {
         let places = TX_WIDE[tx] as usize * TX_HIGH[tx] as usize * 16;
-        out[tx] = if places > 1024 { 2 } else if places > 256 { 1 } else { 0 };
+        out[tx] = if places > 1024 {
+            2
+        } else if places > 256 {
+            1
+        } else {
+            0
+        };
         tx += 1;
     }
     out

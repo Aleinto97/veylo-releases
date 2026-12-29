@@ -2,7 +2,7 @@
 //! diagonals, or row by row, or column by column. Places are numbered column by column here, for the
 //! rows are worked out eight at once: with room for 64 in each, whatever a transform has.
 
-use super::sizes::{TX_64, TX_64_16, TX_16_64};
+use super::sizes::{TX_16_64, TX_64, TX_64_16};
 
 /// Places of a transform of 1024, 512, 256 and so on.
 type Order<const N: usize> = [u16; N];
@@ -15,7 +15,11 @@ const fn diagonal<const N: usize>(wide: usize, high: usize) -> Order<N> {
     let mut out = [0; N];
     let (mut i, mut d) = (0, 0);
     while d < wide + high - 1 {
-        let down = if wide == high { d % 2 == 1 } else { high > wide };
+        let down = if wide == high {
+            d % 2 == 1
+        } else {
+            high > wide
+        };
         // The rows this diagonal has.
         let first = if d < wide { 0 } else { d - wide + 1 };
         let last = if d < high { d } else { high - 1 };
@@ -133,8 +137,16 @@ mod tests {
         };
         let eight = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5];
         there(1, Way::Both, &eight);
-        there(5, Way::Both, &[0, 1, 4, 2, 5, 8, 3, 6, 9, 12, 7, 10, 13, 16]);
-        there(6, Way::Both, &[0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 25, 18, 11, 4]);
+        there(
+            5,
+            Way::Both,
+            &[0, 1, 4, 2, 5, 8, 3, 6, 9, 12, 7, 10, 13, 16],
+        );
+        there(
+            6,
+            Way::Both,
+            &[0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 25, 18, 11, 4],
+        );
         there(1, Way::Across, &[0, 8, 16, 24, 32, 40, 48, 56, 1, 9]);
         there(1, Way::Down, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
     }

@@ -260,7 +260,9 @@ fn evened_out<
             });
         }
         let made = S::evened::<ALONG, BESIDE>(own, near, far, &of);
-        S::spread::<W>(made, |i, line| out[(y + i) * stride..][..W].copy_from_slice(line));
+        S::spread::<W>(made, |i, line| {
+            out[(y + i) * stride..][..W].copy_from_slice(line)
+        });
     }
 }
 
@@ -384,9 +386,7 @@ impl Rung for u8 {
         let half = twice.add_8(once.down_signed::<1>());
         let left = once.and_8(U8x16::all(1));
         // The sum and eight, one less where it is below nothing, divided by sixteen.
-        let below = half
-            .down_signed::<7>()
-            .and_8(left.sub_8(U8x16::all(1)));
+        let below = half.down_signed::<7>().and_8(left.sub_8(U8x16::all(1)));
         let more = half.add_8(U8x16::all(4)).add_8(below).down_signed::<3>();
         let v = own.around_half().add_signed(more).around_half();
         if !(ALONG && BESIDE) {
@@ -462,14 +462,14 @@ impl Rung for u16 {
         }
         let all = [near[0], near[1]].into_iter().flatten();
         let all = all.chain(far[0]).chain(far[1]);
-        let (least, most) = all.fold((own, own), |(least, most), v| {
-            (least.min(v), most.max(v))
-        });
+        let (least, most) = all.fold((own, own), |(least, most), v| (least.min(v), most.max(v)));
         v.max(least).min(most)
     }
 }
 
 #[cfg(test)]
+// (As the standard writes its loops.)
+#[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
     use crate::robust::Rng;
@@ -579,7 +579,7 @@ mod tests {
                 after: [size[0] + edge(4), size[1] + edge(8)],
             };
             let by = Strength {
-                along: rng.below(16) as i32 * i32::from(rng.below(4) > 0) << up,
+                along: (rng.below(16) as i32 * i32::from(rng.below(4) > 0)) << up,
                 beside: [0, 1, 2, 4][rng.below(4)] << up,
                 damping: 2 + rng.below(5) as u32 + up,
             };
@@ -629,13 +629,16 @@ mod tests {
                     }
                     let right = (x + ((8 + sum - i32::from(sum < 0)) >> 4)).clamp(least, most);
                     let own = out[i as usize * 10 + j as usize].get();
-                    assert_eq!(own, right, "{size:?} way {way} {by:?} at {j}, {i} of {depth}");
+                    assert_eq!(
+                        own, right,
+                        "{size:?} way {way} {by:?} at {j}, {i} of {depth}"
+                    );
                 }
             }
         }
     }
     fn rng_edge(round: usize, which: usize) -> bool {
-        round % 3 == 0 && round / 3 & which != 0
+        round % 3 == 0 && (round / 3) & which != 0
     }
     #[test]
     fn blocks_are_filtered_as_the_book_says() {

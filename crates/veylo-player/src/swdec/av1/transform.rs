@@ -394,8 +394,22 @@ fn sine_16<T: Eight>(x: [T; 16]) -> [T; 16] {
     }
     let neg = |i: usize| t[i].less(t[i]).less(t[i]);
     [
-        t[0], neg(8), t[12], neg(4), t[6], neg(14), t[10], neg(2), t[3], neg(11), t[15], neg(7),
-        t[5], neg(13), t[9], neg(1),
+        t[0],
+        neg(8),
+        t[12],
+        neg(4),
+        t[6],
+        neg(14),
+        t[10],
+        neg(2),
+        t[3],
+        neg(11),
+        t[15],
+        neg(7),
+        t[5],
+        neg(13),
+        t[9],
+        neg(1),
     ]
 }
 
@@ -518,9 +532,7 @@ fn rows<T: Across, H: Between, const N: usize, const MOST: usize, const WAY: u8>
             made.reverse();
         }
         if N == 4 {
-            let turned = T::turned([
-                made[0], made[1], made[2], made[3], none, none, none, none,
-            ]);
+            let turned = T::turned([made[0], made[1], made[2], made[3], none, none, none, none]);
             for (out, line) in out[y * 4..].chunks_exact_mut(4).zip(turned) {
                 out.copy_from_slice(&line.keep::<H>()[..4]);
             }
@@ -830,6 +842,8 @@ pub(super) fn add_exact<S: Sample>(list: &[u32], to: To<S>) {
 }
 
 #[cfg(test)]
+// (As the standard writes its loops.)
+#[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
     use crate::robust::Rng;
@@ -965,7 +979,15 @@ mod tests {
             let old = self.0.clone();
             if n == 2 {
                 let [a, b, c, d] = [old[0], old[1], old[2], old[3]];
-                let mut s = [1321 * a, 2482 * a, 3344 * b, 3803 * c, 1321 * c, 2482 * d, 3803 * d];
+                let mut s = [
+                    1321 * a,
+                    2482 * a,
+                    3344 * b,
+                    3803 * c,
+                    1321 * c,
+                    2482 * d,
+                    3803 * d,
+                ];
                 s[0] += s[3];
                 s[1] -= s[4];
                 s[3] = s[2];
@@ -1103,7 +1125,9 @@ mod tests {
             ];
             let right = book(tx, kind, &list, depth);
             let stride = w + 8;
-            let before: Vec<S> = (0..stride * h).map(|_| S::of(rng.below(1 << depth) as i32)).collect();
+            let before: Vec<S> = (0..stride * h)
+                .map(|_| S::of(rng.below(1 << depth) as i32))
+                .collect();
             let mut out = before.clone();
             let to = To {
                 out: &mut out,
@@ -1116,7 +1140,10 @@ mod tests {
                     let sum = i64::from(before[y * stride + x].get()) + right[y * w + x];
                     let sum = sum.clamp(0, i64::from(top));
                     let own = i64::from(out[y * stride + x].get());
-                    assert_eq!(own, sum, "size {tx} kind {kind} at {x}, {y}: {list:?} of {depth}");
+                    assert_eq!(
+                        own, sum,
+                        "size {tx} kind {kind} at {x}, {y}: {list:?} of {depth}"
+                    );
                 }
             }
         }

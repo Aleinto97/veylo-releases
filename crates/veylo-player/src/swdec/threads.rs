@@ -495,7 +495,10 @@ mod tests {
             }
             servants.board.until(39, || all[39].over());
             for work in &all {
-                assert!((0..PIECES).eq(locked(&work.order).iter().copied()), "{threads}");
+                assert!(
+                    (0..PIECES).eq(locked(&work.order).iter().copied()),
+                    "{threads}"
+                );
             }
             // One that is left when all end is no harm.
             drop(all);

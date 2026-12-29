@@ -724,7 +724,8 @@ mod dot {
             // (Four in the middle are taken by themselves, others with what there is before and after
             // them, which is nothing.)
             let four = |i: usize| {
-                let by = i32::from_le_bytes([by[i], by[i + 1], by[i + 2], by[i + 3]].map(|v| v as u8));
+                let by =
+                    i32::from_le_bytes([by[i], by[i + 1], by[i + 2], by[i + 3]].map(|v| v as u8));
                 // SAFETY: NEON is part of every such processor.
                 unsafe { vreinterpretq_s8_s32(vdupq_n_s32(by)) }
             };
@@ -1271,9 +1272,9 @@ mod avx2 {
             // SAFETY: as above.
             unsafe {
                 let sums = _mm256_add_epi16(sums, _mm256_set1_epi16(2 - 8192));
-                halves(transmute::<__m256i, [[i16; 8]; 2]>(
-                    _mm256_srai_epi16::<2>(sums),
-                ))
+                halves(transmute::<__m256i, [[i16; 8]; 2]>(_mm256_srai_epi16::<2>(
+                    sums,
+                )))
             }
         }
         #[inline(always)]
@@ -1363,7 +1364,10 @@ mod avx2 {
                 };
                 let low = sum(0);
                 if E == 1 {
-                    let (low, high) = (_mm256_castsi256_si128(low), _mm256_extracti128_si256::<1>(low));
+                    let (low, high) = (
+                        _mm256_castsi256_si128(low),
+                        _mm256_extracti128_si256::<1>(low),
+                    );
                     return halves([transmute::<__m128i, [i16; 8]>(_mm_packs_epi32(low, high)); 2]);
                 }
                 halves(transmute::<__m256i, [[i16; 8]; 2]>(_mm256_packs_epi32(
@@ -1627,7 +1631,10 @@ mod tests {
             assert_eq!(kit.own_sums(&line, by), Usual.own_sums(&line, by));
             let line = std::array::from_fn(|i| numbers[2][i / 8][i % 8]);
             let rows = std::array::from_fn(|i| &numbers[i][1]);
-            assert_eq!(kit.own_numbers::<7>(&line, by), Usual.own_numbers::<7>(&line, by));
+            assert_eq!(
+                kit.own_numbers::<7>(&line, by),
+                Usual.own_numbers::<7>(&line, by)
+            );
             assert_eq!(kit.own_down::<7>(rows, by), Usual.own_down::<7>(rows, by));
             check_halved::<K, 8>(kit, &bytes, &numbers, [-2, 6, -12, 40, 40, -12, 6, -2]);
             check_halved::<K, 8>(kit, &bytes, &numbers, [-1, 3, -6, 62, 8, -3, 2, -1]);
