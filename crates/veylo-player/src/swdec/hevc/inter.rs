@@ -31,16 +31,19 @@ impl<S: Sample, T: Wide> Default for Work<S, T> {
 
 /// Where the lines of a block go once they are worked out.
 pub(super) trait End<T> {
-    /// `W` places of line `y` from `x` on.
-    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]);
+    /// `W` places of line `y` from `x` on, eight at a time: `of` works them out.
+    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]);
 }
 /// They are kept, for the block is mixed with another one, or weighed.
 pub(super) struct Keep<'a, T>(pub &'a mut Made<T>);
 impl<T: Wide> End<T> for Keep<'_, T> {
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]) {
-        if let Some(line) = self.0[y & 63].get_mut(x..x + W) {
-            line.copy_from_slice(v);
+    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
+        let line = self.0[y & 63].get_mut(x..);
+        if let Some(line) = line.and_then(|line| line.first_chunk_mut::<W>()) {
+            for (i, out) in line.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *out = of(i);
+            }
         }
     }
 }
@@ -68,11 +71,11 @@ impl<S: Sample> To<'_, S> {
 pub(super) struct Put<'a, S>(pub To<'a, S>);
 impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]) {
+    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
         let (down, top) = (self.0.down(), self.0.top());
-        if let Some(out) = self.0.at::<W>(x, y) {
-            for i in 0..W {
-                out[i] = v[i].settle(T::default(), down, top);
+        if let Some(line) = self.0.at::<W>(x, y) {
+            for (i, out) in line.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                *out = T::settle(of(i), [T::default(); 8], down, top);
             }
         }
     }
@@ -81,34 +84,22 @@ impl<S: Sample, T: Wide> End<T> for Put<'_, S> {
 pub(super) struct Mix<'a, S, T>(pub To<'a, S>, pub &'a Made<T>);
 impl<S: Sample, T: Wide> End<T> for Mix<'_, S, T> {
     #[inline(always)]
-    fn line<const W: usize>(&mut self, x: usize, y: usize, v: &[T; W]) {
+    fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
         let (down, top) = (self.0.down() + 1, self.0.top());
         let other = self.1[y & 63].get(x..).and_then(|line| line.first_chunk::<W>());
-        if let (Some(out), Some(other)) = (self.0.at::<W>(x, y), other) {
-            for i in 0..W {
-                out[i] = v[i].settle(other[i], down, top);
+        if let (Some(line), Some(other)) = (self.0.at::<W>(x, y), other) {
+            let lines = line.as_chunks_mut::<8>().0.iter_mut();
+            for (i, (out, other)) in lines.zip(other.as_chunks::<8>().0).enumerate() {
+                *out = T::settle(of(i), *other, down, top);
             }
         }
     }
 }
 
-/// `W` places of a line, each from `N` samples that begin at `of(k)`, weighed.
+/// Eight numbers of a line of them.
 #[inline(always)]
-fn weigh<'a, S: Sample, T: Wide, const N: usize, const W: usize>(
-    of: impl Fn(usize) -> &'a [S; W],
-    by: &[i16; N],
-    down: u32,
-) -> [T; W] {
-    let from: [&[S; W]; N] = std::array::from_fn(of);
-    let mut out = [T::default(); W];
-    for i in 0..W {
-        let mut v = [S::default(); N];
-        for k in 0..N {
-            v[k] = from[k][i];
-        }
-        out[i] = T::weigh_samples(v, by, down);
-    }
-    out
+fn eight<S, const L: usize>(line: &[S; L], at: usize) -> &[S; 8] {
+    line[at..at + 8].first_chunk().expect("as many")
 }
 
 /// Where a block is taken from.
@@ -170,7 +161,7 @@ impl<S: Sample, N> From<'_, S, N> {
                 let up = 14u32.saturating_sub(self.depth).max(2);
                 let mut y = 0;
                 frame.lines::<W>(c, at, high, own).each::<W>(|line| {
-                    end.line(x, y, &line.map(|v| T::of(v.get() << up)));
+                    end.line::<W>(x, y, |i| eight(line, i * 8).map(|v| T::of(v.get() << up)));
                     y += 1;
                 });
             }
@@ -179,7 +170,10 @@ impl<S: Sample, N> From<'_, S, N> {
                 let mut y = 0;
                 let lines = frame.lines::<L>(c, (at.0 - ahead, at.1), high, own);
                 lines.each::<L>(|line| {
-                    end.line::<W>(x, y, &weigh(|k| sub::<S, L, W>(line, k), by, down));
+                    end.line::<W>(x, y, |i| {
+                        let from = std::array::from_fn(|k| eight(line, i * 8 + k));
+                        T::weigh_samples::<S, TAPS>(from, by, down)
+                    });
                     y += 1;
                 });
             }
@@ -194,7 +188,9 @@ impl<S: Sample, N> From<'_, S, N> {
                     window[TAPS - 1] = line;
                     there += 1;
                     if there >= TAPS {
-                        end.line::<W>(x, there - TAPS, &weigh(|k| window[k], by, down));
+                        end.line::<W>(x, there - TAPS, |i| {
+                            T::weigh_samples::<S, TAPS>(window.map(|line| eight(line, i * 8)), by, down)
+                        });
                     }
                 });
             }
@@ -206,21 +202,20 @@ impl<S: Sample, N> From<'_, S, N> {
                 let lines = frame.lines::<L>(c, corner, high + more, own);
                 let mut rows = half.iter_mut();
                 lines.each::<L>(|line| {
-                    if let Some(half) = rows.next() {
-                        *half = weigh(|k| sub::<S, L, W>(line, k), by, down);
+                    let Some(half) = rows.next() else {
+                        return;
+                    };
+                    for (i, out) in half.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                        let from = std::array::from_fn(|k| eight(line, i * 8 + k));
+                        *out = T::weigh_samples::<S, TAPS>(from, by, down);
                     }
                 });
                 let by = &weights[dy];
                 for (y, lines) in half.array_windows::<TAPS>().enumerate() {
-                    let mut out = [T::default(); W];
-                    for i in 0..W {
-                        let mut v = [T::default(); TAPS];
-                        for k in 0..TAPS {
-                            v[k] = lines[k][i];
-                        }
-                        out[i] = T::weigh_again(v, by);
-                    }
-                    end.line::<W>(x, y, &out);
+                    end.line::<W>(x, y, |i| {
+                        let from = std::array::from_fn(|k| eight(&lines[k], i * 8));
+                        T::weigh_again::<TAPS>(from, by)
+                    });
                 }
             }
         }
@@ -236,12 +231,6 @@ impl<S: Sample, N> From<'_, S, N> {
         }
     }
 }
-/// `W` samples of a line from the `k`th on.
-#[inline(always)]
-fn sub<S, const L: usize, const W: usize>(line: &[S; L], k: usize) -> &[S; W] {
-    line[k..k + W].first_chunk().expect("as many")
-}
-
 /// What a block from another picture is multiplied with (in parts of `2^shift`) and moved by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Weight {

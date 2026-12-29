@@ -1,7 +1,7 @@
 //! From coefficients to what they add to a picture (8.6.4 to 8.6.6), by butterflies over eight
 //! columns at a time.
 
-use super::super::bands::Sample;
+use super::super::bands::{weigh_lanes, Sample};
 use super::super::lanes::{turned, I16x8, I32x4};
 use super::tables::{ODD16, ODD32, ODD8};
 
@@ -19,12 +19,16 @@ pub(super) trait Wide: Copy + Default + PartialEq + Send + Sync + 'static {
     fn round(v: Self::Sum, down: u32, most: i32) -> Self;
     /// Added to a sample of up to `top`.
     fn onto<S: Sample>(self, v: S, top: i32) -> S;
-    /// The sum of two divided by `2^down`, rounded, as a sample of up to `top`.
-    fn settle<S: Sample>(self, other: Self, down: u32, top: i32) -> S;
-    /// `N` samples, each times its weight, the sum divided by `2^down`.
-    fn weigh_samples<S: Sample, const N: usize>(v: [S; N], by: &[i16; N], down: u32) -> Self;
-    /// `N` of these, each times its weight, the sum divided by 64.
-    fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self;
+    /// The sums of eight and eight others, divided by `2^down` and rounded, as samples of up to `top`.
+    fn settle<S: Sample>(v: [Self; 8], other: [Self; 8], down: u32, top: i32) -> [S; 8];
+    /// Eight sums of `N` samples, each times its weight, divided by `2^down` ([`Sample::weigh`]).
+    fn weigh_samples<S: Sample, const N: usize>(
+        from: [&[S; 8]; N],
+        by: &[i16; N],
+        down: u32,
+    ) -> [Self; 8];
+    /// The same of these, divided by 64.
+    fn weigh_again<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N]) -> [Self; 8];
     /// The sum of two, each times a weight, and of `more`, divided by `2^down`.
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32;
     /// The cosine transform of a block of `N` x `N`, of which only so many columns and rows are not
@@ -59,40 +63,24 @@ impl Wide for i16 {
         S::of(i32::from(sum.max(0).min(top as Self)))
     }
     #[inline(always)]
-    fn settle<S: Sample>(self, other: Self, down: u32, top: i32) -> S {
+    fn settle<S: Sample>(v: [Self; 8], other: [Self; 8], down: u32, top: i32) -> [S; 8] {
         // (Where 16 bits do not hold the sum, it is brighter than any sample.)
-        let sum = self.saturating_add(other).saturating_add(1 << (down - 1));
-        S::of(i32::from((sum >> down).max(0).min(top as Self)))
+        let half = I16x8::all(1 << (down - 1));
+        let sum = I16x8::of(v).add_most(I16x8::of(other)).add_most(half);
+        let v = sum.down_by(down).within(I16x8::all(0), I16x8::all(top as Self));
+        S::of_lanes(v)
     }
     #[inline(always)]
-    fn weigh_samples<S: Sample, const N: usize>(v: [S; N], by: &[i16; N], down: u32) -> Self {
-        if S::SMALL {
-            // 16 bits hold any sum of samples of 8 bits. (The weights take turns: the two in the
-            // middle are above zero, those beside them below it, and so on.)
-            let mut sum = 0u16;
-            for k in 0..N {
-                let part = u16::from(v[k].get() as u8) * u16::from(by[k].unsigned_abs() as u8);
-                sum = if (k % 2 == 1) == (k < N / 2) {
-                    sum.wrapping_add(part)
-                } else {
-                    sum.wrapping_sub(part)
-                };
-            }
-            return sum as Self;
-        }
-        let mut sum = 0i32;
-        for k in 0..N {
-            sum = sum.wrapping_add(i32::from(v[k].get() as Self) * i32::from(by[k]));
-        }
-        (sum >> down) as Self
+    fn weigh_samples<S: Sample, const N: usize>(
+        from: [&[S; 8]; N],
+        by: &[i16; N],
+        down: u32,
+    ) -> [Self; 8] {
+        S::weigh(from, by, down).get()
     }
     #[inline(always)]
-    fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self {
-        let mut sum = 0i32;
-        for k in 0..N {
-            sum = sum.wrapping_add(i32::from(v[k]) * i32::from(by[k]));
-        }
-        (sum >> 6) as Self
+    fn weigh_again<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N]) -> [Self; 8] {
+        weigh_lanes(from.map(|line| I16x8::of(*line)), by, 6).get()
     }
     #[inline(always)]
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32 {
@@ -133,25 +121,30 @@ impl Wide for i32 {
         S::of(v.get().saturating_add(self).clamp(0, top))
     }
     #[inline(always)]
-    fn settle<S: Sample>(self, other: Self, down: u32, top: i32) -> S {
-        let sum = self.wrapping_add(other).wrapping_add(1 << (down - 1));
-        S::of((sum >> down).clamp(0, top))
+    fn settle<S: Sample>(v: [Self; 8], other: [Self; 8], down: u32, top: i32) -> [S; 8] {
+        std::array::from_fn(|i| {
+            let sum = v[i].wrapping_add(other[i]).wrapping_add(1 << (down - 1));
+            S::of((sum >> down).clamp(0, top))
+        })
     }
     #[inline(always)]
-    fn weigh_samples<S: Sample, const N: usize>(v: [S; N], by: &[i16; N], down: u32) -> Self {
-        let mut sum = 0i32;
-        for k in 0..N {
-            sum = sum.wrapping_add(v[k].get() * i32::from(by[k]));
-        }
-        sum >> down
+    fn weigh_samples<S: Sample, const N: usize>(
+        from: [&[S; 8]; N],
+        by: &[i16; N],
+        down: u32,
+    ) -> [Self; 8] {
+        std::array::from_fn(|i| {
+            let each = from.iter().zip(by);
+            each.map(|(line, by)| line[i].get() * i32::from(*by)).sum::<i32>() >> down
+        })
     }
     #[inline(always)]
-    fn weigh_again<const N: usize>(v: [Self; N], by: &[i16; N]) -> Self {
-        let mut sum = 0i32;
-        for k in 0..N {
-            sum = sum.wrapping_add(v[k].wrapping_mul(i32::from(by[k])));
-        }
-        sum >> 6
+    fn weigh_again<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N]) -> [Self; 8] {
+        std::array::from_fn(|i| {
+            let each = from.iter().zip(by);
+            let sum: i64 = each.map(|(line, by)| line[i].times(*by)).sum();
+            (sum >> 6) as Self
+        })
     }
     #[inline(always)]
     fn weighed(self, by: i32, other: Self, other_by: i32, more: i32, down: u32) -> i32 {
@@ -235,7 +228,7 @@ fn odd_sums<const H: usize>(
     for (place, out) in out.iter_mut().enumerate() {
         for k in (0..many.min(H)).step_by(2) {
             let (one, two) = (c[(2 * k + 1) * apart & 31], c[(2 * k + 3) * apart & 31]);
-            *out = plus(*out, one.products(two, [table[k][place], table[k + 1][place]]));
+            *out = one.more_products(two, [table[k][place], table[k + 1][place]], *out);
         }
     }
     out

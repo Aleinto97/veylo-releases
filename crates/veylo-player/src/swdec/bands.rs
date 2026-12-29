@@ -19,6 +19,11 @@ pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
     fn lanes(line: &[Self; 8]) -> I16x8;
     /// The way back; those of one byte are cut off at its ends.
     fn of_lanes(v: I16x8) -> [Self; 8];
+    /// Eight sums of `N` samples, each times its weight, divided by `2^down`. The weights take
+    /// turns, as those of any filter between two samples do: the two in the middle are not below
+    /// zero, those beside them not above it, and so on. (15 bits of a sample count, and with one
+    /// byte `down` is nothing.)
+    fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], down: u32) -> I16x8;
 }
 impl Sample for u8 {
     const SMALL: bool = true;
@@ -41,6 +46,20 @@ impl Sample for u8 {
     #[inline(always)]
     fn of_lanes(v: I16x8) -> [Self; 8] {
         v.bytes()
+    }
+    #[inline(always)]
+    fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], _: u32) -> I16x8 {
+        // (16 bits hold any such sum.)
+        let mut sum = I16x8::all(0);
+        for k in 0..N {
+            let by = by[k].unsigned_abs() as u8;
+            sum = if (k % 2 == 1) == (k < N / 2) {
+                sum.add_bytes(*from[k], by)
+            } else {
+                sum.sub_bytes(*from[k], by)
+            };
+        }
+        sum
     }
 }
 impl Sample for u16 {
@@ -65,6 +84,20 @@ impl Sample for u16 {
     fn of_lanes(v: I16x8) -> [Self; 8] {
         v.get().map(|v| v as Self)
     }
+    #[inline(always)]
+    fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], down: u32) -> I16x8 {
+        weigh_lanes(from.map(Self::lanes), by, down)
+    }
+}
+/// Eight sums of `N` numbers (an even number of them), each times its weight, divided by `2^down`.
+#[inline(always)]
+pub(super) fn weigh_lanes<const N: usize>(from: [I16x8; N], by: &[i16; N], down: u32) -> I16x8 {
+    let mut sums = from[0].products(from[1], [by[0], by[1]]);
+    for k in (2..N).step_by(2) {
+        sums = from[k].more_products(from[k + 1], [by[k], by[k + 1]], sums);
+    }
+    let [low, high] = sums.map(|sum| sum.down(down));
+    low.narrow(high)
 }
 
 /// How large a picture is, and how it is kept.

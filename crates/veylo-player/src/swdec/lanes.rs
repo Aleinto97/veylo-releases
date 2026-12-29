@@ -79,6 +79,11 @@ impl I16x8 {
     pub fn down<const N: i32>(self) -> Self {
         Self(imp::down::<N>(self.0))
     }
+    /// The same by a number that is known only later.
+    #[inline(always)]
+    pub fn down_by(self, by: u32) -> Self {
+        Self(imp::down_by(self.0, by))
+    }
     /// Not below the first and not above the second.
     #[inline(always)]
     pub fn within(self, low: Self, high: Self) -> Self {
@@ -93,6 +98,22 @@ impl I16x8 {
     #[inline(always)]
     pub fn products(self, other: Self, by: [i16; 2]) -> [I32x4; 2] {
         imp::products(self.0, other.0, by).map(I32x4)
+    }
+    /// The same added to other sums.
+    #[inline(always)]
+    pub fn more_products(self, other: Self, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] {
+        imp::more_products(self.0, other.0, by, sums.map(|sum| sum.0)).map(I32x4)
+    }
+    /// Eight bytes times a number, added; what does not fit is lost at the top, and comes back when
+    /// as much is taken away.
+    #[inline(always)]
+    pub fn add_bytes(self, v: [u8; 8], by: u8) -> Self {
+        Self(imp::add_bytes(self.0, v, by))
+    }
+    /// Taken away.
+    #[inline(always)]
+    pub fn sub_bytes(self, v: [u8; 8], by: u8) -> Self {
+        Self(imp::sub_bytes(self.0, v, by))
     }
 }
 impl I32x4 {
@@ -178,6 +199,7 @@ mod imp {
         or(a: I16x8, b: I16x8) -> I16x8 = vorrq_s16(a, b);
         abs(v: I16x8) -> I16x8 = vabsq_s16(v);
         down<const N>(v: I16x8) -> I16x8 = vshrq_n_s16::<N>(v);
+        down_by(v: I16x8, by: u32) -> I16x8 = vshlq_s16(v, vdupq_n_s16(-(by as i16)));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             vbslq_s16(vreinterpretq_u16_s16(which), a, b);
         mix_low(a: I16x8, b: I16x8) -> I16x8 = vzip1q_s16(a, b);
@@ -194,6 +216,14 @@ mod imp {
             vmlal_n_s16(vmull_n_s16(vget_low_s16(a), by[0]), vget_low_s16(b), by[1]),
             vmlal_high_n_s16(vmull_high_n_s16(a, by[0]), b, by[1]),
         ];
+        more_products(a: I16x8, b: I16x8, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] = [
+            vmlal_n_s16(vmlal_n_s16(sums[0], vget_low_s16(a), by[0]), vget_low_s16(b), by[1]),
+            vmlal_high_n_s16(vmlal_high_n_s16(sums[1], a, by[0]), b, by[1]),
+        ];
+        add_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+            vreinterpretq_s16_u16(vmlal_u8(vreinterpretq_u16_s16(sum), transmute::<[u8; 8], uint8x8_t>(v), vdup_n_u8(by)));
+        sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+            vreinterpretq_s16_u16(vmlsl_u8(vreinterpretq_u16_s16(sum), transmute::<[u8; 8], uint8x8_t>(v), vdup_n_u8(by)));
         all_32(v: i32) -> I32x4 = vdupq_n_s32(v);
         add_32(a: I32x4, b: I32x4) -> I32x4 = vaddq_s32(a, b);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = vsubq_s32(a, b);
@@ -227,6 +257,7 @@ mod imp {
         or(a: I16x8, b: I16x8) -> I16x8 = _mm_or_si128(a, b);
         abs(v: I16x8) -> I16x8 = _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
         down<const N>(v: I16x8) -> I16x8 = _mm_srai_epi16::<N>(v);
+        down_by(v: I16x8, by: u32) -> I16x8 = _mm_sra_epi16(v, _mm_cvtsi32_si128(by as i32));
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 =
             _mm_or_si128(_mm_and_si128(which, a), _mm_andnot_si128(which, b));
         mix_low(a: I16x8, b: I16x8) -> I16x8 = _mm_unpacklo_epi16(a, b);
@@ -242,6 +273,14 @@ mod imp {
                 _mm_madd_epi16(_mm_unpackhi_epi16(a, b), by),
             ]
         };
+        more_products(a: I16x8, b: I16x8, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] = {
+            let [low, high] = products(a, b, by);
+            [_mm_add_epi32(sums[0], low), _mm_add_epi32(sums[1], high)]
+        };
+        add_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+            _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), _mm_set1_epi16(i16::from(by))));
+        sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+            _mm_sub_epi16(sum, _mm_mullo_epi16(of_bytes(v), _mm_set1_epi16(i16::from(by))));
         all_32(v: i32) -> I32x4 = _mm_set1_epi32(v);
         add_32(a: I32x4, b: I32x4) -> I32x4 = _mm_add_epi32(a, b);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = _mm_sub_epi32(a, b);
@@ -309,6 +348,7 @@ mod plain {
         and(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a & b);
         or(a: I16x8, b: I16x8) -> I16x8 = each(a, b, |a, b| a | b);
         abs(v: I16x8) -> I16x8 = v.map(i16::wrapping_abs);
+        down_by(v: I16x8, by: u32) -> I16x8 = v.map(|v| v >> by);
         choose(which: I16x8, a: I16x8, b: I16x8) -> I16x8 = {
             let (a, b) = (and(which, a), each(which, b, |w, b| !w & b));
             or(a, b)
@@ -327,6 +367,14 @@ mod plain {
             }
             out
         });
+        more_products(a: I16x8, b: I16x8, by: [i16; 2], sums: [I32x4; 2]) -> [I32x4; 2] = {
+            let [low, high] = products(a, b, by);
+            [add_32(sums[0], low), add_32(sums[1], high)]
+        };
+        add_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+            add(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
+        sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
+            sub(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
         all_32(v: i32) -> I32x4 = [v; 4];
         add_32(a: I32x4, b: I32x4) -> I32x4 = each(a, b, i32::wrapping_add);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = each(a, b, i32::wrapping_sub);
@@ -379,6 +427,7 @@ mod tests {
             same! { mix_low mix_high mix_low_2 mix_high_2 mix_low_4 mix_high_4 }
             assert_eq!(va.abs().get(), plain::abs(a));
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
+            assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.bytes(), plain::bytes(a));
             assert_eq!(I16x8::of_bytes(plain::bytes(a)).get(), plain::of_bytes(plain::bytes(a)));
             let which = plain::less(a, b);
@@ -386,6 +435,11 @@ mod tests {
             assert_eq!(chosen, plain::choose(which, b, c));
             let by = [c[0], c[1]];
             let (sums, right) = (va.products(vb, by), plain::products(a, b, by));
+            let (twice, both) = (vc.more_products(va, by, sums), plain::more_products(c, a, by, right));
+            assert_eq!(twice[0].narrow(twice[1]).get(), plain::narrow(both[0], both[1]));
+            let bytes = plain::bytes(b);
+            assert_eq!(va.add_bytes(bytes, c[3] as u8).get(), plain::add_bytes(a, bytes, c[3] as u8));
+            assert_eq!(va.sub_bytes(bytes, c[4] as u8).get(), plain::sub_bytes(a, bytes, c[4] as u8));
             let more = I32x4::all(i32::from(c[2]));
             for down in [0, 7, 12] {
                 let made = sums.map(|sum| sum.add(more).down(down));
