@@ -7,7 +7,7 @@
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
 use super::super::kit::widest;
 use super::picture::{Window, AFTER, BEFORE};
-use super::read::{Column, Restored, Rules};
+use super::read::{Part, Place, Restored, Rules};
 use super::restore::{self, Stretch, AROUND};
 use super::ringing::{direction, of_chroma, Block, Rung, Strength};
 use super::wider::Wider;
@@ -114,16 +114,8 @@ impl<S: Sample> Default for Finish<S> {
     }
 }
 impl<S: Rung> Finish<S> {
-    /// Makes ready for a picture. `side`: how many blocks of 4 x 4 a superblock has a side; `plain`:
-    /// whatever its headers say, it is only handed over.
-    pub fn begin(
-        &mut self,
-        rules: &Rules,
-        shape: Shape,
-        said: &[Column],
-        side: usize,
-        plain: bool,
-    ) {
+    /// Makes ready for a picture. `plain`: whatever its headers say, it is only handed over.
+    pub fn begin(&mut self, rules: &Rules, shape: Shape, plain: bool) {
         let header = &rules.header;
         self.columns = rules.columns / 2;
         self.some.clear();
@@ -132,19 +124,6 @@ impl<S: Rung> Finish<S> {
         let columns = rules.columns.div_ceil(16);
         self.ringing.clear();
         self.ringing.resize(columns * rules.rows.div_ceil(16), -1);
-        for tile in said {
-            let (row, column) = (tile.rows.start / 16, tile.columns.start / 16);
-            let long = tile.columns.len().div_ceil(16);
-            for (i, part) in tile.parts.iter().enumerate() {
-                let first = row + i * (side / 16);
-                for (y, line) in part.ringing.chunks_exact(long).enumerate() {
-                    let at = (first + y) * columns + column;
-                    if let Some(out) = self.ringing.get_mut(at..at + long) {
-                        out.copy_from_slice(line);
-                    }
-                }
-            }
-        }
         let cdef = &header.cdef;
         let rings = rules.sequence.enable_cdef && !header.coded_lossless;
         self.rings = rings && !header.allow_intrabc && !plain;
@@ -173,17 +152,6 @@ impl<S: Rung> Finish<S> {
             self.units[c].clear();
             self.units[c].resize(if some { wide * high } else { 0 }, Restored::Not);
         }
-        for unit in said
-            .iter()
-            .flat_map(|tile| &tile.parts)
-            .flat_map(|part| &part.units)
-        {
-            let c = usize::from(unit.plane);
-            let at = usize::from(unit.row) * self.units_wide[c] + usize::from(unit.column);
-            if let Some(place) = self.units[c].get_mut(at) {
-                *place = unit.how;
-            }
-        }
         self.wider = header.use_superres.then(|| {
             [0, 1, 2].map(|c| {
                 let across = shape.halved(c)[0];
@@ -197,6 +165,24 @@ impl<S: Rung> Finish<S> {
         self.depth = rules.depth;
         self.bands.clear();
         self.first = 0;
+    }
+    /// What a tile says of how a row is finished, which begins with line `row` of blocks of 64 x 64.
+    /// (Before that row is.)
+    pub fn said(&mut self, tile: &Place, row: usize, part: &Part) {
+        let (columns, long) = (self.columns.div_ceil(8), tile.columns.len().div_ceil(16));
+        for (y, line) in part.ringing.chunks_exact(long.max(1)).enumerate() {
+            let at = (row + y) * columns + tile.columns.start / 16;
+            if let Some(out) = self.ringing.get_mut(at..at + long) {
+                out.copy_from_slice(line);
+            }
+        }
+        for unit in &part.units {
+            let c = usize::from(unit.plane);
+            let at = usize::from(unit.row) * self.units_wide[c] + usize::from(unit.column);
+            if let Some(place) = self.units[c].get_mut(at) {
+                *place = unit.how;
+            }
+        }
     }
     /// Finishes what can be of a row that begins at line `top` of luma, or all that is `last`.
     pub fn row(

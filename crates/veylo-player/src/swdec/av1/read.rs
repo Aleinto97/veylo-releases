@@ -106,6 +106,12 @@ pub(super) struct Mixed {
     pub wedge: Option<u8>,
 }
 
+/// Where a tile lies, in blocks of 4 x 4 of the picture.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Place {
+    pub rows: Range<usize>,
+    pub columns: Range<usize>,
+}
 /// The blocks of a tile in one row of superblocks.
 #[derive(Default)]
 pub(super) struct Part {
@@ -124,8 +130,6 @@ pub(super) struct Part {
     /// Down to which line of luma its blocks reach into each of the seven pictures (from place 1 on),
     /// about: in eighths of a sample, and as if they were as large as this one.
     pub reach: [i32; 8],
-    /// All of it could be read.
-    pub whole: bool,
 }
 /// How many blocks there are in a piece of a row, and words of coefficients.
 const BLOCKS: usize = 128;
@@ -169,7 +173,6 @@ impl Part {
         self.ringing.clear();
         self.units.clear();
         self.reach = [i32::MIN; 8];
-        self.whole = false;
     }
     /// One more block.
     #[inline(always)]
@@ -380,6 +383,8 @@ pub(super) struct Rules {
     pub field: Field,
     /// The segments of an earlier picture, if they count.
     pub before: Option<Arc<Vec<u8>>>,
+    /// Its tiles, line by line.
+    pub tiles: Vec<Place>,
 }
 impl Rules {
     /// `sizes`: of the seven pictures, across and down.
@@ -389,6 +394,7 @@ impl Rules {
         sizes: [[u32; 2]; 7],
         field: Field,
         before: Option<Arc<Vec<u8>>>,
+        tiles: Vec<Place>,
     ) -> Self {
         let color = &sequence.color;
         let features = &header.segmentation;
@@ -444,8 +450,17 @@ impl Rules {
             distances,
             field,
             before,
+            tiles,
             header,
             sequence,
+        }
+    }
+    /// How many blocks of 4 x 4 a superblock has a side.
+    pub fn side(&self) -> usize {
+        if self.sequence.use_128x128_superblock {
+            32
+        } else {
+            16
         }
     }
     fn on(&self, segment: u8, feature: usize) -> bool {
@@ -489,9 +504,7 @@ fn pair(header: &Av1FrameHeader, sequence: &Av1SequenceHeader, ahead: &[i32; 8])
 /// A tile: what is read of it, and what it takes to read it, kept from one picture to the next.
 #[derive(Default)]
 pub(super) struct Column {
-    /// Its rows and columns of blocks of 4 x 4 of the picture.
-    pub rows: Range<usize>,
-    pub columns: Range<usize>,
+    pub place: Place,
     above: Above,
     /// How things move in the row of superblocks at hand and in the last rows before it, row by row.
     moves: Vec<Cell>,
@@ -501,8 +514,6 @@ pub(super) struct Column {
     sizes: Sizes,
     /// What the symbols went by at the end.
     pub odds: Option<Box<Odds>>,
-    /// Its rows of superblocks.
-    pub parts: Vec<Part>,
     pub whole: bool,
     /// The bits ended where the last symbol did.
     #[cfg(test)]
@@ -511,19 +522,13 @@ pub(super) struct Column {
 /// How many rows of blocks of 4 x 4 before those at hand are looked at.
 const BACK: usize = 8;
 impl Column {
-    /// Makes ready for a tile, which has large superblocks (`wide`) and more than one segment. (What
-    /// lies there from another picture is not asked for before it is written.)
-    pub fn begin(
-        &mut self,
-        rows: Range<usize>,
-        columns: Range<usize>,
-        (wide, segments): (bool, bool),
-        odds: &Odds,
-    ) {
-        let (long, high) = (columns.len(), rows.len());
+    /// Makes ready for a tile, which may have more than one segment. (What lies there from another
+    /// picture is not asked for before it is written.)
+    pub fn begin(&mut self, place: Place, segments: bool, odds: &Odds) {
+        let (long, high) = (place.columns.len(), place.rows.len());
         self.above.line.clear(long);
         self.above.made.clear();
-        self.above.made.resize(long + 32, rows.start as u16);
+        self.above.made.resize(long + 32, place.rows.start as u16);
         self.moves.resize(long * (BACK + 32), Cell::default());
         self.left.clear();
         self.left.resize(long / 2 * (high / 2), Kept::default());
@@ -535,23 +540,28 @@ impl Column {
             Some(own) => (**own).clone_from(odds),
             own => *own = Some(Box::new(odds.clone())),
         }
-        self.parts.clear();
-        self.parts
-            .resize_with(high.div_ceil(if wide { 32 } else { 16 }), Part::default);
         self.whole = false;
-        (self.rows, self.columns) = (rows, columns);
+        self.place = place;
     }
-    /// Reads it from its first bit to its last. `spare`: where its rows are from.
-    pub fn read(&mut self, rules: &Rules, data: &[u8], spare: &Parts) {
+    /// Reads it from its first bit to its last. `spare`: where its rows are from. Each goes to `done` as
+    /// soon as it is read, which says whether anybody wants the next one. (After what cannot be read
+    /// there are none.)
+    pub fn read(
+        &mut self,
+        rules: &Rules,
+        data: &[u8],
+        spare: &Parts,
+        done: &mut dyn FnMut(Part) -> bool,
+    ) {
         let mut reading = Reading {
             rules,
             rows: rules.rows,
             columns: rules.columns,
-            tile_rows: self.rows.clone(),
-            tile_columns: self.columns.clone(),
+            tile_rows: self.place.rows.clone(),
+            tile_columns: self.place.columns.clone(),
             above: &mut self.above,
             moves: &mut self.moves,
-            first: self.rows.start,
+            first: self.place.rows.start,
             left: &mut self.left,
             segments: &mut self.segments,
             sizes: &mut self.sizes,
@@ -572,7 +582,7 @@ impl Column {
             split: Vec::new(),
             kinds: Box::new([0; 1024]),
         };
-        self.whole = reading.tile(&mut tile, &mut self.parts).is_ok();
+        self.whole = reading.tile(&mut tile, done).is_ok();
         #[cfg(test)]
         {
             self.ended = tile.bits.ended(data);
@@ -766,33 +776,37 @@ impl Reading<'_> {
         there.is_some_and(|made| row < i32::from(*made))
     }
 
-    fn tile(&mut self, tile: &mut Tile, parts: &mut [Part]) -> Done {
-        let (size, side) = match self.sequence.use_128x128_superblock {
-            true => (BLOCK_128, 32),
-            false => (BLOCK_64, 16),
-        };
-        tile.left.clear(side);
-        let (rows, columns) = (self.tile_rows.clone(), self.tile_columns.clone());
-        for (row, part) in rows.step_by(side).zip(parts) {
+    fn tile(&mut self, tile: &mut Tile, done: &mut dyn FnMut(Part) -> bool) -> Done {
+        let (side, long) = (self.side(), self.tile_columns.len());
+        for row in self.tile_rows.clone().step_by(side) {
             if row > self.tile_rows.start {
                 // The last rows become those before the next ones.
-                let long = columns.len();
                 self.moves.copy_within(side * long..(side + BACK) * long, 0);
             }
-            self.first = row;
-            tile.left.clear(side);
-            *part = self.spare.take();
-            part.ringing
-                .resize(columns.len().div_ceil(16) * (side / 16), -1);
-            for column in columns.clone().step_by(side) {
-                tile.fresh = self.header.delta_q_present;
-                self.units(tile, part, (row, column), side);
-                self.divided(tile, part, (row, column), size)?;
-                if tile.bits.overrun() {
-                    return Err(Damaged);
-                }
+            let mut part = self.spare.take();
+            let read = self.superblocks(tile, &mut part, row);
+            if !done(part) {
+                return Err(Damaged);
             }
-            part.whole = true;
+            read?;
+        }
+        Ok(())
+    }
+    /// A row of them.
+    fn superblocks(&mut self, tile: &mut Tile, part: &mut Part, row: usize) -> Done {
+        let side = self.side();
+        let size = if side == 32 { BLOCK_128 } else { BLOCK_64 };
+        self.first = row;
+        tile.left.clear(side);
+        part.ringing
+            .resize(self.tile_columns.len().div_ceil(16) * (side / 16), -1);
+        for column in self.tile_columns.clone().step_by(side) {
+            tile.fresh = self.header.delta_q_present;
+            self.units(tile, part, (row, column), side);
+            self.divided(tile, part, (row, column), size)?;
+            if tile.bits.overrun() {
+                return Err(Damaged);
+            }
         }
         Ok(())
     }

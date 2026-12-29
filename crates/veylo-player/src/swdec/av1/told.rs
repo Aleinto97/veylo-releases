@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::field::{Field, Left};
 use super::odds::Odds;
-use super::read::{Column, Rules};
+use super::read::{Column, Place, Rules};
 use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader, PRIMARY_REF_NONE};
 
 /// (Each is there once it is known. Whatever happens, all of them are in the end.)
@@ -95,13 +95,16 @@ pub(super) fn begin(
         pairs.map(|w| w[0] as usize..w[1] as usize).collect()
     };
     let (across, down) = (ranges(&info.mi_col_starts), ranges(&info.mi_row_starts));
-    columns.resize_with(across.len() * down.len(), Column::default);
-    let places = down
-        .iter()
-        .flat_map(|rows| across.iter().map(move |columns| (rows, columns)));
-    for (column, (rows, wide)) in columns.iter_mut().zip(places) {
-        let kinds = (sequence.use_128x128_superblock, header.segmentation.enabled);
-        column.begin(rows.clone(), wide.clone(), kinds, odds);
+    let tiles = down.iter().flat_map(|rows| {
+        across.iter().map(|columns| Place {
+            rows: rows.clone(),
+            columns: columns.clone(),
+        })
+    });
+    let tiles: Vec<Place> = tiles.collect();
+    columns.resize_with(tiles.len(), Column::default);
+    for (column, place) in columns.iter_mut().zip(&tiles) {
+        column.begin(place.clone(), header.segmentation.enabled, odds);
     }
     Rules::new(
         header.clone(),
@@ -109,6 +112,7 @@ pub(super) fn begin(
         others.sizes,
         field,
         segments,
+        tiles,
     )
 }
 /// Once they are read: what the picture leaves. `odds`: what they began with.
@@ -127,10 +131,11 @@ pub(super) fn end(rules: &Rules, columns: &[Column], odds: &Odds, told: &Told) {
             let (rows, all) = (header.mi_rows as usize, header.mi_cols as usize);
             let mut map = vec![0; rows * all];
             for column in columns {
-                let lines = map[column.rows.start * all..].chunks_exact_mut(all);
-                let own = column.segments.chunks_exact(column.columns.len().max(1));
+                let Place { rows, columns } = &column.place;
+                let lines = map[rows.start * all..].chunks_exact_mut(all);
+                let own = column.segments.chunks_exact(columns.len().max(1));
                 for (line, own) in lines.zip(own) {
-                    line[column.columns.clone()].copy_from_slice(own);
+                    line[columns.clone()].copy_from_slice(own);
                 }
             }
             Some(Arc::new(map))
@@ -139,8 +144,8 @@ pub(super) fn end(rules: &Rules, columns: &[Column], odds: &Odds, told: &Told) {
     let _ = told.left.set((!header.is_intra()).then(|| {
         let mut left = Left::new(header);
         for column in columns {
-            let (rows, wide) = (column.rows.clone(), column.columns.clone());
-            left.note(&column.left, rows, wide);
+            let Place { rows, columns } = column.place.clone();
+            left.note(&column.left, rows, columns);
         }
         left
     }));

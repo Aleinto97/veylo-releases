@@ -282,10 +282,10 @@ fn tiles_end_with_their_bits() {
                 let (mut columns, mut odds) = (Vec::new(), None);
                 let rules = told::begin(&header, &sequence, &others, &mut columns, &mut odds);
                 let each = each.into_iter().chain(std::iter::repeat(&[][..]));
-                columns
-                    .iter_mut()
-                    .zip(each)
-                    .for_each(|(tile, data)| tile.read(&rules, data, &read::Parts::default()));
+                let spare = read::Parts::default();
+                for (tile, data) in columns.iter_mut().zip(each) {
+                    tile.read(&rules, data, &spare, &mut |_| true);
+                }
                 told::end(&rules, &columns, &odds.unwrap(), &told);
                 tiles += columns.len();
                 wrong += columns.iter().filter(|c| !c.whole || !c.ended).count();

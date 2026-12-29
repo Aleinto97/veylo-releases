@@ -1,6 +1,7 @@
-//! A picture under way: once all of its bits are read ([`super::told`]) it is made, a row of
-//! superblocks after the other, and each row is finished with the next one ([`super::finish`]).
+//! A picture under way: a row of superblocks after the other it is made from what is read of it
+//! ([`super::read`]), and each row is finished with the next one ([`super::finish`]).
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use super::mix::{self, by_distance, Mask, Onto};
 use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
 use super::odds::Odds;
 use super::read::{
-    Block, Column, Mix, Motion, Part, Parts, Rules, Transforms, AS_LUMA, MEAN, SMOOTH,
+    Block, Column, Mix, Motion, Part, Place, Rules, Transforms, AS_LUMA, MEAN, SMOOTH,
 };
 use super::ringing::Rung;
 use super::sizes::*;
@@ -124,9 +125,95 @@ impl<S: Sample> Window<S> {
     }
 }
 
+/// With what a picture is read, from its beginning until all of its tiles are.
+#[derive(Default)]
+pub(super) struct Reader {
+    /// What reads each tile, and what every one of them began with.
+    pub columns: Vec<Column>,
+    odds: Option<Box<Odds>>,
+}
+impl Reader {
+    /// Makes ready to read the tiles of a picture. (All that others tell is there.)
+    pub fn begin<S: Sample>(&mut self, plan: &Plan<S>) -> Rules {
+        let others = Others {
+            told: plan.others.each_ref().map(|told| told.as_deref()),
+            sizes: plan.sizes,
+        };
+        told::begin(
+            &plan.header,
+            &plan.sequence,
+            &others,
+            &mut self.columns,
+            &mut self.odds,
+        )
+    }
+    /// They are read: says what the picture leaves for others.
+    pub fn end<S: Sample>(&self, plan: &Plan<S>, rules: &Rules) {
+        if let Some(odds) = &self.odds {
+            told::end(rules, &self.columns, odds, &plan.told);
+        }
+    }
+    /// All of them could be read.
+    pub fn whole(&self) -> bool {
+        self.columns.iter().all(|tile| tile.whole)
+    }
+}
+/// What is read of each tile and not made yet: its rows of superblocks, in their order.
+#[derive(Default)]
+pub(super) struct Said(Vec<VecDeque<Part>>);
+impl Said {
+    pub fn begin(&mut self, rules: &Rules) {
+        self.0.clear();
+        self.0.resize_with(rules.tiles.len(), VecDeque::new);
+    }
+    /// The next row of a tile.
+    pub fn add(&mut self, tile: usize, part: Part) {
+        if let Some(rows) = self.0.get_mut(tile) {
+            rows.push_back(part);
+        }
+    }
+    /// The tiles that have a part of row `number` of superblocks.
+    fn of(rules: &Rules, number: usize) -> impl Iterator<Item = usize> + '_ {
+        let row = number * rules.side();
+        let all = rules.tiles.iter().enumerate();
+        all.filter(move |(_, tile)| tile.rows.contains(&row))
+            .map(|(i, _)| i)
+    }
+    /// Whether row `number` can be made, those before it being taken: it is read, and all is there that
+    /// it is made from, as far as can be seen before.
+    pub fn there<S: Sample>(&self, plan: &Plan<S>, rules: &Rules, number: usize) -> bool {
+        Self::of(rules, number).all(|i| {
+            let part = self.0.get(i).and_then(VecDeque::front);
+            part.is_some_and(|part| {
+                let reach = part.reach.iter().skip(1).zip(&plan.references);
+                reach
+                    .filter(|(reach, _)| **reach > i32::MIN)
+                    .all(|(reach, reference)| {
+                        let Some(reference) = reference else {
+                            return true;
+                        };
+                        // (A filter looks at four lines more.)
+                        let line = i64::from((*reach >> 3) + 4);
+                        let line = (line * i64::from(reference.scale[1])) >> 14;
+                        let frame = &reference.frame;
+                        frame.there(line.clamp(0, frame.shape.high as i64 - 1) as usize)
+                    })
+            })
+        })
+    }
+    /// Its parts, each with the number of its tile.
+    pub fn take(&mut self, rules: &Rules, number: usize) -> Vec<(usize, Part)> {
+        let of = Self::of(rules, number);
+        of.filter_map(|i| Some((i, self.0.get_mut(i)?.pop_front()?)))
+            .collect()
+    }
+}
+
 /// A row of superblocks, from when it is begun until it is finished and the next one, too.
 #[derive(Default)]
 pub(super) struct Row<S> {
+    /// What it is made from, until it is finished.
+    pub parts: Vec<(usize, Part)>,
     window: Window<S>,
     edges: Edges,
     some: Marks,
@@ -146,9 +233,6 @@ impl<S: Sample> Default for Ending<S> {
 }
 /// How they are made: what a picture needs from one row to the next.
 pub(super) struct Own<S: Sample> {
-    /// What the bits say, for each tile, and what every tile began with.
-    pub columns: Vec<Column>,
-    odds: Option<Box<Odds>>,
     /// The lowest line of the row above, from before anything smoothed it, as the prediction inside
     /// the picture wants it.
     above: [Vec<S>; 3],
@@ -158,13 +242,11 @@ pub(super) struct Own<S: Sample> {
     /// How the whole picture moves against each of the seven, where that is more than a shift.
     globals: [Option<(Warp, Shear)>; 8],
     /// Nothing was asked for that is not there.
-    sound: bool,
+    pub sound: bool,
 }
 impl<S: Sample> Default for Own<S> {
     fn default() -> Self {
         Self {
-            columns: Vec::new(),
-            odds: None,
             above: Default::default(),
             sides: Sides::default(),
             smooth: Default::default(),
@@ -200,35 +282,9 @@ impl<S: Sample> Default for Room<S> {
     }
 }
 
-/// How many blocks of 4 x 4 a superblock of a stream has a side.
-fn side(sequence: &Av1SequenceHeader) -> usize {
-    if sequence.use_128x128_superblock {
-        32
-    } else {
-        16
-    }
-}
 impl<S: Rung + Between> Own<S> {
-    /// Makes ready to read the tiles of a picture. (All that others tell is there.)
-    pub fn begin(&mut self, plan: &Plan<S>) -> Rules {
-        let others = Others {
-            told: plan.others.each_ref().map(|told| told.as_deref()),
-            sizes: plan.sizes,
-        };
-        told::begin(
-            &plan.header,
-            &plan.sequence,
-            &others,
-            &mut self.columns,
-            &mut self.odds,
-        )
-    }
-    /// They are read: says what the picture leaves for others, and makes ready to make it and to finish
-    /// it.
-    pub fn said(&mut self, ending: &mut Ending<S>, shape: Shape, plan: &Plan<S>, rules: &Rules) {
-        if let Some(odds) = &self.odds {
-            told::end(rules, &self.columns, odds, &plan.told);
-        }
+    /// Makes ready to make a picture, and to finish it.
+    pub fn begin(&mut self, ending: &mut Ending<S>, shape: Shape, plan: &Plan<S>, rules: &Rules) {
         let header = &plan.header;
         for above in &mut self.above {
             above.clear();
@@ -246,37 +302,11 @@ impl<S: Rung + Between> Own<S> {
         });
         self.sound = true;
         ending.filter = Smooth::new(header.loop_filter.sharpness, rules.depth);
-        let side = side(&plan.sequence);
-        (ending.finish).begin(rules, shape, &self.columns, side, plan.plain);
+        ending.finish.begin(rules, shape, plan.plain);
     }
     /// How many rows of superblocks there are.
     pub fn rows(rules: &Rules) -> usize {
-        rules.rows.div_ceil(side(&rules.sequence))
-    }
-    /// The parts of a row of superblocks, each with its tile.
-    fn parts(&self, row: usize, side: usize) -> impl Iterator<Item = (&Column, &Part)> {
-        let tiles = self
-            .columns
-            .iter()
-            .filter(move |tile| tile.rows.contains(&(row * side)));
-        tiles.filter_map(move |tile| Some((tile, tile.parts.get(row - tile.rows.start / side)?)))
-    }
-    /// All that a row is made from is there, as far as can be seen before.
-    pub fn there(&self, plan: &Plan<S>, row: usize) -> bool {
-        self.parts(row, side(&plan.sequence)).all(|(_, part)| {
-            let reach = part.reach.iter().skip(1).zip(&plan.references);
-            reach
-                .filter(|(reach, _)| **reach > i32::MIN)
-                .all(|(reach, reference)| {
-                    let Some(reference) = reference else {
-                        return true;
-                    };
-                    // (A filter looks at four lines more.)
-                    let line = (i64::from((*reach >> 3) + 4) * i64::from(reference.scale[1])) >> 14;
-                    let frame = &reference.frame;
-                    frame.there(line.clamp(0, frame.shape.high as i64 - 1) as usize)
-                })
-        })
+        rules.rows.div_ceil(rules.side())
     }
     /// Makes row `number` of superblocks.
     pub fn row(
@@ -288,8 +318,9 @@ impl<S: Rung + Between> Own<S> {
         row: &mut Row<S>,
         number: usize,
     ) {
-        let (header, shape, side) = (&plan.header, frame.shape, side(&plan.sequence));
+        let (header, shape, side) = (&plan.header, frame.shape, rules.side());
         let Row {
+            parts,
             window,
             edges,
             some,
@@ -298,13 +329,11 @@ impl<S: Rung + Between> Own<S> {
         edges.begin(header.frame_width as usize, shape.halved[0], side);
         some.begin(rules.columns, side);
         let Self {
-            columns,
             above,
             sides,
             smooth,
             globals,
             sound,
-            ..
         } = self;
         for (above, stride) in above.iter_mut().zip(window.stride) {
             above.resize(stride, S::default());
@@ -332,32 +361,11 @@ impl<S: Rung + Between> Own<S> {
             globals,
             sound,
         };
-        for tile in columns
-            .iter()
-            .filter(|tile| tile.rows.contains(&(number * side)))
-        {
-            if let Some(part) = tile.parts.get(number - tile.rows.start / side) {
-                maker.smooth.left = Default::default();
-                maker.part(tile, part);
-            }
+        for (tile, part) in parts.iter() {
+            maker.smooth.left = Default::default();
+            maker.part(&rules.tiles[*tile], part);
         }
         maker.keep_last();
-    }
-    /// Row `number` is made: what was read of it is of no use any more.
-    pub fn made(&mut self, plan: &Plan<S>, number: usize, spare: &Parts) {
-        let side = side(&plan.sequence);
-        for tile in &mut self.columns {
-            if tile.rows.contains(&(number * side)) {
-                let part = tile.parts.get_mut(number - tile.rows.start / side);
-                if let Some(part) = part {
-                    spare.put(std::mem::take(part));
-                }
-            }
-        }
-    }
-    /// Every block of it could be read, and made.
-    pub fn whole(&self) -> bool {
-        self.sound && self.columns.iter().all(|tile| tile.whole)
     }
 }
 
@@ -367,13 +375,17 @@ impl<S: Rung + Between> Ending<S> {
     pub fn row(
         &mut self,
         frame: &Frame<S, ()>,
-        plan: &Plan<S>,
+        (plan, rules): (&Plan<S>, &Rules),
         shelf: &Shelf<S>,
         row: &mut Row<S>,
         before: Option<&Row<S>>,
         number: usize,
     ) {
-        let (header, shape, side) = (&plan.header, frame.shape, side(&plan.sequence));
+        let (header, shape, side) = (&plan.header, frame.shape, rules.side());
+        for (tile, part) in &row.parts {
+            let tile = &rules.tiles[*tile];
+            self.finish.said(tile, number * (side / 16), part);
+        }
         let (top, window) = (number * side * 4, &mut row.window);
         if let Some(before) = before {
             window.after(&before.window, shape);
@@ -493,7 +505,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
     }
 
     /// All blocks of a tile in the row at hand.
-    fn part(&mut self, tile: &Column, part: &Part) {
+    fn part(&mut self, tile: &Place, part: &Part) {
         let mut rest = Rest {
             others: &part.others,
             transforms: part.stream.all(),
@@ -533,7 +545,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             }
         }
     }
-    fn block(&mut self, tile: &Column, b: &Block, rest: &mut Rest) {
+    fn block(&mut self, tile: &Place, b: &Block, rest: &mut Rest) {
         let (row, column) = (usize::from(b.row), usize::from(b.column));
         let superblock = column / self.side;
         let planes = self.shape.planes;

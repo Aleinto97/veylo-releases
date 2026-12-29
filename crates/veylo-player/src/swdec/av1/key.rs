@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::making::Set;
-use super::picture::{shape_of, Own, Plan, Room, Row};
+use super::picture::{shape_of, Own, Plan, Room, Row, Said};
 use super::read::Parts;
 use super::told::Told;
 use super::{unsupported, Kind};
@@ -108,27 +108,38 @@ fn planes<S: Kind>(
         plain: true,
     };
     let Set {
+        mut reader,
         mut own,
         mut ending,
     } = Set::<S>::default();
-    let rules = own.begin(&plan);
+    let rules = reader.begin(&plan);
+    own.begin(&mut ending, shape, &plan, &rules);
     let data = plan.tiles.iter().map(|range| &plan.data[range.clone()]);
     let (data, spare) = (data.chain(std::iter::repeat(&[][..])), Parts::default());
-    for (tile, data) in own.columns.iter_mut().zip(data) {
-        tile.read(&rules, data, &spare);
+    let mut said = Said::default();
+    said.begin(&rules);
+    for (i, (tile, data)) in reader.columns.iter_mut().zip(data).enumerate() {
+        tile.read(&rules, data, &spare, &mut |part| {
+            said.add(i, part);
+            true
+        });
     }
-    own.said(&mut ending, shape, &plan, &rules);
+    if !reader.whole() {
+        return Err(decode_error("AV1: not a whole picture"));
+    }
     let (mut now, mut before) = (Row::default(), None);
     let mut room = Box::<Room<S>>::default();
     for number in 0..Own::<S>::rows(&rules) {
+        now.parts = said.take(&rules, number);
         own.row(&frame, &plan, &rules, &mut room, &mut now, number);
-        own.made(&plan, number, &spare);
-        ending.row(&frame, &plan, &shelf, &mut now, before.as_ref(), number);
+        let last = before.as_ref();
+        ending.row(&frame, (&plan, &rules), &shelf, &mut now, last, number);
+        now.parts.clear();
         now = before.replace(now).unwrap_or_default();
     }
-    if !own.whole() {
+    if !own.sound {
         return Err(decode_error("AV1: not a whole picture"));
     }
-    drop((own, ending, now, before, room));
+    drop((reader, own, ending, now, before, room, said, spare));
     Ok(frame.planes(1 << (sequence.color.bit_depth - 1)))
 }
