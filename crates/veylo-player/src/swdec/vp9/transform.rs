@@ -523,18 +523,68 @@ fn both_ways<T: Eight, S: Sample>(
     ) {
         columns::<T, S, N, MOST, SINE>(half, rows, to);
     }
+    /// The same, made for processors that have AVX2: its instructions say where a result goes, and so
+    /// there are fewer.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn across_avx2<T: Eight, const N: usize, const MOST: usize, const SINE: bool>(
+        c: &[T::One],
+        size: (usize, usize),
+        half: &mut [T::One],
+    ) {
+        rows::<T, N, MOST, SINE>(c, size, half);
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn down_avx2<T: Eight, S: Sample, const N: usize, const MOST: usize, const SINE: bool>(
+        half: &[T::One],
+        rows: usize,
+        to: &mut To<S>,
+    ) {
+        columns::<T, S, N, MOST, SINE>(half, rows, to);
+    }
+    #[cfg(target_arch = "x86_64")]
+    let wide = super::super::kit::Avx2::there().is_some();
+    macro_rules! across {
+        ($n:literal, $most:literal, $sine:literal) => {{
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: the processor has what the function is made for.
+                unsafe { across_avx2::<T, $n, $most, $sine>(c, size, half) };
+            } else {
+                across::<T, $n, $most, $sine>(c, size, half);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            across::<T, $n, $most, $sine>(c, size, half);
+        }};
+    }
+    macro_rules! down {
+        ($n:literal, $most:literal, $sine:literal) => {{
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: as above.
+                unsafe { down_avx2::<T, S, $n, $most, $sine>(half, size.1, to) };
+            } else {
+                down::<T, S, $n, $most, $sine>(half, size.1, to);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            down::<T, S, $n, $most, $sine>(half, size.1, to);
+        }};
+    }
     let few = (size.0 <= 8, size.1 <= 8);
     macro_rules! of {
         ($n:literal, $most:literal) => {{
             match (kind & 2, few.0) {
-                (0, true) => across::<T, $n, $most, false>(c, size, half),
-                (0, _) => across::<T, $n, $n, false>(c, size, half),
-                _ => across::<T, $n, $n, true>(c, size, half),
+                (0, true) => across!($n, $most, false),
+                (0, _) => across!($n, $n, false),
+                _ => across!($n, $n, true),
             }
             match (kind & 1, few.1) {
-                (0, true) => down::<T, S, $n, $most, false>(half, size.1, to),
-                (0, _) => down::<T, S, $n, $n, false>(half, size.1, to),
-                _ => down::<T, S, $n, $n, true>(half, size.1, to),
+                (0, true) => down!($n, $most, false),
+                (0, _) => down!($n, $n, false),
+                _ => down!($n, $n, true),
             }
         }};
     }
@@ -544,12 +594,12 @@ fn both_ways<T: Eight, S: Sample>(
         2 => of!(16, 8),
         _ => {
             match few.0 {
-                true => across::<T, 32, 8, false>(c, size, half),
-                _ => across::<T, 32, 32, false>(c, size, half),
+                true => across!(32, 8, false),
+                _ => across!(32, 32, false),
             }
             match few.1 {
-                true => down::<T, S, 32, 8, false>(half, size.1, to),
-                _ => down::<T, S, 32, 32, false>(half, size.1, to),
+                true => down!(32, 8, false),
+                _ => down!(32, 32, false),
             }
         }
     }

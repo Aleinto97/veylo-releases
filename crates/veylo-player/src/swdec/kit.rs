@@ -540,6 +540,22 @@ mod avx2 {
             std::array::from_fn(|e| bytes[e & 1])
         }
     }
+    /// Two neighbouring lines, mixed byte by byte. (Where only eight of each count, the upper half is
+    /// nobody's.)
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[inline(always)]
+    unsafe fn paired<const E: usize>(one: __m128i, two: __m128i) -> __m256i {
+        // SAFETY: as above.
+        unsafe {
+            let low = _mm_unpacklo_epi8(one, two);
+            if E == 1 {
+                return _mm256_castsi128_si256(low);
+            }
+            _mm256_set_m128i(_mm_unpackhi_epi8(one, two), low)
+        }
+    }
     impl Kit for Avx2 {
         type OfBytes<const N: usize> = [__m256i; 4];
         type OfNumbers<const N: usize> = [__m256i; 4];
@@ -726,24 +742,38 @@ mod avx2 {
             // SAFETY: as above.
             unsafe {
                 let of = |line: &Eights<u8, E>| transmute::<[u8; 16], __m128i>(joined(line));
-                // Two neighbouring lines each, mixed byte by byte: of seven such pairs every other
-                // one counts, and the next line begins with the ones between.
-                let pair = |one: __m128i, two: __m128i| {
-                    _mm256_set_m128i(_mm_unpackhi_epi8(one, two), _mm_unpacklo_epi8(one, two))
-                };
                 let before = before.map(of);
-                let pairs = std::array::from_fn(|i| pair(before[i], before[i + 1]));
+                // Of seven pairs of neighbouring lines every other one counts, and the next line
+                // begins with the ones between.
+                let pairs = std::array::from_fn(|i| paired::<E>(before[i], before[i + 1]));
                 let [mut a, mut b, mut c, mut d, mut e, mut f] = pairs;
-                let mut last = before[6];
-                for (line, out) in lines {
-                    let line = of(line);
-                    let next = pair(last, line);
-                    let mut sum = _mm256_maddubs_epi16(a, by[0]);
-                    for (two, by) in [(c, by[1]), (e, by[2]), (next, by[3])] {
-                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(two, by));
-                    }
-                    put(out, &settled(sum), second);
-                    (a, b, c, d, e, f, last) = (b, c, d, e, f, next, line);
+                let (mut g, mut last): (__m256i, __m128i);
+                last = before[6];
+                // (Seven steps written out: so none of them moves from one register to another.)
+                let mut lines = lines;
+                macro_rules! step {
+                    ($first:ident $third:ident $fifth:ident $new:ident) => {
+                        let Some((line, out)) = lines.next() else {
+                            return;
+                        };
+                        let line = of(line);
+                        $new = paired::<E>(last, line);
+                        last = line;
+                        let mut sum = _mm256_maddubs_epi16($first, by[0]);
+                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16($third, by[1]));
+                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16($fifth, by[2]));
+                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16($new, by[3]));
+                        put(out, &settled(sum), second);
+                    };
+                }
+                loop {
+                    step!(a c e g);
+                    step!(b d f a);
+                    step!(c e g b);
+                    step!(d f a c);
+                    step!(e g b d);
+                    step!(f a c e);
+                    step!(g b d f);
                 }
             }
         }

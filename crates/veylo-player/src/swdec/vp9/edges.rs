@@ -144,6 +144,22 @@ impl Smooth {
     /// Smooths a row of blocks of 64 x 64. `edges`: those of luma and those of chroma, for each of
     /// them. `planes`: which ones there are, with their lines.
     pub fn row<S: Smoothed>(&self, edges: &[[Edges; 2]], shape: Shape, planes: &mut [Lines<S>]) {
+        #[cfg(target_arch = "x86_64")]
+        if super::super::kit::Avx2::there().is_some() {
+            // SAFETY: the processor has what the function is made for.
+            return unsafe { self.row_avx2(edges, shape, planes) };
+        }
+        self.row_with(edges, shape, planes);
+    }
+    /// The same, made for processors that have AVX2: its instructions say where a result goes, and so
+    /// there are a quarter fewer.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn row_avx2<S: Smoothed>(&self, edges: &[[Edges; 2]], shape: Shape, planes: &mut [Lines<S>]) {
+        self.row_with(edges, shape, planes);
+    }
+    #[inline(always)]
+    fn row_with<S: Smoothed>(&self, edges: &[[Edges; 2]], shape: Shape, planes: &mut [Lines<S>]) {
         for (i, edges) in edges.iter().enumerate() {
             for (c, lines) in planes.iter_mut().enumerate() {
                 let halved = shape.halved(c);
@@ -163,6 +179,7 @@ impl Smooth {
 
     /// Two lines of units at a time, from left to right. `W`: as many samples to a line as there are,
     /// and eight before them (or behind, where the picture begins).
+    #[inline(always)]
     fn upright<S: Smoothed, const W: usize>(
         &self,
         lines: &mut Lines<S>,
@@ -242,6 +259,7 @@ impl Smooth {
 
     /// Two units side by side at a time, line by line. `P`: how many pairs there are, which are `W`
     /// samples to a line.
+    #[inline(always)]
     fn level<S: Smoothed, const P: usize, const W: usize>(
         &self,
         lines: &mut Lines<S>,
