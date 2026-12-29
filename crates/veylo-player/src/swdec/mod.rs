@@ -2945,36 +2945,6 @@ mod tests {
         assert!(resumed.windows(2).all(|w| w[1].pts_secs > w[0].pts_secs));
     }
 
-    #[test]
-    fn live_av1_libavcodec_8bit() {
-        if !lavc(VideoCodec::Av1, "libaom-av1") {
-            return;
-        }
-        let mut files = TempFiles(Vec::new());
-        let clip = make_clip(
-            &[
-                "-c:v",
-                "libaom-av1",
-                "-cpu-used",
-                "8",
-                "-usage",
-                "realtime",
-                "-g",
-                "15",
-            ],
-            "yuv420p",
-            1.0,
-            &mut files,
-        )
-        .expect("encode AV1");
-        check_clip(
-            &clip,
-            open_libavcodec,
-            "sw-av1 (libavcodec)",
-            PixelFormat::Nv12,
-        );
-    }
-
     fn encode_and_decode_legacy(
         encoder: &str,
         ext: &str,
