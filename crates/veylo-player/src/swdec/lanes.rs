@@ -141,6 +141,20 @@ impl I32x4 {
     }
 }
 
+/// Sixteen bytes, each moved by one of five numbers: the first where it is less than both others in
+/// its place, the second where it is less than one of them and like the other, and so on to where it
+/// is more than both. (In the middle, where it is neither, it stays.) Cut off at 0 and 255.
+#[inline(always)]
+pub(super) fn moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] {
+    imp::moved_bytes(v, others, by)
+}
+/// The same for eight numbers of 16 bits, of which 15 count, cut off at 0 and `top`.
+#[inline(always)]
+pub(super) fn moved(v: I16x8, others: [I16x8; 2], by: [i16; 4], top: i16) -> I16x8 {
+    let more = I16x8(imp::by_place(v.0, others.map(|other| other.0), by));
+    v.add(more).within(I16x8::all(0), I16x8::all(top))
+}
+
 /// Rows for columns.
 #[inline(always)]
 pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
@@ -224,6 +238,25 @@ mod imp {
             vreinterpretq_s16_u16(vmlal_u8(vreinterpretq_u16_s16(sum), transmute::<[u8; 8], uint8x8_t>(v), vdup_n_u8(by)));
         sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
             vreinterpretq_s16_u16(vmlsl_u8(vreinterpretq_u16_s16(sum), transmute::<[u8; 8], uint8x8_t>(v), vdup_n_u8(by)));
+        moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
+            let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], uint8x16_t>(v));
+            // (All ones is one less than nothing.)
+            let sign = |a, b| vsubq_u8(vcltq_u8(v, a), vcgtq_u8(v, b));
+            let place = vaddq_u8(vaddq_u8(sign(a, a), sign(b, b)), vdupq_n_u8(2));
+            let [low, lower, higher, high] = by;
+            let table = [low, lower, 0, higher, high, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let more = vqtbl1q_s8(transmute::<[i8; 16], int8x16_t>(table), place);
+            transmute::<uint8x16_t, [u8; 16]>(vsqaddq_u8(v, more))
+        };
+        by_place(v: I16x8, others: [I16x8; 2], by: [i16; 4]) -> I16x8 = {
+            let sign = |other| vsubq_s16(less(v, other), less(other, v));
+            let place = vaddq_s16(sign(others[0]), sign(others[1]));
+            // The bytes of the number in that place of the table.
+            let bytes = vmlaq_n_s16(vdupq_n_s16(0x0504), place, 0x0202);
+            let [low, lower, higher, high] = by;
+            let table = transmute::<[i16; 8], uint8x16_t>([low, lower, 0, higher, high, 0, 0, 0]);
+            transmute::<uint8x16_t, I16x8>(vqtbl1q_u8(table, transmute::<I16x8, uint8x16_t>(bytes)))
+        };
         all_32(v: i32) -> I32x4 = vdupq_n_s32(v);
         add_32(a: I32x4, b: I32x4) -> I32x4 = vaddq_s32(a, b);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = vsubq_s32(a, b);
@@ -281,6 +314,32 @@ mod imp {
             _mm_add_epi16(sum, _mm_mullo_epi16(of_bytes(v), _mm_set1_epi16(i16::from(by))));
         sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
             _mm_sub_epi16(sum, _mm_mullo_epi16(of_bytes(v), _mm_set1_epi16(i16::from(by))));
+        moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
+            let [v, a, b] = [v, others[0], others[1]].map(|v| transmute::<[u8; 16], __m128i>(v));
+            // (Bytes compare as signed ones: both are moved for that.)
+            let half = _mm_set1_epi8(-128);
+            let [w, a, b] = [v, a, b].map(|v| _mm_xor_si128(v, half));
+            let sign = |other| _mm_sub_epi8(_mm_cmplt_epi8(w, other), _mm_cmpgt_epi8(w, other));
+            let sum = _mm_add_epi8(sign(a), sign(b));
+            let at = |place, by| _mm_and_si128(_mm_cmpeq_epi8(sum, _mm_set1_epi8(place)), _mm_set1_epi8(by));
+            let [low, lower, higher, high] = by;
+            let more = _mm_or_si128(
+                _mm_or_si128(at(-2, low), at(-1, lower)),
+                _mm_or_si128(at(1, higher), at(2, high)),
+            );
+            // (So cut off, the signed sum is that of the bytes cut off at theirs.)
+            transmute::<__m128i, [u8; 16]>(_mm_xor_si128(_mm_adds_epi8(w, more), half))
+        };
+        by_place(v: I16x8, others: [I16x8; 2], by: [i16; 4]) -> I16x8 = {
+            let sign = |other| _mm_sub_epi16(less(v, other), less(other, v));
+            let sum = _mm_add_epi16(sign(others[0]), sign(others[1]));
+            let at = |place, by| _mm_and_si128(_mm_cmpeq_epi16(sum, all(place)), all(by));
+            let [low, lower, higher, high] = by;
+            _mm_or_si128(
+                _mm_or_si128(at(-2, low), at(-1, lower)),
+                _mm_or_si128(at(1, higher), at(2, high)),
+            )
+        };
         all_32(v: i32) -> I32x4 = _mm_set1_epi32(v);
         add_32(a: I32x4, b: I32x4) -> I32x4 = _mm_add_epi32(a, b);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = _mm_sub_epi32(a, b);
@@ -375,6 +434,28 @@ mod plain {
             add(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
         sub_bytes(sum: I16x8, v: [u8; 8], by: u8) -> I16x8 =
             sub(sum, v.map(|v| (u16::from(v) * u16::from(by)) as i16));
+        moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
+            let mut out = v;
+            for i in 0..16 {
+                let sign = |other: u8| i16::from(v[i] > other) - i16::from(v[i] < other);
+                let more = of_place(sign(others[0][i]) + sign(others[1][i]), by.map(i16::from));
+                out[i] = (i16::from(v[i]) + more).max(0).min(255) as u8;
+            }
+            out
+        };
+        by_place(v: I16x8, others: [I16x8; 2], by: [i16; 4]) -> I16x8 = {
+            let mut out = [0; 8];
+            for i in 0..8 {
+                let sign = |other: i16| i16::from(v[i] > other) - i16::from(v[i] < other);
+                out[i] = of_place(sign(others[0][i]) + sign(others[1][i]), by);
+            }
+            out
+        };
+        of_place(place: i16, by: [i16; 4]) -> i16 = {
+            // (Without a table: so the compiler finds its way.)
+            let at = |k: i16, by: i16| if place == k { by } else { 0 };
+            at(-2, by[0]) | at(-1, by[1]) | at(1, by[2]) | at(2, by[3])
+        };
         all_32(v: i32) -> I32x4 = [v; 4];
         add_32(a: I32x4, b: I32x4) -> I32x4 = each(a, b, i32::wrapping_add);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = each(a, b, i32::wrapping_sub);
@@ -429,29 +510,72 @@ mod tests {
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
             assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.bytes(), plain::bytes(a));
-            assert_eq!(I16x8::of_bytes(plain::bytes(a)).get(), plain::of_bytes(plain::bytes(a)));
+            assert_eq!(
+                I16x8::of_bytes(plain::bytes(a)).get(),
+                plain::of_bytes(plain::bytes(a))
+            );
             let which = plain::less(a, b);
             let chosen = I16x8::of(which).choose(vb, vc).get();
             assert_eq!(chosen, plain::choose(which, b, c));
             let by = [c[0], c[1]];
             let (sums, right) = (va.products(vb, by), plain::products(a, b, by));
-            let (twice, both) = (vc.more_products(va, by, sums), plain::more_products(c, a, by, right));
-            assert_eq!(twice[0].narrow(twice[1]).get(), plain::narrow(both[0], both[1]));
+            let (twice, both) = (
+                vc.more_products(va, by, sums),
+                plain::more_products(c, a, by, right),
+            );
+            assert_eq!(
+                twice[0].narrow(twice[1]).get(),
+                plain::narrow(both[0], both[1])
+            );
             let bytes = plain::bytes(b);
-            assert_eq!(va.add_bytes(bytes, c[3] as u8).get(), plain::add_bytes(a, bytes, c[3] as u8));
-            assert_eq!(va.sub_bytes(bytes, c[4] as u8).get(), plain::sub_bytes(a, bytes, c[4] as u8));
+            assert_eq!(
+                va.add_bytes(bytes, c[3] as u8).get(),
+                plain::add_bytes(a, bytes, c[3] as u8)
+            );
+            assert_eq!(
+                va.sub_bytes(bytes, c[4] as u8).get(),
+                plain::sub_bytes(a, bytes, c[4] as u8)
+            );
             let more = I32x4::all(i32::from(c[2]));
             for down in [0, 7, 12] {
                 let made = sums.map(|sum| sum.add(more).down(down));
                 let right = right.map(|sum| {
                     plain::down_32(plain::add_32(sum, plain::all_32(i32::from(c[2]))), down)
                 });
-                assert_eq!(made[0].narrow(made[1]).get(), plain::narrow(right[0], right[1]));
+                assert_eq!(
+                    made[0].narrow(made[1]).get(),
+                    plain::narrow(right[0], right[1])
+                );
                 let less = made[0].sub(made[1]).narrow(made[1]).get();
-                assert_eq!(less, plain::narrow(plain::sub_32(right[0], right[1]), right[1]));
+                assert_eq!(
+                    less,
+                    plain::narrow(plain::sub_32(right[0], right[1]), right[1])
+                );
             }
         }
-        let rows: [[i16; 8]; 8] = std::array::from_fn(|y| std::array::from_fn(|x| (y * 8 + x) as i16));
+        for _ in 0..2000 {
+            // (Often alike, or nearly.)
+            let mut some = |ends: bool| -> [u8; 16] {
+                std::array::from_fn(|_| match rng.below(4) {
+                    0 if ends => 0,
+                    1 if ends => 255,
+                    _ => 100 + rng.below(3) as u8,
+                })
+            };
+            let (v, others) = (some(true), [some(true), some(false)]);
+            let by = [0, 1, 2, 3].map(|_| rng.below(41) as i8 - 20);
+            assert_eq!(
+                moved_bytes(v, others, by),
+                plain::moved_bytes(v, others, by)
+            );
+            let wide = |v: [u8; 16]| -> [i16; 8] { std::array::from_fn(|i| i16::from(v[i]) << 6) };
+            let (v, others, by) = (wide(v), others.map(wide), by.map(|by| i16::from(by) << 4));
+            let made = moved(I16x8::of(v), others.map(I16x8::of), by, 16383).get();
+            let right = plain::add(v, plain::by_place(v, others, by));
+            assert_eq!(made, right.map(|v| v.clamp(0, 16383)));
+        }
+        let rows: [[i16; 8]; 8] =
+            std::array::from_fn(|y| std::array::from_fn(|x| (y * 8 + x) as i16));
         let columns = turned(rows.map(I16x8::of)).map(I16x8::get);
         assert!((0..64).all(|i| columns[i % 8][i / 8] == rows[i / 8][i % 8]));
     }

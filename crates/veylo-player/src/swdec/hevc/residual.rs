@@ -354,10 +354,11 @@ impl<K: Kind> Maker<'_, K> {
                 };
                 // Mostly many in a row have the same context: all of them where both neighbours hold
                 // something, and two stretches of the common scan where neither does.
-                let run = |cabac: &mut Cabac, ctx: &mut Contexts, places: Range<usize>, near: usize| {
-                    let many = places.len() as u32;
-                    cabac.bins(&mut ctx[base + near], many) << places.start
-                };
+                let run =
+                    |cabac: &mut Cabac, ctx: &mut Contexts, places: Range<usize>, near: usize| {
+                        let many = places.len() as u32;
+                        cabac.bins(&mut ctx[base + near], many) << places.start
+                    };
                 match (right | below << 1, scan) {
                     _ if apart => set |= run(&mut cabac, ctx, 1..from, 0),
                     (3, _) if log2 > 2 => set |= run(&mut cabac, ctx, 1..from, 2),
@@ -414,7 +415,11 @@ impl<K: Kind> Maker<'_, K> {
             let told_signs = count as u32 - u32::from(hidden);
             // (The first one in the highest bit.)
             let mut signs = cabac.bypass_bits(told_signs) << (32 - told_signs);
-            let mut rice = if adapts { u32::from(rices[kind]) / 4 } else { 0 };
+            let mut rice = if adapts {
+                u32::from(rices[kind]) / 4
+            } else {
+                0
+            };
             let mut first_beyond = adapts;
             let mut sum = 0;
             for k in 0..count {

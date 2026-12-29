@@ -4,10 +4,10 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::lanes::I16x8;
+use super::lanes::{moved, moved_bytes, I16x8};
 
 /// A sample: one byte, or two where a picture has more than 8 bits.
-pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
+pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
     /// It has one byte.
     const SMALL: bool;
     /// Of a number that fits it.
@@ -19,6 +19,9 @@ pub(super) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
     fn lanes(line: &[Self; 8]) -> I16x8;
     /// The way back; those of one byte are cut off at its ends.
     fn of_lanes(v: I16x8) -> [Self; 8];
+    /// Moves each sample of `v` by how it lies to the two others in its place, and writes it to `out`
+    /// ([`moved`]): all of them as long as `out`, and `by` is for less than both up to more than both.
+    fn lift(out: &mut [Self], v: &[Self], others: [&[Self]; 2], by: [i16; 4], top: i32);
     /// Eight sums of `N` samples, each times its weight, divided by `2^down`. The weights take
     /// turns, as those of any filter between two samples do: the two in the middle are not below
     /// zero, those beside them not above it, and so on. (15 bits of a sample count, and with one
@@ -46,6 +49,11 @@ impl Sample for u8 {
     #[inline(always)]
     fn of_lanes(v: I16x8) -> [Self; 8] {
         v.bytes()
+    }
+    #[inline(never)]
+    fn lift(out: &mut [Self], v: &[Self], others: [&[Self]; 2], by: [i16; 4], _: i32) {
+        let by = by.map(|by| by as i8);
+        in_steps::<Self, 16>(out, v, others, |v, a, b| moved_bytes(v, [a, b], by));
     }
     #[inline(always)]
     fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], _: u32) -> I16x8 {
@@ -84,9 +92,58 @@ impl Sample for u16 {
     fn of_lanes(v: I16x8) -> [Self; 8] {
         v.get().map(|v| v as Self)
     }
+    #[inline(never)]
+    fn lift(out: &mut [Self], v: &[Self], others: [&[Self]; 2], by: [i16; 4], top: i32) {
+        if top > 0x7fff {
+            for (i, out) in out.iter_mut().enumerate() {
+                let sign = |other: Self| i32::from(v[i] > other) - i32::from(v[i] < other);
+                let more = match sign(others[0][i]) + sign(others[1][i]) {
+                    -2 => by[0],
+                    -1 => by[1],
+                    0 => 0,
+                    1 => by[2],
+                    _ => by[3],
+                };
+                *out = (i32::from(v[i]) + i32::from(more)).clamp(0, top) as Self;
+            }
+            return;
+        }
+        in_steps::<Self, 8>(out, v, others, |v, a, b| {
+            let others = [Self::lanes(&a), Self::lanes(&b)];
+            Self::of_lanes(moved(Self::lanes(&v), others, by, top as i16))
+        });
+    }
     #[inline(always)]
     fn weigh<const N: usize>(from: [&[Self; 8]; N], by: &[i16; N], down: u32) -> I16x8 {
         weigh_lanes(from.map(Self::lanes), by, down)
+    }
+}
+/// `L` samples of three lines after the other become as many of `out`; the last ones with what is
+/// left.
+#[inline(always)]
+fn in_steps<S: Sample, const L: usize>(
+    out: &mut [S],
+    v: &[S],
+    others: [&[S]; 2],
+    of: impl Fn([S; L], [S; L], [S; L]) -> [S; L],
+) {
+    let (steps, rest) = out.as_chunks_mut::<L>();
+    let from = [v, others[0], others[1]].map(|line| line.as_chunks::<L>());
+    let [v, a, b] = from.map(|(steps, _)| steps);
+    for (((out, v), a), b) in steps.iter_mut().zip(v).zip(a).zip(b) {
+        *out = of(*v, *a, *b);
+    }
+    if !rest.is_empty() {
+        let [v, a, b] = from.map(|(_, rest)| {
+            let mut all = [S::default(); L];
+            for (all, v) in all.iter_mut().zip(rest) {
+                *all = *v;
+            }
+            all
+        });
+        for (out, v) in rest.iter_mut().zip(of(v, a, b)) {
+            *out = v;
+        }
     }
 }
 /// Eight sums of `N` numbers (an even number of them), each times its weight, divided by `2^down`.
@@ -351,7 +408,10 @@ impl<S: Sample, N> Frame<S, N> {
                 break;
             }
         }
-        Lines { parts, stride: wide }
+        Lines {
+            parts,
+            stride: wide,
+        }
     }
 }
 /// How many bands the lines for a block may lie in: 71 of them, eight to a band at least.
@@ -435,7 +495,10 @@ mod tests {
                     let mut lines = Vec::new();
                     let there = frame.lines::<13>(c, (x, y), 23, &mut own);
                     there.each::<13>(|line| lines.push(line));
-                    assert!(lines.len() == 23 && right(&lines), "{shape:?} {c}: {x}, {y}");
+                    assert!(
+                        lines.len() == 23 && right(&lines),
+                        "{shape:?} {c}: {x}, {y}"
+                    );
                     frame.copy(c, (x, y), &mut copy);
                     let copy: Vec<_> = copy.iter().collect();
                     assert!(right(&copy), "{shape:?} {c}: {x}, {y}, copied");

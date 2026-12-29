@@ -160,8 +160,18 @@ impl Factors {
             let list = inter * 3 + c;
             f.of4[inter][c].copy_from_slice(&lists.lists[0][list][..16]);
             f.of8[inter][c] = lists.lists[1][list];
-            grown(&lists.lists[2][list], lists.dc[0][list], &mut f.of16[inter][c], 16);
-            grown(&lists.lists[3][list], lists.dc[1][list], &mut f.of32[inter][c], 32);
+            grown(
+                &lists.lists[2][list],
+                lists.dc[0][list],
+                &mut f.of16[inter][c],
+                16,
+            );
+            grown(
+                &lists.lists[3][list],
+                lists.dc[1][list],
+                &mut f.of32[inter][c],
+                32,
+            );
         }
         f
     }
@@ -467,7 +477,14 @@ impl<'a, K: Kind> Maker<'a, K> {
         let fit = |rows: &mut Band<K::S>, lines: usize, one: usize| {
             for (c, plane) in rows.iter_mut().enumerate() {
                 let lines = (lines >> shape.halved(c)[1]) + one;
-                plane.resize(if c < shape.planes { lines * stride[c] } else { 0 }, K::S::default());
+                plane.resize(
+                    if c < shape.planes {
+                        lines * stride[c]
+                    } else {
+                        0
+                    },
+                    K::S::default(),
+                );
             }
         };
         fit(&mut own.now, side, 1);
@@ -492,9 +509,7 @@ impl<'a, K: Kind> Maker<'a, K> {
         }
         let still = |slice: &Slice<K>| slice.header.slice_type.is_intra();
         let slices = &plan.slices;
-        let closed = |slice: &Slice<K>| {
-            !slice.header.slice_loop_filter_across_slices_enabled_flag
-        };
+        let closed = |slice: &Slice<K>| !slice.header.slice_loop_filter_across_slices_enabled_flag;
         Self {
             frame,
             plan,
@@ -626,7 +641,9 @@ impl<'a, K: Kind> Maker<'a, K> {
         }
         let side_by_side = layout.across.len() - 1;
         let down = |tile: usize| &layout.down[tile / side_by_side..];
-        let rows: usize = (first..last).map(|tile| down(tile)[1] - down(tile)[0]).sum();
+        let rows: usize = (first..last)
+            .map(|tile| down(tile)[1] - down(tile)[0])
+            .sum();
         rows - (layout.raster[from] as usize / self.columns - down(first)[0])
     }
 

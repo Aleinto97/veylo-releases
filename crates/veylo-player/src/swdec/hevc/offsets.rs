@@ -145,8 +145,7 @@ impl<K: Kind> Maker<'_, K> {
     /// Whether this filter reaches from one coding tree block to another.
     fn reaches(&self, own: usize, other: usize) -> bool {
         let layout = self.layout;
-        if layout.tile[own] != layout.tile[other]
-            && !self.pps.loop_filter_across_tiles_enabled_flag
+        if layout.tile[own] != layout.tile[other] && !self.pps.loop_filter_across_tiles_enabled_flag
         {
             return false;
         }
@@ -220,64 +219,7 @@ fn neighbours<S: Sample>(
         let from = inside.start.wrapping_add_signed(by);
         from..from + inside.len()
     };
-    let (a, b) = (&lines.above[of(-dx)], &lines.below[of(dx)]);
-    let [low, lower, higher, high] = offsets.by;
-    // By how many of the two it is higher than, less those it is lower than, from -2 on.
-    let by = [low, lower, 0, higher, high];
-    let (v, out) = (&lines.line[inside.clone()], &mut out[inside]);
-    // (16 bits hold samples of up to 14.)
-    if top < 1 << 14 {
-        lift(out, v, a, b, by, top as i16);
-    } else {
-        lift(out, v, a, b, by.map(i32::from), top);
-    }
+    let others = [&lines.above[of(-dx)], &lines.below[of(dx)]];
+    let line = &lines.line[inside.clone()];
+    S::lift(&mut out[inside], line, others, offsets.by, top);
 }
-#[inline(never)]
-fn lift<S: Sample, V: Number>(out: &mut [S], v: &[S], a: &[S], b: &[S], by: [V; 5], top: V) {
-    let n = out.len();
-    let (v, a, b) = (&v[..n], &a[..n], &b[..n]);
-    for i in 0..n {
-        let [v, a, b] = [v[i], a[i], b[i]].map(V::from_sample);
-        // (Without a table: so the processor takes many at a time.)
-        let more = V::of_sign(v.against(a) + v.against(b), by);
-        out[i] = v.lifted(more, top);
-    }
-}
-
-/// A number samples are compared as.
-pub(super) trait Number: Copy {
-    fn from_sample<S: Sample>(v: S) -> Self;
-    /// -1 where it is the lesser one, 1 where it is the greater.
-    fn against(self, other: Self) -> i16;
-    /// The one of the five that belongs to a number from -2 on.
-    fn of_sign(sign: i16, by: [Self; 5]) -> Self;
-    fn lifted<S: Sample>(self, more: Self, top: Self) -> S;
-}
-macro_rules! number {
-    ($int:ty) => {
-        impl Number for $int {
-            #[inline(always)]
-            fn from_sample<S: Sample>(v: S) -> Self {
-                v.get() as Self
-            }
-            #[inline(always)]
-            fn against(self, other: Self) -> i16 {
-                i16::from(self > other) - i16::from(self < other)
-            }
-            #[inline(always)]
-            fn of_sign(sign: i16, by: [Self; 5]) -> Self {
-                let mut more = 0;
-                for (k, by) in by.into_iter().enumerate() {
-                    more |= if sign == k as i16 - 2 { by } else { 0 };
-                }
-                more
-            }
-            #[inline(always)]
-            fn lifted<S: Sample>(self, more: Self, top: Self) -> S {
-                S::of((self + more).max(0).min(top) as i32)
-            }
-        }
-    };
-}
-number!(i16);
-number!(i32);

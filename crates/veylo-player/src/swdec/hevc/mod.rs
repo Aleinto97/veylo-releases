@@ -51,7 +51,10 @@ fn unsupported(what: &str) -> PlayerError {
 }
 /// Whether the pictures of a sequence are ones this decoder makes, and its numbers fit each other.
 fn makes(sps: &Sps) -> Result<()> {
-    let (wide, high) = (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples);
+    let (wide, high) = (
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    );
     let whole = |v: u32| v.is_multiple_of(1 << sps.min_cb_log2_size_y());
     if !whole(wide) || !whole(high) {
         return Err(unsupported("of a size that is no whole number of blocks"));
@@ -174,11 +177,9 @@ impl<K: Kind> Engine for Pictures<K> {
                         let (frame, order, long) = match known {
                             Some((frame, p)) => (frame, p.poc, p.reference == Kept::LongTerm),
                             None => {
-                                let frame = spare
-                                    .clone()
-                                    .unwrap_or_else(|| {
-                                        Arc::clone(grey.get_or_insert_with(|| self.grey(number)))
-                                    });
+                                let frame = spare.clone().unwrap_or_else(|| {
+                                    Arc::clone(grey.get_or_insert_with(|| self.grey(number)))
+                                });
                                 (frame, order, false)
                             }
                         };
@@ -479,8 +480,7 @@ impl HevcDecoder {
             _ => self.set(id)?,
         };
         let before = self.current.as_ref().and_then(|c| c.header.as_ref());
-        let header =
-            SliceSegmentHeader::parse(&nal.rbsp, &nal.header, &set.sps, &set.pps, before)?;
+        let header = SliceSegmentHeader::parse(&nal.rbsp, &nal.header, &set.sps, &set.pps, before)?;
         if first {
             self.start(set, &header, pts_secs)?;
         }
@@ -562,7 +562,10 @@ impl HevcDecoder {
         self.number = self.number.wrapping_add(1);
         let number = self.number;
         // The nearest picture is the likest.
-        let nearest = self.dpb.references().min_by_key(|p| p.poc.abs_diff(cur.poc));
+        let nearest = self
+            .dpb
+            .references()
+            .min_by_key(|p| p.poc.abs_diff(cur.poc));
         let spare = nearest.map(|p| p.id);
         let sps = Arc::clone(&set.sps);
         engine.begin(

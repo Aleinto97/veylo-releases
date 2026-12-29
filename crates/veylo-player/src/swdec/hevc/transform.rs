@@ -67,7 +67,9 @@ impl Wide for i16 {
         // (Where 16 bits do not hold the sum, it is brighter than any sample.)
         let half = I16x8::all(1 << (down - 1));
         let sum = I16x8::of(v).add_most(I16x8::of(other)).add_most(half);
-        let v = sum.down_by(down).within(I16x8::all(0), I16x8::all(top as Self));
+        let v = sum
+            .down_by(down)
+            .within(I16x8::all(0), I16x8::all(top as Self));
         S::of_lanes(v)
     }
     #[inline(always)]
@@ -135,7 +137,9 @@ impl Wide for i32 {
     ) -> [Self; 8] {
         std::array::from_fn(|i| {
             let each = from.iter().zip(by);
-            each.map(|(line, by)| line[i].get() * i32::from(*by)).sum::<i32>() >> down
+            each.map(|(line, by)| line[i].get() * i32::from(*by))
+                .sum::<i32>()
+                >> down
         })
     }
     #[inline(always)]

@@ -38,10 +38,7 @@ impl Smooth {
     fn luma(&self, qp: i32, strength: i32, depth: u32) -> (i32, i32) {
         let beta = BETA[(qp + self.beta).clamp(0, 51) as usize];
         let tc = TC[(qp + 2 * (strength - 1) + self.tc).clamp(0, 53) as usize];
-        (
-            i32::from(beta) << (depth - 8),
-            i32::from(tc) << (depth - 8),
-        )
+        (i32::from(beta) << (depth - 8), i32::from(tc) << (depth - 8))
     }
     fn chroma(&self, qp: i32, plane: usize, depth: u32) -> i32 {
         let qp = qp + self.chroma[plane];
@@ -67,7 +64,8 @@ fn apart(p: &Motion, q: &Motion) -> bool {
     let two = |m: &Motion| m.refs[0] >= 0 && m.refs[1] >= 0;
     match (two(p), two(q)) {
         (true, true) => {
-            let straight = p.seats == q.seats && !far(p.far[0], q.far[0]) && !far(p.far[1], q.far[1]);
+            let straight =
+                p.seats == q.seats && !far(p.far[0], q.far[0]) && !far(p.far[1], q.far[1]);
             let crossed = p.seats[0] == q.seats[1]
                 && p.seats[1] == q.seats[0]
                 && !far(p.far[0], q.far[1])
@@ -195,12 +193,7 @@ impl<K: Kind> Maker<'_, K> {
             if small {
                 cut.smooth(upright, |v| luma(v, &two, top));
             } else {
-                cut.smooth(upright, |v| {
-                    let mut wide = v.map(|line| line.get().map(i32::from));
-                    let changed = luma_deep(&mut wide, &two, top);
-                    *v = wide.map(|line| I16x8::of(line.map(|v| v as i16)));
-                    changed
-                });
+                cut.smooth(upright, |v| luma_deep(v, &two, top));
             }
         }
         // Chroma only where a block is made from its own picture, and at every eighth sample.
@@ -208,7 +201,11 @@ impl<K: Kind> Maker<'_, K> {
             return;
         }
         let halved = self.halved;
-        let place = if upright { x4 >> halved[0] } else { y4 >> halved[1] };
+        let place = if upright {
+            x4 >> halved[0]
+        } else {
+            y4 >> halved[1]
+        };
         if place & 1 != 0 {
             return;
         }
@@ -275,7 +272,10 @@ impl<S: Sample> Cut<'_, S> {
             if !with(&mut v) {
                 return;
             }
-            for (v, line) in turned(v).into_iter().zip(self.own[first..].chunks_mut(stride)) {
+            for (v, line) in turned(v)
+                .into_iter()
+                .zip(self.own[first..].chunks_mut(stride))
+            {
                 if let Some(line) = line.first_chunk_mut() {
                     *line = S::of_lanes(v);
                 }
@@ -469,85 +469,139 @@ fn luma(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
 
 /// The same for samples of more than 10 bits, whose sums 16 bits do not hold.
 #[inline(never)]
-fn luma_deep(v: &mut [[i32; 8]; 8], two: &Two, top: i32) -> bool {
-    let [p3, p2, p1, p0, q0, q1, q2, q3] = *v;
-    // How much each place bends, on either side.
-    let bend = |a: &[i32; 8], b: &[i32; 8], c: &[i32; 8], i: usize| {
-        i32::from((a[i] - 2 * b[i] + c[i]).abs())
-    };
-    let step = |a: &[i32; 8], b: &[i32; 8], i: usize| i32::from((a[i] - b[i]).abs());
-    // By place: how far it may be moved at all, by the weak way and by the strong one, and
-    // the samples beyond the first on either side.
-    let mut weak = [0i32; 8];
-    let mut strong = [0i32; 8];
-    let mut sides = [[0i32; 8]; 2];
+fn luma_deep(v: &mut [I16x8; 8], two: &Two, top: i32) -> bool {
+    // (Samples of 16 bits have no sign.)
+    let old = v.map(|line| line.get().map(|v| i32::from(v as u16)));
+    let mut new = old;
+    let mut changed = false;
     for s in 0..2 {
         let (a, b) = (s * 4, s * 4 + 3);
         let (beta, tc) = (two.beta[s], two.tc[s]);
-        let [pa, pb] = [a, b].map(|i| bend(&p2, &p1, &p0, i));
-        let [qa, qb] = [a, b].map(|i| bend(&q2, &q1, &q0, i));
-        if pa + pb + qa + qb >= beta {
+        // How much a place bends, on either side.
+        let bend = |[far, middle, near]: [usize; 3], i: usize| {
+            (old[far][i] - 2 * old[middle][i] + old[near][i]).abs()
+        };
+        let bends = [a, b].map(|i| [bend([1, 2, 3], i), bend([6, 5, 4], i)]);
+        let sides = [0, 1].map(|side| bends[0][side] + bends[1][side]);
+        if sides[0] + sides[1] >= beta {
             continue;
         }
-        let flat = |i: usize, bend: i32| {
-            2 * bend < beta >> 2
-                && step(&p3, &p0, i) + step(&q0, &q3, i) < beta >> 3
-                && step(&p0, &q0, i) < (5 * tc + 1) >> 1
+        changed = true;
+        let apart = |one: usize, other: usize, i: usize| (old[one][i] - old[other][i]).abs();
+        let flat = |i: usize, bends: [i32; 2]| {
+            2 * (bends[0] + bends[1]) < beta >> 2
+                && apart(0, 3, i) + apart(4, 7, i) < beta >> 3
+                && apart(3, 4, i) < (5 * tc + 1) >> 1
         };
-        if flat(a, pa + qa) && flat(b, pb + qb) {
-            strong[a..=b].fill(2 * tc as i32);
-        } else {
-            weak[a..=b].fill(tc as i32);
-            for (side, bend) in [pa + pb, qa + qb].into_iter().enumerate() {
-                if bend < (beta + (beta >> 1)) >> 3 {
-                    sides[side][a..=b].fill(tc as i32 >> 1);
-                }
+        let strong = flat(a, bends[0]) && flat(b, bends[1]);
+        let beyond = sides.map(|bend| bend < (beta + (beta >> 1)) >> 3);
+        for i in a..=b {
+            let [p3, p2, p1, p0, q0, q1, q2, q3] = old.map(|line| line[i]);
+            if strong {
+                let near = |new: i32, old: i32| new.clamp(old - 2 * tc, old + 2 * tc);
+                let (p, q) = (p1 + p0 + q0, p0 + q0 + q1);
+                new[1][i] = near((2 * p3 + 3 * p2 + p + 4) >> 3, p2);
+                new[2][i] = near((p2 + p + 2) >> 2, p1);
+                new[3][i] = near((p2 + 2 * p + q1 + 4) >> 3, p0);
+                new[4][i] = near((q2 + 2 * q + p1 + 4) >> 3, q0);
+                new[5][i] = near((q2 + q + 2) >> 2, q1);
+                new[6][i] = near((2 * q3 + 3 * q2 + q + 4) >> 3, q2);
+                continue;
+            }
+            let by = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+            if by.abs() >= tc * 10 {
+                continue;
+            }
+            let by = by.clamp(-tc, tc);
+            let next = |far: i32, near: i32, it: i32, by: i32| {
+                let by = (((far + near + 1) >> 1) - it + by) >> 1;
+                (it + by.clamp(-(tc >> 1), tc >> 1)).clamp(0, top)
+            };
+            if beyond[0] {
+                new[2][i] = next(p2, p0, p1, by);
+            }
+            new[3][i] = (p0 + by).clamp(0, top);
+            new[4][i] = (q0 - by).clamp(0, top);
+            if beyond[1] {
+                new[5][i] = next(q2, q0, q1, -by);
             }
         }
     }
-    let top = top as i32;
-    if weak != [0; 8] {
-        for i in 0..8 {
-            let (p2, p1, p0) = (p2[i], p1[i], p0[i]);
-            let (q0, q1, q2) = (q0[i], q1[i], q2[i]);
-            let tc = weak[i];
-            let by = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
-            let on = by.abs() < tc * 10;
-            let by = if on { by.max(-tc).min(tc) } else { 0 };
-            let one = if on { sides[0][i] } else { 0 };
-            let other = if on { sides[1][i] } else { 0 };
-            let p = ((((p2 + p0 + 1) >> 1) - p1 + by) >> 1).max(-one).min(one);
-            let q = ((((q2 + q0 + 1) >> 1) - q1 - by) >> 1).max(-other).min(other);
-            v[2][i] = (p1 + p).max(0).min(top);
-            v[3][i] = (p0 + by).max(0).min(top);
-            v[4][i] = (q0 - by).max(0).min(top);
-            v[5][i] = (q1 + q).max(0).min(top);
-        }
-    } else if strong == [0; 8] {
-        return false;
-    }
-    if strong != [0; 8] {
-        let old = *v;
-        for i in 0..8 {
-            let (p3, p2, p1, p0) = (p3[i], p2[i], p1[i], p0[i]);
-            let (q0, q1, q2, q3) = (q0[i], q1[i], q2[i], q3[i]);
-            let tc = strong[i];
-            let near = |new: i32, old: i32| new.max(old - tc).min(old + tc);
-            let keep = |line: usize, new: i32| if tc == 0 { old[line][i] } else { new };
-            let sum = p1 + p0 + q0 + q1;
-            v[1][i] = keep(1, near((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2));
-            v[2][i] = keep(2, near((p2 + p1 + p0 + q0 + 2) >> 2, p1));
-            v[3][i] = keep(3, near((p2 + sum + p1 + p0 + q0 + 4) >> 3, p0));
-            v[4][i] = keep(4, near((q2 + sum + p0 + q0 + q1 + 4) >> 3, q0));
-            v[5][i] = keep(5, near((p0 + q0 + q1 + q2 + 2) >> 2, q1));
-            v[6][i] = keep(6, near((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2));
-        }
-    }
     if two.keep[0] {
-        (v[1], v[2], v[3]) = (p2, p1, p0);
+        new[..4].copy_from_slice(&old[..4]);
     }
     if two.keep[1] {
-        (v[4], v[5], v[6]) = (q0, q1, q2);
+        new[4..].copy_from_slice(&old[4..]);
     }
-    true
+    *v = new.map(|line| I16x8::of(line.map(|v| v as i16)));
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::robust::Rng;
+
+    /// Lines across an edge: often nearly flat on either side, as an edge that is smoothed is.
+    fn edge(rng: &mut Rng, depth: u32) -> [[i32; 8]; 8] {
+        let top = (1i32 << depth) - 1;
+        let middle = rng.below(top as usize + 1) as i32;
+        let rough = 1usize << rng.below(depth as usize - 3);
+        let step = rng.below(4 * rough) as i32;
+        std::array::from_fn(|line| {
+            std::array::from_fn(|_| {
+                let v = middle + rng.below(rough) as i32 + if line < 4 { 0 } else { step };
+                v.min(top)
+            })
+        })
+    }
+
+    #[test]
+    fn eight_lanes_smooth_an_edge_as_the_rule_says() {
+        let mut rng = Rng(7);
+        let mut changed = 0;
+        for round in 0..20_000 {
+            let depth = 8 + 2 * (round % 2);
+            let mut one = edge(&mut rng, depth).map(|line| I16x8::of(line.map(|v| v as i16)));
+            let mut other = one;
+            let old = one.map(I16x8::get);
+            let two = Two {
+                beta: [0, 1]
+                    .map(|_| rng.below(65) as i32)
+                    .map(|v| v << (depth - 8)),
+                tc: [0, 1]
+                    .map(|_| rng.below(25) as i32)
+                    .map(|v| v << (depth - 8)),
+                keep: [rng.below(8) == 0, rng.below(8) == 0],
+            };
+            let top = (1 << depth) - 1;
+            luma(&mut one, &two, top);
+            luma_deep(&mut other, &two, top);
+            assert_eq!(
+                one.map(I16x8::get),
+                other.map(I16x8::get),
+                "{two:?} {old:?}"
+            );
+            changed += u32::from(one.map(I16x8::get) != old);
+        }
+        assert!(changed > 5_000, "{changed}");
+    }
+    #[test]
+    fn a_sample_of_sixteen_bits_has_no_sign() {
+        let mut lines = [
+            40_000u16, 40_000, 40_000, 40_000, 40_800, 40_800, 40_800, 40_800,
+        ]
+        .map(|v| I16x8::of([v as i16; 8]));
+        let two = Two {
+            beta: [64 << 8; 2],
+            tc: [24 << 8; 2],
+            keep: [false; 2],
+        };
+        assert!(luma_deep(&mut lines, &two, 0xffff));
+        let lines = lines.map(|line| line.get()[0] as u16);
+        assert_eq!(
+            lines,
+            [40_000, 40_100, 40_200, 40_300, 40_500, 40_600, 40_700, 40_800]
+        );
+    }
 }

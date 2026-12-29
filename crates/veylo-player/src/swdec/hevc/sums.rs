@@ -35,7 +35,11 @@ pub(super) fn told(ebsp: &[u8], planes: usize) -> Option<Sums> {
         1 => 2,
         _ => 4,
     };
-    let planes: Vec<Vec<u8>> = sums.chunks_exact(each).take(planes).map(Vec::from).collect();
+    let planes: Vec<Vec<u8>> = sums
+        .chunks_exact(each)
+        .take(planes)
+        .map(Vec::from)
+        .collect();
     Some(Sums {
         kind: *method,
         planes,
@@ -63,14 +67,18 @@ pub(super) fn made<'a, S: Sample>(
             1 => crc(&bytes).to_be_bytes().to_vec(),
             _ => {
                 let each = if depth > 8 { 2 } else { 1 };
-                checksum(&bytes, line(c, 0).len() * each, each).to_be_bytes().to_vec()
+                checksum(&bytes, line(c, 0).len() * each, each)
+                    .to_be_bytes()
+                    .to_vec()
             }
         }
     };
     let planes = sizes.iter().enumerate();
     Sums {
         kind: of.kind,
-        planes: planes.map(|(c, (high, depth))| plane(c, *high, *depth)).collect(),
+        planes: planes
+            .map(|(c, (high, depth))| plane(c, *high, *depth))
+            .collect(),
     }
 }
 
@@ -87,14 +95,21 @@ fn checksum(bytes: &[u8], stride: usize, each: usize) -> u32 {
     for (y, line) in bytes.chunks_exact(stride).enumerate() {
         for (x, v) in line.chunks_exact(each).enumerate() {
             let mask = (x ^ y ^ (x >> 8) ^ (y >> 8)) as u8;
-            sum = v.iter().fold(sum, |sum, v| sum.wrapping_add(u32::from(v ^ mask)));
+            sum = v
+                .iter()
+                .fold(sum, |sum, v| sum.wrapping_add(u32::from(v ^ mask)));
         }
     }
     sum
 }
 /// RFC 1321. (It guards nothing here: it only tells one picture from another.)
 fn md5(bytes: &[u8]) -> [u8; 16] {
-    const TURNS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    const TURNS: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
     let sines: [u32; 64] =
         std::array::from_fn(|i| (((i + 1) as f64).sin().abs() * 4_294_967_296.0) as u32);
     let mut all = bytes.to_vec();
@@ -107,7 +122,12 @@ fn md5(bytes: &[u8]) -> [u8; 16] {
     all[end - 8..].copy_from_slice(&(bytes.len() as u64 * 8).to_le_bytes());
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     for block in all.as_chunks::<64>().0 {
-        let words: Vec<u32> = block.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        let words: Vec<u32> = block
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
             let (f, g) = match i / 16 {
@@ -116,7 +136,10 @@ fn md5(bytes: &[u8]) -> [u8; 16] {
                 2 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), (7 * i) % 16),
             };
-            let sum = a.wrapping_add(f).wrapping_add(sines[i]).wrapping_add(words[g]);
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(sines[i])
+                .wrapping_add(words[g]);
             (a, d, c) = (d, c, b);
             b = b.wrapping_add(sum.rotate_left(TURNS[i / 16][i % 4]));
         }
@@ -139,9 +162,15 @@ mod tests {
     fn sums_are_those_of_the_standards() {
         let hex = |sum: [u8; 16]| sum.map(|b| format!("{b:02x}")).concat();
         assert_eq!(hex(md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(hex(md5(b"message digest")), "f96b697d7cb7938d525a2f31aaf161d0");
+        assert_eq!(
+            hex(md5(b"message digest")),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
         let digits = "1234567890".repeat(8);
-        assert_eq!(hex(md5(digits.as_bytes())), "57edf4a22be3c955ac49da2e2107b67a");
+        assert_eq!(
+            hex(md5(digits.as_bytes())),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
         assert_eq!(checksum(&[1, 2, 3, 4], 2, 1), 1 + 3 + 2 + 4);
     }
 }

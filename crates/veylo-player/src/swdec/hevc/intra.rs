@@ -99,7 +99,9 @@ pub(super) fn predict<S: Sample>(
     manner: Manner,
 ) {
     if manner.smooth && mode != 1 && n != 4 {
-        let far = (i32::from(mode) - 26).abs().min((i32::from(mode) - 10).abs());
+        let far = (i32::from(mode) - 26)
+            .abs()
+            .min((i32::from(mode) - 10).abs());
         let least = match n {
             8 => 7,
             16 => 1,

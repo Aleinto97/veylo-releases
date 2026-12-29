@@ -199,8 +199,10 @@ impl<K: Kind> Maker<'_, K> {
         let at = self.at8(x, y);
         let split = if x + size <= self.wide && y + size <= self.high && log2 > self.min_cb {
             let deeper = |there: bool, at: usize| there && self.own.units[at].deep > deep;
-            let ctx = usize::from(deeper(x & inside != 0 || self.near.left, at.wrapping_sub(1)))
-                + usize::from(deeper(y & inside != 0 || self.near.up, at - self.w8));
+            let ctx = usize::from(deeper(
+                x & inside != 0 || self.near.left,
+                at.wrapping_sub(1),
+            )) + usize::from(deeper(y & inside != 0 || self.near.up, at - self.w8));
             self.bin(SPLIT_CU + ctx)
         } else {
             log2 > self.min_cb
@@ -544,7 +546,11 @@ impl<K: Kind> Maker<'_, K> {
                 depth,
             };
             // Luma is taken from between quarters of a sample, chroma from between eighths.
-            let parts = if c == 0 { [2; 2] } else { halved.map(|h| 2 + h) };
+            let parts = if c == 0 {
+                [2; 2]
+            } else {
+                halved.map(|h| 2 + h)
+            };
             let from = |list: usize| {
                 let reference = &slice.lists[list][entries[list]?];
                 let far = motion.far[list].map(i32::from);
@@ -1014,10 +1020,7 @@ impl<K: Kind> Maker<'_, K> {
         let of = usize::from(x - self.cu.x >= half) + 2 * usize::from(y - self.cu.y >= half);
         let of = if self.cu.parts == (2, 2) { of } else { 0 };
         let (mode, as_luma) = (self.cu.modes[of], self.cu.as_luma[of]);
-        let (x, line) = (
-            x as usize >> halved[0],
-            (y - self.y0) as usize >> halved[1],
-        );
+        let (x, line) = (x as usize >> halved[0], (y - self.y0) as usize >> halved[1]);
         let blocks = if halved == [1, 0] { 2 } else { 1 };
         for c in 1..3 {
             let mut scale = 0;

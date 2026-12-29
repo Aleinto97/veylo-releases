@@ -86,7 +86,9 @@ impl<S: Sample, T: Wide> End<T> for Mix<'_, S, T> {
     #[inline(always)]
     fn line<const W: usize>(&mut self, x: usize, y: usize, of: impl Fn(usize) -> [T; 8]) {
         let (down, top) = (self.0.down() + 1, self.0.top());
-        let other = self.1[y & 63].get(x..).and_then(|line| line.first_chunk::<W>());
+        let other = self.1[y & 63]
+            .get(x..)
+            .and_then(|line| line.first_chunk::<W>());
         if let (Some(line), Some(other)) = (self.0.at::<W>(x, y), other) {
             let lines = line.as_chunks_mut::<8>().0.iter_mut();
             for (i, (out, other)) in lines.zip(other.as_chunks::<8>().0).enumerate() {
@@ -189,7 +191,11 @@ impl<S: Sample, N> From<'_, S, N> {
                     there += 1;
                     if there >= TAPS {
                         end.line::<W>(x, there - TAPS, |i| {
-                            T::weigh_samples::<S, TAPS>(window.map(|line| eight(line, i * 8)), by, down)
+                            T::weigh_samples::<S, TAPS>(
+                                window.map(|line| eight(line, i * 8)),
+                                by,
+                                down,
+                            )
                         });
                     }
                 });

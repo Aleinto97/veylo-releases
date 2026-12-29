@@ -301,10 +301,7 @@ impl<K: Kind> Maker<'_, K> {
             return None;
         }
         let far = moved.far[which];
-        let (from, to_far) = (
-            i32::from(moved.later[which]),
-            apart(self.order, to.order),
-        );
+        let (from, to_far) = (i32::from(moved.later[which]), apart(self.order, to.order));
         if to.long || from == to_far {
             return Some(far);
         }
@@ -347,7 +344,10 @@ impl<K: Kind> Maker<'_, K> {
         ];
         let some_left = left.iter().any(Option::is_some);
         let left = left.into_iter().flatten();
-        let mut a = left.clone().find_map(same).or_else(|| left.clone().find_map(other));
+        let mut a = left
+            .clone()
+            .find_map(same)
+            .or_else(|| left.clone().find_map(other));
         let up = [
             self.beside(p, right, p.y - 1, now),
             self.beside(p, right - 1, p.y - 1, now),
