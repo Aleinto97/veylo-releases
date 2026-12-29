@@ -116,6 +116,9 @@ pub(super) struct Part {
     /// for none.
     pub ringing: Vec<i8>,
     pub units: Vec<Unit>,
+    /// Down to which line of luma its blocks reach into each of the seven pictures (from place 1 on),
+    /// about: in eighths of a sample, and as if they were as large as this one.
+    pub reach: [i32; 8],
     /// All of it could be read.
     pub whole: bool,
 }
@@ -128,6 +131,7 @@ impl Part {
         self.colors.clear();
         self.ringing.clear();
         self.units.clear();
+        self.reach = [i32::MIN; 8];
         self.whole = false;
     }
 }
@@ -282,7 +286,7 @@ pub(super) struct Rules {
     /// How things move, by what they did in other pictures.
     pub field: Field,
     /// The segments of an earlier picture, if they count.
-    before: Option<Arc<Vec<u8>>>,
+    pub before: Option<Arc<Vec<u8>>>,
 }
 impl Rules {
     /// `sizes`: of the seven pictures, across and down.
@@ -955,6 +959,12 @@ impl Reading<'_> {
         if self.header.segmentation.enabled {
             for line in self.segments[at..].chunks_mut(long).take(lines) {
                 line[..inside].fill(segment);
+            }
+        }
+        for (from, far) in b.refs.into_iter().zip(b.far) {
+            if from > 0 {
+                let reach = &mut part.reach[from as usize & 7];
+                *reach = (*reach).max((row + high) as i32 * 32 + i32::from(far[0]));
             }
         }
         part.blocks.push(b);

@@ -2,11 +2,11 @@
 //! version 1.0.0 with its errata): pictures of 8, 10 and 12 bits with chroma of any size or none, all
 //! three profiles.
 //!
-//! Every picture is made by one thread, several at a time. First it reads all of its bits: for that it
-//! waits for what those pictures tell that it goes by ([`told`]). Then it makes the picture, and waits
-//! for the lines it needs of others ([`super::bands`]). Nothing here is `unsafe` but the call of what
-//! is made for one kind of processor, and whatever a damaged stream says, a picture always comes to
-//! its end.
+//! Several pictures are under way at a time, each made piece by piece by whichever thread is free
+//! ([`making`]): first its tiles are read, as soon as those pictures have told what it goes by
+//! ([`told`]); then it is made, a row of superblocks after the other, as soon as the lines of others are
+//! there that it takes ([`super::bands`]). Nothing here is `unsafe` but the call of what is made for one
+//! kind of processor, and whatever a damaged stream says, a picture always comes to its end.
 
 mod coefficients;
 mod edges;
@@ -15,6 +15,7 @@ mod filters;
 mod finish;
 mod inter;
 mod intra;
+mod making;
 mod mix;
 mod moves;
 mod odds;
@@ -33,19 +34,19 @@ mod transform;
 mod warp;
 mod wider;
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::bands::{Frame, Sample, Shelf};
+use super::bands::{Frame, Shelf};
 use super::decode_error;
 use super::noise::Noise;
 use super::reel::{ahead, threads, Flight, Looks, Reel, Whole};
-use super::threads::{Room, Workers};
+use super::threads::Servants;
 use crate::bitstream::av1::*;
 use crate::bitstream::{self, PictureColor, StreamLight};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
-use picture::{shape_of, Own, Plan, Reference};
+use making::{Making, Owns};
+use picture::{shape_of, Plan, Reference};
 use told::Told;
 
 /// The largest picture in samples: as large as those of films made to be looked around in, or as any
@@ -106,19 +107,6 @@ struct Slot {
     size: [u32; 2],
 }
 
-/// Whatever happens to its maker, a picture comes to its end: others wait for its lines, and for what
-/// it tells.
-struct Promise<'a, S: Sample>(&'a Frame<S, ()>, &'a Told, u32);
-impl<S: Sample> Drop for Promise<'_, S> {
-    fn drop(&mut self) {
-        self.1.end();
-        self.0.fill([self.2; 2], || ());
-    }
-}
-/// How many pictures their makers gave up: none should.
-#[cfg(test)]
-static GIVEN_UP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 /// A picture whose tiles are coming in.
 struct Pending {
     header: Av1FrameHeader,
@@ -136,9 +124,10 @@ pub struct Av1Decoder {
     light: StreamLight,
     small: Arc<Shelf<u8>>,
     deep: Arc<Shelf<u16>>,
+    owns: (Arc<Owns<u8>>, Arc<Owns<u16>>),
     // (Before the threads, so that they are told to stop before they are waited for.)
     stop: Arc<AtomicBool>,
-    workers: Workers,
+    servants: Servants,
     flight: Flight,
     /// How many pictures may wait to be shown while they are made.
     ahead: usize,
@@ -175,8 +164,9 @@ impl Av1Decoder {
             light: StreamLight::default(),
             small: Arc::default(),
             deep: Arc::default(),
+            owns: Default::default(),
             stop: Arc::default(),
-            workers: Workers::new("av1", threads),
+            servants: Servants::new("av1", threads),
             flight: Flight::default(),
             ahead: ahead(track.fps, threads),
             number: 0,
@@ -355,11 +345,11 @@ impl Av1Decoder {
         let told = Arc::new(Told::new(&header));
         self.number = self.number.wrapping_add(1);
         let kept = if looks.depth[0] == 8 {
-            let shelf = Arc::clone(&self.small);
-            self.begin::<u8>(header, data, tiles, &told, shelf)?
+            let with = (Arc::clone(&self.small), Arc::clone(&self.owns.0));
+            self.begin::<u8>(header, data, tiles, &told, with)?
         } else {
-            let shelf = Arc::clone(&self.deep);
-            self.begin::<u16>(header, data, tiles, &told, shelf)?
+            let with = (Arc::clone(&self.deep), Arc::clone(&self.owns.1));
+            self.begin::<u16>(header, data, tiles, &told, with)?
         };
         Ok(Slot {
             kept,
@@ -374,7 +364,7 @@ impl Av1Decoder {
         data: Vec<u8>,
         tiles: Vec<std::ops::Range<usize>>,
         told: &Arc<Told>,
-        shelf: Arc<Shelf<S>>,
+        (shelf, owns): (Arc<Shelf<S>>, Arc<Owns<S>>),
     ) -> Result<Kept> {
         let sequence = self.parser.seq.clone();
         let sequence = Arc::new(sequence.ok_or_else(|| decode_error("AV1: no sequence"))?);
@@ -400,8 +390,9 @@ impl Av1Decoder {
             let slot = self.slots[usize::from(header.ref_frame_idx[i]) & 7].as_ref();
             others[i] = slot.map(|slot| Arc::clone(&slot.told));
         }
-        let frame = Arc::new(Frame::<S, ()>::new(shape, self.number, 0, &shelf));
-        let depth = u32::from(sequence.color.bit_depth);
+        let board = &self.servants.board;
+        let frame = Frame::<S, ()>::new(shape, self.number, 0, &shelf).on(board);
+        let frame = Arc::new(frame);
         let plan = Plan {
             header,
             sequence,
@@ -412,26 +403,11 @@ impl Av1Decoder {
             sizes,
             told: Arc::clone(told),
         };
-        let (own, stop) = (Arc::clone(&frame), Arc::clone(&self.stop));
-        self.workers.give(Box::new(move |room: &mut Room| {
-            let promise = Promise(&*own, &plan.told, depth);
-            let made = catch_unwind(AssertUnwindSafe(|| {
-                picture::make::<S>(&own, &plan, room.of::<Own<S>>(), &shelf, &stop)
-            }));
-            match made {
-                Ok(true) => {}
-                Ok(false) => log::debug!("AV1: a picture is damaged"),
-                Err(_) => {
-                    log::error!("AV1: a picture was given up");
-                    #[cfg(test)]
-                    GIVEN_UP.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            drop(promise);
-        }));
+        let making = Making::new(&frame, plan, &shelf, &owns, board, &self.stop);
+        self.servants.give(self.number, Arc::new(making));
         // No more under way than there are threads, and one that waits for the next free one.
         let whole = Arc::clone(&frame) as Arc<dyn Whole>;
-        self.flight.begin(whole, self.workers.count() + 1);
+        self.flight.begin(whole, self.servants.count() + 1);
         Ok(S::keep(frame))
     }
     /// How a picture is to be shown.

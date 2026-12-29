@@ -1,6 +1,6 @@
 //! What a picture leaves for those that are read after it: what the odds of its symbols came to, its
-//! segments, and how its blocks moved (sections 7.4 and 7.20). And the reading of a picture, which
-//! waits for these of others and for nothing else.
+//! segments, and how its blocks moved (sections 7.4 and 7.20). To read a picture takes these of others,
+//! and nothing else.
 
 use std::sync::{Arc, OnceLock};
 
@@ -29,6 +29,11 @@ impl Told {
             ..Self::default()
         }
     }
+    /// All that it has to tell is there.
+    pub fn there(&self) -> bool {
+        // (This comes last.)
+        self.left.get().is_some()
+    }
     /// Says nothing more: nobody may wait for what never comes.
     pub fn end(&self) {
         let _ = self.odds.set(Odds::first(0).into());
@@ -44,27 +49,32 @@ pub(super) struct Others<'a> {
     pub sizes: [[u32; 2]; 7],
 }
 
-/// Reads all tiles of a picture. `tiles`: the bytes of each, as far as they came.
-pub(super) fn read(
+/// Makes ready to read the tiles of a picture, whose others have told all they had to. `odds`: what
+/// every tile begins with. Says what goes for all of them.
+pub(super) fn begin(
     header: &Av1FrameHeader,
     sequence: &Arc<Av1SequenceHeader>,
     others: &Others,
-    tiles: &[&[u8]],
     columns: &mut Vec<Column>,
-    told: &Told,
+    odds: &mut Option<Box<Odds>>,
 ) -> Rules {
     // What it begins with, of one of the others or of none.
     let from = match header.primary_ref_frame {
         PRIMARY_REF_NONE => None,
         i => others.told[usize::from(i).min(6)],
     };
-    let odds = match from {
-        Some(from) => {
-            let mut odds = Odds::clone(from.odds.wait());
+    let odds = match (from, odds) {
+        (Some(from), Some(odds)) => {
+            (**odds).clone_from(from.odds.wait());
             odds.begin();
-            Box::new(odds)
+            odds
         }
-        None => Odds::first(header.quant.base_q_idx),
+        (Some(from), none) => {
+            let odds = none.insert(Box::new(Odds::clone(from.odds.wait())));
+            odds.begin();
+            odds
+        }
+        (None, odds) => odds.insert(Odds::first(header.quant.base_q_idx)),
     };
     let segments = from
         .filter(|from| {
@@ -79,14 +89,6 @@ pub(super) fn read(
         }
         false => Field::default(),
     };
-    let rules = Rules::new(
-        header.clone(),
-        Arc::clone(sequence),
-        others.sizes,
-        field,
-        segments.clone(),
-    );
-
     let info = &header.tile_info;
     let ranges = |starts: &[u32]| -> Vec<_> {
         let pairs = starts.windows(2);
@@ -95,24 +97,31 @@ pub(super) fn read(
     let (across, down) = (ranges(&info.mi_col_starts), ranges(&info.mi_row_starts));
     columns.resize_with(across.len() * down.len(), Column::default);
     let places = down.iter().flat_map(|rows| across.iter().map(move |columns| (rows, columns)));
-    let data = tiles.iter().copied().chain(std::iter::repeat(&[][..]));
-    for ((column, (rows, wide)), data) in columns.iter_mut().zip(places).zip(data) {
-        column.begin(rows.clone(), wide.clone(), sequence.use_128x128_superblock, &odds);
-        column.read(&rules, data);
+    for (column, (rows, wide)) in columns.iter_mut().zip(places) {
+        column.begin(rows.clone(), wide.clone(), sequence.use_128x128_superblock, odds);
     }
-
-    // What it leaves.
-    let last = columns.get(info.context_update_tile_id as usize);
+    Rules::new(
+        header.clone(),
+        Arc::clone(sequence),
+        others.sizes,
+        field,
+        segments,
+    )
+}
+/// Once they are read: what the picture leaves. `odds`: what they began with.
+pub(super) fn end(rules: &Rules, columns: &[Column], odds: &Odds, told: &Told) {
+    let header = &rules.header;
+    let last = columns.get(header.tile_info.context_update_tile_id as usize);
     let last = last.filter(|_| !header.disable_frame_end_update_cdf);
-    let odds = last.and_then(|column| column.odds.clone()).unwrap_or(odds);
-    let _ = told.odds.set(Arc::from(odds));
+    let odds = last.and_then(|column| column.odds.as_deref()).unwrap_or(odds);
+    let _ = told.odds.set(Arc::new(odds.clone()));
     let _ = told.segments.set(match &header.segmentation {
         of if !of.enabled => None,
-        of if !of.update_map => segments,
+        of if !of.update_map => rules.before.clone(),
         _ => {
             let (rows, all) = (header.mi_rows as usize, header.mi_cols as usize);
             let mut map = vec![0; rows * all];
-            for column in columns.iter() {
+            for column in columns {
                 let lines = map[column.rows.start * all..].chunks_exact_mut(all);
                 let own = column.segments.chunks_exact(column.columns.len().max(1));
                 for (line, own) in lines.zip(own) {
@@ -124,11 +133,10 @@ pub(super) fn read(
     });
     let _ = told.left.set((!header.is_intra()).then(|| {
         let mut left = Left::new(header);
-        for column in columns.iter() {
+        for column in columns {
             let (rows, wide) = (column.rows.clone(), column.columns.clone());
             left.note(&column.left, rows, wide);
         }
         left
     }));
-    rules
 }

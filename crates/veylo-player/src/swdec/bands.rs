@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use super::kit::{by_turns, put, Eights, Kit};
 use super::lanes::{means_of_bytes, I16x8};
 use super::rows::Rows;
+use super::threads::Board;
 
 /// A sample: one byte, or two where a picture has more than 8 bits.
 pub(super) trait Sample: Copy + Default + PartialOrd + Send + Sync + 'static {
@@ -401,6 +402,8 @@ pub(super) struct Frame<S: Sample, N> {
     bands: Vec<OnceLock<Band<S>>>,
     notes: Vec<OnceLock<N>>,
     shelf: Arc<Shelf<S>>,
+    /// Where those who wait for a band find something to do.
+    board: Option<Arc<Board>>,
 }
 impl<S: Sample, N> Frame<S, N> {
     /// `notes`: how many stretches there are that something is noted of.
@@ -412,7 +415,35 @@ impl<S: Sample, N> Frame<S, N> {
             bands: (0..shape.bands()).map(|_| OnceLock::new()).collect(),
             notes: (0..notes).map(|_| OnceLock::new()).collect(),
             shelf: Arc::clone(shelf),
+            board: None,
         }
+    }
+    /// It is made by a work of a board that has its number.
+    pub fn on(mut self, board: &Arc<Board>) -> Self {
+        self.board = Some(Arc::clone(board));
+        self
+    }
+    /// One of its bands, as soon as it is there.
+    #[inline(always)]
+    fn band(&self, i: usize) -> &Band<S> {
+        match self.bands[i].get() {
+            Some(band) => band,
+            None => self.late(i),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn late(&self, i: usize) -> &Band<S> {
+        if let Some(board) = &self.board {
+            board.until(self.number, || self.bands[i].get().is_some());
+        }
+        self.bands[i].wait()
+    }
+    /// All down to that line of luma is there.
+    pub fn there(&self, line: usize) -> bool {
+        // (They come in their order.)
+        let band = (line >> self.shape.band).min(self.bands.len().saturating_sub(1));
+        self.bands.get(band).is_none_or(|band| band.get().is_some())
     }
     /// Gives it whatever it still lacks: nobody may wait for what never comes.
     pub fn fill(&self, depth: [u32; 2], none: impl Fn() -> N) {
@@ -487,13 +518,13 @@ impl<S: Sample, N> Frame<S, N> {
     pub fn line(&self, c: usize, y: usize) -> &[S] {
         let (stride, band) = (self.shape.stride(c), self.shape.band(c));
         let line = y & ((1 << band) - 1);
-        &self.bands[y >> band].wait()[c][line * stride..][..self.shape.wide(c)]
+        &self.band(y >> band)[c][line * stride..][..self.shape.wide(c)]
     }
     /// The same with what lies beyond its last sample.
     pub fn line_with_room(&self, c: usize, y: usize) -> &[S] {
         let (stride, band) = (self.shape.stride(c), self.shape.band(c));
         let line = y & ((1 << band) - 1);
-        &self.bands[y >> band].wait()[c][line * stride..][..stride]
+        &self.band(y >> band)[c][line * stride..][..stride]
     }
     /// Hands over `many` lines of plane `c` from line `y` on, each with its number; beyond an edge,
     /// that of the edge.
@@ -518,7 +549,7 @@ impl<S: Sample, N> Frame<S, N> {
                 true => ((1 << band) - line).min((last - inside + 1) as usize),
                 false => 1,
             };
-            let plane = &self.bands[inside as usize >> band].wait()[c][line * stride..];
+            let plane = &self.band(inside as usize >> band)[c][line * stride..];
             for line in plane.chunks_exact(stride).take(left.min(many - i)) {
                 with(i, &line[..wide]);
                 i += 1;
@@ -573,7 +604,7 @@ impl<S: Sample, N> Frame<S, N> {
         };
         let (band, line) = (y >> plane.band, y & ((1 << plane.band) - 1));
         lines.stride = plane.stride;
-        lines.parts[0].1 = &self.bands[band].wait()[c][line * plane.stride + x..];
+        lines.parts[0].1 = &self.band(band)[c][line * plane.stride + x..];
         let here = (1 << plane.band) - line;
         if many > here {
             lines.parts[0].0 = here;
@@ -593,9 +624,9 @@ impl<S: Sample, N> Frame<S, N> {
         lines: &mut Lines<'a, S>,
     ) {
         let (high, mut left) = (1 << self.planes[c].band, many);
-        for (part, band) in lines.parts[1..].iter_mut().zip(&self.bands[first..]) {
+        for (part, i) in lines.parts[1..].iter_mut().zip(first..) {
             if left > 0 {
-                *part = (left.min(high), &band.wait()[c][x..]);
+                *part = (left.min(high), &self.band(i)[c][x..]);
                 left -= part.0;
             }
         }
@@ -617,7 +648,7 @@ impl<S: Sample, N> Frame<S, N> {
         let line = at.1 as usize & ((1 << plane.band) - 1);
         let there = plane.inside::<W>(at, many);
         if let Some((x, y)) = there.filter(|_| line + many <= 1 << plane.band) {
-            let band = self.bands[y >> plane.band].wait();
+            let band = self.band(y >> plane.band);
             lines.parts[0].1 = &band[c][line * plane.stride + x..];
             lines.stride = plane.stride;
         } else {

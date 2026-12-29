@@ -2,7 +2,6 @@
 //! superblocks after the other, and each row is finished with the next one ([`super::finish`]).
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::super::bands::{Frame, Sample, Shape, Shelf};
@@ -15,7 +14,8 @@ use super::moves::{Far, Moved, GLOBAL, GLOBAL_GLOBAL, TRANSLATION};
 use super::ringing::Rung;
 use super::read::{Block, Column, Mix, Motion, Part, Rules, Transform, AS_LUMA, MEAN, SMOOTH};
 use super::sizes::*;
-use super::told::{read, Others, Told};
+use super::odds::Odds;
+use super::told::{self, Others, Told};
 use super::transform;
 use super::warp::{shear, Shear, Warp};
 use crate::bitstream::av1::{Av1FrameHeader, Av1SequenceHeader};
@@ -114,35 +114,43 @@ impl<S: Sample> Window<S> {
     }
 }
 
-/// What one thread needs for a picture, kept for the next one.
+/// What a picture needs from one row to the next, kept for others after it.
 pub(super) struct Own<S: Sample> {
-    /// What the bits say, for each tile.
-    columns: Vec<Column>,
+    /// What the bits say, for each tile, and what every tile began with.
+    pub columns: Vec<Column>,
+    odds: Option<Box<Odds>>,
     window: Window<S>,
     /// The lowest line of the row above, from before anything smoothed it, as the prediction inside
     /// the picture wants it.
     above: [Vec<S>; 3],
     edges: Edges,
+    filter: Smooth,
     finish: Finish<S>,
-    room: Box<Room<S>>,
     /// The blocks above are of smooth modes, of luma and of chroma, by columns of 4 x 4.
     smooth: [Vec<bool>; 2],
+    /// How the whole picture moves against each of the seven, where that is more than a shift.
+    globals: [Option<(Warp, Shear)>; 8],
+    /// Nothing was asked for that is not there.
+    sound: bool,
 }
 impl<S: Sample> Default for Own<S> {
     fn default() -> Self {
         Self {
             columns: Vec::new(),
+            odds: None,
             window: Window::default(),
             above: Default::default(),
             edges: Edges::default(),
+            filter: Smooth::new(0, 8),
             finish: Finish::default(),
-            room: Box::default(),
             smooth: Default::default(),
+            globals: Default::default(),
+            sound: true,
         }
     }
 }
-/// Room to work in.
-struct Room<S> {
+/// Room to work in, of each thread.
+pub(super) struct Room<S> {
     around: Around<S>,
     transform: transform::Work,
     inter: inter::Work<S>,
@@ -168,96 +176,135 @@ impl<S: Sample> Default for Room<S> {
     }
 }
 
-/// Makes a picture. Says whether every block of it could be read.
-pub(super) fn make<S: Rung + Between>(
-    frame: &Frame<S, ()>,
-    plan: &Plan<S>,
-    own: &mut Own<S>,
-    shelf: &Shelf<S>,
-    stop: &AtomicBool,
-) -> bool {
-    let stopped = || stop.load(Ordering::Relaxed);
-    if stopped() {
-        return false;
+/// How many blocks of 4 x 4 a superblock of a stream has a side.
+fn side(sequence: &Av1SequenceHeader) -> usize {
+    if sequence.use_128x128_superblock {
+        32
+    } else {
+        16
     }
-    let (header, sequence) = (&plan.header, &plan.sequence);
-    let others = Others {
-        told: plan.others.each_ref().map(|told| told.as_deref()),
-        sizes: plan.sizes,
-    };
-    let tiles: Vec<&[u8]> = (plan.tiles.iter())
-        .map(|range| &plan.data[range.clone()])
-        .collect();
-    let Own {
-        columns: said,
-        window,
-        above,
-        edges,
-        finish,
-        room,
-        smooth,
-    } = own;
-    let rules = read(header, sequence, &others, &tiles, said, &plan.told);
-    let shape = frame.shape;
-    let side = if sequence.use_128x128_superblock { 32 } else { 16 };
-    window.begin(shape, rules.columns, side);
-    for (c, above) in above.iter_mut().enumerate() {
-        above.clear();
-        above.resize(window.stride[c], S::default());
+}
+impl<S: Rung + Between> Own<S> {
+    /// Makes ready to read the tiles of a picture. (All that others tell is there.)
+    pub fn begin(&mut self, plan: &Plan<S>) -> Rules {
+        let others = Others {
+            told: plan.others.each_ref().map(|told| told.as_deref()),
+            sizes: plan.sizes,
+        };
+        told::begin(
+            &plan.header,
+            &plan.sequence,
+            &others,
+            &mut self.columns,
+            &mut self.odds,
+        )
     }
-    for smooth in smooth.iter_mut() {
-        smooth.clear();
-        smooth.resize(rules.columns + 32, false);
-    }
-    edges.begin(header.frame_width as usize, shape.halved[0]);
-    finish.begin(&rules, shape, said, side);
-    let filter = &header.loop_filter;
-    let smoothed = filter.level[0] > 0 || filter.level[1] > 0;
-    let filter = Smooth::new(filter.sharpness, rules.depth);
-    let globals = std::array::from_fn(|i| {
-        let warp = header.gm_params[i];
-        let turned = header.gm_type[i] > TRANSLATION && !rules.scaled[i];
-        turned.then(|| shear(&warp).map(|shear| (warp, shear)))?
-    });
-    let mut maker = Maker {
-        plan,
-        rules: &rules,
-        shape,
-        side,
-        top: 0,
-        window,
-        above,
-        frame,
-        edges,
-        finish,
-        room,
-        smooth: Beside {
-            above: smooth,
-            left: [[false; 32]; 2],
-        },
-        decoded: Default::default(),
-        superblock: None,
-        globals,
-        sound: true,
-    };
-    let rows = rules.rows.div_ceil(side);
-    for row in 0..rows {
-        if stopped() {
-            return false;
+    /// They are read: says what the picture leaves for others, and makes ready to make it.
+    pub fn said(&mut self, shape: Shape, plan: &Plan<S>, rules: &Rules) {
+        if let Some(odds) = &self.odds {
+            told::end(rules, &self.columns, odds, &plan.told);
         }
-        maker.top = row * side;
+        let header = &plan.header;
+        let side = side(&plan.sequence);
+        self.window.begin(shape, rules.columns, side);
+        for (c, above) in self.above.iter_mut().enumerate() {
+            above.clear();
+            above.resize(self.window.stride[c], S::default());
+        }
+        for smooth in &mut self.smooth {
+            smooth.clear();
+            smooth.resize(rules.columns + 32, false);
+        }
+        self.edges.begin(header.frame_width as usize, shape.halved[0]);
+        self.filter = Smooth::new(header.loop_filter.sharpness, rules.depth);
+        self.finish.begin(rules, shape, &self.columns, side);
+        self.globals = std::array::from_fn(|i| {
+            let warp = header.gm_params[i];
+            let turned = header.gm_type[i] > TRANSLATION && !rules.scaled[i];
+            turned.then(|| shear(&warp).map(|shear| (warp, shear)))?
+        });
+        self.sound = true;
+    }
+    /// How many rows of superblocks there are.
+    pub fn rows(rules: &Rules) -> usize {
+        rules.rows.div_ceil(side(&rules.sequence))
+    }
+    /// The parts of a row of superblocks, each with its tile.
+    fn parts(&self, row: usize, side: usize) -> impl Iterator<Item = (&Column, &Part)> {
+        let tiles = self.columns.iter().filter(move |tile| tile.rows.contains(&(row * side)));
+        tiles.filter_map(move |tile| Some((tile, tile.parts.get(row - tile.rows.start / side)?)))
+    }
+    /// All that a row is made from is there, as far as can be seen before.
+    pub fn there(&self, plan: &Plan<S>, row: usize) -> bool {
+        self.parts(row, side(&plan.sequence)).all(|(_, part)| {
+            let reach = part.reach.iter().skip(1).zip(&plan.references);
+            reach.filter(|(reach, _)| **reach > i32::MIN).all(|(reach, reference)| {
+                let Some(reference) = reference else {
+                    return true;
+                };
+                // (A filter looks at four lines more.)
+                let line = i64::from((*reach >> 3) + 4) * i64::from(reference.scale[1]) >> 14;
+                let frame = &reference.frame;
+                frame.there(line.clamp(0, frame.shape.high as i64 - 1) as usize)
+            })
+        })
+    }
+    /// Makes a row of superblocks, and finishes what can be of it.
+    pub fn row(
+        &mut self,
+        frame: &Frame<S, ()>,
+        plan: &Plan<S>,
+        rules: &Rules,
+        room: &mut Room<S>,
+        shelf: &Shelf<S>,
+        row: usize,
+    ) {
+        let (header, shape, side) = (&plan.header, frame.shape, side(&plan.sequence));
+        let Self {
+            columns,
+            window,
+            above,
+            edges,
+            filter,
+            finish,
+            smooth,
+            globals,
+            sound,
+            ..
+        } = self;
+        let mut maker = Maker {
+            plan,
+            rules,
+            shape,
+            side,
+            top: row * side,
+            window,
+            above,
+            frame,
+            edges,
+            finish,
+            room,
+            smooth: Beside {
+                above: smooth,
+                left: [[false; 32]; 2],
+            },
+            decoded: Default::default(),
+            superblock: None,
+            globals,
+            sound,
+        };
         maker.edges.row(side);
-        maker.superblock = None;
-        for tile in said.iter().filter(|tile| tile.rows.contains(&(row * side))) {
+        for tile in columns.iter().filter(|tile| tile.rows.contains(&(row * side))) {
             if let Some(part) = tile.parts.get(row - tile.rows.start / side) {
                 maker.smooth.left = Default::default();
                 maker.part(tile, part);
             }
         }
         maker.keep_last();
-        if smoothed {
+        let level = &header.loop_filter.level;
+        if level[0] > 0 || level[1] > 0 {
             for c in 0..shape.planes {
-                if c > 0 && header.loop_filter.level[1 + c] == 0 {
+                if c > 0 && level[1 + c] == 0 {
                     continue;
                 }
                 let [_, down] = shape.halved(c);
@@ -270,14 +317,14 @@ pub(super) fn make<S: Rung + Between>(
                 filter.row(maker.edges, c, lines, first, stride, high);
             }
         }
-        let last = row + 1 == rows;
-        maker
-            .finish
-            .row(maker.window, frame, shelf, maker.top * 4, last);
+        let (top, last) = (maker.top * 4, row + 1 == Self::rows(rules));
+        maker.finish.row(maker.window, frame, shelf, top, last);
         maker.window.next(shape);
     }
-    let whole = said.iter().all(|tile| tile.whole);
-    whole && maker.sound
+    /// Every block of it could be read, and made.
+    pub fn whole(&self) -> bool {
+        self.sound && self.columns.iter().all(|tile| tile.whole)
+    }
 }
 
 /// Where in a superblock there is something already, by places of 4 x 4 samples of a plane: from the
@@ -331,9 +378,9 @@ struct Maker<'a, S: Sample> {
     decoded: [Decoded; 3],
     superblock: Option<usize>,
     /// How the whole picture moves against each of the seven, where that is more than a shift.
-    globals: [Option<(Warp, Shear)>; 8],
+    globals: &'a [Option<(Warp, Shear)>; 8],
     /// Nothing was asked for that is not there.
-    sound: bool,
+    sound: &'a mut bool,
 }
 /// What is left of what a tile says of the row at hand.
 struct Rest<'a> {
@@ -851,7 +898,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
             } else {
                 let reference = &plan.references[(from.clamp(1, 7) - 1) as usize];
                 let Some(reference) = reference else {
-                    self.sound = false;
+                    *self.sound = false;
                     return;
                 };
                 (Source::Frame(&reference.frame), reference.scale)
@@ -996,7 +1043,7 @@ impl<'a, S: Rung + Between> Maker<'a, S> {
         let depth = self.rules.depth;
         let reference = &self.plan.references[(other.refs[0].clamp(1, 7) - 1) as usize];
         let Some(reference) = reference else {
-            self.sound = false;
+            *self.sound = false;
             return;
         };
         let (place, step) = place(at, other.far[0], spot.halved, reference.scale);
