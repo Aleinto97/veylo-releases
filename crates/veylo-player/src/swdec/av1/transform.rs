@@ -34,6 +34,9 @@ const AS_IS_16: i16 = 11586;
 
 /// Eight numbers on their way through a transform. What does not fit is the nearest number that does.
 trait Eight: Copy {
+    /// Whether transforms with few numbers have ways of their own. (Those whose numbers need more than
+    /// 16 bits are rare, and each way of theirs takes as much room as all others together.)
+    const SHORT: bool;
     /// One of them.
     type One: Copy + Default;
     /// Sums of products, before they are rounded.
@@ -55,6 +58,7 @@ trait Eight: Copy {
 }
 /// As long as 16 bits hold all there is on the way: always with 8 bits, and nearly always with more.
 impl Eight for I16x8 {
+    const SHORT: bool = true;
     type One = i16;
     type Sums = [I32x4; 2];
     #[inline(always)]
@@ -118,6 +122,7 @@ impl<const BITS: u32> Deep<BITS> {
     }
 }
 impl<const BITS: u32> Eight for Deep<BITS> {
+    const SHORT: bool = false;
     type One = i32;
     type Sums = [i64; 8];
     #[inline(always)]
@@ -724,6 +729,7 @@ fn both_ways<T: Across, H: Between, S: Sample>(
             across::<T, H, $n, $most, { $way }>(c, of, half)
         };
     }
+    let short = T::SHORT;
     match (wide, row_way) {
         (4, COSINE) => across!(4, 4, COSINE),
         (4, SINE) => across!(4, 4, SINE),
@@ -731,21 +737,22 @@ fn both_ways<T: Across, H: Between, S: Sample>(
         (8, COSINE) => across!(8, 8, COSINE),
         (8, SINE) => across!(8, 8, SINE),
         (8, _) => across!(8, 8, PLAIN),
-        (16, COSINE) if columns <= 8 => across!(16, 8, COSINE),
+        (16, COSINE) if short && columns <= 8 => across!(16, 8, COSINE),
         (16, COSINE) => across!(16, 16, COSINE),
         (16, SINE) => across!(16, 16, SINE),
         (16, _) => across!(16, 16, PLAIN),
         (32, PLAIN) => across!(32, 32, PLAIN),
-        (32, _) if columns <= 8 => across!(32, 8, COSINE),
-        (32, _) if columns <= 16 => across!(32, 16, COSINE),
+        (32, _) if short && columns <= 8 => across!(32, 8, COSINE),
+        (32, _) if short && columns <= 16 => across!(32, 16, COSINE),
         (32, _) => across!(32, 32, COSINE),
-        _ if columns <= 8 => across!(64, 8, COSINE),
-        _ if columns <= 16 => across!(64, 16, COSINE),
+        _ if short && columns <= 8 => across!(64, 8, COSINE),
+        _ if short && columns <= 16 => across!(64, 16, COSINE),
         _ => across!(64, 32, COSINE),
     }
-    if high == 64 && rows == 24 {
+    let short = H::Down::SHORT;
+    if high == 64 && (rows == 24 || rows < 24 && !short) {
         // (32 of them are read.)
-        half[24 * wide..32 * wide].fill(H::default());
+        half[rows * wide..32 * wide].fill(H::default());
     }
     let size = (wide, rows);
     macro_rules! down {
@@ -760,16 +767,16 @@ fn both_ways<T: Across, H: Between, S: Sample>(
         (8, COSINE) => down!(8, 8, COSINE),
         (8, SINE) => down!(8, 8, SINE),
         (8, _) => down!(8, 8, PLAIN),
-        (16, COSINE) if rows <= 8 => down!(16, 8, COSINE),
+        (16, COSINE) if short && rows <= 8 => down!(16, 8, COSINE),
         (16, COSINE) => down!(16, 16, COSINE),
         (16, SINE) => down!(16, 16, SINE),
         (16, _) => down!(16, 16, PLAIN),
         (32, PLAIN) => down!(32, 32, PLAIN),
-        (32, _) if rows <= 8 => down!(32, 8, COSINE),
-        (32, _) if rows <= 16 => down!(32, 16, COSINE),
+        (32, _) if short && rows <= 8 => down!(32, 8, COSINE),
+        (32, _) if short && rows <= 16 => down!(32, 16, COSINE),
         (32, _) => down!(32, 32, COSINE),
-        _ if rows <= 8 => down!(64, 8, COSINE),
-        _ if rows <= 16 => down!(64, 16, COSINE),
+        _ if short && rows <= 8 => down!(64, 8, COSINE),
+        _ if short && rows <= 16 => down!(64, 16, COSINE),
         _ => down!(64, 32, COSINE),
     }
 }
