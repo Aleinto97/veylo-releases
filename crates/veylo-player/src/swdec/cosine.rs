@@ -47,15 +47,18 @@ impl Block {
             self.all[63] = 0;
             return level::<ADD>((first + 4 - i32::from(first < 0)) >> 3, out);
         }
-        let few = self.reach & 0o44 == 0 && last & !1 == 0;
+        // How many of the columns, and of the rows, are something. (But for the last place.)
+        let few = last & !1 == 0;
+        let few = [few && self.reach & 0o40 == 0, few && self.reach & 0o44 == 0];
         let rows = match (self.size, few) {
-            (..=MOST_5, true) => vectors::<9, 22, 5, true>(&self.all, first),
-            (..=MOST_5, false) => vectors::<9, 22, 5, false>(&self.all, first),
-            (..=MOST_3, true) => vectors::<11, 20, 3, true>(&self.all, first),
-            (..=MOST_3, false) => vectors::<11, 20, 3, false>(&self.all, first),
+            (..=MOST_5, [_, true]) => vectors::<9, 22, 5, true, true>(&self.all, first),
+            (..=MOST_5, [true, _]) => vectors::<9, 22, 5, true, false>(&self.all, first),
+            (..=MOST_5, _) => vectors::<9, 22, 5, false, false>(&self.all, first),
+            (..=MOST_3, [_, true]) => vectors::<11, 20, 3, true, true>(&self.all, first),
+            (..=MOST_3, _) => vectors::<11, 20, 3, false, false>(&self.all, first),
             _ => exact(&self.all, first).map(I16x8::of),
         };
-        if few {
+        if few[0] {
             // (Four columns of four.)
             self.all[..32].fill(0);
             self.all[63] = 0;
@@ -95,97 +98,133 @@ fn put<const ADD: bool>(rows: [I16x8; 8], out: RowsMut<u8, 8>) {
     }
 }
 
-type Sums = [I32x4; 2];
+/// Four sums, or two times as many: those of the lower halves of numbers, and of the upper ones.
 #[inline(always)]
-fn plus(a: Sums, b: Sums) -> Sums {
-    [a[0].add(b[0]), a[1].add(b[1])]
+fn both<const N: usize>(
+    a: [I32x4; N],
+    b: [I32x4; N],
+    with: impl Fn(I32x4, I32x4) -> I32x4,
+) -> [I32x4; N] {
+    std::array::from_fn(|i| with(a[i], b[i]))
+}
+/// How sums are made for a whole vector (`N` is 2), or for its lower half alone (1).
+#[inline(always)]
+fn products<const N: usize>(a: I16x8, b: I16x8, by: Pair) -> [I32x4; N] {
+    if N == 1 {
+        return [a.few_weighed(b, by); N];
+    }
+    let sums = a.products(b, by);
+    std::array::from_fn(|i| sums[i])
 }
 #[inline(always)]
-fn less(a: Sums, b: Sums) -> Sums {
-    [a[0].sub(b[0]), a[1].sub(b[1])]
+fn more_products<const N: usize>(a: I16x8, b: I16x8, by: Pair, sums: [I32x4; N]) -> [I32x4; N] {
+    if N == 1 {
+        return [a.more_few_weighed(b, by, sums[0]); N];
+    }
+    let sums = a.more_products(b, by, [sums[0], sums[N - 1]]);
+    std::array::from_fn(|i| sums[i])
 }
-/// Eight sums of eight numbers, eight times beside each other: those with even places and the others
-/// apart, whose sums and differences they are. `FEW`: only the first four are something, and the last
-/// one if it is given.
+/// Eight sums of eight numbers, eight (or four) times beside each other: those with even places and the
+/// others apart, whose sums and differences they are. `FEW`: only the first four are something, and the
+/// last one if it is given (`LAST`). To each sum `more` is added.
 #[inline(always)]
-fn waves<const FEW: bool>(c: &[I16x8; 8], last: bool) -> [Sums; 8] {
+fn waves<const N: usize, const FEW: bool, const LAST: bool>(
+    c: &[I16x8; 8],
+    more: i32,
+) -> [[I32x4; N]; 8] {
     let by = |a: i16, b: i16| Pair::of([a, b]);
-    let nothing = I16x8::all(0);
-    let (whole, turned_) = match FEW {
-        true => {
-            let first = c[0].products(nothing, by(C[4], 0));
-            ([first; 2], [by(C[2], 0), by(C[6], 0)])
-        }
-        false => (
-            [
-                c[0].products(c[4], by(C[4], C[4])),
-                c[0].products(c[4], by(C[4], -C[4])),
-            ],
-            [by(C[2], C[6]), by(C[6], -C[2])],
-        ),
-    };
-    let other = if FEW { nothing } else { c[6] };
-    let turned_ = turned_.map(|by| c[2].products(other, by));
-    let even = [
-        plus(whole[0], turned_[0]),
-        plus(whole[1], turned_[1]),
-        less(whole[1], turned_[1]),
-        less(whole[0], turned_[0]),
-    ];
+    let add = |a, b| both::<N>(a, b, I32x4::add);
+    let sub = |a, b| both::<N>(a, b, I32x4::sub);
+    let more = [I32x4::all(more); N];
+    // (Two of the first and the third at once: so there are fewer steps.)
+    let mut even = [
+        by(C[4], C[2]),
+        by(C[4], C[6]),
+        by(C[4], -C[6]),
+        by(C[4], -C[2]),
+    ]
+    .map(|by| more_products(c[0], c[2], by, more));
     let mut odd = [
         by(C[1], C[3]),
         by(C[3], -C[7]),
         by(C[5], -C[1]),
         by(C[7], -C[5]),
     ]
-    .map(|by| c[1].products(c[3], by));
-    if !FEW || last {
-        let more = [
+    .map(|by| products(c[1], c[3], by));
+    if !FEW {
+        let others = [
+            by(C[4], C[6]),
+            by(-C[4], -C[2]),
+            by(-C[4], C[2]),
+            by(C[4], -C[6]),
+        ];
+        for (even, by) in even.iter_mut().zip(others) {
+            *even = more_products(c[4], c[6], by, *even);
+        }
+    }
+    if !FEW || LAST {
+        let others = [
             by(C[5], C[7]),
             by(-C[1], -C[5]),
             by(C[7], C[3]),
             by(C[3], -C[1]),
         ];
-        for (odd, by) in odd.iter_mut().zip(more) {
-            *odd = c[5].more_products(c[7], by, *odd);
+        let fifth = if FEW { I16x8::all(0) } else { c[5] };
+        for (odd, by) in odd.iter_mut().zip(others) {
+            *odd = more_products(fifth, c[7], by, *odd);
         }
     }
-    let mut out = even;
-    let mut back = even;
-    for ((out, back), odd) in out.iter_mut().zip(&mut back).zip(odd) {
-        (*out, *back) = (plus(*out, odd), less(*back, odd));
-    }
-    let ([a, b, c, d], [h, g, f, e]) = (out, back);
+    let [a, b, c, d] = std::array::from_fn(|i| add(even[i], odd[i]));
+    let [h, g, f, e] = std::array::from_fn(|i| sub(even[i], odd[i]));
     [a, b, c, d, e, f, g, h]
 }
 /// Across, and then down. `DOWN` bits go after the first, so that `KEPT` are left behind the point, and
-/// `LAST` after the second.
+/// `LAST` after the second. `NARROW`: only the first four columns are something, but for a one in the last
+/// place; `FEW`: and only the first four rows of these.
 #[inline(always)]
-fn vectors<const DOWN: i32, const LAST: i32, const KEPT: u32, const FEW: bool>(
+fn vectors<
+    const DOWN: i32,
+    const LAST: i32,
+    const KEPT: u32,
+    const NARROW: bool,
+    const FEW: bool,
+>(
     c: &[i16; 64],
     first: i32,
 ) -> [I16x8; 8] {
     let (columns, _) = c.as_chunks::<8>();
     let columns: [I16x8; 8] = std::array::from_fn(|i| I16x8::of(columns[i]));
-    let across = waves::<FEW>(&columns, false).map(|[a, b]| a.narrow_rounded::<DOWN>(b));
-    let mut columns = turned(across);
+    let mut rows;
+    // (What a one in the last place comes to is known.)
+    let last = I16x8::of(match (NARROW && c[63] != 0, KEPT) {
+        (false, _) => [0; 8],
+        (_, 5) => LAST_ONE_5,
+        _ => LAST_ONE_3,
+    });
     if FEW {
-        // (Of four columns the last place of all has nothing: what one there comes to is known.)
-        columns[7] = I16x8::of(match (c[63], KEPT) {
-            (0, _) => [0; 8],
-            (_, 5) => LAST_ONE_5,
-            _ => LAST_ONE_3,
-        });
+        // (Of four numbers to a column.)
+        let across = waves::<1, true, false>(&columns, 0);
+        let two = |i: usize| across[i][0].narrow_rounded::<DOWN>(across[i + 4][0]);
+        let [a, b, c_, d] = [two(0), two(1), two(2), two(3)];
+        let (ab, cd) = (a.mix_low(b), c_.mix_low(d));
+        let (ef, gh) = (a.mix_high(b), c_.mix_high(d));
+        let [low, high] = [ab.mix_low_2(cd), ab.mix_high_2(cd)];
+        let [low_, high_] = [ef.mix_low_2(gh), ef.mix_high_2(gh)];
+        rows = [I16x8::all(0); 8];
+        rows[0] = low.mix_low_4(low_);
+        rows[1] = low.mix_high_4(low_);
+        rows[2] = high.mix_low_4(high_);
+        rows[3] = high.mix_high_4(high_);
+        rows[7] = last;
+    } else {
+        let across = waves::<2, NARROW, false>(&columns, 0);
+        rows = turned(across.map(|[a, b]| a.narrow_rounded::<DOWN>(b)));
+        if NARROW {
+            rows[7] = rows[7].add(last);
+        }
     }
-    let first = I32x4::all(first << (14 + KEPT));
-    let half = I32x4::all(1 << (LAST - 1));
-    waves::<FEW>(&columns, true).map(|both| {
-        // (What is in the middle goes away from zero.)
-        let [a, b] = both
-            .map(|v| v.add(first))
-            .map(|v| v.add(v.down(31)).add(half));
-        a.narrow_down::<LAST>(b)
-    })
+    let more = (first << (14 + KEPT)) + (1 << (LAST - 1));
+    waves::<2, FEW, true>(&rows, more).map(|[a, b]| a.narrow_down::<LAST>(b))
 }
 /// What a one in the last place comes to across, with as many bits behind the point.
 const LAST_ONE_5: [i16; 8] = [9, -25, 38, -44, 44, -38, 25, -9];

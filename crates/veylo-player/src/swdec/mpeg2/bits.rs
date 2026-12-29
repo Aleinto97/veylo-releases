@@ -28,7 +28,13 @@ impl<'a> Bits<'a> {
     /// So that there are 32 at least. (Behind the end there are zeros.)
     #[inline(always)]
     pub fn fill(&mut self) {
-        if self.left >= 32 {
+        self.fill_to(32);
+    }
+    /// So that there are so many at least, 57 at most. (The fewer, the less often there is something to do,
+    /// which a processor cannot foresee.)
+    #[inline(always)]
+    pub fn fill_to(&mut self, n: u32) {
+        if self.left >= n {
             return;
         }
         if let Some(next) = self.data.get(self.at..).and_then(|d| d.first_chunk::<8>()) {

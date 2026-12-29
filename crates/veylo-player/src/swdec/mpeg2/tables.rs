@@ -555,14 +555,15 @@ pub(super) static SIZE: [Look<1024>; 2] = [Look::new(&SIZES_OF_LUMA), Look::new(
 pub(super) struct Run {
     /// Of the code, its sign with it. (None: there is no such code.)
     pub bits: u8,
-    /// How many are zero before it; [`OVER`], or [`APART`].
+    /// How many are zero before it; or [`OVER`], or one more: both are told by themselves then.
     pub zeros: u8,
-    pub v: i16,
+    /// All ones where it is below zero.
+    pub sign: i8,
+    /// How far it is from zero.
+    pub v: u8,
 }
 /// The block is over.
 pub(super) const OVER: u8 = 64;
-/// The number of zeros and the coefficient are told by themselves.
-pub(super) const APART: u8 = 65;
 /// The coefficients by the next 17 bits: where there is a one among the first six, by the first ten of
 /// them, else by the last eleven.
 pub(super) struct Runs {
@@ -574,6 +575,7 @@ impl Runs {
         let none = Run {
             bits: 0,
             zeros: OVER,
+            sign: 0,
             v: 0,
         };
         let mut all = Self {
@@ -593,7 +595,8 @@ impl Runs {
             let run = Run {
                 bits: bits as u8,
                 zeros,
-                v: if less == 1 { -(v as i16) } else { v as i16 },
+                sign: if less == 1 { -1 } else { 0 },
+                v,
             };
             let mut at = code << (17 - bits);
             let end = (code + 1) << (17 - bits);
