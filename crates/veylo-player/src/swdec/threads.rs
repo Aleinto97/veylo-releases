@@ -144,13 +144,15 @@ impl Board {
             self.changed.notify_all();
         }
     }
-    /// Does a piece of the oldest work that has one, of those up to a number. Or says how often there
-    /// had been a change when it looked.
-    fn step(&self, room: &mut Room, most: u32) -> Result<(), u64> {
+    /// Does a piece of the oldest work that has one, of all there are, or of those up to a number. Or
+    /// says how often there had been a change when it looked: whatever comes after that is news, and
+    /// all that was there by then was looked at.
+    fn step(&self, room: &mut Room, most: Option<u32>) -> Result<(), u64> {
         let works = locked(&self.works);
         let stirred = works.stirred;
+        let is_asked = |number: &u32| most.is_none_or(|most| number.wrapping_sub(most) as i32 <= 0);
         let some: Vec<_> = (works.all.iter())
-            .filter(|(number, _)| number.wrapping_sub(most) as i32 <= 0)
+            .filter(|(number, _)| is_asked(number))
             .map(|(_, work)| Arc::clone(work))
             .collect();
         drop(works);
@@ -176,12 +178,7 @@ impl Board {
             if locked(&self.works).over {
                 return;
             }
-            let last = locked(&self.works).all.back().map(|(number, _)| *number);
-            let done = last.map_or_else(
-                || Err(locked(&self.works).stirred),
-                |last| self.step(&mut room, last),
-            );
-            if let Err(stirred) = done {
+            if let Err(stirred) = self.step(&mut room, None) {
                 self.wait(stirred, |works| works.over);
             }
         }
@@ -203,7 +200,7 @@ impl Board {
         }
         let mut room = locked(&self.works).rooms.pop().unwrap_or_default();
         while !there() {
-            if let Err(stirred) = self.step(&mut room, number) {
+            if let Err(stirred) = self.step(&mut room, Some(number)) {
                 if !there() {
                     self.wait(stirred, |_| there());
                 }
@@ -500,6 +497,33 @@ mod tests {
             // One that is left when all end is no harm.
             drop(all);
             drop(servants);
+        }
+    }
+
+    /// Regression: a thread looked which work was the last one, and then for something to do up to that. One that
+    /// was given in between was neither among those nor news any more: the thread went to sleep, and an AV1 film
+    /// stood still when nobody else was awake.
+    #[test]
+    fn no_work_is_overlooked() {
+        struct One(AtomicUsize);
+        impl Work for One {
+            fn step(&self, _: &mut Room) -> bool {
+                self.0.swap(1, Ordering::AcqRel) == 0
+            }
+            fn over(&self) -> bool {
+                self.0.load(Ordering::Acquire) == 1
+            }
+        }
+        let servants = Servants::new("one", 1);
+        for number in 0..20_000 {
+            let work = Arc::new(One(AtomicUsize::new(0)));
+            servants.give(number, Arc::clone(&work) as Arc<dyn Work>);
+            let given = std::time::Instant::now();
+            // (Now sooner and now later: so the next one is given wherever the thread is.)
+            while !work.over() || given.elapsed().as_nanos() < u128::from(number % 97) * 40 {
+                assert!(given.elapsed().as_secs() < 20, "nobody does work {number}");
+                std::hint::spin_loop();
+            }
         }
     }
 
