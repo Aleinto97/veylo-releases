@@ -670,6 +670,8 @@ pub(crate) mod profile {
     use super::*;
 
     static PASSES: AtomicU64 = AtomicU64::new(0);
+    /// egui's image of all letters it has written: its width, its height, and how many lines of it are taken.
+    static LETTERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
     /// Counts every egui pass; with `VEYLO_PROFILE` set, a thread prints the count every five
     /// seconds as `Veylo profile passes total=<n>` (printing never wakes the UI).
@@ -679,8 +681,14 @@ pub(crate) mod profile {
         }
         ctx.on_end_pass(
             "veylo-pass-count",
-            Arc::new(|_| {
+            Arc::new(|ctx| {
                 PASSES.fetch_add(1, Ordering::Relaxed);
+                let ([wide, high], used) =
+                    ctx.fonts(|f| (f.font_image_resolution(), f.font_atlas_fill_ratio()));
+                let used = used * wide.max(high) as f32;
+                for (to, v) in LETTERS.iter().zip([wide, high, used as usize]) {
+                    to.store(v as u64, Ordering::Relaxed);
+                }
             }),
         );
         static THREAD: OnceLock<()> = OnceLock::new();
@@ -689,8 +697,9 @@ pub(crate) mod profile {
                 .name("veylo-profile".into())
                 .spawn(|| loop {
                     std::thread::sleep(Duration::from_secs(5));
+                    let [wide, high, used] = LETTERS.each_ref().map(|v| v.load(Ordering::Relaxed));
                     eprintln!(
-                        "Veylo profile passes total={} renderer={}",
+                        "Veylo profile passes total={} renderer={} letters={wide}x{high} used={used}",
                         PASSES.load(Ordering::Relaxed),
                         running().map_or("none", Backend::name)
                     );
