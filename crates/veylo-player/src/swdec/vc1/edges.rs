@@ -2,8 +2,7 @@
 //! step between them becomes smaller, where it is not one of the film itself. Four at a time stand or fall
 //! with the third of them.
 
-use super::super::lanes::{turned, I16x8};
-use super::super::rows::Rows;
+use super::super::lanes::{turned, I16x8, U8x16};
 use super::header::Parts;
 use super::motion::Far;
 use super::picture::Square;
@@ -17,79 +16,126 @@ pub(super) struct Lines<'a> {
     pub stride: usize,
 }
 impl Lines<'_> {
-    /// Where a sample lies: among those before if `y` is below zero.
-    #[inline(always)]
-    fn place(&self, x: usize, y: isize) -> (bool, usize) {
-        match usize::try_from(y) {
-            Ok(y) => (false, self.first + y * self.stride + x),
-            Err(_) => {
-                let many = self.before.len() / self.stride;
-                let y = many.saturating_sub(y.unsigned_abs());
-                (true, self.first + y * self.stride + x)
-            }
-        }
-    }
-    #[inline(always)]
-    fn eight(&self, x: usize, y: isize) -> [u8; 8] {
-        let (before, at) = self.place(x, y);
-        let from = if before { &*self.before } else { &*self.now };
-        *from[at..].first_chunk().expect("eight at least")
-    }
+    /// Eight or two samples from `x` on, of line `y`: among those before if that is below zero.
     #[inline(always)]
     pub fn put<const N: usize>(&mut self, x: usize, y: isize, line: [u8; N]) {
-        let (before, at) = self.place(x, y);
-        let to = if before {
-            &mut *self.before
-        } else {
-            &mut *self.now
+        let (to, y) = match usize::try_from(y) {
+            Ok(y) => (&mut *self.now, y),
+            Err(_) => {
+                let many = self.before.len() / self.stride;
+                (&mut *self.before, many.saturating_sub(y.unsigned_abs()))
+            }
         };
+        let at = self.first + y * self.stride + x;
         *to[at..].first_chunk_mut().expect("as many") = line;
     }
-    /// The edge above line `y`, eight samples of it, between lines that lie `step` apart.
-    #[inline(always)]
-    fn level(&mut self, x: usize, y: isize, step: isize, q: I16x8, which: Which) {
-        let first = y - 4 * step;
-        let v = match usize::try_from(first) {
-            Ok(first) => {
-                let from = &self.now[self.first + first * self.stride + x..];
-                let mut lines = Rows::<u8, 8>::new(from, self.stride * step as usize, 8);
-                std::array::from_fn(|_| I16x8::of_bytes(*lines.next().expect("eight")))
-            }
-            Err(_) => {
-                std::array::from_fn(|i| I16x8::of_bytes(self.eight(x, first + i as isize * step)))
-            }
+    /// So many lines, each `step` below the last one, from line `y` on.
+    fn some<const N: usize>(&mut self, y: isize, step: usize) -> [&mut [u8]; N] {
+        let above = y.min(0).unsigned_abs();
+        let many = self.before.len() / self.stride;
+        let from = match above {
+            0 => self.before.len(),
+            _ => self.first + many.saturating_sub(above) * self.stride,
         };
-        if let Some([above, below]) = smoothed(&v, q, which) {
-            self.put(x, y - step, above.bytes());
-            self.put(x, y, below.bytes());
+        let before = self.before[from..].chunks_mut(self.stride).take(above);
+        let from = self.first + y.max(0) as usize * self.stride;
+        let now = self.now[from..].chunks_mut(self.stride);
+        let mut lines = before.chain(now).step_by(step);
+        std::array::from_fn(|_| lines.next().expect("as many lines"))
+    }
+}
+/// Eight lines, four on either side of an edge, or those an edge goes down through.
+type Eight<'a> = [&'a mut [u8]; 8];
+
+/// Whether two samples are far enough apart that the step between them could become smaller.
+#[inline(always)]
+fn apart(one: u8, other: u8) -> bool {
+    one.abs_diff(other) > 1
+}
+/// Whether two of these are, one from each line, where `these` are all ones: all ones there.
+#[inline(always)]
+fn any_apart(one: &[u8], other: &[u8], these: [u8; 16]) -> U8x16 {
+    match (one.first_chunk(), other.first_chunk()) {
+        (Some(one), Some(other)) => {
+            let near = U8x16::of(*one)
+                .apart(U8x16::of(*other))
+                .up_to(U8x16::all(1));
+            U8x16::of(these).and_not(near)
+        }
+        // (At the end of the lines.)
+        _ => U8x16::of(these),
+    }
+}
+/// The edge between the fourth and the fifth of these lines, `wide` samples of it; `which` says of each eight
+/// what is to be looked at.
+#[inline(always)]
+fn level(lines: Eight, wide: usize, q: I16x8, which: impl Fn(usize) -> Which) {
+    const THIRD: [u8; 16] = [0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0];
+    let [a, b, c, d, e, f, g, h] = lines.map(|line| &mut line[..]);
+    for x in (0..wide).step_by(16) {
+        // (Of most there is nothing to do: the third of each four says whether there is.)
+        if !any_apart(&d[x..], &e[x..], THIRD).any() {
+            continue;
+        }
+        for x in [x, x + 8] {
+            if x >= wide {
+                break;
+            }
+            let steps = Which::of(apart(d[x + 2], e[x + 2]), apart(d[x + 6], e[x + 6]));
+            if steps == Which::NONE {
+                continue;
+            }
+            let which = steps.and(which(x / 8));
+            if which == Which::NONE {
+                continue;
+            }
+            let v = [&*a, &*b, &*c, &*d, &*e, &*f, &*g, &*h];
+            let v = v.map(|line| I16x8::of_bytes(*line[x..].first_chunk().expect("eight")));
+            if let Some([above, below]) = smoothed(&v, q, which) {
+                *d[x..].first_chunk_mut().expect("eight") = above.bytes();
+                *e[x..].first_chunk_mut().expect("eight") = below.bytes();
+            }
         }
     }
-    /// The edge above line `y`, the fifth or the sixth one of its row, between lines of the same field: the
-    /// first two of these are those kept of the row above.
-    fn level_near(&mut self, x: usize, y: isize, q: I16x8, kept: &[u8]) {
-        let field = y as usize & 1;
-        let wide = kept.len() / 4;
-        let v = std::array::from_fn(|i| {
-            I16x8::of_bytes(match i {
-                0 | 1 => *kept[(i * 2 + field) * wide + x..]
-                    .first_chunk()
-                    .expect("eight"),
-                _ => self.eight(x, y - 8 + i as isize * 2),
-            })
-        });
-        if let Some([above, below]) = smoothed(&v, q, Which::BOTH) {
-            self.put(x, y - 2, above.bytes());
-            self.put(x, y, below.bytes());
+}
+/// The edges that go down through these lines: before sample `first`, and each `every` further on, 4 or 8.
+#[inline(always)]
+fn upright(
+    lines: &mut Eight,
+    wide: usize,
+    [first, every]: [usize; 2],
+    q: I16x8,
+    which: impl Fn(usize) -> Which,
+) {
+    let half = if every == 4 { 255 } else { 0 };
+    let mut these = [0; 16];
+    [these[3], these[7], these[11], these[15]] = [255, half, 255, half];
+    for x in (first..wide).step_by(16) {
+        // (The third and the seventh line say whether there is anything to do.)
+        let [one, other] = [2, 6].map(|i| any_apart(&lines[i][x - 4..], &lines[i][x - 3..], these));
+        if !one.max_8(other).any() {
+            continue;
         }
-    }
-    /// The edge before sample `x` of eight lines.
-    #[inline(always)]
-    fn upright(&mut self, x: usize, lines: [isize; 8], q: I16x8, which: Which) {
-        let v = turned(lines.map(|y| I16x8::of_bytes(self.eight(x - 4, y))));
-        if let Some([left, right]) = smoothed(&v, q, which) {
-            let (left, right) = (left.bytes(), right.bytes());
-            for (i, y) in lines.into_iter().enumerate() {
-                self.put(x - 1, y, [left[i], right[i]]);
+        for x in (x..x + 16).step_by(every) {
+            if x >= wide {
+                break;
+            }
+            let steps = [2, 6].map(|i| apart(lines[i][x - 1], lines[i][x]));
+            let steps = Which::of(steps[0], steps[1]);
+            if steps == Which::NONE {
+                continue;
+            }
+            let which = steps.and(which(x));
+            if which == Which::NONE {
+                continue;
+            }
+            let eight = |i: usize| *lines[i][x - 4..].first_chunk().expect("eight");
+            let v = turned(std::array::from_fn(|i| I16x8::of_bytes(eight(i))));
+            if let Some([left, right]) = smoothed(&v, q, which) {
+                let (left, right) = (left.bytes(), right.bytes());
+                for (i, line) in lines.iter_mut().enumerate() {
+                    *line[x - 1..].first_chunk_mut().expect("two") = [left[i], right[i]];
+                }
             }
         }
     }
@@ -103,6 +149,10 @@ impl Which {
     const BOTH: Self = Self(3);
     fn of(first: bool, second: bool) -> Self {
         Self(u8::from(first) | u8::from(second) << 1)
+    }
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
     }
     #[inline(always)]
     fn lanes(self) -> I16x8 {
@@ -247,14 +297,15 @@ pub(super) struct Smooth<'a> {
 /// The last four lines of the row above, of each plane, as they were before the edges between its columns
 /// came: where a picture has both fields, those between its lines come first for all of it.
 pub(super) type Kept = [Vec<u8>; 3];
-const PLAIN: [isize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 impl Smooth<'_> {
     /// `y`: which row of the band at hand that is. (Below zero: of the one before.)
     pub fn row(&self, planes: &mut [Lines; 3], y: isize, kept: &mut Kept) {
         let q = I16x8::all(i16::from(self.q));
         if self.edges == Edges::Woven {
-            self.woven(planes, y, q, kept);
-            self.woven_upright(planes, y, q);
+            for (c, (plane, kept)) in planes.iter_mut().zip(kept).enumerate() {
+                self.woven(plane, c, y, q, kept);
+                self.woven_upright(plane, c, y, q);
+            }
             return;
         }
         for (c, plane) in planes.iter_mut().enumerate() {
@@ -265,7 +316,24 @@ impl Smooth<'_> {
             }
         }
     }
+    /// How many blocks of a plane a macroblock has beside each other, and so one above the other.
+    fn size(c: usize) -> usize {
+        if c == 0 {
+            2
+        } else {
+            1
+        }
+    }
+    /// Of the block `x` in a row of them: what is seen of its macroblock, and its place in it.
+    #[inline(always)]
+    fn seen(row: &[Square], size: usize, x: usize) -> (&Seen, usize) {
+        match size {
+            1 => (&row[x].seen, 0),
+            _ => (&row[x / 2].seen, x % 2),
+        }
+    }
     /// The number of a block in its macroblock.
+    #[inline(always)]
     fn block(c: usize, x: usize, y: usize) -> usize {
         match c {
             0 => y * 2 + x,
@@ -273,176 +341,141 @@ impl Smooth<'_> {
         }
     }
     fn level(&self, plane: &mut Lines, c: usize, y: isize, q: I16x8) {
-        let size = if c == 0 { 2 } else { 1 };
+        let size = Self::size(c);
+        let wide = self.row.len() * size * 8;
+        let end = y + size as isize * 8;
+        let unlike = self.edges == Edges::Unlike;
         // All those of whole blocks come before those within them: first the one above the lower blocks, and
         // that below the row.
-        for (i, Square { seen, .. }) in self.row.iter().enumerate() {
-            for x in 0..size {
-                let at = (i * size + x) * 8;
-                if c == 0 {
-                    let which = match self.edges {
-                        Edges::Unlike => seen.above(x + 2, seen, x),
-                        _ => Which::BOTH,
-                    };
-                    if which != Which::NONE {
-                        plane.level(at, y + 8, 1, q, which);
-                    }
+        if c == 0 {
+            level(plane.some(y + 4, 1), wide, q, |x| {
+                let (seen, x) = Self::seen(self.row, size, x);
+                match unlike {
+                    true => seen.above(x + 2, seen, x),
+                    false => Which::BOTH,
                 }
-                if let Some(below) = self.below {
-                    let which = match self.edges {
-                        Edges::Unlike => {
-                            let last = Self::block(c, x, size - 1);
-                            below[i].seen.above(Self::block(c, x, 0), seen, last)
-                        }
-                        _ => Which::BOTH,
-                    };
-                    if which != Which::NONE {
-                        plane.level(at, y + size as isize * 8, 1, q, which);
+            });
+        }
+        if let Some(below) = self.below {
+            level(plane.some(end - 4, 1), wide, q, |x| {
+                let (seen, _) = Self::seen(below, size, x);
+                let (above, x) = Self::seen(self.row, size, x);
+                match unlike {
+                    true => {
+                        let last = Self::block(c, x, size - 1);
+                        seen.above(Self::block(c, x, 0), above, last)
                     }
+                    false => Which::BOTH,
                 }
-            }
+            });
         }
         if self.edges == Edges::All {
             return;
         }
-        for (i, Square { seen, .. }) in self.row.iter().enumerate() {
-            for (x, k) in (0..size).flat_map(|x| (0..size).map(move |k| (x, k))) {
-                let [which, _] = seen.within(Self::block(c, x, k));
-                if which != Which::NONE {
-                    plane.level((i * size + x) * 8, y + k as isize * 8 + 4, 1, q, which);
-                }
-            }
+        for k in 0..size {
+            level(plane.some(y + k as isize * 8, 1), wide, q, |x| {
+                let (seen, x) = Self::seen(self.row, size, x);
+                seen.within(Self::block(c, x, k))[0]
+            });
         }
     }
     /// Those between columns, of eight lines from `y` on: the first ones of the row, or (`down`) the others.
     fn upright(&self, plane: &mut Lines, c: usize, down: usize, y: isize, q: I16x8) {
-        let size = if c == 0 { 2 } else { 1 };
-        let lines = PLAIN.map(|line| y + line);
-        for (i, Square { seen, .. }) in self.row.iter().enumerate() {
-            for x in 0..size {
-                let which = match (self.edges, x) {
-                    (_, 0) if i == 0 => continue,
-                    (Edges::Unlike, 0) => {
-                        let last = Self::block(c, size - 1, down);
-                        seen.before(Self::block(c, 0, down), &self.row[i - 1].seen, last)
-                    }
-                    (Edges::Unlike, _) => {
-                        seen.before(Self::block(c, 1, down), seen, Self::block(c, 0, down))
-                    }
-                    _ => Which::BOTH,
-                };
-                if which != Which::NONE {
-                    plane.upright((i * size + x) * 8, lines, q, which);
-                }
+        let size = Self::size(c);
+        let wide = self.row.len() * size * 8;
+        let mut lines = plane.some(y, 1);
+        let unlike = self.edges == Edges::Unlike;
+        upright(&mut lines, wide, [8, 8], q, |x| {
+            if !unlike {
+                return Which::BOTH;
             }
-        }
+            let (left, before) = Self::seen(self.row, size, x / 8 - 1);
+            let (seen, x) = Self::seen(self.row, size, x / 8);
+            let last = Self::block(c, before, down);
+            seen.before(Self::block(c, x, down), left, last)
+        });
         if self.edges == Edges::All {
             return;
         }
-        for (i, Square { seen, .. }) in self.row.iter().enumerate() {
-            for x in 0..size {
-                let [_, which] = seen.within(Self::block(c, x, down));
-                if which != Which::NONE {
-                    plane.upright((i * size + x) * 8 + 4, lines, q, which);
-                }
-            }
-        }
+        upright(&mut lines, wide, [4, 8], q, |x| {
+            let (seen, x) = Self::seen(self.row, size, x / 8);
+            seen.within(Self::block(c, x, down))[1]
+        });
     }
 
     /// Of a picture with both fields woven into one: lines of one field are never mixed with those of the
     /// other (figures 153 to 156).
-    fn woven(&self, planes: &mut [Lines; 3], y: isize, q: I16x8, kept: &mut Kept) {
-        let below = self.below.is_some();
-        for (c, (plane, kept)) in planes.iter_mut().zip(kept).enumerate() {
-            let size = if c == 0 { 16 } else { 8 };
-            let wide = self.row.len() * size;
-            let y = y * size as isize;
-            kept.resize(wide * 4, 0);
-            for (i, Square { seen, .. }) in self.row.iter().enumerate() {
-                for (field, x) in (0..2).flat_map(|field| (0..size / 8).map(move |x| (field, x))) {
-                    let at = i * size + x * 8;
-                    if c == 0 {
-                        self.woven_luma(plane, seen, (at, y, field), x, q, kept);
-                        continue;
-                    }
-                    // (Its first edge goes down into the row below.)
-                    if below && !self.first && seen.split_level(3 + c) {
-                        plane.level_near(at, y + field + 4, q, kept);
-                    }
-                    if below {
-                        plane.level(at, y + field + 8, 2, q, Which::BOTH);
-                    }
-                }
+    fn woven(&self, plane: &mut Lines, c: usize, y: isize, q: I16x8, kept: &mut Vec<u8>) {
+        let (size, below) = (Self::size(c), self.below.is_some());
+        let wide = self.row.len() * size * 8;
+        let y = y * size as isize * 8;
+        kept.resize(wide * 4, 0);
+        let on = |on: bool| if on { Which::BOTH } else { Which::NONE };
+        for field in 0..2 {
+            let y = y + field;
+            // The first edge, two lines down into the row, goes back to the row above; the one of chroma
+            // goes on into the row below as well.
+            if !self.first && (c == 0 || below) {
+                let mut above = kept.chunks_exact_mut(wide).skip(field as usize).step_by(2);
+                let [one, two] = [(); 2].map(|()| above.next().expect("four lines"));
+                let [a, b, c_, d, e, f] = plane.some(y, 2);
+                level([one, two, a, b, c_, d, e, f], wide, q, |x| {
+                    let (seen, x) = Self::seen(self.row, size, x);
+                    on(match c {
+                        0 => !seen.split && seen.split_level(x),
+                        _ => seen.split_level(3 + c),
+                    })
+                });
             }
-            for (i, line) in kept.chunks_exact_mut(8).enumerate() {
-                let (y, x) = (
-                    y + size as isize - 4 + (i * 8 / wide) as isize,
-                    i * 8 % wide,
-                );
-                line.copy_from_slice(&plane.eight(x, y));
+            if c == 0 {
+                level(plane.some(y, 2), wide, q, |x| {
+                    let (seen, x) = Self::seen(self.row, size, x);
+                    on(!seen.split || seen.split_level(field as usize * 2 + x))
+                });
             }
+            if c == 0 && below {
+                level(plane.some(y + 4, 2), wide, q, |x| {
+                    let (seen, x) = Self::seen(self.row, size, x);
+                    on(!seen.split && seen.split_level(2 + x))
+                });
+            }
+            if below {
+                let last = plane.some(y + size as isize * 8 - 8, 2);
+                level(last, wide, q, |_| Which::BOTH);
+            }
+        }
+        let last: [_; 4] = plane.some(y + size as isize * 8 - 4, 1);
+        for (kept, line) in kept.chunks_exact_mut(wide).zip(last) {
+            kept.copy_from_slice(&line[..wide]);
         }
     }
-    /// The edges of a field of one half of a macroblock of luma: its left blocks (`x`: 0), or the others.
-    fn woven_luma(
-        &self,
-        plane: &mut Lines,
-        seen: &Seen,
-        (at, y, field): (usize, isize, isize),
-        x: usize,
-        q: I16x8,
-        kept: &[u8],
-    ) {
-        let (all, below) = (Which::BOTH, self.below.is_some());
-        let y = y + field;
-        if seen.split {
-            if seen.split_level(field as usize * 2 + x) {
-                plane.level(at, y + 8, 2, q, all);
-            }
-        } else {
-            if !self.first && seen.split_level(x) {
-                plane.level_near(at, y + 4, q, kept);
-            }
-            plane.level(at, y + 8, 2, q, all);
-            if below && seen.split_level(2 + x) {
-                plane.level(at, y + 12, 2, q, all);
-            }
+    fn woven_upright(&self, plane: &mut Lines, c: usize, y: isize, q: I16x8) {
+        let wide = self.row.len() * Self::size(c) * 8;
+        let on = |x: usize, one: bool, other: bool| match x % 8 {
+            0 => Which::BOTH,
+            _ => Which::of(one, other),
+        };
+        if c > 0 {
+            // (Four lines of either field.)
+            let [a, b, c_, d, e, f, g, h] = plane.some(y * 8, 1);
+            upright(&mut [a, c_, e, g, b, d, f, h], wide, [4, 4], q, |x| {
+                let split = self.row[x / 8].seen.split_upright(3 + c);
+                on(x, split, split)
+            });
+            return;
         }
-        if below {
-            plane.level(at, y + 16, 2, q, all);
-        }
-    }
-    fn woven_upright(&self, planes: &mut [Lines; 3], y: isize, q: I16x8) {
-        let [luma, chroma @ ..] = planes;
-        for (i, Square { seen, .. }) in self.row.iter().enumerate() {
-            for field in 0..2 {
-                let lines = PLAIN.map(|line| y * 16 + field + line * 2);
-                for x in 0..2 {
-                    // (Which block has the first four of these lines, and which the others.)
-                    let blocks = match seen.split {
-                        true => [field as usize * 2 + x; 2],
-                        false => [x, 2 + x],
-                    };
-                    let [one, other] = blocks.map(|block| seen.split_upright(block));
-                    let which = Which::of(one, other);
-                    let at = (i * 2 + x) * 8;
-                    if which != Which::NONE {
-                        luma.upright(at + 4, lines, q, which);
-                    }
-                    if at + 8 < self.row.len() * 16 {
-                        luma.upright(at + 8, lines, q, Which::BOTH);
-                    }
-                }
-            }
-            let lines = [0, 2, 4, 6, 1, 3, 5, 7].map(|line| y * 8 + line);
-            for (c, plane) in chroma.iter_mut().enumerate() {
-                if seen.split_upright(4 + c) {
-                    plane.upright(i * 8 + 4, lines, q, Which::BOTH);
-                }
-                if i + 1 < self.row.len() {
-                    plane.upright(i * 8 + 8, lines, q, Which::BOTH);
-                }
-            }
+        for field in 0..2 {
+            let mut lines = plane.some(y * 16 + field, 2);
+            upright(&mut lines, wide, [4, 4], q, |x| {
+                let (seen, i) = Self::seen(self.row, 2, x / 8);
+                // (Which block has the first four of these lines, and which the others.)
+                let blocks = match seen.split {
+                    true => [field as usize * 2 + i; 2],
+                    false => [i, 2 + i],
+                };
+                let [one, other] = blocks.map(|block| seen.split_upright(block));
+                on(x, one, other)
+            });
         }
     }
 }
