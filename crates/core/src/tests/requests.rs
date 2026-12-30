@@ -1,6 +1,5 @@
-mod common;
-use common::Data;
-use rustmedia_core::Core;
+use super::{change, put_addon, rows, Data};
+use crate::Core;
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
@@ -323,13 +322,9 @@ async fn streams_are_verbatim_filtered_and_never_persisted() {
     let core = d.core();
     core.execute(req).await.unwrap();
     assert_eq!(s.count("/stream/"), 2);
-    for name in ["core.sqlite3", "core.sqlite3-wal"] {
-        if let Ok(bytes) = std::fs::read(d.0.join(name)) {
-            assert!(!bytes
-                .windows(b"do-not-persist".len())
-                .any(|w| w == b"do-not-persist"));
-        }
-    }
+    let store = std::fs::read(d.0.join("core.store")).unwrap();
+    let never = b"do-not-persist";
+    assert!(!store.windows(never.len()).any(|w| w == never));
 }
 #[tokio::test]
 async fn stale_force_no_store_and_missing_fields() {
@@ -697,13 +692,9 @@ async fn metadata_refresh_ttl_and_inline_stream_security() {
     );
     // A caller may pass fresh inline metadata into library; history must sanitize that too.
     core.execute(json!({"op":"set_library","type":"series","id":"tt9","addon_url":s.url(),"saved":true,"meta":fresh["meta"]})).await.unwrap();
-    for name in ["core.sqlite3", "core.sqlite3-wal"] {
-        if let Ok(bytes) = std::fs::read(d.0.join(name)) {
-            assert!(!bytes
-                .windows(b"inline-secret-never-persist".len())
-                .any(|w| w == b"inline-secret-never-persist"));
-        }
-    }
+    let store = std::fs::read(d.0.join("core.store")).unwrap();
+    let never = b"inline-secret-never-persist";
+    assert!(!store.windows(never.len()).any(|w| w == never));
     for _ in 0..2 {
         assert_eq!(
             core.execute(json!({"op":"catalog","addon_url":s.url(),"type":"movie","id":"top"}))
@@ -1128,69 +1119,6 @@ async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior
     assert_eq!(core.execute(json!({"op":"playback","type":"series","id":"opaque","addon_url":addon,"video_id":"ep1"})).await.unwrap(),json!({"video_id":"ep1","position_ms":1000,"duration_ms":100000,"watched_ms":85000,"watched":true,"again":true}));
 }
 
-#[tokio::test]
-async fn v1_migration_preserves_history_manual_marks_cache_and_addons() {
-    let d = Data::new();
-    let db = d.db();
-    db.execute_batch("
-        CREATE TABLE addons(url TEXT PRIMARY KEY,manifest TEXT NOT NULL,allow_http INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE cache(key TEXT PRIMARY KEY,body TEXT NOT NULL,expires INTEGER NOT NULL,updated INTEGER NOT NULL);
-        CREATE TABLE media(key TEXT PRIMARY KEY,type TEXT NOT NULL,raw_id TEXT NOT NULL,addon_url TEXT NOT NULL,meta TEXT NOT NULL,saved INTEGER NOT NULL DEFAULT 0,watched INTEGER NOT NULL DEFAULT 0,position_ms INTEGER NOT NULL DEFAULT 0,duration_ms INTEGER NOT NULL DEFAULT 0,watched_ms INTEGER NOT NULL DEFAULT 0,liked INTEGER NOT NULL DEFAULT 0,video_id TEXT,updated INTEGER NOT NULL);
-        CREATE TABLE playback(media_key TEXT NOT NULL REFERENCES media(key) ON DELETE CASCADE,video_id TEXT NOT NULL,position_ms INTEGER NOT NULL,duration_ms INTEGER NOT NULL,watched_ms INTEGER NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(media_key,video_id));
-        PRAGMA user_version=1;
-    ").unwrap();
-    let addon = "https://example.test/manifest.json";
-    db.execute(
-        "INSERT INTO addons VALUES(?1,?2,1)",
-        rusqlite::params![addon, manifest().to_string()],
-    )
-    .unwrap();
-    db.execute("INSERT INTO cache VALUES('retained','{}',123,100)", [])
-        .unwrap();
-    for (kind, id, video, pos, evidence, watched) in [
-        ("series", "tt9", "tt9:1:1", 95000, 85000, true),
-        ("movie", "tt8", "tt8", 95000, 85000, true),
-        ("anime", "kitsu:7", "kitsu:7:1", 95000, 0, false),
-    ] {
-        let key = json!([kind, id, ""]).to_string();
-        db.execute("INSERT INTO media(key,type,raw_id,addon_url,meta,saved,watched,position_ms,duration_ms,watched_ms,liked,video_id,updated) VALUES(?1,?2,?3,?4,?5,1,?6,?7,100000,?8,1,?9,100)",rusqlite::params![key,kind,id,addon,json!({"name":"Retained"}).to_string(),watched,pos,evidence,video]).unwrap();
-        db.execute(
-            "INSERT INTO playback VALUES(?1,?2,?3,100000,?4,100)",
-            rusqlite::params![key, video, pos, evidence],
-        )
-        .unwrap();
-    }
-    drop(db);
-    for _ in 0..2 {
-        let core = d.core();
-        let diagnostics = core.execute(json!({"op":"diagnostics"})).await.unwrap();
-        assert_eq!(diagnostics["schema_version"], 3);
-        assert_eq!(diagnostics["addons"], 1);
-        assert_eq!(diagnostics["cache_entries"], 1);
-        assert_eq!(diagnostics["playback_entries"], 3);
-        let lib = core.execute(json!({"op":"library"})).await.unwrap();
-        assert_eq!(lib["items"].as_array().unwrap().len(), 3);
-        for m in lib["items"].as_array().unwrap() {
-            assert_eq!(m["library"], true);
-            assert_eq!(m["liked"], 1);
-            assert_eq!(m["name"], "Retained");
-            // v3 keeps what the app showed: an episode played past 80% (no measured time) is watched.
-            assert_eq!(m["video_watched"], true);
-            // Old manual/automatic marks are indistinguishable; don't erase either.
-            assert_eq!(m["watched"], m["type"] != "anime");
-            assert_eq!(core.execute(json!({"op":"playback","type":m["type"],"id":m["id"],"addon_url":addon,"video_id":m["video_id"]})).await.unwrap()["watched"],m["video_watched"]);
-        }
-    }
-    let db = d.db();
-    let (consent, generation): (bool, String) = db
-        .query_row("SELECT allow_http,generation FROM addons", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    assert!(consent);
-    assert_eq!(generation.len(), 32);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_does_not_resurrect_remove_or_overwrite_reinstall() {
     for action in ["remove", "remove-reinstall", "upsert"] {
@@ -1248,10 +1176,10 @@ async fn refresh_does_not_resurrect_remove_or_overwrite_reinstall() {
             assert_eq!(refreshed["addons"], json!([]));
         } else {
             assert_eq!(refreshed["addons"][0]["version"], "3.0.0");
-            let db = d.db();
-            assert!(db
-                .query_row("SELECT allow_http FROM addons", [], |r| r.get::<_, bool>(0))
-                .unwrap());
+            let allowed = |addons: &crate::store::Tables| {
+                addons.addons.values().all(|addon| addon.allow_http)
+            };
+            assert!(rows(&core, allowed));
         }
         drop(core);
         let persisted = d.core().execute(json!({"op":"addons"})).await.unwrap();
@@ -1452,19 +1380,10 @@ async fn metadata_free_mutations_preserve_exact_json_provenance_and_return_state
     let first = core.execute(json!({"op":"set_library","type":"series","id":"tt77","addon_url":a,"saved":true,"meta":meta})).await.unwrap();
     assert!(first["item"]["videos"][0].get("streams").is_none());
     let key = json!(["series", "tt77", ""]).to_string();
-    let db = d.db();
-    let old: String = db
-        .query_row("SELECT meta FROM media WHERE key=?1", [&key], |r| r.get(0))
-        .unwrap();
-    let old = serde_json::to_string_pretty(&serde_json::from_str::<Value>(&old).unwrap()).unwrap();
-    db.execute(
-        "UPDATE media SET meta=?2 WHERE key=?1",
-        rusqlite::params![key, old],
-    )
-    .unwrap();
-    // A metadata-free mutation must not even assign the meta column. Whitespace
-    // also detects parse/merge/reserialize instead of preserving the stored blob.
-    db.execute_batch("CREATE TRIGGER forbid_meta_update BEFORE UPDATE OF meta ON media BEGIN SELECT RAISE(ABORT,'metadata rewritten'); END;").unwrap();
+    // A metadata-free mutation must not even write what is said of the title again: it stays
+    // where it is in the file.
+    let details = |core: &Core| rows(core, |tables| tables.titles[&key].details);
+    let old = details(&core);
     for empty in [false, true] {
         for (op, fields) in [
             (
@@ -1489,16 +1408,9 @@ async fn metadata_free_mutations_preserve_exact_json_provenance_and_return_state
             }
             let library = core.execute(json!({"op":"library"})).await.unwrap();
             assert_eq!(library["items"][0], result["item"]);
-            assert_eq!(
-                db.query_row("SELECT meta FROM media WHERE key=?1", [&key], |r| r
-                    .get::<_, String>(0))
-                    .unwrap(),
-                old
-            );
+            assert_eq!(details(&core), old);
         }
     }
-    db.execute_batch("DROP TRIGGER forbid_meta_update;")
-        .unwrap();
     // Only an actually empty object takes the fast path. Identity-only objects
     // still merge normally, and even a null field preserves source-switch rules.
     let identity_only = core.execute(json!({"op":"set_library","type":"series","id":"tt77","addon_url":b,"saved":true,"meta":{"id":"wrong","type":"wrong"}})).await.unwrap();
@@ -1702,84 +1614,26 @@ async fn an_unmarked_film_is_not_marked_again_by_the_next_report() {
 }
 
 #[tokio::test]
-async fn old_history_played_past_80_percent_stays_watched_after_the_upgrade() {
-    let d = Data::new();
-    drop(d.core());
-    let db = rusqlite::Connection::open(d.0.join("core.sqlite3")).unwrap();
-    let addon = "https://example.test/manifest.json";
-    for (kind, id, video, position, measured) in [
-        ("movie", "tt1", "tt1", 85000, 0),
-        ("series", "tt2", "tt2:1:1", 82000, 0),
-        ("movie", "tt3", "tt3", 50000, 0),
-        ("movie", "tt4", "tt4", 85000, 10000),
-    ] {
-        let key = json!([kind, id, ""]).to_string();
-        db.execute("INSERT INTO media(key,type,raw_id,addon_url,meta,position_ms,duration_ms,watched_ms,video_id,updated) VALUES(?1,?2,?3,?4,'{}',?5,100000,?7,?6,1)",
-            rusqlite::params![key, kind, id, addon, position, video, measured]).unwrap();
-        db.execute("INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated) VALUES(?1,?2,?3,100000,?4,1)",
-            rusqlite::params![key, video, position, measured]).unwrap();
-    }
-    db.execute_batch("PRAGMA user_version=2;").unwrap();
-    drop(db);
-    let core = d.core();
-    let item = |id: &'static str, kind: &'static str| {
-        let core = core.clone();
-        async move {
-            core.execute(json!({"op":"item","type":kind,"id":id,"addon_url":addon}))
-                .await
-                .unwrap()["item"]
-                .clone()
-        }
-    };
-    assert_eq!(item("tt1", "movie").await["watched"], true);
-    assert_eq!(item("tt3", "movie").await["watched"], false);
-    // Measured time already decides; the upgrade doesn't second-guess it.
-    assert_eq!(item("tt4", "movie").await["watched"], false);
-    let videos = core
-        .execute(json!({"op":"watched_videos","type":"series","id":"tt2"}))
-        .await
-        .unwrap();
-    assert_eq!(videos["video_ids"], json!(["tt2:1:1"]));
-    assert_eq!(
-        core.execute(json!({"op":"item","type":"movie","id":"tt9","addon_url":addon}))
-            .await
-            .unwrap()["item"],
-        Value::Null
-    );
-}
-
-#[tokio::test]
 async fn removing_an_addon_keeps_its_neighbours_cache() {
     let d = Data::new();
-    drop(d.core());
+    let core = d.core();
     let gone = "https://host.test/manifest.json?key=a";
-    d.install(gone, &manifest());
-    let db = d.db();
-    for key in [
+    put_addon(&core, gone, &manifest());
+    let answers = [
         "https://host.test/catalog/movie/top.json?key=a", // the removed addon's
         "https://host.test/catalog/movie/top.json?key=b", // same path, another query
         "https://host.test/sort=x|rd=K/catalog/movie/top.json", // a configured addon on the host
         "https://other.test/catalog/movie/top.json?key=a",
-    ] {
-        db.execute(
-            "INSERT INTO cache(key,body,expires,updated) VALUES(?1,'{}',9999999999,1)",
-            [key],
-        )
-        .unwrap();
-    }
-    drop(db);
-    let core = d.core();
+    ];
+    change(&core, |change| {
+        for key in answers {
+            change.put_answer(key, "{}", 9_999_999_999, 1);
+        }
+    });
     core.execute(json!({"op":"remove_addon","url":gone}))
         .await
         .unwrap();
-    let left: Vec<String> = d
-        .db()
-        .prepare("SELECT key FROM cache ORDER BY key")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let left: Vec<String> = rows(&core, |tables| tables.answers.keys().cloned().collect());
     assert_eq!(
         left,
         [
@@ -2078,7 +1932,7 @@ async fn another_store_takes_this_ones_place_while_the_app_runs() {
     let core = d.core();
     let save = json!({"op":"set_library","type":"movie","id":"tt1","addon_url":"https://a.test/manifest.json","saved":true});
     core.execute(save).await.unwrap();
-    let (here, aside) = (d.0.join("core.sqlite3"), d.0.join("anna.sqlite3"));
+    let (here, aside) = (d.0.join("core.store"), d.0.join("anna.store"));
     let saved = |core: Core| async move {
         core.execute(json!({"op":"library"})).await.unwrap()["items"]
             .as_array()
@@ -2108,7 +1962,7 @@ async fn an_addon_that_must_be_configured_first_is_not_installed() {
     let core = d.core();
     let plain = core.execute(json!({"op":"install_addon","url":s.url()}));
     let refused = plain.await.unwrap_err();
-    assert_eq!(refused.to_string(), rustmedia_core::NEEDS_SETUP);
+    assert_eq!(refused.to_string(), crate::NEEDS_SETUP);
     let ready = s.url().replace("/configured/", "/set-up/");
     core.execute(json!({"op":"install_addon","url":ready}))
         .await

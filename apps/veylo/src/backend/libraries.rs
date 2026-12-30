@@ -8,9 +8,14 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const OWNER_FILE: &str = "library-owner.json";
+/// The same, of the store alone: a version from before it does not know this file (see [`sort_out`]).
+const STORE_OWNER_FILE: &str = "store-owner.json";
+const STORE: &str = "core.store";
 const FOLDER: &str = "libraries";
 /// What is somebody's own, and not the device's (whose settings and downloads stay).
-const PERSONAL: [&str; 14] = [
+const PERSONAL: [&str; 15] = [
+    STORE,
+    // What the store was made of (0.35 and before kept it so), and what it is compared with.
     "core.sqlite3",
     "core.sqlite3-wal",
     "core.sqlite3-shm",
@@ -29,13 +34,37 @@ const PERSONAL: [&str; 14] = [
 
 /// The account the library in `dir` was last synced with, if any.
 pub(super) fn owner_in(dir: &Path) -> Option<String> {
-    let v = read_json(&dir.join(OWNER_FILE)).ok()??;
+    named_in(&dir.join(OWNER_FILE))
+}
+fn named_in(file: &Path) -> Option<String> {
+    let v = read_json(file).ok()??;
     v["uid"].as_str().map(str::to_owned)
 }
 pub(super) fn set_owner_in(dir: &Path, uid: &str) {
-    if owner_in(dir).as_deref() != Some(uid) {
-        let text = json!({ "uid": uid }).to_string();
-        let _ = write_private_file(&dir.join(OWNER_FILE), text.as_bytes());
+    for file in [OWNER_FILE, STORE_OWNER_FILE].map(|name| dir.join(name)) {
+        if named_in(&file).as_deref() != Some(uid) {
+            let text = json!({ "uid": uid }).to_string();
+            let _ = write_private_file(&file, text.as_bytes());
+        }
+    }
+}
+/// Before the store is opened: whoever went back to a version from before it, and gave the library to another
+/// account there, had the old files change places and not the store, of which that version knows nothing. It
+/// goes to its owner's folder, and the other's comes here, if there is one.
+pub(super) fn sort_out(dir: &Path) {
+    let of_store = named_in(&dir.join(STORE_OWNER_FILE));
+    let Some((of_store, now)) = of_store.zip(owner_in(dir)) else {
+        return;
+    };
+    if of_store == now {
+        return;
+    }
+    let away = kept_for(dir, &of_store);
+    let moved = std::fs::create_dir_all(&away)
+        .and_then(|()| std::fs::rename(dir.join(STORE), away.join(STORE)));
+    if moved.is_ok() || !dir.join(STORE).exists() {
+        let _ = std::fs::rename(kept_for(dir, &now).join(STORE), dir.join(STORE));
+        set_owner_in(dir, &now);
     }
 }
 
@@ -104,5 +133,42 @@ mod tests {
         assert_eq!(read("core.sqlite3").as_deref(), Some("bruno"));
         // The folder's name does not say whose it is.
         assert!(!dir.join(FOLDER).join("anna").exists());
+    }
+    #[test]
+    fn a_store_goes_with_its_owner_when_an_older_version_changed_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        set_owner_in(dir, "anna");
+        put("core.store", "anna's");
+        put("core.sqlite3", "anna's old one");
+        sort_out(dir);
+        assert_eq!(read("core.store").as_deref(), Some("anna's"));
+        // A version that knows of no store gives the library to Bruno, whose own file it brings back.
+        let bruno = || {
+            let away = kept_for(dir, "anna");
+            std::fs::create_dir_all(&away).unwrap();
+            std::fs::rename(dir.join("core.sqlite3"), away.join("core.sqlite3")).unwrap();
+            put("core.sqlite3", "bruno's old one");
+            put(OWNER_FILE, r#"{"uid":"bruno"}"#);
+        };
+        bruno();
+        sort_out(dir);
+        assert_eq!(read("core.store"), None, "it is made of what is there now");
+        assert_eq!(read("core.sqlite3").as_deref(), Some("bruno's old one"));
+        put("core.store", "bruno's");
+        sort_out(dir);
+        assert_eq!(read("core.store").as_deref(), Some("bruno's"));
+        // Back to Anna: both of hers come back.
+        swap_in(dir, "bruno", "anna").unwrap();
+        set_owner_in(dir, "anna");
+        sort_out(dir);
+        assert_eq!(read("core.store").as_deref(), Some("anna's"));
+        assert_eq!(read("core.sqlite3").as_deref(), Some("anna's old one"));
+        // And once more to Bruno by the older version: his store waited for him.
+        bruno();
+        sort_out(dir);
+        assert_eq!(read("core.store").as_deref(), Some("bruno's"));
     }
 }

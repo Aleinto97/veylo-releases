@@ -1,7 +1,6 @@
 //! Sync between a person's devices: two isolated stores trading `sync_changes` / `sync_apply`.
-mod common;
-use common::Data;
-use rustmedia_core::Core;
+use super::{change, each, rows, shift, Data};
+use crate::Core;
 use serde_json::{json, Value};
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
@@ -112,18 +111,16 @@ async fn far_future_remote_clocks_are_clamped_so_they_cannot_lock_rows_or_tombst
     ]}))
     .await
     .unwrap();
-    let conn = rusqlite::Connection::open(data.0.join("core.sqlite3")).unwrap();
     let ceiling = unix_now() + 300;
-    let media: i64 = conn
-        .query_row("SELECT MAX(updated) FROM media", [], |r| r.get(0))
-        .unwrap();
-    let tombstone: i64 = conn
-        .query_row("SELECT deleted_at FROM deleted_media", [], |r| r.get(0))
-        .unwrap();
-    let playback: i64 = conn
-        .query_row("SELECT updated FROM playback", [], |r| r.get(0))
-        .unwrap();
-    for stored in [media, tombstone, playback] {
+    let stored = rows(&core, |tables| {
+        let titles = tables.titles.values().map(|title| title.updated);
+        let videos = tables.videos.values().flat_map(|videos| videos.values());
+        let all = titles.chain(tables.forgotten.values().copied());
+        all.chain(videos.map(|video| video.updated))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(stored.len(), 4);
+    for stored in stored {
         assert!(
             (before..=ceiling).contains(&stored),
             "stored {stored} not clamped into {before}..={ceiling}"
@@ -181,36 +178,6 @@ async fn three_devices_converge_with_independent_episodes_and_deletions() {
             json!(true)
         );
     }
-}
-
-#[tokio::test]
-async fn sqlite_indexes_cover_hot_sync_and_recommendation_queries() {
-    let data = Data::new();
-    let _core = data.core();
-    let conn = rusqlite::Connection::open(data.0.join("core.sqlite3")).unwrap();
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(mode.to_lowercase(), "wal");
-    let plan = |sql: &str| -> String {
-        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        stmt.query_map([], |r| r.get::<_, String>(3))
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>()
-            .join(" | ")
-    };
-    let media_plan = plan("SELECT key FROM media WHERE updated>0 ORDER BY updated,key LIMIT 5000");
-    assert!(
-        media_plan.contains("media_updated"),
-        "expected media_updated index, got: {media_plan}"
-    );
-    let playback_plan =
-        plan("SELECT media_key FROM playback WHERE updated>0 ORDER BY updated LIMIT 20000");
-    assert!(
-        playback_plan.contains("playback_updated"),
-        "expected playback_updated index, got: {playback_plan}"
-    );
 }
 
 #[tokio::test]
@@ -322,9 +289,8 @@ async fn unmarking_film_and_episode_syncs_and_hides_cleared_history() {
     );
 
     // Unmark both on A strictly after B's synced copy (age both DBs back 5s before unmarking on A).
-    for dir in [&a_data.0, &b_data.0] {
-        let conn = rusqlite::Connection::open(dir.join("core.sqlite3")).unwrap();
-        conn.execute_batch(&shift(-5)).unwrap();
+    for core in [&a, &b] {
+        shift(core, -5);
     }
     a.execute(json!({
         "op": "mark_watched", "type": "movie", "id": "tt1375666", "addon_url": CINEMETA, "watched": false
@@ -385,20 +351,6 @@ fn film(op: &str, extra: Value) -> Value {
     }
     req
 }
-/// Everything in a store as if it had been done `secs` later.
-fn shift(secs: i64) -> String {
-    format!(
-        "UPDATE media SET updated=updated+({secs}),marks_at=marks_at+({secs}),place_at=place_at+({secs}),watched_at=watched_at+({secs});
-         UPDATE playback SET updated=updated+({secs}),mark_at=mark_at+({secs}),place_at=place_at+({secs});"
-    )
-}
-fn sql(data: &Data, statement: &str) {
-    rusqlite::Connection::open(data.0.join("core.sqlite3"))
-        .unwrap()
-        .execute_batch(statement)
-        .unwrap();
-}
-
 #[tokio::test]
 async fn an_older_copy_never_brings_back_a_save_a_like_or_a_watched_mark() {
     for (set, clear, field, off) in [
@@ -461,17 +413,16 @@ async fn a_removed_title_seen_in_a_catalogue_announces_nothing() {
         .await
         .unwrap();
     // Two hours later the other device saves it, and this one's Home lists it again.
-    sql(
-        &a_data,
-        &format!(
-            "{} UPDATE cleared_media SET cleared_at=cleared_at-7200;",
-            shift(-7200)
-        ),
-    );
+    shift(&a, -7200);
+    change(&a, |change| {
+        for (key, at) in change.tables().cleared.clone() {
+            change.clear(&key, at - 7200);
+        }
+    });
     b.execute(film("set_library", json!({"saved":true})))
         .await
         .unwrap();
-    sql(&b_data, &shift(-60));
+    shift(&b, -60);
     a.execute(json!({"op":"index_metas","type":"movie","addon_url":CINEMETA,
         "metas":[{"id":"tt1","type":"movie","name":"Film (new poster)"},{"id":"tt2","type":"movie","name":"Other"}]}))
         .await
@@ -494,7 +445,7 @@ async fn a_change_beats_the_one_it_was_made_on_whatever_the_other_clock_says() {
             .await
             .unwrap();
         // The first device's clock is two minutes ahead.
-        sql(&a_data, &shift(120));
+        shift(&a, 120);
         let saved = changes(&a, 0).await;
         apply(&b, &saved).await;
         let done = b
@@ -524,7 +475,7 @@ async fn a_far_future_clock_of_this_devices_own_is_not_followed() {
     core.execute(film("set_library", json!({"saved":true})))
         .await
         .unwrap();
-    sql(&data, "UPDATE media SET updated=updated+31536000;");
+    each(&core, |title| title.updated += 31_536_000, |_| {});
     core.execute(film("feedback", json!({"value":1})))
         .await
         .unwrap();
@@ -574,7 +525,7 @@ async fn a_deletion_leaves_the_episodes_marked_after_it() {
     core.execute(json!({"op":"mark_videos","type":"series","id":"tt5","addon_url":CINEMETA,"video_ids":["tt5:1:1"],"watched":true}))
         .await
         .unwrap();
-    sql(&data, "UPDATE playback SET updated=updated-7200;");
+    each(&core, |_| {}, |video| video.updated -= 7200);
     core.execute(json!({"op":"mark_videos","type":"series","id":"tt5","addon_url":CINEMETA,"video_ids":["tt5:1:2"],"watched":true}))
         .await
         .unwrap();
@@ -639,37 +590,8 @@ async fn an_import_adds_and_never_takes_away() {
         .find(|p| p["video_id"] == "tt5:1:1")
         .unwrap()
         .clone();
-    let conn = rusqlite::Connection::open(data.0.join("core.sqlite3")).unwrap();
-    let deleted: i64 = conn
-        .query_row("SELECT deleted_at FROM deleted_media", [], |r| r.get(0))
-        .unwrap();
+    let deleted = super::rows(&core, |tables| *tables.forgotten.values().next().unwrap());
     assert!(episode["updated"].as_i64().unwrap() > deleted);
-}
-
-#[tokio::test]
-async fn a_store_from_before_the_clearing_times_opens_and_syncs() {
-    let data = Data::new();
-    {
-        let core = data.core();
-        core.execute(film(
-            "set_library",
-            json!({"saved":true,"meta":{"name":"Film"}}),
-        ))
-        .await
-        .unwrap();
-    }
-    // As an earlier version left it, and as it would find it again.
-    sql(&data, "DROP TABLE cleared_media;");
-    let core = data.core();
-    assert_eq!(
-        changes(&core, 0).await["media"][0]["meta"]["name"],
-        json!("Film")
-    );
-    let conn = rusqlite::Connection::open(data.0.join("core.sqlite3")).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, 3, "an earlier version refuses a higher one");
 }
 
 async fn exchange(from: &Core, to: &Core) -> Value {
@@ -689,7 +611,7 @@ async fn the_halves_of_a_title_are_merged_and_what_the_other_side_lacks_goes_bac
     ))
     .await
     .unwrap();
-    sql(&a_data, &shift(-60));
+    shift(&a, -60);
     b.execute(film(
         "progress",
         json!({"position_ms":600_000,"duration_ms":6_000_000,"meta":{"name":"Film"}}),

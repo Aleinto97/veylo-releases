@@ -1,0 +1,33 @@
+[package]
+name = "rustmedia-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets for the store, and for the old one that SQLite kept"
+
+# Standalone: CI does not build this, and no other build sees it.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rustmedia-core = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "store"
+path = "fuzz_targets/store.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "old_store"
+path = "fuzz_targets/old_store.rs"
+test = false
+doc = false
+bench = false

@@ -302,6 +302,11 @@ jobs:
       - name: Player GPU tests (Metal)
         if: matrix.os == 'macos'
         run: cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --lib -- render::tests::gpu_
+      # Files that are locked, renamed while they are open, handed to the disk: each system has its way.
+      - name: Core clippy + tests (the store)
+        run: |
+          cargo clippy -p rustmedia-core --locked --all-targets -- -D warnings
+          cargo test -p rustmedia-core --locked
       - name: App clippy (all targets)
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
       - name: App tests

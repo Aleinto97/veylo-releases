@@ -111,7 +111,7 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | --- | --- |
 | `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, our own decoders of MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), H.264, HEVC, VP8, VP9 and AV1, the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
-| `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
+| `crates/core/` | Stremio add-on protocol, the store of library, history and sync, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/lang/` | The macros that hold every line of the interface in English and Italian |
 | `crates/gist/` | Our own small model of what a text is about: what reads it (no dependencies) and what teaches it (`examples/train/`) |

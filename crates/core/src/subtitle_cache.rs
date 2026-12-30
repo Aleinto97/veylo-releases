@@ -42,28 +42,8 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .open(&temp.0)?;
     file.write_all(bytes)?;
     drop(file);
-    rename_with_retry(&temp.0, path)?;
+    crate::files::rename(&temp.0, path)?;
     Ok(())
-}
-
-/// Windows refuses to replace a file another process (antivirus, indexer, a player still
-/// reading the previous subtitle) has open without delete sharing; that clears within
-/// moments, so retry briefly there. Elsewhere a rename failure is final.
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let attempts = if cfg!(windows) { 5 } else { 1 };
-    let mut attempt = 1;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if attempt < attempts && error.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                std::thread::sleep(Duration::from_millis(20 * attempt));
-                attempt += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 /// Marks a cache hit as recently used. Windows needs write access to change file times, so the
@@ -536,8 +516,8 @@ mod tests {
         let old = cache
             .store("https://fixture/old", b"1234567890", None)
             .unwrap();
-        fs::File::open(old)
-            .unwrap()
+        let file = OpenOptions::new().write(true).open(old);
+        file.unwrap()
             .set_times(
                 fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(10)),
             )
@@ -690,8 +670,8 @@ mod tests {
         let path = cache
             .store("https://fixture/expired", b"subtitle", None)
             .unwrap();
-        fs::File::open(&path)
-            .unwrap()
+        let file = OpenOptions::new().write(true).open(&path);
+        file.unwrap()
             .set_times(
                 fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(60)),
             )

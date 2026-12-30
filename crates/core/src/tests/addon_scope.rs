@@ -1,9 +1,8 @@
 //! Earlier versions of the app ran a metadata add-on inside themselves, on a port of the device.
 //! Its registrations stay in old stores and only say where history came from: the port may be
 //! another app's by now, so they must never become network targets.
-mod common;
-use common::Data;
-use rustmedia_core::Core;
+use super::{put_addon, Data};
+use crate::Core;
 use serde_json::{json, Value};
 
 /// The embedded metadata addon with a search catalog and stream resource.
@@ -29,11 +28,11 @@ async fn a_registration_of_the_embedded_addon_is_never_asked() {
     const OWN: &str = "http://127.0.0.1:7201/manifest.json";
     let data = Data::new();
     let core = data.core();
-    data.install(OLD, &embedded());
+    put_addon(&core, OLD, &embedded());
     // An add-on somebody runs on this device is another matter.
     let mut own = embedded();
     own["id"] = json!("mine");
-    data.install(OWN, &own);
+    put_addon(&core, OWN, &own);
     let streams = json!({"op":"streams_targets","type":"movie","id":"tt0133093"});
     assert_eq!(asked(&core, streams.clone(), "targets").await, [OWN]);
     let mut old = streams;
