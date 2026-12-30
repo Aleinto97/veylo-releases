@@ -293,7 +293,7 @@ pub(super) static SCALES: [[u8; 32]; 2] = {
         let v = q as u8;
         out[0][q] = match q {
             ..9 => 2 * v,
-            ..25 => v + 8,
+            9..25 => v + 8,
             _ => 2 * v - 16,
         };
         out[1][q] = match q {

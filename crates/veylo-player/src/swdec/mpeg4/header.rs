@@ -112,7 +112,7 @@ pub(super) struct Habits {
     pub early: bool,
 }
 impl Writer {
-    fn read(&mut self, words: &[u8]) {
+    pub fn read(&mut self, words: &[u8]) {
         // (Up to the first zero.)
         let words = words.split(|v| *v == 0).next().unwrap_or(&[]);
         let end = words.iter().rposition(|v| *v > b' ');

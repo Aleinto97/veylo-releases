@@ -7,10 +7,15 @@
 
 mod blocks;
 mod header;
+pub(crate) mod key;
+mod made;
 mod motion;
 mod picture;
 mod quarter;
 mod tables;
+#[cfg(test)]
+mod tests;
+mod told;
 mod warp;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -23,10 +28,12 @@ use super::threads::{Room, Workers};
 use crate::bitstream::split_annexb_nals;
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
 use header::{Headers, Kind, Picture, LAYERS, PICTURE};
-use picture::{make, shape_of, Moved, Own, Plan};
+use picture::{make, shape_of, Own, Plan};
+use told::Moved;
 
-/// The largest picture in samples, as for the other formats.
-const MOST: usize = 8_192 * 4_352;
+/// The largest picture in samples: four times that of the largest films there are in it. (A few bytes may
+/// claim to be one, and it takes its memory all the same.)
+const MOST: usize = 4_096 * 2_304;
 
 /// Whether that is what a track is called that has it.
 pub(crate) fn is_mpeg4(codec: &VideoCodec) -> bool {
@@ -172,11 +179,13 @@ impl Mpeg4Decoder {
             track: track.clone(),
         })
     }
-    /// A picture: what stands behind its start code. Says whether it is one that is shown at a time of its
-    /// own.
+    /// A picture: what stands behind its start code. `pts_secs`: the time of its packet, which is gone when
+    /// one had it.
     fn picture(&mut self, data: &[u8], pts_secs: &mut Option<f64>) -> Result<()> {
         let Ok(picture) = self.headers.picture(data) else {
             log::debug!("MPEG-4: the header of a picture is damaged");
+            // (No other one has its time.)
+            *pts_secs = None;
             return Ok(());
         };
         if picture.empty && (self.times.owed || picture.kind == Kind::Between) {

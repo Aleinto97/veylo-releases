@@ -115,3 +115,83 @@ fn load(line: &[u8]) -> U8x16 {
     let half = line.first_chunk::<8>().expect("eight at least");
     U8x16::halves([half, half])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::robust::Rng;
+
+    /// Half-way between the samples of a line, as the standard says it (7.6.2.2).
+    fn half(line: &[i32], down: i32) -> Vec<i32> {
+        let last = line.len() as i32 - 1;
+        let at = |i: i32| {
+            // (Turned round at both ends, which come twice.)
+            let i = if i < 0 { -1 - i } else { i };
+            line[if i > last { 2 * last + 1 - i } else { i } as usize]
+        };
+        let one = |i: i32| {
+            let sum = [-8, 24, -48, 160, 160, -48, 24, -8]
+                .iter()
+                .zip(i - 3..)
+                .map(|(by, i)| by * at(i))
+                .sum::<i32>();
+            ((sum + 128 - 8 * down) >> 8).clamp(0, 255)
+        };
+        (0..last).map(one).collect()
+    }
+    /// Quarters of the way: the mean of the half and of the nearer whole one.
+    fn part(line: &[i32], far: u32, down: i32) -> Vec<i32> {
+        let whole = |by: usize| line[by..by + line.len() - 1].to_vec();
+        let mean = |by: usize| {
+            let both = half(line, down).into_iter().zip(whole(by));
+            both.map(|(a, b)| (a + b + 1 - down) >> 1).collect()
+        };
+        match far {
+            0 => whole(0),
+            1 => mean(0),
+            2 => half(line, down),
+            _ => mean(1),
+        }
+    }
+
+    #[test]
+    fn samples_lie_a_quarter_of_the_way() {
+        let mut rng = Rng(11);
+        fn check<const N: usize, const L: usize>(rng: &mut Rng) {
+            for round in 0..200 {
+                // (Now and then nothing but the ends.)
+                let one = |rng: &mut Rng| match round % 5 {
+                    0 => [0, 255][rng.below(2)],
+                    _ => rng.next() as u8,
+                };
+                let from: Vec<u8> = (0..20 * 17).map(|_| one(rng)).collect();
+                let was: Vec<u8> = (0..24 * 16).map(|_| rng.next() as u8).collect();
+                let far = [round as u32 % 4, round as u32 / 4 % 4];
+                let blend = [Blend::Put, Blend::PutDown, Blend::Mean][round / 16 % 3];
+                let mut out = was.clone();
+                quarters::<N, L>((&from, 20), far, (&mut out, 24), blend);
+                let down = i32::from(blend == Blend::PutDown);
+                let across: Vec<Vec<i32>> = (0..L)
+                    .map(|y| from[y * 20..][..L].iter().map(|v| i32::from(*v)).collect())
+                    .map(|line: Vec<i32>| part(&line, far[0], down))
+                    .collect();
+                for x in 0..N {
+                    let column: Vec<i32> = across.iter().map(|line| line[x]).collect();
+                    for (y, right) in part(&column, far[1], down).into_iter().enumerate() {
+                        let was = i32::from(was[y * 24 + x]);
+                        let right = match blend {
+                            Blend::Mean => (right + was + 1) >> 1,
+                            _ => right,
+                        };
+                        assert_eq!(i32::from(out[y * 24 + x]), right, "{N} {far:?}: {x} {y}");
+                    }
+                }
+                // (And nothing else is touched.)
+                let beside = |i: usize| i % 24 >= N || i / 24 >= N;
+                assert!((0..out.len()).all(|i| !beside(i) || out[i] == was[i]));
+            }
+        }
+        check::<16, 17>(&mut rng);
+        check::<8, 9>(&mut rng);
+    }
+}

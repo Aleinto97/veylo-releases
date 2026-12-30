@@ -119,9 +119,9 @@ pub struct DecodeCaps {
     pub vp9: CodecDecode,
     pub av1: CodecDecode,
     /// MPEG-2 (discs of the first years), MPEG-4 and VP8. No hardware path
-    /// here takes them.
+    /// here takes them; ours do, on every processor.
     pub older: CodecDecode,
-    /// VC-1, likewise: Fedora's libavcodec has the others and not this.
+    /// VC-1, which only a library of the system decodes.
     pub vc1: CodecDecode,
 }
 
@@ -243,9 +243,8 @@ pub fn probe() -> DecodeCaps {
         codec.software_10bit = MaxPicture::larger(codec.software_10bit, ours(&ten));
     }
     // These have no 10-bit pictures.
-    let takes = |names: &[&str]| crate::swdec::decodes_all(names).then_some(limit);
-    caps.older.software = takes(&["mpeg2", "mpeg4", "vp8"]);
-    caps.vc1.software = takes(&["vc1"]);
+    caps.older.software = Some(limit);
+    caps.vc1.software = crate::swdec::decodes_all(&["vc1"]).then_some(limit);
     caps
 }
 
@@ -340,6 +339,7 @@ pub fn from_android(decoders: &[AndroidDecoder], emulator: bool) -> Option<Decod
             *software = MaxPicture::larger(*software, Some(MaxPicture::FULL_HD));
         }
     }
+    caps.older.software = Some(MaxPicture::FULL_HD);
     Some(caps)
 }
 
@@ -417,8 +417,9 @@ a line of something else";
         let old = android_decoders("OMX.google.h264.decoder video/avc 0 0 1920 1088");
         let old = from_android(&old, false).unwrap();
         assert_eq!(old.av1.path(true, HD.0, HD.1), DecodePath::Software);
-        // The player has no path to its MPEG-2 decoder.
-        assert_eq!(caps.older.path(false, HD.0, HD.1), DecodePath::Unsupported);
+        // The player has no path to its MPEG-2 decoder, and one of its own.
+        assert_eq!(caps.older.path(false, HD.0, HD.1), DecodePath::Software);
+        assert_eq!(caps.vc1.path(false, HD.0, HD.1), DecodePath::Unsupported);
         // An emulator plays with the software ones alone.
         let caps = from_android(&list, true).unwrap();
         assert_eq!(caps.hevc.path(false, HD.0, HD.1), DecodePath::Software);

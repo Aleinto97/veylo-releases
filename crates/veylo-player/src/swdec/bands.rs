@@ -751,17 +751,29 @@ impl<S: Sample, N> Frame<S, N> {
         let mut left = own.as_chunks_mut::<W>().0;
         let mut y = y;
         while !left.is_empty() {
-            let inside = y.clamp(0, last.max(0));
-            let line = inside as usize & ((1 << plane.band) - 1);
-            // As many as follow each other there: beyond an edge it is one again and again.
-            let here = match inside == y {
-                true => ((1 << plane.band) - line).min((last - y + 1) as usize),
-                false => 1,
-            };
+            if y < 0 || y > last {
+                // Beyond an edge it is one again and again: that of the whole picture, for its fields, too.
+                let all = self.planes[c].high;
+                let line = some_of(self.line(c, if y < 0 { 0 } else { all.max(1) - 1 }), x);
+                let here = if y < 0 {
+                    y.unsigned_abs() as usize
+                } else {
+                    many
+                };
+                let (now, rest) = left.split_at_mut(here.min(left.len()));
+                now.fill(line);
+                y += now.len() as i32;
+                left = rest;
+                continue;
+            }
+            let line = y as usize & ((1 << plane.band) - 1);
+            // As many as follow each other there.
+            let here = ((1 << plane.band) - line).min((last - y + 1) as usize);
             let (now, rest) = left.split_at_mut(here.min(left.len()));
+            let band = y as usize >> plane.band;
             y += now.len() as i32;
             left = rest;
-            let lines = &self.band(inside as usize >> plane.band)[c][line * plane.stride + from..];
+            let lines = &self.band(band)[c][line * plane.stride + from..];
             match usize::try_from(x).ok().filter(|x| x + W <= plane.wide) {
                 Some(x) => {
                     let lines = Rows::<S, W>::new(&lines[x..], plane.stride, now.len());

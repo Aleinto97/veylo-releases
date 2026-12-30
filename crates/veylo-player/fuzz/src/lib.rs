@@ -10,7 +10,7 @@ use veylo_player::demux;
 use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
 use veylo_player::swdec::{
-    Av1Decoder, H264Decoder, HevcDecoder, Mpeg2Decoder, Vp8Decoder, Vp9Decoder,
+    Av1Decoder, H264Decoder, HevcDecoder, Mpeg2Decoder, Mpeg4Decoder, Vp8Decoder, Vp9Decoder,
 };
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
@@ -203,6 +203,13 @@ pub fn mpeg2_pictures(data: &[u8]) {
         Some(Box::new(Mpeg2Decoder::new(track).ok()?))
     };
     pictures(VideoCodec::Unknown("mpeg2".into()), told(data), open);
+}
+/// Through that of MPEG-4.
+pub fn mpeg4_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Mpeg4Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Unknown("mpeg4".into()), told(data), open);
 }
 /// And through that of AV1.
 pub fn av1_pictures(data: &[u8]) {

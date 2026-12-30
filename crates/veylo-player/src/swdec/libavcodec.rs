@@ -522,7 +522,6 @@ pub(super) fn supports(codec: &VideoCodec) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     H264,
-    Mpeg4,
     Vc1,
 }
 
@@ -533,9 +532,6 @@ impl Kind {
             // (Ours.)
             VideoCodec::Hevc | VideoCodec::Vp9 | VideoCodec::Av1 => None,
             VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
-                "mpeg4" | "v_mpeg4/iso/asp" | "v_mpeg4/iso/sp" | "v_mpeg4/iso/ap" | "mp4v" => {
-                    Some(Self::Mpeg4)
-                }
                 "vc1" | "wvc1" | "vc-1" => Some(Self::Vc1),
                 _ => None,
             },
@@ -546,7 +542,6 @@ impl Kind {
     fn decoder_names(self) -> &'static [&'static CStr] {
         match self {
             Self::H264 => &[c"h264"],
-            Self::Mpeg4 => &[c"mpeg4"],
             Self::Vc1 => &[c"vc1"],
         }
     }
@@ -556,7 +551,6 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::H264 => "sw-h264 (libavcodec)",
-            Self::Mpeg4 => "sw-mpeg4 (libavcodec)",
             Self::Vc1 => "sw-vc1 (libavcodec)",
         }
     }
@@ -731,11 +725,6 @@ impl LibavcodecDecoder {
     /// Parameter sets of the `avcC` record as Annex B, and the
     /// NAL length size of the packets.
     fn read_config(&mut self, track: &VideoTrackInfo) -> Result<()> {
-        if self.kind == Kind::Mpeg4 && !track.extra_data.is_empty() {
-            self.config = track.extra_data.clone();
-            self.config_pending = true;
-            return Ok(());
-        }
         if self.kind == Kind::Vc1 {
             self.config = vc1_headers(&track.extra_data).unwrap_or_default();
             return Ok(());
@@ -1097,7 +1086,7 @@ impl LibavcodecDecoder {
     }
 
     /// The shape of the samples of the picture in `self.frame`, as the
-    /// stream says it (MPEG-2, MPEG-4, VC-1).
+    /// stream says it (VC-1).
     fn frame_sar(&self) -> Option<(u32, u32)> {
         let at = self.api.frame_sar_offset?;
         // SAFETY: `frame` holds a decoded picture; the offset was confirmed
@@ -1382,12 +1371,8 @@ mod tests {
         );
         assert_eq!(paired_avutil_major(api.avcodec_major), api.avutil_major);
         assert!(supports(&VideoCodec::H264), "no h264 decoder");
-        assert!(
-            supports(&VideoCodec::Unknown("mpeg4".into())),
-            "no mpeg4 decoder"
-        );
         // (Ours.)
-        for ours in ["vp8", "mpeg2"] {
+        for ours in ["vp8", "mpeg2", "mpeg4"] {
             assert!(!supports(&VideoCodec::Unknown(ours.into())));
         }
         assert!(

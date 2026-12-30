@@ -2,10 +2,10 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! MPEG-1 and MPEG-2 ([`mpeg2`]), H.264 ([`h264`]), HEVC ([`hevc`]), VP8
-//! ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are decoded by our own code, on
-//! every system. H.264 of a kind no film has (4:2:2, 4:4:4, slice groups),
-//! MPEG-4 and VC-1 go to libavcodec, a system library opened with
+//! MPEG-1 and MPEG-2 ([`mpeg2`]), MPEG-4 ([`mpeg4`]), H.264 ([`h264`]), HEVC
+//! ([`hevc`]), VP8 ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are decoded by
+//! our own code, on every system. H.264 of a kind no film has (4:2:2, 4:4:4,
+//! slice groups) and VC-1 go to libavcodec, a system library opened with
 //! `libloading` at run time, so the build needs no C headers and the binary
 //! does not link it. Where it is not installed those are not decoded
 //! ([`decodes_all`]).
@@ -95,12 +95,13 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
 }
 
 /// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
-/// here: VP8 and MPEG-2 by ours, wherever that is, the others by libavcodec,
-/// of which some systems leave out a few.
+/// here: VP8, MPEG-2 and MPEG-4 by ours, wherever that is, VC-1 by
+/// libavcodec, which some systems leave out.
 pub fn decodes_all(names: &[&str]) -> bool {
     names.iter().all(|id| {
         let codec = VideoCodec::Unknown((*id).into());
-        vp8::is_vp8(&codec) || mpeg2::is_mpeg2(&codec) || libavcodec::supports(&codec)
+        let ours = [vp8::is_vp8, mpeg2::is_mpeg2, mpeg4::is_mpeg4];
+        ours.iter().any(|is| is(&codec)) || libavcodec::supports(&codec)
     })
 }
 
@@ -3040,13 +3041,7 @@ mod tests {
 
     #[test]
     fn live_legacy_mpeg4_mp4() {
-        encode_and_decode_legacy(
-            "mpeg4",
-            "mp4",
-            &["-bf", "0"],
-            "mpeg4",
-            "sw-mpeg4 (libavcodec)",
-        );
+        encode_and_decode_legacy("mpeg4", "mp4", &["-bf", "0"], "mpeg4", "sw-mpeg4 (veylo)");
     }
 
     #[test]
