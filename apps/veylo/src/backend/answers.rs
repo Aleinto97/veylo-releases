@@ -63,8 +63,10 @@ type Coming = task::watch::Receiver<Option<Option<Answer>>>;
 static ASKING: OnceLock<Mutex<HashMap<String, Coming>>> = OnceLock::new();
 /// One request for everybody who wants `url` now. It goes on by itself: whoever gives up only
 /// stops waiting, and the others, and the disk, have the answer when it comes.
+/// `since`: when whoever wants it began to look for it.
 fn begin(
     url: &str,
+    since: std::time::SystemTime,
     fetch: impl Future<Output = Option<Answer>> + Send + 'static,
 ) -> Option<Coming> {
     let mut all = ASKING
@@ -73,6 +75,10 @@ fn begin(
         .unwrap_or_else(|e| e.into_inner());
     if let Some(coming) = all.get(url) {
         return Some(coming.clone());
+    }
+    // It came while they looked on the disk. (It is held before it is no longer asked for.)
+    if let Some(held) = held(url).filter(|held| held.at > since) {
+        return Some(task::watch::channel(Some(held.said)).1);
     }
     let runtime = RUNTIME.get()?;
     let (tell, coming) = task::watch::channel(None);
@@ -170,6 +176,7 @@ pub(super) async fn answer_that(url: String, rule: Rule, says: Says) -> Option<A
 }
 /// [`answer`], asking in another way.
 pub(super) async fn answer_by(url: String, rule: Rule, way: Ask, says: Says) -> Option<Answer> {
+    let since = std::time::SystemTime::now();
     let old = match held(&url) {
         Some(h) => match h.said.clone() {
             Some(v) if h.age() < rule.keep => Some((h.age(), v)),
@@ -191,14 +198,14 @@ pub(super) async fn answer_by(url: String, rule: Rule, way: Ask, says: Says) -> 
             if !renews(&url) {
                 return Some(v);
             }
-            let newer = begin(&url, ask(url.clone(), rule, way, says));
+            let newer = begin(&url, since, ask(url.clone(), rule, way, says));
             if rule.patience.is_zero() {
                 return Some(v);
             }
             let newer = task::timeout(rule.patience, said(newer)).await;
             newer.ok().flatten().or(Some(v))
         }
-        None => said(begin(&url, ask(url.clone(), rule, way, says))).await,
+        None => said(begin(&url, since, ask(url.clone(), rule, way, says))).await,
     }
 }
 /// The answer on disk, and its age.
@@ -372,6 +379,23 @@ mod tests {
             let patient = answer(url.clone(), TITLE).await;
             assert_eq!(patient.unwrap()["meta"]["name"], "Amarcord");
             assert_eq!(asked.load(Ordering::SeqCst), 1, "one request for both");
+        });
+    }
+    /// Somebody else's answer came after one had looked for it and before one could ask.
+    #[test]
+    fn an_answer_that_just_came_is_not_asked_for_again() {
+        let (url, asked) = service(vec![r#"{"rating":"8.1"}"#]);
+        run(async {
+            let before = std::time::SystemTime::now();
+            answer(url.clone(), TITLE).await.unwrap();
+            let fetch = |url: &String| ask(url.clone(), TITLE, plainly, anything);
+            let just = said(begin(&url, before, fetch(&url))).await;
+            assert_eq!(just.unwrap()["rating"], "8.1");
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            // Whoever knows that one already wants another.
+            let now = std::time::SystemTime::now();
+            said(begin(&url, now, fetch(&url))).await;
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
         });
     }
     #[test]
