@@ -2,10 +2,10 @@
 //! of one title a host can then choose one its hardware takes, and leave those
 //! alone that nothing here decodes.
 //!
-//! It is what [`crate::hwdec::create_video_decoder`] and
-//! [`crate::swdec::open_software`] would open, not what the machine could do
-//! with other software. Where a system does not say, it counts as decoded:
-//! what is wrongly left out is never seen, what is wrongly tried is noticed.
+//! It is what [`crate::hwdec::create_video_decoder`] would open, and our own
+//! decoders on the processor, which are everywhere. Where a system does not
+//! say, it counts as decoded: what is wrongly left out is never seen, what is
+//! wrongly tried is noticed.
 
 use std::fmt;
 
@@ -212,30 +212,19 @@ pub(crate) fn on_the_processor() -> MaxPicture {
     }
 }
 
-/// Asks this system's decoders and the libraries the player would use. The
-/// driver is opened and libraries are loaded for it, which takes a moment:
-/// once, and not on the interface's thread. Android tells its decoders to the
-/// host instead: [`from_android`].
+/// Asks this system's decoders. The driver is opened for it, which takes a
+/// moment: once, and not on the interface's thread. Android tells its decoders
+/// to the host instead: [`from_android`].
 pub fn probe() -> DecodeCaps {
     let mut caps = crate::hwdec::decodes().unwrap_or_else(|e| {
         log::info!("no hardware decoder: {e}");
         DecodeCaps::default()
     });
     let limit = on_the_processor();
-    let (eight, ten) = (
-        crate::swdec::probe_software(),
-        crate::swdec::probe_software_10bit(),
-    );
-    for (name, codec) in [
-        ("h264", &mut caps.h264),
-        ("hevc", &mut caps.hevc),
-        ("vp9", &mut caps.vp9),
-        ("av1", &mut caps.av1),
-    ] {
+    for codec in [&mut caps.h264, &mut caps.hevc, &mut caps.vp9, &mut caps.av1] {
         // (Windows' own decoders work on the processor too.)
-        let ours = |list: &[&str]| list.contains(&name).then_some(limit);
-        codec.software = MaxPicture::larger(codec.software, ours(&eight));
-        codec.software_10bit = MaxPicture::larger(codec.software_10bit, ours(&ten));
+        codec.software = MaxPicture::larger(codec.software, Some(limit));
+        codec.software_10bit = MaxPicture::larger(codec.software_10bit, Some(limit));
     }
     // These have no 10-bit pictures.
     caps.older.software = Some(limit);

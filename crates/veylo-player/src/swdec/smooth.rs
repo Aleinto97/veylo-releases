@@ -1,16 +1,25 @@
 //! Samples across an edge, smoothed as VP9 and AV1 do it, sixteen times beside each other.
 
 use super::bands::Sample;
-use super::lanes::{columns_of, rows_of, turned, I16x8, U8x16};
+use super::lanes::{
+    columns_of, few_columns_of, few_rows_of, pairs_of, rows_of, turned, I16x8, U8x16,
+};
 
 /// Samples the filter works on.
 pub(super) trait Smoothed: Sample {
     type Row: Row;
     fn row(v: &[Self; 16]) -> Self::Row;
+    /// Of two times eight.
+    fn halves(v: [&[Self; 8]; 2]) -> Self::Row;
     fn out(row: Self::Row) -> [Self; 16];
     /// Of sixteen lines of eight, and the way back.
     fn columns(rows: [[Self; 8]; 16]) -> [Self::Row; 8];
     fn rows(columns: [Self::Row; 8]) -> [[Self; 8]; 16];
+    /// The same of lines of four.
+    fn few_columns(rows: [[Self; 4]; 16]) -> [Self::Row; 4];
+    fn few_rows(columns: [Self::Row; 4]) -> [[Self; 4]; 16];
+    /// And lines of two, of their columns.
+    fn pairs(one: Self::Row, other: Self::Row) -> [[Self; 2]; 16];
 }
 /// Sixteen of them, as they are reckoned with. What compares gives all ones or zeros.
 pub(super) trait Row: Copy {
@@ -49,6 +58,10 @@ impl Smoothed for u8 {
         U8x16::of(*v)
     }
     #[inline(always)]
+    fn halves(v: [&[u8; 8]; 2]) -> U8x16 {
+        U8x16::halves(v)
+    }
+    #[inline(always)]
     fn out(row: U8x16) -> [u8; 16] {
         row.get()
     }
@@ -60,6 +73,18 @@ impl Smoothed for u8 {
     fn rows(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
         rows_of(columns)
     }
+    #[inline(always)]
+    fn few_columns(rows: [[u8; 4]; 16]) -> [U8x16; 4] {
+        few_columns_of(rows)
+    }
+    #[inline(always)]
+    fn few_rows(columns: [U8x16; 4]) -> [[u8; 4]; 16] {
+        few_rows_of(columns)
+    }
+    #[inline(always)]
+    fn pairs(one: U8x16, other: U8x16) -> [[u8; 2]; 16] {
+        pairs_of([one, other])
+    }
 }
 impl Row for U8x16 {
     #[inline(always)]
@@ -68,11 +93,11 @@ impl Row for U8x16 {
     }
     #[inline(always)]
     fn fours(v: [u8; 4], _: u32) -> Self {
-        let mut out = [0; 16];
-        for (out, v) in out.as_chunks_mut().0.iter_mut().zip(v) {
-            *out = (u32::from(v) * 0x0101_0101).to_le_bytes();
-        }
-        Self::of(out)
+        let mut four = [0; 16];
+        four[..4].copy_from_slice(&v);
+        let four = Self::of(four);
+        let twos = four.mix_low_8(four);
+        twos.mix_low_8(twos)
     }
     #[inline(always)]
     fn marks(which: [bool; 4]) -> Self {
@@ -287,6 +312,10 @@ impl Smoothed for u16 {
         Deep([one, other].map(|v| Self::lanes(v.first_chunk().expect("eight"))))
     }
     #[inline(always)]
+    fn halves([one, other]: [&[u16; 8]; 2]) -> Deep {
+        Deep([Self::lanes(one), Self::lanes(other)])
+    }
+    #[inline(always)]
     fn out(row: Deep) -> [u16; 16] {
         let mut out = [0; 16];
         for (out, row) in out.as_chunks_mut().0.iter_mut().zip(row.0) {
@@ -304,6 +333,37 @@ impl Smoothed for u16 {
     fn rows(columns: [Deep; 8]) -> [[u16; 8]; 16] {
         let half = halves!(|h| turned(columns.map(|column| column.0[h])));
         std::array::from_fn(|i| Self::of_lanes(half[i / 8][i % 8]))
+    }
+    #[inline(always)]
+    fn few_columns(rows: [[u16; 4]; 16]) -> [Deep; 4] {
+        let [a, b, c, d, ..] = Self::columns(rows.map(|[a, b, c, d]| [a, b, c, d, 0, 0, 0, 0]));
+        [a, b, c, d]
+    }
+    #[inline(always)]
+    fn few_rows([a, b, c, d]: [Deep; 4]) -> [[u16; 4]; 16] {
+        let two = halves!(|h| {
+            let (one, other) = ([a.0[h], b.0[h]], [c.0[h], d.0[h]]);
+            let two = [one[0].mix_low(other[0]), one[1].mix_low(other[1])];
+            let high = [one[0].mix_high(other[0]), one[1].mix_high(other[1])];
+            let four = [two[0].mix_low(two[1]), two[0].mix_high(two[1])];
+            let more = [high[0].mix_low(high[1]), high[0].mix_high(high[1])];
+            [four[0], four[1], more[0], more[1]].map(Self::of_lanes)
+        });
+        std::array::from_fn(|i| {
+            let both = &two[i / 8][i % 8 / 2];
+            std::array::from_fn(|k| both[i % 2 * 4 + k])
+        })
+    }
+    #[inline(always)]
+    fn pairs(one: Deep, other: Deep) -> [[u16; 2]; 16] {
+        let half = halves!(|h| {
+            let (one, other) = (one.0[h], other.0[h]);
+            [one.mix_low(other), one.mix_high(other)].map(Self::of_lanes)
+        });
+        std::array::from_fn(|i| {
+            let four = &half[i / 8][i % 8 / 4];
+            [four[i % 4 * 2], four[i % 4 * 2 + 1]]
+        })
     }
 }
 impl Row for Deep {

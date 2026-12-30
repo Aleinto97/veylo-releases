@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::Yuv;
 use crate::bitstream::PictureColor;
+use crate::swdec::pack::FromRgb;
 use crate::{ChromaLocation, DoviReshape, PixelFormat, VideoFrame};
 
 /// The shown part of `yuv` at about `width` columns, each sample the average of a square. `None` where
@@ -48,15 +49,34 @@ pub(super) fn small(
         bits,
     };
     let across = cols * 2;
-    let luma = part(0, yuv.depth);
-    luma.average(across, rows * 2, |x, y, v| {
-        put(&mut y_plane, y * across + x, v);
+    let mut luma = vec![0; across * rows * 2];
+    part(0, yuv.depth).average(across, rows * 2, |x, y, v| luma[y * across + x] = v);
+    let mut chroma = [1, 2].map(|c| {
+        let mut plane = vec![0; cols * rows];
+        part(c, yuv.chroma_depth).average(cols, rows, |x, y, v| plane[y * cols + x] = v);
+        plane
     });
-    for c in 0..2 {
-        let chroma = part(c + 1, yuv.chroma_depth);
-        chroma.average(cols, rows, |x, y, v| {
-            put(&mut uv_plane, y * across + x * 2 + c, v);
-        });
+    if color.rgb {
+        // They are green, blue and red: four samples of the first to one of the others.
+        let (way, [blues, reds]) = (FromRgb::new(&color, bits), &mut chroma);
+        for (i, (blue, red)) in blues.iter_mut().zip(reds).enumerate() {
+            let at = i / cols * 2 * across + i % cols * 2;
+            let (b, r, mut green) = (*blue as i32, *red as i32, 0);
+            for at in [at, at + 1, at + across, at + across + 1] {
+                green += luma[at] as i32;
+                luma[at] = way.turn(luma[at] as i32, b, r)[0] as u32;
+            }
+            let [_, u, v] = way.turn((green + 2) / 4, b, r);
+            (*blue, *red) = (u as u32, v as u32);
+        }
+    }
+    for (at, v) in luma.into_iter().enumerate() {
+        put(&mut y_plane, at, v);
+    }
+    for (c, plane) in chroma.into_iter().enumerate() {
+        for (i, v) in plane.into_iter().enumerate() {
+            put(&mut uv_plane, i * 2 + c, v);
+        }
     }
     Some(VideoFrame {
         width: across as u32,
@@ -156,5 +176,29 @@ mod tests {
         yuv.crop = [2, 4, 12, 2];
         assert!(small(&yuv, 12, PictureColor::default(), None).is_some());
         assert!(small(&yuv, 3, PictureColor::default(), None).is_none());
+    }
+
+    /// Of a screen that was recorded as green, blue and red: red is red.
+    #[test]
+    fn three_colours_are_shown_as_they_are() {
+        let yuv = Yuv {
+            width: 16,
+            height: 16,
+            crop: [0, 0, 16, 16],
+            depth: 8,
+            chroma_depth: 8,
+            planes: [vec![0; 256], vec![0; 64], vec![255; 64]],
+            stride: [16, 8, 8],
+            color: ColorSignal::default(),
+        };
+        let color = PictureColor {
+            rgb: true,
+            color_range: crate::ColorRange::Full,
+            ..PictureColor::default()
+        };
+        let f = small(&yuv, 8, color, None).unwrap();
+        assert!(f.y_plane.iter().all(|v| *v == 54), "{:?}", f.y_plane);
+        let pairs = f.uv_plane.as_chunks::<2>().0;
+        assert!(pairs.iter().all(|pair| *pair == [99, 255]), "{pairs:?}");
     }
 }

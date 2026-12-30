@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::bands::{Frame, Sample};
+use super::below_seek_floor;
 use super::grain::Grain;
 use super::noise::{Noise, Work};
-use super::{below_seek_floor, interleave_row_8, make_frame, Packed};
+use super::pack::{interleave_row_8, make_frame, FromRgb, Packed};
 use crate::bitstream::PictureColor;
 use crate::{PixelFormat, VideoFrame};
 
@@ -105,6 +106,37 @@ impl Packing {
     /// Some lines of what is shown of it, from an even one on, and the chroma that belongs to them.
     fn lines<'a, S: Sample>(
         &mut self,
+        kind: (usize, [u32; 2]),
+        these: std::ops::Range<usize>,
+        line: impl Fn(usize, usize) -> &'a [S],
+        looks: &Looks,
+    ) {
+        if !looks.color.rgb || kind != (3, [0; 2]) || looks.depth[0] != looks.depth[1] {
+            return self.put(kind, these, line, looks);
+        }
+        // Green, blue and red: some lines at a time, which are still at hand when they are packed.
+        let way = FromRgb::new(&looks.color, looks.depth[0]);
+        let (top, mut made) = (looks.crop[1], <[Vec<S>; 3]>::default());
+        for start in these.clone().step_by(32) {
+            let some = start..(start + 32).min(these.end);
+            let wide = line(0, top + start).len();
+            made.iter_mut()
+                .for_each(|made| made.resize(wide * 32, S::default()));
+            for (i, y) in some.clone().enumerate() {
+                let [green, blue, red] = [0, 1, 2].map(|c| &line(c, top + y)[..wide]);
+                let [luma, u, v] = made.each_mut().map(|made| &mut made[i * wide..][..wide]);
+                for x in 0..wide {
+                    let [a, b, c] = way.turn(green[x].get(), blue[x].get(), red[x].get());
+                    (luma[x], u[x], v[x]) = (S::of(a), S::of(b), S::of(c));
+                }
+            }
+            let line = |c: usize, y: usize| &made[c][(y - top - start) * wide..][..wide];
+            self.put(kind, some, line, looks);
+        }
+    }
+    /// The same of luma and chroma as they are.
+    fn put<'a, S: Sample>(
+        &mut self,
         (planes, halved): (usize, [u32; 2]),
         these: std::ops::Range<usize>,
         line: impl Fn(usize, usize) -> &'a [S],
@@ -137,21 +169,33 @@ impl Packing {
             (high + (1 << halved[1]) - 1) >> halved[1],
         );
         let line = |c: usize, y: usize| &line(c, top_c + y)[left_c..][..wide_c];
-        // Where chroma has all lines, two of them become one.
+        // Where chroma has all lines, two of them become one; and where it has all columns, half of them are left.
         let mut both = [vec![S::default(); wide_c], vec![S::default(); wide_c]];
+        let mut half = [0; 2].map(|_| vec![S::default(); wide_c.div_ceil(2)]);
         for (out, y) in pairs.zip(these) {
-            if halved[1] == 1 {
-                put_pairs(out, [line(1, y), line(2, y)], halved[0] == 1, up[1]);
-                continue;
-            }
-            let (one, two) = (2 * y, (2 * y + 1).min(high_c - 1));
-            for (c, mean) in both.iter_mut().enumerate() {
-                let two = line(c + 1, one).iter().zip(line(c + 1, two));
-                for (mean, (one, two)) in mean.iter_mut().zip(two) {
-                    *mean = one.mean(*two);
+            let mut lines = [0, 1].map(|c| {
+                if halved[1] == 1 {
+                    return line(c + 1, y);
                 }
+                line(c + 1, 2 * y)
+            });
+            if halved[1] == 0 {
+                let last = (2 * y + 1).min(high_c - 1);
+                for (c, mean) in both.iter_mut().enumerate() {
+                    let two = lines[c].iter().zip(line(c + 1, last));
+                    for (mean, (one, two)) in mean.iter_mut().zip(two) {
+                        *mean = one.mean(*two);
+                    }
+                }
+                lines = [&both[0], &both[1]];
             }
-            put_pairs(out, [&both[0], &both[1]], halved[0] == 1, up[1]);
+            if halved[0] == 0 {
+                half.iter_mut()
+                    .zip(lines)
+                    .for_each(|(half, line)| halve(half, line));
+                lines = [&half[0], &half[1]];
+            }
+            put_pairs(out, lines, up[1]);
         }
     }
     fn end<S: Sample>(self) -> Packed {
@@ -180,10 +224,9 @@ fn put_line<S: Sample>(out: &mut [u8], line: &[S], up: u32) {
         }
     }
 }
-/// Pairs of the two planes of chroma. Where these have as many columns as luma, every other one of
-/// them, with half of its neighbours (as 4:2:0 lies: beside every other sample of luma).
-fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], halved: bool, up: u32) {
-    if halved && S::SMALL {
+/// Pairs of the two planes of chroma.
+fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], up: u32) {
+    if S::SMALL {
         // (Bytes already: the vector unit has a way of its own for them.)
         let mut lines = [[0u8; 256]; 2];
         for (out, (u, v)) in out.chunks_mut(512).zip(u.chunks(256).zip(v.chunks(256))) {
@@ -196,28 +239,32 @@ fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], halved: bool, up: u32
         }
         return;
     }
-    let mut put = |k: usize, u: i32, v: i32| {
-        if S::SMALL {
-            out[2 * k..2 * k + 2].copy_from_slice(&[u as u8, v as u8]);
-        } else {
-            let [a, b] = ((u as u16) << up).to_le_bytes();
-            let [c, d] = ((v as u16) << up).to_le_bytes();
-            out[4 * k..4 * k + 4].copy_from_slice(&[a, b, c, d]);
-        }
-    };
-    if halved {
-        for (k, (u, v)) in u.iter().zip(v).enumerate() {
-            put(k, u.get(), v.get());
-        }
-        return;
+    let pairs = out.as_chunks_mut::<2>().0.as_chunks_mut::<2>().0;
+    for ([one, two], (u, v)) in pairs.iter_mut().zip(u.iter().zip(v)) {
+        *one = ((u.get() as u16) << up).to_le_bytes();
+        *two = ((v.get() as u16) << up).to_le_bytes();
     }
-    let of = |line: &[S], k: usize| {
-        let before = line[(2 * k).saturating_sub(1)].get();
-        let after = line[(2 * k + 1).min(line.len() - 1)].get();
-        (before + 2 * line[2 * k].get() + after + 2) >> 2
+}
+/// Every other sample of a line, with half of its neighbours: as 4:2:0 lies, beside every other sample of luma.
+fn halve<S: Sample>(out: &mut [S], line: &[S]) {
+    let of =
+        |before: S, own: S, after: S| S::of((before.get() + 2 * own.get() + after.get() + 2) >> 2);
+    let Some((first, rest)) = line.split_first() else {
+        return;
     };
-    for k in 0..u.len().div_ceil(2) {
-        put(k, of(u, k), of(v, k));
+    if let Some(out) = out.first_mut() {
+        *out = of(*first, *first, *rest.first().unwrap_or(first));
+    }
+    // (Each pair is the one before a sample, and that.)
+    let pairs = rest.as_chunks::<2>().0;
+    let (Some(out), Some(next)) = (out.get_mut(1..), pairs.get(1..)) else {
+        return;
+    };
+    for (out, ([before, own], [after, _])) in out.iter_mut().zip(pairs.iter().zip(next)) {
+        *out = of(*before, *own, *after);
+    }
+    if let (Some(out), Some([before, own])) = (out.get_mut(pairs.len() - 1), pairs.last()) {
+        *out = of(*before, *own, *rest.get(2 * pairs.len()).unwrap_or(own));
     }
 }
 
@@ -341,21 +388,15 @@ pub(super) fn ahead(fps: f64, threads: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{pack as pack_planar, Chroma, Planar};
     use super::*;
     use crate::robust::Rng;
     use crate::swdec::bands::{Shape, Shelf};
 
-    /// Whatever the format, a picture is packed as one of a library is.
+    /// Whatever the chroma, a picture is packed as its definition says, also into planes that held another one.
     #[test]
-    fn a_picture_is_packed_as_ever() {
+    fn a_picture_is_packed_as_it_should() {
         fn check<S: Sample>(rng: &mut Rng, depth: u32) {
-            for (chroma, planes, halved) in [
-                (Chroma::Mono, 1, [1, 1]),
-                (Chroma::I420, 3, [1, 1]),
-                (Chroma::I422, 3, [1, 0]),
-                (Chroma::I444, 3, [0, 0]),
-            ] {
+            for (planes, halved) in [(1, [1, 1]), (3, [1, 1]), (3, [1, 0]), (3, [0, 0])] {
                 let (wide, high) = (38, 22);
                 let shape = Shape {
                     wide,
@@ -367,27 +408,13 @@ mod tests {
                 };
                 let shelf: Arc<Shelf<S>> = Arc::default();
                 let frame = Frame::<S, ()>::new(shape, 1, 0, &shelf);
-                let mut bytes: [Vec<u8>; 3] = Default::default();
                 for i in 0..shape.bands() {
                     let mut band = shelf.take(shape);
-                    for (c, plane) in band.iter_mut().enumerate() {
-                        for v in plane.iter_mut() {
-                            *v = S::of(rng.below(1 << depth) as i32);
-                            let two = (v.get() as u16).to_le_bytes();
-                            bytes[c].extend(&two[..if S::SMALL { 1 } else { 2 }]);
-                        }
+                    for v in band.iter_mut().flatten() {
+                        *v = S::of(rng.below(1 << depth) as i32);
                     }
                     frame.give(i, band);
                 }
-                let each = if S::SMALL { 1 } else { 2 };
-                let planar = Planar {
-                    width: wide,
-                    height: high,
-                    bit_depth: depth,
-                    chroma,
-                    planes: [&bytes[0], &bytes[1], &bytes[2]],
-                    strides: [0, 1, 2].map(|c| shape.wide(c) * each),
-                };
                 let looks = Looks {
                     color: PictureColor::default(),
                     crop: [0, 0, wide, high],
@@ -396,17 +423,142 @@ mod tests {
                     noise: None,
                     levels: None,
                 };
-                assert_eq!(
-                    frame.pack(&looks),
-                    pack_planar(&planar),
-                    "{chroma:?} {depth}"
-                );
+                let of = |c: usize, x: usize, y: usize| frame.line(c, y)[x].get();
+                // Chroma lies beside every other sample of luma, and between two lines of it.
+                let lines = |c: usize, x: usize, y: usize| match halved[1] {
+                    1 => of(c, x, y),
+                    _ => (of(c, x, 2 * y) + of(c, x, 2 * y + 1) + 1) >> 1,
+                };
+                let chroma = |c: usize, x: usize, y: usize| match (planes, halved[0]) {
+                    (1, _) => 1 << (depth - 1),
+                    (_, 1) => lines(c, x, y),
+                    _ => {
+                        let beside = [(2 * x).max(1) - 1, 2 * x, (2 * x + 1).min(wide - 1)];
+                        let [a, b, d] = beside.map(|x| lines(c, x, y));
+                        (a + 2 * b + d + 2) >> 2
+                    }
+                };
+                let bytes = |v: i32| match S::SMALL {
+                    true => vec![v as u8],
+                    false => ((v as u16) << (16 - depth)).to_le_bytes().to_vec(),
+                };
+                let places = |wide: usize, high: usize| {
+                    (0..high).flat_map(move |y| (0..wide).map(move |x| (x, y)))
+                };
+                let luma: Vec<u8> = places(wide, high)
+                    .flat_map(|(x, y)| bytes(of(0, x, y)))
+                    .collect();
+                let pairs: Vec<u8> = places(wide / 2, high / 2)
+                    .flat_map(|(x, y)| [bytes(chroma(1, x, y)), bytes(chroma(2, x, y))])
+                    .flatten()
+                    .collect();
+                for _ in 0..3 {
+                    let mut packed = frame.pack(&looks);
+                    assert!(packed.y_plane == luma, "{planes} {halved:?} {depth}");
+                    assert!(packed.uv_plane == pairs, "{planes} {halved:?} {depth}");
+                    // (Its planes go back to where the next ones come from.)
+                    packed.y_plane.fill(0xee);
+                    packed.uv_plane.fill(0xee);
+                }
             }
         }
         let mut rng = Rng(11);
         check::<u8>(&mut rng, 8);
         for depth in [10, 12] {
             check::<u16>(&mut rng, depth);
+        }
+    }
+
+    /// Green, blue and red come to the luma and chroma that a screen turns back into them.
+    #[test]
+    fn a_screen_that_was_recorded_has_its_own_colours() {
+        use crate::{ColorRange, ColorSpace};
+        fn check<S: Sample>(depth: u32, color: PictureColor) {
+            let shape = Shape {
+                wide: 70,
+                high: 66,
+                planes: 3,
+                halved: [0, 0],
+                band: 3,
+                room: 0,
+            };
+            // Tones of one colour in each square of 10, so that chroma can be told at its middle.
+            let tone = |c: usize, x: usize, y: usize| {
+                let most = match color.color_range {
+                    ColorRange::Full => 255,
+                    ColorRange::Limited => 235,
+                };
+                let least = 255 - most;
+                let v = (x / 10 * 97 + y / 10 * 41 + c * 83) % 256;
+                (v.clamp(least, most) as i32) << (depth - 8)
+            };
+            let shelf: Arc<Shelf<S>> = Arc::default();
+            let frame = Frame::<S, ()>::new(shape, 1, 0, &shelf);
+            for i in 0..shape.bands() {
+                let mut band = shelf.take(shape);
+                for (c, plane) in band.iter_mut().enumerate() {
+                    for (at, v) in plane.iter_mut().enumerate() {
+                        *v = S::of(tone(c, at % 70, i * 8 + at / 70));
+                    }
+                }
+                frame.give(i, band);
+            }
+            let looks = Looks {
+                color,
+                crop: [10, 10, 60, 56],
+                depth: [depth; 2],
+                grain: None,
+                noise: None,
+                levels: None,
+            };
+            let packed = frame.pack(&looks);
+            let at = |plane: &[u8], i: usize| match S::SMALL {
+                true => f64::from(plane[i]),
+                false => {
+                    let two = [plane[2 * i], plane[2 * i + 1]];
+                    f64::from(u16::from_le_bytes(two) >> (16 - depth))
+                }
+            };
+            let (red, blue) = match color.color_space {
+                ColorSpace::Bt601 => (0.299, 0.114),
+                _ => (0.2126, 0.0722),
+            };
+            let unit = f64::from(1 << (depth - 8));
+            // From 0 to 1, and from -1/2 to 1/2.
+            let [luma, chroma] = match color.color_range {
+                ColorRange::Full => [
+                    (0.0, 256.0 * unit - 1.0),
+                    (128.0 * unit, 256.0 * unit - 1.0),
+                ],
+                ColorRange::Limited => [(16.0 * unit, 219.0 * unit), (128.0 * unit, 224.0 * unit)],
+            };
+            for (x, y) in (0..6).flat_map(|x| (0..5).map(move |y| (x * 10 + 4, y * 10 + 4))) {
+                let y_ = (at(&packed.y_plane, y * 60 + x) - luma.0) / luma.1;
+                let pair = y / 2 * 60 + x;
+                let u = (at(&packed.uv_plane, pair) - chroma.0) / chroma.1;
+                let v = (at(&packed.uv_plane, pair + 1) - chroma.0) / chroma.1;
+                let r = y_ + 2.0 * (1.0 - red) * v;
+                let b = y_ + 2.0 * (1.0 - blue) * u;
+                let g = (y_ - red * r - blue * b) / (1.0 - red - blue);
+                for (c, got) in [g, b, r].into_iter().enumerate() {
+                    let want = (f64::from(tone(c, x + 10, y + 10)) - luma.0) / luma.1;
+                    let off = (got - want).abs() * luma.1;
+                    assert!(off < 2.0, "{depth} {x} {y} {c}: {got} for {want}");
+                }
+            }
+        }
+        for (color_space, color_range) in [
+            (ColorSpace::Bt709, ColorRange::Full),
+            (ColorSpace::Bt601, ColorRange::Limited),
+        ] {
+            let color = PictureColor {
+                color_space,
+                color_range,
+                rgb: true,
+                ..PictureColor::default()
+            };
+            check::<u8>(8, color);
+            check::<u16>(10, color);
         }
     }
 }

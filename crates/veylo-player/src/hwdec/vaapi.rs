@@ -18,8 +18,8 @@ use super::ffi::{self, *};
 use super::readback::{Picture, Reader};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::h264::{
-    recovery_frame_cnt, ParsedNal, Pps, SliceHeader, Sps, NAL_END_SEQUENCE, NAL_END_STREAM,
-    NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
+    beyond_chips, recovery_frame_cnt, ParsedNal, Pps, SliceHeader, Sps, NAL_END_SEQUENCE,
+    NAL_END_STREAM, NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_IDR, NAL_SPS,
 };
 use crate::bitstream::h264_dpb::{CurrentPicture, Dpb, DpbPicture, Reference, NON_EXISTING};
 use crate::bitstream::{self, packet_nals, ColorSignal, PictureColor, StreamLight, TrackUnits};
@@ -791,6 +791,9 @@ impl VaapiH264Decoder {
             })?
             .clone();
         let pps = Arc::new(Pps::parse(raw, &sps)?);
+        if beyond_chips(&sps, &pps) {
+            return Err(super::beyond_chips());
+        }
         self.pps_cache.insert(pps_id, Arc::clone(&pps));
         Ok((sps, pps))
     }
@@ -943,6 +946,7 @@ impl VaapiH264Decoder {
         let (first_mb, pps_id) = SliceHeader::peek_pps_id(&nal.rbsp)?;
         let (sps, pps) = match self.lookup_pps(pps_id) {
             Ok(v) => v,
+            Err(e @ PlayerError::UnsupportedCodec(_)) => return Err(e),
             Err(e) => {
                 log::warn!("dropping slice: {e}");
                 return Ok(());
@@ -1559,7 +1563,7 @@ impl VaapiH264Decoder {
                         log::warn!("dropping corrupt slice: {e}");
                     }
                 }
-                NAL_SLICE_DPA..=4 => log::warn!("data-partitioned slices are not supported"),
+                NAL_SLICE_DPA => return Err(super::beyond_chips()),
                 NAL_SEI => self.handle_sei(raw),
                 NAL_END_SEQUENCE | NAL_END_STREAM => self.finish_picture(&mut frames)?,
                 _ => {}

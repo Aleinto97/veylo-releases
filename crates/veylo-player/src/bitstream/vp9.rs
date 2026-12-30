@@ -168,6 +168,7 @@ impl Vp9ColorConfig {
         ColorSignal {
             color_space: self.signalled_matrix(),
             color_range: Some(self.color_range()),
+            rgb: self.color_space == Vp9ColorSpace::Rgb,
             ..Default::default()
         }
     }

@@ -36,11 +36,13 @@ pub mod d3d11_windows;
 /// Direct-to-display output (MediaCodec into the display's window): policy
 /// and bookkeeping, no FFI (tested on every host).
 pub mod direct_output;
+/// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
+#[cfg(any(target_os = "macos", test))]
+mod field_pairs;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
 #[cfg(windows)]
 pub mod mf;
-/// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
 #[cfg(target_os = "macos")]
 pub mod pixel_buffer_macos;
 /// LG televisions (webOS): the system's own pipeline decodes and shows the picture.
@@ -235,6 +237,10 @@ pub fn check_dolby_vision(track: &VideoTrackInfo) -> Result<()> {
     Ok(())
 }
 
+fn beyond_chips() -> PlayerError {
+    PlayerError::UnsupportedCodec("H.264 of a kind no graphics chip has".into())
+}
+
 #[cfg(target_os = "linux")]
 /// What the VA-API driver on this machine offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,9 +285,27 @@ pub fn probe_vaapi_dmabuf_with(
 /// [`crate::ColorSpace::DolbyVisionIpt`] / PQ / full range, for the
 /// renderer's IPT-PQ-c2 → BT.2020 path; profiles 7 and 8 decode their
 /// HDR10 / SDR / HLG base layer normally. Profile 5 on any other codec is
-/// refused with [`PlayerError::UnsupportedCodec`] before any backend work.
+/// refused with [`PlayerError::UnsupportedCodec`] before any backend work, and
+/// so are H.264 of a kind no chip has and pictures of green, blue and red,
+/// which a chip that takes them would hand on for luma and chroma.
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     check_dolby_vision(track)?;
+    if track.codec == VideoCodec::H264 {
+        use crate::bitstream::h264;
+        let units = crate::bitstream::TrackUnits::of(track).unwrap_or_default();
+        if h264::any_parameters(&units.nals, h264::beyond_chips) {
+            return Err(beyond_chips());
+        }
+        #[cfg(target_os = "macos")]
+        if h264::any_parameters(&units.nals, h264::weighs_fields_by_nearness) {
+            let what = "interlaced H.264 that Apple's decoder weighs wrongly";
+            return Err(PlayerError::UnsupportedCodec(what.into()));
+        }
+    }
+    if crate::bitstream::ColorSignal::of_track(track).rgb {
+        let what = "pictures of green, blue and red are for our own decoders";
+        return Err(PlayerError::UnsupportedCodec(what.into()));
+    }
     #[cfg(feature = "webos")]
     if let Some(dec) = starfish::create_video_decoder(track).map_or_else(
         // Off a television (the interface run on a computer) VA-API goes on.
@@ -372,6 +396,27 @@ mod portable_tests {
             }
             assert!(check_dolby_vision(&track(codec.clone(), Some(8))).is_ok());
             assert!(check_dolby_vision(&track(codec, None)).is_ok());
+        }
+    }
+
+    /// What drivers would take and show as garbage never gets to one.
+    #[test]
+    fn what_no_chip_has_is_not_offered_to_one() {
+        let clips = [
+            &include_bytes!("../swdec/h264/clips/groups.mkv")[..],
+            &include_bytes!("../swdec/h264/clips/plain.mkv")[..],
+            &include_bytes!("../swdec/h264/clips/switch.mkv")[..],
+        ];
+        for clip in clips {
+            let film = crate::demux::open_reader(Box::new(std::io::Cursor::new(clip))).unwrap();
+            let track = film.info().video.clone().unwrap();
+            match create_video_decoder(&track) {
+                Err(PlayerError::UnsupportedCodec(why)) => {
+                    assert!(why.contains("no graphics chip"), "{why}");
+                }
+                Err(other) => panic!("{other}"),
+                Ok(decoder) => panic!("{} took it", decoder.name()),
+            }
         }
     }
 

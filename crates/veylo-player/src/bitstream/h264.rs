@@ -10,7 +10,11 @@ fn err(msg: impl Into<String>) -> PlayerError {
 }
 
 pub const NAL_SLICE: u8 = 1;
+/// The three parts of a slice whose coefficients come apart from the rest: all but these, those of intra
+/// macroblocks, and those of the others.
 pub const NAL_SLICE_DPA: u8 = 2;
+pub const NAL_SLICE_DPB: u8 = 3;
+pub const NAL_SLICE_DPC: u8 = 4;
 pub const NAL_SLICE_IDR: u8 = 5;
 pub const NAL_SEI: u8 = 6;
 pub const NAL_SPS: u8 = 7;
@@ -329,6 +333,17 @@ pub fn recovery_frame_cnt(ebsp: &[u8]) -> Option<u32> {
         }
         rest = rest.get(size..)?;
     }
+}
+
+/// Which build of x264 wrote a stream, as it says in a message (a unit of SEI) with the first picture.
+pub fn x264_build(unit: &[u8]) -> Option<u32> {
+    const WORDS: &[u8] = b"x264 - core ";
+    let at = unit.windows(WORDS.len()).position(|w| w == WORDS)?;
+    let digits = unit[at + WORDS.len()..].iter().take(6);
+    let digits = digits.take_while(|b| b.is_ascii_digit());
+    digits.fold(None, |v: Option<u32>, b| {
+        Some(v.unwrap_or(0) * 10 + u32::from(b - b'0'))
+    })
 }
 
 /// Sequence parameter set (7.3.2.1.1).
@@ -654,6 +669,8 @@ impl Sps {
             chroma_location: (self.vui.as_ref())
                 .and_then(|v| v.chroma_sample_loc_type)
                 .map(crate::ChromaLocation::from_h273),
+            rgb: self.chroma_format_idc == 3
+                && (self.vui.as_ref()).is_some_and(|v| v.matrix_coefficients == 0),
             ..Default::default()
         }
     }
@@ -706,7 +723,7 @@ impl Sps {
 }
 
 /// Picture parameter set (7.3.2.2).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pps {
     pub pic_parameter_set_id: u32,
     pub seq_parameter_set_id: u32,
@@ -714,7 +731,11 @@ pub struct Pps {
     pub bottom_field_pic_order_in_frame_present_flag: bool,
     pub num_slice_groups_minus1: u32,
     pub slice_group_map_type: u32,
+    pub slice_group_change_direction_flag: bool,
     pub slice_group_change_rate_minus1: u32,
+    /// What the kinds 0, 2 and 6 of the map say: the lengths of runs less one, the corners of rectangles (upper
+    /// left and lower right by turns), or the group of each unit.
+    pub slice_groups: Vec<u32>,
     pub num_ref_idx_l0_default_active_minus1: u32,
     pub num_ref_idx_l1_default_active_minus1: u32,
     pub weighted_pred_flag: bool,
@@ -760,30 +781,32 @@ impl Pps {
             return Err(err("num_slice_groups_minus1 out of range"));
         }
         let mut slice_group_map_type = 0;
+        let mut slice_group_change_direction_flag = false;
         let mut slice_group_change_rate_minus1 = 0;
+        let mut slice_groups = Vec::new();
         if num_slice_groups_minus1 > 0 {
             slice_group_map_type = r.read_ue()?;
             match slice_group_map_type {
                 0 => {
                     for _ in 0..=num_slice_groups_minus1 {
-                        r.read_ue()?; // run_length_minus1
+                        slice_groups.push(r.read_ue()?); // run_length_minus1
                     }
                 }
                 2 => {
                     for _ in 0..num_slice_groups_minus1 {
-                        r.read_ue()?; // top_left
-                        r.read_ue()?; // bottom_right
+                        slice_groups.push(r.read_ue()?); // top_left
+                        slice_groups.push(r.read_ue()?); // bottom_right
                     }
                 }
                 3..=5 => {
-                    r.read_flag()?; // slice_group_change_direction_flag
+                    slice_group_change_direction_flag = r.read_flag()?;
                     slice_group_change_rate_minus1 = r.read_ue()?;
                 }
                 6 => {
                     let pic_size_in_map_units_minus1 = r.read_ue()?;
                     let bits = 32 - num_slice_groups_minus1.leading_zeros(); // Ceil(Log2(n + 1))
                     for _ in 0..=pic_size_in_map_units_minus1 {
-                        r.read_bits(bits)?;
+                        slice_groups.push(r.read_bits(bits)?); // slice_group_id
                     }
                 }
                 1 => {}
@@ -828,7 +851,9 @@ impl Pps {
             bottom_field_pic_order_in_frame_present_flag,
             num_slice_groups_minus1,
             slice_group_map_type,
+            slice_group_change_direction_flag,
             slice_group_change_rate_minus1,
+            slice_groups,
             num_ref_idx_l0_default_active_minus1,
             num_ref_idx_l1_default_active_minus1,
             weighted_pred_flag,
@@ -845,6 +870,41 @@ impl Pps {
             second_chroma_qp_index_offset,
         })
     }
+}
+
+/// Whether a stream may use what no graphics chip has, though its driver may say nothing of it and show
+/// garbage: macroblocks without a transform (nothing of the film is lost then), macroblocks dealt out to slice
+/// groups, or what only the Extended profile has.
+pub fn beyond_chips(sps: &Sps, pps: &Pps) -> bool {
+    // (Some of that profile say that they are of the Main one too.)
+    let extended = sps.profile_idc == 88 && !sps.constraint_set_flag(1);
+    sps.qpprime_y_zero_transform_bypass_flag || pps.num_slice_groups_minus1 > 0 || extended
+}
+/// Whether a stream may have pictures whose macroblocks are of frames and of fields by turns, and mixes two others as
+/// near as each is. Apple's decoder reckons the weights of those of fields as if they were of frames, and what is made
+/// from such a picture is off as well.
+// (Asked on a Mac alone.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn weighs_fields_by_nearness(sps: &Sps, pps: &Pps) -> bool {
+    let pairs = sps.mb_adaptive_frame_field_flag && !sps.frame_mbs_only_flag;
+    pairs && pps.weighted_bipred_idc == 2
+}
+/// Whether any parameter sets among the units a container has of a stream are so.
+pub fn any_parameters(units: &[Vec<u8>], so: fn(&Sps, &Pps) -> bool) -> bool {
+    let of = |kind: u8| {
+        let parsed = units.iter().filter_map(|unit| ParsedNal::new(unit).ok());
+        parsed.filter(move |unit| unit.header.nal_unit_type == kind)
+    };
+    let sequences = of(NAL_SPS).filter_map(|unit| Sps::parse(&unit.rbsp).ok());
+    let sequences: Vec<Sps> = sequences.collect();
+    let mut both = of(NAL_PPS).flat_map(|unit| {
+        let pictures = sequences.iter().filter_map(move |sps| {
+            let pps = Pps::parse(&unit.rbsp, sps).ok()?;
+            Some((sps, pps))
+        });
+        pictures.collect::<Vec<_>>()
+    });
+    both.any(|(sps, pps)| so(sps, &pps))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1000,7 +1060,7 @@ impl SliceHeader {
         sps: &Sps,
         pps: &Pps,
     ) -> Result<Self> {
-        if !matches!(nal_unit_type, NAL_SLICE | NAL_SLICE_IDR) {
+        if !matches!(nal_unit_type, NAL_SLICE | NAL_SLICE_DPA | NAL_SLICE_IDR) {
             return Err(err(format!(
                 "NAL type {nal_unit_type} is not a coded slice"
             )));
@@ -1416,6 +1476,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn x264_says_which_build_it_is() {
+        let said =
+            |words: &str| x264_build(&[&[6, 5, 90][..], &[7; 16], words.as_bytes()].concat());
+        assert_eq!(said("x264 - core 68 r1179 96e2229 - H.264"), Some(68));
+        assert_eq!(said("x264 - core 164"), Some(164));
+        assert_eq!(said("x264 - core "), None);
+        assert_eq!(said("x265 (build 199)"), None);
+    }
+
+    #[test]
     fn parses_x264_high_sps_and_pps() {
         // libx264 1280x720 High@3.1 parameter sets (NAL header stripped).
         let sps_rbsp = super::super::rbsp_from_ebsp(&hex(
@@ -1492,6 +1562,12 @@ pub(crate) mod tests {
         let sig = sps.color_signal();
         assert_eq!(sig.color_space, Some(ColorSpace::Bt2020));
         assert_eq!(sig.sar, Some((64, 45)));
+        // Matrix 0: green, blue and red, which only planes of one size can be.
+        let mut rgb = sps.clone();
+        rgb.vui.as_mut().unwrap().matrix_coefficients = 0;
+        assert!(!rgb.color_signal().rgb);
+        rgb.chroma_format_idc = 3;
+        assert!(rgb.color_signal().rgb && !sig.rgb);
 
         let sps = Sps::parse(&write(2, false)).unwrap();
         assert_eq!(sps.sar(), Some((12, 11)));
@@ -1501,6 +1577,48 @@ pub(crate) mod tests {
         let sps = Sps::parse(&baseline_sps(0)).unwrap();
         assert_eq!(sps.color_signal(), ColorSignal::default());
         assert_eq!(sps.guess_color_space(), ColorSpace::Bt601);
+    }
+
+    #[test]
+    fn what_no_chip_has_is_known_before_one_is_asked() {
+        let unit = |head: u8, rbsp: &[u8]| {
+            let mut unit = vec![head];
+            super::super::ebsp_from_rbsp(rbsp, &mut unit);
+            unit
+        };
+        let pps = |groups: u32| {
+            let mut w = BitWriter::new();
+            w.ue(0).ue(0).f(false).f(false).ue(groups);
+            if groups > 0 {
+                w.ue(1);
+            }
+            w.ue(0).ue(0).f(false).u(2, 0).se(0).se(0).se(0);
+            unit(0x68, &w.f(true).f(false).f(false).trailing())
+        };
+        let mut sps = baseline_sps(0);
+        let with = |sps: &[u8], pps: Vec<u8>| any_parameters(&[unit(0x67, sps), pps], beyond_chips);
+        assert!(!with(&sps, pps(0)));
+        assert!(with(&sps, pps(1)), "slice groups");
+        // The Extended profile, and one of its streams that is of the Main one too.
+        (sps[0], sps[1]) = (88, 0x20);
+        assert!(with(&sps, pps(0)));
+        sps[1] |= 0x40;
+        assert!(!with(&sps, pps(0)));
+        assert!(!any_parameters(&[], beyond_chips));
+        // A film without loss.
+        let mut sps = Sps::parse(&baseline_sps(0)).unwrap();
+        assert!(!beyond_chips(&sps, &Pps::default()));
+        sps.qpprime_y_zero_transform_bypass_flag = true;
+        assert!(beyond_chips(&sps, &Pps::default()));
+        // Pairs of macroblocks, and pictures mixed as near as each is.
+        let near = Pps {
+            weighted_bipred_idc: 2,
+            ..Pps::default()
+        };
+        assert!(!weighs_fields_by_nearness(&sps, &near));
+        (sps.frame_mbs_only_flag, sps.mb_adaptive_frame_field_flag) = (false, true);
+        assert!(weighs_fields_by_nearness(&sps, &near));
+        assert!(!weighs_fields_by_nearness(&sps, &Pps::default()));
     }
 
     #[test]

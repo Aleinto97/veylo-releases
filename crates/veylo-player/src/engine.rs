@@ -1402,9 +1402,8 @@ impl PlayerEngine {
 }
 
 /// Opens a decoder for `track`: the OS's hardware decoder first when
-/// `prefer_hwdec`, else a software one; whichever it is, the other kind when
-/// it cannot open (most systems bring no software decoder at all). Also says
-/// whether the decoder is the hardware one.
+/// `prefer_hwdec`, else ours on the processor; whichever it is, the other kind
+/// when it cannot open. Also says whether the decoder is the hardware one.
 fn open_video(track: &VideoTrackInfo, prefer_hwdec: bool) -> Result<(Box<dyn VideoDecoder>, bool)> {
     let hopeless = software_decode_hopeless(crate::decoders::WEAK_PROCESSOR, track);
     if !prefer_hwdec && !hopeless {
@@ -11863,27 +11862,14 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
 
     #[test]
     fn prefer_hwdec_false_opens_the_software_decoder() {
-        let available = crate::swdec::probe_software();
-        for (codec, label) in [
-            (VideoCodec::H264, "h264"),
-            (VideoCodec::Hevc, "hevc"),
-            (VideoCodec::Vp9, "vp9"),
-            (VideoCodec::Av1, "av1"),
+        for codec in [
+            VideoCodec::H264,
+            VideoCodec::Hevc,
+            VideoCodec::Vp9,
+            VideoCodec::Av1,
         ] {
-            match open_video(&track(codec), false) {
-                // (Windows and macOS have one of their own behind it.)
-                Ok((dec, true)) => {
-                    assert!(!available.contains(&label), "{label}: {}", dec.name());
-                }
-                Ok((dec, false)) => {
-                    // (macOS's own says so at the end.)
-                    let name = dec.name();
-                    let ours = name.starts_with("sw-") || name.ends_with("(software)");
-                    assert!(ours, "{name}");
-                    assert!(available.contains(&label));
-                }
-                Err(e) => assert!(!available.contains(&label), "{label}: {e}"),
-            }
+            let (dec, hardware) = open_video(&track(codec), false).expect("ours is everywhere");
+            assert!(!hardware && dec.name().starts_with("sw-"), "{}", dec.name());
         }
         // Neither path decodes an unknown codec; the error names both.
         let unknown = track(VideoCodec::Unknown("mpeg1".into()));

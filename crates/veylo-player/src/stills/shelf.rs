@@ -887,6 +887,8 @@ mod tests {
         for (name, video) in [
             ("steps.mkv", &["-c:v", "libx264"][..]),
             ("steps.mp4", &["-c:v", "libx264", "-bf", "2"]),
+            ("steps-422.mkv", &["-c:v", "libx264", "-pix_fmt", "yuv422p"]),
+            ("steps-444.mkv", &["-c:v", "libx264", "-pix_fmt", "yuv444p"]),
             (
                 "steps-hevc.mkv",
                 &[
@@ -1300,11 +1302,12 @@ mod tests {
 
     #[test]
     fn what_cannot_be_made_is_said() {
-        let Some(path) = steps("steps-444.mkv", &["-c:v", "libx264", "-pix_fmt", "yuv444p"]) else {
+        let Some(path) = steps("steps-unknown.mkv", &["-c:v", "libx264"]) else {
             return;
         };
         let demuxer = crate::demux::open_file(&path).unwrap();
-        let track = demuxer.info().video.clone().unwrap();
+        let mut track = demuxer.info().video.clone().unwrap();
+        track.codec = crate::VideoCodec::Unknown("prores".into());
         let keys = demuxer.key_index().unwrap();
         assert!(StillSource::new(&track, keys, None, Some(path)).is_none());
     }

@@ -1,9 +1,10 @@
 //! Where the parts of an inter macroblock come from (8.4.1), and the samples taken from there.
 
-use super::super::bands::Sample;
+use super::super::rows::RowsMut;
 use super::bits::{Damaged, Done};
-use super::frame::{field_of, side, Motion, Rows, NOBODY};
-use super::inter::{chroma, luma, mix, weigh, Room, Weight};
+use super::filter::Samples;
+use super::frame::{field_of, Motion, Rows, NOBODY};
+use super::inter::{chroma, luma, mix, weigh, Room, To, Weight};
 use super::slice::{numbered, Lists, Reference, Slice, PLACES};
 use crate::bitstream::h264_dpb::Part;
 
@@ -50,6 +51,22 @@ const TURN: [u8; 16] = {
     turn
 };
 
+/// The blocks of a part get one value: of `wide` (1, 2 or 4) by so many, from `first` on, the rows `apart`.
+#[inline(always)]
+pub(super) fn fill<T: Copy>(
+    blocks: &mut [T],
+    (first, apart): (usize, usize),
+    (wide, high): (usize, usize),
+    v: T,
+) {
+    let blocks = &mut blocks[first..];
+    match wide {
+        4 => RowsMut::<T, 4>::new(blocks, apart, high).for_each(|row| *row = [v; 4]),
+        2 => RowsMut::<T, 2>::new(blocks, apart, high).for_each(|row| *row = [v; 2]),
+        _ => RowsMut::<T, 1>::new(blocks, apart, high).for_each(|row| *row = [v; 1]),
+    }
+}
+
 /// The cells of all of these, and of three more: what lies to the left of the line above each row of
 /// blocks but the first, where that is another block than the one beside the row above (next to a
 /// pair of the other kind).
@@ -92,12 +109,18 @@ impl Near {
         [0, 1].map(|i| u16::from(told[at - 1][i]) + u16::from(told[at - WIDE][i]))
     }
     pub fn set_entry(&mut self, list: usize, (bx, by, wide, high): Blocks, entry: i8, later: bool) {
-        for y in by..by + high {
-            self.refs[list][cell(bx, y)..][..wide].fill(entry);
-            self.later[list][cell(bx, y)..][..wide].fill(later);
-            // (Until it says otherwise.)
-            self.told[list][cell(bx, y)..][..wide].fill([0; 2]);
-            self.far[list][cell(bx, y)..][..wide].fill([0; 2]);
+        let (at, size) = ((cell(bx, by), WIDE), (wide, high));
+        if size == (4, 4) {
+            // (No other part of the macroblock will look at this one.)
+            self.refs[list][cell(0, 0)] = entry;
+            return;
+        }
+        fill(&mut self.refs[list], at, size, entry);
+        fill(&mut self.later[list], at, size, later);
+        // (Others will say how far they are.)
+        if entry < 0 {
+            fill(&mut self.told[list], at, size, [0; 2]);
+            fill(&mut self.far[list], at, size, [0; 2]);
         }
     }
     pub fn set_far(
@@ -107,9 +130,10 @@ impl Near {
         far: [i16; 2],
         told: [u8; 2],
     ) {
-        for y in by..by + high {
-            self.far[list][cell(bx, y)..][..wide].fill(far);
-            self.told[list][cell(bx, y)..][..wide].fill(told);
+        let (at, size) = ((cell(bx, by), WIDE), (wide, high));
+        if size != (4, 4) {
+            fill(&mut self.far[list], at, size, far);
+            fill(&mut self.told[list], at, size, told);
         }
     }
 
@@ -233,26 +257,34 @@ impl<'r> Model<'r> {
         };
         (self.motion[quarter / 2], block)
     }
+    /// That block hardly moves, against the first picture of its list.
+    fn rests(&self, quarter: usize, block: usize, inference: bool) -> bool {
+        let (other, block) = self.of(quarter, block, inference);
+        let at = block / 8 * 2 + block % 4 / 2;
+        let of = usize::from(other.refs[0][at] < 0);
+        let far = other.far[of][block];
+        other.refs[of][at] == 0 && far.iter().all(|v| (-1..=1).contains(v))
+    }
 }
 
-impl<S: Sample> Slice<'_, '_, S> {
+impl<S: Samples, const FILM: bool> Slice<'_, '_, S, FILM> {
     /// Looks at the macroblocks around the one at hand.
     pub fn find_near(&mut self) {
-        // Which of its cells the blocks of a neighbour are.
-        const LEFT: [(usize, usize); 4] = [(3, 6), (7, 12), (11, 18), (15, 24)];
-        const UP: [(usize, usize); 4] = [(12, 1), (13, 2), (14, 3), (15, 4)];
         let around = self.around;
+        let row = |theirs: usize| theirs * 4 + 3;
         if around.other_kind.is_none() {
-            self.look(around.left, around.beside[0].0, &LEFT);
+            // Which of its cells the blocks of a neighbour are.
+            let blocks = [(3, 6), (7, 12), (11, 18), (15, 24)];
+            self.look(around.left, around.beside[0].0, &blocks);
         } else {
-            for (row, (at, theirs)) in around.beside.into_iter().enumerate() {
-                self.look(true, at, &[(theirs * 4 + 3, LEFT[row].1)]);
+            for (cell, (at, theirs)) in [6, 12, 18, 24].into_iter().zip(around.beside) {
+                self.look(true, at, &[(row(theirs), cell)]);
             }
         }
-        self.look(around.up, around.above, &UP);
+        self.look_up(around.up, around.above);
         self.look(around.up_right, around.across, &[(12, 5)]);
-        let (at, row) = around.corner;
-        self.look(around.up_left, at, &[(row * 4 + 3, 0)]);
+        let (at, theirs) = around.corner;
+        self.look(around.up_left, at, &[(row(theirs), 0)]);
         self.near.aside = around.other_kind.is_some();
         if let Some(upper) = around.other_kind {
             let columns = self.maker.size.columns;
@@ -271,15 +303,16 @@ impl<S: Sample> Slice<'_, '_, S> {
     }
     /// Puts blocks of a macroblock into their cells.
     #[inline(always)]
-    fn look(&mut self, there: bool, at: usize, blocks: &[(usize, usize)]) {
+    fn look<const N: usize>(&mut self, there: bool, at: usize, blocks: &[(usize, usize); N]) {
         let lists = if self.is_b() { 2 } else { 1 };
-        let motion = if there {
-            self.maker.motion_of(at)
-        } else {
-            None
-        };
+        // (How far it was told to be only the arithmetic way asks for.)
+        let told = self.arithmetic();
         let near = &mut self.near;
-        let Some(motion) = motion else {
+        let found = match there {
+            true => self.maker.motion_of(at).zip(self.maker.mbs.get(at)),
+            false => None,
+        };
+        let Some((motion, mb)) = found else {
             for list in 0..lists {
                 for (_, cell) in blocks {
                     near.refs[list][*cell] = NOT_THERE;
@@ -290,19 +323,56 @@ impl<S: Sample> Slice<'_, '_, S> {
             }
             return;
         };
-        let mb = &self.maker.mbs[at];
         for list in 0..lists {
             for (block, cell) in blocks {
+                let block = block & 15;
                 let quarter = block / 8 * 2 + block % 4 / 2;
                 let entry = motion.refs[list][quarter];
                 near.refs[list][*cell] = entry;
-                near.far[list][*cell] = motion.far[list][*block];
-                near.told[list][*cell] = mb.told[list][*block];
-                near.later[list][*cell] = entry > 0 && mb.direct >> quarter & 1 == 0;
+                near.far[list][*cell] = motion.far[list][block];
+                if told {
+                    near.told[list][*cell] = mb.told[list][block];
+                    near.later[list][*cell] = entry > 0 && mb.direct >> quarter & 1 == 0;
+                }
             }
         }
         if mb.field != self.field {
             near.convert(self.field, lists, blocks);
+        }
+    }
+    /// The same for the lowest blocks of the one above.
+    #[inline(always)]
+    fn look_up(&mut self, there: bool, at: usize) {
+        /// The four cells above the macroblock's own.
+        fn above<T>(cells: &mut [T; CELLS]) -> &mut [T; 4] {
+            cells[1..].first_chunk_mut().expect("a row")
+        }
+        let lists = if self.is_b() { 2 } else { 1 };
+        let told = self.arithmetic();
+        let near = &mut self.near;
+        let found = match there {
+            true => self.maker.motion_of(at).zip(self.maker.mbs.get(at)),
+            false => None,
+        };
+        for list in 0..lists {
+            let (refs, far) = (above(&mut near.refs[list]), above(&mut near.far[list]));
+            let Some((motion, mb)) = found else {
+                (*refs, *far) = ([NOT_THERE; 4], [[0; 2]; 4]);
+                *above(&mut near.told[list]) = [[0; 2]; 4];
+                *above(&mut near.later[list]) = [false; 4];
+                continue;
+            };
+            let [.., a, b] = motion.refs[list];
+            *refs = [a, a, b, b];
+            *far = *motion.far[list].last_chunk().expect("a row");
+            if told {
+                *above(&mut near.told[list]) = *mb.told[list].last_chunk().expect("a row");
+                let (a, b) = (a > 0 && mb.direct & 4 == 0, b > 0 && mb.direct & 8 == 0);
+                *above(&mut near.later[list]) = [a, a, b, b];
+            }
+        }
+        if found.is_some_and(|(_, mb)| mb.field != self.field) {
+            near.convert(self.field, lists, &[(12, 1), (13, 2), (14, 3), (15, 4)]);
         }
     }
 
@@ -414,30 +484,42 @@ impl<S: Sample> Slice<'_, '_, S> {
         if still {
             entries = [0; 2];
         }
-        for quarter in (0..4).filter(|q| quarters >> q & 1 == 1) {
-            let (qx, qy) = (quarter % 2 * 2, quarter / 2 * 2);
-            for list in 0..2 {
-                self.near
-                    .set_entry(list, (qx, qy, 2, 2), entries[list], false);
-                self.moves.refs[list][quarter] = entries[list];
-                self.moves.pictures[list][quarter] = self.number(list, entries[list]);
+        let numbers = [0, 1].map(|list| self.number(list, entries[list]));
+        // Where that picture hardly moves, neither does this one, if it is made from the first one of a list.
+        let may_rest = !still && !long && entries.contains(&0) && far != [[0; 2]; 2];
+        let parts: &[Blocks] = match quarters {
+            15 if !may_rest => &[(0, 0, 4, 4)],
+            _ => &[(0, 0, 2, 2), (2, 0, 2, 2), (0, 2, 2, 2), (2, 2, 2, 2)],
+        };
+        for (quarter, part) in parts.iter().enumerate() {
+            if quarters >> quarter & 1 == 0 {
+                continue;
             }
-            for (px, py, ..) in Shape::Four.parts() {
-                let (bx, by) = (qx + px, qy + py);
-                let (other, block) = model.of(quarter, by * 4 + bx, self.maker.inference);
-                let at = block / 8 * 2 + block % 4 / 2;
-                let of = usize::from(other.refs[0][at] < 0);
-                // Where that picture hardly moves, neither does this one.
-                let resting = !long
-                    && other.refs[of][at] == 0
-                    && other.far[of][block].iter().all(|v| (-1..=1).contains(v));
+            for list in 0..2 {
+                self.near.set_entry(list, *part, entries[list], false);
+                let (at, size) = ((part.1 + part.0 / 2, 2), (part.2 / 2, part.3 / 2));
+                fill(&mut self.moves.refs[list], at, size, entries[list]);
+                fill(&mut self.moves.pictures[list], at, size, numbers[list]);
+            }
+            let inference = self.maker.inference;
+            let set = |slice: &mut Self, part: Blocks| {
+                let rests = may_rest && model.rests(quarter, part.1 * 4 + part.0, inference);
                 for list in 0..2 {
-                    let rests = still || entries[list] < 0 || entries[list] == 0 && resting;
+                    let rests = rests && entries[list] == 0;
                     let far = if rests { [0; 2] } else { far[list] };
-                    self.set_far(list, (bx, by, 1, 1), far, [0; 2]);
+                    slice.set_far(list, part, far, [0; 2]);
                 }
+            };
+            // (Often one block tells it for all four of a quarter.)
+            if !may_rest || model.rows.is_some() || inference {
+                set(self, *part);
+                continue;
+            }
+            for (bx, by, ..) in Shape::Four.parts() {
+                set(self, (part.0 + bx, part.1 + by, 1, 1));
             }
         }
+        self.now.one = parts.len() == 1;
     }
 
     fn go_as_after(&mut self, quarters: u8, model: &Model, after: &Reference<S>) -> Done {
@@ -537,7 +619,7 @@ impl<S: Sample> Slice<'_, '_, S> {
         let one = |list: usize| {
             m.refs[list] == [m.refs[list][0]; 4] && m.far[list] == [m.far[list][0]; 16]
         };
-        if one(0) && one(1) {
+        if self.now.one || one(0) && one(1) {
             self.now.one = true;
             return self.take(0, 0, 4, 4);
         }
@@ -551,6 +633,7 @@ impl<S: Sample> Slice<'_, '_, S> {
             let shape = if same(0) && same(1) {
                 Shape::Whole
             } else {
+                self.now.small = true;
                 *shape
             };
             for (px, py, wide, high) in shape.parts() {
@@ -561,112 +644,194 @@ impl<S: Sample> Slice<'_, '_, S> {
 
     /// The samples of a part, `wide` x `high` blocks from (`bx`, `by`) on.
     pub fn take(&mut self, bx: usize, by: usize, wide: usize, high: usize) {
+        let part = (bx, by, wide, high);
         let quarter = by / 2 * 2 + bx / 2;
         let refs = [self.moves.refs[0][quarter], self.moves.refs[1][quarter]];
-        let block = by * 4 + bx;
         let lists = self.lists();
-        let header = &self.job.header;
+        let of = |list: usize| {
+            let from = lists[list].get(usize::try_from(refs[list]).ok()?)?;
+            Some((from, self.moves.far[list][by * 4 + bx].map(i32::from)))
+        };
+        let from = [of(0), of(1)];
         let mut room = self.room.take().unwrap_or_else(|| Box::new(Room::new()));
-        let Room { made, work } = &mut *room;
-        for c in 0..self.maker.size.planes {
-            let (n, top) = (side(c) / 4, self.maker.top[usize::from(c > 0)]);
-            let size = (wide * n, high * n);
-            for list in 0..2 {
-                let Some(from) = usize::try_from(refs[list])
-                    .ok()
-                    .and_then(|i| lists[list].get(i))
-                else {
-                    continue;
-                };
-                let far = self.moves.far[list][block].map(i32::from);
-                let line = self.line * side(c) / 16;
-                let place = [self.x * side(c) + bx * n, line + by * n].map(|v| v as i32);
-                let made = &mut made[list];
-                if c == 0 {
-                    let at = (place[0] * 4 + far[0], place[1] * 4 + far[1]);
-                    luma(from, at, size, top, work, made);
-                } else {
-                    // The chroma of one field lies elsewhere than that of the other (table 8-10).
-                    let off = match (from.part, self.part) {
-                        (Part::Top, Part::Bottom) => 2,
-                        (Part::Bottom, Part::Top) => -2,
-                        _ => 0,
-                    };
-                    let at = (place[0] * 8 + far[0], place[1] * 8 + far[1] + off);
-                    chroma(from, c, at, size.1, top, work, made);
+        let weighed = self.is_weighed(refs);
+        match from {
+            [Some(one), Some(two)] if weighed => {
+                self.take_from(one, part, &mut room, Some(false));
+                self.take_from(two, part, &mut room, None);
+            }
+            [one, two] => {
+                let mut there = false;
+                for from in [one, two].into_iter().flatten() {
+                    self.take_from(from, part, &mut room, Some(there));
+                    there = true;
                 }
             }
-            // How much the slice says that each one counts.
-            let table = header.pred_weight_table.as_ref();
-            let depth = self.maker.depth[usize::from(c > 0)] - 8;
-            let said = |list: usize| -> Option<(i32, i32, u32)> {
-                // (Both fields of a picture have one weight in a pair.)
-                let (table, i) = (table?, refs[list] as usize >> u32::from(self.field));
-                let (by, offset, shift) = if c == 0 {
-                    let (by, offset) = (
-                        table.luma_weight[list].get(i)?,
-                        table.luma_offset[list].get(i)?,
-                    );
-                    (*by, *offset, table.luma_log2_weight_denom)
-                } else {
-                    let (by, offset) = (
-                        table.chroma_weight[list].get(i)?,
-                        table.chroma_offset[list].get(i)?,
-                    );
-                    (by[c - 1], offset[c - 1], table.chroma_log2_weight_denom)
-                };
-                Some((i32::from(by), i32::from(offset) << depth, shift))
-            };
-            let [one, two] = &mut *made;
-            let out = match (refs[0] >= 0, refs[1] >= 0) {
-                (true, true) => {
-                    let pair = refs[0] as usize * lists[1].len() + refs[1] as usize;
-                    let weight = match (said(0), said(1)) {
-                        (Some(a), Some(b)) => Some(Weight {
-                            by: [a.0, b.0],
-                            offset: [a.1, b.1],
-                            shift: a.2,
-                        }),
-                        _ => self
-                            .weights
-                            .get(self.set)
-                            .and_then(|w| w.get(pair))
-                            .copied(),
-                    };
-                    mix(one, two, size, weight.as_ref(), top);
-                    one
-                }
-                (first, _) => {
-                    let (list, out) = if first { (0, one) } else { (1, two) };
-                    if let Some(weight) = said(list) {
-                        weigh(out, size.1, weight, top);
-                    }
-                    out
-                }
-            };
-            let stride = self.step[c];
-            let at = self.first[c] + by * n * stride + bx * n;
-            let to = &mut self.maker.band.planes[c][at..];
-            match size.0 {
-                16 => put::<S, 16>(to, stride, &out[..size.1]),
-                8 => put::<S, 8>(to, stride, &out[..size.1]),
-                4 => put::<S, 4>(to, stride, &out[..size.1]),
-                _ => put::<S, 2>(to, stride, &out[..size.1]),
-            }
+        }
+        if weighed {
+            self.weigh_part(refs, part, &room);
         }
         self.room = Some(room);
     }
-}
-
-/// The first `N` samples of each line go where they belong.
-fn put<S: Sample, const N: usize>(to: &mut [S], stride: usize, block: &[[S; 16]]) {
-    for (to, line) in to.chunks_mut(stride).zip(block) {
-        if let (Some(to), Some(line)) = (to.first_chunk_mut::<N>(), line.first_chunk::<N>()) {
-            *to = *line;
+    /// The same from one picture, so many quarters of a sample away. `second`: it goes to its place, where there is
+    /// another one already (what is left is the mean) or none; or it is kept by itself for now (`None`).
+    #[inline(always)]
+    fn take_from(
+        &mut self,
+        (from, far): (&Reference<S>, [i32; 2]),
+        part: Blocks,
+        room: &mut Room<S>,
+        second: Option<bool>,
+    ) {
+        let (bx, by, wide, high) = part;
+        let Room { work, apart } = room;
+        let (full, planes) = (self.full(), self.maker.size.planes);
+        let (x, line, first, step) = (self.x, self.line, self.first, self.step);
+        let ([wide_c, high_c], top) = (self.side(1), self.maker.top);
+        let (mut outs, step, second, kept) = match second {
+            Some(second) => {
+                let planes = self.maker.band.planes.each_mut();
+                (planes.map(|plane| &mut plane[..]), step, second, false)
+            }
+            None => (
+                apart.each_mut().map(|plane| &mut plane[..]),
+                [16; 3],
+                false,
+                true,
+            ),
+        };
+        let mut to = |c: usize, [nx, ny]: [usize; 2]| {
+            let at = first[c] + by * ny * step[c] + bx * nx;
+            &mut std::mem::take(&mut outs[c])[if kept { 0 } else { at }..]
+        };
+        // Luma, and planes that are made like it.
+        for c in 0..if full { planes } else { 1 } {
+            let place = [x * 16 + bx * 4, line + by * 4].map(|v| v as i32 * 4);
+            let at = (place[0] + far[0], place[1] + far[1]);
+            let to = To::new([to(c, [4; 2])], step[c], second, top[usize::from(c > 0)]);
+            luma(from, c, at, (wide * 4, high * 4), to, work);
         }
+        if full || planes == 1 {
+            return;
+        }
+        let (nx, ny) = (wide_c / 4, high_c / 4);
+        let place = [x * wide_c + bx * nx, line * high_c / 16 + by * ny].map(|v| v as i32 * 8);
+        // The chroma of one field lies elsewhere than that of the other (table 8-10). And where it has as many
+        // lines as luma, quarters of them are two eighths.
+        let down = match (high_c, from.part, self.part) {
+            (16, ..) => far[1] * 2,
+            (_, Part::Top, Part::Bottom) => far[1] + 2,
+            (_, Part::Bottom, Part::Top) => far[1] - 2,
+            _ => far[1],
+        };
+        let at = (place[0] + far[0], place[1] + down);
+        let to = To::new([to(1, [nx, ny]), to(2, [nx, ny])], step[1], second, top[1]);
+        chroma(from, at, (wide * nx, high * ny), to, work);
+    }
+
+    /// Whether any plane of a part made of these entries of the lists is weighed otherwise than all are.
+    #[inline(always)]
+    fn is_weighed(&self, refs: [i8; 2]) -> bool {
+        // (Most entries weigh as much as any: only a few pictures of a list are fainter than others.)
+        let odd = |list: usize| {
+            let entry = refs[list].max(0) as u32 >> u32::from(self.field);
+            refs[list] >= 0 && self.odd[list] >> (entry & 31) & 1 == 1
+        };
+        let near = refs[0] >= 0 && refs[1] >= 0 && !self.weights.is_empty();
+        near || odd(0) || odd(1)
+    }
+    /// Which entries of either list have a weight of their own in any plane: a bit for each.
+    pub fn odd_weights(&self) -> [u32; 2] {
+        let Some(table) = &self.job.header.pred_weight_table else {
+            return [0; 2];
+        };
+        let (luma, chroma) = (
+            1 << table.luma_log2_weight_denom,
+            1 << table.chroma_log2_weight_denom,
+        );
+        [0, 1].map(|list| {
+            let of_luma = table.luma_weight[list].iter().zip(&table.luma_offset[list]);
+            let luma = of_luma.map(|(by, offset)| i32::from(*by) != luma || *offset != 0);
+            let of_chroma = table.chroma_weight[list]
+                .iter()
+                .zip(&table.chroma_offset[list]);
+            let chroma = of_chroma.map(|(by, offset)| {
+                by.iter().any(|by| i32::from(*by) != chroma) || *offset != [0; 2]
+            });
+            let odd = luma.zip(chroma).take(32).enumerate();
+            odd.fold(0, |all, (i, (luma, chroma))| {
+                all | u32::from(luma || chroma) << i
+            })
+        })
+    }
+    /// Weighs a part where it stands; or two, the second of which was kept by itself.
+    #[inline(never)]
+    fn weigh_part(&mut self, refs: [i8; 2], (bx, by, wide, high): Blocks, room: &Room<S>) {
+        for c in 0..self.maker.size.planes {
+            let [nx, ny] = self.side(c).map(|side| side / 4);
+            let (size, top) = ((wide * nx, high * ny), self.maker.top[usize::from(c > 0)]);
+            let (stride, weight) = (self.step[c], self.weight(refs, c));
+            let out = &mut self.maker.band.planes[c][self.first[c] + by * ny * stride + bx * nx..];
+            match weight {
+                Weighed::Both(weight) => mix(out, stride, &room.apart[c], size, &weight, top),
+                Weighed::One(weight) => weigh(out, stride, size, weight, top),
+                Weighed::No => {}
+            }
+        }
+    }
+    /// The weights of a part made of these entries of the lists, in plane `c`: as the slice says it, or as near as
+    /// each is.
+    fn weight(&self, refs: [i8; 2], c: usize) -> Weighed {
+        let table = self.job.header.pred_weight_table.as_ref();
+        let deeper = self.maker.depth[usize::from(c > 0)] - 8;
+        let said = |list: usize| -> Option<(i32, i32, u32)> {
+            // (Both fields of a picture have one weight in a pair.)
+            let entry = usize::try_from(refs[list]).ok()?;
+            let (table, i) = (table?, entry >> u32::from(self.field));
+            let (by, offset, shift) = if c == 0 {
+                let (by, offset) = (&table.luma_weight[list], &table.luma_offset[list]);
+                (*by.get(i)?, *offset.get(i)?, table.luma_log2_weight_denom)
+            } else {
+                let (by, offset) = (&table.chroma_weight[list], &table.chroma_offset[list]);
+                let (by, offset) = (by.get(i)?[c - 1], offset.get(i)?[c - 1]);
+                (by, offset, table.chroma_log2_weight_denom)
+            };
+            Some((i32::from(by), i32::from(offset) << deeper, shift))
+        };
+        if refs[0] < 0 || refs[1] < 0 {
+            let one = said(usize::from(refs[0] < 0));
+            return one.map_or(Weighed::No, Weighed::One);
+        }
+        let both = match (said(0), said(1)) {
+            (Some(a), Some(b)) => Some(Weight {
+                by: [a.0, b.0],
+                offset: [a.1, b.1],
+                shift: a.2,
+            }),
+            _ => {
+                let pair = refs[0] as usize * self.lists()[1].len() + refs[1] as usize;
+                let weights = self.weights.get(self.set);
+                weights.and_then(|weights| weights.get(pair)).copied()
+            }
+        };
+        // (Alike: that is their mean.)
+        Weighed::Both(both.unwrap_or(Weight {
+            by: [1; 2],
+            offset: [0; 2],
+            shift: 0,
+        }))
     }
 }
 
+/// How what is taken from other pictures counts in one plane.
+#[derive(Clone, Copy)]
+enum Weighed {
+    /// As it is, and two blocks alike.
+    No,
+    /// The one there is.
+    One((i32, i32, u32)),
+    Both(Weight),
+}
 /// How far the picture `now` lies between two others, in 256ths (8.4.1.2.3); none for two of the
 /// same time.
 fn steps(now: i32, before: i32, after: i32) -> Option<i32> {

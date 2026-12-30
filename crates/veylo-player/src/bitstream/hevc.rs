@@ -1578,6 +1578,8 @@ impl Sps {
             chroma_location: (self.vui.as_ref())
                 .and_then(|v| v.chroma_sample_loc_type)
                 .map(crate::ChromaLocation::from_h273),
+            rgb: self.chroma_format_idc == 3
+                && (self.colour_description()).is_some_and(|v| v.matrix_coeffs == 0),
             ..Default::default()
         }
     }

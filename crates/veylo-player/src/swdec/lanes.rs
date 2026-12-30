@@ -318,6 +318,11 @@ impl I16x8 {
     pub fn rounded_bytes<const N: i32>(self) -> [u8; 8] {
         imp::rounded_bytes::<N>(self.0)
     }
+    /// The same of two together.
+    #[inline(always)]
+    pub fn both_rounded<const N: i32>(both: [Self; 2]) -> [u8; 16] {
+        imp::both_rounded::<N>(both.map(|v| v.0))
+    }
     /// Divided by `2^by` and rounded. (Of those next to the largest number the last bit is not said.)
     #[inline(always)]
     pub fn rounded(self, by: u32) -> Self {
@@ -376,6 +381,9 @@ impl U8x16 {
         /// The lower halves mixed, one by one, and the upper ones.
         mix_low_8,
         mix_high_8,
+        /// Every other one of both, from the first on, and from the second.
+        evens,
+        odds,
         /// As bytes with a sign; what does not fit is the nearest that does.
         add_signed,
         sub_signed,
@@ -466,6 +474,34 @@ pub(super) fn means_of_bytes(one: [u8; 8], other: [u8; 8]) -> [u8; 8] {
 /// The columns of sixteen rows of eight bytes.
 #[inline(always)]
 pub(super) fn columns_of(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
+    if cfg!(target_arch = "aarch64") {
+        // Two rows to each; every step leaves away half the columns and has twice as many rows. (Where there is an
+        // instruction for that, it takes the fewest.)
+        let two = |i: usize| U8x16::halves([&rows[2 * i], &rows[2 * i + 1]]);
+        let two = [
+            two(0),
+            two(1),
+            two(2),
+            two(3),
+            two(4),
+            two(5),
+            two(6),
+            two(7),
+        ];
+        let half = |v: [U8x16; 8]| {
+            [
+                v[0].evens(v[1]),
+                v[2].evens(v[3]),
+                v[4].evens(v[5]),
+                v[6].evens(v[7]),
+                v[0].odds(v[1]),
+                v[2].odds(v[3]),
+                v[4].odds(v[5]),
+                v[6].odds(v[7]),
+            ]
+        };
+        return half(half(half(two)));
+    }
     let rows = rows.map(|row| {
         let mut both = [0; 16];
         both[..8].copy_from_slice(&row);
@@ -492,7 +528,51 @@ pub(super) fn columns_of(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
     let ([a, b, c, d], [e, f, g, h]) = (pair(0), pair(1));
     [a, b, c, d, e, f, g, h]
 }
+/// The columns of sixteen rows of four bytes.
+#[inline(always)]
+pub(super) fn few_columns_of(rows: [[u8; 4]; 16]) -> [U8x16; 4] {
+    // (Each row as one number: a processor takes it at once then.)
+    let row = |i: usize| u32::from_ne_bytes(rows[i]);
+    let four = |i: usize| {
+        let (one, two) = (
+            [row(4 * i), row(4 * i + 1)],
+            [row(4 * i + 2), row(4 * i + 3)],
+        );
+        U8x16(imp::of_words([one[0], one[1], two[0], two[1]]))
+    };
+    let (a, b, c, d) = (four(0), four(1), four(2), four(3));
+    // The first and the third column, and the other two.
+    let (one, other) = ([a.evens(b), c.evens(d)], [a.odds(b), c.odds(d)]);
+    [
+        one[0].evens(one[1]),
+        other[0].evens(other[1]),
+        one[0].odds(one[1]),
+        other[0].odds(other[1]),
+    ]
+}
 /// And the way back.
+#[inline(always)]
+pub(super) fn few_rows_of([a, b, c, d]: [U8x16; 4]) -> [[u8; 4]; 16] {
+    let (low, high) = (
+        [a.mix_low_8(c), b.mix_low_8(d)],
+        [a.mix_high_8(c), b.mix_high_8(d)],
+    );
+    let fours = [
+        low[0].mix_low_8(low[1]),
+        low[0].mix_high_8(low[1]),
+        high[0].mix_low_8(high[1]),
+        high[0].mix_high_8(high[1]),
+    ];
+    let fours = fours.map(|v| imp::words(v.0));
+    std::array::from_fn(|i| fours[i / 4][i % 4].to_ne_bytes())
+}
+/// Rows of two bytes, of their columns.
+#[inline(always)]
+pub(super) fn pairs_of([a, b]: [U8x16; 2]) -> [[u8; 2]; 16] {
+    let halves = [a.mix_low_8(b), a.mix_high_8(b)].map(|v| imp::twos(v.0));
+    std::array::from_fn(|i| halves[i / 8][i % 8].to_ne_bytes())
+}
+/// And the way back of rows of eight.
 #[inline(always)]
 pub(super) fn rows_of(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
     let c = columns;
@@ -762,6 +842,9 @@ mod imp {
             vcombine_u8(vld1_u8(v[0].as_ptr()), vld1_u8(v[1].as_ptr()));
         of_8(v: [u8; 16]) -> U8x16 = transmute::<[u8; 16], U8x16>(v);
         get_8(v: U8x16) -> [u8; 16] = transmute::<U8x16, [u8; 16]>(v);
+        of_words(v: [u32; 4]) -> U8x16 = transmute::<[u32; 4], U8x16>(v);
+        words(v: U8x16) -> [u32; 4] = transmute::<U8x16, [u32; 4]>(v);
+        twos(v: U8x16) -> [u16; 8] = transmute::<U8x16, [u16; 8]>(v);
         wide(v: U8x16) -> [I16x8; 2] = [
             vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
             vreinterpretq_s16_u16(vmovl_high_u8(v)),
@@ -782,6 +865,8 @@ mod imp {
         and_not(a: U8x16, b: U8x16) -> U8x16 = vbicq_u8(a, b);
         mix_low_8(a: U8x16, b: U8x16) -> U8x16 = vzip1q_u8(a, b);
         mix_high_8(a: U8x16, b: U8x16) -> U8x16 = vzip2q_u8(a, b);
+        evens(a: U8x16, b: U8x16) -> U8x16 = vuzp1q_u8(a, b);
+        odds(a: U8x16, b: U8x16) -> U8x16 = vuzp2q_u8(a, b);
         add_signed(a: U8x16, b: U8x16) -> U8x16 =
             vreinterpretq_u8_s8(vqaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
         sub_signed(a: U8x16, b: U8x16) -> U8x16 =
@@ -958,6 +1043,8 @@ mod imp {
         };
         rounded_bytes<const N>(v: I16x8) -> [u8; 8] =
             transmute::<uint8x8_t, [u8; 8]>(vqrshrun_n_s16::<N>(v));
+        both_rounded<const N>(both: [I16x8; 2]) -> [u8; 16] =
+            get_8(vqrshrun_high_n_s16::<N>(vqrshrun_n_s16::<N>(both[0]), both[1]));
         rounded(v: I16x8, by: u32) -> I16x8 = vrshlq_s16(v, vdupq_n_s16(-(by as i16)));
         rounded_up(v: I16x8, by: u32) -> I16x8 = rounded(v, by);
         moved_bytes(v: [u8; 16], others: [[u8; 16]; 2], by: [i8; 4]) -> [u8; 16] = {
@@ -1221,6 +1308,9 @@ mod imp {
         };
         of_8(v: [u8; 16]) -> U8x16 = transmute::<[u8; 16], U8x16>(v);
         get_8(v: U8x16) -> [u8; 16] = transmute::<U8x16, [u8; 16]>(v);
+        of_words(v: [u32; 4]) -> U8x16 = transmute::<[u32; 4], U8x16>(v);
+        words(v: U8x16) -> [u32; 4] = transmute::<U8x16, [u32; 4]>(v);
+        twos(v: U8x16) -> [u16; 8] = transmute::<U8x16, [u16; 8]>(v);
         apart(a: U8x16, b: U8x16) -> U8x16 =
             _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a));
         max_8(a: U8x16, b: U8x16) -> U8x16 = _mm_max_epu8(a, b);
@@ -1236,6 +1326,12 @@ mod imp {
         and_not(a: U8x16, b: U8x16) -> U8x16 = _mm_andnot_si128(b, a);
         mix_low_8(a: U8x16, b: U8x16) -> U8x16 = _mm_unpacklo_epi8(a, b);
         mix_high_8(a: U8x16, b: U8x16) -> U8x16 = _mm_unpackhi_epi8(a, b);
+        evens(a: U8x16, b: U8x16) -> U8x16 = {
+            let low = _mm_set1_epi16(255);
+            _mm_packus_epi16(_mm_and_si128(a, low), _mm_and_si128(b, low))
+        };
+        odds(a: U8x16, b: U8x16) -> U8x16 =
+            _mm_packus_epi16(_mm_srli_epi16::<8>(a), _mm_srli_epi16::<8>(b));
         add_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_adds_epi8(a, b);
         sub_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_subs_epi8(a, b);
         add_8(a: U8x16, b: U8x16) -> U8x16 = _mm_add_epi8(a, b);
@@ -1356,6 +1452,11 @@ mod imp {
         };
         rounded_bytes<const N>(v: I16x8) -> [u8; 8] =
             bytes(_mm_srai_epi16::<N>(_mm_adds_epi16(v, _mm_set1_epi16(1 << (N - 1)))));
+        both_rounded<const N>(both: [I16x8; 2]) -> [u8; 16] = {
+            let more = _mm_set1_epi16(1 << (N - 1));
+            let [low, high] = both.map(|v| _mm_srai_epi16::<N>(_mm_adds_epi16(v, more)));
+            get_8(_mm_packus_epi16(low, high))
+        };
         rounded(v: I16x8, by: u32) -> I16x8 =
             _mm_sra_epi16(_mm_adds_epi16(v, all(1 << by >> 1)), _mm_cvtsi32_si128(by as i32));
         rounded_up(v: I16x8, by: u32) -> I16x8 = {
@@ -1732,6 +1833,14 @@ mod plain {
         halves_8(v: [&[u8; 8]; 2]) -> U8x16 = std::array::from_fn(|i| v[i / 8][i % 8]);
         of_8(v: [u8; 16]) -> U8x16 = v;
         get_8(v: U8x16) -> [u8; 16] = v;
+        of_words(v: [u32; 4]) -> U8x16 = {
+            let bytes = v.map(u32::to_ne_bytes);
+            std::array::from_fn(|i| bytes[i / 4][i % 4])
+        };
+        words(v: U8x16) -> [u32; 4] =
+            std::array::from_fn(|i| u32::from_ne_bytes(std::array::from_fn(|k| v[4 * i + k])));
+        twos(v: U8x16) -> [u16; 8] =
+            std::array::from_fn(|i| u16::from_ne_bytes([v[2 * i], v[2 * i + 1]]));
         apart(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::abs_diff);
         max_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| if a > b { a } else { b });
         min_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, |a, b| if a < b { a } else { b });
@@ -1747,6 +1856,10 @@ mod plain {
             std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] });
         mix_high_8(a: U8x16, b: U8x16) -> U8x16 =
             std::array::from_fn(|i| if i % 2 == 0 { a[8 + i / 2] } else { b[8 + i / 2] });
+        evens(a: U8x16, b: U8x16) -> U8x16 =
+            std::array::from_fn(|i| if i < 8 { a[2 * i] } else { b[2 * i - 16] });
+        odds(a: U8x16, b: U8x16) -> U8x16 =
+            std::array::from_fn(|i| if i < 8 { a[2 * i + 1] } else { b[2 * i - 15] });
         add_signed(a: U8x16, b: U8x16) -> U8x16 = signed(a, b, i8::saturating_add);
         sub_signed(a: U8x16, b: U8x16) -> U8x16 = signed(a, b, i8::saturating_sub);
         add_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::wrapping_add);
@@ -1833,6 +1946,11 @@ mod plain {
         v.map(|v| ((i32::from(v) + (1 << (N - 1))) >> N).clamp(0, 255) as u8)
     }
     #[inline(always)]
+    pub(super) fn both_rounded<const N: i32>(both: [I16x8; 2]) -> [u8; 16] {
+        let [low, high] = both.map(rounded_bytes::<N>);
+        std::array::from_fn(|i| if i < 8 { low[i] } else { high[i - 8] })
+    }
+    #[inline(always)]
     pub(super) fn up<const N: i32>(v: I16x8) -> I16x8 {
         v.map(|v| v << N)
     }
@@ -1914,6 +2032,8 @@ mod tests {
             let chosen = I16x8::of(which).choose(vb, vc).get();
             assert_eq!(chosen, plain::choose(which, b, c));
             assert_eq!(va.rounded_bytes::<7>(), plain::rounded_bytes::<7>(a));
+            let both = I16x8::both_rounded::<5>([va, vb]);
+            assert_eq!(both, plain::both_rounded::<5>([a, b]));
             let least = plain::min(a, [i16::MAX - 16; 8]);
             assert_eq!(I16x8::of(least).rounded(5).get(), plain::rounded(least, 5));
             for by in 0..6 {
@@ -2009,7 +2129,7 @@ mod tests {
                 )+};
             }
             same! { apart max_8 min_8 above_8 unlike_8 add_most_8 up_to and_8 and_not }
-            same! { mix_low_8 mix_high_8 }
+            same! { mix_low_8 mix_high_8 evens odds }
             same! { add_signed sub_signed add_8 sub_8 half_sum mean_8 mean_down_8 }
             // (Six weights as the filters between samples have them.)
             let by = [[1, -7, 38, 38, -7, 1], [-1, 7, 26, 26, 7, -1]][usize::from(c[0] % 2)];

@@ -7,9 +7,10 @@ file carries the full licence texts in a `licenses/` folder (macOS:
 and `LICENSE` are also shown on the app's licence page. The source of that folder is `licenses/` in
 the repository (its `INDEX.txt` lists the files).
 
-Veylo plays video and audio with its own Rust player (`crates/veylo-player`) and the operating
-system's hardware decoders (Media Foundation, VideoToolbox, VA-API, MediaCodec). No libmpv, FFmpeg,
-GPL or LGPL library is part of any release.
+Veylo plays video and audio with its own Rust player (`crates/veylo-player`), whose decoders are its
+own, and the operating system's hardware decoders (Media Foundation, VideoToolbox, VA-API,
+MediaCodec). No libmpv, FFmpeg, GPL or LGPL library is part of any release, and none is looked for on
+the computer.
 
 ## In every release
 

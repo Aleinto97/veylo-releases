@@ -110,6 +110,9 @@ pub struct ColorSignal {
     pub rotation_deg: Option<u16>,
     /// Where the 4:2:0 chroma samples sit.
     pub chroma_location: Option<ChromaLocation>,
+    /// Its three planes are green, blue and red (H.273's matrix 0), as screens are recorded without loss.
+    /// Our decoders make of them what the rest here says; no chip decodes such a stream.
+    pub rgb: bool,
 }
 
 impl ColorSignal {
@@ -169,6 +172,7 @@ impl ColorSignal {
             hdr_metadata: track.hdr_metadata,
             rotation_deg: Some(track.rotation_deg % 360),
             chroma_location: None,
+            rgb: false,
         }
     }
 
@@ -183,6 +187,7 @@ impl ColorSignal {
             hdr_metadata: self.hdr_metadata.merge_fallback(&fallback.hdr_metadata),
             rotation_deg: self.rotation_deg.or(fallback.rotation_deg),
             chroma_location: self.chroma_location.or(fallback.chroma_location),
+            rgb: self.rgb,
         }
     }
 
@@ -204,6 +209,7 @@ impl ColorSignal {
             sar: self.sar.unwrap_or((1, 1)),
             rotation_deg: self.rotation_deg.unwrap_or(0),
             chroma_location: self.chroma_location.unwrap_or_default(),
+            rgb: self.rgb,
         }
     }
 }
@@ -219,6 +225,8 @@ pub struct PictureColor {
     pub sar: (u32, u32),
     pub rotation_deg: u16,
     pub chroma_location: ChromaLocation,
+    /// As it is made, and no more when it is shown ([`ColorSignal::rgb`]).
+    pub rgb: bool,
 }
 
 impl Default for PictureColor {
@@ -1922,6 +1930,7 @@ pub(crate) mod tests {
     #[test]
     fn color_signal_prefers_bitstream_over_track() {
         let track = ColorSignal {
+            rgb: false,
             color_space: Some(ColorSpace::Bt2020),
             transfer: Some(TransferFunction::Pq),
             color_range: Some(ColorRange::Full),

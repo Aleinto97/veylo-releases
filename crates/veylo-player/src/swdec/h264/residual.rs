@@ -1,32 +1,36 @@
 //! What a macroblock adds to its prediction: coefficients, and the samples they stand for (8.5).
 
 use super::super::bands::Sample;
+use super::super::lanes::{turned, I16x8};
+use super::super::rows::RowsMut;
 use super::tables::{NORM_ADJUST_4X4, NORM_ADJUST_8X8};
 use crate::bitstream::h264::Pps;
 
-/// What the coefficients are multiplied by, by quantiser and place: weight and step.
+/// What the coefficients are multiplied by, by quantiser and place: weight and step. (Like the blocks themselves,
+/// where they go through a transform, column by column.)
 pub(super) struct Factors {
     /// Of intra luma and the two of chroma, then of inter ones.
     pub of4: [[[i32; 16]; 6]; 6],
-    /// Of intra luma, and of inter.
-    pub of8: [[[i32; 64]; 6]; 2],
+    /// Of intra luma, and of inter; then of the two of chroma, where these are made like luma.
+    pub of8: [[[i32; 64]; 6]; 6],
 }
 impl Factors {
     pub fn new(pps: &Pps) -> Self {
         let mut f = Self {
             of4: [[[0; 16]; 6]; 6],
-            of8: [[[0; 64]; 6]; 2],
+            of8: [[[0; 64]; 6]; 6],
         };
         for (list, of4) in f.of4.iter_mut().enumerate() {
             let weights = pps.scaling_lists.raster_4x4(list);
             for (m, of4) in of4.iter_mut().enumerate() {
                 for (i, v) in of4.iter_mut().enumerate() {
-                    let class = match (i / 4 % 2, i % 2) {
+                    let (x, y) = (i / 4, i % 4);
+                    let class = match (y % 2, x % 2) {
                         (0, 0) => 0,
                         (1, 1) => 1,
                         _ => 2,
                     };
-                    *v = i32::from(weights[i]) * i32::from(NORM_ADJUST_4X4[m][class]);
+                    *v = i32::from(weights[y * 4 + x]) * i32::from(NORM_ADJUST_4X4[m][class]);
                 }
             }
         }
@@ -34,7 +38,7 @@ impl Factors {
             let weights = pps.scaling_lists.raster_8x8(list);
             for (m, of8) in of8.iter_mut().enumerate() {
                 for (i, v) in of8.iter_mut().enumerate() {
-                    let (y, x) = (i / 8, i % 8);
+                    let (x, y) = (i / 8, i % 8);
                     let class = match (y % 4, x % 4) {
                         (0, 0) => 0,
                         (1 | 3, 1 | 3) => 1,
@@ -43,7 +47,7 @@ impl Factors {
                         (0, 2) | (2, 0) => 4,
                         _ => 5,
                     };
-                    *v = i32::from(weights[i]) * i32::from(NORM_ADJUST_8X8[m][class]);
+                    *v = i32::from(weights[y * 8 + x]) * i32::from(NORM_ADJUST_8X8[m][class]);
                 }
             }
         }
@@ -51,18 +55,40 @@ impl Factors {
     }
 }
 
+/// A coefficient, or what becomes of it on its way to a sample.
+pub(super) trait Number: Copy + Default + PartialEq {
+    fn of(v: i32) -> Self;
+    fn get(self) -> i32;
+}
+/// (16 bits hold what any stream that is right has for samples of 8.)
+impl Number for i16 {
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v as Self
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self.into()
+    }
+}
+impl Number for i32 {
+    /// (No stream that is right has more than 22 bits here: with that, no sum of them overflows.)
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        const MOST: i32 = 1 << 22;
+        v.clamp(-MOST, MOST)
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self
+    }
+}
+
 /// `v` times `by` and `2^(up - all)`, rounded: the quantiser is taken away.
 #[inline(always)]
-pub(super) fn scale(v: i32, by: i32, up: i32, all: i32) -> i32 {
-    // (No stream that is right has more than 22 bits here: with that, no sum below overflows.)
-    const MOST: i32 = 1 << 22;
-    let v = v.wrapping_mul(by);
-    let v = if up >= all {
-        v.wrapping_shl((up - all) as u32)
-    } else {
-        v.wrapping_add(1 << (all - 1 - up)) >> (all - up)
-    };
-    v.clamp(-MOST, MOST)
+pub(super) fn scale<N: Number>(v: i32, by: i32, up: i32, all: i32) -> N {
+    let v = v.wrapping_mul(by.wrapping_shl(up as u32));
+    N::of(v.wrapping_add(1 << all >> 1) >> all)
 }
 
 /// The sixteen averages of a whole macroblock (8.5.10).
@@ -83,73 +109,203 @@ pub(super) fn hadamard(c: &mut [i32; 16]) {
     }
 }
 
+/// Samples, and the numbers that become them.
+pub(super) trait Transformed: Sample {
+    type Number: Number;
+    /// Adds what the coefficients of a block stand for (8.5.12.2 and 8.5.13). They stand column by column.
+    fn add_4x4(out: &mut [Self], stride: usize, c: &[Self::Number; 16], top: i32);
+    fn add_8x8(out: &mut [Self], stride: usize, c: &[Self::Number; 64], top: i32);
+    /// The same for `N` x `N` samples where only the average is there.
+    fn add_average<const N: usize>(out: &mut [Self], stride: usize, v: i32, top: i32);
+}
+/// Numbers beside each other that go through a transform together.
+trait Beside: Copy {
+    fn add(self, other: Self) -> Self;
+    fn sub(self, other: Self) -> Self;
+    /// Divided by `2^BY`, rounded down.
+    fn down<const BY: i32>(self) -> Self;
+}
+impl Beside for I16x8 {
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        self.add(other)
+    }
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        self.sub(other)
+    }
+    #[inline(always)]
+    fn down<const BY: i32>(self) -> Self {
+        self.down::<BY>()
+    }
+}
+#[derive(Clone, Copy)]
+struct Wide<const N: usize>([i32; N]);
+impl<const N: usize> Beside for Wide<N> {
+    #[inline(always)]
+    fn add(mut self, other: Self) -> Self {
+        for (v, other) in self.0.iter_mut().zip(other.0) {
+            *v += other;
+        }
+        self
+    }
+    #[inline(always)]
+    fn sub(mut self, other: Self) -> Self {
+        for (v, other) in self.0.iter_mut().zip(other.0) {
+            *v -= other;
+        }
+        self
+    }
+    #[inline(always)]
+    fn down<const BY: i32>(mut self) -> Self {
+        for v in &mut self.0 {
+            *v >>= BY;
+        }
+        self
+    }
+}
+/// Rows for columns.
+#[inline(always)]
+fn across<const N: usize>(c: [Wide<N>; N]) -> [Wide<N>; N] {
+    std::array::from_fn(|y| Wide(std::array::from_fn(|x| c[x].0[y])))
+}
+#[inline(always)]
+fn four<T: Beside>([a, b, c, d]: [T; 4]) -> [T; 4] {
+    let (e, f) = (a.add(c), a.sub(c));
+    let (g, h) = (b.down::<1>().sub(d), b.add(d.down::<1>()));
+    [e.add(h), f.add(g), f.sub(g), e.sub(h)]
+}
+#[inline(always)]
+fn eight<T: Beside>(d: [T; 8]) -> [T; 8] {
+    let (a, b) = (d[0].add(d[4]), d[0].sub(d[4]));
+    let (e, f) = (d[2].down::<1>().sub(d[6]), d[2].add(d[6].down::<1>()));
+    let even = [a.add(f), b.add(e), b.sub(e), a.sub(f)];
+    let p = d[5].sub(d[3]).sub(d[7]).sub(d[7].down::<1>());
+    let q = d[1].add(d[7]).sub(d[3]).sub(d[3].down::<1>());
+    let r = d[7].sub(d[1]).add(d[5]).add(d[5].down::<1>());
+    let s = d[3].add(d[5]).add(d[1]).add(d[1].down::<1>());
+    let odd = [
+        s.sub(p.down::<2>()),
+        q.down::<2>().sub(r),
+        q.add(r.down::<2>()),
+        p.add(s.down::<2>()),
+    ];
+    [
+        even[0].add(odd[0]),
+        even[1].add(odd[1]),
+        even[2].add(odd[2]),
+        even[3].add(odd[3]),
+        even[3].sub(odd[3]),
+        even[2].sub(odd[2]),
+        even[1].sub(odd[1]),
+        even[0].sub(odd[0]),
+    ]
+}
+
+impl Transformed for u8 {
+    type Number = i16;
+    #[inline(always)]
+    fn add_4x4(out: &mut [u8], stride: usize, c: &[i16; 16], _: i32) {
+        // (Two of four in each: the upper two are taken apart from the lower ones.)
+        let two = |c: [I16x8; 2]| {
+            let [one, other] = c;
+            [one, one.mix_high_4(one), other, other.mix_high_4(other)]
+        };
+        let [a, b] = c.as_chunks().0 else {
+            return;
+        };
+        let [a, b, c, d] = four(two([I16x8::of(*a), I16x8::of(*b)]));
+        let (one, other) = (a.mix_low(c), b.mix_low(d));
+        let [a, b, c, d] = four(two([one.mix_low(other), one.mix_high(other)]));
+        let made = [a.mix_low_4(b), c.mix_low_4(d)].map(I16x8::rounded_by::<6>);
+        let mut lines = RowsMut::<u8, 4>::new(out, stride, 4);
+        for more in made {
+            let Some([one, other]) = lines.some() else {
+                return;
+            };
+            // (Each four as one number: a processor takes them at once then.)
+            let [a, b] = [&*one, &*other].map(|four| u64::from(u32::from_le_bytes(*four)));
+            let both = (a | b << 32).to_le_bytes();
+            let both = u64::from_le_bytes(I16x8::of_bytes(both).add(more).bytes());
+            *one = (both as u32).to_le_bytes();
+            *other = ((both >> 32) as u32).to_le_bytes();
+        }
+    }
+    #[inline(always)]
+    fn add_8x8(out: &mut [u8], stride: usize, c: &[i16; 64], _: i32) {
+        let c = c.as_chunks().0;
+        let columns = std::array::from_fn(|x| I16x8::of(c[x]));
+        let made = eight(turned(eight(columns)));
+        for (line, more) in RowsMut::<u8, 8>::new(out, stride, 8).zip(made) {
+            *line = I16x8::of_bytes(*line).add(more.rounded_by::<6>()).bytes();
+        }
+    }
+    #[inline(always)]
+    fn add_average<const N: usize>(out: &mut [u8], stride: usize, v: i32, _: i32) {
+        let v = (v + 32) >> 6;
+        let [more, less] = [v, -v].map(|v| v.clamp(0, 255) as u8);
+        for line in RowsMut::<u8, N>::new(out, stride, N) {
+            for o in line {
+                *o = o.saturating_add(more).saturating_sub(less);
+            }
+        }
+    }
+}
+impl Transformed for u16 {
+    type Number = i32;
+    fn add_4x4(out: &mut [u16], stride: usize, c: &[i32; 16], top: i32) {
+        let c = c.as_chunks().0;
+        let columns = std::array::from_fn(|x| Wide(c[x]));
+        add(out, stride, &four(across(four(columns))), top);
+    }
+    fn add_8x8(out: &mut [u16], stride: usize, c: &[i32; 64], top: i32) {
+        let c = c.as_chunks().0;
+        let columns = std::array::from_fn(|x| Wide(c[x]));
+        add(out, stride, &eight(across(eight(columns))), top);
+    }
+    fn add_average<const N: usize>(out: &mut [u16], stride: usize, v: i32, top: i32) {
+        add(out, stride, &[Wide([v; N]); N], top);
+    }
+}
 /// Adds `N` x `N` samples to those that are there. (In 16 bits, which hold what any stream that is
 /// right adds: the processor takes a line at once.)
 #[inline(always)]
-fn add<S: Sample, const N: usize>(out: &mut [S], stride: usize, rows: &[[i32; N]; N], top: i32) {
-    for (line, row) in out.chunks_mut(stride).zip(rows) {
-        let Some(line) = line.first_chunk_mut::<N>() else {
-            return;
-        };
-        let more = row.map(|v| ((v + 32) >> 6) as i16);
-        for (o, more) in line.iter_mut().zip(more) {
-            let sum = (o.get() as i16).saturating_add(more);
-            *o = S::of(i32::from(sum.max(0).min(top as i16)));
+fn add<const N: usize>(out: &mut [u16], stride: usize, rows: &[Wide<N>; N], top: i32) {
+    for (line, row) in RowsMut::<u16, N>::new(out, stride, N).zip(rows) {
+        for (o, more) in line.iter_mut().zip(row.0) {
+            let sum = (*o as i16).saturating_add(((more + 32) >> 6) as i16);
+            *o = sum.max(0).min(top as i16) as u16;
         }
     }
 }
 
-pub(super) fn add_4x4<S: Sample>(out: &mut [S], stride: usize, c: &[i32; 16], top: i32) {
-    // Every column at once, then the same for the rows, which lie across by then.
-    let pass = |c: [[i32; 4]; 4]| -> [[i32; 4]; 4] {
-        let mut out = [[0; 4]; 4];
-        for i in 0..4 {
-            let (e, f) = (c[0][i] + c[2][i], c[0][i] - c[2][i]);
-            let (g, h) = ((c[1][i] >> 1) - c[3][i], c[1][i] + (c[3][i] >> 1));
-            (out[0][i], out[1][i]) = (e + h, f + g);
-            (out[2][i], out[3][i]) = (f - g, e - h);
-        }
-        std::array::from_fn(|y| std::array::from_fn(|x| out[x][y]))
-    };
-    let across = std::array::from_fn(|x| std::array::from_fn(|y| c[y * 4 + x]));
-    add(out, stride, &turned(pass(pass(across))), top);
-}
-/// Rows for columns.
-fn turned<const N: usize>(c: [[i32; N]; N]) -> [[i32; N]; N] {
-    std::array::from_fn(|y| std::array::from_fn(|x| c[x][y]))
-}
-
-/// Only the average: the same for all sixteen.
-pub(super) fn add_average<S: Sample>(out: &mut [S], stride: usize, n: usize, v: i32, top: i32) {
-    let v = ((v + 32) >> 6) as i16;
-    for line in out.chunks_mut(stride).take(n) {
-        for o in &mut line[..n] {
-            let sum = (o.get() as i16).saturating_add(v);
-            *o = S::of(i32::from(sum.max(0).min(top as i16)));
-        }
-    }
-}
-
-pub(super) fn add_8x8<S: Sample>(out: &mut [S], stride: usize, c: &[i32; 64], top: i32) {
-    let pass = |c: [[i32; 8]; 8]| -> [[i32; 8]; 8] {
-        let mut out = [[0; 8]; 8];
-        for i in 0..8 {
-            let d: [i32; 8] = std::array::from_fn(|k| c[k][i]);
-            let (a, b) = (d[0] + d[4], d[0] - d[4]);
-            let (e, f) = ((d[2] >> 1) - d[6], d[2] + (d[6] >> 1));
-            let even = [a + f, b + e, b - e, a - f];
-            let p = d[5] - d[3] - d[7] - (d[7] >> 1);
-            let q = d[1] + d[7] - d[3] - (d[3] >> 1);
-            let r = d[7] - d[1] + d[5] + (d[5] >> 1);
-            let s = d[3] + d[5] + d[1] + (d[1] >> 1);
-            let odd = [s - (p >> 2), (q >> 2) - r, q + (r >> 2), p + (s >> 2)];
-            for k in 0..4 {
-                out[k][i] = even[k] + odd[k];
-                out[7 - k][i] = even[k] - odd[k];
+/// What a block without a transform says of each of its samples, line by line. `along`: each says only how it
+/// differs from the one before it: above it (`false`) or beside it.
+pub(super) fn add_plain<S: Sample>(
+    out: &mut [S],
+    stride: usize,
+    (c, wide): (&mut [i32], usize),
+    along: Option<bool>,
+    top: i32,
+) {
+    match along {
+        Some(true) => {
+            for line in c.chunks_exact_mut(wide) {
+                for x in 1..wide {
+                    line[x] = line[x].wrapping_add(line[x - 1]);
+                }
             }
         }
-        turned(out)
-    };
-    let across = std::array::from_fn(|x| std::array::from_fn(|y| c[y * 8 + x]));
-    add(out, stride, &turned(pass(pass(across))), top);
+        Some(false) => {
+            for i in wide..c.len() {
+                c[i] = c[i].wrapping_add(c[i - wide]);
+            }
+        }
+        None => {}
+    }
+    for (line, c) in out.chunks_mut(stride).zip(c.chunks_exact(wide)) {
+        for (o, more) in line.iter_mut().zip(c) {
+            *o = S::of(o.get().saturating_add(*more).clamp(0, top));
+        }
+    }
 }

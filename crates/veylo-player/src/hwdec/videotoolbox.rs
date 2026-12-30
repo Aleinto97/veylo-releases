@@ -20,9 +20,7 @@
 //!   engine starts over from where the film is.
 //! * Hardware decoding is *enabled*, not required, so VideoToolbox's own
 //!   software H.264 / HEVC decoders work where there is no GPU decoder
-//!   (virtual machines such as CI's Macs). They can be asked for by
-//!   themselves too, for a film the hardware takes and then fails
-//!   ([`VideoToolboxDecoder::software`]).
+//!   (virtual machines such as CI's Macs).
 //! * Packets are rewritten to 4-byte big-endian NAL lengths; parameter sets,
 //!   access unit delimiters and filler move out of the samples (and the
 //!   Dolby Vision RPU / enhancement layer NAL units are dropped: Profile 5
@@ -1448,6 +1446,7 @@ pub(super) mod imp {
     use super::ffi::*;
     use super::*;
     use crate::decoders::{CodecDecode, DecodeCaps};
+    use crate::hwdec::field_pairs::FieldPairs;
     use crate::hwdec::pixel_buffer_macos::{CopiedPicture, PixelBufferImage};
     use crate::hwdec::{HwProbe, DRM_FORMAT_NV12, DRM_FORMAT_P010};
     use crate::{
@@ -1800,13 +1799,8 @@ pub(super) mod imp {
     unsafe impl Send for Session {}
 
     impl Session {
-        /// On the Mac's graphics chip where that can, unless not `hardware`.
-        fn new(
-            spec: &FormatSpec,
-            format: Cf,
-            hardware: bool,
-            refcon: *const Port,
-        ) -> Result<Session> {
+        /// On the Mac's graphics chip where that can.
+        fn new(spec: &FormatSpec, format: Cf, refcon: *const Port) -> Result<Session> {
             let pixel_format = spec.pixel_format();
             let decoder_spec = cf_dictionary()?;
             // SAFETY: VideoToolbox / CoreFoundation constants.
@@ -1814,11 +1808,7 @@ pub(super) mod imp {
                 cf_set(
                     &decoder_spec,
                     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-                    if hardware {
-                        kCFBooleanTrue
-                    } else {
-                        kCFBooleanFalse
-                    },
+                    kCFBooleanTrue,
                 );
             }
             let attributes = cf_dictionary()?;
@@ -1933,11 +1923,10 @@ pub(super) mod imp {
         session: Option<Session>,
         port: Arc<Port>,
         name: &'static str,
-        /// Whether the graphics chip may decode.
-        hardware: bool,
         track: VideoTrackInfo,
         nal_codec: Option<NalCodec>,
         nal_length_size: u8,
+        fields: FieldPairs,
         /// Every parameter set the stream has given, and those of them that
         /// `spec` is made of.
         params: ParamSets,
@@ -1974,29 +1963,8 @@ pub(super) mod imp {
 
     impl VideoToolboxDecoder {
         pub fn new(track: &VideoTrackInfo) -> Result<Self> {
-            Self::open(track, true)
-        }
-
-        /// The system's own H.264 or HEVC decoder on the processor.
-        pub fn software(track: &VideoTrackInfo) -> Result<Self> {
-            if !matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc) {
-                return Err(PlayerError::UnsupportedCodec(format!(
-                    "VideoToolbox has no software decoder for {:?}",
-                    track.codec
-                )));
-            }
-            Self::open(track, false)
-        }
-
-        fn open(track: &VideoTrackInfo, hardware: bool) -> Result<Self> {
             register_supplemental_decoders();
             let (name, nal_codec) = match track.codec {
-                VideoCodec::H264 if !hardware => {
-                    ("VideoToolbox H.264 (software)", Some(NalCodec::H264))
-                }
-                VideoCodec::Hevc if !hardware => {
-                    ("VideoToolbox HEVC (software)", Some(NalCodec::Hevc))
-                }
                 VideoCodec::H264 => ("VideoToolbox H.264", Some(NalCodec::H264)),
                 VideoCodec::Hevc => ("VideoToolbox HEVC", Some(NalCodec::Hevc)),
                 VideoCodec::Vp9 => {
@@ -2021,10 +1989,10 @@ pub(super) mod imp {
                 session: None,
                 port: Arc::default(),
                 name,
-                hardware,
                 track: track.clone(),
                 nal_codec,
                 nal_length_size: 0,
+                fields: FieldPairs::default(),
                 params: ParamSets::default(),
                 in_use: ParamSets::default(),
                 spec: None,
@@ -2072,6 +2040,9 @@ pub(super) mod imp {
                 self.params = ParamSets::from_nals(codec, &units.units());
                 for nal in &units.nals {
                     self.take_sei(codec, nal);
+                    if codec == NalCodec::H264 {
+                        self.fields.note(nal);
+                    }
                 }
                 if extra.is_empty() || bitstream::looks_like_annexb(extra) {
                     // No record to hand on: the parameter sets make one.
@@ -2347,7 +2318,7 @@ pub(super) mod imp {
                 .ok_or_else(|| hw_err("no format to make a VideoToolbox session with"))?;
             self.session = None;
             let format = format_description(&spec)?;
-            self.session = Some(Session::new(&spec, format, self.hardware, self.refcon())?);
+            self.session = Some(Session::new(&spec, format, self.refcon())?);
             self.format_dirty = false;
             self.pps_only = false;
             self.pass_pps = false;
@@ -2702,8 +2673,23 @@ pub(super) mod imp {
         }
 
         /// Decode one packet; the pictures that are ready, in their pixel
-        /// buffers.
+        /// buffers. (Where the two fields of a frame come in packets of their
+        /// own, VideoToolbox gets them as one.)
         fn decode_buffers(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
+            if self.nal_codec != Some(NalCodec::H264) {
+                return self.decode_packet(packet);
+            }
+            let packets = self.fields.take(packet, self.nal_length_size);
+            if packets.is_empty() {
+                return Ok(self.collect(false));
+            }
+            let mut ready = Vec::new();
+            for packet in packets {
+                ready.extend(self.decode_packet(&packet)?);
+            }
+            Ok(ready)
+        }
+        fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
             let goes_on = self.mend()?;
             if packet.data.is_empty() {
                 return Ok(self.collect(false));
@@ -2775,11 +2761,19 @@ pub(super) mod imp {
 
         /// Drain the session; every picture left, in its pixel buffer.
         fn flush_buffers(&mut self) -> Vec<Decoded> {
+            let mut ready = Vec::new();
+            if let Some(alone) = self.fields.rest() {
+                match self.decode_packet(&alone) {
+                    Ok(pictures) => ready = pictures,
+                    Err(e) => log::warn!("{}: the last field: {e}", self.name),
+                }
+            }
             if let Some(session) = &self.session {
                 session.finish_delayed();
                 session.wait();
             }
-            self.collect(true)
+            ready.extend(self.collect(true));
+            ready
         }
     }
 
@@ -2809,6 +2803,7 @@ pub(super) mod imp {
         }
 
         fn reset(&mut self) -> Result<()> {
+            self.fields.rest();
             if let Some(session) = &self.session {
                 session.wait();
             }

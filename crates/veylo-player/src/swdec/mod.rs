@@ -1,19 +1,15 @@
-//! Software video decoders: the fallback when the hardware is absent, does
-//! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
-//! fails mid-stream.
+//! Video on the processor, all by our own code: where a device has no chip for a codec or a kind of it (AV1 on
+//! older ones, H.264 of 10 bits), where the chip fails in the middle of a film, and on every system alike.
 //!
-//! MPEG-1 and MPEG-2 ([`mpeg2`]), MPEG-4 ([`mpeg4`]), VC-1 ([`vc1`]), H.264
-//! ([`h264`]), HEVC ([`hevc`]), VP8 ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`])
-//! are decoded by our own code, on every system. H.264 of a kind no film has
-//! (4:2:2, 4:4:4, slice groups) goes to libavcodec, a system library opened
-//! with `libloading` at run time, so the build needs no C headers and the
-//! binary does not link it. Where it is not installed that is not decoded.
+//! MPEG-1 and MPEG-2 ([`mpeg2`]), MPEG-4 ([`mpeg4`]), VC-1 ([`vc1`]), H.264 ([`h264`]), HEVC ([`hevc`]), VP8
+//! ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`]).
 //!
-//! Decoded planar YUV is packed into the same system-memory layouts the
-//! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
-//! pictures as [`PixelFormat::P010`] (value in the upper bits). Colour
-//! signalling comes from the bitstream where the library exposes it, with
-//! the container's track description as the fallback.
+//! Pictures come out as those of the chips do: 4:2:0, of 8 bits as [`Nv12`] and deeper ones as
+//! [`P010`] (their value in the upper bits). What the stream says of its colours counts, and what
+//! it does not say its container tells.
+//!
+//! [`Nv12`]: crate::PixelFormat::Nv12
+//! [`P010`]: crate::PixelFormat::P010
 
 pub(crate) mod av1;
 mod bands;
@@ -29,10 +25,10 @@ mod halves;
 pub(crate) mod hevc;
 mod kit;
 mod lanes;
-mod libavcodec;
 pub(crate) mod mpeg2;
 pub(crate) mod mpeg4;
 mod noise;
+pub(crate) mod pack;
 mod reel;
 mod rows;
 mod smooth;
@@ -42,381 +38,43 @@ pub(crate) mod vc1;
 pub(crate) mod vp8;
 pub(crate) mod vp9;
 
-use libloading::Library;
-
 use crate::bitstream::{ColorSignal, PictureColor};
-use crate::{
-    ColorSpace, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
-    VideoTrackInfo,
-};
+use crate::{ColorSpace, PlayerError, Result, VideoCodec, VideoDecoder, VideoTrackInfo};
 
 pub use av1::Av1Decoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
-pub use libavcodec::LibavcodecDecoder;
 pub use mpeg2::Mpeg2Decoder;
 pub use mpeg4::Mpeg4Decoder;
 pub use vc1::Vc1Decoder;
 pub use vp8::Vp8Decoder;
 pub use vp9::Vp9Decoder;
 
-/// Create a software decoder for `track`.
+/// A decoder on the processor for `track`.
 ///
-/// Dolby Vision Profile 5 is only accepted on HEVC, where its base layer
-/// is decoded and tagged [`ColorSpace::DolbyVisionIpt`] / PQ / full range
-/// like the VA-API path does.
+/// Dolby Vision's profile 5 is taken only in HEVC, whose pictures are then marked as what they are
+/// ([`ColorSpace::DolbyVisionIpt`]).
 pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     crate::hwdec::check_dolby_vision(track)?;
-    let backends: &[Opener] = match track.codec {
-        VideoCodec::H264 => &[open_h264, open_h264_library],
-        VideoCodec::Hevc => &[open_hevc],
-        VideoCodec::Vp9 => &[open_vp9],
-        VideoCodec::Av1 => &[open_av1],
-        VideoCodec::Unknown(_) if vp8::is_vp8(&track.codec) => &[open_vp8],
-        VideoCodec::Unknown(_) if mpeg2::is_mpeg2(&track.codec) => &[open_mpeg2],
-        VideoCodec::Unknown(_) if mpeg4::is_mpeg4(&track.codec) => &[open_mpeg4],
-        VideoCodec::Unknown(_) if vc1::is_vc1(&track.codec) => &[open_vc1],
+    Ok(match track.codec {
+        VideoCodec::H264 => Box::new(H264Decoder::new(track)?),
+        VideoCodec::Hevc => Box::new(HevcDecoder::new(track)?),
+        VideoCodec::Vp9 => Box::new(Vp9Decoder::new(track)?),
+        VideoCodec::Av1 => Box::new(Av1Decoder::new(track)?),
+        ref codec if vp8::is_vp8(codec) => Box::new(Vp8Decoder::new(track)?),
+        ref codec if mpeg2::is_mpeg2(codec) => Box::new(Mpeg2Decoder::new(track)?),
+        ref codec if mpeg4::is_mpeg4(codec) => Box::new(Mpeg4Decoder::new(track)?),
+        ref codec if vc1::is_vc1(codec) => Box::new(Vc1Decoder::new(track)?),
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
                 "no software decoder for {other:?}"
             )))
         }
-    };
-    open_first(track, backends)
-}
-
-/// Codecs with a software decoder on this machine: ours, wherever that is.
-pub fn probe_software() -> Vec<&'static str> {
-    vec!["h264", "hevc", "vp9", "av1"]
-}
-
-/// The [`probe_software`] codecs that decode 10-bit pictures here too: all of
-/// them, as ours do.
-pub fn probe_software_10bit() -> Vec<&'static str> {
-    probe_software()
-}
-
-type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
-
-fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(LibavcodecDecoder::new(track)?))
-}
-
-/// macOS's own decoder on the processor, for the H.264 that ours does not
-/// decode.
-#[cfg(target_os = "macos")]
-fn open_videotoolbox(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    let decoder = crate::hwdec::videotoolbox::VideoToolboxDecoder::software(track)?;
-    Ok(Box::new(decoder))
-}
-
-/// Our own.
-fn open_h264(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(H264Decoder::new(track)?))
-}
-
-/// A library for the H.264 that ours does not decode.
-fn open_h264_library(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    #[cfg(target_os = "macos")]
-    return open_first(track, &[open_libavcodec, open_videotoolbox]);
-    #[cfg(not(target_os = "macos"))]
-    open_libavcodec(track)
-}
-
-fn open_hevc(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(HevcDecoder::new(track)?))
-}
-
-fn open_vp9(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Vp9Decoder::new(track)?))
-}
-
-fn open_vp8(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Vp8Decoder::new(track)?))
-}
-
-fn open_mpeg2(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Mpeg2Decoder::new(track)?))
-}
-
-fn open_vc1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Vc1Decoder::new(track)?))
-}
-
-fn open_mpeg4(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Mpeg4Decoder::new(track)?))
-}
-
-fn open_av1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
-    Ok(Box::new(Av1Decoder::new(track)?))
-}
-
-/// The first backend that opens. When none does, the first real failure
-/// (a bad configuration record, a library that would not start) wins
-/// over "not installed"; with only missing libraries, every reason is
-/// listed.
-fn open_first(track: &VideoTrackInfo, backends: &[Opener]) -> Result<Box<dyn VideoDecoder>> {
-    let mut missing = Vec::new();
-    let mut failed: Option<PlayerError> = None;
-    for open in backends {
-        match open(track) {
-            Ok(dec) => {
-                if !missing.is_empty() || failed.is_some() {
-                    log::info!(
-                        "software {:?}: using {} ({})",
-                        track.codec,
-                        dec.name(),
-                        failed
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| missing.join("; "))
-                    );
-                }
-                return Ok(dec);
-            }
-            Err(PlayerError::UnsupportedCodec(msg)) => missing.push(msg),
-            Err(e) => {
-                log::debug!("software {:?} backend failed: {e}", track.codec);
-                failed.get_or_insert(e);
-            }
-        }
-    }
-    Err(failed.unwrap_or_else(|| PlayerError::UnsupportedCodec(missing.join("; "))))
-}
-
-// ---------------------------------------------------------------------------
-// Library loading
-// ---------------------------------------------------------------------------
-
-/// Directory searched first for codec libraries, set with
-/// [`set_library_dir`].
-static LIBRARY_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-
-/// Directory the application ships its codec libraries in (an app bundle's
-/// `Frameworks`, a Windows install dir, Android's `nativeLibraryDir`). It
-/// is searched before the platform's own locations. Call it before the
-/// first decoder or [`probe_software`]: each library is opened once and
-/// remembered.
-pub fn set_library_dir(dir: std::path::PathBuf) {
-    *LIBRARY_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
-}
-
-/// The directory given to [`set_library_dir`], if any.
-pub fn library_dir() -> Option<std::path::PathBuf> {
-    LIBRARY_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-/// Open the first library of `names` that loads.
-fn load_library(names: &[&str]) -> std::result::Result<Library, String> {
-    load_shared_library(names)
-}
-
-/// Every path to try for one library `name`, best first: the
-/// [`set_library_dir`] directory, then the OS's own places (see
-/// [`load_shared_library`]).
-fn library_candidates(name: &str) -> Vec<std::ffi::OsString> {
-    let mut out: Vec<std::ffi::OsString> = Vec::new();
-    if let Some(dir) = library_dir() {
-        out.push(dir.join(name).into_os_string());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for prefix in [
-            "@loader_path/",
-            "@executable_path/../Frameworks/",
-            "/opt/homebrew/lib/",
-            "/usr/local/lib/",
-        ] {
-            out.push(format!("{prefix}{name}").into());
-        }
-        out.push(name.into());
-    }
-    #[cfg(windows)]
-    {
-        for dir in [windows_paths::module_dir(), windows_paths::exe_dir()]
-            .into_iter()
-            .flatten()
-        {
-            let path = dir.join(name).into_os_string();
-            if !out.contains(&path) {
-                out.push(path);
-            }
-        }
-        // A bare name: System32 only (see `open_one`).
-        out.push(name.into());
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    out.push(name.into());
-    out
-}
-
-/// Open one candidate path.
-fn open_one(path: &std::ffi::OsStr) -> std::result::Result<Library, libloading::Error> {
-    #[cfg(windows)]
-    {
-        use libloading::os::windows::Library as WinLibrary;
-        /// The DLL's own directory for its dependencies, then System32;
-        /// never the current directory or `PATH` (DLL planting).
-        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-        let absolute = std::path::Path::new(path).is_absolute();
-        let flags = if absolute {
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-        } else {
-            LOAD_LIBRARY_SEARCH_SYSTEM32
-        };
-        // SAFETY: well-known codec libraries whose initialisers have no
-        // preconditions.
-        unsafe { WinLibrary::load_with_flags(path, flags) }.map(Library::from)
-    }
-    #[cfg(not(windows))]
-    {
-        // SAFETY: well-known codec libraries whose initialisers have no
-        // preconditions.
-        unsafe { Library::new(path) }
-    }
-}
-
-/// Open the first of `names` (file names, no directories) that loads,
-/// trying for each: the [`set_library_dir`] directory; on macOS
-/// `@loader_path`, the app bundle's `Frameworks`, Homebrew
-/// (`/opt/homebrew/lib`, `/usr/local/lib`) and the dyld default; on
-/// Windows this module's and the executable's directories (with
-/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`, never
-/// the current directory), then System32; on Linux and Android the bare
-/// name (the dynamic linker's search path). Shared with the audio codecs.
-pub(crate) fn load_shared_library(names: &[&str]) -> std::result::Result<Library, String> {
-    let mut errors = Vec::with_capacity(names.len());
-    for name in names {
-        for candidate in library_candidates(name) {
-            match open_one(&candidate) {
-                Ok(lib) => return Ok(lib),
-                Err(e) => errors.push(format!("{}: {e}", candidate.to_string_lossy())),
-            }
-        }
-    }
-    Err(errors.join("; "))
-}
-
-#[cfg(windows)]
-mod windows_paths {
-    use std::path::PathBuf;
-
-    /// Directory of the executable.
-    pub(super) fn exe_dir() -> Option<PathBuf> {
-        std::env::current_exe().ok()?.parent().map(PathBuf::from)
-    }
-
-    /// Directory of the module (EXE or DLL) this code is linked into.
-    pub(super) fn module_dir() -> Option<PathBuf> {
-        use std::os::windows::ffi::OsStringExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::HMODULE;
-        use windows::Win32::System::LibraryLoader::{
-            GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        };
-        let mut module = HMODULE::default();
-        let anchor = module_dir as *const () as *const u16;
-        // SAFETY: `anchor` is an address inside this module; the flags
-        // make it a lookup by address without touching the refcount.
-        unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                PCWSTR(anchor),
-                &mut module,
-            )
-        }
-        .ok()?;
-        let mut buf = vec![0u16; 32 * 1024];
-        // SAFETY: `buf` is a valid, writable UTF-16 buffer.
-        let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-        if len == 0 || len >= buf.len() {
-            return None;
-        }
-        let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-        path.parent().map(PathBuf::from)
-    }
-}
-
-/// Copy a symbol out of `lib`. The caller keeps `lib` alive as long as
-/// the pointer is used (every backend stores both in one `static`).
-///
-/// # Safety
-/// `T` must be the symbol's real type.
-unsafe fn symbol<T: Copy>(lib: &Library, name: &str) -> std::result::Result<T, String> {
-    // SAFETY: forwarded to the caller.
-    unsafe { lib.get::<T>(name.as_bytes()) }
-        .map(|s| *s)
-        .map_err(|e| format!("missing symbol {name}: {e}"))
-}
-
-/// The reason a backend library could not be used, as a decoder error.
-fn library_error(what: &str, err: &str) -> PlayerError {
-    PlayerError::UnsupportedCodec(format!("{what} is not available: {err}"))
+    })
 }
 
 fn decode_error(msg: impl Into<String>) -> PlayerError {
     PlayerError::Bitstream(msg.into())
-}
-
-/// Worker threads for one decoder of a `width` x `height` stream. Every
-/// frame thread holds its own picture buffers, so pictures above 1080p
-/// cap at 6 (4K 10-bit frame threads cost ~25 MiB each) and smaller ones
-/// at 4, where more threads add latency and memory but no needed speed.
-/// An unknown size (0) counts as 1080p.
-/// Resolution- and frame-rate-aware software decoder thread count. Each
-/// frame-threaded worker owns its own decoded picture buffers (~25 MiB at 4K
-/// 10-bit), so cinema-rate (<= 35 fps) streams use fewer threads to cut RAM
-/// and wakeup overhead while still decoding well above real time.
-pub(crate) fn decoder_threads_for_track(width: u32, height: u32, fps: f64) -> usize {
-    threads_for_track(
-        std::thread::available_parallelism().map_or(2, |n| n.get()),
-        width,
-        height,
-        fps,
-    )
-}
-
-fn threads_for_track(cores: usize, width: u32, height: u32, fps: f64) -> usize {
-    let high_fps = !fps.is_finite() || fps <= 0.0 || fps > 35.0;
-    if u64::from(width) * u64::from(height) <= 1920 * 1088 {
-        if high_fps {
-            cores.clamp(2, 4)
-        } else {
-            cores.clamp(2, 3)
-        }
-    } else if high_fps {
-        cores.clamp(2, 6)
-    } else {
-        cores.clamp(2, 4)
-    }
-}
-
-#[cfg(test)]
-fn threads_for_cores(cores: usize, width: u32, height: u32) -> usize {
-    threads_for_track(cores, width, height, 60.0)
-}
-
-// ---------------------------------------------------------------------------
-// Timestamps and the seek floor
-// ---------------------------------------------------------------------------
-
-/// Seconds to the integer microseconds the C libraries carry per packet.
-fn pts_to_us(pts_secs: f64) -> i64 {
-    if pts_secs.is_finite() {
-        (pts_secs * 1_000_000.0).round() as i64
-    } else {
-        0
-    }
-}
-
-fn us_to_pts(us: i64) -> f64 {
-    us as f64 / 1_000_000.0
 }
 
 /// Pictures this far before the seek floor only rebuild references and
@@ -451,838 +109,12 @@ fn resolve_color(bitstream: &ColorSignal, track: &VideoTrackInfo, height: u32) -
     }
 }
 
-/// The colour and HDR metadata in force at each packet, by its time: a
-/// picture comes out of a library packets later, when the stream may have
-/// moved on to another scene's (or another segment's) values.
-#[derive(Debug, Default)]
-struct SignalLog(std::collections::VecDeque<(i64, ColorSignal)>);
-
-impl SignalLog {
-    /// More pictures than a decoder holds back (reordering and threads).
-    const MAX: usize = 64;
-
-    fn note(&mut self, pts_us: i64, signal: ColorSignal) {
-        if self.0.len() >= Self::MAX {
-            self.0.pop_front();
-        }
-        self.0.push_back((pts_us, signal));
-    }
-
-    /// What was in force at the packet of the picture at `pts_us`.
-    fn take(&mut self, pts_us: i64) -> Option<ColorSignal> {
-        let i = self.0.iter().position(|&(pts, _)| pts == pts_us)?;
-        self.0.remove(i).map(|(_, signal)| signal)
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Planar YUV -> NV12 / P010 packing
-// ---------------------------------------------------------------------------
-
-/// Chroma layout of a planar picture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Chroma {
-    /// Luma only; chroma is filled with mid-grey.
-    Mono,
-    I420,
-    I422,
-    I444,
-}
-
-impl Chroma {
-    /// (horizontal, vertical) subsampling shifts of the source chroma planes.
-    fn shifts(self) -> (u32, u32) {
-        match self {
-            Chroma::Mono | Chroma::I420 => (1, 1),
-            Chroma::I422 => (1, 0),
-            Chroma::I444 => (0, 0),
-        }
-    }
-}
-
-/// A decoded planar picture borrowed from a C library. Samples deeper
-/// than 8 bits are 16-bit little-endian with the value in the low bits.
-/// Strides are in bytes.
-pub(crate) struct Planar<'a> {
-    pub width: usize,
-    pub height: usize,
-    pub bit_depth: u32,
-    pub chroma: Chroma,
-    pub planes: [&'a [u8]; 3],
-    pub strides: [usize; 3],
-}
-
-impl Planar<'_> {
-    /// Rows and visible bytes per row of plane `i`.
-    fn plane_extent(
-        width: usize,
-        height: usize,
-        bit_depth: u32,
-        chroma: Chroma,
-        i: usize,
-    ) -> (usize, usize) {
-        let bps = if bit_depth > 8 { 2 } else { 1 };
-        if i == 0 {
-            return (height, width * bps);
-        }
-        let (sx, sy) = chroma.shifts();
-        let w = (width + (1 << sx) - 1) >> sx;
-        let h = (height + (1 << sy) - 1) >> sy;
-        (h, w * bps)
-    }
-}
-
-/// Borrow plane `i` of a picture from raw C pointers.
-///
-/// # Safety
-/// `ptr` must point at `rows` rows of `stride` bytes (the last one at
-/// least `row_bytes` long), valid for the returned lifetime.
-unsafe fn plane_slice<'a>(
-    ptr: *const u8,
-    stride: isize,
-    rows: usize,
-    row_bytes: usize,
-) -> Option<&'a [u8]> {
-    if ptr.is_null() || stride <= 0 || rows == 0 || (stride as usize) < row_bytes {
-        return None;
-    }
-    let len = stride as usize * (rows - 1) + row_bytes;
-    // SAFETY: guaranteed by the caller.
-    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
-}
-
-/// Build a [`Planar`] view of a picture from its plane pointers.
-///
-/// # Safety
-/// The pointers and strides must describe a live picture of this size,
-/// depth and chroma layout (chroma pointers are ignored for `Mono`).
-unsafe fn planar_from_raw<'a>(
-    width: usize,
-    height: usize,
-    bit_depth: u32,
-    chroma: Chroma,
-    ptrs: [*const u8; 3],
-    strides: [isize; 3],
-) -> Result<Planar<'a>> {
-    let mut planes: [&[u8]; 3] = [&[]; 3];
-    let mut out_strides = [0usize; 3];
-    let count = if chroma == Chroma::Mono { 1 } else { 3 };
-    for i in 0..count {
-        let (rows, row_bytes) = Planar::plane_extent(width, height, bit_depth, chroma, i);
-        // SAFETY: forwarded to the caller.
-        planes[i] = unsafe { plane_slice(ptrs[i], strides[i], rows, row_bytes) }
-            .ok_or_else(|| decode_error(format!("decoder returned an unusable plane {i}")))?;
-        out_strides[i] = strides[i] as usize;
-    }
-    Ok(Planar {
-        width,
-        height,
-        bit_depth,
-        chroma,
-        planes,
-        strides: out_strides,
-    })
-}
-
-/// A picture packed into one of [`VideoFrame`]'s layouts. Planes that are
-/// dropped without becoming a [`VideoFrame`] go back to [`crate::pool`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Packed {
-    pub format: PixelFormat,
-    pub y_plane: Vec<u8>,
-    pub y_stride: u32,
-    pub uv_plane: Vec<u8>,
-    pub uv_stride: u32,
-}
-
-impl Packed {
-    /// Move the planes out (the struct is left with empty planes).
-    pub(crate) fn take_planes(&mut self) -> (Vec<u8>, Vec<u8>) {
-        (
-            std::mem::take(&mut self.y_plane),
-            std::mem::take(&mut self.uv_plane),
-        )
-    }
-}
-
-impl Drop for Packed {
-    fn drop(&mut self) {
-        crate::pool::recycle_plane(std::mem::take(&mut self.y_plane));
-        crate::pool::recycle_plane(std::mem::take(&mut self.uv_plane));
-    }
-}
-
-/// Interleave one row of 8-bit U and V into NV12 `UVUV...` (as many pairs
-/// as the shortest of `out / 2`, `u` and `v` holds).
-#[inline]
-pub(crate) fn interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
-    let n = (out.len() / 2).min(u.len()).min(v.len());
-    let done = simd::interleave_8(&mut out[..2 * n], &u[..n], &v[..n]);
-    for ((o, &u), &v) in out[2 * done..2 * n]
-        .chunks_exact_mut(2)
-        .zip(&u[done..n])
-        .zip(&v[done..n])
-    {
-        o[0] = u;
-        o[1] = v;
-    }
-}
-
-/// Shift one row of 16-bit LE samples into the upper bits.
-#[inline]
-pub(crate) fn shift_row_16(out: &mut [u8], src: &[u8], shift: u32) {
-    let n = (out.len() / 2).min(src.len() / 2);
-    let done = if shift < 16 {
-        simd::shift_16(&mut out[..2 * n], &src[..2 * n], shift)
-    } else {
-        0
-    };
-    for (o, s) in out[2 * done..2 * n]
-        .chunks_exact_mut(2)
-        .zip(src[2 * done..2 * n].chunks_exact(2))
-    {
-        let v = u16::from_le_bytes([s[0], s[1]]) << shift;
-        o.copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-/// Interleave one row of 16-bit LE U and V into P010 pairs, shifted up.
-#[inline]
-pub(crate) fn interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
-    let n = (out.len() / 4).min(u.len() / 2).min(v.len() / 2);
-    let done = if shift < 16 {
-        simd::interleave_16(&mut out[..4 * n], &u[..2 * n], &v[..2 * n], shift)
-    } else {
-        0
-    };
-    for ((o, u), v) in out[4 * done..4 * n]
-        .chunks_exact_mut(4)
-        .zip(u[2 * done..2 * n].chunks_exact(2))
-        .zip(v[2 * done..2 * n].chunks_exact(2))
-    {
-        let u = u16::from_le_bytes([u[0], u[1]]) << shift;
-        let v = u16::from_le_bytes([v[0], v[1]]) << shift;
-        o[..2].copy_from_slice(&u.to_le_bytes());
-        o[2..].copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-/// Halve 4:4:4 chroma horizontally into NV12 pairs: pair `k` filters
-/// samples `2k - 1, 2k, 2k + 1` with weights 1/4, 1/2, 1/4 (edges
-/// repeated), so the result stays co-sited with the even luma column as
-/// 4:2:0 "left" siting expects, instead of dropping every other sample.
-/// Writes as many pairs as `out / 2` and the rows allow.
-#[inline]
-pub(crate) fn downsample_interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
-    let n = (out.len() / 2)
-        .min(u.len().div_ceil(2))
-        .min(v.len().div_ceil(2));
-    let tap = |s: &[u8], k: usize| -> u8 {
-        let c = 2 * k;
-        let l = s[c.saturating_sub(1)] as u16;
-        let r = s[(c + 1).min(s.len() - 1)] as u16;
-        ((l + 2 * s[c] as u16 + r + 2) >> 2) as u8
-    };
-    for (k, o) in out[..2 * n].chunks_exact_mut(2).enumerate() {
-        o[0] = tap(u, k);
-        o[1] = tap(v, k);
-    }
-}
-
-/// The 16-bit LE form of [`downsample_interleave_row_8`], each filtered
-/// sample shifted up by `shift`, as P010 words.
-#[inline]
-pub(crate) fn downsample_interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
-    let n = (out.len() / 4)
-        .min((u.len() / 2).div_ceil(2))
-        .min((v.len() / 2).div_ceil(2));
-    let tap = |s: &[u8], k: usize| -> u16 {
-        let last = s.len() / 2 - 1;
-        let at = |i: usize| u32::from(u16::from_le_bytes([s[2 * i], s[2 * i + 1]]));
-        let c = 2 * k;
-        let f = (at(c.saturating_sub(1)) + 2 * at(c) + at((c + 1).min(last)) + 2) >> 2;
-        (f as u16).checked_shl(shift).unwrap_or(0)
-    };
-    for (k, o) in out[..4 * n].chunks_exact_mut(4).enumerate() {
-        o[..2].copy_from_slice(&tap(u, k).to_le_bytes());
-        o[2..].copy_from_slice(&tap(v, k).to_le_bytes());
-    }
-}
-
-/// Average two chroma rows (8-bit samples, or 16-bit LE when `wide`),
-/// rounding, into `out`: the vertical half of 4:2:2 / 4:4:4 to 4:2:0,
-/// sited between the two rows as 4:2:0 is.
-#[inline]
-fn average_rows(out: &mut [u8], a: &[u8], b: &[u8], wide: bool) {
-    if wide {
-        for ((o, a), b) in out
-            .chunks_exact_mut(2)
-            .zip(a.chunks_exact(2))
-            .zip(b.chunks_exact(2))
-        {
-            let a = u32::from(u16::from_le_bytes([a[0], a[1]]));
-            let b = u32::from(u16::from_le_bytes([b[0], b[1]]));
-            o.copy_from_slice(&(((a + b + 1) >> 1) as u16).to_le_bytes());
-        }
-    } else {
-        for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-            *o = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
-        }
-    }
-}
-
-/// Swap the two bytes of every pair: an 8-bit NV21 (`VUVU...`) chroma row
-/// to NV12 (`UVUV...`), for as many whole pairs as both slices hold.
-// Only MediaCodec (Android) hands out NV21; the tests use it everywhere.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-#[inline]
-pub(crate) fn swap_pairs_row_8(out: &mut [u8], src: &[u8]) {
-    let n = out.len().min(src.len()) / 2;
-    let done = simd::swap_pairs_8(&mut out[..2 * n], &src[..2 * n]);
-    for (o, s) in out[2 * done..2 * n]
-        .chunks_exact_mut(2)
-        .zip(src[2 * done..2 * n].chunks_exact(2))
-    {
-        let w = u16::from_ne_bytes([s[0], s[1]]).swap_bytes();
-        o.copy_from_slice(&w.to_ne_bytes());
-    }
-}
-
-/// Vector bodies of the row packers. Each takes exactly-sized slices,
-/// handles whole 16-byte blocks and returns how many samples (pairs for
-/// the interleavers) it wrote; the caller finishes the tail in scalar
-/// code. Unaligned loads and stores only, so any slice offset is fine.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-mod simd {
-    use std::arch::aarch64::*;
-
-    /// `out.len() == 2 * u.len() == 2 * v.len()`.
-    #[inline]
-    pub(super) fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
-        let blocks = u.len() / 16;
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        for i in 0..blocks {
-            // SAFETY: NEON is part of the aarch64 baseline. Block `i`
-            // reads u/v[16i..16i + 16] and writes out[32i..32i + 32], all
-            // inside the slices (`i < len / 16`).
-            unsafe {
-                let a = vld1q_u8(u.add(16 * i));
-                let b = vld1q_u8(v.add(16 * i));
-                vst2q_u8(o.add(32 * i), uint8x16x2_t(a, b));
-            }
-        }
-        blocks * 16
-    }
-
-    /// `out.len() == src.len()`, even; `shift < 16`.
-    #[inline]
-    pub(super) fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
-        let blocks = src.len() / 16;
-        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
-        // SAFETY: NEON is baseline; register-only.
-        let by = unsafe { vdupq_n_s16(shift as i16) };
-        for i in 0..blocks {
-            // SAFETY: block `i` covers bytes 16i..16i + 16 of both slices.
-            // Byte loads/stores keep it alignment-free; lanes are LE u16.
-            unsafe {
-                let x = vreinterpretq_u16_u8(vld1q_u8(s.add(16 * i)));
-                vst1q_u8(o.add(16 * i), vreinterpretq_u8_u16(vshlq_u16(x, by)));
-            }
-        }
-        blocks * 8
-    }
-
-    /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
-    #[inline]
-    pub(super) fn interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
-        let blocks = u.len() / 16;
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        // SAFETY: NEON is baseline; register-only.
-        let by = unsafe { vdupq_n_s16(shift as i16) };
-        for i in 0..blocks {
-            // SAFETY: block `i` reads u/v[16i..16i + 16] (8 samples) and
-            // writes out[32i..32i + 32] (8 pairs), all in bounds.
-            unsafe {
-                let a = vshlq_u16(vreinterpretq_u16_u8(vld1q_u8(u.add(16 * i))), by);
-                let b = vshlq_u16(vreinterpretq_u16_u8(vld1q_u8(v.add(16 * i))), by);
-                vst1q_u8(o.add(32 * i), vreinterpretq_u8_u16(vzip1q_u16(a, b)));
-                vst1q_u8(o.add(32 * i + 16), vreinterpretq_u8_u16(vzip2q_u16(a, b)));
-            }
-        }
-        blocks * 8
-    }
-
-    /// `out.len() == src.len()`, even. Returns the pairs swapped.
-    #[inline]
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(super) fn swap_pairs_8(out: &mut [u8], src: &[u8]) -> usize {
-        let blocks = src.len() / 16;
-        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
-        for i in 0..blocks {
-            // SAFETY: NEON is baseline; block `i` covers bytes
-            // 16i..16i + 16 of both slices.
-            unsafe { vst1q_u8(o.add(16 * i), vrev16q_u8(vld1q_u8(s.add(16 * i)))) };
-        }
-        blocks * 8
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod simd {
-    use std::arch::x86_64::*;
-
-    /// AVX2 is detected at run time (std caches the answer).
-    #[inline]
-    fn has_avx2() -> bool {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-
-    /// `out.len() == 2 * u.len() == 2 * v.len()`.
-    #[inline]
-    pub(super) fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
-        let done = if has_avx2() {
-            // SAFETY: AVX2 is available; same slice contract.
-            unsafe { avx2::interleave_8(out, u, v) }
-        } else {
-            0
-        };
-        done + sse2_interleave_8(&mut out[2 * done..], &u[done..], &v[done..])
-    }
-
-    /// `out.len() == src.len()`, even; `shift < 16`.
-    #[inline]
-    pub(super) fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
-        let done = if has_avx2() {
-            // SAFETY: AVX2 is available; same slice contract.
-            unsafe { avx2::shift_16(out, src, shift) }
-        } else {
-            0
-        };
-        done + sse2_shift_16(&mut out[2 * done..], &src[2 * done..], shift)
-    }
-
-    /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
-    #[inline]
-    pub(super) fn interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
-        let done = if has_avx2() {
-            // SAFETY: AVX2 is available; same slice contract.
-            unsafe { avx2::interleave_16(out, u, v, shift) }
-        } else {
-            0
-        };
-        done + sse2_interleave_16(&mut out[4 * done..], &u[2 * done..], &v[2 * done..], shift)
-    }
-
-    /// `out.len() == src.len()`, even. Returns the pairs swapped.
-    #[inline]
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(super) fn swap_pairs_8(out: &mut [u8], src: &[u8]) -> usize {
-        let blocks = src.len() / 16;
-        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
-        for i in 0..blocks {
-            // SAFETY: SSE2 is baseline; block `i` covers bytes
-            // 16i..16i + 16 of both slices, unaligned.
-            unsafe {
-                let x = _mm_loadu_si128(s.add(16 * i).cast());
-                let y = _mm_or_si128(_mm_slli_epi16::<8>(x), _mm_srli_epi16::<8>(x));
-                _mm_storeu_si128(o.add(16 * i).cast(), y);
-            }
-        }
-        blocks * 8
-    }
-
-    /// 256-bit bodies; `unpack*` work per 128-bit lane, so the two halves
-    /// are put back in order with `permute2x128`.
-    pub(super) mod avx2 {
-        use std::arch::x86_64::*;
-
-        /// See [`super::interleave_8`]. Returns whole 32-pair blocks.
-        #[target_feature(enable = "avx2")]
-        pub(in crate::swdec) unsafe fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
-            let blocks = u.len() / 32;
-            let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-            for i in 0..blocks {
-                // SAFETY: block `i` reads u/v[32i..32i + 32] and writes
-                // out[64i..64i + 64], in bounds; unaligned accesses.
-                unsafe {
-                    let a = _mm256_loadu_si256(u.add(32 * i).cast());
-                    let b = _mm256_loadu_si256(v.add(32 * i).cast());
-                    let lo = _mm256_unpacklo_epi8(a, b);
-                    let hi = _mm256_unpackhi_epi8(a, b);
-                    _mm256_storeu_si256(
-                        o.add(64 * i).cast(),
-                        _mm256_permute2x128_si256::<0x20>(lo, hi),
-                    );
-                    _mm256_storeu_si256(
-                        o.add(64 * i + 32).cast(),
-                        _mm256_permute2x128_si256::<0x31>(lo, hi),
-                    );
-                }
-            }
-            blocks * 32
-        }
-
-        /// See [`super::shift_16`]. Returns whole 16-sample blocks.
-        #[target_feature(enable = "avx2")]
-        pub(in crate::swdec) unsafe fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
-            let blocks = src.len() / 32;
-            let (o, s) = (out.as_mut_ptr(), src.as_ptr());
-            let by = _mm_cvtsi32_si128(shift as i32);
-            for i in 0..blocks {
-                // SAFETY: block `i` covers bytes 32i..32i + 32 of both.
-                unsafe {
-                    let x = _mm256_loadu_si256(s.add(32 * i).cast());
-                    _mm256_storeu_si256(o.add(32 * i).cast(), _mm256_sll_epi16(x, by));
-                }
-            }
-            blocks * 16
-        }
-
-        /// See [`super::interleave_16`]. Returns whole 16-pair blocks.
-        #[target_feature(enable = "avx2")]
-        pub(in crate::swdec) unsafe fn interleave_16(
-            out: &mut [u8],
-            u: &[u8],
-            v: &[u8],
-            shift: u32,
-        ) -> usize {
-            let blocks = u.len() / 32;
-            let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-            let by = _mm_cvtsi32_si128(shift as i32);
-            for i in 0..blocks {
-                // SAFETY: block `i` reads u/v[32i..32i + 32] (16 samples)
-                // and writes 16 pairs to out[64i..64i + 64], in bounds.
-                unsafe {
-                    let a = _mm256_sll_epi16(_mm256_loadu_si256(u.add(32 * i).cast()), by);
-                    let b = _mm256_sll_epi16(_mm256_loadu_si256(v.add(32 * i).cast()), by);
-                    let lo = _mm256_unpacklo_epi16(a, b);
-                    let hi = _mm256_unpackhi_epi16(a, b);
-                    _mm256_storeu_si256(
-                        o.add(64 * i).cast(),
-                        _mm256_permute2x128_si256::<0x20>(lo, hi),
-                    );
-                    _mm256_storeu_si256(
-                        o.add(64 * i + 32).cast(),
-                        _mm256_permute2x128_si256::<0x31>(lo, hi),
-                    );
-                }
-            }
-            blocks * 16
-        }
-    }
-
-    /// `out.len() == 2 * u.len() == 2 * v.len()`.
-    #[inline]
-    pub(super) fn sse2_interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
-        let blocks = u.len() / 16;
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        for i in 0..blocks {
-            // SAFETY: SSE2 is part of the x86_64 baseline. Block `i` reads
-            // u/v[16i..16i + 16] and writes out[32i..32i + 32], in bounds;
-            // loads and stores are unaligned.
-            unsafe {
-                let a = _mm_loadu_si128(u.add(16 * i).cast());
-                let b = _mm_loadu_si128(v.add(16 * i).cast());
-                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi8(a, b));
-                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi8(a, b));
-            }
-        }
-        blocks * 16
-    }
-
-    /// `out.len() == src.len()`, even; `shift < 16`.
-    #[inline]
-    pub(super) fn sse2_shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
-        let blocks = src.len() / 16;
-        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
-        // SAFETY: SSE2 is baseline; register-only.
-        let by = unsafe { _mm_cvtsi32_si128(shift as i32) };
-        for i in 0..blocks {
-            // SAFETY: block `i` covers bytes 16i..16i + 16 of both slices.
-            unsafe {
-                let x = _mm_loadu_si128(s.add(16 * i).cast());
-                _mm_storeu_si128(o.add(16 * i).cast(), _mm_sll_epi16(x, by));
-            }
-        }
-        blocks * 8
-    }
-
-    /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
-    #[inline]
-    pub(super) fn sse2_interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
-        let blocks = u.len() / 16;
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        // SAFETY: SSE2 is baseline; register-only.
-        let by = unsafe { _mm_cvtsi32_si128(shift as i32) };
-        for i in 0..blocks {
-            // SAFETY: block `i` reads u/v[16i..16i + 16] (8 samples) and
-            // writes out[32i..32i + 32] (8 pairs), all in bounds.
-            unsafe {
-                let a = _mm_sll_epi16(_mm_loadu_si128(u.add(16 * i).cast()), by);
-                let b = _mm_sll_epi16(_mm_loadu_si128(v.add(16 * i).cast()), by);
-                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi16(a, b));
-                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi16(a, b));
-            }
-        }
-        blocks * 8
-    }
-}
-
-/// Other targets (32-bit ARM, ...): everything goes through the scalar
-/// loops, which the compiler auto-vectorises where it can.
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_endian = "little"),
-    target_arch = "x86_64"
-)))]
-mod simd {
-    #[inline]
-    pub(super) fn interleave_8(_: &mut [u8], _: &[u8], _: &[u8]) -> usize {
-        0
-    }
-
-    #[inline]
-    pub(super) fn shift_16(_: &mut [u8], _: &[u8], _: u32) -> usize {
-        0
-    }
-
-    #[inline]
-    pub(super) fn interleave_16(_: &mut [u8], _: &[u8], _: &[u8], _: u32) -> usize {
-        0
-    }
-
-    #[inline]
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(super) fn swap_pairs_8(_: &mut [u8], _: &[u8]) -> usize {
-        0
-    }
-}
-
-/// Planar 8-bit I420 to NV12 with tight strides (`width` and
-/// `2 * ceil(width / 2)`).
-pub fn i420_to_nv12(
-    width: usize,
-    height: usize,
-    y: (&[u8], usize),
-    u: (&[u8], usize),
-    v: (&[u8], usize),
-) -> (Vec<u8>, Vec<u8>) {
-    let p = Planar {
-        width,
-        height,
-        bit_depth: 8,
-        chroma: Chroma::I420,
-        planes: [y.0, u.0, v.0],
-        strides: [y.1, u.1, v.1],
-    };
-    pack(&p).take_planes()
-}
-
-/// Planar I420 with `bit_depth`-bit samples in 16-bit LE words to P010
-/// with tight strides (`2 * width` and `4 * ceil(width / 2)` bytes).
-pub fn i420_hbd_to_p010(
-    width: usize,
-    height: usize,
-    bit_depth: u32,
-    y: (&[u8], usize),
-    u: (&[u8], usize),
-    v: (&[u8], usize),
-) -> (Vec<u8>, Vec<u8>) {
-    let p = Planar {
-        width,
-        height,
-        bit_depth: bit_depth.clamp(9, 16),
-        chroma: Chroma::I420,
-        planes: [y.0, u.0, v.0],
-        strides: [y.1, u.1, v.1],
-    };
-    pack(&p).take_planes()
-}
-
-/// Pack a planar picture: 8-bit to NV12, deeper to P010. 4:2:2 and 4:4:4
-/// chroma is filtered down to 4:2:0 (rows averaged in pairs, 4:4:4 columns
-/// with a 1-2-1 tap); monochrome gets neutral chroma.
-pub(crate) fn pack(p: &Planar<'_>) -> Packed {
-    let (w, h) = (p.width, p.height);
-    let cw = w.div_ceil(2);
-    let ch = h.div_ceil(2);
-    let (sx, sy) = p.chroma.shifts();
-    let high = p.bit_depth > 8;
-    let bps = if high { 2 } else { 1 };
-    let shift = if high { 16 - p.bit_depth.min(16) } else { 0 };
-    let y_stride = w * bps;
-    let uv_stride = cw * 2 * bps;
-
-    // Both planes come from the frame pool (`VideoFrame` hands them back
-    // on drop), so a steady stream reuses the same few already-faulted
-    // buffers: no zero-fill, no page faults. 8-bit luma rows are plain
-    // copies appended to an empty buffer (one memcpy without stride
-    // padding); deep samples are shifted straight into a writable one.
-    let y_plane = if high {
-        let mut y_plane = crate::pool::take_plane_writable(y_stride * h);
-        if y_stride > 0 {
-            for (r, out) in y_plane.chunks_exact_mut(y_stride).enumerate() {
-                shift_row_16(out, &p.planes[0][r * p.strides[0]..][..y_stride], shift);
-            }
-        }
-        y_plane
-    } else {
-        copy_rows(p.planes[0], p.strides[0], h, y_stride)
-    };
-
-    let mut uv_plane = crate::pool::take_plane_writable(uv_stride * ch);
-    if p.chroma == Chroma::Mono {
-        if high {
-            let mid = (1u16 << (p.bit_depth.min(16) - 1)) << shift;
-            for o in uv_plane.chunks_exact_mut(2) {
-                o.copy_from_slice(&mid.to_le_bytes());
-            }
-        } else {
-            uv_plane.fill(128);
-        }
-    } else {
-        // Source chroma rows for output row r: r for 4:2:0, the average of
-        // 2r and 2r + 1 otherwise (the last row repeats for odd heights).
-        let src_cw = (w + (1 << sx) - 1) >> sx;
-        let src_ch = (h + (1 << sy) - 1) >> sy;
-        let row_bytes = src_cw * bps;
-        let (mut u_avg, mut v_avg) = if sy == 0 {
-            (vec![0u8; row_bytes], vec![0u8; row_bytes])
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        for (r, out) in uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate() {
-            let (u_row, v_row) = if sy == 1 {
-                (
-                    &p.planes[1][r * p.strides[1]..][..row_bytes],
-                    &p.planes[2][r * p.strides[2]..][..row_bytes],
-                )
-            } else {
-                let (a, b) = (2 * r, (2 * r + 1).min(src_ch.saturating_sub(1)));
-                for (avg, plane, stride) in [
-                    (&mut u_avg, p.planes[1], p.strides[1]),
-                    (&mut v_avg, p.planes[2], p.strides[2]),
-                ] {
-                    let top = &plane[a * stride..][..row_bytes];
-                    let bottom = &plane[b * stride..][..row_bytes];
-                    average_rows(avg, top, bottom, high);
-                }
-                (&u_avg[..], &v_avg[..])
-            };
-            match (sx == 1, high) {
-                (true, true) => interleave_row_16(out, u_row, v_row, shift),
-                (true, false) => interleave_row_8(out, u_row, v_row),
-                (false, true) => downsample_interleave_row_16(out, u_row, v_row, shift),
-                (false, false) => downsample_interleave_row_8(out, u_row, v_row),
-            }
-        }
-    }
-
-    Packed {
-        format: if high {
-            PixelFormat::P010
-        } else {
-            PixelFormat::Nv12
-        },
-        y_plane,
-        y_stride: y_stride as u32,
-        uv_plane,
-        uv_stride: uv_stride as u32,
-    }
-}
-
-/// Copy `rows` rows of `row_bytes` out of a strided plane, without
-/// zero-filling the output first.
-fn copy_rows(src: &[u8], stride: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
-    let mut out = crate::pool::take_plane_empty(rows * row_bytes);
-    if stride == row_bytes {
-        out.extend_from_slice(&src[..rows * row_bytes]);
-        return out;
-    }
-    for r in 0..rows {
-        out.extend_from_slice(&src[r * stride..][..row_bytes]);
-    }
-    out
-}
-
-/// Pack a semi-planar picture (NV12, or P010-style 16-bit words with the
-/// value already in the high bits): a straight copy of both planes with
-/// tight strides.
-///
-/// # Safety
-/// The pointers and strides must describe a live two-plane picture of
-/// this size: `height` luma rows of `width` samples, then `ceil(height /
-/// 2)` rows of `ceil(width / 2)` interleaved chroma pairs, 16-bit samples
-/// when `high`.
-unsafe fn pack_semi_planar_raw(
-    width: usize,
-    height: usize,
-    high: bool,
-    ptrs: [*const u8; 2],
-    strides: [isize; 2],
-) -> Result<Packed> {
-    let bps = if high { 2 } else { 1 };
-    let y_row = width * bps;
-    let uv_row = width.div_ceil(2) * 2 * bps;
-    let ch = height.div_ceil(2);
-    // SAFETY: forwarded to the caller.
-    let y = unsafe { plane_slice(ptrs[0], strides[0], height, y_row) }
-        .ok_or_else(|| decode_error("decoder returned an unusable luma plane"))?;
-    // SAFETY: forwarded to the caller.
-    let uv = unsafe { plane_slice(ptrs[1], strides[1], ch, uv_row) }
-        .ok_or_else(|| decode_error("decoder returned an unusable chroma plane"))?;
-    Ok(Packed {
-        format: if high {
-            PixelFormat::P010
-        } else {
-            PixelFormat::Nv12
-        },
-        y_plane: copy_rows(y, strides[0] as usize, height, y_row),
-        y_stride: y_row as u32,
-        uv_plane: copy_rows(uv, strides[1] as usize, ch, uv_row),
-        uv_stride: uv_row as u32,
-    })
-}
-
-/// Assemble a [`VideoFrame`] from a packed picture.
-fn make_frame(
-    mut packed: Packed,
-    width: u32,
-    height: u32,
-    pts_secs: f64,
-    color: PictureColor,
-) -> VideoFrame {
-    let (y_plane, uv_plane) = packed.take_planes();
-    VideoFrame {
-        width,
-        height,
-        pts_secs,
-        format: packed.format,
-        color_space: color.color_space,
-        transfer: color.transfer,
-        color_range: color.color_range,
-        hdr_metadata: color.hdr_metadata,
-        sar: color.sar,
-        rotation_deg: color.rotation_deg,
-        y_plane,
-        y_stride: packed.y_stride,
-        uv_plane,
-        uv_stride: packed.uv_stride,
-        chroma_location: color.chroma_location,
-        dovi: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    //! Unit tests for the packers, plus live tests that encode short clips
-    //! with `ffmpeg`, demux them with the crate's own demuxers, decode them
-    //! with each library and compare every frame with FFmpeg's decode.
-    //! Live tests skip (with a message) when ffmpeg, an encoder or a
-    //! library is missing, unless `VEYLO_REQUIRE_SWDEC=1` is set.
+    //! Live tests: short clips that `ffmpeg` encodes, read by the crate's own
+    //! demuxers, whose every picture is compared with FFmpeg's. They skip
+    //! (with a message) where ffmpeg or an encoder is missing, unless
+    //! `VEYLO_REQUIRE_SWDEC=1` is set.
 
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1290,374 +122,14 @@ mod tests {
 
     use super::*;
     use crate::bitstream;
-    use crate::{ColorRange, Packet, TrackKind, TransferFunction};
-
-    // ---- packing -------------------------------------------------------
+    use crate::{ColorRange, Packet, PixelFormat, TrackKind, TransferFunction, VideoFrame};
 
     #[test]
-    fn i420_to_nv12_interleaves_and_drops_stride_padding() {
-        // 5x3 picture, strides padded to 8 (luma) and 4 (chroma).
-        let (w, h) = (5usize, 3usize);
-        let y: Vec<u8> = (0..8 * h as u8).collect();
-        let u: Vec<u8> = (100..108).collect();
-        let v: Vec<u8> = (200..208).collect();
-        let (yp, uv) = i420_to_nv12(w, h, (&y, 8), (&u, 4), (&v, 4));
-        assert_eq!(
-            yp,
-            vec![0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20]
-        );
-        // ceil(5/2) = 3 chroma columns, ceil(3/2) = 2 rows.
-        assert_eq!(
-            uv,
-            vec![100, 200, 101, 201, 102, 202, 104, 204, 105, 205, 106, 206]
-        );
-    }
-
-    /// The vector row packers match the plain scalar definitions bit for
-    /// bit, at every length (whole blocks plus tails), unaligned offsets,
-    /// every P010 shift and with uneven input lengths.
-    #[test]
-    fn vector_rows_match_scalar_reference() {
-        fn ref_8(out: &mut [u8], u: &[u8], v: &[u8]) {
-            for ((o, &u), &v) in out.chunks_exact_mut(2).zip(u).zip(v) {
-                o[0] = u;
-                o[1] = v;
-            }
-        }
-        fn ref_shift(out: &mut [u8], src: &[u8], shift: u32) {
-            for (o, s) in out.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
-                let v = u16::from_le_bytes([s[0], s[1]]) << shift;
-                o.copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        fn ref_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
-            for ((o, u), v) in out
-                .chunks_exact_mut(4)
-                .zip(u.chunks_exact(2))
-                .zip(v.chunks_exact(2))
-            {
-                let u = u16::from_le_bytes([u[0], u[1]]) << shift;
-                let v = u16::from_le_bytes([v[0], v[1]]) << shift;
-                o[..2].copy_from_slice(&u.to_le_bytes());
-                o[2..].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        let mut seed = 0x1234_5678u32;
-        let src: Vec<u8> = (0..8192)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed >> 24) as u8
-            })
-            .collect();
-        for n in (0..80).chain([127, 128, 129, 255, 256, 257, 960, 1921]) {
-            for off in [0usize, 1, 3] {
-                let u = &src[off..off + n];
-                let v = &src[off + 500..off + 500 + n];
-                let (mut a, mut b) = (vec![0xaa; 2 * n + off], vec![0xaa; 2 * n + off]);
-                interleave_row_8(&mut a[off..], u, v);
-                ref_8(&mut b[off..], u, v);
-                assert_eq!(a, b, "interleave_row_8 n={n} off={off}");
-                // A short V row bounds the output like the zip did.
-                let (mut a, mut b) = (vec![0xaa; 2 * n], vec![0xaa; 2 * n]);
-                interleave_row_8(&mut a, u, &v[..n / 2]);
-                ref_8(&mut b, u, &v[..n / 2]);
-                assert_eq!(a, b, "interleave_row_8 short n={n}");
-                for shift in [0u32, 4, 6, 7, 15] {
-                    let s16 = &src[off..off + 2 * n];
-                    let (mut a, mut b) = (vec![0x55; 2 * n + 1], vec![0x55; 2 * n + 1]);
-                    shift_row_16(&mut a[1..], s16, shift);
-                    ref_shift(&mut b[1..], s16, shift);
-                    assert_eq!(a, b, "shift_row_16 n={n} off={off} shift={shift}");
-                    let u16s = &src[off..off + 2 * n];
-                    let v16s = &src[off + 1000..off + 1000 + 2 * n];
-                    let (mut a, mut b) = (vec![0x55; 4 * n + 3], vec![0x55; 4 * n + 3]);
-                    interleave_row_16(&mut a[3..], u16s, v16s, shift);
-                    ref_16(&mut b[3..], u16s, v16s, shift);
-                    assert_eq!(a, b, "interleave_row_16 n={n} off={off} shift={shift}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn downsampled_444_chroma_filters_neighbours() {
-        // A flat row stays flat; a lone spike spreads 1/4 to each side.
-        let mut out = [0u8; 8];
-        downsample_interleave_row_8(&mut out, &[100; 8], &[200; 8]);
-        assert_eq!(out, [100, 200, 100, 200, 100, 200, 100, 200]);
-        // Pair k centres on sample 2k: u = [0, 0, 0, 80, 0, 0, 0, 0].
-        let u = [0, 0, 0, 80, 0, 0, 0, 0];
-        downsample_interleave_row_8(&mut out, &u, &[128; 8]);
-        assert_eq!(out, [0, 128, 20, 128, 20, 128, 0, 128]);
-        // Odd width: the last sample repeats past the edge.
-        let mut out = [0u8; 4];
-        downsample_interleave_row_8(&mut out, &[10, 20, 30], &[40, 40, 40]);
-        assert_eq!(
-            out,
-            [(10 * 3 + 20 + 2) / 4, 40, (20 + 2 * 30 + 30 + 2) / 4, 40]
-        );
-        // 16-bit: the same filter, then shifted to P010's top bits.
-        let le = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
-        let mut out = [0u8; 8];
-        downsample_interleave_row_16(&mut out, &le(&[0, 0, 0, 800]), &le(&[512; 4]), 6);
-        assert_eq!(out.to_vec(), le(&[0, 512 << 6, 200 << 6, 512 << 6]));
-        // Short outputs bound the pair count.
-        let mut out = [0xaau8; 6];
-        downsample_interleave_row_8(&mut out[..2], &[1; 300], &[2; 300]);
-        assert_eq!(out, [1, 2, 0xaa, 0xaa, 0xaa, 0xaa]);
-    }
-
-    #[test]
-    fn nv21_pair_swap_matches_scalar() {
-        let src: Vec<u8> = (0..5000u32)
-            .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
-            .collect();
-        for n in (0..70).chain([127, 128, 129, 1919, 1920, 3840, 4097]) {
-            for off in [0usize, 1, 7] {
-                let s = &src[off..off + n];
-                let (mut a, mut b) = (vec![0xcc; n + 2], vec![0xcc; n + 2]);
-                swap_pairs_row_8(&mut a[1..n + 1], s);
-                for (o, p) in b[1..n + 1].chunks_exact_mut(2).zip(s.chunks_exact(2)) {
-                    o[0] = p[1];
-                    o[1] = p[0];
-                }
-                assert_eq!(a, b, "n={n} off={off}");
-            }
-        }
-    }
-
-    /// On x86_64 the AVX2 bodies (when the CPU has AVX2) must equal the
-    /// SSE2 ones they replace, block for block.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn avx2_rows_match_sse2() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            eprintln!("skipping: no AVX2");
-            return;
-        }
-        let src: Vec<u8> = (0..16384u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
-        for n in [0usize, 15, 16, 31, 32, 33, 64, 100, 960, 1920, 4096] {
-            let (u, v) = (&src[..n], &src[5000..5000 + n]);
-            let (mut a, mut b) = (vec![0u8; 2 * n], vec![0u8; 2 * n]);
-            let done = unsafe { simd::avx2::interleave_8(&mut a, u, v) };
-            simd::sse2_interleave_8(&mut b, u, v);
-            assert_eq!(&a[..2 * done], &b[..2 * done], "interleave_8 n={n}");
-            for shift in [0u32, 6, 15] {
-                let (u, v) = (&src[..2 * n], &src[8000..8000 + 2 * n]);
-                let (mut a, mut b) = (vec![0u8; 2 * n], vec![0u8; 2 * n]);
-                let done = unsafe { simd::avx2::shift_16(&mut a, u, shift) };
-                simd::sse2_shift_16(&mut b, u, shift);
-                assert_eq!(&a[..2 * done], &b[..2 * done], "shift_16 n={n}");
-                let (mut a, mut b) = (vec![0u8; 4 * n], vec![0u8; 4 * n]);
-                let done = unsafe { simd::avx2::interleave_16(&mut a, u, v, shift) };
-                simd::sse2_interleave_16(&mut b, u, v, shift);
-                assert_eq!(&a[..4 * done], &b[..4 * done], "interleave_16 n={n}");
-            }
-        }
-    }
-
-    #[test]
-    fn thread_count_follows_resolution() {
-        assert_eq!(threads_for_cores(1, 1920, 1080), 2);
-        assert_eq!(threads_for_cores(8, 1920, 1080), 4);
-        assert_eq!(threads_for_cores(8, 1920, 1088), 4);
-        assert_eq!(threads_for_cores(8, 0, 0), 4);
-        assert_eq!(threads_for_cores(3, 3840, 2160), 3);
-        assert_eq!(threads_for_cores(16, 3840, 2160), 6);
-        assert_eq!(threads_for_cores(16, 2560, 1440), 6);
-    }
-
-    /// Pooled planes carry stale bytes from earlier pictures; packing
-    /// must overwrite every one of them.
-    #[test]
-    fn pooled_buffers_are_fully_overwritten() {
-        let (w, h) = (640usize, 360usize);
-        let le = |n: usize, f: &dyn Fn(usize) -> u16| {
-            (0..n).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<u8>>()
-        };
-        for depth in [8u32, 10] {
-            let bps = if depth > 8 { 2 } else { 1 };
-            let y = if depth > 8 {
-                le(w * h, &|i| (i % 1024) as u16)
-            } else {
-                (0..w * h).map(|i| (i % 251) as u8).collect()
-            };
-            let c = if depth > 8 {
-                le(w * h / 4, &|i| (i % 1000) as u16)
-            } else {
-                (0..w * h / 4).map(|i| (i % 241) as u8).collect()
-            };
-            let p = Planar {
-                width: w,
-                height: h,
-                bit_depth: depth,
-                chroma: Chroma::I420,
-                planes: [&y, &c, &c],
-                strides: [w * bps, w / 2 * bps, w / 2 * bps],
-            };
-            let first = pack(&p);
-            let expect = first.clone();
-            // Dirty the buffers, hand them back and pack again.
-            let mut dirty = first;
-            dirty.y_plane.fill(0xee);
-            dirty.uv_plane.fill(0xee);
-            drop(dirty);
-            for _ in 0..3 {
-                assert_eq!(pack(&p), expect, "{depth}-bit");
-            }
-        }
-    }
-
-    #[test]
-    fn hbd_to_p010_shifts_into_the_upper_bits() {
-        let le = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let y = le(&[0, 1, 512, 1023]);
-        let u = le(&[64, 0]);
-        let v = le(&[960, 0]);
-        let (yp, uv) = i420_hbd_to_p010(2, 2, 10, (&y, 4), (&u, 2), (&v, 2));
-        assert_eq!(yp, le(&[0, 64, 512 << 6, 1023 << 6]));
-        assert_eq!(uv, le(&[64 << 6, 960 << 6]));
-        // 12-bit shifts by 4.
-        let (yp, _) = i420_hbd_to_p010(2, 2, 12, (&le(&[4095, 1, 2, 3]), 4), (&u, 2), (&v, 2));
-        assert_eq!(&yp[..2], &(4095u16 << 4).to_le_bytes());
-    }
-
-    #[test]
-    fn pack_subsamples_422_444_and_fills_mono() {
-        let y = [10u8; 16];
-        // 4:4:4, 4x4: chroma sample value = 10*row + col.
-        let c: Vec<u8> = (0..4)
-            .flat_map(|r| (0..4).map(move |c| 10 * r + c))
-            .collect();
-        let p = Planar {
-            width: 4,
-            height: 4,
-            bit_depth: 8,
-            chroma: Chroma::I444,
-            planes: [&y, &c, &c],
-            strides: [4, 4, 4],
-        };
-        let out = pack(&p);
-        // Rows 2r and 2r + 1 average to 20r + 5 + col; the 1-2-1 column
-        // tap keeps a ramp's centre value (column 0 repeats its edge and
-        // rounds to the same 5 / 25).
-        assert_eq!(out.uv_plane, vec![5, 5, 7, 7, 25, 25, 27, 27]);
-        // 4:2:2, 4x4: chroma 2 wide, 4 tall; rows 0+1 and 2+3 average.
-        let c: Vec<u8> = (0..4)
-            .flat_map(|r| (0..2).map(move |c| 10 * r + c))
-            .collect();
-        let p = Planar {
-            width: 4,
-            height: 4,
-            bit_depth: 8,
-            chroma: Chroma::I422,
-            planes: [&y, &c, &c],
-            strides: [4, 2, 2],
-        };
-        assert_eq!(pack(&p).uv_plane, vec![5, 5, 6, 6, 25, 25, 26, 26]);
-        let p = Planar {
-            width: 4,
-            height: 4,
-            bit_depth: 8,
-            chroma: Chroma::Mono,
-            planes: [&y, &[], &[]],
-            strides: [4, 0, 0],
-        };
-        let out = pack(&p);
-        assert_eq!(out.format, PixelFormat::Nv12);
-        assert!(out.uv_plane.iter().all(|&b| b == 128));
-        let y16 = [0u8; 32];
-        let p = Planar {
-            width: 4,
-            height: 4,
-            bit_depth: 10,
-            chroma: Chroma::Mono,
-            planes: [&y16, &[], &[]],
-            strides: [8, 0, 0],
-        };
-        let out = pack(&p);
-        assert_eq!(out.format, PixelFormat::P010);
-        assert_eq!((out.y_stride, out.uv_stride), (8, 8));
-        assert_eq!(&out.uv_plane[..2], &0x8000u16.to_le_bytes());
-    }
-
-    /// Packing throughput at 4K (`cargo test --release -- --ignored
-    /// pack_4k --nocapture`).
-    #[test]
-    #[ignore]
-    fn pack_4k_throughput() {
-        let (w, h) = (3840usize, 2160usize);
-        let y: Vec<u8> = (0..w * h * 2)
-            .map(|i| (i % 251) as u8 & 0x03 | (i as u8))
-            .collect();
-        let c: Vec<u8> = (0..w * h / 2).map(|i| (i % 241) as u8).collect();
-        for (depth, label) in [(10u32, "10-bit -> P010"), (8, "8-bit -> NV12")] {
-            let bps = if depth > 8 { 2 } else { 1 };
-            let p = Planar {
-                width: w,
-                height: h,
-                bit_depth: depth,
-                chroma: Chroma::I420,
-                planes: [
-                    &y[..w * h * bps],
-                    &c[..w * h / 4 * bps],
-                    &c[..w * h / 4 * bps],
-                ],
-                strides: [w * bps, w / 2 * bps, w / 2 * bps],
-            };
-            // Min and median of single frames: robust on a busy machine.
-            // Each packed frame is dropped (planes back to the pool) like a
-            // presented `VideoFrame`.
-            let n = 60;
-            let mut times = Vec::with_capacity(n);
-            let mut sum = 0usize;
-            for _ in 0..n {
-                let t = std::time::Instant::now();
-                let out = pack(&p);
-                times.push(t.elapsed().as_secs_f64());
-                sum += out.y_plane[w] as usize + out.uv_plane.len();
-            }
-            times.sort_by(f64::total_cmp);
-            eprintln!(
-                "pack 4K {label}: {:.3} ms/frame min, {:.3} ms median ({sum})",
-                times[0] * 1e3,
-                times[n / 2] * 1e3
-            );
-        }
-    }
-
-    #[test]
-    fn planar_from_raw_rejects_bad_planes() {
-        let buf = [0u8; 64];
-        let ok = unsafe { planar_from_raw(4, 4, 8, Chroma::I420, [buf.as_ptr(); 3], [4, 2, 2]) };
-        assert!(ok.is_ok());
-        let null = unsafe {
-            planar_from_raw(
-                4,
-                4,
-                8,
-                Chroma::I420,
-                [buf.as_ptr(), std::ptr::null(), buf.as_ptr()],
-                [4, 2, 2],
-            )
-        };
-        assert!(null.is_err());
-        let narrow =
-            unsafe { planar_from_raw(4, 4, 8, Chroma::I420, [buf.as_ptr(); 3], [3, 2, 2]) };
-        assert!(narrow.is_err());
-    }
-
-    #[test]
-    fn seek_floor_and_timestamps() {
+    fn what_lies_before_the_place_of_a_jump() {
         assert!(!below_seek_floor(None, 0.0));
         assert!(below_seek_floor(Some(10.0), 9.99));
         assert!(!below_seek_floor(Some(10.0), 9.9995));
         assert!(!below_seek_floor(Some(10.0), 12.0));
-        assert_eq!(pts_to_us(1.234_567_4), 1_234_567);
-        assert_eq!(pts_to_us(f64::NAN), 0);
-        assert!((us_to_pts(pts_to_us(-0.5)) + 0.5).abs() < 1e-9);
     }
 
     /// Colour description from ITU-T H.273 codes (2 = unspecified). The range
@@ -1719,26 +191,6 @@ mod tests {
             open_software(&t),
             Err(PlayerError::UnsupportedCodec(_))
         ));
-    }
-
-    #[test]
-    fn probe_lists_only_openable_codecs() {
-        let codecs = probe_software();
-        eprintln!("software decoders: {codecs:?}");
-        for (name, codec) in [
-            ("h264", VideoCodec::H264),
-            ("hevc", VideoCodec::Hevc),
-            ("vp9", VideoCodec::Vp9),
-            ("av1", VideoCodec::Av1),
-        ] {
-            let opened = open_software(&test_track(codec));
-            assert_eq!(
-                codecs.contains(&name),
-                opened.is_ok(),
-                "{name}: {:?}",
-                opened.err()
-            );
-        }
     }
 
     fn test_track(codec: VideoCodec) -> VideoTrackInfo {
@@ -1828,7 +280,8 @@ mod tests {
 
     /// Encode `secs` of testsrc2 at 320x180 into Matroska with `codec`
     /// and `pix_fmt`, demux it with the crate's demuxer and decode it with
-    /// FFmpeg to NV12 / P010 for reference.
+    /// FFmpeg to NV12 / P010 for reference. (Of more chroma than that FFmpeg
+    /// gives what there is, and `shrunk` makes it less.)
     fn make_clip(
         codec_args: &[&str],
         pix_fmt: &str,
@@ -1858,6 +311,16 @@ mod tests {
             return None;
         }
         let high = pix_fmt.contains("10");
+        let halved = match pix_fmt {
+            _ if pix_fmt.contains("444") => Some([0, 0]),
+            _ if pix_fmt.contains("422") => Some([1, 0]),
+            _ => None,
+        };
+        let theirs = match halved {
+            Some(_) => pix_fmt,
+            None if high => "p010le",
+            None => "nv12",
+        };
         // `unaligned`: a crop on the left to the column, whatever the version.
         assert!(run(Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -1867,25 +330,64 @@ mod tests {
                 "-fps_mode",
                 "passthrough",
                 "-pix_fmt",
-                if high { "p010le" } else { "nv12" },
+                theirs,
                 "-f",
                 "rawvideo"
             ])
             .arg(&raw)));
         let bps = if high { 2 } else { 1 };
         let y_size = w * h * bps;
-        let uv_size = w.div_ceil(2) * 2 * h.div_ceil(2) * bps;
-        let reference = std::fs::read(&raw)
-            .unwrap()
-            .chunks_exact(y_size + uv_size)
-            .map(|c| (c[..y_size].to_vec(), c[y_size..].to_vec()))
-            .collect();
+        let [across, down] = halved.unwrap_or([1, 1]);
+        let uv_size = 2 * w.div_ceil(1 << across) * h.div_ceil(1 << down) * bps;
+        let raw = std::fs::read(&raw).unwrap();
+        let pictures = raw.chunks_exact(y_size + uv_size);
+        let reference = pictures.map(|c| match halved {
+            Some(halved) => shrunk(c, (w, h), halved, high),
+            None => (c[..y_size].to_vec(), c[y_size..].to_vec()),
+        });
+        let reference = reference.collect();
         let (packets, track) = demux_video(&mkv);
         Some(Clip {
             packets,
             track,
             reference,
         })
+    }
+
+    /// Three planes with more chroma than films have, as ours are packed: a line of chroma is the mean of two, and
+    /// a sample every other one with half of its neighbours.
+    fn shrunk(
+        raw: &[u8],
+        (w, h): (usize, usize),
+        halved: [usize; 2],
+        high: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let sample = |i: usize| match high {
+            true => u32::from(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])),
+            false => u32::from(raw[i]),
+        };
+        let bytes = |v: u32| match high {
+            true => ((v as u16) << 6).to_le_bytes().to_vec(),
+            false => vec![v as u8],
+        };
+        let (wide, lines) = (w >> halved[0], h >> halved[1]);
+        let chroma = |c: usize, x: usize, y: usize| {
+            let line = |x: usize| {
+                let of = |y: usize| sample(w * h + c * wide * lines + y * wide + x);
+                (of(2 * y) + of(2 * y + 1) + 1) >> 1
+            };
+            match halved[0] {
+                1 => line(x),
+                _ => {
+                    let (before, after) = ((2 * x).max(1) - 1, (2 * x + 1).min(wide - 1));
+                    (line(before) + 2 * line(2 * x) + line(after) + 2) >> 2
+                }
+            }
+        };
+        let luma = (0..w * h).flat_map(|i| bytes(sample(i))).collect();
+        let places = (0..h / 2).flat_map(|y| (0..w / 2).map(move |x| (x, y)));
+        let pairs = places.flat_map(|(x, y)| [bytes(chroma(0, x, y)), bytes(chroma(1, x, y))]);
+        (luma, pairs.flatten().collect())
     }
 
     fn encoded_pix_fmt(path: &Path) -> Option<String> {
@@ -1953,8 +455,8 @@ mod tests {
     /// Decode the clip and check it against FFmpeg: frame count, size,
     /// format, increasing PTS, pixel match, non-black content; then reset
     /// and decode again (same output), and decode with a seek floor.
-    fn check_clip(clip: &Clip, open: Opener, expect_name: &str, expect_format: PixelFormat) {
-        let mut dec = open(&clip.track).expect("open software decoder");
+    fn check_clip(clip: &Clip, expect_name: &str, expect_format: PixelFormat) {
+        let mut dec = open_software(&clip.track).expect("open software decoder");
         assert_eq!(dec.name(), expect_name);
         let frames = decode_all(dec.as_mut(), &clip.packets);
         assert_eq!(
@@ -2043,11 +545,7 @@ mod tests {
         );
     }
 
-    fn live(codec: &str, available: bool, encoder: &str) -> bool {
-        if !available {
-            skip(&format!("{codec} library not installed"));
-            return false;
-        }
+    fn live(encoder: &str) -> bool {
         if !have_encoder(encoder) {
             skip(&format!("ffmpeg (or its {encoder} encoder) not found"));
             return false;
@@ -2057,7 +555,7 @@ mod tests {
 
     #[test]
     fn live_hevc_8bit() {
-        if !live("HEVC", true, "libx265") {
+        if !live("libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2077,13 +575,13 @@ mod tests {
             !clip.track.extra_data.is_empty(),
             "MKV HEVC should carry hvcC"
         );
-        check_clip(&clip, open_software, "sw-hevc (veylo)", PixelFormat::Nv12);
+        check_clip(&clip, "sw-hevc (veylo)", PixelFormat::Nv12);
         check_resume(&clip, open_software(&clip.track).unwrap());
     }
 
     #[test]
     fn live_hevc_10bit() {
-        if !live("HEVC", true, "libx265") {
+        if !live("libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2101,7 +599,7 @@ mod tests {
             skip("this ffmpeg's libx265 cannot encode 10-bit");
             return;
         };
-        check_clip(&clip, open_software, "sw-hevc (veylo)", PixelFormat::P010);
+        check_clip(&clip, "sw-hevc (veylo)", PixelFormat::P010);
     }
 
     /// A new MaxCLL in mid-stream belongs to the pictures decoded from
@@ -2164,7 +662,7 @@ mod tests {
 
     #[test]
     fn live_vp9_8bit() {
-        if !live("ours", true, "libvpx-vp9") {
+        if !live("libvpx-vp9") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2184,12 +682,12 @@ mod tests {
             &mut files,
         )
         .expect("encode VP9");
-        check_clip(&clip, open_vp9, "sw-vp9 (veylo)", PixelFormat::Nv12);
+        check_clip(&clip, "sw-vp9 (veylo)", PixelFormat::Nv12);
     }
 
     #[test]
     fn live_vp9_10bit() {
-        if !live("ours", true, "libvpx-vp9") {
+        if !live("libvpx-vp9") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2213,12 +711,12 @@ mod tests {
             skip("this ffmpeg's libvpx cannot encode 10-bit VP9");
             return;
         };
-        check_clip(&clip, open_vp9, "sw-vp9 (veylo)", PixelFormat::P010);
+        check_clip(&clip, "sw-vp9 (veylo)", PixelFormat::P010);
     }
 
     #[test]
     fn live_av1_8bit() {
-        if !live("ours", true, "libaom-av1") {
+        if !live("libaom-av1") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2238,12 +736,12 @@ mod tests {
             &mut files,
         )
         .expect("encode AV1");
-        check_clip(&clip, open_av1, "sw-av1 (veylo)", PixelFormat::Nv12);
+        check_clip(&clip, "sw-av1 (veylo)", PixelFormat::Nv12);
     }
 
     #[test]
     fn live_av1_10bit() {
-        if !live("ours", true, "libaom-av1") {
+        if !live("libaom-av1") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2265,7 +763,7 @@ mod tests {
             skip("this ffmpeg's libaom cannot encode 10-bit AV1");
             return;
         };
-        check_clip(&clip, open_av1, "sw-av1 (veylo)", PixelFormat::P010);
+        check_clip(&clip, "sw-av1 (veylo)", PixelFormat::P010);
     }
 
     // ---- seek pre-roll -------------------------------------------------
@@ -2351,7 +849,7 @@ mod tests {
 
     #[test]
     fn live_pre_roll_our_h264() {
-        if !live("our H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let open = |t: &VideoTrackInfo| H264Decoder::new(t);
@@ -2368,32 +866,8 @@ mod tests {
     }
 
     #[test]
-    fn live_pre_roll_libavcodec_h264() {
-        if !lavc(VideoCodec::H264, "libx264") {
-            return;
-        }
-        let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
-        let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
-        check_pre_roll("lavc-h264", X264_PYRAMID, "yuv420p", open, skipped, true);
-        // Every picture a reference: nothing to drop.
-        check_pre_roll(
-            "lavc-h264-ip",
-            &[
-                "-c:v",
-                "libx264",
-                "-x264-params",
-                "bframes=0:keyint=60:min-keyint=60:scenecut=0",
-            ],
-            "yuv420p",
-            open,
-            skipped,
-            false,
-        );
-    }
-
-    #[test]
     fn live_pre_roll_our_hevc() {
-        if !live("our HEVC", true, "libx265") {
+        if !live("libx265") {
             return;
         }
         let open = |t: &VideoTrackInfo| HevcDecoder::new(t);
@@ -2422,18 +896,12 @@ mod tests {
 
     #[test]
     fn live_pre_roll_our_av1() {
-        if !live("our AV1", true, "libaom-av1") {
+        if !live("libaom-av1") {
             return;
         }
         let open = |t: &VideoTrackInfo| Av1Decoder::new(t);
         let skipped = |d: &Av1Decoder| d.skipped;
         check_pre_roll("ours", AOM_ARGS, "yuv420p", open, skipped, true);
-    }
-
-    // ---- libavcodec ----------------------------------------------------
-
-    fn lavc(codec: VideoCodec, encoder: &str) -> bool {
-        live("libavcodec", libavcodec::supports(&codec), encoder)
     }
 
     fn x264_args() -> Vec<&'static str> {
@@ -2449,35 +917,22 @@ mod tests {
         ]
     }
 
-    /// The decoders of H.264, ours and the library behind it, if it is there.
-    fn h264_openers() -> Vec<(Opener, &'static str)> {
-        let library = libavcodec::supports(&VideoCodec::H264);
-        let library = library.then_some((open_libavcodec as Opener, "sw-h264 (libavcodec)"));
-        std::iter::once((open_h264 as Opener, "sw-h264 (veylo)"))
-            .chain(library)
-            .collect()
-    }
-
     #[test]
     fn live_h264_8bit() {
-        if !live("H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
         let mut args = x264_args();
         args.extend(["-profile:v", "high"]);
         let clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
-        for (open, name) in h264_openers() {
-            check_clip(&clip, open, name, PixelFormat::Nv12);
-        }
-        let first = open_software(&clip.track).unwrap();
-        assert_eq!(first.name(), "sw-h264 (veylo)");
+        check_clip(&clip, "sw-h264 (veylo)", PixelFormat::Nv12);
     }
 
     /// Whatever a stream makes use of, our pictures are FFmpeg's to the bit.
     #[test]
     fn live_our_h264_is_exact() {
-        if !live("our H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2518,8 +973,8 @@ mod tests {
             } else {
                 PixelFormat::Nv12
             };
-            check_clip(&clip, open_h264, "sw-h264 (veylo)", format);
-            let mut dec = open_h264(&clip.track).unwrap();
+            check_clip(&clip, "sw-h264 (veylo)", format);
+            let mut dec = open_software(&clip.track).unwrap();
             let frames = decode_all(dec.as_mut(), &clip.packets);
             for (i, (frame, (y, uv))) in frames.iter().zip(&clip.reference).enumerate() {
                 assert!(
@@ -2530,12 +985,53 @@ mod tests {
         }
     }
 
+    /// The same with more chroma than films have, and without any loss.
+    #[test]
+    fn live_our_h264_makes_every_kind_of_chroma() {
+        if !live("libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        for (pix_fmt, params) in [
+            ("yuv422p", "8x8dct=1:bframes=2:ref=3:weightp=2"),
+            ("yuv422p", "cabac=0:interlaced=1:bframes=2"),
+            ("yuv422p10le", "8x8dct=1:bframes=2:partitions=all"),
+            ("yuv444p", "8x8dct=1:bframes=2:partitions=all"),
+            ("yuv444p", "cabac=0:8x8dct=1:interlaced=1"),
+            ("yuv444p10le", "8x8dct=1:bframes=2"),
+            ("yuv420p", "qp=0:8x8dct=1:bframes=2"),
+            ("yuv420p", "qp=0:cabac=0:interlaced=1"),
+            ("yuv444p", "qp=0:8x8dct=1"),
+        ] {
+            let args = ["-c:v", "libx264", "-x264-params", params];
+            let Some(clip) = make_clip(&args, pix_fmt, 0.4, &mut files) else {
+                skip(&format!("this libx264 does not encode {pix_fmt} {params}"));
+                continue;
+            };
+            let high = pix_fmt.contains("10");
+            let format = match high {
+                true => PixelFormat::P010,
+                false => PixelFormat::Nv12,
+            };
+            check_clip(&clip, "sw-h264 (veylo)", format);
+            let mut dec = open_software(&clip.track).unwrap();
+            let frames = decode_all(dec.as_mut(), &clip.packets);
+            for (i, (frame, (y, uv))) in frames.iter().zip(&clip.reference).enumerate() {
+                let what = format!("{pix_fmt} {params}: picture {i}");
+                assert!(
+                    *frame.y_plane == y[..] && *frame.uv_plane == uv[..],
+                    "{what}"
+                );
+            }
+        }
+    }
+
     /// A stream without a whole picture after the first one: each mends a
     /// part of it. A jump into it shows nothing until all of it is mended,
     /// and what is right from then on.
     #[test]
     fn live_our_h264_begins_where_a_picture_is_mended_bit_by_bit() {
-        if !live("our H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2567,11 +1063,10 @@ mod tests {
     }
 
     /// The test picture inside a larger one whose border the stream hides:
-    /// it comes out alone, without the hidden columns on its left that
-    /// libavcodec keeps when it is not told otherwise.
+    /// it comes out alone, without the hidden columns on its left.
     #[test]
     fn live_h264_cropped_on_the_left() {
-        if !live("H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2583,9 +1078,7 @@ mod tests {
             "h264_metadata=crop_left=2:crop_right=14:crop_top=4:crop_bottom=8",
         ]);
         let clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
-        for (open, name) in h264_openers() {
-            check_clip(&clip, open, name, PixelFormat::Nv12);
-        }
+        check_clip(&clip, "sw-h264 (veylo)", PixelFormat::Nv12);
     }
 
     /// A stream that does not say how far its pictures are reordered: the
@@ -2623,7 +1116,7 @@ mod tests {
             out
         }
 
-        if !live("H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2650,14 +1143,12 @@ mod tests {
             }
         }
         clip.track.extra_data = avcc;
-        for (open, name) in h264_openers() {
-            check_clip(&clip, open, name, PixelFormat::Nv12);
-        }
+        check_clip(&clip, "sw-h264 (veylo)", PixelFormat::Nv12);
     }
 
     #[test]
     fn live_h264_10bit() {
-        if !live("H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2667,16 +1158,14 @@ mod tests {
             skip("this ffmpeg's libx264 cannot encode 10-bit");
             return;
         };
-        for (open, name) in h264_openers() {
-            check_clip(&clip, open, name, PixelFormat::P010);
-        }
+        check_clip(&clip, "sw-h264 (veylo)", PixelFormat::P010);
     }
 
     /// Raw Annex B packets with no configuration record (an MPEG-TS style
     /// track): parameter sets arrive in-band.
     #[test]
     fn live_hevc_annexb_without_hvcc() {
-        if !live("HEVC", true, "libx265") {
+        if !live("libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2702,57 +1191,14 @@ mod tests {
         }
         clip.track.extra_data.clear();
         clip.track.nal_length_size = 0;
-        check_clip(&clip, open_software, "sw-hevc (veylo)", PixelFormat::Nv12);
-    }
-
-    /// H.264 of a kind ours has not is told before the film begins where the
-    /// container says it, and goes to a library in the middle of it otherwise.
-    #[test]
-    fn h264_of_another_kind_goes_to_a_library() {
-        if !live("our H.264", true, "libx264") {
-            return;
-        }
-        let library = libavcodec::supports(&VideoCodec::H264);
-        let mut files = TempFiles(Vec::new());
-        for (pix_fmt, ours) in [("yuv420p", true), ("yuv422p", false), ("yuv444p", false)] {
-            let args = ["-c:v", "libx264", "-bf", "0"];
-            let Some(clip) = make_clip(&args, pix_fmt, 0.5, &mut files) else {
-                skip("this libx264 does not encode it");
-                continue;
-            };
-            let opened = open_h264(&clip.track);
-            assert_eq!(opened.is_ok(), ours, "{pix_fmt}");
-            assert_eq!(
-                open_software(&clip.track).is_ok(),
-                ours || library,
-                "{pix_fmt}"
-            );
-            // Without a record the first keyframe tells.
-            let mut track = clip.track.clone();
-            let sets = bitstream::TrackUnits::of(&track).unwrap().annexb(|_| true);
-            track.extra_data.clear();
-            let mut packets = clip.packets.clone();
-            for p in &mut packets {
-                p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();
-            }
-            packets[0].data = [sets, packets[0].data.clone()].concat();
-            let mut dec = open_h264(&track).unwrap();
-            if ours || library {
-                let frames = decode_all(dec.as_mut(), &packets);
-                assert_eq!(frames.len(), packets.len(), "{pix_fmt}");
-                assert_eq!(dec.name() == "sw-h264 (veylo)", ours, "{pix_fmt}");
-            } else {
-                let refused = dec.decode(&packets[0]);
-                assert!(matches!(refused, Err(PlayerError::UnsupportedCodec(_))));
-            }
-        }
+        check_clip(&clip, "sw-hevc (veylo)", PixelFormat::Nv12);
     }
 
     /// MPEG-2 says its shape in the stream, and a transport stream nowhere
     /// else: 16:9 on 720x576 must not come out thin.
     #[test]
     fn the_shape_of_mpeg2_pictures_comes_with_them() {
-        if !live("MPEG-2", true, "mpeg2video") {
+        if !live("mpeg2video") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2879,8 +1325,10 @@ mod tests {
     /// `hvcC` record belongs, and packets like them.
     #[test]
     fn live_annexb_parameter_sets_in_place_of_the_record() {
-        let hevc: (Opener, &'static str) = (open_software, "sw-hevc (veylo)");
-        for (args, openers) in [(x264_args(), h264_openers()), (x265_args(), vec![hevc])] {
+        for (args, name) in [
+            (x264_args(), "sw-h264 (veylo)"),
+            (x265_args(), "sw-hevc (veylo)"),
+        ] {
             let mut files = TempFiles(Vec::new());
             let Some(mut clip) = make_clip(&args, "yuv420p", 0.5, &mut files) else {
                 skip("no encoder");
@@ -2893,15 +1341,13 @@ mod tests {
             for p in &mut clip.packets {
                 p.data = bitstream::avcc_to_annexb(&p.data, 4).unwrap();
             }
-            for (open, name) in openers {
-                check_clip(&clip, open, name, PixelFormat::Nv12);
-            }
+            check_clip(&clip, name, PixelFormat::Nv12);
         }
     }
 
     #[test]
     fn live_hevc_dolby_vision_5_is_tagged_ipt() {
-        if !live("HEVC", true, "libx265") {
+        if !live("libx265") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2920,14 +1366,12 @@ mod tests {
     /// A seek: reset mid-stream, then decode from a later keyframe on.
     #[test]
     fn live_h264_reset_and_resume_at_a_keyframe() {
-        if !live("H.264", true, "libx264") {
+        if !live("libx264") {
             return;
         }
         let mut files = TempFiles(Vec::new());
         let clip = make_clip(&x264_args(), "yuv420p", 2.0, &mut files).expect("encode H.264");
-        for (open, _) in h264_openers() {
-            check_resume(&clip, open(&clip.track).unwrap());
-        }
+        check_resume(&clip, open_software(&clip.track).unwrap());
     }
 
     fn check_resume(clip: &Clip, mut dec: Box<dyn VideoDecoder>) {
