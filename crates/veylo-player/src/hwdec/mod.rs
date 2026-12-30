@@ -291,9 +291,15 @@ pub fn probe_vaapi_dmabuf_with(
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     check_dolby_vision(track)?;
     if track.codec == VideoCodec::H264 {
+        use crate::bitstream::h264;
         let units = crate::bitstream::TrackUnits::of(track).unwrap_or_default();
-        if crate::bitstream::h264::units_beyond_chips(&units.nals) {
+        if h264::any_parameters(&units.nals, h264::beyond_chips) {
             return Err(beyond_chips());
+        }
+        #[cfg(target_os = "macos")]
+        if h264::any_parameters(&units.nals, h264::weighs_fields_by_nearness) {
+            let what = "interlaced H.264 that Apple's decoder weighs wrongly";
+            return Err(PlayerError::UnsupportedCodec(what.into()));
         }
     }
     if crate::bitstream::ColorSignal::of_track(track).rgb {

@@ -880,8 +880,17 @@ pub fn beyond_chips(sps: &Sps, pps: &Pps) -> bool {
     let extended = sps.profile_idc == 88 && !sps.constraint_set_flag(1);
     sps.qpprime_y_zero_transform_bypass_flag || pps.num_slice_groups_minus1 > 0 || extended
 }
-/// The same by the units a container has of a stream: of any of its picture parameter sets.
-pub fn units_beyond_chips(units: &[Vec<u8>]) -> bool {
+/// Whether a stream may have pictures whose macroblocks are of frames and of fields by turns, and mixes two others as
+/// near as each is. Apple's decoder reckons the weights of those of fields as if they were of frames, and what is made
+/// from such a picture is off as well.
+// (Asked on a Mac alone.)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn weighs_fields_by_nearness(sps: &Sps, pps: &Pps) -> bool {
+    let pairs = sps.mb_adaptive_frame_field_flag && !sps.frame_mbs_only_flag;
+    pairs && pps.weighted_bipred_idc == 2
+}
+/// Whether any parameter sets among the units a container has of a stream are so.
+pub fn any_parameters(units: &[Vec<u8>], so: fn(&Sps, &Pps) -> bool) -> bool {
     let of = |kind: u8| {
         let parsed = units.iter().filter_map(|unit| ParsedNal::new(unit).ok());
         parsed.filter(move |unit| unit.header.nal_unit_type == kind)
@@ -895,7 +904,7 @@ pub fn units_beyond_chips(units: &[Vec<u8>]) -> bool {
         });
         pictures.collect::<Vec<_>>()
     });
-    both.any(|(sps, pps)| beyond_chips(sps, &pps))
+    both.any(|(sps, pps)| so(sps, &pps))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1587,7 +1596,7 @@ pub(crate) mod tests {
             unit(0x68, &w.f(true).f(false).f(false).trailing())
         };
         let mut sps = baseline_sps(0);
-        let with = |sps: &[u8], pps: Vec<u8>| units_beyond_chips(&[unit(0x67, sps), pps]);
+        let with = |sps: &[u8], pps: Vec<u8>| any_parameters(&[unit(0x67, sps), pps], beyond_chips);
         assert!(!with(&sps, pps(0)));
         assert!(with(&sps, pps(1)), "slice groups");
         // The Extended profile, and one of its streams that is of the Main one too.
@@ -1595,12 +1604,21 @@ pub(crate) mod tests {
         assert!(with(&sps, pps(0)));
         sps[1] |= 0x40;
         assert!(!with(&sps, pps(0)));
-        assert!(!units_beyond_chips(&[]));
+        assert!(!any_parameters(&[], beyond_chips));
         // A film without loss.
         let mut sps = Sps::parse(&baseline_sps(0)).unwrap();
         assert!(!beyond_chips(&sps, &Pps::default()));
         sps.qpprime_y_zero_transform_bypass_flag = true;
         assert!(beyond_chips(&sps, &Pps::default()));
+        // Pairs of macroblocks, and pictures mixed as near as each is.
+        let near = Pps {
+            weighted_bipred_idc: 2,
+            ..Pps::default()
+        };
+        assert!(!weighs_fields_by_nearness(&sps, &near));
+        (sps.frame_mbs_only_flag, sps.mb_adaptive_frame_field_flag) = (false, true);
+        assert!(weighs_fields_by_nearness(&sps, &near));
+        assert!(!weighs_fields_by_nearness(&sps, &Pps::default()));
     }
 
     #[test]
