@@ -384,8 +384,9 @@ impl U8x16 {
         sub_8,
         /// Half the sum of two with a sign, rounded down.
         half_sum,
-        /// The mean of two without one, rounded up.
+        /// The mean of two without one, rounded up, or down.
         mean_8,
+        mean_down_8,
     }
     /// Bytes without a sign as such with one, by their distance from 128, and back.
     #[inline(always)]
@@ -790,6 +791,7 @@ mod imp {
         half_sum(a: U8x16, b: U8x16) -> U8x16 =
             vreinterpretq_u8_s8(vhaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
         mean_8(a: U8x16, b: U8x16) -> U8x16 = vrhaddq_u8(a, b);
+        mean_down_8(a: U8x16, b: U8x16) -> U8x16 = vhaddq_u8(a, b);
         around_half(v: U8x16) -> U8x16 = veorq_u8(v, vdupq_n_u8(128));
         half_8(v: U8x16) -> U8x16 = vshrq_n_u8::<1>(v);
         down_signed<const N>(v: U8x16) -> U8x16 =
@@ -1238,13 +1240,14 @@ mod imp {
         sub_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_subs_epi8(a, b);
         add_8(a: U8x16, b: U8x16) -> U8x16 = _mm_add_epi8(a, b);
         sub_8(a: U8x16, b: U8x16) -> U8x16 = _mm_sub_epi8(a, b);
-        half_sum(a: U8x16, b: U8x16) -> U8x16 = {
-            // (There is only the mean of bytes without a sign, rounded up.)
-            let (a, b) = (around_half(a), around_half(b));
-            let odd = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1));
-            around_half(_mm_sub_epi8(_mm_avg_epu8(a, b), odd))
-        };
+        half_sum(a: U8x16, b: U8x16) -> U8x16 =
+            around_half(mean_down_8(around_half(a), around_half(b)));
         mean_8(a: U8x16, b: U8x16) -> U8x16 = _mm_avg_epu8(a, b);
+        mean_down_8(a: U8x16, b: U8x16) -> U8x16 = {
+            // (There is only the one rounded up.)
+            let odd = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1));
+            _mm_sub_epi8(_mm_avg_epu8(a, b), odd)
+        };
         around_half(v: U8x16) -> U8x16 = _mm_xor_si128(v, _mm_set1_epi8(-128));
         half_8(v: U8x16) -> U8x16 = _mm_and_si128(_mm_srli_epi16::<1>(v), _mm_set1_epi8(127));
         down_signed<const N>(v: U8x16) -> U8x16 = {
@@ -1752,6 +1755,8 @@ mod plain {
             signed(a, b, |a, b| ((i16::from(a) + i16::from(b)) >> 1) as i8);
         mean_8(a: U8x16, b: U8x16) -> U8x16 =
             each(a, b, |a, b| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8);
+        mean_down_8(a: U8x16, b: U8x16) -> U8x16 =
+            each(a, b, |a, b| ((u16::from(a) + u16::from(b)) >> 1) as u8);
         around_half(v: U8x16) -> U8x16 = v.map(|v| v ^ 128);
         half_8(v: U8x16) -> U8x16 = v.map(|v| v >> 1);
         any_8(v: U8x16) -> bool = v.iter().fold(0, |any, v| any | v) != 0;
@@ -2005,7 +2010,7 @@ mod tests {
             }
             same! { apart max_8 min_8 above_8 unlike_8 add_most_8 up_to and_8 and_not }
             same! { mix_low_8 mix_high_8 }
-            same! { add_signed sub_signed add_8 sub_8 half_sum mean_8 }
+            same! { add_signed sub_signed add_8 sub_8 half_sum mean_8 mean_down_8 }
             // (Six weights as the filters between samples have them.)
             let by = [[1, -7, 38, 38, -7, 1], [-1, 7, 26, 26, 7, -1]][usize::from(c[0] % 2)];
             let from = [a, b, c, b, a, c];

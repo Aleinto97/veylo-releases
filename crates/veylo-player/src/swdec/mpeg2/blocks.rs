@@ -96,7 +96,7 @@ fn some<const OWN: bool, const OLD: bool>(
         let (mut reach, mut size) = (0, 0u32);
         loop {
             all.fill_to(17);
-            let run = runs.of(all.peek(17));
+            let run = runs.next(&all);
             all.skip(u32::from(run.bits));
             let (mut zeros, mut v, mut sign) = (run.zeros, u16::from(run.v), run.sign);
             if zeros >= OVER {

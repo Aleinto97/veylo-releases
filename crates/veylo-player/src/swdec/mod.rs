@@ -32,6 +32,7 @@ mod kit;
 mod lanes;
 mod libavcodec;
 pub(crate) mod mpeg2;
+pub(crate) mod mpeg4;
 mod noise;
 mod reel;
 mod rows;
@@ -53,6 +54,7 @@ pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
 pub use mpeg2::Mpeg2Decoder;
+pub use mpeg4::Mpeg4Decoder;
 pub use vp8::Vp8Decoder;
 pub use vp9::Vp9Decoder;
 
@@ -70,6 +72,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::Av1 => &[open_av1],
         VideoCodec::Unknown(_) if vp8::is_vp8(&track.codec) => &[open_vp8],
         VideoCodec::Unknown(_) if mpeg2::is_mpeg2(&track.codec) => &[open_mpeg2],
+        VideoCodec::Unknown(_) if mpeg4::is_mpeg4(&track.codec) => &[open_mpeg4],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
@@ -142,6 +145,10 @@ fn open_vp8(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_mpeg2(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Mpeg2Decoder::new(track)?))
+}
+
+fn open_mpeg4(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Mpeg4Decoder::new(track)?))
 }
 
 fn open_av1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

@@ -84,9 +84,18 @@ impl<'a> Bits<'a> {
     pub fn flag(&mut self) -> bool {
         self.read(1) > 0
     }
+    /// How many went by so far.
+    pub fn place(&self) -> usize {
+        self.at * 8 - self.left as usize
+    }
     /// It read beyond the end.
     pub fn overrun(&self) -> bool {
         self.at * 8 > self.data.len() * 8 + self.left as usize
+    }
+    /// It read so far beyond the end that these can not be zeros that whoever parted the stream took for
+    /// those before the next start code.
+    pub fn lost(&self) -> bool {
+        self.place() > (self.data.len() + 8) * 8
     }
 }
 
@@ -94,6 +103,7 @@ impl<'a> Bits<'a> {
 /// one may be, and what it stands for. (No bits: there is no such code.)
 pub struct Look<const SIZE: usize>([(u8, u8); SIZE]);
 impl<const SIZE: usize> Look<SIZE> {
+    /// (Those of no bits are none.)
     pub const fn new(codes: &[(u8, u16, u8)]) -> Self {
         let (mut all, long) = ([(0, 0); SIZE], SIZE.trailing_zeros());
         let mut i = 0;
@@ -102,7 +112,7 @@ impl<const SIZE: usize> Look<SIZE> {
             let more = long - bits as u32;
             let mut at = (code as usize) << more;
             let end = (code as usize + 1) << more;
-            while at < end {
+            while at < end && bits > 0 {
                 all[at] = (bits, v);
                 at += 1;
             }
@@ -118,6 +128,79 @@ impl<const SIZE: usize> Look<SIZE> {
             Ok(v)
         } else {
             Err(Damaged)
+        }
+    }
+}
+
+/// A coefficient and what comes before it.
+#[derive(Clone, Copy)]
+pub struct Run {
+    /// Of the code, its sign with it. (None: there is no such code.)
+    pub bits: u8,
+    /// How many are zero before it, and whatever else a table says with that.
+    pub zeros: u8,
+    /// All ones where it is below zero.
+    pub sign: i8,
+    /// How far it is from zero.
+    pub v: u8,
+}
+/// Codes of coefficients by the next `LONG` bits, as many as the longest of them may have with its sign: by
+/// the first ten of them, or, where all are zero but for the last ones that `REST` has numbers for, by
+/// these.
+pub struct Runs<const LONG: u32, const REST: usize> {
+    first: [Run; 1024],
+    rest: [Run; REST],
+}
+impl<const LONG: u32, const REST: usize> Runs<LONG, REST> {
+    /// Of codes without signs, zeros before the coefficient, and how far it is from zero. Those with as many
+    /// zeros as `plain`, or more, stand for something else, and have no sign.
+    pub const fn new(codes: &[(u8, u16, u8, u8)], plain: u8) -> Self {
+        let none = Run {
+            bits: 0,
+            zeros: plain,
+            sign: 0,
+            v: 0,
+        };
+        let mut all = Self {
+            first: [none; 1024],
+            rest: [none; REST],
+        };
+        let mut i = 0;
+        while i < codes.len() * 2 {
+            let (bits, code, zeros, v) = codes[i / 2];
+            let less = i % 2;
+            i += 1;
+            let (bits, code) = match zeros < plain {
+                true => (bits as u32 + 1, (code as usize) << 1 | less),
+                false => (bits as u32, code as usize),
+            };
+            let run = Run {
+                bits: bits as u8,
+                zeros,
+                sign: if less == 1 { -1 } else { 0 },
+                v,
+            };
+            let mut at = code << (LONG - bits);
+            let end = (code + 1) << (LONG - bits);
+            while at < end {
+                if at >= REST {
+                    assert!(bits <= 10);
+                    all.first[at >> (LONG - 10)] = run;
+                } else {
+                    all.rest[at] = run;
+                }
+                at += 1;
+            }
+        }
+        all
+    }
+    /// What the next bits say.
+    #[inline(always)]
+    pub fn next(&self, bits: &Bits) -> Run {
+        let next = bits.peek(LONG) as usize;
+        match next >> REST.trailing_zeros() {
+            0 => self.rest[next & (REST - 1)],
+            _ => self.first[next >> (LONG - 10) & 1023],
         }
     }
 }

@@ -193,7 +193,7 @@ impl Headers {
             }
             _ => return Ok(false),
         }
-        if bits.overrun() {
+        if bits.lost() {
             return Err(Damaged);
         }
         Ok(true)

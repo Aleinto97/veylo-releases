@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::super::bands::{Band, Frame, Shape, Shelf};
 use super::super::codes::{Bits, Damaged, Done};
 use super::super::cosine::Block;
-use super::super::halves::between;
+use super::super::halves::{between, Blend};
 use super::blocks::blocks;
 use super::header::{Kind, Lines, Picture, Sequence, Weights};
 use super::tables::*;
@@ -652,6 +652,7 @@ impl<'a> Maker<'a> {
         };
         let Spot { column, first, .. } = self.spot;
         let far = far.map(i32::from);
+        let blend = if second { Blend::Mean } else { Blend::Put };
         // (Both planes of chroma have the same places.)
         for these in [0..1, 1..3] {
             let [across, down] = self.halved[these.start];
@@ -672,10 +673,10 @@ impl<'a> Maker<'a> {
                 // (One sample more than needed, now and then: so there is one way less to go.)
                 if across == 0 {
                     let from = from.of_field::<17>(field, c, place, many, own);
-                    between::<16, 17>(from, part, out, high, second);
+                    between::<16, 17>(from, part, out, high, blend);
                 } else {
                     let from = from.of_field::<9>(field, c, place, many, own);
-                    between::<8, 9>(from, part, out, high, second);
+                    between::<8, 9>(from, part, out, high, blend);
                 }
             }
         }

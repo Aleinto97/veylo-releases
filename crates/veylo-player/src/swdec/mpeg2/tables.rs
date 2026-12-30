@@ -519,74 +519,9 @@ pub(super) static MOTION: Look<2048> = Look::new(&{
 /// Of luma, and of chroma.
 pub(super) static SIZE: [Look<1024>; 2] = [Look::new(&SIZES_OF_LUMA), Look::new(&SIZES_OF_CHROMA)];
 
-/// A coefficient and what comes before it.
-#[derive(Clone, Copy)]
-pub(super) struct Run {
-    /// Of the code, its sign with it. (None: there is no such code.)
-    pub bits: u8,
-    /// How many are zero before it; or [`OVER`], or one more: both are told by themselves then.
-    pub zeros: u8,
-    /// All ones where it is below zero.
-    pub sign: i8,
-    /// How far it is from zero.
-    pub v: u8,
-}
-/// The block is over.
+/// The block is over: there is no other number of zeros from here on but one more, for those that are told
+/// by themselves.
 pub(super) const OVER: u8 = 64;
-/// The coefficients by the next 17 bits: where there is a one among the first six, by the first ten of
-/// them, else by the last eleven.
-pub(super) struct Runs {
-    first: [Run; 1024],
-    rest: [Run; 2048],
-}
-impl Runs {
-    const fn new(codes: &[(u8, u16, u8, u8)]) -> Self {
-        let none = Run {
-            bits: 0,
-            zeros: OVER,
-            sign: 0,
-            v: 0,
-        };
-        let mut all = Self {
-            first: [none; 1024],
-            rest: [none; 2048],
-        };
-        let mut i = 0;
-        while i < codes.len() * 2 {
-            let (bits, code, zeros, v) = codes[i / 2];
-            let less = i % 2;
-            i += 1;
-            // (Codes that stand for no coefficient have no sign.)
-            let (bits, code) = match zeros < OVER {
-                true => (bits as u32 + 1, (code as usize) << 1 | less),
-                false => (bits as u32, code as usize),
-            };
-            let run = Run {
-                bits: bits as u8,
-                zeros,
-                sign: if less == 1 { -1 } else { 0 },
-                v,
-            };
-            let mut at = code << (17 - bits);
-            let end = (code + 1) << (17 - bits);
-            while at < end {
-                if at >> 11 > 0 {
-                    assert!(bits <= 10);
-                    all.first[at >> 7] = run;
-                } else {
-                    all.rest[at] = run;
-                }
-                at += 1;
-            }
-        }
-        all
-    }
-    #[inline(always)]
-    pub fn of(&self, next: u32) -> Run {
-        match next >> 11 {
-            0 => self.rest[next as usize & 2047],
-            _ => self.first[next as usize >> 7 & 1023],
-        }
-    }
-}
-pub(super) static RUNS: [Runs; 2] = [Runs::new(&RUNS_0), Runs::new(&RUNS_1)];
+/// By the next 17 bits.
+type Runs = super::super::codes::Runs<17, 2048>;
+pub(super) static RUNS: [Runs; 2] = [Runs::new(&RUNS_0, OVER), Runs::new(&RUNS_1, OVER)];
