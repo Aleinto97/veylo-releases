@@ -873,10 +873,12 @@ impl Pps {
 }
 
 /// Whether a stream may use what no graphics chip has, though its driver may say nothing of it and show
-/// garbage: macroblocks dealt out to slice groups, or what only the Extended profile has.
+/// garbage: macroblocks without a transform (nothing of the film is lost then), macroblocks dealt out to slice
+/// groups, or what only the Extended profile has.
 pub fn beyond_chips(sps: &Sps, pps: &Pps) -> bool {
     // (Some of that profile say that they are of the Main one too.)
-    pps.num_slice_groups_minus1 > 0 || sps.profile_idc == 88 && !sps.constraint_set_flag(1)
+    let extended = sps.profile_idc == 88 && !sps.constraint_set_flag(1);
+    sps.qpprime_y_zero_transform_bypass_flag || pps.num_slice_groups_minus1 > 0 || extended
 }
 /// The same by the units a container has of a stream: of any of its picture parameter sets.
 pub fn units_beyond_chips(units: &[Vec<u8>]) -> bool {
@@ -1594,6 +1596,11 @@ pub(crate) mod tests {
         sps[1] |= 0x40;
         assert!(!with(&sps, pps(0)));
         assert!(!units_beyond_chips(&[]));
+        // A film without loss.
+        let mut sps = Sps::parse(&baseline_sps(0)).unwrap();
+        assert!(!beyond_chips(&sps, &Pps::default()));
+        sps.qpprime_y_zero_transform_bypass_flag = true;
+        assert!(beyond_chips(&sps, &Pps::default()));
     }
 
     #[test]

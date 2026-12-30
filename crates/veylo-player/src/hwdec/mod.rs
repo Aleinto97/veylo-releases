@@ -396,13 +396,21 @@ mod portable_tests {
     /// What drivers would take and show as garbage never gets to one.
     #[test]
     fn what_no_chip_has_is_not_offered_to_one() {
-        let clip = include_bytes!("../swdec/h264/clips/groups.mkv");
-        let film = crate::demux::open_reader(Box::new(std::io::Cursor::new(&clip[..]))).unwrap();
-        let track = film.info().video.clone().unwrap();
-        match create_video_decoder(&track) {
-            Err(PlayerError::UnsupportedCodec(why)) => assert!(why.contains("no graphics chip")),
-            Err(other) => panic!("{other}"),
-            Ok(decoder) => panic!("{} took it", decoder.name()),
+        let clips = [
+            &include_bytes!("../swdec/h264/clips/groups.mkv")[..],
+            &include_bytes!("../swdec/h264/clips/plain.mkv")[..],
+            &include_bytes!("../swdec/h264/clips/switch.mkv")[..],
+        ];
+        for clip in clips {
+            let film = crate::demux::open_reader(Box::new(std::io::Cursor::new(clip))).unwrap();
+            let track = film.info().video.clone().unwrap();
+            match create_video_decoder(&track) {
+                Err(PlayerError::UnsupportedCodec(why)) => {
+                    assert!(why.contains("no graphics chip"), "{why}");
+                }
+                Err(other) => panic!("{other}"),
+                Ok(decoder) => panic!("{} took it", decoder.name()),
+            }
         }
     }
 
