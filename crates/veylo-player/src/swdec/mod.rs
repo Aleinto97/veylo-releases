@@ -29,6 +29,7 @@ pub(crate) mod mpeg2;
 pub(crate) mod mpeg4;
 mod noise;
 pub(crate) mod pack;
+pub mod pictures;
 mod reel;
 mod rows;
 mod smooth;

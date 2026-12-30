@@ -521,13 +521,7 @@ fn critic(ctx: &Context, name: &'static str) -> Option<egui::TextureHandle> {
         "rotten" => include_bytes!("../assets/ratings/rotten-tomatoes-rotten.png"),
         _ => include_bytes!("../assets/ratings/metacritic.png"),
     };
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .ok()?
-        .to_rgba8();
-    let picture = egui::ColorImage::from_rgba_unmultiplied(
-        [img.width() as usize, img.height() as usize],
-        &img,
-    );
+    let picture = crate::art::shown(veylo_player::pictures::read(bytes, |size, _| size)?);
     let tex = ctx.load_texture(name, picture, egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
     Some(tex)

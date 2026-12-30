@@ -4,6 +4,7 @@
 //! had touched anything, for who falls asleep.
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use veylo_player::pictures::Picture;
 use veylo_player::{
     render::VideoRenderSettings,
     stills::{step_back, StillSource},
@@ -277,7 +278,7 @@ fn make(media: &Media, place: backend::Place, source: &StillSource, file: u32) -
 
 /// A picture as it is kept: square pixels, and nothing of the black above and below it.
 struct Seen {
-    image: image::RgbImage,
+    image: Option<Picture>,
     bars: f32,
     /// There is hardly anything to be seen in it.
     dark: bool,
@@ -302,14 +303,11 @@ impl Seen {
         let mean = rows.iter().map(|p| u64::from(p.r().max(p.g()).max(p.b())));
         let dark = mean.sum::<u64>() < rows.len() as u64 * u64::from(DARK);
         let bytes = rows.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
-        let mut image = image::RgbImage::from_raw(w as u32, (h - 2 * bar) as u32, bytes)
-            .unwrap_or_else(|| image::RgbImage::new(1, 1));
+        let mut image = Picture::new(w, h - 2 * bar, 3, bytes);
         let (sx, sy) = (frame.sar.0.max(1), frame.sar.1.max(1));
         if sx != sy {
-            let wide = (image.width() as f32 * sx as f32 / sy as f32)
-                .round()
-                .max(1.);
-            image = image::imageops::thumbnail(&image, wide as u32, image.height());
+            let wide = (w as f32 * sx as f32 / sy as f32).round().max(1.);
+            image = image.map(|image| image.in_size([wide as usize, image.high]));
         }
         Self {
             image,
@@ -318,10 +316,7 @@ impl Seen {
         }
     }
     fn jpeg(&self) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(64 << 10);
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86);
-        encoder.encode_image(&self.image).ok()?;
-        Some(out)
+        Some(self.image.as_ref()?.as_jpeg(86))
     }
 }
 /// The most a pixel of the black around a picture has, and the mean of one that shows nothing.
@@ -451,7 +446,8 @@ mod tests {
     fn the_black_around_a_picture_is_left_out_and_nothing_else() {
         let bars = |r: usize| if (20..160).contains(&r) { 140 } else { 16 };
         let seen = Seen::of(&frame(320, 180, (1, 1), bars));
-        assert_eq!(seen.image.dimensions(), (320, 140));
+        let size = |seen: &Seen| seen.image.as_ref().map(|image| [image.wide, image.high]);
+        assert_eq!(size(&seen), Some([320, 140]));
         assert!((seen.bars - 20. / 180.).abs() < 1e-6 && !seen.dark);
         assert!(seen.jpeg().unwrap().starts_with(&[0xff, 0xd8]));
         // Dark above only: a night sky.
@@ -462,7 +458,7 @@ mod tests {
         assert!(night.dark && night.bars == 0.);
         // Pixels that are not square are made so.
         let wide = Seen::of(&frame(360, 288, (64, 45), |_| 120));
-        assert_eq!(wide.image.dimensions(), (512, 288));
+        assert_eq!(size(&wide), Some([512, 288]));
     }
 
     /// Regression: with a film that has no pictures to take, or in its credits, the trail was

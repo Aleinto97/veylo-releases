@@ -132,6 +132,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "web_pictures"
+path = "fuzz_targets/web_pictures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "vp9_pictures"
 path = "fuzz_targets/vp9_pictures.rs"
 test = false

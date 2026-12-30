@@ -16,15 +16,30 @@ pub fn bare(data: &[u8], most: usize) -> Option<(Vec<u8>, usize)> {
 }
 /// Unpacks one with zlib's wrapper. What stands behind its end is of no concern.
 pub fn zlib(data: &[u8], most: usize) -> Option<Vec<u8>> {
+    let (out, used) = bare(wrapped(data)?, most)?;
+    let sum = data[2 + used..].first_chunk()?;
+    (u32::from_be_bytes(*sum) == adler(&out)).then_some(out)
+}
+/// The same where it is known how much comes out: there is room for all of it from the beginning.
+pub fn zlib_of(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out = Out {
+        bytes: vec![0; size + BESIDE],
+        at: 0,
+        most: size,
+    };
+    let used = unpack(wrapped(data)?, &mut out)?;
+    let sum = data[2 + used..].first_chunk()?;
+    out.bytes.truncate(size);
+    let is_right = out.at == size && u32::from_be_bytes(*sum) == adler(&out.bytes);
+    is_right.then_some(out.bytes)
+}
+/// What is in zlib's wrapper, if it is one.
+fn wrapped(data: &[u8]) -> Option<&[u8]> {
     let (first, second) = (*data.first()?, *data.get(1)?);
     // (Packed as we know it, a right check, and nothing that has to be known before.)
     let known = first & 15 == 8 && first >> 4 < 8 && second & 0x20 == 0;
-    if !known || (u16::from(first) << 8 | u16::from(second)) % 31 != 0 {
-        return None;
-    }
-    let (out, used) = bare(&data[2..], most)?;
-    let sum = data[2 + used..].first_chunk()?;
-    (u32::from_be_bytes(*sum) == adler(&out)).then_some(out)
+    let is_right = (u16::from(first) << 8 | u16::from(second)) % 31 == 0;
+    (known && is_right).then_some(&data[2..])
 }
 /// Unpacks one with gzip's wrapper, or several one behind the other.
 pub fn gzip(data: &[u8], most: usize) -> Option<Vec<u8>> {
@@ -119,8 +134,19 @@ pub fn adler(bytes: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     // (So many can be added before a number is too large.)
     for some in bytes.chunks(5552) {
-        for byte in some {
-            a += u32::from(*byte);
+        let (sixteens, rest) = some.as_chunks::<16>();
+        for v in sixteens {
+            // (The first of them counts sixteen times.)
+            let (mut sum, mut falling) = (0u16, 0u16);
+            for (i, v) in v.iter().enumerate() {
+                sum += u16::from(*v);
+                falling += u16::from(*v) * (16 - i as u16);
+            }
+            b += 16 * a + u32::from(falling);
+            a += u32::from(sum);
+        }
+        for v in rest {
+            a += u32::from(*v);
             b += a;
         }
         a %= 65521;
@@ -157,6 +183,7 @@ const BESIDE: usize = 32;
 const LONGEST: usize = 258;
 
 /// Bits, the lowest of each byte first.
+#[derive(Clone, Copy)]
 struct Bits<'d> {
     data: &'d [u8],
     /// The next byte that is not in `held` yet.
@@ -198,14 +225,39 @@ impl Bits<'_> {
 /// Codes of up to fifteen bits: the first bits of a code find what it says, or where the rest of it does.
 struct Codes {
     first: u32,
-    /// What it says, shifted by eight; how many bits it takes; in the tables of the rest, too.
+    /// (As many ones as that.)
+    ones: usize,
     says: Vec<u32>,
 }
-/// This one says where the rest of a longer code is.
-const LONGER: u32 = 1 << 31;
+/// What a code says is one number. Its lowest four bits: how many bits the code takes. Two above these: how many bytes
+/// it says, one to three, and then these are the upper three quarters of it. With none of them the next two bits tell
+/// which of all else it is, four more how many bits come behind it that say more, and the sixteen above these are the
+/// least that a length or a distance can be, or where the table of longer codes begins. (Nothing at all: there is no
+/// such code.)
+const MANY: u32 = 4;
+const BYTES: u32 = 8;
+/// One byte.
+const BYTE: u32 = 1 << MANY;
+const MORE: u32 = 8;
+const SAYS: u32 = 12;
+const KIND: u32 = 3 << 6;
+/// The rest of the code is in another table, and takes as many bits as is said there.
+const LONGER: u32 = 1 << 6;
+const END: u32 = 2 << 6;
+/// Something to copy, or anything else that is a number.
+const NUMBER: u32 = 3 << 6;
+#[inline(always)]
+fn says(say: u32) -> usize {
+    (say >> SAYS & 0xffff) as usize
+}
+/// How many bytes it says.
+#[inline(always)]
+fn count(say: u32) -> usize {
+    (say >> MANY & 3) as usize
+}
 impl Codes {
     /// From how long the code of each thing is; 0: it has none.
-    fn of(lengths: &[u8], first: u32) -> Option<Self> {
+    fn of(lengths: &[u8], first: u32, say: impl Fn(usize) -> u32) -> Option<Self> {
         let mut many = [0u32; 16];
         lengths
             .iter()
@@ -231,7 +283,7 @@ impl Codes {
             next[long as usize] += 1;
             // (The first bit of a code is its highest, and comes first.)
             let code = (code.reverse_bits() >> (32 - long)) as usize;
-            let say = (thing as u32) << 8;
+            let say = say(thing);
             if long <= first {
                 (code..1 << first)
                     .step_by(1 << long)
@@ -241,29 +293,64 @@ impl Codes {
             let begin = code & ((1 << first) - 1);
             let rest = longest - first;
             if says[begin] == 0 {
-                says[begin] = LONGER | (says.len() as u32) << 8 | rest;
+                says[begin] = LONGER | (says.len() as u32) << SAYS | rest << MORE;
                 says.resize(says.len() + (1 << rest), 0);
             }
-            let table = ((says[begin] & !LONGER) >> 8) as usize;
+            let table = self::says(says[begin]);
             let code = code >> first;
             (code..1 << rest)
                 .step_by(1 << (long - first))
                 .for_each(|i| says[table + i] = say | (long - first));
         }
-        Some(Self { first, says })
+        let ones = (1 << first) - 1;
+        Some(Self { first, ones, says })
     }
-    /// What the next code says; at least fifteen bits must be held.
-    #[inline(always)]
-    fn next(&self, bits: &mut Bits) -> Option<usize> {
-        let mut say = self.says[(bits.held & ((1 << self.first) - 1)) as usize];
-        if say & LONGER != 0 {
-            bits.take(self.first);
-            let rest = bits.held as usize & ((1 << (say & 255)) - 1);
-            say = self.says[((say & !LONGER) >> 8) as usize + rest];
+    /// Where the bits that find one byte hold the codes of others too, they find up to three.
+    fn some_at_once(&mut self) {
+        // (From the last one on: so those that are looked at here, which lie before it, still say one byte each.)
+        for i in (0..=self.ones).rev() {
+            let mut say = self.says[i];
+            if count(say) != 1 {
+                continue;
+            }
+            for bytes in 1..3 {
+                let long = say & 15;
+                let next = self.says[i >> long];
+                if count(next) != 1 || long + (next & 15) > self.first {
+                    break;
+                }
+                say = (say + (next & 15) + BYTE) | (next >> BYTES) << (BYTES + 8 * bytes);
+            }
+            self.says[i] = say;
         }
-        bits.take(say & 255);
-        (say != 0).then_some((say >> 8) as usize)
     }
+    /// What the first bits of the next code say.
+    #[inline(always)]
+    fn look(&self, bits: &Bits) -> u32 {
+        self.says[bits.held as usize & self.ones]
+    }
+    /// What the next code says, whose own bits are taken; at least fifteen must be held.
+    #[inline(always)]
+    fn next(&self, bits: &mut Bits) -> u32 {
+        self.all_of(self.look(bits), bits)
+    }
+    /// The same where its first bits have been looked at.
+    #[inline(always)]
+    fn all_of(&self, mut say: u32, bits: &mut Bits) -> u32 {
+        if count(say) == 0 && say & KIND == LONGER {
+            bits.take(self.first);
+            let rest = bits.held as usize & ((1 << (say >> MORE & 15)) - 1);
+            say = self.says[says(say) + rest];
+        }
+        bits.take(say & 15);
+        say
+    }
+}
+/// The number a code stands for, with what comes behind it.
+#[inline(always)]
+fn whole(say: u32, bits: &mut Bits) -> Option<usize> {
+    let more = bits.take(say >> MORE & 15);
+    (count(say) == 0 && say & KIND == NUMBER).then_some(says(say) + more)
 }
 
 /// How long a copy is, by what says so less 257, and how far back it lies: the least, and how many bits say more.
@@ -331,6 +418,23 @@ const BACK: [(u16, u8); 30] = [
     (24577, 13),
 ];
 
+/// What the code of a thing in a block says: a byte, the end, or how long something is that is copied.
+fn thing(which: usize) -> u32 {
+    match (which, which.checked_sub(257).and_then(|i| LONG.get(i))) {
+        (0..256, _) => BYTE | (which as u32) << BYTES,
+        (256, _) => END,
+        (_, Some((least, more))) => NUMBER | u32::from(*least) << SAYS | u32::from(*more) << MORE,
+        _ => 0,
+    }
+}
+/// The same of how far back it lies.
+fn distance(which: usize) -> u32 {
+    let known = BACK.get(which);
+    known.map_or(0, |(least, more)| {
+        NUMBER | u32::from(*least) << SAYS | u32::from(*more) << MORE
+    })
+}
+
 /// Unpacks all blocks; says how many bytes they were.
 fn unpack(data: &[u8], out: &mut Out) -> Option<usize> {
     let mut bits = Bits {
@@ -348,7 +452,10 @@ fn unpack(data: &[u8], out: &mut Out) -> Option<usize> {
                 let mut lengths = [8; 288];
                 lengths[144..256].fill(9);
                 lengths[256..280].fill(7);
-                let codes = (Codes::of(&lengths, 9)?, Codes::of(&[5; 32], 5)?);
+                let codes = (
+                    Codes::of(&lengths, 9, thing)?,
+                    Codes::of(&[5; 32], 5, distance)?,
+                );
                 block(&mut bits, &codes, out)?;
             }
             2 => {
@@ -394,12 +501,13 @@ fn told_codes(bits: &mut Bits) -> Option<(Codes, Codes)> {
         bits.fill();
         lengths[i] = bits.take(3) as u8;
     }
-    let codes = Codes::of(&lengths, 7)?;
+    let codes = Codes::of(&lengths, 7, |long| NUMBER | (long as u32) << SAYS)?;
     let mut lengths = [0; 286 + 32];
     let mut at = 0;
     while at < things + backs {
         bits.fill();
-        let (long, times) = match codes.next(bits)? {
+        let say = codes.next(bits);
+        let (long, times) = match whole(say, bits)? {
             16 => (*lengths.get(at.checked_sub(1)?)?, 3 + bits.take(2)),
             17 => (0, 3 + bits.take(3)),
             18 => (0, 11 + bits.take(7)),
@@ -416,60 +524,128 @@ fn told_codes(bits: &mut Bits) -> Option<(Codes, Codes)> {
         return None;
     }
     let (things, backs) = lengths[..things + backs].split_at(things);
-    Some((Codes::of(things, 11)?, Codes::of(backs, 8)?))
+    // (Where there is little it is not worth making much of the codes.)
+    let is_much = bits.data.len().saturating_sub(bits.at) > 4096;
+    // (No more than eleven: see [`steps`].)
+    let first = if is_much { 11 } else { 10 };
+    let (mut things, backs) = (
+        Codes::of(things, first, thing)?,
+        Codes::of(backs, 8, distance)?,
+    );
+    if is_much {
+        things.some_at_once();
+    }
+    Some((things, backs))
 }
 /// What a block says: bytes, and copies of what is there already.
-fn block(bits: &mut Bits, (things, backs): &(Codes, Codes), out: &mut Out) -> Option<()> {
+fn block(all: &mut Bits, codes: &(Codes, Codes), out: &mut Out) -> Option<()> {
     loop {
-        // (Four codes at the most take 15 + 5 + 15 + 13 bits.)
-        out.room(LONGEST.min(out.most - out.at))?;
-        bits.fill();
-        if bits.is_over() {
+        if all.is_over() || out.at > out.most {
             return None;
         }
-        let mut thing = things.next(bits)?;
-        // Two bytes, one behind the other, before more bits are needed.
-        if thing < 256 {
-            if out.at == out.most {
-                return None;
-            }
-            out.bytes[out.at] = thing as u8;
-            out.at += 1;
-            thing = things.next(bits)?;
-            if thing < 256 {
-                if out.at == out.most {
-                    return None;
+        out.room(LONGEST.min(out.most - out.at))?;
+        // (Where nobody has to look how much is left: at least one step.)
+        let far = [
+            all.data.len().saturating_sub(16),
+            out.bytes.len().saturating_sub(LONGEST + 2 * BESIDE),
+        ];
+        let (at, is_done) = steps(all, codes, &mut out.bytes, out.at, out.most, far)?;
+        out.at = at;
+        if is_done {
+            return (at <= out.most).then_some(());
+        }
+    }
+}
+/// Goes on up to these places. Says where it is then, and whether the block is done.
+fn steps(
+    all: &mut Bits,
+    (things, backs): &(Codes, Codes),
+    out: &mut [u8],
+    mut at: usize,
+    most: usize,
+    far: [usize; 2],
+) -> Option<(usize, bool)> {
+    // (On its own here, so that it stays where it is quickest at hand.)
+    let mut bits = *all;
+    loop {
+        bits.fill();
+        let mut say = things.look(&bits);
+        if count(say) > 0 {
+            // Bytes, as long as there are any and the bits last: four times eleven of these, and eleven to look at.
+            for _ in 0..4 {
+                // (There is room for some too many.)
+                *out.get_mut(at..)?.first_chunk_mut()? = (say >> BYTES).to_le_bytes();
+                at += count(say);
+                bits.take(say & 15);
+                say = things.look(&bits);
+                if count(say) == 0 {
+                    break;
                 }
-                out.bytes[out.at] = thing as u8;
-                out.at += 1;
-                continue;
             }
             bits.fill();
         }
-        if thing == 256 {
-            return Some(());
-        }
-        let (long, more) = *LONG.get(thing - 257)?;
-        let long = usize::from(long) + bits.take(more.into());
-        let (back, more) = *BACK.get(backs.next(bits)?)?;
-        let back = usize::from(back) + bits.take(more.into());
-        if back > out.at || out.at + long > out.most {
-            return None;
-        }
-        let (from, at) = (out.at - back, out.at);
-        if back >= 16 {
-            // (Some bytes too many, for which there is room beside.)
-            for i in (0..long).step_by(16) {
-                let some: Option<[u8; 16]> = out.bytes[from + i..].first_chunk().copied();
-                out.bytes[at + i..][..16].copy_from_slice(&some?);
-            }
-        } else {
-            for i in 0..long {
-                out.bytes[at + i] = out.bytes[from + i];
+        if count(say) == 0 {
+            // (A length and a distance take 15 + 5 + 15 + 13.)
+            say = things.all_of(say, &mut bits);
+            if count(say) == 1 {
+                *out.get_mut(at)? = (say >> BYTES) as u8;
+                at += 1;
+            } else if say & KIND == END {
+                *all = bits;
+                return Some((at, true));
+            } else {
+                let long = whole(say, &mut bits)?;
+                let back = backs.next(&mut bits);
+                let back = whole(back, &mut bits)?;
+                if back > at || at + long > most {
+                    return None;
+                }
+                copy(&mut out[at - back..], back, long)?;
+                at += long;
             }
         }
-        out.at += long;
+        if bits.at > far[0] || at > far[1] {
+            *all = bits;
+            return Some((at, false));
+        }
     }
+}
+/// Copies `long` bytes from the beginning to `back` bytes behind it, and some more, for which there is room.
+#[inline(always)]
+fn copy(bytes: &mut [u8], back: usize, long: usize) -> Option<()> {
+    /// So many at a time: no more than lie between.
+    #[inline(always)]
+    fn by<const N: usize>(bytes: &mut [u8], back: usize, long: usize) -> Option<()> {
+        let mut i = 0;
+        while i < long {
+            let some = *bytes.get(i..)?.first_chunk::<N>()?;
+            *bytes.get_mut(back + i..)?.first_chunk_mut()? = some;
+            i += N;
+        }
+        Some(())
+    }
+    if back >= 32 {
+        return by::<32>(bytes, back, long);
+    }
+    if back >= 8 {
+        return by::<8>(bytes, back, long);
+    }
+    // The same few bytes again and again: as often as they fit whole into sixteen.
+    const FIT: [usize; 8] = [16, 16, 16, 15, 16, 15, 12, 14];
+    let bits = 8 * back as u32;
+    let some = u64::from_le_bytes(*bytes.first_chunk()?) & ((1 << bits) - 1);
+    let (mut some, mut filled) = (u128::from(some), bits);
+    while filled < 128 {
+        some |= some << filled;
+        filled *= 2;
+    }
+    let some = some.to_le_bytes();
+    let mut i = 0;
+    while i < long {
+        *bytes.get_mut(back + i..)?.first_chunk_mut()? = some;
+        i += FIT[back];
+    }
+    Some(())
 }
 
 /// Packs bytes as [`bare`] unpacks them: quickly, and not as small as it could be.
@@ -625,6 +801,8 @@ mod tests {
         for _ in 0..200 {
             let data = dice.bytes();
             assert_eq!(zlib(&to_zlib(&data), data.len()).as_ref(), Some(&data));
+            assert_eq!(zlib_of(&to_zlib(&data), data.len()).as_ref(), Some(&data));
+            assert_eq!(zlib_of(&to_zlib(&data), data.len() + 1), None);
             let twice = [to_gzip(&data), to_gzip(&data)].concat();
             let both = gzip(&twice, 2 * data.len());
             assert_eq!(both, Some([&data[..], &data].concat()));

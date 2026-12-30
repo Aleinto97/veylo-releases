@@ -572,6 +572,23 @@ pub(super) fn pairs_of([a, b]: [U8x16; 2]) -> [[u8; 2]; 16] {
     let halves = [a.mix_low_8(b), a.mix_high_8(b)].map(|v| imp::twos(v.0));
     std::array::from_fn(|i| halves[i / 8][i % 8].to_ne_bytes())
 }
+/// Rows of three bytes, of their columns.
+#[inline(always)]
+pub(super) fn threes_of([a, b, c]: [U8x16; 3]) -> [u8; 48] {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    return imp::threes(a.0, b.0, c.0);
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        // (A fourth one goes where the next row begins.)
+        let mut out = [0; 48];
+        let rows = few_rows_of([a, b, c, U8x16::all(0)]);
+        for (i, row) in rows[..15].iter().enumerate() {
+            out[3 * i..3 * i + 4].copy_from_slice(row);
+        }
+        out[45..].copy_from_slice(&rows[15][..3]);
+        out
+    }
+}
 /// And the way back of rows of eight.
 #[inline(always)]
 pub(super) fn rows_of(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
@@ -893,6 +910,11 @@ mod imp {
         of_bytes(v: [u8; 8]) -> I16x8 =
             vreinterpretq_s16_u16(vmovl_u8(transmute::<[u8; 8], uint8x8_t>(v)));
         bytes(v: I16x8) -> [u8; 8] = transmute::<uint8x8_t, [u8; 8]>(vqmovun_s16(v));
+        threes(a: U8x16, b: U8x16, c: U8x16) -> [u8; 48] = {
+            let mut out = [0; 48];
+            vst3q_u8(out.as_mut_ptr(), uint8x16x3_t(a, b, c));
+            out
+        };
         add(a: I16x8, b: I16x8) -> I16x8 = vaddq_s16(a, b);
         sub(a: I16x8, b: I16x8) -> I16x8 = vsubq_s16(a, b);
         add_most(a: I16x8, b: I16x8) -> I16x8 = vqaddq_s16(a, b);
@@ -2235,6 +2257,11 @@ mod tests {
                 assert!(column.get().iter().zip(rows).all(|(v, row)| *v == row[x]));
             }
             assert_eq!(rows_of(columns), rows);
+            let three = threes_of([columns[0], columns[1], columns[2]]);
+            assert!(three
+                .chunks(3)
+                .zip(rows)
+                .all(|(three, row)| *three == row[..3]));
         }
         for _ in 0..2000 {
             // (Often alike, or nearly.)
