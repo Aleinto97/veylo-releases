@@ -1446,6 +1446,7 @@ pub(super) mod imp {
     use super::ffi::*;
     use super::*;
     use crate::decoders::{CodecDecode, DecodeCaps};
+    use crate::hwdec::field_pairs::FieldPairs;
     use crate::hwdec::pixel_buffer_macos::{CopiedPicture, PixelBufferImage};
     use crate::hwdec::{HwProbe, DRM_FORMAT_NV12, DRM_FORMAT_P010};
     use crate::{
@@ -1925,6 +1926,7 @@ pub(super) mod imp {
         track: VideoTrackInfo,
         nal_codec: Option<NalCodec>,
         nal_length_size: u8,
+        fields: FieldPairs,
         /// Every parameter set the stream has given, and those of them that
         /// `spec` is made of.
         params: ParamSets,
@@ -1990,6 +1992,7 @@ pub(super) mod imp {
                 track: track.clone(),
                 nal_codec,
                 nal_length_size: 0,
+                fields: FieldPairs::default(),
                 params: ParamSets::default(),
                 in_use: ParamSets::default(),
                 spec: None,
@@ -2037,6 +2040,9 @@ pub(super) mod imp {
                 self.params = ParamSets::from_nals(codec, &units.units());
                 for nal in &units.nals {
                     self.take_sei(codec, nal);
+                    if codec == NalCodec::H264 {
+                        self.fields.note(nal);
+                    }
                 }
                 if extra.is_empty() || bitstream::looks_like_annexb(extra) {
                     // No record to hand on: the parameter sets make one.
@@ -2667,8 +2673,23 @@ pub(super) mod imp {
         }
 
         /// Decode one packet; the pictures that are ready, in their pixel
-        /// buffers.
+        /// buffers. (Where the two fields of a frame come in packets of their
+        /// own, VideoToolbox gets them as one.)
         fn decode_buffers(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
+            if self.nal_codec != Some(NalCodec::H264) {
+                return self.decode_packet(packet);
+            }
+            let packets = self.fields.take(packet, self.nal_length_size);
+            if packets.is_empty() {
+                return Ok(self.collect(false));
+            }
+            let mut ready = Vec::new();
+            for packet in packets {
+                ready.extend(self.decode_packet(&packet)?);
+            }
+            Ok(ready)
+        }
+        fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<Decoded>> {
             let goes_on = self.mend()?;
             if packet.data.is_empty() {
                 return Ok(self.collect(false));
@@ -2740,11 +2761,19 @@ pub(super) mod imp {
 
         /// Drain the session; every picture left, in its pixel buffer.
         fn flush_buffers(&mut self) -> Vec<Decoded> {
+            let mut ready = Vec::new();
+            if let Some(alone) = self.fields.rest() {
+                match self.decode_packet(&alone) {
+                    Ok(pictures) => ready = pictures,
+                    Err(e) => log::warn!("{}: the last field: {e}", self.name),
+                }
+            }
             if let Some(session) = &self.session {
                 session.finish_delayed();
                 session.wait();
             }
-            self.collect(true)
+            ready.extend(self.collect(true));
+            ready
         }
     }
 
@@ -2774,6 +2803,7 @@ pub(super) mod imp {
         }
 
         fn reset(&mut self) -> Result<()> {
+            self.fields.rest();
             if let Some(session) = &self.session {
                 session.wait();
             }

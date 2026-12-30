@@ -36,11 +36,13 @@ pub mod d3d11_windows;
 /// Direct-to-display output (MediaCodec into the display's window): policy
 /// and bookkeeping, no FFI (tested on every host).
 pub mod direct_output;
+/// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
+#[cfg(any(target_os = "macos", test))]
+mod field_pairs;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
 #[cfg(windows)]
 pub mod mf;
-/// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
 #[cfg(target_os = "macos")]
 pub mod pixel_buffer_macos;
 /// LG televisions (webOS): the system's own pipeline decodes and shows the picture.
