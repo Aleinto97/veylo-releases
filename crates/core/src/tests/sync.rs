@@ -18,7 +18,7 @@ async fn item(core: &Core, kind: &str, id: &str) -> Value {
         .clone()
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_second_device_takes_the_first_one_s_library_and_progress() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
@@ -71,7 +71,7 @@ async fn a_second_device_takes_the_first_one_s_library_and_progress() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn the_newer_change_wins_and_a_forgotten_title_goes() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
@@ -98,7 +98,7 @@ async fn the_newer_change_wins_and_a_forgotten_title_goes() {
     assert_eq!(item(&b, "movie", "tt1").await, Value::Null);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn far_future_remote_clocks_are_clamped_so_they_cannot_lock_rows_or_tombstones() {
     let data = Data::new();
     let core = data.core();
@@ -141,7 +141,7 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn three_devices_converge_with_independent_episodes_and_deletions() {
     let (a_data, b_data, c_data) = (Data::new(), Data::new(), Data::new());
     let (a, b, c) = (a_data.core(), b_data.core(), c_data.core());
@@ -181,7 +181,7 @@ async fn three_devices_converge_with_independent_episodes_and_deletions() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn forgotten_title_tombstone_blocks_older_playback_resurrection() {
     let data = Data::new();
     let core = data.core();
@@ -259,7 +259,7 @@ async fn forgotten_title_tombstone_blocks_older_playback_resurrection() {
     assert_eq!(pb_after["entries"][0]["video_id"], json!("tt0903747:1:3"));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn unmarking_film_and_episode_syncs_and_hides_cleared_history() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
@@ -352,7 +352,7 @@ fn film(op: &str, extra: Value) -> Value {
     }
     req
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn an_older_copy_never_brings_back_a_save_a_like_or_a_watched_mark() {
     for (set, clear, field, off) in [
         (
@@ -400,7 +400,7 @@ async fn an_older_copy_never_brings_back_a_save_a_like_or_a_watched_mark() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_removed_title_seen_in_a_catalogue_announces_nothing() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
@@ -437,7 +437,7 @@ async fn a_removed_title_seen_in_a_catalogue_announces_nothing() {
     assert_eq!(item(&b, "movie", "tt1").await["library"], json!(true));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_change_beats_the_one_it_was_made_on_whatever_the_other_clock_says() {
     for remove in ["set_library", "forget"] {
         let (a_data, b_data) = (Data::new(), Data::new());
@@ -469,7 +469,7 @@ async fn a_change_beats_the_one_it_was_made_on_whatever_the_other_clock_says() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_far_future_clock_of_this_devices_own_is_not_followed() {
     let data = Data::new();
     let core = data.core();
@@ -486,7 +486,7 @@ async fn a_far_future_clock_of_this_devices_own_is_not_followed() {
     assert!(at <= unix_now() + 300, "{at}");
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_series_marked_by_episode_brings_its_name() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
@@ -519,7 +519,7 @@ async fn a_series_marked_by_episode_brings_its_name() {
     assert_eq!(hist["items"][0]["name"], json!("Show"));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_deletion_leaves_the_episodes_marked_after_it() {
     let data = Data::new();
     let core = data.core();
@@ -539,7 +539,7 @@ async fn a_deletion_leaves_the_episodes_marked_after_it() {
     assert_eq!(watched["video_ids"], json!(["tt5:1:2"]));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn an_import_adds_and_never_takes_away() {
     let data = Data::new();
     let core = data.core();
@@ -602,7 +602,7 @@ async fn exchange(from: &Core, to: &Core) -> Value {
         .unwrap()
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn the_halves_of_a_title_are_merged_and_what_the_other_side_lacks_goes_back() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
@@ -643,7 +643,7 @@ async fn the_halves_of_a_title_are_merged_and_what_the_other_side_lacks_goes_bac
     assert_eq!(exchange(&b, &a).await["applied"], json!(0));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_device_that_does_not_tell_the_halves_apart_is_still_understood() {
     let data = Data::new();
     let core = data.core();
@@ -669,7 +669,7 @@ async fn a_device_that_does_not_tell_the_halves_apart_is_still_understood() {
 
 /// Forgotten and begun again before the next sync, the title's document holds the new row alone:
 /// a device that comes later hears of the removal from it.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn episodes_from_before_a_removal_do_not_come_back_on_a_new_device() {
     let (a_data, c_data) = (Data::new(), Data::new());
     let (a, c) = (a_data.core(), c_data.core());
@@ -693,7 +693,7 @@ async fn episodes_from_before_a_removal_do_not_come_back_on_a_new_device() {
     assert_eq!(all[0]["video_id"], json!("tt5:1:2"));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_synced_series_fills_in_what_is_missing_and_replaces_nothing() {
     let data = Data::new();
     let core = data.core();

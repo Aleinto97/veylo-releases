@@ -1353,11 +1353,11 @@ pub async fn export_watch_history() -> Result<String> {
     let (y, m, d, _) = civil(now + local_offset(now));
     let name = format!("veylo-history-{y:04}-{m:02}-{d:02}.json");
     let save = move || save_for_viewer(&name, "application/json", text.as_bytes());
-    tokio::task::spawn_blocking(save).await?
+    task::spawn_blocking(save).await?
 }
 /// [`import_watch_history`] of a file.
 pub async fn import_history_file(path: PathBuf) -> Result<usize> {
-    let text = tokio::task::spawn_blocking(move || read_text(&path)).await??;
+    let text = task::spawn_blocking(move || read_text(&path)).await??;
     import_watch_history(&text).await
 }
 
@@ -1947,10 +1947,7 @@ mod tests {
     fn an_exported_history_comes_back_whole_in_an_empty_store() {
         let dir = std::env::temp_dir().join(format!("veylo-store-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
             let from = Core::open(dir.join("a")).unwrap();
             let to = Core::open(dir.join("b")).unwrap();

@@ -19,12 +19,15 @@ use std::{
     sync::{LazyLock, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::runtime::Runtime;
+use task::Runtime;
+use veylo_base::channel;
 use veylo_base::error::{error, Context, Result};
 use veylo_base::json;
 use veylo_base::json::Value;
 use veylo_base::letters;
 use veylo_base::pattern::{Found, Pattern, Patterns};
+use veylo_base::task;
+use veylo_http::Client;
 
 macro_rules! static_re {
     ($name:ident, $pat:expr) => {
@@ -89,7 +92,7 @@ struct Backend {
     core: Core,
     proxy: rustmedia_media_proxy::MediaProxy,
     data_dir: PathBuf,
-    http: reqwest::Client,
+    http: veylo_http::Client,
 }
 
 static RUNTIME: OnceLock<&'static Runtime> = OnceLock::new();
@@ -97,10 +100,7 @@ static SHARED_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
         .unwrap_or(2);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()
+    Runtime::new(workers, "veylo-tasks")
 });
 
 /// The shared runtime, also usable before backend init (configuration ops, background jobs).
@@ -110,19 +110,13 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
         .map_err(|err| error!("Couldn't start backend runtime: {err}"))
 }
 
-/// The loopback media relay's own small runtime: playback bytes and the relay's upstream
-/// connections are never queued behind a burst of Home catalog refreshes or metadata work on
-/// the shared runtime (a 2-core TV has only two workers there).
+/// The source checks' own small runtime: they are timed, and never queued behind a burst of Home
+/// catalog refreshes or metadata work on the shared one (a 2-core TV has only two workers there).
 static RELAY_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 2))
         .unwrap_or(1);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .max_blocking_threads(4)
-        .thread_name("veylo-relay")
-        .enable_all()
-        .build()
+    Runtime::new(workers, "veylo-checks")
 });
 
 /// The relay runtime, or the shared one if a separate runtime could not start.
@@ -138,14 +132,8 @@ fn relay_runtime() -> Result<&'static Runtime> {
 pub(crate) async fn on_relay<T: Send + 'static>(
     f: impl Future<Output = T> + Send + 'static,
 ) -> Result<T> {
-    let relay = relay_runtime()?;
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn_on(f, relay.handle());
-    tasks
-        .join_next()
-        .await
-        .context("Relay task missing")?
-        .map_err(|e| error!("Relay task failed: {e}"))
+    let done = relay_runtime()?.spawn(f).while_wanted().await;
+    done.map_err(|e| error!("Relay task failed: {e}"))
 }
 static BACKEND: OnceLock<Backend> = OnceLock::new();
 
@@ -207,7 +195,7 @@ pub fn init() -> Result<()> {
     std::thread::spawn(crate::android::remove_old_models);
     // Some Android builds (Huawei) hide app logs: keep the last panic in the app's own folder.
     let panic_file = dir.join("last-panic.txt");
-    // The panic message and backtrace can carry anything a failed call printed (a `reqwest::Error`
+    // The panic message and backtrace can carry anything a failed call printed (a `veylo_http::Error`
     // names its URL, with the add-on's or a provider's key in it): the std hook is replaced, not
     // chained, so only the redacted text is written to the file and to stderr.
     let _ = std::panic::take_hook();
@@ -222,7 +210,7 @@ pub fn init() -> Result<()> {
     }));
     libraries::sort_out(&dir);
     let core = Core::open(&dir)?;
-    let http = veylo_http::client()
+    let http = Client::builder()
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .user_agent(concat!(
@@ -230,12 +218,8 @@ pub fn init() -> Result<()> {
             env!("CARGO_PKG_VERSION"),
             " (+https://github.com/Aleinto97/veylo-releases)"
         ))
-        .build()?;
-    // Created inside the relay runtime, whose tasks then serve its leases and connections.
-    let proxy = {
-        let _inside = relay_runtime()?.enter();
-        rustmedia_media_proxy::MediaProxy::new()
-    };
+        .build();
+    let proxy = rustmedia_media_proxy::MediaProxy::new();
     // The settings the backend keeps in memory, read once.
     let saved: Value = std::fs::read_to_string(dir.join("settings.json"))
         .ok()
@@ -292,13 +276,13 @@ pub(crate) fn try_data_dir() -> Option<PathBuf> {
 }
 /// The client every service here is asked through (`None` before the backend has started). It has a
 /// User-Agent: Wikimedia Commons (studio marks, portraits) answers 403 to a client with none.
-pub(crate) fn http() -> Option<reqwest::Client> {
+pub(crate) fn http() -> Option<veylo_http::Client> {
     BACKEND.get().map(|b| b.http.clone())
 }
 pub(crate) fn backend_data_dir() -> PathBuf {
     backend().data_dir.clone()
 }
-pub(crate) fn backend_http() -> reqwest::Client {
+pub(crate) fn backend_http() -> veylo_http::Client {
     backend().http.clone()
 }
 
@@ -323,9 +307,7 @@ pub(crate) async fn while_wanted<T: Send + 'static>(
     f: impl Future<Output = T> + Send + 'static,
 ) -> Result<T> {
     let runtime = RUNTIME.get().context("Backend not started")?;
-    let mut task = tokio::task::JoinSet::new();
-    task.spawn_on(f, runtime.handle());
-    let done = task.join_next().await.context("Background task missing")?;
+    let done = runtime.spawn(f).while_wanted().await;
     done.map_err(|e| error!("Background task failed: {e}"))
 }
 
@@ -945,9 +927,9 @@ pub fn resume_context(m: &Media) -> String {
 enum ProgressWrite {
     /// The report, and whether your other devices should hear of it at once.
     Update(Value, bool),
-    Barrier(tokio::sync::oneshot::Sender<()>),
+    Barrier(channel::Sender<()>),
 }
-static PROGRESS: OnceLock<tokio::sync::mpsc::UnboundedSender<ProgressWrite>> = OnceLock::new();
+static PROGRESS: OnceLock<channel::Sender<ProgressWrite>> = OnceLock::new();
 
 /// Writes what is queued, and then, as far as there is time for it, sends it to the other devices:
 /// for an end that asks nobody. Waits for it this long at most.
@@ -982,9 +964,9 @@ pub(crate) fn save_before_the_end(limit: Duration) {
 /// Playback completion refreshes Picks only after all preceding progress writes are stored.
 pub(crate) async fn flush_progress() {
     if let Some(queue) = PROGRESS.get() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = channel::bounded(1);
         if queue.send(ProgressWrite::Barrier(tx)).is_ok() {
-            let _ = rx.await;
+            rx.next().await;
         }
     }
 }
@@ -1019,9 +1001,9 @@ pub fn record_progress(
         return;
     }
     let queue = PROGRESS.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressWrite>();
+        let (tx, rx) = channel::unbounded::<ProgressWrite>();
         runtime.spawn(async move {
-            while let Some(write) = rx.recv().await {
+            while let Some(write) = rx.next().await {
                 match write {
                     ProgressWrite::Update(req, sync) => {
                         if backend().core.execute(req).await.is_ok() && sync {
@@ -1371,7 +1353,7 @@ pub fn prefetch_title(media: &Media) {
     let m = media.clone();
     let Some(rt) = RUNTIME.get() else { return };
     rt.spawn(async move {
-        let _ = tokio::join!(title_artwork_fast(&m), title_meta(&m));
+        let _ = task::all_of!(title_artwork_fast(&m), title_meta(&m));
         if let Ok(mut set) = TITLE_PREFETCHING.get_or_init(Default::default).lock() {
             set.remove(&key);
         }
@@ -1407,7 +1389,7 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
     // wait for the slowest of three services, only a moment longer than for the add-on.
     let (told_bp, told_words) = (OnceLock::new(), OnceLock::new());
     let others = async {
-        tokio::join!(async { drop(told_bp.set(bp_meta(media).await)) }, async {
+        task::all_of!(async { drop(told_bp.set(bp_meta(media).await)) }, async {
             drop(told_words.set(local_words(media).await))
         },)
     };
@@ -1609,7 +1591,7 @@ pub async fn collection_parts(m: &Media) -> Option<CollectionShelf> {
 pub async fn similar_titles(m: &Media, disliked: &HashSet<String>) -> Vec<Media> {
     use crate::atlas::{like, title_of, Clues, ENOUGH};
     let near = |m: Media, clues: Clues| async move {
-        on_runtime(async move { tokio::task::spawn_blocking(move || like(&m, &clues)).await })
+        on_runtime(async move { task::spawn_blocking(move || like(&m, &clues)).await })
             .await
             .ok()
             .and_then(|r| r.ok())
@@ -3482,10 +3464,7 @@ mod autoplay_bench {
     async fn first_bytes(src: &Source, want: u64) -> Option<(u128, f64)> {
         let src = src.clone();
         on_runtime(async move {
-            let client = veylo_http::client()
-                .timeout(Duration::from_secs(20))
-                .build()
-                .ok()?;
+            let client = Client::builder().timeout(Duration::from_secs(20)).build();
             let mut req = client
                 .get(&src.url)
                 .header("range", format!("bytes=0-{}", want - 1));
@@ -3537,10 +3516,7 @@ mod autoplay_bench {
             std::env::var("BENCH_LIST").expect("BENCH_LIST: a file of kind/id/title/year lines"),
         )
         .unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         for pass in ["cold", "ahead"] {
             for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let parts: Vec<&str> = line.splitn(4, '/').collect();
@@ -3564,10 +3540,7 @@ mod autoplay_bench {
     #[ignore]
     fn autoplay_bench() {
         start();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
             let picked: Vec<String> = std::env::var("BENCH_TITLES").map(|t| t.split(',').map(str::to_owned).collect())
                 .unwrap_or_else(|_| TITLES.iter().map(|t| t.to_string()).collect());

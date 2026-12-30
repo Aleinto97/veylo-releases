@@ -176,7 +176,7 @@ pub fn run() {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    veylo_player::pool::keep_large_pieces_apart();
+    veylo_player::pool::settle_the_allocator();
     // Before anything asks for the data folder.
     #[cfg(feature = "webos")]
     webos::prepare();

@@ -1,7 +1,7 @@
 //! Answers asked for compressed. A catalog or a series' details are text that shrinks four to six
 //! times, and on a slow line that is the wait.
 
-use reqwest::{header, RequestBuilder, Response};
+use crate::{header, RequestBuilder, Response};
 use veylo_base::inflate;
 
 /// A whole answer as it came: compressed when the server could.

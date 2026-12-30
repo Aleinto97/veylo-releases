@@ -205,23 +205,29 @@ pub fn stats() -> (usize, usize) {
     (pool.buffers.len(), pool.total_cap)
 }
 
-/// Has the C library of Linux keep large pieces of memory by themselves for good, each of which goes
-/// back to the system once it is freed. It begins like that, but moves its bound up with the first such
-/// piece that is freed, to as much as 32 MB: from then on pictures lie between the small things of
-/// whichever threads asked for them, and what they leave stays with these. (384 KB: more than what
-/// comes and goes with every picture on the screen. A film in 4K takes some 40 MB less at its most, and
-/// 100 and more once it plays.)
-pub fn keep_large_pieces_apart() {
+/// Tells the C library of Linux how to keep memory, once, when the app begins.
+///
+/// Large pieces by themselves for good, each of which goes back to the system once it is freed. It
+/// begins like that, but moves its bound up with the first such piece that is freed, to as much as
+/// 32 MB: from then on pictures lie between the small things of whichever threads asked for them, and
+/// what they leave stays with these. (384 KB: more than what comes and goes with every picture on the
+/// screen. A film in 4K takes some 40 MB less at its most, and 100 and more once it plays.)
+///
+/// And eight places in all for small things. It gives each new thread one of its own, eight for every
+/// core there is, and what is freed in one is of no use in another. (Some 20 MB on Home.)
+pub fn settle_the_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const TRIM_THRESHOLD: libc::c_int = -1;
         const MMAP_THRESHOLD: libc::c_int = -3;
+        const ARENA_MAX: libc::c_int = -8;
         const LARGE: libc::c_int = 384 << 10;
         unsafe extern "C" {
             fn mallopt(which: libc::c_int, value: libc::c_int) -> libc::c_int;
         }
-        // SAFETY: both only set a bound, and take no pointers.
+        // SAFETY: each only sets a bound, and takes no pointers.
         unsafe {
+            mallopt(ARENA_MAX, 8);
             mallopt(MMAP_THRESHOLD, LARGE);
             // (Twice as much, as the library itself has it.)
             mallopt(TRIM_THRESHOLD, 2 * LARGE);

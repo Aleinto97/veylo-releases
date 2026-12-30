@@ -37,17 +37,14 @@ rustmedia-core = { path = "../../crates/core" }
 # The same one-byte source check the Android app uses before Play (debrid clips, header scoping).
 rustmedia-media-proxy = { path = "../../crates/media-proxy" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "query"] }
 veylo-base = { path = "../../crates/base" }
 veylo-http = { path = "../../crates/http" }
 # `tr!`: the interface's text in English and Italian, checked while the app is compiled.
 veylo-lang = { path = "../../crates/lang" }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "fs"] }
 # What a title or a few words are about, for Picks and Search: our own model and what reads it.
 veylo-gist = { path = "../../crates/gist" }
 # Accounts: the link a phone hands a computer is sealed (AES-256-GCM); the computer shows it as a QR code.
 ring = "0.17"
-url = "2"
 libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.
 veylo-picture-check = { path = "../../crates/picture-check" }
@@ -82,7 +79,6 @@ egui-wgpu = { version = "0.38.1", features = ["windows-present-above-child-windo
 
 [dev-dependencies]
 # A clock the tests can turn: what waits for a silent server.
-tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 # The executable's icon resource (windows/veylo.rc) on Windows builds.

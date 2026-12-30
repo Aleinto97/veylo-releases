@@ -48,7 +48,7 @@ pub(super) fn measured_mbps() -> Option<f64> {
 /// film comes from; a server at home says nothing about the line.
 pub fn note_line(url: &str, per_sec: u64) {
     static WRITTEN: Mutex<Option<(f64, std::time::Instant)>> = Mutex::new(None);
-    let home = url::Url::parse(url).map_or(true, |u| is_local_host(&u));
+    let home = veylo_base::url::Url::parse(url).map_or(true, |u| is_local_host(&u));
     if home || per_sec == 0 {
         return;
     }

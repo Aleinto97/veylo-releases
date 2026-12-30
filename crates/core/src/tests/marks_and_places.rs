@@ -18,7 +18,7 @@ async fn run(core: &Core, v: Value) -> Value {
 }
 
 /// a film left with 18 % to go is not "watched".
-#[tokio::test]
+#[veylo_base::async_test]
 async fn left_with_a_fifth_to_go_is_not_watched() {
     let d = Data::new();
     let c = d.core();
@@ -29,7 +29,7 @@ async fn left_with_a_fifth_to_go_is_not_watched() {
 }
 
 /// the history list says whether the last episode was finished.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn history_says_whether_the_episode_was_finished() {
     let d = Data::new();
     let c = d.core();
@@ -47,7 +47,7 @@ async fn history_says_whether_the_episode_was_finished() {
 }
 
 /// taking a series off Continue watching keeps the episodes that were watched.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn off_continue_watching_keeps_watched_episodes() {
     let d = Data::new();
     let c = d.core();
@@ -87,7 +87,7 @@ async fn off_continue_watching_keeps_watched_episodes() {
 }
 
 /// a film marked unwatched starts over.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn unmarking_a_film_forgets_its_end() {
     let d = Data::new();
     let c = d.core();
@@ -104,7 +104,7 @@ async fn unmarking_a_film_forgets_its_end() {
 }
 
 /// a saved series taken off Continue watching has no last episode.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_forgotten_saved_series_has_no_last_episode() {
     let d = Data::new();
     let c = d.core();
@@ -138,7 +138,7 @@ async fn a_forgotten_saved_series_has_no_last_episode() {
 }
 
 /// a save on one device and a place on another both survive a first sync.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_save_survives_playback_on_another_device() {
     let (ad, bd) = (Data::new(), Data::new());
     let (a, b) = (ad.core(), bd.core());
@@ -178,7 +178,7 @@ async fn a_save_survives_playback_on_another_device() {
 }
 
 /// a very long series can be marked watched.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_long_series_can_be_marked_watched() {
     let d = Data::new();
     let c = d.core();
@@ -189,7 +189,7 @@ async fn a_long_series_can_be_marked_watched() {
 }
 
 /// an import keeps a watchlist out of the watched films.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn an_episode_finished_here_stays_finished_when_opened_later_elsewhere() {
     // Finished on A yesterday, opened for a minute on B today.
     let (ad, bd) = (Data::new(), Data::new());
@@ -226,7 +226,7 @@ async fn an_episode_finished_here_stays_finished_when_opened_later_elsewhere() {
 }
 
 /// a clip of 20 s shown in the film's place leaves its record alone.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_short_clip_does_not_finish_the_film() {
     let d = Data::new();
     let c = d.core();
@@ -252,7 +252,7 @@ fn report(id: &str, position: i64, played: i64) -> Value {
 }
 
 /// A film seen before, begun again and left half way, goes on from there; its mark stays.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_second_viewing_goes_on_like_the_first() {
     let d = Data::new();
     let c = d.core();
@@ -280,7 +280,7 @@ async fn a_second_viewing_goes_on_like_the_first() {
 }
 
 /// Marked by hand while it stood half way, a film is over; unmarked, the place is there again.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_mark_by_hand_ends_what_was_under_way_until_it_is_taken_off() {
     let d = Data::new();
     let c = d.core();
@@ -309,7 +309,7 @@ async fn a_mark_by_hand_ends_what_was_under_way_until_it_is_taken_off() {
 
 /// What earlier versions left behind has one time for everything: nothing old turns up as under
 /// way because of the new rule.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn old_marks_without_a_time_stay_what_they_were() {
     let d = Data::new();
     let c = d.core();
@@ -333,7 +333,7 @@ async fn old_marks_without_a_time_stay_what_they_were() {
 }
 
 /// A film seen before that is taken off Continue watching stays seen.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn leaving_a_second_viewing_keeps_the_mark() {
     let d = Data::new();
     let c = d.core();
@@ -356,7 +356,7 @@ async fn leaving_a_second_viewing_keeps_the_mark() {
 }
 
 /// The history says what is under way and what is over, and leaves the episode lists out.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn the_history_carries_no_episode_lists() {
     let d = Data::new();
     let c = d.core();
@@ -375,7 +375,7 @@ async fn the_history_carries_no_episode_lists() {
 }
 
 /// A store that cannot be read is put aside, and the app starts with an empty one.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_damaged_store_is_put_aside() {
     let d = Data::new();
     let what = b"not a store, but long enough to be read as one".repeat(40);

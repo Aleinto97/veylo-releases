@@ -48,11 +48,8 @@ libc = "0.2"
 # wgpu 30 (eframe 0.38's) and winit 0.30 share raw-window-handle 0.6.
 wgpu = { version = "30", optional = true }
 winit = { version = "0.30", optional = true }
-# HTTP Range streaming (io::http). rustls keeps the build free of OpenSSL.
-reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
 veylo-base = { path = "../base" }
-veylo-http = { path = "../http", features = ["blocking"] }
-url = "2"
+veylo-http = { path = "../http" }
 
 # Android plays audio through AAudio / OpenSL ES (`audio::aaudio`,
 # `audio::opensles`), loaded at run time; cpal there would pull in oboe.

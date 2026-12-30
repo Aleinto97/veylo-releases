@@ -4,6 +4,7 @@
 //! of one, so nothing moves under the viewer. A page stands over the section it was opened from.
 use super::*;
 use crate::atlas::{self, Browse, Person, Role};
+use veylo_base::task;
 use view::Shelf;
 
 /// Whose page it is.
@@ -270,7 +271,7 @@ impl App {
             };
             match item {
                 Some(item) => {
-                    tokio::join!(about, credits(item));
+                    task::all_of!(about, credits(item));
                 }
                 // Somebody the index lacks is looked for by name first.
                 None => match about.await {

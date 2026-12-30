@@ -4,7 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use veylo_player::decoders::DecodeCaps;
 
-static KNOWN: tokio::sync::OnceCell<DecodeCaps> = tokio::sync::OnceCell::const_new();
+static KNOWN: task::OnceCell<DecodeCaps> = task::OnceCell::new();
 /// Settings has the hardware decoders switched off.
 static WITHOUT_HARDWARE: AtomicBool = AtomicBool::new(false);
 /// Play goes on without the answer after so long: every file counts as decoded then.
@@ -22,13 +22,13 @@ pub fn learn_decoders() {
 }
 /// Waits for the answer, for a moment.
 pub(super) async fn decoders_known() {
-    if !KNOWN.initialized() {
-        let _ = tokio::time::timeout(PATIENCE, on_runtime(ask_once())).await;
+    if KNOWN.get().is_none() {
+        let _ = task::timeout(PATIENCE, on_runtime(ask_once())).await;
     }
 }
 async fn ask_once() {
     let asked = KNOWN.get_or_try_init(|| async {
-        let caps = tokio::task::spawn_blocking(ask).await.ok().flatten();
+        let caps = task::spawn_blocking(ask).await.ok().flatten();
         if let Some(caps) = &caps {
             dev_log(&format!("this device decodes: {caps}"));
         }

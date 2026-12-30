@@ -9,9 +9,12 @@
 use crate::backend::{self, exec, on_runtime, s};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::LazyLock;
 use veylo_base::error::{bail, ensure, Result};
 use veylo_base::json;
 use veylo_base::json::Value;
+use veylo_base::task;
+use veylo_http::{Client, Redirects};
 
 // ---------------------------------------------------------------- languages
 
@@ -445,7 +448,7 @@ pub fn language(key: &str) -> Option<&'static Language> {
 }
 
 pub fn host_of(url: &str) -> String {
-    url::Url::parse(url)
+    veylo_base::url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default()
@@ -574,7 +577,7 @@ impl Row {
 
 /// Derive a Stremio add-on's `/configure` URL from its manifest URL, preserving query parameters.
 pub fn derive_configure_url(manifest_url: &str) -> Option<String> {
-    let mut parsed = url::Url::parse(manifest_url).ok()?;
+    let mut parsed = veylo_base::url::Url::parse(manifest_url).ok()?;
     if parsed.scheme() != "https" {
         return None;
     }
@@ -600,12 +603,12 @@ fn seen_key(addon: &Value) -> String {
 }
 
 /// The add-ons installed from this device or the home network: theirs may be addresses there.
-static NEAR: std::sync::RwLock<Vec<url::Url>> = std::sync::RwLock::new(Vec::new());
+static NEAR: std::sync::RwLock<Vec<veylo_base::url::Url>> = std::sync::RwLock::new(Vec::new());
 /// Whether a picture may be fetched from this address: anywhere in the internet, but on this device
 /// or in the home network only where an add-on of the viewer's own is there too. (A catalogue
 /// could else have the app knock at the router's door.)
 pub fn may_show(url: &str) -> bool {
-    let Ok(url) = url::Url::parse(url) else {
+    let Ok(url) = veylo_base::url::Url::parse(url) else {
         return false;
     };
     veylo_http::place_of(&url) == veylo_http::Place::Public
@@ -640,7 +643,7 @@ pub async fn overview() -> Overview {
     if let Ok(mut near) = NEAR.write() {
         let urls = addons
             .iter()
-            .filter_map(|a| url::Url::parse(&s(a, "manifest_url")).ok());
+            .filter_map(|a| veylo_base::url::Url::parse(&s(a, "manifest_url")).ok());
         *near = urls
             .filter(|u| veylo_http::place_of(u) != veylo_http::Place::Public)
             .collect();
@@ -730,10 +733,10 @@ fn mark_seen(store: &mut Store, addon: &Value) {
 
 // ---------------------------------------------------------------- install, update, remove
 
-static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CHANGING: task::Semaphore = task::Semaphore::new(1);
 
 pub async fn remove(row: &Row) -> Result<()> {
-    let _one = CHANGING.lock().await;
+    let _one = CHANGING.acquire().await;
     exec(json!({"op":"remove_addon","url":row.url})).await?;
     let mut store = load();
     remember_removed(&mut store, &link_tag(&row.url));
@@ -769,21 +772,19 @@ pub fn parse_deep_link(raw: &str) -> Option<Link> {
 /// The link to a title's page, as [`parse_deep_link`] takes it.
 #[cfg(not(target_os = "android"))]
 pub fn title_link(kind: &str, id: &str) -> Option<String> {
-    let mut page = url::Url::parse("https://page.invalid").ok()?;
-    page.path_segments_mut().ok()?.extend(["detail", kind, id]);
+    let mut page = veylo_base::url::Url::parse("https://page.invalid").ok()?;
+    page.push_steps(["detail", kind, id]);
     Some(format!("stremio://{}", page.path()))
 }
 
 /// Stremio's documented links into its own pages; those Veylo has no page for are left alone.
 fn stremio_page(page: &str) -> Option<Link> {
-    let url = url::Url::parse(&format!("https://page.invalid/{page}")).ok()?;
+    let url = veylo_base::url::Url::parse(&format!("https://page.invalid/{page}")).ok()?;
     let parts: Vec<String> = (url.path_segments()?)
         .map(|p| {
             let p = format!("p={}", p.replace('+', "%2B"));
-            let mut pairs = url::form_urlencoded::parse(p.as_bytes());
-            pairs
-                .next()
-                .map_or_else(String::new, |(_, v)| v.into_owned())
+            let mut pairs = veylo_base::url::form::read(&p);
+            pairs.next().map_or_else(String::new, |(_, v)| v)
         })
         .collect();
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -805,7 +806,7 @@ fn deep_link_manifest(raw: &str) -> Option<String> {
     if trimmed.starts_with("stremio://") {
         return normalize_custom_addon_url(trimmed).ok();
     }
-    if let Ok(parsed) = url::Url::parse(trimmed) {
+    if let Ok(parsed) = veylo_base::url::Url::parse(trimmed) {
         if parsed.scheme().eq_ignore_ascii_case("veylo") {
             if let Some((_, target)) = parsed
                 .query_pairs()
@@ -836,7 +837,7 @@ pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
     let normalized = if let Some(rest) = trimmed.strip_prefix("stremio://") {
         format!("https://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("veylo://") {
-        if let Ok(parsed) = url::Url::parse(trimmed) {
+        if let Ok(parsed) = veylo_base::url::Url::parse(trimmed) {
             if let Some((_, target)) = parsed
                 .query_pairs()
                 .find(|(k, _)| k == "url" || k == "manifest")
@@ -849,7 +850,7 @@ pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
         trimmed.to_owned()
     };
     let wrong = || veylo_base::error!(tr!("That doesn't look like a valid add-on URL."));
-    let parsed = url::Url::parse(&normalized).map_err(|_| wrong())?;
+    let parsed = veylo_base::url::Url::parse(&normalized).map_err(|_| wrong())?;
     let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
@@ -885,82 +886,75 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
     let url = normalize_custom_addon_url(raw)?;
     let host = host_of(&url);
     let fetch_url = url.clone();
-    let v: Value = on_runtime(async move {
-        // Built once: its TLS roots load once and a second check reuses the connection.
-        static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-        let client = CLIENT
-            .get_or_init(|| {
-                veylo_http::client()
+    let v: Value =
+        on_runtime(async move {
+            // Built once: a second check reuses the connection.
+            static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+                Client::builder()
                     .user_agent(concat!("veylo/", env!("CARGO_PKG_VERSION")))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .referer(false)
+                    .redirects(Redirects::None)
                     .connect_timeout(std::time::Duration::from_secs(8))
                     .timeout(std::time::Duration::from_secs(12))
                     .build()
-                    .ok()
-            })
-            .as_ref()
-            .ok_or_else(|| veylo_base::error!(tr!("Couldn't prepare the add-on check.")))?;
-        let mut current = url::Url::parse(&fetch_url)
-            .map_err(|_| veylo_base::error!(tr!("That doesn't look like a valid add-on URL.")))?;
-        let mut resp = None;
-        for hop in 0..=3 {
-            let r = client
-                .get(current.clone())
-                .send()
-                .await
-                .map_err(|_| veylo_base::error!(tr!("Couldn't reach that add-on server.")))?;
-            if r.status().is_redirection() {
-                ensure!(hop < 3, tr!("That add-on link redirected too many times."));
-                let loc = r
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| {
+            });
+            let mut current = veylo_base::url::Url::parse(&fetch_url).map_err(|_| {
+                veylo_base::error!(tr!("That doesn't look like a valid add-on URL."))
+            })?;
+            let mut resp = None;
+            for hop in 0..=3 {
+                let r =
+                    CLIENT.get(current.clone()).send().await.map_err(|_| {
+                        veylo_base::error!(tr!("Couldn't reach that add-on server."))
+                    })?;
+                if r.status().is_redirection() {
+                    ensure!(hop < 3, tr!("That add-on link redirected too many times."));
+                    let loc = r
+                        .headers()
+                        .get(veylo_http::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            veylo_base::error!(tr!("That add-on server sent an invalid redirect."))
+                        })?;
+                    let next = current.join(loc).map_err(|_| {
                         veylo_base::error!(tr!("That add-on server sent an invalid redirect."))
                     })?;
-                let next = current.join(loc).map_err(|_| {
-                    veylo_base::error!(tr!("That add-on server sent an invalid redirect."))
-                })?;
-                ensure!(
-                    veylo_http::may_follow(&current, &next),
-                    tr!("Add-on links must stay on https://.")
-                );
-                current = next;
-                continue;
+                    ensure!(
+                        veylo_http::may_follow(&current, &next),
+                        tr!("Add-on links must stay on https://.")
+                    );
+                    current = next;
+                    continue;
+                }
+                resp = Some(r);
+                break;
             }
-            resp = Some(r);
-            break;
-        }
-        let mut resp =
-            resp.ok_or_else(|| veylo_base::error!(tr!("Couldn't reach that add-on server.")))?;
-        ensure!(
-            resp.status().is_success(),
-            tr!("That add-on server didn't return a manifest.")
-        );
-        if let Some(len) = resp.content_length() {
+            let mut resp =
+                resp.ok_or_else(|| veylo_base::error!(tr!("Couldn't reach that add-on server.")))?;
             ensure!(
-                len as usize <= MAX_MANIFEST_BYTES,
-                tr!("That add-on manifest is unexpectedly large.")
+                resp.status().is_success(),
+                tr!("That add-on server didn't return a manifest.")
             );
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|_| veylo_base::error!(tr!("Couldn't finish reading that add-on manifest.")))?
-        {
-            ensure!(
-                body.len().saturating_add(chunk.len()) <= MAX_MANIFEST_BYTES,
-                tr!("That add-on manifest is unexpectedly large.")
-            );
-            body.extend_from_slice(&chunk);
-        }
-        json::from_slice::<Value>(&body).map_err(|_| {
-            veylo_base::error!(tr!("That link didn't return a valid Stremio manifest."))
+            if let Some(len) = resp.content_length() {
+                ensure!(
+                    len as usize <= MAX_MANIFEST_BYTES,
+                    tr!("That add-on manifest is unexpectedly large.")
+                );
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|_| {
+                veylo_base::error!(tr!("Couldn't finish reading that add-on manifest."))
+            })? {
+                ensure!(
+                    body.len().saturating_add(chunk.len()) <= MAX_MANIFEST_BYTES,
+                    tr!("That add-on manifest is unexpectedly large.")
+                );
+                body.extend_from_slice(&chunk);
+            }
+            json::from_slice::<Value>(&body).map_err(|_| {
+                veylo_base::error!(tr!("That link didn't return a valid Stremio manifest."))
+            })
         })
-    })
-    .await??;
+        .await??;
     let name = s(&v, "name");
     ensure!(
         !name.is_empty(),
@@ -991,7 +985,7 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
 /// Install any user-supplied Stremio add-on manifest URL. Never logs or echoes the URL.
 pub async fn install_custom(raw: String) -> Result<String> {
     let url = normalize_custom_addon_url(&raw)?;
-    let _one = CHANGING.lock().await;
+    let _one = CHANGING.acquire().await;
     let addon = exec(json!({"op":"install_addon","url":url}))
         .await
         .map_err(|e| {
@@ -1016,7 +1010,7 @@ pub async fn install_custom(raw: String) -> Result<String> {
 
 /// Refresh a single installed add-on's manifest.
 pub async fn update(row: &Row) -> Result<()> {
-    let _one = CHANGING.lock().await;
+    let _one = CHANGING.acquire().await;
     let addon = exec(json!({"op":"install_addon","url":row.url})).await?;
     let mut store = load();
     mark_seen(&mut store, &addon);
@@ -1095,7 +1089,7 @@ pub fn parse_bundle_urls(raw: &str) -> Vec<String> {
 pub async fn import_bundle(raw: &str) -> Result<(usize, usize)> {
     let urls = parse_bundle_urls(raw);
     ensure!(!urls.is_empty(), tr!("No valid add-on URLs found. Paste a bundle JSON or one https:// or stremio:// link per line."));
-    let _one = CHANGING.lock().await;
+    let _one = CHANGING.acquire().await;
     let here: HashSet<String> = installed()
         .await
         .iter()
@@ -1195,7 +1189,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
 /// the same computer (`127.0.0.1:11470/local-addon`), nor its add-ons of an older kind, which have
 /// no manifest. Counted as failed, they made one look for an add-on that is missing.
 fn from_account(link: &str) -> Option<String> {
-    let own = url::Url::parse(link).is_ok_and(|u| rustmedia_core::is_loopback(&u));
+    let own = veylo_base::url::Url::parse(link).is_ok_and(|u| rustmedia_core::is_loopback(&u));
     let modern = link.split('?').next()?.ends_with("/manifest.json");
     let url = normalize_custom_addon_url(link)
         .ok()
@@ -1224,7 +1218,7 @@ impl DirectoryEntry {
 /// self-hosted directory). Veylo ships with zero pre-installed stream directories.
 pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
     let trimmed = raw_url.trim().to_owned();
-    let parsed = url::Url::parse(&trimmed)
+    let parsed = veylo_base::url::Url::parse(&trimmed)
         .map_err(|_| veylo_base::error!(tr!("That doesn't look like a valid directory URL.")))?;
     let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
@@ -1388,7 +1382,7 @@ pub fn merge_handoffs(local: &Value, remote: &Value, synced: Option<&[String]>) 
 /// come from a device that could not install it). Returns the links that could not be installed.
 /// Supports both the current `{"urls": [...]}` shape and legacy `{"others": [...]}`.
 pub async fn adopt(handoff: &Value) -> Vec<String> {
-    let _one = CHANGING.lock().await;
+    let _one = CHANGING.acquire().await;
     let mut store = load();
     let before = store.removed.clone();
     let failed = adopt_in(&exec, handoff, &mut store).await;
@@ -1450,7 +1444,7 @@ async fn adopt_in<F: Future<Output = Result<Value>>>(
 /// Try again the add-ons from your account that could not be installed. Returns those that still
 /// can't be.
 pub async fn install_pending(pending: &[String]) -> Vec<String> {
-    let _one = CHANGING.lock().await;
+    let _one = CHANGING.acquire().await;
     let mut store = Store::default();
     let failed = adopt_in(&exec, &json!({"urls": pending}), &mut store).await;
     if failed.len() < pending.len() {
@@ -1766,10 +1760,7 @@ mod tests {
             .port();
         let link = |port: u16, name: &str| format!("http://127.0.0.1:{port}/{name}/manifest.json");
         let (x, y, down) = (link(port, "x"), link(port, "y"), link(closed, "z"));
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::new(4, "test").unwrap();
         rt.block_on(async {
             let store_core = rustmedia_core::Core::open(&dir).unwrap();
             let core = |op: Value| {

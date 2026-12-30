@@ -93,7 +93,7 @@ static KEY_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static LIBRARY_QUESTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 static SYNC_KEY_LOCK: Mutex<()> = Mutex::new(());
-static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static REFRESH_LOCK: task::Semaphore = task::Semaphore::new(1);
 /// Bumped whenever the signed-in session changes (sign-in, sign-out, deletion): a sync that began
 /// under an earlier one must not write its progress or take anything in afterwards.
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
@@ -325,7 +325,7 @@ pub fn sync_key_verified() -> bool {
 /// backs the old key up.
 pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     let key = parse_recovery_code(code)?;
-    let _one = SYNCING.lock().await;
+    let _one = SYNCING.acquire().await;
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
@@ -463,10 +463,10 @@ pub fn join_library() {
 /// with its own.
 pub async fn keep_libraries_apart() -> Result<()> {
     let me = account().context(tr!("Not signed in"))?;
-    let _one = SYNCING.lock().await;
+    let _one = SYNCING.acquire().await;
     flush_progress().await;
     let done = on_runtime(async move {
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        task::spawn_blocking(move || -> Result<()> {
             let dir = &backend().data_dir;
             let Some(owner) = library_owner(dir).filter(|owner| *owner != me.uid) else {
                 return Ok(());
@@ -563,7 +563,7 @@ impl std::fmt::Display for Unreached {
     }
 }
 impl std::error::Error for Unreached {}
-fn unreached(e: &reqwest::Error) -> veylo_base::error::Error {
+fn unreached(e: &veylo_http::Error) -> veylo_base::error::Error {
     veylo_base::error::Error::new(Unreached {
         slow: e.is_timeout(),
     })
@@ -574,8 +574,8 @@ fn was_slow(e: &veylo_base::error::Error) -> bool {
 
 /// The service says what time it is in every answer. A device whose own clock is far off stamps
 /// its changes by that, or they would lose to older ones made elsewhere (or win over newer).
-fn note_clock(headers: &reqwest::header::HeaderMap) {
-    let date = headers.get(reqwest::header::DATE);
+fn note_clock(headers: &veylo_http::header::HeaderMap) {
+    let date = headers.get(veylo_http::header::DATE);
     let date = date.and_then(|d| veylo_base::dates::read_from_http(d.to_str().ok()?));
     let secs = date.and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok());
     if let Some(secs) = secs {
@@ -611,8 +611,8 @@ async fn post_within(
         match read(response).await {
             Ok(v) => Ok((status.as_u16(), v)),
             Err(e) if status.is_success() => {
-                let slow = e.downcast_ref::<reqwest::Error>();
-                let slow = slow.is_some_and(reqwest::Error::is_timeout);
+                let slow = e.downcast_ref::<veylo_http::Error>();
+                let slow = slow.is_some_and(veylo_http::Error::is_timeout);
                 Err(veylo_base::error::Error::new(Unreached { slow }))
             }
             Err(_) => Ok((status.as_u16(), Value::Null)),
@@ -749,10 +749,11 @@ pub async fn reset_password(email: String) -> Result<()> {
 /// Sign in with a Google ID token, which Android's account sheet gives.
 #[cfg(target_os = "android")]
 pub async fn sign_in_google_token(id_token: String) -> Result<Account> {
-    let post_body: String = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("id_token", &id_token)
-        .append_pair("providerId", "google.com")
-        .finish();
+    let said = [
+        ("id_token", id_token.as_str()),
+        ("providerId", "google.com"),
+    ];
+    let post_body = veylo_base::url::form::written(said);
     let v = identity(
         "signInWithIdp",
         json!({"postBody":post_body,
@@ -779,7 +780,7 @@ async fn id_token() -> Result<(String, String)> {
     if !current.id_token.is_empty() && current.expires > now_secs() {
         return Ok((current.id_token, current.account.uid));
     }
-    let _refreshing = REFRESH_LOCK.lock().await;
+    let _refreshing = REFRESH_LOCK.acquire().await;
     let current = SESSION
         .lock()
         .ok()
@@ -964,7 +965,7 @@ pub async fn end_other_sessions() -> Result<Others> {
         return Ok(Others::SignInFirst);
     }
     // (Signing in began a sync, which may take a while.)
-    let _one = SYNCING.lock().await;
+    let _one = SYNCING.acquire().await;
     still_signed_in(gen)?;
     // Everything comes here first: what is in the account goes, and is sent again from here.
     sync_now_locked().await?;
@@ -1031,7 +1032,7 @@ async fn was_ended() -> bool {
 /// Waits for a sync in progress first, so nothing is written to the account while it is deleted;
 /// this is also the only place the Sync Key is deleted.
 pub async fn delete_account() -> Result<()> {
-    let _one = SYNCING.lock().await;
+    let _one = SYNCING.acquire().await;
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
     // Asked before anything is deleted: refused at the end, the account would stay, emptied.
@@ -1735,7 +1736,7 @@ fn row_key(row: &Value) -> String {
     }
 }
 
-static SYNCING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SYNCING: task::Semaphore = task::Semaphore::new(1);
 
 /// When the last sync finished (seconds), 0 if never.
 pub fn last_synced() -> i64 {
@@ -1758,7 +1759,7 @@ fn library_changed() {
 /// Take the other devices' changes, then send this one's. Returns how many rows changed something
 /// here, and how many went.
 pub async fn sync_now() -> Result<(usize, usize)> {
-    let _one = SYNCING.lock().await;
+    let _one = SYNCING.acquire().await;
     let done = sync_now_locked().await;
     if let Err(e) = &done {
         if e.downcast_ref::<Unreached>().is_none() && was_ended().await {
@@ -2265,7 +2266,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
 /// their own (old) times and would lie behind the cursors.
 pub(super) async fn resend_library() {
     let Some(me) = account() else { return };
-    let _one = SYNCING.lock().await;
+    let _one = SYNCING.acquire().await;
     let gen = SESSION_GEN.load(Acquire);
     let mut st = state_for(&me.uid);
     st.media_sent_until = 0;
@@ -2328,7 +2329,7 @@ pub async fn sync_before_leaving(limit: Duration) -> bool {
     {
         return true;
     }
-    let done = tokio::time::timeout(limit, sync_now()).await;
+    let done = task::timeout(limit, sync_now()).await;
     let went = done.is_ok_and(|d| d.is_ok());
     if !went {
         sync_soon();
@@ -2353,7 +2354,7 @@ pub fn start_sync() {
         let mut failures = 0u32;
         let mut retry_at = std::time::Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            task::sleep(Duration::from_secs(5)).await;
             // Check session and clear STARTED atomically under SESSION lock so a sign-in racing
             // with sign-out can never leave STARTED=true with no background loop alive.
             let signed_in = SESSION.lock().ok().is_some_and(|slot| {
@@ -2450,7 +2451,7 @@ pub fn take_keys_arrived() -> Option<String> {
 }
 
 /// One GET: its status and, when it succeeded, its answer.
-async fn get_raw(token: String, path: String) -> Result<(reqwest::StatusCode, Option<Value>)> {
+async fn get_raw(token: String, path: String) -> Result<(veylo_http::StatusCode, Option<Value>)> {
     on_runtime(async move {
         let r = backend()
             .http
@@ -2476,12 +2477,12 @@ async fn get_raw(token: String, path: String) -> Result<(reqwest::StatusCode, Op
 /// fresh token.
 async fn get_doc(token: &str, path: String) -> Result<Option<Value>> {
     let (mut status, mut doc) = get_raw(token.to_owned(), path.clone()).await?;
-    if status == reqwest::StatusCode::UNAUTHORIZED {
+    if status == veylo_http::StatusCode::UNAUTHORIZED {
         if let Some(fresh) = token_after_401(token).await {
             (status, doc) = get_raw(fresh, path).await?;
         }
     }
-    if status == reqwest::StatusCode::NOT_FOUND {
+    if status == veylo_http::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     veylo_base::ensure!(status.is_success(), "Firestore answered {status}");
@@ -3075,7 +3076,7 @@ fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
             };
             (link.to_owned(), key.to_owned())
         } else if trimmed.starts_with("https://") {
-            let parsed = url::Url::parse(trimmed)
+            let parsed = veylo_base::url::Url::parse(trimmed)
                 .map_err(|_| error!(tr!("That isn't a Veylo sign-in code.")))?;
             let host = parsed.host_str().unwrap_or_default();
             let host_ok = host.ends_with(".firebaseapp.com") || host.ends_with(".web.app");
@@ -3086,9 +3087,7 @@ fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
             let frag = parsed
                 .fragment()
                 .context(tr!("That isn't a Veylo sign-in code."))?;
-            let params: HashMap<String, String> = url::form_urlencoded::parse(frag.as_bytes())
-                .into_owned()
-                .collect();
+            let params: HashMap<String, String> = veylo_base::url::form::read(frag).collect();
             let link = params
                 .get("link")
                 .cloned()
@@ -3219,8 +3218,8 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
             .map_err(|_| blip(tr!("no connection")))?;
         let status = r.status();
         if status.is_server_error()
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == veylo_http::StatusCode::TOO_MANY_REQUESTS
+            || status == veylo_http::StatusCode::REQUEST_TIMEOUT
         {
             return Err(blip(tr!("the service is busy")));
         }
@@ -3575,10 +3574,7 @@ mod tests {
 
     #[test]
     fn link_codes_are_checked_before_use() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         for bad in [
             "hello",
             "veylo-link:1:abc",
@@ -3619,10 +3615,7 @@ mod tests {
             "point VEYLO_DX_DATA at an empty folder"
         );
         init().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
             let email = format!(
                 "veylo-test-{}@example.com",
@@ -3687,7 +3680,7 @@ mod tests {
             );
             // Every other sign-in is ended, and the account gets another key.
             let older = token.clone();
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            task::sleep(Duration::from_secs(2)).await;
             sign_in(email.clone(), password.clone()).await.unwrap();
             let before = ensure_sync_key(&uid).unwrap();
             assert_eq!(end_other_sessions().await.unwrap(), Others::Ended);
@@ -4378,10 +4371,7 @@ mod tests {
 
     fn in_two_stores(tag: &str, test: impl AsyncFnOnce(&mut Device, &mut Device, &mut Cloud)) {
         let dir = temp_dir(tag);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
             let (mut a, mut b) = (Device::new(&dir, "a"), Device::new(&dir, "b"));
             test(&mut a, &mut b, &mut Cloud::default()).await;
@@ -4536,7 +4526,7 @@ mod tests {
         in_two_stores("sync-first", async |computer, phone, cloud| {
             computer.film("set_library", true).await;
             computer.run(json!({"op":"feedback","type":"movie","id":"tt1","addon_url":CINEMETA,"value":1})).await;
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+            task::sleep(Duration::from_millis(1100)).await;
             phone.film("progress", false).await;
             phone.sync(cloud).await;
             computer.sync(cloud).await;

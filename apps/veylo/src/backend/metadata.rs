@@ -195,7 +195,7 @@ pub async fn idents(studios: Vec<Studio>) -> Vec<Studio> {
     }
     if !pending.is_empty() {
         let checked = on_runtime(async move {
-            let mut jobs = tokio::task::JoinSet::new();
+            let mut jobs = task::JoinSet::new();
             for (i, st) in pending {
                 jobs.spawn(async move {
                     let probe = st
@@ -272,7 +272,7 @@ async fn transparent_edges_inner(url: String) -> Option<bool> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    tokio::task::spawn_blocking(move || {
+    task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
         if w == 0 || h == 0 {
@@ -518,10 +518,10 @@ pub async fn tmdb_search(words: String) -> Vec<Media> {
     if words.chars().count() < 3 {
         return vec![];
     }
-    let (films, series) = tokio::join!(tmdb_found("movie", &words), tmdb_found("series", &words));
+    let (films, series) = task::all_of!(tmdb_found("movie", &words), tmdb_found("series", &words));
     let films = films.into_iter().map(|t| ("movie", t));
     let titles = films.chain(series.into_iter().map(|t| ("series", t)));
-    let mut set = tokio::task::JoinSet::new();
+    let mut set = task::JoinSet::new();
     for (place, (kind, (imdb, entry))) in titles.enumerate() {
         set.spawn(async move { (place, tmdb_title(kind, imdb, entry).await) });
     }
@@ -548,7 +548,7 @@ async fn tmdb_title(kind: &'static str, imdb: String, mut entry: Value) -> Optio
         entry.remove("description");
     }
     let ask = json!({"op":"meta","type":kind,"id":imdb,"addon_url":CINEMETA,"background":true});
-    let known = match tokio::time::timeout(Duration::from_secs(4), look(ask)).await {
+    let known = match task::timeout(Duration::from_secs(4), look(ask)).await {
         Ok(Ok(v)) => v.get("meta").filter(|m| !s(m, "name").is_empty()).cloned(),
         _ => None,
     };
@@ -835,16 +835,17 @@ pub(super) async fn with_grace<A, B>(
     second: impl Future<Output = B>,
     grace: Duration,
 ) -> (A, Option<B>) {
-    tokio::pin!(first, second);
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
     let mut b = None;
     let a = loop {
-        tokio::select! {
+        task::first_of! {
             a = &mut first => break a,
             v = &mut second, if b.is_none() => b = Some(v),
         }
     };
     if b.is_none() {
-        b = tokio::time::timeout(grace, &mut second).await.ok();
+        b = task::timeout(grace, &mut second).await.ok();
     }
     (a, b)
 }
@@ -854,7 +855,7 @@ pub(super) async fn with_grace<A, B>(
 /// the quicker one.
 async fn in_words_first(m: &Media) -> (Option<Artwork>, Option<Artwork>, bool) {
     if !crate::lang::italian() {
-        let (bp, elf) = tokio::join!(bp_artwork(m), elfhosted_artwork(m));
+        let (bp, elf) = task::all_of!(bp_artwork(m), elfhosted_artwork(m));
         return (bp, elf, true);
     }
     if ratings::is_new(m) {
@@ -862,12 +863,12 @@ async fn in_words_first(m: &Media) -> (Option<Artwork>, Option<Artwork>, bool) {
         return (bp.flatten(), elf, true);
     }
     let elf = elfhosted_artwork(m);
-    tokio::pin!(elf);
-    match tokio::time::timeout(WORDS_WAIT, &mut elf).await {
+    let mut elf = std::pin::pin!(elf);
+    match task::timeout(WORDS_WAIT, &mut elf).await {
         Ok(Some(e)) if e.backdrop.is_some() && e.logo.is_some() => (None, Some(e), false),
         Ok(e) => (bp_artwork(m).await, e, true),
         Err(_) => {
-            let (bp, elf) = tokio::join!(bp_artwork(m), elf);
+            let (bp, elf) = task::all_of!(bp_artwork(m), elf);
             (bp, elf, true)
         }
     }
@@ -990,7 +991,7 @@ pub async fn missing_stills(m: &Media, episodes: Vec<super::Episode>) -> HashMap
 /// ARM + ani.zip TVDB screencaps (for animated series), then keyless ElfHosted stills for any
 /// remaining missing episodes.
 async fn season_stills(m: &Media, season: i64) -> HashMap<i64, String> {
-    let (mut out, anime) = tokio::join!(tvmaze_stills(m, season), anime_stills(m, season));
+    let (mut out, anime) = task::all_of!(tvmaze_stills(m, season), anime_stills(m, season));
     for (ep, url) in anime {
         out.entry(ep).or_insert(url);
     }

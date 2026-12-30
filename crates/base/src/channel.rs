@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::poll_fn;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 /// A channel that takes whatever is sent.
@@ -17,7 +19,7 @@ pub fn bounded<T>(most: usize) -> (Sender<T>, Receiver<T>) {
         most: most.max(1),
         senders: 1,
         receivers: 1,
-        bells: Vec::new(),
+        wakers: Vec::new(),
     };
     let shared = Arc::new(Shared {
         inside: Mutex::new(inside),
@@ -41,8 +43,8 @@ struct Inside<T> {
     most: usize,
     senders: usize,
     receivers: usize,
-    /// Of those who wait for this channel and others ([`first`]).
-    bells: Vec<Arc<Bell>>,
+    /// Of those who wait without holding a thread ([`Receiver::next`]), or for others as well ([`first`]).
+    wakers: Vec<Waker>,
 }
 impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, Inside<T>> {
@@ -53,6 +55,11 @@ impl<T> Inside<T> {
     /// Whoever receives need not wait.
     fn is_ready(&self) -> bool {
         !self.waiting.is_empty() || self.senders == 0
+    }
+    fn note(&mut self, waker: &Waker) {
+        if !self.wakers.iter().any(|known| known.will_wake(waker)) {
+            self.wakers.push(waker.clone());
+        }
     }
 }
 
@@ -79,9 +86,10 @@ impl<T> Sender<T> {
             return Err(thing);
         }
         inside.waiting.push_back(thing);
-        inside.bells.iter().for_each(|bell| bell.ring());
+        let wakers = std::mem::take(&mut inside.wakers);
         drop(inside);
         self.0.came.notify_one();
+        wakers.into_iter().for_each(Waker::wake);
         Ok(())
     }
     /// How many things wait.
@@ -111,9 +119,10 @@ impl<T> Drop for Sender<T> {
         let mut inside = self.0.lock();
         inside.senders -= 1;
         if inside.senders == 0 {
-            inside.bells.iter().for_each(|bell| bell.ring());
+            let wakers = std::mem::take(&mut inside.wakers);
             drop(inside);
             self.0.came.notify_all();
+            wakers.into_iter().for_each(Waker::wake);
         }
     }
 }
@@ -170,6 +179,23 @@ impl<T> Receiver<T> {
                 }
             };
         }
+    }
+    /// The next thing, when it comes, for a task: others go on meanwhile. `None`: nobody is left who sends.
+    pub async fn next(&self) -> Option<T> {
+        poll_fn(|context| {
+            let mut inside = self.0.lock();
+            if let Some(thing) = inside.waiting.pop_front() {
+                drop(inside);
+                self.0.room.notify_one();
+                return Poll::Ready(Some(thing));
+            }
+            if inside.senders == 0 {
+                return Poll::Ready(None);
+            }
+            inside.note(context.waker());
+            Poll::Pending
+        })
+        .await
     }
     /// All that comes, until nobody is left who sends.
     pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
@@ -234,42 +260,43 @@ impl<T> fmt::Debug for Receiver<T> {
 
 /// One of several channels that are waited for together.
 pub trait Awaited {
-    /// Whether something is there, or nobody is left who sends. If not, the bell rings when that is so.
-    fn look(&self, bell: &Arc<Bell>) -> bool;
-    fn forget(&self, bell: &Arc<Bell>);
+    /// Whether something is there, or nobody is left who sends. If not, it wakes when that is so.
+    fn look(&self, waker: &Waker) -> bool;
+    fn forget(&self, waker: &Waker);
 }
 /// Wakes whoever waits for several channels.
 #[derive(Default)]
-pub struct Bell {
+struct Bell {
     rung: Mutex<bool>,
     heard: Condvar,
 }
-impl Bell {
-    fn ring(&self) {
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
         *self.rung.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.heard.notify_one();
     }
 }
 impl<T> Awaited for Receiver<T> {
-    fn look(&self, bell: &Arc<Bell>) -> bool {
+    fn look(&self, waker: &Waker) -> bool {
         let mut inside = self.0.lock();
         let ready = inside.is_ready();
-        if !ready && !inside.bells.iter().any(|known| Arc::ptr_eq(known, bell)) {
-            inside.bells.push(bell.clone());
+        if !ready {
+            inside.note(waker);
         }
         ready
     }
-    fn forget(&self, bell: &Arc<Bell>) {
+    fn forget(&self, waker: &Waker) {
         let mut inside = self.0.lock();
-        inside.bells.retain(|known| !Arc::ptr_eq(known, bell));
+        inside.wakers.retain(|known| !known.will_wake(waker));
     }
 }
 /// Waits until something is there in one of the channels, or nobody is left who sends to it, and says in which:
 /// the first one of those for which it is so. `None`: the time was over before.
 pub fn first(channels: &[&dyn Awaited], until: Option<Instant>) -> Option<usize> {
     let bell = Arc::new(Bell::default());
+    let waker = Waker::from(bell.clone());
     let found = loop {
-        let ready = channels.iter().position(|channel| channel.look(&bell));
+        let ready = channels.iter().position(|channel| channel.look(&waker));
         if ready.is_some() {
             break ready;
         }
@@ -294,7 +321,7 @@ pub fn first(channels: &[&dyn Awaited], until: Option<Instant>) -> Option<usize>
             break None;
         }
     };
-    channels.iter().for_each(|channel| channel.forget(&bell));
+    channels.iter().for_each(|channel| channel.forget(&waker));
     found
 }
 
@@ -460,7 +487,7 @@ mod tests {
         assert_eq!(first(&both, None), Some(0), "nobody is left who sends");
         assert_eq!(first_one.try_recv(), Err(TryRecvError::Disconnected));
         drop(later.join());
-        assert!(first_one.0.lock().bells.is_empty() && second.0.lock().bells.is_empty());
+        assert!(first_one.0.lock().wakers.is_empty() && second.0.lock().wakers.is_empty());
     }
     #[test]
     fn nothing_is_missed_while_somebody_looks_at_several() {

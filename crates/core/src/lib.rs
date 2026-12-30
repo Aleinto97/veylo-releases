@@ -26,13 +26,11 @@ use std::{
     time::{Duration, Instant},
 };
 use store::{Change, Installed, Snapshot, Store, Tables, Video};
-use tokio::{
-    sync::{OnceCell, Semaphore},
-    task::JoinSet,
-};
 use veylo_base::error::{bail, ensure, error, Context, Result};
 use veylo_base::json;
 use veylo_base::json::{Map, Value};
+use veylo_base::task;
+use veylo_base::task::{JoinSet, OnceCell, Semaphore};
 
 /// Bounds one user search: a hostile manifest can otherwise declare thousands of
 /// search catalogs and make the whole manifest get copied once per catalog.
@@ -77,8 +75,10 @@ pub const NEEDS_SETUP: &str = "Addon must be configured first";
 /// points at nothing in the home, nor on this device.
 fn nameable(addon: &str, list: &[Value]) -> Vec<Value> {
     let near = |v: &&Value| {
-        let to = v["url"].as_str().and_then(|u| url::Url::parse(u).ok());
-        let from = url::Url::parse(addon).ok();
+        let to = v["url"]
+            .as_str()
+            .and_then(|u| veylo_base::url::Url::parse(u).ok());
+        let from = veylo_base::url::Url::parse(addon).ok();
         from.zip(to)
             .is_some_and(|(from, to)| veylo_http::may_name(&from, &to))
     };
@@ -131,7 +131,7 @@ pub struct Core {
 }
 struct Inner {
     db: Mutex<Store>,
-    client: reqwest::Client,
+    client: veylo_http::Client,
     stream_turns: Semaphore,
     interactive: Semaphore,
     background: Semaphore,
@@ -151,7 +151,7 @@ impl Core {
         Ok(Self {
             inner: Arc::new(Inner {
                 db: Mutex::new(db::open(&data_dir)?),
-                client: addon::client()?,
+                client: addon::client(),
                 stream_turns: Semaphore::new(STREAM_REQUESTS),
                 interactive: Semaphore::new(INTERACTIVE_REQUESTS),
                 background: Semaphore::new(BACKGROUND_REQUESTS),
@@ -237,10 +237,11 @@ impl Core {
     /// an addon whose manifest URL has a query) that same query. Other addons on the same host,
     /// or the same path with another query, keep theirs.
     fn purge_addon_responses(&self, manifest_url: &str) -> Result<usize> {
-        let mut base = url::Url::parse(manifest_url).map_err(|_| error!("Invalid addon URL"))?;
+        let mut base =
+            veylo_base::url::Url::parse(manifest_url).map_err(|_| error!("Invalid addon URL"))?;
         let query = base.query().map(|q| format!("?{q}")).unwrap_or_default();
-        base.set_query(None);
-        base.set_fragment(None);
+        base.drop_query();
+        base.drop_fragment();
         let prefix = base
             .as_str()
             .strip_suffix("manifest.json")
@@ -274,7 +275,7 @@ impl Core {
     /// now: such a registration only says where old history came from and is never asked.
     fn is_embedded(a: &Addon) -> bool {
         a.manifest["id"] == LOCAL_ADDON_ID
-            && url::Url::parse(&a.url).is_ok_and(|url| is_loopback(&url))
+            && veylo_base::url::Url::parse(&a.url).is_ok_and(|url| is_loopback(&url))
     }
     /// Installed addons that may be queried.
     fn active(&self) -> Result<Vec<Addon>> {
@@ -289,7 +290,7 @@ impl Core {
             .collect();
         let mut active = self.active()?;
         active.retain(|a| {
-            let url = url::Url::parse(&a.url).ok();
+            let url = veylo_base::url::Url::parse(&a.url).ok();
             let host = url.as_ref().and_then(|u| u.host_str());
             host.is_none_or(|h| !skip.contains(&h))
         });
@@ -343,7 +344,7 @@ impl Core {
         if first.elapsed() + pause + MIN_RETRY_BUDGET > addon::REQUEST_DEADLINE {
             return result;
         }
-        tokio::time::sleep(pause).await;
+        task::sleep(pause).await;
         self.attempt(url, allow_http, ttl, cap, lane, Some(first))
             .await?
             .0
@@ -359,11 +360,7 @@ impl Core {
         lane: Lane,
         first: Option<Instant>,
     ) -> Result<(Result<addon::Fetched>, Instant)> {
-        let _permit = self
-            .lane(lane)
-            .acquire()
-            .await
-            .context("Network scheduler closed")?;
+        let _permit = self.lane(lane).acquire().await;
         let first = first.unwrap_or_else(Instant::now);
         let budget = addon::REQUEST_DEADLINE.saturating_sub(first.elapsed());
         let result = addon::fetch(&self.inner.client, url, allow_http, ttl, cap, budget).await;
@@ -698,14 +695,14 @@ impl Core {
             let lane = if film { Lane::Background } else { lane };
             let (core, a, url) = (self.clone(), a.clone(), url.to_owned());
             let kind = kind.to_owned();
-            let newer = tokio::spawn(async move {
+            let newer = task::spawn(async move {
                 let ask = core.fetch_resource(&a, &url, &kind, asked, lane, cached);
                 core.single_flight(format!("resource:{url}"), ask).await
             });
             if film {
                 return Ok(v);
             }
-            return match tokio::time::timeout(DETAILS_PATIENCE, newer).await {
+            return match task::timeout(DETAILS_PATIENCE, newer).await {
                 Ok(Ok(answer)) => answer.map(unshared),
                 _ => {
                     v["stale"] = json!(true);
@@ -1371,7 +1368,7 @@ impl Core {
     /// `subtitle.rs` so the Android layer never duplicates subtitle format logic.
     async fn subtitle_file(&self, req: &Value) -> Result<Value> {
         let url = text(req, "url")?.trim().to_owned();
-        let parsed = url::Url::parse(&url).context("Invalid subtitle URL")?;
+        let parsed = veylo_base::url::Url::parse(&url).context("Invalid subtitle URL")?;
         let allow_http = boolean(req, "allow_http", false)?;
         addon::validate_transport(&parsed, allow_http)?;
         // The subtitle's declared language picks the legacy code page of a non-Unicode file.
@@ -1494,13 +1491,9 @@ impl Core {
         url: &str,
         allow_http: bool,
     ) -> Result<(Vec<u8>, bool, Option<std::time::SystemTime>, bool)> {
-        let _permit = self
-            .lane(Lane::Interactive)
-            .acquire()
-            .await
-            .context("Network scheduler closed")?;
+        let _permit = self.lane(Lane::Interactive).acquire().await;
         // One deadline for every redirect hop and the body, like add-on requests.
-        tokio::time::timeout(
+        task::timeout(
             addon::REQUEST_DEADLINE,
             self.download_subtitle_hops(url, allow_http),
         )
@@ -1512,7 +1505,7 @@ impl Core {
         url: &str,
         allow_http: bool,
     ) -> Result<(Vec<u8>, bool, Option<std::time::SystemTime>, bool)> {
-        let mut target = url::Url::parse(url).context("Invalid subtitle URL")?;
+        let mut target = veylo_base::url::Url::parse(url).context("Invalid subtitle URL")?;
         let mut cacheable = true;
         let mut used_http = false;
         let mut expiry = None;
@@ -1526,11 +1519,10 @@ impl Core {
                 .inner
                 .client
                 .get(target.clone())
-                .header(reqwest::header::USER_AGENT, "Veylo/1.0")
-                .header(reqwest::header::ACCEPT, "*/*")
+                .header(veylo_http::header::USER_AGENT, "Veylo/1.0")
+                .header(veylo_http::header::ACCEPT, "*/*")
                 .send()
                 .await
-                // The reqwest error chain carries the (token-bearing) subtitle URL; keep only its kind.
                 .map_err(|e| error!("Subtitle download failed: {}", describe_http_error(&e)))?;
             let received_at = std::time::SystemTime::now();
             let (may_store, hop_expiry) =
@@ -1551,7 +1543,7 @@ impl Core {
                 ensure!(redirects < 3, "Too many subtitle redirects");
                 let location = response
                     .headers()
-                    .get(reqwest::header::LOCATION)
+                    .get(veylo_http::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
                     .context("Invalid subtitle redirect")?;
                 let next = target
@@ -1596,7 +1588,7 @@ impl Core {
 fn effective_subtitle_expiry(
     redirect: bool,
     expiry: Option<std::time::SystemTime>,
-    headers: &reqwest::header::HeaderMap,
+    headers: &veylo_http::header::HeaderMap,
     sent_at: std::time::SystemTime,
     now: std::time::SystemTime,
 ) -> std::time::SystemTime {
@@ -1610,8 +1602,8 @@ fn effective_subtitle_expiry(
     // with a bounded one-hour heuristic lifetime when no lifetime is supplied.
     let mut heuristic = headers.clone();
     heuristic.insert(
-        reqwest::header::CACHE_CONTROL,
-        reqwest::header::HeaderValue::from_static("max-age=3600"),
+        veylo_http::header::CACHE_CONTROL,
+        veylo_http::header::HeaderValue::from_static("max-age=3600"),
     );
     subtitle_freshness(&heuristic, sent_at, now)
         .1
@@ -1621,15 +1613,15 @@ fn effective_subtitle_expiry(
 /// `None` means no explicit deadline; an unparseable freshness instruction is
 /// immediately stale. `no-cache` can be stored for export, but never reused.
 fn subtitle_freshness(
-    headers: &reqwest::header::HeaderMap,
+    headers: &veylo_http::header::HeaderMap,
     sent_at: std::time::SystemTime,
     now: std::time::SystemTime,
 ) -> (bool, Option<std::time::SystemTime>) {
-    use reqwest::header::{AGE, CACHE_CONTROL, DATE, EXPIRES};
+    use veylo_http::header::{AGE, CACHE_CONTROL, DATE, EXPIRES};
     let mut may_store = true;
     let mut force_stale = false;
     let mut max_age: Option<u64> = None;
-    for value in headers.get_all(CACHE_CONTROL).iter() {
+    for value in headers.get_all(CACHE_CONTROL) {
         let Ok(value) = value.to_str() else {
             force_stale = true;
             continue;
@@ -1651,9 +1643,8 @@ fn subtitle_freshness(
         }
     }
     let parse_single_date =
-        |header: reqwest::header::HeaderName| -> Result<Option<std::time::SystemTime>, ()> {
-            let all = headers.get_all(header);
-            let mut values = all.iter();
+        |header: veylo_http::header::HeaderName| -> Result<Option<std::time::SystemTime>, ()> {
+            let mut values = headers.get_all(header);
             let Some(value) = values.next() else {
                 return Ok(None);
             };
@@ -1667,7 +1658,7 @@ fn subtitle_freshness(
     let date = parse_single_date(DATE);
     let expires = parse_single_date(EXPIRES);
     let mut age_secs = 0u64;
-    for value in headers.get_all(AGE).iter() {
+    for value in headers.get_all(AGE) {
         match value
             .to_str()
             .ok()
@@ -1743,7 +1734,7 @@ fn prune_cache(db: &mut Store) -> Result<()> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|e| {
+    task::spawn_blocking(work).await.map_err(|e| {
         if e.is_panic() {
             error!("Storage task panicked")
         } else {
@@ -1765,14 +1756,14 @@ fn jitter() -> Duration {
     Duration::from_millis(250 + x % 351)
 }
 /// A URL-free description of a transport failure; never `Display`/`source()` of the error itself.
-fn describe_http_error(e: &reqwest::Error) -> &'static str {
+fn describe_http_error(e: &veylo_http::Error) -> &'static str {
     if e.is_timeout() {
         "timed out"
     } else if e.is_connect() {
         "could not connect"
     } else if e.is_redirect() {
         "bad redirect"
-    } else if e.is_body() || e.is_decode() {
+    } else if e.is_body() {
         "bad response body"
     } else {
         "request failed"
@@ -1915,8 +1906,8 @@ async fn collect(jobs: &mut JoinSet<(usize, Value)>) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod subtitle_freshness_tests {
     use super::{effective_subtitle_expiry, subtitle_freshness};
-    use reqwest::header::{HeaderMap, HeaderValue, AGE, CACHE_CONTROL, DATE, EXPIRES};
     use std::time::{Duration, UNIX_EPOCH};
+    use veylo_http::header::{HeaderMap, HeaderValue, AGE, CACHE_CONTROL, DATE, EXPIRES};
 
     #[test]
     fn unspecified_redirect_is_immediately_stale_and_final_has_absolute_cap() {

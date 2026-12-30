@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use veylo_base::error::{error, Context, Result};
+use veylo_base::task;
+use veylo_http::{Client, Redirects};
 
 mod signed;
 
@@ -212,11 +214,11 @@ fn feed() -> Option<&'static str> {
 
 /// `raw` as a base URL without its trailing slash when it is plain http(s) on loopback.
 fn loopback_base(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let parsed = veylo_base::url::Url::parse(raw.trim()).ok()?;
     let loopback = match parsed.host()? {
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        veylo_base::url::Host::Ipv4(ip) => ip.is_loopback(),
+        veylo_base::url::Host::Ipv6(ip) => ip.is_loopback(),
+        veylo_base::url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
     };
     (matches!(parsed.scheme(), "http" | "https")
         && loopback
@@ -243,17 +245,17 @@ fn allowed_with(url: &str, feed: Option<&str>) -> bool {
         let under = url
             .strip_prefix(base)
             .is_some_and(|rest| rest.starts_with('/'));
-        let same_origin = url::Url::parse(url)
+        let same_origin = veylo_base::url::Url::parse(url)
             .ok()
-            .zip(url::Url::parse(base).ok())
+            .zip(veylo_base::url::Url::parse(base).ok())
             .is_some_and(|(u, b)| {
-                u.origin() == b.origin() && u.username().is_empty() && u.password().is_none()
+                u.is_same_origin(&b) && u.username().is_empty() && u.password().is_none()
             });
         if under && same_origin {
             return true;
         }
     }
-    let Ok(parsed) = url::Url::parse(url) else {
+    let Ok(parsed) = veylo_base::url::Url::parse(url) else {
         return false;
     };
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
@@ -290,29 +292,21 @@ fn quit_for_update(version: &str) -> ! {
 
 /// Release files live on GitHub and its asset CDNs only: every redirect hop must stay on those
 /// hosts over https, so a hijacked redirect can't point the download (or the checksum fetch) elsewhere.
-fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        if is_allowed_release_url(attempt.url().as_str()) {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    })
-}
+const REDIRECTS: Redirects = Redirects::Follow {
+    most: 4,
+    may: |_, to| is_allowed_release_url(to.as_str()),
+};
 
-fn client() -> reqwest::Client {
-    let builder = veylo_http::client()
+fn client() -> Client {
+    let builder = Client::builder()
         .user_agent(concat!("veylo/", env!("CARGO_PKG_VERSION")))
-        .redirect(redirect_policy())
+        .redirects(REDIRECTS)
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30));
     // The loopback feed is plain http; GitHub is https only.
     #[cfg(not(test))]
     let builder = builder.https_only(feed().is_none());
-    builder.build().unwrap_or_default()
+    builder.build()
 }
 
 /// Whether this copy looks for updates at all: [`installed`], and built for release
@@ -403,7 +397,7 @@ pub async fn watch(tell: impl Fn(Release)) {
         let wait = wait_after(failures);
         let asked = std::time::SystemTime::now();
         while asked.elapsed().is_ok_and(|passed| passed < wait) {
-            tokio::time::sleep(wait.min(wait_after(u32::MAX))).await;
+            task::sleep(wait.min(wait_after(u32::MAX))).await;
         }
     }
 }
@@ -535,9 +529,12 @@ impl Partial {
         if self.written > 0 {
             ask = ask.header("range", format!("bytes={}-", self.written));
         }
-        let mut answer = ask.send().await.map_err(|_| Stopped::Line)?;
+        // (A redirect off GitHub's hosts leads to no update file.)
+        let mut answer = ask.send().await.map_err(|e| match e.is_redirect() {
+            true => refused(),
+            false => Stopped::Line,
+        })?;
         let status = answer.status().as_u16();
-        // A redirect off GitHub's hosts stops the client at the 3xx answer, which is no update file.
         match status {
             200 => {
                 // All of it from the start (again).
@@ -629,7 +626,7 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
                 _ => tr!("The download was interrupted"),
             }));
         };
-        tokio::time::sleep(Duration::from_secs(*wait)).await;
+        task::sleep(Duration::from_secs(*wait)).await;
     }
     if let Err(e) = partial.file.sync_all() {
         return failed(veylo_base::error::Error::new(e).context(tr!("Couldn't save the update")));
@@ -737,7 +734,7 @@ pub async fn download_apk(release: &Release) -> Result<PathBuf> {
         .as_deref()
         == Some(release.version.as_str())
         && crate::backend::on_runtime(async move {
-            tokio::task::spawn_blocking(move || file_matches_sha256(&apk_check, &expected))
+            task::spawn_blocking(move || file_matches_sha256(&apk_check, &expected))
                 .await
                 .unwrap_or(false)
         })
@@ -782,7 +779,7 @@ pub async fn fetch(release: Release) -> Result<Ready> {
 #[cfg(target_os = "android")]
 pub async fn apply(ready: Ready) -> Result<Outcome> {
     let status = crate::backend::on_runtime(async move {
-        tokio::task::spawn_blocking(move || crate::android::install_update(&ready.file))
+        task::spawn_blocking(move || crate::android::install_update(&ready.file))
             .await
             .map_err(|_| error!(tr!("The installer could not start")))?
     })
@@ -1005,7 +1002,7 @@ pub async fn apply(ready: Ready) -> Result<Outcome> {
             asked.elapsed() < Duration::from_secs(20),
             tr!("Couldn't start the updater")
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        task::sleep(Duration::from_millis(50)).await;
     }
     quit_for_update(&ready.version);
 }
@@ -1205,6 +1202,8 @@ pub fn pill_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn a_release_found_while_running_is_offered_once() {
@@ -1340,30 +1339,25 @@ mod tests {
     #[test]
     fn download_verifies_sha256_and_deletes_corrupt_files() {
         let _one = ONE.lock();
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let payload = b"veylo release payload bytes for integrity check";
         let good_hash = crate::hex(&crate::secrets::sha256(payload));
         let bad_hash = "0".repeat(64);
         let dir = veylo_base::temp::folder().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let server = tokio::spawn(async move {
+            let server = std::thread::spawn(move || {
                 for _ in 0..2 {
-                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let (mut sock, _) = listener.accept().unwrap();
                     let mut req = [0u8; 1024];
-                    let _ = sock.read(&mut req).await;
+                    let _ = sock.read(&mut req);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload.len()
                     );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(payload).await;
-                    let _ = sock.shutdown().await;
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.write_all(payload);
                 }
             });
             let url = format!("http://127.0.0.1:{port}/release.zip");
@@ -1395,7 +1389,7 @@ mod tests {
                 .unwrap_err();
             assert!(err2.to_string().contains("checksum"), "{err2}");
             assert!(!missing_path.exists());
-            server.await.unwrap();
+            server.join().unwrap();
         });
     }
 
@@ -1406,24 +1400,20 @@ mod tests {
     #[test]
     fn a_download_that_breaks_off_goes_on() {
         let _one = ONE.lock();
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let payload: Vec<u8> = (0..90_000u32).map(|i| (i % 251) as u8).collect();
         let hash = crate::hex(&crate::secrets::sha256(&payload));
         let dir = veylo_base::temp::folder().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/release.zip", listener.local_addr().unwrap());
             let film = payload.clone();
-            let server = tokio::spawn(async move {
+            let server = std::thread::spawn(move || {
                 let mut asked = Vec::new();
                 for _ in 0..3 {
-                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let (mut sock, _) = listener.accept().unwrap();
                     let mut req = [0u8; 1024];
-                    let n = sock.read(&mut req).await.unwrap();
+                    let n = sock.read(&mut req).unwrap();
                     let req = String::from_utf8_lossy(&req[..n]).to_lowercase();
                     let from = req.split("bytes=").nth(1).and_then(|r| r.split('-').next());
                     let from: usize = from.map_or(0, |f| f.parse().unwrap());
@@ -1435,17 +1425,16 @@ mod tests {
                         film.len() - 1,
                         film.len()
                     );
-                    sock.write_all(head.as_bytes()).await.unwrap();
+                    sock.write_all(head.as_bytes()).unwrap();
                     let to = (from + 40_000).min(film.len());
-                    sock.write_all(&film[from..to]).await.unwrap();
-                    let _ = sock.shutdown().await;
+                    sock.write_all(&film[from..to]).unwrap();
                 }
                 asked
             });
             let to = dir.path().join("good.zip");
             verify_download_to(url, to.clone(), hash).await.unwrap();
             assert_eq!(std::fs::read(&to).unwrap(), payload);
-            let asked = server.await.unwrap();
+            let asked = server.join().unwrap();
             assert_eq!(asked, [0, 40_000, 80_000]);
             let all = payload.len() as u64;
             assert_eq!(progress(), (all, Some(all)));
@@ -1606,10 +1595,7 @@ mod tests {
     fn a_preview_release_cannot_be_installed() {
         // The review hook's release has no checksum: the download refuses before any request.
         let preview = Release::preview("9.9.9");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         let dir = veylo_base::temp::folder().unwrap();
         let to = dir.path().join("x.zip");
         let err = rt

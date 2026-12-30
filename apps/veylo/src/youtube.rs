@@ -13,13 +13,15 @@
 //! errors leave the URL out.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use veylo_base::error::{ensure, error, Result};
+use veylo_base::error::{ensure, error, Error, Result};
 use veylo_base::json;
 use veylo_base::json::Value;
+use veylo_base::task;
+use veylo_http::Client;
 
 const PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const VISITOR_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
@@ -32,50 +34,29 @@ const HLS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const HLS_REQUEST_LIMIT: usize = 8 * 1024;
 
 /// One pooled client for every trailer lookup, so repeated trailers reuse warm TLS connections.
-static CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
-    veylo_http::client()
+static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
 });
 
-fn client() -> Result<&'static reqwest::Client> {
-    CLIENT.as_ref().map_err(|e| {
-        error!(
-            "YouTube client unavailable: {}",
-            crate::backend::redact_diagnostic(&e.to_string())
-        )
-    })
-}
-
-/// A reqwest error without its URL: YouTube stream URLs carry signed, per-session parameters.
-fn net(e: reqwest::Error) -> veylo_base::error::Error {
-    veylo_base::error::Error::new(e.without_url())
-}
-
 /// Read one HTTP request head (through the blank line), bounded in time and size.
-async fn read_request_head(sock: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
-    let mut head = Vec::with_capacity(1024);
-    tokio::time::timeout(HLS_REQUEST_TIMEOUT, async {
-        let mut chunk = [0u8; 1024];
-        loop {
-            let n = sock.read(&mut chunk).await.ok()?;
-            if n == 0 {
-                return None;
-            }
-            head.extend_from_slice(&chunk[..n]);
-            if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Some(());
-            }
-            if head.len() >= HLS_REQUEST_LIMIT {
-                return None;
-            }
+fn read_request_head(sock: &mut TcpStream) -> Option<Vec<u8>> {
+    let until = Instant::now() + HLS_REQUEST_TIMEOUT;
+    let (mut head, mut chunk) = (Vec::with_capacity(1024), [0u8; 1024]);
+    while head.len() < HLS_REQUEST_LIMIT {
+        let left = until.checked_duration_since(Instant::now())?;
+        let left = left.max(Duration::from_millis(1));
+        sock.set_read_timeout(Some(left)).ok()?;
+        let n = sock.read(&mut chunk).ok().filter(|n| *n > 0)?;
+        head.extend_from_slice(&chunk[..n]);
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Some(head);
         }
-    })
-    .await
-    .ok()??;
-    Some(head)
+    }
+    None
 }
 
 static VISITOR_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
@@ -86,59 +67,60 @@ fn hls_store() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     HLS_STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn ensure_hls_server() -> Result<u16> {
+fn ensure_hls_server() -> Result<u16> {
     if let Some(&port) = HLS_PORT.get() {
         return Ok(port);
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     if HLS_PORT.set(port).is_err() {
         return Ok(*HLS_PORT.get().unwrap());
     }
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            };
-            tokio::spawn(async move {
-                let Some(head) = read_request_head(&mut sock).await else {
-                    return;
-                };
-                let req = String::from_utf8_lossy(&head);
-                let mut first = req.lines().next().unwrap_or("").split_whitespace();
-                let method = first.next().unwrap_or("GET");
-                let path = first.next().unwrap_or("");
-                let token = path
-                    .strip_prefix("/yt/")
-                    .and_then(|s| s.strip_suffix(".m3u8"))
-                    .unwrap_or("");
-                let body = hls_store()
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(token).map(|(b, _)| b.clone()));
-                let resp = match body {
-                    Some(m3u8) if method.eq_ignore_ascii_case("HEAD") => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                        m3u8.len()
-                    ),
-                    Some(m3u8) => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-                        m3u8.len(),
-                        m3u8
-                    ),
-                    None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
-                };
-                let _ = tokio::time::timeout(HLS_REQUEST_TIMEOUT, sock.write_all(resp.as_bytes()))
-                    .await;
-            });
+    let serve = move || loop {
+        match listener.accept() {
+            // (One that says nothing keeps nobody else waiting.)
+            Ok((sock, _)) => task::on_a_thread(move || answer_playlist(sock)),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
-    });
+    };
+    let thread = std::thread::Builder::new().name("veylo-playlists".into());
+    thread.spawn(serve)?;
     Ok(port)
 }
+fn answer_playlist(mut sock: TcpStream) {
+    let Some(head) = read_request_head(&mut sock) else {
+        return;
+    };
+    let req = String::from_utf8_lossy(&head);
+    let mut first = req.lines().next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("GET");
+    let path = first.next().unwrap_or("");
+    let token = path
+        .strip_prefix("/yt/")
+        .and_then(|s| s.strip_suffix(".m3u8"))
+        .unwrap_or("");
+    let body = hls_store()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(token).map(|(b, _)| b.clone()));
+    let resp = match body {
+        Some(m3u8) if method.eq_ignore_ascii_case("HEAD") => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            m3u8.len()
+        ),
+        Some(m3u8) => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            m3u8.len(),
+            m3u8
+        ),
+        None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+    };
+    let _ = sock.set_write_timeout(Some(HLS_REQUEST_TIMEOUT));
+    let _ = sock.write_all(resp.as_bytes());
+}
 
-async fn register_trimmed_hls(m3u8: String) -> Result<String> {
-    let port = ensure_hls_server().await?;
+fn register_trimmed_hls(m3u8: String) -> Result<String> {
+    let port = ensure_hls_server()?;
     let mut raw = [0u8; 16];
     crate::secrets::fill(&mut raw).map_err(|e| error!("random token failed: {e}"))?;
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -163,7 +145,7 @@ pub fn extract_id(input: &str) -> Option<String> {
     if is_valid_id(s) {
         return Some(s.to_owned());
     }
-    let parsed = url::Url::parse(s).ok()?;
+    let parsed = veylo_base::url::Url::parse(s).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     if host == "youtu.be" || host.ends_with(".youtu.be") {
         let seg = parsed.path_segments()?.next()?;
@@ -176,7 +158,7 @@ pub fn extract_id(input: &str) -> Option<String> {
     {
         for (k, v) in parsed.query_pairs() {
             if k == "v" && is_valid_id(&v) {
-                return Some(v.into_owned());
+                return Some(v);
             }
         }
         let mut segs = parsed.path_segments()?;
@@ -471,12 +453,12 @@ fn resolved(id: String, body: &Value, hls: Option<Stream>) -> Result<Resolved> {
     })
 }
 
-async fn json_body(resp: reqwest::Response) -> Result<Value> {
-    let bytes = resp.bytes().await.map_err(net)?;
+async fn json_body(resp: veylo_http::Response) -> Result<Value> {
+    let bytes = resp.bytes().await.map_err(Error::new)?;
     Ok(json::from_slice(&bytes)?)
 }
 
-async fn visitor_data(client: &reqwest::Client) -> Option<String> {
+async fn visitor_data(client: &veylo_http::Client) -> Option<String> {
     let cache = VISITOR_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(g) = cache.lock() {
         if let Some((ref vd, at)) = *g {
@@ -513,7 +495,7 @@ async fn visitor_data(client: &reqwest::Client) -> Option<String> {
     Some(vd)
 }
 
-async fn fetch_visionos(client: &reqwest::Client, id: &str, vd: &str) -> Result<Value> {
+async fn fetch_visionos(client: &veylo_http::Client, id: &str, vd: &str) -> Result<Value> {
     let payload = json!({
         "context": {
             "client": {
@@ -544,14 +526,14 @@ async fn fetch_visionos(client: &reqwest::Client, id: &str, vd: &str) -> Result<
         .body(payload.to_string())
         .send()
         .await
-        .map_err(net)?;
+        .map_err(Error::new)?;
     ensure!(resp.status().is_success(), "YouTube HTTP {}", resp.status());
     json_body(resp).await
 }
 
 /// VISIONOS's HLS master as one stream: trimmed and served on loopback when it can be, else
 /// the master itself.
-async fn hls_from(client: &reqwest::Client, body: &Value) -> Option<Stream> {
+async fn hls_from(client: &veylo_http::Client, body: &Value) -> Option<Stream> {
     playable(body).ok()?;
     let hls = body
         .pointer("/streamingData/hlsManifestUrl")
@@ -567,7 +549,7 @@ async fn hls_from(client: &reqwest::Client, body: &Value) -> Option<Stream> {
         _ => None,
     };
     Some(match trimmed {
-        Some(t) => match register_trimmed_hls(t.m3u8).await {
+        Some(t) => match register_trimmed_hls(t.m3u8) {
             Ok(local) => hls_stream(&local, t.quality, t.hdr, VISIONOS_UA),
             Err(_) => hls_stream(hls, t.quality, t.hdr, VISIONOS_UA),
         },
@@ -575,11 +557,10 @@ async fn hls_from(client: &reqwest::Client, body: &Value) -> Option<Stream> {
     })
 }
 
-/// Resolve a YouTube video id (or link) to streams Veylo's player opens natively. Must run on
-/// a Tokio runtime (the loopback playlist server is spawned on it).
+/// Resolve a YouTube video id (or link) to streams Veylo's player opens natively.
 pub async fn resolve(id_or_url: &str) -> Result<Resolved> {
     let id = extract_id(id_or_url).ok_or_else(|| error!("Invalid YouTube video id"))?;
-    let client = client()?;
+    let client = &*CLIENT;
     let visitor = visitor_data(client)
         .await
         .ok_or_else(|| error!(tr!("YouTube could not be reached")))?;
@@ -603,7 +584,7 @@ pub fn clip_link(id: &str) -> Option<String> {
 
 /// The YouTube id behind a [`clip_link`], or `None` for any other link.
 pub fn clip_id(link: &str) -> Option<String> {
-    let url = url::Url::parse(link).ok()?;
+    let url = veylo_base::url::Url::parse(link).ok()?;
     if url.scheme() != "https" || url.host_str()? != CLIP_HOST || url.query().is_some() {
         return None;
     }
@@ -778,36 +759,31 @@ https://cdn.invalid/8k.m3u8
         assert!(e.is::<Unavailable>());
     }
 
-    #[tokio::test]
-    async fn trimmed_playlists_are_served_on_loopback_only_by_token() {
-        let local = register_trimmed_hls("#EXTM3U\n#EXT-X-ENDLIST\n".into())
-            .await
-            .unwrap();
+    #[test]
+    fn trimmed_playlists_are_served_on_loopback_only_by_token() {
+        let local = register_trimmed_hls("#EXTM3U\n#EXT-X-ENDLIST\n".into()).unwrap();
         assert!(local.starts_with("http://127.0.0.1:") && local.ends_with(".m3u8"));
         let path = local.splitn(4, '/').nth(3).unwrap().to_owned();
         let port = HLS_PORT.get().copied().unwrap();
-        let get = |path: String| async move {
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
-            s.write_all(format!("GET /{path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
+        let get = |path: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let request = format!("GET /{path} HTTP/1.1\r\nHost: x\r\n\r\n");
+            s.write_all(request.as_bytes()).unwrap();
             let mut out = String::new();
-            s.read_to_string(&mut out).await.unwrap();
+            s.read_to_string(&mut out).unwrap();
             out
         };
-        let ok = get(path).await;
+        let ok = get(&path);
         assert!(
             ok.starts_with("HTTP/1.1 200") && ok.ends_with("#EXT-X-ENDLIST\n"),
             "{ok}"
         );
-        assert!(get("yt/nope.m3u8".into()).await.starts_with("HTTP/1.1 404"));
+        assert!(get("yt/nope.m3u8").starts_with("HTTP/1.1 404"));
     }
 
     /// Live check against YouTube: `VEYLO_YT_LIVE=<id> cargo test --release -- --ignored live`.
     /// Prints only labels, never a stream link.
-    #[tokio::test]
+    #[veylo_base::async_test]
     #[ignore = "needs the network"]
     async fn live_resolve() {
         let id = std::env::var("VEYLO_YT_LIVE").unwrap_or_else(|_| "dQw4w9WgXcQ".into());

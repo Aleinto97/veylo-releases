@@ -1,7 +1,9 @@
 //! Offline downloads: stream a direct video source into the app's private `downloads/` folder
 //! so movies and episodes play smoothly on flights or trains without network access.
 use super::*;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
+use veylo_http::Redirects;
 use veylo_player::io::{free_space, FilmFile, KEEP_FREE};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +77,7 @@ impl DownloadProgress {
 
 struct ActiveJob {
     progress: DownloadProgress,
-    cancel_tx: tokio::sync::watch::Sender<bool>,
+    cancel_tx: task::watch::Sender<bool>,
     spec: DownloadSpec,
     /// Somebody said that it may use any line there is (see [`Hold::Metered`]).
     anywhere: bool,
@@ -99,8 +101,8 @@ fn set_state(key: &str, generation: u64, state: DownloadState) {
     }
 }
 /// Whether the film on screen needs the whole line: every download stands still meanwhile.
-static FILM_NEEDS_LINE: LazyLock<tokio::sync::watch::Sender<bool>> =
-    LazyLock::new(|| tokio::sync::watch::channel(false).0);
+static FILM_NEEDS_LINE: LazyLock<task::watch::Sender<bool>> =
+    LazyLock::new(|| task::watch::channel(false).0);
 pub fn film_needs_line(needs: bool) {
     FILM_NEEDS_LINE.send_if_modified(|was| std::mem::replace(was, needs) != needs);
 }
@@ -152,16 +154,17 @@ pub fn continue_download(key: &str) {
 }
 /// One lock per download key: a job waits here until the previous job for the same title has
 /// fully stopped, so two tasks never write the same `.part` file.
-static KEY_LOCKS: Mutex<Option<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+static KEY_LOCKS: Mutex<Option<HashMap<String, std::sync::Arc<task::Semaphore>>>> =
     Mutex::new(None);
 
-fn key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+fn key_lock(key: &str) -> std::sync::Arc<task::Semaphore> {
+    let free = || std::sync::Arc::new(task::Semaphore::new(1));
     let Ok(mut g) = KEY_LOCKS.lock() else {
-        return Default::default();
+        return free();
     };
     g.get_or_insert_with(HashMap::new)
         .entry(key.to_owned())
-        .or_default()
+        .or_insert_with(free)
         .clone()
 }
 
@@ -178,7 +181,7 @@ fn superseded(key: &str, generation: u64) -> bool {
         .unwrap_or(false)
 }
 static ACTIVE_DOWNLOADS: Mutex<Option<HashMap<String, ActiveJob>>> = Mutex::new(None);
-static DOWNLOAD_SLOTS: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static DOWNLOAD_SLOTS: OnceLock<std::sync::Arc<task::Semaphore>> = OnceLock::new();
 
 /// Moves when a download begins, ends, stops or is removed.
 pub fn downloads_revision() -> u64 {
@@ -188,9 +191,9 @@ fn downloads_changed() {
     DOWNLOADS_REV.fetch_add(1, Ordering::Relaxed);
 }
 
-fn download_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+fn download_slots() -> std::sync::Arc<task::Semaphore> {
     DOWNLOAD_SLOTS
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
+        .get_or_init(|| std::sync::Arc::new(task::Semaphore::new(2)))
         .clone()
 }
 
@@ -304,7 +307,7 @@ pub fn resume_downloads() {
                             .entry(spec.key.clone())
                             .or_insert_with(|| ActiveJob {
                                 progress: DownloadProgress::of(&spec, DownloadState::Failed(why)),
-                                cancel_tx: tokio::sync::watch::channel(false).0,
+                                cancel_tx: task::watch::channel(false).0,
                                 spec,
                                 anywhere: false,
                                 generation: 0,
@@ -513,9 +516,9 @@ fn write_part_validator(part_path: &std::path::Path, validator: Option<&str>) {
     }
 }
 
-fn extract_strong_validator(headers: &reqwest::header::HeaderMap) -> Option<String> {
+fn extract_strong_validator(headers: &veylo_http::header::HeaderMap) -> Option<String> {
     if let Some(etag) = headers
-        .get(reqwest::header::ETAG)
+        .get(veylo_http::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
     {
@@ -524,7 +527,7 @@ fn extract_strong_validator(headers: &reqwest::header::HeaderMap) -> Option<Stri
         }
     }
     headers
-        .get(reqwest::header::LAST_MODIFIED)
+        .get(veylo_http::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -813,7 +816,7 @@ pub fn cancel_download(key: &str) {
             // Cancelled or dismissed, the job leaves the list now; its task winds down on its own
             // and (by generation) can no longer touch a job started later for the same title.
             if let Some(job) = map.remove(key) {
-                let _ = job.cancel_tx.send(true);
+                job.cancel_tx.send_replace(true);
                 if matches!(job.progress.state, DownloadState::Failed(_)) {
                     part_to_clean = Some(downloads_dir().join(part_filename(key, &job.spec.url)));
                 }
@@ -947,7 +950,7 @@ fn next_order() -> u64 {
 fn start_spec(mut spec: DownloadSpec, asked: bool) -> Result<Started> {
     let runtime = RUNTIME.get().context("Backend not started")?;
     let key = spec.key.clone();
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let (cancel_tx, mut cancel_rx) = task::watch::channel(false);
     let generation = DOWNLOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
     spec.generation = generation;
     // Tries of this title that failed: this one takes their place.
@@ -988,10 +991,9 @@ fn start_spec(mut spec: DownloadSpec, asked: bool) -> Result<Started> {
     let slots = download_slots();
     runtime.spawn(async move {
         // Wait for an earlier (cancelled) job of this title to stop writing its `.part` first.
-        let key_turn = tokio::select! {
-            biased;
+        let key_turn = task::first_of! {
             _ = cancel_rx.wait_for(|&c| c) => None,
-            g = key_lock(&spec.key).lock_owned() => Some(g),
+            g = key_lock(&spec.key).acquire_owned() => Some(g),
         };
         let res = if key_turn.is_none() {
             Err(error!(tr!("Cancelled")))
@@ -1156,17 +1158,16 @@ const RETRY_PROGRESS: u64 = 1024 * 1024;
 /// Waits until nothing speaks against `spec` going on (see [`Hold`]).
 async fn until_clear(
     spec: &DownloadSpec,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    cancel_rx: &mut task::watch::Receiver<bool>,
 ) -> Result<()> {
     const LOOK_AGAIN: Duration = Duration::from_secs(3);
     let mut film = FILM_NEEDS_LINE.subscribe();
     while let Some(hold) = held_by(spec) {
         set_state(&spec.key, spec.generation, DownloadState::Held(hold));
-        tokio::select! {
-            biased;
+        task::first_of! {
             _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
             _ = film.changed() => {}
-            () = tokio::time::sleep(LOOK_AGAIN) => {}
+            () = task::sleep(LOOK_AGAIN) => {}
         }
     }
     Ok(())
@@ -1178,8 +1179,8 @@ async fn run_with_retries(
     dir: &std::path::Path,
     index_path: &std::path::Path,
     spec: &mut DownloadSpec,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    mut cancel_rx: task::watch::Receiver<bool>,
+    slots: std::sync::Arc<task::Semaphore>,
     waits: &[Duration],
 ) -> Result<PathBuf> {
     let mut failures = 0;
@@ -1188,10 +1189,9 @@ async fn run_with_retries(
     loop {
         until_clear(spec, &mut cancel_rx).await?;
         set_state(&spec.key, spec.generation, DownloadState::Waiting);
-        let permit = tokio::select! {
-            biased;
+        let permit = task::first_of! {
             _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
-            p = slots.clone().acquire_owned() => p.ok(),
+            p = slots.clone().acquire_owned() => p,
         };
         if held_by(spec).is_some() {
             // Its turn took a while to come.
@@ -1229,10 +1229,9 @@ async fn run_with_retries(
         };
         failures += 1;
         set_state(&spec.key, spec.generation, DownloadState::Waiting);
-        tokio::select! {
-            biased;
+        task::first_of! {
             _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
-            () = tokio::time::sleep(*wait) => {}
+            () = task::sleep(*wait) => {}
         }
     }
 }
@@ -1301,35 +1300,28 @@ struct DownloadSpec {
     generation: u64,
 }
 
-fn dl_same_origin(a: &url::Url, b: &url::Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
 /// One client for every download: connections and TLS sessions are reused, and nothing is built
 /// per job. Redirects are followed by hand (`send_download_request`) so each hop is checked.
-static DOWNLOAD_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    veylo_http::client()
+static DOWNLOAD_HTTP: LazyLock<veylo_http::Client> = LazyLock::new(|| {
+    Client::builder()
         // As the player says it: what it plays can be downloaded.
         .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirects(Redirects::None)
         .pool_max_idle_per_host(2)
         .pool_idle_timeout(Duration::from_secs(30))
         .build()
-        .expect("download http client")
 });
 
 /// A host on this device or in its home network.
-pub(super) fn is_local_host(url: &url::Url) -> bool {
+pub(super) fn is_local_host(url: &veylo_base::url::Url) -> bool {
     veylo_http::place_of(url) != veylo_http::Place::Public
 }
 
 /// A redirect goes where the player would follow it, and not from the internet to this device or the
 /// local network.
-fn check_download_redirect(from: &url::Url, next: &url::Url) -> Result<()> {
+fn check_download_redirect(from: &veylo_base::url::Url, next: &veylo_base::url::Url) -> Result<()> {
     veylo_base::ensure!(
         matches!(next.scheme(), "http" | "https"),
         tr!("Download redirected to an unsupported address")
@@ -1345,28 +1337,28 @@ fn check_download_redirect(from: &url::Url, next: &url::Url) -> Result<()> {
 /// credential to its own host alone, what every browser says (`Referer`, `User-Agent`) to any, and
 /// none that belongs to a single request (`Range`, `Host`).
 async fn send_download_request(
-    client: &reqwest::Client,
+    client: &veylo_http::Client,
     url: &str,
     headers: &[(String, String)],
     resume_from: u64,
     if_range: Option<&str>,
-) -> Result<reqwest::Response> {
-    let origin = url::Url::parse(url).context(tr!("Invalid download URL"))?;
+) -> Result<veylo_http::Response> {
+    let origin = veylo_base::url::Url::parse(url).context(tr!("Invalid download URL"))?;
     let mut current = origin.clone();
     for _ in 0..=5 {
         let mut req = client.get(current.clone());
-        let home = dl_same_origin(&origin, &current);
+        let home = origin.is_same_origin(&current);
         for (k, v) in headers {
             use rustmedia_media_proxy::{is_public_header, is_request_header};
             if !is_request_header(k) && (home || is_public_header(k)) {
                 req = req.header(k, v);
             }
         }
-        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        req = req.header(veylo_http::header::ACCEPT_ENCODING, "identity");
         if resume_from > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+            req = req.header(veylo_http::header::RANGE, format!("bytes={resume_from}-"));
             if let Some(val) = if_range {
-                req = req.header(reqwest::header::IF_RANGE, val);
+                req = req.header(veylo_http::header::IF_RANGE, val);
             }
         }
         let resp = req
@@ -1376,7 +1368,7 @@ async fn send_download_request(
         if resp.status().is_redirection() {
             if let Some(loc) = resp
                 .headers()
-                .get(reqwest::header::LOCATION)
+                .get(veylo_http::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             {
                 let next = current
@@ -1405,9 +1397,9 @@ enum Answer {
     /// There is no more of it than what is here.
     Whole,
     /// The rest of what is here, and the length of it all.
-    Rest(reqwest::Response, u64),
+    Rest(veylo_http::Response, u64),
     /// The file from its first byte on.
-    Fresh(reqwest::Response),
+    Fresh(veylo_http::Response),
 }
 
 /// Asks for what follows the first `existing` bytes, or for the whole file where those are not the
@@ -1418,10 +1410,10 @@ async fn ask_for(spec: &DownloadSpec, existing: u64, validator: Option<&str>) ->
         send_download_request(client, &spec.url, &spec.headers, from, validator)
     };
     let resp = ask(existing, validator).await?;
-    let range = resp.headers().get(reqwest::header::CONTENT_RANGE);
+    let range = resp.headers().get(veylo_http::header::CONTENT_RANGE);
     let range = range.and_then(|v| v.to_str().ok()).unwrap_or_default();
     match resp.status() {
-        reqwest::StatusCode::PARTIAL_CONTENT if existing > 0 => {
+        veylo_http::StatusCode::PARTIAL_CONTENT if existing > 0 => {
             // The object must be the one the partial file came from: its validator (ETag, else
             // Last-Modified) has to equal the stored one, even though If-Range asked for that. And
             // the range must go on from there to the end of a file whose length is said, so that a
@@ -1440,7 +1432,7 @@ async fn ask_for(spec: &DownloadSpec, existing: u64, validator: Option<&str>) ->
                 None => whole(ask(0, None).await?),
             }
         }
-        reqwest::StatusCode::RANGE_NOT_SATISFIABLE if existing > 0 => {
+        veylo_http::StatusCode::RANGE_NOT_SATISFIABLE if existing > 0 => {
             if length_reached(range) == Some(existing) {
                 return Ok(Answer::Whole);
             }
@@ -1450,7 +1442,7 @@ async fn ask_for(spec: &DownloadSpec, existing: u64, validator: Option<&str>) ->
     }
 }
 /// The answer that brings all of the file, or why it does not.
-fn whole(resp: reqwest::Response) -> Result<Answer> {
+fn whole(resp: veylo_http::Response) -> Result<Answer> {
     match resp.status().as_u16() {
         200 => Ok(Answer::Fresh(resp)),
         status @ (401 | 403 | 404 | 410) => Err(Stop::LinkGone(status).into()),
@@ -1476,7 +1468,7 @@ async fn run_download_to(
     dir: &std::path::Path,
     index_path: &std::path::Path,
     spec: DownloadSpec,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    mut cancel_rx: task::watch::Receiver<bool>,
 ) -> Result<PathBuf> {
     let (key, generation) = (spec.key.clone(), spec.generation);
     let cleanup_part = |part: &std::path::Path| {
@@ -1506,8 +1498,7 @@ async fn run_download_to(
     } else {
         0
     };
-    let answer = tokio::select! {
-        biased;
+    let answer = task::first_of! {
         _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
         r = ask_for(&spec, existing, stored_validator.as_deref()) => r?,
     };
@@ -1537,8 +1528,7 @@ async fn run_download_to(
     let mut head = Vec::new();
     if let Some(resp) = resp.as_mut().filter(|_| !resumed) {
         while head.len() < 512 {
-            let next = tokio::select! {
-                biased;
+            let next = task::first_of! {
                 _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
                 c = resp.chunk() => c.map_err(|_| Stop::Interrupted(tr!("Connection interrupted").into()))?,
             };
@@ -1553,10 +1543,7 @@ async fn run_download_to(
     }
     say(written, Some(total));
     let mut file = if resumed {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&part_path)
-            .await?
+        std::fs::OpenOptions::new().append(true).open(&part_path)?
     } else {
         // Invalidate the old sidecar, truncate `.part`, then record the new validator so a crash
         // between steps can never pair old bytes with the new object's validator.
@@ -1564,11 +1551,10 @@ async fn run_download_to(
             .as_ref()
             .and_then(|r| extract_strong_validator(r.headers()));
         write_part_validator(&part_path, None);
-        let f = tokio::fs::File::create(&part_path).await?;
+        let f = std::fs::File::create(&part_path)?;
         write_part_validator(&part_path, validator.as_deref());
         f
     };
-    use tokio::io::AsyncWriteExt;
     let mut last_update = std::time::Instant::now();
     let mut space_asked = written;
     let mut film = FILM_NEEDS_LINE.subscribe();
@@ -1581,8 +1567,7 @@ async fn run_download_to(
             stood = Some(written);
             set_state(&key, generation, DownloadState::Held(Hold::Film));
             say(written, None);
-            tokio::select! {
-                biased;
+            task::first_of! {
                 _ = cancel_rx.wait_for(|&c| c) => {}
                 _ = film.wait_for(|needs| !needs) => {}
             }
@@ -1590,8 +1575,7 @@ async fn run_download_to(
         }
         let next = if head.is_empty() {
             let Some(resp) = resp.as_mut() else { break };
-            let came = tokio::select! {
-                biased;
+            let came = task::first_of! {
                 _ = cancel_rx.wait_for(|&c| c) => {
                     drop(file);
                     cleanup_part(&part_path);
@@ -1600,8 +1584,6 @@ async fn run_download_to(
                 c = resp.chunk() => c.ok(),
             };
             let Some(chunk) = came else {
-                // What was written last is in the file before anybody goes on from it.
-                let _ = file.flush().await;
                 return Err(match stood {
                     Some(at) if written < at + IN_HAND => Stop::Stood,
                     _ => Stop::Interrupted(tr!("Connection interrupted").into()),
@@ -1610,13 +1592,13 @@ async fn run_download_to(
             };
             chunk
         } else {
-            Some(std::mem::take(&mut head).into())
+            Some(std::mem::take(&mut head))
         };
         let Some(chunk) = next else { break };
-        if let Err(e) = file.write_all(&chunk).await {
-            return Err(write_failed(e, &part_path));
-        }
         written = written.saturating_add(chunk.len() as u64);
+        file = at_the_disk(file, move |file| file.write_all(&chunk))
+            .await
+            .map_err(|e| write_failed(e, &part_path))?;
         if last_update.elapsed() >= Duration::from_millis(250) {
             last_update = std::time::Instant::now();
             say(written, None);
@@ -1634,12 +1616,8 @@ async fn run_download_to(
         }
     }
     // The bytes are on disk before the file takes its final name and the index points at it.
-    let kept = match file.flush().await {
-        Ok(()) => file.sync_all().await,
-        Err(e) => Err(e),
-    };
-    drop(file);
-    kept.map_err(|e| write_failed(e, &part_path))?;
+    let kept = at_the_disk(file, |file| file.sync_all()).await;
+    drop(kept.map_err(|e| write_failed(e, &part_path))?);
     if *cancel_rx.borrow() {
         cleanup_part(&part_path);
         veylo_base::bail!(tr!("Cancelled"));
@@ -1665,6 +1643,15 @@ async fn run_download_to(
         veylo_base::bail!(why);
     }
     publish(dir, index_path, spec, written, &part_path)
+}
+
+/// Does something with a file on a thread that may wait for the disk, and gives it back.
+async fn at_the_disk(
+    mut file: std::fs::File,
+    work: impl FnOnce(&mut std::fs::File) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<std::fs::File> {
+    let done = task::spawn_blocking(move || work(&mut file).map(|()| file));
+    done.await.map_err(std::io::Error::other)?
 }
 
 /// Gives the finished `part` its name and lists it.
@@ -1806,12 +1793,9 @@ mod tests {
     ) -> Result<Vec<DownloadEntry>> {
         let files = dir.join("files");
         let idx = dir.join("downloads.json");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let rt = task::Runtime::alone();
+        let slots = std::sync::Arc::new(task::Semaphore::new(1));
+        let (_tx, rx) = task::watch::channel(false);
         let done = rt.block_on(run_with_retries(&files, &idx, spec, rx, slots, waits));
         done.map(|_| read_index(&idx, &files))
     }
@@ -1966,7 +1950,7 @@ mod tests {
             write_part_validator(&part, Some("\"v1\""));
             let job = ActiveJob {
                 progress: DownloadProgress::of(&spec, state),
-                cancel_tx: tokio::sync::watch::channel(false).0,
+                cancel_tx: task::watch::channel(false).0,
                 spec,
                 anywhere: false,
                 generation: 1,
@@ -2041,12 +2025,9 @@ mod tests {
             CINEMETA,
         )
         .unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
-            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let (_tx, rx) = task::watch::channel(false);
             run_download_to(
                 &files_dir,
                 &idx,
@@ -2165,7 +2146,7 @@ mod tests {
     #[test]
     fn a_stopping_job_never_touches_a_newer_one() {
         let key = "series|tt1|gen-test".to_owned();
-        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let (tx, _rx) = task::watch::channel(false);
         let media =
             Media::from_json(&json!({"id":"tt1","type":"movie","name":"A"}), CINEMETA).unwrap();
         let spec = DownloadSpec {
@@ -2210,7 +2191,7 @@ mod tests {
 
     #[test]
     fn redirects_never_reach_local_hosts() {
-        let url = |s: &str| url::Url::parse(s).unwrap();
+        let url = |s: &str| veylo_base::url::Url::parse(s).unwrap();
         let public = url("https://cdn.example.com/film.mkv");
         assert!(
             check_download_redirect(&public, &url("https://edge.example.net/film.mkv")).is_ok()
@@ -2279,12 +2260,9 @@ mod tests {
         let part_path = files_dir.join(part_filename(&key, &url));
         std::fs::write(&part_path, &expected[..4096]).unwrap();
         write_part_validator(&part_path, Some("\"etag-v1\""));
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
-            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let (_tx, rx) = task::watch::channel(false);
             run_download_to(
                 &files_dir,
                 &idx,
@@ -2433,15 +2411,12 @@ mod tests {
         let files = dir.path().join("files");
         std::fs::create_dir_all(&files).unwrap();
         let spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         // (As the retries go on: bytes, then a link that is gone, which is only asked for once.)
         let mut farthest = 0;
         let mut film_at = None;
         for _ in 0..5 {
-            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let (_tx, rx) = task::watch::channel(false);
             let idx = dir.path().join("downloads.json");
             match rt.block_on(run_download_to(&files, &idx, spec.clone(), rx)) {
                 Ok(path) => film_at = Some(path),

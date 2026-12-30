@@ -27,13 +27,13 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use veylo_base::log;
 
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, LOCATION, RANGE, RETRY_AFTER,
-    TRANSFER_ENCODING,
+use veylo_base::url::Url;
+use veylo_http::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE,
+    LOCATION, RANGE, RETRY_AFTER, TRANSFER_ENCODING,
 };
-use reqwest::{Method, StatusCode};
-use url::Url;
+use veylo_http::here::Response;
+use veylo_http::{Client, Method, StatusCode};
 
 use super::cookies::Cookies;
 use crate::{PlayerError, Result};
@@ -395,7 +395,7 @@ pub(crate) fn headers_for(headers: &HeaderMap, origin: &Url, target: &Url) -> He
         return headers.clone();
     }
     let mut out = HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers {
+    for (name, value) in headers.iter() {
         if !is_sensitive_header(name) {
             out.append(name.clone(), value.clone());
         }
@@ -406,7 +406,7 @@ pub(crate) fn headers_for(headers: &HeaderMap, origin: &Url, target: &Url) -> He
 /// Why [`send`] got no response.
 pub(crate) enum SendError {
     /// Connecting, sending or the response head failed.
-    Transport(reqwest::Error),
+    Transport(veylo_http::Error),
     /// A redirect that cannot be followed (too many, no usable `Location`,
     /// a scheme other than HTTP(S)).
     Redirect(String),
@@ -432,12 +432,12 @@ pub(crate) fn send(
     for _ in 0..=MAX_REDIRECTS {
         let mut own = headers_for(headers, origin, &url);
         cookies.add_to(&mut own, &url);
-        let mut req = client.request(method.clone(), url.clone()).headers(own);
+        let mut req = client.request(method, url.clone()).headers(own);
         for (name, value) in extra {
             req = req.header(name.clone(), value.clone());
         }
         unanswered.set(Some(Instant::now()));
-        let resp = req.send();
+        let resp = req.send_here();
         unanswered.set(None);
         let resp = resp.map_err(SendError::Transport)?;
         cookies.note(&url, resp.headers());
@@ -571,10 +571,7 @@ pub(crate) fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
         value.set_sensitive(true);
         map.append(name, value);
     }
-    map.insert(
-        reqwest::header::ACCEPT_ENCODING,
-        HeaderValue::from_static("identity"),
-    );
+    map.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     Ok(map)
 }
 
@@ -694,21 +691,10 @@ enum GetFailure {
 /// Message a cancelled download fails with.
 const CANCELLED: &str = "cancelled";
 
-/// Describes a transport error without its URL.
-fn describe(e: reqwest::Error) -> GetFailure {
-    let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
-    let e = e.without_url();
-    let mut msg = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(s) = source {
-        msg.push_str(": ");
-        msg.push_str(&s.to_string());
-        source = s.source();
-    }
-    if transient {
-        GetFailure::Transient(msg, None)
-    } else {
-        GetFailure::Fatal(msg)
+fn describe(e: &veylo_http::Error) -> GetFailure {
+    match e.is_request() || e.is_body() {
+        true => GetFailure::Transient(e.to_string(), None),
+        false => GetFailure::Fatal(e.to_string()),
     }
 }
 
@@ -922,8 +908,7 @@ impl HttpGetter {
         }
         let headers = build_headers(&self.pairs)?;
         let loopback = veylo_http::is_here(url);
-        let (client, generation) = super::http::shared_client(loopback, self.timeout)
-            .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", e.without_url())))?;
+        let (client, generation) = super::http::shared_client(loopback, self.timeout);
         self.headers = Some(headers);
         self.set_origin(url);
         self.loopback = loopback;
@@ -935,10 +920,9 @@ impl HttpGetter {
     /// Drops the shared connection pool and takes the fresh client.
     fn reset_client(&mut self) {
         super::http::reset_shared_client(self.loopback, self.timeout, self.client_gen);
-        if let Ok((client, generation)) = super::http::shared_client(self.loopback, self.timeout) {
-            self.client = Some(client);
-            self.client_gen = generation;
-        }
+        let (client, generation) = super::http::shared_client(self.loopback, self.timeout);
+        self.client = Some(client);
+        self.client_gen = generation;
     }
 
     /// Longest waits of attempt `tries` for an answer, and for more of a body.
@@ -1095,7 +1079,7 @@ impl HttpGetter {
                     .ok_or_else(|| GetFailure::Fatal("byte range out of bounds".into()))?;
                 let value = HeaderValue::from_str(&format!("bytes={offset}-{last}"))
                     .map_err(|_| GetFailure::Fatal("invalid byte range".into()))?;
-                extra.push((reqwest::header::RANGE, value));
+                extra.push((RANGE, value));
                 wanted = Some((offset, length, last));
             }
             let headers = self.headers.clone().unwrap_or_default();
@@ -1111,7 +1095,7 @@ impl HttpGetter {
                 &self.unanswered,
             )
             .map_err(|e| match e {
-                SendError::Transport(e) => describe(e),
+                SendError::Transport(e) => describe(&e),
                 SendError::Redirect(m) => GetFailure::Fatal(m),
             })?;
             answered_in = Some(began.elapsed());
@@ -1141,7 +1125,7 @@ impl HttpGetter {
                     // The 206 must carry the range asked for.
                     let got = resp
                         .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
+                        .get(CONTENT_RANGE)
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_content_range);
                     match got {

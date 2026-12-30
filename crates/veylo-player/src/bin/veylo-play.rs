@@ -297,7 +297,7 @@ fn is_http_url(source: &str) -> bool {
 /// credentials or the full URL.
 fn display_name(input: &str) -> String {
     if is_http_url(input) || has_scheme(input, "file://") {
-        let Ok(url) = url::Url::parse(input) else {
+        let Ok(url) = veylo_base::url::Url::parse(input) else {
             return "stream".into();
         };
         return url
@@ -319,7 +319,7 @@ fn source_host(input: &str) -> Option<String> {
     if !is_http_url(input) {
         return None;
     }
-    let url = url::Url::parse(input).ok()?;
+    let url = veylo_base::url::Url::parse(input).ok()?;
     let host = url.host_str()?;
     Some(match url.port() {
         Some(port) => format!("{host}:{port}"),

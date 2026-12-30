@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use url::Url;
+use veylo_base::url::Url;
 
 use super::quality::{video_codec, Quality};
 pub use super::segmented::{

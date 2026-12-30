@@ -85,7 +85,7 @@ impl Drop for Server {
 }
 const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn redirect_works_and_no_store_is_never_cached() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -122,7 +122,7 @@ async fn redirect_works_and_no_store_is_never_cached() {
     assert_eq!(kept, 0);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn unreadable_response_does_not_poison_cache() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -144,7 +144,7 @@ async fn unreadable_response_does_not_poison_cache() {
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn redirect_to_non_loopback_http_requires_explicit_consent() {
     let server = Server::new(|_| Reply {
         status: 302,
@@ -160,7 +160,7 @@ async fn redirect_to_non_loopback_http_requires_explicit_consent() {
     assert!(format!("{error:#}").contains("allow_http"));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn redirects_are_bounded() {
     let server = Server::new(|_| Reply {
         status: 302,
@@ -176,7 +176,7 @@ async fn redirects_are_bounded() {
     assert!(format!("{error:#}").contains("Too many subtitle redirects"));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn no_cache_response_revalidates_by_fetching_again() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -199,7 +199,7 @@ async fn no_cache_response_revalidates_by_fetching_again() {
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn ordinary_valid_response_can_be_reused() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -222,7 +222,7 @@ async fn ordinary_valid_response_can_be_reused() {
     assert_eq!(hits.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn exhausted_max_age_refetches_but_still_provides_export_path() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -245,7 +245,7 @@ async fn exhausted_max_age_refetches_but_still_provides_export_path() {
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn temporary_redirect_without_explicit_freshness_is_never_reused() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -276,7 +276,7 @@ async fn temporary_redirect_without_explicit_freshness_is_never_reused() {
     assert_eq!(hits.load(Ordering::Relaxed), 4);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn heuristic_freshness_subtracts_existing_age() {
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -299,7 +299,7 @@ async fn heuristic_freshness_subtracts_existing_age() {
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn unwritable_cache_still_returns_the_subtitle() {
     let server = Server::new(|_| Reply {
         status: 200,
@@ -321,7 +321,7 @@ async fn unwritable_cache_still_returns_the_subtitle() {
 }
 
 /// Kept from an earlier day, a subtitle is there when nothing answers any more.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_kept_subtitle_is_used_when_the_server_is_out_of_reach() {
     let up = Arc::new(AtomicUsize::new(1));
     let alive = up.clone();

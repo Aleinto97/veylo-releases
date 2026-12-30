@@ -40,10 +40,9 @@
 //! - [`HttpStatsHandle`] reports cache fill, request count and smoothed
 //!   download throughput, even after the reader moved into a demuxer.
 //!
-//! Timeouts: the blocking `reqwest` client applies `HttpConfig::timeout` to
-//! each wait separately (sending the request, then every single body read;
-//! checked against reqwest 0.12.28), so it bounds how long a socket may stall,
-//! never the lifetime of a healthy multi-hour stream.
+//! Timeouts: `HttpConfig::timeout` is for each wait anew (for the answer, then
+//! for every single read of its body), so it bounds how long a socket may
+//! stall, never the lifetime of a healthy multi-hour stream.
 //!
 //! - [`prewarm_head`] keeps the head it fetched in a small in-memory cache
 //!   (at most [`PREWARM_MAX_ENTRIES`] entries, [`PREWARM_MAX_BYTES`] in all,
@@ -73,10 +72,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use veylo_base::log;
 
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
-use reqwest::StatusCode;
-use url::Url;
+use veylo_base::url::Url;
+use veylo_http::header::{
+    HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
+};
+use veylo_http::here::Response;
+use veylo_http::{Client, Method, Redirects, StatusCode};
 
 use super::cookies::Cookies;
 use super::disk_cache::DiskCache;
@@ -321,24 +322,10 @@ fn host_label(url: &Url) -> String {
     }
 }
 
-/// Describes a transport error without its URL.
-fn describe(e: reqwest::Error) -> (bool, String) {
-    let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
-    let e = e.without_url();
-    let mut msg = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(s) = source {
-        msg.push_str(": ");
-        msg.push_str(&s.to_string());
-        source = s.source();
-    }
-    (transient, msg)
-}
-
-fn send_failure(e: reqwest::Error) -> Failure {
-    match describe(e) {
-        (true, m) => Failure::Connection(m),
-        (false, m) => Failure::Fatal(m),
+fn send_failure(e: &veylo_http::Error) -> Failure {
+    match e.is_request() || e.is_body() {
+        true => Failure::Connection(e.to_string()),
+        false => Failure::Fatal(e.to_string()),
     }
 }
 
@@ -410,29 +397,19 @@ struct PooledClient {
 /// The shared clients: in practice one standard client and one `no_proxy`
 /// loopback client (local relays such as the media proxy and tests must never
 /// use a system proxy); a source that configures another timeout gets (and
-/// shares) a client of its own, since blocking reqwest takes its per-wait
-/// timeout from the client (a per-request timeout would instead cap the
-/// whole body, and cut long healthy streams).
+/// shares) a client of its own, which waits that long each time.
 static CLIENTS: Mutex<Vec<PooledClient>> = Mutex::new(Vec::new());
 
-fn build_shared_client(
-    loopback: bool,
-    timeout: Duration,
-) -> std::result::Result<Client, reqwest::Error> {
+fn build_shared_client(loopback: bool, timeout: Duration) -> Client {
     // No client-level headers: those are per source and go on every request.
-    // (Blocking reqwest applies `timeout` per wait: send, each body read; a
-    // stalled socket fails, a long healthy stream does not.) Every
-    // connection is HTTP/1.1 (reqwest's `http2` feature is off), so the
-    // stream and its helper connections simply take different sockets from
-    // the one pool.
     // Redirects are followed by hand ([`net::send`]), so credentials are
     // scoped to their origin on every hop.
-    let mut builder = veylo_http::blocking_client()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
+    let mut builder = Client::builder()
+        .redirects(Redirects::None)
+        .read_timeout(timeout)
         .connect_timeout(timeout.min(CONNECT_TIMEOUT))
         .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
-        .tcp_keepalive(Some(TCP_KEEPALIVE));
+        .tcp_keepalive(TCP_KEEPALIVE);
     if loopback {
         builder = builder.no_proxy();
     }
@@ -443,71 +420,41 @@ fn build_shared_client(
 /// generation, built on first use. Cloning a [`Client`] shares its pool, so
 /// sources, probes, prewarms, dual sources and HLS all reuse warm
 /// connections (and TLS sessions) to the same host.
-pub(crate) fn shared_client(
-    loopback: bool,
-    timeout: Duration,
-) -> std::result::Result<(Client, u64), reqwest::Error> {
+pub(crate) fn shared_client(loopback: bool, timeout: Duration) -> (Client, u64) {
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = clients
         .iter()
         .find(|c| c.loopback == loopback && c.timeout == timeout)
     {
-        return Ok((c.client.clone(), c.generation));
+        return (c.client.clone(), c.generation);
     }
-    let client = build_shared_client(loopback, timeout)?;
+    let client = build_shared_client(loopback, timeout);
     clients.push(PooledClient {
         loopback,
         timeout,
         client: client.clone(),
         generation: 0,
     });
-    Ok((client, 0))
+    (client, 0)
 }
 
 /// Replaces the shared client (a new, empty connection pool) unless another
 /// source already did since the caller got generation `seen`. Requests in
 /// flight keep their old client. Returns whether a fresh pool is in place.
 pub(crate) fn reset_shared_client(loopback: bool, timeout: Duration, seen: u64) -> bool {
-    let old = {
-        let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = clients
-            .iter_mut()
-            .find(|c| c.loopback == loopback && c.timeout == timeout)
-        else {
-            return false;
-        };
-        if slot.generation != seen {
-            // Somebody else already dropped the pool after our failure.
-            return true;
-        }
-        match build_shared_client(loopback, timeout) {
-            Ok(c) => {
-                slot.generation = slot.generation.wrapping_add(1);
-                std::mem::replace(&mut slot.client, c)
-            }
-            Err(e) => {
-                log::debug!("http: client rebuild failed: {}", describe(e).1);
-                return false;
-            }
-        }
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = clients
+        .iter_mut()
+        .find(|c| c.loopback == loopback && c.timeout == timeout)
+    else {
+        return false;
     };
-    let_go(old);
-    true
-}
-
-/// Drops a client. The last of its kind waits for its own thread, and that
-/// for name lookups that nobody answers: not here, where others wait too.
-fn let_go(client: Client) {
-    let slot = Arc::new(Mutex::new(Some(client)));
-    let theirs = Arc::clone(&slot);
-    let thread = std::thread::Builder::new().name("veylo-http-let-go".into());
-    let taken = thread.spawn(move || {
-        drop(theirs.lock().unwrap_or_else(|e| e.into_inner()).take());
-    });
-    if taken.is_err() {
-        // (Without a thread to spare it stays: a few connections.)
-        std::mem::forget(slot);
+    // (Somebody else may have dropped the pool already after our failure.)
+    if slot.generation == seen {
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.client = build_shared_client(loopback, timeout);
     }
+    true
 }
 
 /// Issues requests for one resource; shared by the reader and its prefetch
@@ -570,11 +517,10 @@ impl RetryState {
 
 impl Fetcher {
     /// The shared client for this source's kind of URL.
-    fn client(&self) -> std::result::Result<Client, Failure> {
-        let (client, generation) = shared_client(self.spec.loopback, self.spec.timeout)
-            .map_err(|e| Failure::Fatal(format!("HTTP client setup: {}", describe(e).1)))?;
+    fn client(&self) -> Client {
+        let (client, generation) = shared_client(self.spec.loopback, self.spec.timeout);
         self.client_gen.store(generation, Ordering::Relaxed);
-        Ok(client)
+        client
     }
 
     fn cancelled(&self) -> bool {
@@ -605,7 +551,7 @@ impl Fetcher {
     /// the redirect chain.
     fn send(
         &self,
-        method: reqwest::Method,
+        method: Method,
         extra: &[(HeaderName, HeaderValue)],
     ) -> std::result::Result<(Response, bool), Failure> {
         if self.cancelled() {
@@ -614,7 +560,7 @@ impl Fetcher {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let url = self.url();
         let redirected = url != self.origin;
-        let client = self.client()?;
+        let client = self.client();
         let asked = Instant::now();
         let (resp, final_url) = net::send(
             &client,
@@ -627,7 +573,7 @@ impl Fetcher {
             &self.unanswered,
         )
         .map_err(|e| match e {
-            SendError::Transport(e) => send_failure(e),
+            SendError::Transport(e) => send_failure(&e),
             SendError::Redirect(m) => Failure::Fatal(m),
         })?;
         log::debug!(
@@ -670,7 +616,7 @@ impl Fetcher {
 
     /// `HEAD`: the length the server states (when it states one).
     fn try_head(&self) -> std::result::Result<Option<u64>, Failure> {
-        let (resp, _) = self.send(reqwest::Method::HEAD, &[])?;
+        let (resp, _) = self.send(Method::HEAD, &[])?;
         let status = resp.status();
         if retryable_status(status) {
             return Err(retryable_failure(&resp));
@@ -685,7 +631,7 @@ impl Fetcher {
     /// `GET` of the whole resource (no `Range`), for servers without byte
     /// ranges: the streaming response and its stated length.
     fn try_get_whole(&self) -> std::result::Result<(Response, Option<u64>), Failure> {
-        let (resp, redirected) = self.send(reqwest::Method::GET, &[])?;
+        let (resp, redirected) = self.send(Method::GET, &[])?;
         match resp.status() {
             s if s.is_success() => {
                 let len = resp.content_length();
@@ -721,7 +667,7 @@ impl Fetcher {
         };
         let value = HeaderValue::from_str(&range)
             .map_err(|_| Failure::Fatal("invalid byte range".into()))?;
-        self.send(reqwest::Method::GET, &[(RANGE, value)])
+        self.send(Method::GET, &[(RANGE, value)])
     }
 
     /// Checks a range response's status and range.
@@ -2468,8 +2414,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         loopback: veylo_http::is_here(&parsed),
     };
     // Surfaces a client that cannot be built at open time.
-    let (_, generation) = shared_client(spec.loopback, spec.timeout)
-        .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", describe(e).1)))?;
+    let (_, generation) = shared_client(spec.loopback, spec.timeout);
     // (Held to the rule of a redirect, which it was.)
     let start = config
         .start_at

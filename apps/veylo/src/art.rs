@@ -8,6 +8,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use veylo_base::task;
+use veylo_http::Client;
 pub const LOGO_SIZE: u32 = 800;
 type Art = (TextureHandle, C);
 type Key = (String, u32);
@@ -152,7 +154,7 @@ type Sizes = Vec<(u32, Entry)>;
 /// One image server while pictures of it are being fetched.
 struct Host {
     pending: usize,
-    slots: Arc<tokio::sync::Semaphore>,
+    slots: Arc<task::Semaphore>,
 }
 /// The server (and port) an address names.
 fn host_of(url: &str) -> &str {
@@ -174,9 +176,9 @@ pub struct Cache {
     scenes: HashMap<TextureId, Scene>,
     tx: veylo_base::channel::Sender<Done>,
     rx: veylo_base::channel::Receiver<Done>,
-    http: reqwest::Client,
-    slots: Arc<tokio::sync::Semaphore>,
-    decodes: Arc<tokio::sync::Semaphore>,
+    http: veylo_http::Client,
+    slots: Arc<task::Semaphore>,
+    decodes: Arc<task::Semaphore>,
     /// The pictures kept on disk (none before the backend starts, as in unit tests).
     disk: Option<Kept>,
     /// Whether a picture may be asked for at an address.
@@ -202,9 +204,9 @@ impl Default for Cache {
             rx,
             // The metadata's own client: their services and the pictures' are the same few, and
             // a connection already open is used again instead of opened anew.
-            http: backend::http().unwrap_or_else(|| veylo_http::client().build().unwrap()),
-            slots: Arc::new(tokio::sync::Semaphore::new(FETCHES)),
-            decodes: Arc::new(tokio::sync::Semaphore::new(decodes())),
+            http: backend::http().unwrap_or_else(|| Client::builder().build()),
+            slots: Arc::new(task::Semaphore::new(FETCHES)),
+            decodes: Arc::new(task::Semaphore::new(decodes())),
             disk,
             allowed: crate::addons::may_show,
         }
@@ -232,7 +234,7 @@ impl Cache {
         match self.hosts.get_mut(host) {
             Some(h) => h.pending += 1,
             None => {
-                let slots = Arc::new(tokio::sync::Semaphore::new(HOST_FETCHES));
+                let slots = Arc::new(task::Semaphore::new(HOST_FETCHES));
                 self.hosts
                     .insert(host.to_owned(), Host { pending: 1, slots });
             }
@@ -538,10 +540,10 @@ fn fit_side(size: u32, max_side: u32) -> u32 {
 type Decoded = (ColorImage, C, Scene);
 /// Where a picture comes from, and whose turn it waits for on the way.
 struct Source {
-    http: reqwest::Client,
-    host: Arc<tokio::sync::Semaphore>,
-    slots: Arc<tokio::sync::Semaphore>,
-    decodes: Arc<tokio::sync::Semaphore>,
+    http: veylo_http::Client,
+    host: Arc<task::Semaphore>,
+    slots: Arc<task::Semaphore>,
+    decodes: Arc<task::Semaphore>,
     disk: Option<Kept>,
 }
 /// Cards' pictures are kept at the size they are shown rather than as they came: a poster comes
@@ -578,14 +580,14 @@ async fn fetch(
         // A film's own, which is nowhere else.
         let _turn = from.decodes.acquire().await;
         let read = move || decode(&std::fs::read(file).ok()?, size, max_side);
-        let picture = tokio::task::spawn_blocking(read).await.ok().flatten();
+        let picture = task::spawn_blocking(read).await.ok().flatten();
         return Ok((picture.ok_or(Miss::Gone)?, None));
     }
     let name = kept_as(url, size);
     if let Some(kept) = from.disk.clone() {
         let _turn = from.decodes.acquire().await;
         let (url, name) = (url.to_owned(), name.clone());
-        let saved = tokio::task::spawn_blocking(move || {
+        let saved = task::spawn_blocking(move || {
             let (bytes, due) = match kept.read_marked(&name) {
                 Some((age, bytes, mark)) => (bytes, (age > RENEW).then_some(mark)),
                 None => (kept.read(&name)?, None),
@@ -607,7 +609,7 @@ async fn fetch(
 }
 /// The newer picture its service has in the place of `due`, if there is one.
 async fn renew(from: &Source, due: Due, size: u32, max_side: u32) -> Option<Decoded> {
-    tokio::time::sleep(LATER).await;
+    task::sleep(LATER).await;
     let newer = load(from, &due.url, due.name, Some(due.mark), size, max_side);
     newer.await.ok()
 }
@@ -627,7 +629,7 @@ async fn load(
     let sent = download(&from.http, url, mark.as_deref()).await?;
     let _turn = from.decodes.acquire().await;
     let disk = from.disk.clone();
-    tokio::task::spawn_blocking(move || {
+    task::spawn_blocking(move || {
         let Sent::Picture(bytes, mark) = sent else {
             if let Some(kept) = disk {
                 kept.still(&name);
@@ -681,18 +683,18 @@ enum Sent {
     /// It is the one that is here.
     Same,
 }
-async fn download(http: &reqwest::Client, url: &str, mark: Option<&str>) -> Result<Sent, Miss> {
-    use reqwest::header::{ETAG, IF_NONE_MATCH};
+async fn download(http: &veylo_http::Client, url: &str, mark: Option<&str>) -> Result<Sent, Miss> {
+    use veylo_http::header::{ETAG, IF_NONE_MATCH};
     let mut request = http.get(url).timeout(Duration::from_secs(12));
     if let Some(mark) = mark {
         request = request.header(IF_NONE_MATCH, mark);
     }
     let mut res = request.send().await.map_err(|_| Miss::Line)?;
     match res.status() {
-        reqwest::StatusCode::NOT_MODIFIED => return Ok(Sent::Same),
+        veylo_http::StatusCode::NOT_MODIFIED => return Ok(Sent::Same),
         s if s.is_success() => {}
         // (Asked too often is no answer about the picture.)
-        s if s.is_client_error() && s != reqwest::StatusCode::TOO_MANY_REQUESTS => {
+        s if s.is_client_error() && s != veylo_http::StatusCode::TOO_MANY_REQUESTS => {
             return Err(Miss::Gone)
         }
         _ => return Err(Miss::Line),
@@ -1477,15 +1479,15 @@ mod tests {
         let colour = Arc::new(Mutex::new(40u8));
         let (base, count) = marking_server(colour.clone());
         let url = format!("{base}/poster.png");
-        let places = || Arc::new(tokio::sync::Semaphore::new(2));
+        let places = || Arc::new(task::Semaphore::new(2));
         let source = Source {
-            http: veylo_http::client().build().unwrap(),
+            http: Client::builder().build(),
             host: places(),
             slots: places(),
             decodes: places(),
             disk: Some(kept),
         };
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = task::Runtime::alone();
         let shade = |d: &Decoded| d.0.pixels()[0].r();
         let get = || runtime.block_on(fetch(&source, &url, 300, 4096)).unwrap();
         let days_pass = || {
@@ -1814,8 +1816,8 @@ mod tests {
 
     #[test]
     fn a_line_that_dropped_says_nothing_of_the_picture() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let http = veylo_http::client().build().unwrap();
+        let runtime = task::Runtime::alone();
+        let http = Client::builder().build();
         let get = |url: &str| runtime.block_on(download(&http, url, None)).err();
         assert_eq!(get("http://127.0.0.1:1/a.jpg"), Some(Miss::Line));
         let there = image_server(Some(vec![1, 2, 3]));

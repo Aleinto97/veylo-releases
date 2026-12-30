@@ -1998,8 +1998,6 @@ That doesn't look like a valid add-on URL.
 = Non sembra l’indirizzo di un add-on.
 Add-on links must start with https:// (or stremio://).
 = I link degli add-on devono iniziare con https:// (o stremio://).
-Couldn't prepare the add-on check.
-= Non è stato possibile preparare il controllo dell’add-on.
 Add-on links must stay on https://.
 = I link degli add-on devono restare su https://.
 Couldn't reach that add-on server.

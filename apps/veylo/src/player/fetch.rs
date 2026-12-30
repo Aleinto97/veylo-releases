@@ -12,6 +12,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use veylo_base::task;
 use veylo_player::engine::SubtitleFile;
 use veylo_player::subs::{pace, SubtitleEngine};
 
@@ -59,10 +60,10 @@ where
     F: Future<Output = Option<Fetched>> + Send + 'static,
 {
     let enough = |f: &Fetched| !known || f.fits.is_some_and(|share| share >= GOOD);
-    let mut others = tokio::task::JoinSet::new();
+    let mut others = task::JoinSet::new();
     let mut came: Vec<Fetched> = Vec::new();
     others.spawn(files.next()?);
-    if let Ok(Some(done)) = tokio::time::timeout(ALONE, others.join_next()).await {
+    if let Ok(Some(done)) = task::timeout(ALONE, others.join_next()).await {
         came.extend(done.ok().flatten());
         if came.iter().any(enough) {
             return came.pop();
@@ -75,7 +76,7 @@ where
     let mut until = None;
     loop {
         let next = match until {
-            Some(until) => tokio::time::timeout_at(until, others.join_next()).await,
+            Some(until) => task::timeout_at(until, others.join_next()).await,
             None => Ok(others.join_next().await),
         };
         let Ok(Some(done)) = next else { break };
@@ -84,7 +85,7 @@ where
             break;
         }
         if !came.is_empty() && until.is_none() {
-            until = Some(tokio::time::Instant::now() + TOGETHER);
+            until = Some(task::Instant::now() + TOGETHER);
         }
     }
     fittest(came)
@@ -105,7 +106,7 @@ fn fittest(mut came: Vec<Fetched>) -> Option<Fetched> {
 async fn fetch(offer: Offer, film: Arc<[f64]>) -> Option<Fetched> {
     let got = backend::fetch_subtitle_for_lang(&offer.url, offer.lang.as_deref()).await;
     let path = validated_path(&got.ok()?)?;
-    let weighed = tokio::task::spawn_blocking(move || weigh(offer.row, path, &film));
+    let weighed = task::spawn_blocking(move || weigh(offer.row, path, &film));
     weighed.await.ok()
 }
 
@@ -211,17 +212,17 @@ mod tests {
 
     /// Regression: a server that took the request and stayed silent kept everybody waiting for
     /// half a minute, though the next one had a file that fits.
-    #[tokio::test(start_paused = true)]
+    #[veylo_base::async_test(timeless)]
     async fn a_silent_server_keeps_nobody_waiting() {
         type File = std::pin::Pin<Box<dyn Future<Output = Option<Fetched>> + Send>>;
         let came = |row: usize, fits: Option<f64>, after: u64| -> File {
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_secs(after)).await;
+                task::sleep(Duration::from_secs(after)).await;
                 let file = PathBuf::from("x").into();
                 Some(Fetched { row, file, fits })
             })
         };
-        let begun = tokio::time::Instant::now();
+        let begun = task::Instant::now();
         let files = vec![
             came(0, None, 30),
             came(1, Some(0.8), 1),
@@ -239,7 +240,7 @@ mod tests {
         assert_eq!(choose(files.into_iter(), true).await.unwrap().row, 0);
         // Where nothing tells whether they fit, the first there is.
         let files = vec![came(0, None, 30), came(1, None, 1)];
-        let begun = tokio::time::Instant::now();
+        let begun = task::Instant::now();
         assert_eq!(choose(files.into_iter(), false).await.unwrap().row, 1);
         assert!(begun.elapsed() < Duration::from_secs(4));
     }

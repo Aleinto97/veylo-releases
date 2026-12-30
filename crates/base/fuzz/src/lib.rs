@@ -2,6 +2,7 @@
 
 use veylo_base::letters::{self, bidi, charset::Charset, tongue};
 use veylo_base::pattern::{Pattern, Patterns};
+use veylo_base::url::{form, Url};
 use veylo_base::{base64, dates, inflate as packed, json as text};
 
 /// Whatever is read is read again as the same from what is written of it.
@@ -21,6 +22,35 @@ pub fn json(data: &[u8]) {
             assert_eq!(base64::decode(&base64::encode(&bytes)).unwrap(), bytes);
         }
     }
+}
+/// An address that was read is read as the same one again, also after a change; and a form says what was put in it.
+pub fn url(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let (first, second) = text.split_once(' ').unwrap_or((&text, "../a?b#c"));
+    let same = |url: &Url| {
+        assert_eq!(Url::parse(url.as_str()).as_ref(), Ok(url), "{first:?} {second:?}");
+        let _ = (url.host(), url.port_or_known_default(), url.to_file_path());
+    };
+    if let Ok(mut url) = Url::parse(first) {
+        same(&url);
+        if let Ok(next) = url.join(second) {
+            same(&next);
+        }
+        if matches!(url.scheme(), "http" | "https") {
+            url.push_steps([second, "x"]);
+            same(&url);
+            url.push_query([(second, first)]);
+            assert_eq!(url.query_pairs().last(), Some((second.to_owned(), first.to_owned())));
+            same(&url);
+            url.set_path(second);
+            url.drop_query();
+            url.drop_fragment();
+            same(&url);
+        }
+    }
+    let pairs = [(first.to_owned(), second.to_owned()), (second.to_owned(), first.to_owned())];
+    let written = form::written(pairs.iter().map(|(a, b)| (a, b)));
+    assert!(form::read(&written).eq(pairs));
 }
 /// No more comes out than is wanted, and what we pack comes out as it was.
 pub fn inflate(data: &[u8]) {

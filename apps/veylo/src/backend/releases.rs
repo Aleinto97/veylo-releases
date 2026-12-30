@@ -22,10 +22,10 @@ const QUALITY_CACHE_FILE: &str = "home-quality-v1.json";
 static FEED_MEM: OnceLock<Mutex<(std::time::Instant, Vec<Media>)>> = OnceLock::new();
 /// Cached per-IMDb-id Home quality verdict: `(checked_at_secs, has_hd_or_4k_digital_release)`.
 static QUALITY_MEM: OnceLock<Mutex<HashMap<String, (i64, bool)>>> = OnceLock::new();
-type QualityProbe = tokio::sync::watch::Receiver<Option<bool>>;
+type QualityProbe = task::watch::Receiver<Option<bool>>;
 /// Global in-flight deduplication and concurrency cap across all concurrent Home shelves.
 static QUALITY_INFLIGHT: OnceLock<Mutex<HashMap<String, QualityProbe>>> = OnceLock::new();
-static QUALITY_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+static QUALITY_SEM: OnceLock<task::Semaphore> = OnceLock::new();
 
 fn current_year() -> i32 {
     civil(now_secs()).0 as i32
@@ -81,7 +81,7 @@ fn quality_cache() -> &'static Mutex<HashMap<String, (i64, bool)>> {
         .get_or_init(|| Mutex::new(read_quality(&backend().data_dir.join(QUALITY_CACHE_FILE))))
 }
 
-async fn head_etag(http: &reqwest::Client, url: String) -> Option<String> {
+async fn head_etag(http: &veylo_http::Client, url: String) -> Option<String> {
     let resp = http
         .head(url)
         .timeout(Duration::from_secs(4))
@@ -92,20 +92,20 @@ async fn head_etag(http: &reqwest::Client, url: String) -> Option<String> {
         return None;
     }
     resp.headers()
-        .get(reqwest::header::ETAG)?
+        .get(veylo_http::header::ETAG)?
         .to_str()
         .ok()
         .map(str::to_owned)
 }
 
-async fn bp_quality_check(http: &reqwest::Client, imdb: &str) -> Option<bool> {
+async fn bp_quality_check(http: &veylo_http::Client, imdb: &str) -> Option<bool> {
     // Short-circuit after the first pair (2 HEADs): if poster == poster-q ETag, no quality badge
     // exists so we skip the second pair completely (cuts HEAD traffic ~40% on in-cinema films).
     let (u1, u2) = (
         format!("{BP_BASE}/poster/imdb/poster-default/{imdb}.jpg"),
         format!("{BP_BASE}/poster-q/imdb/poster-default/{imdb}.jpg"),
     );
-    let (e1, e2) = tokio::join!(head_etag(http, u1), head_etag(http, u2));
+    let (e1, e2) = task::all_of!(head_etag(http, u1), head_etag(http, u2));
     if let Some(false) = bp_etag_has_quality(e1.as_deref(), e2.as_deref(), None, None) {
         return Some(false);
     }
@@ -113,7 +113,7 @@ async fn bp_quality_check(http: &reqwest::Client, imdb: &str) -> Option<bool> {
         format!("{BP_BASE}/poster-n/imdb/poster-default/{imdb}.jpg"),
         format!("{BP_BASE}/poster-nq/imdb/poster-default/{imdb}.jpg"),
     );
-    let (e3, e4) = tokio::join!(head_etag(http, u3), head_etag(http, u4));
+    let (e3, e4) = task::all_of!(head_etag(http, u3), head_etag(http, u4));
     bp_etag_has_quality(e1.as_deref(), e2.as_deref(), e3.as_deref(), e4.as_deref())
 }
 
@@ -128,19 +128,16 @@ fn schedule_quality_probe(runtime: &Runtime, imdb: String) -> QualityProbe {
         let &verdict = cache.get(&imdb)?;
         verdict_stands(verdict, now_secs()).then_some(verdict.1)
     });
-    let (sender, receiver) = tokio::sync::watch::channel(cached);
+    let (sender, receiver) = task::watch::channel(cached);
     if cached.is_some() {
         return receiver;
     }
     jobs.insert(imdb.clone(), receiver.clone());
     let identity = receiver.clone();
     runtime.spawn(async move {
-        let sem = QUALITY_SEM.get_or_init(|| tokio::sync::Semaphore::new(6));
+        let sem = QUALITY_SEM.get_or_init(|| task::Semaphore::new(6));
         let verdict = {
-            let _permit = sem
-                .acquire()
-                .await
-                .expect("quality semaphore is never closed");
+            let _permit = sem.acquire().await;
             bp_quality_check(&backend().http, &imdb).await
         };
         let mut jobs = inflight.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,13 +168,10 @@ const RELEASES_WAIT: Duration = Duration::from_secs(8);
 async fn wait_for_quality(
     known: &mut HashMap<String, bool>,
     probes: &mut [(String, QualityProbe)],
-    deadline: tokio::time::Instant,
+    deadline: task::Instant,
 ) {
     for (_, probe) in probes.iter_mut() {
-        if tokio::time::timeout_at(deadline, probe.changed())
-            .await
-            .is_err()
-        {
+        if task::timeout_at(deadline, probe.changed()).await.is_err() {
             break;
         }
     }
@@ -203,14 +197,14 @@ enum Unproven {
 /// Hide recent movies known to lack a digital HD/4K release. Unknown titles pass through
 /// while BetterPosters verdicts are collected for the next request.
 pub async fn filter_home_quality(items: Vec<Media>) -> Vec<Media> {
-    let deadline = tokio::time::Instant::now() + QUALITY_WAIT;
+    let deadline = task::Instant::now() + QUALITY_WAIT;
     filter_quality(items, Unproven::Shown, deadline).await
 }
 
 async fn filter_quality(
     items: Vec<Media>,
     unproven: Unproven,
-    deadline: tokio::time::Instant,
+    deadline: task::Instant,
 ) -> Vec<Media> {
     if !better_posters_on() || items.is_empty() {
         return items;
@@ -231,7 +225,7 @@ async fn filter_with(
     items: Vec<Media>,
     (year, now): (i32, i64),
     unproven: Unproven,
-    deadline: tokio::time::Instant,
+    deadline: task::Instant,
     cached: impl Fn(&str) -> Option<(i64, bool)>,
     probe: impl Fn(String) -> Option<QualityProbe>,
 ) -> Vec<Media> {
@@ -325,7 +319,7 @@ fn remember_feed(items: Vec<Media>) {
 /// Home's "New digital releases" shelf: recent HD/4K movies from BetterPosters / Cinemeta,
 /// each with a digital quality badge to prove it. The feed is cached for 45 minutes.
 pub async fn new_digital_releases() -> Vec<Media> {
-    let deadline = tokio::time::Instant::now() + RELEASES_WAIT;
+    let deadline = task::Instant::now() + RELEASES_WAIT;
     let proven = |items: Vec<Media>| async move {
         let mut shelf = filter_quality(items, Unproven::Hidden, deadline).await;
         shelf.truncate(20);
@@ -391,10 +385,10 @@ mod tests {
     }
     /// A probe that answers `verdict` after `delay` (never, without one).
     fn answers(verdict: bool, delay: Option<Duration>) -> QualityProbe {
-        let (sender, probe) = tokio::sync::watch::channel(None);
-        tokio::spawn(async move {
+        let (sender, probe) = task::watch::channel(None);
+        task::spawn(async move {
             match delay {
-                Some(delay) => tokio::time::sleep(delay).await,
+                Some(delay) => task::sleep(delay).await,
                 None => std::future::pending().await,
             }
             sender.send_replace(Some(verdict));
@@ -413,7 +407,7 @@ mod tests {
             ids.iter().map(|id| movie(id)).collect(),
             (YEAR, NOW),
             unproven,
-            tokio::time::Instant::now() + wait,
+            task::Instant::now() + wait,
             |id| cached.get(id).copied(),
             |id| Some(probe(&id)),
         )
@@ -423,7 +417,7 @@ mod tests {
         .collect()
     }
 
-    #[tokio::test]
+    #[veylo_base::async_test]
     async fn new_digital_releases_waits_for_proof_and_a_cold_chart_does_not() {
         let (cinema, out) = ("tt1000001", "tt1000002");
         let probe = |id: &str| answers(id == out, Some(Duration::from_millis(50)));
@@ -431,7 +425,7 @@ mod tests {
         let strict = shelf(&[cinema, out], Unproven::Hidden, long, &[], probe).await;
         assert_eq!(strict, [out], "nothing known yet: the shelf waits");
         let slow = |_: &str| answers(true, None);
-        let chart = tokio::time::timeout(
+        let chart = task::timeout(
             Duration::from_millis(500),
             shelf(&[cinema, out], Unproven::Shown, long, &[], slow),
         )
@@ -444,7 +438,7 @@ mod tests {
         assert!(none.is_empty());
     }
 
-    #[tokio::test]
+    #[veylo_base::async_test]
     async fn an_old_verdict_stands_until_the_film_is_checked_again() {
         let (cinema, out, new) = ("tt1000001", "tt1000002", "tt1000003");
         let old = NOW - 3 * QUALITY_TTL_SECS;

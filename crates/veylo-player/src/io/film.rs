@@ -63,7 +63,7 @@ impl FilmFile {
     }
     /// Where its link led in the end, and how long the file there is; none for one on this device.
     /// An address may carry credentials: never to be shown or logged.
-    pub fn led_to(&self) -> Option<(url::Url, u64)> {
+    pub fn led_to(&self) -> Option<(veylo_base::url::Url, u64)> {
         match &self.0 {
             Place::Http(http) => Some((http.led_to(), http.content_length())),
             Place::Local(_) => None,

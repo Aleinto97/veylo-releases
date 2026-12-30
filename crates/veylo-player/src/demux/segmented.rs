@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use veylo_base::log;
 
-use url::Url;
+use veylo_base::url::Url;
 
 use super::loader::{Came, Id, Loaded, Loader, Loads, Reserve, Room, Sample, Taken, Wanted};
 use super::mp4::Mp4Demuxer;
@@ -136,7 +136,7 @@ impl Location {
                 "file" => u
                     .to_file_path()
                     .map(Location::Path)
-                    .map_err(|_| err("invalid file:// URI in a playlist")),
+                    .ok_or_else(|| err("invalid file:// URI in a playlist")),
                 s => Err(err(format!("unsupported URI scheme {s:?} in a playlist"))),
             };
         }

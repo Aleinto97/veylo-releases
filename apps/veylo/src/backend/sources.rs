@@ -4,6 +4,7 @@ use super::release::{Asked, Names, Refused};
 use super::*;
 use rustmedia_media_proxy::{is_public_header, is_request_header};
 use std::borrow::Cow;
+use veylo_http::Redirects;
 use veylo_player::decoders::{CodecDecode, DecodeCaps, DecodePath};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -784,21 +785,25 @@ pub async fn sources_as_they_come(
         tell(so_far.clone());
     }
     let mut there: HashSet<String> = so_far.iter().map(probe_key).collect();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
+    let (tx, rx) = channel::unbounded::<Vec<Source>>();
     let early = Early {
         sources: tx,
         settled: Default::default(),
     };
     let fetch = sources_within(&media.kind, video_id, None, Some(early));
     let known = learn_localized_titles(media);
-    tokio::pin!(fetch, known);
-    let mut learned = false;
+    let mut fetch = std::pin::pin!(fetch);
+    let mut known = std::pin::pin!(known);
+    let (mut learned, mut more) = (false, true);
     let found = loop {
-        tokio::select! {
-            biased;
+        task::first_of! {
             found = &mut fetch => break found,
             _ = &mut known, if !learned => learned = true,
-            Some(mut batch) = rx.recv() => {
+            batch = rx.next(), if more => {
+                let Some(mut batch) = batch else {
+                    more = false;
+                    continue;
+                };
                 // (Each name is read once more at the end, with all that is known by then.)
                 classify_manual_sources(&mut batch, media, video_id);
                 // A file that two add-ons offer has its row already.
@@ -828,13 +833,8 @@ async fn on_source_runtime<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T> {
     let runtime = RUNTIME.get().context("Backend not started")?;
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn_on(work, runtime.handle());
-    tasks
-        .join_next()
-        .await
-        .expect("source task")
-        .map_err(|error| error!("Background source task failed: {error}"))
+    let done = runtime.spawn(work).while_wanted().await;
+    done.map_err(|error| error!("Background source task failed: {error}"))
 }
 
 /// How long Play waits for the slower add-ons once one has answered with sources it can play.
@@ -876,9 +876,9 @@ fn note_addon(url: &str, answered: bool) {
 /// What Play and the add-ons it is waiting for tell each other.
 pub(super) struct Early {
     /// Each add-on's sources as they come, while others are still answering.
-    pub sources: tokio::sync::mpsc::UnboundedSender<Vec<Source>>,
+    pub sources: channel::Sender<Vec<Source>>,
     /// Play already checked a file that `settles_the_search`.
-    pub settled: std::sync::Arc<tokio::sync::Notify>,
+    pub settled: std::sync::Arc<task::Notify>,
 }
 
 /// `sources`, but with `grace` the answer comes that long after the first add-on with a playable
@@ -915,7 +915,7 @@ pub(super) async fn ask_addons(
         sources: Option<Vec<Source>>,
     }
     let (offers, complete) = on_source_runtime(async move {
-        let mut jobs = tokio::task::JoinSet::new();
+        let mut jobs = task::JoinSet::new();
         let urls: Vec<String> = targets.iter().map(|t| s(t, "addon_url")).collect();
         let mut waiting: HashSet<usize> = (0..urls.len()).collect();
         for (i, t) in targets.into_iter().enumerate() {
@@ -929,8 +929,8 @@ pub(super) async fn ask_addons(
             });
         }
         let mut offers: Vec<Offer> = Vec::new();
-        let asked = tokio::time::Instant::now();
-        let mut first_answer: Option<tokio::time::Instant> = None;
+        let asked = task::Instant::now();
+        let mut first_answer: Option<task::Instant> = None;
         let mut settled = false;
         let mut complete = true;
         let found = early.as_ref().map(|e| e.settled.clone());
@@ -943,14 +943,13 @@ pub(super) async fn ask_addons(
                 ADDON_GRACE
             };
             let deadline = first_answer.zip(grace).map(|(at, g)| at + g.min(wait));
-            let next = tokio::select! {
-                biased;
+            let next = task::first_of! {
                 next = jobs.join_next() => next,
                 _ = async { found.as_ref().unwrap().notified().await }, if found.is_some() && !settled => {
                     settled = true;
                     continue;
                 }
-                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                _ = task::sleep_until(deadline.unwrap_or_else(task::Instant::now)), if deadline.is_some() => {
                     complete = false;
                     break;
                 }
@@ -982,7 +981,7 @@ pub(super) async fn ask_addons(
                     .collect();
                 let playable = sources.iter().any(|s| s.kind == SourceKind::Direct);
                 if playable {
-                    first_answer.get_or_insert_with(tokio::time::Instant::now);
+                    first_answer.get_or_insert_with(task::Instant::now);
                 }
                 if let Some(early) = early.as_ref().filter(|_| playable && !jobs.is_empty()) {
                     let _ = early.sources.send(sources.clone());
@@ -1000,7 +999,7 @@ pub(super) async fn ask_addons(
             for i in &waiting {
                 note_addon(&urls[*i], false);
             }
-            tokio::spawn(tokio::time::timeout(ADDON_GRACE, async move {
+            task::spawn(task::timeout(ADDON_GRACE, async move {
                 while let Some(done) = jobs.join_next().await {
                     let Ok((i, _, Ok(v))) = done else { continue };
                     let failed = v["groups"]
@@ -1028,7 +1027,7 @@ pub(super) async fn ask_addons(
 }
 /// Whether an add-on on the internet names an address in the viewer's home, or on this device.
 fn leads_home(addon: &str, source: &Source) -> bool {
-    let place = |link: &str| url::Url::parse(link).ok();
+    let place = |link: &str| veylo_base::url::Url::parse(link).ok();
     let (from, to) = (place(addon), place(&source.url));
     from.zip(to)
         .is_some_and(|(from, to)| !veylo_http::may_name(&from, &to))
@@ -1761,8 +1760,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     // While slower add-ons answer, only the top 3 exact-title releases are checked ahead, so that
     // what they are is known when the final list arrives, and that a debrid service has begun to
     // fetch what it lacks.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
-    let settled = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (tx, rx) = channel::unbounded::<Vec<Source>>();
+    let settled = std::sync::Arc::new(task::Notify::new());
     let tell = Early {
         sources: tx,
         settled: settled.clone(),
@@ -1770,8 +1769,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     let early_ctx = ctx.clone();
     let early = async move {
         let mut warmed: HashSet<String> = HashSet::new();
-        let mut checks = tokio::task::JoinSet::new();
-        while let Some(mut batch) = rx.recv().await {
+        let mut checks = task::JoinSet::new();
+        while let Some(mut batch) = rx.next().await {
             classify_sources(&mut batch, &early_ctx);
             let mut order = play_order_with_ctx(&batch, &early_ctx);
             order.retain(|s| !(s.off_title || s.unnamed || s.uncached));
@@ -1800,9 +1799,10 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         while checks.join_next().await.is_some() {}
     };
     let fetch = play_sources(kind, video_id, Some(tell));
-    tokio::pin!(fetch, early);
+    let mut fetch = std::pin::pin!(fetch);
+    let mut early = std::pin::pin!(early);
     let (mut list, answered) =
-        tokio::select! { biased; res = &mut fetch => res, _ = &mut early => fetch.await };
+        task::first_of! { res = &mut fetch => res, _ = &mut early => fetch.await };
     decoders_known().await;
     // What is still looked up is waited for only where it can change something: the title in your
     // language while no release that is recognised is marked with it; the film's details where
@@ -1810,8 +1810,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     // film among those that are marked but not recognised.
     let whole = list.clone();
     classify_sources(&mut list, &ctx);
-    let latest = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
-    let now = tokio::time::Instant::now();
+    let latest = task::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
+    let now = task::Instant::now();
     let mut learned = false;
     if let Some(lookup) = localized {
         // (Others may be better, under that title: a moment is worth it.)
@@ -1822,7 +1822,7 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         } else {
             latest
         };
-        if let Ok(Ok(Some(found))) = tokio::time::timeout_at(until, lookup).await {
+        if let Ok(Ok(Some(found))) = task::timeout_at(until, lookup).await {
             learned |= ctx.add_titles(found);
         }
     }
@@ -1837,7 +1837,7 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         } else {
             latest.min(now + LOCALIZED_TITLE_MOMENT)
         };
-        if let Ok(Ok(Some(found))) = tokio::time::timeout_at(until, lookup).await {
+        if let Ok(Ok(Some(found))) = task::timeout_at(until, lookup).await {
             learned |= ctx.add_details(&found);
         }
     }
@@ -2080,7 +2080,7 @@ async fn confirmed_same_film(
         wave,
         PROBE_FIRST,
         ctx,
-        Some(tokio::time::Instant::now() + PROBE_BUDGET),
+        Some(task::Instant::now() + PROBE_BUDGET),
         ctx.line.clone().unwrap_or_else(line_check),
         None,
         // (Not so: a wrong copy that answers first would end the search.)
@@ -2229,7 +2229,7 @@ pub(super) fn play_order_with_ctx(sources: &[Source], ctx: &AutoplayContext) -> 
 /// Play's source lists, fetched ahead (`prefetch_sources`) or by Play itself, kept for a while:
 /// Play joins a fetch already under way instead of asking the add-ons again. The flag says
 /// whether every add-on answered; a list without the slower ones is kept only briefly.
-pub(super) type Ahead = std::sync::Arc<tokio::sync::OnceCell<(Vec<Source>, bool)>>;
+pub(super) type Ahead = std::sync::Arc<task::OnceCell<(Vec<Source>, bool)>>;
 pub(super) static AHEAD: OnceLock<Mutex<HashMap<String, (std::time::Instant, Ahead)>>> =
     OnceLock::new();
 pub(super) const AHEAD_TTL: Duration = Duration::from_secs(10 * 60);
@@ -2527,7 +2527,11 @@ impl ProbeStats {
 /// which has none to give, and one in this home does not come over it.
 fn measures_the_line(s: &Source) -> bool {
     const LARGE: u64 = 3_000_000_000;
-    let place = |link: &str| url::Url::parse(link).ok().map(|u| veylo_http::place_of(&u));
+    let place = |link: &str| {
+        veylo_base::url::Url::parse(link)
+            .ok()
+            .map(|u| veylo_http::place_of(&u))
+    };
     let far = match place(s.opens_at()) {
         // (In a test every server is here.)
         Some(veylo_http::Place::Here) => cfg!(test),
@@ -2566,11 +2570,11 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     let others = best_of_other_languages(&groups, wish.lang, ctx.original_language.as_deref());
     let any = !others.is_empty();
     let mut aside = std::pin::pin!(async {
-        tokio::time::sleep(PROBE_ASIDE_AFTER).await;
+        task::sleep(PROBE_ASIDE_AFTER).await;
         // (A little earlier than the last of the others, not to be missed at the end.)
         let cap = started + PROBE_EMPTY_BUDGET - Duration::from_millis(200);
         let (width, line) = (others.len(), line.clone());
-        let cap = Some(tokio::time::Instant::from_std(cap));
+        let cap = Some(task::Instant::from_std(cap));
         probe_wave(others, width, ctx, cap, line, None, |_, _| true).await
     });
     let mut found_aside: Option<Wave> = None;
@@ -2590,11 +2594,11 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         // `take` of them at once; the ones behind take the place of those that fail.
         let end = (cursor + hopes.min(PROBE_MAX - probed_groups)).min(groups.len());
         let cap = if !working.is_empty() {
-            Some(tokio::time::Instant::from_std(
+            Some(task::Instant::from_std(
                 (started + PROBE_BUDGET).min(std::time::Instant::now() + PROBE_GRACE_HIGH),
             ))
         } else {
-            Some(tokio::time::Instant::from_std(started + PROBE_EMPTY_BUDGET))
+            Some(task::Instant::from_std(started + PROBE_EMPTY_BUDGET))
         };
         let mut round = std::pin::pin!(probe_wave(
             groups[cursor..end].to_vec(),
@@ -2606,8 +2610,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             |_, _| true,
         ));
         let wave = loop {
-            tokio::select! {
-                biased;
+            task::first_of! {
                 wave = &mut round => break wave,
                 found = &mut aside, if any && found_aside.is_none() => found_aside = Some(found),
             }
@@ -2625,7 +2628,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             let heaviest = may.max_by_key(|w| w.source.size_bytes);
             if let Some(src) = heaviest.map(|w| w.source.clone()) {
                 let read = file_header(src, None, None, Some(line.clone()));
-                let _ = tokio::time::timeout(AUDIO_TIMEOUT, read).await;
+                let _ = task::timeout(AUDIO_TIMEOUT, read).await;
             }
         }
         // Now that the line is known, the groups nobody checked yet are put in order again: what
@@ -2663,7 +2666,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     if working.is_empty() && any && found_aside.is_none() {
         let left =
             (started + PROBE_EMPTY_BUDGET).saturating_duration_since(std::time::Instant::now());
-        found_aside = tokio::time::timeout(left, &mut aside).await.ok();
+        found_aside = task::timeout(left, &mut aside).await.ok();
     }
     if let Some(found) = found_aside {
         settled.extend(found.settled);
@@ -2860,7 +2863,7 @@ fn worst_of(a: Option<String>, b: Option<String>) -> Option<String> {
 /// non-video files, a debrid service's refusal) stay cached for 45 s so waves never re-hit dead
 /// clips; a file being fetched is worth asking for again after `FETCHING_PAUSE`; transient
 /// timeouts and 429s stay retryable.
-pub(super) type Probed = std::sync::Arc<tokio::sync::OnceCell<ProbeOutcome>>;
+pub(super) type Probed = std::sync::Arc<task::OnceCell<ProbeOutcome>>;
 pub(super) static PROBED: OnceLock<Mutex<HashMap<String, (std::time::Instant, Probed)>>> =
     OnceLock::new();
 pub(super) const PROBED_TTL: Duration = Duration::from_secs(5 * 60);
@@ -2869,25 +2872,23 @@ pub(super) const NEG_PROBED_TTL: Duration = Duration::from_secs(45);
 pub(super) const PROBES_PER_ADDON: usize = 6;
 /// The pause before checking a link again that answered "too many requests".
 pub(super) const RETRY_AFTER_429: Duration = Duration::from_millis(600);
-pub(super) static PROBE_GATES: OnceLock<
-    Mutex<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
-> = OnceLock::new();
+pub(super) static PROBE_GATES: OnceLock<Mutex<HashMap<String, std::sync::Arc<task::Semaphore>>>> =
+    OnceLock::new();
 
 /// Dedicated client for container header reads: never follows redirects automatically so
 /// origin-scoped auth headers cannot leak across origins and HTTPS cannot downgrade to HTTP.
-fn header_http() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+fn header_http() -> &'static veylo_http::Client {
+    static CLIENT: OnceLock<veylo_http::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         // Autoplay reads many headers from a few CDN hosts: keep warm connections to each, and
         // let idle ones go before a CDN closes them under us.
-        veylo_http::client()
-            .redirect(reqwest::redirect::Policy::none())
+        Client::builder()
+            .redirects(Redirects::None)
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(8))
             .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
-            .expect("header http client")
     })
 }
 
@@ -2931,9 +2932,7 @@ pub(super) async fn probe_one(
                     .map_err(|_| None)?;
                 gates
                     .entry(src.addon.clone())
-                    .or_insert_with(|| {
-                        std::sync::Arc::new(tokio::sync::Semaphore::new(PROBES_PER_ADDON))
-                    })
+                    .or_insert_with(|| std::sync::Arc::new(task::Semaphore::new(PROBES_PER_ADDON)))
                     .clone()
             };
             let headers = Value::Object(
@@ -2942,17 +2941,16 @@ pub(super) async fn probe_one(
                     .map(|(k, v)| (k.clone(), json!(v)))
                     .collect(),
             );
-            // The relay's own client and runtime do the check, so its connections live where playback
-            // streams them, not on the shared runtime.
+            // (Timed, and so on the runtime that nothing else keeps busy.)
             let check = || {
                 let (url, headers) = (src.url.clone(), headers.clone());
                 let asked = async move { backend().proxy.probe(&url, &headers).await };
-                tokio::time::timeout(PROBE_TIMEOUT, on_relay(asked))
+                task::timeout(PROBE_TIMEOUT, on_relay(asked))
             };
             let mut probe = {
-                let turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
+                let turn = gate.clone().acquire_owned().await;
                 let mut asked = std::pin::pin!(check());
-                let answer = match tokio::time::timeout(PROBE_PATIENCE, &mut asked).await {
+                let answer = match task::timeout(PROBE_PATIENCE, &mut asked).await {
                     Ok(answer) => answer,
                     // A silent link does not hold back its add-on's others.
                     Err(_) => {
@@ -2972,8 +2970,8 @@ pub(super) async fn probe_one(
                     .map(|ms| ms.clamp(500, 3000))
                     .unwrap_or(RETRY_AFTER_429.as_millis() as u64);
                 let jitter = rand_u64() % 250;
-                tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
-                let _turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
+                task::sleep(Duration::from_millis(base_ms + jitter)).await;
+                let _turn = gate.clone().acquire_owned().await;
                 probe = check()
                     .await
                     .map_err(|_| None)?
@@ -2994,7 +2992,7 @@ pub(super) async fn probe_one(
             // Header reads hit the CDN, not the add-on: run outside the per-addon semaphore gate.
             let mut header_timed_out = false;
             let (tracks, picture, video_codec, header_resolved) = if ok && !playlist {
-                match tokio::time::timeout(
+                match task::timeout(
                     AUDIO_TIMEOUT,
                     file_header(src, probe_resolved.clone(), bytes, line),
                 )
@@ -3048,7 +3046,10 @@ fn headers_for<'a>(src: &'a Source, target: &str) -> impl Iterator<Item = (&'a s
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
-    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
+    let (Ok(ua), Ok(ub)) = (
+        veylo_base::url::Url::parse(a),
+        veylo_base::url::Url::parse(b),
+    ) else {
         return false;
     };
     ua.scheme() == ub.scheme()
@@ -3077,7 +3078,7 @@ pub(super) async fn file_header(
 
 #[cfg(test)]
 pub(super) async fn file_header_with_client(
-    http: &reqwest::Client,
+    http: &veylo_http::Client,
     src: Source,
     probe_resolved: Option<String>,
 ) -> (
@@ -3091,7 +3092,7 @@ pub(super) async fn file_header_with_client(
 }
 
 pub(super) async fn file_header_with_client_full(
-    http: &reqwest::Client,
+    http: &veylo_http::Client,
     src: Source,
     probe_resolved: Option<String>,
     total_bytes: Option<u64>,
@@ -3118,7 +3119,7 @@ pub(super) async fn file_header_with_client_full(
     let Ok(mut response) = req.send().await else {
         return (None, None, None, probe_resolved, None);
     };
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+    if response.status() != veylo_http::StatusCode::PARTIAL_CONTENT {
         return (None, None, None, probe_resolved, None);
     }
     let resolved = Some(response.url().to_string())
@@ -3182,7 +3183,7 @@ pub(super) async fn file_header_with_client_full(
         };
         // (Between two rounds nothing comes.)
         let wait = left.min(Duration::from_millis(60));
-        match tokio::time::timeout(wait, response.chunk()).await {
+        match task::timeout(wait, response.chunk()).await {
             Ok(Ok(Some(chunk))) => burst.add(read_started.elapsed(), chunk.len() as u64),
             Ok(_) => break,
             Err(_) => {}
@@ -3226,15 +3227,13 @@ pub(super) async fn file_header_with_client_full(
             for (k, v) in headers_for(&src, seek_target) {
                 sreq = sreq.header(k, v);
             }
-            if let Ok(Ok(mut resp)) =
-                tokio::time::timeout(Duration::from_millis(600), sreq.send()).await
-            {
-                if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            if let Ok(Ok(mut resp)) = task::timeout(Duration::from_millis(600), sreq.send()).await {
+                if resp.status() == veylo_http::StatusCode::PARTIAL_CONTENT {
                     let mut slice = Vec::with_capacity(32768);
                     let deadline = std::time::Instant::now() + Duration::from_millis(600);
                     while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
                     {
-                        match tokio::time::timeout(rem, resp.chunk()).await {
+                        match task::timeout(rem, resp.chunk()).await {
                             Ok(Ok(Some(chunk))) => {
                                 if slice.len().saturating_add(chunk.len()) > MKV_SEEK_CAP as usize {
                                     break;
@@ -3268,10 +3267,8 @@ pub(super) async fn file_header_with_client_full(
         for (k, v) in headers_for(&src, tail_target) {
             treq = treq.header(k, v);
         }
-        if let Ok(Ok(mut resp)) =
-            tokio::time::timeout(Duration::from_millis(600), treq.send()).await
-        {
-            let expected_len = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        if let Ok(Ok(mut resp)) = task::timeout(Duration::from_millis(600), treq.send()).await {
+            let expected_len = if resp.status() == veylo_http::StatusCode::PARTIAL_CONTENT {
                 resp.headers()
                     .get("content-range")
                     .and_then(|v| v.to_str().ok())
@@ -3299,7 +3296,7 @@ pub(super) async fn file_header_with_client_full(
                 let deadline = std::time::Instant::now() + Duration::from_millis(600);
                 let mut ok = true;
                 while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
-                    match tokio::time::timeout(rem, resp.chunk()).await {
+                    match task::timeout(rem, resp.chunk()).await {
                         Ok(Ok(Some(chunk))) => {
                             if tail.len().saturating_add(chunk.len()) > expected_len as usize {
                                 ok = false;
@@ -3353,7 +3350,7 @@ pub(super) async fn file_header_with_client_full(
 /// Reads the MP4 index at `at` box by box, skipping its sample tables: a small MP4 with the same
 /// tracks, and whether those are all. None when nothing can be read.
 async fn walk_mp4_index(
-    http: &reqwest::Client,
+    http: &veylo_http::Client,
     src: &Source,
     target: &str,
     head: &[u8],
@@ -3410,7 +3407,7 @@ async fn walk_mp4_index(
 
 /// `len` bytes of a file from `start` (fewer at its end); None when the server does not send them.
 async fn read_range(
-    http: &reqwest::Client,
+    http: &veylo_http::Client,
     src: &Source,
     target: &str,
     start: u64,
@@ -3428,7 +3425,7 @@ async fn read_range(
         .get("content-range")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with(&format!("bytes {start}-")));
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT || !starts_there {
+    if response.status() != veylo_http::StatusCode::PARTIAL_CONTENT || !starts_there {
         return None;
     }
     let mut out = Vec::with_capacity(len as usize);
@@ -3561,7 +3558,7 @@ pub(super) async fn probe_wave(
     wave: Vec<ReleaseGroup>,
     width: usize,
     ctx: &AutoplayContext,
-    cap: Option<tokio::time::Instant>,
+    cap: Option<task::Instant>,
     line: std::sync::Arc<LineCheck>,
     in_hand: Option<UnifiedKey>,
     wanted_film: fn(&VerifiedSource, Option<f64>) -> bool,
@@ -3571,16 +3568,16 @@ pub(super) async fn probe_wave(
     let is_episode = ctx.episode_code.is_some() || ctx.pack_episodes.is_some();
     let orig_key = ctx.original_language.clone();
     on_source_runtime(async move {
-        let mut jobs = tokio::task::JoinSet::new();
+        let mut jobs = task::JoinSet::new();
         let settled = std::sync::Arc::new(Mutex::new(HashSet::<String>::new()));
-        let start = |jobs: &mut tokio::task::JoinSet<_>, i: usize, again: bool| {
+        let start = |jobs: &mut task::JoinSet<_>, i: usize, again: bool| {
             let settled = settled.clone();
             let mut mirrors = wave[i].mirrors.clone();
             let orig_key = orig_key.clone();
             let line = line.clone();
             jobs.spawn(async move {
                 if again {
-                    tokio::time::sleep(FETCHING_PAUSE).await;
+                    task::sleep(FETCHING_PAUSE).await;
                 }
                 let mut last_status: Option<String> = None;
                 let mut last_http_429 = false;
@@ -3704,12 +3701,12 @@ pub(super) async fn probe_wave(
         }
         let mut pending: HashSet<usize> = (0..next_group).collect();
         let mut asked_again = vec![0u8; wave.len()];
-        let mut widen_at = tokio::time::Instant::now() + PROBE_PATIENCE;
+        let mut widen_at = task::Instant::now() + PROBE_PATIENCE;
         let mut working: Vec<VerifiedSource> = Vec::new();
         let mut debrid = None;
         let mut wave_stats = ProbeStats::default();
-        let mut deadline: Option<tokio::time::Instant> = cap;
-        let mut first_working_at: Option<tokio::time::Instant> = None;
+        let mut deadline: Option<task::Instant> = cap;
+        let mut first_working_at: Option<task::Instant> = None;
         let started = std::time::Instant::now();
         let trace = std::env::var_os("VEYLO_PROBE_TRACE").is_some();
         while !pending.is_empty() {
@@ -3717,7 +3714,7 @@ pub(super) async fn probe_wave(
             let widen = waiting_groups.then_some(widen_at);
             let until = deadline.into_iter().chain(widen).min();
             let next = match until {
-                Some(at) => match tokio::time::timeout_at(at, jobs.join_next()).await {
+                Some(at) => match task::timeout_at(at, jobs.join_next()).await {
                     Ok(n) => n,
                     Err(_) if widen == until && widen != deadline => {
                         let end = (next_group + PROBE_NEXT).min(wave.len());
@@ -3809,7 +3806,7 @@ pub(super) async fn probe_wave(
             if working.is_empty() {
                 continue;
             }
-            let now = tokio::time::Instant::now();
+            let now = task::Instant::now();
             let first = *first_working_at.get_or_insert(now);
             let hopes: Vec<bool> = pending.iter().filter_map(|&p| could_beat(p)).collect();
             if hopes.is_empty() {
@@ -3825,9 +3822,9 @@ pub(super) async fn probe_wave(
         }
         // Which of them fits is a matter of the line: while it is being measured that is waited
         // for.
-        let until = tokio::time::Instant::now() + SPEED_BURST_MAX_TIME;
+        let until = task::Instant::now() + SPEED_BURST_MAX_TIME;
         while line.is_under_way() && !working.is_empty() {
-            match tokio::time::timeout_at(until, jobs.join_next()).await {
+            match task::timeout_at(until, jobs.join_next()).await {
                 Ok(Some(Ok((_, found, _, _, st)))) => {
                     wave_stats.add(st);
                     working.extend(found.filter(|f| wanted_film(f, expected_seconds)));
@@ -3890,6 +3887,8 @@ pub fn no_source_message(reason: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     use super::super::decodes::tests::with_decode_caps;
     use veylo_player::decoders::MaxPicture;
@@ -4376,32 +4375,28 @@ mod unit_tests {
 
     #[test]
     fn file_header_reads_chunked_206_and_never_leaks_headers_cross_origin() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let clip = include_bytes!("../../assets/selftest.mp4");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let seen_headers = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
             let seen_srv = seen_headers.clone();
-            let server = tokio::spawn(async move {
+            let server = std::thread::spawn(move || {
                 for _ in 0..2 {
-                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let (mut sock, _) = listener.accept().unwrap();
                     let mut req_buf = [0u8; 2048];
-                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let n = sock.read(&mut req_buf).unwrap_or(0);
                     seen_srv.lock().unwrap().push(String::from_utf8_lossy(&req_buf[..n]).to_lowercase());
                     let resp = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         clip.len() - 1, clip.len(), clip.len()
                     );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(clip).await;
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.write_all(clip);
                 }
             });
-            let client = veylo_http::client().build().unwrap();
+            let client = Client::builder().build();
             let local_url = format!("http://127.0.0.1:{port}/video.mp4");
             // Same-origin fetch: Authorization header is sent; picture and audio track parse.
             let mut src = source_of("A", &json!({"title": "Film 2160p", "url": local_url}));
@@ -4416,7 +4411,7 @@ mod unit_tests {
             assert_eq!(tracks2.as_ref().map(Vec::len), Some(1));
             assert_eq!(pic2.map(|p| (p.width, p.height)), Some((320, 240)));
 
-            server.await.unwrap();
+            server.join().unwrap();
             let reqs = seen_headers.lock().unwrap();
             assert!(reqs[0].contains("authorization: bearer secret-token"), "same-origin must send header");
             assert!(!reqs[1].contains("secret-token"), "cross-origin resolved URL must never receive origin secret headers");
@@ -5207,6 +5202,7 @@ mod choice_tests;
 mod play_tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut v = id.to_vec();
@@ -5291,11 +5287,7 @@ mod play_tests {
 
     fn run<T>(work: impl Future<Output = T>) -> T {
         crate::init_test_backend();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(work)
+        task::Runtime::alone().block_on(work)
     }
 
     fn in_italian() -> AutoplayContext {
@@ -5657,8 +5649,8 @@ mod play_tests {
         run(async {
             install(&addon("probe-top", Duration::ZERO)).await;
             install(&addon("probe-top", Duration::from_secs(60))).await;
-            let (sources, _keep) = tokio::sync::mpsc::unbounded_channel();
-            let settled = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (sources, _keep) = channel::unbounded();
+            let settled = std::sync::Arc::new(task::Notify::new());
             settled.notify_one();
             let (took, found) = ask("probe-top", "one", Some(Early { sources, settled })).await;
             assert_eq!(found, 1);
@@ -5766,7 +5758,6 @@ mod play_tests {
 
     #[test]
     fn the_language_of_a_long_mp4_is_read() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         run(async {
             let films = [
                 (true, 0, 0),
@@ -5777,16 +5768,15 @@ mod play_tests {
             ];
             for (index_first, dubs, subtitles) in films {
                 let file = std::sync::Arc::new(long_mp4(index_first, dubs, subtitles));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let served = file.clone();
-                let server = tokio::spawn(async move {
-                    loop {
-                        let (mut sock, _) = listener.accept().await.unwrap();
+                std::thread::spawn(move || {
+                    while let Ok((mut sock, _)) = listener.accept() {
                         let file = served.clone();
-                        tokio::spawn(async move {
+                        std::thread::spawn(move || {
                             let mut buf = [0u8; 2048];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let n = sock.read(&mut buf).unwrap_or(0);
                             let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
                             let range = request.split("bytes=").nth(1).unwrap();
                             let (a, b) = range.lines().next().unwrap().split_once('-').unwrap();
@@ -5796,9 +5786,9 @@ mod play_tests {
                                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 file.len(), b + 1 - a
                             );
-                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(head.as_bytes());
                             for part in file[a..=b].chunks(16 * 1024) {
-                                if sock.write_all(part).await.is_err() {
+                                if sock.write_all(part).is_err() {
                                     return;
                                 }
                             }
@@ -5809,11 +5799,10 @@ mod play_tests {
                     "A",
                     &json!({"title": "Film 2160p", "url": format!("http://127.0.0.1:{port}/film.mp4")}),
                 );
-                let client = veylo_http::client().build().unwrap();
+                let client = Client::builder().build();
                 let total = Some(file.len() as u64);
                 let (tracks, picture, codec, ..) =
                     file_header_with_client_full(&client, src, None, total, None).await;
-                server.abort();
                 let tracks = tracks.unwrap();
                 if dubs == 0 {
                     let langs: Vec<&str> = tracks.iter().map(|t| t.lang.as_str()).collect();

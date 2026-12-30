@@ -130,7 +130,7 @@ fn draw_idents(ui: &mut Ui, marks: &[(String, Option<egui::TextureHandle>)], wra
 // A hosted watch page is not a playable stream. Keep trailers in the native player.
 fn trailer_link(list: &[backend::Trailer]) -> Option<String> {
     list.iter().filter_map(|t| t.url.as_deref()).find_map(|s| {
-        let url = url::Url::parse(s).ok()?;
+        let url = veylo_base::url::Url::parse(s).ok()?;
         let path = url.path().to_ascii_lowercase();
         (url.scheme() == "https"
             && [".mp4", ".mkv", ".webm", ".mov"]
@@ -506,7 +506,7 @@ impl Sections {
         let website = Some(t.website.as_str())
             .filter(|w| w.starts_with("https://"))
             .and_then(|url| {
-                let host = url::Url::parse(url)
+                let host = veylo_base::url::Url::parse(url)
                     .ok()?
                     .host_str()?
                     .trim_start_matches("www.")

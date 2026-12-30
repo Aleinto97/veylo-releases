@@ -6,19 +6,16 @@
 //! system leaves unanswered goes to the router as well, which is where the set was told to ask.
 //! Everywhere else the system's lookup is the only one.
 
+use crate::connect::beside;
 use std::collections::HashMap;
-use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use veylo_base::channel;
 
 /// The system gets this long before the router is asked too...
 const PATIENCE: Duration = Duration::from_millis(2500);
@@ -38,62 +35,48 @@ pub fn ask_the_router_too() {
     ROUTER_TOO.store(true, Ordering::Release);
 }
 
-/// What clients look names up with; `None`: as the system does.
-pub(crate) fn resolver() -> Option<Arc<impl Resolve>> {
-    ROUTER_TOO.load(Ordering::Acquire).then(|| Arc::new(Lookup))
-}
-
-struct Lookup;
-
-impl Resolve for Lookup {
-    fn resolve(&self, name: Name) -> Resolving {
-        let later = Later::default();
-        let slot = later.clone();
-        let host = name.as_str().to_owned();
-        // The system's call blocks: on a thread of its own, as every client here does it.
-        let spawned = std::thread::Builder::new()
-            .name("veylo-names".into())
-            .spawn(move || slot.set(look_up(&host)));
-        if let Err(e) = spawned {
-            later.set(Err(e));
-        }
-        Box::pin(async move {
-            let found = later.await?;
-            let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
-            Ok(Box::new(addresses.collect::<Vec<_>>().into_iter()) as Addrs)
-        })
+/// The addresses of a host, if they are found within that time.
+pub(crate) fn find(host: &str, port: u16, limit: Option<Duration>) -> Found {
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // The system's call blocks for as long as it likes: on another thread, which nobody waits for longer than so.
+    let (tx, rx) = channel::bounded(1);
+    let name = host.to_owned();
+    beside(move || {
+        let found = match ROUTER_TOO.load(Ordering::Acquire) {
+            true => look_up(&name),
+            false => ask_the_system(&name),
+        };
+        // (A failure is of no use to whoever is gone.)
+        let _ = tx.send(found);
+    });
+    let found = match limit {
+        Some(limit) => rx.recv_timeout(limit),
+        None => rx
+            .recv()
+            .map_err(|_| channel::RecvTimeoutError::Disconnected),
+    };
+    let late = || io::Error::new(io::ErrorKind::TimedOut, "nobody knows the address in time");
+    let found = found.unwrap_or_else(|_| Err(late()))?;
+    match found.is_empty() {
+        true => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "nobody knows the address",
+        )),
+        false => Ok(found
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()),
     }
 }
+type Found = io::Result<Vec<SocketAddr>>;
+type Addresses = io::Result<Vec<IpAddr>>;
 
-type Found = io::Result<Vec<IpAddr>>;
-
-/// A result that comes from another thread.
-#[derive(Clone, Default)]
-struct Later(Arc<Mutex<(Option<Found>, Option<Waker>)>>);
-
-impl Later {
-    fn set(&self, found: Found) {
-        let mut slot = lock(&self.0);
-        slot.0 = Some(found);
-        if let Some(waker) = slot.1.take() {
-            waker.wake();
-        }
-    }
-}
-
-impl Future for Later {
-    type Output = Found;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Found> {
-        let mut slot = lock(&self.0);
-        match slot.0.take() {
-            Some(found) => Poll::Ready(found),
-            None => {
-                slot.1 = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
+fn ask_the_system(host: &str) -> Addresses {
+    let found = (host, 0).to_socket_addrs()?;
+    Ok(found.map(|a| a.ip()).collect())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -109,26 +92,22 @@ struct Known {
 
 static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
 
-fn look_up(host: &str) -> Found {
-    let system = |host: &str| -> Found {
-        let found = (host, 0).to_socket_addrs()?;
-        Ok(found.map(|a| a.ip()).collect())
-    };
+fn look_up(host: &str) -> Addresses {
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let servers: Vec<SocketAddr> = gateways(&routes)
         .into_iter()
         .map(|ip| SocketAddr::new(ip.into(), 53))
         .collect();
-    look_up_with(host, system, &servers, &KNOWN, PATIENCE)
+    look_up_with(host, ask_the_system, &servers, &KNOWN, PATIENCE)
 }
 
 fn look_up_with(
     host: &str,
-    system: impl FnOnce(&str) -> Found + Send + 'static,
+    system: impl FnOnce(&str) -> Addresses + Send + 'static,
     servers: &[SocketAddr],
     known: &Mutex<Option<Known>>,
     patience: Duration,
-) -> Found {
+) -> Addresses {
     let router = || -> Option<Vec<IpAddr>> {
         // A name on the home network, or an address, is not for a name server.
         if !host.contains('.') || host.parse::<IpAddr>().is_ok() {
@@ -316,6 +295,7 @@ fn answer(p: &[u8], id: u16, kind: u16) -> Option<Option<(Vec<IpAddr>, Duration)
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     const HOST: &str = "v3-cinemeta.strem.io";
 
@@ -390,7 +370,7 @@ mod tests {
         let (at, asked) = server();
         let known = Mutex::new(None);
         let patience = Duration::from_millis(60);
-        let stuck = |_: &str| -> Found {
+        let stuck = |_: &str| -> Addresses {
             std::thread::sleep(Duration::from_secs(30));
             unreachable!("nobody waits for it")
         };
@@ -398,7 +378,7 @@ mod tests {
         let found = look_up_with(HOST, stuck, &[at], &known, patience).unwrap();
         assert_eq!(found, addresses());
         // From now on the router first; what it said is kept.
-        let never = |_: &str| -> Found { panic!("not asked") };
+        let never = |_: &str| -> Addresses { panic!("not asked") };
         assert_eq!(
             look_up_with(HOST, never, &[at], &known, patience).unwrap(),
             addresses()
@@ -406,7 +386,7 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(10));
         assert_eq!(asked.load(Ordering::Acquire), 1);
         // A name it does not know: the system after all.
-        let home = |_: &str| -> Found { Ok(vec!["192.0.2.9".parse().unwrap()]) };
+        let home = |_: &str| -> Addresses { Ok(vec!["192.0.2.9".parse().unwrap()]) };
         let nas = look_up_with("nas.lan", home, &[at], &known, patience).unwrap();
         assert_eq!(nas, home("").unwrap());
         assert!(
@@ -421,14 +401,14 @@ mod tests {
         let known = Mutex::new(None);
         let patience = Duration::from_secs(5);
         let one: IpAddr = "198.51.100.1".parse().unwrap();
-        let answers = move |_: &str| -> Found { Ok(vec![one]) };
+        let answers = move |_: &str| -> Addresses { Ok(vec![one]) };
         assert_eq!(
             look_up_with(HOST, answers, &[at], &known, patience).unwrap(),
             [one]
         );
         assert_eq!(asked.load(Ordering::Acquire), 0);
         // It says no, and the router too; then what the system said counts.
-        let no = |_: &str| -> Found { Err(io::Error::other("Name or service not known")) };
+        let no = |_: &str| -> Addresses { Err(io::Error::other("Name or service not known")) };
         let e = look_up_with("nowhere.example", no, &[at], &known, patience).unwrap_err();
         assert!(e.to_string().contains("not known"));
         // Names of the home and addresses go to nobody else.

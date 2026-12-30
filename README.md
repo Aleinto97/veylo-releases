@@ -111,11 +111,12 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | --- | --- |
 | `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, our own decoders of MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), H.264, HEVC, VP8, VP9 and AV1, the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
+| `crates/base/` | What every part needs and the standard library does not have, all our own: JSON, errors, patterns, old encodings, packing, addresses, many things at once |
 | `crates/core/` | Stremio add-on protocol, the store of library, history and sync, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/lang/` | The macros that hold every line of the interface in English and Italian |
 | `crates/gist/` | Our own small model of what a text is about: what reads it (no dependencies) and what teaches it (`examples/train/`) |
-| `crates/http/` | The HTTP client builders every crate uses: rustls with ring and Mozilla's root certificates |
+| `crates/http/` | The HTTP client every crate uses, our own: over rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
 | `tools/` | `release.sh` and `native/` (packages for every platform), `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `gist/` (what the Picks model learns from), `fonts/` (cuts the typefaces), `ci/` (launch checks, UI walk, privacy gate) |
 | `licenses/` | The licence texts every package carries |
