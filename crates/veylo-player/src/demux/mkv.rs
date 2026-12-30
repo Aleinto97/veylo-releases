@@ -1057,7 +1057,10 @@ pub fn codec_name(id: &str, private: &[u8]) -> Option<&'static str> {
         VFW => match &private.get(16..20)?.to_ascii_uppercase()[..] {
             b"WVC1" => "vc1",
             b"WMV1" | b"WMV2" | b"WMV3" | b"WMVA" => "wmv",
-            b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" => "mpeg4",
+            // (Nearly every encoder had a name of its own for it.)
+            b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"3IV2" | b"3IVX" | b"RMP4"
+            | b"MP4S" | b"M4S2" | b"BLZ0" | b"DXGM" | b"FFDS" | b"FVFW" | b"SMP4" | b"SEDG"
+            | b"UMP4" | b"WV1F" | b"XVIX" | b"HDX4" | b"DM4V" => "mpeg4",
             b"DIV3" | b"DIV4" | b"MP43" | b"MP42" => "msmpeg4",
             b"H264" | b"AVC1" | b"X264" => "avc",
             _ => return None,
@@ -4095,6 +4098,7 @@ pub(crate) mod tests {
             (b"XVID", "mpeg4"),
             (b"divx", "mpeg4"),
             (b"DX50", "mpeg4"),
+            (b"3iv2", "mpeg4"),
             (b"WVC1", "vc1"),
             (b"WMV3", "wmv"),
             (b"DIV3", "msmpeg4"),

@@ -7,14 +7,19 @@
 mod av1;
 mod h264;
 mod hevc;
+mod mpeg;
 mod shelf;
 mod small;
+mod vp8;
 mod vp9;
 
 use std::sync::Arc;
 
 use crate::bitstream::dovi_rpu::{find_rpu_nal, RpuParser};
 use crate::bitstream::{packet_nals, ColorSignal, PictureColor, TrackUnits};
+use crate::swdec::mpeg2::{self, is_mpeg2};
+use crate::swdec::mpeg4::{self, is_mpeg4};
+use crate::swdec::vp8::is_vp8;
 use crate::{ColorSpace, PlayerError, Result, VideoCodec, VideoFrame, VideoTrackInfo};
 pub use shelf::{step_back, Pack, Soon, StillSource, Stills, Wish};
 
@@ -46,10 +51,13 @@ pub struct KeyPictures {
 enum How {
     H264(h264::H264),
     Hevc(hevc::Hevc),
-    /// (Its pictures say all of themselves.)
+    /// (Its pictures say all of themselves, and so do those of the next.)
+    Vp8,
     Vp9,
-    /// (What the container has of it goes with every picture.)
+    /// (What the container has of it goes with every picture, and so with those of the next.)
     Av1,
+    Mpeg2,
+    Mpeg4,
 }
 impl KeyPictures {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
@@ -60,6 +68,9 @@ impl KeyPictures {
             VideoCodec::Hevc => How::Hevc(hevc::Hevc::new(&units.units())),
             VideoCodec::Vp9 => How::Vp9,
             VideoCodec::Av1 => How::Av1,
+            codec if is_vp8(codec) => How::Vp8,
+            codec if is_mpeg2(codec) => How::Mpeg2,
+            codec if is_mpeg4(codec) => How::Mpeg4,
             other => {
                 return Err(PlayerError::UnsupportedCodec(format!(
                     "no stills of {other:?}"
@@ -77,7 +88,7 @@ impl KeyPictures {
         match &self.how {
             How::H264(d) => d.possible(),
             How::Hevc(d) => d.possible(),
-            How::Vp9 | How::Av1 => true,
+            How::Vp8 | How::Vp9 | How::Av1 | How::Mpeg2 | How::Mpeg4 => true,
         }
     }
     /// The key picture in a packet at about `width` columns, with the colours of the film's own.
@@ -107,8 +118,15 @@ impl KeyPictures {
         match &mut self.how {
             How::H264(d) => d.decode(&nals()?),
             How::Hevc(d) => d.decode(&nals()?),
+            How::Vp8 => vp8::decode(packet),
             How::Vp9 => vp9::decode(packet),
             How::Av1 => av1::decode(&self.track.extra_data, packet),
+            How::Mpeg2 => mpeg::yuv(mpeg2::key::key_picture(&self.track.extra_data, packet)),
+            How::Mpeg4 => {
+                let size = [self.track.width as usize, self.track.height as usize];
+                let config = &self.track.extra_data;
+                mpeg::yuv(mpeg4::key::key_picture(config, size, packet))
+            }
         }
     }
 }
@@ -170,6 +188,20 @@ mod tests {
                 "av1.mkv",
                 &["libaom-av1", "-g", "1", "-cpu-used", "8", "-crf", "20"],
             ),
+            (
+                "vp8.mkv",
+                &["libvpx", "-g", "1", "-b:v", "2M", "-slices", "4"],
+            ),
+            // (These know few rates.)
+            (
+                "mpeg2.mkv",
+                &["mpeg2video", "-r", "25", "-frames:v", "4", "-g", "1"],
+            ),
+            (
+                "mpeg1.mkv",
+                &["mpeg1video", "-r", "25", "-frames:v", "4", "-g", "1"],
+            ),
+            ("mpeg4.mkv", &["mpeg4", "-g", "1", "-qscale:v", "4"]),
         ] {
             let mut args = vec!["-f", "lavfi", "-i", busy, "-pix_fmt", "yuv420p", "-c:v"];
             args.extend(codec);
@@ -195,7 +227,7 @@ mod tests {
                             1 => data[at] ^= 1 << random(8),
                             2 => data.truncate(at + 1),
                             _ => {
-                                // (VP9 has none.)
+                                // (VP8 and VP9 have none.)
                                 let at = random(track.extra_data.len());
                                 if let Some(byte) = track.extra_data.get_mut(at) {
                                     *byte ^= 1 << random(8);

@@ -9,7 +9,9 @@ use veylo_player::bitstream::{self, av1, dovi_rpu, h264, h264_dpb, hevc, hevc_dp
 use veylo_player::demux;
 use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
-use veylo_player::swdec::{Av1Decoder, H264Decoder, HevcDecoder, Vp9Decoder};
+use veylo_player::swdec::{
+    Av1Decoder, H264Decoder, HevcDecoder, Mpeg2Decoder, Mpeg4Decoder, Vp8Decoder, Vp9Decoder,
+};
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -67,7 +69,11 @@ pub fn audio_any(data: &[u8]) {
             match d.next_packet() {
                 Ok(Some(p)) if p.kind == TrackKind::Audio && p.track_id == track.track_id => {
                     for frame in decoder.decode(&p).unwrap_or_default() {
-                        assert!(frame.samples.iter().all(|s| s.is_finite()), "{:?}", track.codec);
+                        assert!(
+                            frame.samples.iter().all(|s| s.is_finite()),
+                            "{:?}",
+                            track.codec
+                        );
                     }
                 }
                 Ok(Some(_)) => {}
@@ -183,6 +189,27 @@ pub fn vp9_pictures(data: &[u8]) {
         Some(Box::new(Vp9Decoder::new(track).ok()?))
     };
     pictures(VideoCodec::Vp9, told(data), open);
+}
+/// Through that of VP8.
+pub fn vp8_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Vp8Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Unknown("vp8".into()), told(data), open);
+}
+/// Through that of MPEG-2 and MPEG-1.
+pub fn mpeg2_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Mpeg2Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Unknown("mpeg2".into()), told(data), open);
+}
+/// Through that of MPEG-4.
+pub fn mpeg4_pictures(data: &[u8]) {
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Mpeg4Decoder::new(track).ok()?))
+    };
+    pictures(VideoCodec::Unknown("mpeg4".into()), told(data), open);
 }
 /// And through that of AV1.
 pub fn av1_pictures(data: &[u8]) {

@@ -4,8 +4,8 @@
 use std::ops::{Deref, Range};
 use std::sync::Arc;
 
+use super::super::boolean::Bools;
 use super::super::threads::Turn;
-use super::boolean::Bools;
 use super::odds::*;
 use super::scan::*;
 use super::tables::*;

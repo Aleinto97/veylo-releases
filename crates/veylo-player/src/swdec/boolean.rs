@@ -1,4 +1,5 @@
-//! The arithmetic decoder (9.2): one yes or no after the other, each with its own odds.
+//! The arithmetic decoder of VP8 (section 7) and VP9 (9.2): one yes or no after the other, each with
+//! its own odds.
 
 /// Reads the bits of one part of a picture. (Whoever reads many at once does so with a copy of his
 /// own: that way all of it stays in registers.)
@@ -13,15 +14,19 @@ pub(super) struct Bools<'a> {
     range: u32,
 }
 impl<'a> Bools<'a> {
-    /// `None` if there is nothing, or not what begins every part.
-    pub fn new(data: &'a [u8]) -> Option<Self> {
-        let mut it = Self {
+    /// (Whatever is there: behind the end there are zeros.)
+    pub fn of(data: &'a [u8]) -> Self {
+        Self {
             data,
             at: 0,
             value: 0,
             bits: 0,
             range: 255,
-        };
+        }
+    }
+    /// As VP9 has it: `None` if there is nothing, or not what begins every part.
+    pub fn new(data: &'a [u8]) -> Option<Self> {
+        let mut it = Self::of(data);
         (!data.is_empty() && !it.read(128)).then_some(it)
     }
     #[cold]

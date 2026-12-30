@@ -261,7 +261,7 @@ pub(super) static PARETO: [[u8; 8]; 128] =
 /// What samples between two others are made of, by sixteenths of the way: the usual filter, a smooth
 /// one, a sharp one and a straight line.
 #[rustfmt::skip]
-pub(super) static FILTERS: [[[i16; 8]; 16]; 4] = 
+pub(in super::super) static FILTERS: [[[i16; 8]; 16]; 4] = 
     [[[0, 0, 0, 128, 0, 0, 0, 0], [0, 1, -5, 126, 8, -3, 1, 0], [-1, 3, -10, 122, 18, -6, 2, 0],
     [-1, 4, -13, 118, 27, -9, 3, -1], [-1, 4, -16, 112, 37, -11, 4, -1], [-1, 5, -18, 105, 48,
     -14, 4, -1], [-1, 5, -19, 97, 58, -16, 5, -1], [-1, 6, -19, 88, 68, -18, 5, -1], [-1, 6, -19,

@@ -848,7 +848,7 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
                 .and_then(|e| parse_esds(e).ok())
                 .unwrap_or((0, Vec::new()));
             let name = match oti {
-                0x60..=0x65 => "mpeg2",
+                0x60..=0x65 | 0x6A => "mpeg2",
                 _ => "mpeg4",
             };
             (VideoCodec::Unknown(name.into()), dsi)

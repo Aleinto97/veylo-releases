@@ -292,6 +292,11 @@ impl I16x8 {
     pub fn sub_bytes_twice(sums: [Self; 2], v: [u8; 16], by: Times) -> [Self; 2] {
         imp::sub_bytes_twice(sums.map(|sum| sum.0), v, by.0).map(Self)
     }
+    /// The upper 16 bits of `BY` times each, which is below `2^16`, and an even one from `2^15` on.
+    #[inline(always)]
+    pub fn upper<const BY: i32>(self) -> Self {
+        Self(imp::upper::<BY>(self.0))
+    }
     /// Divided by `2^N` and rounded. (None of them is next to the largest number.)
     #[inline(always)]
     pub fn rounded_by<const N: i32>(self) -> Self {
@@ -379,6 +384,9 @@ impl U8x16 {
         sub_8,
         /// Half the sum of two with a sign, rounded down.
         half_sum,
+        /// The mean of two without one, rounded up, or down.
+        mean_8,
+        mean_down_8,
     }
     /// Bytes without a sign as such with one, by their distance from 128, and back.
     #[inline(always)]
@@ -540,6 +548,11 @@ impl I32x4 {
     pub fn narrow_rounded<const N: i32>(self, other: Self) -> I16x8 {
         I16x8(imp::narrow_rounded::<N>(self.0, other.0))
     }
+    /// Divided by `2^N`, which is `2^16` or more, and rounded down.
+    #[inline(always)]
+    pub fn narrow_down<const N: i32>(self, other: Self) -> I16x8 {
+        I16x8(imp::narrow_down::<N>(self.0, other.0))
+    }
     /// The first four of the next.
     #[inline(always)]
     pub fn few_within<const N: i32>(self, top: I16x8) -> I16x8 {
@@ -640,6 +653,11 @@ mod imp {
         add_products_low(sum: I16x8, a: Weighed, b: Weighed) -> I16x8 =
             vmlal_s8(sum, vget_low_s8(a), vget_low_s8(b));
         rounded_by<const N>(v: I16x8) -> I16x8 = vrshrq_n_s16::<N>(v);
+        // (It gives those of twice the product.)
+        upper<const BY>(v: I16x8) -> I16x8 = match BY % 2 {
+            0 => vqdmulhq_n_s16(v, (BY / 2) as i16),
+            _ => vshrq_n_s16::<1>(vqdmulhq_n_s16(v, BY as i16)),
+        };
         own_sums(line: &[u8; 16], by: [&[i8; 8]; 8]) -> I16x8 = {
             let places = places_half(line);
             let one = |i: usize| vmull_s8(vget_low_s8(places[i]), vld1_s8(by[i].as_ptr()));
@@ -772,6 +790,8 @@ mod imp {
         sub_8(a: U8x16, b: U8x16) -> U8x16 = vsubq_u8(a, b);
         half_sum(a: U8x16, b: U8x16) -> U8x16 =
             vreinterpretq_u8_s8(vhaddq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b)));
+        mean_8(a: U8x16, b: U8x16) -> U8x16 = vrhaddq_u8(a, b);
+        mean_down_8(a: U8x16, b: U8x16) -> U8x16 = vhaddq_u8(a, b);
         around_half(v: U8x16) -> U8x16 = veorq_u8(v, vdupq_n_u8(128));
         half_8(v: U8x16) -> U8x16 = vshrq_n_u8::<1>(v);
         down_signed<const N>(v: U8x16) -> U8x16 =
@@ -972,6 +992,11 @@ mod imp {
             let v = vqrshrun_high_n_s32::<N>(vqrshrun_n_s32::<N>(a), b);
             vreinterpretq_s16_u16(vminq_u16(v, vreinterpretq_u16_s16(top)))
         };
+        narrow_down<const N>(a: I32x4, b: I32x4) -> I16x8 = {
+            // (The upper halves of all, and what is left to go.)
+            let v = vuzp2q_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b));
+            vshlq_s16(v, vdupq_n_s16((16 - N) as i16))
+        };
         narrow_rounded<const N>(a: I32x4, b: I32x4) -> I16x8 =
             vqrshrn_high_n_s32::<N>(vqrshrn_n_s32::<N>(a), b);
         // (They are best kept in a table: a compiler that sees each to be sixteen times the same keeps
@@ -1083,6 +1108,11 @@ mod imp {
     }
     instructions! {
         tap(by: i8) -> Tap = _mm_set1_epi16(i16::from(by));
+        // (From `2^15` on it takes the number for one below zero, which is `2^16` less.)
+        upper<const BY>(v: I16x8) -> I16x8 = {
+            let upper = _mm_mulhi_epi16(v, _mm_set1_epi16(BY as i16));
+            if BY < 1 << 15 { upper } else { _mm_add_epi16(upper, v) }
+        };
         rounded_by<const N>(v: I16x8) -> I16x8 =
             _mm_srai_epi16::<N>(_mm_add_epi16(v, _mm_set1_epi16(1 << (N - 1))));
         weights(by: &[i8; 8]) -> __m128i = {
@@ -1210,11 +1240,13 @@ mod imp {
         sub_signed(a: U8x16, b: U8x16) -> U8x16 = _mm_subs_epi8(a, b);
         add_8(a: U8x16, b: U8x16) -> U8x16 = _mm_add_epi8(a, b);
         sub_8(a: U8x16, b: U8x16) -> U8x16 = _mm_sub_epi8(a, b);
-        half_sum(a: U8x16, b: U8x16) -> U8x16 = {
-            // (There is only the mean of bytes without a sign, rounded up.)
-            let (a, b) = (around_half(a), around_half(b));
+        half_sum(a: U8x16, b: U8x16) -> U8x16 =
+            around_half(mean_down_8(around_half(a), around_half(b)));
+        mean_8(a: U8x16, b: U8x16) -> U8x16 = _mm_avg_epu8(a, b);
+        mean_down_8(a: U8x16, b: U8x16) -> U8x16 = {
+            // (There is only the one rounded up.)
             let odd = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1));
-            around_half(_mm_sub_epi8(_mm_avg_epu8(a, b), odd))
+            _mm_sub_epi8(_mm_avg_epu8(a, b), odd)
         };
         around_half(v: U8x16) -> U8x16 = _mm_xor_si128(v, _mm_set1_epi8(-128));
         half_8(v: U8x16) -> U8x16 = _mm_and_si128(_mm_srli_epi16::<1>(v), _mm_set1_epi8(127));
@@ -1370,6 +1402,8 @@ mod imp {
             let v = narrow_rounded::<N>(a, b);
             _mm_min_epi16(_mm_max_epi16(v, _mm_setzero_si128()), top)
         };
+        narrow_down<const N>(a: I32x4, b: I32x4) -> I16x8 =
+            _mm_packs_epi32(_mm_srai_epi32::<N>(a), _mm_srai_epi32::<N>(b));
         narrow_rounded<const N>(a: I32x4, b: I32x4) -> I16x8 = {
             let [a, b] = [a, b].map(|v| _mm_add_epi32(v, _mm_set1_epi32(1 << (N - 1))));
             _mm_packs_epi32(_mm_srai_epi32::<N>(a), _mm_srai_epi32::<N>(b))
@@ -1456,6 +1490,10 @@ mod plain {
             }
         }
         sums
+    }
+    #[inline(always)]
+    pub(super) fn upper<const BY: i32>(v: I16x8) -> I16x8 {
+        v.map(|v| ((i32::from(v) * BY) >> 16) as i16)
     }
     #[inline(always)]
     pub(super) fn rounded_by<const N: i32>(v: I16x8) -> I16x8 {
@@ -1715,6 +1753,10 @@ mod plain {
         sub_8(a: U8x16, b: U8x16) -> U8x16 = each(a, b, u8::wrapping_sub);
         half_sum(a: U8x16, b: U8x16) -> U8x16 =
             signed(a, b, |a, b| ((i16::from(a) + i16::from(b)) >> 1) as i8);
+        mean_8(a: U8x16, b: U8x16) -> U8x16 =
+            each(a, b, |a, b| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8);
+        mean_down_8(a: U8x16, b: U8x16) -> U8x16 =
+            each(a, b, |a, b| ((u16::from(a) + u16::from(b)) >> 1) as u8);
         around_half(v: U8x16) -> U8x16 = v.map(|v| v ^ 128);
         half_8(v: U8x16) -> U8x16 = v.map(|v| v >> 1);
         any_8(v: U8x16) -> bool = v.iter().fold(0, |any, v| any | v) != 0;
@@ -1735,6 +1777,10 @@ mod plain {
     pub(super) fn narrow_within<const N: i32>(a: I32x4, b: I32x4, top: I16x8) -> I16x8 {
         min(max(narrow_rounded::<N>(a, b), [0; 8]), top)
     }
+    pub(super) fn narrow_down<const N: i32>(a: I32x4, b: I32x4) -> I16x8 {
+        narrow(a.map(|v| v >> N), b.map(|v| v >> N))
+    }
+    #[inline(always)]
     pub(super) fn narrow_rounded<const N: i32>(a: I32x4, b: I32x4) -> I16x8 {
         let [a, b] = [a, b].map(|v| v.map(|v| v.wrapping_add(1 << (N - 1)) >> N));
         narrow(a, b)
@@ -1847,6 +1893,8 @@ mod tests {
             one[a[0] as usize % 8] = b[0];
             assert_eq!(I16x8::of(one).any(), b[0] != 0);
             assert_eq!(va.up::<7>().get(), plain::up::<7>(a));
+            assert_eq!(va.upper::<20091>().get(), plain::upper::<20091>(a));
+            assert_eq!(va.upper::<35468>().get(), plain::upper::<35468>(a));
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
             assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
             assert_eq!(va.slide::<1>(vb).get(), plain::slide::<1>(a, b));
@@ -1915,6 +1963,10 @@ mod tests {
                 low.narrow_rounded::<14>(high).get(),
                 plain::narrow_rounded::<14>(quarter[0], quarter[1])
             );
+            assert_eq!(
+                low.narrow_down::<20>(high).get(),
+                plain::narrow_down::<20>(quarter[0], quarter[1])
+            );
             let top = [1 << (10 + round % 5); 8];
             assert_eq!(
                 low.few_within::<7>(I16x8::of(top)).get()[..4],
@@ -1958,7 +2010,7 @@ mod tests {
             }
             same! { apart max_8 min_8 above_8 unlike_8 add_most_8 up_to and_8 and_not }
             same! { mix_low_8 mix_high_8 }
-            same! { add_signed sub_signed add_8 sub_8 half_sum }
+            same! { add_signed sub_signed add_8 sub_8 half_sum mean_8 mean_down_8 }
             // (Six weights as the filters between samples have them.)
             let by = [[1, -7, 38, 38, -7, 1], [-1, 7, 26, 26, 7, -1]][usize::from(c[0] % 2)];
             let from = [a, b, c, b, a, c];

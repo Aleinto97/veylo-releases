@@ -702,6 +702,94 @@ impl<S: Sample, N> Frame<S, N> {
         self.copy(c, at, own.as_chunks_mut::<W>().0);
         own
     }
+    /// The same `many` lines of a picture, or of one of its fields, which has every other line from the
+    /// first one on (0) or from the second one (1), and whose lines are counted by themselves. In one
+    /// piece: made in `own` where an edge is near or they lie in more than one band. And how far it is from
+    /// one of them to the next.
+    #[inline(always)]
+    pub fn of_field<'a, const W: usize>(
+        &'a self,
+        field: Option<usize>,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> (&'a [S], usize) {
+        let whole = self.planes[c];
+        let (plane, from) = match field {
+            None => (whole, 0),
+            Some(first) => (
+                Plane {
+                    high: whole.high / 2,
+                    stride: whole.stride * 2,
+                    band: whole.band - 1,
+                    ..whole
+                },
+                first * whole.stride,
+            ),
+        };
+        let line = at.1 as usize & ((1 << plane.band) - 1);
+        let there = plane.inside::<W>(at, many);
+        match there.filter(|_| line + many <= 1 << plane.band) {
+            Some((x, y)) => {
+                let band = self.band(y >> plane.band);
+                (&band[c][line * plane.stride + from + x..], plane.stride)
+            }
+            None => (self.made_of_field::<W>((c, plane, from), at, many, own), W),
+        }
+    }
+    #[inline(never)]
+    fn made_of_field<'a, const W: usize>(
+        &self,
+        (c, plane, from): (usize, Plane, usize),
+        (x, y): (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+    ) -> &'a [S] {
+        let own = &mut own[..many * W];
+        let last = plane.high as i32 - 1;
+        let mut left = own.as_chunks_mut::<W>().0;
+        let mut y = y;
+        while !left.is_empty() {
+            if y < 0 || y > last {
+                // Beyond an edge it is one again and again: that of the whole picture, for its fields, too.
+                let all = self.planes[c].high;
+                let line = some_of(self.line(c, if y < 0 { 0 } else { all.max(1) - 1 }), x);
+                let here = if y < 0 {
+                    y.unsigned_abs() as usize
+                } else {
+                    many
+                };
+                let (now, rest) = left.split_at_mut(here.min(left.len()));
+                now.fill(line);
+                y += now.len() as i32;
+                left = rest;
+                continue;
+            }
+            let line = y as usize & ((1 << plane.band) - 1);
+            // As many as follow each other there.
+            let here = ((1 << plane.band) - line).min((last - y + 1) as usize);
+            let (now, rest) = left.split_at_mut(here.min(left.len()));
+            let band = y as usize >> plane.band;
+            y += now.len() as i32;
+            left = rest;
+            let lines = &self.band(band)[c][line * plane.stride + from..];
+            match usize::try_from(x).ok().filter(|x| x + W <= plane.wide) {
+                Some(x) => {
+                    let lines = Rows::<S, W>::new(&lines[x..], plane.stride, now.len());
+                    for (out, line) in now.iter_mut().zip(lines) {
+                        *out = *line;
+                    }
+                }
+                None => {
+                    for (out, line) in now.iter_mut().zip(lines.chunks(plane.stride)) {
+                        *out = some_of(&line[..plane.wide], x);
+                    }
+                }
+            }
+        }
+        own
+    }
 }
 impl Plane {
     /// The place, if so many lines from there on, `W` samples of each, lie in the picture.
@@ -795,6 +883,7 @@ mod tests {
             (50, 70, [1, 1], 0),
             (48, 33, [1, 0], 16),
             (41, 32, [0, 0], 7),
+            (48, 64, [1, 1], 16),
         ] {
             let shape = Shape {
                 wide,
@@ -841,6 +930,23 @@ mod tests {
                     frame.copy(c, (x, y), &mut copy);
                     let copy: Vec<_> = copy.iter().collect();
                     assert!(right(&copy), "{shape:?} {c}: {x}, {y}, copied");
+                    // The same in one piece, and the fields of it, where it has as many lines in both.
+                    let fields = if last[1] % 2 == 1 { 2 } else { 0 };
+                    for field in std::iter::once(None).chain((0..fields).map(Some)) {
+                        let (there, apart) = frame.of_field::<13>(field, c, (x, y), 9, &mut own);
+                        for (k, line) in there.chunks(apart).take(9).enumerate() {
+                            // (Beyond an edge both have the line of the whole picture.)
+                            let y = match field {
+                                None => y + k as i32,
+                                Some(first) => (y + k as i32) * 2 + first as i32,
+                            };
+                            let y = y.clamp(0, last[1]) as usize;
+                            let right = |i: usize| (x + i as i32).clamp(0, last[0]) as usize;
+                            let right = (0..13).all(|i| line[i] == value(c, right(i), y));
+                            assert!(right, "{shape:?} {c}: {x}, {y}, field {field:?}");
+                        }
+                        assert!(there.len() >= 8 * apart + 13);
+                    }
                 }
             }
         }

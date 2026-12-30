@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/insta
 ```
 
 * **What it installs:** self-contained bundle in `~/.local/lib/veylo`, CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
-* **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API. H.264, HEVC, VP9 and AV1 the GPU cannot decode are decoded by Veylo itself; another format it cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
+* **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API. MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), H.264, HEVC, VP8, VP9 and AV1 the GPU cannot decode are decoded by Veylo itself; another format it cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
 * **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop ~/.local/share/icons/hicolor/*/apps/veylo.*` (your library & settings stay in `~/.local/share/veylo-dx`).
 
 ### macOS (Apple Silicon — M1 or later)
@@ -110,7 +110,7 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | Path | What |
 | --- | --- |
 | `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
-| `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, our own decoders of H.264, HEVC, VP9 and AV1, the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
+| `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, our own decoders of MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), H.264, HEVC, VP8, VP9 and AV1, the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/lang/` | The macros that hold every line of the interface in English and Italian |

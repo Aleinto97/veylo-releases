@@ -24,6 +24,7 @@
 
 use crate::bitstream::h264::{ParsedNal, Sps, NAL_SPS};
 use crate::bitstream::TrackUnits;
+use crate::swdec::{mpeg2, mpeg4};
 use crate::{PixelFormat, VideoCodec, VideoFrame, VideoTrackInfo};
 
 /// Spatial deinterlacing mode.
@@ -42,23 +43,50 @@ pub enum DeinterlaceMode {
     Auto,
 }
 
+/// Whether a stream of `codec` says that it may hold fields.
+pub fn tells_fields(codec: &VideoCodec) -> bool {
+    *codec == VideoCodec::H264 || mpeg_headers(codec).is_some()
+}
+/// Reads it out of the headers in a piece of a stream, if they are there.
+type HasFields = fn(&[u8]) -> Option<bool>;
+/// The one for `codec`, where it is one of MPEG's first formats.
+fn mpeg_headers(codec: &VideoCodec) -> Option<HasFields> {
+    if mpeg2::is_mpeg2(codec) {
+        return Some(mpeg2::has_fields);
+    }
+    mpeg4::is_mpeg4(codec).then_some(mpeg4::has_fields)
+}
+
 /// The field order of an interlaced `track`, when its codec configuration
 /// says it is interlaced: H.264 with `frame_mbs_only_flag` = 0 (field or
-/// MBAFF coding). The bitstream carries no field order outside picture
-/// timing SEI, so top field first, the broadcast HD default, is assumed.
-/// `None` for progressive streams and whatever cannot be told.
+/// MBAFF coding), MPEG-2 with `progressive_sequence` = 0, MPEG-4 with
+/// `interlaced` = 1. H.264 carries no field order outside picture timing SEI,
+/// so top field first, the broadcast HD default, is assumed. `None` for
+/// progressive streams and whatever cannot be told.
 pub fn interlace_hint(track: &VideoTrackInfo) -> Option<FieldOrder> {
-    if track.codec != VideoCodec::H264 || track.extra_data.is_empty() {
+    if !tells_fields(&track.codec) || track.extra_data.is_empty() {
         return None;
+    }
+    if let Some(has_fields) = mpeg_headers(&track.codec) {
+        let fields = has_fields(&track.extra_data) == Some(true);
+        return fields.then_some(FieldOrder::TopFieldFirst);
     }
     let units = TrackUnits::of(track).ok()?;
     let interlaced = units.nals.iter().any(|nal| codes_fields(nal) == Some(true));
     interlaced.then_some(FieldOrder::TopFieldFirst)
 }
 
-/// [`interlace_hint`] from an Annex-B H.264 access unit, for streams without
-/// a configuration record (MPEG-TS). `None`: it carries no SPS.
-pub fn interlace_hint_in_band(access_unit: &[u8]) -> Option<Option<FieldOrder>> {
+/// [`interlace_hint`] from an access unit of such a stream, for those without
+/// a configuration record (MPEG-TS). `None`: it has no SPS, nor what MPEG-2
+/// and MPEG-4 have for one.
+pub fn interlace_hint_in_band(
+    codec: &VideoCodec,
+    access_unit: &[u8],
+) -> Option<Option<FieldOrder>> {
+    if let Some(has_fields) = mpeg_headers(codec) {
+        let fields = has_fields(access_unit)?;
+        return Some(fields.then_some(FieldOrder::TopFieldFirst));
+    }
     let mut hint = None;
     crate::bitstream::for_each_annexb_nal(access_unit, |nal| {
         if hint.is_none() && nal.first().is_some_and(|b| b & 0x1f == 7) {
@@ -794,9 +822,47 @@ pub(crate) mod tests {
             let mut unit = vec![0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1];
             unit.extend_from_slice(&record[8..15]);
             unit.extend_from_slice(&[0, 0, 1, 0x65, 0x88]);
-            assert_eq!(interlace_hint_in_band(&unit), Some(want));
+            assert_eq!(interlace_hint_in_band(&track.codec, &unit), Some(want));
         }
-        assert_eq!(interlace_hint_in_band(&[0, 0, 0, 1, 0x65, 0x88]), None);
+        let none = interlace_hint_in_band(&track.codec, &[0, 0, 0, 1, 0x65, 0x88]);
+        assert_eq!(none, None);
+        // MPEG-2: a sequence header and its extension, whose 13th bit says it.
+        let mpeg2 = VideoCodec::Unknown("mpeg2".into());
+        for (bit, want) in [(8, None), (0, Some(FieldOrder::TopFieldFirst))] {
+            let mut unit = vec![0, 0, 1, 0xB3, 45, 2, 0x40, 0x33, 0xFF, 0xFF, 0xE0, 0x18];
+            unit.extend([0, 0, 1, 0xB5, 0x14, 0x82 | bit, 0, 1, 0, 0]);
+            assert_eq!(interlace_hint_in_band(&mpeg2, &unit), Some(want));
+            track.codec = mpeg2.clone();
+            track.extra_data = unit;
+            assert_eq!(interlace_hint(&track), want);
+        }
+        assert_eq!(
+            interlace_hint_in_band(&mpeg2, &[0, 0, 1, 1, 0x0B, 0xFC]),
+            None
+        );
+        // MPEG-4: its layer header, after how large its pictures are.
+        track.codec = VideoCodec::Unknown("mpeg4".into());
+        for (bit, want) in [(0, None), (0x40, Some(FieldOrder::TopFieldFirst))] {
+            let unit = vec![
+                0,
+                0,
+                1,
+                0x20,
+                0,
+                4,
+                0x40,
+                0,
+                0xA8,
+                0x9C,
+                0x21,
+                0x50,
+                0xA3 | bit,
+                0,
+            ];
+            assert_eq!(interlace_hint_in_band(&track.codec, &unit), Some(want));
+            track.extra_data = unit;
+            assert_eq!(interlace_hint(&track), want);
+        }
         track.codec = VideoCodec::Hevc;
         assert_eq!(interlace_hint(&track), None);
     }

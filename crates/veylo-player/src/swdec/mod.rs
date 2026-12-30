@@ -2,12 +2,13 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! H.264 ([`h264`]), HEVC ([`hevc`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are
-//! decoded by our own code, on every system. H.264 of a kind no film has
-//! (4:2:2, 4:4:4, slice groups) and the old codecs go to libavcodec, a system
-//! library opened with `libloading` at run time, so the build needs no C
-//! headers and the binary does not link it. Where it is not installed those
-//! are not decoded ([`decodes_all`]).
+//! MPEG-1 and MPEG-2 ([`mpeg2`]), MPEG-4 ([`mpeg4`]), H.264 ([`h264`]), HEVC
+//! ([`hevc`]), VP8 ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are decoded by
+//! our own code, on every system. H.264 of a kind no film has (4:2:2, 4:4:4,
+//! slice groups) and VC-1 go to libavcodec, a system library opened with
+//! `libloading` at run time, so the build needs no C headers and the binary
+//! does not link it. Where it is not installed those are not decoded
+//! ([`decodes_all`]).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -17,17 +18,27 @@
 
 pub(crate) mod av1;
 mod bands;
+mod between;
+mod boolean;
+#[cfg(test)]
+mod clips;
+mod codes;
+mod cosine;
 mod grain;
 pub(crate) mod h264;
+mod halves;
 pub(crate) mod hevc;
 mod kit;
 mod lanes;
 mod libavcodec;
+pub(crate) mod mpeg2;
+pub(crate) mod mpeg4;
 mod noise;
 mod reel;
 mod rows;
 mod smooth;
 mod threads;
+pub(crate) mod vp8;
 pub(crate) mod vp9;
 
 use libloading::Library;
@@ -42,6 +53,9 @@ pub use av1::Av1Decoder;
 pub use h264::H264Decoder;
 pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
+pub use mpeg2::Mpeg2Decoder;
+pub use mpeg4::Mpeg4Decoder;
+pub use vp8::Vp8Decoder;
 pub use vp9::Vp9Decoder;
 
 /// Create a software decoder for `track`.
@@ -56,6 +70,9 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::Hevc => &[open_hevc],
         VideoCodec::Vp9 => &[open_vp9],
         VideoCodec::Av1 => &[open_av1],
+        VideoCodec::Unknown(_) if vp8::is_vp8(&track.codec) => &[open_vp8],
+        VideoCodec::Unknown(_) if mpeg2::is_mpeg2(&track.codec) => &[open_mpeg2],
+        VideoCodec::Unknown(_) if mpeg4::is_mpeg4(&track.codec) => &[open_mpeg4],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
@@ -78,11 +95,14 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
 }
 
 /// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
-/// here: only libavcodec has them, and some systems leave out a few.
+/// here: VP8, MPEG-2 and MPEG-4 by ours, wherever that is, VC-1 by
+/// libavcodec, which some systems leave out.
 pub fn decodes_all(names: &[&str]) -> bool {
-    names
-        .iter()
-        .all(|id| libavcodec::supports(&VideoCodec::Unknown((*id).into())))
+    names.iter().all(|id| {
+        let codec = VideoCodec::Unknown((*id).into());
+        let ours = [vp8::is_vp8, mpeg2::is_mpeg2, mpeg4::is_mpeg4];
+        ours.iter().any(|is| is(&codec)) || libavcodec::supports(&codec)
+    })
 }
 
 type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
@@ -118,6 +138,18 @@ fn open_hevc(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_vp9(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Vp9Decoder::new(track)?))
+}
+
+fn open_vp8(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Vp8Decoder::new(track)?))
+}
+
+fn open_mpeg2(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Mpeg2Decoder::new(track)?))
+}
+
+fn open_mpeg4(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Mpeg4Decoder::new(track)?))
 }
 
 fn open_av1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
@@ -2725,7 +2757,7 @@ mod tests {
     /// else: 16:9 on 720x576 must not come out thin.
     #[test]
     fn the_shape_of_mpeg2_pictures_comes_with_them() {
-        if !lavc(VideoCodec::Unknown("mpeg2".into()), "mpeg2video") {
+        if !live("MPEG-2", true, "mpeg2video") {
             return;
         }
         let mut files = TempFiles(Vec::new());
@@ -2996,26 +3028,20 @@ mod tests {
             "ts",
             &["-bf", "0"],
             "mpeg2",
-            "sw-mpeg2 (libavcodec)",
+            "sw-mpeg2 (veylo)",
         );
         encode_and_decode_legacy(
             "mpeg2video",
             "mkv",
             &["-bf", "0"],
             "mpeg2",
-            "sw-mpeg2 (libavcodec)",
+            "sw-mpeg2 (veylo)",
         );
     }
 
     #[test]
     fn live_legacy_mpeg4_mp4() {
-        encode_and_decode_legacy(
-            "mpeg4",
-            "mp4",
-            &["-bf", "0"],
-            "mpeg4",
-            "sw-mpeg4 (libavcodec)",
-        );
+        encode_and_decode_legacy("mpeg4", "mp4", &["-bf", "0"], "mpeg4", "sw-mpeg4 (veylo)");
     }
 
     #[test]
@@ -3025,7 +3051,7 @@ mod tests {
             "webm",
             &["-b:v", "200k", "-deadline", "realtime"],
             "vp8",
-            "sw-vp8 (libavcodec)",
+            "sw-vp8 (veylo)",
         );
     }
 
