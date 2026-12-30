@@ -1,7 +1,7 @@
 //! Titles from a backup or another service, added to what this device already has.
 use crate::db;
+use crate::store::{Change, Store, Video};
 use anyhow::{ensure, Result};
-use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 const MAX_TITLES: usize = 20_000;
@@ -13,11 +13,11 @@ const MAX_VIDEOS: usize = 5_000;
 /// film stays, and so do a known title's name and add-on. It keeps the times it brings, except
 /// that a title removed here since then is dated just after the removal, or the removal would win
 /// again on the next sync. Answers how many titles changed something.
-pub(crate) fn import_history(db: &mut Connection, req: &Value) -> Result<Value> {
+pub(crate) fn import_history(db: &mut Store, req: &Value) -> Result<Value> {
     let fallback = crate::addon::normalize(crate::text(req, "addon_url")?, true)?;
     let items = req["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     ensure!(items.len() <= MAX_TITLES, "Too many titles in one import");
-    let tx = db.transaction()?;
+    let mut tx = db.change();
     let mut imported = 0;
     for item in items {
         let id = item["id"].as_str().unwrap_or_default();
@@ -25,7 +25,7 @@ pub(crate) fn import_history(db: &mut Connection, req: &Value) -> Result<Value> 
         if id.is_empty() || id.len() > 2048 || kind.is_empty() || kind.len() > 64 {
             continue;
         }
-        if import_title(&tx, kind, id, &fallback, item)? {
+        if import_title(&mut tx, kind, id, &fallback, item)? {
             imported += 1;
         }
     }
@@ -34,7 +34,7 @@ pub(crate) fn import_history(db: &mut Connection, req: &Value) -> Result<Value> 
 }
 
 fn import_title(
-    tx: &Connection,
+    tx: &mut Change,
     kind: &str,
     id: &str,
     fallback: &str,
@@ -65,17 +65,11 @@ fn import_title(
     }
 
     // The title as this device knows it, from whichever add-on; a backup names no add-on.
-    let addon: String = tx
-        .query_row(
-            "SELECT addon_url FROM media WHERE type=?1 AND raw_id=?2
-             ORDER BY (saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0) DESC,updated DESC LIMIT 1",
-            params![kind, id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or_else(|| fallback.to_owned());
+    let known = db::titles_of(tx.tables(), kind, id);
+    let known = known.max_by_key(|(_, title)| (title.is_yours(), title.updated));
+    let addon = known.map_or(fallback, |(_, title)| &title.addon).to_owned();
     let key = db::identity(kind, id, &addon);
-    let known = db::media_item(tx, &key)?;
+    let known = db::media_item(tx, &key);
     let mut meta = serde_json::Map::new();
     for (field, value) in [("name", &item["name"]), ("releaseInfo", &item["year"])] {
         let has = known
@@ -89,10 +83,10 @@ fn import_title(
     }
 
     let now = db::now();
-    let (history, times) = db::title_times(tx, &key)?;
+    let (history, times) = db::title_times(tx.tables(), &key);
     // Later than a deletion or clearing here, so that this device's other half (the account)
     // takes the title back too.
-    let removed = db::deleted_at(tx, &key)?.unwrap_or(0);
+    let removed = tx.tables().forgotten.get(&key).copied().unwrap_or(0);
     let stamp = |v: &Value, floor: i64| {
         v["updated"]
             .as_i64()
@@ -106,26 +100,19 @@ fn import_title(
     for v in videos {
         let video = v["id"].as_str().unwrap_or_default();
         // What is here, with the times of its mark and of the place in it.
-        type Local = (i64, i64, i64, bool, i64, i64);
-        let local: Option<Local> = tx
-            .prepare_cached(
-                "SELECT position_ms,duration_ms,watched_ms,watched,COALESCE(mark_at,updated),COALESCE(place_at,updated)
-                 FROM playback WHERE media_key=?1 AND video_id=?2",
-            )?
-            .query_row(params![key, video], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-            })
-            .optional()?;
+        let local = tx.tables().video(&key, video).cloned();
         let theirs = (
             number(v, "position_ms"),
             number(v, "duration_ms"),
             number(v, "watched_ms"),
             v["watched"] == true,
         );
-        let (merged, floor, marked, moved) = match local {
+        let (merged, floor, marked, moved) = match &local {
             None => (theirs, removed, theirs.3, theirs.0 > 0 || theirs.2 > 0),
-            Some((p, d, m, w, mark_at, place_at)) => {
-                let at = place_at;
+            Some(here) => {
+                let (p, d) = (here.position, here.duration);
+                let (m, w) = (here.watched_ms, here.watched);
+                let at = here.place_time();
                 let newer = v["updated"].as_i64().is_some_and(|t| t > at) || (p == 0 && m == 0);
                 let (p2, d2) = if newer && theirs.0 > 0 {
                     (theirs.0, theirs.1)
@@ -136,7 +123,7 @@ fn import_title(
                 if merged == (p, d, m, w) {
                     continue;
                 }
-                let floor = removed.max(mark_at).max(place_at);
+                let floor = removed.max(here.mark_time()).max(at);
                 (
                     merged,
                     floor,
@@ -146,26 +133,31 @@ fn import_title(
             }
         };
         // Only the half that the import changed takes its time (see `ADDED_COLUMNS` in db.rs).
-        tx.execute(
-            "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,watched,updated,mark_at,place_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN ?7 ELSE 0 END,CASE WHEN ?9 THEN ?7 ELSE 0 END)
-             ON CONFLICT(media_key,video_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=excluded.duration_ms,
-               watched_ms=excluded.watched_ms,watched=excluded.watched,updated=excluded.updated,
-               mark_at=CASE WHEN ?8 THEN ?7 ELSE COALESCE(playback.mark_at,playback.updated) END,
-               place_at=CASE WHEN ?9 THEN ?7 ELSE COALESCE(playback.place_at,playback.updated) END",
-            params![key, video, merged.0, merged.1, merged.2, merged.3, stamp(v, floor), marked, moved],
-        )?;
+        let at = stamp(v, floor);
+        let time = |changed: bool, was: fn(&Video) -> i64| match changed {
+            true => Some(at),
+            false => Some(local.as_ref().map_or(0, was)),
+        };
+        let new = Video {
+            position: merged.0,
+            duration: merged.1,
+            watched_ms: merged.2,
+            watched: merged.3,
+            updated: at,
+            mark_at: time(marked, Video::mark_time),
+            place_at: time(moved, Video::place_time),
+        };
+        tx.put_video(&key, video, new);
         wrote = true;
     }
 
     if title_marks {
-        let before = db::media_item(tx, &key)?.filter(|_| history);
+        let was = tx.tables().titles.get(&key).cloned().filter(|_| history);
+        let was = was.unwrap_or_default();
         // An older copy fills in what is missing; only a newer one moves where you are.
         let newer = item["updated"].as_i64().is_some_and(|t| t > times.place);
-        let (was_saved, was_watched, was_liked, was_position, was_measured) =
-            before.as_ref().map_or((false, false, 0, 0, 0), |m| {
-                (m.saved, m.watched, m.liked, m.position, m.watched_ms)
-            });
+        let (was_saved, was_watched, was_liked) = (was.saved, was.watched, was.liked);
+        let (was_position, was_measured) = (was.position, was.watched_ms);
         let moves = position > 0 && (was_position == 0 || newer) && position != was_position;
         let next_liked = if was_liked == 0 { liked } else { was_liked };
         let next = (
@@ -178,18 +170,25 @@ fn import_title(
         if moves || marks || next.3 != was_measured {
             let floor = removed.max(times.marks).max(times.place);
             let at = stamp(item, floor);
-            db::settle_times(tx, &key)?;
-            tx.execute(
-                "UPDATE media SET saved=?2,watched=?3,liked=?4,watched_ms=?5,updated=?6,
-                   marks_at=CASE WHEN ?7 THEN ?6 ELSE marks_at END,place_at=CASE WHEN ?8 THEN ?6 ELSE place_at END,
-                   watched_at=CASE WHEN ?3 AND watched=0 THEN ?6 ELSE watched_at END WHERE key=?1",
-                params![key, next.0, next.1, next.2, next.3, at, marks, moves || next.3 != was_measured],
-            )?;
-            if moves {
-                tx.execute(
-                    "UPDATE media SET position_ms=?2,duration_ms=?3,video_id=COALESCE(?4,video_id) WHERE key=?1",
-                    params![key, position, duration, item["video_id"].as_str()],
-                )?;
+            db::settle_times(tx, &key);
+            if let Some(title) = tx.title(&key) {
+                if next.1 && !title.watched {
+                    title.watched_at = Some(at);
+                }
+                (title.saved, title.watched, title.liked, title.watched_ms) = next;
+                title.updated = at;
+                if marks {
+                    title.marks_at = Some(at);
+                }
+                if moves || next.3 != was_measured {
+                    title.place_at = Some(at);
+                }
+                if moves {
+                    (title.position, title.duration) = (position, duration);
+                    if let Some(video) = item["video_id"].as_str() {
+                        title.video = Some(video.to_owned());
+                    }
+                }
             }
             wrote = true;
         }

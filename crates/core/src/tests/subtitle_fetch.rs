@@ -1,5 +1,4 @@
-mod common;
-use common::Data;
+use super::Data;
 use serde_json::json;
 use std::{
     io::{Read, Write},

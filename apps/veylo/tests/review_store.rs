@@ -3,11 +3,9 @@
 //!
 //! It is what the app makes on a first launch (the public Cinemeta and Kitsu catalogues the core
 //! installs by default) plus one saved film, so the Library tab has a poster to open. Nothing
-//! private: no add-on of anyone's, no keys, no history, no account. Because it is committed, every
-//! later version of the core has to open (migrate) it, as it has to open a real user's older store.
-//! To make it again (after a deliberate store format break), through the same core the app uses:
-//!
-//!   VEYLO_SEED_OUT=<empty folder> cargo test --test review_store -- --ignored write_review_store
+//! private: no add-on of anyone's, no keys, no history, no account. It was written by a version that
+//! kept its store with SQLite, and stays so: every later version has to take it over, as it has to
+//! take over a real user's older store.
 use rustmedia_core::Core;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -66,7 +64,7 @@ fn seed_store_holds_the_defaults_and_one_saved_film() {
     for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         assert!(
-            name.starts_with("core.sqlite3") || entry.path().is_dir(),
+            name.starts_with("core.") || entry.path().is_dir(),
             "unexpected file {name}"
         );
     }
@@ -82,7 +80,7 @@ fn committed_seed_store_opens_and_holds_one_saved_film() {
     {
         std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
     }
-    // Opening migrates it to the current format, as a launch would.
+    // Opening takes it over into the store of today, as a launch would.
     let core = Core::open(dir.path()).expect("the committed seed store opens");
     let library = run(core.execute(json!({"op": "library"}))).unwrap();
     let items = library["items"].as_array().expect("library items");
@@ -111,21 +109,4 @@ fn addons_urls(v: &Value) -> Vec<String> {
         .collect();
     assert!(!urls.is_empty(), "no add-on URLs found in {v}");
     urls
-}
-
-#[test]
-#[ignore = "writes a new seed store into VEYLO_SEED_OUT (to refresh tests/fixtures/review-store)"]
-fn write_review_store() {
-    let out = std::env::var_os("VEYLO_SEED_OUT").expect("VEYLO_SEED_OUT: an empty folder");
-    let out = Path::new(&out);
-    std::fs::create_dir_all(out).unwrap();
-    assert!(
-        std::fs::read_dir(out).unwrap().next().is_none(),
-        "{} is not empty: the seed is only written into a new folder",
-        out.display()
-    );
-    let core = seed(out);
-    // Fold the write-ahead log into the database so a plain copy of the folder is complete.
-    drop(core);
-    println!("seed store written to {}", out.display());
 }

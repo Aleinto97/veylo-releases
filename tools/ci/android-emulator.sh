@@ -274,13 +274,16 @@ if [ -n "$previous" ]; then
     adb shell "run-as $pkg sh -c 'echo ci-update-marker > files/ci-update-marker'" \
         || fail "could not write a marker into the previous build's data"
     r=$(adb shell run-as "$pkg" ls files 2>&1 | tr -d '\r' || true)
-    has core.sqlite3 "$r" || fail "the previous build created no files/core.sqlite3 (files: $r)"
+    # (0.35 and before kept their store with SQLite; the new build makes its own of that.)
+    has core.store "$r" || has core.sqlite3 "$r" || fail "the previous build created no store (files: $r)"
+    store=core.store; has core.store "$r" || store=core.sqlite3
     adb shell am force-stop "$pkg"
     r=$(adb install -r "$apk" 2>&1 || true)
     has Success "$r" || fail "adb install -r of the new APK over the previous one failed: $r"
     r=$(adb shell run-as "$pkg" cat files/ci-update-marker 2>&1 || true)
     has ci-update-marker "$r" || fail "the app's data did not survive the update"
-    adb shell run-as "$pkg" ls files/core.sqlite3 >/dev/null || fail "the store did not survive the update"
+    r=$(adb shell run-as "$pkg" ls "files/$store" 2>&1 | tr -d '\r' || true)
+    [ "$r" = "files/$store" ] || fail "the store did not survive the update: $r"
     echo "UPDATE test passed: installed over the previous build, data kept"
 else
     r=$(adb install "$apk" 2>&1 || true); has Success "$r" || fail "the test APK did not install: $r"
@@ -290,6 +293,8 @@ adb logcat -c || true
 start_app
 sleep 30
 check_running "launch"
+r=$(adb shell run-as "$pkg" ls files 2>&1 | tr -d '\r' || true)
+has core.store "$r" || fail "this build made no store (files: $r)"
 screenshot "android-$profile"
 if [ "$profile" = tv ]; then
     for k in 22 22 20 21; do adb shell input keyevent "$k"; sleep 1; done   # right right down left

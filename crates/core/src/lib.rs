@@ -2,15 +2,20 @@
 //! Stream objects are returned verbatim and cached only in volatile memory.
 mod addon;
 mod db;
+mod fields;
+mod files;
 mod history_import;
 mod recommendations;
+mod store;
 mod subtitle;
 mod subtitle_cache;
+mod takeover;
+#[cfg(test)]
+mod tests;
 
 use addon::Addon;
 pub use addon::{is_loopback, normalize as normalize_link};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::{
     borrow::Cow,
@@ -22,6 +27,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use store::{Change, Installed, Snapshot, Store, Tables, Video};
 use tokio::{
     sync::{OnceCell, Semaphore},
     task::JoinSet,
@@ -57,6 +63,13 @@ const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3);
 
 /// Why an add-on that has to be configured first is not installed from its plain link.
+/// What the fuzz targets reach (`fuzz/`).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzed {
+    pub use crate::store::fuzzed as store;
+    pub use crate::takeover::fuzzed as old_store;
+}
 pub const NEEDS_SETUP: &str = "Addon must be configured first";
 
 /// The subtitles of a list at addresses that whoever wrote it may name: an add-on in the internet
@@ -116,7 +129,7 @@ pub struct Core {
     inner: Arc<Inner>,
 }
 struct Inner {
-    db: Mutex<rusqlite::Connection>,
+    db: Mutex<Store>,
     client: reqwest::Client,
     stream_turns: Semaphore,
     interactive: Semaphore,
@@ -149,9 +162,9 @@ impl Core {
             }),
         })
     }
-    fn with_db<T>(&self, f: impl FnOnce(&mut rusqlite::Connection) -> Result<T>) -> Result<T> {
-        // A panic in one request must not brick storage for the rest of the process: every
-        // statement group runs in its own transaction, so the connection itself stays consistent.
+    fn with_db<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        // A panic in one request must not brick storage for the rest of the process: what a change
+        // had done so far is taken back as it goes, so the store itself stays consistent.
         let mut db = self.inner.db.lock().unwrap_or_else(|p| p.into_inner());
         f(&mut db)
     }
@@ -163,7 +176,8 @@ impl Core {
         between: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.with_db(|db| {
-            *db = rusqlite::Connection::open_in_memory()?;
+            // (The files are let go of; what stands here meanwhile takes nothing.)
+            *db = Store::in_memory(|_| Ok(()))?;
             let moved = between();
             // Whether they moved or not, there is a store to go on with.
             *db = db::open(data_dir.as_ref())?;
@@ -174,12 +188,12 @@ impl Core {
             moved
         })
     }
-    /// Storage work from async code: SQLite (and waiting for its lock behind a long transaction)
-    /// runs on the blocking pool, never on an async worker, which on a 2-core TV would stall
-    /// every other request and the media relay with it.
+    /// Storage work from async code: it (and waiting for its lock behind a long change) runs on
+    /// the blocking pool, never on an async worker, which on a 2-core TV would stall every other
+    /// request and the media relay with it.
     async fn db<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&Core, &mut rusqlite::Connection) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&Core, &mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let core = self.clone();
         blocking(move || core.with_db(|db| f(&core, db))).await
@@ -232,16 +246,26 @@ impl Core {
             .context("Expected manifest.json URL")?
             .to_owned();
         self.with_db(|db| {
-            let mut removed = 0;
-            for resource in ["catalog", "meta", "stream", "subtitles"] {
-                let start = format!("{prefix}{resource}/");
-                removed += db.execute(
-                    "DELETE FROM cache WHERE substr(key,1,length(?1))=?1
-                     AND (CASE WHEN ?2='' THEN instr(key,'?')=0 ELSE substr(key,-length(?2))=?2 END)",
-                    params![start, query],
-                )?;
+            let of_addon = |key: &str| {
+                let resource = key
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.split_once('/'));
+                let known = ["catalog", "meta", "stream", "subtitles"];
+                let resource = resource.is_some_and(|(resource, _)| known.contains(&resource));
+                resource
+                    && match query.is_empty() {
+                        true => !key.contains('?'),
+                        false => key.ends_with(&query),
+                    }
+            };
+            let answers = db.tables().answers.keys();
+            let gone: Vec<String> = answers.filter(|key| of_addon(key)).cloned().collect();
+            let mut change = db.change();
+            for key in &gone {
+                change.remove_answer(key);
             }
-            Ok(removed)
+            change.commit()?;
+            Ok(gone.len())
         })
     }
     /// Whether this is the metadata add-on that earlier versions of the app ran inside themselves,
@@ -357,11 +381,21 @@ impl Core {
         );
         let (stored_url, stored_manifest) = (url.clone(), manifest.to_string());
         self.db(move |core, db| {
-            db.execute(
-                "INSERT INTO addons(url,manifest,allow_http,generation) VALUES(?1,?2,?3,lower(hex(randomblob(16))))
-                 ON CONFLICT(url) DO UPDATE SET manifest=excluded.manifest,allow_http=excluded.allow_http,generation=excluded.generation",
-                params![stored_url,stored_manifest,allow_http],
-            )?;
+            let addons = &db.tables().addons;
+            // (One that is installed again keeps its place among them.)
+            let last = addons.values().map(|addon| addon.order).max().unwrap_or(0);
+            let order = addons
+                .get(&stored_url)
+                .map_or(last + 1, |addon| addon.order);
+            let mut change = db.change();
+            let addon = Installed {
+                manifest: stored_manifest,
+                allow_http,
+                generation: db::generation(),
+                order,
+            };
+            change.put_addon(&stored_url, addon);
+            change.commit()?;
             core.addons_changed();
             Ok(())
         })
@@ -410,7 +444,9 @@ impl Core {
             "remove_addon" => {
                 let url = addon::normalize(text(&request, "url")?, true)?;
                 let removed = self.with_db(|db| {
-                    let removed = db.execute("DELETE FROM addons WHERE url=?1", [&url])? > 0;
+                    let mut change = db.change();
+                    let removed = change.remove_addon(&url);
+                    change.commit()?;
                     self.addons_changed();
                     Ok(removed)
                 })?;
@@ -432,7 +468,11 @@ impl Core {
                 let addon = addon::normalize(text(&request, "addon_url")?, true)?;
                 let kind = request["type"].as_str().unwrap_or("movie").to_owned();
                 let body = json!({"metas": request["metas"].clone()});
-                self.with_db(|db| db::cache_metas(db, &body, &kind, &addon))?;
+                self.with_db(|db| {
+                    let mut change = db.change();
+                    db::cache_metas(&mut change, &body, &kind, &addon)?;
+                    change.commit()
+                })?;
                 Ok(json!({"indexed": body["metas"].as_array().map_or(0, Vec::len)}))
             }
             "clear_subtitle_cache" => {
@@ -441,7 +481,7 @@ impl Core {
             }
             "library" => {
                 let items = self
-                    .with_db(|db| db::library(db))?
+                    .with_db(|db| Ok(db::library(db)))?
                     .into_iter()
                     .map(db::Media::into_value)
                     .collect::<Vec<_>>();
@@ -456,19 +496,19 @@ impl Core {
                 let id = text(&request, "id")?;
                 let addon = addon::normalize(text(&request, "addon_url")?, true)?;
                 let key = db::identity(kind, id, &addon);
-                let item = self.with_db(|db| db::media_item(db, &key))?;
+                let item = self.with_db(|db| Ok(db::media_item(db, &key)))?;
                 Ok(json!({ "item": item.map(|m| m.value()) }))
             }
             "history" => self.history(&request),
             "set_library" | "progress" | "mark_watched" | "mark_videos" | "feedback" | "leave"
             | "forget" => self.mutate(&request),
             // Sync between a person's devices (the app's account): what changed here, and another's changes.
-            "sync_changes" => self.with_db(|db| db::sync_changes(db, &request)),
+            "sync_changes" => self.with_db(|db| Ok(db::sync_changes(db, &request))),
             "sync_apply" => self.with_db(|db| db::sync_apply(db, &request)),
             // A backup of your history, or another service's export: it only adds.
             "import_history" => self.with_db(|db| history_import::import_history(db, &request)),
             "recommendations" => Ok(recommendations::recommend(
-                &self.with_db(|db| db::personal_media(db))?,
+                &self.with_db(|db| Ok(db::personal_media(db)))?,
                 limit(&request)?,
                 request["exclude_liked"].as_bool().unwrap_or(false),
             )),
@@ -478,7 +518,7 @@ impl Core {
                 let id = text(&request, "id")?;
                 let addon = addon::normalize(text(&request, "addon_url")?, true)?;
                 let key = db::identity(kind, id, &addon);
-                let found = self.with_db(|db| db::franchise(db, &key))?;
+                let found = self.with_db(|db| Ok(db::franchise(db, &key)))?;
                 let (name, titles) = found.unwrap_or_default();
                 let metas: Vec<Value> = titles.into_iter().map(db::Media::into_value).collect();
                 Ok(json!({"name":name,"metas":metas}))
@@ -495,10 +535,19 @@ impl Core {
         let (url, stored, generation) = (a.url.clone(), manifest.to_string(), a.generation.clone());
         let updated = self
             .db(move |core, db| {
-                let updated = db.execute(
-                    "UPDATE addons SET manifest=?2,generation=lower(hex(randomblob(16))) WHERE url=?1 AND generation=?3",
-                    params![url, stored, generation],
-                )? > 0;
+                let installed = db.tables().addons.get(&url).cloned();
+                let same = installed.filter(|addon| addon.generation == generation);
+                let updated = same.is_some();
+                if let Some(addon) = same {
+                    let mut change = db.change();
+                    let addon = Installed {
+                        manifest: stored,
+                        generation: db::generation(),
+                        ..addon
+                    };
+                    change.put_addon(&url, addon);
+                    change.commit()?;
+                }
                 core.addons_changed();
                 Ok(updated)
             })
@@ -606,7 +655,7 @@ impl Core {
     ) -> Result<Value> {
         let addon = addon::normalize(text(req, "addon_url")?, true)?;
         let key = db::identity(kind, id, &addon);
-        let stored = self.db(move |_, db| db::media_item(db, &key)).await?;
+        let stored = self.db(move |_, db| Ok(db::media_item(db, &key))).await?;
         match stored.filter(|m| m.meta["name"].is_string()) {
             Some(m) => Ok(json!({"meta":m.meta,"cached":true,"stale":true})),
             None => Err(gone),
@@ -624,11 +673,9 @@ impl Core {
         let key = url.to_owned();
         let stored: Option<(String, i64)> = self
             .db(move |_, db| {
-                Ok(db
-                    .query_row("SELECT body,expires FROM cache WHERE key=?1", [key], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .optional()?)
+                // (One that cannot be read any more is asked for again.)
+                let answer = db.tables().answers.get(&key);
+                Ok(answer.and_then(|answer| Some((db.read(&answer.body).ok()?, answer.expires))))
             })
             .await?;
         let cached =
@@ -713,34 +760,33 @@ impl Core {
         let (key, kind, addon_url) = (url.to_owned(), kind.to_owned(), a.url.clone());
         let (persist, must_revalidate, ttl) =
             (fetched.persist, fetched.must_revalidate, fetched.ttl);
-        let mut body = self.db(move |core, db| {
-            let mut persistent = Cow::Borrowed(&body);
-            if has_inline_streams {
-                db::strip_streams(persistent.to_mut());
-            }
-            if persist {
+        let mut body = self
+            .db(move |core, db| {
+                let mut persistent = Cow::Borrowed(&body);
+                if has_inline_streams {
+                    db::strip_streams(persistent.to_mut());
+                }
+                let mut change = db.change();
                 // Dropping inline streams would change exclusive playback semantics, and `no-cache`
                 // must never be served stale without revalidation. Keep only sanitized metadata index.
-                if has_inline_streams || must_revalidate {
-                    db.execute("DELETE FROM cache WHERE key=?1", [&key])?;
+                if persist && !has_inline_streams && !must_revalidate {
+                    let now = db::now();
+                    change.put_answer(&key, &persistent.to_string(), now + ttl, now);
                 } else {
-                    db.execute(
-                        "INSERT INTO cache(key,body,expires,updated) VALUES(?1,?2,?3,?4)
-                         ON CONFLICT(key) DO UPDATE SET body=excluded.body,expires=excluded.expires,updated=excluded.updated",
-                        params![key, persistent.to_string(), db::now() + ttl, db::now()],
-                    )?;
+                    change.remove_answer(&key);
                 }
-                db::cache_metas(db, &persistent, &kind, &addon_url)?;
-                if core.prune_due() {
+                if persist {
+                    db::cache_metas(&mut change, &persistent, &kind, &addon_url)?;
+                }
+                change.commit()?;
+                if persist && core.prune_due() {
                     prune_cache(db)?;
+                    core.make_anew_if_due(db);
                 }
-            } else {
-                db.execute("DELETE FROM cache WHERE key=?1", [&key])?;
-            }
-            drop(persistent);
-            Ok(body)
-        })
-        .await?;
+                drop(persistent);
+                Ok(body)
+            })
+            .await?;
         body["cached"] = json!(false);
         Ok(Arc::new(body))
     }
@@ -773,6 +819,22 @@ impl Core {
             }
         }
         answer.map_err(|e| anyhow!(e))
+    }
+    /// A store half of whose file is of no use is written anew, on a thread of its own: only at the end
+    /// does anybody wait for it, and for a moment.
+    fn make_anew_if_due(&self, db: &mut Store) {
+        if !db.is_wasteful() {
+            return;
+        }
+        let (core, snapshot) = (self.clone(), db.snapshot());
+        let work = move || {
+            let new = snapshot.and_then(Snapshot::write);
+            if let Err(e) = new.and_then(|new| core.with_db(|db| db.take(new))) {
+                eprintln!("veylo-core: the store was not made anew: {e}");
+            }
+        };
+        let thread = std::thread::Builder::new().name("veylo-store-anew".into());
+        let _ = thread.spawn(work);
     }
     /// Whether this stored response should also prune the cache: at most once per
     /// `PRUNE_EVERY` stored responses and `PRUNE_INTERVAL`, and never while Home is loading its
@@ -996,12 +1058,9 @@ impl Core {
         let video = text(req, "video_id")?;
         let key = db::identity(kind, id, &addon);
         self.with_db(|db| {
-            let state = db.query_row(
-                &format!("SELECT {} FROM playback WHERE media_key=?1 AND video_id=?2",db::VIDEO_COLUMNS),
-                params![key,video],
-                db::video_value,
-            ).optional()?;
-            Ok(state.unwrap_or_else(|| json!({"video_id":video,"position_ms":0,"duration_ms":0,"watched_ms":0,"watched":false,"again":false})))
+            let none = crate::store::Video::default();
+            let state = db.tables().video(&key, video).unwrap_or(&none);
+            Ok(db::video_value(video, state))
         })
     }
     /// All per-episode playback entries for one title (scoped by addon_url when provided).
@@ -1017,26 +1076,11 @@ impl Core {
             None => None,
         };
         self.with_db(|db| {
-            let columns = db::VIDEO_COLUMNS;
-            let entries = if let Some(key) = scoped_key {
-                let mut q = db.prepare_cached(&format!(
-                    "SELECT {columns} FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0)",
-                ))?;
-                let rows = q
-                    .query_map([key], db::video_value)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            } else {
-                let mut q = db.prepare_cached(&format!(
-                    "SELECT {columns} FROM playback
-                     WHERE media_key IN (SELECT key FROM media WHERE type=?1 AND raw_id=?2)
-                       AND (watched<>0 OR position_ms>0 OR watched_ms>0)",
-                ))?;
-                let rows = q
-                    .query_map(params![kind, id], db::video_value)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
+            let videos = videos_of(db, scoped_key, &kind, &id);
+            let viewed = videos.filter(|(_, video)| video.is_viewed());
+            let entries: Vec<Value> = viewed
+                .map(|(id, video)| db::video_value(id, video))
+                .collect();
             Ok(json!({ "entries": entries }))
         })
     }
@@ -1053,31 +1097,15 @@ impl Core {
             None => None,
         };
         self.with_db(|db| {
-            let ids = if let Some(key) = scoped_key {
-                let mut q = db.prepare_cached(
-                    "SELECT video_id FROM playback WHERE media_key=?1 AND watched<>0",
-                )?;
-                let rows = q
-                    .query_map([key], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            } else {
-                let mut q = db.prepare_cached(
-                    "SELECT p.video_id FROM playback p JOIN media m ON m.key=p.media_key
-                     WHERE m.type=?1 AND m.raw_id=?2 AND p.watched<>0",
-                )?;
-                let rows = q
-                    .query_map(params![kind, id], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            Ok(json!({ "video_ids": ids }))
+            let videos = videos_of(db, scoped_key, &kind, &id);
+            let ids = videos.filter(|(_, video)| video.watched).map(|(id, _)| id);
+            Ok(json!({ "video_ids": ids.collect::<Vec<_>>() }))
         })
     }
     /// Everything watched or started, latest first, with when it was last seen (unix seconds).
     fn history(&self, req: &Value) -> Result<Value> {
-        let limit = req["limit"].as_u64().unwrap_or(600).clamp(1, 1_000_000) as i64;
-        let rows = self.with_db(|db| db::history(db, limit))?;
+        let limit = req["limit"].as_u64().unwrap_or(600).clamp(1, 1_000_000) as usize;
+        let rows = self.with_db(|db| Ok(db::history(db, limit)))?;
         let items: Vec<Value> = rows
             .into_iter()
             .map(|(media, seen, played)| {
@@ -1098,185 +1126,229 @@ impl Core {
         let meta = req.get("meta").unwrap_or(&empty_meta);
         ensure!(meta.is_object(), "meta must be an object");
         self.with_db(|db| {
-            let tx=db.transaction()?;
-            let key=db::upsert_meta(&tx,kind,id,&addon,meta)?;
+            let mut tx = db.change();
+            let key = db::upsert_meta(&mut tx, kind, id, &addon, meta)?;
             // Keep any prior deletion tombstone as a permanent lower bound against older episode
             // playback from other devices, and ensure new local user mutations strictly post-date it.
-            let deleted_at: Option<i64> = tx
-                .query_row("SELECT deleted_at FROM deleted_media WHERE key=?1", [&key], |r| r.get(0))
-                .optional()?;
-            let had_history=db::title_state(&tx,&key)?.0;
-            let ts = db::change_time(db::last_change(&tx,&key)?).max(deleted_at.map_or(0, |t| t.saturating_add(1)));
+            let deleted_at = tx.tables().forgotten.get(&key).copied();
+            let had_history = db::title_state(tx.tables(), &key).0;
+            let ts = db::change_time(db::last_change(tx.tables(), &key))
+                .max(deleted_at.map_or(0, |t| t.saturating_add(1)));
             // Each half of a title that changes (its marks, or the place in it) is stamped by
             // itself: the other one keeps its time, and wins or loses on another device by that.
-            db::settle_times(&tx,&key)?;
-            let mut kept=false;
+            db::settle_times(&mut tx, &key);
+            let mut kept = false;
+            let missing = "The title is not there";
             match op {
-                "set_library"=>{
-                    tx.execute("UPDATE media SET saved=?2,updated=?3,marks_at=?3 WHERE key=?1",params![key,boolean(req,"saved",false)?,ts])?;
-                },
-                "mark_watched"=>{
-                    let watched=boolean(req,"watched",true)?;
+                "set_library" => {
+                    let saved = boolean(req, "saved", false)?;
+                    let title = tx.title(&key).context(missing)?;
+                    (title.saved, title.updated, title.marks_at) = (saved, ts, Some(ts));
+                }
+                "mark_watched" => {
+                    let watched = boolean(req, "watched", true)?;
                     if !watched {
                         // A film watched through is unmarked to watch again: timestamp the reset so
                         // other devices receive the unmark in sync_changes.
-                        unmark_video(&tx,&key,id,ts,false)?;
-                        // (A mark without a time is from when four fifths were enough for one.)
-                        tx.execute(
-                            "UPDATE media SET place_at=?2,position_ms=CASE WHEN duration_ms>0
-                               AND position_ms*10>=duration_ms*(CASE WHEN watched_at IS NULL THEN 8 ELSE 9 END) THEN 0 ELSE position_ms END,
-                               watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1) WHERE key=?1",
-                            params![key,ts],
-                        )?;
+                        unmark_video(&mut tx, &key, id, ts, false);
+                        let measured = db::measured(tx.tables(), &key);
+                        let title = tx.title(&key).context(missing)?;
+                        if is_over(title.position, title.duration, title.watched_at) {
+                            title.position = 0;
+                        }
+                        (title.place_at, title.watched_ms) = (Some(ts), measured);
                     }
-                    tx.execute("UPDATE media SET watched=?2,updated=?3,marks_at=?3,watched_at=?3 WHERE key=?1",params![key,watched,ts])?;
-                },
-                "mark_videos"=>{
+                    let title = tx.title(&key).context(missing)?;
+                    (title.watched, title.updated) = (watched, ts);
+                    (title.marks_at, title.watched_at) = (Some(ts), Some(ts));
+                }
+                "mark_videos" => {
                     // Episodes you say you watched (or not), without touching where you are.
-                    let watched=boolean(req,"watched",true)?;
-                    let videos=req["video_ids"].as_array().context("video_ids must be an array")?;
-                    ensure!(videos.len()<=MAX_VIDEOS,"Too many videos");
+                    let watched = boolean(req, "watched", true)?;
+                    let videos = req["video_ids"]
+                        .as_array()
+                        .context("video_ids must be an array")?;
+                    ensure!(videos.len() <= MAX_VIDEOS, "Too many videos");
                     for v in videos {
-                        let v=v.as_str().filter(|v| !v.is_empty() && v.len()<=512).context("Invalid video id")?;
+                        let v = v
+                            .as_str()
+                            .filter(|v| !v.is_empty() && v.len() <= 512)
+                            .context("Invalid video id")?;
                         if watched {
-                            tx.prepare_cached(
-                                "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,watched,mark_at,place_at) VALUES(?1,?2,0,0,0,?3,1,?3,0)
-                                 ON CONFLICT(media_key,video_id) DO UPDATE SET watched=1,mark_at=excluded.mark_at,
-                                   place_at=COALESCE(playback.place_at,playback.updated),updated=excluded.updated",
-                            )?.execute(params![key,v,ts])?;
-                        } else {
-                            unmark_video(&tx,&key,v,ts,true)?;
-                            // The episode the title stands at: at its end it starts over.
-                            tx.prepare_cached(
-                                "UPDATE media SET position_ms=0,place_at=?3 WHERE key=?1 AND video_id=?2 AND position_ms>0
-                                   AND EXISTS (SELECT 1 FROM playback WHERE media_key=?1 AND video_id=?2 AND position_ms=0)",
-                            )?.execute(params![key,v,ts])?;
+                            let known = tx.tables().video(&key, v).cloned();
+                            let place = known.as_ref().map_or(0, Video::place_time);
+                            let video = Video {
+                                watched: true,
+                                mark_at: Some(ts),
+                                place_at: Some(place),
+                                updated: ts,
+                                ..known.unwrap_or_default()
+                            };
+                            tx.put_video(&key, v, video);
+                            continue;
+                        }
+                        unmark_video(&mut tx, &key, v, ts, true);
+                        // The episode the title stands at: at its end it starts over.
+                        let video = tx.tables().video(&key, v);
+                        let over = video.is_some_and(|video| video.position == 0);
+                        let title = tx.title(&key).context(missing)?;
+                        if over && title.position > 0 && title.video.as_deref() == Some(v) {
+                            (title.position, title.place_at) = (0, Some(ts));
                         }
                     }
                     // The title's measured total follows its episodes.
-                    tx.execute("UPDATE media SET watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1),updated=?2 WHERE key=?1",params![key,ts])?;
-                },
-                "forget" if tx.query_row("SELECT saved<>0 OR liked<>0 FROM media WHERE key=?1",[&key],|r|r.get::<_,bool>(0))? => {
-                    // A saved or liked title stays: only where you left it, what you watched and its
-                    // marks go. The cleared rows are newer than what they replace, so sync_changes
-                    // carries the clearing to other devices.
-                    kept=true;
-                    tx.execute("UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,watched=0,updated=?2,mark_at=?2,place_at=?2 WHERE media_key=?1",params![key,ts])?;
-                    tx.execute(
-                        "UPDATE media SET watched=0,position_ms=0,duration_ms=0,watched_ms=0,video_id=NULL,updated=?2,marks_at=?2,place_at=?2,watched_at=?2 WHERE key=?1",
-                        params![key,ts],
-                    )?;
-                },
-                "leave"=>{
+                    let measured = db::measured(tx.tables(), &key);
+                    let title = tx.title(&key).context(missing)?;
+                    (title.watched_ms, title.updated) = (measured, ts);
+                }
+                "forget" => {
+                    let title = tx.title(&key).context(missing)?;
+                    if title.saved || title.liked != 0 {
+                        // A saved or liked title stays: only where you left it, what you watched and its
+                        // marks go. The cleared rows are newer than what they replace, so sync_changes
+                        // carries the clearing to other devices.
+                        kept = true;
+                        title.watched = false;
+                        (title.position, title.duration, title.watched_ms) = (0, 0, 0);
+                        (title.video, title.updated) = (None, ts);
+                        (title.marks_at, title.place_at) = (Some(ts), Some(ts));
+                        title.watched_at = Some(ts);
+                        for v in video_ids(tx.tables(), &key) {
+                            let nothing = Video {
+                                updated: ts,
+                                mark_at: Some(ts),
+                                place_at: Some(ts),
+                                ..Video::default()
+                            };
+                            tx.put_video(&key, &v, nothing);
+                        }
+                    } else {
+                        // Stop tracking a title: record a tombstone so older playback from another device
+                        // cannot resurrect it.
+                        tx.forget(&key, deleted_at.map_or(ts, |at| at.max(ts)));
+                        tx.remove_title(&key);
+                    }
+                }
+                "leave" => {
                     // Off Continue watching: the place in what is under way goes, and nothing else.
                     // What was watched stays watched, the film itself too.
-                    tx.execute(
-                        "UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,mark_at=COALESCE(mark_at,updated),place_at=?2,updated=?2
-                         WHERE media_key=?1 AND video_id=(SELECT COALESCE(video_id,raw_id) FROM media WHERE key=?1)",
-                        params![key,ts],
-                    )?;
-                    tx.execute(
-                        "UPDATE media SET position_ms=0,duration_ms=0,updated=?2,place_at=?2,
-                           watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1) WHERE key=?1",
-                        params![key,ts],
-                    )?;
-                },
-                "forget"=>{
-                    // Stop tracking a title: record a tombstone so older playback from another device cannot resurrect it.
-                    tx.execute(
-                        "INSERT INTO deleted_media(key,deleted_at) VALUES(?1,?2)
-                         ON CONFLICT(key) DO UPDATE SET deleted_at=MAX(deleted_media.deleted_at,excluded.deleted_at)",
-                        params![key,ts],
-                    )?;
-                    tx.execute("DELETE FROM playback WHERE media_key=?1",params![key])?;
-                    tx.execute("DELETE FROM media WHERE key=?1",params![key])?;
-                },
-                "feedback"=>{
-                    let value=req["value"].as_i64().context("Feedback value must be -1, 0, or 1")?;
-                    ensure!((-1..=1).contains(&value),"Feedback value must be -1, 0, or 1");
-                    tx.execute("UPDATE media SET liked=?2,updated=?3,marks_at=?3 WHERE key=?1",params![key,value,ts])?;
-                },
-                "progress"=>{
-                    let position=nonnegative(req,"position_ms",None)?;
-                    let duration=nonnegative(req,"duration_ms",None)?;
-                    let watched=nonnegative(req,"watched_ms",Some(0))?;
+                    let title = tx.title(&key).context(missing)?;
+                    let stands_at = title.video.clone().unwrap_or_else(|| title.id.clone());
+                    if let Some(video) = tx.video(&key, &stands_at) {
+                        (video.position, video.duration, video.watched_ms) = (0, 0, 0);
+                        video.mark_at = Some(video.mark_time());
+                        (video.place_at, video.updated) = (Some(ts), ts);
+                    }
+                    let measured = db::measured(tx.tables(), &key);
+                    let title = tx.title(&key).context(missing)?;
+                    (title.position, title.duration, title.watched_ms) = (0, 0, measured);
+                    (title.updated, title.place_at) = (ts, Some(ts));
+                }
+                "feedback" => {
+                    let value = req["value"]
+                        .as_i64()
+                        .context("Feedback value must be -1, 0, or 1")?;
+                    ensure!(
+                        (-1..=1).contains(&value),
+                        "Feedback value must be -1, 0, or 1"
+                    );
+                    let title = tx.title(&key).context(missing)?;
+                    (title.liked, title.updated, title.marks_at) = (value, ts, Some(ts));
+                }
+                "progress" => {
+                    let position = nonnegative(req, "position_ms", None)?;
+                    let duration = nonnegative(req, "duration_ms", None)?;
+                    let measured = nonnegative(req, "watched_ms", Some(0))?;
                     // Measured playback since the player's previous report, added to what is stored,
                     // so a film watched over several sessions adds up.
-                    let added=nonnegative(req,"watched_add_ms",Some(0))?;
-                    let video=if req.get("video_id").is_some() { text(req,"video_id")? } else { id };
+                    let added = nonnegative(req, "watched_add_ms", Some(0))?;
+                    let id = match req.get("video_id") {
+                        Some(_) => text(req, "video_id")?,
+                        None => id,
+                    };
                     // Where the credits begin, when somebody knows: the video is over from there.
-                    let credits=nonnegative(req,"credits_ms",Some(0))?;
-                    let over_from=(credits*2>=duration && credits<duration).then_some(credits).filter(|c| *c>0);
-                    let position=if over_from.is_some_and(|c| position>=c) { duration } else { position };
-                    let known:i64=tx.query_row(
-                        "SELECT duration_ms FROM playback WHERE media_key=?1 AND video_id=?2",
-                        params![key,video],|r|r.get(0)).optional()?.unwrap_or(0);
-                    if duration>0 && duration<=CLIP_MS && known>=duration*CLIP_OF {
+                    let credits = nonnegative(req, "credits_ms", Some(0))?;
+                    let known = credits > 0 && credits * 2 >= duration && credits < duration;
+                    let over_from = known.then_some(credits);
+                    let position = match over_from {
+                        Some(credits) if position >= credits => duration,
+                        _ => position,
+                    };
+                    let old = tx.tables().video(&key, id).cloned();
+                    let known = old.as_ref().map_or(0, |video| video.duration);
+                    if duration > 0 && duration <= CLIP_MS && known >= duration * CLIP_OF {
                         tx.commit()?;
                         return Ok(json!({"ignored":true}));
                     }
                     // A report with position 0 / unknown duration (a player that has not loaded yet)
                     // must not erase a stored non-zero value; only an explicit `reset` may.
-                    let reset=boolean(req,"reset",false)?;
-                    // Cumulative measured playback per video, never inferred from seeking.
-                    tx.execute(
-                        "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,mark_at,place_at) VALUES(?1,?2,?3,?4,?5,?6,0,?6)
-                         ON CONFLICT(media_key,video_id) DO UPDATE SET
-                         position_ms=CASE WHEN excluded.position_ms=0 AND NOT ?7 THEN playback.position_ms ELSE excluded.position_ms END,
-                         duration_ms=CASE WHEN excluded.duration_ms=0 AND NOT ?7 THEN playback.duration_ms ELSE excluded.duration_ms END,
-                         watched_ms=MAX(playback.watched_ms,excluded.watched_ms),
-                         mark_at=COALESCE(playback.mark_at,playback.updated),place_at=excluded.place_at,updated=excluded.updated",
-                        params![key,video,position,duration,watched,ts,reset],
-                    )?;
-                    let (position,duration):(i64,i64)=tx.query_row(
-                        "SELECT position_ms,duration_ms FROM playback WHERE media_key=?1 AND video_id=?2",
-                        params![key,video],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                    if added>0 {
-                        tx.execute(
-                            "UPDATE playback SET watched_ms=CASE WHEN MAX(duration_ms,?4)>0 THEN MIN(watched_ms+?3,MAX(duration_ms,?4)) ELSE watched_ms+?3 END WHERE media_key=?1 AND video_id=?2",
-                            params![key,video,added,duration],
-                        )?;
+                    let reset = boolean(req, "reset", false)?;
+                    let mark = old.as_ref().map_or(0, Video::mark_time);
+                    let mut video = old.unwrap_or_default();
+                    if position != 0 || reset {
+                        video.position = position;
                     }
+                    if duration != 0 || reset {
+                        video.duration = duration;
+                    }
+                    // Cumulative measured playback per video, never inferred from seeking.
+                    video.watched_ms = video.watched_ms.max(measured);
+                    if added > 0 {
+                        video.watched_ms += added;
+                        if video.duration > 0 {
+                            video.watched_ms = video.watched_ms.min(video.duration);
+                        }
+                    }
+                    (video.mark_at, video.place_at, video.updated) = (Some(mark), Some(ts), ts);
                     // Watched is: at its end (its credits, or nine tenths of it), with four fifths of
                     // what comes before that really played, never jumped over. Use retained measured
                     // time, including when the incoming report omits it or comes from a fresh player
                     // session with a smaller counter.
-                    tx.execute(
-                        "UPDATE playback SET watched=1,mark_at=?4 WHERE media_key=?1 AND video_id=?2 AND watched=0
-                           AND duration_ms>0 AND watched_ms*5>=COALESCE(?3,duration_ms)*4 AND position_ms*10>=duration_ms*9",
-                        params![key,video,over_from,ts],
-                    )?;
-                    let total:i64=tx.query_row("SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1",[&key],|r|r.get(0))?;
-                    tx.execute(
-                        "UPDATE media SET position_ms=?2,duration_ms=?3,watched_ms=?4,video_id=?5,updated=?6,place_at=?6 WHERE key=?1",
-                        params![key,position,duration,total,video,ts],
-                    )?;
-                    if kind=="movie" && tx.query_row("SELECT watched FROM playback WHERE media_key=?1 AND video_id=?2",params![key,video],|r|r.get::<_,bool>(0))? {
-                        tx.execute("UPDATE media SET watched=1,watched_at=?2,marks_at=?2 WHERE key=?1 AND watched=0",params![key,ts])?;
+                    let to_play = over_from.unwrap_or(video.duration);
+                    if !video.watched
+                        && video.watched_ms * 5 >= to_play * 4
+                        && db::at_end(video.position, video.duration)
+                    {
+                        (video.watched, video.mark_at) = (true, Some(ts));
                     }
-                },
-                _=>unreachable!(),
+                    let (position, duration) = (video.position, video.duration);
+                    let film_over = kind == "movie" && video.watched;
+                    tx.put_video(&key, id, video);
+                    let measured = db::measured(tx.tables(), &key);
+                    let title = tx.title(&key).context(missing)?;
+                    (title.position, title.duration, title.watched_ms) =
+                        (position, duration, measured);
+                    title.video = Some(id.to_owned());
+                    (title.updated, title.place_at) = (ts, Some(ts));
+                    if film_over && !title.watched {
+                        title.watched = true;
+                        (title.watched_at, title.marks_at) = (Some(ts), Some(ts));
+                    }
+                }
+                _ => unreachable!(),
             }
-            if op!="forget" && had_history && !db::title_state(&tx,&key)?.0 {
-                db::record_cleared(&tx,&key,ts)?;
+            if op != "forget" && had_history && !db::title_state(tx.tables(), &key).0 {
+                tx.clear(&key, ts);
             }
             tx.commit()?;
-            if op=="forget" { return Ok(json!({"forgotten":key,"kept":kept,"updated":ts})); }
+            if op == "forget" {
+                return Ok(json!({"forgotten":key,"kept":kept,"updated":ts}));
+            }
             // The player reports every ten seconds and reads no answer: a series' whole episode
             // list is not parsed and copied for it.
-            if boolean(req,"quiet",false)? { return Ok(json!({"updated":ts})); }
-            let item=db::media_item(db,&key)?.context("History item missing")?;
+            if boolean(req, "quiet", false)? {
+                return Ok(json!({"updated":ts}));
+            }
+            let item = db::media_item(db, &key).context("History item missing")?;
             Ok(json!({"item":item.value()}))
         })
     }
     fn diagnostics(&self) -> Result<Value> {
         let mut result = self.with_db(|db| {
-            let count = |table: &str| -> Result<i64> {
-                Ok(db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
-            };
+            let tables = db.tables();
+            let videos: usize = tables.videos.values().map(|videos| videos.len()).sum();
             Ok(json!({
-                "schema_version":3,"addons":count("addons")?,"cache_entries":count("cache")?,
-                "items":count("media")?,"playback_entries":count("playback")?,
+                "addons":tables.addons.len(),"cache_entries":tables.answers.len(),"items":tables.titles.len(),"playback_entries":videos,
                 "network_concurrency":STREAM_REQUESTS+INTERACTIVE_REQUESTS+BACKGROUND_REQUESTS,
                 "network_lanes":{"streams":STREAM_REQUESTS,"interactive":INTERACTIVE_REQUESTS,"background":BACKGROUND_REQUESTS},
                 "stream_urls_persisted":false
@@ -1626,30 +1698,43 @@ fn subtitle_freshness(
     (may_store, deadline)
 }
 /// Titles only the catalogues know that are kept, for Picks and Search.
-const MAX_TITLES: i64 = 10_000;
+const MAX_TITLES: usize = 10_000;
 /// Keeps at most 500 resource responses, 64 MiB of raw cache bodies and 10k catalog rows.
-/// One transaction, so a crash never leaves the three limits half applied.
-fn prune_cache(db: &mut rusqlite::Connection) -> Result<()> {
-    // Counted from an index first: a store within its limits is not read at all.
-    let titles: i64 = db.query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))?;
-    let tx = db.transaction()?;
-    tx.execute("DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY updated DESC,key LIMIT -1 OFFSET 500)",[])?;
-    tx.execute("DELETE FROM cache WHERE key IN (
-        SELECT key FROM (SELECT key,SUM(octet_length(body)) OVER (ORDER BY updated DESC,key) AS bytes FROM cache)
-        WHERE bytes>67108864)",[])?;
-    if titles <= MAX_TITLES + MAX_TITLES / 20 {
-        tx.commit()?;
-        return Ok(());
+/// One change, so a crash never leaves the three limits half applied.
+fn prune_cache(db: &mut Store) -> Result<()> {
+    const MOST_ANSWERS: usize = 500;
+    const MOST_BYTES: u64 = 64 << 20;
+    let tables = db.tables();
+    let mut answers: Vec<_> = tables.answers.iter().collect();
+    answers.sort_unstable_by(|(a, one), (b, two)| two.updated.cmp(&one.updated).then(a.cmp(b)));
+    let mut bytes = 0;
+    let old = answers.into_iter().enumerate().filter(|(i, (_, answer))| {
+        bytes += u64::from(answer.body.long);
+        *i >= MOST_ANSWERS || bytes > MOST_BYTES
+    });
+    let answers: Vec<String> = old.map(|(_, (key, _))| key.clone()).collect();
+    let mut titles = Vec::new();
+    if tables.titles.len() > MAX_TITLES + MAX_TITLES / 20 {
+        // Saved/history/feedback/episode-activity rows are never removed by catalog eviction.
+        let nobodys = tables.titles.iter().filter(|(key, title)| {
+            !title.is_yours() && !tables.videos_of(key).any(|(_, video)| video.is_viewed())
+        });
+        let mut nobodys: Vec<_> = nobodys.collect();
+        nobodys.sort_unstable_by(|(a, one), (b, two)| two.updated.cmp(&one.updated).then(a.cmp(b)));
+        titles = nobodys
+            .into_iter()
+            .skip(MAX_TITLES)
+            .map(|(key, _)| key.clone())
+            .collect();
     }
-    // Saved/history/feedback/episode-activity rows are never removed by catalog eviction.
-    tx.execute("DELETE FROM media WHERE saved=0 AND watched=0 AND position_ms=0 AND watched_ms=0 AND liked=0
-        AND NOT EXISTS (SELECT 1 FROM playback p WHERE p.media_key=media.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0))
-        AND key IN (
-        SELECT key FROM media WHERE saved=0 AND watched=0 AND position_ms=0 AND watched_ms=0 AND liked=0
-        AND NOT EXISTS (SELECT 1 FROM playback p WHERE p.media_key=media.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0))
-        ORDER BY updated DESC,key LIMIT -1 OFFSET ?1)",[MAX_TITLES])?;
-    tx.commit()?;
-    Ok(())
+    let mut change = db.change();
+    for key in &answers {
+        change.remove_answer(key);
+    }
+    for key in &titles {
+        change.remove_title(key);
+    }
+    change.commit()
 }
 /// Runs synchronous storage/CPU work on the blocking pool. A panic inside becomes an error for
 /// this one request instead of taking down the caller's task.
@@ -1721,55 +1806,69 @@ fn extras(v: &Value) -> Result<Map<String, Value>> {
         _ => bail!("extra must be an object"),
     }
 }
-fn read_installed(db: &rusqlite::Connection) -> Result<Vec<Addon>> {
-    let mut s =
-        db.prepare("SELECT url,manifest,allow_http,generation FROM addons ORDER BY rowid")?;
-    let items = s.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, bool>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
+fn read_installed(db: &Store) -> Result<Vec<Addon>> {
+    let mut installed: Vec<_> = db.tables().addons.iter().collect();
+    installed.sort_unstable_by_key(|(_, addon)| addon.order);
     let mut addons = Vec::new();
-    for item in items {
-        let (url, manifest, allow_http, generation) = item?;
+    for (url, addon) in installed {
         addons.push(Addon {
-            url,
-            manifest: std::sync::Arc::new(serde_json::from_str(&manifest)?),
-            allow_http,
-            generation,
+            url: url.clone(),
+            manifest: std::sync::Arc::new(serde_json::from_str(&addon.manifest)?),
+            allow_http: addon.allow_http,
+            generation: addon.generation.clone(),
         });
     }
     Ok(addons)
 }
+/// The videos of one title, or of every one of this kind with this id, whichever add-on it is from.
+fn videos_of<'s>(
+    db: &'s Store,
+    key: Option<String>,
+    kind: &str,
+    id: &str,
+) -> impl Iterator<Item = (&'s String, &'s Video)> {
+    let tables = db.tables();
+    let keys: Vec<String> = match key {
+        Some(key) => vec![key],
+        None => db::titles_of(tables, kind, id)
+            .map(|(key, _)| key.clone())
+            .collect(),
+    };
+    keys.into_iter().flat_map(|key| tables.videos_of(&key))
+}
+fn video_ids(tables: &Tables, key: &str) -> Vec<String> {
+    tables.videos_of(key).map(|(id, _)| id.clone()).collect()
+}
 
+/// Whether a video that was marked at that time stands at its end. (A mark without a time is from when four
+/// fifths were enough for one.)
+fn is_over(position: i64, duration: i64, marked_at: Option<i64>) -> bool {
+    let tenths = if marked_at.is_none() { 8 } else { 9 };
+    duration > 0 && position * 10 >= duration * tenths
+}
 /// A video is not watched after all: its measured time goes, and so does the place in it where
 /// that was its end (it is unmarked to be watched again). `keep`: leave a dated record where
 /// there was none, so that the unmark reaches the other devices.
-fn unmark_video(
-    tx: &rusqlite::Connection,
-    key: &str,
-    video: &str,
-    ts: i64,
-    keep: bool,
-) -> Result<()> {
-    if keep {
-        tx.prepare_cached(
-            "INSERT OR IGNORE INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,updated,watched,mark_at,place_at)
-             VALUES(?1,?2,0,0,0,?3,0,?3,0)",
-        )?
-        .execute(params![key, video, ts])?;
+fn unmark_video(tx: &mut Change, key: &str, id: &str, ts: i64, keep: bool) {
+    let known = tx.tables().video(key, id).cloned();
+    let was = known.unwrap_or_else(|| Video {
+        mark_at: Some(ts),
+        ..Video::default()
+    });
+    if !keep && tx.tables().video(key, id).is_none() {
+        return;
     }
-    // (A mark without a time is from when four fifths were enough for one.)
-    tx.prepare_cached(
-        "UPDATE playback SET position_ms=CASE WHEN duration_ms>0
-             AND position_ms*10>=duration_ms*(CASE WHEN mark_at IS NULL THEN 8 ELSE 9 END) THEN 0 ELSE position_ms END,
-           watched=0,watched_ms=0,mark_at=?3,place_at=?3,updated=?3 WHERE media_key=?1 AND video_id=?2",
-    )?
-    .execute(params![key, video, ts])?;
-    Ok(())
+    let over = is_over(was.position, was.duration, was.mark_at);
+    let video = Video {
+        position: if over { 0 } else { was.position },
+        duration: was.duration,
+        watched_ms: 0,
+        watched: false,
+        updated: ts,
+        mark_at: Some(ts),
+        place_at: Some(ts),
+    };
+    tx.put_video(key, id, video);
 }
 fn nonnegative(v: &Value, key: &str, default: Option<i64>) -> Result<i64> {
     let n = v

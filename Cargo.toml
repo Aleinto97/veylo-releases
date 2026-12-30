@@ -13,7 +13,7 @@ members = [
     "crates/veylo-player",
 ]
 # Patched copies (see [patch.crates-io]) and the fuzz targets (cargo-fuzz, own workspace).
-exclude = ["apps/veylo/vendor", "crates/veylo-player/fuzz"]
+exclude = ["apps/veylo/vendor", "crates/core/fuzz", "crates/veylo-player/fuzz"]
 
 [workspace.package]
 license = "MIT"
@@ -22,6 +22,9 @@ license = "MIT"
 rust-version = "1.98"
 
 # Every member takes these (`[lints] workspace = true`).
+[workspace.lints.rust]
+# (cargo-fuzz sets it.)
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 [workspace.lints.clippy]
 # `chunks_exact(N)` stays: the audio and subtitle loops read fixed-size frames as slices, and
 # rewriting ~140 of them to `as_chunks::<N>()` arrays changes no behaviour.

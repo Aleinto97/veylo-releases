@@ -502,8 +502,12 @@ pub fn prepare() {
     .collect();
     // (When its library was written last, where there is one.)
     let used = |dir: &Path| {
-        let store = std::fs::metadata(dir.join("veylo-dx/core.sqlite3")).ok()?;
-        store.modified().ok()
+        let written = |name: &str| {
+            let store = std::fs::metadata(dir.join("veylo-dx").join(name)).ok()?;
+            store.modified().ok()
+        };
+        // (The second is what 0.35 and before had.)
+        written("core.store").max(written("core.sqlite3"))
     };
     let Some(mut data) = data_folder(&folders, writable, used) else {
         return;

@@ -1,8 +1,7 @@
 //! What a viewer did with a title: when it counts as watched, where it goes on, and what of that
 //! survives when two devices did something with it at the same time.
-mod common;
-use common::Data;
-use rustmedia_core::Core;
+use super::{each, Data};
+use crate::Core;
 use serde_json::{json, Value};
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
@@ -148,9 +147,7 @@ async fn a_save_survives_playback_on_another_device() {
         json!({"op":"feedback","type":"movie","id":"tt6","addon_url":CINEMETA,"value":1}),
     )
     .await;
-    ad.db()
-        .execute("UPDATE media SET updated=updated-86400", [])
-        .unwrap();
+    each(&a, |title| title.updated -= 86400, |_| {});
     run(&b, json!({"op":"progress","type":"movie","id":"tt6","addon_url":CINEMETA,"video_id":"tt6",
         "position_ms":600_000,"duration_ms":10_000_000,"watched_add_ms":600_000,"meta":{"name":"Film"}})).await;
     let from_b = run(&b, json!({"op":"sync_changes","since":0})).await;
@@ -202,12 +199,11 @@ async fn an_episode_finished_here_stays_finished_when_opened_later_elsewhere() {
         "video_ids":["tt8:1:1"],"meta":{"name":"Show"}}),
     )
     .await;
-    ad.db()
-        .execute("UPDATE playback SET updated=updated-86400", [])
-        .unwrap();
-    ad.db()
-        .execute("UPDATE media SET updated=updated-86400", [])
-        .unwrap();
+    each(
+        &a,
+        |title| title.updated -= 86400,
+        |video| video.updated -= 86400,
+    );
     run(&b, json!({"op":"progress","type":"series","id":"tt8","addon_url":CINEMETA,"video_id":"tt8:1:1",
         "position_ms":60_000,"duration_ms":1_000_000,"watched_add_ms":60_000,"meta":{"name":"Show"}})).await;
     let from_b = run(&b, json!({"op":"sync_changes","since":0})).await;
@@ -317,7 +313,14 @@ async fn old_marks_without_a_time_stay_what_they_were() {
     let d = Data::new();
     let c = d.core();
     run(&c, report("tt1", 8_500_000, 8_500_000)).await;
-    d.db().execute_batch("UPDATE media SET watched=1,marks_at=NULL,place_at=NULL,watched_at=NULL; UPDATE playback SET watched=1,mark_at=NULL,place_at=NULL;").unwrap();
+    each(
+        &c,
+        |title| {
+            title.watched = true;
+            (title.marks_at, title.place_at, title.watched_at) = (None, None, None);
+        },
+        |video| (video.watched, video.mark_at, video.place_at) = (true, None, None),
+    );
     assert!(item(&c, "movie", "tt1").await["again"].is_null());
     // Unmarked to be watched again, it starts over: four fifths was an end then.
     run(
@@ -374,11 +377,8 @@ async fn the_history_carries_no_episode_lists() {
 #[tokio::test]
 async fn a_damaged_store_is_put_aside() {
     let d = Data::new();
-    std::fs::write(
-        d.0.join("core.sqlite3"),
-        b"not a database, but long enough to be read as one".repeat(40),
-    )
-    .unwrap();
+    let what = b"not a store, but long enough to be read as one".repeat(40);
+    std::fs::write(d.0.join("core.store"), what).unwrap();
     let c = d.core();
     run(&c, report("tt1", 1_000_000, 1_000_000)).await;
     assert_eq!(

@@ -224,6 +224,7 @@ pub fn init() -> Result<()> {
         #[cfg(target_os = "android")]
         crate::android::log(&clean);
     }));
+    libraries::sort_out(&dir);
     let core = Core::open(&dir)?;
     let http = veylo_http::client()
         .connect_timeout(Duration::from_secs(4))
