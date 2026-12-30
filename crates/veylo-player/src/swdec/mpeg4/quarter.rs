@@ -38,15 +38,16 @@ fn way<const N: usize, const L: usize, const DOWN: bool, const SECOND: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let taps = [-1, 3, -6, 20, 20, -6, 3, -1].map(Tap::of);
+    // (Twice what the standard has in parts of 32: they are to come to 64.)
+    let taps = [-2, 6, -12, 40, 40, -12, 6, -2].map(Tap::of);
     let halves = |from: [Weighed; 8]| {
-        let less = I16x8::all(if DOWN { 1 } else { 0 });
+        let less = I16x8::all(if DOWN { 2 } else { 0 });
         if N == 8 {
             let sums = Weighed::sums_half(from, &taps).sub(less);
-            return U8x16::of(I16x8::settled::<5>([sums, sums]));
+            return U8x16::of(I16x8::settled::<6>([sums, sums]));
         }
         let sums = Weighed::sums(from, &taps).map(|sums| sums.sub(less));
-        U8x16::of(I16x8::settled::<5>(sums))
+        U8x16::of(I16x8::settled::<6>(sums))
     };
     let middle = |a: U8x16, b: U8x16| if DOWN { a.mean_down_8(b) } else { a.mean_8(b) };
     let many = N + usize::from(down > 0);
