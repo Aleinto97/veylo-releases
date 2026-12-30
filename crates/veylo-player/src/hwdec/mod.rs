@@ -286,7 +286,8 @@ pub fn probe_vaapi_dmabuf_with(
 /// renderer's IPT-PQ-c2 → BT.2020 path; profiles 7 and 8 decode their
 /// HDR10 / SDR / HLG base layer normally. Profile 5 on any other codec is
 /// refused with [`PlayerError::UnsupportedCodec`] before any backend work, and
-/// so is H.264 of a kind no chip has.
+/// so are H.264 of a kind no chip has and pictures of green, blue and red,
+/// which a chip that takes them would hand on for luma and chroma.
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     check_dolby_vision(track)?;
     if track.codec == VideoCodec::H264 {
@@ -294,6 +295,10 @@ pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecod
         if crate::bitstream::h264::units_beyond_chips(&units.nals) {
             return Err(beyond_chips());
         }
+    }
+    if crate::bitstream::ColorSignal::of_track(track).rgb {
+        let what = "pictures of green, blue and red are for our own decoders";
+        return Err(PlayerError::UnsupportedCodec(what.into()));
     }
     #[cfg(feature = "webos")]
     if let Some(dec) = starfish::create_video_decoder(track).map_or_else(
@@ -385,6 +390,19 @@ mod portable_tests {
             }
             assert!(check_dolby_vision(&track(codec.clone(), Some(8))).is_ok());
             assert!(check_dolby_vision(&track(codec, None)).is_ok());
+        }
+    }
+
+    /// What drivers would take and show as garbage never gets to one.
+    #[test]
+    fn what_no_chip_has_is_not_offered_to_one() {
+        let clip = include_bytes!("../swdec/h264/clips/groups.mkv");
+        let film = crate::demux::open_reader(Box::new(std::io::Cursor::new(&clip[..]))).unwrap();
+        let track = film.info().video.clone().unwrap();
+        match create_video_decoder(&track) {
+            Err(PlayerError::UnsupportedCodec(why)) => assert!(why.contains("no graphics chip")),
+            Err(other) => panic!("{other}"),
+            Ok(decoder) => panic!("{} took it", decoder.name()),
         }
     }
 

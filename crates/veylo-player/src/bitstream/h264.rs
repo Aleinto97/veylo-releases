@@ -1551,6 +1551,12 @@ pub(crate) mod tests {
         let sig = sps.color_signal();
         assert_eq!(sig.color_space, Some(ColorSpace::Bt2020));
         assert_eq!(sig.sar, Some((64, 45)));
+        // Matrix 0: green, blue and red, which only planes of one size can be.
+        let mut rgb = sps.clone();
+        rgb.vui.as_mut().unwrap().matrix_coefficients = 0;
+        assert!(!rgb.color_signal().rgb);
+        rgb.chroma_format_idc = 3;
+        assert!(rgb.color_signal().rgb && !sig.rgb);
 
         let sps = Sps::parse(&write(2, false)).unwrap();
         assert_eq!(sps.sar(), Some((12, 11)));
