@@ -95,6 +95,19 @@ impl<'a, S, const N: usize> RowsMut<'a, S, N> {
     pub fn some<const M: usize>(&mut self) -> Option<[&'a mut [S; N]; M]> {
         (self.left >= M).then(|| std::array::from_fn(|_| self.next().expect("as many")))
     }
+    /// Fills the next `M`, if there are as many.
+    #[inline(always)]
+    pub fn put<const M: usize>(mut self, rows: &[[S; N]; M])
+    where
+        S: Copy,
+    {
+        if self.left >= M {
+            for row in rows {
+                // (There are as many: so none is asked for in vain.)
+                *self.next().expect("as many") = *row;
+            }
+        }
+    }
 }
 impl<'a, S, const N: usize> Iterator for RowsMut<'a, S, N> {
     type Item = &'a mut [S; N];

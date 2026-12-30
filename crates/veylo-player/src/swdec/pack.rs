@@ -98,9 +98,8 @@ impl FromRgb {
         let own = 16384 - self.red - self.blue;
         let luma = (self.red * red + own * green + self.blue * blue + HALF) >> 14;
         let far = |v: i32, by: i32| {
-            (((v - luma) * by + HALF) >> 14)
-                .saturating_add(self.middle)
-                .clamp(0, self.top)
+            let far = ((v - luma) * by + HALF) >> 14;
+            (far + self.middle).max(0).min(self.top)
         };
         [luma, far(blue, self.far[0]), far(red, self.far[1])]
     }

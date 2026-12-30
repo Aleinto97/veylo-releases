@@ -2,8 +2,7 @@
 //! the same picture there, though each makes it from another one: for that the prediction goes through the
 //! transform and the quantiser as well, together with what the stream says of it.
 
-use super::super::bands::Sample;
-use super::residual::{add_4x4, scale};
+use super::residual::{scale, Number, Transformed};
 
 /// What a slice says of it.
 #[derive(Clone, Copy)]
@@ -75,17 +74,13 @@ impl Steps<'_> {
     }
     /// The way back.
     fn back(&self, steps: i32, i: usize) -> i32 {
-        scale(
-            steps,
-            self.factors[(self.kept % 6) as usize][i],
-            self.kept / 6,
-            4,
-        )
+        let by = self.factors[(self.kept % 6) as usize][i];
+        scale(steps, by, self.kept / 6, 4)
     }
 }
 
 /// The transform of a block that is predicted (8-415), line by line.
-fn transformed<S: Sample>(from: &[S], stride: usize) -> [i32; 16] {
+fn transformed<S: Transformed>(from: &[S], stride: usize) -> [i32; 16] {
     let turn = |[a, b, c, d]: [i32; 4]| {
         let (e, f, g, h) = (a + d, b + c, b - c, a - d);
         [e + f, 2 * h + g, e - f, h - 2 * g]
@@ -100,15 +95,16 @@ fn transformed<S: Sample>(from: &[S], stride: usize) -> [i32; 16] {
     std::array::from_fn(|i| columns[i % 4][i / 4])
 }
 /// Puts what coefficients stand for in the place of what is there.
-fn put<S: Sample>(out: &mut [S], stride: usize, c: &[i32; 16], top: i32) {
+fn put<S: Transformed>(out: &mut [S], stride: usize, c: &[i32; 16], top: i32) {
     for line in out.chunks_mut(stride).take(4) {
         line[..4].fill(S::default());
     }
-    add_4x4(out, stride, c, top);
+    let columns = std::array::from_fn(|i| S::Number::of(c[i % 4 * 4 + i / 4]));
+    S::add_4x4(out, stride, &columns, top);
 }
 
 /// A block of luma, already predicted. `levels`: what the stream says, line by line.
-pub(super) fn luma<S: Sample>(
+pub(super) fn luma<S: Transformed>(
     out: &mut [S],
     stride: usize,
     levels: &[i32; 16],
@@ -122,7 +118,7 @@ pub(super) fn luma<S: Sample>(
 
 /// A plane of chroma, four blocks, already predicted. `averages`: what the stream says of the four together;
 /// `levels`: of the rest of each.
-pub(super) fn chroma<S: Sample>(
+pub(super) fn chroma<S: Transformed>(
     out: &mut [S],
     stride: usize,
     averages: [i32; 4],

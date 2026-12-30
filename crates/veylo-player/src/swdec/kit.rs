@@ -3,7 +3,7 @@
 //! have registers twice as wide, which a program may use after it has asked for them ([`Avx2`]).
 
 use super::bands::Sample;
-use super::lanes::{moved, moved_bytes, I16x8, Pair, Tap, Taps, Times, Weighed};
+use super::lanes::{moved, moved_bytes, I16x8, Pair, Tap, Taps, Times, U8x16, Weighed};
 
 /// `E` times eight numbers, one or two times.
 pub(super) type Eights<T, const E: usize> = [[T; 8]; E];
@@ -143,6 +143,30 @@ pub(super) trait Kit: Copy + 'static {
     /// All are as long as `out`.
     fn move_bytes(self, out: &mut [u8], v: &[u8], others: [&[u8]; 2], by: [i8; 4]);
     fn move_numbers(self, out: &mut [u16], v: &[u16], others: [&[u16]; 2], by: [i16; 4], top: i16);
+
+    /// A line of bytes that is one of six in a sum, as the processor likes to have it.
+    type Six<const E: usize>: Copy;
+    /// Such sums, which 16 bits hold.
+    type Sixes<const E: usize>: Copy;
+    fn six<const E: usize>(self, line: &Eights<u8, E>) -> Self::Six<E>;
+    /// The two in the middle of six twenty times, less five times the two beside them, and the outermost: as H.264
+    /// has it between two samples.
+    fn sixes<const E: usize>(self, of: [Self::Six<E>; 6]) -> Self::Sixes<E>;
+    /// To be kept, and as they were kept.
+    fn kept<const E: usize>(self, sums: Self::Sixes<E>) -> Eights<i16, E>;
+    fn again<const E: usize>(self, sums: &Eights<i16, E>) -> Self::Sixes<E>;
+    /// A 32nd of them, rounded: the nearest bytes.
+    fn half_way<const E: usize>(self, sums: Self::Sixes<E>) -> Eights<u8, E>;
+    /// The same sum of six of them, and a 1024th of that, rounded.
+    fn in_the_middle<const E: usize>(self, of: [Self::Sixes<E>; 6]) -> Eights<u8, E>;
+    /// Bytes in so many parts of 64, all together: the sum, rounded.
+    fn blended<const N: usize, const E: usize>(
+        self,
+        of: [Eights<u8, E>; N],
+        by: [u8; N],
+    ) -> Eights<u8, E>;
+    /// The same of two of which one may be less than nothing. (16 bits hold the sum.)
+    fn balanced<const E: usize>(self, of: [&Eights<u8, E>; 2], by: [i16; 2]) -> Eights<u8, E>;
 }
 
 /// So many numbers of three lines after the other become as many of `out`; the last ones with what is
@@ -425,6 +449,98 @@ impl Kit for Usual {
             moved(of(v), [of(a), of(b)], by, top).get().map(|v| v as u16)
         });
     }
+
+    type Six<const E: usize> = U8x16;
+    type Sixes<const E: usize> = [I16x8; 2];
+    #[inline(always)]
+    fn six<const E: usize>(self, line: &Eights<u8, E>) -> U8x16 {
+        U8x16::of(joined(line))
+    }
+    #[inline(always)]
+    fn sixes<const E: usize>(self, [a, b, c, d, e, f]: [U8x16; 6]) -> [I16x8; 2] {
+        let (outer, beside, middle) = (a.wide_sums(f), b.wide_sums(e), c.wide_sums(d));
+        let sum = |h: usize| {
+            let sum = outer[h].add(middle[h].mul(I16x8::all(20)));
+            sum.sub(beside[h].mul(I16x8::all(5)))
+        };
+        [sum(0), sum(1)]
+    }
+    #[inline(always)]
+    fn kept<const E: usize>(self, sums: [I16x8; 2]) -> Eights<i16, E> {
+        std::array::from_fn(|e| sums[e & 1].get())
+    }
+    #[inline(always)]
+    fn again<const E: usize>(self, sums: &Eights<i16, E>) -> [I16x8; 2] {
+        [I16x8::of(sums[0]), I16x8::of(sums[E - 1])]
+    }
+    #[inline(always)]
+    fn half_way<const E: usize>(self, sums: [I16x8; 2]) -> Eights<u8, E> {
+        match E {
+            1 => [sums[0].rounded_bytes::<5>(); E],
+            _ => apart(I16x8::both_rounded::<5>(sums)),
+        }
+    }
+    #[inline(always)]
+    fn in_the_middle<const E: usize>(self, [a, b, c, d, e, f]: [[I16x8; 2]; 6]) -> Eights<u8, E> {
+        // Of `a - 5 b + 20 c` (each the sum of two) a sixteenth is `((a - b) / 4 - b + c) / 4 + c`, all rounded down.
+        // (Where 16 bits do not hold a step, it is darker or brighter than any sample.)
+        let sum = |h: usize| {
+            let (a, b, c) = (a[h].add(f[h]), b[h].add(e[h]), c[h].add(d[h]));
+            let part = a.sub(b).down::<2>().sub(b).add_most(c).down::<2>();
+            part.add(c)
+        };
+        match E {
+            1 => [sum(0).rounded_bytes::<6>(); E],
+            _ => apart(I16x8::both_rounded::<6>([sum(0), sum(1)])),
+        }
+    }
+    #[inline(always)]
+    fn blended<const N: usize, const E: usize>(
+        self,
+        of: [Eights<u8, E>; N],
+        by: [u8; N],
+    ) -> Eights<u8, E> {
+        let mut sums = [I16x8::all(0); 2];
+        for k in 0..N {
+            let by = Times::of(by[k]);
+            sums = match E {
+                1 => [sums[0].add_bytes(of[k][0], by); 2],
+                _ => I16x8::add_bytes_twice(sums, joined(&of[k]), by),
+            };
+        }
+        match E {
+            1 => [sums[0].rounded_bytes::<6>(); E],
+            _ => apart(I16x8::both_rounded::<6>(sums)),
+        }
+    }
+    #[inline(always)]
+    fn balanced<const E: usize>(
+        self,
+        [one, other]: [&Eights<u8, E>; 2],
+        by: [i16; 2],
+    ) -> Eights<u8, E> {
+        // (Both are not below nothing at once.)
+        let (one, other, by) = match by[0] < 0 {
+            true => (other, one, [by[1], by[0]]),
+            false => (one, other, by),
+        };
+        let times = by.map(|by| Times::of(by.unsigned_abs() as u8));
+        let none = [I16x8::all(0); 2];
+        if E == 1 {
+            let sum = none[0].add_bytes(one[0], times[0]);
+            let sum = match by[1] < 0 {
+                true => sum.sub_bytes(other[0], times[1]),
+                false => sum.add_bytes(other[0], times[1]),
+            };
+            return [sum.rounded_bytes::<6>(); E];
+        }
+        let sums = I16x8::add_bytes_twice(none, joined(one), times[0]);
+        let sums = match by[1] < 0 {
+            true => I16x8::sub_bytes_twice(sums, joined(other), times[1]),
+            false => I16x8::add_bytes_twice(sums, joined(other), times[1]),
+        };
+        apart(I16x8::both_rounded::<6>(sums))
+    }
 }
 
 /// Weights two by two, as many as there may be.
@@ -479,16 +595,17 @@ pub(super) use by_turns;
 /// Sixteen bytes as two times eight.
 #[inline(always)]
 fn apart<const E: usize>(v: [u8; 16]) -> Eights<u8, E> {
-    std::array::from_fn(|e| std::array::from_fn(|i| v[(e & 1) * 8 + i]))
+    // (In one piece: a processor takes all sixteen at once then.)
+    *v.as_chunks().0.first_chunk().expect("one or two")
 }
 /// Two times eight bytes as sixteen; or eight, and whatever.
 #[inline(always)]
 fn joined<const E: usize>(v: &Eights<u8, E>) -> [u8; 16] {
+    if let Some(both) = v.as_flattened().first_chunk() {
+        return *both;
+    }
     let mut both = [0; 16];
     both[..8].copy_from_slice(&v[0]);
-    if E > 1 {
-        both[8..].copy_from_slice(&v[1]);
-    }
     both
 }
 /// The best way there is where the processor has it: whoever wants to go it asks first ([`Best::there`]).
@@ -855,6 +972,45 @@ mod dot {
         ) {
             Usual.move_numbers(out, v, others, by, top);
         }
+
+        type Six<const E: usize> = <Usual as Kit>::Six<E>;
+        type Sixes<const E: usize> = <Usual as Kit>::Sixes<E>;
+        #[inline(always)]
+        fn six<const E: usize>(self, line: &Eights<u8, E>) -> Self::Six<E> {
+            Usual.six(line)
+        }
+        #[inline(always)]
+        fn sixes<const E: usize>(self, of: [Self::Six<E>; 6]) -> Self::Sixes<E> {
+            Usual.sixes::<E>(of)
+        }
+        #[inline(always)]
+        fn kept<const E: usize>(self, sums: Self::Sixes<E>) -> Eights<i16, E> {
+            Usual.kept(sums)
+        }
+        #[inline(always)]
+        fn again<const E: usize>(self, sums: &Eights<i16, E>) -> Self::Sixes<E> {
+            Usual.again(sums)
+        }
+        #[inline(always)]
+        fn half_way<const E: usize>(self, sums: Self::Sixes<E>) -> Eights<u8, E> {
+            Usual.half_way(sums)
+        }
+        #[inline(always)]
+        fn in_the_middle<const E: usize>(self, of: [Self::Sixes<E>; 6]) -> Eights<u8, E> {
+            Usual.in_the_middle(of)
+        }
+        #[inline(always)]
+        fn blended<const N: usize, const E: usize>(
+            self,
+            of: [Eights<u8, E>; N],
+            by: [u8; N],
+        ) -> Eights<u8, E> {
+            Usual.blended(of, by)
+        }
+        #[inline(always)]
+        fn balanced<const E: usize>(self, of: [&Eights<u8, E>; 2], by: [i16; 2]) -> Eights<u8, E> {
+            Usual.balanced(of, by)
+        }
     }
 }
 
@@ -903,6 +1059,20 @@ mod avx2 {
             let less = _mm256_set1_epi16(128 * 128 - 64);
             let v = _mm256_srai_epi16::<7>(_mm256_sub_epi16(sums, less));
             let v = _mm256_add_epi16(v, _mm256_set1_epi16(128));
+            let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let bytes = transmute::<__m128i, [[u8; 8]; 2]>(_mm_packus_epi16(low, high));
+            std::array::from_fn(|e| bytes[e & 1])
+        }
+    }
+    /// Numbers divided by `2^BY` and rounded: the nearest bytes. (They are not so large that rounding has no room.)
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[inline(always)]
+    unsafe fn rounded<const E: usize, const BY: i32>(v: __m256i) -> Eights<u8, E> {
+        // SAFETY: as above.
+        unsafe {
+            let v = _mm256_srai_epi16::<BY>(_mm256_add_epi16(v, _mm256_set1_epi16(1 << BY >> 1)));
             let (low, high) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
             let bytes = transmute::<__m128i, [[u8; 8]; 2]>(_mm_packus_epi16(low, high));
             std::array::from_fn(|e| bytes[e & 1])
@@ -1573,6 +1743,86 @@ mod avx2 {
                 }
             });
         }
+
+        /// Two times eight numbers, or eight and whatever.
+        type Six<const E: usize> = __m256i;
+        type Sixes<const E: usize> = __m256i;
+        #[inline(always)]
+        fn six<const E: usize>(self, line: &Eights<u8, E>) -> __m256i {
+            // SAFETY: as above.
+            unsafe { _mm256_cvtepu8_epi16(transmute::<[u8; 16], __m128i>(joined(line))) }
+        }
+        #[inline(always)]
+        fn sixes<const E: usize>(self, [a, b, c, d, e, f]: [__m256i; 6]) -> __m256i {
+            // SAFETY: as above.
+            unsafe {
+                let (beside, middle) = (_mm256_add_epi16(b, e), _mm256_add_epi16(c, d));
+                let middle = _mm256_mullo_epi16(middle, _mm256_set1_epi16(20));
+                let beside = _mm256_mullo_epi16(beside, _mm256_set1_epi16(5));
+                _mm256_sub_epi16(_mm256_add_epi16(_mm256_add_epi16(a, f), middle), beside)
+            }
+        }
+        #[inline(always)]
+        fn kept<const E: usize>(self, sums: __m256i) -> Eights<i16, E> {
+            // SAFETY: as above.
+            halves(unsafe { transmute::<__m256i, [[i16; 8]; 2]>(sums) })
+        }
+        #[inline(always)]
+        fn again<const E: usize>(self, sums: &Eights<i16, E>) -> __m256i {
+            // SAFETY: as above.
+            unsafe { transmute::<[[i16; 8]; 2], __m256i>(both(*sums)) }
+        }
+        #[inline(always)]
+        fn half_way<const E: usize>(self, sums: __m256i) -> Eights<u8, E> {
+            // SAFETY: as above.
+            unsafe { rounded::<E, 5>(sums) }
+        }
+        #[inline(always)]
+        fn in_the_middle<const E: usize>(self, [a, b, c, d, e, f]: [__m256i; 6]) -> Eights<u8, E> {
+            // SAFETY: as above.
+            unsafe {
+                // (As the usual way has it.)
+                let (a, b, c) = (
+                    _mm256_add_epi16(a, f),
+                    _mm256_add_epi16(b, e),
+                    _mm256_add_epi16(c, d),
+                );
+                let part = _mm256_srai_epi16::<2>(_mm256_sub_epi16(a, b));
+                let part = _mm256_adds_epi16(_mm256_sub_epi16(part, b), c);
+                rounded::<E, 6>(_mm256_add_epi16(_mm256_srai_epi16::<2>(part), c))
+            }
+        }
+        #[inline(always)]
+        fn blended<const N: usize, const E: usize>(
+            self,
+            of: [Eights<u8, E>; N],
+            by: [u8; N],
+        ) -> Eights<u8, E> {
+            // SAFETY: as above.
+            unsafe {
+                let line = |k: usize| transmute::<[u8; 16], __m128i>(joined(&of[k]));
+                let mut sums = _mm256_setzero_si256();
+                for k in (0..N).step_by(2) {
+                    let by = _mm256_set1_epi16(i16::from_le_bytes([by[k], by[k + 1]]));
+                    let two = paired::<E>(line(k), line(k + 1));
+                    sums = _mm256_add_epi16(sums, _mm256_maddubs_epi16(two, by));
+                }
+                rounded::<E, 6>(sums)
+            }
+        }
+        #[inline(always)]
+        fn balanced<const E: usize>(
+            self,
+            [one, other]: [&Eights<u8, E>; 2],
+            by: [i16; 2],
+        ) -> Eights<u8, E> {
+            // SAFETY: as above.
+            unsafe {
+                let one = _mm256_mullo_epi16(self.six(one), _mm256_set1_epi16(by[0]));
+                let other = _mm256_mullo_epi16(self.six(other), _mm256_set1_epi16(by[1]));
+                rounded::<E, 6>(_mm256_add_epi16(one, other))
+            }
+        }
     }
 }
 
@@ -1658,6 +1908,75 @@ mod tests {
         let right = small.map(|half| half.map(|v| (v + 128).clamp(0, 255) as u8));
         assert_eq!(kit.whole_bytes(small), right);
         assert_eq!(kit.whole_bytes([small[1]]), [right[1]]);
+    }
+    /// H.264's sums of six, once and twice, and of parts of 64.
+    fn check_sixes<K: Kit>(kit: K, bytes: &[Eights<u8, 2>; 8]) {
+        const BY: [i32; 6] = [1, -5, 20, 20, -5, 1];
+        let each = |of: &dyn Fn(usize, usize) -> i32| -> Eights<u8, 2> {
+            std::array::from_fn(|e| std::array::from_fn(|i| of(e, i).clamp(0, 255) as u8))
+        };
+        // From line `k` on, whose bytes stand for six others by turns: so all are as large as can be at times.
+        let line = |k: usize| &bytes[k % 8];
+        let six = |k: usize| (0..6).map(move |i| line(k * 5 + i));
+        let sum = |k: usize, e: usize, i: usize| -> i32 {
+            six(k).zip(BY).map(|(v, by)| i32::from(v[e][i]) * by).sum()
+        };
+        let sums = |k: usize| {
+            let mut lines = six(k).map(|line| kit.six(line));
+            kit.sixes::<2>([0; 6].map(|_| lines.next().expect("six")))
+        };
+        let half = |k: usize| {
+            let mut lines = six(k).map(|line| kit.six(&[line[1]]));
+            kit.sixes::<1>([0; 6].map(|_| lines.next().expect("six")))
+        };
+        for k in 0..6 {
+            let right = std::array::from_fn(|e| std::array::from_fn(|i| sum(k, e, i) as i16));
+            assert_eq!(kit.kept::<2>(sums(k)), right);
+            assert_eq!(kit.kept::<1>(half(k)), [right[1]]);
+            assert_eq!(kit.kept::<2>(kit.again(&right)), right);
+            let right = each(&|e, i| (sum(k, e, i) + 16) >> 5);
+            assert_eq!(kit.half_way::<2>(sums(k)), right);
+            assert_eq!(kit.half_way::<1>(half(k)), [right[1]]);
+        }
+        let right = each(&|e, i| {
+            let all: i32 = (0..6).map(|k| sum(k, e, i) * BY[k]).sum();
+            (all + 512) >> 10
+        });
+        let all = [sums(0), sums(1), sums(2), sums(3), sums(4), sums(5)];
+        assert_eq!(kit.in_the_middle::<2>(all), right);
+        let all = [half(0), half(1), half(2), half(3), half(4), half(5)];
+        assert_eq!(kit.in_the_middle::<1>(all), [right[1]]);
+
+        let by = [bytes[7][0][0] % 9, bytes[7][0][1] % 9];
+        let four = [
+            (8 - by[0]) * (8 - by[1]),
+            by[0] * (8 - by[1]),
+            (8 - by[0]) * by[1],
+            by[0] * by[1],
+        ];
+        let right = each(&|e, i| {
+            let all = four.iter().zip(bytes);
+            let sum: i32 = all.map(|(by, v)| i32::from(*by) * i32::from(v[e][i])).sum();
+            (sum + 32) >> 6
+        });
+        let of: [Eights<u8, 2>; 4] = std::array::from_fn(|k| bytes[k]);
+        assert_eq!(kit.blended(of, four), right);
+        assert_eq!(kit.blended(of.map(|v| [v[1]]), four), [right[1]]);
+        let two = [8 * by[0], 64 - 8 * by[0]];
+        let [a, b] = [bytes[0], bytes[1]];
+        let both = |by: [i32; 2]| {
+            each(&|e, i| (i32::from(a[e][i]) * by[0] + i32::from(b[e][i]) * by[1] + 32) >> 6)
+        };
+        let right = both(two.map(i32::from));
+        assert_eq!(kit.blended([a, b], two), right);
+        assert_eq!(kit.blended([[a[1]], [b[1]]], two), [right[1]]);
+        for second in [32, 0, 64, -64, 128, i32::from(bytes[7][1][0]) % 193 - 64] {
+            let by = [64 - second, second];
+            let right = both(by);
+            let by = by.map(|by| by as i16);
+            assert_eq!(kit.balanced([&a, &b], by), right, "{by:?}");
+            assert_eq!(kit.balanced([&[a[1]], &[b[1]]], by), [right[1]], "{by:?}");
+        }
     }
     /// Every way gives what the plain one does.
     fn check<K: Kit>(kit: K) {
@@ -1785,6 +2104,7 @@ mod tests {
             check_halved::<K, 6>(kit, &bytes, &numbers, [1, -7, 38, 38, -7, 1]);
             check_halved::<K, 4>(kit, &bytes, &numbers, [-6, 38, 38, -6]);
             check_halved::<K, 4>(kit, &bytes, &numbers, [0, 64, 0, 0]);
+            check_sixes(kit, &bytes);
             // (Not so near the largest number that rounding has no room.)
             let [one, two] = [0, 1].map(|k| numbers[k].map(|eight| eight.map(|v| v >> 2)));
             let sum = |e: usize, i: usize| i32::from(one[e][i]) + i32::from(two[e][i]);

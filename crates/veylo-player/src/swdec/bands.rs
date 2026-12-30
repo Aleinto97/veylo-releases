@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::kit::{by_turns, put, Eights, Kit};
-use super::lanes::{fetch, means_of_bytes, I16x8};
+use super::lanes::{fetch, means_of_bytes, I16x8, U8x16};
 use super::rows::Rows;
 use super::threads::Board;
 
@@ -150,6 +150,12 @@ impl Sample for u8 {
     }
     #[inline(always)]
     fn means<const E: usize>(one: &Eights<Self, E>, other: &Eights<Self, E>) -> Eights<Self, E> {
+        // (Sixteen in one piece: a processor takes them at once then.)
+        let both = |v: &Eights<Self, E>| v.as_flattened().first_chunk().copied().map(U8x16::of);
+        if let (Some(one), Some(other)) = (both(one), both(other)) {
+            let made = one.mean_8(other).get();
+            return *made.as_chunks().0.first_chunk().expect("two");
+        }
         let mut out = *one;
         for (out, other) in out.iter_mut().zip(other) {
             *out = means_of_bytes(*out, *other);

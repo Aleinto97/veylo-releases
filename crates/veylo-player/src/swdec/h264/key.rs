@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::super::bands::Sample;
+use super::filter::Samples;
 use super::frame::{Frame, Rows};
 use super::picture::{Maker, Picture, Room};
 use super::residual::Factors;
@@ -51,7 +51,7 @@ pub(crate) fn key_picture(sps: &Sps, slices: Vec<KeySlice>) -> Result<[Vec<u16>;
     }
 }
 
-fn make<S: Sample>(sps: &Sps, part: Part, slices: Vec<KeySlice>) -> Result<[Vec<u16>; 3]> {
+fn make<S: Samples>(sps: &Sps, part: Part, slices: Vec<KeySlice>) -> Result<[Vec<u16>; 3]> {
     // (Planes that are made apart are three pictures.)
     let mut planes: Vec<Vec<Job<S>>> = (0..apart(sps)).map(|_| Vec::new()).collect();
     for (header, pps, data) in slices {
@@ -104,7 +104,7 @@ fn make<S: Sample>(sps: &Sps, part: Part, slices: Vec<KeySlice>) -> Result<[Vec<
     Ok([luma, u, v])
 }
 /// The picture of these slices, if they are all of it.
-fn whole<S: Sample>(sps: &Sps, part: Part, jobs: &[Job<S>], own_way: bool) -> Option<Frame<S>> {
+fn whole<S: Samples>(sps: &Sps, part: Part, jobs: &[Job<S>], own_way: bool) -> Option<Frame<S>> {
     let frame = Frame::<S>::new(size_of(sps), 1, Rows::of(part, sps));
     frame.leave_alone(part);
     let picture = Picture {

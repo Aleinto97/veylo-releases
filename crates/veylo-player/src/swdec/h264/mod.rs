@@ -9,6 +9,7 @@
 
 mod bits;
 mod edges;
+mod filter;
 mod frame;
 mod groups;
 mod inter;
@@ -28,7 +29,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::bands::Sample;
 use super::decode_error;
 use super::grain::GrainNow;
 use super::pack::Packed;
@@ -42,6 +42,7 @@ use crate::bitstream::h264::{
 use crate::bitstream::h264_dpb::{self, CurrentPicture, Dpb, DpbPicture, Part};
 use crate::bitstream::{packet_nals, BitReader, ColorSignal, NalHeader, StreamLight, TrackUnits};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
+use filter::Samples;
 use frame::{Frame, Rows, Size};
 use picture::{Maker, Picture, Room, Spare};
 use residual::Factors;
@@ -87,14 +88,14 @@ struct Slices {
 }
 
 /// Pictures under way and those others are made from.
-struct Pictures<S: Sample> {
+struct Pictures<S: Samples> {
     size: Size,
     depth: [u32; 2],
     kept: HashMap<u32, Arc<Frame<S>>>,
     /// Those that may not be whole yet, or a field of them.
     flight: Flight,
 }
-impl<S: Sample> Pictures<S> {
+impl<S: Samples> Pictures<S> {
     fn new(sps: &Sps) -> Self {
         Self {
             size: size_of(sps),
@@ -214,8 +215,8 @@ impl<S: Sample> Pictures<S> {
 static GIVEN_UP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Whatever happens to its maker, a picture comes to its end: others wait for its rows.
-struct Promise<'a, S: Sample>(&'a Frame<S>, Part, [u32; 2]);
-impl<S: Sample> Drop for Promise<'_, S> {
+struct Promise<'a, S: Samples>(&'a Frame<S>, Part, [u32; 2]);
+impl<S: Samples> Drop for Promise<'_, S> {
     fn drop(&mut self) {
         self.0.fill(self.1, self.2);
     }
@@ -244,8 +245,8 @@ fn depth_of(sps: &Sps) -> [u32; 2] {
 }
 
 /// A picture, or a field of one, that is made or being made: in one frame, or in three, one for each plane.
-struct Made<S: Sample>(Vec<Arc<Frame<S>>>, Part);
-impl<S: Sample> Whole for Made<S> {
+struct Made<S: Samples>(Vec<Arc<Frame<S>>>, Part);
+impl<S: Samples> Whole for Made<S> {
     fn ready(&self) -> bool {
         self.0.iter().all(|frame| frame.whole(self.1))
     }
@@ -320,7 +321,7 @@ impl Engine {
         });
     }
     fn whole(&self, id: u32) -> Option<Arc<dyn Whole>> {
-        fn of<S: Sample>(all: &[Pictures<S>], id: u32) -> Option<Arc<dyn Whole>> {
+        fn of<S: Samples>(all: &[Pictures<S>], id: u32) -> Option<Arc<dyn Whole>> {
             let frames = all.iter().map(|p| p.kept.get(&id).cloned());
             Some(Arc::new(Made(frames.collect::<Option<_>>()?, Part::Whole)))
         }

@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use super::super::bands::Sample;
-use super::bits::{levels, Bits, Damaged, Done};
+use super::bits::{how_many, levels, Bits, Damaged, Done, Levels};
+use super::filter::Samples;
 use super::frame::{Frame, Motion, Size};
 use super::inter::{Room, Weight};
-use super::motion::{Near, Shape};
+use super::motion::{fill, Near, Shape};
 use super::picture::{Kind, Maker, Mb};
-use super::residual::{add_4x4, add_8x8, add_average, add_plain, hadamard, scale, Factors};
+use super::residual::{add_plain, hadamard, scale, Factors, Number};
 use super::switch::{self, Steps, Switch};
 use super::tables::{
     CBP_INTER, CBP_INTER_CHROMA, CBP_INTRA, CBP_INTRA_CHROMA, CHROMA_QP, FIELD_4X4, FIELD_8X8,
@@ -119,6 +119,8 @@ const LUMA_4X4: usize = 2;
 const CHROMA_AVERAGES: usize = 3;
 const CHROMA_REST: usize = 4;
 const LUMA_8X8: usize = 5;
+/// The count of a block that is not there, or not to be seen: more than any two have.
+const UNSEEN: u8 = 128;
 /// The averages of chroma that has as many lines as luma. (Its number is not the standard's.)
 const CHROMA_AVERAGES_8: usize = 6;
 
@@ -218,7 +220,7 @@ pub(super) struct Seen {
 
 /// The macroblocks of a slice, one after the other. `FILM`: it has only what films have ([`Job::of_films`]). Known
 /// beforehand for all that is done, this leaves the rest out of their way.
-pub(super) struct Slice<'a, 'p, S: Sample, const FILM: bool> {
+pub(super) struct Slice<'a, 'p, S: Samples, const FILM: bool> {
     pub job: &'a Job<S>,
     pub maker: &'a mut Maker<'p, S>,
     pub coded: Coded<'a>,
@@ -258,11 +260,16 @@ pub(super) struct Slice<'a, 'p, S: Sample, const FILM: bool> {
     pub near: Near,
     /// For each pair of lists, by the entries of both, where the slice weighs them.
     pub weights: Vec<Vec<Weight>>,
+    /// How many coefficients the blocks of each plane have, and those around the macroblock: five to a row, one row
+    /// above and one block to the left.
+    cells: [[u8; 25]; 3],
+    /// Which entries the slice itself gives a weight of their own ([`Self::odd_weights`]).
+    pub odd: [u32; 2],
     /// Where blocks from other pictures are worked out.
     pub room: Option<Box<Room<S>>>,
 }
 
-impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
+impl<'a, 'p, S: Samples, const FILM: bool> Slice<'a, 'p, S, FILM> {
     pub fn new(job: &'a Job<S>, maker: &'a mut Maker<'p, S>) -> Done<Self> {
         let (header, pps) = (&job.header, &job.pps);
         let qp = pps
@@ -336,6 +343,8 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             moves: Motion::NONE,
             near: Near::default(),
             weights: Vec::new(),
+            cells: [[0; 25]; 3],
+            odd: [0; 2],
             room: None,
             job,
             maker,
@@ -345,6 +354,7 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             more,
         };
         it.weights = it.weigh();
+        it.odd = it.odd_weights();
         Ok(it)
     }
 
@@ -479,7 +489,7 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
         self.now.hard = self.now.kind != Kind::Inter || self.switch().is_some();
         self.maker.mbs[self.at] = self.now;
         let row = self.y - self.maker.row;
-        self.maker.motion[row * self.maker.size.columns + self.x] = self.moves;
+        self.maker.motion[row & 1][self.x] = self.moves;
         self.begun = false;
         self.mb = self.maker.after(self.mb);
     }
@@ -663,7 +673,7 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             Coded::Lengths(_) => false,
         }
     }
-    fn arithmetic(&self) -> bool {
+    pub fn arithmetic(&self) -> bool {
         matches!(self.coded, Coded::Arithmetic(..))
     }
 
@@ -982,12 +992,9 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
         self.near
             .set_entry(list, (bx, by, wide, high), entry, entry > 0);
         let picture = self.number(list, entry);
-        for y in (by..by + high).step_by(2) {
-            for x in (bx..bx + wide).step_by(2) {
-                self.moves.refs[list][y + x / 2] = entry;
-                self.moves.pictures[list][y + x / 2] = picture;
-            }
-        }
+        let (at, size) = ((by + bx / 2, 2), (wide / 2, high / 2));
+        fill(&mut self.moves.refs[list], at, size, entry);
+        fill(&mut self.moves.pictures[list], at, size, picture);
     }
     /// How far a part is from where it stands in that picture, told as how far from what was likely.
     fn read_far(
@@ -1044,10 +1051,9 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
         told: [u8; 2],
     ) {
         self.near.set_far(list, (bx, by, wide, high), far, told);
-        for y in by..by + high {
-            self.moves.far[list][y * 4 + bx..][..wide].fill(far);
-            self.now.told[list][y * 4 + bx..][..wide].fill(told);
-        }
+        let (at, size) = ((by * 4 + bx, 4), (wide, high));
+        fill(&mut self.moves.far[list], at, size, far);
+        fill(&mut self.now.told[list], at, size, told);
     }
 
     // -- what an inter macroblock adds -----------------------------------------------------------
@@ -1208,8 +1214,9 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             Coded::Arithmetic(c, states) => match c.bin(&mut states[68]) {
                 true => (true, 0),
                 false => {
-                    let mut bit = || u8::from(c.bin(&mut states[69]));
-                    (false, bit() | bit() << 1 | bit() << 2)
+                    let bits = c.bins(&mut states[69], 3) as u8;
+                    // (The lowest one comes first.)
+                    (false, bits >> 2 | bits & 2 | (bits & 1) << 2)
                 }
             },
         };
@@ -1375,53 +1382,69 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
 
     // -- coefficients ----------------------------------------------------------------------------
 
-    /// The counts to the left of a block and above it, where those are to be seen.
-    #[inline(always)]
-    fn counts_near(&self, c: usize, bx: usize, by: usize) -> [Option<u8>; 2] {
-        let around = &self.around;
-        // The place of the block, and of those beside and above it.
-        let (at, (mb, beside), above, back) = if c == 0 || self.full() {
-            let (mb, row) = around.beside[by];
-            (by * 4 + bx, (mb, row * 4 + 3), 12 + bx, 4)
-        } else {
-            // (Chroma has two blocks beside each other, and half the rows, or all of them.)
-            let half = u32::from(self.side(c)[1] == 8);
-            let (mb, row) = around.beside[by << half];
-            let beside = (row >> half) * 2 + 1;
-            (by * 2 + bx, (mb, beside), (6 >> half) / 2 * 2 + bx, 2)
-        };
+    /// What a neighbour that is not to be seen counts as: in the arithmetic way some for an intra macroblock and
+    /// none for others, and in the other way nothing at all.
+    fn unseen(&self) -> u8 {
+        match self.arithmetic() {
+            true => u8::from(self.now.kind != Kind::Inter),
+            false => UNSEEN,
+        }
+    }
+    /// Puts the counts of the blocks around the macroblock in plane `c` into their cells.
+    fn look_at_counts(&mut self, c: usize) {
+        let (around, mbs, unseen) = (&self.around, &self.maker.mbs, self.unseen());
         // (Where the coefficients of inter macroblocks come apart they may be lost: an intra one that is to do
         // without such neighbours takes them for empty. The latest text of the standard has them as not there,
         // but the streams there are go by the older one.)
         let alone = !FILM && self.apart.is_some() && self.now.kind != Kind::Inter;
-        let of = |there: bool, mb: usize, block: usize| {
-            there.then(|| match alone && !self.may_see(there, mb) {
-                true => 0,
-                false => self.maker.mbs[mb].counts[c][block],
-            })
+        let of = |there: bool, mb: usize, block: usize| match there {
+            true if alone && !self.may_see(there, mb) => 0,
+            true => mbs[mb].counts[c][block & 15],
+            false => unseen,
         };
-        [
-            match bx {
-                0 => of(around.left, mb, beside),
-                _ => Some(self.now.counts[c][at - 1]),
-            },
-            match by {
-                0 => of(around.up, around.above, above),
-                _ => Some(self.now.counts[c][at - back]),
-            },
-        ]
+        // Chroma has two blocks beside each other, and half the rows, or all of them.
+        let half = u32::from(self.side(c)[1] == 8);
+        let (wide, last) = match c == 0 || self.full() {
+            true => (4, 12),
+            false => (2, (6 >> half) / 2 * 2),
+        };
+        // (Its own blocks have none until they say so.)
+        let mut cells = [0; 25];
+        for (row, cell) in (0..4 >> half).zip([5, 10, 15, 20]) {
+            let (mb, row) = around.beside[row << half];
+            cells[cell] = of(around.left, mb, (row >> half) * wide + wide - 1);
+        }
+        for bx in 0..wide {
+            cells[1 + bx] = of(around.up, around.above, last + bx);
+        }
+        self.cells[c] = cells;
+    }
+    /// The counts to the left of a block and above it.
+    #[inline(always)]
+    fn counts_near(&self, c: usize, bx: usize, by: usize) -> [u8; 2] {
+        let (cells, at) = (&self.cells[c], (by & 3) * 5 + (bx & 3) + 6);
+        [cells[at - 1], cells[at - 5]]
+    }
+    /// So many coefficients has a block, those around it will want to know.
+    #[inline(always)]
+    fn counted(&mut self, c: usize, bx: usize, by: usize, count: u8) {
+        self.cells[c][(by & 3) * 5 + (bx & 3) + 6] = count;
+        let wide = if c == 0 || self.full() { 4 } else { 2 };
+        self.now.counts[c][(by * wide + bx) & 15] = count;
     }
     /// The same for a block of 8 x 8, of which it is said whether it has any: only its like counts, and
     /// samples as they are.
-    fn eights_near(&self, c: usize, bx: usize, by: usize) -> [Option<u8>; 2] {
+    fn eights_near(&self, c: usize, bx: usize, by: usize) -> [u8; 2] {
         let around = &self.around;
         let [left, up] = self.counts_near(c, bx, by);
-        let of = |there: bool, mb: usize, count: Option<u8>| {
-            let mb = there.then(|| &self.maker.mbs[mb])?;
+        let of = |there: bool, mb: usize, count: u8| {
+            let Some(mb) = there.then(|| &self.maker.mbs[mb]) else {
+                return self.unseen();
+            };
             match (mb.eight, self.maker.own_way) {
                 (true, _) => count,
-                (false, true) => None,
-                (false, false) => Some(if mb.kind == Kind::Raw { 1 } else { 0 }),
+                (false, true) => self.unseen(),
+                (false, false) => u8::from(mb.kind == Kind::Raw),
             }
         };
         [
@@ -1438,133 +1461,139 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
 
     /// Reads one block of coefficients of plane `c` and puts those that are not 0 into `out`. `near`: what the
     /// blocks beside it have. Returns how many there are.
-    fn block(
+    #[inline(always)]
+    fn block<N: Number, const KIND: usize, const L: usize>(
         &mut self,
-        (kind, c): (usize, usize),
-        near: [Option<u8>; 2],
-        places: Places,
-        out: &mut [i32],
+        c: usize,
+        near: [u8; 2],
+        places: Places<L>,
+        out: &mut [N; L],
     ) -> Done<u8> {
-        let inter = self.now.kind == Kind::Inter;
         let field = self.part != Part::Whole;
-        match &mut self.coded {
-            Coded::Lengths(bits) => {
-                let averages = matches!(kind, CHROMA_AVERAGES | CHROMA_AVERAGES_8);
-                let near = (!averages).then_some(match near {
-                    [Some(a), Some(b)] => (a + b + 1) >> 1,
-                    [a, b] => a.or(b).unwrap_or(0),
-                });
-                let most = match kind {
-                    CHROMA_AVERAGES => 4,
-                    CHROMA_AVERAGES_8 => 8,
-                    LUMA_REST | CHROMA_REST => 15,
-                    _ => 16,
-                };
-                let mut read = [0i32; 16];
-                let count = match &mut self.apart {
-                    Some(rest) if !FILM => {
-                        // What of them is lost or damaged is done without.
-                        let part = &mut rest[usize::from(inter)];
-                        let count = part
-                            .as_mut()
-                            .map_or(Ok(0), |bits| levels(bits, near, most, &mut read));
-                        if count.is_err() {
-                            *part = None;
-                        }
-                        count.unwrap_or(0)
-                    }
-                    _ => levels(bits, near, most, &mut read)?,
-                };
-                if count > 0 {
-                    for (i, v) in read.iter().enumerate().filter(|(_, v)| **v != 0) {
-                        places.put(out, i, *v);
-                    }
-                }
-                Ok(count)
+        let Coded::Arithmetic(cabac, states) = &mut self.coded else {
+            return self.block_of_lengths::<N, KIND, L>(near, places, out);
+        };
+        let states = match (&mut self.more, c) {
+            (Some(more), 1..) if !FILM => &mut more[(c - 1) & 1],
+            _ => states,
+        };
+        let some = match KIND {
+            LUMA_8X8 => SOME_8X8,
+            CHROMA_AVERAGES_8 => 85 + CHROMA_AVERAGES * 4,
+            kind => 85 + kind * 4,
+        };
+        if KIND != LUMA_8X8 || !FILM && self.maker.size.full() {
+            let [a, b] = near.map(|n| usize::from(n > 0));
+            if !cabac.bin(&mut states[some + a + 2 * b]) {
+                return Ok(0);
             }
-            Coded::Arithmetic(cabac, states) => {
-                let states = match (&mut self.more, c) {
-                    (Some(more), 1..) if !FILM => &mut more[(c - 1) & 1],
-                    _ => states,
-                };
-                let some = match kind {
-                    LUMA_8X8 => SOME_8X8,
-                    CHROMA_AVERAGES_8 => 85 + CHROMA_AVERAGES * 4,
-                    kind => 85 + kind * 4,
-                };
-                if kind != LUMA_8X8 || !FILM && self.maker.size.full() {
-                    // What cannot be seen counts as having some for an intra block.
-                    let [a, b] = near.map(|n| usize::from(n.map_or(!inter, |n| n > 0)));
-                    if !cabac.bin(&mut states[some + a + 2 * b]) {
-                        return Ok(0);
-                    }
-                }
-                macro_rules! read {
-                    ($kind:ident) => {
-                        match field {
-                            false => coefficients::<$kind, false>(cabac, states, places, out),
-                            true => coefficients::<$kind, true>(cabac, states, places, out),
-                        }
-                    };
-                }
-                match kind {
-                    LUMA_AVERAGES => read!(LUMA_AVERAGES),
-                    LUMA_REST => read!(LUMA_REST),
-                    LUMA_4X4 => read!(LUMA_4X4),
-                    CHROMA_AVERAGES => read!(CHROMA_AVERAGES),
-                    CHROMA_AVERAGES_8 => read!(CHROMA_AVERAGES_8),
-                    CHROMA_REST => read!(CHROMA_REST),
-                    _ => read!(LUMA_8X8),
-                }
-            }
+        }
+        match field {
+            false => coefficients::<N, KIND, L, false>(cabac, states, places, out),
+            true => coefficients::<N, KIND, L, true>(cabac, states, places, out),
         }
     }
-
-    /// The order in which the coefficients of a block come, for its two sizes.
-    fn scans(&self) -> (&'static [usize; 16], &'static [usize; 64]) {
-        if self.part == Part::Whole {
-            (&ZIGZAG_4X4, &ZIGZAG_8X8)
-        } else {
-            (&FIELD_4X4, &FIELD_8X8)
+    /// The same where they are written in codes of their own length.
+    #[inline(always)]
+    fn block_of_lengths<N: Number, const KIND: usize, const L: usize>(
+        &mut self,
+        near: [u8; 2],
+        places: Places<L>,
+        out: &mut [N; L],
+    ) -> Done<u8> {
+        let chroma = matches!(KIND, CHROMA_AVERAGES | CHROMA_AVERAGES_8);
+        // Their mean, or the one there is.
+        let near = (!chroma).then_some(match u32::from(near[0]) + u32::from(near[1]) {
+            sum @ 0..=127 => (sum + 1) >> 1,
+            sum => sum & 127,
+        });
+        let most = match KIND {
+            CHROMA_AVERAGES => 4,
+            CHROMA_AVERAGES_8 => 8,
+            LUMA_REST | CHROMA_REST => 15,
+            _ => 16,
+        };
+        let mut read = Levels::default();
+        let mut all = |bits: &mut Bits| {
+            let many = how_many(bits, near, most)?;
+            if many[0] > 0 {
+                levels(bits, many, (most, chroma), &mut read)?;
+            }
+            Ok(many[0])
+        };
+        let count = match (&mut self.apart, &mut self.coded) {
+            (Some(rest), _) if !FILM => {
+                // What of them is lost or damaged is done without.
+                let part = &mut rest[usize::from(self.now.kind == Kind::Inter)];
+                let count = part.as_mut().map_or(Ok(0), all);
+                if count.is_err() {
+                    *part = None;
+                }
+                count.unwrap_or(0)
+            }
+            (_, Coded::Lengths(bits)) => all(bits)?,
+            _ => return Err(Damaged),
+        };
+        for (at, v) in read.at.iter().zip(read.value).take(count) {
+            places.put(out, usize::from(*at), v);
         }
+        Ok(count as u8)
+    }
+
+    /// The order in which the coefficients of a block come, for its two sizes: where each belongs, line by line, or
+    /// column by column.
+    fn scans(&self, columns: bool) -> (&'static [u8; 16], &'static [u8; 64]) {
+        static OF4: [[[u8; 16]; 2]; 2] = [turns(&ZIGZAG_4X4, 4), turns(&FIELD_4X4, 4)];
+        static OF8: [[[u8; 64]; 2]; 2] = [turns(&ZIGZAG_8X8, 8), turns(&FIELD_8X8, 8)];
+        let (field, columns) = (usize::from(self.part != Part::Whole), usize::from(columns));
+        (&OF4[field][columns], &OF8[field][columns])
     }
 
     /// What the averages of the macroblocks beside this one and above it say of plane `c`: whether there are
     /// any, or, in the other way to write, how many coefficients its nearest blocks have.
-    fn averages_near(&self, c: usize) -> [Option<u8>; 2] {
+    fn averages_near(&self, c: usize) -> [u8; 2] {
         if self.arithmetic() {
-            self.beside().map(|mb| mb.map(|mb| mb.averages >> c & 1))
+            let unseen = self.unseen();
+            self.beside()
+                .map(|mb| mb.map_or(unseen, |mb| mb.averages >> c & 1))
         } else {
             self.counts_near(c, 0, 0)
         }
     }
-    /// Reads the coefficients of quarter `i` of plane `c`, which has one transform.
-    fn eight(&mut self, c: usize, i: usize, mut places: Places, out: &mut [i32; 64]) -> Done<bool> {
+    /// Reads the coefficients of quarter `i` of plane `c`, which has one transform. Returns how many there are.
+    #[inline(always)]
+    fn eight<N: Number>(
+        &mut self,
+        c: usize,
+        i: usize,
+        mut places: Places<64>,
+        out: &mut [N; 64],
+    ) -> Done<u8> {
         let (bx, by) = (i % 2 * 2, i / 2 * 2);
         if self.arithmetic() {
             let near = match self.full() {
                 true => self.eights_near(c, bx, by),
-                false => [None; 2],
+                false => [0; 2],
             };
-            let some = self.block((LUMA_8X8, c), near, places, out)? > 0;
+            let count = self.block::<N, LUMA_8X8, 64>(c, near, places, out)?;
             // The block is coded: its neighbours count it as having some.
-            for at in [0, 1, 4, 5] {
-                self.now.counts[c][by * 4 + bx + at] = some.into();
+            for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                self.counted(c, bx + x, by + y, u8::from(count > 0));
             }
-            return Ok(some);
+            return Ok(count);
         }
         // Four blocks, each every fourth coefficient of it.
-        let mut some = false;
+        let mut all = 0;
         places.apart = 4;
         for part in 0..4 {
             places.first = part;
             let (px, py) = (bx + part % 2, by + part / 2);
             let near = self.counts_near(c, px, py);
-            let count = self.block((LUMA_4X4, c), near, places, out)?;
-            self.now.counts[c][py * 4 + px] = count;
-            some |= count > 0;
+            let count = self.block::<N, LUMA_4X4, 64>(c, near, places, out)?;
+            self.counted(c, px, py, count);
+            all += count;
         }
-        Ok(some)
+        Ok(all)
     }
 
     /// By which of the three planes' lists the coefficients of plane `c` are weighed.
@@ -1593,19 +1622,22 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
         let set = usize::from(self.now.kind == Kind::Inter);
         let top = self.maker.top[usize::from(c > 0)];
         let (corner, stride) = (self.first[c], self.step[c]);
-        let (scan4, scan8) = self.scans();
+        if self.now.luma != 0 || whole.is_some() {
+            self.look_at_counts(c);
+        }
         let mut averages = [0i32; 16];
         if let Some(mode) = whole {
             self.predict_whole(c, mode);
             let near = self.averages_near(c);
-            let places = Places::plain(scan4);
-            if self.block((LUMA_AVERAGES, c), near, places, &mut averages)? > 0 {
+            let places = Places::plain(self.scans(false).0);
+            if self.block::<_, LUMA_AVERAGES, 16>(c, near, places, &mut averages)? > 0 {
                 self.now.averages |= 1 << c;
                 hadamard(&mut averages);
                 let by = job.factors.of4[list][step][0];
                 averages = averages.map(|v| scale(v, by, up, 6));
             }
         }
+        let (scan4, scan8) = self.scans(true);
         if self.now.eight {
             for i in 0..4 {
                 let (bx, by) = (i % 2 * 2, i / 2 * 2);
@@ -1615,7 +1647,7 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
                 if self.now.luma >> i & 1 == 0 {
                     continue;
                 }
-                let mut block = [0i32; 64];
+                let mut block = [S::Number::default(); 64];
                 let places = Places {
                     scan: scan8,
                     first: 0,
@@ -1624,10 +1656,16 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
                     up,
                     all: 6,
                 };
-                if self.eight(c, i, places, &mut block)? {
+                let count = self.eight(c, i, places, &mut block)?;
+                if count > 0 {
                     self.now.fill(c, 0x33 << (by * 4 + bx));
                     let at = corner + by * 4 * stride + bx * 4;
-                    add_8x8(&mut self.maker.band.planes[c][at..], stride, &block, top);
+                    let out = &mut self.maker.band.planes[c][at..];
+                    if count == 1 && block[0] != S::Number::default() {
+                        S::add_average::<8>(out, stride, block[0].get(), top);
+                    } else {
+                        S::add_8x8(out, stride, &block, top);
+                    }
                 }
             }
             return Ok(());
@@ -1640,28 +1678,43 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             up,
             all: 4,
         };
-        let kind = if whole.is_some() { LUMA_REST } else { LUMA_4X4 };
-        for (i, (bx, by)) in PLACES.into_iter().enumerate() {
-            if let (None, Some(modes)) = (whole, modes) {
-                self.predict_part(c, bx, by, 4, modes[i]);
+        for (quarter, blocks) in PLACES.as_chunks::<4>().0.iter().enumerate() {
+            let coded = self.now.luma >> quarter & 1 == 1;
+            let parts = modes.filter(|_| whole.is_none());
+            if !coded && parts.is_none() && whole.is_none() {
+                continue;
             }
-            let at = corner + by * 4 * stride + bx * 4;
-            let average = averages[by * 4 + bx];
-            if self.now.luma >> (i / 4) & 1 == 1 {
-                let near = self.counts_near(c, bx, by);
-                let mut block = [0i32; 16];
-                let count = self.block((kind, c), near, places, &mut block)?;
-                self.now.counts[c][by * 4 + bx] = count;
-                if count > 0 {
-                    self.now.fill(c, 1 << (by * 4 + bx));
-                    block[0] += average;
-                    add_4x4(&mut self.maker.band.planes[c][at..], stride, &block, top);
-                    continue;
+            for (i, (bx, by)) in blocks.iter().copied().enumerate() {
+                if let Some(modes) = parts {
+                    self.predict_part(c, bx, by, 4, modes[quarter * 4 + i]);
                 }
-            }
-            if average != 0 {
-                let plane = &mut self.maker.band.planes[c][at..];
-                add_average(plane, stride, 4, average, top);
+                let at = corner + by * 4 * stride + bx * 4;
+                let average = averages[(by * 4 + bx) & 15];
+                if coded {
+                    let near = self.counts_near(c, bx, by);
+                    let mut block = [S::Number::default(); 16];
+                    let count = match whole.is_some() {
+                        true => self.block::<_, LUMA_REST, 16>(c, near, places, &mut block)?,
+                        false => self.block::<_, LUMA_4X4, 16>(c, near, places, &mut block)?,
+                    };
+                    self.counted(c, bx, by, count);
+                    if count > 0 {
+                        self.now.fill(c, 1 << (by * 4 + bx));
+                        let out = &mut self.maker.band.planes[c][at..];
+                        if whole.is_some() {
+                            block[0] = S::Number::of(average);
+                        } else if count == 1 && block[0] != S::Number::default() {
+                            S::add_average::<4>(out, stride, block[0].get(), top);
+                            continue;
+                        }
+                        S::add_4x4(out, stride, &block, top);
+                        continue;
+                    }
+                }
+                if average != 0 {
+                    let plane = &mut self.maker.band.planes[c][at..];
+                    S::add_average::<4>(plane, stride, average, top);
+                }
             }
         }
         Ok(())
@@ -1671,22 +1724,18 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
     fn plain_luma(&mut self, c: usize, whole: Option<u32>, modes: Option<&[u8; 16]>) -> Done {
         let top = self.maker.top[usize::from(c > 0)];
         let (corner, stride) = (self.first[c], self.step[c]);
-        let (scan4, scan8) = self.scans();
+        let (scan4, scan8) = self.scans(false);
         // (Where it is predicted down or across, each sample says how it differs from the one before it.)
         let along = |mode: u8| (mode < 2).then_some(mode == 1);
+        self.look_at_counts(c);
         // Of one predicted at once: all of it.
         let mut all = [0i32; 256];
         if let Some(mode) = whole {
             self.predict_whole(c, mode);
             let mut averages = [0i32; 16];
             let near = self.averages_near(c);
-            if self.block(
-                (LUMA_AVERAGES, c),
-                near,
-                Places::plain(scan4),
-                &mut averages,
-            )? > 0
-            {
+            let places = Places::plain(scan4);
+            if self.block::<_, LUMA_AVERAGES, 16>(c, near, places, &mut averages)? > 0 {
                 self.now.averages |= 1 << c;
             }
             for (i, v) in averages.into_iter().enumerate() {
@@ -1704,7 +1753,7 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
                     continue;
                 }
                 let mut block = [0i32; 64];
-                if self.eight(c, i, Places::plain(scan8), &mut block)? {
+                if self.eight(c, i, Places::plain(scan8), &mut block)? > 0 {
                     self.now.fill(c, 0x33 << (by * 4 + bx));
                     let out = &mut self.maker.band.planes[c][corner + by * 4 * stride + bx * 4..];
                     add_plain(out, stride, (&mut block, 8), mode.and_then(along), top);
@@ -1716,7 +1765,6 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             first: usize::from(whole.is_some()),
             ..Places::plain(scan4)
         };
-        let kind = if whole.is_some() { LUMA_REST } else { LUMA_4X4 };
         for (i, (bx, by)) in PLACES.into_iter().enumerate() {
             let mode = modes.filter(|_| whole.is_none()).map(|modes| modes[i]);
             if let Some(mode) = mode {
@@ -1727,8 +1775,11 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             }
             let near = self.counts_near(c, bx, by);
             let mut block = [0i32; 16];
-            let count = self.block((kind, c), near, places, &mut block)?;
-            self.now.counts[c][by * 4 + bx] = count;
+            let count = match whole.is_some() {
+                true => self.block::<_, LUMA_REST, 16>(c, near, places, &mut block)?,
+                false => self.block::<_, LUMA_4X4, 16>(c, near, places, &mut block)?,
+            };
+            self.counted(c, bx, by, count);
             if count == 0 {
                 continue;
             }
@@ -1760,7 +1811,8 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             factors: &job.factors.of4[if modes.is_some() { 0 } else { 3 }],
         };
         let (corner, stride, top) = (self.first[0], self.step[0], self.maker.top[0]);
-        let (scan, _) = self.scans();
+        let (scan, _) = self.scans(false);
+        self.look_at_counts(0);
         for (i, (bx, by)) in PLACES.into_iter().enumerate() {
             if let Some(modes) = modes {
                 self.predict_part(0, bx, by, 4, modes[i]);
@@ -1768,8 +1820,9 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             let mut block = [0i32; 16];
             if self.now.luma >> (i / 4) & 1 == 1 {
                 let near = self.counts_near(0, bx, by);
-                let count = self.block((LUMA_4X4, 0), near, Places::plain(scan), &mut block)?;
-                self.now.counts[0][by * 4 + bx] = count;
+                let places = Places::plain(scan);
+                let count = self.block::<_, LUMA_4X4, 16>(0, near, places, &mut block)?;
+                self.counted(0, bx, by, count);
             }
             let out = &mut self.maker.band.planes[0][corner + by * 4 * stride + bx * 4..];
             switch::luma(out, stride, &block, &steps, top);
@@ -1787,13 +1840,13 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
             chroma_qp(&job.pps, switch.kept, 0),
         );
         let set = if self.now.kind == Kind::Inter { 4 } else { 1 };
-        let (scan, _) = self.scans();
+        let (scan, _) = self.scans(false);
         let mut averages = [[0i32; 4]; 2];
         let mut blocks = [[[0i32; 16]; 4]; 2];
         if self.now.chroma > 0 {
             for (c, averages) in averages.iter_mut().enumerate() {
                 let places = Places::plain(&[0, 1, 2, 3]);
-                self.block((CHROMA_AVERAGES, c + 1), [None; 2], places, averages)?;
+                self.block::<_, CHROMA_AVERAGES, 4>(c + 1, [0; 2], places, averages)?;
             }
         }
         if self.now.chroma == 2 {
@@ -1802,10 +1855,11 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
                 ..Places::plain(scan)
             };
             for (c, blocks) in blocks.iter_mut().enumerate() {
+                self.look_at_counts(c + 1);
                 for (i, block) in blocks.iter_mut().enumerate() {
                     let near = self.counts_near(c + 1, i % 2, i / 2);
-                    let count = self.block((CHROMA_REST, c + 1), near, places, block)?;
-                    self.now.counts[c + 1][i] = count;
+                    let count = self.block::<_, CHROMA_REST, 16>(c + 1, near, places, block)?;
+                    self.counted(c + 1, i % 2, i / 2, count);
                 }
             }
         }
@@ -1835,27 +1889,30 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
         if self.now.chroma == 0 {
             return Ok(());
         }
-        // The averages of its two or four rows of blocks, two to each, and the order they come in.
-        const FOUR: [usize; 4] = [0, 1, 2, 3];
-        const EIGHT: [usize; 8] = [0, 2, 1, 4, 6, 3, 5, 7];
         let high = self.side(1)[1] == 16;
-        let (kind, order, blocks) = match high {
-            false => (CHROMA_AVERAGES, &FOUR[..], 4),
-            true => (CHROMA_AVERAGES_8, &EIGHT[..], 8),
-        };
+        let blocks = if high { 8 } else { 4 };
         let (job, plain) = (self.job, self.plain());
         let set = if self.now.kind == Kind::Inter { 4 } else { 1 };
         let deeper = self.maker.deeper(1);
         let qp = chroma_qp(&job.pps, self.qp, deeper).map(|qp| qp + deeper);
         let top = self.maker.top[1];
-        let (scan, _) = self.scans();
+        // The averages of its two or four rows of blocks, two to each.
         let mut averages = [[0i32; 8]; 2];
         for c in 0..2 {
-            let near = self
-                .beside()
-                .map(|mb| mb.map(|mb| mb.averages >> (c + 1) & 1));
+            let near = self.averages_near(c + 1);
             let mut read = [0i32; 8];
-            if self.block((kind, c + 1), near, Places::plain(order), &mut read)? > 0 {
+            // (And the order they come in.)
+            let some = if high {
+                let places = Places::plain(&[0, 2, 1, 4, 6, 3, 5, 7]);
+                self.block::<_, CHROMA_AVERAGES_8, 8>(c + 1, near, places, &mut read)?
+            } else {
+                let mut four = [0; 4];
+                let places = Places::plain(&[0, 1, 2, 3]);
+                let some = self.block::<_, CHROMA_AVERAGES, 4>(c + 1, near, places, &mut four)?;
+                read[..4].copy_from_slice(&four);
+                some
+            };
+            if some > 0 {
                 self.now.averages |= 2 << c;
                 let factor = |qp: i32| job.factors.of4[set + c][(qp % 6) as usize][0];
                 averages[c] = match (plain, high) {
@@ -1874,56 +1931,87 @@ impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
                 };
             }
         }
+        if self.now.chroma == 2 {
+            (1..3).for_each(|c| self.look_at_counts(c));
+        }
+        if plain {
+            return self.plain_chroma(&averages, blocks, mode);
+        }
+        let (scan, _) = self.scans(true);
         for c in 0..2 {
             let (corner, stride) = (self.first[c + 1], self.step[c + 1]);
-            let places = match plain {
-                true => Places {
-                    first: 1,
-                    ..Places::plain(scan)
-                },
-                false => Places {
-                    scan,
-                    first: 1,
-                    apart: 1,
-                    factors: &job.factors.of4[set + c][(qp[c] % 6) as usize],
-                    up: qp[c] / 6,
-                    all: 4,
-                },
+            let places = Places {
+                scan,
+                first: 1,
+                apart: 1,
+                factors: &job.factors.of4[set + c][(qp[c] % 6) as usize],
+                up: qp[c] / 6,
+                all: 4,
             };
-            // Without a transform: all of it.
-            let mut all = vec![0i32; if plain { blocks * 16 } else { 0 }];
             for (i, average) in averages[c].into_iter().enumerate().take(blocks) {
                 let (bx, by) = (i % 2, i / 2);
                 let at = corner + by * 4 * stride + bx * 4;
-                let mut block = [0i32; 16];
-                let mut count = 0;
                 if self.now.chroma == 2 {
+                    let mut block = [S::Number::default(); 16];
                     let near = self.counts_near(c + 1, bx, by);
-                    count = self.block((CHROMA_REST, c + 1), near, places, &mut block)?;
-                    self.now.counts[c + 1][i] = count;
-                }
-                if plain {
-                    block[0] = average;
-                    for (i, v) in block.into_iter().enumerate() {
-                        all[(by * 4 + i / 4) * 8 + bx * 4 + i % 4] = v;
+                    let count =
+                        self.block::<_, CHROMA_REST, 16>(c + 1, near, places, &mut block)?;
+                    self.counted(c + 1, i % 2, i / 2, count);
+                    if count > 0 {
+                        block[0] = S::Number::of(average);
+                        let plane = &mut self.maker.band.planes[c + 1][at..];
+                        S::add_4x4(plane, stride, &block, top);
+                        continue;
                     }
-                } else if count > 0 {
-                    block[0] = average;
-                    let plane = &mut self.maker.band.planes[c + 1][at..];
-                    add_4x4(plane, stride, &block, top);
-                } else if average != 0 {
-                    let plane = &mut self.maker.band.planes[c + 1][at..];
-                    add_average(plane, stride, 4, average, top);
                 }
-            }
-            if plain {
-                let along = mode.filter(|mode| *mode < 2).map(|mode| mode == 1);
-                let out = &mut self.maker.band.planes[c + 1][corner..];
-                add_plain(out, stride, (&mut all, 8), along, top);
+                if average != 0 {
+                    let plane = &mut self.maker.band.planes[c + 1][at..];
+                    S::add_average::<4>(plane, stride, average, top);
+                }
             }
         }
         Ok(())
     }
+    /// The same without a transform, once its averages are read, of so many blocks.
+    #[cold]
+    fn plain_chroma(&mut self, averages: &[[i32; 8]; 2], blocks: usize, mode: Option<u32>) -> Done {
+        let places = Places {
+            first: 1,
+            ..Places::plain(self.scans(false).0)
+        };
+        for (c, averages) in (1..).zip(averages) {
+            // All of it.
+            let mut all = vec![0i32; blocks * 16];
+            for (i, average) in averages.iter().enumerate().take(blocks) {
+                let (bx, by) = (i % 2, i / 2);
+                let mut block = [0i32; 16];
+                if self.now.chroma == 2 {
+                    let near = self.counts_near(c, bx, by);
+                    let count = self.block::<_, CHROMA_REST, 16>(c, near, places, &mut block)?;
+                    self.counted(c, bx, by, count);
+                }
+                block[0] = *average;
+                for (i, v) in block.into_iter().enumerate() {
+                    all[(by * 4 + i / 4) * 8 + bx * 4 + i % 4] = v;
+                }
+            }
+            let along = mode.filter(|mode| *mode < 2).map(|mode| mode == 1);
+            let out = &mut self.maker.band.planes[c][self.first[c]..];
+            add_plain(out, self.step[c], (&mut all, 8), along, self.maker.top[1]);
+        }
+        Ok(())
+    }
+}
+/// An order of places, line by line of `wide` places as it is written; and the same with columns for lines.
+const fn turns<const L: usize>(scan: &[usize; L], wide: usize) -> [[u8; L]; 2] {
+    let mut both = [[0; L]; 2];
+    let mut i = 0;
+    while i < L {
+        both[0][i] = scan[i] as u8;
+        both[1][i] = (scan[i] % wide * wide + scan[i] / wide) as u8;
+        i += 1;
+    }
+    both
 }
 /// The chroma quantisers of a macroblock whose luma has `qp`, without what a deeper picture adds.
 pub(super) fn chroma_qp(pps: &Pps, qp: i32, deeper: i32) -> [i32; 2] {
@@ -1958,51 +2046,48 @@ fn averages_of_eight(c: [i32; 8]) -> [i32; 8] {
     out
 }
 
-/// Where the coefficients of a block belong, in the order they come, and what each is multiplied with
+/// Where the coefficients of a block of `L` belong, in the order they come, and what each is multiplied with
 /// on its way there (8.5.12.1).
 #[derive(Clone, Copy)]
-struct Places<'t> {
-    scan: &'t [usize],
+struct Places<'t, const L: usize> {
+    scan: &'t [u8; L],
     /// Of the scan it has every so many places, from so many on.
     first: usize,
     apart: usize,
-    factors: &'t [i32],
+    factors: &'t [i32; L],
     /// Times `2^(up - all)`.
     up: i32,
     all: i32,
 }
-impl<'t> Places<'t> {
+impl<'t, const L: usize> Places<'t, L> {
     /// As they come: they are worked on before that.
-    fn plain(scan: &'t [usize]) -> Self {
+    fn plain(scan: &'t [u8; L]) -> Self {
         Self {
             scan,
             first: 0,
             apart: 1,
-            factors: &[1; 64],
+            factors: &[1; L],
             up: 0,
             all: 0,
         }
     }
     #[inline(always)]
-    fn put(&self, out: &mut [i32], i: usize, v: i32) {
-        let at = self.scan.get(self.first + i * self.apart);
-        let Some(at) = at.copied() else {
-            return;
-        };
-        if let (Some(out), Some(by)) = (out.get_mut(at), self.factors.get(at)) {
-            *out = scale(v, *by, self.up, self.all);
-        }
+    fn put<N: Number>(&self, out: &mut [N; L], i: usize, v: i32) {
+        // (There are 4, 8, 16 or 64: no place is beyond them.)
+        let at = usize::from(self.scan[(self.first + i * self.apart) & (L - 1)]) & (L - 1);
+        out[at] = scale(v, self.factors[at], self.up, self.all);
     }
 }
 
 /// The coefficients of a block that has some (9.3.3.1.3): first where they are, then how large. (Each
 /// kind has a function of its own, and one for lines of a field: which contexts it uses is known
 /// beforehand then.)
-fn coefficients<const KIND: usize, const FIELD: bool>(
+#[inline(never)]
+fn coefficients<N: Number, const KIND: usize, const L: usize, const FIELD: bool>(
     cabac: &mut Cabac,
     states: &mut States,
-    places: Places,
-    out: &mut [i32],
+    places: Places<L>,
+    out: &mut [N; L],
 ) -> Done<u8> {
     const OFFSET: [usize; 7] = [0, 15, 29, 44, 47, 0, 44];
     const LEVEL: [usize; 7] = [227, 237, 247, 257, 266, 426, 257];

@@ -119,17 +119,17 @@ impl Packing {
         let (top, mut made) = (looks.crop[1], <[Vec<S>; 3]>::default());
         for start in these.clone().step_by(32) {
             let some = start..(start + 32).min(these.end);
-            made.iter_mut().for_each(Vec::clear);
-            for y in some.clone() {
-                let [green, blue, red] = [0, 1, 2].map(|c| line(c, top + y));
-                for ((g, b), r) in green.iter().zip(blue).zip(red) {
-                    let turned = way.turn(g.get(), b.get(), r.get());
-                    for (made, v) in made.iter_mut().zip(turned) {
-                        made.push(S::of(v));
-                    }
+            let wide = line(0, top + start).len();
+            made.iter_mut()
+                .for_each(|made| made.resize(wide * 32, S::default()));
+            for (i, y) in some.clone().enumerate() {
+                let [green, blue, red] = [0, 1, 2].map(|c| &line(c, top + y)[..wide]);
+                let [luma, u, v] = made.each_mut().map(|made| &mut made[i * wide..][..wide]);
+                for x in 0..wide {
+                    let [a, b, c] = way.turn(green[x].get(), blue[x].get(), red[x].get());
+                    (luma[x], u[x], v[x]) = (S::of(a), S::of(b), S::of(c));
                 }
             }
-            let wide = made[0].len() / some.len().max(1);
             let line = |c: usize, y: usize| &made[c][(y - top - start) * wide..][..wide];
             self.put(kind, some, line, looks);
         }
@@ -169,21 +169,33 @@ impl Packing {
             (high + (1 << halved[1]) - 1) >> halved[1],
         );
         let line = |c: usize, y: usize| &line(c, top_c + y)[left_c..][..wide_c];
-        // Where chroma has all lines, two of them become one.
+        // Where chroma has all lines, two of them become one; and where it has all columns, half of them are left.
         let mut both = [vec![S::default(); wide_c], vec![S::default(); wide_c]];
+        let mut half = [0; 2].map(|_| vec![S::default(); wide_c.div_ceil(2)]);
         for (out, y) in pairs.zip(these) {
-            if halved[1] == 1 {
-                put_pairs(out, [line(1, y), line(2, y)], halved[0] == 1, up[1]);
-                continue;
-            }
-            let (one, two) = (2 * y, (2 * y + 1).min(high_c - 1));
-            for (c, mean) in both.iter_mut().enumerate() {
-                let two = line(c + 1, one).iter().zip(line(c + 1, two));
-                for (mean, (one, two)) in mean.iter_mut().zip(two) {
-                    *mean = one.mean(*two);
+            let mut lines = [0, 1].map(|c| {
+                if halved[1] == 1 {
+                    return line(c + 1, y);
                 }
+                line(c + 1, 2 * y)
+            });
+            if halved[1] == 0 {
+                let last = (2 * y + 1).min(high_c - 1);
+                for (c, mean) in both.iter_mut().enumerate() {
+                    let two = lines[c].iter().zip(line(c + 1, last));
+                    for (mean, (one, two)) in mean.iter_mut().zip(two) {
+                        *mean = one.mean(*two);
+                    }
+                }
+                lines = [&both[0], &both[1]];
             }
-            put_pairs(out, [&both[0], &both[1]], halved[0] == 1, up[1]);
+            if halved[0] == 0 {
+                half.iter_mut()
+                    .zip(lines)
+                    .for_each(|(half, line)| halve(half, line));
+                lines = [&half[0], &half[1]];
+            }
+            put_pairs(out, lines, up[1]);
         }
     }
     fn end<S: Sample>(self) -> Packed {
@@ -212,10 +224,9 @@ fn put_line<S: Sample>(out: &mut [u8], line: &[S], up: u32) {
         }
     }
 }
-/// Pairs of the two planes of chroma. Where these have as many columns as luma, every other one of
-/// them, with half of its neighbours (as 4:2:0 lies: beside every other sample of luma).
-fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], halved: bool, up: u32) {
-    if halved && S::SMALL {
+/// Pairs of the two planes of chroma.
+fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], up: u32) {
+    if S::SMALL {
         // (Bytes already: the vector unit has a way of its own for them.)
         let mut lines = [[0u8; 256]; 2];
         for (out, (u, v)) in out.chunks_mut(512).zip(u.chunks(256).zip(v.chunks(256))) {
@@ -228,28 +239,32 @@ fn put_pairs<S: Sample>(out: &mut [u8], [u, v]: [&[S]; 2], halved: bool, up: u32
         }
         return;
     }
-    let mut put = |k: usize, u: i32, v: i32| {
-        if S::SMALL {
-            out[2 * k..2 * k + 2].copy_from_slice(&[u as u8, v as u8]);
-        } else {
-            let [a, b] = ((u as u16) << up).to_le_bytes();
-            let [c, d] = ((v as u16) << up).to_le_bytes();
-            out[4 * k..4 * k + 4].copy_from_slice(&[a, b, c, d]);
-        }
-    };
-    if halved {
-        for (k, (u, v)) in u.iter().zip(v).enumerate() {
-            put(k, u.get(), v.get());
-        }
-        return;
+    let pairs = out.as_chunks_mut::<2>().0.as_chunks_mut::<2>().0;
+    for ([one, two], (u, v)) in pairs.iter_mut().zip(u.iter().zip(v)) {
+        *one = ((u.get() as u16) << up).to_le_bytes();
+        *two = ((v.get() as u16) << up).to_le_bytes();
     }
-    let of = |line: &[S], k: usize| {
-        let before = line[(2 * k).saturating_sub(1)].get();
-        let after = line[(2 * k + 1).min(line.len() - 1)].get();
-        (before + 2 * line[2 * k].get() + after + 2) >> 2
+}
+/// Every other sample of a line, with half of its neighbours: as 4:2:0 lies, beside every other sample of luma.
+fn halve<S: Sample>(out: &mut [S], line: &[S]) {
+    let of =
+        |before: S, own: S, after: S| S::of((before.get() + 2 * own.get() + after.get() + 2) >> 2);
+    let Some((first, rest)) = line.split_first() else {
+        return;
     };
-    for k in 0..u.len().div_ceil(2) {
-        put(k, of(u, k), of(v, k));
+    if let Some(out) = out.first_mut() {
+        *out = of(*first, *first, *rest.first().unwrap_or(first));
+    }
+    // (Each pair is the one before a sample, and that.)
+    let pairs = rest.as_chunks::<2>().0;
+    let (Some(out), Some(next)) = (out.get_mut(1..), pairs.get(1..)) else {
+        return;
+    };
+    for (out, ([before, own], [after, _])) in out.iter_mut().zip(pairs.iter().zip(next)) {
+        *out = of(*before, *own, *after);
+    }
+    if let (Some(out), Some([before, own])) = (out.get_mut(pairs.len() - 1), pairs.last()) {
+        *out = of(*before, *own, *rest.get(2 * pairs.len()).unwrap_or(own));
     }
 }
 
