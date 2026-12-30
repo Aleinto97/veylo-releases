@@ -1,5 +1,5 @@
-//! The key pictures of MPEG's first formats, by the decoders of whole films (`swdec::mpeg2`,
-//! `swdec::mpeg4`).
+//! The key pictures of the older formats, by the decoders of whole films (`swdec::mpeg2`, `swdec::mpeg4`,
+//! `swdec::vc1`).
 
 use super::Yuv;
 use crate::bitstream::ColorSignal;
@@ -11,8 +11,11 @@ type Made = ([usize; 2], [Vec<u16>; 3], ColorSignal);
 
 pub(super) fn yuv(made: Result<Made>) -> Result<Yuv> {
     let ([wide, high], planes, color) = made?;
-    // (Its last macroblocks are whole ones, and there may be a row of them more.)
-    let width = wide.next_multiple_of(16);
+    // (Its last macroblocks are whole ones, and there may be a row of them more; or it ends where it is.)
+    let width = match planes[0].len() == wide * high {
+        true => wide,
+        false => wide.next_multiple_of(16),
+    };
     let height = planes[0].len() / width.max(1);
     Ok(Yuv {
         width,
@@ -21,7 +24,7 @@ pub(super) fn yuv(made: Result<Made>) -> Result<Yuv> {
         depth: 8,
         chroma_depth: 8,
         planes,
-        stride: [width, width / 2, width / 2],
+        stride: [width, width.div_ceil(2), width.div_ceil(2)],
         color,
     })
 }

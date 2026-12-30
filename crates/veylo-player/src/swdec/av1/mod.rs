@@ -441,6 +441,7 @@ impl Av1Decoder {
             depth: [depth; 2],
             grain: None,
             noise: Noise::new(&header.film_grain, depth, planes, same).map(Arc::new),
+            levels: None,
         })
     }
     fn color_of(&self, sequence: &Av1SequenceHeader, high: u32) -> PictureColor {

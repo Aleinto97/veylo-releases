@@ -23,6 +23,9 @@ pub(super) struct Looks {
     pub grain: Option<Arc<Grain>>,
     /// The same as AV1 has it: made to the bit, of the samples as they are.
     pub noise: Option<Arc<Noise>>,
+    /// What stands for each number of one byte, of luma and of chroma, where a picture was made in a smaller
+    /// range.
+    pub levels: Option<Arc<[[u8; 256]; 2]>>,
 }
 
 /// A picture that is made, or being made.
@@ -278,6 +281,16 @@ impl Reel {
                 // (The same picture has the same grain, however often it is shown.)
                 grain.onto(&mut packed, looks, (output.pts_secs * 1000.0) as i64 as u32);
             }
+            if let Some(levels) = &looks.levels {
+                for (plane, level) in [&mut packed.y_plane, &mut packed.uv_plane]
+                    .into_iter()
+                    .zip(levels.iter())
+                {
+                    for v in plane.iter_mut() {
+                        *v = level[usize::from(*v)];
+                    }
+                }
+            }
             let (wide, high) = (looks.crop[2] as u32, looks.crop[3] as u32);
             let frame = make_frame(packed, wide, high, output.pts_secs, looks.color);
             frames.push(frame);
@@ -381,6 +394,7 @@ mod tests {
                     depth: [depth; 2],
                     grain: None,
                     noise: None,
+                    levels: None,
                 };
                 assert_eq!(
                     frame.pack(&looks),

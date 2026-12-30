@@ -3323,6 +3323,10 @@ impl eframe::App for App {
     /// On the pages a finger scrolls the way Android lists do (see `touch`); the player
     /// reads its own gestures from the raw touches.
     fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut RawInput) {
+        // egui lets its image of all letters ever written grow to the largest texture there is before it
+        // begins a new one: a gigabyte on many graphics chips. No page needs a tenth of this.
+        let most = if crate::is_tv() { 4096 } else { 8192 };
+        raw_input.max_texture_side = raw_input.max_texture_side.map(|side| side.min(most));
         // Android reports the back gesture and a remote's Back as the browser's Back key; every
         // screen takes Escape as "back".
         for e in &mut raw_input.events {

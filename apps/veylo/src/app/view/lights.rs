@@ -4,7 +4,11 @@
 use super::motion::{between, fade, smooth, swift};
 use super::prints::{Prints, Stand, Told};
 use super::*;
-use egui::{epaint::ClippedShape, TextureHandle};
+use egui::{
+    emath::TSTransform,
+    epaint::{ClippedShape, TextShape},
+    TextureHandle,
+};
 
 /// What is known of the film on its way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -391,13 +395,18 @@ impl Lights {
                 });
             }
             None => {
-                let ink = WHITE.gamma_multiply(off * seen);
-                let g = name_in(&p, &self.name, r.size(), ink);
-                let at = r.center() - g.size() / 2.;
-                p.galley(at, g.clone(), ink);
+                // (Written as it comes to stand: on its way there the same words are larger or smaller.)
+                let g = name_in(&p, &self.name, place.size());
+                let by = (r.size() / place.size()).min_elem();
+                let words = Rect::from_center_size(r.center(), g.size() * by);
+                let mut name = TextShape::new(Pos2::ZERO, g, WHITE);
+                name.transform(TSTransform::new(words.min.to_vec2(), by));
+                let write = |p: &Painter, ink: C| {
+                    p.add(name.clone().with_override_text_color(ink));
+                };
+                write(&p, WHITE.gamma_multiply(off * seen));
                 // The same words lit, their edge in a few steps.
                 const STEPS: usize = 7;
-                let words = Rect::from_min_size(at, g.size());
                 let lamp = WHITE.lerp_to_gamma(lamp, 0.35);
                 for i in 0..STEPS {
                     let a = 1. - i as f32 / STEPS as f32;
@@ -410,8 +419,7 @@ impl Lights {
                     );
                     if part.width() > 0. {
                         let ink = lamp.gamma_multiply(a * on * seen);
-                        p.with_clip_rect(part.intersect(screen))
-                            .galley_with_override_text_color(at, g.clone(), ink);
+                        write(&p.with_clip_rect(part.intersect(screen)), ink);
                     }
                 }
             }
@@ -503,17 +511,30 @@ impl Lights {
     }
 }
 /// The title in the display face, as large as `room` allows on two lines.
-fn name_in(p: &Painter, name: &str, room: Vec2, ink: C) -> Arc<egui::Galley> {
-    let mut size = room.y * 0.62;
-    loop {
-        let mut job = heading(name, display(size), ink);
-        job.wrap.max_width = room.x;
+fn name_in(p: &Painter, name: &str, room: Vec2) -> Arc<egui::Galley> {
+    let written = |size: f32, wide: f32| {
+        let mut job = heading(name, display(size), WHITE);
+        job.wrap.max_width = wide;
         job.wrap.max_rows = 2;
         job.halign = Align::LEFT;
         job.sections[0].format.line_height = Some((size * 1.04).round());
-        let g = p.layout_job(job);
-        if (!g.elided && g.size().y <= room.y) || size <= 18. {
-            return g;
+        p.layout_job(job)
+    };
+    // (egui keeps an image of every letter in every size it was ever written in. So what fits is looked for
+    // in one size, with more room instead of smaller letters.)
+    const TRIED: f32 = 32.;
+    let fits = |size: f32| {
+        let g = written(TRIED, room.x * TRIED / size);
+        !g.elided && g.rows.len() as f32 * (size * 1.04).round() <= room.y
+    };
+    let mut size = room.y * 0.62;
+    loop {
+        if size <= 18. || fits(size) {
+            let g = written(size, room.x);
+            // (By a hair it may be another line there.)
+            if size <= 18. || (!g.elided && g.size().y <= room.y) {
+                return g;
+            }
         }
         size *= 0.92;
     }
@@ -713,6 +734,33 @@ mod tests {
         run(&mut l, 0.4);
         assert!(l.lit > 0.99, "{}", l.lit);
         assert_eq!(run(&mut l, 2.), Some(Out::Gone));
+    }
+    /// Regression: egui keeps an image of every letter in every size it was written in. A title on its way
+    /// from the page was fitted anew in each frame, in up to 23 sizes, and that image grew to half a gigabyte.
+    #[test]
+    fn a_title_on_its_way_is_written_in_few_sizes() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let name = "The Lord of the Rings: The Fellowship of the Ring, Extended Edition";
+        let mut l = Lights::new(None, name.into(), "Finding the best source".into());
+        l.leave(
+            vec![],
+            Some(Rect::from_min_size(pos2(40., 300.), vec2(400., 120.))),
+        );
+        for i in 0..90 {
+            if i == 60 {
+                l.open(true);
+            }
+            let input = egui::RawInput {
+                max_texture_side: Some(8192),
+                ..frame(f64::from(i) / 60.)
+            };
+            crate::run_headless(&ctx, input, |ui| {
+                l.show(ui.ctx(), MIST, None, 0.12, false, Stand::Coming);
+            });
+        }
+        let used = ctx.fonts(|fonts| fonts.font_atlas_fill_ratio()) * 8192.;
+        assert!(used < 300., "{used} lines of 8192 samples");
     }
     #[test]
     fn every_line_can_be_read() {

@@ -1534,7 +1534,6 @@ pub(super) mod imp {
             vp9: where_supported(FOURCC_VP09),
             av1: where_supported(FOURCC_AV01),
             older: CodecDecode::default(),
-            vc1: CodecDecode::default(),
         }
     }
 

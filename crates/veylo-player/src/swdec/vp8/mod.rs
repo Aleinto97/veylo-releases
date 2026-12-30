@@ -229,6 +229,7 @@ impl VideoDecoder for Vp8Decoder {
                     depth: [8; 2],
                     grain: None,
                     noise: None,
+                    levels: None,
                 };
                 self.reel.show(frame, looks, packet.pts_secs);
             }

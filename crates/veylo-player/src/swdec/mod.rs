@@ -2,13 +2,12 @@
 //! not support a codec / profile (AV1 on older GPUs, H.264 High 10, ...) or
 //! fails mid-stream.
 //!
-//! MPEG-1 and MPEG-2 ([`mpeg2`]), MPEG-4 ([`mpeg4`]), H.264 ([`h264`]), HEVC
-//! ([`hevc`]), VP8 ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`]) are decoded by
-//! our own code, on every system. H.264 of a kind no film has (4:2:2, 4:4:4,
-//! slice groups) and VC-1 go to libavcodec, a system library opened with
-//! `libloading` at run time, so the build needs no C headers and the binary
-//! does not link it. Where it is not installed those are not decoded
-//! ([`decodes_all`]).
+//! MPEG-1 and MPEG-2 ([`mpeg2`]), MPEG-4 ([`mpeg4`]), VC-1 ([`vc1`]), H.264
+//! ([`h264`]), HEVC ([`hevc`]), VP8 ([`vp8`]), VP9 ([`vp9`]) and AV1 ([`av1`])
+//! are decoded by our own code, on every system. H.264 of a kind no film has
+//! (4:2:2, 4:4:4, slice groups) goes to libavcodec, a system library opened
+//! with `libloading` at run time, so the build needs no C headers and the
+//! binary does not link it. Where it is not installed that is not decoded.
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
 //! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
@@ -38,6 +37,8 @@ mod reel;
 mod rows;
 mod smooth;
 mod threads;
+mod times;
+pub(crate) mod vc1;
 pub(crate) mod vp8;
 pub(crate) mod vp9;
 
@@ -55,6 +56,7 @@ pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
 pub use mpeg2::Mpeg2Decoder;
 pub use mpeg4::Mpeg4Decoder;
+pub use vc1::Vc1Decoder;
 pub use vp8::Vp8Decoder;
 pub use vp9::Vp9Decoder;
 
@@ -73,7 +75,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::Unknown(_) if vp8::is_vp8(&track.codec) => &[open_vp8],
         VideoCodec::Unknown(_) if mpeg2::is_mpeg2(&track.codec) => &[open_mpeg2],
         VideoCodec::Unknown(_) if mpeg4::is_mpeg4(&track.codec) => &[open_mpeg4],
-        VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
+        VideoCodec::Unknown(_) if vc1::is_vc1(&track.codec) => &[open_vc1],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
                 "no software decoder for {other:?}"
@@ -92,17 +94,6 @@ pub fn probe_software() -> Vec<&'static str> {
 /// them, as ours do.
 pub fn probe_software_10bit() -> Vec<&'static str> {
     probe_software()
-}
-
-/// Whether the old codecs of these names ([`VideoCodec::Unknown`]) decode
-/// here: VP8, MPEG-2 and MPEG-4 by ours, wherever that is, VC-1 by
-/// libavcodec, which some systems leave out.
-pub fn decodes_all(names: &[&str]) -> bool {
-    names.iter().all(|id| {
-        let codec = VideoCodec::Unknown((*id).into());
-        let ours = [vp8::is_vp8, mpeg2::is_mpeg2, mpeg4::is_mpeg4];
-        ours.iter().any(|is| is(&codec)) || libavcodec::supports(&codec)
-    })
 }
 
 type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
@@ -146,6 +137,10 @@ fn open_vp8(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_mpeg2(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Mpeg2Decoder::new(track)?))
+}
+
+fn open_vc1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Vc1Decoder::new(track)?))
 }
 
 fn open_mpeg4(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
@@ -2788,7 +2783,7 @@ mod tests {
         }
     }
 
-    /// The headers of a VC-1 stream, which its decoder wants when it opens.
+    /// The headers of a VC-1 stream.
     const VC1_HEADERS: [u8; 41] = [
         0, 0, 1, 0x0f, 0xdb, 0xfe, 0x3b, 0xf2, 0x1b, 0xca, 0x3b, 0xf8, 0x86, 0xf1, 0x80, 0xca,
         0x02, 0x02, 0x03, 0x09, 0xa5, 0xb8, 0xd7, 0x07, 0xfc, 0, 0, 1, 0x0e, 0x5a, 0xc7, 0xfc,
@@ -2798,10 +2793,6 @@ mod tests {
     #[test]
     fn vc1_opens_with_the_headers_of_its_container_or_first_packet() {
         let codec = VideoCodec::Unknown("vc1".into());
-        if !libavcodec::supports(&codec) {
-            skip("this libavcodec has no VC-1");
-            return;
-        }
         let headers = &VC1_HEADERS[..36];
         // Matroska (after its reader took the BITMAPINFOHEADER off), MP4
         // (seven bytes of the box before them), a transport stream (none).
@@ -2813,7 +2804,7 @@ mod tests {
             let mut track = test_track(codec.clone());
             track.extra_data = extra;
             let mut dec = open_software(&track).unwrap();
-            assert_eq!(dec.name(), "sw-vc1 (libavcodec)");
+            assert_eq!(dec.name(), "sw-vc1 (veylo)");
             assert!(dec.flush().unwrap().is_empty());
             dec.reset().unwrap();
         }

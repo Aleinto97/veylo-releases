@@ -266,6 +266,7 @@ impl Mpeg2Decoder {
             depth: [8; 2],
             grain: None,
             noise: None,
+            levels: None,
         };
         let plan = Plan {
             sequence,

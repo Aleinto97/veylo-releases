@@ -203,6 +203,7 @@ impl Vp9Decoder {
             depth: [u32::from(color.bit_depth); 2],
             grain: None,
             noise: None,
+            levels: None,
         };
         let kept = if color.bit_depth == 8 {
             let shelf = Arc::clone(&self.small);

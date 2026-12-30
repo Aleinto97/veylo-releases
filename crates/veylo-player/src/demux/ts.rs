@@ -1027,6 +1027,16 @@ impl Shape {
         units.nals.iter().find_map(|nal| Self::of_sps(codec, nal))
     }
 
+    /// By a VC-1 sequence header.
+    fn of_vc1(header: &[u8]) -> Option<Self> {
+        let ([wide, high], color) = crate::swdec::vc1::shape(header)?;
+        Some(Self {
+            size: (wide as u32, high as u32),
+            sar: color.sar.unwrap_or((1, 1)),
+            color,
+        })
+    }
+
     /// By an MPEG-2 sequence header, which gives the shape of the picture.
     fn of_mpeg2(header: &[u8]) -> Option<Self> {
         if header.len() < 4 || header[0] != 0xB3 {
@@ -1064,6 +1074,7 @@ pub(crate) fn video_shape(codec: &VideoCodec, data: &[u8]) -> Option<Shape> {
     let mut nals = bitstream::split_annexb_nals(data).into_iter();
     nals.find_map(|nal| match codec {
         VideoCodec::Unknown(id) if id == "mpeg2" => Shape::of_mpeg2(nal),
+        VideoCodec::Unknown(id) if id == "vc1" => Shape::of_vc1(nal),
         _ => Shape::of_sps(codec, nal),
     })
 }
@@ -1073,7 +1084,7 @@ pub(crate) fn video_shape(codec: &VideoCodec, data: &[u8]) -> Option<Shape> {
 fn states_dimensions(codec: &VideoCodec) -> bool {
     match codec {
         VideoCodec::H264 | VideoCodec::Hevc => true,
-        VideoCodec::Unknown(id) => id == "mpeg2",
+        VideoCodec::Unknown(id) => id == "mpeg2" || id == "vc1",
         _ => false,
     }
 }
@@ -4978,6 +4989,15 @@ mod tests {
         assert_eq!(shape(1440, 1080, 3), (4, 3));
         assert_eq!(shape(1920, 1080, 3), (1, 1));
         assert_eq!(shape(1920, 1080, 1), (1, 1));
+        // The header of a VC-1 stream made for a television.
+        let vc1 = VideoCodec::Unknown("vc1".into());
+        let header = [
+            0, 0, 1, 0x0F, 0xDB, 0xFE, 0x3B, 0xF2, 0x1B, 0xCA, 0x3B, 0xF8, 0x86, 0xF1, 0x80, 0xCA,
+            0x02, 0x02, 0x03, 0x09, 0xA5, 0xB8, 0xD7, 0x07, 0xFC,
+        ];
+        let shape = video_shape(&vc1, &header).unwrap();
+        assert_eq!((shape.size, shape.sar), ((1920, 1080), (1, 1)));
+        assert_eq!(video_shape(&vc1, &[0, 0, 1, 0x0D, 0x61]), None);
         let args = [
             "-f",
             "lavfi",

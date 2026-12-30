@@ -24,7 +24,7 @@
 
 use crate::bitstream::h264::{ParsedNal, Sps, NAL_SPS};
 use crate::bitstream::TrackUnits;
-use crate::swdec::{mpeg2, mpeg4};
+use crate::swdec::{mpeg2, mpeg4, vc1};
 use crate::{PixelFormat, VideoCodec, VideoFrame, VideoTrackInfo};
 
 /// Spatial deinterlacing mode.
@@ -45,29 +45,32 @@ pub enum DeinterlaceMode {
 
 /// Whether a stream of `codec` says that it may hold fields.
 pub fn tells_fields(codec: &VideoCodec) -> bool {
-    *codec == VideoCodec::H264 || mpeg_headers(codec).is_some()
+    *codec == VideoCodec::H264 || older_headers(codec).is_some()
 }
 /// Reads it out of the headers in a piece of a stream, if they are there.
 type HasFields = fn(&[u8]) -> Option<bool>;
-/// The one for `codec`, where it is one of MPEG's first formats.
-fn mpeg_headers(codec: &VideoCodec) -> Option<HasFields> {
+/// The one for `codec`, where it is one of the older formats.
+fn older_headers(codec: &VideoCodec) -> Option<HasFields> {
     if mpeg2::is_mpeg2(codec) {
         return Some(mpeg2::has_fields);
+    }
+    if vc1::is_vc1(codec) {
+        return Some(vc1::has_fields);
     }
     mpeg4::is_mpeg4(codec).then_some(mpeg4::has_fields)
 }
 
 /// The field order of an interlaced `track`, when its codec configuration
 /// says it is interlaced: H.264 with `frame_mbs_only_flag` = 0 (field or
-/// MBAFF coding), MPEG-2 with `progressive_sequence` = 0, MPEG-4 with
-/// `interlaced` = 1. H.264 carries no field order outside picture timing SEI,
+/// MBAFF coding), MPEG-2 with `progressive_sequence` = 0, MPEG-4 and VC-1
+/// with `interlaced` = 1. H.264 carries no field order outside picture timing SEI,
 /// so top field first, the broadcast HD default, is assumed. `None` for
 /// progressive streams and whatever cannot be told.
 pub fn interlace_hint(track: &VideoTrackInfo) -> Option<FieldOrder> {
     if !tells_fields(&track.codec) || track.extra_data.is_empty() {
         return None;
     }
-    if let Some(has_fields) = mpeg_headers(&track.codec) {
+    if let Some(has_fields) = older_headers(&track.codec) {
         let fields = has_fields(&track.extra_data) == Some(true);
         return fields.then_some(FieldOrder::TopFieldFirst);
     }
@@ -83,7 +86,7 @@ pub fn interlace_hint_in_band(
     codec: &VideoCodec,
     access_unit: &[u8],
 ) -> Option<Option<FieldOrder>> {
-    if let Some(has_fields) = mpeg_headers(codec) {
+    if let Some(has_fields) = older_headers(codec) {
         let fields = has_fields(access_unit)?;
         return Some(fields.then_some(FieldOrder::TopFieldFirst));
     }

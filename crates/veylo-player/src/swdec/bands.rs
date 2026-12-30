@@ -715,8 +715,16 @@ impl<S: Sample, N> Frame<S, N> {
         many: usize,
         own: &'a mut [S],
     ) -> (&'a [S], usize) {
+        // Beyond an edge it is one line again and again: that of the whole picture, for its fields, too.
+        let last = self.planes[c].high.max(1) - 1;
+        let edge = move |y| if y < 0 { 0 } else { last };
+        self.of_field_by::<W>(field, c, at, many, own, edge)
+    }
+    /// A plane, or one of its fields, and where its first line begins.
+    #[inline(always)]
+    fn field(&self, field: Option<usize>, c: usize) -> (Plane, usize) {
         let whole = self.planes[c];
-        let (plane, from) = match field {
+        match field {
             None => (whole, 0),
             Some(first) => (
                 Plane {
@@ -727,42 +735,57 @@ impl<S: Sample, N> Frame<S, N> {
                 },
                 first * whole.stride,
             ),
-        };
+        }
+    }
+    #[inline(always)]
+    fn as_it_is<const W: usize>(
+        &self,
+        (c, plane, from): (usize, Plane, usize),
+        at: (i32, i32),
+        many: usize,
+    ) -> Option<(&[S], usize)> {
         let line = at.1 as usize & ((1 << plane.band) - 1);
         let there = plane.inside::<W>(at, many);
-        match there.filter(|_| line + many <= 1 << plane.band) {
-            Some((x, y)) => {
-                let band = self.band(y >> plane.band);
-                (&band[c][line * plane.stride + from + x..], plane.stride)
+        let (x, y) = there.filter(|_| line + many <= 1 << plane.band)?;
+        let band = self.band(y >> plane.band);
+        Some((&band[c][line * plane.stride + from + x..], plane.stride))
+    }
+    /// The same for whoever wants something else beyond the edges: `line` says for each line that is not
+    /// there, of a field by itself, which one it is of the whole picture.
+    #[inline(always)]
+    pub fn of_field_by<'a, const W: usize>(
+        &'a self,
+        field: Option<usize>,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+        line: impl Fn(i32) -> usize,
+    ) -> (&'a [S], usize) {
+        let (plane, from) = self.field(field, c);
+        match self.as_it_is::<W>((c, plane, from), at, many) {
+            Some(there) => there,
+            None => {
+                let own = own[..many * W].as_chunks_mut::<W>().0;
+                self.gathered((c, plane, from), at, own, line);
+                (own.as_flattened(), W)
             }
-            None => (self.made_of_field::<W>((c, plane, from), at, many, own), W),
         }
     }
     #[inline(never)]
-    fn made_of_field<'a, const W: usize>(
+    fn gathered<const W: usize>(
         &self,
         (c, plane, from): (usize, Plane, usize),
-        (x, y): (i32, i32),
-        many: usize,
-        own: &'a mut [S],
-    ) -> &'a [S] {
-        let own = &mut own[..many * W];
+        (x, mut y): (i32, i32),
+        mut left: &mut [[S; W]],
+        beyond: impl Fn(i32) -> usize,
+    ) {
         let last = plane.high as i32 - 1;
-        let mut left = own.as_chunks_mut::<W>().0;
-        let mut y = y;
         while !left.is_empty() {
             if y < 0 || y > last {
-                // Beyond an edge it is one again and again: that of the whole picture, for its fields, too.
-                let all = self.planes[c].high;
-                let line = some_of(self.line(c, if y < 0 { 0 } else { all.max(1) - 1 }), x);
-                let here = if y < 0 {
-                    y.unsigned_abs() as usize
-                } else {
-                    many
-                };
-                let (now, rest) = left.split_at_mut(here.min(left.len()));
-                now.fill(line);
-                y += now.len() as i32;
+                let (now, rest) = left.split_at_mut(1);
+                now[0] = some_of(self.line(c, beyond(y)), x);
+                y += 1;
                 left = rest;
                 continue;
             }
@@ -788,7 +811,6 @@ impl<S: Sample, N> Frame<S, N> {
                 }
             }
         }
-        own
     }
 }
 impl Plane {

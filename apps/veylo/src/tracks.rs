@@ -425,8 +425,8 @@ pub fn parse_mp4_tail(
 }
 
 /// Video codec declared in the container header, when readable: "av1", "hevc", "avc", "vp9", or
-/// one of the older ones ("vc1", "mpeg2", "mpeg4", "vp8", and "wmv" and "msmpeg4", which nothing
-/// here decodes).
+/// one of the older ones ("vc1", "wmv3", "mpeg2", "mpeg4", "vp8", and "wmv" and "msmpeg4", which
+/// nothing here decodes).
 pub fn video_codec(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska_video_codec(head)

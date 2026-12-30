@@ -6,7 +6,11 @@ use super::motion::{smooth, swift};
 use super::*;
 use crate::app::recall::{How, Recall};
 use crate::backend::Print;
-use egui::{emath::Rot2, epaint::RectShape, TextureHandle};
+use egui::{
+    emath::{Rot2, TSTransform},
+    epaint::{RectShape, TextShape},
+    TextureHandle,
+};
 
 /// Seconds the room has to get dark before the first one falls, that one takes to fall, until
 /// the next one follows (a few of them, or many), and one takes to come up as in its bath.
@@ -673,7 +677,8 @@ impl One {
         sheet.shadow(p, high, a);
         sheet.paint(p, self.picture.as_ref(), shade, a, self.fresh(p));
         if choosing {
-            sheet.write(p, &self.when(), a * shade * smooth((t - FALL) / 0.4));
+            let a = a * shade * smooth((t - FALL) / 0.4);
+            sheet.write(p, &self.when(), a, place.size.x);
         }
     }
     /// On its way to be the film: `to` is the film's picture, `e` how far it is.
@@ -786,17 +791,25 @@ impl Sheet {
             p.add(RectShape::filled(r, 0., milk).with_angle(self.tilt));
         }
     }
-    fn write(&self, p: &Painter, words: &str, a: f32) {
+    /// Under the picture. `rest`: how wide this is where it lies still: the words are written for that, and
+    /// grow with it. (egui keeps every size they are written in.)
+    fn write(&self, p: &Painter, words: &str, a: f32, rest: f32) {
         if a <= 0.01 {
             return;
         }
         let w = self.size.x * self.paper;
-        let g = p.layout_no_wrap(words.to_owned(), strong(0.05 * w), INK.gamma_multiply(a));
+        let (g, by) = (
+            p.layout_no_wrap(words.to_owned(), strong(0.05 * rest), INK),
+            w / rest,
+        );
         // In the middle of the lower border.
         let down = (self.size.y + EDGE * w) / 2.;
         let turn = Rot2::from_angle(self.tilt);
-        let at = self.at(down) - turn * (g.size() / 2.);
-        p.add(egui::epaint::TextShape::new(at, g, INK).with_angle(self.tilt));
+        let at = self.at(down) - turn * (g.size() * by / 2.);
+        let mut words = TextShape::new(Pos2::ZERO, g, INK);
+        words.transform(TSTransform::new(at.to_vec2(), by));
+        let ink = INK.gamma_multiply(a);
+        p.add(words.with_angle(self.tilt).with_override_text_color(ink));
     }
 }
 
@@ -943,6 +956,23 @@ mod tests {
         assert_eq!(room.told(), [Told::From(1)]);
         room.run(1., Stand::Here(TV));
         assert_eq!(room.told()[1..], [Told::Play, Told::Over]);
+    }
+
+    /// Whoever chooses for long leaves no more letters behind than one who does not: egui keeps an image of
+    /// each in every size.
+    #[test]
+    fn the_words_under_them_are_written_in_one_size() {
+        let mut room = Room::new(prints(How::Tell, &["a"; 4]), true);
+        room.run(3.5, Stand::Coming);
+        room.key(Key::ArrowLeft);
+        room.run(1., Stand::Coming);
+        let used = |room: &Room| room.ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+        let first = used(&room);
+        for key in [Key::ArrowLeft, Key::ArrowRight].repeat(20) {
+            room.key(key);
+            room.run(0.4, Stand::Coming);
+        }
+        assert_eq!(used(&room), first);
     }
 
     #[test]

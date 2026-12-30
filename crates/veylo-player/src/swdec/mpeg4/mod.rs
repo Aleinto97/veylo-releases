@@ -25,6 +25,7 @@ use std::sync::Arc;
 use super::bands::{Frame, Shape, Shelf};
 use super::reel::{ahead, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room, Workers};
+use super::times::Times;
 use crate::bitstream::split_annexb_nals;
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
 use header::{Headers, Kind, Picture, LAYERS, PICTURE};
@@ -80,43 +81,6 @@ struct Later {
     looks: Looks,
     /// It is the last one again, which need not be shown twice unless others come between.
     again: bool,
-}
-
-/// When pictures are shown. Where packets have the times of their own pictures, these come in the order they
-/// are shown in, and so do their times. Where they have those at which they are read, as in an AVI and in
-/// whatever was made of one, the pictures shown one after the other have them one after the other. So
-/// either way each takes the smallest of those that are left.
-#[derive(Default)]
-struct Times {
-    waiting: Vec<f64>,
-    /// A packet had two pictures (that was how an AVI could have pictures that are shown before others that
-    /// they are made from): the time of one of them comes with an empty packet later on.
-    owed: bool,
-    /// The last one, and how far it was from the one before.
-    last: Option<f64>,
-    step: f64,
-}
-impl Times {
-    fn add(&mut self, time: f64) {
-        let at = self.waiting.partition_point(|other| *other <= time);
-        self.waiting.insert(at, time);
-    }
-    fn take(&mut self) -> f64 {
-        let time = match self.waiting.is_empty() {
-            true => self.last.map_or(0.0, |last| last + self.step),
-            false => self.waiting.remove(0),
-        };
-        if let Some(step) = self.last.map(|last| time - last).filter(|step| *step > 0.0) {
-            self.step = step;
-        }
-        self.last = Some(time);
-        time
-    }
-    /// No more than so many pictures wait for theirs: those of others that never came are nobody's.
-    fn keep(&mut self, pictures: usize) {
-        let more = self.waiting.len().saturating_sub(pictures);
-        self.waiting.drain(..more);
-    }
 }
 
 pub struct Mpeg4Decoder {
@@ -340,6 +304,7 @@ impl Mpeg4Decoder {
             depth: [8; 2],
             grain: None,
             noise: None,
+            levels: None,
         }
     }
     fn show(&mut self, picture: Later) {

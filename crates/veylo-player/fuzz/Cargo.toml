@@ -118,6 +118,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "vc1_pictures"
+path = "fuzz_targets/vc1_pictures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "vp8_pictures"
 path = "fuzz_targets/vp8_pictures.rs"
 test = false
