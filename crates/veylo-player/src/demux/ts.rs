@@ -4073,9 +4073,9 @@ mod tests {
     #[test]
     fn multi_program_pat_picks_the_playable_program() {
         for (program1, shared) in [
-            (vec![(0x01u8, 0x200u16, vec![])], false),
+            (vec![(0x42u8, 0x200u16, vec![])], false),
             (vec![], false),
-            (vec![(0x01, 0x200, vec![])], true),
+            (vec![(0x42, 0x200, vec![])], true),
         ] {
             let s = two_program_stream(&program1, shared);
             let mut d = TsDemuxer::open_reader(Box::new(Cursor::new(s))).unwrap();
@@ -4109,21 +4109,21 @@ mod tests {
         // wins and fails clearly rather than playing a radio program.
         let mut m = Muxer::new();
         m.psi(0, &pat_programs(&[(1, 0x1000), (2, 0x1010)]));
-        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x01, 0x200, vec![])]));
+        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x42, 0x200, vec![])]));
         m.psi(0x1010, &pmt_program(2, 0x301, &[(0x0F, 0x301, vec![])]));
         m.data(0x301, &pes(0xC0, Some(T0), None, &adts(100), true));
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-        assert!(e.to_string().contains("0x01"), "{e}");
+        assert!(e.to_string().contains("0x42"), "{e}");
 
         // No playable program at all: still the clear error.
         let mut m = Muxer::new();
         m.psi(0, &pat_programs(&[(1, 0x1000), (2, 0x1010)]));
-        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x01, 0x200, vec![])]));
+        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x42, 0x200, vec![])]));
         m.psi(0x1010, &pmt_program(2, 0x201, &[]));
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-        assert!(e.to_string().contains("0x01"), "{e}");
+        assert!(e.to_string().contains("0x42"), "{e}");
     }
 
     /// Five H.264 frames at 25 fps from `base`, each PES starting with a PCR
@@ -4234,26 +4234,21 @@ mod tests {
         assert!(e.to_string().contains("sync"), "{e}");
         let mut m = Muxer::new();
         m.psi(0, &pat(0x1000));
-        m.psi(0x1000, &pmt(0x100, &[(0x01, 0x100, vec![])])); // MPEG-1 video
+        m.psi(0x1000, &pmt(0x100, &[(0x42, 0x100, vec![])])); // AVS video
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-        assert!(e.to_string().contains("0x01"), "{e}");
+        assert!(e.to_string().contains("0x42"), "{e}");
         let mut m = Muxer::new();
         m.data(0x100, &[0u8; 400]);
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(e.to_string().contains("program association"), "{e}");
     }
 
-    /// Unsupported video (MPEG-1, Dirac, AVS, AV1-in-TS) with AC-3 audio
+    /// Unsupported video (Dirac, AVS, AV1-in-TS) with AC-3 audio
     /// must not open as an audio-only session: the video codec is unsupported.
     #[test]
     fn unsupported_video_with_ac3_is_unsupported_not_audio_only() {
-        for (video_type, reg) in [
-            (0x01u8, None),
-            (0x42, None),
-            (0xD1, None),
-            (0x06, Some(*b"AV01")),
-        ] {
+        for (video_type, reg) in [(0x42u8, None), (0xD1, None), (0x06, Some(*b"AV01"))] {
             let mut desc = Vec::new();
             if let Some(r) = reg {
                 desc.extend_from_slice(&[0x05, 4]);
@@ -4280,7 +4275,7 @@ mod tests {
             &pmt(
                 0x100,
                 &[
-                    (0x01, 0x200, vec![]),
+                    (0x42, 0x200, vec![]),
                     (0x1B, 0x100, vec![]),
                     (0x81, 0x101, vec![]),
                 ],

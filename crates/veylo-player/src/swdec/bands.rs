@@ -935,12 +935,12 @@ mod tests {
                     for field in std::iter::once(None).chain((0..fields).map(Some)) {
                         let (there, apart) = frame.of_field::<13>(field, c, (x, y), 9, &mut own);
                         for (k, line) in there.chunks(apart).take(9).enumerate() {
+                            // (Beyond an edge both have the line of the whole picture.)
                             let y = match field {
-                                None => (y + k as i32).clamp(0, last[1]) as usize,
-                                Some(first) => {
-                                    (y + k as i32).clamp(0, last[1] / 2) as usize * 2 + first
-                                }
+                                None => y + k as i32,
+                                Some(first) => (y + k as i32) * 2 + first as i32,
                             };
+                            let y = y.clamp(0, last[1]) as usize;
                             let right = |i: usize| (x + i as i32).clamp(0, last[0]) as usize;
                             let right = (0..13).all(|i| line[i] == value(c, right(i), y));
                             assert!(right, "{shape:?} {c}: {x}, {y}, field {field:?}");
