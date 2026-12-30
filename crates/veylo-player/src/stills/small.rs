@@ -7,7 +7,7 @@ use crate::bitstream::PictureColor;
 use crate::{ChromaLocation, DoviReshape, PixelFormat, VideoFrame};
 
 /// The shown part of `yuv` at about `width` columns, each sample the average of a square. `None` where
-/// not even two samples lie beside each other, or below.
+/// not even two of these lie beside each other, or below.
 pub(super) fn small(
     yuv: &Yuv,
     width: usize,
@@ -15,12 +15,12 @@ pub(super) fn small(
     dovi: Option<Arc<DoviReshape>>,
 ) -> Option<VideoFrame> {
     let [left, top, w, h] = yuv.crop;
-    if w.min(h) < 2 {
+    let step = ((w + width / 2) / width.max(1)).max(1);
+    if w.min(h) < step * 2 {
         return None;
     }
-    let step = ((w + width / 2) / width.max(1)).max(1);
     // Whole pairs, for the chroma.
-    let (cols, rows) = ((w / step / 2).max(1), (h / step / 2).max(1));
+    let (cols, rows) = (w / step / 2, h / step / 2);
     let deep = yuv.depth > 8 || yuv.chroma_depth > 8;
     let (format, bytes) = if deep {
         (PixelFormat::P010, 2)
@@ -152,5 +152,9 @@ mod tests {
             let f = small(&yuv, 10, PictureColor::default(), None);
             assert_eq!(f.is_some(), there, "{w} x {h}");
         }
+        // One that is wide and next to nothing high has none of the size asked for.
+        yuv.crop = [2, 4, 12, 2];
+        assert!(small(&yuv, 12, PictureColor::default(), None).is_some());
+        assert!(small(&yuv, 3, PictureColor::default(), None).is_none());
     }
 }

@@ -412,6 +412,7 @@ fn api() -> Result<&'static Api> {
 
 /// True when libavcodec loads with a verified ABI and has a decoder for
 /// `codec`.
+#[cfg(test)]
 pub(super) fn supports(codec: &VideoCodec) -> bool {
     match (api(), Kind::of(codec)) {
         (Ok(api), Some(kind)) => api.find_decoder(kind).is_some(),

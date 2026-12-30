@@ -76,7 +76,6 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::Unknown(_) if mpeg2::is_mpeg2(&track.codec) => &[open_mpeg2],
         VideoCodec::Unknown(_) if mpeg4::is_mpeg4(&track.codec) => &[open_mpeg4],
         VideoCodec::Unknown(_) if vc1::is_vc1(&track.codec) => &[open_vc1],
-        VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
                 "no software decoder for {other:?}"
