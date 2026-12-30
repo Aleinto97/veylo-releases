@@ -188,7 +188,7 @@ jobs:
           components: clippy
       # ffmpeg (/usr/bin/ffmpeg) encodes the references the AC-3, E-AC-3, DTS, MLP and Opus
       # decoder tests compare against; without it those tests skip.
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev ffmpeg
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
@@ -218,18 +218,14 @@ jobs:
     timeout-minutes: 30
     env:
       TARGET: i686-unknown-linux-gnu
-      PKG_CONFIG_ALLOW_CROSS: "1"
-      PKG_CONFIG_PATH: /usr/lib/i386-linux-gnu/pkgconfig
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
           targets: i686-unknown-linux-gnu
-      - name: 32-bit C compiler and ALSA
-        run: |
-          sudo dpkg --add-architecture i386
-          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config gcc-multilib libasound2-dev:i386
+      - name: 32-bit C compiler
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" gcc-multilib
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
@@ -253,7 +249,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
@@ -369,7 +365,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
@@ -402,10 +398,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build, launch and UI-walk dependencies
-        # Build: ALSA headers. Run: Mesa's software GL/EGL and Vulkan, the X and Wayland client
+        # To run it: Mesa's software GL/EGL and Vulkan, the X and Wayland client
         # libraries winit/glutin open at run time, Xvfb, headless Weston, xdotool and ImageMagick.
         run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev libarchive-tools \
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libarchive-tools \
             xvfb x11-utils xdotool imagemagick weston libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 \
             mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
             libx11-xcb1 libwayland-client0 libwayland-egl1 libwayland-cursor0

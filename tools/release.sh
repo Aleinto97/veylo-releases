@@ -32,7 +32,7 @@
 # paths or LAN addresses). A release is created as a draft, checked to hold every file, then published.
 #
 # Needs: Rust (the targets you build), Python 3, bsdtar (privacy check), gh (to publish);
-# Android: see tools/native/apk.sh; Linux: binutils, pkg-config and ALSA headers (libasound2-dev);
+# Android: see tools/native/apk.sh; Linux: binutils;
 # Windows: Git Bash and MSVC; macOS: Xcode command line tools.
 #   VEYLO_CARGO        the cargo command (default cargo; e.g. "flock <lock> cargo"); CARGO_TARGET_DIR honoured
 #   VEYLO_MAX_GLIBC    newest glibc the Linux binary may need (default 2.39: Ubuntu 24.04, as the
@@ -164,7 +164,7 @@ build_linux() {   # $1 x64|arm64
         licences_expected licenses)
     check tree "$bundle" "${expected[@]}"
     check elf "$bundle/veylo" --no-debug --max-glibc "${VEYLO_MAX_GLIBC:-2.39}" --contains "$version_marker" \
-        --needed libc.so.6,libm.so.6,libgcc_s.so.1,libasound.so.2,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,ld-linux-aarch64.so.1
+        --needed libc.so.6,libm.so.6,libgcc_s.so.1,libdl.so.2,libpthread.so.0,librt.so.1,ld-linux-x86-64.so.2,ld-linux-aarch64.so.1
     check run-version "$bundle/veylo" "$version"
     tar -C "$work/linux" -czf "$stage/$asset" veylo
     # One top-level folder, veylo/, nothing beside it.

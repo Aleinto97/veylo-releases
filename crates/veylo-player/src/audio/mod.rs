@@ -1,7 +1,7 @@
 //! `audio` stage: pure-Rust decoding of compressed audio packets to
 //! interleaved f32, and an output that remixes and resamples to the device
-//! and drives the [`MasterClock`]: PulseAudio / PipeWire, else cpal (ALSA)
-//! on Linux; cpal (CoreAudio, WASAPI) on macOS and Windows; AAudio, else
+//! and drives the [`MasterClock`]: PulseAudio / PipeWire, else ALSA on Linux;
+//! CoreAudio on macOS, WASAPI on Windows (`device/`); AAudio, else
 //! OpenSL ES on Android; the media pipeline that shows the picture, else
 //! PulseAudio, on LG televisions.
 
@@ -10,6 +10,8 @@ pub mod aac;
 mod aaudio;
 pub mod ac3;
 mod crc;
+#[cfg(not(any(target_os = "android", feature = "webos")))]
+mod device;
 pub mod dsp;
 pub mod dts;
 mod flac;
@@ -36,18 +38,12 @@ mod vorbis;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-use std::thread::JoinHandle;
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-use std::time::Duration;
 use std::time::Instant;
 use veylo_base::log;
 
 use crate::diag::{Ring, WindowStats};
 use crate::sync::MasterClock;
 use crate::{AudioCodec, AudioFrame, AudioTrackInfo, Packet, PlayerError, Result};
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dsp::{NightMode, SourceDsp};
 use mix::Remixer;
 use resample::{RateConverter, Resampler};
@@ -55,11 +51,6 @@ use ring::SampleRing;
 use stretch::TimeStretch;
 
 pub use dsp::AudioDspSettings;
-
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn audio_err(context: &str, e: impl std::fmt::Display) -> PlayerError {
-    PlayerError::Audio(format!("{context}: {e}"))
-}
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
@@ -420,16 +411,6 @@ const LIMITER_KNEE: f32 = 0.90;
 /// file is how it was meant.
 const FULL_SCALE: f32 = 1.0;
 
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-/// Device buffer requested from cpal, in frames (~21 ms at 48 kHz). The
-/// backend default can be a tiny period that makes the ALSA callback thread
-/// (PipeWire's ALSA plugin) spin at a full core.
-const DEVICE_BUFFER_FRAMES: u32 = 1024;
-/// On Windows, seconds: the device asks every 10 ms, and whenever the answer is
-/// later than what is left the sound clicks. As much as on Linux.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-const WINDOWS_BUFFER_SECS: f64 = 0.06;
-
 /// Soft-knee limiter: linear (bit-identical) up to [`LIMITER_KNEE`], then a
 /// `tanh` curve that approaches but never passes full scale, so loud peaks
 /// and volume above 100% round off instead of clipping hard.
@@ -478,26 +459,6 @@ fn scale_and_limit(block: &mut [f32], gain: f32, limit: f32) {
     }
 }
 
-/// A fixed device buffer of [`DEVICE_BUFFER_FRAMES`] when the device reports
-/// a range, the backend default otherwise. `windows`: the range is only how
-/// often the device asks; any buffer is taken.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn device_buffer_size(
-    supported: &cpal::SupportedBufferSize,
-    rate: u32,
-    windows: bool,
-) -> cpal::BufferSize {
-    if windows {
-        return cpal::BufferSize::Fixed((f64::from(rate) * WINDOWS_BUFFER_SECS) as u32);
-    }
-    match supported {
-        cpal::SupportedBufferSize::Range { min, max } if min <= max => {
-            cpal::BufferSize::Fixed(DEVICE_BUFFER_FRAMES.clamp(*min, *max))
-        }
-        _ => cpal::BufferSize::Default,
-    }
-}
-
 /// How [`AudioOutput::new_with_config`] opens the default output device.
 ///
 /// The default is the classic behaviour: stereo (every source downmixed,
@@ -522,7 +483,7 @@ fn wanted_output_channels(source_channels: u16, config: &AudioOutputConfig) -> u
     }
 }
 
-/// Minimum spacing of cpal stream reopen attempts.
+/// Minimum spacing of attempts to reopen a device's stream.
 const REOPEN_INTERVAL_MS: u64 = 500;
 /// Reopen attempts after a stream error at that pace (~1 min); then one
 /// every [`SLOW_REOPEN_INTERVAL_MS`] for as long as it takes: a TV that was
@@ -538,7 +499,7 @@ fn now_ms() -> u64 {
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Stream-error recovery bookkeeping for the cpal backend: the error
+/// Stream-error recovery bookkeeping for the device's own backend: the error
 /// callback raises `needs_reopen`; [`try_begin`](Self::try_begin) lets one
 /// caller at a time rebuild the stream, at most every
 /// [`REOPEN_INTERVAL_MS`], and less often once it has long failed.
@@ -619,14 +580,14 @@ impl ReopenState {
     }
 }
 
-/// Requests to the thread owning a cpal stream.
+/// Requests to the thread that owns a device's stream.
 #[cfg_attr(any(target_os = "android", feature = "webos"), allow(dead_code))]
-enum CpalCmd {
-    /// Rebuild the stream (a stream error was reported).
+enum Ask {
+    /// Make it anew (something went wrong with it).
     Reopen,
     /// It is to be heard again: a device that rested goes on.
     Wake,
-    /// Drop the stream and exit.
+    /// Let go of it, and end.
     Stop,
 }
 
@@ -995,11 +956,11 @@ struct Inner {
     /// landed on a device with another count (5.1 HDMI unplugged, stereo
     /// speakers left), which the stream callback remixes to.
     out_channels: AtomicU32,
-    /// cpal stream-error recovery (unused by the Pulse backend, which
+    /// Recovery from errors of the device's stream (unused by the Pulse backend, which
     /// reconnects on its own thread).
     reopen: ReopenState,
-    /// Wakes the cpal stream owner thread for a reopen.
-    reopen_tx: Mutex<Option<mpsc::Sender<CpalCmd>>>,
+    /// Wakes the thread that owns the stream for a reopen.
+    reopen_tx: Mutex<Option<mpsc::Sender<Ask>>>,
     /// Diagnostics, all relaxed: callbacks that got no audio at all ...
     underruns: AtomicU64,
     /// ... callbacks that got less than they asked for ...
@@ -1034,7 +995,7 @@ pub struct AudioCounters {
     /// Stream-rate frames of that silence.
     pub gap_fill_frames: u64,
     /// PulseAudio / PipeWire writes that found the server buffer nearly
-    /// empty (0 on cpal).
+    /// empty (0 elsewhere).
     pub server_near_underruns: u64,
     /// Device latency reported to the last callback, in seconds.
     pub device_latency_secs: f64,
@@ -1256,9 +1217,7 @@ impl Inner {
             return;
         }
         let tx = self.reopen_tx.lock().unwrap_or_else(|p| p.into_inner());
-        let sent = tx
-            .as_ref()
-            .is_some_and(|tx| tx.send(CpalCmd::Reopen).is_ok());
+        let sent = tx.as_ref().is_some_and(|tx| tx.send(Ask::Reopen).is_ok());
         if !sent {
             // No owner thread to do it: hand the attempt back.
             let attempts = &self.reopen.attempts;
@@ -2088,7 +2047,7 @@ impl Inner {
 /// simple API (served natively by PipeWire-Pulse) is tried first: it follows
 /// the default sink across hot-plugs such as Bluetooth headphones and
 /// reports the full sink latency. Otherwise, or if no Pulse server answers,
-/// cpal (ALSA, WASAPI, CoreAudio).
+/// the device itself (ALSA, WASAPI, CoreAudio: `device/`).
 ///
 /// Decoded frames are remixed to the device channel count on push and
 /// handed to the device callback through a lock-free ring; the callback
@@ -2117,13 +2076,8 @@ enum OutputBackend {
     Starfish(starfish::StarfishStream),
     #[cfg(all(test, feature = "webos"))]
     Nothing,
-    /// cpal streams are not `Send`: the stream is owned by a dedicated
-    /// thread that drops it when `stop` is closed.
     #[cfg(not(any(target_os = "android", feature = "webos")))]
-    Cpal {
-        stop: Option<mpsc::Sender<CpalCmd>>,
-        thread: Option<JoinHandle<()>>,
-    },
+    Device(device::Owner),
     #[cfg(target_os = "android")]
     AAudio(aaudio::AAudioStream),
     #[cfg(target_os = "android")]
@@ -2140,7 +2094,7 @@ impl OutputBackend {
             #[cfg(all(test, feature = "webos"))]
             Self::Nothing => "nothing",
             #[cfg(not(any(target_os = "android", feature = "webos")))]
-            Self::Cpal { .. } => "cpal",
+            Self::Device(_) => device::NAME,
             #[cfg(target_os = "android")]
             Self::AAudio(_) => "aaudio",
             #[cfg(target_os = "android")]
@@ -2159,543 +2113,6 @@ impl std::fmt::Debug for AudioOutput {
     }
 }
 
-/// Pick a device config: `want_channels` (5.1 / 7.1) when the device offers
-/// it, else stereo (or the device's own count if it cannot do stereo), at
-/// the stream rate when supported, preferring f32 samples.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn choose_config(
-    device: &cpal::Device,
-    stream_rate: u32,
-    want_channels: u16,
-) -> Result<cpal::SupportedStreamConfig> {
-    let default = device
-        .default_output_config()
-        .map_err(|e| audio_err("querying default output config", e))?;
-    let Ok(ranges) = device.supported_output_configs() else {
-        return Ok(default);
-    };
-    let ranges: Vec<_> = ranges.collect();
-    Ok(pick_config(&ranges, &default, stream_rate, want_channels).unwrap_or(default))
-}
-
-/// The pure part of [`choose_config`]: `None` means "use the default".
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn pick_config(
-    ranges: &[cpal::SupportedStreamConfigRange],
-    default: &cpal::SupportedStreamConfig,
-    stream_rate: u32,
-    want_channels: u16,
-) -> Option<cpal::SupportedStreamConfig> {
-    let has = |ch: u16| ranges.iter().any(|r| r.channels() == ch);
-    let mut counts = Vec::with_capacity(3);
-    if want_channels > 2 && has(want_channels) {
-        counts.push(want_channels);
-    }
-    counts.push(if has(2) { 2 } else { default.channels() });
-    let formats = [cpal::SampleFormat::F32, default.sample_format()];
-    // macOS: the device's own (nominal) rate first. Opening CoreAudio at
-    // another rate switches the device's nominal rate system-wide; the
-    // resampler converts instead.
-    #[cfg(target_os = "macos")]
-    let rates = [default.sample_rate(), stream_rate];
-    #[cfg(not(target_os = "macos"))]
-    let rates = [stream_rate, default.sample_rate()];
-    for want_ch in counts {
-        for rate in rates {
-            for fmt in formats {
-                let found = ranges.iter().find(|r| {
-                    r.channels() == want_ch
-                        && r.sample_format() == fmt
-                        && r.min_sample_rate() <= rate
-                        && rate <= r.max_sample_rate()
-                });
-                if let Some(r) = found {
-                    return Some(r.with_sample_rate(rate));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// A device's stable identifier.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn device_id(device: &cpal::Device) -> Option<String> {
-    device.id().ok().map(|id| id.to_string())
-}
-
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn callback_latency(info: &cpal::OutputCallbackInfo) -> f64 {
-    // Since cpal 0.18 the playback instant includes the device's own latency (the WASAPI
-    // pipeline, CoreAudio's device latency and safety offset), so a Bluetooth headset or a
-    // soundbar stays in sync with the picture.
-    let ts = info.timestamp();
-    ts.playback.duration_since(ts.callback).as_secs_f64()
-}
-
-/// A stream that has not called back for this long is rebuilt: its device may
-/// have gone without a word. (An error alone may be a recoverable xrun.)
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-const STALLED_STREAM_MS: u64 = 1_500;
-/// How often the owner thread checks which device is the default one.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-const DEFAULT_DEVICE_POLL_MS: u64 = 2_000;
-
-/// The stream error callback. A device that went away, or a default device
-/// that changed (WASAPI, CoreAudio), is reopened at once: the new device
-/// gets its own channel layout and rate. Under- and overruns are counted;
-/// any other error is logged (see [`STALLED_STREAM_MS`]).
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn error_callback(inner: &Arc<Inner>) -> impl FnMut(cpal::Error) + Send + 'static {
-    let inner = Arc::clone(inner);
-    let mut backend_errors = 0u64;
-    let mut xruns = 0u64;
-    move |e: cpal::Error| match e.kind() {
-        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
-            if !inner.reopen.needs_reopen() {
-                log::error!("audio output: the device went away; will reopen the stream");
-            }
-            inner.reopen.signal();
-        }
-        cpal::ErrorKind::DeviceChanged => {
-            if !inner.reopen.needs_reopen() {
-                log::info!("audio output: the default device changed; following it");
-            }
-            inner.reopen.signal();
-        }
-        cpal::ErrorKind::Xrun => {
-            xruns += 1;
-            if xruns <= 4 || xruns.is_power_of_two() {
-                log::warn!("audio output: buffer under- or overrun #{xruns}");
-            }
-        }
-        _ => {
-            backend_errors += 1;
-            if backend_errors <= 8 || backend_errors.is_power_of_two() {
-                log::warn!("audio output stream error #{backend_errors}: {e}");
-            }
-        }
-    }
-}
-
-/// Plays a queue laid out for one channel count on a device with another
-/// (a reopen onto a different device). Built off the real-time thread; its
-/// scratch only grows if a callback is larger than any seen before.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-struct OutputRemix {
-    remixer: Remixer,
-    scratch: Vec<f32>,
-}
-
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-impl OutputRemix {
-    /// `None` when the layouts match.
-    fn new(queue_ch: usize, device_ch: usize) -> Option<Self> {
-        (queue_ch != device_ch).then(|| Self {
-            remixer: Remixer::new(queue_ch, device_ch),
-            scratch: vec![0.0; CALLBACK_SCRATCH_FRAMES * queue_ch],
-        })
-    }
-}
-
-/// Frames the stream callbacks' scratch buffers are sized for up front.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-const CALLBACK_SCRATCH_FRAMES: usize = 16_384;
-
-/// Render one device buffer of `data` (device layout), remixing from the
-/// queue layout when they differ.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn render_device(inner: &Inner, remix: &mut Option<OutputRemix>, data: &mut [f32], latency: f64) {
-    let Some(m) = remix else {
-        inner.render(data, latency);
-        return;
-    };
-    let out_ch = m.remixer.out_channels();
-    let frames = data.len() / out_ch;
-    let need = frames * m.remixer.in_channels();
-    if m.scratch.len() < need {
-        m.scratch.resize(need, 0.0);
-    }
-    let buf = &mut m.scratch[..need];
-    inner.render(buf, latency);
-    m.remixer
-        .process_to_slice(buf, &mut data[..frames * out_ch]);
-    data[frames * out_ch..].fill(0.0);
-}
-
-/// Lets the thread that answers the device go before whatever else keeps the
-/// processor busy, by the service Windows has for that; it is taken back when
-/// the thread ends. (The other systems' threads are real-time ones already.)
-#[cfg(windows)]
-fn raise_this_thread() {
-    use windows::core::w;
-    use windows::Win32::System::Threading::{
-        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
-        THREAD_PRIORITY_TIME_CRITICAL,
-    };
-    let mut task = 0;
-    // SAFETY: a static string and a valid out pointer.
-    if let Err(e) = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) } {
-        log::info!("audio output: no multimedia class for the sound thread ({e})");
-        // SAFETY: the pseudo handle of this thread.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-    }
-}
-
-#[cfg(not(any(target_os = "android", feature = "webos", windows)))]
-fn raise_this_thread() {}
-
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn build_stream<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    inner: Arc<Inner>,
-    mut remix: Option<OutputRemix>,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample + cpal::FromSample<f32> + 'static,
-{
-    let err_cb = error_callback(&inner);
-    let mut scratch: Vec<f32> =
-        vec![0.0; CALLBACK_SCRATCH_FRAMES * usize::from(config.channels.max(1))];
-    let mut raise = Some(raise_this_thread as fn());
-    let data_cb = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-        if let Some(raise) = raise.take() {
-            raise();
-        }
-        let latency = callback_latency(info);
-        if scratch.len() < data.len() {
-            scratch.resize(data.len(), 0.0);
-        }
-        let buf = &mut scratch[..data.len()];
-        render_device(&inner, &mut remix, buf, latency);
-        for (d, s) in data.iter_mut().zip(buf.iter()) {
-            *d = <T as cpal::Sample>::from_sample(*s);
-        }
-    };
-    device
-        .build_output_stream(*config, data_cb, err_cb, None)
-        .map_err(|e| audio_err("opening output stream", e))
-}
-
-/// f32 devices (the common PipeWire case) render straight into the buffer.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn build_stream_f32(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    inner: Arc<Inner>,
-    mut remix: Option<OutputRemix>,
-) -> Result<cpal::Stream> {
-    let err_cb = error_callback(&inner);
-    let mut raise = Some(raise_this_thread as fn());
-    let data_cb = move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-        if let Some(raise) = raise.take() {
-            raise();
-        }
-        render_device(&inner, &mut remix, data, callback_latency(info));
-    };
-    device
-        .build_output_stream(*config, data_cb, err_cb, None)
-        .map_err(|e| audio_err("opening output stream", e))
-}
-
-/// An open cpal stream and the id of the device it plays on.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-type OpenedStream = (cpal::Stream, Option<String>);
-
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn open_stream(
-    stream_rate: u32,
-    clock: Arc<MasterClock>,
-    want_channels: u16,
-) -> Result<(OpenedStream, Arc<Inner>)> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| PlayerError::Audio("no default audio output device".into()))?;
-    let supported = choose_config(&device, stream_rate, want_channels)?;
-    let format = supported.sample_format();
-    let mut config: cpal::StreamConfig = supported.config();
-    config.buffer_size =
-        device_buffer_size(supported.buffer_size(), config.sample_rate, cfg!(windows));
-    let inner = Arc::new(Inner::new(
-        stream_rate,
-        config.sample_rate,
-        usize::from(config.channels.max(1)),
-        clock,
-    ));
-    log::info!(
-        "audio output: cpal {} Hz {} ch {format:?}, buffer {:?} (stream {stream_rate} Hz)",
-        config.sample_rate,
-        config.channels,
-        config.buffer_size
-    );
-    let stream = match build_for_format(&device, &config, format, &inner, None) {
-        Ok(stream) => stream,
-        Err(e) if config.buffer_size != cpal::BufferSize::Default => {
-            log::warn!("audio output: fixed buffer refused ({e}); using the default");
-            config.buffer_size = cpal::BufferSize::Default;
-            build_for_format(&device, &config, format, &inner, None)?
-        }
-        Err(e) => return Err(e),
-    };
-    stream
-        .play()
-        .map_err(|e| audio_err("starting output stream", e))?;
-    Ok(((stream, device_id(&device)), inner))
-}
-
-/// The rate a reopened stream plays at on a device offering `ranges`: the
-/// current one when the device takes it with `channels` (nothing changes),
-/// else the device's own default rate, else the supported rate nearest to
-/// the current one. `None` when no range has `channels` at all.
-///
-/// `keep_own`: the device's own rate first. On macOS another one is set for
-/// the whole system, and stays (see [`pick_config`]).
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn reopen_rate(
-    ranges: &[cpal::SupportedStreamConfigRange],
-    channels: u16,
-    current: u32,
-    default_rate: Option<u32>,
-    keep_own: bool,
-) -> Option<u32> {
-    let takes = |rate: u32| {
-        ranges.iter().any(|r| {
-            r.channels() == channels && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
-        })
-    };
-    let own = default_rate.filter(|&r| takes(r));
-    let current_rate = Some(current).filter(|&r| takes(r));
-    let first = if keep_own {
-        own.or(current_rate)
-    } else {
-        current_rate.or(own)
-    };
-    if first.is_some() {
-        return first;
-    }
-    ranges
-        .iter()
-        .filter(|r| r.channels() == channels)
-        .map(|r| current.clamp(r.min_sample_rate(), r.max_sample_rate()))
-        .min_by_key(|&rate| rate.abs_diff(current))
-}
-
-/// Channels and rate of a reopened stream: the queue's own layout when the
-/// device has it (nothing to convert), else the device's default count,
-/// else stereo, else whatever count the device offers nearest the queue's;
-/// the rate as [`reopen_rate`] picks it for that count. `None` only for a
-/// device that offers nothing.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn reopen_format(
-    ranges: &[cpal::SupportedStreamConfigRange],
-    queue_channels: u16,
-    default: Option<(u16, u32)>,
-    current_rate: u32,
-) -> Option<(u16, u32)> {
-    let mut counts = vec![queue_channels];
-    counts.extend(default.map(|(ch, _)| ch));
-    counts.push(2);
-    let mut others: Vec<u16> = ranges.iter().map(|r| r.channels()).collect();
-    others.sort_by_key(|&ch| (ch.abs_diff(queue_channels), ch));
-    counts.extend(others);
-    let default_rate = default.map(|(_, rate)| rate);
-    counts.into_iter().filter(|&ch| ch > 0).find_map(|ch| {
-        let keep_own = cfg!(target_os = "macos");
-        reopen_rate(ranges, ch, current_rate, default_rate, keep_own).map(|r| (ch, r))
-    })
-}
-
-/// Rebuild the stream for an existing `inner` (after a stream error, or
-/// when the default device changed) on the default device. The queue's
-/// layout and rate stay; the stream follows the device: at another rate (a 44.1 kHz Bluetooth headset replacing a 48 kHz
-/// output) the callback resamples to it ([`Inner::set_device_rate`]), with
-/// another channel count (5.1 HDMI unplugged, stereo speakers left) it
-/// remixes to it ([`OutputRemix`]), instead of failing every retry into
-/// silence.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn reopen_stream(inner: &Arc<Inner>) -> Result<OpenedStream> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| PlayerError::Audio("no audio output device".into()))?;
-    let queue_ch = inner.device_channels as u16;
-    let current = inner.device_rate();
-    let ranges: Vec<_> = device
-        .supported_output_configs()
-        .map_err(|e| audio_err("querying output configs", e))?
-        .collect();
-    let default = device
-        .default_output_config()
-        .ok()
-        .map(|c| (c.channels(), c.sample_rate()));
-    let (channels, rate) = reopen_format(&ranges, queue_ch, default, current)
-        .ok_or_else(|| PlayerError::Audio("the device offers no output format".into()))?;
-    let fits = |r: &&cpal::SupportedStreamConfigRange| {
-        r.channels() == channels && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
-    };
-    let range = ranges
-        .iter()
-        .filter(fits)
-        .find(|r| r.sample_format() == cpal::SampleFormat::F32)
-        .or_else(|| ranges.iter().find(fits))
-        .ok_or_else(|| {
-            PlayerError::Audio(format!("device cannot play {channels} ch at {rate} Hz"))
-        })?;
-    let format = range.sample_format();
-    let mut config = cpal::StreamConfig {
-        channels,
-        sample_rate: rate,
-        buffer_size: device_buffer_size(range.buffer_size(), rate, cfg!(windows)),
-    };
-    if rate != current {
-        log::info!(
-            "audio output: the device plays {rate} Hz now (was {current} Hz); resampling to it"
-        );
-    }
-    if channels != queue_ch {
-        log::info!(
-            "audio output: the device plays {channels} ch now; remixing {queue_ch} ch to it"
-        );
-    }
-    // Before the new stream's first callback: it renders at `rate`.
-    inner.set_device_rate(rate);
-    let remix = || OutputRemix::new(usize::from(queue_ch), usize::from(channels));
-    let stream = match build_for_format(&device, &config, format, inner, remix()) {
-        Ok(s) => s,
-        Err(_) if config.buffer_size != cpal::BufferSize::Default => {
-            config.buffer_size = cpal::BufferSize::Default;
-            build_for_format(&device, &config, format, inner, remix())?
-        }
-        Err(e) => return Err(e),
-    };
-    inner
-        .out_channels
-        .store(u32::from(channels), Ordering::Release);
-    stream
-        .play()
-        .map_err(|e| audio_err("starting output stream", e))?;
-    Ok((stream, device_id(&device)))
-}
-
-/// Body of the `veylo-audio-out` thread once the stream is open: keep it
-/// alive; rebuild it after the device went away, when it asks for nothing any
-/// more, or when another device became the default; drop it on
-/// [`CpalCmd::Stop`] or when every sender is gone.
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn own_cpal_stream(opened: OpenedStream, inner: &Arc<Inner>, cmd_rx: &mpsc::Receiver<CpalCmd>) {
-    let (stream, mut playing_on) = opened;
-    let mut stream = Some(stream);
-    let host = cpal::default_host();
-    let mut next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
-    // Paused for a while the device rests: it would ask for silence a hundred times a second, and
-    // keep the computer awake, for as long as the film stands there.
-    let mut paused_since: Option<u64> = None;
-    let mut rests = false;
-    // When the stream last began.
-    let mut began = now_ms();
-    loop {
-        // Also poll: when the stream is dead nothing is played, so the
-        // producer may stop pushing (its queue is full) and never ask.
-        let reopen = match cmd_rx.recv_timeout(Duration::from_millis(REOPEN_INTERVAL_MS)) {
-            Ok(CpalCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(CpalCmd::Reopen) => true,
-            Ok(CpalCmd::Wake) => {
-                paused_since = None;
-                let asleep = std::mem::take(&mut rests);
-                if let Some(s) = stream.as_ref().filter(|_| asleep) {
-                    began = now_ms();
-                    if let Err(e) = s.play() {
-                        log::warn!("audio output: the device does not go on: {e}");
-                        inner.reopen.signal();
-                    }
-                }
-                inner.reopen.try_begin(now_ms())
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let now = now_ms();
-                if !inner.paused.load(Ordering::Acquire) {
-                    paused_since = None;
-                } else if now - *paused_since.get_or_insert(now) >= REST_AFTER_MS && !rests {
-                    rests = stream.as_ref().is_some_and(|s| s.pause().is_ok());
-                }
-                let last = inner.last_callback_ms.load(Ordering::Relaxed);
-                let called = last != NEVER && last > began;
-                if called {
-                    inner.reopen.works();
-                }
-                let quiet = now.saturating_sub(if called { last } else { began });
-                if stream.is_some() && !rests && quiet > STALLED_STREAM_MS {
-                    log::warn!("audio output: the stream asks for nothing any more; reopening it");
-                    inner.reopen.signal();
-                }
-                // Following the default device: a cheap name check every
-                // couple of seconds, off the real-time thread (WASAPI and
-                // CoreAudio streams stay on the old device otherwise).
-                if stream.is_some() && now >= next_default_poll {
-                    next_default_poll = now + DEFAULT_DEVICE_POLL_MS;
-                    let default = host.default_output_device().as_ref().and_then(device_id);
-                    if default.is_some() && default != playing_on {
-                        log::info!("audio output: the default device changed; following it");
-                        inner.reopen.signal();
-                    }
-                }
-                inner.reopen.try_begin(now)
-            }
-        };
-        if !reopen {
-            continue;
-        }
-        // Free the broken stream (and its device handle) first.
-        drop(stream.take());
-        // What is reported from now on is about the new one: its device may be
-        // gone again before it is even started.
-        inner.reopen.begins();
-        match reopen_stream(inner) {
-            Ok((s, name)) => {
-                log::info!("audio output: cpal stream reopened");
-                inner.request_sync();
-                rests = false;
-                began = now_ms();
-                stream = Some(s);
-                playing_on = name;
-                next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
-            }
-            Err(e) => {
-                inner.reopen.signal();
-                // One line per attempt only while they are news.
-                let attempts = inner.reopen.attempts();
-                if attempts <= FAST_REOPEN_ATTEMPTS || attempts.is_power_of_two() {
-                    log::warn!("audio output: reopening the stream failed ({attempts}): {e}");
-                }
-            }
-        }
-    }
-    drop(stream);
-}
-
-#[cfg(not(any(target_os = "android", feature = "webos")))]
-fn build_for_format(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    format: cpal::SampleFormat,
-    inner: &Arc<Inner>,
-    remix: Option<OutputRemix>,
-) -> Result<cpal::Stream> {
-    let i = Arc::clone(inner);
-    match format {
-        cpal::SampleFormat::F32 => build_stream_f32(device, config, i, remix),
-        cpal::SampleFormat::F64 => build_stream::<f64>(device, config, i, remix),
-        cpal::SampleFormat::I16 => build_stream::<i16>(device, config, i, remix),
-        cpal::SampleFormat::I32 => build_stream::<i32>(device, config, i, remix),
-        cpal::SampleFormat::U16 => build_stream::<u16>(device, config, i, remix),
-        cpal::SampleFormat::U8 => build_stream::<u8>(device, config, i, remix),
-        cpal::SampleFormat::I8 => build_stream::<i8>(device, config, i, remix),
-        other => Err(PlayerError::Audio(format!(
-            "unsupported device sample format {other:?}"
-        ))),
-    }
-}
-
 impl AudioOutput {
     /// An output with no device behind it: nothing ever renders, so it
     /// never moves `clock` (engine tests of an audio device that stalls).
@@ -2709,10 +2126,7 @@ impl AudioOutput {
                 clock,
             )),
             #[cfg(not(feature = "webos"))]
-            backend: OutputBackend::Cpal {
-                stop: None,
-                thread: None,
-            },
+            backend: OutputBackend::Device(device::Owner::default()),
             #[cfg(feature = "webos")]
             backend: OutputBackend::Nothing,
         }
@@ -2767,7 +2181,7 @@ impl AudioOutput {
                 }
             }
             #[cfg(not(feature = "webos"))]
-            log::info!("audio output: using cpal");
+            log::info!("audio output: straight to the device");
         }
         #[cfg(feature = "webos")]
         {
@@ -2775,7 +2189,9 @@ impl AudioOutput {
         }
         #[cfg(not(any(target_os = "android", feature = "webos")))]
         {
-            Self::open_cpal(sample_rate, clock, want)
+            let (owner, inner) = device::Owner::open(sample_rate, clock, want)?;
+            let backend = OutputBackend::Device(owner);
+            Ok(Self { inner, backend })
         }
         #[cfg(target_os = "android")]
         {
@@ -2879,69 +2295,6 @@ impl AudioOutput {
         })
     }
 
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    fn open_cpal(sample_rate: u32, clock: Arc<MasterClock>, want_channels: u16) -> Result<Self> {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<Arc<Inner>>>();
-        let (stop_tx, cmd_rx) = mpsc::channel::<CpalCmd>();
-        let reopen_tx = stop_tx.clone();
-        // cpal streams are not Send: own the stream on a dedicated thread
-        // that lives until this handle is dropped.
-        let thread = std::thread::Builder::new()
-            .name("veylo-audio-out".into())
-            .spawn(move || {
-                // WASAPI shared mode refuses layouts other than the mix
-                // format's (StreamConfigNotSupported): retry in stereo,
-                // which the remixer folds down to.
-                #[cfg(windows)]
-                let opened = match open_stream(sample_rate, Arc::clone(&clock), want_channels) {
-                    Err(e) if want_channels > 2 => {
-                        log::warn!(
-                            "audio output: {want_channels} ch refused ({e}); retrying in stereo"
-                        );
-                        open_stream(sample_rate, clock, 2)
-                    }
-                    other => other,
-                };
-                #[cfg(not(windows))]
-                let opened = open_stream(sample_rate, clock, want_channels);
-                match opened {
-                    Ok((opened, inner)) => {
-                        *inner.reopen_tx.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(reopen_tx);
-                        let _ = ready_tx.send(Ok(Arc::clone(&inner)));
-                        own_cpal_stream(opened, &inner, &cmd_rx);
-                        // Break the Inner -> Sender link on the way out.
-                        inner
-                            .reopen_tx
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .take();
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                    }
-                }
-            })?;
-        let inner = match ready_rx.recv() {
-            Ok(Ok(inner)) => inner,
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                return Err(e);
-            }
-            Err(_) => {
-                let _ = thread.join();
-                return Err(PlayerError::Audio("audio output thread died".into()));
-            }
-        };
-        Ok(Self {
-            inner,
-            backend: OutputBackend::Cpal {
-                stop: Some(stop_tx),
-                thread: Some(thread),
-            },
-        })
-    }
-
     /// Queue a decoded frame (remixed to the device layout; resampled if its
     /// rate differs from the stream's). Never blocks on the device: throttle
     /// the producer with [`AudioOutput::buffered_secs`].
@@ -2988,14 +2341,8 @@ impl AudioOutput {
     pub fn set_paused(&self, paused: bool) {
         self.inner.set_paused(paused);
         #[cfg(not(any(target_os = "android", feature = "webos")))]
-        if let (
-            false,
-            OutputBackend::Cpal {
-                stop: Some(tell), ..
-            },
-        ) = (paused, &self.backend)
-        {
-            let _ = tell.send(CpalCmd::Wake);
+        if let (false, OutputBackend::Device(owner)) = (paused, &self.backend) {
+            owner.wake();
         }
         #[cfg(target_os = "linux")]
         if let OutputBackend::Pulse(p) = &self.backend {
@@ -3063,8 +2410,8 @@ impl AudioOutput {
         }
     }
 
-    /// Which backend opened: `"pulse"`, `"cpal"`, `"aaudio"` or
-    /// `"opensles"`.
+    /// Which backend opened: `"pulse"`, `"alsa"`, `"wasapi"`,
+    /// `"coreaudio"`, `"aaudio"` or `"opensles"`.
     pub fn backend_name(&self) -> &'static str {
         self.backend.name()
     }
@@ -3141,25 +2488,6 @@ impl AudioOutput {
             _ => c,
         };
         c
-    }
-}
-
-impl Drop for OutputBackend {
-    // Only the cpal variant needs teardown here; on Windows and macOS it
-    // is the only variant.
-    #[allow(irrefutable_let_patterns)]
-    fn drop(&mut self) {
-        #[cfg(not(any(target_os = "android", feature = "webos")))]
-        if let Self::Cpal { stop, thread } = self {
-            // `Inner` holds another sender (for reopen requests), so closing
-            // ours is not enough: say stop explicitly.
-            if let Some(stop) = stop.take() {
-                let _ = stop.send(CpalCmd::Stop);
-            }
-            if let Some(t) = thread.take() {
-                let _ = t.join();
-            }
-        }
     }
 }
 
@@ -4276,49 +3604,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    #[test]
-    fn device_buffer_is_fixed_within_the_supported_range() {
-        use cpal::{BufferSize, SupportedBufferSize};
-        assert_eq!(
-            device_buffer_size(
-                &SupportedBufferSize::Range { min: 64, max: 8192 },
-                48_000,
-                false
-            ),
-            BufferSize::Fixed(DEVICE_BUFFER_FRAMES)
-        );
-        assert_eq!(
-            device_buffer_size(
-                &SupportedBufferSize::Range {
-                    min: 2048,
-                    max: 8192
-                },
-                48_000,
-                false
-            ),
-            BufferSize::Fixed(2048)
-        );
-        assert_eq!(
-            device_buffer_size(
-                &SupportedBufferSize::Range { min: 16, max: 256 },
-                48_000,
-                false
-            ),
-            BufferSize::Fixed(256)
-        );
-        assert_eq!(
-            device_buffer_size(&SupportedBufferSize::Unknown, 48_000, false),
-            BufferSize::Default
-        );
-        // Windows names how often it asks, not how much it holds.
-        let period = SupportedBufferSize::Range { min: 480, max: 480 };
-        assert_eq!(
-            device_buffer_size(&period, 48_000, true),
-            BufferSize::Fixed(2880)
-        );
-    }
-
     #[test]
     fn push_reuses_its_remix_buffer() {
         let inner = Inner::new(48_000, 48_000, 2, paused_clock());
@@ -4986,168 +4271,6 @@ mod tests {
         assert_eq!(wanted_output_channels(8, &multi), 8);
     }
 
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    fn range(ch: u16, fmt: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
-        cpal::SupportedStreamConfigRange::new(
-            ch,
-            8_000,
-            192_000,
-            cpal::SupportedBufferSize::Range { min: 64, max: 8192 },
-            fmt,
-        )
-    }
-
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    fn default_cfg(ch: u16) -> cpal::SupportedStreamConfig {
-        cpal::SupportedStreamConfig::new(
-            ch,
-            48_000,
-            cpal::SupportedBufferSize::Unknown,
-            cpal::SampleFormat::I16,
-        )
-    }
-
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    #[test]
-    fn pick_config_prefers_multichannel_and_falls_back_to_stereo() {
-        use cpal::SampleFormat::{F32, I16};
-        let surround = [range(2, F32), range(6, F32), range(8, I16)];
-        let pick = |ranges: &[cpal::SupportedStreamConfigRange], want| {
-            pick_config(ranges, &default_cfg(2), 44_100, want).unwrap()
-        };
-        let c = pick(&surround, 6);
-        // macOS keeps the device's own rate (48 kHz here).
-        let rate = if cfg!(target_os = "macos") {
-            48_000
-        } else {
-            44_100
-        };
-        assert_eq!(
-            (c.channels(), c.sample_rate(), c.sample_format()),
-            (6, rate, F32)
-        );
-        // 7.1 only in i16: taken in i16 rather than dropping to stereo.
-        let c = pick(&surround, 8);
-        assert_eq!((c.channels(), c.sample_format()), (8, I16));
-        // Stereo wanted: stereo even on a surround device.
-        assert_eq!(pick(&surround, 2).channels(), 2);
-        // A stereo-only device: 5.1 / 7.1 requests fall back to stereo.
-        let stereo = [range(2, F32)];
-        assert_eq!(pick(&stereo, 6).channels(), 2);
-        assert_eq!(pick(&stereo, 8).channels(), 2);
-        // No stereo at all: the device's default count.
-        let quad = [range(4, F32)];
-        let c = pick_config(&quad, &default_cfg(4), 48_000, 6).unwrap();
-        assert_eq!(c.channels(), 4);
-        // Nothing usable: use the default config.
-        assert!(pick_config(&[], &default_cfg(2), 48_000, 6).is_none());
-    }
-
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    #[test]
-    fn reopen_keeps_the_rate_or_follows_a_device_at_another_one() {
-        use cpal::SampleFormat::F32;
-        let fixed = |ch: u16, rate: u32| {
-            cpal::SupportedStreamConfigRange::new(
-                ch,
-                rate,
-                rate,
-                cpal::SupportedBufferSize::Unknown,
-                F32,
-            )
-        };
-        // The same device back: nothing changes.
-        assert_eq!(
-            reopen_rate(&[range(2, F32)], 2, 48_000, Some(44_100), false),
-            Some(48_000)
-        );
-        // A 44.1 kHz-only Bluetooth headset is the default now: its rate,
-        // where the old code refused the stream on every retry.
-        assert_eq!(
-            reopen_rate(&[fixed(2, 44_100)], 2, 48_000, Some(44_100), false),
-            Some(44_100)
-        );
-        // No default config: the supported rate nearest the old one.
-        let two = [fixed(2, 32_000), fixed(2, 96_000), fixed(2, 44_100)];
-        assert_eq!(reopen_rate(&two, 2, 48_000, None, false), Some(44_100));
-        // A default the device cannot play in this layout is skipped.
-        assert_eq!(
-            reopen_rate(&two, 2, 48_000, Some(22_050), false),
-            Some(44_100)
-        );
-        // Per channel count: none of that count, no rate (`reopen_format`
-        // then tries another count).
-        assert_eq!(
-            reopen_rate(&[fixed(6, 48_000)], 2, 48_000, Some(48_000), false),
-            None
-        );
-        assert_eq!(reopen_rate(&[], 2, 48_000, Some(48_000), false), None);
-        // A Mac's device keeps the rate it was set to, for every other app too.
-        for (own, want) in [(Some(96_000), 96_000), (None, 48_000)] {
-            let all = [range(2, F32)];
-            assert_eq!(reopen_rate(&all, 2, 48_000, own, true), Some(want));
-        }
-    }
-
-    #[cfg(not(any(target_os = "android", feature = "webos")))]
-    #[test]
-    fn reopen_follows_a_device_with_another_channel_count() {
-        use cpal::SampleFormat::F32;
-        // 5.1 HDMI was unplugged; the new default is a stereo-only device.
-        // The old code demanded 6 ch and failed every retry into silence.
-        let stereo = [range(2, F32)];
-        assert_eq!(
-            reopen_format(&stereo, 6, Some((2, 48_000)), 48_000),
-            Some((2, 48_000))
-        );
-        // The device still has the queue's layout: kept. (A Mac's keeps its
-        // rate too: other programs have set it.)
-        let surround = [range(2, F32), range(6, F32)];
-        let rate = if cfg!(target_os = "macos") {
-            44_100
-        } else {
-            48_000
-        };
-        assert_eq!(
-            reopen_format(&surround, 6, Some((2, 44_100)), 48_000),
-            Some((6, rate))
-        );
-        // Neither the layout nor stereo: the device default, then the
-        // nearest count it offers.
-        let quad = [range(4, F32)];
-        assert_eq!(
-            reopen_format(&quad, 6, Some((4, 48_000)), 48_000),
-            Some((4, 48_000))
-        );
-        assert_eq!(reopen_format(&quad, 6, None, 48_000), Some((4, 48_000)));
-        assert_eq!(reopen_format(&[], 6, Some((2, 48_000)), 48_000), None);
-
-        // The stream on that device: the 5.1 queue is remixed in the
-        // callback, the clock and the queue are untouched.
-        let clock = paused_clock();
-        clock.set_paused(false);
-        let inner = Inner::new(48_000, 48_000, 6, Arc::clone(&clock));
-        let mut f = frame(0.0, 48_000, 6, 4_800, 0.0);
-        f.samples.chunks_exact_mut(6).for_each(|s| {
-            s[0] = 0.25; // front left
-            s[5] = 0.5; // rear right
-        });
-        inner.push(&f).unwrap();
-        let mut remix = OutputRemix::new(6, 2);
-        assert!(remix.is_some() && OutputRemix::new(2, 2).is_none());
-        let mut out = vec![9.0f32; 480 * 2];
-        render_device(&inner, &mut remix, &mut out, 0.0);
-        let want = Remixer::new(6, 2).process(&[0.25, 0.0, 0.0, 0.0, 0.0, 0.5]);
-        for fr in out.chunks_exact(2).skip(2) {
-            assert!(
-                (fr[0] - want[0]).abs() < 1e-6 && (fr[1] - want[1]).abs() < 1e-6,
-                "{fr:?}"
-            );
-        }
-        assert!((inner.buffered_secs() - 0.09).abs() < 0.001);
-        assert!((clock.audio_position() - 0.01).abs() < 0.001);
-    }
-
     #[test]
     fn small_timestamp_drift_is_filled_or_trimmed_once_it_adds_up() {
         let inner = Inner::new(48_000, 48_000, 2, paused_clock());
@@ -5596,7 +4719,7 @@ mod tests {
         inner
             .push(&frame(64.0 / 48_000.0, 48_000, 2, 64, 0.1))
             .unwrap();
-        assert!(matches!(rx.try_recv(), Ok(CpalCmd::Reopen)));
+        assert!(matches!(rx.try_recv(), Ok(Ask::Reopen)));
         // Rate limited: the next push right away does not ask again.
         inner
             .push(&frame(128.0 / 48_000.0, 48_000, 2, 64, 0.1))

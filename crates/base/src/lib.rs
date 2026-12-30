@@ -2,6 +2,8 @@
 
 pub mod base64;
 pub mod channel;
+#[cfg(windows)]
+pub mod com;
 pub mod dates;
 pub mod error;
 pub mod inflate;
